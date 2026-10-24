@@ -75,12 +75,16 @@ pub(crate) struct HighsNodeLp {
     value: Vec<f64>,
     col_status: Vec<hs::HighsInt>,
     row_status: Vec<hs::HighsInt>,
-    /// Inherited bases not used: refused by HiGHS (`Highs_setBasis` error) or
-    /// skipped because the deadline was too close to import them. Each of those
-    /// solves started from HiGHS's logical basis instead.
+    /// Inherited bases not used: refused by HiGHS (`Highs_setBasis` error),
+    /// skipped because the deadline was too close to import them, or offered
+    /// to a solve that stopped at an expired deadline before the import.
     pub(crate) n_warm_rejected: usize,
     /// Wall seconds of the slowest basis import so far.
     max_import_s: f64,
+    /// Test hook: sleep this long after `Highs_passLp`, so a test can make the
+    /// setup outlast a deadline that was live when the solve began.
+    #[cfg(test)]
+    setup_delay: std::time::Duration,
 }
 
 impl Drop for HighsNodeLp {
@@ -129,6 +133,8 @@ impl HighsNodeLp {
             row_status: Vec::new(),
             n_warm_rejected: 0,
             max_import_s: 0.0,
+            #[cfg(test)]
+            setup_delay: std::time::Duration::ZERO,
         };
         s.set_bool("output_flag", false);
         s.set_int("threads", 1);
@@ -182,11 +188,18 @@ impl HighsNodeLp {
     ) -> HighsOutcome {
         // Nothing below is interruptible before `Highs_run`, which then checks
         // `time_limit` itself; an expired deadline decides nothing without work.
-        let remaining_s = opts.deadline.map_or(f64::INFINITY, |d| {
-            d.saturating_duration_since(Instant::now()).as_secs_f64()
-        });
-        if remaining_s <= 0.0 {
-            return HighsOutcome::Decided(limit_solve(LpStatus::IterLimit, lp.n_total, None, 0));
+        // An offered basis that is not imported counts as unused.
+        let remaining_s = || {
+            opts.deadline.map_or(f64::INFINITY, |d| {
+                d.saturating_duration_since(Instant::now()).as_secs_f64()
+            })
+        };
+        let expired = |me: &mut Self| {
+            me.n_warm_rejected += usize::from(warm.is_some());
+            HighsOutcome::Decided(limit_solve(LpStatus::IterLimit, lp.n_total, None, 0))
+        };
+        if remaining_s() <= 0.0 {
+            return expired(self);
         }
         let m = lp.m;
         let n = lp.n_total - m;
@@ -275,17 +288,27 @@ impl HighsNodeLp {
         if st == hs::kHighsStatusError {
             return HighsOutcome::Undecided;
         }
+        #[cfg(test)]
+        std::thread::sleep(self.setup_delay);
 
+        // Building and passing the model takes time too, so the deadline is
+        // read again before the import.
+        let left_s = remaining_s();
+        if left_s <= 0.0 {
+            return expired(self);
+        }
         // `Highs_setBasis` marks the basis "alien" and factorizes it at once,
         // ignoring `time_limit`: one LU of the basis, the same work a run does at
         // every reinversion, but it cannot be stopped. A cold start begins from
         // the trivial logical basis and is interrupted between iterations. So
         // the import is skipped when the time left is less than
-        // `IMPORT_HEADROOM` times the slowest import of this tree so far. The
-        // first import has no estimate and is not bounded; nor is any single
-        // factorization, in either engine.
+        // `IMPORT_HEADROOM` times the slowest import of this tree so far. This
+        // protection is soft: the first import of a tree has no estimate and is
+        // always admitted, and an admitted import can still overrun the
+        // deadline (11.24 s measured for a dense 1800 x 1800 basis with a 1 ms
+        // limit). Nor is any single factorization bounded, in either engine.
         let warm = warm.filter(|_| {
-            let affordable = remaining_s >= IMPORT_HEADROOM * self.max_import_s;
+            let affordable = left_s >= IMPORT_HEADROOM * self.max_import_s;
             if !affordable {
                 self.n_warm_rejected += 1;
             }
@@ -310,9 +333,7 @@ impl HighsNodeLp {
             self.max_import_s = self.max_import_s.max(t_import.elapsed().as_secs_f64());
         }
 
-        let time_limit = opts.deadline.map_or(f64::INFINITY, |d| {
-            d.saturating_duration_since(Instant::now()).as_secs_f64()
-        });
+        let time_limit = remaining_s();
         self.set_double("time_limit", time_limit);
         self.set_int(
             "simplex_iteration_limit",
@@ -917,20 +938,22 @@ mod tests {
         let mut engine = highs();
         let parent = solve_with(&s, &lp, &mut engine, None, &opts);
         assert_eq!(parent.status, LpStatus::Optimal);
-        // An expired deadline returns before the model or the basis is set up.
+        // An expired deadline returns before the model or the basis is set up;
+        // the offered basis counts as unused.
         let expired = SimplexOptions {
             deadline: Some(std::time::Instant::now()),
             ..SimplexOptions::default()
         };
         let res = solve_with(&s, &lp, &mut engine, Some(&parent.basis), &expired);
         assert_eq!(res.status, LpStatus::IterLimit);
+        assert!(res.warm_attempted);
         assert_eq!(res.lp_iters, 0);
         // Pretend an earlier import took 1000 s: with a minute left the import
         // is skipped and HiGHS solves from its logical basis.
         let NodeLpEngine::Highs(h) = &mut engine else {
             unreachable!()
         };
-        assert_eq!(h.n_warm_rejected, 0);
+        assert_eq!(h.n_warm_rejected, 1);
         h.max_import_s = 1000.0;
         let minute = SimplexOptions {
             deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
@@ -942,7 +965,7 @@ mod tests {
         let NodeLpEngine::Highs(h) = &mut engine else {
             unreachable!()
         };
-        assert_eq!(h.n_warm_rejected, 1);
+        assert_eq!(h.n_warm_rejected, 2);
         // Without a deadline the import always happens, and the optimal parent
         // basis needs no pivots.
         let res = solve_with(&s, &lp, &mut engine, Some(&parent.basis), &opts);
@@ -951,6 +974,36 @@ mod tests {
         let NodeLpEngine::Highs(h) = &engine else {
             unreachable!()
         };
+        assert_eq!(h.n_warm_rejected, 2);
+    }
+
+    #[test]
+    fn a_deadline_spent_in_setup_skips_the_basis_import() {
+        let mut rng = Lcg(0xd1e);
+        let (s, _) = random_spec(&mut rng);
+        let lp = assemble_node_lp(&s, &s.global_lo, &s.global_hi);
+        let mut engine = highs();
+        let parent = solve_with(&s, &lp, &mut engine, None, &SimplexOptions::default());
+        assert_eq!(parent.status, LpStatus::Optimal);
+        // The deadline is live when the solve starts, but the setup outlasts it.
+        // No import has been timed yet, so only the fresh check after
+        // `Highs_passLp` can stop the first, otherwise always admitted, import.
+        let NodeLpEngine::Highs(h) = &mut engine else {
+            unreachable!()
+        };
+        h.setup_delay = std::time::Duration::from_millis(200);
+        let opts = SimplexOptions {
+            deadline: Some(std::time::Instant::now() + std::time::Duration::from_millis(50)),
+            ..SimplexOptions::default()
+        };
+        let res = solve_with(&s, &lp, &mut engine, Some(&parent.basis), &opts);
+        assert_eq!(res.status, LpStatus::IterLimit);
+        assert!(!res.lp_fallback);
+        assert_eq!(res.lp_iters, 0);
+        let NodeLpEngine::Highs(h) = &engine else {
+            unreachable!()
+        };
         assert_eq!(h.n_warm_rejected, 1);
+        assert_eq!(h.max_import_s, 0.0, "the import must not have run");
     }
 }
