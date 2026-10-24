@@ -2697,7 +2697,7 @@ def _try_native_spatial_kernel(
     _native_stats["tree/nodes"] = float(int(res["node_count"]))
     _native_stats["tree/lp_solves"] = float(int(res.get("n_lp_solves") or 0))
     # Node-LP engine work (``DISCOPT_NATIVE_LP``): time, iterations, warm starts,
-    # HiGHS fallbacks to the in-house simplex and refused warm bases.
+    # HiGHS fallbacks to the in-house simplex and unused (refused or skipped) warm bases.
     _native_stats["tree/node_lp_s"] = float(res.get("node_lp_s") or 0.0)
     _native_stats["tree/lp_iters"] = float(int(res.get("n_lp_iters") or 0))
     _native_stats["tree/warm_attempts"] = float(int(res.get("n_warm_attempts") or 0))

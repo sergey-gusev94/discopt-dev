@@ -296,7 +296,7 @@ impl NodeLpEngine {
         }
     }
 
-    /// Inherited bases the HiGHS engine refused (0 for the in-house engine).
+    /// Inherited bases the HiGHS engine did not use (0 for the in-house engine).
     pub(crate) fn n_warm_rejected(&self) -> usize {
         match self {
             NodeLpEngine::Simplex => 0,

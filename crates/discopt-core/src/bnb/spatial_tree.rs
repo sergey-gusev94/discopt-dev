@@ -316,7 +316,8 @@ pub struct NodeLpStats {
     pub warm_attempts: usize,
     /// Node LPs HiGHS left undecided, re-solved by the in-house simplex.
     pub fallbacks: usize,
-    /// Inherited bases HiGHS refused, each solved from HiGHS's logical basis.
+    /// Inherited bases not used (refused by HiGHS, or skipped near the
+    /// deadline), each solved from HiGHS's logical basis.
     pub warm_rejected: usize,
 }
 

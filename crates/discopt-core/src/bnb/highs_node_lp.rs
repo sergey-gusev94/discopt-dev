@@ -20,6 +20,12 @@
 //!   for the unit slack column. So HiGHS's row dual vector is used as `y`
 //!   unchanged; tests compare it with the in-house duals. The objective HiGHS
 //!   reports is never used.
+//! * The primal point of an `Optimal` solve passes the in-house simplex's final
+//!   feasibility audit ([`solution_within_tolerance`]) on the original arrays
+//!   before it is returned; a point that fails it is `Undecided`. HiGHS drops
+//!   matrix entries at or below `small_matrix_value` and works to its own
+//!   tolerances, so its point can violate the LP the kernel assembled, and the
+//!   tree may take an LP point as an incumbent.
 //! * `Infeasible` is reported only when HiGHS's dual ray passes the in-house
 //!   Farkas verifier ([`farkas_ray_certifies_cols`], which tries both
 //!   orientations) on the original arrays, the same check the in-house dual
@@ -32,16 +38,21 @@
 //!   `Undecided`.
 
 use std::ffi::{c_void, CString};
+use std::time::Instant;
 
 use highs_sys as hs;
 
 use crate::bnb::spatial_kernel::AssembledLp;
 use crate::lp::basis::{Basis, AT_LOWER, AT_UPPER, BASIC};
-use crate::lp::simplex::primal::farkas_ray_certifies_cols;
+use crate::lp::simplex::primal::{farkas_ray_certifies_cols, solution_within_tolerance};
 use crate::lp::simplex::{LpSolve, LpStatus, SimplexOptions};
 
 /// The LP layer's infinite-bound sentinel (CLAUDE.md: `1e20`, not `f64::INFINITY`).
 const INF: f64 = 1e20;
+
+/// A parent basis is imported only when the time left before the deadline is at
+/// least this multiple of the slowest import so far (see [`HighsNodeLp::solve`]).
+const IMPORT_HEADROOM: f64 = 2.0;
 
 /// What one HiGHS node solve licenses.
 pub(crate) enum HighsOutcome {
@@ -64,9 +75,12 @@ pub(crate) struct HighsNodeLp {
     value: Vec<f64>,
     col_status: Vec<hs::HighsInt>,
     row_status: Vec<hs::HighsInt>,
-    /// Inherited bases HiGHS refused (`Highs_setBasis` error); each of those
+    /// Inherited bases not used: refused by HiGHS (`Highs_setBasis` error) or
+    /// skipped because the deadline was too close to import them. Each of those
     /// solves started from HiGHS's logical basis instead.
     pub(crate) n_warm_rejected: usize,
+    /// Wall seconds of the slowest basis import so far.
+    max_import_s: f64,
 }
 
 impl Drop for HighsNodeLp {
@@ -91,9 +105,14 @@ impl HighsNodeLp {
     /// `Infeasible` with a ray that did not verify while the in-house simplex
     /// found them optimal. The verification refused every one of those claims;
     /// at 1e-7 none occurred. Neither tolerance enters a certificate: bounds
-    /// come from the safe evaluation of the duals, and an LP point the tree
-    /// accepts as an incumbent is verified against the model before it is
-    /// reported.
+    /// come from the safe evaluation of the duals, and every HiGHS point passes
+    /// the in-house feasibility audit before it is returned.
+    ///
+    /// `small_matrix_value` also stays at its default: HiGHS treats entries with
+    /// |a| <= 1e-9 as zero, and the audit refuses any point that this makes
+    /// infeasible for the assembled LP. Keeping entries down to 1e-12 (the
+    /// smallest value HiGHS accepts) left far more node LPs undecided on ex1244
+    /// in a 60 s run (about 3 200 fallbacks instead of 4), which lost its solve.
     pub(crate) fn new() -> Self {
         // SAFETY: plain constructor; null is checked below.
         let highs = unsafe { hs::Highs_create() };
@@ -109,6 +128,7 @@ impl HighsNodeLp {
             col_status: Vec::new(),
             row_status: Vec::new(),
             n_warm_rejected: 0,
+            max_import_s: 0.0,
         };
         s.set_bool("output_flag", false);
         s.set_int("threads", 1);
@@ -160,6 +180,14 @@ impl HighsNodeLp {
         warm: Option<&Basis>,
         opts: &SimplexOptions,
     ) -> HighsOutcome {
+        // Nothing below is interruptible before `Highs_run`, which then checks
+        // `time_limit` itself; an expired deadline decides nothing without work.
+        let remaining_s = opts.deadline.map_or(f64::INFINITY, |d| {
+            d.saturating_duration_since(Instant::now()).as_secs_f64()
+        });
+        if remaining_s <= 0.0 {
+            return HighsOutcome::Decided(limit_solve(LpStatus::IterLimit, lp.n_total, None, 0));
+        }
         let m = lp.m;
         let n = lp.n_total - m;
         let (col_ptr, row_idx, vals) = lp.sp.raw();
@@ -248,7 +276,23 @@ impl HighsNodeLp {
             return HighsOutcome::Undecided;
         }
 
+        // `Highs_setBasis` marks the basis "alien" and factorizes it at once,
+        // ignoring `time_limit`: one LU of the basis, the same work a run does at
+        // every reinversion, but it cannot be stopped. A cold start begins from
+        // the trivial logical basis and is interrupted between iterations. So
+        // the import is skipped when the time left is less than
+        // `IMPORT_HEADROOM` times the slowest import of this tree so far. The
+        // first import has no estimate and is not bounded; nor is any single
+        // factorization, in either engine.
+        let warm = warm.filter(|_| {
+            let affordable = remaining_s >= IMPORT_HEADROOM * self.max_import_s;
+            if !affordable {
+                self.n_warm_rejected += 1;
+            }
+            affordable
+        });
         if let Some(basis) = warm {
+            let t_import = Instant::now();
             self.load_basis(basis, n, m);
             // SAFETY: status arrays have lengths `n` and `m`.
             let st = unsafe {
@@ -263,11 +307,11 @@ impl HighsNodeLp {
             if st == hs::kHighsStatusError {
                 self.n_warm_rejected += 1;
             }
+            self.max_import_s = self.max_import_s.max(t_import.elapsed().as_secs_f64());
         }
 
         let time_limit = opts.deadline.map_or(f64::INFINITY, |d| {
-            d.saturating_duration_since(std::time::Instant::now())
-                .as_secs_f64()
+            d.saturating_duration_since(Instant::now()).as_secs_f64()
         });
         self.set_double("time_limit", time_limit);
         self.set_int(
@@ -288,18 +332,7 @@ impl HighsNodeLp {
         let iters = self.int_info("simplex_iteration_count").max(0) as usize;
         let basis = self.read_basis(n, m);
         let limit_result = |status: LpStatus| {
-            HighsOutcome::Decided(LpSolve {
-                status,
-                x: vec![0.0; lp.n_total],
-                obj: f64::NAN,
-                basis: basis.clone().unwrap_or(Basis {
-                    col_status: Vec::new(),
-                    basic_vars: Vec::new(),
-                }),
-                iters,
-                dual: Vec::new(),
-                ray: Vec::new(),
-            })
+            HighsOutcome::Decided(limit_solve(status, lp.n_total, basis.clone(), iters))
         };
         match status {
             hs::kHighsModelStatusOptimal => {
@@ -325,6 +358,11 @@ impl HighsNodeLp {
                 }
                 let mut x = col_value;
                 x.extend(lp.b.iter().zip(&row_value).map(|(b, r)| b - r));
+                // HiGHS's row activities come from its own copy of the matrix, so
+                // the audit's `[A | I] x = b` test sees any entry HiGHS dropped.
+                if !solution_within_tolerance(&lp.sp, m, lp.n_total, &lp.b, &lp.l, &lp.u, &x) {
+                    return HighsOutcome::Undecided;
+                }
                 // SAFETY: valid instance.
                 let obj = unsafe { hs::Highs_getObjectiveValue(self.highs) };
                 HighsOutcome::Decided(LpSolve {
@@ -457,6 +495,22 @@ impl HighsNodeLp {
             col_status,
             basic_vars,
         })
+    }
+}
+
+/// A solve that decides nothing (`IterLimit` or `Unbounded`): no point, no duals.
+fn limit_solve(status: LpStatus, n_total: usize, basis: Option<Basis>, iters: usize) -> LpSolve {
+    LpSolve {
+        status,
+        x: vec![0.0; n_total],
+        obj: f64::NAN,
+        basis: basis.unwrap_or(Basis {
+            col_status: Vec::new(),
+            basic_vars: Vec::new(),
+        }),
+        iters,
+        dual: Vec::new(),
+        ray: Vec::new(),
     }
 }
 
@@ -799,5 +853,104 @@ mod tests {
             assert!(!res.lp_fallback);
             assert_eq!(res.bound, f64::NEG_INFINITY);
         }
+    }
+
+    /// `min -1e-6 x  s.t.  coeff * x <= 0,  0 <= x <= 1 / coeff`: optimum 0 at
+    /// x = 0, while dropping the row's only entry makes x = 1 / coeff "optimal"
+    /// (objective -1e-6 / coeff) and violates the row by 1.
+    fn tiny_coefficient_lp(coeff: f64) -> (SpatialKernelSpec, AssembledLp) {
+        let mut s = spec(1, vec![-1e-6], vec![0.0], vec![1.0 / coeff]);
+        s.fixed_rows = vec![row(vec![0], vec![coeff], 0.0)];
+        let lp = assemble_node_lp(&s, &s.global_lo, &s.global_hi);
+        (s, lp)
+    }
+
+    #[test]
+    fn a_point_violating_the_assembled_lp_is_not_accepted() {
+        // 1e-10 is at or below HiGHS's `small_matrix_value` (1e-9), so HiGHS
+        // solves the row-free LP and returns x = 1e10 as optimal. The audit
+        // refuses that point.
+        let opts = SimplexOptions::default();
+        let (s, lp) = tiny_coefficient_lp(1e-10);
+        let c = [s.c.clone(), vec![0.0]].concat();
+        assert!(matches!(
+            HighsNodeLp::new().solve(&lp, &c, None, &opts),
+            HighsOutcome::Undecided
+        ));
+        // The node then falls back to the in-house simplex, which finds the
+        // true optimum.
+        let res = solve_with(&s, &lp, &mut highs(), None, &opts);
+        assert!(res.lp_fallback, "{res:?}");
+        assert_eq!(res.status, LpStatus::Optimal);
+        assert!(res.x[0].abs() < 1e-6, "{:?}", res.x);
+        assert!(res.bound <= 0.0 && res.bound > -1e-9, "{}", res.bound);
+    }
+
+    #[test]
+    fn an_lp_highs_cannot_take_falls_back_to_the_in_house_simplex() {
+        // HiGHS refuses a matrix entry at or above `large_matrix_value` (1e15) in
+        // `Highs_passLp`. min x + y  s.t.  1e16 x + y >= 1,  x, y in [0, 1]:
+        // optimum 1e-16 at x = 1e-16, y = 0.
+        let mut s = spec(2, vec![1.0, 1.0], vec![0.0; 2], vec![1.0; 2]);
+        s.fixed_rows = vec![row(vec![0, 1], vec![-1e16, -1.0], -1.0)];
+        let lp = assemble_node_lp(&s, &s.global_lo, &s.global_hi);
+        let opts = SimplexOptions::default();
+        let c = [s.c.clone(), vec![0.0]].concat();
+        assert!(matches!(
+            HighsNodeLp::new().solve(&lp, &c, None, &opts),
+            HighsOutcome::Undecided
+        ));
+        let res = solve_with(&s, &lp, &mut highs(), None, &opts);
+        let reference = solve_with(&s, &lp, &mut NodeLpEngine::Simplex, None, &opts);
+        assert!(res.lp_fallback);
+        assert_eq!(res.status, reference.status);
+        assert_eq!(res.bound.to_bits(), reference.bound.to_bits());
+        assert_eq!(res.x, reference.x);
+    }
+
+    #[test]
+    fn the_basis_import_respects_the_deadline() {
+        let mut rng = Lcg(0xd1e);
+        let (s, _) = random_spec(&mut rng);
+        let lp = assemble_node_lp(&s, &s.global_lo, &s.global_hi);
+        let opts = SimplexOptions::default();
+        let mut engine = highs();
+        let parent = solve_with(&s, &lp, &mut engine, None, &opts);
+        assert_eq!(parent.status, LpStatus::Optimal);
+        // An expired deadline returns before the model or the basis is set up.
+        let expired = SimplexOptions {
+            deadline: Some(std::time::Instant::now()),
+            ..SimplexOptions::default()
+        };
+        let res = solve_with(&s, &lp, &mut engine, Some(&parent.basis), &expired);
+        assert_eq!(res.status, LpStatus::IterLimit);
+        assert_eq!(res.lp_iters, 0);
+        // Pretend an earlier import took 1000 s: with a minute left the import
+        // is skipped and HiGHS solves from its logical basis.
+        let NodeLpEngine::Highs(h) = &mut engine else {
+            unreachable!()
+        };
+        assert_eq!(h.n_warm_rejected, 0);
+        h.max_import_s = 1000.0;
+        let minute = SimplexOptions {
+            deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
+            ..SimplexOptions::default()
+        };
+        let res = solve_with(&s, &lp, &mut engine, Some(&parent.basis), &minute);
+        assert_eq!(res.status, LpStatus::Optimal);
+        assert!(res.lp_iters > 0, "the logical start needs pivots");
+        let NodeLpEngine::Highs(h) = &mut engine else {
+            unreachable!()
+        };
+        assert_eq!(h.n_warm_rejected, 1);
+        // Without a deadline the import always happens, and the optimal parent
+        // basis needs no pivots.
+        let res = solve_with(&s, &lp, &mut engine, Some(&parent.basis), &opts);
+        assert_eq!(res.status, LpStatus::Optimal);
+        assert_eq!(res.lp_iters, 0);
+        let NodeLpEngine::Highs(h) = &engine else {
+            unreachable!()
+        };
+        assert_eq!(h.n_warm_rejected, 1);
     }
 }

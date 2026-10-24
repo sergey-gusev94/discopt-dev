@@ -1029,10 +1029,13 @@ fn farkas_ray_certifies_raw(
     false
 }
 
-/// Bool convenience over [`audit_feasibility`] used by the unit tests (production
-/// code switches on the [`Feasibility`] reason to decide whether to refine).
-#[cfg(test)]
-fn solution_within_tolerance(
+/// Bool convenience over [`audit_feasibility`]: the in-house simplex's final
+/// feasibility audit, for callers that only need the verdict (the unit tests, and
+/// the HiGHS node-LP engine, which audits every HiGHS optimum with it). The
+/// simplex itself switches on the [`Feasibility`] reason to decide whether to
+/// refine.
+#[cfg(any(test, feature = "highs"))]
+pub(crate) fn solution_within_tolerance(
     cols: &SparseCols,
     m: usize,
     n: usize,
