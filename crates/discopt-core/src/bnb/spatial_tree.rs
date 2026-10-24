@@ -912,6 +912,7 @@ pub fn solve_spatial_tree_with_hooks(
         let terms_tight = worst_gap <= config.mccormick_tol;
 
         let mut accepted_lp_point = false;
+        let mut rejected_lp_point = false;
         if int_ok && terms_tight {
             // Feasible point: accept if it improves the incumbent. The objective is
             // linear over the (now-tight) lifted columns, so `cᵀx` is the objective
@@ -931,7 +932,10 @@ pub fn solve_spatial_tree_with_hooks(
                                 }
                                 Some(v.max(lp_obj))
                             }
-                            IncumbentPrice::Value(_) | IncumbentPrice::Reject => None,
+                            IncumbentPrice::Value(_) | IncumbentPrice::Reject => {
+                                rejected_lp_point = true;
+                                None
+                            }
                             IncumbentPrice::Decline => {
                                 let frontier =
                                     heap.iter().map(|n| n.pb).fold(f64::INFINITY, f64::min);
@@ -1008,6 +1012,23 @@ pub fn solve_spatial_tree_with_hooks(
             widest_original_col(spec, &lo, &hi, &root_w, config.min_box_width)
                 .map(|j| (j, clamp_interior(x[j], lo[j], hi[j])))
         };
+        // A point the caller rejected passed the integrality test only within
+        // `int_tol`. The caller judges the integral realisation, so a column inside
+        // that window can be what broke it (a big-M row `x <= M*z` at `z = 1e-6`
+        // buys `M*z` of slack). Integer-branch the integer column furthest from
+        // integral: both children exclude the point. Without this the node is
+        // branched elsewhere, its children return the same point, and the search
+        // never decides the column.
+        if rejected_lp_point && frac_int.is_none() {
+            let mut worst = 0.0f64;
+            for (j, &is_int) in spec.integrality.iter().enumerate().take(spec.n_cols) {
+                let off = (x[j] - x[j].round()).abs();
+                if is_int && off > worst && hi[j] > lo[j] {
+                    worst = off;
+                    frac_int = Some(j);
+                }
+            }
+        }
         let pick = if let Some(j) = frac_int {
             Some((j, x[j].floor() + 0.5)) // integer branch: <= floor, >= ceil
         } else if let Some(col) = branch_col.filter(|&c| width(c) > config.min_box_width) {
