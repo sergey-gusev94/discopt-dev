@@ -2382,6 +2382,7 @@ def _try_native_spatial_kernel(
     # The kernel's own default is the legacy rule, so ``=0`` passes nothing.
     if _scale_free_branching_enabled():
         solve_kwargs["scale_free_branching"] = True
+    solve_kwargs["node_lp"] = _native_node_lp()
     if _bound_reserve > 0.0:
         solve_kwargs["bound_time_extension_s"] = float(_bound_reserve)
     # #917: hand the kernel the caller's withheld #844 reserve so it can reclaim
@@ -2695,6 +2696,13 @@ def _try_native_spatial_kernel(
     _native_stats = dict(_native_stats or {})
     _native_stats["tree/nodes"] = float(int(res["node_count"]))
     _native_stats["tree/lp_solves"] = float(int(res.get("n_lp_solves") or 0))
+    # Node-LP engine work (``DISCOPT_NATIVE_LP``): time, iterations, warm starts,
+    # HiGHS fallbacks to the in-house simplex and refused warm bases.
+    _native_stats["tree/node_lp_s"] = float(res.get("node_lp_s") or 0.0)
+    _native_stats["tree/lp_iters"] = float(int(res.get("n_lp_iters") or 0))
+    _native_stats["tree/warm_attempts"] = float(int(res.get("n_warm_attempts") or 0))
+    _native_stats["tree/lp_fallbacks"] = float(int(res.get("n_lp_fallbacks") or 0))
+    _native_stats["tree/lp_warm_rejected"] = float(int(res.get("n_lp_warm_rejected") or 0))
     _native_stats["tree/uncertified_nodes"] = float(int(res.get("n_uncertified") or 0))
     _native_stats["tree/undecided_nodes"] = float(int(res.get("n_undecided") or 0))
     # #1522: the in-tree primal hook's firings, and how often the kernel adopted what
@@ -10664,6 +10672,23 @@ def _ipx_cheap_first_enabled() -> bool:
         "yes",
         "on",
     )
+
+
+def _native_node_lp() -> str:
+    """``DISCOPT_NATIVE_LP``: the native spatial kernel's node-LP engine.
+
+    ``simplex`` (default) is the in-house simplex, cold-started at every node.
+    ``highs`` solves each node LP with HiGHS's dual simplex, warm-started from
+    the parent's basis, and falls back to the in-house simplex when HiGHS
+    decides nothing. Both engines feed the same certification: the node bound
+    is the Neumaier-Shcherbina evaluation of the returned duals on the
+    assembled LP, and emptiness needs a verified Farkas ray. Read per solve,
+    like the other kernel switches.
+    """
+    value = os.environ.get("DISCOPT_NATIVE_LP", "simplex").strip().lower() or "simplex"
+    if value not in ("simplex", "highs"):
+        raise ValueError(f"DISCOPT_NATIVE_LP must be 'simplex' or 'highs', got {value!r}")
+    return value
 
 
 def _scale_free_branching_enabled() -> bool:

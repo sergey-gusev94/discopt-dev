@@ -18,11 +18,16 @@
 //!   `lo = p` for a split point `p in [lo,hi]`), whose union is the parent — so no
 //!   feasible point is ever lost.
 
-use crate::bnb::spatial_kernel::{solve_spatial_node, EnvTerm, SpatialKernelSpec};
+use crate::bnb::spatial_kernel::{
+    assemble_node_lp, solve_assembled_spatial_node, EnvTerm, NodeLpBackend, NodeLpEngine,
+    SpatialKernelSpec,
+};
 use crate::bnb::spatial_propagate::propagate_spec_fixpoint;
+use crate::lp::basis::Basis;
 use crate::lp::simplex::{LpStatus, SimplexOptions};
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// An open B&B node in the best-bound frontier: its box and the inherited lower
@@ -35,6 +40,8 @@ struct QNode {
     pb: f64,
     lo: Vec<f64>,
     hi: Vec<f64>,
+    /// The parent's node-LP basis, kept only for the HiGHS engine's warm start.
+    basis: Option<Arc<Basis>>,
 }
 
 impl PartialEq for QNode {
@@ -267,6 +274,10 @@ pub struct SpatialTreeConfig {
     /// orchestrator's default since 2026-10-22 (`DISCOPT_SCALE_FREE_BRANCHING=1`
     /// opts in): scaling by possibly-loose ROOT widths lost tanksize's certificate.
     pub scale_free_branching: bool,
+    /// The node-LP engine (`DISCOPT_NATIVE_LP`). See [`NodeLpBackend`]. The
+    /// HiGHS engine starts each child from its parent's basis; the in-house
+    /// engine (the default) solves every node cold, as before.
+    pub node_lp: NodeLpBackend,
 }
 
 impl Default for SpatialTreeConfig {
@@ -288,8 +299,25 @@ impl Default for SpatialTreeConfig {
             incumbent_time_extension: None,
             bound_time_extension: None,
             scale_free_branching: false,
+            node_lp: NodeLpBackend::Simplex,
         }
     }
+}
+
+/// Work done by the node-LP engine over one tree search (OBBT probes excluded
+/// from `iters`). Observability only: none of these values steers the search.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NodeLpStats {
+    /// Wall seconds inside node-LP solves, including any OBBT sweep.
+    pub seconds: f64,
+    /// Simplex iterations of the node-LP solves.
+    pub iters: usize,
+    /// Node LPs offered a shape-compatible parent basis (HiGHS engine only).
+    pub warm_attempts: usize,
+    /// Node LPs HiGHS left undecided, re-solved by the in-house simplex.
+    pub fallbacks: usize,
+    /// Inherited bases HiGHS refused, each solved from HiGHS's logical basis.
+    pub warm_rejected: usize,
 }
 
 /// Result of the tree solve.
@@ -367,6 +395,9 @@ pub struct SpatialTreeResult {
     pub n_incumbent_value_calls: usize,
     /// #1656: [`IncumbentValueFn`] calls whose value exceeded `cᵀx` (see above).
     pub n_incumbent_value_raised: usize,
+    /// Node-LP engine work: time, iterations, warm starts, HiGHS fallbacks and
+    /// refused bases.
+    pub lp_stats: NodeLpStats,
 }
 
 /// A caller-supplied primal heuristic for [`solve_spatial_tree_with_hook`] (#1522).
@@ -561,6 +592,7 @@ pub fn solve_spatial_tree_with_hooks(
         pb: f64::NEG_INFINITY,
         lo: spec.global_lo.clone(),
         hi: spec.global_hi.clone(),
+        basis: None,
     });
     // Root box widths (for root-relative branch scoring in the fallback rule).
     let root_w: Vec<f64> = spec
@@ -594,6 +626,9 @@ pub fn solve_spatial_tree_with_hooks(
     // itself, so a non-finite `root_bound` is never ambiguous downstream.
     let mut root_status: &'static str = "not_reached";
     let t_tree_start = Instant::now();
+    let mut lp_stats = NodeLpStats::default();
+    let mut engine = NodeLpEngine::new(config.node_lp);
+    let keep_basis = config.node_lp == NodeLpBackend::Highs;
 
     // Global lower bound = min, over every region that leaves the tree WITHOUT being
     // subdivided (pruned / infeasible / feasible-leaf / width-exhausted), of a valid
@@ -608,6 +643,7 @@ pub fn solve_spatial_tree_with_hooks(
         pb: parent_bound,
         lo,
         hi,
+        basis: parent_basis,
     }) = heap.pop()
     {
         if deadline.is_some_and(|d| Instant::now() >= d) && !extension_taken && incumbent.is_some()
@@ -675,6 +711,7 @@ pub fn solve_spatial_tree_with_hooks(
                 n_primal_hook_improvements,
                 n_incumbent_value_calls,
                 n_incumbent_value_raised,
+                lp_stats,
             };
         }
         // Fathom by the parent bound if the incumbent already dominates it. The
@@ -709,6 +746,7 @@ pub fn solve_spatial_tree_with_hooks(
                 n_primal_hook_improvements,
                 n_incumbent_value_calls,
                 n_incumbent_value_raised,
+                lp_stats,
             };
         }
         node_count += 1;
@@ -745,7 +783,21 @@ pub fn solve_spatial_tree_with_hooks(
         // the extra slice the tree just granted itself is spent on an LP that
         // still cannot be interrupted. See `node_lp_opts`.
         let node_opts = node_lp_opts(opts, deadline);
-        let node = solve_spatial_node(spec, &lo, &hi, config.run_obbt, &node_opts);
+        let t_lp = Instant::now();
+        let lp = assemble_node_lp(spec, &lo, &hi);
+        let node = solve_assembled_spatial_node(
+            spec,
+            &lp,
+            config.run_obbt,
+            &node_opts,
+            parent_basis.as_deref(),
+            &mut engine,
+        );
+        lp_stats.seconds += t_lp.elapsed().as_secs_f64();
+        lp_stats.iters += node.lp_iters;
+        lp_stats.warm_attempts += usize::from(node.warm_attempted);
+        lp_stats.fallbacks += usize::from(node.lp_fallback);
+        lp_stats.warm_rejected = engine.n_warm_rejected();
         n_lp_solves += node.n_lp_solves;
         if node.status == LpStatus::Optimal && node.bound == f64::NEG_INFINITY {
             n_uncertified += 1;
@@ -798,6 +850,7 @@ pub fn solve_spatial_tree_with_hooks(
                         at,
                         parent_bound,
                         spec.integrality[j],
+                        parent_basis.clone(),
                     );
                 }
                 None => global_lb_closed = global_lb_closed.min(parent_bound),
@@ -953,6 +1006,7 @@ pub fn solve_spatial_tree_with_hooks(
                                     n_primal_hook_improvements,
                                     n_incumbent_value_calls,
                                     n_incumbent_value_raised,
+                                    lp_stats,
                                 };
                             }
                         }
@@ -1031,6 +1085,7 @@ pub fn solve_spatial_tree_with_hooks(
             split_at,
             bound,
             spec.integrality[split_col],
+            keep_basis.then(|| Arc::new(node.basis)),
         );
     }
 
@@ -1067,6 +1122,7 @@ pub fn solve_spatial_tree_with_hooks(
                 n_primal_hook_improvements,
                 n_incumbent_value_calls,
                 n_incumbent_value_raised,
+                lp_stats,
             }
         }
         None => SpatialTreeResult {
@@ -1087,6 +1143,7 @@ pub fn solve_spatial_tree_with_hooks(
             n_primal_hook_improvements,
             n_incumbent_value_calls,
             n_incumbent_value_raised,
+            lp_stats,
         },
     }
 }
@@ -1125,6 +1182,7 @@ fn push_children(
     split_at: f64,
     pb: f64,
     is_int: bool,
+    basis: Option<Arc<Basis>>,
 ) {
     if is_int {
         // integer: child1 x<=floor, child2 x>=ceil
@@ -1140,6 +1198,7 @@ fn push_children(
                 pb,
                 lo: lo1,
                 hi: hi1,
+                basis: basis.clone(),
             });
         }
         if hi2[split_col] >= lo2[split_col] - 1e-12 {
@@ -1147,6 +1206,7 @@ fn push_children(
                 pb,
                 lo: lo2,
                 hi: hi2,
+                basis,
             });
         }
     } else {
@@ -1158,11 +1218,13 @@ fn push_children(
             pb,
             lo: lo.to_vec(),
             hi: hi1,
+            basis: basis.clone(),
         });
         heap.push(QNode {
             pb,
             lo: lo2,
             hi: hi.to_vec(),
+            basis,
         });
     }
 }
@@ -1954,6 +2016,85 @@ mod gap_criterion_tests {
         assert_eq!(
             (b.n_primal_hook_calls, b.n_primal_hook_improvements),
             (0, 0)
+        );
+    }
+
+    /// The HiGHS node-LP engine certifies the same optima as the in-house one
+    /// on known-optimum specs, starting children from their parent's basis and
+    /// needing no in-house fallback.
+    #[cfg(feature = "highs")]
+    #[test]
+    fn highs_node_lp_certifies_the_same_optima() {
+        use crate::bnb::spatial_kernel::FixedRow;
+        // min -w + 3k, w = x*y, s.t. x + y <= 4, w - k <= 3, x, y in [0, 3],
+        // k in {0, 1, 2}: optimum -3 at k = 0 (k = 1 gives -1, k = 2 gives 2).
+        let mixed_integer = SpatialKernelSpec {
+            n_cols: 4,
+            n_orig: 3,
+            c: vec![0.0, 0.0, 3.0, -1.0],
+            integrality: vec![false, false, true, false],
+            global_lo: vec![0.0, 0.0, 0.0, -1e20],
+            global_hi: vec![3.0, 3.0, 2.0, 1e20],
+            fixed_rows: vec![
+                FixedRow {
+                    cols: vec![0, 1],
+                    coeffs: vec![1.0, 1.0],
+                    rhs: 4.0,
+                },
+                FixedRow {
+                    cols: vec![3, 2],
+                    coeffs: vec![1.0, -1.0],
+                    rhs: 3.0,
+                },
+            ],
+            terms: vec![EnvTerm::Bilinear { i: 0, j: 1, w: 3 }],
+            blf_terms: vec![],
+            obbt_candidates: vec![],
+        };
+        let cases = [
+            (super::tests::xy_min_spec(), 2.0),
+            (xy_max_spec(), -2.25),
+            (mixed_integer, -3.0),
+        ];
+        let mut branched = 0;
+        for (spec, optimum) in cases {
+            let mut results = Vec::new();
+            for node_lp in [NodeLpBackend::Simplex, NodeLpBackend::Highs] {
+                let cfg = SpatialTreeConfig {
+                    max_nodes: 5000,
+                    gap_tol: 1e-5,
+                    node_lp,
+                    ..SpatialTreeConfig::default()
+                };
+                let res = solve_spatial_tree(&spec, &cfg, &SimplexOptions::default());
+                assert_eq!(res.status, TreeStatus::Optimal, "{node_lp:?}: {res:?}");
+                let inc = res.incumbent.expect("optimal has an incumbent");
+                assert!(
+                    (inc - optimum).abs() < 1e-4,
+                    "{node_lp:?}: {inc} vs {optimum}"
+                );
+                assert!(
+                    res.bound <= optimum + 1e-9,
+                    "{node_lp:?}: bound {}",
+                    res.bound
+                );
+                assert!(res.lp_stats.iters > 0 && res.lp_stats.seconds > 0.0);
+                results.push(res);
+            }
+            let highs = &results[1];
+            assert_eq!(highs.lp_stats.fallbacks, 0, "{highs:?}");
+            assert_eq!(highs.lp_stats.warm_rejected, 0, "{highs:?}");
+            assert_eq!(
+                highs.lp_stats.warm_attempts > 0,
+                highs.node_count > 1,
+                "{highs:?}"
+            );
+            branched += usize::from(highs.node_count > 1);
+            assert_eq!(results[0].lp_stats.warm_attempts, 0);
+        }
+        assert!(
+            branched >= 1,
+            "the fixtures must exercise warm-started children"
         );
     }
 

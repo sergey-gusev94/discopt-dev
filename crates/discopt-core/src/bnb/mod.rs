@@ -2,6 +2,8 @@
 
 pub mod branching;
 pub mod convex_kernel;
+#[cfg(feature = "highs")]
+mod highs_node_lp;
 pub mod in_tree_presolve;
 pub mod mccormick_patch;
 pub mod milp_driver;

@@ -810,7 +810,7 @@ fn slack_upper_bounds(
 /// #1355: when the ray as computed does not certify, and
 /// `DISCOPT_FARKAS_RAY_CLEANUP` is on, the verifier is re-run once on a copy of
 /// `y` with its rounding-noise entries zeroed ([`farkas_ray_certifies_cleaned`]).
-pub(super) fn farkas_ray_certifies_cols(
+pub(crate) fn farkas_ray_certifies_cols(
     y: &[f64],
     cols: &SparseCols,
     n: usize,

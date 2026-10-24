@@ -237,10 +237,20 @@ rayon = { version = "1.10", optional = true }
 # functions) absent from Rust's std f64, used to evaluate the Gauss error
 # function in the expression IR. Pure-Rust, preserves clean-wheel builds.
 libm = "0.2"
+# highs-sys: FFI to the HiGHS LP solver, built from its bundled source with cmake
+# and linked statically (no runtime dependency on a Python package or a system
+# library). It backs the opt-in HiGHS node-LP engine of the native spatial
+# kernel (`bnb::highs_node_lp`, selected with `DISCOPT_NATIVE_LP=highs`). Build
+# requirements: cmake, a C++ compiler, and libclang for bindgen (set
+# `LIBCLANG_PATH` when libclang is not on the default search path).
+highs-sys = { version = "1.15", optional = true }
 
 [features]
 # Parallel node evaluation in the MILP B&B driver via rayon. On by default
 # (benchmarks show ~3.7x on 4 cores with an identical, deterministic tree);
 # build with `--no-default-features` for the reference serial path.
-default = ["parallel"]
+default = ["parallel", "highs"]
 parallel = ["dep:rayon"]
+# The HiGHS node-LP engine for the native spatial kernel. Without it,
+# requesting that engine is a loud error.
+highs = ["dep:highs-sys"]

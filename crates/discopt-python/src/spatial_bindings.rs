@@ -16,7 +16,9 @@
 //! `fixed_cols`/`fixed_coeffs`, plus `fixed_rhs` (each row is `<= rhs`).
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 
-use discopt_core::bnb::spatial_kernel::{BlfTerm, EnvTerm, FixedRow, SpatialKernelSpec};
+use discopt_core::bnb::spatial_kernel::{
+    BlfTerm, EnvTerm, FixedRow, NodeLpBackend, SpatialKernelSpec,
+};
 use discopt_core::bnb::spatial_tree::{
     solve_spatial_tree_with_hooks, IncumbentPrice, IncumbentValueFn, PrimalHook, SpatialTreeConfig,
     TreeStatus,
@@ -35,6 +37,9 @@ use std::time::{Duration, Instant};
 /// (global lower bound), `node_count`, `n_lp_solves`, `n_uncertified`,
 /// `n_undecided`, `incumbent_extension_s`, `bound_extension_s`, and (#1236)
 /// `root_bound` / `root_time_s` for the root region.
+/// `node_lp` selects the node-LP engine, `"simplex"` (in-house, the default) or
+/// `"highs"`; the result reports its work as `node_lp_s`, `n_lp_iters`,
+/// `n_warm_attempts`, `n_lp_fallbacks` and `n_lp_warm_rejected`.
 #[pyfunction]
 #[pyo3(signature = (
     n_cols, n_orig, c, integrality, global_lo, global_hi,
@@ -48,7 +53,7 @@ use std::time::{Duration, Instant};
     propagation_rounds=15, initial_incumbent=None, time_limit_s=None,
     incumbent_time_extension_s=None, bound_time_extension_s=None,
     cold_dual_start=false, primal_hook=None, incumbent_value=None,
-    scale_free_branching=false,
+    scale_free_branching=false, node_lp="simplex",
 ))]
 pub fn solve_spatial_tree_py<'py>(
     py: Python<'py>,
@@ -98,7 +103,22 @@ pub fn solve_spatial_tree_py<'py>(
     primal_hook: Option<PyObject>,
     incumbent_value: Option<PyObject>,
     scale_free_branching: bool,
+    node_lp: &str,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let node_lp = match node_lp {
+        "simplex" => NodeLpBackend::Simplex,
+        "highs" => NodeLpBackend::Highs,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "node_lp must be 'simplex' or 'highs', got {other:?}"
+            )))
+        }
+    };
+    if !node_lp.available() {
+        return Err(PyValueError::new_err(
+            "node_lp='highs' needs an extension built with the `highs` cargo feature",
+        ));
+    }
     let c = c.as_slice()?;
     let integrality = integrality.as_slice()?;
     let global_lo = global_lo.as_slice()?;
@@ -329,6 +349,7 @@ pub fn solve_spatial_tree_py<'py>(
         incumbent_time_extension,
         bound_time_extension,
         scale_free_branching,
+        node_lp,
     };
     // The node LP's start basis (`SimplexOptions::cold_dual_start`, default OFF,
     // set from `DISCOPT_LP_COLD_DUAL_START`). Everything else is the default.
@@ -469,5 +490,10 @@ pub fn solve_spatial_tree_py<'py>(
     out.set_item("n_primal_hook_improvements", res.n_primal_hook_improvements)?;
     out.set_item("n_incumbent_value_calls", res.n_incumbent_value_calls)?;
     out.set_item("n_incumbent_value_raised", res.n_incumbent_value_raised)?;
+    out.set_item("node_lp_s", res.lp_stats.seconds)?;
+    out.set_item("n_lp_iters", res.lp_stats.iters)?;
+    out.set_item("n_warm_attempts", res.lp_stats.warm_attempts)?;
+    out.set_item("n_lp_fallbacks", res.lp_stats.fallbacks)?;
+    out.set_item("n_lp_warm_rejected", res.lp_stats.warm_rejected)?;
     Ok(out)
 }

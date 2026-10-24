@@ -22,6 +22,7 @@
 
 use crate::bnb::mccormick_patch as mc;
 use crate::bnb::obbt_sweep::{obbt_probe_sweep, ObbtSweepResult};
+use crate::lp::basis::Basis;
 use crate::lp::simplex::refine::ns_safe_bound_csc;
 use crate::lp::simplex::sparse::SparseCols;
 use crate::lp::simplex::{
@@ -230,6 +231,79 @@ pub struct SpatialNodeResult {
     pub tightened: Vec<(f64, f64)>,
     /// Total LP solves performed (1 node solve + OBBT probes).
     pub n_lp_solves: usize,
+    /// Basis of the node solve, in the standard form above. The HiGHS engine
+    /// starts the node's children from it.
+    pub basis: Basis,
+    /// A shape-compatible parent basis was offered to the node solve.
+    pub warm_attempted: bool,
+    /// Simplex iterations of the solve that produced `status` (OBBT probes and
+    /// an undecided HiGHS attempt before a fallback are excluded).
+    pub lp_iters: usize,
+    /// The HiGHS engine did not decide this LP and the in-house simplex solved it.
+    pub lp_fallback: bool,
+}
+
+/// Which engine solves the native kernel's node LPs.
+///
+/// Both engines feed the same certification: the node bound is the
+/// Neumaier–Shcherbina evaluation of the returned row duals on the assembled LP,
+/// and an empty region needs a verified Farkas ray. The engine choice changes
+/// which optimal basis (hence which dual vector, hence which rigorous bound) a
+/// degenerate LP returns, and how fast; it never changes what is accepted as a
+/// proof.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NodeLpBackend {
+    /// The in-house simplex (`lp::simplex`), cold-started at every node.
+    #[default]
+    Simplex,
+    /// HiGHS's dual simplex, warm-started from the parent node's basis, with the
+    /// in-house simplex as the fallback when HiGHS decides nothing
+    /// (see `bnb::highs_node_lp`). Requires the `highs` cargo feature.
+    Highs,
+}
+
+impl NodeLpBackend {
+    /// Whether this build can run the engine (`Highs` needs the `highs` feature).
+    pub fn available(self) -> bool {
+        match self {
+            NodeLpBackend::Simplex => true,
+            NodeLpBackend::Highs => cfg!(feature = "highs"),
+        }
+    }
+}
+
+/// The node-LP engine state one tree search keeps across its nodes.
+pub(crate) enum NodeLpEngine {
+    Simplex,
+    #[cfg(feature = "highs")]
+    Highs(Box<crate::bnb::highs_node_lp::HighsNodeLp>),
+}
+
+impl NodeLpEngine {
+    /// Panics when `backend` is unavailable in this build; callers that take the
+    /// choice from a user check [`NodeLpBackend::available`] first.
+    pub(crate) fn new(backend: NodeLpBackend) -> Self {
+        match backend {
+            NodeLpBackend::Simplex => NodeLpEngine::Simplex,
+            #[cfg(feature = "highs")]
+            NodeLpBackend::Highs => {
+                NodeLpEngine::Highs(Box::new(crate::bnb::highs_node_lp::HighsNodeLp::new()))
+            }
+            #[cfg(not(feature = "highs"))]
+            NodeLpBackend::Highs => {
+                panic!("discopt-core was built without the `highs` feature")
+            }
+        }
+    }
+
+    /// Inherited bases the HiGHS engine refused (0 for the in-house engine).
+    pub(crate) fn n_warm_rejected(&self) -> usize {
+        match self {
+            NodeLpEngine::Simplex => 0,
+            #[cfg(feature = "highs")]
+            NodeLpEngine::Highs(h) => h.n_warm_rejected,
+        }
+    }
 }
 
 /// Assemble the node LP over the box `(lo, hi)` (both length `n_cols`; `lo/hi` on the
@@ -434,6 +508,23 @@ pub fn solve_spatial_node(
     opts: &SimplexOptions,
 ) -> SpatialNodeResult {
     let lp = assemble_node_lp(spec, lo, hi);
+    solve_assembled_spatial_node(spec, &lp, run_obbt, opts, None, &mut NodeLpEngine::Simplex)
+}
+
+/// [`solve_spatial_node`] on an already assembled node LP, solved by `engine`.
+///
+/// `parent_basis` is used only by the HiGHS engine, and only when its shape
+/// matches `lp`. The in-house engine, and the HiGHS engine's fallback, solve
+/// exactly as [`solve_spatial_node`] always has.
+#[cfg_attr(not(feature = "highs"), allow(unused_variables))]
+pub(crate) fn solve_assembled_spatial_node(
+    spec: &SpatialKernelSpec,
+    lp: &AssembledLp,
+    run_obbt: bool,
+    opts: &SimplexOptions,
+    parent_basis: Option<&Basis>,
+    engine: &mut NodeLpEngine,
+) -> SpatialNodeResult {
     // Objective padded with zeros over the slack columns.
     let mut c = spec.c.clone();
     c.resize(lp.n_total, 0.0);
@@ -453,34 +544,55 @@ pub fn solve_spatial_node(
     // optimum changes, and `solve_lp_warm_csc` cold-falls-back whenever the basis
     // is unusable. See `SimplexOptions::cold_dual_start` for why: the cold primal
     // grinds to `max_iter` on equality-rich (hence primal-degenerate) relaxations.
-    let start = if opts.cold_dual_start {
-        cold_dual_start_basis(&c, &lp.l, &lp.u, lp.m, lp.n_total)
-    } else {
-        None
+    let in_house = || {
+        let start = if opts.cold_dual_start {
+            cold_dual_start_basis(&c, &lp.l, &lp.u, lp.m, lp.n_total)
+        } else {
+            None
+        };
+        match start {
+            Some(ref basis) => solve_lp_warm_csc(
+                lp.sp.clone(),
+                lp.m,
+                lp.n_total,
+                &c,
+                &lp.l,
+                &lp.u,
+                &lp.b,
+                Some(basis),
+                opts,
+            ),
+            None => solve_lp_cols_scaled(
+                lp.sp.clone(),
+                lp.m,
+                lp.n_total,
+                &c,
+                &lp.l,
+                &lp.u,
+                &lp.b,
+                opts,
+            ),
+        }
     };
-    let sol = match start {
-        Some(ref basis) => solve_lp_warm_csc(
-            lp.sp.clone(),
-            lp.m,
-            lp.n_total,
-            &c,
-            &lp.l,
-            &lp.u,
-            &lp.b,
-            Some(basis),
-            opts,
-        ),
-        None => solve_lp_cols_scaled(
-            lp.sp.clone(),
-            lp.m,
-            lp.n_total,
-            &c,
-            &lp.l,
-            &lp.u,
-            &lp.b,
-            opts,
-        ),
+    let (sol, warm_attempted, lp_fallback) = match engine {
+        NodeLpEngine::Simplex => (in_house(), false, false),
+        // A row-free LP is decided by its column bounds; the in-house path
+        // handles it without a HiGHS model.
+        #[cfg(feature = "highs")]
+        NodeLpEngine::Highs(_) if lp.m == 0 => (in_house(), false, false),
+        #[cfg(feature = "highs")]
+        NodeLpEngine::Highs(highs) => {
+            use crate::bnb::highs_node_lp::HighsOutcome;
+            let warm = parent_basis.filter(|basis| {
+                basis.basic_vars.len() == lp.m && basis.col_status.len() == lp.n_total
+            });
+            match highs.solve(lp, &c, warm, opts) {
+                HighsOutcome::Decided(sol) => (sol, warm.is_some(), false),
+                HighsOutcome::Undecided => (in_house(), warm.is_some(), true),
+            }
+        }
     };
+    let lp_iters = sol.iters;
     let mut n_lp_solves = 1usize;
 
     // Rigorous safe lower bound from the row duals — NEVER the raw simplex objective
@@ -520,6 +632,10 @@ pub fn solve_spatial_node(
         dual: sol.dual,
         tightened,
         n_lp_solves,
+        basis: sol.basis,
+        warm_attempted,
+        lp_iters,
+        lp_fallback,
     }
 }
 
