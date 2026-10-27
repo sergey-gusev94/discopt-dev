@@ -1,0 +1,839 @@
+"""Complete finite covers for low-energy integer transportation models.
+
+An integer circulation on a simple bipartite graph has either zero support,
+one four-cycle with integer amplitude, or at least six support edges. An exact
+diagonal energy budget below min(E6, 4*E4) therefore leaves only the center and
+signed unit four-cycles. A separable objective admits an implicit exact minimum
+using two distinct-column prefix minima. General quadratics use sparse cycle
+increments and a bounded complete scan.
+
+Only exact original scalar quadratic source is accepted. No partial scan or
+unverified relaxed minimizer supplies an optimization certificate.
+"""
+
+from __future__ import annotations
+
+import bisect
+import math
+import time
+from dataclasses import dataclass
+from fractions import Fraction as F
+from itertools import combinations
+
+import numpy as np
+
+from discopt.modeling.core import (
+    BinaryOp,
+    Constant,
+    Constraint,
+    IndexExpression,
+    ObjectiveSense,
+    SumOverExpression,
+    UnaryOp,
+    Variable,
+    VarType,
+)
+
+_MAX_VARIABLES = 256
+_MAX_ROWS = 128
+_MAX_TERMS = 4096
+_MAX_OPERATIONS = 200_000
+_MAX_BITS = 256
+_MAX_EXPLICIT_POINTS = 2048
+_MAX_BINARY_CHORDS = 8
+
+
+class _Decline(Exception):
+    """The exact source or proof does not fit this finite-cover route."""
+
+
+@dataclass
+class _Work:
+    deadline: float
+    remaining: int = _MAX_OPERATIONS
+    calls: int = 0
+
+    def charge(self, amount: int = 1) -> None:
+        self.remaining -= amount
+        self.calls += 1
+        if self.remaining < 0 or self.calls % 32 == 0 and time.perf_counter() >= self.deadline:
+            raise _Decline
+
+    def finish(self) -> None:
+        if time.perf_counter() >= self.deadline:
+            raise _Decline
+
+
+def _exact(value) -> F:
+    if np.ndim(value) != 0:
+        raise _Decline
+    number = float(value)
+    if not math.isfinite(number):
+        raise _Decline
+    return _check(F(number))
+
+
+def _check(value: F) -> F:
+    if max(value.numerator.bit_length(), value.denominator.bit_length()) > _MAX_BITS:
+        raise _Decline
+    return value
+
+
+def _sum_polys(left: dict, right: dict, work: _Work, factor: F = F(1)) -> dict:
+    work.charge(len(left) + len(right))
+    result = left.copy()
+    for monomial, value in right.items():
+        updated = _check(result.get(monomial, F(0)) + _check(factor * value))
+        if updated:
+            result[monomial] = updated
+        else:
+            result.pop(monomial, None)
+    if len(result) > _MAX_TERMS:
+        raise _Decline
+    return result
+
+
+def _product(left: dict, right: dict, work: _Work) -> dict:
+    work.charge(len(left) * len(right))
+    result = {}
+    for first, a in left.items():
+        for second, b in right.items():
+            monomial = tuple(sorted(first + second))
+            if len(monomial) > 2:
+                raise _Decline
+            value = _check(result.get(monomial, F(0)) + _check(a * b))
+            if value:
+                result[monomial] = value
+            else:
+                result.pop(monomial, None)
+    if len(result) > _MAX_TERMS:
+        raise _Decline
+    return result
+
+
+class _Source:
+    """One bounded, memoized exact capture of every original source root."""
+
+    def __init__(self, model, work: _Work):
+        if len(model._constraints) > _MAX_ROWS or model._objective is None:
+            raise _Decline
+        if any(
+            getattr(model, name, None)
+            for name in (
+                "_builder_linear_blocks",
+                "_builder_linear_objective",
+                "_builder_quadratic_objective",
+                "_complementarities",
+                "_atan2_preconditions",
+                "_piecewise_domains",
+                "_ro_sign_preconditions",
+                "_gdp_factory_disjunctions",
+                "_gdp_factory_disjuncts",
+            )
+        ):
+            raise _Decline
+        self.work = work
+        self.columns = {}
+        self.bounds = []
+        self.types = []
+        self.memo = {}
+        self.variables = tuple(model._variables)
+        self.constraints = tuple(model._constraints)
+        self.objective = model._objective
+        for variable in self.variables:
+            work.charge(variable.size)
+            offset = len(self.bounds)
+            if offset + variable.size > _MAX_VARIABLES:
+                raise _Decline
+            self.columns[id(variable)] = offset
+            self.bounds.extend(
+                (float(lower), float(upper))
+                for lower, upper in zip(np.ravel(variable.lb), np.ravel(variable.ub))
+            )
+            self.types.extend([variable.var_type] * variable.size)
+        self.obj = self.polynomial(self.objective.expression)
+        self.rows = []
+        for row in self.constraints:
+            if type(row) is not Constraint or row.rhs != 0 or row.sense not in ("<=", ">=", "=="):
+                raise _Decline
+            self.rows.append((self.polynomial(row.body), row.sense))
+        self.minimize = self.objective.sense == ObjectiveSense.MINIMIZE
+        if self.objective.sense not in (ObjectiveSense.MINIMIZE, ObjectiveSense.MAXIMIZE):
+            raise _Decline
+
+    def polynomial(self, root) -> dict:
+        stack = [(root, False)]
+        while stack:
+            node, ready = stack.pop()
+            key = id(node)
+            if key in self.memo:
+                continue
+            self.work.charge()
+            if isinstance(node, Variable):
+                if node.shape != () or key not in self.columns:
+                    raise _Decline
+                self.memo[key] = {(self.columns[key],): F(1)}
+                continue
+            if type(node) is Constant:
+                value = _exact(node.value)
+                self.memo[key] = {(): value} if value else {}
+                continue
+            if type(node) is IndexExpression:
+                variable = node.base
+                if not isinstance(variable, Variable) or id(variable) not in self.columns:
+                    raise _Decline
+                index = node.index if isinstance(node.index, tuple) else (node.index,)
+                if len(index) != len(variable.shape) or any(
+                    not isinstance(i, (int, np.integer)) or isinstance(i, (bool, np.bool_))
+                    for i in index
+                ):
+                    raise _Decline
+                index = tuple(
+                    int(i) + size if i < 0 else int(i) for i, size in zip(index, variable.shape)
+                )
+                if any(i < 0 or i >= size for i, size in zip(index, variable.shape)):
+                    raise _Decline
+                column = self.columns[id(variable)] + int(
+                    np.ravel_multi_index(index, variable.shape)
+                )
+                self.memo[key] = {(column,): F(1)}
+                continue
+            if type(node) is BinaryOp:
+                children = (node.left, node.right)
+            elif type(node) is UnaryOp and node.op == "neg":
+                children = (node.operand,)
+            elif type(node) is SumOverExpression:
+                self.work.charge(len(node.terms))
+                children = tuple(node.terms)
+            else:
+                raise _Decline
+            if not ready:
+                stack.append((node, True))
+                stack.extend(
+                    (child, False) for child in reversed(children) if id(child) not in self.memo
+                )
+                continue
+            if type(node) is UnaryOp:
+                result = {m: -v for m, v in self.memo[id(node.operand)].items()}
+            elif type(node) is SumOverExpression:
+                result = {}
+                for child in children:
+                    result = _sum_polys(result, self.memo[id(child)], self.work)
+            else:
+                left = self.memo[id(node.left)]
+                right = self.memo[id(node.right)]
+                if node.op in ("+", "-"):
+                    result = _sum_polys(left, right, self.work, F(1 if node.op == "+" else -1))
+                elif node.op == "*":
+                    result = _product(left, right, self.work)
+                elif node.op == "/" and len(right) == 1 and () in right:
+                    divisor = right[()]
+                    self.work.charge(len(left))
+                    result = {m: _check(v / divisor) for m, v in left.items()}
+                elif node.op == "**" and right == {(): F(2)}:
+                    result = _product(left, left, self.work)
+                elif node.op == "**" and right == {(): F(1)}:
+                    result = left
+                elif node.op == "**" and not right:
+                    # Both children have already been parsed, so no undefined
+                    # source operand can disappear behind this zero power.
+                    result = {(): F(1)}
+                else:
+                    raise _Decline
+            self.memo[key] = result
+        return self.memo[id(root)]
+
+    def unchanged(self, model) -> bool:
+        return (
+            tuple(map(id, model._variables)) == tuple(map(id, self.variables))
+            and tuple(map(id, model._constraints)) == tuple(map(id, self.constraints))
+            and model._objective is self.objective
+            and all(
+                self.bounds[self.columns[id(variable)] : self.columns[id(variable)] + variable.size]
+                == list(zip(map(float, np.ravel(variable.lb)), map(float, np.ravel(variable.ub))))
+                and all(
+                    kind == variable.var_type
+                    for kind in self.types[
+                        self.columns[id(variable)] : self.columns[id(variable)] + variable.size
+                    ]
+                )
+                for variable in self.variables
+            )
+        )
+
+
+def _evaluate(poly: dict, point: dict, work: _Work) -> F:
+    work.charge(len(poly))
+    value = F(0)
+    for monomial, coefficient in poly.items():
+        term = coefficient
+        for column in monomial:
+            term = _check(term * point[column])
+        value = _check(value + term)
+    return value
+
+
+def _substitute_fixed(poly: dict, fixed: dict, work: _Work) -> dict:
+    work.charge(len(poly))
+    result = {}
+    for monomial, coefficient in poly.items():
+        retained = []
+        for column in monomial:
+            if column in fixed:
+                coefficient = _check(coefficient * fixed[column])
+            else:
+                retained.append(column)
+        key = tuple(retained)
+        value = _check(result.get(key, F(0)) + coefficient)
+        if value:
+            result[key] = value
+        else:
+            result.pop(key, None)
+    return result
+
+
+@dataclass
+class _Model:
+    source: _Source
+    objective: dict
+    rows: list
+    active: list
+    fixed: dict
+    carrier: tuple | None
+
+    def original_point(self, active_point: dict, work: _Work) -> dict:
+        point = {**self.fixed, **active_point}
+        if self.carrier is not None:
+            column, coefficient, remainder = self.carrier
+            point[column] = _check(-_evaluate(remainder, point, work) / coefficient)
+        return point
+
+
+def _prepare(source: _Source, work: _Work) -> _Model:
+    fixed = {}
+    active = []
+    continuous = []
+    for i, (kind, (lower, upper)) in enumerate(zip(source.types, source.bounds)):
+        if math.isnan(lower) or math.isnan(upper) or lower > upper:
+            raise _Decline
+        if kind == VarType.BINARY and (lower < 0 or upper > 1):
+            raise _Decline
+        if lower == upper and math.isfinite(lower):
+            fixed[i] = _exact(lower)
+            if kind in (VarType.INTEGER, VarType.BINARY) and fixed[i].denominator != 1:
+                raise _Decline
+        elif kind in (VarType.INTEGER, VarType.BINARY):
+            lo = math.ceil(lower) if math.isfinite(lower) else None
+            hi = math.floor(upper) if math.isfinite(upper) else None
+            if lo is not None and hi is not None and lo == hi:
+                fixed[i] = F(lo)
+            else:
+                active.append(i)
+        else:
+            continuous.append(i)
+    objective = _substitute_fixed(source.obj, fixed, work)
+    rows = [(_substitute_fixed(poly, fixed, work), sense) for poly, sense in source.rows]
+    carrier = None
+    if continuous:
+        if len(continuous) != 1:
+            raise _Decline
+        column = continuous[0]
+        if source.bounds[column] != (-math.inf, math.inf):
+            raise _Decline
+        if set(objective) - {(), (column,)} or not objective.get((column,)):
+            raise _Decline
+        appearances = [
+            index for index, (poly, _) in enumerate(rows) if any(column in m for m in poly)
+        ]
+        if len(appearances) != 1:
+            raise _Decline
+        index = appearances[0]
+        poly, sense = rows[index]
+        if (
+            sense != "=="
+            or not poly.get((column,))
+            or any(column in m and m != (column,) for m in poly)
+        ):
+            raise _Decline
+        coefficient = poly[(column,)]
+        remainder = {m: value for m, value in poly.items() if m != (column,)}
+        objective = _sum_polys(
+            {(): objective.get((), F(0))},
+            remainder,
+            work,
+            _check(-objective[(column,)] / coefficient),
+        )
+        carrier = (column, coefficient, remainder)
+        rows = [(p, s) for j, (p, s) in enumerate(rows) if j != index]
+    if not active:
+        raise _Decline
+    sign = F(1 if source.minimize else -1)
+    objective = {m: _check(sign * value) for m, value in objective.items()}
+    return _Model(source, objective, rows, active, fixed, carrier)
+
+
+@dataclass
+class _Graph:
+    balances: list
+    edge: dict
+    neighbors: dict
+    first: list
+    second: list
+
+
+def _balance_graph(model: _Model, work: _Work) -> _Graph:
+    balances = []
+    incidence = {i: [] for i in model.active}
+    for poly, sense in model.rows:
+        if sense != "==" or any(len(m) > 1 for m in poly):
+            continue
+        linear = {m[0]: coefficient for m, coefficient in poly.items() if len(m) == 1}
+        if not linear:
+            continue
+        coefficient = next(iter(linear.values()))
+        if any(value != coefficient for value in linear.values()):
+            continue
+        vertex = len(balances)
+        rhs = _check(-poly.get((), F(0)) / coefficient)
+        balances.append((linear.keys(), rhs))
+        for column in linear:
+            if column not in incidence:
+                raise _Decline
+            incidence[column].append(vertex)
+    if len(balances) < 2 or any(len(vertices) != 2 for vertices in incidence.values()):
+        raise _Decline
+    neighbors = {i: {} for i in range(len(balances))}
+    edge = {}
+    for column, (u, v) in incidence.items():
+        work.charge()
+        if u == v or v in neighbors[u]:
+            raise _Decline
+        neighbors[u][v] = column
+        neighbors[v][u] = column
+    color = {}
+    for start in neighbors:
+        if start in color:
+            continue
+        color[start] = 0
+        stack = [start]
+        while stack:
+            u = stack.pop()
+            for v in neighbors[u]:
+                if v in color:
+                    if color[v] == color[u]:
+                        raise _Decline
+                else:
+                    color[v] = 1 - color[u]
+                    stack.append(v)
+    first = [v for v in neighbors if color[v] == 0]
+    second = [v for v in neighbors if color[v] == 1]
+    if len(first) > len(second):
+        first, second = second, first
+    for u in first:
+        for v, column in neighbors[u].items():
+            edge[column] = (u, v)
+    return _Graph(balances, edge, neighbors, first, second)
+
+
+def _in_bounds(source: _Source, point: dict) -> bool:
+    return all(source.bounds[i][0] <= value <= source.bounds[i][1] for i, value in point.items())
+
+
+def _has_potentials(graph: _Graph, values: dict, work: _Work) -> bool:
+    potential = {}
+    for start in graph.neighbors:
+        if start in potential:
+            continue
+        potential[start] = F(0)
+        stack = [start]
+        while stack:
+            u = stack.pop()
+            for v, column in graph.neighbors[u].items():
+                work.charge()
+                proposed = _check(values[column] - potential[u])
+                if v in potential:
+                    if potential[v] != proposed:
+                        return False
+                else:
+                    potential[v] = proposed
+                    stack.append(v)
+    return True
+
+
+def _energy_center(model: _Model, graph: _Graph, work: _Work):
+    for raw, sense in model.rows:
+        orientations = (1, -1) if sense == "==" else (1,) if sense == "<=" else (-1,)
+        for orientation in orientations:
+            q = {m: orientation * value for m, value in raw.items()}
+            if any(len(m) == 2 and m[0] != m[1] for m in q):
+                continue
+            weights = {i: q.get((i, i), F(0)) for i in model.active}
+            if any(w <= 0 for w in weights.values()):
+                continue
+            centers = []
+            stationary = {i: _check(-q.get((i,), F(0)) / (2 * weights[i])) for i in model.active}
+            if all(value.denominator == 1 for value in stationary.values()):
+                centers.append(stationary)
+            if all(math.isfinite(bound) for i in model.active for bound in model.source.bounds[i]):
+                midpoint = {
+                    i: F(
+                        (
+                            math.ceil(model.source.bounds[i][0])
+                            + math.floor(model.source.bounds[i][1])
+                        )
+                        // 2
+                    )
+                    for i in model.active
+                }
+                if midpoint not in centers:
+                    centers.append(midpoint)
+            for center in centers:
+                if not _in_bounds(model.source, center):
+                    continue
+                if any(sum(center[i] for i in columns) != rhs for columns, rhs in graph.balances):
+                    continue
+                gradient = {
+                    i: _check(2 * weights[i] * center[i] + q.get((i,), F(0))) for i in model.active
+                }
+                if not _has_potentials(graph, gradient, work):
+                    continue
+                budget = -_evaluate(q, center, work)
+                if budget < 0:
+                    continue
+                sorted_weights = sorted(weights.values())
+                e4 = sum(sorted_weights[:4], F(0)) if len(weights) >= 4 else None
+                e6 = sum(sorted_weights[:6], F(0)) if len(weights) >= 6 else None
+                if (e4 is None or budget < 4 * e4) and (e6 is None or budget < e6):
+                    return center, weights, budget
+    raise _Decline
+
+
+def _gradient(poly: dict, center: dict, work: _Work) -> dict:
+    gradient = {i: poly.get((i,), F(0)) for i in center}
+    work.charge(len(poly))
+    for monomial, coefficient in poly.items():
+        if len(monomial) == 2:
+            i, j = monomial
+            gradient[i] = _check(gradient[i] + coefficient * center[j])
+            gradient[j] = _check(gradient[j] + coefficient * center[i])
+    return gradient
+
+
+def _change(poly: dict, gradient: dict, direction: dict, work: _Work) -> F:
+    work.charge(14)
+    value = F(0)
+    for i, step in direction.items():
+        value = _check(value + gradient[i] * step + poly.get((i, i), F(0)) * step * step)
+    for i, j in combinations(sorted(direction), 2):
+        value = _check(value + poly.get((i, j), F(0)) * direction[i] * direction[j])
+    return value
+
+
+def _rectangles(graph: _Graph):
+    for u, v in combinations(graph.first, 2):
+        common = sorted(graph.neighbors[u].keys() & graph.neighbors[v].keys())
+        yield u, v, common
+
+
+def _direction(graph: _Graph, u: int, v: int, k: int, ell: int) -> dict:
+    return {
+        graph.neighbors[u][k]: 1,
+        graph.neighbors[v][k]: -1,
+        graph.neighbors[u][ell]: -1,
+        graph.neighbors[v][ell]: 1,
+    }
+
+
+def _point(center: dict, direction: dict, work: _Work) -> dict:
+    work.charge(len(center))
+    return {i: value + direction.get(i, 0) for i, value in center.items()}
+
+
+def _feasible(model: _Model, point: dict, work: _Work) -> bool:
+    original = model.original_point(point, work)
+    if not _in_bounds(model.source, original):
+        return False
+    for poly, sense in model.source.rows:
+        value = _evaluate(poly, original, work)
+        if (
+            sense == "=="
+            and value != 0
+            or sense == "<="
+            and value > 0
+            or sense == ">="
+            and value < 0
+        ):
+            return False
+    return True
+
+
+def _implicit_minimum(
+    model: _Model, graph: _Graph, center: dict, weights: dict, budget: F, work: _Work
+):
+    if any(len(m) == 2 and m[0] != m[1] for m in model.objective):
+        raise _Decline
+    base = _evaluate(model.objective, center, work)
+    gradient = _gradient(model.objective, center, work)
+    delta = {}
+    for i in center:
+        a = model.objective.get((i, i), F(0))
+        lower, upper = model.source.bounds[i]
+        for sign in (1, -1):
+            if lower <= center[i] + sign <= upper:
+                delta[i, sign] = _check(a + sign * gradient[i])
+    best = base
+    selected = {}
+    for u, v, common in _rectangles(graph):
+        left = []
+        right = []
+        for column in common:
+            work.charge()
+            i, j = graph.neighbors[u][column], graph.neighbors[v][column]
+            energy = _check(weights[i] + weights[j])
+            if (i, 1) in delta and (j, -1) in delta:
+                left.append((column, energy, _check(delta[i, 1] + delta[j, -1])))
+            if (i, -1) in delta and (j, 1) in delta:
+                right.append((energy, _check(delta[i, -1] + delta[j, 1]), column))
+        right.sort()
+        energies = [item[0] for item in right]
+        prefix = []
+        cheapest = []
+        for energy, value, column in right:
+            work.charge()
+            cheapest = sorted(cheapest + [(value, column)])[:2]
+            prefix.append(tuple(cheapest))
+        for column, energy, value in left:
+            work.charge()
+            end = bisect.bisect_right(energies, budget - energy) - 1
+            if end < 0:
+                continue
+            candidate = next((item for item in prefix[end] if item[1] != column), None)
+            if candidate is not None:
+                objective = _check(base + value + candidate[0])
+                if objective < best:
+                    best = objective
+                    selected = _direction(graph, u, v, column, candidate[1])
+    return _point(center, selected, work), best
+
+
+def _explicit_minimum(
+    model: _Model,
+    graph: _Graph,
+    center: dict,
+    weights: dict,
+    budget: F,
+    work: _Work,
+    relaxed_lower: F | None = None,
+):
+    base = _evaluate(model.objective, center, work)
+    gradient = _gradient(model.objective, center, work)
+    best_point = center if _feasible(model, center, work) else None
+    best = base if best_point is not None else None
+    visited = 1
+    if best is not None and best == relaxed_lower:
+        return best_point, best, visited
+    for u, v, common in _rectangles(graph):
+        for k, ell in combinations(common, 2):
+            direction = _direction(graph, u, v, k, ell)
+            work.charge()
+            if sum(weights[i] for i in direction) > budget:
+                continue
+            for sign in (1, -1):
+                visited += 1
+                if visited > _MAX_EXPLICIT_POINTS:
+                    raise _Decline
+                move = {i: sign * step for i, step in direction.items()}
+                point = _point(center, move, work)
+                if not _in_bounds(model.source, point):
+                    continue
+                value = _check(base + _change(model.objective, gradient, move, work))
+                if (best is None or value < best) and _feasible(model, point, work):
+                    best_point, best = point, value
+                    if best == relaxed_lower:
+                        return best_point, best, visited
+    if best_point is None:
+        raise _Decline
+    return best_point, best, visited
+
+
+def _binary_chord_minimum(model: _Model, work: _Work):
+    """Enumerate every binary balance flow through its non-tree edge choices.
+
+    Exact signed row scaling recognizes a directed incidence matrix with a
+    positive fixed amount on each binary edge. The graph may be nonbipartite
+    and may have parallel edges; this route does not use the rectangle theorem.
+    """
+    if any(
+        not (0 <= math.ceil(model.source.bounds[i][0]) < math.floor(model.source.bounds[i][1]) <= 1)
+        for i in model.active
+        if all(math.isfinite(bound) for bound in model.source.bounds[i])
+    ) or any(
+        not all(math.isfinite(bound) for bound in model.source.bounds[i]) for i in model.active
+    ):
+        raise _Decline
+    rows = []
+    incidences = {i: [] for i in model.active}
+    for poly, sense in model.rows:
+        if sense != "==" or any(len(m) > 1 for m in poly):
+            continue
+        coefficients = {m[0]: coefficient for m, coefficient in poly.items() if len(m) == 1}
+        if not coefficients:
+            continue
+        row = len(rows)
+        rows.append((coefficients, -poly.get((), F(0))))
+        for column, coefficient in coefficients.items():
+            if column not in incidences:
+                raise _Decline
+            incidences[column].append((row, coefficient))
+    if not rows or any(len(pair) != 2 for pair in incidences.values()):
+        raise _Decline
+    adjacent = [[] for _ in rows]
+    for column, ((u, a), (v, b)) in incidences.items():
+        adjacent[u].append((v, column, a, b))
+        adjacent[v].append((u, column, b, a))
+    scales = {}
+    signs = {}
+    for start in range(len(rows)):
+        if start in scales:
+            continue
+        scales[start] = F(1)
+        signs[start] = 1
+        stack = [start]
+        while stack:
+            u = stack.pop()
+            for v, _, a, b in adjacent[u]:
+                work.charge()
+                scale = _check(scales[u] * abs(a) / abs(b))
+                sign = -signs[u] * (1 if a > 0 else -1) * (1 if b > 0 else -1)
+                if v in scales:
+                    if scales[v] != scale or signs[v] != sign:
+                        raise _Decline
+                else:
+                    scales[v], signs[v] = scale, sign
+                    stack.append(v)
+    rhs = [_check(signs[u] * scales[u] * value) for u, (_, value) in enumerate(rows)]
+    edges = {}
+    parent = list(range(len(rows)))
+
+    def root(u):
+        while parent[u] != u:
+            parent[u] = parent[parent[u]]
+            u = parent[u]
+        return u
+
+    tree = []
+    chords = []
+    for column, ((u, a), (v, b)) in incidences.items():
+        first = _check(signs[u] * scales[u] * a)
+        second = _check(signs[v] * scales[v] * b)
+        if first != -second or not first:
+            raise _Decline
+        direction = 1 if first > 0 else -1
+        edges[column] = (u, v, direction, -direction, abs(first))
+        ru, rv = root(u), root(v)
+        if ru != rv:
+            parent[ru] = rv
+            tree.append(column)
+        else:
+            chords.append(column)
+    if len(chords) > _MAX_BINARY_CHORDS:
+        raise _Decline
+    tree_adjacent = [set() for _ in rows]
+    for column in tree:
+        u, v, _, _, _ = edges[column]
+        tree_adjacent[u].add(column)
+        tree_adjacent[v].add(column)
+    best = None
+    best_point = None
+    for mask in range(1 << len(chords)):
+        work.charge(len(edges) + len(rows))
+        residual = rhs.copy()
+        remaining = [items.copy() for items in tree_adjacent]
+        point = {}
+        for k, column in enumerate(chords):
+            value = (mask >> k) & 1
+            point[column] = F(value)
+            u, v, su, sv, amount = edges[column]
+            residual[u] = _check(residual[u] - su * amount * value)
+            residual[v] = _check(residual[v] - sv * amount * value)
+        leaves = [u for u, items in enumerate(remaining) if len(items) <= 1]
+        valid = True
+        while leaves and valid:
+            u = leaves.pop()
+            if not remaining[u]:
+                continue
+            column = next(iter(remaining[u]))
+            a, b, sa, sb, amount = edges[column]
+            v, su, sv = (b, sa, sb) if u == a else (a, sb, sa)
+            flow = su * residual[u]
+            if flow not in (0, amount):
+                valid = False
+                continue
+            point[column] = F(0 if flow == 0 else 1)
+            residual[u] = F(0)
+            residual[v] = _check(residual[v] - sv * flow)
+            remaining[u].remove(column)
+            remaining[v].remove(column)
+            if len(remaining[v]) == 1:
+                leaves.append(v)
+        if not valid or any(residual) or len(point) != len(model.active):
+            continue
+        value = _evaluate(model.objective, point, work)
+        if (best is None or value < best) and _feasible(model, point, work):
+            best, best_point = value, point
+    if best_point is None:
+        raise _Decline
+    return best_point, best
+
+
+@dataclass(frozen=True)
+class NetworkProof:
+    """An exactly attained complete-cover optimum in the original coordinates."""
+
+    point: np.ndarray
+    objective: float
+    method: str
+    operations: int
+
+
+def solve_low_energy_network(model, deadline: float) -> NetworkProof | None:
+    """Return a verified finite-cover optimum, or leave the ordinary solve alone."""
+    work = _Work(deadline)
+    try:
+        work.finish()
+        source = _Source(model, work)
+        prepared = _prepare(source, work)
+        try:
+            point, value = _binary_chord_minimum(prepared, work)
+            method = "binary-chord-cover"
+        except _Decline:
+            work.finish()
+            graph = _balance_graph(prepared, work)
+            center, weights, budget = _energy_center(prepared, graph, work)
+            relaxed_lower = None
+            try:
+                point, value = _implicit_minimum(prepared, graph, center, weights, budget, work)
+                relaxed_lower = value
+                if not _feasible(prepared, point, work):
+                    raise _Decline
+                method = "implicit-separable"
+            except _Decline:
+                work.finish()
+                point, value, _ = _explicit_minimum(
+                    prepared, graph, center, weights, budget, work, relaxed_lower
+                )
+                method = "complete-rectangle-scan"
+        original = prepared.original_point(point, work)
+        exact_objective = value if source.minimize else -value
+        result = np.asarray([float(original[i]) for i in range(len(source.bounds))])
+        objective = float(exact_objective)
+        if not math.isfinite(objective) or F(objective) != exact_objective:
+            raise _Decline
+        if any(not math.isfinite(v) or F(float(v)) != original[i] for i, v in enumerate(result)):
+            raise _Decline
+        if _evaluate(source.obj, original, work) != exact_objective or not source.unchanged(model):
+            raise _Decline
+        work.finish()
+        return NetworkProof(result, objective, method, _MAX_OPERATIONS - work.remaining)
+    except _Decline:
+        return None

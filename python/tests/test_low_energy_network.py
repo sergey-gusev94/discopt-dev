@@ -1,0 +1,336 @@
+"""Complete-cover and source-publication contracts for integer networks."""
+
+import itertools
+import random
+import time
+
+import discopt.modeling as dm
+import numpy as np
+import pytest
+from discopt import SolverTuning
+from discopt._relax.low_energy_network import solve_low_energy_network
+
+
+def _table(rows=2, columns=2, *, budget=5, weights=None, lower=-2, upper=2):
+    model = dm.Model()
+    x = model.integer("x", shape=(rows, columns), lb=lower, ub=upper)
+    for i in range(rows):
+        model.subject_to(sum(x[i, j] for j in range(columns)) == 0)
+    for j in range(columns):
+        model.subject_to(sum(x[i, j] for i in range(rows)) == 0)
+    weights = weights if weights is not None else [1] * (rows * columns)
+    model.subject_to(
+        sum(weights[i * columns + j] * x[i, j] ** 2 for i in range(rows) for j in range(columns))
+        <= budget
+    )
+    model.minimize(
+        -sum((i + 1) * (j + 1) * x[i, j] ** 2 for i in range(rows) for j in range(columns))
+    )
+    return model, x
+
+
+def _proof(model):
+    return solve_low_energy_network(model, time.perf_counter() + 10)
+
+
+def test_stronger_four_cycle_amplitude_threshold():
+    model, _ = _table(budget=15)
+    proof = _proof(model)
+    assert proof is not None
+    assert proof.objective == -9
+    assert np.array_equal(np.abs(proof.point), np.ones(4))
+    # At the strict boundary, amplitude two is feasible and is outside the
+    # unit-rectangle cover. It must return to the ordinary solver.
+    model, _ = _table(budget=16)
+    assert _proof(model) is None
+
+
+def test_six_cycle_strict_boundary_and_sparse_center_only_case():
+    def model_for(budget):
+        model = dm.Model()
+        x = model.integer("x", shape=6, lb=-2, ub=2)
+        for a, b in [(0, 1), (2, 3), (4, 5), (0, 5), (1, 2), (3, 4)]:
+            model.subject_to(x[a] + x[b] == 0)
+        model.subject_to(sum(x[i] ** 2 for i in range(6)) <= budget)
+        model.minimize(-sum(x[i] ** 2 for i in range(6)))
+        return model
+
+    assert _proof(model_for(5)).objective == 0
+    assert _proof(model_for(6)) is None
+
+
+def test_wide_separable_cover_uses_implicit_minimum():
+    model, _ = _table(12, 12)
+    proof = _proof(model)
+    assert proof is not None and proof.objective == -529
+    assert proof.method == "implicit-separable"
+    assert np.count_nonzero(proof.point) == 4
+
+
+def test_general_quadratic_sparse_increments_match_complete_enumeration():
+    model, x = _table(3, 3, lower=-1, upper=1)
+    model.minimize(3 * x[0, 0] * x[1, 1] - 7 * x[0, 2] * x[2, 0] + 2 * x[1, 0] ** 2 + x[2, 2])
+    feasible = _balanced_points(3, 3, [1] * 9, 5)
+    expected = min(3 * p[0] * p[4] - 7 * p[2] * p[6] + 2 * p[3] ** 2 + p[8] for p in feasible)
+    proof = _proof(model)
+    assert proof is not None and proof.objective == expected
+    assert proof.method == "complete-rectangle-scan"
+
+
+def test_weighted_implicit_prefix_minimum_against_all_integer_points():
+    rng = random.Random(20261027)
+    for _ in range(12):
+        weights = [rng.randrange(1, 8) for _ in range(6)]
+        budget = min(sum(sorted(weights)), 4 * sum(sorted(weights)[:4])) - 1
+        model, x = _table(2, 3, weights=weights, budget=budget, lower=-1, upper=1)
+        a = [rng.randrange(-4, 5) for _ in range(6)]
+        b = [rng.randrange(-5, 6) for _ in range(6)]
+        model.minimize(
+            sum(
+                a[i * 3 + j] * x[i, j] ** 2 + b[i * 3 + j] * x[i, j]
+                for i in range(2)
+                for j in range(3)
+            )
+        )
+        expected = min(
+            sum(ai * xi * xi + bi * xi for ai, bi, xi in zip(a, b, p))
+            for p in _balanced_points(2, 3, weights, budget)
+        )
+        proof = _proof(model)
+        assert proof is not None and proof.objective == expected
+
+
+def _balanced_points(rows, columns, weights, budget):
+    for free in itertools.product((-1, 0, 1), repeat=(rows - 1) * (columns - 1)):
+        point = [[0] * columns for _ in range(rows)]
+        for i in range(rows - 1):
+            for j in range(columns - 1):
+                point[i][j] = free[i * (columns - 1) + j]
+            point[i][-1] = -sum(point[i][:-1])
+        for j in range(columns):
+            point[-1][j] = -sum(point[i][j] for i in range(rows - 1))
+        flat = tuple(value for row in point for value in row)
+        if (
+            all(abs(value) <= 1 for value in flat)
+            and sum(w * value**2 for w, value in zip(weights, flat)) <= budget
+        ):
+            yield flat
+
+
+def test_original_side_row_rejects_relaxed_minimum():
+    model, x = _table()
+    model.minimize(x[0, 0])
+    model.subject_to(x[0, 0] >= 0)
+    proof = _proof(model)
+    assert proof is not None and proof.objective == 0
+    assert proof.method == "complete-rectangle-scan"
+
+
+def test_tied_original_attainment_after_center_rejection():
+    model, x = _table()
+    model.minimize(0 * x[0, 0])
+    model.subject_to(x[0, 0] >= 1)
+    proof = _proof(model)
+    assert proof is not None and proof.objective == 0 and proof.point[0] == 1
+
+
+def test_maximization_and_exact_original_objective_carrier():
+    model, x = _table()
+    tau = model.continuous("tau", lb=-np.inf, ub=np.inf)
+    model.subject_to(
+        tau == sum((i + 1) * (j + 1) * x[i, j] ** 2 for i in range(2) for j in range(2))
+    )
+    model.maximize(2 * tau + 3)
+    proof = _proof(model)
+    assert proof is not None and proof.objective == 21
+    assert proof.point[-1] == 9
+
+
+def test_box_midpoint_with_verified_gradient_potentials():
+    model = dm.Model()
+    x = model.integer("x", shape=(2, 2), lb=-1, ub=3)
+    for i in range(2):
+        model.subject_to(sum(x[i, j] for j in range(2)) == 2)
+    for j in range(2):
+        model.subject_to(sum(x[i, j] for i in range(2)) == 2)
+    # At the integer box midpoint one, this gradient is a row potential;
+    # the unconstrained stationary point is fractional and cannot be used.
+    model.subject_to(
+        sum((x[i, j] - 1) ** 2 + (i + 1) * (x[i, j] - 1) for i in range(2) for j in range(2)) <= 5
+    )
+    model.minimize(x[0, 0])
+    proof = _proof(model)
+    assert proof is not None and proof.objective == 0
+
+
+@pytest.mark.parametrize("hidden", [lambda x: 0 * dm.log(x), lambda x: (x - x) / (x - x)])
+def test_hidden_undefined_source_operand_cannot_be_dropped(hidden):
+    model, x = _table()
+    model.subject_to(hidden(x[0, 0]) <= 0)
+    assert _proof(model) is None
+
+
+def test_builder_resident_side_rows_are_not_silently_ignored():
+    model, x = _table()
+    model.add_linear_constraints(np.array([[1, 0, 0, 0]]), x, "<=", np.array([-2]))
+    assert _proof(model) is None
+
+
+def test_parallel_edges_cannot_use_four_cycle_theorem():
+    model = dm.Model()
+    x = model.integer("x", shape=2, lb=-2, ub=2)
+    model.subject_to(x[0] + x[1] == 0)
+    model.subject_to(x[0] + x[1] == 0)
+    model.subject_to(x[0] ** 2 + x[1] ** 2 <= 1)
+    model.minimize(x[0])
+    assert _proof(model) is None
+
+
+def test_nonbipartite_balance_graph_declines():
+    model = dm.Model()
+    x = model.integer("x", shape=3, lb=-2, ub=2)
+    for a, b in [(0, 1), (1, 2), (0, 2)]:
+        model.subject_to(x[a] + x[b] == 0)
+    model.subject_to(sum(x[i] ** 2 for i in range(3)) <= 1)
+    model.minimize(x[0])
+    assert _proof(model) is None
+
+
+def test_binary_directed_triangle_uses_complete_chord_cover():
+    model = dm.Model()
+    x = model.binary("x", shape=3)
+    for a, b in [(0, 1), (1, 2), (2, 0)]:
+        model.subject_to(x[a] - x[b] == 0)
+    model.minimize(-sum(x[i] for i in range(3)))
+    proof = _proof(model)
+    assert proof is not None and proof.objective == -3
+    assert proof.method == "binary-chord-cover"
+    assert np.array_equal(proof.point, np.ones(3))
+
+
+def test_weighted_parallel_binary_edges_are_checked_exactly():
+    model = dm.Model()
+    x = model.binary("x", shape=2)
+    model.subject_to(x[0] + 2 * x[1] == 2)
+    model.subject_to(-3 * x[0] - 6 * x[1] == -6)
+    model.minimize(-x[0] - 4 * x[1])
+    proof = _proof(model)
+    assert proof is not None and proof.objective == -4
+    assert np.array_equal(proof.point, [0, 1])
+
+
+def test_binary_chord_cover_keeps_all_original_side_rows():
+    model = dm.Model()
+    x = model.binary("x", shape=3)
+    for a, b in [(0, 1), (1, 2), (2, 0)]:
+        model.subject_to(x[a] - x[b] == 0)
+    model.subject_to(x[0] <= 0)
+    model.minimize(-sum(x[i] for i in range(3)))
+    proof = _proof(model)
+    assert proof is not None and proof.objective == 0
+
+
+def test_binary_disconnected_components_keep_quadratic_interaction():
+    model = dm.Model()
+    x = model.binary("x", shape=6)
+    for offset in (0, 3):
+        for a, b in [(0, 1), (1, 2), (2, 0)]:
+            model.subject_to(x[offset + a] - x[offset + b] == 0)
+    model.minimize(x[0] + x[3] - 4 * x[0] * x[3])
+    proof = _proof(model)
+    assert proof is not None and proof.objective == -2
+    assert np.array_equal(proof.point, np.ones(6))
+
+
+def test_fixed_binary_flow_is_substituted_before_cycle_rank():
+    model = dm.Model()
+    x = model.binary("x", shape=4)
+    x.lb = np.array([1, 0, 0, 0])
+    model.subject_to(x[0] + x[1] == 1)
+    model.subject_to(x[2] + x[3] == 1)
+    model.subject_to(x[0] + x[2] == 1)
+    model.subject_to(x[1] + x[3] == 1)
+    model.minimize(x[1] + x[2] - x[3])
+    proof = _proof(model)
+    assert proof is not None and proof.objective == -1
+    assert np.array_equal(proof.point, [1, 0, 0, 1])
+
+
+def test_inconsistent_exact_row_scaling_declines():
+    model = dm.Model()
+    x = model.binary("x", shape=4)
+    model.subject_to(x[0] + x[1] == 1)
+    model.subject_to(x[2] + x[3] == 1)
+    model.subject_to(x[0] + x[2] == 1)
+    model.subject_to(x[1] + 2 * x[3] == 1)
+    model.minimize(x[0])
+    assert _proof(model) is None
+
+
+def test_binary_large_cycle_rank_declines_before_enumeration():
+    model = dm.Model()
+    x = model.binary("x", shape=(5, 5))
+    for i in range(5):
+        model.subject_to(sum(x[i, j] for j in range(5)) == 1)
+    for j in range(5):
+        model.subject_to(sum(x[i, j] for i in range(5)) == 1)
+    model.minimize(x[0, 0])
+    assert _proof(model) is None
+
+
+def test_exactly_unrepresentable_objective_declines_publication():
+    model, x = _table()
+    model.minimize(x[0, 0] / 3)
+    assert _proof(model) is None
+
+
+def test_expired_deadline_and_arithmetic_limit_decline():
+    model, x = _table()
+    assert solve_low_energy_network(model, time.perf_counter() - 1) is None
+    model.minimize(1e200 * x[0, 0])
+    assert _proof(model) is None
+
+
+def test_default_off_environment_and_positional_tuning_contract(monkeypatch):
+    monkeypatch.delenv("DISCOPT_LOW_ENERGY_NETWORK", raising=False)
+    assert not SolverTuning().low_energy_network
+    assert not SolverTuning(False).node_numerical_dual_bound
+    monkeypatch.setenv("DISCOPT_LOW_ENERGY_NETWORK", "1")
+    assert SolverTuning().low_energy_network
+    monkeypatch.setenv("DISCOPT_LOW_ENERGY_NETWORK", "0")
+    assert not SolverTuning().low_energy_network
+
+
+def test_solver_publishes_exact_attainment_in_original_coordinates():
+    model, _ = _table()
+    result = model.solve(time_limit=300, tuning=SolverTuning(low_energy_network=True))
+    assert result.status == "optimal" and result.objective == -9 and result.bound == -9
+    assert result.gap == 0 and result.gap_certified and result.bound_valid
+    assert result.bound_source == "exact_search" and result.node_count == 0
+    assert result.termination == "exhausted"
+    assert result.algorithm_route == "exact low-energy network: implicit-separable"
+
+
+@pytest.mark.parametrize(
+    "enabled, options",
+    [
+        (False, {}),
+        (True, {"solver": "bb"}),
+        (True, {"presolve": False}),
+        (True, {"milp_backend": "highs"}),
+        (True, {"nlp_solver": "simplex"}),
+        (True, {"nlp_bb": True}),
+    ],
+)
+def test_disabled_or_explicit_route_does_not_inspect_network(monkeypatch, enabled, options):
+    import discopt._relax.low_energy_network as network
+
+    def forbidden(*args):
+        raise AssertionError("optional proof inspected an excluded route")
+
+    monkeypatch.setattr(network, "solve_low_energy_network", forbidden)
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=2)
+    model.minimize(x)
+    result = model.solve(time_limit=30, tuning=SolverTuning(low_energy_network=enabled), **options)
+    assert result.status == "optimal" and result.objective == 0
