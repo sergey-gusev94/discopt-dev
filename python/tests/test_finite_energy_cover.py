@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 from discopt import SolverTuning
 from discopt._relax.finite_energy_cover import solve_finite_energy_cover
+from discopt.modeling.core import Constant
 
 
 def _table(rows=2, columns=2, *, budget=5, weights=None, lower=-2, upper=2):
@@ -92,6 +93,110 @@ def test_unique_resource_point_must_satisfy_every_original_side_row():
     model.subject_to(x >= 1)
     model.minimize(-x)
     assert _proof(model) is None
+
+
+@pytest.mark.parametrize("maximize", [False, True])
+@pytest.mark.parametrize("a", [-2, 2])
+@pytest.mark.parametrize("k", [-3, 3])
+def test_pressure_compatible_carrier_and_integer_objective_remainder(maximize, a, k):
+    model = dm.Model()
+    x = model.integer("x", lb=-2, ub=2)
+    tau = model.continuous("tau", lb=-np.inf, ub=np.inf)
+    model.subject_to((x - 1) ** 2 <= 0)
+    row = a * tau + x**2 + 2
+    rho = (-1 if maximize else 1) * k / a
+    model.subject_to(row >= 0 if rho > 0 else row <= 0)
+    objective = k * tau + x**2 + 2 * x
+    (model.maximize if maximize else model.minimize)(objective)
+    proof = _proof(model)
+    assert proof is not None and proof.objective == 3 - 3 * k / a
+    assert np.array_equal(proof.point, [1, -3 / a])
+
+
+@pytest.mark.parametrize("maximize", [False, True])
+@pytest.mark.parametrize("a", [-2, 2])
+@pytest.mark.parametrize("k", [-3, 3])
+def test_improving_unbounded_carrier_direction_declines(maximize, a, k):
+    model = dm.Model()
+    x = model.integer("x", lb=-2, ub=2)
+    tau = model.continuous("tau", lb=-np.inf, ub=np.inf)
+    model.subject_to((x - 1) ** 2 <= 0)
+    row = a * tau + x**2 + 2
+    rho = (-1 if maximize else 1) * k / a
+    model.subject_to(row <= 0 if rho > 0 else row >= 0)
+    (model.maximize if maximize else model.minimize)(k * tau + x**2)
+    assert _proof(model) is None
+
+
+@pytest.mark.parametrize("case", ["bounded", "another-row", "nonlinear-objective"])
+def test_nonfree_repeated_or_nonlinear_carrier_declines(case):
+    model = dm.Model()
+    x = model.integer("x", lb=-2, ub=2)
+    tau = model.continuous("tau", lb=-10 if case == "bounded" else -np.inf, ub=np.inf)
+    model.subject_to(x**2 <= 0)
+    model.subject_to(tau >= x**2)
+    if case == "another-row":
+        model.subject_to(tau <= 10)
+    model.minimize(tau**2 if case == "nonlinear-objective" else tau + x)
+    assert _proof(model) is None
+
+
+def test_epigraph_carrier_with_original_linear_part_survives_nl_roundtrip(tmp_path):
+    from discopt.modeling import from_nl
+
+    model = dm.Model()
+    x = model.integer("x", lb=-2, ub=2)
+    tau = model.continuous("tau", lb=-np.inf, ub=np.inf)
+    model.subject_to((x - 1) ** 2 <= 0)
+    model.subject_to(tau >= x**2)
+    model.minimize(tau + 2 * x)
+    path = tmp_path / "epigraph.nl"
+    model.to_nl(str(path))
+    proof = _proof(from_nl(str(path)))
+    assert proof is not None and proof.objective == 3
+
+
+def test_negated_shared_polynomial_payload_consumes_the_proof_budget():
+    model = dm.Model()
+    x = model.integer("x", shape=24, lb=-1, ub=1)
+    model.subject_to(sum(x[i] ** 2 - 0.5 * x[i] for i in range(24)) <= 0)
+    objective = sum(x[i] for i in range(24)) ** 2
+    for _ in range(1000):
+        objective = -objective
+    model.minimize(objective)
+    assert _proof(model) is None
+
+
+def test_reused_large_row_payload_consumes_derived_proof_budget():
+    model = dm.Model()
+    x = model.integer("x", shape=90, lb=-1, ub=1)
+    repeated_row = sum(x[i] for i in range(90)) ** 2 <= 0
+    for _ in range(100):
+        model.subject_to(repeated_row)
+    model.subject_to(sum(x[i] ** 2 - 0.5 * x[i] for i in range(90)) <= 0)
+    model.minimize(-sum(x[i] for i in range(90)))
+    assert _proof(model) is None
+
+
+@pytest.mark.parametrize("mutation", ["body", "sense", "objective", "constant"])
+def test_final_source_capture_detects_in_place_semantic_changes(mutation):
+    from discopt._relax.finite_energy_cover import _Source, _Work
+
+    model = dm.Model()
+    x = model.integer("x", lb=-1, ub=1)
+    coefficient = Constant(0.5)
+    model.subject_to(x**2 - coefficient * x <= 0)
+    model.minimize(x)
+    source = _Source(model, _Work(time.perf_counter() + 10))
+    if mutation == "body":
+        model._constraints[0].body = x**2 - 1.5 * x
+    elif mutation == "sense":
+        model._constraints[0].sense = ">="
+    elif mutation == "objective":
+        model._objective.expression = -x
+    else:
+        coefficient.value = np.asarray(1.5)
+    assert not source.unchanged(model)
 
 
 def test_stronger_four_cycle_amplitude_threshold():
