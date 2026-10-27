@@ -15175,6 +15175,45 @@ def solve_model(
             "that GDP decomposition route has no hook that screens candidate incumbents.",
         )
 
+    # The optional exact finite cover sees only the original source and gives
+    # explicit solver selectors and callbacks their ordinary route.
+    if _tuning().low_energy_network:
+        if (
+            presolve
+            and _solver is None
+            and milp_backend is None
+            and nlp_bb is None
+            and nlp_solver == "pounce"
+            and subnlp_backend == "auto"
+            and decomposition is None
+            and lazy_constraints is None
+            and incumbent_callback is None
+            and node_callback is None
+            and cut_callback is None
+            and not kwargs
+            and gdp_method == "big-m"
+            and not _deadline_exhausted()
+        ):
+            _network_deadline = min(_solve_t0 + float(time_limit), time.perf_counter() + 0.05)
+            from discopt._relax.low_energy_network import solve_low_energy_network
+
+            _network_proof = solve_low_energy_network(model, _network_deadline)
+            if _network_proof is not None:
+                return SolveResult(
+                    status="optimal",
+                    objective=_network_proof.objective,
+                    bound=_network_proof.objective,
+                    gap=0.0,
+                    x=_unpack_solution(model, _network_proof.point),
+                    wall_time=time.perf_counter() - _solve_t0,
+                    node_count=0,
+                    gap_certified=True,
+                    bound_source="exact_search",
+                    termination="exhausted",
+                    algorithm_route="exact low-energy network: " + _network_proof.method,
+                    solver_stats={"low_energy_network_work": _network_proof.operations},
+                )
+
     # --- #1059: check the declared box BEFORE dispatching to a solver family ---
     # This block used to sit ~1700 lines below, past the point where six of the
     # eight families return. Measured on a convex MINLP with an unbounded ``x``:
