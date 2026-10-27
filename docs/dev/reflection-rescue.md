@@ -135,11 +135,17 @@ cooperative, not hard preemption of an in-flight NumPy operation.
 The optional hook follows selector and callback validation. Default or explicit
 `bb` selection, enabled presolve and compatible default engine options are
 required. Explicit NLP-BB, alternate backends, decomposition or callbacks keep
-their ordinary path.
+their ordinary path. Named options are checked after normal argument handling,
+not merely through remaining `**kwargs`: supplied starts, warm starts, tuning,
+POUNCE scaling, sub-NLP options and nondefault tree/cut/presolve controls bypass
+this early return. Unknown unary opcodes are refused even beneath a zero
+multiplier or exponent. Supported scalar explicit sums are validated through
+all children when static composite shape inference is unavailable.
 
 After complete optimization, reconstruct every original bit and any carrier.
 Evaluate every original row and the original objective with exact rational
 arithmetic. The original objective must attain the proved normalized minimum.
+Intermediate evaluation numerators and denominators have a 1,024-bit cap.
 Capture the entire source again, checking variable identity/names/types/domains,
 objective identity/sense/polynomial and row identity/sense/full polynomial. A
 changed model cannot reuse an old proof because the old point remains feasible.

@@ -20,6 +20,7 @@ from discopt.modeling.core import (
     Constant,
     Constraint,
     Model,
+    Objective,
     ObjectiveSense,
     SolveResult,
     SumOverExpression,
@@ -118,9 +119,12 @@ class Reader:
                 continue
             if depth > 128 or len(self.memo) + len(active) > 200_000:
                 raise Refusal("expression allowance")
-            if getattr(node, "shape", None) != ():
-                raise Refusal("scalar source required")
             kind = type(node)
+            shape = getattr(node, "shape", None)
+            if shape != () and not (
+                shape is None and kind in (BinaryOp, UnaryOp, SumOverExpression)
+            ):
+                raise Refusal("scalar source required")
             if kind is Constant:
                 result = {0: self.literal(node)}
             elif kind is Variable:
@@ -134,7 +138,7 @@ class Reader:
                         raise Refusal("zero divisor")
                     if node.op == "**" and self.literal(node.right) not in (0, 1, 2, 3, 4):
                         raise Refusal("polynomial power required")
-                elif kind is UnaryOp and node.op in ("neg", "-"):
+                elif kind is UnaryOp and node.op == "neg":
                     children = (node.operand,)
                 elif kind is SumOverExpression:
                     children = node.terms
@@ -196,12 +200,18 @@ class Reader:
 
 
 def _capture(model, budget):
-    if type(model) is not Model or model._objective is None:
+    if (
+        type(model) is not Model
+        or type(model._objective) is not Objective
+        or model._objective.sense not in (ObjectiveSense.MINIMIZE, ObjectiveSense.MAXIMIZE)
+    ):
         raise Refusal("original model required")
     if any(getattr(model, name, None) for name in _SEMANTICS):
         raise Refusal("additional model semantics")
     if model._num_builder_constraint_rows() or len(model._constraints) > 1:
         raise Refusal("original row scope")
+    if not 25 <= len(model._variables) <= 37:
+        raise Refusal("column scope")
     variables = tuple(model._variables)
     if not 25 <= len(variables) <= 37 or len({v.name for v in variables}) != len(variables):
         raise Refusal("column scope")
@@ -501,10 +511,17 @@ def try_reflection_rescue(model, *, started, deadline):
             result = Q(0)
             for mask, coefficient in poly.items():
                 budget.charge()
-                if all(point[i] for i in range(len(point)) if mask >> i & 1):
-                    result += coefficient * math.prod(
-                        point[i] for i in range(len(point)) if mask >> i & 1
-                    )
+                term = coefficient
+                while mask:
+                    budget.charge()
+                    bit = mask & -mask
+                    term *= point[bit.bit_length() - 1]
+                    mask ^= bit
+                    if max(term.numerator.bit_length(), term.denominator.bit_length()) > 1024:
+                        raise Refusal("point evaluation arithmetic")
+                result += term
+                if max(result.numerator.bit_length(), result.denominator.bit_length()) > 1024:
+                    raise Refusal("point evaluation arithmetic")
             return result
 
         if carrier is not None:

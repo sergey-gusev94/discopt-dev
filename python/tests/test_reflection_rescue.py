@@ -189,6 +189,90 @@ def test_wide_source_fanout_is_rejected_before_iteration():
     assert _attempt(model) is None
 
 
+@pytest.mark.parametrize("erasure", ["direct", "zero", "power"])
+def test_unsupported_unary_opcode_never_becomes_a_proof(erasure):
+    model, _ = _chain()
+    unsupported = rr.UnaryOp("-", rr.Constant(0))
+    extra = {"direct": unsupported, "zero": 0 * unsupported, "power": unsupported**0}[erasure]
+    model.minimize(model._objective.expression + extra)
+    assert _attempt(model) is None
+
+
+def test_scalar_explicit_sum_is_checked_through_its_children():
+    model, _ = _chain()
+    model.minimize(rr.SumOverExpression([model._objective.expression, rr.Constant(0)]))
+    assert getattr(model._objective.expression, "shape", None) is None
+    answer = _attempt(model)
+    assert answer is not None and answer.objective == -25
+
+
+def test_unsupported_objective_sense_is_refused():
+    model, _ = _chain()
+    model._objective.sense = "minimize"
+    assert _attempt(model) is None
+
+
+@pytest.mark.parametrize("api", ["model", "direct"])
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"nlp_bb": False},
+        {"initial_point": {"x0": 0}},
+        {"warm_start": {"x": [0] * 25}},
+        {"subnlp_backend": "ipopt"},
+        {"subnlp_options": {}},
+        {"pounce_scaling": {}},
+        {"batch_size": 8},
+        {"cutting_planes": True},
+        {"partitions": 1},
+    ],
+)
+def test_consumed_named_controls_keep_their_ordinary_contract(monkeypatch, api, options):
+    import discopt.solver as solver
+
+    class Continued(Exception):
+        pass
+
+    def ordinary(*args, **kwargs):
+        raise Continued("ordinary dispatch reached")
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("explicit option bypassed by reflection proof")
+
+    monkeypatch.setattr(solver, "_declared_box_tightening", ordinary)
+    monkeypatch.setattr(rr, "try_reflection_rescue", forbidden)
+    outcomes = []
+    for enabled in ("0", "1"):
+        monkeypatch.setenv("DISCOPT_REFLECTION_RESCUE", enabled)
+        model, _ = _chain()
+        call = model.solve if api == "model" else lambda **kw: solver.solve_model(model, **kw)
+        try:
+            call(time_limit=60, **options)
+        except (Continued, ValueError, TypeError) as error:
+            outcomes.append((type(error), str(error)))
+        else:
+            pytest.fail("ordinary-dispatch marker was not reached")
+    assert len(outcomes) == 2 and outcomes[0] == outcomes[1]
+
+
+def test_explicit_tuning_keeps_the_ordinary_route(monkeypatch):
+    import discopt.solver as solver
+    from discopt.solver_tuning import SolverTuning
+
+    class Continued(Exception):
+        pass
+
+    def ordinary(*args, **kwargs):
+        raise Continued
+
+    monkeypatch.setenv("DISCOPT_REFLECTION_RESCUE", "1")
+    monkeypatch.setattr(solver, "_declared_box_tightening", ordinary)
+    monkeypatch.setattr(rr, "try_reflection_rescue", lambda *a, **k: pytest.fail("tuning bypass"))
+    model, _ = _chain()
+    with pytest.raises(Continued):
+        model.solve(time_limit=60, tuning=SolverTuning())
+
+
 def test_public_exact_option_and_validation_order(monkeypatch):
     monkeypatch.setenv("DISCOPT_REFLECTION_RESCUE", "1")
     model, _ = _chain()
