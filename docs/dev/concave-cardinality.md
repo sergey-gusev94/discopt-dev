@@ -42,6 +42,28 @@ It follows that evaluating the original F at the selected prefixes of every
 open ordering interval, for all allowed counts, finds a global optimum. One
 must complete all crossing events. A partial sweep has no optimality authority.
 
+## A cheap attained-chord certificate
+
+Before constructing events, compute exact minimum and maximum feasible weights
+l and u. For each allowed count, sorting t gives its minimum and maximum
+weight; compare those prefix sums over all allowed counts. For every feasible
+weight r in [l,u],
+
+\[
+-Ar^2\geq -A(l+u)r+Alu,
+\qquad
+-Ar^2-\bigl(-A(l+u)r+Alu\bigr)=A(r-l)(u-r)\geq0.
+\]
+
+The resulting affine lower bound is minimized exactly by sorted score prefixes
+over the allowed counts. If one minimizing witness has weight l or u, it
+attains the lower bound and is globally optimal. Within tied linear scores,
+increasing and decreasing t give the smallest and largest attainable weight
+for each count, so these two tie orders find any endpoint attainer. If no
+endpoint attains the bound, the complete kinetic sweep remains necessary. This
+precheck costs O(n log n), changes no admission premise, and never certifies a
+partial sweep.
+
 ## Simultaneous events and work
 
 Every pair with unequal weights has the exact rational crossing
@@ -95,7 +117,7 @@ event comparison can prove a result.
 The final exact objective must be exactly representable as binary64 before
 publishing equal primal and dual endpoints. The result has bound provenance
 `exact_search`, zero nodes, and the route
-`concave-cardinality: exact rank-one kinetic sweep`. Nonrepresentable objectives
+`concave-cardinality: exact rank-one certificate`. Nonrepresentable objectives
 decline. The model is not changed.
 
 Recognition and sweep are capped at 70 variables, 8 rows, 5,000 polynomial

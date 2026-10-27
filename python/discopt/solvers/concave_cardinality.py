@@ -96,7 +96,7 @@ class _Source:
                 if node.op == "**" and self.literal(node.right) not in (0, 1, 2):
                     raise _Decline("unsupported power")
                 children = (node.left, node.right)
-            elif type(node) is UnaryOp and node.op in ("-", "neg"):
+            elif type(node) is UnaryOp and node.op == "neg":
                 children = (node.operand,)
             elif type(node) is SumOverExpression:
                 children = node.terms
@@ -378,6 +378,49 @@ def _sweep(rank, source):
     return point, best, len(events)
 
 
+def _chord(rank, source):
+    """An attained linear chord gives an optional cheap exact certificate."""
+    n = len(rank.a)
+    extrema = []
+    for reverse in (False, True):
+        prefixes = [Fraction(0)]
+        for value in sorted(rank.t, reverse=reverse):
+            source.tick()
+            prefixes.append(source.checked(prefixes[-1] + value))
+        allowed = prefixes[rank.lower : rank.upper + 1]
+        extrema.append(max(allowed) if reverse else min(allowed))
+    lower, upper = extrema
+    slope = source.checked(rank.weight * (lower + upper))
+    scores = tuple(source.checked(a - slope * t) for a, t in zip(rank.a, rank.t))
+    constant = source.checked(rank.constant + rank.weight * lower * upper)
+    best = None
+    candidates = []
+    # Among tied score minimizers, the two tie orders give the smallest and
+    # largest possible weight at each count. They include any endpoint attainer.
+    for direction in (1, -1):
+        order = sorted(range(n), key=lambda i: (scores[i], direction * rank.t[i], i))
+        cost, weight = Fraction(0), Fraction(0)
+        for k in range(n + 1):
+            source.tick()
+            if rank.lower <= k <= rank.upper:
+                value = source.checked(constant + cost)
+                if best is None or value < best:
+                    best = value
+                    candidates = []
+                if value == best and weight in (lower, upper):
+                    candidates.append((order, k))
+            if k < n:
+                cost = source.checked(cost + scores[order[k]])
+                weight = source.checked(weight + rank.t[order[k]])
+    if candidates:
+        order, count = candidates[0]
+        point = [0] * n
+        for i in order[:count]:
+            point[i] = 1
+        return point, best
+    return None
+
+
 def solve_concave_cardinality(model, *, started, deadline):
     """Return a complete exact result, or decline without modifying the model."""
     if (
@@ -389,14 +432,18 @@ def solve_concave_cardinality(model, *, started, deadline):
     source = _Source(model._variables, deadline)
     try:
         rank = _recognize(model, source)
-        point, optimum, events = _sweep(rank, source)
+        chord = _chord(rank, source)
+        if chord is None:
+            point, optimum, events = _sweep(rank, source)
+        else:
+            (point, optimum), events = chord, 0
 
         def evaluate(polynomial):
             value = Fraction(0)
             for key, coefficient in polynomial.items():
                 source.tick()
-                value += coefficient * math.prod(point[i] for i in key)
-            return source.checked(value)
+                value = source.checked(value + coefficient * math.prod(point[i] for i in key))
+            return value
 
         for polynomial, sense in rank.rows:
             value = evaluate(polynomial)
@@ -427,11 +474,12 @@ def solve_concave_cardinality(model, *, started, deadline):
             gap_certified=True,
             bound_source="exact_search",
             termination="exhausted",
-            algorithm_route="concave-cardinality: exact rank-one kinetic sweep",
+            algorithm_route="concave-cardinality: exact rank-one certificate",
             solver_stats={
                 "concave_cardinality/solved": 1,
                 "concave_cardinality/events": events,
                 "concave_cardinality/work": source.work,
+                "concave_cardinality/chord": int(chord is not None),
             },
         )
     except _Decline:

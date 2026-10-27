@@ -7,7 +7,7 @@ from itertools import combinations
 
 import pytest
 from discopt import Model
-from discopt.modeling.core import BinaryOp, Constant, SolveResult
+from discopt.modeling.core import BinaryOp, Constant, SolveResult, UnaryOp
 from discopt.solvers.concave_cardinality import (
     _RankOne,
     _Source,
@@ -196,7 +196,7 @@ def test_expired_and_shared_dag_preserve_model():
 def test_budget_exhausted_during_sweep_publishes_nothing(monkeypatch):
     import discopt.solvers.concave_cardinality as cardinality
 
-    model, _ = model_for()
+    model, _ = model_for(a=(0, -10, 0), t=(-1, 0, 1), counts=(1, 1))
     roots = (model._objective.expression, tuple(c.body for c in model._constraints))
     sweep = cardinality._sweep
 
@@ -222,11 +222,35 @@ def test_hidden_builder_rows_and_live_parameters_decline():
     assert solve(model) is None
 
 
+@pytest.mark.parametrize("hidden", ["none", "product", "power"])
+def test_unsupported_unary_opcode_refuses_even_below_zero(hidden):
+    model, x = model_for()
+    invalid = UnaryOp("-", x[0])  # The evaluator's supported negation is 'neg'.
+    if hidden == "product":
+        invalid = BinaryOp("*", Constant(0), invalid)
+    elif hidden == "power":
+        invalid = BinaryOp("**", invalid, Constant(0))
+    model.minimize(BinaryOp("+", model._objective.expression, invalid))
+    assert solve(model) is None
+
+
+def test_chord_attainment_and_complete_sweep_fallback():
+    model, _ = model_for()
+    result = solve(model)
+    assert result is not None and result.objective == -1
+    assert result.solver_stats["concave_cardinality/chord"] == 1
+    model, _ = model_for(a=(0, -10, 0), t=(-1, 0, 1), counts=(1, 1))
+    result = solve(model)
+    assert result is not None and result.objective == -3
+    assert result.solver_stats["concave_cardinality/chord"] == 0
+    assert result.solver_stats["concave_cardinality/events"] == 3
+
+
 def test_public_route_and_bound_provenance(monkeypatch):
     monkeypatch.setenv("DISCOPT_CONCAVE_CARDINALITY", "1")
     model, _ = model_for()
     result = model.solve(time_limit=60, deterministic=True, max_nodes=1)
-    assert result.algorithm_route == "concave-cardinality: exact rank-one kinetic sweep"
+    assert result.algorithm_route == "concave-cardinality: exact rank-one certificate"
     assert result.objective == result.bound == oracle((3, -2, 5, 1), (1, -2, 3, 0), 1, (2, 2))
     assert result.node_count == 0 and result.solver_stats["concave_cardinality/solved"] == 1
     assert (
