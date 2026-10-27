@@ -1,5 +1,6 @@
 """Finite exchangeable objectives: exact-source admission and solver publication."""
 
+import inspect
 import itertools
 import math
 import time
@@ -119,6 +120,43 @@ def test_expired_deadline_and_oversized_domain_decline():
 
 
 @pytest.mark.unit
+def test_shared_multiplication_dag_refuses_without_expanding_exponentially():
+    model, (x, y) = _model()
+    product = x * y
+    for _ in range(60):
+        product = product * product
+    model.minimize(-(product**0.5))
+    assert _prove(model) is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("options", [{"nlp_bb": True}, {"presolve": False}])
+def test_explicit_search_controls_keep_their_route(monkeypatch, options):
+    monkeypatch.setenv("DISCOPT_DIAGONAL_ATTAINMENT", "1")
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("explicit search control reached diagonal recognizer")
+
+    monkeypatch.setattr("discopt._relax.diagonal_attainment.prove_diagonal_attainment", forbidden)
+    model = dm.Model("explicit_route")
+    x = model.integer("x", lb=1, ub=2)
+    model.minimize(x)
+    result = model.solve(time_limit=120, max_nodes=3, **options)
+    assert result.algorithm_route != "diagonal_attainment"
+
+
+@pytest.mark.unit
+def test_enabled_method_preserves_explicit_option_validation(monkeypatch):
+    monkeypatch.setenv("DISCOPT_DIAGONAL_ATTAINMENT", "1")
+    model, _ = _model()
+    with pytest.raises(ValueError, match="milp_backend='native'"):
+        model.solve(time_limit=120, branching_rule="invalid-rule")
+    monkeypatch.setenv("DISCOPT_LP_MILP_BACKEND", "invalid-backend")
+    with pytest.raises(ValueError, match="DISCOPT_LP_MILP_BACKEND"):
+        model.solve(time_limit=120)
+
+
+@pytest.mark.unit
 def test_interval_arithmetic_is_independent_of_ambient_decimal_context():
     model, _ = _model(n=3)
     expected = _prove(model)
@@ -159,3 +197,10 @@ def test_default_and_explicit_off_do_not_call_recognizer(monkeypatch):
     model.minimize(x)
     result = model.solve(tuning=SolverTuning(diagonal_attainment=False), time_limit=120)
     assert result.status == "optimal" and result.objective == pytest.approx(1)
+
+
+@pytest.mark.unit
+def test_new_tuning_switch_preserves_positional_constructor_contract():
+    assert SolverTuning(False).node_numerical_dual_bound is False
+    parameters = inspect.signature(SolverTuning).parameters
+    assert parameters["diagonal_attainment"].kind is inspect.Parameter.KEYWORD_ONLY

@@ -235,16 +235,27 @@ def _capture(model, deadline):
     per_variable = [Counter() for _ in variables]
     full = frozenset(range(len(variables)))
     exponents = []
+    product_supports = {}
 
     def product(index):
+        if time.perf_counter() >= deadline:
+            raise _Decline
+        if index in product_supports:
+            return product_supports[index]
         key = nodes[index][0]
         if key[0] == "c" and key[1] > 0:
-            return Counter()
-        if key[0] == "v":
-            return Counter((key[1],))
-        if key[0] == "*":
-            return product(key[1]) + product(key[2])
-        raise _Decline
+            support = frozenset()
+        elif key[0] == "v":
+            support = frozenset((key[1],))
+        elif key[0] == "*":
+            left, right = product(key[1]), product(key[2])
+            if left & right:
+                raise _Decline
+            support = left | right
+        else:
+            raise _Decline
+        product_supports[index] = support
+        return support
 
     def terms(index, coefficient=Fraction(1)):
         if time.perf_counter() >= deadline:
@@ -268,12 +279,7 @@ def _capture(model, deadline):
             per_variable[next(iter(support))][(coefficient, template)] += 1
         elif not support:
             pass
-        elif (
-            support == full
-            and key[0] == "**"
-            and coefficient < 0
-            and product(key[1]) == Counter(range(len(variables)))
-        ):
+        elif support == full and key[0] == "**" and coefficient < 0 and product(key[1]) == full:
             exponents.append(nodes[key[2]][0][1])
         else:
             raise _Decline
