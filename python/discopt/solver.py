@@ -14681,6 +14681,24 @@ def solve_model(
             "that GDP decomposition route has no hook that screens candidate incumbents.",
         )
 
+    # This exact root certificate owns only ordinary source-model solves.
+    # With its switch off it imports nothing and inspects no source expressions.
+    if os.environ.get("DISCOPT_MATCHING_CERTIFICATE", "0") == "1":
+        if (
+            _solver in (None, "bb") and not _feasibility_callbacks
+            and node_callback is None and cut_callback is None
+            and decomposition is None and nlp_bb is not True
+            and milp_backend is None and not _tree_opts and not kwargs
+        ):
+            from discopt.solvers.matching_certificate import solve as _solve_matching_certificate
+
+            _matching_result = _solve_matching_certificate(
+                model, solve_started=_solve_t0, time_limit=time_limit,
+                gap_tolerance=gap_tolerance, abs_gap_tolerance=abs_gap_tol,
+            )
+            if _matching_result is not None:
+                return _matching_result
+
     # --- #1059: check the declared box BEFORE dispatching to a solver family ---
     # This block used to sit ~1700 lines below, past the point where six of the
     # eight families return. Measured on a convex MINLP with an unbounded ``x``:
