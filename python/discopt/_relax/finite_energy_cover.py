@@ -47,6 +47,7 @@ _MAX_OPERATIONS = 200_000
 _MAX_BITS = 256
 _MAX_EXPLICIT_POINTS = 2048
 _MAX_BINARY_CHORDS = 8
+_MAX_MIDPOINT_PAIRS = 32
 _ENERGY_MARGIN = F(1e-6)
 
 
@@ -441,9 +442,9 @@ def _integer_minimum_and_gap(a: F, b: F, lower: float, upper: float, work: _Work
     return F(point), minimum, gap
 
 
-def _unique_energy_minimum(model: _Model, work: _Work):
+def _unique_energy_minimum(model: _Model, work: _Work, energy_rows=None):
     """The zero-deviation cover from a strict integer alternative-energy gap."""
-    for raw, sense in model.rows:
+    for raw, sense in model.rows if energy_rows is None else energy_rows:
         orientations = (1, -1) if sense == "==" else (1,) if sense == "<=" else (-1,)
         for orientation in orientations:
             work.charge(len(raw) + len(model.active))
@@ -560,8 +561,8 @@ def _has_potentials(graph: _Graph, values: dict, work: _Work) -> bool:
     return True
 
 
-def _energy_center(model: _Model, graph: _Graph, work: _Work):
-    for raw, sense in model.rows:
+def _energy_center(model: _Model, graph: _Graph, work: _Work, energy_rows=None):
+    for raw, sense in model.rows if energy_rows is None else energy_rows:
         orientations = (1, -1) if sense == "==" else (1,) if sense == "<=" else (-1,)
         for orientation in orientations:
             work.charge(len(raw) + len(model.active))
@@ -905,6 +906,86 @@ class FiniteEnergyProof:
     operations: int
 
 
+def _rectangle_minimum(model: _Model, graph: _Graph, work: _Work, energy_rows=None):
+    center, weights, budget = _energy_center(model, graph, work, energy_rows)
+    relaxed_lower = None
+    try:
+        point, value = _implicit_minimum(model, graph, center, weights, budget, work)
+        relaxed_lower = value
+        if not _feasible(model, point, work):
+            raise _Decline
+        return point, value, "implicit-separable"
+    except _Decline:
+        work.finish()
+        point, value, _ = _explicit_minimum(
+            model, graph, center, weights, budget, work, relaxed_lower
+        )
+        return point, value, "complete-rectangle-scan"
+
+
+def _single_resource_minimum(model: _Model, work: _Work):
+    try:
+        point, value = _unique_energy_minimum(model, work)
+        return point, value, "unique-energy-minimum"
+    except _Decline:
+        work.finish()
+        try:
+            point, value = _binary_chord_minimum(model, work)
+            return point, value, "binary-chord-cover"
+        except _Decline:
+            work.finish()
+            return _rectangle_minimum(model, _balance_graph(model, work), work)
+
+
+def _midpoint_resource_minimum(model: _Model, work: _Work):
+    """Try at most 32 exact means of eligible original resource pairs.
+
+    Each oriented source row is a necessary inequality q<=0. Its exact mean
+    with another such row is also necessary. The existing finite-cover tests
+    must establish completeness anew; averaging creates no other authority.
+    Derived rows are never inserted into the original model or paired again.
+    """
+    resources = []
+    for raw, sense in model.rows:
+        orientations = (1, -1) if sense == "==" else (1,) if sense == "<=" else (-1,)
+        for sign in orientations:
+            work.charge(len(raw) + len(model.active))
+            if any(len(m) == 2 and m[0] != m[1] for m in raw) or any(
+                sign * raw.get((i, i), F(0)) <= 0 for i in model.active
+            ):
+                continue
+            resources.append((raw, sign))
+    graph = None
+    graph_checked = False
+    for pair_index, (first, second) in enumerate(combinations(resources, 2)):
+        if pair_index == _MAX_MIDPOINT_PAIRS:
+            break
+        work.charge()
+        first_row, first_sign = first
+        second_row, second_sign = second
+        mean = _sum_polys({}, first_row, work, F(first_sign, 2))
+        mean = _sum_polys(mean, second_row, work, F(second_sign, 2))
+        energy_rows = ((mean, "<="),)
+        try:
+            point, value = _unique_energy_minimum(model, work, energy_rows)
+            return point, value, "midpoint-unique-energy-minimum"
+        except _Decline:
+            work.finish()
+        if not graph_checked:
+            graph_checked = True
+            try:
+                graph = _balance_graph(model, work)
+            except _Decline:
+                work.finish()
+        if graph is not None:
+            try:
+                point, value, method = _rectangle_minimum(model, graph, work, energy_rows)
+                return point, value, "midpoint-" + method
+            except _Decline:
+                work.finish()
+    raise _Decline
+
+
 def solve_finite_energy_cover(model, deadline: float) -> FiniteEnergyProof | None:
     """Return a verified finite-cover optimum, or leave the ordinary solve alone."""
     work = _Work(deadline)
@@ -913,30 +994,10 @@ def solve_finite_energy_cover(model, deadline: float) -> FiniteEnergyProof | Non
         source = _Source(model, work)
         prepared = _prepare(source, work)
         try:
-            point, value = _unique_energy_minimum(prepared, work)
-            method = "unique-energy-minimum"
+            point, value, method = _single_resource_minimum(prepared, work)
         except _Decline:
             work.finish()
-            try:
-                point, value = _binary_chord_minimum(prepared, work)
-                method = "binary-chord-cover"
-            except _Decline:
-                work.finish()
-                graph = _balance_graph(prepared, work)
-                center, weights, budget = _energy_center(prepared, graph, work)
-                relaxed_lower = None
-                try:
-                    point, value = _implicit_minimum(prepared, graph, center, weights, budget, work)
-                    relaxed_lower = value
-                    if not _feasible(prepared, point, work):
-                        raise _Decline
-                    method = "implicit-separable"
-                except _Decline:
-                    work.finish()
-                    point, value, _ = _explicit_minimum(
-                        prepared, graph, center, weights, budget, work, relaxed_lower
-                    )
-                    method = "complete-rectangle-scan"
+            point, value, method = _midpoint_resource_minimum(prepared, work)
         original = prepared.original_point(point, work)
         exact_objective = value if source.minimize else -value
         result = np.asarray([float(original[i]) for i in range(len(source.bounds))])

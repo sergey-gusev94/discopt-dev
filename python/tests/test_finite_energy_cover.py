@@ -96,6 +96,99 @@ def test_unique_resource_point_must_satisfy_every_original_side_row():
     assert _proof(model) is None
 
 
+@pytest.mark.parametrize("size,slack", [(12, 0.5), (24, 0.75)])
+def test_exact_midpoint_resource_forces_unique_original_integer_point(size, slack):
+    model = dm.Model()
+    x = model.integer("x", shape=size, lb=-2, ub=2)
+    energy = sum(x[i] ** 2 for i in range(size))
+    total = sum(x[i] for i in range(size))
+    model.subject_to(energy + 2 * total <= slack)
+    model.subject_to(-(energy - 2 * total) >= -slack)
+    model.minimize(-energy)
+    proof = _proof(model)
+    assert proof is not None and proof.objective == 0
+    assert proof.method == "midpoint-unique-energy-minimum"
+    assert np.array_equal(proof.point, np.zeros(size))
+
+
+def test_midpoint_resource_reuses_complete_network_cover():
+    model = dm.Model()
+    x = model.integer("x", shape=(2, 3), lb=-2, ub=2)
+    for i in range(2):
+        model.subject_to(sum(x[i, j] for j in range(3)) == 0)
+    for j in range(3):
+        model.subject_to(sum(x[i, j] for i in range(2)) == 0)
+    energy = sum(x[i, j] ** 2 for i in range(2) for j in range(3))
+    model.subject_to(energy + 2 * x[0, 0] <= 5)
+    model.subject_to(energy - 2 * x[0, 0] <= 5)
+    model.minimize(-sum((i + 1) * (j + 1) * x[i, j] ** 2 for i in range(2) for j in range(3)))
+    proof = _proof(model)
+    assert proof is not None and proof.objective == -15
+    assert proof.method == "midpoint-implicit-separable"
+
+
+def test_midpoint_cover_still_checks_every_original_row():
+    model = dm.Model()
+    x = model.integer("x", lb=-2, ub=2)
+    model.subject_to(x**2 + 2 * x <= 0.5)
+    model.subject_to(x**2 - 2 * x <= 0.5)
+    model.subject_to(x >= 1)
+    model.minimize(-x)
+    assert _proof(model) is None
+
+
+def test_exact_midpoint_does_not_round_a_feasible_alternative_out():
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=1)
+    # Both original rows permit x=0 and x=1. Binary64 accumulation of their
+    # average would incorrectly increase the alternative's exact activity.
+    model.subject_to((2**54 + 4) * x**2 - 2**54 * x - 4 <= 0)
+    model.subject_to(2 * x**2 - 2 * x <= 0)
+    model.minimize(-x)
+    assert _proof(model) is None
+
+
+def test_objective_carrier_row_is_not_paired_as_an_original_resource():
+    model = dm.Model()
+    x = model.integer("x", lb=-2, ub=2)
+    tau = model.continuous("tau", lb=-np.inf, ub=np.inf)
+    model.subject_to(x**2 + 2 * x <= 0.5)
+    model.subject_to(tau >= x**2)
+    model.minimize(tau - x)
+    assert _proof(model) is None
+
+
+def test_old_successful_single_resource_route_never_starts_pairing(monkeypatch):
+    import discopt._relax.finite_energy_cover as cover
+
+    def forbidden(*args):
+        raise AssertionError("midpoint fallback ran after a complete old proof")
+
+    monkeypatch.setattr(cover, "_midpoint_resource_minimum", forbidden)
+    model = dm.Model()
+    x = model.integer("x", lb=-1, ub=1)
+    model.subject_to(x**2 - 0.5 * x <= 0)
+    model.minimize(-x)
+    assert _proof(model).objective == 0
+
+
+def test_midpoint_public_entry_publishes_an_exact_original_optimum():
+    model = dm.Model()
+    x = model.integer("x", shape=12, lb=-2, ub=2)
+    energy = sum(x[i] ** 2 for i in range(12))
+    total = sum(x[i] for i in range(12))
+    model.subject_to(energy + 2 * total <= 0.5)
+    model.subject_to(energy - 2 * total <= 0.5)
+    model.minimize(-energy)
+    result = model.solve(
+        time_limit=300, max_nodes=10, tuning=SolverTuning(finite_energy_cover=True)
+    )
+    assert result.status == "optimal" and result.objective == result.bound == 0
+    assert result.node_count == 0 and result.gap_certified and result.bound_valid
+    assert result.bound_source == "exact_search"
+    assert result.algorithm_route == "exact finite energy cover: midpoint-unique-energy-minimum"
+
+
 @pytest.mark.parametrize("maximize", [False, True])
 @pytest.mark.parametrize("a", [-2, 2])
 @pytest.mark.parametrize("k", [-3, 3])
