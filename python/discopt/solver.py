@@ -14164,6 +14164,21 @@ def solve_model(
     # clamp its own internal budget to the time actually left.
     _solve_t0 = time.perf_counter()
 
+    # Optional complete exact search before reformulation or nonlinear work.
+    # Explicit backend choices and callback solves retain their owning route.
+    if os.environ.get("DISCOPT_INTEGER_QUADRATIC", "0") == "1":
+        from discopt._relax.integer_quadratic import default_route, try_solve
+
+        if not _EXPLICIT_TUNING.get() and default_route(_ipx_entry_args, solve_model):
+            _integer_quadratic = try_solve(
+                model, time_limit=float(time_limit) - (time.perf_counter() - _solve_t0),
+                gap_tolerance=float(gap_tolerance), abs_gap_tolerance=abs_gap_tol,
+            )
+            if _integer_quadratic is not None:
+                _integer_quadratic.wall_time = time.perf_counter() - _solve_t0
+                _integer_quadratic.python_time = _integer_quadratic.wall_time
+                return _integer_quadratic
+
     def _remaining_budget() -> float:
         return max(0.0, float(time_limit) - (time.perf_counter() - _solve_t0))
 
