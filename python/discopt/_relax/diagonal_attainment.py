@@ -1,0 +1,362 @@
+"""An exact structural reduction for finite exchangeable integer objectives.
+
+If ``F(x) = sum(f(x_i)) + sum(H_j(sum(log(x_i))))`` and every ``H_j`` is
+concave, Jensen gives ``F(x) >= sum(F(x_i, ..., x_i))/n``. Thus a diagonal
+point minimizes F on an independent common domain. This module admits only
+negative constant multiples of powers of a full positive variable product
+as aggregate terms. It checks every source node, including zero-weight terms.
+
+Decimal's correctly rounded ``ln`` and ``exp`` are widened by one decimal
+ulp. All other arithmetic uses directed contexts; source float constants are
+converted exactly. Overlapping intervals, unsupported expressions and budget
+exhaustion decline without changing the model.
+"""
+
+from __future__ import annotations
+
+import math
+import time
+from collections import Counter
+from dataclasses import dataclass
+from decimal import (
+    ROUND_CEILING,
+    ROUND_FLOOR,
+    ROUND_HALF_EVEN,
+    Context,
+    Decimal,
+    DecimalException,
+)
+from fractions import Fraction
+
+from discopt.modeling.core import (
+    BinaryOp,
+    Constant,
+    FunctionCall,
+    Model,
+    ObjectiveSense,
+    SumOverExpression,
+    UnaryOp,
+    Variable,
+    VarType,
+)
+
+
+class _Decline(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class DiagonalAttainment:
+    """A proven unique original optimum with an enclosing objective interval."""
+
+    value: int
+    lower: float
+    upper: float
+    domain_size: int
+    source_exponents: tuple[float, ...]
+
+
+class _Intervals:
+    def __init__(self):
+        # Fixed exponent and precision bounds make a single elementary operation
+        # bounded even when the source contains an extreme finite float.
+        self.down = Context(prec=80, rounding=ROUND_FLOOR, Emin=-10000, Emax=10000)
+        self.up = Context(prec=80, rounding=ROUND_CEILING, Emin=-10000, Emax=10000)
+        self.near = Context(prec=80, rounding=ROUND_HALF_EVEN, Emin=-10000, Emax=10000)
+
+    def add(self, a, b):
+        return self.down.add(a[0], b[0]), self.up.add(a[1], b[1])
+
+    @staticmethod
+    def neg(a):
+        # copy_negate does not round in the caller's ambient decimal context.
+        return a[1].copy_negate(), a[0].copy_negate()
+
+    def mul(self, a, b):
+        pairs = [(x, y) for x in a for y in b]
+        return (
+            min(self.down.multiply(x, y) for x, y in pairs),
+            max(self.up.multiply(x, y) for x, y in pairs),
+        )
+
+    def div(self, a, b):
+        if b[0] <= 0 <= b[1]:
+            raise _Decline
+        pairs = [(x, y) for x in a for y in b]
+        return (
+            min(self.down.divide(x, y) for x, y in pairs),
+            max(self.up.divide(x, y) for x, y in pairs),
+        )
+
+    def log(self, a):
+        if a[0] <= 0:
+            raise _Decline
+        return (
+            self.near.next_minus(self.near.ln(a[0])),
+            self.near.next_plus(self.near.ln(a[1])),
+        )
+
+    def exp(self, a):
+        if max(a[0].copy_abs(), a[1].copy_abs()) > 10000:
+            raise _Decline
+        return (
+            self.near.next_minus(self.near.exp(a[0])),
+            self.near.next_plus(self.near.exp(a[1])),
+        )
+
+    def power(self, a, exponent):
+        if exponent == exponent.to_integral_value() and exponent.copy_abs() <= 1024:
+            n = int(exponent)
+            # Integer powers remain defined for negative bases. Squaring with
+            # interval multiplication can overestimate across zero, but encloses.
+            ans = (Decimal(1), Decimal(1))
+            base = a
+            k = abs(n)
+            while k:
+                if k & 1:
+                    ans = self.mul(ans, base)
+                k //= 2
+                if k:
+                    base = self.mul(base, base)
+            return self.div((Decimal(1), Decimal(1)), ans) if n < 0 else ans
+        if exponent.copy_abs() > 1024:
+            raise _Decline
+        return self.exp(self.mul(self.log(a), (exponent, exponent)))
+
+
+def _finite_float(value):
+    try:
+        value = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise _Decline from None
+    if not math.isfinite(value):
+        raise _Decline
+    return value
+
+
+def _capture(model, deadline):
+    if (
+        type(model) is not Model
+        or model._objective is None
+        or model._objective.sense is not ObjectiveSense.MINIMIZE
+        or model._constraints
+        or not 2 <= len(model._variables) <= 64
+    ):
+        raise _Decline
+    # These carry semantics that are not represented by _constraints/objective.
+    for name in (
+        "_parameters",
+        "_builder_linear_blocks",
+        "_complementarities",
+        "_gdp_factory_disjunctions",
+        "_gdp_factory_disjuncts",
+        "_atan2_preconditions",
+        "_piecewise_domains",
+        "_recentre_inner",
+    ):
+        if getattr(model, name, None):
+            raise _Decline
+    for name in ("_builder", "_builder_linear_objective", "_builder_quadratic_objective"):
+        if getattr(model, name, None) is not None:
+            raise _Decline
+    if getattr(model._objective, "_is_placeholder", False) or model._num_builder_constraint_rows():
+        raise _Decline
+
+    variables = tuple(model._variables)
+    if len({id(v) for v in variables}) != len(variables):
+        raise _Decline
+    positions = {id(v): i for i, v in enumerate(variables)}
+    domain = None
+    for v in variables:
+        if type(v) is not Variable or v.shape != () or v.var_type is not VarType.INTEGER:
+            raise _Decline
+        lo, hi = math.ceil(_finite_float(v.lb)), math.floor(_finite_float(v.ub))
+        if not 1 <= lo <= hi <= 10**6 or hi - lo >= 64:
+            raise _Decline
+        if domain is not None and domain != (lo, hi):
+            raise _Decline
+        domain = (lo, hi)
+
+    nodes, memo, visiting, templates = [], {}, set(), {}
+
+    def template_id(key):
+        if key not in templates:
+            templates[key] = len(templates)
+        return templates[key]
+
+    def visit(expr, depth=0):
+        if time.perf_counter() >= deadline or len(nodes) >= 4096 or depth > 192:
+            raise _Decline
+        identity = id(expr)
+        if identity in memo:
+            return memo[identity]
+        if identity in visiting:
+            raise _Decline
+        visiting.add(identity)
+        if type(expr) is Constant and expr.value.shape == ():
+            value = _finite_float(expr.value)
+            key, support, template = ("c", value), frozenset(), template_id(("c", value.hex()))
+        elif type(expr) is Variable and identity in positions:
+            index = positions[identity]
+            key, support, template = ("v", index), frozenset((index,)), template_id(("v",))
+        elif type(expr) is UnaryOp and expr.op == "neg":
+            a = visit(expr.operand, depth + 1)
+            key, support, template = ("neg", a), nodes[a][1], template_id(("neg", nodes[a][2]))
+        elif type(expr) is BinaryOp and expr.op in ("+", "-", "*", "/", "**"):
+            a, b = visit(expr.left, depth + 1), visit(expr.right, depth + 1)
+            if expr.op == "**" and nodes[b][0][0] != "c":
+                raise _Decline
+            key = (expr.op, a, b)
+            support = nodes[a][1] | nodes[b][1]
+            template = template_id((expr.op, nodes[a][2], nodes[b][2]))
+        elif (
+            type(expr) is FunctionCall and expr.func_name in ("log", "exp") and len(expr.args) == 1
+        ):
+            a = visit(expr.args[0], depth + 1)
+            key, support, template = (
+                (expr.func_name, a),
+                nodes[a][1],
+                template_id((expr.func_name, nodes[a][2])),
+            )
+        elif type(expr) is SumOverExpression and len(expr.terms) <= 4096:
+            children = tuple(visit(a, depth + 1) for a in expr.terms)
+            key = ("sum", children)
+            support = frozenset().union(*(nodes[a][1] for a in children))
+            template = template_id(("sum", tuple(nodes[a][2] for a in children)))
+        else:
+            raise _Decline
+        result = len(nodes)
+        nodes.append((key, support, template))
+        memo[identity] = result
+        visiting.remove(identity)
+        return result
+
+    root = visit(model._objective.expression)
+    per_variable = [Counter() for _ in variables]
+    full = frozenset(range(len(variables)))
+    exponents = []
+
+    def product(index):
+        key = nodes[index][0]
+        if key[0] == "c" and key[1] > 0:
+            return Counter()
+        if key[0] == "v":
+            return Counter((key[1],))
+        if key[0] == "*":
+            return product(key[1]) + product(key[2])
+        raise _Decline
+
+    def terms(index, coefficient=Fraction(1)):
+        if time.perf_counter() >= deadline:
+            raise _Decline
+        if max(coefficient.numerator.bit_length(), coefficient.denominator.bit_length()) > 8192:
+            raise _Decline
+        key, support, template = nodes[index]
+        if key[0] in ("+", "-"):
+            terms(key[1], coefficient)
+            terms(key[2], coefficient if key[0] == "+" else -coefficient)
+        elif key[0] == "neg":
+            terms(key[1], -coefficient)
+        elif key[0] == "sum":
+            for child in key[1]:
+                terms(child, coefficient)
+        elif key[0] == "*" and nodes[key[1]][0][0] == "c":
+            terms(key[2], coefficient * Fraction(nodes[key[1]][0][1]))
+        elif key[0] == "*" and nodes[key[2]][0][0] == "c":
+            terms(key[1], coefficient * Fraction(nodes[key[2]][0][1]))
+        elif len(support) == 1:
+            per_variable[next(iter(support))][(coefficient, template)] += 1
+        elif not support:
+            pass
+        elif (
+            support == full
+            and key[0] == "**"
+            and coefficient < 0
+            and product(key[1]) == Counter(range(len(variables)))
+        ):
+            exponents.append(nodes[key[2]][0][1])
+        else:
+            raise _Decline
+
+    terms(root)
+    if not exponents or any(c != per_variable[0] for c in per_variable[1:]):
+        raise _Decline
+    return nodes, root, domain, tuple(exponents)
+
+
+def _evaluate(nodes, root, value, arithmetic, deadline):
+    values = []
+    for key, _, _ in nodes:
+        if time.perf_counter() >= deadline:
+            raise _Decline
+        op = key[0]
+        if op == "c":
+            d = Decimal.from_float(key[1])
+            out = (d, d)
+        elif op == "v":
+            out = (Decimal(value), Decimal(value))
+        elif op == "neg":
+            out = arithmetic.neg(values[key[1]])
+        elif op == "+":
+            out = arithmetic.add(values[key[1]], values[key[2]])
+        elif op == "-":
+            out = arithmetic.add(values[key[1]], arithmetic.neg(values[key[2]]))
+        elif op == "*":
+            out = arithmetic.mul(values[key[1]], values[key[2]])
+        elif op == "/":
+            out = arithmetic.div(values[key[1]], values[key[2]])
+        elif op == "**":
+            out = arithmetic.power(values[key[1]], Decimal.from_float(nodes[key[2]][0][1]))
+        elif op == "log":
+            out = arithmetic.log(values[key[1]])
+        elif op == "exp":
+            out = arithmetic.exp(values[key[1]])
+        else:  # sum
+            out = (Decimal(0), Decimal(0))
+            for child in key[1]:
+                out = arithmetic.add(out, values[child])
+        if not all(d.is_finite() for d in out):
+            raise _Decline
+        values.append(out)
+    return values[root]
+
+
+def _float_outward(value, *, lower):
+    result = float(value)
+    if not math.isfinite(result):
+        raise _Decline
+    exact = Decimal.from_float(result)
+    if (lower and exact > value) or (not lower and exact < value):
+        result = math.nextafter(result, -math.inf if lower else math.inf)
+    return result
+
+
+def prove_diagonal_attainment(model, *, deadline):
+    """Return a strict unique-attainment proof, or None without model mutation.
+
+    The caller supplies a complete-solve deadline. The fixed source/domain caps
+    also bound this optional method independently of the caller's time limit.
+    """
+    try:
+        nodes, root, domain, exponents = _capture(model, deadline)
+        if len(nodes) * (domain[1] - domain[0] + 1) > 100_000:
+            return None
+        arithmetic = _Intervals()
+        values = [
+            (v, _evaluate(nodes, root, v, arithmetic, deadline))
+            for v in range(domain[0], domain[1] + 1)
+        ]
+        winner, enclosure = min(values, key=lambda item: item[1][1])
+        if any(v != winner and enclosure[1] >= interval[0] for v, interval in values):
+            return None
+        if time.perf_counter() >= deadline:
+            return None
+        return DiagonalAttainment(
+            value=winner,
+            lower=_float_outward(enclosure[0], lower=True),
+            upper=_float_outward(enclosure[1], lower=False),
+            domain_size=len(values),
+            source_exponents=exponents,
+        )
+    except (_Decline, DecimalException, OverflowError):
+        return None
