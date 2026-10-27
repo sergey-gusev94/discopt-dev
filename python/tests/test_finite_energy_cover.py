@@ -8,7 +8,7 @@ import discopt.modeling as dm
 import numpy as np
 import pytest
 from discopt import SolverTuning
-from discopt._relax.low_energy_network import solve_low_energy_network
+from discopt._relax.finite_energy_cover import solve_finite_energy_cover
 
 
 def _table(rows=2, columns=2, *, budget=5, weights=None, lower=-2, upper=2):
@@ -30,7 +30,68 @@ def _table(rows=2, columns=2, *, budget=5, weights=None, lower=-2, upper=2):
 
 
 def _proof(model):
-    return solve_low_energy_network(model, time.perf_counter() + 10)
+    return solve_finite_energy_cover(model, time.perf_counter() + 10)
+
+
+@pytest.mark.parametrize("size,alpha", [(10, 0.987421), (30, 0.995825)])
+def test_unique_integer_minimum_fiber_for_ball_structure(size, alpha):
+    model = dm.Model()
+    x = model.integer("x", shape=size, lb=-1, ub=1)
+    model.subject_to(sum(x[i] ** 2 - alpha * x[i] for i in range(size)) <= 0)
+    model.minimize(-sum(x[i] for i in range(size)))
+    proof = _proof(model)
+    assert proof is not None and proof.objective == 0
+    assert proof.method == "unique-energy-minimum"
+    assert np.array_equal(proof.point, np.zeros(size))
+
+
+@pytest.mark.parametrize("budget", [0, 0.49])
+def test_unique_fiber_with_positive_resource_slack(budget):
+    model = dm.Model()
+    x = model.integer("x", lb=-2, ub=2)
+    model.subject_to(x**2 - 0.5 * x <= budget)
+    model.minimize(-x)
+    proof = _proof(model)
+    assert proof is not None and proof.objective == 0
+
+
+@pytest.mark.parametrize("alpha,budget", [(0.5, 0.5), (1.0, 0), (1 - 1e-7, 0)])
+def test_gap_boundary_tied_minimum_and_sub_tolerance_gap_decline(alpha, budget):
+    model = dm.Model()
+    x = model.integer("x", lb=-2, ub=2)
+    model.subject_to(x**2 - alpha * x <= budget)
+    model.minimize(-x)
+    assert _proof(model) is None
+
+
+def test_unique_fiber_uses_original_integer_bounds():
+    model = dm.Model()
+    x = model.integer("x", lb=2.2, ub=4.9)
+    model.subject_to((x - 2) ** 2 <= 1)
+    model.minimize(-x)
+    proof = _proof(model)
+    assert proof is not None and proof.objective == -3 and proof.point[0] == 3
+
+
+def test_unique_fiber_on_unbounded_box_and_original_carrier():
+    model = dm.Model()
+    x = model.integer("x", lb=-np.inf, ub=np.inf)
+    tau = model.continuous("tau", lb=-np.inf, ub=np.inf)
+    model.subject_to((x - 5) ** 2 <= 0.25)
+    model.subject_to(tau == 3 + x**2)
+    model.minimize(2 * tau + 1)
+    proof = _proof(model)
+    assert proof is not None and proof.objective == 57
+    assert np.array_equal(proof.point, [5, 28])
+
+
+def test_unique_resource_point_must_satisfy_every_original_side_row():
+    model = dm.Model()
+    x = model.integer("x", lb=-2, ub=2)
+    model.subject_to(x**2 - 0.5 * x <= 0)
+    model.subject_to(x >= 1)
+    model.minimize(-x)
+    assert _proof(model) is None
 
 
 def test_stronger_four_cycle_amplitude_threshold():
@@ -286,29 +347,29 @@ def test_exactly_unrepresentable_objective_declines_publication():
 
 def test_expired_deadline_and_arithmetic_limit_decline():
     model, x = _table()
-    assert solve_low_energy_network(model, time.perf_counter() - 1) is None
+    assert solve_finite_energy_cover(model, time.perf_counter() - 1) is None
     model.minimize(1e200 * x[0, 0])
     assert _proof(model) is None
 
 
 def test_default_off_environment_and_positional_tuning_contract(monkeypatch):
-    monkeypatch.delenv("DISCOPT_LOW_ENERGY_NETWORK", raising=False)
-    assert not SolverTuning().low_energy_network
+    monkeypatch.delenv("DISCOPT_FINITE_ENERGY_COVER", raising=False)
+    assert not SolverTuning().finite_energy_cover
     assert not SolverTuning(False).node_numerical_dual_bound
-    monkeypatch.setenv("DISCOPT_LOW_ENERGY_NETWORK", "1")
-    assert SolverTuning().low_energy_network
-    monkeypatch.setenv("DISCOPT_LOW_ENERGY_NETWORK", "0")
-    assert not SolverTuning().low_energy_network
+    monkeypatch.setenv("DISCOPT_FINITE_ENERGY_COVER", "1")
+    assert SolverTuning().finite_energy_cover
+    monkeypatch.setenv("DISCOPT_FINITE_ENERGY_COVER", "0")
+    assert not SolverTuning().finite_energy_cover
 
 
 def test_solver_publishes_exact_attainment_in_original_coordinates():
     model, _ = _table()
-    result = model.solve(time_limit=300, tuning=SolverTuning(low_energy_network=True))
+    result = model.solve(time_limit=300, tuning=SolverTuning(finite_energy_cover=True))
     assert result.status == "optimal" and result.objective == -9 and result.bound == -9
     assert result.gap == 0 and result.gap_certified and result.bound_valid
     assert result.bound_source == "exact_search" and result.node_count == 0
     assert result.termination == "exhausted"
-    assert result.algorithm_route == "exact low-energy network: implicit-separable"
+    assert result.algorithm_route == "exact finite energy cover: implicit-separable"
 
 
 @pytest.mark.parametrize(
@@ -323,14 +384,14 @@ def test_solver_publishes_exact_attainment_in_original_coordinates():
     ],
 )
 def test_disabled_or_explicit_route_does_not_inspect_network(monkeypatch, enabled, options):
-    import discopt._relax.low_energy_network as network
+    import discopt._relax.finite_energy_cover as network
 
     def forbidden(*args):
         raise AssertionError("optional proof inspected an excluded route")
 
-    monkeypatch.setattr(network, "solve_low_energy_network", forbidden)
+    monkeypatch.setattr(network, "solve_finite_energy_cover", forbidden)
     model = dm.Model()
     x = model.integer("x", lb=0, ub=2)
     model.minimize(x)
-    result = model.solve(time_limit=30, tuning=SolverTuning(low_energy_network=enabled), **options)
+    result = model.solve(time_limit=30, tuning=SolverTuning(finite_energy_cover=enabled), **options)
     assert result.status == "optimal" and result.objective == 0
