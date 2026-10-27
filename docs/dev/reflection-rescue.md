@@ -124,8 +124,10 @@ one stage array, one Boolean choice array and every packed traceback record:
 This is a bound on the DP array payload, not total process RSS or source-model
 memory. NumPy operations use explicit `out` arrays and bounded views; the
 temporary choice array is packed and released each stage. At the official
-target the forecast is 119,537,664 bytes. Array operations are charged by their
-processed entries. The optional wall slice is eight seconds clamped to the
+target the forecast is 119,537,664 bytes. Zeta additions and transition
+arithmetic/comparisons are charged by their processed entries; array zeroing,
+packing and setup have separate fixed dimension and storage bounds. The
+optional wall slice is eight seconds clamped to the
 whole solve; deterministic mode uses the existing role-2 policy and the whole
 remaining solve allowance. Polling before each array transform pass is
 cooperative, not hard preemption of an in-flight NumPy operation.
