@@ -309,6 +309,43 @@ def test_triangular_power_growth_refuses_before_unbounded_integer_allocation():
     assert proof(m) is None
 
 
+def test_common_polynomial_scale_is_bounded_before_materialization():
+    from discopt.solvers.finite_fibers import _Decline, _Polynomial
+
+    # Small coprime coefficients can still have an enormous common scale.
+    denominators = []
+    candidate = 2**250 + 1
+    while len(denominators) < 20:
+        if all(math.gcd(candidate, p) == 1 for p in denominators):
+            denominators.append(candidate)
+        candidate += 2
+    values = {(k,): F(1, p) for k, p in enumerate(denominators)}
+    with pytest.raises(_Decline, match="common polynomial scale"):
+        _Polynomial.from_rationals(values, _Budget(math.inf))
+
+
+def test_source_with_many_large_coprime_denominators_declines():
+    from discopt.modeling.core import Constant
+
+    m = dm.Model()
+    xs = [m.integer(f"x{k}", lb=1, ub=2) for k in range(5)]
+    denominators = []
+    candidate = 2**52 + 1
+    while len(denominators) < 32:
+        if all(math.gcd(candidate, p) == 1 for p in denominators):
+            denominators.append(candidate)
+        candidate += 2
+    terms = []
+    for mask, denominator in enumerate(denominators):
+        monomial = Constant(1)
+        for k, x in enumerate(xs):
+            if mask & (1 << k):
+                monomial = monomial * x
+        terms.append(monomial / ((Constant(denominator) ** 8) ** 8))
+    m.minimize(sum(terms))
+    assert proof(m) is None
+
+
 def test_custom_callback_retains_owning_search(monkeypatch):
     monkeypatch.setenv("DISCOPT_FINITE_FIBERS", "1")
     import discopt.solvers.finite_fibers as ff

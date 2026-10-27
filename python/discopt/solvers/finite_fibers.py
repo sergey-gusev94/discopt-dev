@@ -60,14 +60,23 @@ class _Polynomial:
     scale: int
 
     @classmethod
-    def from_rationals(cls, values):
-        scale = math.lcm(*(c.denominator for c in values.values()))
-        return cls(
-            tuple(
-                (k, c.numerator * (scale // c.denominator)) for k, c in sorted(values.items()) if c
-            ),
-            scale,
-        )
+    def from_rationals(cls, values, budget):
+        scale = 1
+        for coefficient in values.values():
+            budget.charge()
+            # Check the common representation incrementally: individual small
+            # denominators can otherwise create an enormous common scale.
+            scale = scale // math.gcd(scale, coefficient.denominator) * coefficient.denominator
+            if scale.bit_length() > 4096:
+                raise _Decline("common polynomial scale bit limit")
+        terms = []
+        for key, coefficient in sorted(values.items()):
+            if coefficient:
+                integer = budget.rational(
+                    coefficient.numerator * (scale // coefficient.denominator)
+                )
+                terms.append((key, integer))
+        return cls(tuple(terms), scale)
 
     def evaluate(self, values, budget):
         total = 0
@@ -196,7 +205,7 @@ def _capture(model, budget):
                 if len(right) != 1:
                     raise _Decline("denominator must be one nonzero monomial")
                 ((powers, coefficient),) = right.items()
-                domain_checks.append(_Polynomial.from_rationals(right))
+                domain_checks.append(_Polynomial.from_rationals(right, budget))
                 result = checked(
                     {
                         tuple(x - y for x, y in zip(k, powers)): c / coefficient
@@ -213,7 +222,7 @@ def _capture(model, budget):
                     if len(left) != 1:
                         raise _Decline("negative power requires a monomial")
                     ((powers, coefficient),) = left.items()
-                    domain_checks.append(_Polynomial.from_rationals(left))
+                    domain_checks.append(_Polynomial.from_rationals(left, budget))
                     result = checked({tuple(exponent * e for e in powers): coefficient**exponent})
                 else:
                     result = {zero: Fraction(1)}
@@ -229,7 +238,7 @@ def _capture(model, budget):
 
     sign = -1 if model._objective.sense == ObjectiveSense.MAXIMIZE else 1
     objective = _Polynomial.from_rationals(
-        {k: sign * c for k, c in parse(model._objective.expression).items()}
+        {k: sign * c for k, c in parse(model._objective.expression).items()}, budget
     )
     rows = []
     for row in model._constraints:
@@ -239,7 +248,7 @@ def _capture(model, budget):
             or float(row.rhs) != 0
         ):
             raise _Decline("original scalar algebraic rows required")
-        rows.append((_Polynomial.from_rationals(parse(row.body)), row.sense))
+        rows.append((_Polynomial.from_rationals(parse(row.body), budget), row.sense))
     if all(
         all(min(k) >= 0 and sum(k) <= 1 for k, _ in polynomial.terms)
         for polynomial in (objective, *(p for p, _ in rows))
@@ -275,11 +284,15 @@ def _interval(poly, box, budget):
                 raise _Decline("interval scope")
             ends = lo**exponent, hi**exponent
             p, q = min(ends), max(ends)
+            budget.rational(p)
+            budget.rational(q)
             if exponent % 2 == 0 and lo <= 0 <= hi:
                 p = 0
             a, b = min(a * p, a * q, b * p, b * q), max(a * p, a * q, b * p, b * q)
-        lower += a
-        upper += b
+            budget.rational(a)
+            budget.rational(b)
+        lower = budget.rational(lower + a)
+        upper = budget.rational(upper + b)
     return lower, upper
 
 
@@ -443,10 +456,10 @@ def _product_image(source, domains, fixed, rows, removed, decoders, budget):
     for powers, coefficient in source.objective.terms:
         powers = list(powers)
         for i, value in fixed.items():
-            coefficient *= value ** powers[i]
+            coefficient = budget.multiply(coefficient, value ** powers[i])
             powers[i] = 0
         key = tuple(powers)
-        terms[key] = terms.get(key, 0) + coefficient
+        terms[key] = budget.rational(terms.get(key, 0) + coefficient)
     terms = {k: c for k, c in terms.items() if c}
     nonzero = [k for k in terms if any(k)]
     if not nonzero:
@@ -487,7 +500,7 @@ def _product_image(source, domains, fixed, rows, removed, decoders, budget):
                 if x == 0 and base[i] < 0:
                     value = None
                     break
-                value *= Fraction(x) ** base[i]
+                value = budget.multiply(value, Fraction(x) ** base[i])
             budget.charge()
             if value is not None:
                 table.setdefault(value, xs)
@@ -499,15 +512,17 @@ def _product_image(source, domains, fixed, rows, removed, decoders, budget):
     best = None
     for right, rhs in tables[1].items():
         if a > 0 and right:
-            target = -Fraction(b, 2 * a * right)
+            target = budget.rational(-Fraction(b, 2 * a * right))
             index = bisect_left(left, target)
             candidates = left[max(0, index - 1) : min(len(left), index + 1)]
         else:
             candidates = (left[0], left[-1])
         for lhs in candidates:
             budget.charge()
-            image = lhs * right
-            value = (a * image + b) * image + c
+            image = budget.multiply(lhs, right)
+            value = budget.rational(
+                budget.multiply(budget.rational(budget.multiply(a, image) + b), image) + c
+            )
             if best is None or value < best[0]:
                 values = dict(fixed)
                 values.update({i: Fraction(lo) for i, (lo, _) in domains.items()})
@@ -532,10 +547,10 @@ def _quadratic_segments(a, b, c, lower, upper, budget):
 
     def value(x):
         budget.charge()
-        return (a * x + b) * x + c
+        return budget.rational((a * x + b) * x + c)
 
     if a:
-        vertex = -Fraction(b, 2 * a)
+        vertex = budget.rational(-Fraction(b, 2 * a))
         middle = max(lower, min(upper, math.floor(vertex)))
         choices = {lower, upper, middle, min(upper, middle + 1)}
         turn = min(choices, key=lambda x: (value(x) if a > 0 else -value(x), x))
@@ -692,7 +707,7 @@ def _enumerate_fibers(source, domains, fixed, rows, removed, decoders, budget):
         for lo, hi in intervals:
             xs = {lo, hi}
             if a > 0:
-                vertex = -Fraction(b, 2 * a)
+                vertex = budget.rational(-Fraction(b, 2 * a))
                 xs.update(
                     (max(lo, min(hi, math.floor(vertex))), max(lo, min(hi, math.ceil(vertex))))
                 )
