@@ -65,7 +65,7 @@ must have 2..32 scalar original binary/integer variables with full declared [0,1
 domains and 1..64 ordinary original rows, without parameters, native bulk-builder
 rows/objectives or additional semantic stores. The complete source DAG is parsed
 with exact encoded binary64 constants. The grammar is scalar addition, subtraction,
-negation, multiplication, nonzero literal division and literal powers 0,1,2.
+the standard `neg` unary opcode, multiplication, nonzero literal division and literal powers 0,1,2.
 All operands are parsed even under zero multipliers and zero powers. Binary
 idempotence is valid only after the full binary-domain check. Unsupported functions,
 foreign variables, cycles or excessive expansion refuse. Shared nodes are memoized,
@@ -95,7 +95,8 @@ publication in this Discopt feature.
 
 The hook runs after the normal engine/backend and callback contract checks. It
 refuses explicit alternative engines, NLP-BB selection, custom callback/keyword
-options, initial points, explicit tuning and backend-specific options. The code
+options, initial points and warm starts, explicit tuning and backend-specific
+options. Nondefault named spatial-search controls also bypass this optional proof. The code
 does not change the `SolverTuning` constructor. Its allowance is the smaller of
 the whole-solve deadline and a 0.25-second role-2 allowance. Deterministic mode
 keeps the role-1 deadline and uses the fixed work caps rather than that microbudget.

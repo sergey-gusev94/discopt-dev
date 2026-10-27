@@ -14691,6 +14691,36 @@ def solve_model(
             and node_callback is None
             and cut_callback is None
             and initial_point is None
+            and warm_start is None
+            and decomposition_structure is None
+            and not record_decomposition
+            and batch_size == 16
+            and strategy == "best_first"
+            and sparse is None
+            and not cutting_planes
+            and not psd_cuts
+            and not rlt_cuts
+            and rlt == "auto"
+            and cuts == "auto"
+            and mccormick_bounds == "auto"
+            and not lagrangian_bound
+            and lagrangian_frequency == 1
+            and lagrangian_method == "subgradient"
+            and not skip_convex_check
+            and not presolve_polynomial
+            and not presolve_reverse_ad
+            and in_tree_presolve_stride == 1
+            and not eigenvalue_root_bound
+            and subnlp_enabled
+            and subnlp_backend == "auto"
+            and subnlp_frequency == 20
+            and subnlp_max_calls == 200
+            and subnlp_options is None
+            and structure_cuts is None
+            and root_cut_rounds is None
+            and root_cut_max is None
+            and _lns_enabled
+            and rens
             and nlp_bb is None
             and nlp_solver == "pounce"
             and milp_backend is None

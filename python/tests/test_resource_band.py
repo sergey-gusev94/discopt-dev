@@ -7,7 +7,7 @@ from fractions import Fraction as Q
 import discopt.modeling as dm
 import discopt.solver as driver
 import pytest
-from discopt.modeling.core import BinaryOp, Constant, SumOverExpression
+from discopt.modeling.core import BinaryOp, Constant, SumOverExpression, UnaryOp
 from discopt.solvers import resource_band as band
 
 
@@ -243,6 +243,12 @@ def test_public_nl_round_trip_and_exact_environment_option(tmp_path, monkeypatch
         {"initial_point": {"x0": 0}},
         {"iteration_callback": lambda *a: None},
         {"node_callback": lambda *a: None},
+        {"warm_start": {"bad": 1}},
+        {"subnlp_backend": "ipopt"},
+        {"subnlp_options": {"max_iter": 1}},
+        {"subnlp_frequency": 1},
+        {"skip_convex_check": True},
+        {"root_cut_rounds": 3},
     ],
 )
 def test_explicit_engine_and_callback_contracts_are_not_bypassed(options, monkeypatch):
@@ -329,3 +335,15 @@ def test_role2_allowance_uses_deterministic_whole_solve_deadline(monkeypatch):
     assert len(observed) == 1
     started, deadline = observed[0]
     assert deadline == started + 600
+
+
+@pytest.mark.parametrize("outer", ["direct", "multiply_zero", "power_zero"])
+def test_unsupported_unary_opcode_is_not_given_invented_semantics(outer):
+    model, x = model_for([1, 2, 4], [0, 0, 0])
+    invalid = UnaryOp("-", 6 * (x[0] + 2 * x[1] + 4 * x[2]))
+    if outer == "multiply_zero":
+        invalid = BinaryOp("*", Constant(0), invalid)
+    elif outer == "power_zero":
+        invalid = BinaryOp("**", invalid, Constant(0))
+    model._objective.expression += invalid
+    assert solve(model) is None

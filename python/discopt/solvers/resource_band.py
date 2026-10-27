@@ -78,7 +78,7 @@ class _Reader:
         kind = type(node)
         if kind is BinaryOp and node.op in ("+", "-", "*", "/", "**"):
             return node.left, node.right
-        if kind is UnaryOp and node.op in ("neg", "-"):
+        if kind is UnaryOp and node.op == "neg":
             return (node.operand,)
         if kind is SumOverExpression and type(node.terms) in (list, tuple):
             if len(node.terms) <= 1024:
