@@ -178,7 +178,7 @@ def test_selector_names_do_not_collide():
     m = dm.Model()
     x = m.integer("_log_image_0_0", lb=0, ub=8)
     m.minimize(x - 3 * dm.log(x - 1.5))
-    lifted = _lift(_plan(m))
+    lifted, _ = _lift(_plan(m))
     assert len({v.name for v in lifted._variables}) == len(lifted._variables)
 
 
@@ -199,3 +199,50 @@ def test_invalid_tree_option_is_still_rejected_when_enabled(monkeypatch):
     m, _ = source()
     with pytest.raises(ValueError, match="native MILP tree"):
         m.solve(branching_rule="does-not-exist")
+
+
+@pytest.mark.parametrize("weight", [1e-8, 1e-12, 1e-20])
+def test_tiny_objective_is_normalized_before_native_milp(monkeypatch, weight):
+    monkeypatch.setenv("DISCOPT_FINITE_LOG_IMAGES", "1")
+    monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS", "0")
+    m = dm.Model()
+    x = m.integer("x", lb=0, ub=8)
+    m.minimize(-weight * dm.log(x - 1.5))
+    result = m.solve(
+        time_limit=60, max_nodes=100, deterministic=True, abs_gap_tolerance=0, gap_tolerance=1e-8
+    )
+    expected = -weight * math.log(6.5)
+    assert result.status == "optimal"
+    assert result.x["x"] == 8
+    assert result.objective == pytest.approx(expected, rel=1e-14, abs=0)
+    assert result.bound <= expected
+
+
+def test_unsafe_objective_coefficient_range_refuses():
+    m, x = source(weight=-1e-12)
+    with pytest.raises(_Refusal, match="coefficient range"):
+        _lift(_plan(m))
+
+
+def test_objective_scale_and_constant_are_removed_from_published_bound(monkeypatch):
+    import discopt.solver as solver
+
+    m, x = source()
+    m.minimize(x + 100 - 3 * dm.log(x - 1.5))
+    plan = _plan(m)
+    _, scale = _lift(plan)
+    fake = SolveResult(
+        status="node_limit", bound=float(scale * Q(1)), bound_valid=True, bound_source="bnb_tree"
+    )
+    monkeypatch.setattr(solver, "_solve_milp_highs", lambda *a, **kw: fake)
+    answer = try_solve(
+        m,
+        time_limit=60,
+        max_nodes=1,
+        gap_tolerance=1e-8,
+        abs_gap_tolerance=0,
+        t_start=time.perf_counter(),
+    )
+    assert answer.status == "node_limit"
+    assert answer.bound == 101
+    assert answer.x is None

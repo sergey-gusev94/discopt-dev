@@ -11,6 +11,10 @@ variables. Table objective coefficients round down from directed logarithm
 enclosures. The resulting MILP objective is a lower approximation, so a bound
 from the existing HiGHS MILP route remains a bound for the original objective.
 It has the same floating point bound authority as that route.
+Before the MILP solve, one exact power of two normalizes the objective costs;
+the objective constant is omitted and restored when transporting the bound.
+Costs whose nonzero magnitude ratio exceeds one million cause refusal. This
+prevents a tiny objective from disappearing under native dual tolerances.
 
 The returned point must satisfy every original affine row exactly after integer
 rounding. Its original logarithm objective is evaluated with directed intervals,

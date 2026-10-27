@@ -297,7 +297,7 @@ def _plan(model: Model, *, deadline=None) -> _Plan:
     return _Plan(variables, tuple(bounds), tuple(rows), linear, tuple(tables))
 
 
-def _lift(plan: _Plan) -> Model:
+def _lift(plan: _Plan) -> tuple[Model, Q]:
     m = Model("finite-log-image")
     x = [m.integer(v.name, lb=lo, ub=hi) for v, (lo, hi) in zip(plan.variables, plan.bounds)]
 
@@ -317,7 +317,23 @@ def _lift(plan: _Plan) -> Model:
             if sense == ">="
             else expression == 0
         )
-    objective = affine(plan.linear)
+    # Native MILP dual tolerances are absolute. Preserve tiny source costs by
+    # normalizing every objective coefficient by one exact power of two, and
+    # omit the irrelevant objective constant. Refuse a wide coefficient range
+    # rather than let normalization erase a meaningful small cost.
+    costs = [abs(q) for q in plan.linear[:-1] if q]
+    costs.extend(abs(Q(cost)) for table in plan.tables for _, _, cost in table.values if cost)
+    scale = Q(1)
+    if costs:
+        largest = max(costs)
+        if min(costs) * 1_000_000 < largest:
+            raise _Refusal("objective coefficient range")
+        _, exponent = math.frexp(float(largest))
+        scale = Q(2) ** (1 - exponent)
+    objective = Constant(0.0)
+    for q, v in zip(plan.linear[:-1], x):
+        if q:
+            objective = objective + _native(q * scale) * v
     for j, table in enumerate(plan.tables):
         names = []
         for i in range(len(table.values)):
@@ -331,9 +347,11 @@ def _lift(plan: _Plan) -> Model:
             sum(a * v for a, v in zip(table.link, x))
             == sum(index * v for (index, _, _), v in zip(table.values, y))
         )
-        objective = objective + sum(cost * v for (_, _, cost), v in zip(table.values, y))
+        objective = objective + sum(
+            _native(Q(cost) * scale) * v for (_, _, cost), v in zip(table.values, y)
+        )
     m.minimize(objective)
-    return m
+    return m, scale
 
 
 def _candidate(plan: _Plan, values) -> tuple[dict, Q, Q]:
@@ -374,7 +392,7 @@ def try_solve(model, *, time_limit, max_nodes, gap_tolerance, abs_gap_tolerance,
         return None
     try:
         plan = _plan(model, deadline=deadline)
-        lifted = _lift(plan)
+        lifted, scale = _lift(plan)
     except (_Refusal, OverflowError, RecursionError):
         return None
     remaining = float(time_limit) - (time.perf_counter() - t_start)
@@ -383,21 +401,39 @@ def try_solve(model, *, time_limit, max_nodes, gap_tolerance, abs_gap_tolerance,
     from discopt.solver import _solve_milp_highs
     from discopt.solvers._gap import reported_gap
 
+    absolute = Q(1, 1_000_000) if abs_gap_tolerance is None else Q(abs_gap_tolerance)
+    try:
+        native_absolute = float(absolute * scale)
+    except OverflowError:
+        return None
+    if not math.isfinite(native_absolute):
+        return None
     answer = _solve_milp_highs(
         lifted,
         time_limit=time_limit,
         max_nodes=max_nodes,
         gap_tolerance=gap_tolerance,
-        abs_gap_tolerance=abs_gap_tolerance,
+        abs_gap_tolerance=native_absolute,
         t_start=t_start,
     )
     if answer is None or answer.status in ("error", "unbounded"):
         return None
+
+    def original_bound(value):
+        if not answer.bound_valid or value is None or not math.isfinite(value):
+            return None
+        try:
+            return _floor_float(Q(value) / scale + plan.linear[-1])
+        except _Refusal:
+            return None
+
+    bound = original_bound(answer.bound)
     stats = dict(answer.solver_stats or {})
     stats.update(
         {
             "finite_log_images/tables": len(plan.tables),
             "finite_log_images/selectors": sum(len(t.values) for t in plan.tables),
+            "finite_log_images/objective_scale": float(scale),
         }
     )
     common = dict(
@@ -409,10 +445,12 @@ def try_solve(model, *, time_limit, max_nodes, gap_tolerance, abs_gap_tolerance,
     if answer.status == "infeasible":
         return SolveResult(status="infeasible", gap_certified=answer.gap_certified, **common)
     if answer.x is None:
+        if answer.status == "optimal":
+            return None
         return SolveResult(
             status=answer.status,
-            bound=answer.bound,
-            bound_valid=answer.bound_valid,
+            bound=bound,
+            bound_valid=bound is not None,
             bound_source=answer.bound_source,
             **common,
         )
@@ -423,13 +461,12 @@ def try_solve(model, *, time_limit, max_nodes, gap_tolerance, abs_gap_tolerance,
             return None
     except (_Refusal, KeyError, OverflowError, ValueError):
         return None
-    bound = answer.bound if answer.bound_valid else None
     if bound is not None and math.isfinite(bound):
         # Keep lower-bound transport conservative even at a last-ulp inversion.
         bound = min(bound, _floor_float(lo))
     else:
         bound = None
-    absolute = 1e-6 if abs_gap_tolerance is None else abs_gap_tolerance
+    absolute = float(absolute)
     upper = -_floor_float(-hi)
     closed = bound is not None and (
         upper - bound <= absolute
