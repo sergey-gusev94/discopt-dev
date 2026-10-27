@@ -250,6 +250,18 @@ def test_shared_expression_dag_hits_degree_limit_without_tree_expansion():
     assert proof(m, max_work=10000) is None
 
 
+def test_triangular_power_growth_refuses_before_unbounded_integer_allocation():
+    m = dm.Model()
+    x = m.integer("x", lb=2, ub=3)
+    previous = x
+    for k in range(8):
+        y = m.continuous(f"y{k}")
+        m.subject_to(y == previous**8)
+        previous = y
+    m.minimize(previous)
+    assert proof(m) is None
+
+
 def test_custom_callback_retains_owning_search(monkeypatch):
     monkeypatch.setenv("DISCOPT_FINITE_FIBERS", "1")
     import discopt.solvers.finite_fibers as ff
