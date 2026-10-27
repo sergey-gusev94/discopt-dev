@@ -20,7 +20,8 @@
 
 use crate::bnb::convex_quad_cuts::{detect_convex_quad_forms, separate_round, ConvexQuadForm};
 use crate::bnb::spatial_kernel::{
-    solve_spatial_node_with_cuts, EnvTerm, FixedRow, SpatialKernelSpec, SpatialNodeResult,
+    solve_spatial_node_with_engine, EnvTerm, FixedRow, NodeLpEngine, SpatialKernelSpec,
+    SpatialNodeResult,
 };
 use crate::bnb::spatial_propagate::propagate_spec_fixpoint;
 use crate::lp::basis::Basis;
@@ -321,6 +322,8 @@ pub struct SpatialTreeConfig {
     /// not depend on the start (see `solve_spatial_node_from`). Cost: each queued
     /// node holds one shared parent basis (`n_total` status bytes plus `m` indices).
     pub warm_start_children: bool,
+    /// Use HiGHS to propose node LP solutions; all certificates stay unchanged.
+    pub highs_node_lp: bool,
     /// #1962: separation rounds at the root node. Each round adds the violated
     /// outer-approximation cut of every certified convex quadratic form
     /// ([`crate::bnb::convex_quad_cuts`]) at the node LP's point and re-solves the
@@ -393,6 +396,7 @@ impl Default for SpatialTreeConfig {
             pseudocost_branching: false,
             pseudocost_reliability: 0,
             warm_start_children: false,
+            highs_node_lp: false,
             cut_rounds_root: 0,
             cut_rounds_node: 0,
             max_cuts_per_round: 50,
@@ -493,6 +497,10 @@ pub struct SpatialTreeResult {
     /// to a cold solve inside the simplex is `DualWarmSolves`/`DualColdFallbacks`
     /// under `DISCOPT_PROFILE`.
     pub n_warm_starts: usize,
+    /// Actual HiGHS node LP calls, including separation and probing.
+    pub n_highs_lp_solves: usize,
+    /// HiGHS proposals refused and solved with the ordinary simplex.
+    pub n_highs_fallbacks: usize,
     /// #1935: nodes that had a parent basis but were solved without it because
     /// the node LP's dimensions differ from the parent's.
     pub n_warm_shape_mismatch: usize,
@@ -735,6 +743,7 @@ pub fn solve_spatial_tree_observed(
     mut value_fn: Option<&mut IncumbentValueFn<'_>>,
     mut observer: Option<&mut NodeObserver<'_>>,
 ) -> SpatialTreeResult {
+    let mut lp_engine = NodeLpEngine::new(config.highs_node_lp);
     let mut n_primal_hook_calls = 0usize;
     let mut n_primal_hook_improvements = 0usize;
     let mut n_incumbent_value_calls = 0usize;
@@ -905,6 +914,8 @@ pub fn solve_spatial_tree_observed(
                 n_pseudocost_picks,
                 n_spatial_score_picks,
                 n_warm_starts,
+                n_highs_lp_solves: lp_engine.highs_solves(),
+                n_highs_fallbacks: lp_engine.highs_fallbacks(),
                 n_warm_shape_mismatch,
                 n_node_pivots,
                 node_lp_s,
@@ -952,6 +963,8 @@ pub fn solve_spatial_tree_observed(
                 n_pseudocost_picks,
                 n_spatial_score_picks,
                 n_warm_starts,
+                n_highs_lp_solves: lp_engine.highs_solves(),
+                n_highs_fallbacks: lp_engine.highs_fallbacks(),
                 n_warm_shape_mismatch,
                 n_node_pivots,
                 node_lp_s,
@@ -1002,7 +1015,7 @@ pub fn solve_spatial_tree_observed(
         // still cannot be interrupted. See `node_lp_opts`.
         let node_opts = node_lp_opts(opts, deadline);
         let t_node = Instant::now();
-        let mut node = solve_spatial_node_with_cuts(
+        let mut node = solve_spatial_node_with_engine(
             spec,
             &lo,
             &hi,
@@ -1010,6 +1023,7 @@ pub fn solve_spatial_tree_observed(
             &node_opts,
             parent_basis.as_deref(),
             &inherited_cuts,
+            &mut lp_engine,
         );
         // #1962: the separation loop. Every LP solved here is a relaxation of the
         // node region (each cut holds at every feasible point), so each one's safe
@@ -1033,6 +1047,7 @@ pub fn solve_spatial_tree_observed(
                 &inherited_cuts,
                 &mut n_lp_solves,
                 &mut n_node_pivots,
+                &mut lp_engine,
             );
             node_cuts = cuts;
             n_cut_rounds += rounds_done;
@@ -1048,7 +1063,7 @@ pub fn solve_spatial_tree_observed(
                 n_prop_retries += 1;
                 n_lp_solves += node.n_lp_solves;
                 n_node_pivots += node.n_pivots;
-                let retry = solve_spatial_node_with_cuts(
+                let retry = solve_spatial_node_with_engine(
                     spec,
                     &plo,
                     &phi,
@@ -1056,6 +1071,7 @@ pub fn solve_spatial_tree_observed(
                     &node_opts,
                     parent_basis.as_deref(),
                     &inherited_cuts,
+                    &mut lp_engine,
                 );
                 if verdict_for(retry.status) != NodeVerdict::Undecided {
                     n_prop_retry_decided += 1;
@@ -1249,6 +1265,7 @@ pub fn solve_spatial_tree_observed(
                     &node_opts,
                     (&mut pc_sum, &mut pc_cnt),
                     &node_cuts,
+                    &mut lp_engine,
                 );
             }
             frac_int = pseudocost_pick(spec, x, config.int_tol, &pc_sum, &pc_cnt);
@@ -1357,6 +1374,8 @@ pub fn solve_spatial_tree_observed(
                                     n_pseudocost_picks,
                                     n_spatial_score_picks,
                                     n_warm_starts,
+                                    n_highs_lp_solves: lp_engine.highs_solves(),
+                                    n_highs_fallbacks: lp_engine.highs_fallbacks(),
                                     n_warm_shape_mismatch,
                                     n_node_pivots,
                                     node_lp_s,
@@ -1420,8 +1439,15 @@ pub fn solve_spatial_tree_observed(
                         config.propagation_rounds,
                     );
                 if live {
-                    let probe = solve_spatial_node_with_cuts(
-                        spec, &l2, &h2, false, &node_opts, None, &node_cuts,
+                    let probe = solve_spatial_node_with_engine(
+                        spec,
+                        &l2,
+                        &h2,
+                        false,
+                        &node_opts,
+                        None,
+                        &node_cuts,
+                        &mut lp_engine,
                     );
                     n_lp_solves += probe.n_lp_solves;
                     let px = &probe.x;
@@ -1602,6 +1628,8 @@ pub fn solve_spatial_tree_observed(
                 n_pseudocost_picks,
                 n_spatial_score_picks,
                 n_warm_starts,
+                n_highs_lp_solves: lp_engine.highs_solves(),
+                n_highs_fallbacks: lp_engine.highs_fallbacks(),
                 n_warm_shape_mismatch,
                 n_node_pivots,
                 node_lp_s,
@@ -1635,6 +1663,8 @@ pub fn solve_spatial_tree_observed(
             n_pseudocost_picks,
             n_spatial_score_picks,
             n_warm_starts,
+            n_highs_lp_solves: lp_engine.highs_solves(),
+            n_highs_fallbacks: lp_engine.highs_fallbacks(),
             n_warm_shape_mismatch,
             n_node_pivots,
             node_lp_s,
@@ -1993,6 +2023,7 @@ fn strong_branch_init(
     opts: &SimplexOptions,
     (pc_sum, pc_cnt): (&mut [Vec<f64>; 2], &mut [Vec<usize>; 2]),
     cuts: &[FixedRow],
+    lp_engine: &mut NodeLpEngine,
 ) -> usize {
     let rel = config.pseudocost_reliability;
     let mut cands: Vec<(f64, usize)> = Vec::new();
@@ -2040,7 +2071,9 @@ fn strong_branch_init(
             let gain = if empty {
                 Some(pruned_gain)
             } else {
-                let child = solve_spatial_node_with_cuts(spec, &l2, &h2, false, opts, None, cuts);
+                let child = solve_spatial_node_with_engine(
+                    spec, &l2, &h2, false, opts, None, cuts, lp_engine,
+                );
                 n_lp += child.n_lp_solves;
                 match verdict_for(child.status) {
                     NodeVerdict::EmptyRegion => Some(pruned_gain),
@@ -2082,6 +2115,7 @@ fn separation_loop(
     inherited: &Rc<Vec<FixedRow>>,
     n_lp_solves: &mut usize,
     n_node_pivots: &mut usize,
+    lp_engine: &mut NodeLpEngine,
 ) -> (Rc<Vec<FixedRow>>, usize, usize) {
     use crate::lp::basis::BASIC;
     let mut cuts: Vec<FixedRow> = inherited.as_ref().clone();
@@ -2106,7 +2140,16 @@ fn separation_loop(
         warm.basic_vars.extend(n_total..n_total + k);
         let base_len = cuts.len();
         cuts.extend(new);
-        let next = solve_spatial_node_with_cuts(spec, lo, hi, false, opts, Some(&warm), &cuts);
+        let next = solve_spatial_node_with_engine(
+            spec,
+            lo,
+            hi,
+            false,
+            opts,
+            Some(&warm),
+            &cuts,
+            lp_engine,
+        );
         *n_lp_solves += next.n_lp_solves;
         *n_node_pivots += next.n_pivots;
         match next.status {

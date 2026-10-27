@@ -1229,10 +1229,9 @@ fn farkas_ray_certifies_raw(
     false
 }
 
-/// Bool convenience over [`audit_feasibility`] used by the unit tests (production
-/// code switches on the [`Feasibility`] reason to decide whether to refine).
-#[cfg(test)]
-fn solution_within_tolerance(
+/// The shared final primal audit for an LP proposal from any node engine.
+#[cfg(any(test, feature = "highs"))]
+pub(crate) fn solution_within_tolerance(
     cols: &SparseCols,
     m: usize,
     n: usize,

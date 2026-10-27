@@ -2449,6 +2449,9 @@ def _try_native_spatial_kernel(
         # ``SolverTuning.lp_cold_dual_start``.
         cold_dual_start=bool(_tuning().lp_cold_dual_start),
     )
+    # Read the opt-in engine switch without changing any default solve options.
+    if _native_lp_backend() == "highs":
+        solve_kwargs["native_lp"] = "highs"
     # #1619 D-11: unit-independent branch choice (see the helper; default ON).
     # The kernel's own default is the legacy rule, so ``=0`` passes nothing.
     if _scale_free_branching_enabled():
@@ -2845,6 +2848,9 @@ def _try_native_spatial_kernel(
     # count is 0 with ``=0`` (cold), which tells "never engaged" from "engaged and
     # did not help"; pivots and seconds are the node-LP effort it is meant to cut.
     _native_stats["tree/warm_starts"] = float(int(res.get("n_warm_starts") or 0))
+    if "n_highs_lp_solves" in res and _native_lp_backend() == "highs":
+        _native_stats["tree/highs_lp_solves"] = float(res["n_highs_lp_solves"])
+        _native_stats["tree/highs_fallbacks"] = float(res["n_highs_fallbacks"])
     _native_stats["tree/warm_shape_mismatch"] = float(int(res.get("n_warm_shape_mismatch") or 0))
     _native_stats["tree/node_pivots"] = float(int(res.get("n_node_pivots") or 0))
     _native_stats["tree/node_lp_s"] = float(res.get("node_lp_s") or 0.0)
@@ -11623,6 +11629,19 @@ def _register_spatial_score_terms(tree, relaxer) -> bool:
     pexps = np.asarray([float(p) for _, p in monos], dtype=np.float64)
     tree.set_spatial_score_terms(bil, pcols, pexps)
     return True
+
+
+def _native_lp_backend() -> str:
+    """Select the native spatial node LP proposal engine (default simplex).
+
+    HiGHS supplies candidates only. The existing safe-dual bound evaluation and
+    original-LP primal audit remain authoritative; refused candidates use the
+    existing simplex. This setting does not change pure LP/MILP routing.
+    """
+    value = os.environ.get("DISCOPT_NATIVE_LP", "simplex").strip().lower() or "simplex"
+    if value not in ("simplex", "highs"):
+        raise ValueError(f"DISCOPT_NATIVE_LP must be simplex or highs, got {value!r}")
+    return value
 
 
 def _native_warm_start_mode() -> int:

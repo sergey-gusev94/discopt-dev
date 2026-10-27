@@ -11,12 +11,14 @@ name = "_rust"
 crate-type = ["cdylib"]
 
 [dependencies]
-discopt-core = { path = "../discopt-core" }
+discopt-core = { path = "../discopt-core", default-features = false }
 pyo3.workspace = true
 numpy.workspace = true
 
 [features]
 # Build the extension with the core's rayon-parallel MILP B&B node loop. On by
 # default; build with `--no-default-features` for the serial path.
-default = ["parallel"]
+default = ["parallel", "highs"]
 parallel = ["discopt-core/parallel"]
+
+highs = ["discopt-core/highs"]

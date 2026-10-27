@@ -55,7 +55,7 @@ use std::time::{Duration, Instant};
     pseudocost_reliability=0, warm_start_children=false, warm_flip_boxed=false,
     node_observer=None, cut_rounds_root=0, cut_rounds_node=0, max_cuts_per_round=50,
     int_fix_probe=false, spatial_score=false, spatial_pscost_weight=0.0,
-    spatial_midpull=0.0, undecided_unpropagated_retry=false,
+    spatial_midpull=0.0, undecided_unpropagated_retry=false, native_lp="simplex",
 ))]
 pub fn solve_spatial_tree_py<'py>(
     py: Python<'py>,
@@ -118,7 +118,24 @@ pub fn solve_spatial_tree_py<'py>(
     spatial_pscost_weight: f64,
     spatial_midpull: f64,
     undecided_unpropagated_retry: bool,
+    native_lp: &str,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let highs_node_lp = match native_lp {
+        "simplex" => false,
+        "highs" => {
+            if !cfg!(feature = "highs") {
+                return Err(PyValueError::new_err(
+                    "native HiGHS support was compiled without highs",
+                ));
+            }
+            true
+        }
+        _ => {
+            return Err(PyValueError::new_err(
+                "native_lp must be 'simplex' or 'highs'",
+            ))
+        }
+    };
     let c = c.as_slice()?;
     let integrality = integrality.as_slice()?;
     let global_lo = global_lo.as_slice()?;
@@ -362,6 +379,7 @@ pub fn solve_spatial_tree_py<'py>(
         pseudocost_branching,
         pseudocost_reliability,
         warm_start_children,
+        highs_node_lp,
         cut_rounds_root,
         cut_rounds_node,
         max_cuts_per_round,
@@ -587,6 +605,8 @@ pub fn solve_spatial_tree_py<'py>(
     // #1935 warm-start experiment: whether the parent basis was used, and the
     // node-LP effort it is meant to cut.
     out.set_item("n_warm_starts", res.n_warm_starts)?;
+    out.set_item("n_highs_lp_solves", res.n_highs_lp_solves)?;
+    out.set_item("n_highs_fallbacks", res.n_highs_fallbacks)?;
     out.set_item("n_warm_shape_mismatch", res.n_warm_shape_mismatch)?;
     out.set_item("n_node_pivots", res.n_node_pivots)?;
     out.set_item("node_lp_s", res.node_lp_s)?;

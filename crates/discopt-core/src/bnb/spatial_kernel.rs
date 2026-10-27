@@ -28,6 +28,61 @@ use crate::lp::simplex::{
     dual::solve_lp_warm_csc, primal::solve_lp_cols_scaled, LpStatus, SimplexOptions,
 };
 
+/// Solve-scoped optional LP proposal engine. The default owns no native state.
+pub(crate) struct NodeLpEngine {
+    #[cfg(feature = "highs")]
+    highs: Option<super::highs_node_lp::HighsNodeLp>,
+}
+
+impl NodeLpEngine {
+    pub(crate) fn new(enabled: bool) -> Self {
+        #[cfg(not(feature = "highs"))]
+        assert!(!enabled, "native HiGHS support was not compiled");
+        Self {
+            #[cfg(feature = "highs")]
+            highs: enabled
+                .then(super::highs_node_lp::HighsNodeLp::new)
+                .flatten(),
+        }
+    }
+
+    pub(crate) fn highs_solves(&self) -> usize {
+        #[cfg(feature = "highs")]
+        {
+            self.highs.as_ref().map_or(0, |h| h.solves)
+        }
+        #[cfg(not(feature = "highs"))]
+        0
+    }
+
+    pub(crate) fn highs_fallbacks(&self) -> usize {
+        #[cfg(feature = "highs")]
+        {
+            self.highs.as_ref().map_or(0, |h| h.refusals)
+        }
+        #[cfg(not(feature = "highs"))]
+        0
+    }
+
+    fn propose(
+        &mut self,
+        lp: &AssembledLp,
+        c: &[f64],
+        warm: Option<&crate::lp::basis::Basis>,
+        opts: &SimplexOptions,
+    ) -> Option<crate::lp::simplex::LpSolve> {
+        #[cfg(feature = "highs")]
+        {
+            self.highs.as_mut().and_then(|h| h.solve(lp, c, warm, opts))
+        }
+        #[cfg(not(feature = "highs"))]
+        {
+            let _ = (lp, c, warm, opts);
+            None
+        }
+    }
+}
+
 /// A box-independent linear constraint row `sum(coeffs[k] * x[cols[k]]) <= rhs`
 /// (senses are normalized to `<=` by the Python producer; an `==` row is two `<=`).
 #[derive(Clone, Debug)]
@@ -510,6 +565,30 @@ pub fn solve_spatial_node_with_cuts(
     warm: Option<&crate::lp::basis::Basis>,
     cuts: &[FixedRow],
 ) -> SpatialNodeResult {
+    solve_spatial_node_with_engine(
+        spec,
+        lo,
+        hi,
+        run_obbt,
+        opts,
+        warm,
+        cuts,
+        &mut NodeLpEngine::new(false),
+    )
+}
+
+/// The tree's node solve, reusing its optional HiGHS instance.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_spatial_node_with_engine(
+    spec: &SpatialKernelSpec,
+    lo: &[f64],
+    hi: &[f64],
+    run_obbt: bool,
+    opts: &SimplexOptions,
+    warm: Option<&crate::lp::basis::Basis>,
+    cuts: &[FixedRow],
+    engine: &mut NodeLpEngine,
+) -> SpatialNodeResult {
     let lp = assemble_node_lp_with_cuts(spec, lo, hi, cuts);
     // Objective padded with zeros over the slack columns.
     let mut c = spec.c.clone();
@@ -546,7 +625,10 @@ pub fn solve_spatial_node_with_cuts(
         None => None,
     };
     let t_lp = std::time::Instant::now();
-    let sol = match start {
+    let highs_before = engine.highs_solves();
+    let proposal = engine.propose(&lp, &c, warm, opts);
+    let extra_solve = usize::from(engine.highs_solves() > highs_before && proposal.is_none());
+    let sol = proposal.unwrap_or_else(|| match start {
         Some(basis) => solve_lp_warm_csc(
             lp.sp.clone(),
             lp.m,
@@ -568,9 +650,9 @@ pub fn solve_spatial_node_with_cuts(
             &lp.b,
             opts,
         ),
-    };
+    });
     let lp_s = t_lp.elapsed().as_secs_f64();
-    let mut n_lp_solves = 1usize;
+    let mut n_lp_solves = 1usize + extra_solve;
 
     // Rigorous safe lower bound from the row duals — NEVER the raw simplex objective
     // (which can drift above the true optimum and cause an unsound fathom). `-inf`

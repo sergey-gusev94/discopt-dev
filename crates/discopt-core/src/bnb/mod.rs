@@ -3,6 +3,8 @@
 pub mod branching;
 pub mod convex_kernel;
 pub mod convex_quad_cuts;
+#[cfg(feature = "highs")]
+mod highs_node_lp;
 pub mod in_tree_presolve;
 pub mod mccormick_patch;
 pub mod milp_driver;
