@@ -175,6 +175,8 @@ class _Source:
                     raise _Decline("unsupported exponent")
                 return node.left, node.right
         if kind is SumOverExpression:
+            if len(node.terms) > _MAX_TERMS:
+                raise _Decline("sum storage limit")
             return tuple(node.terms)
         if kind is SumExpression and getattr(node.operand, "_shape", None) == ():
             return (node.operand,)
@@ -216,6 +218,9 @@ class _Source:
                     coefficient = -coefficient
                     factors += (node.operand,)
                 elif kind is SumOverExpression:
+                    self.budget.charge(len(node.terms))
+                    if len(stack) + len(node.terms) > _MAX_TERMS:
+                        raise _Decline("expansion storage limit")
                     if not node.terms:
                         coefficient = Fraction(0)
                     else:
