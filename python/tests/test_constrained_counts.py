@@ -319,6 +319,25 @@ def test_uniform_unconstrained_case_is_owned_by_the_existing_grid_topic():
     )
 
 
+def test_unconstrained_item_potentials_do_not_create_a_distinct_class():
+    model, variables, _, _ = build()
+    model._constraints = model._constraints[:5]
+    model._objective.expression = sum(
+        (3 * i + g) * variables[i, g] for i in range(5) for g in range(3)
+    ) + sum(
+        ((g + 1) * (j - i) + 1) * variables[i, g] * variables[j, g]
+        for g in range(3)
+        for i in range(5)
+        for j in range(i + 1, 5)
+    )
+    assert (
+        solve_constrained_counts(
+            model, started=time.perf_counter(), deadline=time.perf_counter() + 10
+        )
+        is None
+    )
+
+
 def test_disabled_public_solve_does_not_import_feature():
     code = """
 import sys

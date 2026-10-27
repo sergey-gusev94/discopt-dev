@@ -23,7 +23,10 @@ Additional affine rows must depend only on group counts k[g], possibly plus
 item-row potentials. Specifically, a[i,g] = p[i] + q[g] makes the original row
 equal to `offset + sum p[i] + sum q[g] k[g]` on the assignment set. Equality,
 lower and upper quotas are retained exactly. At least one nontrivial extra
-quota or nonuniform item cost is required. Arbitrary item coupling, nonlinear
+quota or nonuniform item cost beyond removable item potentials is required.
+A unary array `c[i,g]=p[i]+q[g]` does not create a new class: `sum p[i]` is
+constant on assignments and `q[g]` is a group-uniform fee.
+Arbitrary item coupling, nonlinear
 side constraints, missing choices, fixed variables, parameters and special
 model semantics decline to the ordinary solver.
 

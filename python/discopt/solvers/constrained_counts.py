@@ -413,7 +413,13 @@ def _recognize(model, source):
                 raise _Unsupported("Monge item costs required")
 
     quotas = []
-    nontrivial = any(costs[i][g] != costs[0][g] for i in range(1, n) for g in range(gcount))
+    # Remove item potentials: p_i+q_g only adds the fixed sum of p_i to
+    # group-uniform fees, so it does not create a new constrained-count class.
+    nontrivial = any(
+        costs[i][g] - costs[i][0] != costs[0][g] - costs[0][0]
+        for i in range(1, n)
+        for g in range(1, gcount)
+    )
     for sense, poly in extras:
         group_weights = [poly.get((items[0][g],), Q(0)) for g in range(gcount)]
         potential = [
