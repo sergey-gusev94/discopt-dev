@@ -114,7 +114,8 @@ nonzero coefficient; negative scaling reverses its inequality. No partial
 constraint recognizer, model-name match, numerical quadratic fit or floating
 event comparison can prove a result.
 
-The final exact objective must be exactly representable as binary64 before
+The final exact objective must be exactly representable as binary64 and inside
+the public result's finite certificate range (`abs(value) < 1e29`) before
 publishing equal primal and dual endpoints. The result has bound provenance
 `exact_search`, zero nodes, and the route
 `concave-cardinality: exact rank-one certificate`. Nonrepresentable objectives

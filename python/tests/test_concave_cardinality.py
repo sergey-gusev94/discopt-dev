@@ -270,6 +270,21 @@ def test_source_evaluation_caps_intermediate_rational_sums(monkeypatch):
     assert solve(model) is None
 
 
+@pytest.mark.parametrize("constant", [2**120, -(2**120), 1e29, -1e29])
+def test_public_sentinel_objective_range_declines(constant):
+    model, x = model_for(a=(1, 1), t=(1, 1), counts=(1, 1))
+    model.minimize(constant + sum(x) - sum(x) ** 2)
+    assert solve(model) is None
+
+
+def test_exact_objective_below_sentinel_keeps_certificate():
+    model, x = model_for(a=(1, 1), t=(1, 1), counts=(1, 1))
+    model.minimize(1e28 + sum(x) - sum(x) ** 2)
+    result = solve(model)
+    assert result is not None and result.objective == result.bound == 1e28
+    assert result.bound_valid and result.gap_certified and result.bound_source == "exact_search"
+
+
 def test_public_route_and_bound_provenance(monkeypatch):
     monkeypatch.setenv("DISCOPT_CONCAVE_CARDINALITY", "1")
     model, _ = model_for()

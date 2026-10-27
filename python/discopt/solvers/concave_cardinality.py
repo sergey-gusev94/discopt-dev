@@ -14,6 +14,7 @@ from itertools import combinations
 
 import numpy as np
 
+from discopt.constants import SENTINEL_THRESHOLD
 from discopt.modeling.core import (
     BinaryOp,
     Constant,
@@ -457,8 +458,8 @@ def solve_concave_cardinality(model, *, started, deadline):
         if rank.sign * exact != optimum:
             raise RuntimeError("source objective witness failed")
         value = float(exact)
-        if not math.isfinite(value) or Fraction(value) != exact:
-            raise _Decline("nonrepresentable exact optimum")
+        if not math.isfinite(value) or abs(value) >= SENTINEL_THRESHOLD or Fraction(value) != exact:
+            raise _Decline("objective outside publication range or representation")
         source.tick()
         elapsed = time.perf_counter() - started
         return SolveResult(
