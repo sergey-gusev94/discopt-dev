@@ -12,7 +12,8 @@ enclosures. The resulting MILP objective is a lower approximation, so a bound
 from the existing HiGHS MILP route remains a bound for the original objective.
 It has the same floating point bound authority as that route.
 Before the MILP solve, one exact power of two normalizes the objective costs;
-the objective constant is omitted and restored when transporting the bound.
+the source constant and each table's common cost are omitted and restored when
+transporting the bound. Shifted table coefficients also round down.
 Costs whose nonzero magnitude ratio exceeds one million cause refusal. This
 prevents a tiny objective from disappearing under native dual tolerances.
 

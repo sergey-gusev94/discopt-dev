@@ -178,7 +178,7 @@ def test_selector_names_do_not_collide():
     m = dm.Model()
     x = m.integer("_log_image_0_0", lb=0, ub=8)
     m.minimize(x - 3 * dm.log(x - 1.5))
-    lifted, _ = _lift(_plan(m))
+    lifted, _, _ = _lift(_plan(m))
     assert len({v.name for v in lifted._variables}) == len(lifted._variables)
 
 
@@ -230,9 +230,12 @@ def test_objective_scale_and_constant_are_removed_from_published_bound(monkeypat
     m, x = source()
     m.minimize(x + 100 - 3 * dm.log(x - 1.5))
     plan = _plan(m)
-    _, scale = _lift(plan)
+    _, scale, offset = _lift(plan)
     fake = SolveResult(
-        status="node_limit", bound=float(scale * Q(1)), bound_valid=True, bound_source="bnb_tree"
+        status="node_limit",
+        bound=float(scale * (Q(101) - offset)),
+        bound_valid=True,
+        bound_source="bnb_tree",
     )
     monkeypatch.setattr(solver, "_solve_milp_highs", lambda *a, **kw: fake)
     answer = try_solve(

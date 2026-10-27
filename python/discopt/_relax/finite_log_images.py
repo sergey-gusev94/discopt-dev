@@ -297,7 +297,7 @@ def _plan(model: Model, *, deadline=None) -> _Plan:
     return _Plan(variables, tuple(bounds), tuple(rows), linear, tuple(tables))
 
 
-def _lift(plan: _Plan) -> tuple[Model, Q]:
+def _lift(plan: _Plan) -> tuple[Model, Q, Q]:
     m = Model("finite-log-image")
     x = [m.integer(v.name, lb=lo, ub=hi) for v, (lo, hi) in zip(plan.variables, plan.bounds)]
 
@@ -318,11 +318,18 @@ def _lift(plan: _Plan) -> tuple[Model, Q]:
             else expression == 0
         )
     # Native MILP dual tolerances are absolute. Preserve tiny source costs by
-    # normalizing every objective coefficient by one exact power of two, and
-    # omit the irrelevant objective constant. Refuse a wide coefficient range
+    # normalizing every objective coefficient by one exact power of two. Each
+    # table's common cost is constant because its selectors sum to one; remove
+    # it and round the differences down. Refuse a wide coefficient range
     # rather than let normalization erase a meaningful small cost.
+    references = [min(Q(cost) for _, _, cost in table.values) for table in plan.tables]
+    offset = plan.linear[-1] + sum(references)
+    shifted = [
+        tuple(_floor_float(Q(cost) - reference) for _, _, cost in table.values)
+        for table, reference in zip(plan.tables, references)
+    ]
     costs = [abs(q) for q in plan.linear[:-1] if q]
-    costs.extend(abs(Q(cost)) for table in plan.tables for _, _, cost in table.values if cost)
+    costs.extend(Q(cost) for group in shifted for cost in group if cost)
     scale = Q(1)
     if costs:
         largest = max(costs)
@@ -334,7 +341,7 @@ def _lift(plan: _Plan) -> tuple[Model, Q]:
     for q, v in zip(plan.linear[:-1], x):
         if q:
             objective = objective + _native(q * scale) * v
-    for j, table in enumerate(plan.tables):
+    for j, (table, group_costs) in enumerate(zip(plan.tables, shifted)):
         names = []
         for i in range(len(table.values)):
             name = f"_log_image_{j}_{i}"
@@ -347,11 +354,9 @@ def _lift(plan: _Plan) -> tuple[Model, Q]:
             sum(a * v for a, v in zip(table.link, x))
             == sum(index * v for (index, _, _), v in zip(table.values, y))
         )
-        objective = objective + sum(
-            _native(Q(cost) * scale) * v for (_, _, cost), v in zip(table.values, y)
-        )
+        objective = objective + sum(_native(Q(cost) * scale) * v for cost, v in zip(group_costs, y))
     m.minimize(objective)
-    return m, scale
+    return m, scale, offset
 
 
 def _candidate(plan: _Plan, values) -> tuple[dict, Q, Q]:
@@ -392,7 +397,7 @@ def try_solve(model, *, time_limit, max_nodes, gap_tolerance, abs_gap_tolerance,
         return None
     try:
         plan = _plan(model, deadline=deadline)
-        lifted, scale = _lift(plan)
+        lifted, scale, offset = _lift(plan)
     except (_Refusal, OverflowError, RecursionError):
         return None
     remaining = float(time_limit) - (time.perf_counter() - t_start)
@@ -423,7 +428,7 @@ def try_solve(model, *, time_limit, max_nodes, gap_tolerance, abs_gap_tolerance,
         if not answer.bound_valid or value is None or not math.isfinite(value):
             return None
         try:
-            return _floor_float(Q(value) / scale + plan.linear[-1])
+            return _floor_float(Q(value) / scale + offset)
         except _Refusal:
             return None
 
