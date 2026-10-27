@@ -27,7 +27,8 @@ The parser visits the expression DAG before doing algebra, validates both
 operands, and accumulates additive edge weights by processing parents before their additive children.
 This handles shared additive subgraphs and expanded quadratic sums without
 retaining a polynomial for every sum prefix. A common denominator converts
-the captured objective into an exact integer recurrence.
+the captured objective into an exact integer recurrence. Operand fanouts are
+charged before copying or scheduling edges, including repeated references.
 
 Two vertices have the same interaction type when their edge weights to all
 other vertices agree, excluding their mutual pair. This relation is

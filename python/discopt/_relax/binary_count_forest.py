@@ -63,6 +63,13 @@ class _Work:
             if max(value.numerator.bit_length(), value.denominator.bit_length()) > 4096:
                 raise _Decline
 
+    def charge_fanout(self, count):
+        """Admit all operand edges before copying or scheduling them."""
+        self.check()
+        if count > self.limit - self.operations:
+            raise _Decline
+        self.operations += count
+
 
 def _scalar(value):
     if getattr(value, "shape", ()) != ():
@@ -122,6 +129,9 @@ def _polynomial(expression, variables, work):
                 raise _Decline
             operands = (node.operand,)
         elif kind is SumOverExpression:
+            if not isinstance(node.terms, (list, tuple)):
+                raise _Decline
+            work.charge_fanout(len(node.terms))
             operands = tuple(node.terms)
         elif kind in (Variable, Constant):
             operands = ()
@@ -132,6 +142,8 @@ def _polynomial(expression, variables, work):
         if kind is Constant:
             work.check(_scalar(node.value))
         nodes[identity] = (node, operands)
+        if kind is not SumOverExpression:
+            work.charge_fanout(len(operands))
         stack.append((node, True))
         stack.extend((operand, False) for operand in reversed(operands))
 
@@ -176,6 +188,7 @@ def _polynomial(expression, variables, work):
                 and node.op in ("+", "-")
             )
             if additive:
+                work.charge_fanout(len(children[key]))
                 pending.extend((child, False) for child in reversed(children[key]))
         weights = {identity: Fraction(1)}
         result = {}
