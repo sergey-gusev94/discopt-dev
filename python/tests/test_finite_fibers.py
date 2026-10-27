@@ -129,13 +129,22 @@ def test_encoded_bits_used_by_another_row_are_not_discarded():
     # A hidden coupling invalidates independent image domains.
     m.subject_to(m._variables[1] + m._variables[5] <= 0)
     r = proof(m)
-    assert r is not None and r[3] == "rational-fibers"
-    assert r[2][1] == r[2][5] == 0
-    expected = min(
-        (F(0.31) - F(a * b, c * d)) ** 2
-        for a, b, c, d in product(range(2, 7, 2), range(2, 7, 2), range(2, 7), range(2, 7))
-    )
-    assert r[1] == expected
+    assert r is None  # the original twelve-bit core exceeds the eight-core cap
+
+
+def test_small_coupled_encodings_use_original_exact_fibers():
+    m = dm.Model()
+    ys, bits = [], []
+    for group in range(2):
+        y = m.continuous(f"y{group}", lb=0, ub=3)
+        bs = [m.binary(f"b{group}_{k}") for k in range(2)]
+        m.subject_to(y == bs[0] + 2 * bs[1])
+        ys.append(y)
+        bits.append(bs)
+    m.subject_to(bits[0][0] + bits[1][0] <= 0)
+    m.minimize((ys[0] - 1) ** 2 + (ys[1] - 1) ** 2)
+    r = proof(m)
+    assert r is not None and r[3] == "rational-fibers" and r[1] == 2
 
 
 def test_unique_rational_triangular_lift_matches_original_grid():
@@ -178,6 +187,44 @@ def test_zero_multiplier_preserves_domains_and_unsupported_nodes(hidden):
         m.minimize(x * x + 0 / x)
         r = proof(m)
         assert r is not None and r[1] == 1 and abs(r[2][0]) == 1
+
+
+def test_private_integer_copy_does_not_erase_child_denominator_holes(monkeypatch):
+    monkeypatch.setenv("DISCOPT_FINITE_FIBERS", "1")
+    m = dm.Model()
+    y = m.continuous("y", lb=-3, ub=3)
+    z = m.integer("z", lb=-3, ub=3)
+    m.subject_to(y == z)
+    m.minimize(y * y + 0 / z)
+    r = proof(m)
+    assert r is not None and r[1] == 1 and abs(r[2][0]) == 1
+    result = m.solve(time_limit=30, threads=1)
+    assert result.status == "optimal" and result.objective == result.bound == 1
+
+
+def test_binary_encoding_does_not_erase_hidden_bit_denominator():
+    m = dm.Model()
+    y = m.continuous("y", lb=0, ub=7)
+    bits = [m.binary(f"b{k}") for k in range(3)]
+    m.subject_to(y == sum(2**k * b for k, b in enumerate(bits)))
+    m.minimize(y * y + 0 / bits[0])
+    r = proof(m)
+    assert r is not None and r[1] == 1 and r[2][1] == 1
+
+
+def test_two_private_copies_of_one_image_retain_both_domains(monkeypatch):
+    monkeypatch.setenv("DISCOPT_FINITE_FIBERS", "1")
+    m = dm.Model()
+    y = m.continuous("y", lb=0, ub=10)
+    z = m.integer("z", lb=0, ub=3)
+    w = m.integer("w", lb=0, ub=10)
+    m.subject_to(y == z)
+    m.subject_to(y == w)
+    m.minimize((y - 5) ** 2)
+    r = proof(m)
+    assert r is not None and r[1] == 4 and r[2] == (F(3), F(3), F(3))
+    result = m.solve(time_limit=30, threads=1)
+    assert result.status == "optimal" and result.objective == result.bound == 4
 
 
 def test_expired_and_work_limited_searches_publish_nothing():
