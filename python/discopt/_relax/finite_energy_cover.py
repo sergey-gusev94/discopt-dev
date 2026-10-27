@@ -169,6 +169,19 @@ class _Source:
                 for lower, upper in zip(np.ravel(variable.lb), np.ravel(variable.ub))
             )
             self.types.extend([variable.var_type] * variable.size)
+        # Every route needs integer independent coordinates. Refuse impossible
+        # type/domain layouts before walking any expression DAG, while keeping
+        # exactly fixed continuous coordinates and one free objective carrier.
+        continuous = [
+            i
+            for i, (kind, (lower, upper)) in enumerate(zip(self.types, self.bounds))
+            if kind not in (VarType.INTEGER, VarType.BINARY)
+            and not (lower == upper and math.isfinite(lower))
+        ]
+        if len(continuous) > 1 or (
+            continuous and self.bounds[continuous[0]] != (-math.inf, math.inf)
+        ):
+            raise _Decline
         self.obj = self.polynomial(self.objective.expression)
         self.rows = []
         for row in self.constraints:
@@ -354,11 +367,7 @@ def _prepare(source: _Source, work: _Work) -> _Model:
     rows = [(_substitute_fixed(poly, fixed, work), sense) for poly, sense in source.rows]
     carrier = None
     if continuous:
-        if len(continuous) != 1:
-            raise _Decline
         column = continuous[0]
-        if source.bounds[column] != (-math.inf, math.inf):
-            raise _Decline
         if not objective.get((column,)) or any(
             column in monomial and monomial != (column,) for monomial in objective
         ):

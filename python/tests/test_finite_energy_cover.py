@@ -199,6 +199,38 @@ def test_final_source_capture_detects_in_place_semantic_changes(mutation):
     assert not source.unchanged(model)
 
 
+@pytest.mark.parametrize("free_count", [0, 2])
+def test_ineligible_continuous_layout_refuses_before_expression_capture(monkeypatch, free_count):
+    import discopt._relax.finite_energy_cover as cover
+
+    def forbidden(*args):
+        raise AssertionError("out-of-scope type layout walked expression source")
+
+    monkeypatch.setattr(cover._Source, "polynomial", forbidden)
+    model = dm.Model()
+    x = model.continuous(
+        "x",
+        shape=2 if free_count else (),
+        lb=-np.inf if free_count else 0,
+        ub=np.inf if free_count else 1,
+    )
+    model.minimize(x[0] if free_count else x)
+    assert _proof(model) is None
+
+
+def test_fixed_continuous_coordinate_and_one_free_carrier_remain_eligible():
+    model = dm.Model()
+    x = model.integer("x", lb=-1, ub=1)
+    fixed = model.continuous("fixed", lb=0.5, ub=0.5)
+    tau = model.continuous("tau", lb=-np.inf, ub=np.inf)
+    model.subject_to(x**2 - 0.5 * x <= 0)
+    model.subject_to(tau >= x**2)
+    model.minimize(tau + fixed + x)
+    proof = _proof(model)
+    assert proof is not None and proof.objective == 0.5
+    assert np.array_equal(proof.point, [0, 0.5, 0])
+
+
 def test_stronger_four_cycle_amplitude_threshold():
     model, _ = _table(budget=15)
     proof = _proof(model)
