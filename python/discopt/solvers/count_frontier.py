@@ -113,13 +113,24 @@ class _Source:
             layout = self.layouts.get(id(node.base))
             if layout is None or (node.base.size, node.base.shape) != layout:
                 raise _Decline("undeclared variable base")
-            try:
-                element = np.arange(layout[0]).reshape(layout[1])[node.index]
-            except (IndexError, TypeError, ValueError):
-                raise _Decline("index") from None
-            if np.ndim(element) != 0:
-                raise _Decline("scalar index required")
-            key = id(node.base), int(element)
+            shape = layout[1]
+            coordinates = node.index if type(node.index) is tuple else (node.index,)
+            if len(coordinates) != len(shape):
+                raise _Decline("full scalar index required")
+            element = 0
+            for coordinate, extent in zip(coordinates, shape):
+                # NumPy advanced indices can allocate an enormous result even
+                # for a tiny declared base. Accept only scalar integer syntax,
+                # before any indexing; bool has different NumPy semantics.
+                if type(coordinate) is not int and not isinstance(coordinate, np.integer):
+                    raise _Decline("scalar integer index required")
+                coordinate = int(coordinate)
+                if coordinate < 0:
+                    coordinate += extent
+                if not 0 <= coordinate < extent:
+                    raise _Decline("index outside declared shape")
+                element = element * extent + coordinate
+            key = id(node.base), element
         else:
             raise _Decline("scalar variable required")
         if key not in self.columns:

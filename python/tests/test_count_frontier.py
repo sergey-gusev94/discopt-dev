@@ -264,6 +264,53 @@ def test_undeclared_huge_base_is_refused_before_any_large_allocation(monkeypatch
     assert try_solve_count_frontier(m) is None
 
 
+@pytest.mark.parametrize(
+    "index",
+    [
+        range(10**9),
+        np.broadcast_to(np.array(0), (10**9,)),
+        True,
+        np.bool_(True),
+        slice(None),
+        np.array(0),
+        [0],
+        (0, 1),
+    ],
+)
+def test_advanced_index_syntax_is_refused_before_numpy_indexing(monkeypatch, index):
+    import discopt.solvers.count_frontier as feature
+    from discopt.modeling.core import IndexExpression
+
+    def allocation_would_be_wrong(*args, **kwargs):
+        pytest.fail("source recognition allocated an index array")
+
+    monkeypatch.setattr(feature.np, "arange", allocation_would_be_wrong)
+    m = path(4)
+    m.minimize(IndexExpression(m._variables[0], index, shape_hint=()))
+    assert try_solve_count_frontier(m) is None
+
+
+def test_full_integer_tuple_and_negative_coordinate_keep_c_order_semantics():
+    m = dm.Model()
+    x = m.binary("x", shape=(2, 3))
+    m.subject_to(dm.sum(x) == 2)
+    m.minimize(-3 * x[1, 2] * x[-1, np.int64(-2)])
+    r = try_solve_count_frontier(m)
+    assert r is not None and r.objective == -3
+    assert r.x["x"][1, 2] == r.x["x"][1, 1] == 1
+
+
+@pytest.mark.parametrize("index", [(2, 0), (0, -4), (True, 0), (0,), (0, 1, 2)])
+def test_invalid_multidimensional_scalar_indices_decline(index):
+    from discopt.modeling.core import IndexExpression
+
+    m = dm.Model()
+    x = m.binary("x", shape=(2, 3))
+    m.subject_to(dm.sum(x) == 2)
+    m.minimize(IndexExpression(x, index, shape_hint=()))
+    assert try_solve_count_frontier(m) is None
+
+
 def test_disabled_switch_does_not_import_the_feature(monkeypatch):
     monkeypatch.delenv("DISCOPT_COUNT_FRONTIER", raising=False)
     monkeypatch.setitem(sys.modules, "discopt.solvers.count_frontier", None)
