@@ -146,8 +146,8 @@ def _polynomial(root, columns: dict, budget: _Budget) -> dict:
         elif type(node) is UnaryOp and node.op == "neg":
             children = (node.operand,)
         elif type(node) is SumOverExpression:
+            budget.spend(len(node.terms))
             children = tuple(node.terms)
-            budget.spend(len(children))
         else:
             raise _Decline
         if not ready:
@@ -221,7 +221,7 @@ def _integer_minimum(a: Fraction, b: Fraction, lower, upper) -> Fraction:
 def _lower_bound(polynomial: dict, domains: list, sign: int = 1) -> Fraction:
     diagonal = {}
     linear = {}
-    constant = sign * polynomial.get((), Fraction(0))
+    constant = _checked(sign * polynomial.get((), Fraction(0)))
     for monomial, raw in polynomial.items():
         coefficient = sign * raw
         if len(monomial) == 1:
@@ -229,11 +229,11 @@ def _lower_bound(polynomial: dict, domains: list, sign: int = 1) -> Fraction:
         elif len(monomial) == 2:
             i, j = monomial
             if i == j:
-                diagonal[i] = diagonal.get(i, Fraction(0)) + coefficient
+                diagonal[i] = _checked(diagonal.get(i, Fraction(0)) + coefficient)
             else:
-                weight = abs(coefficient) / 2
-                diagonal[i] = diagonal.get(i, Fraction(0)) - weight
-                diagonal[j] = diagonal.get(j, Fraction(0)) - weight
+                weight = _checked(abs(coefficient) / 2)
+                diagonal[i] = _checked(diagonal.get(i, Fraction(0)) - weight)
+                diagonal[j] = _checked(diagonal.get(j, Fraction(0)) - weight)
     for i in diagonal.keys() | linear.keys():
         kind, lo, hi = domains[i]
         if kind not in (VarType.INTEGER, VarType.BINARY):
