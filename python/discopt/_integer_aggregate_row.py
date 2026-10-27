@@ -295,15 +295,21 @@ def _expression(cut):
     return expression
 
 
-def solve_with_rows(fn, args, kwargs, *, started=None, account_wall_time=False):
+def solve_with_rows(fn, args, kwargs, *, started=None):
     """Apply implied rows inside solve_model's existing model ownership scope."""
-    bound = inspect.signature(fn).bind(*args, **kwargs)
+    signature = inspect.signature(fn)
+    bound = signature.bind(*args, **kwargs)
+    request = dict(bound.arguments)
+    for name, parameter in signature.parameters.items():
+        if parameter.kind is inspect.Parameter.VAR_KEYWORD:
+            request.update(bound.arguments.get(name, {}))
     model = bound.arguments.get("model", bound.arguments.get("self"))
     active = _ACTIVE.get()
     if (
         id(model) in active
-        or bound.arguments.get("sensitivity", False)
-        or bound.arguments.get("warm_start") is not None
+        or request.get("sensitivity", False)
+        or request.get("warm_start") is not None
+        or request.get("presolve", True) is False
     ):
         return fn(*args, **kwargs)
     limit = bound.arguments.get("time_limit", 3600.0)
@@ -332,9 +338,12 @@ def solve_with_rows(fn, args, kwargs, *, started=None, account_wall_time=False):
         result = fn(*bound.args, **bound.kwargs)
     finally:
         _ACTIVE.reset(token)
-    if account_wall_time:
+    if result.wall_time:
         result.wall_time += elapsed
         result.python_time += elapsed
+    else:
+        result.wall_time = time.perf_counter() - started
+        result.python_time = max(0.0, result.wall_time - result.rust_time)
     result.solver_stats = {**(result.solver_stats or {}), **stats}
     if applied:
         # Added rows have no original-row diagnostic attribution. Native global

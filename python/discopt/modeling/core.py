@@ -6185,9 +6185,7 @@ def _with_integer_aggregate_rows(fn):
         started = _time.perf_counter()
         from discopt._integer_aggregate_row import solve_with_rows
 
-        return solve_with_rows(
-            fn, args, kwargs, started=started, account_wall_time=fn.__name__ == "solve"
-        )
+        return solve_with_rows(fn, args, kwargs, started=started)
 
     return wrapper
 

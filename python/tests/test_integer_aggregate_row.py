@@ -284,3 +284,58 @@ def test_unmapped_dual_requests_keep_ordinary_solve(options):
 
     result = solve_with_rows(solve, (model,), options)
     assert not (result.solver_stats or {}).get("integer_aggregate_row/cuts")
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_presolve_false_skips_recognition_on_both_entrypoints(monkeypatch, direct):
+    import discopt._integer_aggregate_row as feature
+    from discopt.solver import solve_model
+
+    model = Model("no-row-presolve")
+    x = model.binary("x", shape=2)
+    model.subject_to((x[0] + x[1]) ** 2 <= 1)
+    model.minimize(-x[0] - x[1])
+    original = tuple(model._constraints)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("presolve=False must not inspect source rows")
+
+    monkeypatch.setattr(feature, "derive_rows", forbidden)
+    monkeypatch.setenv("DISCOPT_INTEGER_AGGREGATE_ROW", "1")
+    monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS", "0")
+    function = solve_model if direct else lambda model, **kwargs: model.solve(**kwargs)
+    result = function(model, presolve=False, time_limit=100, deterministic=True, max_nodes=100)
+    assert result.status == "optimal"
+    assert result.objective == pytest.approx(-1.0, abs=1e-6)
+    assert not (result.solver_stats or {}).get("integer_aggregate_row/cuts")
+    assert tuple(model._constraints) == original
+
+
+@pytest.mark.parametrize("method_entry", [False, True])
+def test_preprocessing_time_is_charged_once_on_each_entry(monkeypatch, method_entry):
+    import discopt._integer_aggregate_row as feature
+    from discopt.modeling.core import _with_integer_aggregate_rows
+
+    model, _, _ = integer_model()
+    monkeypatch.setenv("DISCOPT_INTEGER_AGGREGATE_ROW", "1")
+    clock = iter((10.0, 12.0, 12.0))
+    monkeypatch.setattr(feature.time, "perf_counter", lambda: next(clock))
+    monkeypatch.setattr(feature, "derive_rows", lambda *args, **kwargs: ([], {}))
+
+    def solve_model(model, time_limit=100):
+        assert time_limit == 98.0
+        return SolveResult(status="feasible", wall_time=5.0, python_time=3.0, rust_time=2.0)
+
+    if method_entry:
+
+        def solve(self, time_limit=100):
+            # The inner direct entry shares this model, so it must not charge
+            # another preprocessing interval or inspect the model again.
+            return _with_integer_aggregate_rows(solve_model)(self, time_limit=time_limit)
+
+        result = _with_integer_aggregate_rows(solve)(model, time_limit=100)
+    else:
+        result = _with_integer_aggregate_rows(solve_model)(model, time_limit=100)
+    assert result.wall_time == 7.0
+    assert result.python_time == 5.0
+    assert result.rust_time == 2.0
