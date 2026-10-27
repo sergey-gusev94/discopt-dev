@@ -14701,10 +14701,14 @@ def solve_model(
         ):
             from discopt.solvers.constrained_counts import solve_constrained_counts
 
+            _count_deadline = _role2_deadline(time.perf_counter() + 1.0)
             _count_proof = solve_constrained_counts(
                 model,
                 started=_solve_t0,
-                deadline=min(_solve_t0+float(time_limit), time.perf_counter()+1.0),
+                deadline=min(
+                    _solve_t0 + float(time_limit),
+                    _count_deadline if _count_deadline is not None else math.inf,
+                ),
             )
             if _count_proof is not None:
                 return _count_proof

@@ -10,8 +10,10 @@ import time
 from fractions import Fraction
 
 import discopt.modeling as dm
+import discopt.solver as solver_module
 import pytest
-from discopt.modeling.core import BinaryOp, Constant
+from discopt import SolverTuning
+from discopt.modeling.core import BinaryOp, Constant, SumOverExpression
 from discopt.solvers import constrained_counts
 from discopt.solvers.constrained_counts import _Source, _Unsupported, solve_constrained_counts
 
@@ -181,6 +183,75 @@ def test_shared_dag_is_read_once_and_expired_allowance_declines():
     assert source.work < 1000
     with pytest.raises(_Unsupported):
         _Source([x], time.perf_counter() - 1).polynomial(expression)
+
+
+@pytest.mark.parametrize("phase", ["reading", "publication"])
+def test_wide_source_is_refused_before_signature_or_stack_expansion(monkeypatch, phase):
+    class Unvisitable(list):
+        def __iter__(self):
+            raise AssertionError("wide source children were traversed")
+
+    if phase == "reading":
+        model = dm.Model()
+        x = model.binary("x")
+        expression = SumOverExpression(Unvisitable([x] * 4097))
+        expression.shape = ()
+        with pytest.raises(_Unsupported, match="source fanout allowance"):
+            _Source([x], time.perf_counter() + 1).polynomial(expression)
+    else:
+        model, _, _, _ = build()
+        root = SumOverExpression([model._objective.expression])
+        root.shape = ()
+        model._objective.expression = root
+        search = constrained_counts._best_counts
+
+        def mutate(*args):
+            answer = search(*args)
+            root.terms = Unvisitable([model._variables[0]] * 4097)
+            return answer
+
+        monkeypatch.setattr(constrained_counts, "_best_counts", mutate)
+        assert (
+            solve_constrained_counts(
+                model, started=time.perf_counter(), deadline=time.perf_counter() + 10
+            )
+            is None
+        )
+
+
+@pytest.mark.parametrize("maximize", [False, True])
+def test_exact_optimum_in_the_public_bound_sentinel_range_is_declined(maximize):
+    model, _, _, _ = build(maximize=maximize)
+    model._objective.expression *= 2**66
+    assert (
+        solve_constrained_counts(
+            model, started=time.perf_counter(), deadline=time.perf_counter() + 10
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_public_deadline_respects_the_deterministic_outer_budget(monkeypatch, deterministic):
+    monkeypatch.setenv("DISCOPT_CONSTRAINED_COUNTS", "1")
+    call = constrained_counts.solve_constrained_counts
+    observed = []
+
+    def record(model, *, started, deadline):
+        observed.append((deadline, started, solver_module._role1_deadline(), time.perf_counter()))
+        return call(model, started=started, deadline=deadline)
+
+    monkeypatch.setattr(constrained_counts, "solve_constrained_counts", record)
+    model, _, _, _ = build()
+    result = model.solve(time_limit=600, tuning=SolverTuning(deterministic=deterministic))
+    assert result.algorithm_route.startswith("constrained-counts:")
+    assert len(observed) == 1
+    deadline, started, role1, now = observed[0]
+    if deterministic:
+        assert role1 is not None
+        assert deadline == min(started + 600, role1)
+    else:
+        assert deadline <= now + 1
 
 
 @pytest.mark.parametrize("damage", ["row", "objective", "domain", "semantics"])

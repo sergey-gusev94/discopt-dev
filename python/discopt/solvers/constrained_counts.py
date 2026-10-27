@@ -27,6 +27,7 @@ from discopt.modeling.core import (
     Variable,
     VarType,
 )
+from discopt.solvers._gap import BOUND_INF
 
 _ADDITIONAL_SEMANTICS = (
     "_parameters",
@@ -41,6 +42,7 @@ _ADDITIONAL_SEMANTICS = (
     "_piecewise_domains",
     "_ro_sign_preconditions",
 )
+_MAX_SUM_FANOUT = 4096
 
 
 class _Unsupported(Exception):
@@ -61,7 +63,9 @@ class _Source:
     @staticmethod
     def signature(node):
         kind = type(node)
-        shape = node.shape
+        if kind is SumOverExpression and len(node.terms) > _MAX_SUM_FANOUT:
+            raise _Unsupported("source fanout allowance")
+        shape = getattr(node, "shape", None)
         if kind is Constant:
             return kind, shape, float(node.value)
         if kind is Variable:
@@ -141,6 +145,8 @@ class _Source:
                         children = node.terms
                     else:
                         raise _Unsupported("polynomial syntax required")
+                    if len(children) > _MAX_SUM_FANOUT:
+                        raise _Unsupported("source fanout allowance")
                     active.add(key)
                     self.nodes[key] = (node, self.signature(node))
                     stack.append((node, True))
@@ -508,7 +514,7 @@ def solve_constrained_counts(model, *, started, deadline):
             raise ArithmeticError("constrained count lower bound is not attained")
         exact = evaluate(original)
         floating = float(exact)
-        if not math.isfinite(floating) or Q(floating) != exact:
+        if not math.isfinite(floating) or abs(floating) >= BOUND_INF or Q(floating) != exact:
             raise _Unsupported("nonrepresentable exact objective")
         source.unchanged()
         if (

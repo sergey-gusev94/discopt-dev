@@ -86,14 +86,19 @@ deliberate admission limits, not missing objective terms silently ignored.
 
 The current limits are 192 scalar binary variables, 3..32 items, 2..6 groups,
 96 ordinary rows, degree at most two, 512-bit coefficients, bounded polynomial
-storage/work and one second of the whole-solve allowance. Coupled search admits
+storage/work and one second of the whole-solve allowance. In deterministic mode
+the existing role-2 budget policy uses the whole remaining solve allowance
+instead of that short slice; the same fixed work/storage limits still apply.
+Literal sum fanout is checked before allocating a traversal/signature expansion.
+Coupled search admits
 at most 20,000 complete candidates, with every intermediate step also charged.
 An exhausted allowance declines without changing the model. An empty count
 set also currently declines instead of adding a new infeasibility publisher.
 
 Before returning, the original point satisfies every exact original row, the
 original objective equals the proved block minimum and the final objective is
-exactly representable in binary64. Otherwise it declines. A completed result
+exactly representable in binary64 and outside the shared public bound-sentinel
+range (`abs(objective) < _gap.BOUND_INF`). Otherwise it declines. A completed result
 uses `bound_source='exact_search'`, matching primal/dual values and zero nodes.
 The original solver wrapper still performs its usual result validation. Source
 recognition and publication are synchronous, with no model mutation/callbacks.
