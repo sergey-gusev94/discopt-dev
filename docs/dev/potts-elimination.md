@@ -1,0 +1,138 @@
+# Exact bounded categorical elimination
+
+`DISCOPT_POTTS_ELIMINATION=1` enables an optional root solve before ordinary
+search. The default is off. It reads the original model and returns an exact
+optimum only after a complete finite calculation and original-source checks.
+Refusal leaves the ordinary route unchanged, with the attempted work charged
+to the whole solve clock.
+
+The route applies to the ordinary backend with presolve enabled. Explicit
+backends, `nlp_bb=True`, an explicitly selected nondefault NLP backend, and
+feasibility, node, cut or other keyword callbacks retain their ordinary route.
+
+## Model contract
+
+Every original column must be an integer or binary variable with the full
+declared domain `{0,1}`. The original rows must be a disjoint covering set of
+equal-size exactly-one equations. Multiplying an equation by any nonzero exact
+rational coefficient does not change its meaning. No other row, builder-only
+row, logical constraint, complementarity or unresolved GDP object is accepted.
+
+The objective must reduce exactly to a quadratic polynomial on these Boolean
+columns. The parser accepts constants, variables, scalar indexing, addition,
+subtraction, multiplication, division by a nonzero constant, powers zero, one
+and two, full sums, and explicit sums of scalar terms. Both operands are checked
+before simplification: unsupported expressions retain their domain even under
+a zero multiplier or zero exponent. The parser memoizes expression nodes.
+
+Each source binary64 constant is interpreted as its exact rational value.
+Boolean idempotence replaces repeated occurrences in a monomial, and products
+of distinct members of one exactly-one group vanish. Neither operation changes
+the objective on the entire feasible set.
+
+Write group labels as `y_g in {0,...,q-1}`. A cross-group quadratic block has
+matrix `M(a,b)`. It is admitted when
+
+```
+R(a,b) = M(a,b) - M(a,0) - M(0,b) + M(0,0)
+       = w * ([a=b] - [a=0] - [b=0] + 1),
+w = R(1,1) / 2.
+```
+
+Then the exact identity
+
+```
+M(a,b) = (M(a,0) - w*[a=0]) + (M(0,b) - w*[b=0])
+         - M(0,0) + w + w*[a=b]
+```
+
+puts row and column terms into unary costs, a constant into the offset, and
+leaves one signed Potts edge. The residual test is necessary and sufficient for
+this identity. Every binary-label matrix passes; larger label sets require the
+explicit residual equalities. Label order is the original flat column order;
+no guessed relabeling is used. Both objective senses are supported by first
+negating a maximization objective.
+
+The resulting exact problem is
+
+```
+min C + sum_g U_g(y_g) + sum_(g,h) w_gh * [y_g=y_h].
+```
+
+All coefficients are scaled by one exact common denominator, so the elimination
+loop uses integer costs.
+
+## Elimination and attainment
+
+At a step, collect all factors containing a chosen group `v`. For each assignment
+`b` to their other groups, replace those factors by
+
+```
+T(b) = min_a sum_(f containing v) f(a,b).
+```
+
+Every uncollected factor is independent of `a`. Thus minimizing the new factor
+system has exactly the same value as minimizing the old system. Repeating this
+identity proves the final constant is the global optimum. Each table stores an
+attaining label; reverse traversal reconstructs an original label assignment
+attaining the constant. Ties are harmless because one full original optimum is
+returned, rather than claiming a unique optimizer. A deterministic min-fill
+order reduces the sizes of intermediate factors.
+
+When every unary row is constant, common permutations of all labels preserve
+every factor. A boundary assignment can therefore be replaced by its equality
+pattern: scan the labels and rename them `0,1,...` at first occurrence. These
+restricted-growth strings use at most `q` names. In minimizing out one group,
+it suffices to try each used boundary name and one fresh name, if available.
+Every unused label is interchangeable while the boundary stays fixed. The new
+factor retains this symmetry, so the same argument applies inductively. During
+reverse traversal, a stored boundary name maps back to its actual label, and a
+fresh name uses any unused actual label. This gives exact attainment with
+`sum_(k<=q) S(width,k)` boundary states instead of `q**width` states, where `S`
+is a Stirling number of the second kind. Nonconstant unary costs use ordinary
+labeled tables.
+
+The reconstructed Boolean point is checked against every original rational
+polynomial row and the original objective. The source is then captured again,
+including column identities, names, shapes, types, bounds, objective and all
+rows. A changed source, unfinished calculation, or unrepresentable objective
+publishes no result. A completed result has exactly representable binary64
+objective and witness, equal primal and dual values, `bound_source="exact_search"`,
+and zero search nodes. The ordinary solve-level feasibility checks still run.
+
+## Bounds on optional work
+
+The source limits are 384 Boolean columns, 128 groups, 2–8 labels per group,
+4096 polynomial terms per expression, and depth 512. Rational numerator and
+denominator lengths are at most 256 bits. Scaled integer costs are at most
+512 bits. An intermediate table has at most 16384 entries, and the complete
+elimination has at most 100000 candidate transitions. A shared charged-work
+counter also covers parsing, ordering and verification, with a limit of 200000.
+The optional deadline is 200 ms, including the lazy import, and never exceeds
+the whole solve deadline. These limits all cause refusal rather than a partial
+certificate.
+
+These are bounded implementation limits, not a polynomial-time claim for
+arbitrary Potts graphs. A wider graph, a different source syntax, additional
+constraints or costly rational arithmetic can cause refusal even when the
+mathematical problem has the same optimum or an easy special solution.
+
+## Validation
+
+Run the focused mathematical, source-boundary and route tests with
+
+```
+PYTHONPATH=python python -m pytest -q python/tests/test_potts_elimination.py
+```
+
+The tests compare exact results to independent exhaustive optimization for
+signed graphs, unary costs, matrix gauges, both senses and 2–4 labels. They also
+check label symmetry beyond the ordinary table limit, original point and bound
+publication, side rows, builder rows, restricted domains, unsupported hidden
+domains, source mutation and bounded refusal.
+
+The structurally affected benchmark subset is declared before measurement:
+models satisfying the complete source contract above, including source limits.
+The declaration includes models on which the finite work or time limits may
+refuse. Runtime, bound and completion claims require the separate protocol
+decision run; unit tests and local activations provide no timing claim.

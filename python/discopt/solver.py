@@ -15231,6 +15231,40 @@ def solve_model(
             gap_certified=True,
         )
 
+    # A complete bounded categorical proof can replace search only on the
+    # ordinary route. Explicit backends and callbacks retain their own contract.
+    # Off means a switch read only: no optional import or source inspection.
+    if os.environ.get("DISCOPT_POTTS_ELIMINATION", "0") == "1":
+        if (
+            _solver in (None, "bb") and presolve and nlp_bb is not True
+            and nlp_solver == "pounce"
+            and milp_backend is None and decomposition is None and not kwargs
+            and lazy_constraints is None and incumbent_callback is None
+            and node_callback is None and cut_callback is None
+        ):
+            _potts_deadline = min(_solve_t0 + float(time_limit), time.perf_counter() + 0.2)
+            from discopt._relax.potts_elimination import certify as _certify_potts
+
+            _potts_proof = _certify_potts(model, deadline=_potts_deadline)
+            if _potts_proof is not None:
+                _potts_x, _potts_offset = {}, 0
+                for _potts_var in model._variables:
+                    _potts_end = _potts_offset + _potts_var.size
+                    _potts_x[_potts_var.name] = np.asarray(
+                        _potts_proof.point[_potts_offset:_potts_end], dtype=np.float64
+                    ).reshape(_potts_var.shape)
+                    _potts_offset = _potts_end
+                _potts_wall = time.perf_counter() - _solve_t0
+                return SolveResult(
+                    status="optimal", objective=_potts_proof.value, bound=_potts_proof.value,
+                    x=_potts_x, gap=0.0, gap_certified=True, bound_valid=True,
+                    bound_source="exact_search", root_bound=_potts_proof.value,
+                    root_gap=0.0, root_time=_potts_wall, wall_time=_potts_wall,
+                    python_time=_potts_wall, node_count=0, termination="exhausted",
+                    algorithm_route="potts: exact bounded categorical elimination",
+                    solver_stats=_potts_proof.stats,
+                )
+
     # --- #1784: SCIP whole-model backend ---
     # Placed after the declared-box block above (its warnings and infeasibility
     # proof are properties of the declared model, #1059) and before every
