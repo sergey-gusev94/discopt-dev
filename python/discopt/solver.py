@@ -14681,6 +14681,27 @@ def solve_model(
             "that GDP decomposition route has no hook that screens candidate incumbents.",
         )
 
+    if os.environ.get("DISCOPT_CARDINALITY_CORE", "0") == "1":
+        if (
+            _solver in (None, "bb") and presolve and decomposition is None
+            and lazy_constraints is None and incumbent_callback is None
+            and node_callback is None and cut_callback is None
+            and nlp_bb is not True and nlp_solver == "pounce"
+            and milp_backend is None and gdp_method in ("big-m", "auto")
+            and gdp_options is None and not kwargs
+            and highs_options is None and ipopt_options is None
+            and initial_point is None and warm_start is None
+            and not _EXPLICIT_TUNING.get()
+        ):
+            _cardinality_deadline = min(_solve_t0 + float(time_limit), time.perf_counter() + 2.0)
+            from discopt.solvers.cardinality_core import solve_cardinality_core
+
+            _cardinality_result = solve_cardinality_core(
+                model, started=_solve_t0, deadline=_cardinality_deadline,
+            )
+            if _cardinality_result is not None:
+                return _cardinality_result
+
     # --- #1059: check the declared box BEFORE dispatching to a solver family ---
     # This block used to sit ~1700 lines below, past the point where six of the
     # eight families return. Measured on a convex MINLP with an unbounded ``x``:
