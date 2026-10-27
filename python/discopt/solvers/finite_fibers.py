@@ -50,6 +50,9 @@ class _Budget:
             raise _Decline("exact coefficient bit limit")
         return value
 
+    def multiply(self, left, right):
+        return self.rational(left * right)
+
 
 @dataclass(frozen=True)
 class _Polynomial:
@@ -72,8 +75,8 @@ class _Polynomial:
             budget.charge()
             for i, exponent in enumerate(powers):
                 if exponent:
-                    coefficient *= values[i] ** exponent
-            total += coefficient
+                    coefficient = budget.multiply(coefficient, values[i] ** exponent)
+            total = budget.rational(total + coefficient)
         return Fraction(total, self.scale) if isinstance(total, int) else total / self.scale
 
 
@@ -367,11 +370,11 @@ def _complete(values, source, rows, removed, decoders, budget):
                 for i, exponent in enumerate(powers):
                     if i in values:
                         if exponent:
-                            c *= values[i] ** exponent
+                            c = budget.multiply(c, values[i] ** exponent)
                     elif exponent:
                         rest.append((i, exponent))
                 key = tuple(rest)
-                coefficient[key] = coefficient.get(key, 0) + c
+                coefficient[key] = budget.rational(coefficient.get(key, 0) + c)
                 budget.charge()
             coefficient = {k: c for k, c in coefficient.items() if c}
             support = {i for key in coefficient for i, _ in key}
@@ -382,7 +385,7 @@ def _complete(values, source, rows, removed, decoders, budget):
                 continue
             a = coefficient.get(((i, 1),), 0)
             if a:
-                values[i] = -Fraction(coefficient.get((), 0), a)
+                values[i] = budget.rational(-Fraction(coefficient.get((), 0), a))
                 remaining.remove(i)
                 progress = True
         if not progress:
@@ -568,8 +571,8 @@ def _fiber_coefficients(poly, values, j, budget):
     for powers, coefficient in poly.terms:
         for i, e in enumerate(powers):
             if e and i != j:
-                coefficient *= values[i] ** e
-        result[powers[j]] = result.get(powers[j], 0) + coefficient
+                coefficient = budget.multiply(coefficient, values[i] ** e)
+        result[powers[j]] = budget.rational(result.get(powers[j], 0) + coefficient)
         budget.charge()
     return {e: c for e, c in result.items() if c}
 
