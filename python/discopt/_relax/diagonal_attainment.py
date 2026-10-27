@@ -330,11 +330,13 @@ def _evaluate(nodes, root, value, arithmetic, deadline):
 
 def _float_outward(value, *, lower):
     result = float(value)
-    if not math.isfinite(result) or abs(result) >= BOUND_INF:
+    if not math.isfinite(result):
         raise _Decline
     exact = Decimal.from_float(result)
     if (lower and exact > value) or (not lower and exact < value):
         result = math.nextafter(result, -math.inf if lower else math.inf)
+    if abs(result) >= BOUND_INF:
+        raise _Decline
     return result
 
 

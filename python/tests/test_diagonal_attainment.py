@@ -119,6 +119,15 @@ def test_public_bound_sentinel_range_refuses_instead_of_losing_certificate():
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_outward_rounding_cannot_step_into_public_sentinel_range(sign):
+    model, (x, y) = _model()
+    anchor = math.nextafter(sign * 1e19, 0)
+    model.minimize(anchor + (x - 2) ** 4 + (y - 2) ** 4 + sign * 1000 - (x * y) ** 0.5)
+    assert _prove(model) is None
+
+
+@pytest.mark.unit
 def test_expired_deadline_and_oversized_domain_decline():
     model, _ = _model()
     assert prove_diagonal_attainment(model, deadline=time.perf_counter() - 1) is None
