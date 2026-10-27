@@ -178,6 +178,19 @@ def test_permanent_active_count_bound(extra):
     assert answer[3] == "permanent"
 
 
+def test_arbitrary_whole_permutation_coefficients_and_low_count():
+    m, y = model(extra=2, weighted=True)
+    # These two matchings differ by one two-cycle and can be active together.
+    identity = math.prod(y[i][i] for i in range(4))
+    swap = y[0][1] * y[1][0] * y[2][2] * y[3][3]
+    m.minimize(m._objective.expression - 5 * identity - 3 * swap)
+    answer = certificate(m)
+    assert answer is not None and answer[1] == -7 and answer[3] == "permanent"
+    m, _ = model(extra=-1, weighted=True, exact_count=True)
+    answer = certificate(m)
+    assert answer is not None and answer[1] == 3
+
+
 def test_exact_count_padding_and_two_original_resources():
     m, y = model(r=5, extra=4, exact_count=True, complement=True, carrier=True)
     m.subject_to(y[0][0] == 0)
