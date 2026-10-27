@@ -6,8 +6,8 @@ Its default is off. A successful result has
 `binary_count_forest/closed=1`. A refusal contributes no bound and leaves the
 ordinary solver responsible for the model.
 
-The source must have at most128 scalar variables whose integer domains are
-exactly `{0,1}` and at most128 supported quadratic rows. Scalar constants,
+The source must have at most 128 scalar variables whose integer domains are
+exactly `{0,1}` and at most 128 supported quadratic rows. Scalar constants,
 variables, negation, sums, products, division by a nonzero constant and powers
 zero through two are supported. Boolean products are reduced by `x*x=x`.
 Every original operand is checked before cancellation, so `0*log(x)` declines.
@@ -24,7 +24,7 @@ f(x)=c+\sum_i a_i x_i+\sum_{i<j}q_{ij}x_ix_j.
 
 Every scalar binary64 constant is interpreted as its exact rational value.
 The parser visits the expression DAG before doing algebra, validates both
-operands, and accumulates additive edge weights in reverse topological order.
+operands, and accumulates additive edge weights by processing parents before their additive children.
 This handles shared additive subgraphs and expanded quadratic sums without
 retaining a polynomial for every sum prefix. A common denominator converts
 the captured objective into an exact integer recurrence.
@@ -67,7 +67,7 @@ Children have no edges to one another, so induction proves this recurrence.
 Minimize each root table and trace the stored minimizing child counts to
 recover a global count optimum. Selecting each type's cheapest members then
 recovers a binary attainer. The implementation evaluates the bounded message
-tables directly. With at most128 bits and eight dense types, this avoids the
+tables directly. With at most 128 bits and eight dense types, this avoids the
 extra machinery of monotone matrix search.
 
 The method first solves the objective over the full binary box. Every
@@ -80,7 +80,7 @@ publication. The primal and dual values are rounded outward in opposite
 directions and must satisfy the caller's requested gap tolerances.
 
 Source capture, recognition, DP, witness checks and source revalidation share
-262144 counted operations, a4096-bit rational-component cap and at most0.5
+262144 counted operations, a 4096-bit rational-component cap and at most 0.5
 seconds of remaining solve time. Incomplete attempts publish no result. There
 is no optional arithmetic dependency and no partial-bound handoff.
 
