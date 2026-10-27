@@ -14164,6 +14164,20 @@ def solve_model(
     # clamp its own internal budget to the time actually left.
     _solve_t0 = time.perf_counter()
 
+    # Optional complete exact count-forest proof on the unchanged source.
+    if os.environ.get("DISCOPT_BINARY_COUNT_FOREST", "0") == "1":
+        from discopt._relax.binary_count_forest import default_route, try_solve
+
+        if not _EXPLICIT_TUNING.get() and default_route(_ipx_entry_args, solve_model):
+            _count_forest = try_solve(
+                model, time_limit=float(time_limit) - (time.perf_counter() - _solve_t0),
+                gap_tolerance=float(gap_tolerance), abs_gap_tolerance=abs_gap_tol,
+            )
+            if _count_forest is not None:
+                _count_forest.wall_time = time.perf_counter() - _solve_t0
+                _count_forest.python_time = _count_forest.wall_time
+                return _count_forest
+
     def _remaining_budget() -> float:
         return max(0.0, float(time_limit) - (time.perf_counter() - _solve_t0))
 
