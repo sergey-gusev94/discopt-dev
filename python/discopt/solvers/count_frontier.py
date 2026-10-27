@@ -84,7 +84,26 @@ class _Source:
         self.auxiliary = None
         binarycount = 0
         for var in model._variables:
-            for element, (lo, hi) in enumerate(zip(np.ravel(var.lb), np.ravel(var.ub))):
+            if (
+                type(var) is not Variable
+                or type(var.size) is not int
+                or not 1 <= var.size <= 65
+                or len(self.variables) + var.size > 65
+            ):
+                raise _Decline("declared column count")
+            lower, upper = var.lb, var.ub
+            if (
+                type(lower) is not np.ndarray
+                or type(upper) is not np.ndarray
+                or lower.size != var.size
+                or upper.size != var.size
+                or lower.shape != var.shape
+                or upper.shape != var.shape
+                or lower.dtype.kind not in "fiu"
+                or upper.dtype.kind not in "fiu"
+            ):
+                raise _Decline("declared bound layout")
+            for element, (lo, hi) in enumerate(zip(np.ravel(lower), np.ravel(upper))):
                 index = len(self.variables)
                 if var.var_type in (VarType.BINARY, VarType.INTEGER) and lo == 0 and hi == 1:
                     binarycount += 1

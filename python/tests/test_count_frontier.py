@@ -311,6 +311,37 @@ def test_invalid_multidimensional_scalar_indices_decline(index):
     assert try_solve_count_frontier(m) is None
 
 
+@pytest.mark.parametrize("kind", ["large_variable", "large_bound", "mismatched_shape"])
+def test_declared_bounds_are_capped_before_flattening(monkeypatch, kind):
+    import discopt.solvers.count_frontier as feature
+
+    m = dm.Model()
+    x = m.binary("x", shape=(66,) if kind == "large_variable" else (2,))
+    m.subject_to(x[0] + x[1] == 1)
+    m.minimize(x[0] * x[1])
+    if kind == "large_bound":
+        x._lb = np.broadcast_to(np.array(0.0), (10**9,))
+    elif kind == "mismatched_shape":
+        x._lb = np.array([[0.0, 0.0]])
+
+    def allocation_would_be_wrong(*args, **kwargs):
+        pytest.fail("source recognition flattened an unadmitted bound")
+
+    monkeypatch.setattr(feature.np, "ravel", allocation_would_be_wrong)
+    assert try_solve_count_frontier(m) is None
+
+
+def test_small_noncontiguous_declared_bounds_remain_supported():
+    m = dm.Model()
+    x = m.binary("x", shape=(2, 3))
+    x.lb = np.zeros((3, 2)).T
+    x.ub = np.ones((3, 2)).T
+    m.subject_to(dm.sum(x) == 2)
+    m.minimize(-x[0, 0] * x[1, 2])
+    r = try_solve_count_frontier(m)
+    assert r is not None and r.objective == -1
+
+
 def test_disabled_switch_does_not_import_the_feature(monkeypatch):
     monkeypatch.delenv("DISCOPT_COUNT_FRONTIER", raising=False)
     monkeypatch.setitem(sys.modules, "discopt.solvers.count_frontier", None)
