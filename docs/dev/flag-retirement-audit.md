@@ -549,3 +549,9 @@ Two things are worth carrying forward:
    the caller "falls back to JAX"; it falls through to the tape. A docstring that
    describes a mechanism the tree does not ship is worse than a missing one — this
    audit's own `HEUR_ENTRY_SHARE` row was wrong *because* it trusted that docstring.
+
+## Protocol experiment: exact binary count frontier (2026-10-27)
+
+| Gate | Scope and default | Current evidence | Owner and next decision |
+| --- | --- | --- | --- |
+| `DISCOPT_COUNT_FRONTIER` (`solver.py`, `solvers/count_frontier.py`) | Default OFF. Complete exact optimization of an integer polynomial over at most 64 explicitly integral `[0,1]` columns and one signed integer weighted resource total. Retains that total while forgetting objective separators. No generic cache or node heuristic. | Original-assignment oracle tests and local real-NL activation/off checks; no timing claim or default graduation. Current official structural cohort includes refusals. | The minlp-bench campaign owns the protocol run and recorded decision under its frozen baseline. The user requires the feature branch to remain OFF during development and its PR to remain unmerged. This gate is a pending, owned protocol experiment; it does not assert a completed graduation or promise an unowned future panel. |

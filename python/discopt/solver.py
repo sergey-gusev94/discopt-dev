@@ -14164,6 +14164,28 @@ def solve_model(
     # clamp its own internal budget to the time actually left.
     _solve_t0 = time.perf_counter()
 
+    # The off path reads only its switch.  This optional complete finite solve
+    # sees the original model before reformulation or declared-box presolve.
+    if os.environ.get("DISCOPT_COUNT_FRONTIER", "0").strip().lower() in ("1", "true", "yes", "on"):
+        if (
+            solver is None and not kwargs and milp_backend is None
+            and decomposition is None and nlp_bb is None and nlp_solver == "pounce"
+            and subnlp_backend == "auto" and branching_rule is None and milp_cuts is None
+            and lazy_constraints is None and incumbent_callback is None and node_callback is None
+            and cut_callback is None and gdp_method == "big-m" and gdp_options is None
+            and pounce_scaling is None
+        ):
+            from discopt.solvers.count_frontier import try_solve_count_frontier
+
+            _count_result = try_solve_count_frontier(
+                model,
+                deadline=min(_solve_t0 + float(time_limit),
+                             time.perf_counter() + min(1.0, 0.05 * float(time_limit))),
+            )
+            if _count_result is not None:
+                _count_result.wall_time = time.perf_counter() - _solve_t0
+                return _count_result
+
     def _remaining_budget() -> float:
         return max(0.0, float(time_limit) - (time.perf_counter() - _solve_t0))
 
