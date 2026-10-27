@@ -147,6 +147,28 @@ def test_intermediate_scalar_products_obey_coefficient_limit():
     assert exact_solve(model) is None
 
 
+def test_shared_additive_dag_is_processed_without_path_expansion():
+    model, _ = assignment_grid()
+    objective = model._objective.expression
+    for _ in range(35):
+        objective = BinaryOp("+", objective, objective)
+    model.minimize(objective)
+    result = exact_solve(model)
+    assert result is not None and result.objective == result.bound == 2**36
+
+
+def test_wide_sum_refuses_before_scheduling_its_children(monkeypatch):
+    import discopt.solvers.grid_counts as grids
+    from discopt.modeling.core import SumOverExpression
+
+    model, x = assignment_grid()
+    monkeypatch.setattr(grids, "_MAX_WORK", 100)
+    parser = grids._Quadratic(model._variables, time.perf_counter() + 10)
+    with pytest.raises(grids._Decline, match="expression fanout"):
+        parser.parse(SumOverExpression([x[0][0]] * 101))
+    assert parser.work == 1
+
+
 def test_public_solve_uses_checked_original_result(monkeypatch):
     monkeypatch.setenv("DISCOPT_GRID_COUNTS", "1")
     model, _ = assignment_grid()

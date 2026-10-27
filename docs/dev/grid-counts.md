@@ -58,3 +58,9 @@ An incomplete recognition attempt publishes nothing. The declared affected
 subset consists of models meeting the structural contract above; in the
 current MINLPLib set the expected members are `graphpart_clique-20`, `-30`,
 `-40`, `-50`, `-60`, and `-70`.
+
+The polynomial parser accumulates additive scales in topological order and
+memoizes completed factors, so shared expression subgraphs are processed
+without expanding every root-to-leaf path. It checks the work and fanout
+limits before scheduling children, and the coefficient-size limit before
+propagating each accumulated scale.
