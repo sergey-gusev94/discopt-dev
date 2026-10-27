@@ -15177,7 +15177,7 @@ def solve_model(
 
     # The optional exact finite cover sees only the original source and gives
     # explicit solver selectors and callbacks their ordinary route.
-    if _tuning().low_energy_network:
+    if _tuning().finite_energy_cover:
         if (
             presolve
             and _solver is None
@@ -15195,9 +15195,9 @@ def solve_model(
             and not _deadline_exhausted()
         ):
             _network_deadline = min(_solve_t0 + float(time_limit), time.perf_counter() + 0.05)
-            from discopt._relax.low_energy_network import solve_low_energy_network
+            from discopt._relax.finite_energy_cover import solve_finite_energy_cover
 
-            _network_proof = solve_low_energy_network(model, _network_deadline)
+            _network_proof = solve_finite_energy_cover(model, _network_deadline)
             if _network_proof is not None:
                 return SolveResult(
                     status="optimal",
@@ -15210,8 +15210,8 @@ def solve_model(
                     gap_certified=True,
                     bound_source="exact_search",
                     termination="exhausted",
-                    algorithm_route="exact low-energy network: " + _network_proof.method,
-                    solver_stats={"low_energy_network_work": _network_proof.operations},
+                    algorithm_route="exact finite energy cover: " + _network_proof.method,
+                    solver_stats={"finite_energy_cover_work": _network_proof.operations},
                 )
 
     # --- #1059: check the declared box BEFORE dispatching to a solver family ---

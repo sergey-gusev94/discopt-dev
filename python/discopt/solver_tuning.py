@@ -2310,11 +2310,11 @@ class SolverTuning:
     # ``discopt._relax.node_reduce`` module) is byte-identical to the shipped
     # default path (which never entered it).
 
-    low_energy_network: bool = field(
-        default_factory=lambda: _env_flag("DISCOPT_LOW_ENERGY_NETWORK", default=False)
+    finite_energy_cover: bool = field(
+        default_factory=lambda: _env_flag("DISCOPT_FINITE_ENERGY_COVER", default=False)
     )
     """Solve supported low-energy integer balance networks by an exact finite
-    cover (``DISCOPT_LOW_ENERGY_NETWORK``, default OFF). Source or proof budget
+    cover (``DISCOPT_FINITE_ENERGY_COVER``, default OFF). Source or proof budget
     refusal preserves the ordinary solve route."""
 
     def __post_init__(self) -> None:

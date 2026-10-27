@@ -1,4 +1,9 @@
-"""Complete finite covers for low-energy integer transportation models.
+"""Exact finite covers for integer energy and binary balance models.
+
+Unique coordinate minima and a strict alternative-energy gap can force one
+integer point. Otherwise a low-energy circulation on a simple bipartite graph
+can leave only the center and signed unit four-cycles. A complementary binary
+route enumerates small cycle-rank balance flows through non-tree edge choices.
 
 An integer circulation on a simple bipartite graph has either zero support,
 one four-cycle with integer amplitude, or at least six support edges. An exact
@@ -41,6 +46,7 @@ _MAX_OPERATIONS = 200_000
 _MAX_BITS = 256
 _MAX_EXPLICIT_POINTS = 2048
 _MAX_BINARY_CHORDS = 8
+_ENERGY_MARGIN = F(1e-6)
 
 
 class _Decline(Exception):
@@ -60,7 +66,7 @@ class _Work:
             raise _Decline
 
     def finish(self) -> None:
-        if time.perf_counter() >= self.deadline:
+        if self.remaining < 0 or time.perf_counter() >= self.deadline:
             raise _Decline
 
 
@@ -77,6 +83,14 @@ def _check(value: F) -> F:
     if max(value.numerator.bit_length(), value.denominator.bit_length()) > _MAX_BITS:
         raise _Decline
     return value
+
+
+def _checked_sum(values, work: _Work) -> F:
+    total = F(0)
+    for value in values:
+        work.charge()
+        total = _check(total + value)
+    return total
 
 
 def _sum_polys(left: dict, right: dict, work: _Work, factor: F = F(1)) -> dict:
@@ -326,7 +340,7 @@ def _prepare(source: _Source, work: _Work) -> _Model:
             lo = math.ceil(lower) if math.isfinite(lower) else None
             hi = math.floor(upper) if math.isfinite(upper) else None
             if lo is not None and hi is not None and lo == hi:
-                fixed[i] = F(lo)
+                fixed[i] = _check(F(lo))
             else:
                 active.append(i)
         else:
@@ -370,6 +384,75 @@ def _prepare(source: _Source, work: _Work) -> _Model:
     sign = F(1 if source.minimize else -1)
     objective = {m: _check(sign * value) for m, value in objective.items()}
     return _Model(source, objective, rows, active, fixed, carrier)
+
+
+def _integer_minimum_and_gap(a: F, b: F, lower: float, upper: float, work: _Work):
+    """Unique bounded integer minimum of a*t**2+b*t, and its alternative gap."""
+    work.charge(12)
+    if a <= 0 or math.isnan(lower) or math.isnan(upper):
+        raise _Decline
+    lo = math.ceil(lower) if math.isfinite(lower) else None
+    hi = math.floor(upper) if math.isfinite(upper) else None
+    if lower == math.inf or upper == -math.inf or lo is not None and hi is not None and lo > hi:
+        raise _Decline
+    vertex = _check(-b / (2 * a))
+    floor = vertex.numerator // vertex.denominator
+
+    def clamp(t):
+        if lo is not None:
+            t = max(t, lo)
+        if hi is not None:
+            t = min(t, hi)
+        return t
+
+    def value(t):
+        integer = _check(F(t))
+        return _check(a * integer * integer + b * integer)
+
+    candidates = {clamp(floor), clamp(floor + 1)}
+    ordered = sorted((value(t), t) for t in candidates)
+    minimum, point = ordered[0]
+    if len(ordered) == 2 and ordered[1][0] == minimum:
+        raise _Decline
+    alternatives = [
+        _check(value(t) - minimum)
+        for t in (point - 1, point + 1)
+        if (lo is None or t >= lo) and (hi is None or t <= hi)
+    ]
+    gap = min(alternatives) if alternatives else None
+    if gap is not None and gap <= 0:
+        raise _Decline
+    return F(point), minimum, gap
+
+
+def _unique_energy_minimum(model: _Model, work: _Work):
+    """The zero-deviation cover from a strict integer alternative-energy gap."""
+    for raw, sense in model.rows:
+        orientations = (1, -1) if sense == "==" else (1,) if sense == "<=" else (-1,)
+        for orientation in orientations:
+            q = {m: orientation * value for m, value in raw.items()}
+            if any(len(m) == 2 and m[0] != m[1] for m in q):
+                continue
+            if any(q.get((i, i), F(0)) <= 0 for i in model.active):
+                continue
+            try:
+                minima = {
+                    i: _integer_minimum_and_gap(
+                        q[(i, i)], q.get((i,), F(0)), *model.source.bounds[i], work
+                    )
+                    for i in model.active
+                }
+            except _Decline:
+                work.finish()
+                continue
+            point = {i: value[0] for i, value in minima.items()}
+            minimum = _evaluate(q, point, work)
+            if minimum <= 0 and all(
+                gap is None or -minimum + _ENERGY_MARGIN < gap for _, _, gap in minima.values()
+            ):
+                if _feasible(model, point, work):
+                    return point, _evaluate(model.objective, point, work)
+    raise _Decline
 
 
 @dataclass
@@ -476,12 +559,14 @@ def _energy_center(model: _Model, graph: _Graph, work: _Work):
                 centers.append(stationary)
             if all(math.isfinite(bound) for i in model.active for bound in model.source.bounds[i]):
                 midpoint = {
-                    i: F(
-                        (
-                            math.ceil(model.source.bounds[i][0])
-                            + math.floor(model.source.bounds[i][1])
+                    i: _check(
+                        F(
+                            (
+                                math.ceil(model.source.bounds[i][0])
+                                + math.floor(model.source.bounds[i][1])
+                            )
+                            // 2
                         )
-                        // 2
                     )
                     for i in model.active
                 }
@@ -490,7 +575,10 @@ def _energy_center(model: _Model, graph: _Graph, work: _Work):
             for center in centers:
                 if not _in_bounds(model.source, center):
                     continue
-                if any(sum(center[i] for i in columns) != rhs for columns, rhs in graph.balances):
+                if any(
+                    _checked_sum((center[i] for i in columns), work) != rhs
+                    for columns, rhs in graph.balances
+                ):
                     continue
                 gradient = {
                     i: _check(2 * weights[i] * center[i] + q.get((i,), F(0))) for i in model.active
@@ -501,9 +589,11 @@ def _energy_center(model: _Model, graph: _Graph, work: _Work):
                 if budget < 0:
                     continue
                 sorted_weights = sorted(weights.values())
-                e4 = sum(sorted_weights[:4], F(0)) if len(weights) >= 4 else None
-                e6 = sum(sorted_weights[:6], F(0)) if len(weights) >= 6 else None
-                if (e4 is None or budget < 4 * e4) and (e6 is None or budget < e6):
+                e4 = _checked_sum(sorted_weights[:4], work) if len(weights) >= 4 else None
+                e6 = _checked_sum(sorted_weights[:6], work) if len(weights) >= 6 else None
+                if (e4 is None or budget + _ENERGY_MARGIN < 4 * e4) and (
+                    e6 is None or budget + _ENERGY_MARGIN < e6
+                ):
                     return center, weights, budget
     raise _Decline
 
@@ -546,7 +636,7 @@ def _direction(graph: _Graph, u: int, v: int, k: int, ell: int) -> dict:
 
 def _point(center: dict, direction: dict, work: _Work) -> dict:
     work.charge(len(center))
-    return {i: value + direction.get(i, 0) for i, value in center.items()}
+    return {i: _check(value + direction.get(i, 0)) for i, value in center.items()}
 
 
 def _feasible(model: _Model, point: dict, work: _Work) -> bool:
@@ -636,7 +726,7 @@ def _explicit_minimum(
         for k, ell in combinations(common, 2):
             direction = _direction(graph, u, v, k, ell)
             work.charge()
-            if sum(weights[i] for i in direction) > budget:
+            if _checked_sum((weights[i] for i in direction), work) > budget:
                 continue
             for sign in (1, -1):
                 visited += 1
@@ -787,7 +877,7 @@ def _binary_chord_minimum(model: _Model, work: _Work):
 
 
 @dataclass(frozen=True)
-class NetworkProof:
+class FiniteEnergyProof:
     """An exactly attained complete-cover optimum in the original coordinates."""
 
     point: np.ndarray
@@ -796,7 +886,7 @@ class NetworkProof:
     operations: int
 
 
-def solve_low_energy_network(model, deadline: float) -> NetworkProof | None:
+def solve_finite_energy_cover(model, deadline: float) -> FiniteEnergyProof | None:
     """Return a verified finite-cover optimum, or leave the ordinary solve alone."""
     work = _Work(deadline)
     try:
@@ -804,25 +894,30 @@ def solve_low_energy_network(model, deadline: float) -> NetworkProof | None:
         source = _Source(model, work)
         prepared = _prepare(source, work)
         try:
-            point, value = _binary_chord_minimum(prepared, work)
-            method = "binary-chord-cover"
+            point, value = _unique_energy_minimum(prepared, work)
+            method = "unique-energy-minimum"
         except _Decline:
             work.finish()
-            graph = _balance_graph(prepared, work)
-            center, weights, budget = _energy_center(prepared, graph, work)
-            relaxed_lower = None
             try:
-                point, value = _implicit_minimum(prepared, graph, center, weights, budget, work)
-                relaxed_lower = value
-                if not _feasible(prepared, point, work):
-                    raise _Decline
-                method = "implicit-separable"
+                point, value = _binary_chord_minimum(prepared, work)
+                method = "binary-chord-cover"
             except _Decline:
                 work.finish()
-                point, value, _ = _explicit_minimum(
-                    prepared, graph, center, weights, budget, work, relaxed_lower
-                )
-                method = "complete-rectangle-scan"
+                graph = _balance_graph(prepared, work)
+                center, weights, budget = _energy_center(prepared, graph, work)
+                relaxed_lower = None
+                try:
+                    point, value = _implicit_minimum(prepared, graph, center, weights, budget, work)
+                    relaxed_lower = value
+                    if not _feasible(prepared, point, work):
+                        raise _Decline
+                    method = "implicit-separable"
+                except _Decline:
+                    work.finish()
+                    point, value, _ = _explicit_minimum(
+                        prepared, graph, center, weights, budget, work, relaxed_lower
+                    )
+                    method = "complete-rectangle-scan"
         original = prepared.original_point(point, work)
         exact_objective = value if source.minimize else -value
         result = np.asarray([float(original[i]) for i in range(len(source.bounds))])
@@ -834,6 +929,6 @@ def solve_low_energy_network(model, deadline: float) -> NetworkProof | None:
         if _evaluate(source.obj, original, work) != exact_objective or not source.unchanged(model):
             raise _Decline
         work.finish()
-        return NetworkProof(result, objective, method, _MAX_OPERATIONS - work.remaining)
+        return FiniteEnergyProof(result, objective, method, _MAX_OPERATIONS - work.remaining)
     except _Decline:
         return None
