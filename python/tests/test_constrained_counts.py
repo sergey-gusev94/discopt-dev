@@ -245,7 +245,7 @@ def test_public_deadline_respects_the_deterministic_outer_budget(monkeypatch, de
 
     monkeypatch.setattr(constrained_counts, "solve_constrained_counts", record)
     model, _, _, _ = build()
-    result = model.solve(time_limit=600, tuning=SolverTuning(deterministic=deterministic))
+    result = model.solve(time_limit=600, deterministic=deterministic)
     assert result.algorithm_route.startswith("constrained-counts:")
     assert len(observed) == 1
     deadline, started, role1, now = observed[0]
@@ -542,6 +542,9 @@ def test_count_cost_rational_growth_refuses_before_large_state_allocation():
         {"cuts": "none"},
         {"subnlp_frequency": 21},
         {"initial_point": True},
+        {"tuning": SolverTuning()},
+        {"batch_size": 8},
+        {"strategy": "depth_first"},
     ],
 )
 def test_named_option_requests_do_not_enter_the_optional_proof(monkeypatch, entry, options):

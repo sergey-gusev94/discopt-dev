@@ -165,6 +165,10 @@ tree/cut callback, named nondefault route/backend options, unsupported option
 or disabled presolve prevents the optional early return. Existing selector
 validation executes first. The option is neither a generic alternative engine
 nor a bypass for invalid public arguments.
+An explicit `SolverTuning` request also retains ordinary solving; the supported
+candidate switch is the environment variable. Ordinary `deterministic=True`
+continues to set the existing role-2 deadline policy without selecting a
+different algorithm.
 
 ## Validation and decision scope
 

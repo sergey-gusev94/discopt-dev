@@ -14686,6 +14686,9 @@ def solve_model(
         if (
             _solver in (None, "bb")
             and presolve
+            and not _EXPLICIT_TUNING.get()
+            and batch_size == 16
+            and strategy == "best_first"
             and decomposition is None
             and decomposition_structure is None
             and not record_decomposition
