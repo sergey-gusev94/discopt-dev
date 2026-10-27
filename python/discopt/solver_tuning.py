@@ -1365,6 +1365,16 @@ class SolverTuning:
     node counts.
     """
 
+    lp_unused_prework: bool = field(
+        default_factory=lambda: _env_flag("DISCOPT_LP_UNUSED_PREWORK", default=False)
+    )
+    """Skip generic primal seeds unused by the default HiGHS LP route
+    (``DISCOPT_LP_UNUSED_PREWORK``, default OFF).
+
+    Other engines and feasibility-callback solves retain their preparation.
+    This changes no LP data or certificate checks.
+    """
+
     lp_cold_dual_start: bool = field(
         default_factory=lambda: _env_flag("DISCOPT_LP_COLD_DUAL_START", default=False)
     )

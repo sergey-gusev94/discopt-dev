@@ -17272,6 +17272,19 @@ def solve_model(
             f"classified this model as {problem_class.value!r}."
         )
 
+    # A default HiGHS LP solve returns below without consuming initial_point.
+    # Keep dispatch, option checks, and callback warnings at their existing sites.
+    _skip_lp_primal_seeds = (
+        _tuning().lp_unused_prework
+        and _solver is None
+        and _lpm_backend == "highs"
+        and _pure_continuous
+        and problem_class == ProblemClass.LP
+        and not _feasibility_callbacks
+    )
+    if _skip_lp_primal_seeds:
+        logger.debug("Skipping unused primal seed preparation for the HiGHS LP route")
+
     # #843: QUBO local-search primal (default ON — graduated). For an unconstrained
     # binary quadratic model (chimera_k64ising), a greedy-1opt + tabu local search on
     # the quadratic form lands a real feasible incumbent where the dense B&B and the
@@ -17285,7 +17298,7 @@ def solve_model(
     # cold start onto the LP/MILP path (test_lazy_jax_linear_path). Sound: any
     # binary point is feasible (no constraints to violate), so it only ever seeds
     # a valid incumbent; the dual bound / certificate are untouched.
-    if _qubo_primal_enabled() and initial_point is None:
+    if not _skip_lp_primal_seeds and _qubo_primal_enabled() and initial_point is None:
         try:
             from discopt.qubo_primal import qubo_local_search
 
@@ -17306,7 +17319,7 @@ def solve_model(
     # are integral (as in ball_mk2); a non-integer candidate is simply filtered by
     # the sub-solver's ``ws_int_feas`` check (no harm). Sound: verified here AND
     # re-verified downstream before injection, so bound/certificate are untouched.
-    if _trivial_primal_enabled() and initial_point is None:
+    if not _skip_lp_primal_seeds and _trivial_primal_enabled() and initial_point is None:
         try:
             from discopt._relax.primal_heuristics import _check_constraint_feasibility as _tp_cc
 
