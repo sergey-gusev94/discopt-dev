@@ -130,6 +130,8 @@ class _Source:
         pending = [(root, False)]
         while pending:
             self.budget.charge()
+            if cachecells > 32768 or len(cache) > 32768:
+                raise _Decline("cached source storage")
             node, done = pending.pop()
             key = id(node)
             if key in cache:
@@ -224,7 +226,7 @@ class _Source:
                 raise _Decline("polynomial magnitude")
             cache[key] = result
             cachecells += len(result)
-            if cachecells > 32768:
+            if cachecells > 32768 or len(cache) > 32768:
                 raise _Decline("cached term storage")
         return cache[id(root)]
 
