@@ -24,6 +24,7 @@ import bisect
 import itertools
 import logging
 import math
+import os
 import time
 from dataclasses import dataclass
 from fractions import Fraction
@@ -3624,6 +3625,17 @@ def _separable_objective_lower_bound(
                 )
             continue
         if expand_powers:
+            if os.environ.get("DISCOPT_SEPARABLE_REFUSAL", "0").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+                "on",
+            ):
+                from discopt._relax.separable_refusal import futile_separable_expansion
+
+                if futile_separable_expansion(term, model, expansion_limit=_DISTRIBUTE_TERM_BUDGET):
+                    logger.debug("separable expansion refused: exact mixed-quadratic witness")
+                    return None
             expanded = _expand_integer_powers_for_relaxation(term, model)
             _flatten_additive_terms(expanded, scale, terms)
         else:
