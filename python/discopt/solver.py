@@ -14385,40 +14385,6 @@ def solve_model(
     # fall back to and returned "no clock" under ``deterministic``.
     _ROLE1_DEADLINE.set(model._solve_deadline)
 
-    # The structural reduction has no callback or explicit-backend contract.
-    # With the switch off, even its recognizer and decimal evaluator stay lazy.
-    if _tuning().diagonal_attainment:
-        if (
-            solver is None and not kwargs and decomposition is None and presolve
-            and lazy_constraints is None and incumbent_callback is None
-            and node_callback is None and cut_callback is None
-            and nlp_solver == "pounce" and milp_backend is None
-        ):
-            from discopt._relax.diagonal_attainment import prove_diagonal_attainment
-
-            _diagonal = prove_diagonal_attainment(
-                model, deadline=min(model._solve_deadline, time.perf_counter() + 0.1)
-            )
-            if _diagonal is not None and _gap_values_converged(
-                _diagonal.upper, _diagonal.lower, gap_tolerance, abs_gap_tol
-            ):
-                return SolveResult(
-                    status="optimal", objective=_diagonal.upper,
-                    bound=_diagonal.lower, gap_certified=True,
-                    bound_source="exact_search",
-                    gap=_gap_mod.reported_gap(
-                        _diagonal.upper, _diagonal.lower, abs_tol=abs_gap_tol
-                    ),
-                    x={v.name: np.asarray(float(_diagonal.value)) for v in model._variables},
-                    wall_time=time.perf_counter() - _solve_t0, node_count=0,
-                    termination="exhausted", algorithm_route="diagonal_attainment",
-                    solver_stats={
-                        "diagonal_attainment/variables": len(model._variables),
-                        "diagonal_attainment/domain_size": _diagonal.domain_size,
-                        "diagonal_attainment/value": _diagonal.value,
-                    },
-                )
-
     # Opt-in LP-node spatial branch-and-cut engine (discopt#280) for pure-integer
     # product MINLPs. The default NLP-per-node spatial path freezes its dual bound
     # on dense integer-bilinear problems (e.g. nvs17: stuck at -65842, times out);
@@ -14714,6 +14680,45 @@ def solve_model(
             _feasibility_callbacks,
             "that GDP decomposition route has no hook that screens candidate incumbents.",
         )
+
+    # The structural reduction has no callback or explicit-backend contract.
+    # With the switch off, even its recognizer and decimal evaluator stay lazy.
+    if _tuning().diagonal_attainment:
+        if (
+            solver is None and not kwargs and decomposition is None and presolve
+            and lazy_constraints is None and incumbent_callback is None
+            and node_callback is None and cut_callback is None
+            and nlp_solver == "pounce" and milp_backend is None
+            and nlp_bb is None and milp_cuts is None and branching_rule is None
+            and highs_options is None and pounce_scaling is None and ipopt_options is None
+        ):
+            from discopt._relax.diagonal_attainment import prove_diagonal_attainment
+
+            _diagonal = prove_diagonal_attainment(
+                model,
+                deadline=min(
+                    model._solve_deadline, _role2_deadline(time.perf_counter() + 0.1)
+                ),
+            )
+            if _diagonal is not None and _gap_values_converged(
+                _diagonal.upper, _diagonal.lower, gap_tolerance, abs_gap_tol
+            ):
+                return SolveResult(
+                    status="optimal", objective=_diagonal.upper,
+                    bound=_diagonal.lower, gap_certified=True,
+                    bound_source="exact_search",
+                    gap=_gap_mod.reported_gap(
+                        _diagonal.upper, _diagonal.lower, abs_tol=abs_gap_tol
+                    ),
+                    x={v.name: np.asarray(float(_diagonal.value)) for v in model._variables},
+                    wall_time=time.perf_counter() - _solve_t0, node_count=0,
+                    termination="exhausted", algorithm_route="diagonal_attainment",
+                    solver_stats={
+                        "diagonal_attainment/variables": len(model._variables),
+                        "diagonal_attainment/domain_size": _diagonal.domain_size,
+                        "diagonal_attainment/value": _diagonal.value,
+                    },
+                )
 
     # --- #1059: check the declared box BEFORE dispatching to a solver family ---
     # This block used to sit ~1700 lines below, past the point where six of the
