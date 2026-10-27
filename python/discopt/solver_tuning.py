@@ -1366,7 +1366,8 @@ class SolverTuning:
     """
 
     lp_unused_prework: bool = field(
-        default_factory=lambda: _env_flag("DISCOPT_LP_UNUSED_PREWORK", default=False)
+        default_factory=lambda: _env_flag("DISCOPT_LP_UNUSED_PREWORK", default=False),
+        kw_only=True,
     )
     """Skip generic primal seeds unused by the default HiGHS LP route
     (``DISCOPT_LP_UNUSED_PREWORK``, default OFF).

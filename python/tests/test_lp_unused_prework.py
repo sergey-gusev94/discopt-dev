@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import inspect
+
 import discopt.modeling as dm
 import discopt.qubo_primal as qubo_primal
 import numpy as np
@@ -51,6 +53,13 @@ def test_switch_is_off_by_default_and_explicit_tuning_wins(monkeypatch):
     monkeypatch.setenv("DISCOPT_LP_UNUSED_PREWORK", "0")
     assert not SolverTuning().lp_unused_prework
     assert SolverTuning(lp_unused_prework=True).lp_unused_prework
+
+
+def test_new_switch_preserves_existing_positional_tuning_parameters():
+    parameters = inspect.signature(SolverTuning).parameters
+    assert parameters["lp_unused_prework"].kind is inspect.Parameter.KEYWORD_ONLY
+    names = list(parameters)
+    assert names.index("lp_cold_dual_start") == names.index("lp_row_logicals") + 1
 
 
 @pytest.mark.parametrize("enabled", [False, True])
