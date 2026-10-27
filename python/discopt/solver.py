@@ -14681,6 +14681,39 @@ def solve_model(
             "that GDP decomposition route has no hook that screens candidate incumbents.",
         )
 
+    # Optional exact proof on the declared source, before any float-valued box
+    # tightening or reformulation. With the switch off, no source is inspected.
+    if _tuning().integer_energy:
+        if (
+            presolve
+            and _solver in (None, "bb")
+            and decomposition is None
+            and not kwargs
+            and gdp_method == "big-m"
+            and not _deadline_exhausted()
+        ):
+            from discopt._relax.integer_energy import find_infeasible_integer_energy_row
+
+            _energy_proof = find_infeasible_integer_energy_row(model)
+            if _energy_proof is not None:
+                _energy_row, _energy_lower = _energy_proof
+                logger.info(
+                    "Exact integer-energy proof: row %d, lower bound %s",
+                    _energy_row,
+                    _energy_lower,
+                )
+                return SolveResult(
+                    status="infeasible",
+                    **_presolve_infeasible_fields("exact integer energy"),
+                    wall_time=time.perf_counter() - _solve_t0,
+                    node_count=0,
+                    gap_certified=True,
+                    solver_stats={
+                        "integer_energy_row": _energy_row,
+                        "integer_energy_lower": str(_energy_lower),
+                    },
+                )
+
     # --- #1059: check the declared box BEFORE dispatching to a solver family ---
     # This block used to sit ~1700 lines below, past the point where six of the
     # eight families return. Measured on a convex MINLP with an unbounded ``x``:
