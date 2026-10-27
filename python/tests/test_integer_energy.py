@@ -203,3 +203,30 @@ def test_disabled_switch_does_not_inspect_source(monkeypatch):
     result = model.solve(tuning=SolverTuning(integer_energy=False), time_limit=30, threads=1)
     assert result.status == "optimal"
     assert result.objective == 0
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"solver": "bb"},
+        {"milp_backend": "highs"},
+        {"nlp_bb": True},
+        {"nlp_solver": "simplex"},
+        {"presolve": False},
+    ],
+)
+def test_explicit_routes_do_not_run_optional_exact_hook(monkeypatch, options):
+    import discopt._relax.integer_energy as energy
+
+    def forbidden(model):
+        raise AssertionError("explicit route was superseded by exact hook")
+
+    monkeypatch.setattr(energy, "find_infeasible_integer_energy_row", forbidden)
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=2)
+    model.minimize(x)
+    result = model.solve(
+        tuning=SolverTuning(integer_energy=True), time_limit=30, threads=1, **options
+    )
+    assert result.status == "optimal"
+    assert result.objective == 0

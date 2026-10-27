@@ -14686,7 +14686,15 @@ def solve_model(
     if _tuning().integer_energy:
         if (
             presolve
-            and _solver in (None, "bb")
+            and _solver is None
+            and milp_backend is None
+            and nlp_bb is None
+            and nlp_solver == "pounce"
+            and subnlp_backend == "auto"
+            and lazy_constraints is None
+            and incumbent_callback is None
+            and node_callback is None
+            and cut_callback is None
             and decomposition is None
             and not kwargs
             and gdp_method == "big-m"
