@@ -111,6 +111,13 @@ class SolverTuning:
     it. All fields are validated on construction.
     """
 
+    integer_energy: bool = field(
+        default_factory=lambda: _env_flag("DISCOPT_INTEGER_ENERGY", default=False)
+    )
+    """Prove infeasibility of integer quadratic rows by exact graph-square
+    decomposition (``DISCOPT_INTEGER_ENERGY``, default OFF). Unsupported rows
+    and fixed operation/bit limits leave the ordinary solve unchanged."""
+
     # --- #517/#362 NS dual safe bound on numerically-failed node LPs ----------
     node_numerical_dual_bound: bool = field(
         default_factory=lambda: _env_flag("DISCOPT_NODE_NUMERICAL_DUAL_BOUND", default=True)
