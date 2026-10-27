@@ -253,3 +253,52 @@ def test_explicit_nlp_route_does_not_call_boolean_probe(monkeypatch):
     m.minimize(x[0] * x[1])
     result = solver.solve_model(m, time_limit=60, nlp_bb=True, max_nodes=10)
     assert result.status == "optimal" and result.objective == pytest.approx(0, abs=1e-12)
+
+
+def test_cycle_under_zero_power_is_not_erased():
+    from discopt.modeling.core import BinaryOp, Constant
+
+    m = dm.Model()
+    x = m.binary("x", shape=(2,))
+    cycle = BinaryOp("+", Constant(0), Constant(1))
+    cycle.left = cycle
+    hidden = BinaryOp("**", cycle, Constant(0))
+    m.minimize(BinaryOp("+", x[0] * x[1], hidden))
+    assert try_solve_boolean(m) is None
+
+
+def test_nested_shared_sum_fanout_is_bounded_before_queuing():
+    from discopt.modeling.core import SumOverExpression
+
+    m = dm.Model()
+    x = m.binary("x")
+    nested = SumOverExpression([x] * 40_000)
+    nested = SumOverExpression([nested] * 40_000)
+    source = _Source(m, _Budget())
+    with pytest.raises(_Decline, match="source pending storage limit"):
+        source.polynomial(nested)
+
+
+def test_shared_sum_edges_consume_remaining_validation_work():
+    from discopt.modeling.core import SumOverExpression
+
+    m = dm.Model()
+    x = m.binary("x")
+    nested = x
+    for _ in range(60):
+        nested = SumOverExpression([nested] * 1000)
+    source = _Source(m, _Budget(work=1_999_930))
+    with pytest.raises(_Decline, match="work limit"):
+        source.polynomial(nested)
+
+
+def test_exact_row_verification_bounds_rational_denominator_growth():
+    m = dm.Model()
+    x = m.binary("x", shape=(10,))
+    m.minimize(-sum(x[i] * x[i + 1] for i in range(9)))
+    divisors = [float((2**52 - 2 * i - 1) * 2**200) for i in range(9)]
+    m.subject_to(sum(x[i] * x[i + 1] / divisors[i] for i in range(9)) <= 1)
+    # Each literal/coefficient fits the admission cap; the exact original-row
+    # residual at the all-ones attainer needs a denominator larger than512bits.
+    # Refusal preserves the resource contract without making a partial claim.
+    assert try_solve_boolean(m) is None
