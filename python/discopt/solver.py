@@ -14168,19 +14168,46 @@ def solve_model(
     # sees the original model before reformulation or declared-box presolve.
     if os.environ.get("DISCOPT_COUNT_FRONTIER", "0").strip().lower() in ("1", "true", "yes", "on"):
         if (
-            solver is None and not kwargs and milp_backend is None
-            and decomposition is None and nlp_bb is None and nlp_solver == "pounce"
-            and subnlp_backend == "auto" and branching_rule is None and milp_cuts is None
-            and lazy_constraints is None and incumbent_callback is None and node_callback is None
-            and cut_callback is None and gdp_method == "big-m" and gdp_options is None
+            solver is None
+            and not kwargs
+            and milp_backend is None
+            and decomposition is None
+            and nlp_bb is None
+            and nlp_solver == "pounce"
+            and subnlp_backend == "auto"
+            and branching_rule is None
+            and milp_cuts is None
+            and lazy_constraints is None
+            and incumbent_callback is None
+            and node_callback is None
+            and cut_callback is None
+            and gdp_method == "big-m"
+            and gdp_options is None
             and pounce_scaling is None
+            and pounce_options is None
+            and highs_options is None
+            and initial_point is None
+            and warm_start is None
+            and decomposition_structure is None
+            and record_decomposition is False
+            and lagrangian_method == "subgradient"
+            and _lns_enabled is True
+            and rens is True
+            # Reuse the existing caller-intent table. This exact route honours
+            # determinism and both gap tolerances; every other listed override
+            # must reach the engine/validation the caller requested.
+            and not set(_mip_nlp_ignored_options(_ipx_entry_args)).difference(
+                {"deterministic", "abs_gap_tolerance"}
+            )
         ):
             from discopt.solvers.count_frontier import try_solve_count_frontier
 
             _count_result = try_solve_count_frontier(
                 model,
-                deadline=min(_solve_t0 + float(time_limit),
-                             time.perf_counter() + min(1.0, 0.05 * float(time_limit))),
+                deadline=min(
+                    _solve_t0 + float(time_limit),
+                    time.perf_counter() + min(1.0, 0.05 * float(time_limit)),
+                ),
             )
             if _count_result is not None:
                 _count_result.wall_time = time.perf_counter() - _solve_t0

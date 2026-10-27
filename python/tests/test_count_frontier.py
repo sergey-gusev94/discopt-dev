@@ -241,6 +241,29 @@ def test_hidden_domain_and_cycle_cannot_be_erased_by_zero_power():
     assert try_solve_count_frontier(m) is None
 
 
+@pytest.mark.parametrize("kind", ["index", "sum"])
+def test_undeclared_huge_base_is_refused_before_any_large_allocation(monkeypatch, kind):
+    import discopt.solvers.count_frontier as feature
+    from discopt.modeling.core import IndexExpression, SumExpression
+
+    foreign = dm.Model().binary("foreign", shape=(1,))
+    # The foreign leaf is not part of the declared problem. Its claimed size
+    # must never determine this optional recognizer's allocation size.
+    foreign._size = 10**12
+    foreign._shape = (10**12,)
+    original_arange = feature.np.arange
+
+    def bounded_arange(size, *args, **kwargs):
+        assert size <= 64
+        return original_arange(size, *args, **kwargs)
+
+    monkeypatch.setattr(feature.np, "arange", bounded_arange)
+    m = path(4)
+    leaf = IndexExpression(foreign, 0) if kind == "index" else SumExpression(foreign)
+    m.minimize(leaf)
+    assert try_solve_count_frontier(m) is None
+
+
 def test_disabled_switch_does_not_import_the_feature(monkeypatch):
     monkeypatch.delenv("DISCOPT_COUNT_FRONTIER", raising=False)
     monkeypatch.setitem(sys.modules, "discopt.solvers.count_frontier", None)
@@ -271,3 +294,46 @@ def test_explicit_callback_or_solver_cannot_call_this_route(monkeypatch):
     x = m.continuous("x", lb=0, ub=1)
     m.minimize(x)
     m.solve(time_limit=60, deterministic=True, node_callback=lambda *a, **k: None)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"presolve": False},
+        {"ipopt_options": {}},
+        {"pounce_options": {}},
+        {"subnlp_options": {}},
+        {"rens": False},
+        {"rlt": False},
+        {"warm_start": {}},
+    ],
+)
+def test_explicit_route_controls_leave_the_optional_method_unused(monkeypatch, options):
+    import discopt.solver as solver
+    import discopt.solvers.count_frontier as feature
+
+    monkeypatch.setenv("DISCOPT_COUNT_FRONTIER", "1")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("caller option was silently intercepted")
+
+    monkeypatch.setattr(feature, "try_solve_count_frontier", unexpected)
+    m = dm.Model()
+    x = m.continuous("x", lb=0, ub=1)
+    m.minimize(x)
+    solver.solve_model(m, time_limit=60, deterministic=True, **options)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"milp_backend": "unknown"},
+        {"branching_rule": "unknown"},
+    ],
+)
+def test_later_selector_validation_is_not_bypassed(monkeypatch, options):
+    import discopt.solver as solver
+
+    monkeypatch.setenv("DISCOPT_COUNT_FRONTIER", "1")
+    with pytest.raises(ValueError):
+        solver.solve_model(path(4), time_limit=60, deterministic=True, **options)

@@ -79,6 +79,7 @@ class _Source:
     def __init__(self, model, budget):
         self.budget = budget
         self.columns = {}
+        self.layouts = {}
         self.variables = []
         self.auxiliary = None
         binarycount = 0
@@ -101,6 +102,7 @@ class _Source:
                     raise _Decline("declared variable scope")
                 self.columns[id(var), element] = index
                 self.variables.append((var, element))
+            self.layouts[id(var)] = (var.size, var.shape)
         if not self.variables or len(self.variables) - (self.auxiliary is not None) > 64:
             raise _Decline("binary count")
 
@@ -108,8 +110,11 @@ class _Source:
         if type(node) is Variable and node.size == 1:
             key = id(node), 0
         elif type(node) is IndexExpression and type(node.base) is Variable:
+            layout = self.layouts.get(id(node.base))
+            if layout is None or (node.base.size, node.base.shape) != layout:
+                raise _Decline("undeclared variable base")
             try:
-                element = np.arange(node.base.size).reshape(node.base.shape)[node.index]
+                element = np.arange(layout[0]).reshape(layout[1])[node.index]
             except (IndexError, TypeError, ValueError):
                 raise _Decline("index") from None
             if np.ndim(element) != 0:
@@ -158,6 +163,9 @@ class _Source:
                     children = node.terms
                 elif kind is SumExpression and type(node.operand) is Variable:
                     var = node.operand
+                    layout = self.layouts.get(id(var))
+                    if layout is None or (var.size, var.shape) != layout:
+                        raise _Decline("undeclared sum base")
                     if node.axis is not None or any(
                         (id(var), j) not in self.columns for j in range(var.size)
                     ):
