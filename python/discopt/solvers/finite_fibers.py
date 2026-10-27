@@ -322,11 +322,19 @@ def _decode_images(source, domains, fixed, budget):
         if len(ys) != 1 or constant:
             continue
         y = ys[0]
+        if y in domains:
+            # One image owner per projected column. A second equality is a
+            # real coupling row and must retain its own original domain.
+            continue
         children = sorted(set(linear) - {y})
         if not children or any(i not in domains or i in removed for i in children):
             continue
         # Encoding columns must be private to this one equality.
-        others = [source.objective, *(p for rj, (p, _) in enumerate(source.rows) if rj != ri)]
+        others = [
+            source.objective,
+            *source.domains,
+            *(p for rj, (p, _) in enumerate(source.rows) if rj != ri),
+        ]
         if any(any(k[i] for i in children) for p in others for k, _ in p.terms):
             continue
         weights = {i: -linear[i] / linear[y] for i in children}
@@ -710,11 +718,17 @@ def prove(model, *, deadline, max_work=2_000_000):
     budget = _Budget(deadline, max_work)
     try:
         source = _capture(model, budget)
-        domains, fixed = _integer_ranges(source)
+        original_domains, fixed = _integer_ranges(source)
+        domains = dict(original_domains)
         rows, removed, decoders = _decode_images(source, domains, fixed, budget)
         result = _product_image(source, dict(domains), fixed, rows, removed, decoders, budget)
         if result is None:
-            result = _enumerate_fibers(source, domains, fixed, rows, removed, decoders, budget)
+            # Projection belongs only to the independent product-image proof.
+            # A refusal restarts fibers on the complete original source, so an
+            # analytic fiber never borrows domains or discarded encoding rows.
+            result = _enumerate_fibers(
+                source, original_domains, fixed, source.rows, set(), [], budget
+            )
         if result is None or time.perf_counter() >= deadline:
             return None
         value, point, method, count = result
