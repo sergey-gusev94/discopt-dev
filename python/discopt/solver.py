@@ -14681,6 +14681,30 @@ def solve_model(
             "that GDP decomposition route has no hook that screens candidate incumbents.",
         )
 
+    # A finite integer affine-log objective can use a conservative selector
+    # MILP. Import and recognize only when explicitly enabled; explicit
+    # backend/callback contracts retain their ordinary route.
+    if os.environ.get("DISCOPT_FINITE_LOG_IMAGES", "0") == "1":
+        if (
+            _solver is None and decomposition is None and milp_backend is None
+            and nlp_bb is None and nlp_solver == "pounce"
+            and gdp_method == "big-m" and not lagrangian_bound
+            and subnlp_backend == "auto" and subnlp_options is None and ipopt_options is None
+            and lazy_constraints is None and incumbent_callback is None
+            and node_callback is None and cut_callback is None
+            and kwargs.get("iteration_callback") is None
+            and initial_point is None and warm_start is None
+        ):
+            from discopt._relax.finite_log_images import try_solve as _finite_log_solve
+
+            _finite_log_result = _finite_log_solve(
+                model, time_limit=time_limit, max_nodes=max_nodes,
+                gap_tolerance=gap_tolerance, abs_gap_tolerance=abs_gap_tolerance,
+                t_start=_solve_t0,
+            )
+            if _finite_log_result is not None:
+                return _finite_log_result
+
     # --- #1059: check the declared box BEFORE dispatching to a solver family ---
     # This block used to sit ~1700 lines below, past the point where six of the
     # eight families return. Measured on a convex MINLP with an unbounded ``x``:
