@@ -200,3 +200,27 @@ def test_switch_off_and_explicit_backend_do_not_enter_producer(monkeypatch, enab
     options = {"milp_backend": "highs"} if enabled else {}
     result = model.solve(time_limit=120, deterministic=True, **options)
     assert result.status == "optimal" and result.objective == -1
+
+
+def test_incumbent_callback_keeps_its_screening_route(monkeypatch):
+    monkeypatch.setenv("DISCOPT_POTTS_ELIMINATION", "1")
+    model, _ = _model([[0, 1], [1, 0]], {})
+    calls = []
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("the optional proof bypassed an incumbent callback")
+
+    monkeypatch.setattr(pe, "certify", forbidden)
+    result = model.solve(
+        time_limit=120,
+        deterministic=True,
+        incumbent_callback=lambda ctx, owner, point: calls.append(1) or True,
+    )
+    assert calls and result.status == "optimal" and result.objective == 0
+
+
+def test_invalid_branching_selector_still_raises_with_feature_on(monkeypatch):
+    monkeypatch.setenv("DISCOPT_POTTS_ELIMINATION", "1")
+    model, _ = _model([[0, 1], [1, 0]], {})
+    with pytest.raises(ValueError, match="branching_rule|native MILP tree"):
+        model.solve(branching_rule="invalid", time_limit=120)
