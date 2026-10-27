@@ -8,6 +8,7 @@ The derivation and deliberate recognition limits are in docs/dev/constrained-cou
 
 from __future__ import annotations
 
+import heapq
 import math
 import time
 from fractions import Fraction as Q
@@ -41,8 +42,13 @@ _ADDITIONAL_SEMANTICS = (
     "_atan2_preconditions",
     "_piecewise_domains",
     "_ro_sign_preconditions",
+    "_gauss_newton_hessian",
 )
-_MAX_SUM_FANOUT = 4096
+_MAX_SUM_FANOUT = 16_384
+_MAX_POLYNOMIAL_TERMS = 16_384
+_MAX_COUNT_STATES = 100_000
+_MAX_COUNT_TRANSITIONS = 5_000_000
+_MAX_OPEN_STARTS = 2
 
 
 class _Unsupported(Exception):
@@ -92,7 +98,7 @@ class _Source:
 
     def tick(self, amount=1):
         self.work += amount
-        if self.work > 1_000_000 or time.perf_counter() >= self.deadline:
+        if self.work > 6_000_000 or time.perf_counter() >= self.deadline:
             raise _Unsupported("source/search allowance")
 
     def rational(self, value):
@@ -111,84 +117,149 @@ class _Source:
         return self.rational(value)
 
     def polynomial(self, root):
-        # Parse every operand before combining it: 0*(1/x), an unsupported
-        # function raised to zero, and cancellation retain their domain guards.
+        # Validate the complete DAG before any algebraic simplification. Only
+        # additive chains are kept implicit: each nonadditive operand still
+        # receives a complete polynomial, including operands erased by zero.
         stack = [(root, False)]
         active = set()
+        complete = set()
+        order = []
+        children_by_id = {}
+        needed = {id(root)}
         while stack:
             self.tick()
             node, ready = stack.pop()
             key = id(node)
+            if key in complete:
+                continue
+            if ready:
+                active.remove(key)
+                complete.add(key)
+                order.append(node)
+                continue
+            if key in active:
+                raise _Unsupported("cyclic source")
+            if getattr(node, "shape", None) != ():
+                raise _Unsupported("scalar expressions required")
+            kind = type(node)
+            additive = False
+            if kind is Constant:
+                self.constant(node)
+                children = ()
+            elif kind is Variable:
+                if key not in self.columns:
+                    raise _Unsupported("foreign variable")
+                children = ()
+            elif kind is BinaryOp and node.op in ("+", "-", "*", "/", "**"):
+                children = (node.left, node.right)
+                additive = node.op in ("+", "-")
+                if node.op == "/" and not self.constant(node.right):
+                    raise _Unsupported("zero denominator")
+                if node.op == "**" and self.constant(node.right) not in (0, 1, 2):
+                    raise _Unsupported("quadratic powers required")
+            elif kind is UnaryOp and node.op == "neg":
+                children = (node.operand,)
+                additive = True
+            elif kind is SumOverExpression:
+                if len(node.terms) > _MAX_SUM_FANOUT:
+                    raise _Unsupported("source fanout allowance")
+                children = node.terms
+                additive = True
+            else:
+                raise _Unsupported("polynomial syntax required")
+            if len(stack) + len(children) + 1 > 100_000:
+                raise _Unsupported("pending source allowance")
+            # Charge the edges before scheduling them, not after allocation.
+            self.tick(len(children))
+            signature = self.signature(node)
+            if key in self.nodes and self.nodes[key][1] != signature:
+                raise _Unsupported("source changed during reading")
+            if key not in self.nodes and len(self.nodes) >= 100_000:
+                raise _Unsupported("source node allowance")
+            self.nodes[key] = (node, signature)
+            children_by_id[key] = children
+            if not additive:
+                needed.update(id(child) for child in children)
+            active.add(key)
+            stack.append((node, True))
+            stack.extend((child, False) for child in reversed(children))
+
+        position = {id(node): i for i, node in enumerate(order)}
+        for node in order:
+            self.tick()
+            key, kind = id(node), type(node)
+            if self.signature(node) != self.nodes[key][1]:
+                raise _Unsupported("source changed during reading")
             if key in self.cache:
                 continue
-            if not ready:
-                if key in active:
-                    raise _Unsupported("cyclic source")
-                if getattr(node, "shape", None) != ():
-                    raise _Unsupported("scalar expressions required")
-                if type(node) is Constant:
-                    result = {(): self.constant(node)}
-                elif type(node) is Variable:
-                    if key not in self.columns:
-                        raise _Unsupported("foreign variable")
-                    result = {(self.columns[key],): Q(1)}
-                else:
-                    if type(node) is BinaryOp and node.op in ("+", "-", "*", "/", "**"):
-                        children = (node.left, node.right)
-                        if node.op == "/" and not self.constant(node.right):
-                            raise _Unsupported("zero denominator")
-                        if node.op == "**" and self.constant(node.right) not in (0, 1, 2):
-                            raise _Unsupported("quadratic powers required")
-                    elif type(node) is UnaryOp and node.op in ("neg", "-"):
-                        children = (node.operand,)
-                    elif type(node) is SumOverExpression:
-                        children = node.terms
-                    else:
-                        raise _Unsupported("polynomial syntax required")
-                    if len(children) > _MAX_SUM_FANOUT:
-                        raise _Unsupported("source fanout allowance")
-                    active.add(key)
-                    self.nodes[key] = (node, self.signature(node))
-                    stack.append((node, True))
-                    stack.extend((child, False) for child in reversed(children))
-                    continue
-            else:
-                active.remove(key)
-                if self.signature(node) != self.nodes[key][1]:
-                    raise _Unsupported("source changed during reading")
-                if type(node) is SumOverExpression:
-                    parts = [(self.cache[id(c)], Q(1)) for c in node.terms]
-                elif type(node) is UnaryOp:
-                    parts = [(self.cache[id(node.operand)], Q(-1))]
-                else:
-                    left = self.cache[id(node.left)]
-                    right = self.cache[id(node.right)]
-                    if node.op in ("+", "-"):
-                        parts = [(left, Q(1)), (right, Q(1 if node.op == "+" else -1))]
-                    elif node.op == "/":
-                        parts = [(left, 1 / self.constant(node.right))]
-                    elif node.op == "**":
-                        exponent = self.constant(node.right)
-                        if exponent == 0:
-                            parts = [({(): Q(1)}, Q(1))]
-                        elif exponent == 1:
-                            parts = [(left, Q(1))]
-                        else:
-                            parts = [(self.multiply(left, left), Q(1))]
-                    else:
-                        parts = [(self.multiply(left, right), Q(1))]
+            additive = (
+                kind is SumOverExpression
+                or kind is UnaryOp
+                or kind is BinaryOp
+                and node.op in ("+", "-")
+            )
+            if additive and key not in needed:
+                continue
+            if kind is Constant:
+                result = {(): self.constant(node)}
+            elif kind is Variable:
+                result = {(self.columns[key],): Q(1)}
+            elif additive:
                 result = {}
-                for part, scale in parts:
-                    for monomial, coefficient in part.items():
-                        result[monomial] = self.rational(
-                            result.get(monomial, Q(0)) + coefficient * scale
+                scales = {key: Q(1)}
+                pending = [-position[key]]
+                while pending:
+                    self.tick()
+                    current = order[-heapq.heappop(pending)]
+                    current_id = id(current)
+                    scale = scales.pop(current_id)
+                    if not scale:
+                        continue
+                    current_kind = type(current)
+                    if current_id in self.cache:
+                        for monomial, coefficient in self.cache[current_id].items():
+                            value = self.rational(result.get(monomial, Q(0)) + scale * coefficient)
+                            if value:
+                                result[monomial] = value
+                            else:
+                                result.pop(monomial, None)
+                        if len(result) > _MAX_POLYNOMIAL_TERMS:
+                            raise _Unsupported("polynomial storage allowance")
+                        continue
+                    for j, child in enumerate(children_by_id[current_id]):
+                        self.tick()
+                        child_id = id(child)
+                        negative = current_kind is UnaryOp or (
+                            current_kind is BinaryOp and current.op == "-" and j == 1
                         )
+                        contribution = -scale if negative else scale
+                        if child_id not in scales:
+                            scales[child_id] = contribution
+                            heapq.heappush(pending, -position[child_id])
+                        else:
+                            scales[child_id] = self.rational(scales[child_id] + contribution)
+            else:
+                left = self.cache[id(node.left)]
+                right = self.cache[id(node.right)]
+                if node.op == "*":
+                    result = self.multiply(left, right)
+                elif node.op == "/":
+                    divisor = self.constant(node.right)
+                    result = {m: self.rational(c / divisor) for m, c in left.items()}
+                else:
+                    exponent = self.constant(node.right)
+                    result = (
+                        {(): Q(1)}
+                        if exponent == 0
+                        else dict(left)
+                        if exponent == 1
+                        else self.multiply(left, left)
+                    )
             result = {m: c for m, c in result.items() if c}
             self.records += len(result)
-            if len(result) > 4096 or self.records > 400_000:
+            if len(result) > _MAX_POLYNOMIAL_TERMS or self.records > 400_000:
                 raise _Unsupported("polynomial storage allowance")
             self.cache[key] = result
-            self.nodes.setdefault(key, (node, self.signature(node)))
         return self.cache[id(root)]
 
     def multiply(self, left, right):
@@ -200,7 +271,7 @@ class _Source:
                     raise _Unsupported("quadratic source required")
                 key = tuple(sorted(a + b))
                 result[key] = self.rational(result.get(key, Q(0)) + ca * cb)
-                if len(result) > 4096:
+                if len(result) > _MAX_POLYNOMIAL_TERMS:
                     raise _Unsupported("quadratic expansion allowance")
         return result
 
@@ -235,7 +306,8 @@ def _recognize(model, source):
     neighbors = [set() for _ in variables]
     for monomial, value in objective.items():
         if len(monomial) == 1 or len(monomial) == 2 and monomial[0] == monomial[1]:
-            linear[monomial[0]] += value  # x^2=x on the verified binary domain.
+            # x^2=x on the verified binary domain.
+            linear[monomial[0]] = source.rational(linear[monomial[0]] + value)
         elif len(monomial) == 2:
             i, j = monomial
             edges[i, j] = value
@@ -256,14 +328,14 @@ def _recognize(model, source):
                 component.add(v)
                 pending.extend(neighbors[v] - component)
         unseen.difference_update(component)
-        if not 3 <= len(component) <= 32 or any(
+        if not 3 <= len(component) <= 48 or any(
             len(neighbors[v]) != len(component) - 1 for v in component
         ):
             raise _Unsupported("complete nonzero group cliques required")
         groups.append(tuple(sorted(component)))
     n = len(groups[0])
     gcount = len(groups)
-    if not 2 <= gcount <= 6 or any(len(group) != n for group in groups):
+    if not 2 <= gcount <= 8 or any(len(group) != n for group in groups):
         raise _Unsupported("equal group dimensions")
     owner = {column: g for g, group in enumerate(groups) for column in group}
     parsed_rows = []
@@ -344,14 +416,18 @@ def _recognize(model, source):
     nontrivial = any(costs[i][g] != costs[0][g] for i in range(1, n) for g in range(gcount))
     for sense, poly in extras:
         group_weights = [poly.get((items[0][g],), Q(0)) for g in range(gcount)]
-        potential = [poly.get((items[i][0],), Q(0)) - group_weights[0] for i in range(n)]
+        potential = [
+            source.rational(poly.get((items[i][0],), Q(0)) - group_weights[0]) for i in range(n)
+        ]
         if any(
             poly.get((items[i][g],), Q(0)) != potential[i] + group_weights[g]
             for i in range(n)
             for g in range(gcount)
         ):
             raise _Unsupported("count-only side rows required")
-        offset = poly.get((), Q(0)) + sum(potential)
+        offset = poly.get((), Q(0))
+        for value in potential:
+            offset = source.rational(offset + value)
         quotas.append((sense, group_weights, offset))
         low = offset + n * min(group_weights)
         high = offset + n * max(group_weights)
@@ -369,15 +445,91 @@ def _satisfies(sense, value):
     return value == 0 if sense == "==" else value <= 0 if sense == "<=" else value >= 0
 
 
+def _interval_quota(source, n, weights, offset, sense):
+    """Return an exact interval-count row, or None for a general count row."""
+    levels = sorted(set(weights))
+    if len(levels) != 2:
+        return None
+    alternatives = []
+    for base, level in (levels, levels[::-1]):
+        selected = [g for g, value in enumerate(weights) if value == level]
+        if selected != list(range(selected[0], selected[-1] + 1)):
+            continue
+        allowed = []
+        for count in range(n + 1):
+            source.tick()
+            if _satisfies(sense, offset + base * n + (level - base) * count):
+                allowed.append(count)
+        lo, hi = (min(allowed), max(allowed)) if allowed else (1, 0)
+        # A prefix needs no saved starting total. In particular, canonicalize
+        # a suffix to its prefix complement when both representations exist.
+        alternatives.append((selected[0] != 0, selected[0], selected[-1], lo, hi))
+    if not alternatives:
+        return None
+    return min(alternatives)[1:]
+
+
+def _interval_counts(source, n, groups, pair_cost, prefix, lower, upper, intervals):
+    """Complete count-prefix DP with at most two remembered start prefixes.
+
+    At boundary g the first g groups have used S_g items. A future row [a,b]
+    needs S_a only while a<g<=b; S_0 is known and S_g is the state's used total.
+    Equal states have the same feasible continuations and future block costs.
+    """
+    starts = [
+        sorted({a for a, b, _, _ in intervals if 0 < a < boundary <= b})
+        for boundary in range(groups + 1)
+    ]
+    if any(len(active) > _MAX_OPEN_STARTS for active in starts):
+        return None  # Eligibility failure; the caller retains general enumeration.
+    ending = [[row for row in intervals if row[1] == g] for g in range(groups)]
+    states = {(0,): (Q(0), ())}
+    transitions = 0
+    for g in range(groups):
+        following = {}
+        suffix_low, suffix_high = sum(lower[g + 1 :]), sum(upper[g + 1 :])
+        for key, (value, chosen) in states.items():
+            source.tick()
+            used = key[0]
+            saved = dict(zip(starts[g], key[1:]))
+            lo = max(lower[g], n - used - suffix_high)
+            hi = min(upper[g], n - used - suffix_low)
+            for count in range(lo, hi + 1):
+                transitions += 1
+                if transitions > _MAX_COUNT_TRANSITIONS:
+                    raise _Unsupported("interval count transition allowance")
+                source.tick(1 + len(ending[g]))
+                end = used + count
+                # The start at this group is implicit in the old used total;
+                # no temporary expanded frontier needs to be allocated.
+                if any(
+                    not low <= end - (0 if a == 0 else used if a == g else saved[a]) <= high
+                    for a, _, low, high in ending[g]
+                ):
+                    continue
+                next_key = (end, *(used if a == g else saved[a] for a in starts[g + 1]))
+                proposal = (
+                    source.rational(value + pair_cost[g][count] + prefix[g][end] - prefix[g][used]),
+                    chosen + (count,),
+                )
+                if next_key not in following:
+                    if len(following) >= _MAX_COUNT_STATES:
+                        raise _Unsupported("interval count state allowance")
+                    following[next_key] = proposal
+                elif proposal < following[next_key]:
+                    following[next_key] = proposal
+        states = following
+    return states.get((n,)), transitions, "interval_dynamic_program"
+
+
 def _best_counts(source, items, profiles, costs, quotas):
     n, groups = len(items), len(profiles)
     pair_cost = [[Q(0)] * (n + 1) for _ in range(groups)]
     prefix = [[Q(0)] * (n + 1) for _ in range(groups)]
     for g in range(groups):
         for k in range(1, n + 1):
-            source.tick()
-            pair_cost[g][k] = pair_cost[g][k - 1] + sum(profiles[g][: k - 1])
-            prefix[g][k] = prefix[g][k - 1] + costs[k - 1][g]
+            pair_cost[g][k] = source.rational(pair_cost[g][k - 1] + sum(profiles[g][: k - 1]))
+            prefix[g][k] = source.rational(prefix[g][k - 1] + costs[k - 1][g])
     lower, upper = [0] * groups, [n] * groups
     coupled = []
     for sense, weights, offset in quotas:
@@ -411,13 +563,28 @@ def _best_counts(source, items, profiles, costs, quotas):
                     transitions += 1
                     end = used + count
                     proposal = (
-                        value + pair_cost[g][count] + prefix[g][end] - prefix[g][used],
+                        source.rational(
+                            value + pair_cost[g][count] + prefix[g][end] - prefix[g][used]
+                        ),
                         chosen + (count,),
                     )
                     if end not in following or proposal < following[end]:
                         following[end] = proposal
             states = following
         return states.get(n), transitions, "dynamic_program"
+
+    intervals = []
+    for sense, weights, offset in coupled:
+        interval = _interval_quota(source, n, weights, offset, sense)
+        if interval is None:
+            break
+        if interval[2] > interval[3]:
+            return None, 0, "empty_quota"
+        intervals.append(interval)
+    else:
+        result = _interval_counts(source, n, groups, pair_cost, prefix, lower, upper, intervals)
+        if result is not None:
+            return result
 
     best = None
     visited = 0
@@ -446,7 +613,7 @@ def _best_counts(source, items, profiles, costs, quotas):
         for count in choices:
             source.tick()
             candidate = chosen + (count,)
-            candidate_value = (
+            candidate_value = source.rational(
                 value + pair_cost[g][count] + prefix[g][start + count] - prefix[g][start]
             )
             if g + 1 < groups:
@@ -471,7 +638,7 @@ def solve_constrained_counts(model, *, started, deadline):
     """Return a fully checked finite optimum, otherwise leave the solver alone."""
     if (
         type(model) is not Model
-        or not 6 <= len(model._variables) <= 192
+        or not 6 <= len(model._variables) <= 512
         or not 3 <= len(model._constraints) <= 96
         or model._objective is None
     ):
@@ -505,7 +672,7 @@ def solve_constrained_counts(model, *, started, deadline):
             total = Q(0)
             for key, coefficient in poly.items():
                 source.tick()
-                total += coefficient * math.prod(point[i] for i in key)
+                total = source.rational(total + coefficient * math.prod(point[i] for i in key))
             return total
 
         if any(not _satisfies(sense, evaluate(poly)) for sense, poly in rows):
@@ -548,7 +715,10 @@ def solve_constrained_counts(model, *, started, deadline):
                 "constrained_counts/items": len(items),
                 "constrained_counts/groups": len(profiles),
                 "constrained_counts/completed_steps": visited,
-                "constrained_counts/dynamic_program": int(method == "dynamic_program"),
+                "constrained_counts/dynamic_program": int(method != "enumeration"),
+                "constrained_counts/interval_dynamic_program": int(
+                    method == "interval_dynamic_program"
+                ),
             },
         )
     except _Unsupported:
