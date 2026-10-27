@@ -321,6 +321,54 @@ def _is_nlp_feasible(result: NLPResult) -> bool:
     return result.status in (SolveStatus.OPTIMAL,) and result.x is not None
 
 
+def _singleton_repair_result(
+    model: Model,
+    evaluator: NLPEvaluator,
+    backend: Callable,
+    feas_tol: float = 1e-6,
+) -> Optional[NLPResult]:
+    """Handle a built-in repair over one finite point, or decline with ``None``.
+
+    A rejected point is an empty primal result, not an infeasibility claim.
+    The caller's repair attempt still consumes its usual work budget. Stable
+    aliases identify the original backends so replacing a public entry point
+    or passing a wrapper does not silently suppress that callable.
+    """
+    from discopt.solvers import nlp_ipopt, nlp_pounce
+    from discopt.validation.feasibility import verify_point
+
+    if backend is not nlp_pounce._BUILTIN_SOLVE_NLP and backend is not nlp_ipopt._BUILTIN_SOLVE_NLP:
+        return None
+    lb, ub = (np.asarray(b, dtype=np.float64) for b in evaluator.variable_bounds)
+    if (
+        lb.ndim != 1
+        or lb.size == 0
+        or lb.shape != ub.shape
+        or not np.all(np.isfinite(lb))
+        or not np.array_equal(lb, ub)
+    ):
+        return None
+    x = lb.copy()
+    # The verifier judges the integral realization of every integer column.
+    # Return and evaluate that same realization, including implied integers.
+    offset = 0
+    for v in model._variables:
+        if v.var_type in (VarType.INTEGER, VarType.BINARY):
+            x[offset : offset + v.size] = np.round(x[offset : offset + v.size])
+        offset += v.size
+    if offset != x.size or not np.array_equal(x, lb):
+        return NLPResult(status=SolveStatus.ERROR)
+    if not _check_constraint_feasibility(evaluator, x, tol=feas_tol):
+        return NLPResult(status=SolveStatus.ERROR)
+    if not verify_point(model, x, evaluator=evaluator).ok:
+        return NLPResult(status=SolveStatus.ERROR)
+    obj = float(evaluator.evaluate_objective(x))
+    if not np.isfinite(obj):
+        return NLPResult(status=SolveStatus.ERROR)
+    logger.debug("singleton primal repair evaluated without an NLP solve")
+    return NLPResult(status=SolveStatus.OPTIMAL, x=x, objective=obj)
+
+
 # Statuses ``feasibility_pump`` accepts from its fix-and-solve round.
 #
 # TIME_LIMIT is in the set *because* the pump now caps each projection from the
@@ -550,8 +598,16 @@ def feasibility_pump(
                 # launched just under the deadline ran seconds past it (#966). An
                 # explicit caller ``max_wall_time`` still wins (setdefault).
                 solve_opts.setdefault("max_wall_time", _wall_cap)
+            singleton_result = None
             try:
-                nlp_result = backend(evaluator, x0, options=solve_opts)
+                from discopt import solver_tuning as _st
+
+                nlp_result = None
+                if _st.current().singleton_repair:
+                    singleton_result = _singleton_repair_result(model, evaluator, backend)
+                    nlp_result = singleton_result
+                if nlp_result is None:
+                    nlp_result = backend(evaluator, x0, options=solve_opts)
             except BaseException as exc:
                 # Some NLP backends (pounce via PyO3) raise PanicException, which
                 # is not a subclass of Exception; treat any failure as this round
@@ -567,7 +623,7 @@ def feasibility_pump(
             ):
                 x_cand = _verified_pump_point(evaluator, nlp_result.x, int_mask)
 
-            if x_cand is None and repairs_left > 0:
+            if x_cand is None and repairs_left > 0 and singleton_result is None:
                 # #1435: second candidate from the SAME pinned subproblem, a
                 # min-norm feasibility repair rather than an objective solve.
                 # Runs only when the objective projection produced nothing, so
@@ -1169,7 +1225,13 @@ def subnlp(
             opts.setdefault("max_wall_time", float(time_budget))
 
         try:
-            nlp_result = backend(evaluator, x0, options=opts)
+            from discopt import solver_tuning as _st
+
+            nlp_result = None
+            if _st.current().singleton_repair:
+                nlp_result = _singleton_repair_result(model, evaluator, backend, feas_tol)
+            if nlp_result is None:
+                nlp_result = backend(evaluator, x0, options=opts)
         except BaseException:
             # Catch BaseException — some NLP backends (e.g. pounce via PyO3)
             # raise PanicException, which is not a subclass of Exception.

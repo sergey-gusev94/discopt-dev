@@ -187,6 +187,18 @@ class SolverTuning:
     and better than ``ROUND_FIX_RESOLVE`` alone on every axis, so the pair is
     the shipping configuration.""" ""
 
+    singleton_repair: bool = field(
+        default_factory=lambda: _env_flag("DISCOPT_SINGLETON_REPAIR", default=False)
+    )
+    """Verify a fully fixed primal repair instead of optimizing it (default OFF).
+
+    Applies only to the original built-in POUNCE and IPOPT NLP callables and
+    finite singleton boxes. Custom backends retain their invocation contract.
+    Accepted points pass both the heuristic screen and the model feasibility
+    verifier; this supplies only a primal candidate, never a dual bound.
+    ``DISCOPT_SINGLETON_REPAIR=1`` enables the same path.
+    """
+
     # --- #1064 round-fix-resolve primal heuristic (first incumbent) -------------
     round_fix_resolve: bool = field(
         default_factory=lambda: _env_flag("DISCOPT_ROUND_FIX_RESOLVE", default=True)

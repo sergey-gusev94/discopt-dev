@@ -508,3 +508,7 @@ def solve_nlp_from_model(
         x0 = 0.5 * (lb_clipped + ub_clipped)
 
     return solve_nlp(evaluator, x0, options=options)
+
+
+# Stable identity for primal shortcuts; public ``solve_nlp`` may be replaced.
+_BUILTIN_SOLVE_NLP = solve_nlp
