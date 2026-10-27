@@ -14681,6 +14681,43 @@ def solve_model(
             "that GDP decomposition route has no hook that screens candidate incumbents.",
         )
 
+    # Optional whole-source cardinality presolve. Disabled: read only the flag.
+    if os.environ.get("DISCOPT_CONCAVE_CARDINALITY", "0") == "1":
+        if (
+            _solver in (None, "bb")
+            and presolve
+            and decomposition is None
+            and decomposition_structure is None
+            and not record_decomposition
+            and lazy_constraints is None
+            and incumbent_callback is None
+            and node_callback is None
+            and cut_callback is None
+            and nlp_bb is None
+            and nlp_solver == "pounce"
+            and milp_backend is None
+            and gdp_method in ("big-m", "auto")
+            and gdp_options is None
+            and highs_options is None
+            and ipopt_options is None
+            and pounce_options is None
+            and pounce_scaling is None
+            and initial_point is None
+            and warm_start is None
+            and relaxation_arithmetic == "mccormick"
+            and not use_learned_relaxations
+            and not kwargs
+        ):
+            from discopt.solvers.concave_cardinality import solve_concave_cardinality
+
+            _cardinality_result = solve_concave_cardinality(
+                model,
+                started=_solve_t0,
+                deadline=min(_solve_t0 + float(time_limit), time.perf_counter() + 1.0),
+            )
+            if _cardinality_result is not None:
+                return _cardinality_result
+
     # --- #1059: check the declared box BEFORE dispatching to a solver family ---
     # This block used to sit ~1700 lines below, past the point where six of the
     # eight families return. Measured on a convex MINLP with an unbounded ``x``:

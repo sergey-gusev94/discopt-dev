@@ -4530,13 +4530,15 @@ _NON_GAP_CERTIFICATE_STATUSES = frozenset({"infeasible"})
 #: * ``"root_relaxation"`` -- a rigorous bound proved on the root box alone,
 #:   used when the tree's own bound had to be discarded as tainted.
 #: * ``"lp_dual"`` -- a dual-feasible point of an LP relaxation (weak duality).
+#: * ``"exact_search"`` -- a complete exact discrete search with checked
+#:   source feasibility and objective attainment.
 #: * ``"external_solver"`` -- a dual bound an external solver reported and discopt
 #:   did not prove (``solver="scip"``, #1784). It never accompanies
 #:   ``bound_valid=True``: SCIP's presolve was measured certifying a bound past
 #:   the true optimum of MINLPLib ``ex1252a`` on a faithfully translated model,
 #:   so the number is information, not a certificate.
 BOUND_SOURCES = frozenset(
-    {"bnb_tree", "convex_proof", "root_relaxation", "lp_dual", "external_solver"}
+    {"bnb_tree", "convex_proof", "root_relaxation", "lp_dual", "external_solver", "exact_search"}
 )
 
 #: Statuses that make no claim about the GLOBAL problem (#1148). Imported from
@@ -4954,7 +4956,8 @@ class SolveResult:
     bound_source : str or None
         Where a valid bound came from — one of
         :data:`~discopt.modeling.core.BOUND_SOURCES` (``"bnb_tree"``,
-        ``"convex_proof"``, ``"root_relaxation"``, ``"lp_dual"``, and
+        ``"convex_proof"``, ``"root_relaxation"``, ``"lp_dual"``,
+        ``"exact_search"`` for a complete exact discrete search, and
         ``"external_solver"`` for an unproved bound from ``solver="scip"``) — or ``None``
         when there is no bound, or when the producer asserted validity without
         naming a provenance. Diagnostic: ``bound_valid`` is the safety-critical
