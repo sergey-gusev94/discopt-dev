@@ -129,7 +129,11 @@ class _Source:
     """One bounded, memoized exact capture of every original source root."""
 
     def __init__(self, model, work: _Work):
-        if len(model._constraints) > _MAX_ROWS or model._objective is None:
+        if (
+            len(model._constraints) > _MAX_ROWS
+            or len(model._variables) > _MAX_VARIABLES
+            or model._objective is None
+        ):
             raise _Decline
         if any(
             getattr(model, name, None)
@@ -753,14 +757,15 @@ def _binary_chord_minimum(model: _Model, work: _Work):
     positive fixed amount on each binary edge. The graph may be nonbipartite
     and may have parallel edges; this route does not use the rectangle theorem.
     """
-    if any(
-        not (0 <= math.ceil(model.source.bounds[i][0]) < math.floor(model.source.bounds[i][1]) <= 1)
-        for i in model.active
-        if all(math.isfinite(bound) for bound in model.source.bounds[i])
-    ) or any(
-        not all(math.isfinite(bound) for bound in model.source.bounds[i]) for i in model.active
-    ):
-        raise _Decline
+    for i in model.active:
+        lower, upper = model.source.bounds[i]
+        if (
+            not math.isfinite(lower)
+            or not math.isfinite(upper)
+            or math.ceil(lower) != 0
+            or math.floor(upper) != 1
+        ):
+            raise _Decline
     rows = []
     incidences = {i: [] for i in model.active}
     for poly, sense in model.rows:
