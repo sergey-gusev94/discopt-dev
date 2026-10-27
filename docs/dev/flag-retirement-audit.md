@@ -1,5 +1,11 @@
 # Default-OFF flag audit (CLAUDE.md §5 retirement rule)
 
+Campaign option `DISCOPT_CONSTRAINED_COUNTS=1` is an explicitly selected exact
+finite count presolver, default OFF while the frozen-baseline protocol measures
+its effect. Its contract and bounded recognition/search costs are documented in
+`constrained-counts.md`. The campaign owns the decision run and report; no default
+promotion is implied by the source-level and local checks.
+
 Standing record of every `DISCOPT_*` gate over **solver math** that defaults OFF, and
 which of §5's three states it is in: **graduated**, **retired**, or **kept as a
 documented opt-out**. A gate in none of them is a defect.

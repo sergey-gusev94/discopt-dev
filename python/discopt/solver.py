@@ -14681,6 +14681,34 @@ def solve_model(
             "that GDP decomposition route has no hook that screens candidate incumbents.",
         )
 
+    # Optional complete finite count proof. Disabled means no import or model work.
+    if os.environ.get("DISCOPT_CONSTRAINED_COUNTS", "0") == "1":
+        if (
+            _solver in (None, "bb")
+            and presolve
+            and decomposition is None
+            and not _feasibility_callbacks
+            and node_callback is None
+            and cut_callback is None
+            and nlp_bb is not True
+            and nlp_solver == "pounce"
+            and milp_backend is None
+            and gdp_method in ("big-m", "auto")
+            and gdp_options is None
+            and not kwargs
+            and highs_options is None
+            and ipopt_options is None
+        ):
+            from discopt.solvers.constrained_counts import solve_constrained_counts
+
+            _count_proof = solve_constrained_counts(
+                model,
+                started=_solve_t0,
+                deadline=min(_solve_t0+float(time_limit), time.perf_counter()+1.0),
+            )
+            if _count_proof is not None:
+                return _count_proof
+
     # --- #1059: check the declared box BEFORE dispatching to a solver family ---
     # This block used to sit ~1700 lines below, past the point where six of the
     # eight families return. Measured on a convex MINLP with an unbounded ``x``:
