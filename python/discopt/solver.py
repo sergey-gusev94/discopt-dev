@@ -16151,6 +16151,32 @@ def solve_model(
         or node_callback is not None
         or kwargs.get("iteration_callback") is not None
     )
+    # Optional complete Boolean optimization. The disabled path reads only its
+    # switch; source recognition and imports are charged to this solve's clock.
+    if os.environ.get("DISCOPT_BOOLEAN_EXACT", "0").strip().lower() in ("1", "true", "yes", "on"):
+        if (
+            _solver is None
+            and milp_backend is None
+            and decomposition is None
+            and not _has_bb_callbacks
+            and not _feasibility_callbacks
+            and cut_callback is None
+            and not kwargs
+            and gdp_method == "big-m"
+        ):
+            from discopt.solvers.boolean_exact import try_solve_boolean
+
+            _boolean_result = try_solve_boolean(
+                model,
+                deadline=min(
+                    _solve_t0 + float(time_limit),
+                    time.perf_counter() + min(0.5, 0.05 * float(time_limit)),
+                ),
+            )
+            if _boolean_result is not None:
+                _boolean_result.wall_time = time.perf_counter() - _solve_t0
+                return _boolean_result
+
     # #1500: ``_has_bb_callbacks`` covers incumbent_callback but not
     # lazy_constraints, which the GP path would drop just the same.
     if (
