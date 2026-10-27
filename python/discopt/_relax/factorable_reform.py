@@ -614,6 +614,14 @@ class _Lifter:
 
     def __init__(self, model: Model, deadline: Optional[Callable[[], bool]] = None):
         self.model = model
+        from discopt.solver_tuning import current as _tuning
+
+        self._functional_definitions = None
+        if _tuning().functional_repair:
+            from .functional_repair import can_record
+
+            if can_record(model):
+                self._functional_definitions = []
         # #1565: the #1456 deadline, consulted *inside* a constraint's lift. A
         # single reduced-space NN constraint can hold the whole network, so a
         # per-constraint check alone cannot stop a lift that never reaches the
@@ -664,6 +672,14 @@ class _Lifter:
         # default-path handling has its own panel (#1593): see
         # ``primal_heuristics._is_free_integer``.
         self.implied_integer_auxes: set[str] = set()
+
+    def _record_functional_definition(self, variable, expression, row) -> None:
+        from .functional_repair import _MAX_DEFINITIONS
+
+        if len(self._functional_definitions) >= _MAX_DEFINITIONS:
+            self._functional_definitions = None
+        else:
+            self._functional_definitions.append((variable, expression, row))
 
     def _new_aux_name(self) -> str:
         """The next ``_fr_aux_*`` name, recorded in the active
@@ -719,7 +735,10 @@ class _Lifter:
         self.model._register_generated_variable(w)
         self._cache[key] = w
         # Normalised form ``body == 0`` with body = w - leaf**exp.
-        self.aux_constraints.append(Constraint(BinaryOp("-", w, pow_expr), "==", 0.0))
+        row = Constraint(BinaryOp("-", w, pow_expr), "==", 0.0)
+        self.aux_constraints.append(row)
+        if self._functional_definitions is not None:
+            self._record_functional_definition(w, pow_expr, row)
         return w
 
     def expression(
@@ -772,7 +791,10 @@ class _Lifter:
         # relaxation can McCormick), then lift its mixed products.
         body, _sense = _clear_divisions(BinaryOp("-", w, expr), "==", self.model)
         body = _lift_expr(distribute_products(body), self.model, self)
-        self.aux_constraints.append(Constraint(body, "==", 0.0))
+        row = Constraint(body, "==", 0.0)
+        self.aux_constraints.append(row)
+        if self._functional_definitions is not None:
+            self._record_functional_definition(w, expr, row)
         return w
 
     def fractional_power(self, base_var: Variable, p: float) -> Variable | None:
@@ -814,7 +836,10 @@ class _Lifter:
         d = Variable(name, VarType.CONTINUOUS, (), d_lo, d_hi, self.model)
         self.model._register_generated_variable(d)
         pow_expr = BinaryOp("**", base_var, Constant(float(p)))
-        self.aux_constraints.append(Constraint(BinaryOp("-", d, pow_expr), "==", 0.0))
+        row = Constraint(BinaryOp("-", d, pow_expr), "==", 0.0)
+        self.aux_constraints.append(row)
+        if self._functional_definitions is not None:
+            self._record_functional_definition(d, pow_expr, row)
         return d
 
 
@@ -2603,6 +2628,10 @@ def _factorable_reformulate_inner(
     # the shared Variable objects, so the relation set forwards intact.
     carry_complementarities(model, new_model, pass_name="factorable reformulation")
     carry_validation_guards(model, new_model)  # #1498
+    if lifter._functional_definitions:
+        from .functional_repair import attach_plan
+
+        attach_plan(model, new_model, lifter._functional_definitions)
     return new_model
 
 

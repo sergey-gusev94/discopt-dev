@@ -656,3 +656,7 @@ def solve_nlp_from_model(
         ordering=ordering,
         block_structure=labels,
     )
+
+
+# Stable identity for primal shortcuts; public ``solve_nlp`` may be replaced.
+_BUILTIN_SOLVE_NLP = solve_nlp

@@ -2262,6 +2262,17 @@ class SolverTuning:
     # ``discopt._relax.node_reduce`` module) is byte-identical to the shipped
     # default path (which never entered it).
 
+    functional_repair: bool = field(
+        default_factory=lambda: _env_flag("DISCOPT_FUNCTIONAL_REPAIR", default=False)
+    )
+    """Evaluate factorable auxiliaries instead of solving a fixed repair NLP.
+
+    Opt-in via ``DISCOPT_FUNCTIONAL_REPAIR=1``. Only built-in NLP backends,
+    fixed independent coordinates, and unchanged acyclic lifter definitions
+    qualify. Every proposed point is checked on both the lifted and original
+    models; unsuccessful completion retains the ordinary NLP call.
+    """
+
     def __post_init__(self) -> None:
         if self.rlt_quad_max < 1:
             raise ValueError(f"rlt_quad_max must be >= 1, got {self.rlt_quad_max}")
