@@ -372,6 +372,18 @@ def test_solver_publishes_exact_attainment_in_original_coordinates():
     assert result.algorithm_route == "exact finite energy cover: implicit-separable"
 
 
+def test_original_nl_roundtrip_keeps_exact_finite_cover(tmp_path):
+    from discopt.modeling import from_nl
+
+    model, _ = _table()
+    path = tmp_path / "integer-network.nl"
+    model.to_nl(str(path))
+    imported = from_nl(str(path))
+    proof = _proof(imported)
+    assert proof is not None and proof.objective == -9
+    assert proof.method == "implicit-separable"
+
+
 @pytest.mark.parametrize(
     "enabled, options",
     [
