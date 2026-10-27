@@ -13,6 +13,7 @@ from discopt._relax.binary_count_forest import (
     _Decline,
     _evaluate,
     _minimize,
+    _polynomial,
     _Work,
     try_solve,
 )
@@ -165,6 +166,38 @@ def test_shared_additive_dag_is_accumulated_without_expansion():
     result = _result(model)
     assert result is not None and result.objective == -(2**24)
     assert float(result.x["x"]) == 0 and float(result.x["y"]) == 1
+
+
+def test_broad_shared_sum_refuses_before_copying_or_traversing_terms():
+    model = dm.Model()
+    x = model.binary("x")
+
+    class NoCopyList(list):
+        def __iter__(self):
+            raise AssertionError("the fanout must be admitted before copying terms")
+
+    terms = NoCopyList([x] * 10_000)
+    expression = SumOverExpression(terms)
+    work = _Work(time.perf_counter() + 10, limit=32)
+    with pytest.raises(_Decline):
+        _polynomial(expression, (x,), work)
+    assert work.operations <= work.limit
+
+
+def test_shared_sum_edges_are_charged_in_both_graph_walks():
+    model = dm.Model()
+    x = model.binary("x")
+    expression = SumOverExpression([x] * 100)
+    admitted = []
+
+    class ObservedWork(_Work):
+        def charge_fanout(self, count):
+            admitted.append(count)
+            super().charge_fanout(count)
+
+    work = ObservedWork(time.perf_counter() + 10)
+    assert _polynomial(expression, (x,), work) == {(0,): Fraction(100)}
+    assert admitted.count(100) == 2
 
 
 def test_expanded_nl_and_all_original_row_kinds(tmp_path, monkeypatch):
