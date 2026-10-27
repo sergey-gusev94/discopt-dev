@@ -1,5 +1,6 @@
 """Whole-source recognition, exact kinetic events, and route contracts."""
 
+import math
 import random
 import time
 from fractions import Fraction
@@ -244,6 +245,29 @@ def test_chord_attainment_and_complete_sweep_fallback():
     assert result is not None and result.objective == -3
     assert result.solver_stats["concave_cardinality/chord"] == 0
     assert result.solver_stats["concave_cardinality/events"] == 3
+
+
+def test_source_evaluation_caps_intermediate_rational_sums(monkeypatch):
+    import discopt.solvers.concave_cardinality as cardinality
+
+    monkeypatch.setattr(cardinality, "_MAX_BITS", 128)
+    primes = [p for p in range(101, 400) if all(p % d for d in range(2, math.isqrt(p) + 1))][:35]
+    model = Model("cancelled_coprime_costs")
+    x = [model.binary(f"v{i}") for i in range(70)]
+    coefficients = [BinaryOp("/", Constant(1), Constant(p)) for p in primes]
+    # Registration/source order groups the two signs. Chord-score order groups
+    # matching weights, so its prefix sums cancel each rational pair promptly.
+    linear = sum(coefficients[i] * x[i] for i in range(35))
+    linear -= sum(coefficients[i] * x[i + 35] for i in range(35))
+    weight = sum((i + 1) * (x[i] + x[i + 35]) for i in range(35))
+    model.subject_to(sum(x) == 70)
+    model.minimize(linear - weight**2)
+    source = _Source(model._variables, time.perf_counter() + 10)
+    rank = cardinality._recognize(model, source)
+    assert cardinality._chord(rank, source) is not None
+    # The final exact objective is an integer, but source evaluation must refuse
+    # before accumulating an oversized intermediate denominator and cancelling it.
+    assert solve(model) is None
 
 
 def test_public_route_and_bound_provenance(monkeypatch):

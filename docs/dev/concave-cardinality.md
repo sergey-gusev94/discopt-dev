@@ -122,7 +122,8 @@ decline. The model is not changed.
 
 Recognition and sweep are capped at 70 variables, 8 rows, 5,000 polynomial
 terms, 1,000,000 charged work units, 256 numerator-plus-denominator bits per
-retained rational, factor depth 16, and one second within the whole-solve
+retained rational (including each intermediate source-evaluation sum), factor
+depth 16, and one second within the whole-solve
 deadline. Exhausting any cap declines to the existing solve path. Event and
 block sorts operate on at most 2,415 events and 70 elements; the deadline is
 polled throughout the surrounding loops. No strict hard real-time limit is
