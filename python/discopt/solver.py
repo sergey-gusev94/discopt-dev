@@ -14681,6 +14681,37 @@ def solve_model(
             "that GDP decomposition route has no hook that screens candidate incumbents.",
         )
 
+    # Complete optional finite proof. The disabled path reads only its switch.
+    if os.environ.get("DISCOPT_REFLECTION_RESCUE", "0") == "1":
+        if (
+            _solver in (None, "bb")
+            and presolve
+            and decomposition is None
+            and not _feasibility_callbacks
+            and node_callback is None
+            and cut_callback is None
+            and nlp_bb is not True
+            and nlp_solver == "pounce"
+            and milp_backend is None
+            and gdp_method in ("big-m", "auto")
+            and gdp_options is None
+            and not kwargs
+            and highs_options is None
+            and ipopt_options is None
+        ):
+            from discopt.solvers.reflection_rescue import try_reflection_rescue
+
+            _reflection_deadline = _role2_deadline(time.perf_counter() + 8.0)
+            _reflection_result = try_reflection_rescue(
+                model, started=_solve_t0,
+                deadline=min(
+                    _solve_t0 + float(time_limit),
+                    _reflection_deadline if _reflection_deadline is not None else math.inf,
+                ),
+            )
+            if _reflection_result is not None:
+                return _reflection_result
+
     # --- #1059: check the declared box BEFORE dispatching to a solver family ---
     # This block used to sit ~1700 lines below, past the point where six of the
     # eight families return. Measured on a convex MINLP with an unbounded ``x``:
