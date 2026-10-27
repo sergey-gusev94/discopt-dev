@@ -189,6 +189,59 @@ def test_midpoint_public_entry_publishes_an_exact_original_optimum():
     assert result.algorithm_route == "exact finite energy cover: midpoint-unique-energy-minimum"
 
 
+@pytest.mark.parametrize("opposite_row_position,admitted", [(32, True), (33, False)])
+def test_midpoint_pair_attempt_boundary(opposite_row_position, admitted):
+    model = dm.Model()
+    x = model.integer("x", lb=-2, ub=2)
+    for _ in range(opposite_row_position):
+        model.subject_to(x**2 + 2 * x <= 0.5)
+    model.subject_to(x**2 - 2 * x <= 0.5)
+    model.minimize(-(x**2))
+    proof = _proof(model)
+    if admitted:
+        assert proof is not None and proof.objective == 0
+        assert proof.method == "midpoint-unique-energy-minimum"
+    else:
+        assert proof is None
+
+
+def test_midpoint_integer_gap_boundary_does_not_remove_feasible_alternatives():
+    model = dm.Model()
+    x = model.integer("x", shape=2, lb=-2, ub=2)
+    energy = x[0] ** 2 + x[1] ** 2
+    model.subject_to(energy + 2 * x[0] <= 1)
+    model.subject_to(energy - 2 * x[0] <= 1)
+    model.minimize(-energy)
+    # Both original rows allow x=(0,+/-1), so their midpoint cannot justify
+    # a singleton-origin certificate when its slack reaches the unit gap.
+    assert _proof(model) is None
+
+
+@pytest.mark.parametrize("exhaust", ["work", "deadline"])
+def test_midpoint_fallback_cannot_reset_the_shared_allowance(monkeypatch, exhaust):
+    import discopt._relax.finite_energy_cover as cover
+
+    original_fallback = cover._midpoint_resource_minimum
+    entered = []
+
+    def exhausted(model, work):
+        entered.append(True)
+        if exhaust == "work":
+            work.remaining = 0
+        else:
+            work.deadline = time.perf_counter() - 1
+        return original_fallback(model, work)
+
+    monkeypatch.setattr(cover, "_midpoint_resource_minimum", exhausted)
+    model = dm.Model()
+    x = model.integer("x", lb=-2, ub=2)
+    model.subject_to(x**2 + 2 * x <= 0.5)
+    model.subject_to(x**2 - 2 * x <= 0.5)
+    model.minimize(-(x**2))
+    assert _proof(model) is None
+    assert entered == [True]
+
+
 @pytest.mark.parametrize("maximize", [False, True])
 @pytest.mark.parametrize("a", [-2, 2])
 @pytest.mark.parametrize("k", [-3, 3])
