@@ -53,6 +53,7 @@ class _Quadratic:
         self.deadline = deadline
         self.work = 0
         self.audited: set[int] = set()
+        self.parsed: dict[int, dict[tuple[int, ...], Fraction]] = {}
 
     def poll(self, amount: int = 1) -> None:
         self.work += amount
@@ -115,11 +116,40 @@ class _Quadratic:
                 children = expr.terms
             else:
                 raise _Decline("unsupported expression")
+            if (
+                len(children) > _MAX_WORK - self.work
+                or len(pending) + len(children) + 1 > _MAX_WORK
+            ):
+                raise _Decline("expression fanout")
             visiting.add(key)
             pending.append((expr, True))
             pending.extend((child, False) for child in reversed(children))
 
+    def _additive_children(self, expr):
+        """Edges that only distribute a scalar weight; ``None`` marks a factor."""
+        if type(expr) is UnaryOp:
+            return ((expr.operand, -1),)
+        if type(expr) is SumOverExpression:
+            if len(expr.terms) > _MAX_WORK - self.work:
+                raise _Decline("expression fanout")
+            return tuple((child, 1) for child in expr.terms)
+        if type(expr) is not BinaryOp:
+            return None
+        if expr.op in ("+", "-"):
+            return ((expr.left, 1), (expr.right, 1 if expr.op == "+" else -1))
+        if expr.op == "/":
+            return ((expr.left, 1 / self.number(expr.right)),)
+        if expr.op == "*" and type(expr.left) is Constant:
+            return ((expr.right, self.number(expr.left)),)
+        if expr.op == "*" and type(expr.right) is Constant:
+            return ((expr.left, self.number(expr.right)),)
+        if expr.op == "**" and self.number(expr.right) == 1:
+            return ((expr.left, 1),)
+        return None
+
     def parse(self, root, depth: int = 0) -> dict[tuple[int, ...], Fraction]:
+        if id(root) in self.parsed:
+            return self.parsed[id(root)]
         self.audit(root)
         if depth > 16:
             raise _Decline("factor nesting")
@@ -140,36 +170,52 @@ class _Quadratic:
             if len(terms) > _MAX_TERMS:
                 raise _Decline("polynomial size")
 
-        pending = [(root, Fraction(1))]
+        # Reverse postorder puts every additive parent before its children.
+        # Accumulating the weights from *all* parents before expanding a shared
+        # child avoids exponentially revisiting a DAG such as e <- e + e.
+        pending = [(root, False)]
+        seen: set[int] = set()
+        order = []
+        edges = {}
         while pending:
             self.poll()
-            expr, scale = pending.pop()
-            if (
-                scale.numerator.bit_length() + scale.denominator.bit_length()
-                > _MAX_COEFFICIENT_BITS
-            ):
-                raise _Decline("coefficient size")
-            if type(expr) is Constant:
+            expr, ready = pending.pop()
+            if ready:
+                order.append(expr)
+            elif id(expr) not in seen:
+                seen.add(id(expr))
+                children = self._additive_children(expr)
+                edges[id(expr)] = children
+                if children is not None and len(pending) + len(children) + 1 > _MAX_WORK:
+                    raise _Decline("expression fanout")
+                pending.append((expr, True))
+                if children is not None:
+                    pending.extend((child, False) for child, _ in reversed(children))
+        weights = {id(root): Fraction(1)}
+        for expr in reversed(order):
+            self.poll()
+            scale = weights.pop(id(expr), Fraction(0))
+            if not scale:
+                continue
+            children = edges[id(expr)]
+            if children is not None:
+                for child, coefficient in children:
+                    # This edge was already charged while scheduling the DAG.
+                    # Keep the wall deadline live without charging it twice.
+                    self.poll(0)
+                    combined = weights.get(id(child), Fraction(0)) + scale * coefficient
+                    if (
+                        combined.numerator.bit_length() + combined.denominator.bit_length()
+                        > _MAX_COEFFICIENT_BITS
+                    ):
+                        raise _Decline("coefficient size")
+                    weights[id(child)] = combined
+            elif type(expr) is Constant:
                 add((), scale * self.number(expr))
             elif type(expr) is Variable:
                 add((self.index[id(expr)],), scale)
-            elif type(expr) is UnaryOp:
-                pending.append((expr.operand, -scale))
-            elif type(expr) is SumOverExpression:
-                pending.extend((child, scale) for child in expr.terms)
-            elif expr.op in ("+", "-"):
-                pending.append((expr.left, scale))
-                pending.append((expr.right, scale if expr.op == "+" else -scale))
-            elif expr.op == "/":
-                pending.append((expr.left, scale / self.number(expr.right)))
-            elif expr.op == "*" and type(expr.left) is Constant:
-                pending.append((expr.right, scale * self.number(expr.left)))
-            elif expr.op == "*" and type(expr.right) is Constant:
-                pending.append((expr.left, scale * self.number(expr.right)))
             elif expr.op == "**" and self.number(expr.right) == 0:
                 add((), scale)
-            elif expr.op == "**" and self.number(expr.right) == 1:
-                pending.append((expr.left, scale))
             else:
                 left = self.parse(expr.left, depth + 1)
                 right = left if expr.op == "**" else self.parse(expr.right, depth + 1)
@@ -181,6 +227,7 @@ class _Quadratic:
                         if len(key) > 2:
                             raise _Decline("quadratic degree required")
                         add(key, scale * a * b)
+        self.parsed[id(root)] = terms
         return terms
 
 
