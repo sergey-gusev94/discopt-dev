@@ -1,0 +1,432 @@
+"""Bounded exact search for a small integer quadratic problem.
+
+This optional root method returns an answer only after a complete search.
+Every scalar binary64 coefficient is treated as its exact rational value.
+Unsupported expressions, nonpositive LDL pivots and exhausted work budgets
+leave the ordinary solver responsible for the problem.
+"""
+
+import math
+import time
+from fractions import Fraction
+from itertools import product
+
+
+class _Decline(Exception):
+    pass
+
+
+def default_route(arguments, solve):
+    """Keep explicit algorithm and callback requests on their owning route.
+
+    Read the solve signature rather than duplicate its option defaults. Newly
+    added options therefore cannot silently be ignored by this shortcut.
+    """
+    import inspect
+
+    parameters = inspect.signature(solve).parameters
+    controls = {
+        "model",
+        "time_limit",
+        "gap_tolerance",
+        "abs_gap_tolerance",
+        "threads",
+        "deterministic",
+        "max_nodes",
+        "incumbent_time_extension",
+    }
+    for name, value in arguments.items():
+        if name in controls:
+            continue
+        if name == "kwargs":
+            if value:
+                return False
+            continue
+        default = parameters[name].default
+        if value is default:
+            continue
+        if type(default) in (bool, int, float, str) and type(value) is type(default):
+            if value == default:
+                continue
+        return False
+    return True
+
+
+class _Work:
+    def __init__(self, deadline, limit=200_000):
+        self.deadline = deadline
+        self.limit = limit
+        self.operations = 0
+
+    def check(self, *values):
+        self.operations += 1
+        if self.operations > self.limit or time.perf_counter() >= self.deadline:
+            raise _Decline
+        for value in values:
+            if max(value.numerator.bit_length(), value.denominator.bit_length()) > 4096:
+                raise _Decline
+
+
+def _scalar(value):
+    if getattr(value, "shape", ()) != ():
+        raise _Decline
+    value = float(value)
+    if not math.isfinite(value):
+        raise _Decline
+    return Fraction(value)
+
+
+def _polynomial(expression, variables, work):
+    """Capture the supported scalar grammar without skipping either operand.
+
+    In particular, ``0 * unsupported`` and ``unsupported ** 0`` decline. Their
+    original domains cannot be inferred from a simplified zero polynomial.
+    """
+    from discopt.modeling.core import (
+        BinaryOp,
+        Constant,
+        SumExpression,
+        SumOverExpression,
+        UnaryOp,
+        Variable,
+    )
+
+    index = {id(variable): i for i, variable in enumerate(variables)}
+    cache = {}
+    stack = [(expression, False)]
+    active = set()
+
+    def multiply(left, right):
+        result = {}
+        for a, x in left.items():
+            for b, y in right.items():
+                key = tuple(sorted(a + b))
+                if len(key) > 2:
+                    raise _Decline
+                value = result.get(key, Fraction(0)) + x * y
+                work.check(value)
+                result[key] = value
+        return {key: value for key, value in result.items() if value}
+
+    while stack:
+        node, ready = stack.pop()
+        identity = id(node)
+        if identity in cache:
+            continue
+        work.check()
+        kind = type(node)
+        if not ready:
+            if identity in active:
+                raise _Decline
+            active.add(identity)
+            stack.append((node, True))
+            if kind is BinaryOp:
+                children = (node.left, node.right)
+            elif kind in (UnaryOp, SumExpression):
+                children = (node.operand,)
+            elif kind is SumOverExpression:
+                children = tuple(node.terms)
+            elif kind in (Variable, Constant):
+                children = ()
+            else:
+                raise _Decline
+            stack.extend((child, False) for child in reversed(children))
+            continue
+        active.remove(identity)
+        if kind is Variable:
+            if identity not in index:
+                raise _Decline
+            result = {(index[identity],): Fraction(1)}
+        elif kind is Constant:
+            value = _scalar(node.value)
+            work.check(value)
+            result = {(): value} if value else {}
+        elif kind is UnaryOp:
+            if node.op != "neg":
+                raise _Decline
+            result = {key: -value for key, value in cache[id(node.operand)].items()}
+        elif kind in (SumExpression, SumOverExpression):
+            if kind is SumExpression:
+                if node.axis is not None:
+                    raise _Decline
+                polynomials = (cache[id(node.operand)],)
+            else:
+                polynomials = (cache[id(term)] for term in node.terms)
+            result = {}
+            for polynomial in polynomials:
+                for key, value in polynomial.items():
+                    result[key] = result.get(key, Fraction(0)) + value
+                    work.check(result[key])
+        else:
+            left, right = cache[id(node.left)], cache[id(node.right)]
+            if node.op in ("+", "-"):
+                result = dict(left)
+                sign = 1 if node.op == "+" else -1
+                for key, value in right.items():
+                    result[key] = result.get(key, Fraction(0)) + sign * value
+                    work.check(result[key])
+            elif node.op == "*":
+                result = multiply(left, right)
+            elif node.op == "/":
+                if set(right) != {()} or not right[()]:
+                    raise _Decline
+                result = {key: value / right[()] for key, value in left.items()}
+            elif node.op == "**":
+                power = right.get((), Fraction(0))
+                if any(key for key in right) or power not in (0, 1, 2):
+                    raise _Decline
+                result = {(): Fraction(1)} if power == 0 else left
+                if power == 2:
+                    result = multiply(left, left)
+            else:
+                raise _Decline
+        for value in result.values():
+            work.check(value)
+        cache[identity] = {key: value for key, value in result.items() if value}
+    return cache[id(expression)]
+
+
+def _capture(model, work):
+    from discopt.modeling.core import Constraint, ObjectiveSense, VarType
+
+    variables = tuple(model._variables)
+    if not 1 <= len(variables) <= 10 or len(model._constraints) > 16:
+        raise _Decline
+    if model._objective is None or getattr(model._objective, "_is_placeholder", False):
+        raise _Decline
+    if (
+        model._num_builder_constraint_rows()
+        or model._complementarities
+        or model._gdp_factory_disjunctions
+        or model._gdp_factory_disjuncts
+    ):
+        raise _Decline
+    bounds = []
+    descriptor = []
+    for variable in variables:
+        if variable.shape != () or variable.var_type not in (VarType.INTEGER, VarType.BINARY):
+            raise _Decline
+        lo, hi = _scalar(variable.lb), _scalar(variable.ub)
+        if not -1_000_000 <= lo <= hi <= 1_000_000:
+            raise _Decline
+        lower, upper = math.ceil(lo), math.floor(hi)
+        if variable.var_type is VarType.BINARY:
+            lower, upper = max(lower, 0), min(upper, 1)
+        if lower > upper:
+            raise _Decline
+        bounds.append((lower, upper))
+        descriptor.append((id(variable), variable.name, variable.var_type, lo, hi))
+    if model._objective.sense not in (ObjectiveSense.MINIMIZE, ObjectiveSense.MAXIMIZE):
+        raise _Decline
+    sign = 1 if model._objective.sense is ObjectiveSense.MINIMIZE else -1
+    polynomial = {
+        key: sign * value
+        for key, value in _polynomial(model._objective.expression, variables, work).items()
+    }
+    rows = []
+    for row in model._constraints:
+        if type(row) is not Constraint or row.sense not in ("<=", ">=", "=="):
+            raise _Decline
+        body = _polynomial(row.body, variables, work)
+        rhs = _scalar(row.rhs)
+        body[()] = body.get((), Fraction(0)) - rhs
+        rows.append((body, row.sense))
+    return tuple(descriptor), tuple(bounds), polynomial, rows, sign
+
+
+def _evaluate(polynomial, point, work):
+    total = Fraction(0)
+    for key, coefficient in polynomial.items():
+        value = coefficient
+        for index in key:
+            value *= point[index]
+        total += value
+        work.check(total)
+    return total
+
+
+def _feasible(rows, point, work):
+    for polynomial, sense in rows:
+        value = _evaluate(polynomial, point, work)
+        if (
+            (sense == "<=" and value > 0)
+            or (sense == ">=" and value < 0)
+            or (sense == "==" and value != 0)
+        ):
+            return False
+    return True
+
+
+def _minimize(polynomial, rows, bounds, work):
+    """Enumerate the strict incumbent ellipsoid using exact LDL arithmetic."""
+    n = len(bounds)
+    matrix = [[Fraction(0) for _ in bounds] for _ in bounds]
+    linear = [polynomial.get((i,), Fraction(0)) for i in range(n)]
+    for key, value in polynomial.items():
+        if len(key) == 2:
+            i, j = key
+            if i == j:
+                matrix[i][i] += value
+            else:
+                matrix[i][j] += value / 2
+                matrix[j][i] += value / 2
+    lower = [[Fraction(int(i == j)) for j in range(n)] for i in range(n)]
+    diagonal = []
+    for i in range(n):
+        pivot = matrix[i][i] - sum(lower[i][k] ** 2 * diagonal[k] for k in range(i))
+        work.check(pivot)
+        if pivot <= 0:
+            raise _Decline
+        diagonal.append(pivot)
+        for j in range(i + 1, n):
+            lower[j][i] = (
+                matrix[j][i] - sum(lower[j][k] * lower[i][k] * diagonal[k] for k in range(i))
+            ) / pivot
+            work.check(lower[j][i])
+    transformed = []
+    for i in range(n):
+        transformed.append(-linear[i] / 2 - sum(lower[i][j] * transformed[j] for j in range(i)))
+        work.check(transformed[-1])
+    center = [Fraction(0)] * n
+    for i in reversed(range(n)):
+        center[i] = transformed[i] / diagonal[i] - sum(
+            lower[j][i] * center[j] for j in range(i + 1, n)
+        )
+        work.check(center[i])
+    minimum = polynomial.get((), Fraction(0)) + sum(linear[i] * center[i] / 2 for i in range(n))
+    work.check(minimum)
+
+    # A nearby feasible point supplies a finite search radius. The original
+    # constraints need not be convex. If this bounded seed search fails, decline.
+    choices = []
+    for value, (lo, hi) in zip(center, bounds):
+        choices.append(
+            tuple(
+                sorted(
+                    {max(lo, min(hi, math.floor(value))), max(lo, min(hi, math.ceil(value)))},
+                    key=lambda integer: (abs(integer - value), integer),
+                )
+            )
+        )
+    best_point = None
+    best_value = None
+    for point in product(*choices):
+        work.check()
+        if _feasible(rows, point, work):
+            best_point = point
+            best_value = _evaluate(polynomial, point, work)
+            break
+    if best_point is None:
+        raise _Decline
+    point = [0] * n
+    visited = 0
+
+    def visit(i, spent):
+        nonlocal best_point, best_value, visited
+        work.check(spent)
+        if i < 0:
+            visited += 1
+            if _feasible(rows, point, work):
+                value = _evaluate(polynomial, point, work)
+                if value < best_value:
+                    best_point, best_value = tuple(point), value
+            return
+        remaining = best_value - minimum - spent
+        if remaining <= 0:
+            return
+        conditional = center[i] - sum(lower[j][i] * (point[j] - center[j]) for j in range(i + 1, n))
+        radius_squared = remaining / diagonal[i]
+        work.check(conditional, radius_squared)
+        # If conditional=a/b, b*x-a is integral. Its largest possible magnitude
+        # follows from one integer square root; no floating square root is used.
+        a, b = conditional.numerator, conditional.denominator
+        radius = math.isqrt((b * b * radius_squared.numerator) // radius_squared.denominator)
+        lo = max(bounds[i][0], -(-(a - radius) // b))
+        hi = min(bounds[i][1], (a + radius) // b)
+        left, right = min(hi, math.floor(conditional)), max(lo, math.floor(conditional) + 1)
+        while left >= lo or right <= hi:
+            work.check()
+            if right > hi or (left >= lo and conditional - left <= right - conditional):
+                integer = left
+                left -= 1
+            else:
+                integer = right
+                right += 1
+            energy = spent + diagonal[i] * (integer - conditional) ** 2
+            work.check(energy)
+            if energy < best_value - minimum:
+                point[i] = integer
+                visit(i - 1, energy)
+
+    visit(n - 1, Fraction(0))
+    if not _feasible(rows, best_point, work):
+        raise _Decline
+    if _evaluate(polynomial, best_point, work) != best_value:
+        raise _Decline
+    return best_value, best_point, visited
+
+
+def _rounded(value, upward):
+    rounded = float(value)
+    if not math.isfinite(rounded):
+        raise _Decline
+    inward = Fraction(rounded) < value if upward else Fraction(rounded) > value
+    if inward:
+        rounded = math.nextafter(rounded, math.inf if upward else -math.inf)
+    if not math.isfinite(rounded):
+        raise _Decline
+    return rounded
+
+
+def try_solve(model, *, time_limit, gap_tolerance, abs_gap_tolerance):
+    """Return a certified result, or ``None`` without mutating the model.
+
+    The caller reads the default-off switch before importing this module.
+    A refusal publishes no partial bound and charges its work to the caller's
+    existing whole-solve clock.
+    """
+    import numpy as np
+
+    from discopt.modeling.core import SolveResult
+    from discopt.solvers._gap import BOUND_INF, reported_gap
+
+    started = time.perf_counter()
+    work = _Work(started + min(0.5, max(0.0, time_limit)))
+    try:
+        source = _capture(model, work)
+        descriptor, bounds, polynomial, rows, sign = source
+        value, point, visited = _minimize(polynomial, rows, bounds, work)
+        if _capture(model, work) != source:
+            raise _Decline
+        objective = _rounded(sign * value, upward=sign == 1)
+        bound = _rounded(sign * value, upward=sign == -1)
+        if max(abs(objective), abs(bound)) >= BOUND_INF:
+            raise _Decline
+        difference = abs(objective - bound)
+        relative = difference / max(abs(objective), abs(bound), 1e-10)
+        if difference > abs_gap_tolerance and relative > gap_tolerance:
+            raise _Decline
+        work.check()
+    except (_Decline, OverflowError, ValueError, ZeroDivisionError):
+        return None
+    elapsed = time.perf_counter() - started
+    return SolveResult(
+        status="optimal",
+        objective=objective,
+        bound=bound,
+        gap=reported_gap(objective, bound, abs_tol=abs_gap_tolerance),
+        x={saved[1]: np.asarray(float(integer)) for saved, integer in zip(descriptor, point)},
+        wall_time=elapsed,
+        python_time=elapsed,
+        node_count=0,
+        gap_certified=True,
+        bound_valid=True,
+        bound_source="exact_search",
+        algorithm_route="integer-quadratic",
+        termination="exhausted",
+        solver_stats={
+            "integer_quadratic/closed": 1,
+            "integer_quadratic/leaves": visited,
+            "integer_quadratic/operations": work.operations,
+        },
+    )
