@@ -183,6 +183,13 @@ def test_environment_switch_is_resolved_per_call(monkeypatch):
     assert not SolverTuning().integer_energy
 
 
+def test_existing_positional_tuning_constructor_keeps_its_meaning(monkeypatch):
+    monkeypatch.delenv("DISCOPT_INTEGER_ENERGY", raising=False)
+    tuning = SolverTuning(False)
+    assert not tuning.node_numerical_dual_bound
+    assert not tuning.integer_energy
+
+
 def test_disabled_switch_does_not_inspect_source(monkeypatch):
     import discopt._relax.integer_energy as energy
 
