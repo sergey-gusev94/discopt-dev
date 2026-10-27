@@ -129,7 +129,7 @@ def _polynomial(expression, variables, work):
                 raise _Decline
             operands = (node.operand,)
         elif kind is SumOverExpression:
-            if not isinstance(node.terms, (list, tuple)):
+            if type(node.terms) not in (list, tuple):
                 raise _Decline
             work.charge_fanout(len(node.terms))
             operands = tuple(node.terms)

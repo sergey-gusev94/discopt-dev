@@ -176,12 +176,28 @@ def test_broad_shared_sum_refuses_before_copying_or_traversing_terms():
         def __iter__(self):
             raise AssertionError("the fanout must be admitted before copying terms")
 
-    terms = NoCopyList([x] * 10_000)
-    expression = SumOverExpression(terms)
-    work = _Work(time.perf_counter() + 10, limit=32)
+    for terms in ([x] * 10_000, NoCopyList([x] * 10_000)):
+        expression = SumOverExpression(terms)
+        work = _Work(time.perf_counter() + 10, limit=32)
+        with pytest.raises(_Decline):
+            _polynomial(expression, (x,), work)
+        assert work.operations <= work.limit
+
+
+def test_custom_terms_container_cannot_underreport_its_fanout():
+    model = dm.Model()
+    x = model.binary("x")
+
+    class HiddenFanout(list):
+        def __len__(self):
+            return 0
+
+        def __iter__(self):
+            raise AssertionError("custom term iterators must not run during capture")
+
+    expression = SumOverExpression(HiddenFanout([x] * 10_000))
     with pytest.raises(_Decline):
-        _polynomial(expression, (x,), work)
-    assert work.operations <= work.limit
+        _polynomial(expression, (x,), _Work(time.perf_counter() + 10, limit=32))
 
 
 def test_shared_sum_edges_are_charged_in_both_graph_walks():
