@@ -14681,6 +14681,43 @@ def solve_model(
             "that GDP decomposition route has no hook that screens candidate incumbents.",
         )
 
+    # Optional finite resource proof: disabled means one switch read only.
+    if os.environ.get("DISCOPT_RESOURCE_BAND", "0") == "1":
+        if (
+            _solver in (None, "bb")
+            and presolve
+            and decomposition is None
+            and not _feasibility_callbacks
+            and node_callback is None
+            and cut_callback is None
+            and initial_point is None
+            and nlp_bb is None
+            and nlp_solver == "pounce"
+            and milp_backend is None
+            and milp_cuts is None
+            and branching_rule is None
+            and gdp_method in ("big-m", "auto")
+            and gdp_options is None
+            and highs_options is None
+            and ipopt_options is None
+            and pounce_scaling is None
+            and not _EXPLICIT_TUNING.get()
+            and not kwargs
+        ):
+            from discopt.solvers.resource_band import solve_resource_band
+
+            _resource_deadline = _role2_deadline(time.perf_counter() + 0.25)
+            _resource_proof = solve_resource_band(
+                model,
+                started=_solve_t0,
+                deadline=min(
+                    _solve_t0 + float(time_limit),
+                    _resource_deadline if _resource_deadline is not None else math.inf,
+                ),
+            )
+            if _resource_proof is not None:
+                return _resource_proof
+
     # --- #1059: check the declared box BEFORE dispatching to a solver family ---
     # This block used to sit ~1700 lines below, past the point where six of the
     # eight families return. Measured on a convex MINLP with an unbounded ``x``:
