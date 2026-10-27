@@ -232,6 +232,7 @@ class _Source:
                 )
                 continue
             if type(node) is UnaryOp:
+                self.work.charge(len(self.memo[id(node.operand)]))
                 result = {m: -v for m, v in self.memo[id(node.operand)].items()}
             elif type(node) is SumOverExpression:
                 result = {}
@@ -262,21 +263,21 @@ class _Source:
         return self.memo[id(root)]
 
     def unchanged(self, model) -> bool:
+        """Recheck every current source semantic within the same proof budget."""
+        fresh = _Source(model, self.work)
+        self.work.charge(
+            len(self.bounds)
+            + len(self.obj)
+            + len(self.rows)
+            + sum(len(poly) for poly, _ in self.rows)
+        )
         return (
             tuple(map(id, model._variables)) == tuple(map(id, self.variables))
-            and tuple(map(id, model._constraints)) == tuple(map(id, self.constraints))
-            and model._objective is self.objective
-            and all(
-                self.bounds[self.columns[id(variable)] : self.columns[id(variable)] + variable.size]
-                == list(zip(map(float, np.ravel(variable.lb)), map(float, np.ravel(variable.ub))))
-                and all(
-                    kind == variable.var_type
-                    for kind in self.types[
-                        self.columns[id(variable)] : self.columns[id(variable)] + variable.size
-                    ]
-                )
-                for variable in self.variables
-            )
+            and self.bounds == fresh.bounds
+            and self.types == fresh.types
+            and self.obj == fresh.obj
+            and self.rows == fresh.rows
+            and self.minimize == fresh.minimize
         )
 
 
@@ -358,7 +359,9 @@ def _prepare(source: _Source, work: _Work) -> _Model:
         column = continuous[0]
         if source.bounds[column] != (-math.inf, math.inf):
             raise _Decline
-        if set(objective) - {(), (column,)} or not objective.get((column,)):
+        if not objective.get((column,)) or any(
+            column in monomial and monomial != (column,) for monomial in objective
+        ):
             raise _Decline
         appearances = [
             index for index, (poly, _) in enumerate(rows) if any(column in m for m in poly)
@@ -367,16 +370,15 @@ def _prepare(source: _Source, work: _Work) -> _Model:
             raise _Decline
         index = appearances[0]
         poly, sense = rows[index]
-        if (
-            sense != "=="
-            or not poly.get((column,))
-            or any(column in m and m != (column,) for m in poly)
-        ):
+        if not poly.get((column,)) or any(column in m and m != (column,) for m in poly):
             raise _Decline
         coefficient = poly[(column,)]
+        ratio = _check((1 if source.minimize else -1) * objective[(column,)] / coefficient)
+        if sense != "==" and not (sense == "<=" and ratio < 0 or sense == ">=" and ratio > 0):
+            raise _Decline
         remainder = {m: value for m, value in poly.items() if m != (column,)}
         objective = _sum_polys(
-            {(): objective.get((), F(0))},
+            {m: value for m, value in objective.items() if m != (column,)},
             remainder,
             work,
             _check(-objective[(column,)] / coefficient),
@@ -434,6 +436,7 @@ def _unique_energy_minimum(model: _Model, work: _Work):
     for raw, sense in model.rows:
         orientations = (1, -1) if sense == "==" else (1,) if sense == "<=" else (-1,)
         for orientation in orientations:
+            work.charge(len(raw) + len(model.active))
             q = {m: orientation * value for m, value in raw.items()}
             if any(len(m) == 2 and m[0] != m[1] for m in q):
                 continue
@@ -551,6 +554,7 @@ def _energy_center(model: _Model, graph: _Graph, work: _Work):
     for raw, sense in model.rows:
         orientations = (1, -1) if sense == "==" else (1,) if sense == "<=" else (-1,)
         for orientation in orientations:
+            work.charge(len(raw) + len(model.active))
             q = {m: orientation * value for m, value in raw.items()}
             if any(len(m) == 2 and m[0] != m[1] for m in q):
                 continue
