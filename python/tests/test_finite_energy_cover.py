@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 from discopt import SolverTuning
 from discopt._relax.finite_energy_cover import solve_finite_energy_cover
+from discopt.constants import SENTINEL_THRESHOLD
 from discopt.modeling.core import Constant
 
 
@@ -480,6 +481,26 @@ def test_exactly_unrepresentable_objective_declines_publication():
     model, x = _table()
     model.minimize(x[0, 0] / 3)
     assert _proof(model) is None
+
+
+@pytest.mark.parametrize("offset", [SENTINEL_THRESHOLD, -SENTINEL_THRESHOLD, 1e30, -1e30])
+def test_sentinel_scale_objective_declines_publication(offset):
+    model = dm.Model()
+    x = model.integer("x", lb=-1, ub=1)
+    model.subject_to(x**2 - 0.5 * x <= 0)
+    model.minimize(offset - x)
+    assert _proof(model) is None
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_objective_just_below_sentinel_threshold_remains_supported(sign):
+    model = dm.Model()
+    x = model.integer("x", lb=-1, ub=1)
+    model.subject_to(x**2 - 0.5 * x <= 0)
+    value = sign * np.nextafter(SENTINEL_THRESHOLD, 0)
+    model.minimize(value)
+    proof = _proof(model)
+    assert proof is not None and proof.objective == value
 
 
 def test_expired_deadline_and_arithmetic_limit_decline():

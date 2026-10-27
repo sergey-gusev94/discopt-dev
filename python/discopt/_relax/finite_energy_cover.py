@@ -27,6 +27,7 @@ from itertools import combinations
 
 import numpy as np
 
+from discopt.constants import SENTINEL_THRESHOLD
 from discopt.modeling.core import (
     BinaryOp,
     Constant,
@@ -940,7 +941,11 @@ def solve_finite_energy_cover(model, deadline: float) -> FiniteEnergyProof | Non
         exact_objective = value if source.minimize else -value
         result = np.asarray([float(original[i]) for i in range(len(source.bounds))])
         objective = float(exact_objective)
-        if not math.isfinite(objective) or F(objective) != exact_objective:
+        if (
+            not math.isfinite(objective)
+            or abs(objective) >= SENTINEL_THRESHOLD
+            or F(objective) != exact_objective
+        ):
             raise _Decline
         if any(not math.isfinite(v) or F(float(v)) != original[i] for i, v in enumerate(result)):
             raise _Decline
