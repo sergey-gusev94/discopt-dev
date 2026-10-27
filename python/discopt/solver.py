@@ -14681,6 +14681,39 @@ def solve_model(
             "that GDP decomposition route has no hook that screens candidate incumbents.",
         )
 
+    # Optional exact uniform-clique assignment flow. The off path reads only
+    # the switch and leaves all source work and imports behind the enabled arm.
+    if os.environ.get("DISCOPT_ASSIGNMENT_FLOW", "0") == "1":
+        if (
+            _solver is None
+            and presolve
+            and decomposition is None
+            and nlp_bb is None
+            and nlp_solver == "pounce"
+            and subnlp_backend == "auto"
+            and milp_backend is None
+            and branching_rule is None
+            and milp_cuts is None
+            and lazy_constraints is None
+            and incumbent_callback is None
+            and node_callback is None
+            and cut_callback is None
+            and gdp_method == "big-m"
+            and gdp_options is None
+            and not kwargs
+            and highs_options is None
+            and ipopt_options is None
+        ):
+            from discopt.solvers.assignment_flow import try_assignment_flow
+
+            _assignment_result = try_assignment_flow(
+                model,
+                deadline=min(_solve_t0 + float(time_limit), time.perf_counter() + 1.0),
+            )
+            if _assignment_result is not None:
+                _assignment_result.wall_time = time.perf_counter() - _solve_t0
+                return _assignment_result
+
     # --- #1059: check the declared box BEFORE dispatching to a solver family ---
     # This block used to sit ~1700 lines below, past the point where six of the
     # eight families return. Measured on a convex MINLP with an unbounded ``x``:
