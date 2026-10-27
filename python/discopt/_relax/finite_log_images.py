@@ -54,6 +54,15 @@ class _Plan:
     tables: tuple[_Table, ...]
 
 
+@dataclass(frozen=True)
+class _LPData:
+    costs: tuple[Q, ...]
+    lower: tuple[Q, ...]
+    upper: tuple[Q, ...]
+    # Sparse coefficients, lower side (or None), upper side (or None).
+    rows: tuple
+
+
 def _number(value) -> Q:
     a = np.asarray(value)
     if a.shape != () or a.dtype.kind not in "biuf" or not math.isfinite(float(a)):
@@ -297,9 +306,12 @@ def _plan(model: Model, *, deadline=None) -> _Plan:
     return _Plan(variables, tuple(bounds), tuple(rows), linear, tuple(tables))
 
 
-def _lift(plan: _Plan) -> tuple[Model, Q, Q]:
+def _lift(plan: _Plan) -> tuple[Model, Q, Q, _LPData]:
     m = Model("finite-log-image")
     x = [m.integer(v.name, lb=lo, ub=hi) for v, (lo, hi) in zip(plan.variables, plan.bounds)]
+    lower = [Q(lo) for lo, _ in plan.bounds]
+    upper = [Q(hi) for _, hi in plan.bounds]
+    rows = []
 
     def affine(row):
         value = Constant(_native(row[-1]))
@@ -316,6 +328,10 @@ def _lift(plan: _Plan) -> tuple[Model, Q, Q]:
             else expression >= 0
             if sense == ">="
             else expression == 0
+        )
+        coefficients = tuple((i, a) for i, a in enumerate(row[:-1]) if a)
+        rows.append(
+            (coefficients, -row[-1] if sense != "<=" else None, -row[-1] if sense != ">=" else None)
         )
     # Native MILP dual tolerances are absolute. Preserve tiny source costs by
     # normalizing every objective coefficient by one exact power of two. Each
@@ -338,10 +354,12 @@ def _lift(plan: _Plan) -> tuple[Model, Q, Q]:
         _, exponent = math.frexp(float(largest))
         scale = Q(2) ** (1 - exponent)
     objective = Constant(0.0)
+    native_costs = [_small(q * scale) for q in plan.linear[:-1]]
     for q, v in zip(plan.linear[:-1], x):
         if q:
             objective = objective + _native(q * scale) * v
     for j, (table, group_costs) in enumerate(zip(plan.tables, shifted)):
+        start = len(lower)
         names = []
         for i in range(len(table.values)):
             name = f"_log_image_{j}_{i}"
@@ -349,6 +367,15 @@ def _lift(plan: _Plan) -> tuple[Model, Q, Q]:
                 name = "_" + name
             names.append(m.binary(name))
         y = names
+        lower.extend(Q(0) for _ in y)
+        upper.extend(Q(1) for _ in y)
+        native_costs.extend(Q(_native(Q(cost) * scale)) for cost in group_costs)
+        rows.append((tuple((start + i, Q(1)) for i in range(len(y))), Q(1), Q(1)))
+        link = tuple((i, Q(a)) for i, a in enumerate(table.link) if a)
+        link += tuple(
+            (start + i, -Q(index)) for i, (index, _, _) in enumerate(table.values) if index
+        )
+        rows.append((link, Q(0), Q(0)))
         m.subject_to(sum(y) == 1)
         m.subject_to(
             sum(a * v for a, v in zip(table.link, x))
@@ -356,7 +383,7 @@ def _lift(plan: _Plan) -> tuple[Model, Q, Q]:
         )
         objective = objective + sum(_native(Q(cost) * scale) * v for cost, v in zip(group_costs, y))
     m.minimize(objective)
-    return m, scale, offset
+    return m, scale, offset, _LPData(tuple(native_costs), tuple(lower), tuple(upper), tuple(rows))
 
 
 def _candidate(plan: _Plan, values) -> tuple[dict, Q, Q]:
@@ -390,29 +417,207 @@ def _candidate(plan: _Plan, values) -> tuple[dict, Q, Q]:
     return result, lo, hi
 
 
+def _dual_bound(data: _LPData, multipliers, *, deadline=None) -> Q:
+    """Exact boxed Lagrangian bound for ANY finite row multipliers.
+
+    For l <= A*x <= u, y>=0 uses y*(l-A*x), and y<0 uses
+    y*(u-A*x). These terms are nonpositive at every feasible point.
+    Minimize their sum with c*x over each finite column box exactly.
+    Missing, nonfinite, or sign-incompatible multipliers become zero.
+    """
+    residual = list(data.costs)
+    constant = Q(0)
+    for i, (coefficients, lo, hi) in enumerate(data.rows):
+        if deadline is not None and time.perf_counter() >= deadline:
+            break  # Unvisited rows have multiplier zero: still a valid bound.
+        value = float(multipliers[i]) if i < len(multipliers) else 0.0
+        if not math.isfinite(value):
+            continue
+        y = Q(value)
+        side = lo if y >= 0 else hi
+        if side is None:
+            continue
+        constant += y * side
+        for column, a in coefficients:
+            residual[column] -= y * a
+    return constant + sum(
+        min(r * lo, r * hi) for r, lo, hi in zip(residual, data.lower, data.upper)
+    )
+
+
+def _lp_probe(data: _LPData, *, deadline):
+    """Ask HiGHS for suggestions; independently validate all bound authority."""
+    from highspy import Highs, HighsLp, HighsStatus, MatrixFormat
+
+    remaining = deadline - time.perf_counter()
+    if remaining <= 0:
+        return _dual_bound(data, ()), None, 0
+    lp = HighsLp()
+    lp.num_col_ = len(data.costs)
+    lp.num_row_ = len(data.rows)
+    lp.col_cost_ = [float(q) for q in data.costs]
+    lp.col_lower_ = [float(q) for q in data.lower]
+    lp.col_upper_ = [float(q) for q in data.upper]
+    lp.row_lower_ = [-math.inf if lo is None else float(lo) for _, lo, _ in data.rows]
+    lp.row_upper_ = [math.inf if hi is None else float(hi) for _, _, hi in data.rows]
+    lp.a_matrix_.format_ = MatrixFormat.kRowwise
+    starts, indices, values = [0], [], []
+    for coefficients, _, _ in data.rows:
+        for column, a in coefficients:
+            indices.append(column)
+            values.append(_native(a))
+        starts.append(len(indices))
+    lp.a_matrix_.start_ = starts
+    lp.a_matrix_.index_ = indices
+    lp.a_matrix_.value_ = values
+    highs = Highs()
+    highs.setOptionValue("output_flag", False)
+    highs.setOptionValue("threads", 1)
+    remaining = deadline - time.perf_counter()
+    if remaining <= 0:
+        return _dual_bound(data, ()), None, 0
+    highs.setOptionValue("time_limit", remaining)
+    if highs.passModel(lp) == HighsStatus.kError:
+        return _dual_bound(data, ()), None, 0
+    highs.run()
+    solution = highs.getSolution()
+    duals = solution.row_dual if solution.dual_valid else ()
+    bound = _dual_bound(data, duals, deadline=deadline)
+    point = solution.col_value if solution.value_valid else None
+    return bound, point, highs.getInfo().simplex_iteration_count
+
+
 def try_solve(model, *, time_limit, max_nodes, gap_tolerance, abs_gap_tolerance, t_start):
-    """Return an original-source result, or refuse without changing ``model``."""
+    """Return only independently certified original-source results."""
     deadline = t_start + float(time_limit)
     if time.perf_counter() >= deadline:
         return None
     try:
         plan = _plan(model, deadline=deadline)
-        lifted, scale, offset = _lift(plan)
+        lifted, scale, offset, data = _lift(plan)
+        lower, lp_point, lp_iterations = _lp_probe(data, deadline=deadline)
     except (_Refusal, OverflowError, RecursionError):
-        return None
-    remaining = float(time_limit) - (time.perf_counter() - t_start)
-    if remaining <= 0:
         return None
     from discopt.solver import _solve_milp_highs
     from discopt.solvers._gap import reported_gap
 
-    absolute = Q(1, 1_000_000) if abs_gap_tolerance is None else Q(abs_gap_tolerance)
+    lower = lower / scale + offset
+    absolute = Q(1e-6 if abs_gap_tolerance is None else abs_gap_tolerance)
+    relative = Q(gap_tolerance)
+    stats = {
+        "finite_log_images/tables": len(plan.tables),
+        "finite_log_images/selectors": sum(len(t.values) for t in plan.tables),
+        "finite_log_images/objective_scale": float(scale),
+        "finite_log_images/lp_iterations": max(0, lp_iterations),
+        "finite_log_images/exact_dual_bound": 1,
+    }
+
+    def publish(values, nodes, extra_stats=None):
+        if time.perf_counter() >= deadline:
+            return None
+        try:
+            point, lo, hi = _candidate(plan, values)
+            objective = float((lo + hi) / 2)
+            bound = _floor_float(lower)
+            if not math.isfinite(objective):
+                return None
+        except (_Refusal, KeyError, OverflowError, ValueError):
+            return None
+        # Model.solve re-evaluates the original DAG in float64 on publication.
+        # Refuse a point whose cancellation would overwrite the rigorous value
+        # outside the caller's requested accuracy, even if the proof is sound.
+        from discopt.validation.feasibility import verify_point
+
+        flat = np.array([float(point[v.name]) for v in plan.variables])
+        check = verify_point(model, flat, with_objective=True)
+        if not check.ok or check.objective is None or not math.isfinite(check.objective):
+            return None
+        numeric = Q(check.objective)
+        discrepancy = max(Q(0), lo - numeric, numeric - hi)
+        reporting_allowance = max(absolute, relative * max(abs(lo), abs(hi), Q(1e-10)))
+        if discrepancy > reporting_allowance:
+            return None
+        # Compare exact original intervals with the actual downward-published
+        # bound. No native tree bound or rounded objective can close this gap.
+        distance = hi - Q(bound)
+        denominator = max(abs(hi), abs(Q(bound)), Q(1e-10))
+        closed = (
+            time.perf_counter() < deadline
+            and distance >= 0
+            and (distance <= absolute or distance <= relative * denominator)
+        )
+        result = SolveResult(
+            status="optimal" if closed else "feasible",
+            objective=objective,
+            bound=bound,
+            x=point,
+            bound_valid=True,
+            bound_source="root_relaxation",
+            gap=reported_gap(objective, bound, abs_tol=float(absolute)),
+            gap_certified=closed,
+            wall_time=time.perf_counter() - t_start,
+            node_count=nodes,
+            solver_stats={**(extra_stats or {}), **stats},
+            algorithm_route="finite-log-image validated LP/MILP",
+        )
+        return result, hi
+
+    best = None
+    if lp_point is not None and len(lp_point) == len(data.costs):
+        best = publish({v.name: np.array(lp_point[i]) for i, v in enumerate(plan.variables)}, 0)
+        if best is not None and best[0].gap_certified:
+            return best[0]
+
+    # A complete small box is a second exact certificate, useful when rounded
+    # table costs cannot resolve close original objective values. Its bound is
+    # used only after every original point has been checked.
+    size = math.prod(hi - lo + 1 for lo, hi in plan.bounds)
+    if size <= 256 and all(abs(lo) <= 2**40 and abs(hi) <= 2**40 for lo, hi in plan.bounds):
+        from itertools import product
+
+        exhaustive_lower = None
+        exhaustive_best = None
+        complete = True
+        for coordinates in product(*(range(lo, hi + 1) for lo, hi in plan.bounds)):
+            if time.perf_counter() >= deadline:
+                complete = False
+                break
+            values = {v.name: np.array(float(x)) for v, x in zip(plan.variables, coordinates)}
+            try:
+                _, lo, hi = _candidate(plan, values)
+            except _Refusal:
+                continue  # Exact original row, box, or log-domain rejection.
+            exhaustive_lower = lo if exhaustive_lower is None else min(exhaustive_lower, lo)
+            reportable = publish(values, 0)
+            if reportable is not None and (exhaustive_best is None or hi < exhaustive_best[1]):
+                exhaustive_best = values, hi
+        if complete:
+            stats["finite_log_images/enumerated_points"] = size
+            if exhaustive_lower is None:
+                return SolveResult(
+                    status="infeasible",
+                    gap_certified=True,
+                    wall_time=time.perf_counter() - t_start,
+                    solver_stats=stats,
+                    algorithm_route="finite-log-image finite certificate",
+                )
+            lower = max(lower, exhaustive_lower)
+            if exhaustive_best is not None:
+                candidate = publish(exhaustive_best[0], 0)
+                if candidate is not None:
+                    best = candidate
+                if best is not None and best[0].gap_certified:
+                    return best[0]
+
+    remaining = deadline - time.perf_counter()
+    if remaining <= 0:
+        return None if best is None else best[0]
     try:
         native_absolute = float(absolute * scale)
     except OverflowError:
-        return None
+        return None if best is None else best[0]
     if not math.isfinite(native_absolute):
-        return None
+        return None if best is None else best[0]
     answer = _solve_milp_highs(
         lifted,
         time_limit=time_limit,
@@ -421,71 +626,31 @@ def try_solve(model, *, time_limit, max_nodes, gap_tolerance, abs_gap_tolerance,
         abs_gap_tolerance=native_absolute,
         t_start=t_start,
     )
-    if answer is None or answer.status in ("error", "unbounded"):
+    # The MIP engine is a primal heuristic here. Its tree bound, optimality and
+    # infeasibility claims never supply authority for the original model.
+    if answer is None or answer.status in ("error", "unbounded", "infeasible"):
+        return None if best is None else best[0]
+    stats["finite_log_images/native_status"] = answer.status
+    if answer.x is not None:
+        candidate = publish(answer.x, answer.node_count, answer.solver_stats)
+        if candidate is not None and (best is None or candidate[1] <= best[1]):
+            best = candidate
+    if best is not None:
+        best[0].wall_time = time.perf_counter() - t_start
+        return best[0]
+    if answer.status not in ("time_limit", "node_limit", "iteration_limit"):
         return None
-
-    def original_bound(value):
-        if not answer.bound_valid or value is None or not math.isfinite(value):
-            return None
-        try:
-            return _floor_float(Q(value) / scale + offset)
-        except _Refusal:
-            return None
-
-    bound = original_bound(answer.bound)
-    stats = dict(answer.solver_stats or {})
-    stats.update(
-        {
-            "finite_log_images/tables": len(plan.tables),
-            "finite_log_images/selectors": sum(len(t.values) for t in plan.tables),
-            "finite_log_images/objective_scale": float(scale),
-        }
-    )
-    common = dict(
+    try:
+        bound = _floor_float(lower)
+    except _Refusal:
+        return None
+    return SolveResult(
+        status=answer.status,
+        bound=bound,
+        bound_valid=True,
+        bound_source="root_relaxation",
         wall_time=time.perf_counter() - t_start,
         node_count=answer.node_count,
         solver_stats=stats,
-        algorithm_route="finite-log-image MILP (HiGHS)",
-    )
-    if answer.status == "infeasible":
-        return SolveResult(status="infeasible", gap_certified=answer.gap_certified, **common)
-    if answer.x is None:
-        if answer.status == "optimal":
-            return None
-        return SolveResult(
-            status=answer.status,
-            bound=bound,
-            bound_valid=bound is not None,
-            bound_source=answer.bound_source,
-            **common,
-        )
-    try:
-        values, lo, hi = _candidate(plan, answer.x)
-        objective = float((lo + hi) / 2)
-        if not math.isfinite(objective):
-            return None
-    except (_Refusal, KeyError, OverflowError, ValueError):
-        return None
-    if bound is not None and math.isfinite(bound):
-        # Keep lower-bound transport conservative even at a last-ulp inversion.
-        bound = min(bound, _floor_float(lo))
-    else:
-        bound = None
-    absolute = float(absolute)
-    upper = -_floor_float(-hi)
-    closed = bound is not None and (
-        upper - bound <= absolute
-        or (upper - bound) / max(abs(upper), abs(bound), 1e-10) <= gap_tolerance
-    )
-    optimal = answer.status == "optimal" and closed
-    return SolveResult(
-        status="optimal" if optimal else "feasible",
-        objective=objective,
-        x=values,
-        bound=bound,
-        bound_valid=bound is not None,
-        bound_source=answer.bound_source,
-        gap=reported_gap(objective, bound, abs_tol=absolute),
-        gap_certified=optimal,
-        **common,
+        algorithm_route="finite-log-image validated LP/MILP",
     )

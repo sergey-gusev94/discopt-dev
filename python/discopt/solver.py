@@ -14690,6 +14690,7 @@ def solve_model(
             and nlp_bb is None and nlp_solver == "pounce"
             and gdp_method == "big-m" and not lagrangian_bound
             and subnlp_backend == "auto" and subnlp_options is None and ipopt_options is None
+            and highs_options is None and threads == 1
             and lazy_constraints is None and incumbent_callback is None
             and node_callback is None and cut_callback is None
             and kwargs.get("iteration_callback") is None
