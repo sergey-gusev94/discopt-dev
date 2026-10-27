@@ -160,6 +160,14 @@ domains. Before publication it rechecks them, the variable/row owners, objective
 owner/sense and additional model semantics. A changed feasible set cannot reuse
 an old proof merely because the old point still satisfies the changed rows.
 
+The point is also evaluated on every original raw DAG node in child-before-parent
+order, before any zero factor or additive cancellation can hide an intermediate.
+Every raw value and partial n-ary sum must fit the same 512-bit rational cap;
+this bounds their binary64 magnitudes as well. Raw objective/row root values
+must equal the independently expanded polynomial values. Thus a huge doubled
+sum that cancels at its parent cannot evade the witness arithmetic contract.
+The replay uses the audited nodes and no external callbacks.
+
 An explicit engine, supplied initial point/warm start, feasibility callback,
 tree/cut callback, named nondefault route/backend options, unsupported option
 or disabled presolve prevents the optional early return. Existing selector

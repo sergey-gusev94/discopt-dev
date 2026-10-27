@@ -531,6 +531,26 @@ def test_count_cost_rational_growth_refuses_before_large_state_allocation():
         )
 
 
+@pytest.mark.parametrize("hidden_by", ["cancellation", "zero_times_cancellation"])
+def test_raw_additive_witness_growth_cannot_hide_below_cancellation(hidden_by):
+    model, _, _, _ = build()
+    hidden = Constant(1)
+    for _ in range(1100):
+        hidden = BinaryOp("+", hidden, hidden)
+    cancelled = BinaryOp("-", hidden, hidden)
+    if hidden_by == "zero_times_cancellation":
+        cancelled = BinaryOp("*", Constant(0), cancelled)
+    model._objective.expression += cancelled
+    # Its exact expanded polynomial is zero, but its raw intermediate cannot
+    # be transported to a finite binary64 expression evaluation.
+    assert (
+        solve_constrained_counts(
+            model, started=time.perf_counter(), deadline=time.perf_counter() + 10
+        )
+        is None
+    )
+
+
 @pytest.mark.parametrize("entry", ["public", "direct"])
 @pytest.mark.parametrize(
     "options",

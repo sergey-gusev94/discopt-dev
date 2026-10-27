@@ -65,6 +65,8 @@ class _Source:
         self.records = 0
         self.cache = {}
         self.nodes = {}
+        self.raw_order = []
+        self.raw_recorded = set()
 
     @staticmethod
     def signature(node):
@@ -136,6 +138,9 @@ class _Source:
                 active.remove(key)
                 complete.add(key)
                 order.append(node)
+                if key not in self.raw_recorded:
+                    self.raw_recorded.add(key)
+                    self.raw_order.append(node)
                 continue
             if key in active:
                 raise _Unsupported("cyclic source")
@@ -261,6 +266,44 @@ class _Source:
                 raise _Unsupported("polynomial storage allowance")
             self.cache[key] = result
         return self.cache[id(root)]
+
+    def raw_values(self, point):
+        """Replay every raw scalar node at the witness before cancellation.
+
+        Polynomial cancellation can conceal a huge additive intermediate.
+        The complete raw postorder includes erased/shared children too; each
+        exact value and every partial n-ary sum must fit the rational cap.
+        """
+        values = {}
+        for node in self.raw_order:
+            self.tick()
+            if self.signature(node) != self.nodes[id(node)][1]:
+                raise _Unsupported("source changed during witness evaluation")
+            kind = type(node)
+            if kind is Constant:
+                value = self.constant(node)
+            elif kind is Variable:
+                value = Q(point[self.columns[id(node)]])
+            elif kind is UnaryOp:
+                value = -values[id(node.operand)]
+            elif kind is SumOverExpression:
+                value = Q(0)
+                for child in node.terms:
+                    value = self.rational(value + values[id(child)])
+            else:
+                left, right = values[id(node.left)], values[id(node.right)]
+                if node.op == "+":
+                    value = left + right
+                elif node.op == "-":
+                    value = left - right
+                elif node.op == "*":
+                    value = left * right
+                elif node.op == "/":
+                    value = left / right
+                else:
+                    value = left ** int(right)
+            values[id(node)] = self.rational(value)
+        return values
 
     def multiply(self, left, right):
         result = {}
@@ -681,11 +724,17 @@ def solve_constrained_counts(model, *, started, deadline):
                 total = source.rational(total + coefficient * math.prod(point[i] for i in key))
             return total
 
-        if any(not _satisfies(sense, evaluate(poly)) for sense, poly in rows):
+        raw = source.raw_values(point)
+        row_values = [evaluate(poly) for _, poly in rows]
+        if any(raw[owner[1]] != value for owner, value in zip(row_owners, row_values)):
+            raise ArithmeticError("raw original rows disagree with polynomial reconstruction")
+        if any(not _satisfies(sense, value) for (sense, _), value in zip(rows, row_values)):
             raise ArithmeticError("constrained count reconstruction violates an original row")
         if evaluate(objective) != objective.get((), Q(0)) + value:
             raise ArithmeticError("constrained count lower bound is not attained")
         exact = evaluate(original)
+        if raw[objective_owner[1]] != exact:
+            raise ArithmeticError("raw original objective disagrees with polynomial reconstruction")
         floating = float(exact)
         if not math.isfinite(floating) or abs(floating) >= BOUND_INF or Q(floating) != exact:
             raise _Unsupported("nonrepresentable exact objective")
