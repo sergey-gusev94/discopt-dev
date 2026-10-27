@@ -58,6 +58,7 @@ class _Reader:
         self.deadline = deadline
         self.work = 0
         self.records = 0
+        self.edges = 0
         self.polys = {}
         self.nodes = {}
 
@@ -150,6 +151,9 @@ class _Reader:
                 signature = self.signature(node)
                 self.nodes[key] = node, signature
                 children = self.children(node)
+                self.edges += len(children)
+                if self.edges > 8192:
+                    raise _Decline("source edge allowance")
                 if type(node) is Constant:
                     result = {(): self.exact(float(node.value))}
                 elif type(node) is Variable:
@@ -411,9 +415,15 @@ def solve_resource_band(model, *, started, deadline):
             if objective is None:
                 continue
             curvature, fees, constant = objective
-            value, mask, passes, candidates = _band_optimum(
-                weights, capacity, curvature, fees, constant, reader
-            )
+            try:
+                value, mask, passes, candidates = _band_optimum(
+                    weights, capacity, curvature, fees, constant, reader
+                )
+            except _Decline:
+                # A non-dense direction or wide band does not rule out another
+                # checked capacity. A spent shared budget still aborts here.
+                reader.step()
+                continue
             point = tuple((mask >> i) & 1 for i in range(len(weights)))
 
             def evaluate(poly):
@@ -437,7 +447,7 @@ def solve_resource_band(model, *, started, deadline):
                     else activity == 0
                 )
             if not feasible:
-                return None
+                continue
             if evaluate(normalized) != value:
                 raise ArithmeticError("resource bound and original attainer disagree")
             exact_objective = evaluate(original)

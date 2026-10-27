@@ -347,3 +347,19 @@ def test_unsupported_unary_opcode_is_not_given_invented_semantics(outer):
         invalid = BinaryOp("**", invalid, Constant(0))
     model._objective.expression += invalid
     assert solve(model) is None
+
+
+def test_total_source_edge_cap_precedes_shared_dag_stack_expansion():
+    expression = Constant(0)
+    for _ in range(100):
+        expression = SumOverExpression([expression] * 256)
+    reader = band._Reader([], time.perf_counter() + 10)
+    with pytest.raises(band._Decline, match="source edge allowance"):
+        reader.polynomial(expression)
+
+
+def test_a_declined_capacity_direction_does_not_hide_the_next_checked_direction():
+    model, x = model_for([1, 2], [0, 0], tilt=-6)
+    model._constraints.insert(0, x[0] + 3 * x[1] <= 257)  # Non-dense alternative.
+    result = solve(model)
+    assert result is not None and result.objective == -9

@@ -76,7 +76,9 @@ An affine original upper side supplies a candidate direction. Positive exact
 scaling and a gcd produce primitive nonnegative integer weights. Since this
 resource is integral, its exact rational upper bound may be rounded down. An
 upper side of an equality is a containing relaxation; a lower-only row supplies
-no upper capacity. At most four candidate directions are tried. Curvature is
+no upper capacity. At most four candidate directions are tried, sharing one work and time allowance.
+A non-dense direction, a wide band or a nonattaining relaxation point can decline
+without hiding a later checked direction. Curvature is
 inferred from one pair coefficient and checked against every pair, including zero
 weights; the remaining original linear coefficients become the fees. The constant
 is retained. No residual monomial is ignored.
@@ -101,7 +103,8 @@ does not change the `SolverTuning` constructor. Its allowance is the smaller of
 the whole-solve deadline and a 0.25-second role-2 allowance. Deterministic mode
 keeps the role-1 deadline and uses the fixed work caps rather than that microbudget.
 
-Declared implementation limits are at most 4096 unique source nodes, 1024 children
+Declared implementation limits are at most 4096 unique source nodes, 8192 source
+edges checked before extending the traversal stack, 1024 children
 per sum, 1024 polynomial terms per node, 65,536 retained polynomial records,
 200,000 total checkpoints, 512-bit exact rational numerators and denominators,
 primitive capacity at most 1,000,000 and no positive weight above capacity. All
