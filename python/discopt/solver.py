@@ -70,6 +70,7 @@ from discopt.modeling.core import (
     SolveResult,
     VarType,
     _solve_leaves_model_unchanged,
+    _with_integer_aggregate_rows,
     builder_row_of,
     objective_sense_sign,
 )
@@ -13479,6 +13480,7 @@ def _validate_gdp_options(gdp_method: str, gdp_options: object) -> dict[str, Any
 @_scoped_tuning
 @_scoped_determinism
 @_scoped_role1_deadline
+@_with_integer_aggregate_rows
 @_scoped_highs_options
 @_scoped_strategy
 @_debug_outermost_solve

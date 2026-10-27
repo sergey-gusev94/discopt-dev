@@ -35,6 +35,7 @@ import functools as _functools
 import gc
 import itertools as _itertools
 import math
+import os as _os
 import re
 import threading as _threading
 import time as _time
@@ -6174,6 +6175,23 @@ def _solve_leaves_model_unchanged(fn):
     return wrapper
 
 
+def _with_integer_aggregate_rows(fn):
+    """Default-off integer row implications within the owning solve scope."""
+
+    @_functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        if _os.environ.get("DISCOPT_INTEGER_AGGREGATE_ROW", "0") != "1":
+            return fn(*args, **kwargs)
+        started = _time.perf_counter()
+        from discopt._integer_aggregate_row import solve_with_rows
+
+        return solve_with_rows(
+            fn, args, kwargs, started=started, account_wall_time=fn.__name__ == "solve"
+        )
+
+    return wrapper
+
+
 def _attach_block_duals(model: "Model", result: "SolveResult") -> None:
     """Key the duals of each named ``add_linear_constraints`` block by its name (#1680).
 
@@ -9435,6 +9453,7 @@ class Model:
 
     @_counts_solve_depth
     @_solve_leaves_model_unchanged
+    @_with_integer_aggregate_rows
     def solve(
         self,
         time_limit: float = 3600,
