@@ -1164,6 +1164,10 @@ def subnlp(
                     v.ub = fixed.copy()
                 offset += sz
 
+        opts = _heuristic_nlp_options(nlp_options)
+        if time_budget is not None and time_budget > 0.0:
+            opts.setdefault("max_wall_time", float(time_budget))
+
         from discopt.solver_tuning import current as _tuning
 
         if _tuning().functional_repair:
@@ -1174,10 +1178,6 @@ def subnlp(
             )
             if completed is not None:
                 return completed
-
-        opts = _heuristic_nlp_options(nlp_options)
-        if time_budget is not None and time_budget > 0.0:
-            opts.setdefault("max_wall_time", float(time_budget))
 
         try:
             nlp_result = backend(evaluator, x0, options=opts)

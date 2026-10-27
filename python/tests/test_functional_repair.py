@@ -125,3 +125,19 @@ def test_cyclic_definition_is_refused():
     expression.right = expression
     with pytest.raises(ValueError, match="cyclic"):
         _inspect(expression)
+
+
+@pytest.mark.parametrize("enabled", ["0", "1"])
+@pytest.mark.parametrize("invalid", [{"nlp_options": 3}, {"time_budget": "invalid"}])
+def test_completion_preserves_existing_option_validation_and_bound_restoration(
+    monkeypatch, enabled, invalid
+):
+    monkeypatch.setenv("DISCOPT_FUNCTIONAL_REPAIR", enabled)
+    model = dm.Model("invalid_options")
+    x = model.integer("x", lb=0, ub=3)
+    model.minimize(x**2)
+    before = x.lb.copy(), x.ub.copy()
+    with pytest.raises(TypeError):
+        subnlp(model, np.array([1.1]), backend=nlp_pounce._BUILTIN_SOLVE_NLP, **invalid)
+    np.testing.assert_array_equal(x.lb, before[0])
+    np.testing.assert_array_equal(x.ub, before[1])
