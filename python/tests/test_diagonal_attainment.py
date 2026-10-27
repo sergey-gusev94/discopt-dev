@@ -112,6 +112,13 @@ def test_tied_diagonals_do_not_authorize_unique_fixing():
 
 
 @pytest.mark.unit
+def test_public_bound_sentinel_range_refuses_instead_of_losing_certificate():
+    model, (x, y) = _model()
+    model.minimize(1e25 + (x - 2) ** 4 + (y - 2) ** 4 - (x * y) ** 0.5)
+    assert _prove(model) is None
+
+
+@pytest.mark.unit
 def test_expired_deadline_and_oversized_domain_decline():
     model, _ = _model()
     assert prove_diagonal_attainment(model, deadline=time.perf_counter() - 1) is None

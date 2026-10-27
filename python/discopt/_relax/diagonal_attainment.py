@@ -39,6 +39,7 @@ from discopt.modeling.core import (
     Variable,
     VarType,
 )
+from discopt.solvers._gap import BOUND_INF
 
 
 class _Decline(Exception):
@@ -329,7 +330,7 @@ def _evaluate(nodes, root, value, arithmetic, deadline):
 
 def _float_outward(value, *, lower):
     result = float(value)
-    if not math.isfinite(result):
+    if not math.isfinite(result) or abs(result) >= BOUND_INF:
         raise _Decline
     exact = Decimal.from_float(result)
     if (lower and exact > value) or (not lower and exact < value):
