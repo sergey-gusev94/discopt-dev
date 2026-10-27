@@ -4535,8 +4535,10 @@ _NON_GAP_CERTIFICATE_STATUSES = frozenset({"infeasible"})
 #:   ``bound_valid=True``: SCIP's presolve was measured certifying a bound past
 #:   the true optimum of MINLPLib ``ex1252a`` on a faithfully translated model,
 #:   so the number is information, not a certificate.
+#: * ``"exact_search"`` -- complete finite optimization with exact source
+#:   arithmetic, an original feasible witness and outward bound conversion.
 BOUND_SOURCES = frozenset(
-    {"bnb_tree", "convex_proof", "root_relaxation", "lp_dual", "external_solver"}
+    {"bnb_tree", "convex_proof", "root_relaxation", "lp_dual", "external_solver", "exact_search"}
 )
 
 #: Statuses that make no claim about the GLOBAL problem (#1148). Imported from
@@ -4955,7 +4957,8 @@ class SolveResult:
         Where a valid bound came from — one of
         :data:`~discopt.modeling.core.BOUND_SOURCES` (``"bnb_tree"``,
         ``"convex_proof"``, ``"root_relaxation"``, ``"lp_dual"``, and
-        ``"external_solver"`` for an unproved bound from ``solver="scip"``) — or ``None``
+        ``"exact_search"``, and ``"external_solver"`` for an unproved bound
+        from ``solver="scip"``) — or ``None``
         when there is no bound, or when the producer asserted validity without
         naming a provenance. Diagnostic: ``bound_valid`` is the safety-critical
         flag; this says which machinery earned it.
