@@ -231,10 +231,11 @@ def test_small_original_grid_oracle_with_resources():
         "denominator",
         "foreign",
         "carrier_domain",
+        "mixed_carrier_row",
     ],
 )
 def test_unsupported_or_unattained_source_declines(alter):
-    m, y = model(carrier=alter == "carrier_domain")
+    m, y = model(carrier=alter in ("carrier_domain", "mixed_carrier_row"))
     if alter == "lower_degree":
         m.minimize(m._objective.expression + y[0][0])
     elif alter == "missing_term":
@@ -253,6 +254,8 @@ def test_unsupported_or_unattained_source_declines(alter):
         m.minimize(m._objective.expression + other)
     elif alter == "carrier_domain":
         m._variables[-1].lb = 10
+    elif alter == "mixed_carrier_row":
+        m.subject_to(m._variables[-1] * y[0][0] <= 20)
     assert certificate(m) is None
 
 
@@ -300,3 +303,38 @@ def test_explicit_route_and_callback_authority(monkeypatch):
     with pytest.raises(ValueError):
         m.solve(branching_rule="invalid")
     m.solve(deterministic=True, max_nodes=0, nlp_bb=True, threads=1)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"nlp_solver": "ipopt"},
+        {"subnlp_backend": "pounce"},
+        {"presolve": False},
+        {"ipopt_options": {}},
+        {"pounce_options": {}},
+        {"subnlp_options": {}},
+        {"initial_solution": True},
+        {"warm_start": True},
+    ],
+)
+def test_custom_backend_options_retain_ordinary_route(monkeypatch, options):
+    monkeypatch.setenv("DISCOPT_MATCHING_CERTIFICATE", "1")
+    import discopt.solvers.matching_certificate as module
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("custom backend/options called exact feature")
+
+    monkeypatch.setattr(module, "solve", forbidden)
+    m = dm.Model()
+    x = m.binary("x")
+    m.minimize(x)
+    if "initial_solution" in options:
+        options = {"initial_solution": {x: 0.0}}
+    if "warm_start" in options:
+        with monkeypatch.context() as disabled:
+            disabled.setenv("DISCOPT_MATCHING_CERTIFICATE", "0")
+            previous = m.solve(deterministic=True, threads=1)
+        options = {"warm_start": previous}
+    result = m.solve(deterministic=True, threads=1, **options)
+    assert result.status == "optimal" and result.objective == 0

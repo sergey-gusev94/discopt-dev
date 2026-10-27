@@ -14687,7 +14687,14 @@ def solve_model(
         if (
             _solver in (None, "bb") and not _feasibility_callbacks
             and node_callback is None and cut_callback is None
-            and decomposition is None and nlp_bb is not True
+            and decomposition is None and decomposition_structure is None
+            and not record_decomposition and not lagrangian_bound
+            and nlp_bb is None and nlp_solver == "pounce" and presolve
+            and subnlp_backend == "auto" and subnlp_options is None
+            and ipopt_options is None and pounce_options is None
+            and highs_options is None and pounce_scaling is None
+            and initial_point is None and warm_start is None
+            and gdp_method == "big-m" and gdp_options is None
             and milp_backend is None and not _tree_opts and not kwargs
         ):
             from discopt.solvers.matching_certificate import solve as _solve_matching_certificate

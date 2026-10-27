@@ -291,9 +291,9 @@ def _capture(model, budget, count_index=None):
             raise _Decline("bare affine objective carrier")
         beta = objective[carrier]
         polynomial = None
+        if any(k & carrier and k != carrier for poly, _ in parsed_rows for k in poly):
+            raise _Decline("carrier used nonlinearly")
         for poly, sense in parsed_rows:
-            if any(k & carrier and k != carrier for k in poly):
-                raise _Decline("carrier used nonlinearly")
             a = poly.get(carrier, F(0))
             orientation = -1 if sense == ">=" else 1
             if a and (sense == "==" or beta * a * orientation < 0):
