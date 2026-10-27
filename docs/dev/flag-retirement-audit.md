@@ -1,5 +1,16 @@
 # Default-OFF flag audit (CLAUDE.md §5 retirement rule)
 
+## October 27 campaign: exact reflection rescue
+
+`DISCOPT_REFLECTION_RESCUE` is a documented optional exact finite route, default
+off, owned by the MINLP campaign. Its original-source contract and fixed caps
+are in `reflection-rescue.md`. It is not the default because full-set completed
+solve gains and unsuccessful-recognition overhead have not been measured on the
+frozen baseline. The campaign protocol's declared-subset/full-set decision,
+after two independent code/mathematical reviews, determines whether this route
+is retained and whether its default changes. Historical quotient timings are
+motivation only and do not qualify this implementation.
+
 Standing record of every `DISCOPT_*` gate over **solver math** that defaults OFF, and
 which of §5's three states it is in: **graduated**, **retired**, or **kept as a
 documented opt-out**. A gate in none of them is a defect.
