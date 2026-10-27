@@ -42,6 +42,7 @@ _MAX_BITS = 512
 _MAX_WORK = 2_000_000
 _MAX_FRONTIER = 16
 _MAX_CELLS = 300_000
+_MAX_SOURCE_PENDING = 80_000
 
 
 class _Decline(Exception):
@@ -146,7 +147,7 @@ class _Source:
             raise _Decline("undeclared variable")
         return self.columns[key]
 
-    def children(self, node) -> tuple:
+    def children(self, node) -> tuple | list:
         kind = type(node)
         if kind is Constant:
             if node.value.size != 1:
@@ -177,7 +178,7 @@ class _Source:
         if kind is SumOverExpression:
             if len(node.terms) > _MAX_TERMS:
                 raise _Decline("sum storage limit")
-            return tuple(node.terms)
+            return node.terms
         if kind is SumExpression and getattr(node.operand, "_shape", None) == ():
             return (node.operand,)
         raise _Decline("unsupported expression")
@@ -185,15 +186,29 @@ class _Source:
     def polynomial(self, root) -> dict[int, Fraction]:
         # Validate every child before simplification: zero factors and powers
         # must not erase the domain restriction of an unsupported expression.
-        seen = set()
-        pending = [root]
+        # Active/complete marks distinguish shared children from cycles. Charge
+        # all edges, including repeated references, before queuing their frames.
+        states = {}
+        pending = [(root, False)]
         while pending:
-            node = pending.pop()
-            if id(node) in seen:
+            node, complete = pending.pop()
+            key = id(node)
+            if complete:
+                states[key] = 2
                 continue
-            seen.add(id(node))
+            state = states.get(key, 0)
+            if state == 2:
+                continue
+            if state == 1:
+                raise _Decline("cyclic expression")
             self.budget.charge()
-            pending.extend(self.children(node))
+            children = self.children(node)
+            self.budget.charge(len(children))
+            if len(pending) + len(children) + 1 > _MAX_SOURCE_PENDING:
+                raise _Decline("source pending storage limit")
+            states[key] = 1
+            pending.append((node, True))
+            pending.extend((child, False) for child in reversed(children))
         result: dict[int, Fraction] = {}
         # Streaming distribution avoids copying each growing prefix of a wide
         # left-associated sum. Pending factors share the unchanged expression DAG.
@@ -329,19 +344,24 @@ def solve_polynomial(poly: dict[int, int], n: int, *, budget: _Budget | None = N
     poly = {mask: value for mask, value in poly.items() if value}
     for coefficient in poly.values():
         _check_bits(coefficient)
+    if any(mask.bit_count() > _MAX_FRONTIER + 1 for mask in poly):
+        raise _Decline("frontier limit")
     source = dict(poly)
     poly, reductions = _quadratic_reduce(poly, budget)
     constant = poly.pop(0, 0)
     # Each factor is (ordered scope, complete table). A monomial's table has
     # one nonzero entry, so retain its compact form until its bucket is used.
-    factors = [(_bits(mask), coefficient) for mask, coefficient in poly.items()]
+    factors = []
+    for mask, coefficient in poly.items():
+        budget.charge(mask.bit_count())
+        factors.append((_bits(mask), coefficient))
     trace = []
     cells = 0
     max_frontier = 0
     while factors:
         adjacency: dict[int, set[int]] = {}
         for scope, _ in factors:
-            budget.charge()
+            budget.charge(len(scope) ** 2)
             for index in scope:
                 adjacency.setdefault(index, set()).update(j for j in scope if j != index)
         # Minimum degree is deterministic, cheap and respects a sparse chain.
@@ -406,6 +426,7 @@ def solve_polynomial(poly: dict[int, int], n: int, *, budget: _Budget | None = N
             remaining.append((neighbors, table))
         else:
             constant += table[0]
+            _check_bits(constant)
         factors = remaining
     assignment = 0
     for index, neighbors, choices in reversed(trace):
@@ -430,8 +451,14 @@ def solve_polynomial(poly: dict[int, int], n: int, *, budget: _Budget | None = N
     )
 
 
-def _evaluate(poly, assignment):
-    return sum(coefficient for mask, coefficient in poly.items() if assignment & mask == mask)
+def _evaluate(poly, assignment, budget: _Budget, *, omit: int | None = None):
+    value = Fraction(0)
+    for mask, coefficient in poly.items():
+        budget.charge()
+        if mask != omit and assignment & mask == mask:
+            value += coefficient
+            _check_bits(value)
+    return value
 
 
 def _float_exact(value: Fraction) -> float:
@@ -481,15 +508,21 @@ def try_solve_boolean(model: Model, *, deadline: float | None = None) -> SolveRe
             if not cost or not coefficient or any(mask & bit and mask != bit for mask in row):
                 raise _Decline("nonlinear objective variable")
             derivative = sign * cost / coefficient
+            _check_bits(derivative)
             if (
                 sense not in ("==", "<=", ">=")
                 or (sense == "<=" and derivative >= 0)
                 or (sense == ">=" and derivative <= 0)
             ):
                 raise _Decline("nonbinding objective row")
+            budget.charge(len(row))
             rest = {mask: value for mask, value in row.items() if mask != bit}
             aux_value = rest, coefficient
-            reduced = {mask: -cost / coefficient * value for mask, value in rest.items()}
+            factor = -cost / coefficient
+            reduced = {}
+            for mask, value in rest.items():
+                budget.charge()
+                _add(reduced, mask, factor * value)
             _add(reduced, 0, objective.get(0, 0))
         else:
             reduced = objective
@@ -497,25 +530,35 @@ def try_solve_boolean(model: Model, *, deadline: float | None = None) -> SolveRe
             raise _Decline("linear objective")
         denominator = 1
         for coefficient in reduced.values():
+            budget.charge()
             denominator = math.lcm(denominator, coefficient.denominator)
             _check_bits(denominator)
-        scaled = {mask: int(value * denominator) * sign for mask, value in reduced.items()}
+        scaled = {}
+        for mask, value in reduced.items():
+            budget.charge()
+            coefficient = int(value * denominator) * sign
+            _check_bits(coefficient)
+            scaled[mask] = coefficient
         minimum, assignment, stats = solve_polynomial(scaled, len(source.variables), budget=budget)
         for index, value in source.fixed.items():
             assignment |= value << index
         values = [Fraction((assignment >> i) & 1) for i in range(len(source.variables))]
         if aux_value is not None:
             rest, coefficient = aux_value
-            values[source.auxiliary] = -_evaluate(rest, assignment) / coefficient
+            values[source.auxiliary] = -_evaluate(rest, assignment, budget) / coefficient
+            _check_bits(values[source.auxiliary])
         # A complete unconstrained optimum is a lower bound for any side rows.
         # Publish only when THIS attainer satisfies every exact original row.
         for row, sense in rows:
             if source.auxiliary is None:
-                residual = _evaluate(row, assignment)
+                residual = _evaluate(row, assignment, budget)
             else:
                 bit = 1 << source.auxiliary
-                residual = _evaluate({k: v for k, v in row.items() if k != bit}, assignment)
-                residual += row.get(bit, 0) * values[source.auxiliary]
+                residual = _evaluate(row, assignment, budget, omit=bit)
+                term = row.get(bit, 0) * values[source.auxiliary]
+                _check_bits(term)
+                residual += term
+                _check_bits(residual)
             if (
                 (sense == "==" and residual != 0)
                 or (sense == "<=" and residual > 0)
