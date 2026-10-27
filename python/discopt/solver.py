@@ -16158,6 +16158,11 @@ def solve_model(
             _solver is None
             and milp_backend is None
             and decomposition is None
+            and nlp_bb is None
+            and nlp_solver == "pounce"
+            and subnlp_backend == "auto"
+            and branching_rule is None
+            and milp_cuts is None
             and not _has_bb_callbacks
             and not _feasibility_callbacks
             and cut_callback is None

@@ -211,7 +211,7 @@ def test_default_off_does_not_import_optional_module(monkeypatch):
     monkeypatch.delenv("DISCOPT_BOOLEAN_EXACT", raising=False)
     monkeypatch.setitem(sys.modules, "discopt.solvers.boolean_exact", None)
     result = solver.solve_model(m, time_limit=30, deterministic=True, max_nodes=10)
-    assert result.status == "optimal" and result.objective == 0
+    assert result.status == "optimal" and result.objective == pytest.approx(0, abs=1e-12)
 
 
 def test_exact_environment_switch_activates_public_solve(monkeypatch):
@@ -224,3 +224,32 @@ def test_exact_environment_switch_activates_public_solve(monkeypatch):
     assert result.status == "optimal" and result.objective == -1
     assert result.solver_stats["boolean_exact/activated"] == 1
     assert result.bound_source == "exact_search"
+
+
+def test_shared_exponential_dag_refuses_before_expansion_work_limit():
+    m = dm.Model()
+    x = m.binary("x", shape=(2,))
+    expression = x[0] + x[1]
+    for _ in range(50):
+        expression = expression + expression
+    m.minimize(expression + x[0] * x[1])
+    source = _Source(m, _Budget(work=1_999_990))
+    with pytest.raises(_Decline, match="work limit"):
+        source.polynomial(m._objective.expression)
+
+
+def test_explicit_nlp_route_does_not_call_boolean_probe(monkeypatch):
+    import discopt.solver as solver
+    import discopt.solvers.boolean_exact as exact
+
+    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT", "1")
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("an explicitly selected NLP route was overridden")
+
+    monkeypatch.setattr(exact, "try_solve_boolean", unexpected)
+    m = dm.Model()
+    x = m.binary("x", shape=(2,))
+    m.minimize(x[0] * x[1])
+    result = solver.solve_model(m, time_limit=60, nlp_bb=True, max_nodes=10)
+    assert result.status == "optimal" and result.objective == pytest.approx(0, abs=1e-12)
