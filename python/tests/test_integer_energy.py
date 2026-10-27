@@ -119,6 +119,21 @@ def test_nonconvex_unbounded_or_empty_residual_declines(a, b, lo, hi):
         _integer_minimum(Fraction(a), Fraction(b), lo, hi)
 
 
+def test_combined_rational_coefficients_respect_arithmetic_budget():
+    # Each source coefficient fits the bit allowance, while their exact
+    # combined denominator would exceed it. Refuse rather than silently
+    # rounding the graph-square residual.
+    q = {
+        (0, 0): Fraction(1),
+        (1, 1): Fraction(1),
+        (2, 2): Fraction(1),
+        (0, 1): Fraction(1, 2**130 - 5),
+        (0, 2): Fraction(1, 2**130 - 7),
+    }
+    with pytest.raises(_Decline):
+        _lower_bound(q, [(VarType.INTEGER, 0, 1)] * 3)
+
+
 def test_graph_lower_bound_against_complete_integer_enumeration():
     rng = random.Random(20261027)
     for _ in range(80):
