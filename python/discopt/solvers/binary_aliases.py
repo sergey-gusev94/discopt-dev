@@ -272,28 +272,35 @@ def _endpoint_relations(rows, fixed, budget) -> list[Relation]:
         constant = source.get((), Fraction(0))
         coefficients = {}
         for key, value in source.items():
+            budget.tick()
             if key:
                 i = key[0]
                 if i in fixed:
-                    constant += value * fixed[i]
+                    constant = budget.number(constant + value * fixed[i])
                 else:
                     coefficients[i] = value
         if len(coefficients) < 2:
             continue
-        total_abs = sum(map(abs, coefficients.values()), Fraction(0))
-        total_lo = sum((min(0, a) for a in coefficients.values()), Fraction(0))
-        total_hi = sum((max(0, a) for a in coefficients.values()), Fraction(0))
+        total_abs = total_lo = total_hi = Fraction(0)
+        for value in coefficients.values():
+            budget.tick(3)
+            total_abs = budget.number(total_abs + abs(value))
+            total_lo = budget.number(total_lo + min(0, value))
+            total_hi = budget.number(total_hi + max(0, value))
         for selector, a in sorted(coefficients.items()):
-            budget.tick()
-            if 2 * abs(a) != total_abs:
+            budget.tick(4)
+            if budget.number(2 * abs(a)) != total_abs:
                 continue
-            lo, hi = total_lo - min(0, a), total_hi - max(0, a)
+            lo = budget.number(total_lo - min(0, a))
+            hi = budget.number(total_hi - max(0, a))
             b = -constant
-            if lo == hi or {b, b - a} != {lo, hi}:
+            opposite = budget.number(b - a)
+            if lo == hi or {b, opposite} != {lo, hi}:
                 continue
             # At xs=0, all other terms must attain the endpoint b. Their
             # signs then determine xi(0); at xs=1 every participating bit flips.
             for i, value in sorted(coefficients.items()):
+                budget.tick()
                 if i != selector:
                     at_zero = int((b == hi) == (value > 0))
                     relations.append((i, selector, at_zero))
@@ -610,10 +617,16 @@ def prepare(model: Model, *, time_limit: float = 60.0, started: float | None = N
 
 
 def _evaluate(poly: Poly, bits: list[int]) -> Fraction:
-    return sum((value for key, value in poly.items() if all(bits[i] for i in key)), Fraction(0))
+    total = Fraction(0)
+    for key, value in poly.items():
+        if all(bits[i] for i in key):
+            total += value
+            if max(total.numerator.bit_length(), total.denominator.bit_length()) > 512:
+                raise _Refusal("incumbent coefficient size")
+    return total
 
 
-def _validate_result(plan: Plan, original: Model, result: SolveResult) -> str | None:
+def _check_result(plan: Plan, original: Model, result: SolveResult) -> str | None:
     if not isinstance(result, SolveResult):
         return "non-result"
     if "unbounded" in result.status or (plan.kind == "strict" and result.status == "infeasible"):
@@ -692,6 +705,13 @@ def _validate_result(plan: Plan, original: Model, result: SolveResult) -> str | 
     return None
 
 
+def _validate_result(plan: Plan, original: Model, result: SolveResult) -> str | None:
+    try:
+        return _check_result(plan, original, result)
+    except _Refusal as exc:
+        return str(exc)
+
+
 def _compatible(bound, signature) -> bool:
     values = bound.arguments
     # Invalid calls and explicit alternative algorithms retain their ordinary
@@ -740,6 +760,11 @@ def _compatible(bound, signature) -> bool:
 def _finish(result, started, phases, stats, original):
     if not isinstance(result, SolveResult):
         return result
+    result._model = original
+    if getattr(result, "_problem_fingerprint", None) is not None:
+        from discopt._evaluator_cache import solution_state_fingerprint
+
+        result._problem_fingerprint = solution_state_fingerprint(original)
     wall = time.perf_counter() - started
     result.wall_time = wall
     result.rust_time = min(wall, sum(max(0.0, r.rust_time) for r in phases))
@@ -752,7 +777,6 @@ def _finish(result, started, phases, stats, original):
         result.node_count = None
     result.mip_count = sum((r.mip_count or 0) for r in phases)
     result.solver_stats = {**(result.solver_stats or {}), **stats}
-    result._model = original
     return result
 
 
@@ -767,6 +791,14 @@ def solve_with_binary_aliases(fn, args: tuple, kwargs: dict, started: float):
         return fn(*args, **kwargs)
     original = bound.arguments["model"]
     original_limit = float(bound.arguments["time_limit"])
+
+    def ordinary_call():
+        offset = time.perf_counter() - started
+        result = fn(*bound.args, **bound.kwargs)
+        if isinstance(result, SolveResult) and result.root_time is not None:
+            result.root_time += offset
+        return result
+
     token = _ACTIVE.set(True)
     try:
         stats = {_PREFIX + "activated": 0}
@@ -779,12 +811,23 @@ def solve_with_binary_aliases(fn, args: tuple, kwargs: dict, started: float):
             stats[_PREFIX + "refusal"] = str(exc)
         remaining = float(bound.arguments["time_limit"]) - (time.perf_counter() - started)
         if remaining <= 0:
+            # No transformed solve has started. Preserve the ordinary entry's
+            # early validation and its own zero-budget termination semantics,
+            # rather than masking invalid options behind a synthetic result.
+            bound.arguments["time_limit"] = 0.0
+            if "incumbent_time_extension" in bound.arguments:
+                bound.arguments["incumbent_time_extension"] = 0.0
+            result = ordinary_call()
             return _finish(
-                SolveResult("time_limit", gap_certified=False), started, [], stats, original
+                result,
+                started,
+                [result] if isinstance(result, SolveResult) else [],
+                stats,
+                original,
             )
         bound.arguments["time_limit"] = remaining
         if plan is None:
-            result = fn(*bound.args, **bound.kwargs)
+            result = ordinary_call()
             return _finish(
                 result,
                 started,
@@ -794,7 +837,7 @@ def solve_with_binary_aliases(fn, args: tuple, kwargs: dict, started: float):
             )
         stats.update(plan.stats)
         bound.arguments["model"] = plan.model
-        transformed = fn(*bound.args, **bound.kwargs)
+        transformed = ordinary_call()
         reason = _validate_result(plan, original, transformed)
         if reason is None:
             # Quotient multipliers do not represent original objective/row KKT
@@ -824,7 +867,7 @@ def solve_with_binary_aliases(fn, args: tuple, kwargs: dict, started: float):
             bound.arguments["time_limit"] = remaining
             bound.arguments["max_nodes"] -= nodes
             stats[_PREFIX + "fallback"] = 1
-            result = fn(*bound.args, **bound.kwargs)
+            result = ordinary_call()
             if isinstance(result, SolveResult):
                 phases.append(result)
         return _finish(result, started, phases, stats, original)
