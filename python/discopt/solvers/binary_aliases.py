@@ -757,11 +757,11 @@ def _compatible(bound, signature) -> bool:
     )
 
 
-def _finish(result, started, phases, stats, original):
+def _finish(result, started, phases, stats, original, *, changed_model=False):
     if not isinstance(result, SolveResult):
         return result
     result._model = original
-    if getattr(result, "_problem_fingerprint", None) is not None:
+    if changed_model and getattr(result, "_problem_fingerprint", None) is not None:
         from discopt._evaluator_cache import solution_state_fingerprint
 
         result._problem_fingerprint = solution_state_fingerprint(original)
@@ -791,10 +791,35 @@ def solve_with_binary_aliases(fn, args: tuple, kwargs: dict, started: float):
         return fn(*args, **kwargs)
     original = bound.arguments["model"]
     original_limit = float(bound.arguments["time_limit"])
+    entry_arguments = dict(bound.arguments)
+    positions = {
+        name: index
+        for index, name in enumerate(
+            name
+            for name, parameter in signature.parameters.items()
+            if parameter.kind
+            in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        )
+    }
 
     def ordinary_call():
         offset = time.perf_counter() - started
-        result = fn(*bound.args, **bound.kwargs)
+        # Inspection defaults are not call arguments. Ordinary scope decorators
+        # inspect keyword presence (notably deterministic/highs_options), so
+        # preserve exactly how the caller supplied every unchanged option.
+        call_args, call_kwargs = list(args), dict(kwargs)
+        for name in ("model", "time_limit", "max_nodes", "incumbent_time_extension"):
+            if name not in entry_arguments:
+                continue
+            value, previous = bound.arguments[name], entry_arguments[name]
+            changed = value is not previous if name == "model" else value != previous
+            if changed:
+                position = positions.get(name)
+                if position is not None and position < len(call_args):
+                    call_args[position] = value
+                else:
+                    call_kwargs[name] = value
+        result = fn(*call_args, **call_kwargs)
         if isinstance(result, SolveResult) and result.root_time is not None:
             result.root_time += offset
         return result
@@ -848,7 +873,7 @@ def solve_with_binary_aliases(fn, args: tuple, kwargs: dict, started: float):
             transformed.kkt = None
             transformed.pounce_qp_iterate = None
             transformed.infeasibility_certificate = None
-            return _finish(transformed, started, [transformed], stats, original)
+            return _finish(transformed, started, [transformed], stats, original, changed_model=True)
         stats[_PREFIX + "rejected"] = reason
         phases = [transformed] if isinstance(transformed, SolveResult) else []
         remaining = original_limit - (time.perf_counter() - started)
