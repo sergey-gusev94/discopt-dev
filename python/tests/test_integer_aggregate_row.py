@@ -1,5 +1,6 @@
 """Observable affine implications, exact truth oracles and solve ownership."""
 
+import inspect
 import itertools
 import random
 
@@ -339,3 +340,70 @@ def test_preprocessing_time_is_charged_once_on_each_entry(monkeypatch, method_en
     assert result.wall_time == 7.0
     assert result.python_time == 5.0
     assert result.rust_time == 2.0
+
+
+def _solve_with_highs_options(model, options, entry):
+    from discopt.solver import solve_model
+
+    if entry == "model":
+        return model.solve(time_limit=100, highs_options=options)
+    if entry == "sparse":
+        return solve_model(model, time_limit=100, highs_options=options)
+    # A keyword remains a keyword at the public API even when every earlier
+    # positional-or-keyword parameter was also supplied explicitly.
+    prefix = {}
+    for name, parameter in inspect.signature(solve_model).parameters.items():
+        if name == "highs_options":
+            break
+        if name != "model":
+            prefix[name] = parameter.default
+    prefix["time_limit"] = 100
+    return solve_model(model, **prefix, highs_options=options)
+
+
+def _highs_options_model():
+    model = Model("aggregate-highs-options")
+    x = model.continuous("x", shape=2, lb=0, ub=10)
+    model.subject_to(x.sum() >= 4)
+    model.minimize(2 * x[0] + 3 * x[1])
+    return model
+
+
+@pytest.mark.parametrize("entry", ["full_prefix", "sparse", "model"])
+def test_custom_highs_options_reach_actual_highs_route(monkeypatch, capfd, entry):
+    monkeypatch.setenv("DISCOPT_INTEGER_AGGREGATE_ROW", "1")
+    result = _solve_with_highs_options(_highs_options_model(), {"output_flag": True}, entry)
+    assert result.status == "optimal"
+    assert result.objective == pytest.approx(8.0)
+    assert "HiGHS" in capfd.readouterr().out
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_full_prefix_highs_options_keep_actual_reserved_option_validation(monkeypatch, enabled):
+    monkeypatch.setenv("DISCOPT_INTEGER_AGGREGATE_ROW", "1" if enabled else "0")
+    with pytest.raises(ValueError, match="highs_options.*threads.*cannot be set"):
+        _solve_with_highs_options(_highs_options_model(), {"threads": 1}, "full_prefix")
+
+
+def test_highs_scope_and_trailing_options_survive_without_mutating_request():
+    from discopt.solver import _highs_route_options, _scoped_highs_options
+    from discopt.solvers.lp_milp_highs import _USER_OPTIONS
+
+    model, _, _ = integer_model()
+    options = {"mip_detect_symmetry": False}
+    trailing = object()
+
+    @_scoped_highs_options
+    def solve(model, time_limit=3600, highs_options=None, trailing=None):
+        assert highs_options is options
+        assert trailing is marker
+        with _highs_route_options():
+            assert _USER_OPTIONS.get() == (("mip_detect_symmetry", False),)
+        return SolveResult(status="feasible")
+
+    marker = trailing
+    request = {"time_limit": 100, "highs_options": options, "trailing": trailing}
+    before = dict(request)
+    solve_with_rows(solve, (model,), request)
+    assert request == before
+    assert options == {"mip_detect_symmetry": False}

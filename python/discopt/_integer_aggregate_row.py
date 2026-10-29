@@ -335,7 +335,14 @@ def solve_with_rows(fn, args, kwargs, *, started=None):
     bound.arguments["time_limit"] = max(0.0, limit - elapsed)
     token = _ACTIVE.set(active | {id(model)})
     try:
-        result = fn(*bound.args, **bound.kwargs)
+        if kwargs.get("highs_options") is not None and "highs_options" not in bound.kwargs:
+            # The inner HiGHS scope reads this option by keyword. Keep a caller's
+            # keyword when binding would otherwise turn it into a positional arg.
+            forwarded = inspect.BoundArguments(signature, dict(bound.arguments))
+            options = forwarded.arguments.pop("highs_options")
+            result = fn(*forwarded.args, highs_options=options, **forwarded.kwargs)
+        else:
+            result = fn(*bound.args, **bound.kwargs)
     finally:
         _ACTIVE.reset(token)
     if result.wall_time:
