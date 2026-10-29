@@ -69,6 +69,15 @@ def _truth_table(model):
     }
 
 
+def _primes(count):
+    primes, candidate = [], 2
+    while len(primes) < count:
+        if all(candidate % prime for prime in primes if prime * prime <= candidate):
+            primes.append(candidate)
+        candidate += 1
+    return primes
+
+
 def _endpoint_model(*, complement=False, scaled=False):
     model = dm.Model()
     x, y = model.binary("x"), model.binary("y")
@@ -273,6 +282,52 @@ def test_original_row_children_are_validated_before_cancellation():
     assert aliases.prepare(model) is None
 
 
+def test_endpoint_accumulation_refuses_large_intermediates_before_exact_cancellation():
+    primes = _primes(100)
+    first = [Fraction(1, 2 * prime) for prime in primes]
+    second = [Fraction(prime - 1, 2 * prime) for prime in primes]
+    assert 50 + sum(first + second) == 100
+    assert (50 + sum(first)).numerator.bit_length() == 737
+    model = dm.Model()
+    selector = model.binary("selector")
+    x = [model.binary(f"x{i}") for i in range(100)]
+    y = [model.binary(f"y{i}") for i in range(100)]
+    # Separate columns keep every source coefficient small. The endpoint
+    # theorem must sum all 1/p terms before the complementary fractions.
+    row = 50 * selector
+    for variable, prime in zip(x, primes):
+        row = row - variable / (2 * prime)
+    for variable, prime in zip(y, primes):
+        row = row - (prime - 1) * variable / (2 * prime)
+    model.subject_to(row == 0)
+    model.minimize((x[0] - y[0]) ** 2)
+    objective, source_row = model._objective.expression, model._constraints[0]
+    assert aliases.prepare(model) is None
+    assert model._objective.expression is objective
+    assert model._constraints[0] is source_row
+
+
+def test_original_point_evaluation_refuses_large_intermediate_even_when_quotient_is_zero():
+    primes = _primes(100)
+    model = dm.Model()
+    x = [model.binary(f"x{i}") for i in range(100)]
+    y = [model.binary(f"y{i}") for i in range(100)]
+    for left, right in zip(x, y):
+        model.subject_to(left == right)
+    objective = sum(variable / prime for variable, prime in zip(x, primes))
+    for variable, prime in zip(y, primes):
+        objective = objective - variable / prime
+    model.minimize(objective)
+    plan = aliases.prepare(model)
+    assert plan is not None
+    point = {variable.name: 1 for variable in model._variables}
+    # Every original equality and installed alias holds, and both objectives
+    # are mathematically zero. The bounded exact checker must still refuse
+    # the oversized intermediate rather than publish an unchecked result.
+    result = _result(point)
+    assert aliases._validate_result(plan, model, result) == "incumbent coefficient size"
+
+
 def test_private_clone_invalidates_native_source_handles_without_touching_caller():
     model = _endpoint_model()
     model._source_nl_path = "/not-opened/original.nl"
@@ -303,6 +358,52 @@ def test_expired_preparation_budget_leaves_the_original_unchanged():
     assert aliases.prepare(model, time_limit=0.01, started=time.perf_counter() - 1) is None
     assert model._objective is objective
     assert all(actual is expected for actual, expected in zip(model._constraints, rows))
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        {"gap_tolerance": -1},
+        {"abs_gap_tolerance": -1},
+        {"solver": "invalid-route"},
+    ],
+)
+def test_tiny_budget_preserves_ordinary_invalid_option_errors(monkeypatch, option):
+    import discopt.solver as solver
+
+    errors = []
+    for flag in ("0", "1"):
+        monkeypatch.setenv("DISCOPT_BINARY_ALIASES", flag)
+        with pytest.raises(ValueError) as error:
+            solver.solve_model(_endpoint_model(), time_limit=1e-30, max_nodes=10, **option)
+        errors.append((type(error.value), str(error.value)))
+    assert errors[0] == errors[1]
+
+
+def test_preparation_expiry_delegates_once_to_original_zero_budget_validation(monkeypatch):
+    original = _endpoint_model()
+    clock, calls = [0.0], []
+    monkeypatch.setattr(aliases.time, "perf_counter", lambda: clock[0])
+
+    def preparation(*args, **kwargs):
+        clock[0] = 2.0
+        return None
+
+    monkeypatch.setattr(aliases, "_prepare", preparation)
+
+    def ordinary(model, time_limit=60.0, max_nodes=100, incumbent_time_extension=0):
+        calls.append((model, time_limit, max_nodes, incumbent_time_extension))
+        return _result(status="time_limit", objective=None, bound=None)
+
+    result = aliases.solve_with_binary_aliases(
+        ordinary,
+        (original,),
+        {"time_limit": 1, "max_nodes": 10, "incumbent_time_extension": 20},
+        clock[0],
+    )
+    assert calls == [(original, 0.0, 10, 0.0)]
+    assert result.status == "time_limit" and result.objective is None
+    assert result.solver_stats["binary_aliases/activated"] == 0
 
 
 @pytest.mark.parametrize(
@@ -660,6 +761,55 @@ def test_two_phase_timing_accounts_for_native_work_and_feature_overhead(
     assert result.mip_count == 5
 
 
+def test_root_time_includes_preparation_and_rejected_attempt(monkeypatch, exact_public_evaluator):
+    original = _endpoint_model()
+    clock, phases = [0.0], []
+    monkeypatch.setattr(aliases.time, "perf_counter", lambda: clock[0])
+    prepare = aliases._prepare
+
+    def preparation(*args, **kwargs):
+        plan = prepare(*args, **kwargs)
+        clock[0] += 0.25
+        return plan
+
+    monkeypatch.setattr(aliases, "_prepare", preparation)
+
+    def ordinary(model, time_limit=60.0, max_nodes=100):
+        result = _result({"x": 0, "y": int(model is not original)}, nodes=1)
+        result.root_time = 0.2
+        phases.append(result)
+        clock[0] += 0.5
+        return result
+
+    result = aliases.solve_with_binary_aliases(
+        ordinary, (original,), {"time_limit": 30, "max_nodes": 10}, clock[0]
+    )
+    assert len(phases) == 2
+    assert phases[0].root_time == pytest.approx(0.45)
+    assert result.root_time == pytest.approx(0.95)
+    assert result.wall_time == pytest.approx(1.25)
+
+
+def test_existing_private_result_fingerprint_is_rebound_to_original(exact_public_evaluator):
+    from discopt._evaluator_cache import solution_state_fingerprint
+
+    original = _endpoint_model()
+    observed = []
+
+    def ordinary(model, time_limit=60.0, max_nodes=100):
+        result = _result({"x": 0, "y": 0})
+        result._problem_fingerprint = solution_state_fingerprint(model)
+        observed.append(result._problem_fingerprint)
+        return result
+
+    result = aliases.solve_with_binary_aliases(
+        ordinary, (original,), {"time_limit": 30, "max_nodes": 10}, time.perf_counter()
+    )
+    assert result._problem_fingerprint == solution_state_fingerprint(original)
+    assert observed[0] != result._problem_fingerprint
+    assert result._model is original
+
+
 def test_expired_wall_budget_cannot_start_an_original_fallback(monkeypatch, exact_public_evaluator):
     original = _endpoint_model()
     clock, calls = [0.0], []
@@ -715,6 +865,7 @@ def test_environment_switch_uses_native_consumer_and_original_public_objective(
     monkeypatch, entry, kind
 ):
     import discopt.solver as solver
+    from discopt._evaluator_cache import solution_state_fingerprint
 
     monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "1")
     monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS", "0")
@@ -744,3 +895,5 @@ def test_environment_switch_uses_native_consumer_and_original_public_objective(
     assert model._objective.expression is objective
     assert len(model._constraints) == len(rows)
     assert all(actual is expected_row for actual, expected_row in zip(model._constraints, rows))
+    if getattr(result, "_problem_fingerprint", None) is not None:
+        assert result._problem_fingerprint == solution_state_fingerprint(model)
