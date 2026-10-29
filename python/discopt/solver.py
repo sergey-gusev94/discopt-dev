@@ -13471,6 +13471,23 @@ def _validate_gdp_options(gdp_method: str, gdp_options: object) -> dict[str, Any
     return dict(gdp_options)
 
 
+def _with_binary_aliases(fn: _F) -> _F:
+    """Keep optional alias preparation and validation outside the ordinary solve."""
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        flag = os.environ.get("DISCOPT_BINARY_ALIASES", "0").strip().lower()
+        if flag in ("", "0", "false", "off", "no"):
+            return fn(*args, **kwargs)
+        started = time.perf_counter()
+        from discopt.solvers.binary_aliases import solve_with_binary_aliases
+
+        return solve_with_binary_aliases(fn, args, kwargs, started)
+
+    return cast(_F, wrapper)
+
+
+@_with_binary_aliases
 @_solve_leaves_model_unchanged
 @_refusing_on_callback_failure
 @_scoped_fallback_warnings
