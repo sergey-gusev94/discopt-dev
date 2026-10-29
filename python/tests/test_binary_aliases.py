@@ -1,7 +1,10 @@
 """Binary aliases preserve their proved points and the original result authority."""
 
 import builtins
+import functools
+import inspect
 import time
+import warnings
 from fractions import Fraction
 from itertools import product
 from types import SimpleNamespace
@@ -626,6 +629,149 @@ def test_off_decorator_forwards_the_exact_call_without_import_or_source_walk(mon
     assert calls == [((marker, 3), {"max_nodes": 7})]
 
 
+@pytest.mark.parametrize("admitted", [False, True])
+def test_ordinary_option_scopes_keep_explicit_keywords_and_omitted_defaults(
+    monkeypatch, admitted, exact_public_evaluator
+):
+    import discopt.solver as solver
+
+    model = _endpoint_model() if admitted else dm.Model()
+    if not admitted:
+        model.minimize(model.continuous("continuous", lb=0, ub=1))
+    signature, calls = inspect.signature(solver.solve_model), []
+
+    @functools.wraps(solver.solve_model)
+    def body(*args, **kwargs):
+        bound = signature.bind(*args, **kwargs)
+        request = solver._HIGHS_OPTIONS_REQUEST.get()
+        calls.append(
+            {
+                "args": args,
+                "kwargs": dict(kwargs),
+                "deterministic": solver._tuning().deterministic,
+                "highs_request": None if request is None else request[0],
+                "model": bound.arguments["model"],
+            }
+        )
+        return (
+            _result({"x": 0, "y": 0})
+            if admitted
+            else _result(status="unknown", objective=None, bound=None)
+        )
+
+    ordinary = solver._scoped_determinism(solver._scoped_highs_options(body))
+    wrapped = solver._with_binary_aliases(ordinary)
+    highs_options = {"output_flag": False}
+    options = {
+        "time_limit": 60.0,
+        "threads": 1,
+        "max_nodes": 10,
+        "deterministic": True,
+        "highs_options": highs_options,
+    }
+    observed_warnings = []
+    for flag in ("0", "1"):
+        monkeypatch.setenv("DISCOPT_BINARY_ALIASES", flag)
+        with warnings.catch_warnings(record=True) as recorded:
+            warnings.simplefilter("always")
+            result = wrapped(model, **options)
+        observed_warnings.append([str(warning.message) for warning in recorded])
+    off, on = calls
+    assert off["deterministic"] is on["deterministic"] is True
+    assert off["highs_request"] == on["highs_request"] == (("output_flag", False),)
+    assert observed_warnings[0] == observed_warnings[1]
+    assert len(observed_warnings[0]) == 1
+    assert all(len(call["args"]) == 1 for call in calls)
+    assert all(set(call["kwargs"]) == set(options) for call in calls)
+    for call in calls:
+        assert call["kwargs"]["highs_options"] is highs_options
+        assert call["kwargs"]["deterministic"] is True
+        assert call["kwargs"]["threads"] == 1
+        assert call["kwargs"]["max_nodes"] == 10
+    assert off["model"] is model
+    assert (on["model"] is not model) == admitted
+    assert result.solver_stats["binary_aliases/activated"] == int(admitted)
+
+
+def test_ordinary_positional_style_preserves_existing_scope_semantics(monkeypatch):
+    import discopt.solver as solver
+
+    model = dm.Model()
+    model.minimize(model.continuous("continuous", lb=0, ub=1))
+    signature, calls = inspect.signature(solver.solve_model), []
+
+    @functools.wraps(solver.solve_model)
+    def body(*args, **kwargs):
+        bound = signature.bind(*args, **kwargs)
+        calls.append(
+            (args, kwargs, bound.arguments["deterministic"], solver._tuning().deterministic)
+        )
+        return _result(status="unknown", objective=None, bound=None)
+
+    wrapped = solver._with_binary_aliases(solver._scoped_determinism(body))
+    # The baseline decorator peeks at keywords only. This feature must keep
+    # the caller's positional form and that existing behavior unchanged.
+    positional = (model, 60.0, 1e-4, None, 1, True)
+    for flag in ("0", "1"):
+        monkeypatch.setenv("DISCOPT_BINARY_ALIASES", flag)
+        wrapped(*positional, max_nodes=10)
+    off, on = calls
+    assert len(off[0]) == len(on[0]) == len(positional)
+    assert set(off[1]) == set(on[1]) == {"max_nodes"}
+    assert off[2] is on[2] is True
+    assert off[3] == on[3]
+    assert on[0][0] is model
+    assert 0 < on[0][1] <= positional[1]
+    assert on[0][2:] == positional[2:]
+
+
+def test_ordinary_call_does_not_inject_omitted_keyword_only_defaults(monkeypatch):
+    from discopt.solver import _with_binary_aliases
+
+    model = dm.Model()
+    model.minimize(model.continuous("continuous", lb=0, ub=1))
+    calls = []
+
+    def ordinary(model, time_limit=60.0, max_nodes=100, *, search_profile="default"):
+        return _result(status="unknown", objective=None, bound=None)
+
+    @functools.wraps(ordinary)
+    def recording(*args, **kwargs):
+        calls.append((args, dict(kwargs)))
+        return ordinary(*args, **kwargs)
+
+    wrapped = _with_binary_aliases(recording)
+    for flag in ("0", "1"):
+        monkeypatch.setenv("DISCOPT_BINARY_ALIASES", flag)
+        wrapped(model)
+    assert calls[0] == ((model,), {})
+    assert calls[1][0] == (model,)
+    # Only a changed budget may be supplied; omitted unrelated defaults must
+    # stay omitted so wrappers can distinguish caller intent.
+    assert set(calls[1][1]) <= {"time_limit"}
+    assert "search_profile" not in calls[1][1]
+
+
+def test_reserved_highs_option_validation_is_identical_off_and_on(monkeypatch):
+    import discopt.solver as solver
+
+    model = dm.Model()
+    model.minimize(model.continuous("continuous", lb=0, ub=1))
+
+    @functools.wraps(solver.solve_model)
+    def body(*args, **kwargs):
+        raise AssertionError("invalid HiGHS options reached the optimization body")
+
+    wrapped = solver._with_binary_aliases(solver._scoped_highs_options(body))
+    errors = []
+    for flag in ("0", "1"):
+        monkeypatch.setenv("DISCOPT_BINARY_ALIASES", flag)
+        with pytest.raises(ValueError, match="cannot be set") as error:
+            wrapped(model, time_limit=60, max_nodes=10, highs_options={"time_limit": 1})
+        errors.append(str(error.value))
+    assert errors[0] == errors[1]
+
+
 @pytest.mark.parametrize("option", ["incumbent_callback", "solver"])
 def test_explicit_route_or_callback_keeps_ordinary_call_without_preparation(monkeypatch, option):
     original, marker = _endpoint_model(), object()
@@ -790,24 +936,57 @@ def test_root_time_includes_preparation_and_rejected_attempt(monkeypatch, exact_
     assert result.wall_time == pytest.approx(1.25)
 
 
-def test_existing_private_result_fingerprint_is_rebound_to_original(exact_public_evaluator):
-    from discopt._evaluator_cache import solution_state_fingerprint
+@pytest.mark.parametrize("route", ["refusal", "fallback", "admitted"])
+def test_original_fingerprint_is_recomputed_only_for_an_accepted_private_result(
+    monkeypatch, route, exact_public_evaluator
+):
+    from discopt import _evaluator_cache
 
-    original = _endpoint_model()
-    observed = []
+    original = _endpoint_model() if route != "refusal" else dm.Model()
+    if route == "refusal":
+        original.minimize(original.continuous("continuous", lb=0, ub=1))
+    fingerprint = _evaluator_cache.solution_state_fingerprint
+    original_fingerprint = fingerprint(original)
+    fingerprint_calls, private_fingerprints, ordinary_models = [], [], []
+
+    def original_fingerprint_request(model):
+        fingerprint_calls.append(model)
+        assert model is original
+        return original_fingerprint
+
+    monkeypatch.setattr(
+        _evaluator_cache, "solution_state_fingerprint", original_fingerprint_request
+    )
 
     def ordinary(model, time_limit=60.0, max_nodes=100):
-        result = _result({"x": 0, "y": 0})
-        result._problem_fingerprint = solution_state_fingerprint(model)
-        observed.append(result._problem_fingerprint)
+        ordinary_models.append(model)
+        if route == "refusal":
+            result = _result(status="unknown", objective=None, bound=None)
+        else:
+            invalid_private_point = route == "fallback" and model is not original
+            result = _result({"x": 0, "y": int(invalid_private_point)}, nodes=1)
+        result._model = model
+        if model is original:
+            # The unchanged ordinary solve already owns this exact object.
+            result._problem_fingerprint = original_fingerprint
+        else:
+            result._problem_fingerprint = fingerprint(model)
+            private_fingerprints.append(result._problem_fingerprint)
         return result
 
     result = aliases.solve_with_binary_aliases(
         ordinary, (original,), {"time_limit": 30, "max_nodes": 10}, time.perf_counter()
     )
-    assert result._problem_fingerprint == solution_state_fingerprint(original)
-    assert observed[0] != result._problem_fingerprint
+    assert result._problem_fingerprint is original_fingerprint
     assert result._model is original
+    if route == "admitted":
+        assert len(ordinary_models) == 1 and ordinary_models[0] is not original
+        assert private_fingerprints[0] != original_fingerprint
+        assert fingerprint_calls == [original]
+    else:
+        assert ordinary_models[-1] is original
+        assert len(ordinary_models) == (2 if route == "fallback" else 1)
+        assert fingerprint_calls == []
 
 
 def test_expired_wall_budget_cannot_start_an_original_fallback(monkeypatch, exact_public_evaluator):
