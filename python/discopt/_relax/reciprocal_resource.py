@@ -11,6 +11,7 @@ from __future__ import annotations
 import math
 import time
 from fractions import Fraction
+from functools import wraps
 
 import numpy as np
 
@@ -35,6 +36,52 @@ _PRICE = 455
 
 class _Refuse(Exception):
     pass
+
+
+def _stamp_timing(result, before, started):
+    """Use the solver's existing FFI buckets, including the final owner work."""
+    from discopt import _timing
+
+    spent = _timing.since(before)
+    result.wall_time = time.perf_counter() - started
+    result.rust_time = min(spent["rust"] + spent["pounce"], result.wall_time)
+    result.pounce_time = min(spent["pounce"], result.rust_time)
+    result.python_time = max(0.0, result.wall_time - result.rust_time)
+    result.jax_time = min(spent["jax"], result.python_time)
+
+
+def _timed_native(method):
+    """Charge actual tape callbacks using their declared native bucket."""
+    from discopt import _timing
+
+    @wraps(method)
+    def call(*args, **kwargs):
+        with _timing.charge("rust"):
+            return method(*args, **kwargs)
+
+    return call
+
+
+def _unsupported(model):
+    from discopt.validation.feasibility import has_declared_logic
+
+    return (
+        model._objective is None
+        or model._objective.sense is not ObjectiveSense.MINIMIZE
+        or model._parameters
+        or model._num_builder_constraint_rows()
+        or model._builder_linear_objective is not None
+        or model._builder_quadratic_objective is not None
+        or model._complementarities
+        or model._simplex_lowerings
+        or model._implied_integer_auxes
+        or model._free_by_construction
+        or model._atan2_preconditions
+        or model._piecewise_domains
+        or model._gdp_factory_disjunctions
+        or model._gdp_factory_disjuncts
+        or has_declared_logic(model)
+    )
 
 
 class _Budget:
@@ -178,49 +225,46 @@ def _endpoint(value, upper):
 
 def try_solve(model, *, started, deadline, gap_tolerance, abs_gap_tolerance):
     """Return a complete checked result or None; refusal publishes nothing."""
+    from discopt import _timing
     from discopt.solver import _role1_deadline
 
     inherited = _role1_deadline()
     budget = _Budget(min(deadline, inherited) if inherited is not None else deadline)
+    before = _timing.snapshot()
     try:
-        return _solve(model, budget, started, gap_tolerance, abs_gap_tolerance)
+        result = _solve(model, budget, started, gap_tolerance, abs_gap_tolerance)
+        _stamp_timing(result, before, started)
+        budget.charge()
+        return result
     except (_Refuse, ArithmeticError, ValueError, TypeError, RecursionError, ImportError):
         return None
 
 
 def _solve(model, budget, started, gap_tolerance, abs_gap_tolerance):
-    from discopt.validation.feasibility import has_declared_logic
+    from discopt import debug
 
     budget.charge()
+    if debug.is_attached():
+        raise _Refuse
     n = len(model._variables)
     if not 0 < n <= _MAX_COLUMNS or not 0 < len(model._constraints) <= _MAX_ROWS:
         raise _Refuse
     # Bound downstream native tape/Jacobian temporary storage before building it.
     if max(n * n, n * len(model._constraints)) > 1_000_000:
         raise _Refuse
-    if (
-        model._objective.sense is not ObjectiveSense.MINIMIZE
-        or model._parameters
-        or model._num_builder_constraint_rows()
-        or model._builder_linear_objective is not None
-        or model._builder_quadratic_objective is not None
-        or model._complementarities
-        or model._simplex_lowerings
-        or model._implied_integer_auxes
-        or model._free_by_construction
-        or model._atan2_preconditions
-        or model._piecewise_domains
-        or has_declared_logic(model)
-    ):
+    if _unsupported(model):
         raise _Refuse
     columns = {}
     boxes = []
     variables = tuple(model._variables)
+    names = tuple(v.name for v in variables)
+    if len(set(names)) != n:
+        raise _Refuse
     constraints = tuple(model._constraints)
     objective_node = model._objective.expression
     for i, v in enumerate(model._variables):
         budget.charge()
-        if type(v) is not Variable or v.shape != () or v.model is not model:
+        if type(v) is not Variable or v.shape != () or v.model is not model or v._index != i:
             raise _Refuse
         columns[id(v)] = i
         boxes.append((budget.number(v.lb), budget.number(v.ub)))
@@ -325,7 +369,7 @@ def _solve(model, budget, started, gap_tolerance, abs_gap_tolerance):
     if objective != bound:
         raise _Refuse
     lower, upper = _endpoint(bound, False), _endpoint(objective, True)
-    from discopt.solver import _gap_values_converged, _resolve_abs_gap_tolerance
+    from discopt.solver import _gap_criterion, _gap_values_converged, _resolve_abs_gap_tolerance
     from discopt.solvers._gap import reported_gap
 
     atol = _resolve_abs_gap_tolerance(abs_gap_tolerance)
@@ -338,32 +382,43 @@ def _solve(model, budget, started, gap_tolerance, abs_gap_tolerance):
 
     flat = np.array([float(x) for x in point])
     budget.charge(n)
-    evaluator = TapeNLPEvaluator(model)
-    budget.charge()
-    verdict = verify_point(model, flat, evaluator=evaluator, with_objective=True)
+    # The ordinary arena memo keys expressions by identity and assumes they are
+    # immutable. This feature accepts in-place edits, so invalidate that memo
+    # before building its current native primal gate. No shared cache rule changes.
+    model.__dict__.pop("_readonly_repr_cache", None)
+    try:
+        evaluator = TapeNLPEvaluator(model)
+        # As at the ordinary NLP callback boundary, charge native callbacks,
+        # rather than the mixed Python/native validation phase.
+        for method in (
+            "evaluate_objective",
+            "evaluate_constraints",
+            "evaluate_jacobian",
+            "evaluate_sparse_jacobian",
+        ):
+            setattr(evaluator, method, _timed_native(getattr(evaluator, method)))
+        budget.charge()
+        verdict = verify_point(model, flat, evaluator=evaluator, with_objective=True)
+    finally:
+        # An edit during native validation must not leave its prior-source memo
+        # available to the ordinary fallback after this certificate refuses.
+        model.__dict__.pop("_readonly_repr_cache", None)
     budget.charge()
     if not verdict.ok:
         raise _Refuse
     if verdict.objective is None or abs(verdict.objective) >= 1e19:
         raise _Refuse
+    model.validate()
+    budget.charge()
     # Native validation may release the GIL. Refuse a source changed while it
     # ran, including in-place coefficient/domain edits that identity caches miss.
     if (
         tuple(map(id, model._variables)) != tuple(map(id, variables))
+        or tuple(v.name for v in model._variables) != names
         or tuple(map(id, model._constraints)) != tuple(map(id, constraints))
-        or model._objective.sense is not ObjectiveSense.MINIMIZE
         or model._objective.expression is not objective_node
-        or model._num_builder_constraint_rows()
-        or model._parameters
-        or model._builder_linear_objective is not None
-        or model._builder_quadratic_objective is not None
-        or model._complementarities
-        or model._simplex_lowerings
-        or model._implied_integer_auxes
-        or model._free_by_construction
-        or model._atan2_preconditions
-        or model._piecewise_domains
-        or has_declared_logic(model)
+        or _unsupported(model)
+        or debug.is_attached()
     ):
         raise _Refuse
     current_costs = {}
@@ -378,6 +433,7 @@ def _solve(model, budget, started, gap_tolerance, abs_gap_tolerance):
             or (i in selectors and v.var_type not in (VarType.INTEGER, VarType.BINARY))
             or v.shape != ()
             or v.model is not model
+            or v._index != i
             or (budget.number(v.lb), budget.number(v.ub)) != boxes[i]
         ):
             raise _Refuse
@@ -392,7 +448,7 @@ def _solve(model, budget, started, gap_tolerance, abs_gap_tolerance):
         objective=upper,
         bound=lower,
         gap=reported_gap(upper, lower, abs_tol=atol),
-        x={v.name: np.asarray(flat[i]) for i, v in enumerate(model._variables)},
+        x={name: np.asarray(flat[i]) for i, name in enumerate(names)},
         wall_time=time.perf_counter() - started,
         node_count=0,
         gap_certified=True,
@@ -405,11 +461,11 @@ def _solve(model, budget, started, gap_tolerance, abs_gap_tolerance):
             "reciprocal_resource/work": budget.work,
             "reciprocal_resource/exact_value": str(objective),
             "reciprocal_resource/price": _PRICE,
+            "gap_criterion": _gap_criterion(upper, lower, gap_tolerance, atol),
         },
     )
     result._model = model
+    result._judged_gap_tolerances = (float(gap_tolerance), float(atol))
     result._problem_fingerprint = solution_state_fingerprint(model)
     budget.charge()
-    result.wall_time = time.perf_counter() - started
-    result.python_time = result.wall_time
     return result

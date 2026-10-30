@@ -62,7 +62,10 @@ def test_actual_loaded_source_ordinary_delivery():
 
     flat = np.array([r.x[v.name].item() for v in m._variables])
     assert verify_point(m, flat, with_objective=True).ok
-    assert r.wall_time > 0 and r.python_time == r.wall_time
+    assert r.wall_time > 0 and 0 < r.rust_time < r.wall_time
+    assert r.python_time + r.rust_time == r.wall_time
+    assert r.solver_stats["gap_criterion"] == "absolute"
+    assert r._judged_gap_tolerances == (1e-4, 1e-6)
     assert r.termination == "gap" and r.bound_source == "root_relaxation"
 
 
@@ -282,14 +285,19 @@ def test_source_changed_during_native_validation_refuses(monkeypatch):
 
     m, _, _ = small()
     real = feasibility.verify_point
+    coefficient = m._objective.expression.left.left
+    old = coefficient.value.copy()
 
     def mutate(*args, **kwargs):
         verdict = real(*args, **kwargs)
-        m._objective.expression.left.left.value[...] = 1
+        coefficient.value[...] = 1
         return verdict
 
     monkeypatch.setattr(feasibility, "verify_point", mutate)
-    assert attempt(m) is None
+    try:
+        assert attempt(m) is None
+    finally:
+        coefficient.value[...] = old
 
 
 def test_deadline_spent_in_native_validation_refuses(monkeypatch):
@@ -372,3 +380,140 @@ def test_untrusted_price_refuses_invalid_proposals(monkeypatch, price):
     m, _, _ = small()
     monkeypatch.setattr(rc, "_PRICE", price)
     assert attempt(m) is None
+
+
+@pytest.mark.parametrize("edit", ["duplicate_name", "rename", "index", "unattached_gdp"])
+def test_native_time_metadata_mutation_is_refused(monkeypatch, edit):
+    from discopt.validation import feasibility
+
+    m, xs, zs = small()
+    real = feasibility.verify_point
+
+    def mutate(*args, **kwargs):
+        verdict = real(*args, **kwargs)
+        if edit == "duplicate_name":
+            xs[0].name = zs[0][0].name
+        elif edit == "rename":
+            xs[0].name = "new_name"
+        elif edit == "index":
+            xs[0]._index = 1
+        else:
+            m.disjunction([[xs[0] >= 6]])
+        return verdict
+
+    monkeypatch.setattr(feasibility, "verify_point", mutate)
+    assert attempt(m) is None
+
+
+def test_native_gate_refreshes_existing_objective_cache(monkeypatch):
+    from discopt._repr_cache import readonly_model_repr
+    from discopt.validation import feasibility
+
+    m, _, _ = small()
+    readonly_model_repr(m)
+    constant = m._objective.expression.left.left
+    monkeypatch.setattr(constant, "value", np.asarray(1.0))
+    native_values = []
+    real = feasibility.verify_point
+
+    def observe(*args, **kwargs):
+        verdict = real(*args, **kwargs)
+        native_values.append(verdict.objective)
+        return verdict
+
+    monkeypatch.setattr(feasibility, "verify_point", observe)
+    result = m.solve(time_limit=30)
+    assert result.algorithm_route == "reciprocal-resource-source-certificate"
+    assert native_values == [float(Fraction(6001, 3))]
+    assert Fraction(result.bound) <= Fraction(6001, 3) <= Fraction(result.objective)
+
+
+def test_native_gate_refreshes_existing_row_cache(monkeypatch):
+    from discopt._repr_cache import readonly_model_repr
+    from discopt.modeling.core import BinaryOp, Constant
+    from discopt.validation import feasibility
+
+    m, _, zs = small()
+    # Exact affine identity; finite native evaluation must still judge the
+    # current floating row, whose cancellation changes after the in-place edit.
+    a = zs[0][0]
+    coefficient = Constant(0.0)
+    term = BinaryOp("*", coefficient, a)
+    m.subject_to(((term + a) - term) - a == 0)
+    readonly_model_repr(m)
+    monkeypatch.setattr(coefficient, "value", np.asarray(float(2**53)))
+    native_verdicts = []
+    real = feasibility.verify_point
+
+    def observe(*args, **kwargs):
+        verdict = real(*args, **kwargs)
+        native_verdicts.append(verdict)
+        return verdict
+
+    monkeypatch.setattr(feasibility, "verify_point", observe)
+    assert attempt(m) is None
+    assert native_verdicts and not native_verdicts[0].ok
+    assert "row" in native_verdicts[0].reason
+
+
+def test_attached_debugger_receives_stop_request(monkeypatch):
+    from discopt import debug
+    from discopt.debug.engine import Control
+
+    class Frontend:
+        def __init__(self):
+            self.events = []
+
+        def interact(self, context, session):
+            self.events.append(str(context.checkpoint))
+            return Control.QUIT
+
+    monkeypatch.setenv("DISCOPT_CONVEX_MINLP_ROUTE", "0")
+    m, _, _ = small()
+    frontend = Frontend()
+    session = debug.DebugSession(frontend)
+    with debug.attach(session):
+        result = m.solve(time_limit=10, threads=1, max_nodes=1)
+    assert result.termination == "interrupted"
+    assert frontend.events and session.stop_requested
+    assert result.algorithm_route != "reciprocal-resource-source-certificate"
+
+
+def test_actual_native_timing_credits_survive_owner():
+    from discopt import _timing
+
+    m, _, _ = small()
+    before = _timing.snapshot()
+    result = m.solve(time_limit=30)
+    spent = _timing.since(before)
+    assert spent["rust"] > 0
+    assert result.rust_time == spent["rust"] + spent["pounce"]
+    assert result.python_time + result.rust_time == result.wall_time
+    assert result.pounce_time <= result.rust_time
+
+
+def test_refusal_does_not_leave_a_prior_source_native_memo(monkeypatch):
+    from discopt._repr_cache import readonly_model_repr
+    from discopt.validation import feasibility
+
+    m, _, _ = small()
+    real = feasibility.verify_point
+    coefficient = m._objective.expression.left.left
+    old = coefficient.value.copy()
+
+    def mutate(*args, **kwargs):
+        verdict = real(*args, **kwargs)
+        coefficient.value[...] = 1
+        return verdict
+
+    monkeypatch.setattr(feasibility, "verify_point", mutate)
+    try:
+        assert attempt(m) is None
+        assert "_readonly_repr_cache" not in m.__dict__
+        fresh = readonly_model_repr(m)
+        assert fresh.evaluate_objective(np.array([3.0, 1.0, 0.0, 6.0, 0.0, 1.0])) == float(
+            Fraction(6001, 3)
+        )
+    finally:
+        coefficient.value[...] = old
+        m.__dict__.pop("_readonly_repr_cache", None)
