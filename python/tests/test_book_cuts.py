@@ -251,3 +251,15 @@ def test_native_rejects_bad_rows_and_callback_errors():
 
     with pytest.raises(RuntimeError, match="proof callback failed"):
         _rust.solve_spatial_tree_py(**spec, max_nodes=1, book_cut_callback=fail)
+
+
+def test_root_resolve_preserves_original_work_accounting():
+    spec = native_spec()
+    off = _rust.solve_spatial_tree_py(**spec, max_nodes=1)
+    # Valid redundant original upper bound, so the warm solve needs zero pivots.
+    on = _rust.solve_spatial_tree_py(
+        **spec, max_nodes=1, book_cut_callback=lambda x: [([0], [1.0], 10.0)]
+    )
+    assert off["n_node_pivots"] > 0
+    assert on["n_lp_solves"] == off["n_lp_solves"] + 1
+    assert on["n_node_pivots"] == off["n_node_pivots"]

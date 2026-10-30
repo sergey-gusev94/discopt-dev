@@ -115,3 +115,11 @@ prospective structural cohort and two independent whole-source reviews in
 the release evidence packet. An all-full-set conservative cohort is needed
 because default presolve can alter original carriers and static bounded scans
 are not exhaustive. All solver PRs remain unmerged; OFF remains the default.
+
+The inherited ordinary convex-cut loop has a diagnostic work-accounting issue:
+its successful rounds can count the replacement's pivots twice and omit the
+prior final solve's pivots (and similarly OBBT work when enabled). This feature
+does not change that baseline path. The new book re-solve accounts its own old
+and replacement work separately, with a distinct regression. Total inherited
+pivot counters must not be used as an exact cost measurement; the issue does
+not alter solves, certified bounds, branch decisions or node counts.

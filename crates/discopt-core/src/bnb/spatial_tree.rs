@@ -538,12 +538,11 @@ pub struct NodeObservation<'a> {
     pub result: &'a crate::bnb::spatial_kernel::SpatialNodeResult,
 }
 
-/// Called after every node LP with that node's [`NodeObservation`]. It observes
-/// only: nothing it does reaches the search.
 /// JC03: certified rows on the spec root box; called once after ordinary root cuts.
 pub type RootBookSeparator<'a> = dyn FnMut(&[f64]) -> Vec<FixedRow> + 'a;
 
-/// Read-only native node observation callback.
+/// Called after every node LP with that node's [`NodeObservation`]. It observes
+/// only: nothing it does reaches the search.
 pub type NodeObserver<'a> = dyn FnMut(&NodeObservation<'_>) + 'a;
 
 /// A caller-supplied primal heuristic for [`solve_spatial_tree_with_hook`] (#1522).
@@ -1046,11 +1045,11 @@ pub fn solve_spatial_tree_observed(
         // JC03: one bounded root pass after the existing convex quadratic cuts.
         // Rows hold on the spec root box, hence every descendant. Never export
         // them to another solve or the caller's global fallback box.
-        if node_count == 1
-            && node.status == LpStatus::Optimal
-            && !node_opts.deadline.is_some_and(|d| Instant::now() >= d)
-        {
-            if let Some(separate) = book_separator.as_mut() {
+        if let Some(separate) = book_separator.as_mut() {
+            if node_count == 1
+                && node.status == LpStatus::Optimal
+                && !node_opts.deadline.is_some_and(|d| Instant::now() >= d)
+            {
                 let new = separate(&node.x);
                 if !new.is_empty() {
                     use crate::lp::basis::BASIC;
@@ -1070,9 +1069,11 @@ pub fn solve_spatial_tree_observed(
                         Some(&warm),
                         &cuts,
                     );
-                    n_lp_solves += next.n_lp_solves;
-                    n_node_pivots += next.n_pivots;
                     if matches!(next.status, LpStatus::Optimal | LpStatus::Infeasible) {
+                        // The common tail accounts the replacement. Preserve the
+                        // old final solve's work here, including its OBBT probes.
+                        n_lp_solves += node.n_lp_solves;
+                        n_node_pivots += node.n_pivots;
                         let best = node.bound.max(next.bound);
                         let tightened = std::mem::take(&mut node.tightened);
                         let (ws, wm) = (node.warm_started, node.warm_shape_mismatch);
@@ -1084,6 +1085,9 @@ pub fn solve_spatial_tree_observed(
                         node_cuts = Rc::new(cuts);
                         n_cut_rounds += 1;
                         n_cuts_added += k;
+                    } else {
+                        n_lp_solves += next.n_lp_solves;
+                        n_node_pivots += next.n_pivots;
                     }
                     // An undecided re-solve publishes no new row or bound.
                 }
