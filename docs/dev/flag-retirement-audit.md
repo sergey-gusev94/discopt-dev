@@ -176,7 +176,7 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 52 -->
+<!-- live-solver-math-gates: 53 -->
 
 _53 -> 52 (2026-10-26): `DISCOPT_ENTROPY_ATOM` graduated to default ON with the #1979-#1982 bundle (performance-plan §92); main had reached 53 with `DISCOPT_NODE_RETRY_PAST_DEADLINE` (#1989). The bundle's other three flags (`DISCOPT_FBBT_SIGN_DOMAIN`, `DISCOPT_POLE_ENVELOPE`, `DISCOPT_POLY_ROOT_BOUND`) were introduced and graduated in the same PR, so they never counted here._
 
@@ -549,3 +549,5 @@ Two things are worth carrying forward:
    the caller "falls back to JAX"; it falls through to the tape. A docstring that
    describes a mechanism the tree does not ship is worse than a missing one — this
    audit's own `HEUR_ENTRY_SHARE` row was wrong *because* it trusted that docstring.
+
+| `DISCOPT_ONEHOT_TRANSPORT_FLOOR` | Source-bound integer one-of line-distance floor in the native fixed-row owner; complete objective and capacities checked, no transport rewrite | Local native delivery and numerical root-bound improvement; no completed-solve measurement | **Panel owed, ROOT owned.** Default OFF; no merge/default promotion authorized. See [pilot contract](onehot-transport-floor.md). |

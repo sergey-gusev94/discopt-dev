@@ -440,7 +440,7 @@ def build_spatial_kernel_spec(
     if c.shape[0] != ncol:
         return None
 
-    return dict(
+    spec = dict(
         n_cols=ncol,
         n_orig=n_orig,
         c=c,
@@ -473,6 +473,15 @@ def build_spatial_kernel_spec(
         meta_obj_sense_sign=float(getattr(rel, "obj_sense_sign", 1.0)),
         meta_obj_offset=float(getattr(rel, "obj_offset", 0.0)),
     )
+    # Integer-valid objective floor: OFF reads only this switch. Recognition,
+    # exact carrier authentication and allocations all belong behind ON.
+    from discopt.solver_tuning import _env_flag
+
+    if _env_flag("DISCOPT_ONEHOT_TRANSPORT_FLOOR", default=False):
+        from discopt._relax.onehot_floor import add_floor
+
+        spec = add_floor(model, spec, deadline)
+    return spec
 
 
 def solve_with_native_kernel(model, bounds: Optional[tuple] = None, **config):
