@@ -54,7 +54,9 @@ Focused tests cover permutation/renaming, capacity changes, source and native
 objective mutations, domains, ownership, unsupported terms, missing coverage,
 exact rounding and unchanged nonmatches. Qualification receipts and the report
 fragment live in the assigned external IM02 pilot packet. Its prospective
-103-name affected envelope comes from the prior fully discrete affine-row header
-screen; the full 1609-instance comparison must still retain side effects. The
+103-name expected set comes from the prior fully discrete affine-row header
+screen; admission sees the transformed current model, so the raw-header set is not a
+proved cover of all possible activations. The full 1609-instance comparison
+must retain unexpected activations and side effects. The
 old second-crossdock work refusal and color-source cost evidence remain valid
 history and confer no admission here.
