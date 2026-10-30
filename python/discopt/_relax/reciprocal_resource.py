@@ -38,6 +38,13 @@ class _Refuse(Exception):
     pass
 
 
+class _SourceChanged(ValueError):
+    """Abort this solve rather than solving a temporary source on fallback."""
+
+    def __init__(self, message="Model source changed during native certificate validation"):
+        super().__init__(message)
+
+
 def _stamp_timing(result, before, started):
     """Use the solver's existing FFI buckets, including the final owner work."""
     from discopt import _timing
@@ -91,11 +98,14 @@ class _Budget:
         self.deadline = deadline
         self.work = 0
 
-    def charge(self, n=1):
+    def expired(self):
         from discopt._relax.deadline import deadline_exceeded
 
+        return time.perf_counter() >= self.deadline or deadline_exceeded()
+
+    def charge(self, n=1):
         self.work += n
-        if self.work > _MAX_WORK or time.perf_counter() >= self.deadline or deadline_exceeded():
+        if self.work > _MAX_WORK or self.expired():
             raise _Refuse
 
     def number(self, value):
@@ -225,6 +235,37 @@ def _endpoint(value, upper):
     return f
 
 
+def _source_state(model, columns, budget):
+    """Bounded identity of the floating program, before and after native work.
+
+    Exact normal forms alone erase changes to cancellation/evaluation order.
+    This call-local state is for invalidation, never model admission or reuse.
+    """
+    roots = [model._objective.expression, *(row.body for row in model._constraints)]
+    stack = [(node, 0) for node in roots]
+    state = []
+    while stack:
+        budget.charge()
+        node, depth = stack.pop()
+        if depth > _MAX_DEPTH:
+            raise _Refuse
+        if type(node) is Variable and id(node) in columns:
+            token = (id(node), "variable")
+        elif type(node) is Constant:
+            budget.number(node.value)
+            token = (id(node), "constant", float(node.value).hex())
+        elif type(node) is UnaryOp and node.op == "neg":
+            token = (id(node), node.op)
+            stack.append((node.operand, depth + 1))
+        elif type(node) is BinaryOp and node.op in ("+", "-", "*", "/"):
+            token = (id(node), node.op)
+            stack.extend(((node.right, depth + 1), (node.left, depth + 1)))
+        else:
+            raise _Refuse
+        state.append(token)
+    return state
+
+
 def try_solve(model, *, started, deadline, gap_tolerance, abs_gap_tolerance):
     """Return a complete checked result or None; refusal publishes nothing."""
     from discopt import _timing
@@ -238,6 +279,9 @@ def try_solve(model, *, started, deadline, gap_tolerance, abs_gap_tolerance):
         _stamp_timing(result, before, started)
         budget.charge()
         return result
+    except _SourceChanged:
+        model._last_solve_result = None
+        raise
     except (_Refuse, ArithmeticError, ValueError, TypeError, RecursionError, ImportError):
         return None
 
@@ -389,6 +433,51 @@ def _solve(model, budget, started, gap_tolerance, abs_gap_tolerance):
     from discopt._tape_nlp_evaluator import TapeNLPEvaluator
     from discopt.validation.feasibility import verify_point
 
+    native_state = _source_state(model, columns, budget)
+
+    def authenticate_source():
+        # Always run at native exit, including rejection or an exception. A
+        # changed source must not reach fallback: the owner restores its entry
+        # objective/rows after fallback, which could invalidate that answer.
+        budget.charge()
+        if len(model._variables) != n or len(model._constraints) != len(constraints):
+            raise _SourceChanged()
+        if (
+            _unsupported(model)
+            or tuple(map(id, model._variables)) != tuple(map(id, variables))
+            or tuple(v.name for v in model._variables) != names
+            or tuple(map(id, model._constraints)) != tuple(map(id, constraints))
+            or model._objective.expression is not objective_node
+            or _source_state(model, columns, budget) != native_state
+        ):
+            raise _SourceChanged()
+        current_costs = {}
+        _objective(objective_node, columns, budget, current_costs)
+        if current_costs != costs:
+            raise _SourceChanged()
+        for i, v in enumerate(variables):
+            budget.charge()
+            expected_type = VarType.CONTINUOUS if i in lengths else None
+            if (
+                (expected_type is not None and v.var_type is not expected_type)
+                or (i in selectors and v.var_type not in (VarType.INTEGER, VarType.BINARY))
+                or v.shape != ()
+                or v.size != 1
+                or getattr(v, "_is_placeholder", False)
+                or v.model is not model
+                or v._index != i
+                or (budget.number(v.lb), budget.number(v.ub)) != boxes[i]
+            ):
+                raise _SourceChanged()
+        for row, old in zip(constraints, rows):
+            a, c = _affine(row.body, columns, budget)
+            if row.rhs != 0 or (a, -c, row.sense) != old:
+                raise _SourceChanged()
+        # Only after bounded checks establish the same accepted source may the
+        # general validator traverse it. No larger substituted DAG is admitted.
+        model.validate()
+        budget.charge()
+
     flat = np.array([float(x) for x in point])
     budget.charge(n)
     # The ordinary arena memo keys expressions by identity and assumes they are
@@ -418,50 +507,31 @@ def _solve(model, budget, started, gap_tolerance, abs_gap_tolerance):
         # An edit during native validation must not leave its prior-source memo
         # available to the ordinary fallback after this certificate refuses.
         model.__dict__.pop("_readonly_repr_cache", None)
+        try:
+            authenticate_source()
+        except _SourceChanged:
+            raise
+        except (
+            _Refuse,
+            ArithmeticError,
+            ValueError,
+            TypeError,
+            RecursionError,
+            ImportError,
+        ) as exc:
+            if budget.expired():
+                # Model.solve returns time_limit without entering fallback.
+                raise _Refuse from None
+            raise _SourceChanged(
+                "Model source could not be reauthenticated after native certificate validation"
+            ) from exc
     budget.charge()
     if not verdict.ok:
         raise _Refuse
     if verdict.objective is None or abs(verdict.objective) >= 1e19:
         raise _Refuse
-    # Native validation may release the GIL. Refuse a source changed while it
-    # ran, including in-place coefficient/domain edits that identity caches miss.
-    if len(model._variables) != n or len(model._constraints) != len(constraints):
+    if debug.is_attached():
         raise _Refuse
-    if (
-        _unsupported(model)
-        or tuple(map(id, model._variables)) != tuple(map(id, variables))
-        or tuple(v.name for v in model._variables) != names
-        or tuple(map(id, model._constraints)) != tuple(map(id, constraints))
-        or model._objective.expression is not objective_node
-        or debug.is_attached()
-    ):
-        raise _Refuse
-    current_costs = {}
-    _objective(objective_node, columns, budget, current_costs)
-    if current_costs != costs:
-        raise _Refuse
-    for i, v in enumerate(variables):
-        budget.charge()
-        expected_type = VarType.CONTINUOUS if i in lengths else None
-        if (
-            (expected_type is not None and v.var_type is not expected_type)
-            or (i in selectors and v.var_type not in (VarType.INTEGER, VarType.BINARY))
-            or v.shape != ()
-            or v.size != 1
-            or getattr(v, "_is_placeholder", False)
-            or v.model is not model
-            or v._index != i
-            or (budget.number(v.lb), budget.number(v.ub)) != boxes[i]
-        ):
-            raise _Refuse
-    for row, old in zip(constraints, rows):
-        a, c = _affine(row.body, columns, budget)
-        if row.rhs != 0 or (a, -c, row.sense) != old:
-            raise _Refuse
-    # Recheck the general model invariants only after bounded reauthentication
-    # has established that native work did not install a larger/different DAG.
-    model.validate()
-    budget.charge()
     from discopt._evaluator_cache import solution_state_fingerprint
 
     result = SolveResult(

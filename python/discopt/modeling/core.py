@@ -6151,8 +6151,8 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
             _SOLVE_OWNED_MODELS.reset(token)
 
 
-_RECIPROCAL_SOURCE_START: _contextvars.ContextVar[Optional[float]] = _contextvars.ContextVar(
-    "discopt_reciprocal_source_start", default=None
+_RECIPROCAL_SOURCE_CONTEXT: _contextvars.ContextVar[Optional[dict]] = _contextvars.ContextVar(
+    "discopt_reciprocal_source_context", default=None
 )
 
 
@@ -6169,12 +6169,14 @@ def _solve_leaves_model_unchanged(fn):
     def wrapper(model, *args, **kwargs):
         token = None
         timing_before = None
+        source_context = None
         if (
             fn.__name__ == "solve"
             and _os.environ.get("DISCOPT_RECIPROCAL_RESOURCE_CERTIFICATE") == "1"
         ):
             # Start before the existing owner copies the caller's model.
-            token = _RECIPROCAL_SOURCE_START.set(_time.perf_counter())
+            source_context = {"started": _time.perf_counter(), "attempted": False}
+            token = _RECIPROCAL_SOURCE_CONTEXT.set(source_context)
             from discopt import _timing
 
             timing_before = _timing.snapshot()
@@ -6187,20 +6189,20 @@ def _solve_leaves_model_unchanged(fn):
                 setattr(result, "_problem_fingerprint", solution_state_fingerprint(model))
             if owner:
                 _attach_block_duals(model, result)
-            if (timing_before is not None
-                and getattr(result, "algorithm_route", None)
-                == "reciprocal-resource-source-certificate"):
+            if source_context is not None and source_context["attempted"]:
                 from discopt._relax.deadline import deadline_exceeded
                 from discopt._relax.reciprocal_resource import _stamp_timing
                 from discopt.solver import _role1_remaining
 
-                # Include owner snapshot/restoration and final fingerprint work.
-                started = _RECIPROCAL_SOURCE_START.get()
+                # Include attempted/refused work, fallback and final owner work.
+                started = source_context["started"]
                 grant = float(kwargs.get("time_limit", args[0] if args else 3600))
                 elapsed = _time.perf_counter() - started
                 inherited_left = _role1_remaining()
-                if (elapsed >= grant or deadline_exceeded()
-                    or (inherited_left is not None and inherited_left <= 0)):
+                if (
+                    elapsed >= grant or deadline_exceeded()
+                    or (inherited_left is not None and inherited_left <= 0)
+                ):
                     result = SolveResult(
                         status="time_limit", wall_time=elapsed,
                         python_time=elapsed, termination="time_limit",
@@ -6210,7 +6212,7 @@ def _solve_leaves_model_unchanged(fn):
             return result
         finally:
             if token is not None:
-                _RECIPROCAL_SOURCE_START.reset(token)
+                _RECIPROCAL_SOURCE_CONTEXT.reset(token)
 
     return wrapper
 
@@ -9953,9 +9955,9 @@ class Model:
         # Entry clock: the #844 fallback below caps its budget at what is left of
         # ``time_limit`` measured from HERE, not from the primary's start.
         _t_solve0 = _time.perf_counter()
-        _rc_entry = _RECIPROCAL_SOURCE_START.get()
-        if _rc_entry is not None:
-            _t_solve0 = _rc_entry
+        _rc_context = _RECIPROCAL_SOURCE_CONTEXT.get()
+        if _rc_context is not None:
+            _t_solve0 = _rc_context["started"]
         # #1873: refuse the retired McCormick-"nlp" route's options before any
         # route (native kernel, convex kernel, HiGHS, ...) can take the model and
         # silently ignore them.
@@ -10609,31 +10611,38 @@ class Model:
             and tuning is None and debug is None and not llm
             and not sensitivity and not validate and nlp_bb is None
         ):
+            from discopt._relax.deadline import deadline_exceeded
             from discopt._relax.reciprocal_resource import try_solve
+            from discopt.solver import _role1_remaining
 
+            if _rc_context is not None:
+                _rc_context["attempted"] = True
             _rc_result = try_solve(
                 self, started=_t_solve0, deadline=_t_solve0 + float(time_limit),
                 gap_tolerance=gap_tolerance, abs_gap_tolerance=abs_gap_tolerance,
             )
+            _rc_left = _role1_remaining()
+            if (
+                _time.perf_counter() >= _t_solve0 + float(time_limit)
+                or deadline_exceeded()
+                or (_rc_left is not None and _rc_left <= 0)
+            ):
+                self._last_solve_result = None
+                return SolveResult(
+                    status="time_limit", termination="time_limit",
+                    algorithm_route="reciprocal-resource-source-certificate",
+                )
             if _rc_result is None:
-                # Native work may release the GIL. A source made invalid during
-                # the attempt must not enter ordinary solving without validation.
+                # Native source changes abort in try_solve, including its error
+                # exits. Ordinary unsupported/nonattaining refusals may fall back.
                 self.validate()
             if _rc_result is not None:
-                from discopt._relax.deadline import deadline_exceeded
-                from discopt.solver import _role1_remaining
-
                 self._withhold_default_box_certificate(_rc_result)
                 self._withhold_user_big_m_certificate(_rc_result, _ubm_snapshot)
                 self._withhold_conservative_ro_certificate(_rc_result)
-                _rc_left = _role1_remaining()
-                if (
-                    _time.perf_counter() < _t_solve0 + float(time_limit)
-                    and not deadline_exceeded()
-                    and (_rc_left is None or _rc_left > 0)
-                ):
-                    self._last_solve_result = _rc_result
-                    return _rc_result
+                # The final owner checks the same deadline after restoration.
+                self._last_solve_result = _rc_result
+                return _rc_result
 
         _ck_elapsed = 0.0
         # #1422: the native-tree share of ``_ck_elapsed``, so the attempt can be
