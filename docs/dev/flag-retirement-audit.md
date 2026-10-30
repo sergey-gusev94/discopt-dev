@@ -176,7 +176,7 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 49 -->
+<!-- live-solver-math-gates: 50 -->
 
 _48 -> 49 (2026-11-01, #1917): `DISCOPT_OBBT_NS_STRICT` added default-OFF; §5 corpus panel run, kept OFF as a documented opt-out (row below)._
 
@@ -606,3 +606,9 @@ Two things are worth carrying forward:
    the caller "falls back to JAX"; it falls through to the tape. A docstring that
    describes a mechanism the tree does not ship is worse than a missing one — this
    audit's own `HEUR_ENTRY_SHARE` row was wrong *because* it trusted that docstring.
+
+## JC01 bounded source-certificate pilot (2026-10-30)
+
+| Flag | Mechanism | Evidence and disposition |
+| --- | --- | --- |
+| `DISCOPT_RECIPROCAL_RESOURCE_CERTIFICATE` | Exact original-source reciprocal one-hot/resource weak duality, with a complete independently checked attaining point. Only the exact value `1` enables it. | Default OFF under the separate JC01 implementation release. The prospective comparison cohort is stockcycle, fixed by its closed structure before new outcomes. Local ordinary-route, soundness and deterministic OFF qualification precede two whole-source reviews; ROOT owns the full1609 comparison and performance decision. No local timing establishes speed or justifies changing the default. |
