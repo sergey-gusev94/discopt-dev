@@ -39,7 +39,12 @@ class _Budget:
 
     def scalar(self, v):
         a = np.asarray(v)
-        if a.shape != () or a.dtype.kind not in "fiu" or not math.isfinite(float(a)):
+        if (
+            a.shape != ()
+            or a.dtype.kind not in "fiu"
+            or (a.dtype.kind == "f" and a.dtype.itemsize > 8)
+            or not math.isfinite(float(a))
+        ):
             raise _Refuse("scalar")
         return self.check(F(int(a)) if a.dtype.kind in "iu" else F(float(a)))
 
@@ -320,6 +325,14 @@ def add_floor(model, spec, deadline=None):
     """
     budget = _Budget(deadline)
     try:
+        # Bound extra copies of an already large ordinary relaxation before
+        # source traversal or publication-array allocation.
+        if (
+            spec["n_cols"] > 16384
+            or len(spec["fixed_rhs"]) >= 32768
+            or len(spec["fixed_cols"]) + spec["n_cols"] > 262144
+        ):
+            raise _Refuse("native publication allocation cap")
         obj, rows, groups = _source(model, budget)
         base, floor = _floor(obj, rows, groups, budget)
         _native_objective(spec, obj, budget)

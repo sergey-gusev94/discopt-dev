@@ -40,7 +40,10 @@ or a Git commit in place of its stored coefficients.
 
 Caps: 512 scalar variables, 256 affine rows, 2..16 labels per group, 10000
 collected polynomial terms per expression, stack length 20000 and 200000 work
-checks per recognition call. Collected rationals and exported bounds are capped
+checks per recognition call. Publication is capped at 16384 native columns,
+32768 rows after append, and 262144 fixed-row nonzeros including a conservative
+allowance for the added objective row. Floating scalars wider than binary64
+refuse before conversion. Collected rationals and exported bounds are capped
 at 256 numerator/denominator bits; bounded table-difference arithmetic can have
 larger temporary fractions. One absolute deadline is the earlier of the caller's
 remaining deadline and a 0.5-second recognition limit. Refusal publishes nothing.

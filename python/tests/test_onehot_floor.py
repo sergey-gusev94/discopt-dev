@@ -8,7 +8,7 @@ from fractions import Fraction as F
 import discopt.modeling as dm
 import numpy as np
 import pytest
-from discopt._relax.onehot_floor import _Budget, _Refuse, add_floor
+from discopt._relax.onehot_floor import _Budget, _floor, _Refuse, _source, add_floor
 from discopt._relax.spatial_producer import build_spatial_kernel_spec
 
 FLAG = "DISCOPT_ONEHOT_TRANSPORT_FLOOR"
@@ -122,7 +122,17 @@ def test_exact_aggregate_and_downward_rounding(monkeypatch):
     # Individually representable binary64 terms can sum to a nonrepresentable
     # objective coefficient. The actual native aggregation must match exactly.
     m = model()
-    m.minimize(m._objective.expression + (2**53) * m._variables[0] * m._variables[3])
+    x = m._variables
+    m.minimize(
+        sum(
+            (2**53) * x[3 * g + i] * x[3 * h + j] + (1 + abs(i - j)) * x[3 * g + i] * x[3 * h + j]
+            for g, h in [(0, 1), (0, 2), (1, 2)]
+            for i in range(3)
+            for j in range(3)
+        )
+    )
+    source = _source(m, _Budget(None))
+    assert _floor(*source, _Budget(None))[0] == 3 * F(2**53 + 1)
     s = spec(m, monkeypatch)
     assert add_floor(m, s) is s
     # Every table cell is exactly stored; the sum of the three minima is
@@ -162,3 +172,35 @@ def test_off_and_enabled_nonmatch_preserve_actual_specs(monkeypatch):
     on = build_spatial_kernel_spec(m)
     assert off.keys() == on.keys()
     assert all(np.array_equal(off[k], on[k]) for k in off)
+
+
+def test_extended_precision_stored_constants_are_refused(monkeypatch):
+    if np.dtype(np.longdouble).itemsize <= 8:
+        pytest.skip("platform longdouble has no wider precision")
+    from discopt.modeling import core
+
+    m = model(capacity=False)
+    s = spec(m, monkeypatch)
+    stack = [m._objective.expression]
+    while stack:
+        node = stack.pop()
+        if type(node) is core.Constant and float(node.value) == 1:
+            node.value = np.asarray(np.longdouble("0.9999999999999999999"))
+            break
+        if type(node) is core.BinaryOp:
+            stack.extend((node.left, node.right))
+        elif type(node) is core.SumOverExpression:
+            stack.extend(node.terms)
+    else:
+        pytest.fail("fixture has no unit coefficient")
+    assert add_floor(m, s) is s
+    with pytest.raises(_Refuse):
+        _Budget(None).scalar(np.longdouble("0.9999999999999999999"))
+
+
+def test_large_native_publication_refuses_before_copying(monkeypatch):
+    m = model()
+    s = spec(m, monkeypatch)
+    large = dict(s)
+    large["fixed_cols"] = np.zeros(262144, dtype=np.int64)
+    assert add_floor(m, large) is large
