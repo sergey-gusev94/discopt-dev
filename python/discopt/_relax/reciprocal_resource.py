@@ -414,16 +414,16 @@ def _solve(model, budget, started, gap_tolerance, abs_gap_tolerance):
         raise _Refuse
     if verdict.objective is None or abs(verdict.objective) >= 1e19:
         raise _Refuse
-    model.validate()
-    budget.charge()
     # Native validation may release the GIL. Refuse a source changed while it
     # ran, including in-place coefficient/domain edits that identity caches miss.
+    if len(model._variables) != n or len(model._constraints) != len(constraints):
+        raise _Refuse
     if (
-        tuple(map(id, model._variables)) != tuple(map(id, variables))
+        _unsupported(model)
+        or tuple(map(id, model._variables)) != tuple(map(id, variables))
         or tuple(v.name for v in model._variables) != names
         or tuple(map(id, model._constraints)) != tuple(map(id, constraints))
         or model._objective.expression is not objective_node
-        or _unsupported(model)
         or debug.is_attached()
     ):
         raise _Refuse
@@ -448,6 +448,10 @@ def _solve(model, budget, started, gap_tolerance, abs_gap_tolerance):
         a, c = _affine(row.body, columns, budget)
         if row.rhs != 0 or (a, -c, row.sense) != old:
             raise _Refuse
+    # Recheck the general model invariants only after bounded reauthentication
+    # has established that native work did not install a larger/different DAG.
+    model.validate()
+    budget.charge()
     from discopt._evaluator_cache import solution_state_fingerprint
 
     result = SolveResult(
