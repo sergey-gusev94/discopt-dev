@@ -79,19 +79,26 @@ def _source(spec):
         if math.isfinite(lower) and math.isfinite(u) and -1e19 < lower < u < 1e19:
             bounds[i] = (_f(lower), _f(u))
     integer = spec["integrality"]
-    if all(integer[i] and bounds[i] == (0, 1) for i in bounds):
-        return None  # refuse known binary-tree redundancy before path discovery
+    nonbinary = {i for i in bounds if not integer[i] or bounds[i] != (0, 1)}
+    if not nonbinary:
+        return None  # binary-tree redundancy, before adjacency/path discovery
     adj = {i: sorted(j for j in bounds if tuple(sorted((i, j))) in edges) for i in bounds}
+    nonbinary_neighbors = {i: [j for j in adj[i] if j in nonbinary] for i in adj}
+    can_host = {i for i in adj if i in nonbinary or nonbinary_neighbors[i]}
     paths = []
     for b in adj:
         for d in adj[b]:
+            if b not in can_host and d not in can_host:
+                continue  # no nonbinary role can occur on this middle edge
             for i in adj[b]:
-                for j in adj[d]:
+                right = (
+                    adj[d]
+                    if i in nonbinary or b in nonbinary or d in nonbinary
+                    else nonbinary_neighbors[d]
+                )
+                for j in right:
                     p = (i, b, d, j)
                     if len(set(p)) != 4 or p > p[::-1]:
-                        continue
-                    # Binary tree marginals glue; no useful increment here.
-                    if all(integer[v] and bounds[v] == (0, 1) for v in p):
                         continue
                     paths.append(p)
                     if len(paths) == MAX_PATHS:

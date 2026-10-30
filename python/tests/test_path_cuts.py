@@ -285,12 +285,13 @@ def test_fan_identity_and_rational_scale_export():
         assert pc.make_separator(bad) is None
 
 
-def test_dense_binary_source_refuses_with_linear_type_work():
+@pytest.mark.parametrize("isolated_continuous", [False, True])
+def test_dense_binary_source_refuses_with_linear_type_work(isolated_continuous):
     # Dense binary sources are known redundant. Refusal must happen before
     # enumerating their four-role combinations, independently of wall time.
     n = 32
     pairs = list(product(range(n), repeat=2))
-    pairs = [(i, j) for i, j in pairs if i < j]
+    pairs = [(i, j) for i, j in pairs if i < j and (not isolated_continuous or j < n - 1)]
     spec, _ = fixture()
     nc = 2 * n + len(pairs)
     spec.update(
@@ -320,7 +321,7 @@ def test_dense_binary_source_refuses_with_linear_type_work():
         def __getitem__(self, index):
             self.reads += 1
             assert self.reads <= 2 * n, "binary refusal enumerated paths"
-            return 1
+            return 0 if isolated_continuous and index == n - 1 else 1
 
     types = Types()
     spec["integrality"] = types

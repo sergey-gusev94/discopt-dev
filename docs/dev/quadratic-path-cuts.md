@@ -23,7 +23,10 @@ the uniform reformulation, with no transformed-column approximation. Other
 carriers, affine products, inferred binary squares, fixed/unbounded originals,
 unsupported routes and entirely binary unit-box paths are refused. A source
 whose admitted originals are all binary unit-box variables refuses before path
-discovery, avoiding enumeration of a known redundant family. Source bounds
+discovery. In mixed graphs, middle edges without a possible nonbinary role
+are skipped; if the first three roles are binary, only nonbinary right endpoints
+are visited. This avoids generating the same known redundant family inside a
+mixed or disconnected source. Source bounds
 are the spec root box (possibly presolved), not bounds asserted global in the
 original caller. Rows stay in this tree and its descendants; they never enter
 a fallback solve or another root box. Products do not have free upward slack.
