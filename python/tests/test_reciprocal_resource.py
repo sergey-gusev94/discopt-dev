@@ -1,0 +1,374 @@
+"""Observable source-certificate contracts, including the actual NL reader."""
+
+import copy
+import functools
+import itertools
+import math
+import time
+from fractions import Fraction
+from pathlib import Path
+
+import discopt.modeling as dm
+import numpy as np
+import pytest
+from discopt._relax import reciprocal_resource as rc
+
+
+@pytest.fixture(autouse=True)
+def enabled(monkeypatch):
+    monkeypatch.setenv("DISCOPT_RECIPROCAL_RESOURCE_CERTIFICATE", "1")
+
+
+def small(costs=(6000.0, 12000.0), choices=(3.0, 6.0), budget=9.0, integer=False):
+    m = dm.Model("arbitrary renamed source")
+    xs, zs = [], []
+    for r, c in enumerate(costs):
+        x = m.continuous(f"length{r}", lb=min(choices), ub=max(choices))
+        z = [
+            (m.integer(f"s{r}_{k}", lb=0, ub=1) if integer else m.binary(f"s{r}_{k}"))
+            for k in range(len(choices))
+        ]
+        m.subject_to(sum(z) == 1)
+        m.subject_to(x == sum(d * v for d, v in zip(choices, z)))
+        xs.append(x)
+        zs.append(z)
+    m.subject_to(sum(xs) <= budget)
+    m.minimize(sum(c / x for c, x in zip(costs, xs)))
+    # Python sum introduces a zero Constant: use the supported complete grammar.
+    expr = costs[0] / xs[0]
+    for c, x in zip(costs[1:], xs[1:]):
+        expr = expr + c / x
+    m.minimize(expr)
+    return m, xs, zs
+
+
+def attempt(m, **kwargs):
+    now = time.perf_counter()
+    return rc.try_solve(
+        m, started=now, deadline=now + 30.0, gap_tolerance=1e-4, abs_gap_tolerance=None, **kwargs
+    )
+
+
+def test_actual_loaded_source_ordinary_delivery():
+    m = dm.from_nl(str(Path(__file__).parent / "fixtures/reciprocal_resource.nl"))
+    r = m.solve(time_limit=30, threads=1)
+    assert r.algorithm_route == "reciprocal-resource-source-certificate"
+    assert r.status == "optimal" and r.bound_valid and r.gap_certified
+    exact = Fraction(101287662765296205629, 844424930131968)
+    assert Fraction(r.bound) <= exact <= Fraction(r.objective)
+    assert r.bound != r.objective and r.node_count == 0
+    assert len(r.x) == 480 and r._model is m and m._last_solve_result is r
+    from discopt.validation.feasibility import verify_point
+
+    flat = np.array([r.x[v.name].item() for v in m._variables])
+    assert verify_point(m, flat, with_objective=True).ok
+    assert r.wall_time > 0 and r.python_time == r.wall_time
+    assert r.termination == "gap" and r.bound_source == "root_relaxation"
+
+
+def test_renamed_permuted_and_changed_coefficients():
+    m, xs, zs = small(costs=(6100.0, 12100.0))
+    # Permute rows and expression order, with no fixture/name/position admission.
+    m._constraints.reverse()
+    m.minimize(12100.0 / xs[1] + 6100.0 / xs[0])
+    r = m.solve(time_limit=30)
+    values = [
+        Fraction(c) / Fraction(d) + Fraction(e) / Fraction(f)
+        for d, f in itertools.product((3, 6), repeat=2)
+        if d + f <= 9
+        for c, e in [(6100, 12100)]
+    ]
+    assert Fraction(r.bound) <= min(values) <= Fraction(r.objective)
+    assert r.algorithm_route == "reciprocal-resource-source-certificate"
+
+
+@pytest.mark.parametrize(
+    "cost,choices,budget",
+    [
+        (-60.0, (3.0, 6.0), 3.0),
+        (0.0, (3.0, 6.0), 3.0),
+        (6000.0, (3.0, 3.0, 6.0), 3.0),
+        (8190.0, (3.0, 6.0), 3.0),
+    ],
+)
+def test_signed_zero_duplicate_and_tied_choices(cost, choices, budget):
+    m, _, _ = small((cost,), choices, budget)
+    r = attempt(m)
+    assert r is not None and r.gap_certified
+    expected = min(Fraction(cost) / Fraction(d) for d in choices if d <= budget)
+    assert Fraction(r.bound) <= expected <= Fraction(r.objective)
+
+
+def test_explicit_integer_unit_selectors():
+    m, _, _ = small(integer=True)
+    assert attempt(m) is not None
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "continuous",
+        "fractional_box",
+        "bad_length_box",
+        "missing_link",
+        "missing_onehot",
+        "wrong_onehot",
+        "extra_infeasible",
+        "extra_variable",
+        "extra_objective",
+        "max",
+        "offset",
+        "nonlinear_extra",
+    ],
+)
+def test_source_mutations_refuse(mutation):
+    m, xs, zs = small()
+    if mutation == "continuous":
+        zs[0][0].var_type = dm.VarType.CONTINUOUS
+    elif mutation == "fractional_box":
+        zs[0][0].ub = 0.5
+    elif mutation == "bad_length_box":
+        xs[0].lb = 0
+    elif mutation == "missing_link":
+        del m._constraints[1]
+    elif mutation == "missing_onehot":
+        del m._constraints[0]
+    elif mutation == "wrong_onehot":
+        m._constraints[0] = 2 * zs[0][0] + zs[0][1] == 1
+    elif mutation == "extra_infeasible":
+        m.subject_to(xs[1] <= 3)
+    elif mutation == "extra_variable":
+        m.continuous("unowned", lb=0, ub=1)
+    elif mutation == "extra_objective":
+        m.minimize(m._objective.expression + xs[0])
+    elif mutation == "max":
+        m.maximize(m._objective.expression)
+    elif mutation == "offset":
+        m.minimize(m._objective.expression + 1)
+    else:
+        m.subject_to(xs[0] * xs[1] <= 100)
+    assert attempt(m) is None
+
+
+def test_all_supported_extra_rows_checked():
+    m, xs, _ = small()
+    m.subject_to(2 * xs[0] + xs[1] <= 12)
+    assert attempt(m) is not None
+    m.subject_to(xs[1] <= 3)
+    assert attempt(m) is None
+
+
+@pytest.mark.parametrize("budget", [8.0, 10.0, 5.0])
+def test_nonattainment_is_refusal_never_infeasibility(budget):
+    m, _, _ = small(budget=budget)
+    assert attempt(m) is None
+
+
+def test_false_producer_minimum_is_independently_rejected(monkeypatch):
+    m, _, _ = small()
+    monkeypatch.setattr(rc, "min", lambda values: max(values), raising=False)
+    assert attempt(m) is None
+
+
+def test_native_point_rejection_is_refusal(monkeypatch):
+    from discopt.validation import feasibility
+
+    m, _, _ = small()
+    monkeypatch.setattr(
+        feasibility, "verify_point", lambda *a, **kw: feasibility.VerifyResult(False)
+    )
+    assert attempt(m) is None
+
+
+def test_copy_repeat_source_and_point_mutation():
+    m, xs, _ = small()
+    a = m.solve(time_limit=30)
+    a.x[xs[0].name][...] = 100
+    b = m.solve(time_limit=30)
+    assert b.value(xs[0]) == 3 and b.x is not a.x
+    clone = copy.deepcopy(m)
+    assert clone.solve(time_limit=30).objective == b.objective
+    # Direct DAG mutation must not reuse the evaluator or certificate.
+    node = m._objective.expression.left
+    node.left.value[...] = 1
+    changed = attempt(m)
+    assert changed is not None and changed.objective != b.objective
+    assert Fraction(changed.bound) <= Fraction(6001, 3) <= Fraction(changed.objective)
+    node.left.value[...] = 6000
+    assert attempt(m) is not None
+    m.subject_to(xs[1] <= 3)
+    assert attempt(m) is None
+
+
+@pytest.mark.parametrize("kind", ["deadline", "work", "bits", "dimensions", "storage", "depth"])
+def test_resource_refusal(monkeypatch, kind):
+    m, xs, _ = small()
+    if kind == "deadline":
+        now = time.perf_counter()
+        assert (
+            rc.try_solve(m, started=now, deadline=now, gap_tolerance=1e-4, abs_gap_tolerance=None)
+            is None
+        )
+        return
+    if kind == "work":
+        monkeypatch.setattr(rc, "_MAX_WORK", 5)
+    elif kind == "bits":
+        m.minimize(math.ldexp(1.0, -500) / xs[0] + 12000.0 / xs[1])
+    elif kind == "dimensions":
+        monkeypatch.setattr(rc, "_MAX_COLUMNS", 2)
+    elif kind == "storage":
+        # Hits the pre-build n^2 cap without constructing 1000 expressions.
+        m._variables.extend(m._variables * 170)
+    else:
+        expr = m._objective.expression
+        for _ in range(130):
+            expr = -expr
+        m.minimize(expr)
+    assert attempt(m) is None
+
+
+def test_inherited_deadline_refusal():
+    from discopt import solver
+    from discopt._relax.deadline import deadline_scope
+
+    m, _, _ = small()
+    with deadline_scope(0):
+        assert attempt(m) is None
+    token = solver._ROLE1_DEADLINE.set(time.perf_counter() - 1)
+    try:
+        assert attempt(m) is None
+    finally:
+        solver._ROLE1_DEADLINE.reset(token)
+    assert attempt(m) is not None
+
+
+def test_endpoint_direction_and_strict_zero_gap():
+    for q in [
+        Fraction(1, 3),
+        Fraction(-1, 3),
+        Fraction(1, 2**1100),
+        Fraction(-1, 2**1100),
+        Fraction(1) + Fraction(1, 2**54),
+    ]:
+        assert Fraction(rc._endpoint(q, False)) <= q <= Fraction(rc._endpoint(q, True))
+    for q in [Fraction(10**400), Fraction(10**19), Fraction(-(10**19))]:
+        with pytest.raises((rc._Refuse, OverflowError)):
+            rc._endpoint(q, False)
+    m = dm.from_nl(str(Path(__file__).parent / "fixtures/reciprocal_resource.nl"))
+    now = time.perf_counter()
+    assert (
+        rc.try_solve(m, started=now, deadline=now + 30, gap_tolerance=0, abs_gap_tolerance=0)
+        is None
+    )
+
+
+@pytest.mark.parametrize("flag", [None, "0", "true", "01"])
+def test_exact_switch_only(monkeypatch, flag):
+    m, _, _ = small()
+    if flag is None:
+        monkeypatch.delenv("DISCOPT_RECIPROCAL_RESOURCE_CERTIFICATE", raising=False)
+    else:
+        monkeypatch.setenv("DISCOPT_RECIPROCAL_RESOURCE_CERTIFICATE", flag)
+    monkeypatch.setattr(rc, "try_solve", lambda *a, **kw: pytest.fail("OFF discovered source"))
+    # Stop at the ordinary solver seam so this test checks routing, not search.
+    from discopt import solver
+
+    monkeypatch.setattr(solver, "solve_model", lambda *a, **kw: dm.SolveResult(status="time_limit"))
+    assert m.solve(time_limit=0).status == "time_limit"
+
+
+def test_source_changed_during_native_validation_refuses(monkeypatch):
+    from discopt.validation import feasibility
+
+    m, _, _ = small()
+    real = feasibility.verify_point
+
+    def mutate(*args, **kwargs):
+        verdict = real(*args, **kwargs)
+        m._objective.expression.left.left.value[...] = 1
+        return verdict
+
+    monkeypatch.setattr(feasibility, "verify_point", mutate)
+    assert attempt(m) is None
+
+
+def test_deadline_spent_in_native_validation_refuses(monkeypatch):
+    from discopt.validation import feasibility
+
+    m, _, _ = small()
+    real = feasibility.verify_point
+    now = time.perf_counter()
+    clock = [now]
+    monkeypatch.setattr(rc.time, "perf_counter", lambda: clock[0])
+
+    def expire(*args, **kwargs):
+        verdict = real(*args, **kwargs)
+        clock[0] = now + 31
+        return verdict
+
+    monkeypatch.setattr(feasibility, "verify_point", expire)
+    assert (
+        rc.try_solve(m, started=now, deadline=now + 30, gap_tolerance=1e-4, abs_gap_tolerance=None)
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        dict(max_nodes=0),
+        dict(node_callback=lambda *a: None),
+        dict(nlp_bb=True),
+        dict(solver="pounce"),
+    ],
+)
+def test_requested_route_or_callbacks_are_not_bypassed(monkeypatch, option):
+    from discopt import solver
+
+    m, _, _ = small()
+    monkeypatch.setattr(rc, "try_solve", lambda *a, **kw: pytest.fail("route bypass"))
+    monkeypatch.setattr(
+        solver,
+        "solve_model",
+        functools.wraps(solver.solve_model)(lambda *a, **kw: dm.SolveResult(status="time_limit")),
+    )
+    assert m.solve(time_limit=0, **option).status == "time_limit"
+
+
+@pytest.mark.parametrize("phase", ["snapshot", "restoration"])
+def test_owner_work_shares_certificate_deadline(monkeypatch, phase):
+    import contextlib
+
+    from discopt import solver
+    from discopt.modeling import core
+
+    m, _, _ = small()
+    clock = [time.perf_counter()]
+    monkeypatch.setattr(core._time, "perf_counter", lambda: clock[0])
+    original = core._solve_owns_model
+
+    @contextlib.contextmanager
+    def spend(model):
+        with original(model) as owner:
+            if phase == "snapshot":
+                clock[0] += 31
+            yield owner
+        if phase == "restoration":
+            clock[0] += 31
+
+    monkeypatch.setattr(core, "_solve_owns_model", spend)
+    monkeypatch.setattr(
+        solver,
+        "solve_model",
+        functools.wraps(solver.solve_model)(lambda *a, **kw: dm.SolveResult(status="time_limit")),
+    )
+    result = m.solve(time_limit=30)
+    assert result.status == "time_limit" and not result.gap_certified
+    assert m._last_solve_result is None
+
+
+@pytest.mark.parametrize("price", [-1, float("nan"), 1 << 300])
+def test_untrusted_price_refuses_invalid_proposals(monkeypatch, price):
+    m, _, _ = small()
+    monkeypatch.setattr(rc, "_PRICE", price)
+    assert attempt(m) is None

@@ -176,7 +176,7 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 52 -->
+<!-- live-solver-math-gates: 53 -->
 
 _53 -> 52 (2026-10-26): `DISCOPT_ENTROPY_ATOM` graduated to default ON with the #1979-#1982 bundle (performance-plan §92); main had reached 53 with `DISCOPT_NODE_RETRY_PAST_DEADLINE` (#1989). The bundle's other three flags (`DISCOPT_FBBT_SIGN_DOMAIN`, `DISCOPT_POLE_ENVELOPE`, `DISCOPT_POLY_ROOT_BOUND`) were introduced and graduated in the same PR, so they never counted here._
 
@@ -549,3 +549,9 @@ Two things are worth carrying forward:
    the caller "falls back to JAX"; it falls through to the tape. A docstring that
    describes a mechanism the tree does not ship is worse than a missing one — this
    audit's own `HEUR_ENTRY_SHARE` row was wrong *because* it trusted that docstring.
+
+## JC01 bounded source-certificate pilot (2026-10-30)
+
+| Flag | Mechanism | Evidence and disposition |
+| --- | --- | --- |
+| `DISCOPT_RECIPROCAL_RESOURCE_CERTIFICATE` | Exact original-source reciprocal one-hot/resource weak duality, with a complete independently checked attaining point. Only the exact value `1` enables it. | Default OFF under the separate JC01 implementation release. The prospective comparison cohort is stockcycle, fixed by its closed structure before new outcomes. Local ordinary-route, soundness and deterministic OFF qualification precede two whole-source reviews; ROOT owns the full1609 comparison and performance decision. No local timing establishes speed or justifies changing the default. |

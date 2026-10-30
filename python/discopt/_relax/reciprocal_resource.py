@@ -1,0 +1,415 @@
+"""Bounded exact source certificate for disjoint reciprocal one-hot groups.
+
+The price is an untrusted proposal. Only complete dual inequalities AND a
+complete original feasible point attaining the bound authorize a result.
+No source, point or admission state survives the call. Model.solve owns the
+switch, entry clock and option gating; this module is not imported when OFF.
+"""
+
+from __future__ import annotations
+
+import math
+import time
+from fractions import Fraction
+
+import numpy as np
+
+from discopt.modeling.core import (
+    BinaryOp,
+    Constant,
+    ObjectiveSense,
+    SolveResult,
+    UnaryOp,
+    Variable,
+    VarType,
+)
+
+# Fixed private refusal caps, checked before traversal/allocation/arithmetic.
+_MAX_COLUMNS = 2048
+_MAX_ROWS = 2048
+_MAX_WORK = 300_000
+_MAX_DEPTH = 128
+_MAX_BITS = 256
+_PRICE = 455
+
+
+class _Refuse(Exception):
+    pass
+
+
+class _Budget:
+    def __init__(self, deadline):
+        self.deadline = deadline
+        self.work = 0
+
+    def charge(self, n=1):
+        from discopt._relax.deadline import deadline_exceeded
+
+        self.work += n
+        if self.work > _MAX_WORK or time.perf_counter() >= self.deadline or deadline_exceeded():
+            raise _Refuse
+
+    def number(self, value):
+        self.charge()
+        if np.ndim(value) != 0:
+            raise _Refuse
+        value = float(value)
+        if not math.isfinite(value) or abs(value) >= 1e19:
+            raise _Refuse
+        n, d = value.as_integer_ratio()
+        if max(abs(n).bit_length(), d.bit_length()) > _MAX_BITS:
+            raise _Refuse
+        return Fraction(n, d)
+
+    def op(self, a, b, op):
+        self.charge()
+        # Bound unreduced temporaries as well as results, BEFORE Fraction work.
+        an, ad = abs(a.numerator).bit_length(), a.denominator.bit_length()
+        bn, bd = abs(b.numerator).bit_length(), b.denominator.bit_length()
+        if op in ("+", "-"):
+            size = max(an + bd, bn + ad) + 1
+        else:
+            size = max(an + (bd if op == "/" else bn), ad + (bn if op == "/" else bd))
+        if max(size, ad + bd if op in ("+", "-") else 0) > _MAX_BITS:
+            raise _Refuse
+        if op == "+":
+            return a + b
+        if op == "-":
+            return a - b
+        if op == "*":
+            return a * b
+        if not b:
+            raise _Refuse
+        return a / b
+
+
+def _affine(node, columns, budget, depth=0):
+    """Exact scalar affine grammar; every dictionary entry copied is charged."""
+    budget.charge()
+    if depth > _MAX_DEPTH:
+        raise _Refuse
+    if type(node) is Variable:
+        if id(node) not in columns:
+            raise _Refuse
+        return {columns[id(node)]: Fraction(1)}, Fraction(0)
+    if type(node) is Constant:
+        return {}, budget.number(node.value)
+    if type(node) is UnaryOp and node.op == "neg":
+        a, c = _affine(node.operand, columns, budget, depth + 1)
+        budget.charge(len(a))
+        return {i: -v for i, v in a.items()}, -c
+    if type(node) is not BinaryOp or node.op not in ("+", "-", "*", "/"):
+        raise _Refuse
+    a, c = _affine(node.left, columns, budget, depth + 1)
+    b, d = _affine(node.right, columns, budget, depth + 1)
+    if node.op in ("+", "-"):
+        c = budget.op(c, d, node.op)
+        for i, v in b.items():
+            a[i] = budget.op(a.get(i, Fraction(0)), v, node.op)
+            if not a[i]:
+                del a[i]
+        return a, c
+    if node.op == "*":
+        if a and b:
+            raise _Refuse
+        if not a:
+            a, c, d = b, d, c
+        return {i: budget.op(v, d, "*") for i, v in a.items()}, budget.op(c, d, "*")
+    if b or not d:
+        raise _Refuse
+    return {i: budget.op(v, d, "/") for i, v in a.items()}, budget.op(c, d, "/")
+
+
+def _objective(node, columns, budget, costs, depth=0, sign=1):
+    budget.charge()
+    if depth > _MAX_DEPTH:
+        raise _Refuse
+    if type(node) is BinaryOp and node.op in ("+", "-"):
+        _objective(node.left, columns, budget, costs, depth + 1, sign)
+        _objective(node.right, columns, budget, costs, depth + 1, -sign if node.op == "-" else sign)
+    elif type(node) is UnaryOp and node.op == "neg":
+        _objective(node.operand, columns, budget, costs, depth + 1, -sign)
+    elif (
+        type(node) is BinaryOp
+        and node.op == "/"
+        and type(node.left) is Constant
+        and type(node.right) is Variable
+        and id(node.right) in columns
+    ):
+        i = columns[id(node.right)]
+        value = budget.number(node.left.value) * sign
+        costs[i] = budget.op(costs.get(i, Fraction(0)), value, "+")
+    else:
+        # No implicit carrier, linear objective, offset, power or unknown scale.
+        raise _Refuse
+
+
+def _value(node, columns, point, budget, depth=0):
+    """Separate full original expression evaluation, without the affine forms."""
+    budget.charge()
+    if depth > _MAX_DEPTH:
+        raise _Refuse
+    if type(node) is Variable and id(node) in columns:
+        return point[columns[id(node)]]
+    if type(node) is Constant:
+        return budget.number(node.value)
+    if type(node) is UnaryOp and node.op == "neg":
+        return -_value(node.operand, columns, point, budget, depth + 1)
+    if type(node) is BinaryOp and node.op in ("+", "-", "*", "/"):
+        a = _value(node.left, columns, point, budget, depth + 1)
+        b = _value(node.right, columns, point, budget, depth + 1)
+        return budget.op(a, b, node.op)
+    raise _Refuse
+
+
+def _endpoint(value, upper):
+    """Final exact comparison owns direction, including signed underflow."""
+    f = float(value)
+    if not math.isfinite(f) or abs(f) >= 1e19:
+        raise _Refuse
+    if Fraction(f) < value if upper else Fraction(f) > value:
+        f = math.nextafter(f, math.inf if upper else -math.inf)
+    if not math.isfinite(f) or abs(f) >= 1e19:
+        raise _Refuse
+    if Fraction(f) < value if upper else Fraction(f) > value:
+        raise _Refuse
+    return f
+
+
+def try_solve(model, *, started, deadline, gap_tolerance, abs_gap_tolerance):
+    """Return a complete checked result or None; refusal publishes nothing."""
+    from discopt.solver import _role1_deadline
+
+    inherited = _role1_deadline()
+    budget = _Budget(min(deadline, inherited) if inherited is not None else deadline)
+    try:
+        return _solve(model, budget, started, gap_tolerance, abs_gap_tolerance)
+    except (_Refuse, ArithmeticError, ValueError, TypeError, RecursionError, ImportError):
+        return None
+
+
+def _solve(model, budget, started, gap_tolerance, abs_gap_tolerance):
+    from discopt.validation.feasibility import has_declared_logic
+
+    budget.charge()
+    n = len(model._variables)
+    if not 0 < n <= _MAX_COLUMNS or not 0 < len(model._constraints) <= _MAX_ROWS:
+        raise _Refuse
+    # Bound downstream native tape/Jacobian temporary storage before building it.
+    if max(n * n, n * len(model._constraints)) > 1_000_000:
+        raise _Refuse
+    if (
+        model._objective.sense is not ObjectiveSense.MINIMIZE
+        or model._parameters
+        or model._num_builder_constraint_rows()
+        or model._builder_linear_objective is not None
+        or model._builder_quadratic_objective is not None
+        or model._complementarities
+        or model._simplex_lowerings
+        or model._implied_integer_auxes
+        or model._free_by_construction
+        or model._atan2_preconditions
+        or model._piecewise_domains
+        or has_declared_logic(model)
+    ):
+        raise _Refuse
+    columns = {}
+    boxes = []
+    variables = tuple(model._variables)
+    constraints = tuple(model._constraints)
+    objective_node = model._objective.expression
+    for i, v in enumerate(model._variables):
+        budget.charge()
+        if type(v) is not Variable or v.shape != () or v.model is not model:
+            raise _Refuse
+        columns[id(v)] = i
+        boxes.append((budget.number(v.lb), budget.number(v.ub)))
+    if len(columns) != n:
+        raise _Refuse
+    costs = {}
+    _objective(model._objective.expression, columns, budget, costs)
+    if not costs:
+        raise _Refuse
+    lengths = set(costs)
+    selectors = set(range(n)) - lengths
+    for i, v in enumerate(model._variables):
+        budget.charge()
+        lo, hi = boxes[i]
+        if lo > hi:
+            raise _Refuse
+        if i in lengths:
+            if v.var_type is not VarType.CONTINUOUS or lo <= 0:
+                raise _Refuse
+        elif v.var_type not in (VarType.BINARY, VarType.INTEGER) or (lo, hi) != (0, 1):
+            raise _Refuse
+    rows = []
+    for row in model._constraints:
+        budget.charge()
+        if row.sense not in ("==", "<=", ">=") or row.rhs != 0:
+            raise _Refuse
+        a, c = _affine(row.body, columns, budget)
+        rows.append((a, -c, row.sense))
+    links = {}
+    onehots = set()
+    resources = []
+    for a, rhs, sense in rows:
+        budget.charge(len(a))
+        ls = lengths.intersection(a)
+        ss = selectors.intersection(a)
+        if sense == "==" and len(ls) == 1 and ss and rhs == 0:
+            i = next(iter(ls))
+            if i in links or a[i] == 0:
+                raise _Refuse
+            ds = {j: budget.op(-v, a[i], "/") for j, v in a.items() if j != i}
+            if any(d <= 0 for d in ds.values()):
+                raise _Refuse
+            links[i] = ds
+        elif sense == "==" and not ls and ss and all(v == rhs and v != 0 for v in a.values()):
+            onehots.add(frozenset(ss))
+        elif not ss and ls == lengths and sense in ("<=", ">="):
+            direction = 1 if sense == "<=" else -1
+            # The budget is sum of original lengths, in exactly these units.
+            if all(v == direction for v in a.values()):
+                resources.append(rhs * direction)
+    if set(links) != lengths or len(resources) != 1:
+        raise _Refuse
+    owned = set()
+    for ds in links.values():
+        budget.charge(len(ds))
+        if frozenset(ds) not in onehots or owned.intersection(ds):
+            raise _Refuse
+        owned.update(ds)
+    if owned != selectors:
+        raise _Refuse
+    bound = Fraction(0)
+    point = [Fraction(0) for _ in range(n)]
+    duals = []
+    if type(_PRICE) is not int or _PRICE < 0 or _PRICE.bit_length() > _MAX_BITS:
+        raise _Refuse
+    price = Fraction(_PRICE)
+    for i, ds in links.items():
+        candidates = []
+        for j, d in ds.items():
+            q = budget.op(costs[i], d, "/")
+            r = budget.op(q, budget.op(price, d, "*"), "+")
+            candidates.append((r, j, d))
+        h, j, d = min(candidates)
+        point[i], point[j] = d, Fraction(1)
+        duals.append((i, h))
+        bound = budget.op(bound, h, "+")
+    bound = budget.op(bound, budget.op(price, resources[0], "*"), "-")
+    # Recompute every dual inequality, independently of the producer's min.
+    for i, h in duals:
+        for d in links[i].values():
+            r = budget.op(budget.op(costs[i], d, "/"), budget.op(price, d, "*"), "+")
+            budget.charge()
+            if h > r:
+                raise _Refuse
+    # Full ORIGINAL point, including all additional supported affine rows.
+    for i, value in enumerate(point):
+        budget.charge()
+        lo, hi = boxes[i]
+        if not lo <= value <= hi or (i in selectors and value not in (0, 1)):
+            raise _Refuse
+        if Fraction(float(value)) != value:
+            raise _Refuse  # no silently rounded primal coordinates
+    for row in model._constraints:
+        value = _value(row.body, columns, point, budget)
+        if (
+            (row.sense == "==" and value != 0)
+            or (row.sense == "<=" and value > 0)
+            or (row.sense == ">=" and value < 0)
+        ):
+            raise _Refuse
+    objective = _value(model._objective.expression, columns, point, budget)
+    if objective != bound:
+        raise _Refuse
+    lower, upper = _endpoint(bound, False), _endpoint(objective, True)
+    from discopt.solver import _gap_values_converged, _resolve_abs_gap_tolerance
+    from discopt.solvers._gap import reported_gap
+
+    atol = _resolve_abs_gap_tolerance(abs_gap_tolerance)
+    if not _gap_values_converged(upper, lower, gap_tolerance, atol):
+        raise _Refuse
+    # The existing native feasibility gate must also accept the complete point.
+    # Its build and all evaluations are charged to the SAME inherited deadline.
+    from discopt._tape_nlp_evaluator import TapeNLPEvaluator
+    from discopt.validation.feasibility import verify_point
+
+    flat = np.array([float(x) for x in point])
+    budget.charge(n)
+    evaluator = TapeNLPEvaluator(model)
+    budget.charge()
+    verdict = verify_point(model, flat, evaluator=evaluator, with_objective=True)
+    budget.charge()
+    if not verdict.ok:
+        raise _Refuse
+    if verdict.objective is None or abs(verdict.objective) >= 1e19:
+        raise _Refuse
+    # Native validation may release the GIL. Refuse a source changed while it
+    # ran, including in-place coefficient/domain edits that identity caches miss.
+    if (
+        tuple(map(id, model._variables)) != tuple(map(id, variables))
+        or tuple(map(id, model._constraints)) != tuple(map(id, constraints))
+        or model._objective.sense is not ObjectiveSense.MINIMIZE
+        or model._objective.expression is not objective_node
+        or model._num_builder_constraint_rows()
+        or model._parameters
+        or model._builder_linear_objective is not None
+        or model._builder_quadratic_objective is not None
+        or model._complementarities
+        or model._simplex_lowerings
+        or model._implied_integer_auxes
+        or model._free_by_construction
+        or model._atan2_preconditions
+        or model._piecewise_domains
+        or has_declared_logic(model)
+    ):
+        raise _Refuse
+    current_costs = {}
+    _objective(objective_node, columns, budget, current_costs)
+    if current_costs != costs:
+        raise _Refuse
+    for i, v in enumerate(variables):
+        budget.charge()
+        expected_type = VarType.CONTINUOUS if i in lengths else None
+        if (
+            (expected_type is not None and v.var_type is not expected_type)
+            or (i in selectors and v.var_type not in (VarType.INTEGER, VarType.BINARY))
+            or v.shape != ()
+            or v.model is not model
+            or (budget.number(v.lb), budget.number(v.ub)) != boxes[i]
+        ):
+            raise _Refuse
+    for row, old in zip(constraints, rows):
+        a, c = _affine(row.body, columns, budget)
+        if row.rhs != 0 or (a, -c, row.sense) != old:
+            raise _Refuse
+    from discopt._evaluator_cache import solution_state_fingerprint
+
+    result = SolveResult(
+        status="optimal",
+        objective=upper,
+        bound=lower,
+        gap=reported_gap(upper, lower, abs_tol=atol),
+        x={v.name: np.asarray(flat[i]) for i, v in enumerate(model._variables)},
+        wall_time=time.perf_counter() - started,
+        node_count=0,
+        gap_certified=True,
+        bound_valid=True,
+        bound_source="root_relaxation",
+        algorithm_route="reciprocal-resource-source-certificate",
+        termination="gap",
+        solver_stats={
+            "reciprocal_resource/vertices": len(selectors),
+            "reciprocal_resource/work": budget.work,
+            "reciprocal_resource/exact_value": str(objective),
+            "reciprocal_resource/price": _PRICE,
+        },
+    )
+    result._model = model
+    result._problem_fingerprint = solution_state_fingerprint(model)
+    budget.charge()
+    result.wall_time = time.perf_counter() - started
+    result.python_time = result.wall_time
+    return result
