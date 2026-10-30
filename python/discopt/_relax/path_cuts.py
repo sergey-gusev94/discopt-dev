@@ -78,9 +78,11 @@ def _source(spec):
         # The LP's 1e20 infinity sentinel is not a finite source range.
         if math.isfinite(lower) and math.isfinite(u) and -1e19 < lower < u < 1e19:
             bounds[i] = (_f(lower), _f(u))
+    integer = spec["integrality"]
+    if all(integer[i] and bounds[i] == (0, 1) for i in bounds):
+        return None  # refuse known binary-tree redundancy before path discovery
     adj = {i: sorted(j for j in bounds if tuple(sorted((i, j))) in edges) for i in bounds}
     paths = []
-    integer = spec["integrality"]
     for b in adj:
         for d in adj[b]:
             for i in adj[b]:

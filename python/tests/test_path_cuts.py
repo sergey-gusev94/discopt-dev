@@ -283,3 +283,46 @@ def test_fan_identity_and_rational_scale_export():
         else:
             bad["blf_w"][0] = bad["term_out"][0]
         assert pc.make_separator(bad) is None
+
+
+def test_dense_binary_source_refuses_with_linear_type_work():
+    # Dense binary sources are known redundant. Refusal must happen before
+    # enumerating their four-role combinations, independently of wall time.
+    n = 32
+    pairs = list(product(range(n), repeat=2))
+    pairs = [(i, j) for i, j in pairs if i < j]
+    spec, _ = fixture()
+    nc = 2 * n + len(pairs)
+    spec.update(
+        n_orig=n,
+        n_cols=nc,
+        term_kind=[1] * n,
+        term_i=list(range(n)),
+        term_out=list(range(n, 2 * n)),
+        term_p=[2] * n,
+        blf_w=list(range(2 * n, nc)),
+        blf_a_ptr=list(range(len(pairs) + 1)),
+        blf_b_ptr=list(range(len(pairs) + 1)),
+        blf_a_cols=[i for i, j in pairs],
+        blf_b_cols=[j for i, j in pairs],
+        blf_a_coeffs=[1] * len(pairs),
+        blf_b_coeffs=[1] * len(pairs),
+        blf_a_const=[0] * len(pairs),
+        blf_b_const=[0] * len(pairs),
+        global_lo=[0] * nc,
+        global_hi=[1] * nc,
+    )
+
+    class Types:
+        def __init__(self):
+            self.reads = 0
+
+        def __getitem__(self, index):
+            self.reads += 1
+            assert self.reads <= 2 * n, "binary refusal enumerated paths"
+            return 1
+
+    types = Types()
+    spec["integrality"] = types
+    assert pc.make_separator(spec) is None
+    assert types.reads <= 2 * n

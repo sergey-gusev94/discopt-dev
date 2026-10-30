@@ -21,7 +21,9 @@ The native spec supplies bare original power-two carriers and unit, zero-offset
 BLF products of two distinct original columns. These are graph identities from
 the uniform reformulation, with no transformed-column approximation. Other
 carriers, affine products, inferred binary squares, fixed/unbounded originals,
-unsupported routes and entirely binary unit-box paths are refused. Source bounds
+unsupported routes and entirely binary unit-box paths are refused. A source
+whose admitted originals are all binary unit-box variables refuses before path
+discovery, avoiding enumeration of a known redundant family. Source bounds
 are the spec root box (possibly presolved), not bounds asserted global in the
 original caller. Rows stay in this tree and its descendants; they never enter
 a fallback solve or another root box. Products do not have free upward slack.
