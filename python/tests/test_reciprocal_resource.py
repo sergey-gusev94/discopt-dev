@@ -280,7 +280,7 @@ def test_exact_switch_only(monkeypatch, flag):
     assert m.solve(time_limit=0).status == "time_limit"
 
 
-def test_source_changed_during_native_validation_refuses(monkeypatch):
+def test_source_changed_during_native_validation_aborts(monkeypatch):
     from discopt.validation import feasibility
 
     m, _, _ = small()
@@ -295,7 +295,8 @@ def test_source_changed_during_native_validation_refuses(monkeypatch):
 
     monkeypatch.setattr(feasibility, "verify_point", mutate)
     try:
-        assert attempt(m) is None
+        with pytest.raises(ValueError, match="source changed"):
+            attempt(m)
     finally:
         coefficient.value[...] = old
 
@@ -394,7 +395,7 @@ def test_untrusted_price_refuses_invalid_proposals(monkeypatch, price):
         "unattached_gdp",
     ],
 )
-def test_native_time_metadata_mutation_is_refused(monkeypatch, edit):
+def test_native_time_metadata_mutation_aborts(monkeypatch, edit):
     from discopt.validation import feasibility
 
     m, xs, zs = small()
@@ -419,7 +420,8 @@ def test_native_time_metadata_mutation_is_refused(monkeypatch, edit):
         return verdict
 
     monkeypatch.setattr(feasibility, "verify_point", mutate)
-    assert attempt(m) is None
+    with pytest.raises(ValueError, match="source changed"):
+        attempt(m)
 
 
 def test_native_gate_refreshes_existing_objective_cache(monkeypatch):
@@ -525,7 +527,8 @@ def test_refusal_does_not_leave_a_prior_source_native_memo(monkeypatch):
 
     monkeypatch.setattr(feasibility, "verify_point", mutate)
     try:
-        assert attempt(m) is None
+        with pytest.raises(ValueError, match="source changed"):
+            attempt(m)
         assert "_readonly_repr_cache" not in m.__dict__
         fresh = readonly_model_repr(m)
         assert fresh.evaluate_objective(np.array([3.0, 1.0, 0.0, 6.0, 0.0, 1.0])) == float(
@@ -552,7 +555,7 @@ def test_invalid_native_time_source_edit_cannot_enter_fallback(monkeypatch, edit
         return verdict
 
     monkeypatch.setattr(feasibility, "verify_point", mutate)
-    with pytest.raises(ValueError, match="Duplicate variable name|never added"):
+    with pytest.raises(ValueError, match="source changed"):
         m.solve(time_limit=30)
 
 
@@ -571,7 +574,8 @@ def test_bounded_reauthentication_precedes_general_model_validation(monkeypatch)
 
     monkeypatch.setattr(feasibility, "verify_point", mutate)
     monkeypatch.setattr(m, "validate", lambda: pytest.fail("unbounded validation before refusal"))
-    assert attempt(m) is None
+    with pytest.raises(ValueError, match="source could not be reauthenticated"):
+        attempt(m)
 
 
 def test_native_callback_wrappers_release_the_evaluator(monkeypatch):
@@ -602,3 +606,145 @@ def test_uninterpreted_native_builder_is_not_source_admission():
     m._get_builder()
     assert m._builder is not None and m._num_builder_constraint_rows() == 0
     assert attempt(m) is None
+
+
+@pytest.mark.parametrize("source", ["affine_row", "reciprocal_sum"])
+def test_equivalent_native_time_expression_edit_aborts(monkeypatch, source):
+    from discopt.modeling.core import BinaryOp, Constant
+    from discopt.validation import feasibility
+
+    m, xs, zs = small()
+    coefficient = Constant(0.0)
+    if source == "affine_row":
+        a = zs[0][0]
+        term = BinaryOp("*", coefficient, a)
+        m.subject_to(((term + a) - term) - a == 0)
+    else:
+        term = BinaryOp("/", coefficient, xs[0])
+        m.minimize(((6000 / xs[0] + term) - term) + 12000 / xs[1])
+    old = coefficient.value.copy()
+    real = feasibility.verify_point
+    observations = []
+
+    def mutate(*args, **kwargs):
+        verdict = real(*args, **kwargs)
+        observations.append((verdict, args[1].copy()))
+        coefficient.value[...] = float(2**60)
+        return verdict
+
+    monkeypatch.setattr(feasibility, "verify_point", mutate)
+    # The downstream solver must never consume a temporary changed source.
+    from discopt import solver
+
+    monkeypatch.setattr(
+        solver, "solve_model", lambda *a, **kw: pytest.fail("changed-source fallback")
+    )
+    try:
+        with pytest.raises(ValueError, match="source changed"):
+            m.solve(time_limit=30)
+        before, point = observations[0]
+        assert before.ok and m._last_solve_result is None
+        after = real(m, point, with_objective=True)
+        if source == "affine_row":
+            assert not after.ok and "row" in after.reason
+        else:
+            assert after.ok and after.objective != before.objective
+    finally:
+        coefficient.value[...] = old
+        m.__dict__.pop("_readonly_repr_cache", None)
+
+
+@pytest.mark.parametrize("native_exit", ["verdict", "rejection", "exception"])
+def test_native_source_objective_replacement_cannot_reach_fallback(monkeypatch, native_exit):
+    from discopt import solver
+    from discopt.validation import feasibility
+
+    m, xs, _ = small()
+    original = m._objective
+    real = feasibility.verify_point
+
+    def replace(*args, **kwargs):
+        verdict = real(*args, **kwargs)
+        assert verdict.ok
+        m.minimize(1 / xs[0])
+        if native_exit == "exception":
+            raise ValueError("native callback failed after source replacement")
+        if native_exit == "rejection":
+            return feasibility.VerifyResult(
+                False, reason="native rejection after source replacement"
+            )
+        return verdict
+
+    monkeypatch.setattr(feasibility, "verify_point", replace)
+    monkeypatch.setattr(
+        solver, "solve_model", lambda *a, **kw: pytest.fail("changed-source fallback")
+    )
+    with pytest.raises(ValueError, match="source changed"):
+        m.solve(time_limit=30)
+    assert m._objective is original and m._last_solve_result is None
+
+
+def test_expired_native_attempt_does_not_enter_fallback(monkeypatch):
+    from discopt import solver
+    from discopt.validation import feasibility
+
+    m, _, _ = small()
+    real = feasibility.verify_point
+    now = time.perf_counter()
+    clock = [now]
+    monkeypatch.setattr(rc.time, "perf_counter", lambda: clock[0])
+
+    def expire(*args, **kwargs):
+        verdict = real(*args, **kwargs)
+        clock[0] = now + 31
+        return verdict
+
+    monkeypatch.setattr(feasibility, "verify_point", expire)
+    monkeypatch.setattr(solver, "solve_model", lambda *a, **kw: pytest.fail("expired fallback"))
+    result = m.solve(time_limit=30)
+    assert result.status == "time_limit" and result.termination == "time_limit"
+    assert result.x is None and result.bound is None and not result.gap_certified
+    assert result.wall_time == 31 and m._last_solve_result is None
+
+
+@pytest.mark.parametrize("refusal", ["native", "nonattainment"])
+def test_refused_attempt_cost_survives_fallback(monkeypatch, refusal):
+    from discopt import _timing, solver
+    from discopt.modeling.core import BinaryOp, Constant
+
+    m, _, zs = small(budget=9.0 if refusal == "native" else 10.0)
+    if refusal == "native":
+        a = zs[0][0]
+        term = BinaryOp("*", Constant(float(2**53)), a)
+        m.subject_to(((term + a) - term) - a == 0)
+    attempted = []
+    real = rc.try_solve
+
+    @functools.wraps(real)
+    def observe(*args, **kwargs):
+        started = time.perf_counter()
+        result = real(*args, **kwargs)
+        attempted.append(time.perf_counter() - started)
+        assert result is None
+        return result
+
+    monkeypatch.setattr(rc, "try_solve", observe)
+    # Isolate the owning timing boundary; the attempted verifier/native gate is
+    # real. This seam supplies no incumbent, bound or certificate.
+    monkeypatch.setattr(
+        solver,
+        "solve_model",
+        functools.wraps(solver.solve_model)(lambda *a, **kw: dm.SolveResult(status="time_limit")),
+    )
+    before = _timing.snapshot()
+    started = time.perf_counter()
+    result = m.solve(time_limit=30)
+    elapsed = time.perf_counter() - started
+    spent = _timing.since(before)
+    assert 0 < result.wall_time <= elapsed
+    assert attempted and result.wall_time >= sum(attempted)
+    assert result.python_time + result.rust_time == result.wall_time
+    assert result.rust_time == spent["rust"] + spent["pounce"]
+    if refusal == "native":
+        assert result.rust_time > 0
+    assert result.x is None and result.bound is None and not result.gap_certified
