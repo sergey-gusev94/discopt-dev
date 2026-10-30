@@ -2449,6 +2449,14 @@ def _try_native_spatial_kernel(
         # ``SolverTuning.lp_cold_dual_start``.
         cold_dual_start=bool(_tuning().lp_cold_dual_start),
     )
+    # JC03: only the actual native solve owns this root-box separator. OFF
+    # reads its switch without importing or scanning any feature data.
+    if os.environ.get("DISCOPT_BOOK_CUTS", "").strip().lower() in ("1", "true", "yes", "on"):
+        from discopt._relax.book_cuts import make_separator
+
+        _book_separator = make_separator(spec, deadline=outer_deadline)
+        if _book_separator is not None:
+            solve_kwargs["book_cut_callback"] = _book_separator
     # #1619 D-11: unit-independent branch choice (see the helper; default ON).
     # The kernel's own default is the legacy rule, so ``=0`` passes nothing.
     if _scale_free_branching_enabled():

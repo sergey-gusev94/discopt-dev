@@ -21,7 +21,7 @@ use discopt_core::bnb::spatial_kernel::{
 };
 use discopt_core::bnb::spatial_tree::{
     solve_spatial_tree_observed, IncumbentPrice, IncumbentValueFn, NodeObservation, NodeObserver,
-    PrimalHook, SpatialTreeConfig, TreeStatus,
+    PrimalHook, RootBookSeparator, SpatialTreeConfig, TreeStatus,
 };
 use discopt_core::lp::simplex::LpStatus;
 use discopt_core::lp::simplex::SimplexOptions;
@@ -54,7 +54,7 @@ use std::time::{Duration, Instant};
     scale_free_branching=false, pseudocost_branching=false,
     pseudocost_reliability=0, warm_start_children=false, warm_flip_boxed=false,
     node_observer=None, cut_rounds_root=0, cut_rounds_node=0, max_cuts_per_round=50,
-    int_fix_probe=false, spatial_score=false, spatial_pscost_weight=0.0,
+    book_cut_callback=None, int_fix_probe=false, spatial_score=false, spatial_pscost_weight=0.0,
     spatial_midpull=0.0, undecided_unpropagated_retry=false,
 ))]
 pub fn solve_spatial_tree_py<'py>(
@@ -113,6 +113,7 @@ pub fn solve_spatial_tree_py<'py>(
     cut_rounds_root: usize,
     cut_rounds_node: usize,
     max_cuts_per_round: usize,
+    book_cut_callback: Option<PyObject>,
     int_fix_probe: bool,
     spatial_score: bool,
     spatial_pscost_weight: f64,
@@ -407,6 +408,7 @@ pub fn solve_spatial_tree_py<'py>(
     // result -- so the node-LP sequence can be replayed through another engine.
     // It observes only; same GIL and first-error rule as the hooks above.
     let mut observer_err: Option<PyErr> = None;
+    let mut book_err: Option<PyErr> = None;
     // Release the GIL for the (potentially long) solve.
     let res = py.allow_threads(|| {
         let mut call = |x: &[f64], inc: Option<f64>| -> Option<(f64, Vec<f64>)> {
@@ -509,6 +511,7 @@ pub fn solve_spatial_tree_py<'py>(
                 d.set_item("u", PyArray1::from_slice(py, &lp.u))?;
                 d.set_item("c", PyArray1::from_vec(py, c))?;
                 d.set_item("status", status)?;
+                d.set_item("x", PyArray1::from_slice(py, &r.x))?;
                 d.set_item("n_pivots", r.n_pivots)?;
                 d.set_item("lp_s", r.lp_s)?;
                 d.set_item("obj", r.obj)?;
@@ -535,12 +538,58 @@ pub fn solve_spatial_tree_py<'py>(
         } else {
             None
         };
-        solve_spatial_tree_observed(&spec, &cfg, &opts, hook, value_fn, observer)
+        let mut book = |x: &[f64]| -> Vec<FixedRow> {
+            let Some(cb) = book_cut_callback.as_ref() else {
+                return Vec::new();
+            };
+            if book_err.is_some() {
+                return Vec::new();
+            }
+            let result = Python::with_gil(|py| -> PyResult<Vec<FixedRow>> {
+                let rows = cb
+                    .call1(py, (PyArray1::from_slice(py, x),))?
+                    .extract::<Vec<(Vec<usize>, Vec<f64>, f64)>>(py)?;
+                if rows.len() > 8 {
+                    return Err(PyValueError::new_err("book row cap"));
+                }
+                rows.into_iter()
+                    .map(|(cols, coeffs, rhs)| {
+                        if cols.is_empty()
+                            || cols.len() > 15
+                            || cols.len() != coeffs.len()
+                            || cols.iter().any(|&c| c >= spec.n_cols)
+                            || cols.windows(2).any(|c| c[0] >= c[1])
+                            || !rhs.is_finite()
+                            || coeffs.iter().any(|c| !c.is_finite())
+                        {
+                            return Err(PyValueError::new_err("invalid book row"));
+                        }
+                        Ok(FixedRow { cols, coeffs, rhs })
+                    })
+                    .collect()
+            });
+            match result {
+                Ok(rows) => rows,
+                Err(e) => {
+                    book_err = Some(e);
+                    Vec::new()
+                }
+            }
+        };
+        let book_fn: Option<&mut RootBookSeparator<'_>> = if book_cut_callback.is_some() {
+            Some(&mut book)
+        } else {
+            None
+        };
+        solve_spatial_tree_observed(&spec, &cfg, &opts, hook, value_fn, observer, book_fn)
     });
     if let Some(e) = hook_err {
         return Err(e);
     }
     if let Some(e) = value_err {
+        return Err(e);
+    }
+    if let Some(e) = book_err {
         return Err(e);
     }
     if let Some(e) = observer_err {
