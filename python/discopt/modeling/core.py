@@ -10615,6 +10615,10 @@ class Model:
                 self, started=_t_solve0, deadline=_t_solve0 + float(time_limit),
                 gap_tolerance=gap_tolerance, abs_gap_tolerance=abs_gap_tolerance,
             )
+            if _rc_result is None:
+                # Native work may release the GIL. A source made invalid during
+                # the attempt must not enter ordinary solving without validation.
+                self.validate()
             if _rc_result is not None:
                 from discopt._relax.deadline import deadline_exceeded
                 from discopt.solver import _role1_remaining
