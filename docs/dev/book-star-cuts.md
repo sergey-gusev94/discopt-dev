@@ -53,7 +53,8 @@ exact retained hull. The native baseline has convex-form OA; it does not impose
 the full selected four-leaf quadratic hull plus shared PSD screen. The code
 adds no product or square columns and enables no other feature.
 
-The callback captures its own exact maps and box. It is called only once at
+The callback receives only structural columns, bounding its copied query memory
+independently of the LP slack count. It captures its own exact maps and box. It is called only once at
 the root, after ordinary root cuts. Root-box rows remain valid at descendants,
 even if the box came from an incumbent cutoff; they never escape that native
 solve to a global fallback. Rust owns row vectors and inherited cut pools via

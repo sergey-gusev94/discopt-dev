@@ -547,7 +547,7 @@ pub fn solve_spatial_tree_py<'py>(
             }
             let result = Python::with_gil(|py| -> PyResult<Vec<FixedRow>> {
                 let rows = cb
-                    .call1(py, (PyArray1::from_slice(py, x),))?
+                    .call1(py, (PyArray1::from_slice(py, &x[..spec.n_cols]),))?
                     .extract::<Vec<(Vec<usize>, Vec<f64>, f64)>>(py)?;
                 if rows.len() > 8 {
                     return Err(PyValueError::new_err("book row cap"));

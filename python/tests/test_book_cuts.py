@@ -224,6 +224,7 @@ def test_actual_native_root_adds_rows_after_baseline_convex_cuts():
     sep = book.make_separator(spec)
 
     def callback(x):
+        assert len(x) == spec["n_cols"]  # slack vectors never cross the proof boundary
         rows = sep(x)
         counts.append(len(rows))
         return rows
