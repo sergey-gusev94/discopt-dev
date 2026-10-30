@@ -382,7 +382,18 @@ def test_untrusted_price_refuses_invalid_proposals(monkeypatch, price):
     assert attempt(m) is None
 
 
-@pytest.mark.parametrize("edit", ["duplicate_name", "rename", "index", "size", "unattached_gdp"])
+@pytest.mark.parametrize(
+    "edit",
+    [
+        "duplicate_name",
+        "rename",
+        "index",
+        "size",
+        "variable_placeholder",
+        "objective_placeholder",
+        "unattached_gdp",
+    ],
+)
 def test_native_time_metadata_mutation_is_refused(monkeypatch, edit):
     from discopt.validation import feasibility
 
@@ -399,6 +410,10 @@ def test_native_time_metadata_mutation_is_refused(monkeypatch, edit):
             xs[0]._index = 1
         elif edit == "size":
             xs[0]._size = 2
+        elif edit == "variable_placeholder":
+            xs[0]._is_placeholder = True
+        elif edit == "objective_placeholder":
+            m._objective._is_placeholder = True
         else:
             m.disjunction([[xs[0] >= 6]])
         return verdict
@@ -556,4 +571,34 @@ def test_bounded_reauthentication_precedes_general_model_validation(monkeypatch)
 
     monkeypatch.setattr(feasibility, "verify_point", mutate)
     monkeypatch.setattr(m, "validate", lambda: pytest.fail("unbounded validation before refusal"))
+    assert attempt(m) is None
+
+
+def test_native_callback_wrappers_release_the_evaluator(monkeypatch):
+    import gc
+    import weakref
+
+    references = []
+    original = rc._timed_native
+
+    def observe(method):
+        references.append(weakref.ref(method.__self__))
+        return original(method)
+
+    monkeypatch.setattr(rc, "_timed_native", observe)
+    m, _, _ = small()
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        assert attempt(m) is not None
+        assert references and all(ref() is None for ref in references)
+    finally:
+        if enabled:
+            gc.enable()
+
+
+def test_uninterpreted_native_builder_is_not_source_admission():
+    m, _, _ = small()
+    m._get_builder()
+    assert m._builder is not None and m._num_builder_constraint_rows() == 0
     assert attempt(m) is None
