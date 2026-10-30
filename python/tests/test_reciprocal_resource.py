@@ -748,3 +748,143 @@ def test_refused_attempt_cost_survives_fallback(monkeypatch, refusal):
     if refusal == "native":
         assert result.rust_time > 0
     assert result.x is None and result.bound is None and not result.gap_certified
+
+
+@pytest.mark.parametrize("refusal", ["unsupported", "nonattainment", "native_error"])
+@pytest.mark.parametrize("status", ["feasible", "time_limit"])
+def test_expired_fallback_keeps_result_and_owner_metadata(monkeypatch, refusal, status):
+    from discopt import solver
+    from discopt._evaluator_cache import solution_state_fingerprint
+    from discopt.modeling import core
+    from discopt.validation import feasibility
+
+    m, xs, zs = small(budget=10.0)
+    if refusal == "unsupported":
+        m.minimize(xs[0] + xs[1])
+    elif refusal == "native_error":
+        m, xs, zs = small()
+        monkeypatch.setattr(
+            feasibility,
+            "verify_point",
+            lambda *a, **kw: (_ for _ in ()).throw(ValueError("native gate failed")),
+        )
+    point = {v.name: np.asarray(0.0) for v in m._variables}
+    for x, group, choice in zip(xs, zs, (0, 1)):
+        point[x.name] = np.asarray((3.0, 6.0)[choice])
+        point[group[choice].name] = np.asarray(1.0)
+    fallback = dm.SolveResult(
+        status=status,
+        x=point,
+        objective=9.0 if refusal == "unsupported" else 4000.0,
+        bound=0.0,
+        node_count=7,
+        root_bound=0.0,
+        bound_valid=True,
+        bound_source="root_relaxation",
+        termination="time_limit",
+        gap=1.0,
+        algorithm_route="reciprocal-resource-source-certificate",
+        solver_stats={"ordinary": 3.0},
+        constraint_duals={"ordinary": np.asarray(2.0)},
+    )
+    fallback._model = m
+    original_objective = m._objective
+    clock = [time.perf_counter()]
+    entry = clock[0]
+    monkeypatch.setattr(core._time, "perf_counter", lambda: clock[0])
+    real_attempt = rc.try_solve
+    attempts = []
+
+    def refuse(*a, **kw):
+        result = real_attempt(*a, **kw)
+        assert result is None
+        attempts.append(True)
+        clock[0] += 2.0
+        return result
+
+    monkeypatch.setattr(rc, "try_solve", refuse)
+    budgets = []
+
+    def ordinary(model, **kw):
+        budgets.append(kw["time_limit"])
+        clock[0] = entry + 31.0
+        return fallback
+
+    monkeypatch.setattr(solver, "solve_model", functools.wraps(solver.solve_model)(ordinary))
+    # Isolate final-owner/result policy from independent ordinary primal repair.
+    result = m.solve(time_limit=30, verify_incumbent=False)
+    assert attempts and budgets and 0 < budgets[0] <= 28.0
+    assert result is fallback and m._last_solve_result is fallback
+    assert m._objective is original_objective
+    assert result._problem_fingerprint == solution_state_fingerprint(m)
+    assert result.x is point and result.node_count == 7 and result.bound == 0.0
+    assert result.status == status and result.termination == "time_limit"
+    assert result.solver_stats["ordinary"] == 3.0 and result.constraint_duals["ordinary"] == 2
+    assert result.wall_time == 31.0 and result.rust_time + result.python_time == 31.0
+    assert core._RECIPROCAL_SOURCE_CONTEXT.get() is None
+
+
+@pytest.mark.parametrize("exit_kind", ["deadline", "role1", "global", "exception"])
+def test_final_proof_guard_after_fingerprint_and_duals(monkeypatch, exit_kind):
+    from discopt import solver
+    from discopt.modeling import core
+
+    m, _, _ = small()
+    clock = [time.perf_counter()]
+    entry = clock[0]
+    monkeypatch.setattr(core._time, "perf_counter", lambda: clock[0])
+    real = core._attach_block_duals
+    seen = []
+
+    def final(model, result):
+        real(model, result)
+        seen.append(result)
+        assert type(result) is rc._CertificateResult and model._last_solve_result is result
+        if exit_kind == "exception":
+            raise RuntimeError("final owner failure")
+        if exit_kind == "deadline":
+            clock[0] = entry + 31
+        elif exit_kind == "role1":
+            monkeypatch.setattr(solver, "_role1_remaining", lambda: 0)
+        else:
+            monkeypatch.setattr("discopt._relax.deadline.deadline_exceeded", lambda: True)
+
+    monkeypatch.setattr(core, "_attach_block_duals", final)
+    if exit_kind == "exception":
+        with pytest.raises(RuntimeError, match="final owner failure"):
+            m.solve(time_limit=30)
+    else:
+        result = m.solve(time_limit=30)
+        assert result.status == "time_limit" and not result.gap_certified
+        assert result.x is None and result.objective is None and result.bound is None
+    assert seen and m._last_solve_result is None
+    assert core._RECIPROCAL_SOURCE_CONTEXT.get() is None
+
+
+@pytest.mark.parametrize("same_model", [True, False])
+def test_nested_early_return_proof_uses_outer_deadline(monkeypatch, same_model):
+    from discopt.modeling import core
+
+    outer, _, _ = small()
+    inner = outer if same_model else copy.deepcopy(outer)
+    clock = [time.perf_counter()]
+    entry = clock[0]
+    monkeypatch.setattr(core._time, "perf_counter", lambda: clock[0])
+
+    # Exercise the same owner wrapper as Model.solve, with a real nested proof.
+    # The outer route returns early without making its own attempt.
+    @core._solve_leaves_model_unchanged
+    def solve(model, time_limit):
+        clock[0] += 2
+        result = inner.solve(time_limit=time_limit - 2)
+        assert type(result) is rc._CertificateResult
+        result.algorithm_route = "ordinary-looking-label"
+        result = copy.copy(result)
+        clock[0] = entry + 31
+        model._last_solve_result = result
+        return result
+
+    result = solve(outer, 30)
+    assert result.status == "time_limit" and result.x is None and result.bound is None
+    assert outer._last_solve_result is None and result.wall_time == 31
+    assert core._RECIPROCAL_SOURCE_CONTEXT.get() is None

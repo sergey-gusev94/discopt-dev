@@ -6175,7 +6175,12 @@ def _solve_leaves_model_unchanged(fn):
             and _os.environ.get("DISCOPT_RECIPROCAL_RESOURCE_CERTIFICATE") == "1"
         ):
             # Start before the existing owner copies the caller's model.
-            source_context = {"started": _time.perf_counter(), "attempted": False}
+            source_context = {
+                "started": _time.perf_counter(),
+                "attempted": False,
+                "model": model,
+                "parent": _RECIPROCAL_SOURCE_CONTEXT.get(),
+            }
             token = _RECIPROCAL_SOURCE_CONTEXT.set(source_context)
             from discopt import _timing
 
@@ -6191,7 +6196,7 @@ def _solve_leaves_model_unchanged(fn):
                 _attach_block_duals(model, result)
             if source_context is not None and source_context["attempted"]:
                 from discopt._relax.deadline import deadline_exceeded
-                from discopt._relax.reciprocal_resource import _stamp_timing
+                from discopt._relax.reciprocal_resource import _CertificateResult, _stamp_timing
                 from discopt.solver import _role1_remaining
 
                 # Include attempted/refused work, fallback and final owner work.
@@ -6199,19 +6204,39 @@ def _solve_leaves_model_unchanged(fn):
                 grant = float(kwargs.get("time_limit", args[0] if args else 3600))
                 elapsed = _time.perf_counter() - started
                 inherited_left = _role1_remaining()
-                if (
-                    elapsed >= grant or deadline_exceeded()
+                # Only a feature-produced proof depends on this final expiry
+                # guard. Ordinary fallback owns its result policy, including
+                # valid information returned after an indivisible overrun.
+                # A private result type carries provenance across nested solves
+                # and copies; public route/status strings confer no authority.
+                if type(result) is _CertificateResult and (
+                    elapsed >= grant
+                    or deadline_exceeded()
                     or (inherited_left is not None and inherited_left <= 0)
                 ):
                     result = SolveResult(
-                        status="time_limit", wall_time=elapsed,
-                        python_time=elapsed, termination="time_limit",
+                        status="time_limit",
+                        wall_time=elapsed,
+                        python_time=elapsed,
+                        termination="time_limit",
                     )
                     model._last_solve_result = None
                 _stamp_timing(result, timing_before, started)
             return result
+        except BaseException:
+            if source_context is not None and source_context["attempted"]:
+                from discopt._relax.reciprocal_resource import _CertificateResult
+
+                if type(model._last_solve_result) is _CertificateResult:
+                    model._last_solve_result = None
+            raise
         finally:
             if token is not None:
+                # Nested work is paid by its enclosing call, even when the
+                # enclosing route returns before its own feature attempt.
+                parent = source_context["parent"]
+                if parent is not None and source_context["attempted"]:
+                    parent["attempted"] = True
                 _RECIPROCAL_SOURCE_CONTEXT.reset(token)
 
     return wrapper
@@ -9956,8 +9981,10 @@ class Model:
         # ``time_limit`` measured from HERE, not from the primary's start.
         _t_solve0 = _time.perf_counter()
         _rc_context = _RECIPROCAL_SOURCE_CONTEXT.get()
-        if _rc_context is not None:
+        if _rc_context is not None and _rc_context["model"] is self:
             _t_solve0 = _rc_context["started"]
+        else:
+            _rc_context = None
         # #1873: refuse the retired McCormick-"nlp" route's options before any
         # route (native kernel, convex kernel, HiGHS, ...) can take the model and
         # silently ignore them.
@@ -10604,12 +10631,19 @@ class Model:
         # OFF reads only the switch; its module and all discovery stay lazy.
         if (
             _os.environ.get("DISCOPT_RECIPROCAL_RESOURCE_CERTIFICATE") == "1"
-            and solver is None and not kwargs.keys() - {"max_nodes"}
+            and solver is None
+            and not kwargs.keys() - {"max_nodes"}
             and kwargs.get("max_nodes", 100_000) > 0
-            and lazy_constraints is None and incumbent_callback is None
-            and node_callback is None and cut_callback is None
-            and tuning is None and debug is None and not llm
-            and not sensitivity and not validate and nlp_bb is None
+            and lazy_constraints is None
+            and incumbent_callback is None
+            and node_callback is None
+            and cut_callback is None
+            and tuning is None
+            and debug is None
+            and not llm
+            and not sensitivity
+            and not validate
+            and nlp_bb is None
         ):
             from discopt._relax.deadline import deadline_exceeded
             from discopt._relax.reciprocal_resource import try_solve
@@ -10618,8 +10652,11 @@ class Model:
             if _rc_context is not None:
                 _rc_context["attempted"] = True
             _rc_result = try_solve(
-                self, started=_t_solve0, deadline=_t_solve0 + float(time_limit),
-                gap_tolerance=gap_tolerance, abs_gap_tolerance=abs_gap_tolerance,
+                self,
+                started=_t_solve0,
+                deadline=_t_solve0 + float(time_limit),
+                gap_tolerance=gap_tolerance,
+                abs_gap_tolerance=abs_gap_tolerance,
             )
             _rc_left = _role1_remaining()
             if (
@@ -10629,7 +10666,8 @@ class Model:
             ):
                 self._last_solve_result = None
                 return SolveResult(
-                    status="time_limit", termination="time_limit",
+                    status="time_limit",
+                    termination="time_limit",
                     algorithm_route="reciprocal-resource-source-certificate",
                 )
             if _rc_result is None:
