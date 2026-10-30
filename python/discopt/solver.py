@@ -22003,17 +22003,18 @@ def solve_model(
                         else None
                     )
                     _t_cms = time.perf_counter()
+                    _cms_deadline = _role2_deadline(
+                        time.perf_counter() + max(2.0, min(15.0, 0.2 * float(time_limit)))
+                    )
+                    # min() needs a numeric absolute clock; None means no cap.
+                    if _cms_deadline is None:
+                        _cms_deadline = math.inf
                     _cms = continuous_multistart(
                         model,
                         n_starts=int(min(64, max(32, 2 * int(np.size(lb))))),
                         backend=_resolve_heuristic_backend(nlp_solver),
                         evaluator=evaluator,
-                        deadline=min(
-                            _deadline,
-                            _role2_horizon(
-                                time.perf_counter() + max(2.0, min(15.0, 0.2 * float(time_limit)))
-                            ),
-                        ),
+                        deadline=min(_deadline, _cms_deadline),
                         incumbent_obj=_cms_inc_obj,
                     )
                     _observe_heur_nlp(time.perf_counter() - _t_cms)
