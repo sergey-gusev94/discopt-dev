@@ -68,6 +68,8 @@ def _unsupported(model):
     return (
         model._objective is None
         or model._objective.sense is not ObjectiveSense.MINIMIZE
+        or getattr(model._objective, "_is_placeholder", False)
+        or model._builder is not None
         or model._parameters
         or model._num_builder_constraint_rows()
         or model._builder_linear_objective is not None
@@ -268,6 +270,7 @@ def _solve(model, budget, started, gap_tolerance, abs_gap_tolerance):
             type(v) is not Variable
             or v.shape != ()
             or v.size != 1
+            or getattr(v, "_is_placeholder", False)
             or v.model is not model
             or v._index != i
         ):
@@ -392,6 +395,7 @@ def _solve(model, budget, started, gap_tolerance, abs_gap_tolerance):
     # immutable. This feature accepts in-place edits, so invalidate that memo
     # before building its current native primal gate. No shared cache rule changes.
     model.__dict__.pop("_readonly_repr_cache", None)
+    wrapped_methods = []
     try:
         evaluator = TapeNLPEvaluator(model)
         # As at the ordinary NLP callback boundary, charge native callbacks,
@@ -403,9 +407,14 @@ def _solve(model, budget, started, gap_tolerance, abs_gap_tolerance):
             "evaluate_sparse_jacobian",
         ):
             setattr(evaluator, method, _timed_native(getattr(evaluator, method)))
+            wrapped_methods.append(method)
         budget.charge()
         verdict = verify_point(model, flat, evaluator=evaluator, with_objective=True)
     finally:
+        # Instance wrappers capture bound methods. Remove them at this boundary
+        # so evaluator/native objects do not survive in a reference cycle.
+        for method in wrapped_methods:
+            delattr(evaluator, method)
         # An edit during native validation must not leave its prior-source memo
         # available to the ordinary fallback after this certificate refuses.
         model.__dict__.pop("_readonly_repr_cache", None)
@@ -439,6 +448,7 @@ def _solve(model, budget, started, gap_tolerance, abs_gap_tolerance):
             or (i in selectors and v.var_type not in (VarType.INTEGER, VarType.BINARY))
             or v.shape != ()
             or v.size != 1
+            or getattr(v, "_is_placeholder", False)
             or v.model is not model
             or v._index != i
             or (budget.number(v.lb), budget.number(v.ub)) != boxes[i]
