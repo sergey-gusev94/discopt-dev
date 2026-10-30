@@ -127,7 +127,10 @@ def _export(row, point, ranges, square_cols):
         error = Q(v) - row[k]
         lo, hi = ranges[k]
         rhs = _check(rhs + min(error * lo, error * hi))
-    floating_rhs = float(rhs)
+    try:
+        floating_rhs = float(rhs)
+    except OverflowError:
+        raise _Refuse from None
     if not math.isfinite(floating_rhs):
         raise _Refuse
     if Q(floating_rhs) > rhs:

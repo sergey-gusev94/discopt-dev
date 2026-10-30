@@ -254,6 +254,44 @@ def test_native_rejects_bad_rows_and_callback_errors():
         _rust.solve_spatial_tree_py(**spec, max_nodes=1, book_cut_callback=fail)
 
 
+def test_native_fixed_source_with_large_graph_reserve_refuses():
+    from discopt import Model
+
+    model = Model("book-export-reserve")
+    xs = [model.continuous(f"x{i}", lb=3, ub=2.0**550) for i in range(5)]
+    model.minimize(sum(x**2 for x in xs) + sum(xs[0] * x for x in xs[1:]))
+    for x in xs:
+        model.subject_to(x == 3)
+        # The producer accepts four rows on each square carrier. The internal
+        # equality fix bounds its auxiliary near 9, while the spec retains the
+        # incoming original box. Its graph-rounding reserve can exceed binary64.
+        for _ in range(4):
+            model.subject_to(x**2 >= 0)
+    spec = build_spatial_kernel_spec(model)
+    assert spec is not None
+    assert all(spec["global_hi"][:5] == 2.0**550)
+    separator = book.make_separator(spec)
+    assert separator is not None
+    calls = []
+
+    def callback(query):
+        rows = separator(query)
+        calls.append(rows)
+        return rows
+
+    result = _rust.solve_spatial_tree_py(
+        **{k: v for k, v in spec.items() if not k.startswith("meta_")},
+        max_nodes=1,
+        cut_rounds_root=0,
+        run_obbt=False,
+        book_cut_callback=callback,
+    )
+    assert calls == [[]]
+    assert result["status"] == "optimal"
+    assert result["bound"] <= 81 + 1e-7  # all five originals equal 3
+    assert result["incumbent"] == pytest.approx(81)
+
+
 def test_root_resolve_preserves_original_work_accounting():
     spec = native_spec()
     off = _rust.solve_spatial_tree_py(**spec, max_nodes=1)

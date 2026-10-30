@@ -71,6 +71,12 @@ with these square signs extends to upward square rays; no finite observed
 slack bound is used. Rows with nonzero coefficient below 1e-10 after scaling
 refuse. Overflow, NaNs and excess bit lengths refuse.
 
+The exact graph reserve can exceed binary64 even for a producer-approved
+spec: the relaxation build may internally fix an original by equality and
+bound its square auxiliary finitely, while the spec retains a much wider
+incoming original box. RHS conversion overflow explicitly refuses the row.
+Finite auxiliary bounds alone do not bound that retained graph reserve.
+
 Rust checks returned row shape, sorted unique columns, finiteness and caps.
 A warm re-solve uses the ordinary safe-bound and verified-Farkas paths. An
 undecided re-solve drops the new rows and preserves the prior decided node.
