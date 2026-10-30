@@ -34,6 +34,14 @@ _MAX_BITS = 256
 _PRICE = 455
 
 
+class _CertificateResult(SolveResult):
+    """Private provenance for a result produced by this checked proof path.
+
+    Ordinary fallback returns SolveResult. Keep provenance independent of its
+    public route/status metadata, including when a nested solve returns early.
+    """
+
+
 class _Refuse(Exception):
     pass
 
@@ -534,7 +542,7 @@ def _solve(model, budget, started, gap_tolerance, abs_gap_tolerance):
         raise _Refuse
     from discopt._evaluator_cache import solution_state_fingerprint
 
-    result = SolveResult(
+    result = _CertificateResult(
         status="optimal",
         objective=upper,
         bound=lower,
