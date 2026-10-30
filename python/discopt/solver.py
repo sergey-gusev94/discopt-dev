@@ -1913,7 +1913,10 @@ def _native_kernel_seed(model, lb, ub, sign, off, n_orig, outer_deadline=None, s
     A verified feasible objective is only ever an *upper bound*: seeding it can prune and
     cutoff-propagate but can never loosen a bound or invent an incumbent, so an
     unverifiable candidate is simply dropped and the full solve runs unseeded."""
-    deadline = _role2_horizon(time.perf_counter() + float(_NATIVE_SEED_HEURISTIC_S))
+    deadline = _role2_deadline(time.perf_counter() + float(_NATIVE_SEED_HEURISTIC_S))
+    # The seed consumers compare absolute clocks; None means no wall-clock cap.
+    if deadline is None:
+        deadline = math.inf
     if outer_deadline is not None:
         deadline = min(deadline, float(outer_deadline))
     if time.perf_counter() >= deadline:
