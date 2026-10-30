@@ -382,7 +382,7 @@ def test_untrusted_price_refuses_invalid_proposals(monkeypatch, price):
     assert attempt(m) is None
 
 
-@pytest.mark.parametrize("edit", ["duplicate_name", "rename", "index", "unattached_gdp"])
+@pytest.mark.parametrize("edit", ["duplicate_name", "rename", "index", "size", "unattached_gdp"])
 def test_native_time_metadata_mutation_is_refused(monkeypatch, edit):
     from discopt.validation import feasibility
 
@@ -397,6 +397,8 @@ def test_native_time_metadata_mutation_is_refused(monkeypatch, edit):
             xs[0].name = "new_name"
         elif edit == "index":
             xs[0]._index = 1
+        elif edit == "size":
+            xs[0]._size = 2
         else:
             m.disjunction([[xs[0] >= 6]])
         return verdict
