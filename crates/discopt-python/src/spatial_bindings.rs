@@ -20,8 +20,8 @@ use discopt_core::bnb::spatial_kernel::{
     assemble_node_lp, BlfTerm, EnvTerm, FixedRow, SpatialKernelSpec,
 };
 use discopt_core::bnb::spatial_tree::{
-    solve_spatial_tree_observed, IncumbentPrice, IncumbentValueFn, NodeObservation, NodeObserver,
-    PrimalHook, SpatialTreeConfig, TreeStatus,
+    solve_spatial_tree_with_path_separator, IncumbentPrice, IncumbentValueFn, NodeObservation,
+    NodeObserver, PrimalHook, RootPathSeparator, SpatialTreeConfig, TreeStatus,
 };
 use discopt_core::lp::simplex::LpStatus;
 use discopt_core::lp::simplex::SimplexOptions;
@@ -55,7 +55,7 @@ use std::time::{Duration, Instant};
     pseudocost_reliability=0, warm_start_children=false, warm_flip_boxed=false,
     node_observer=None, cut_rounds_root=0, cut_rounds_node=0, max_cuts_per_round=50,
     int_fix_probe=false, spatial_score=false, spatial_pscost_weight=0.0,
-    spatial_midpull=0.0, undecided_unpropagated_retry=false,
+    spatial_midpull=0.0, undecided_unpropagated_retry=false, path_cut_callback=None,
 ))]
 pub fn solve_spatial_tree_py<'py>(
     py: Python<'py>,
@@ -118,6 +118,7 @@ pub fn solve_spatial_tree_py<'py>(
     spatial_pscost_weight: f64,
     spatial_midpull: f64,
     undecided_unpropagated_retry: bool,
+    path_cut_callback: Option<PyObject>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let c = c.as_slice()?;
     let integrality = integrality.as_slice()?;
@@ -407,6 +408,7 @@ pub fn solve_spatial_tree_py<'py>(
     // result -- so the node-LP sequence can be replayed through another engine.
     // It observes only; same GIL and first-error rule as the hooks above.
     let mut observer_err: Option<PyErr> = None;
+    let mut path_err: Option<PyErr> = None;
     // Release the GIL for the (potentially long) solve.
     let res = py.allow_threads(|| {
         let mut call = |x: &[f64], inc: Option<f64>| -> Option<(f64, Vec<f64>)> {
@@ -509,6 +511,7 @@ pub fn solve_spatial_tree_py<'py>(
                 d.set_item("u", PyArray1::from_slice(py, &lp.u))?;
                 d.set_item("c", PyArray1::from_vec(py, c))?;
                 d.set_item("status", status)?;
+                d.set_item("x", PyArray1::from_slice(py, &r.x))?;
                 d.set_item("n_pivots", r.n_pivots)?;
                 d.set_item("lp_s", r.lp_s)?;
                 d.set_item("obj", r.obj)?;
@@ -535,12 +538,57 @@ pub fn solve_spatial_tree_py<'py>(
         } else {
             None
         };
-        solve_spatial_tree_observed(&spec, &cfg, &opts, hook, value_fn, observer)
+        let mut path = |x: &[f64]| -> Vec<FixedRow> {
+            let Some(cb) = path_cut_callback.as_ref() else {
+                return Vec::new();
+            };
+            let result = Python::with_gil(|py| -> PyResult<Vec<FixedRow>> {
+                let rows = cb
+                    .call1(py, (PyArray1::from_slice(py, &x[..spec.n_cols]),))?
+                    .extract::<Vec<(Vec<usize>, Vec<f64>, f64)>>(py)?;
+                if rows.len() > 8 {
+                    return Err(PyValueError::new_err("path row cap"));
+                }
+                rows.into_iter()
+                    .map(|(cols, coeffs, rhs)| {
+                        if cols.is_empty()
+                            || cols.len() > 11
+                            || cols.len() != coeffs.len()
+                            || cols.iter().any(|&c| c >= spec.n_cols)
+                            || cols.windows(2).any(|w| w[0] >= w[1])
+                            || !rhs.is_finite()
+                            || coeffs.iter().any(|a| !a.is_finite())
+                        {
+                            return Err(PyValueError::new_err("invalid path row"));
+                        }
+                        Ok(FixedRow { cols, coeffs, rhs })
+                    })
+                    .collect()
+            });
+            match result {
+                Ok(rows) => rows,
+                Err(err) => {
+                    path_err = Some(err);
+                    Vec::new()
+                }
+            }
+        };
+        let path_fn: Option<&mut RootPathSeparator<'_>> = if path_cut_callback.is_some() {
+            Some(&mut path)
+        } else {
+            None
+        };
+        solve_spatial_tree_with_path_separator(
+            &spec, &cfg, &opts, hook, value_fn, observer, path_fn,
+        )
     });
     if let Some(e) = hook_err {
         return Err(e);
     }
     if let Some(e) = value_err {
+        return Err(e);
+    }
+    if let Some(e) = path_err {
         return Err(e);
     }
     if let Some(e) = observer_err {

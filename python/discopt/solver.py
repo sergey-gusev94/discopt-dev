@@ -2500,6 +2500,13 @@ def _try_native_spatial_kernel(
         solve_kwargs["primal_hook"] = _native_kernel_primal_hook(
             model, source, sign, off, n_orig, outer_deadline
         )
+    # JC02 is independent and OFF by default. OFF never imports/scans carriers.
+    if os.environ.get("DISCOPT_QUADRATIC_PATH_CUTS") == "1":
+        from discopt._relax.path_cuts import make_separator
+
+        path_separator = make_separator(spec, outer_deadline)
+        if path_separator is not None:
+            solve_kwargs["path_cut_callback"] = path_separator
     _t_phase = time.perf_counter()
     with _timing.charge("rust"):
         res = _rust.solve_spatial_tree_py(**spec, **solve_kwargs)

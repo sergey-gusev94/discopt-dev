@@ -727,13 +727,31 @@ pub fn solve_spatial_tree_with_hooks(
 /// [`solve_spatial_tree_with_hooks`] that also reports every solved node to
 /// `observer` (#1935: capturing the node-LP sequence to replay it through another
 /// LP engine). `None` is exactly [`solve_spatial_tree_with_hooks`].
+/// A root-only separator returns globally valid (on the spec box) <= rows.
+/// It must not return heuristic rows. The pool lives only in this tree.
+pub type RootPathSeparator<'a> = dyn FnMut(&[f64]) -> Vec<FixedRow> + 'a;
+
+/// Solve with an optional observer, without additional path separation.
 pub fn solve_spatial_tree_observed(
+    spec: &SpatialKernelSpec,
+    config: &SpatialTreeConfig,
+    opts: &SimplexOptions,
+    hook: Option<&mut PrimalHook<'_>>,
+    value_fn: Option<&mut IncumbentValueFn<'_>>,
+    observer: Option<&mut NodeObserver<'_>>,
+) -> SpatialTreeResult {
+    solve_spatial_tree_with_path_separator(spec, config, opts, hook, value_fn, observer, None)
+}
+
+/// Observed tree with one optional, certified JC02 root pass after ordinary OA.
+pub fn solve_spatial_tree_with_path_separator(
     spec: &SpatialKernelSpec,
     config: &SpatialTreeConfig,
     opts: &SimplexOptions,
     mut hook: Option<&mut PrimalHook<'_>>,
     mut value_fn: Option<&mut IncumbentValueFn<'_>>,
     mut observer: Option<&mut NodeObserver<'_>>,
+    mut path_separator: Option<&mut RootPathSeparator<'_>>,
 ) -> SpatialTreeResult {
     let mut n_primal_hook_calls = 0usize;
     let mut n_primal_hook_improvements = 0usize;
@@ -1037,6 +1055,44 @@ pub fn solve_spatial_tree_observed(
             node_cuts = cuts;
             n_cut_rounds += rounds_done;
             n_cuts_added += added;
+        }
+        // JC02 rows use the original spec box, so descendants can inherit them.
+        // Refuse an undecided retry; keep its work but publish no new consequence.
+        if node_count == 1 && node.status == LpStatus::Optimal {
+            if let Some(separate) = path_separator
+                .as_mut()
+                .filter(|_| !node_opts.deadline.is_some_and(|d| Instant::now() >= d))
+            {
+                let rows = separate(&node.x);
+                if !rows.is_empty() {
+                    let added = rows.len();
+                    let mut cuts = node_cuts.as_ref().clone();
+                    cuts.extend(rows);
+                    // A cold solve avoids coupling this hook to basis repair.
+                    let next = solve_spatial_node_with_cuts(
+                        spec, &lo, &hi, false, &node_opts, None, &cuts,
+                    );
+                    if matches!(next.status, LpStatus::Optimal | LpStatus::Infeasible) {
+                        n_lp_solves += node.n_lp_solves;
+                        n_node_pivots += node.n_pivots;
+                        let best_bound = node.bound.max(next.bound);
+                        let tightened = std::mem::take(&mut node.tightened);
+                        let warm_started = node.warm_started;
+                        let warm_shape_mismatch = node.warm_shape_mismatch;
+                        node = next;
+                        node.bound = best_bound;
+                        node.tightened = tightened;
+                        node.warm_started = warm_started;
+                        node.warm_shape_mismatch = warm_shape_mismatch;
+                        node_cuts = Rc::new(cuts);
+                        n_cut_rounds += 1;
+                        n_cuts_added += added;
+                    } else {
+                        n_lp_solves += next.n_lp_solves;
+                        n_node_pivots += next.n_pivots;
+                    }
+                }
+            }
         }
         // #1995: an undecided LP over a box propagation tightened is re-solved over
         // the pre-propagation box (see `SpatialTreeConfig::undecided_unpropagated_retry`
