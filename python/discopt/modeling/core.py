@@ -6181,10 +6181,10 @@ def _solve_leaves_model_unchanged(fn):
                 "model": model,
                 "parent": _RECIPROCAL_SOURCE_CONTEXT.get(),
             }
-            token = _RECIPROCAL_SOURCE_CONTEXT.set(source_context)
             from discopt import _timing
 
             timing_before = _timing.snapshot()
+            token = _RECIPROCAL_SOURCE_CONTEXT.set(source_context)
         try:
             with _solve_owns_model(model) as owner:
                 result = fn(model, *args, **kwargs)

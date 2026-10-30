@@ -888,3 +888,20 @@ def test_nested_early_return_proof_uses_outer_deadline(monkeypatch, same_model):
     assert result.status == "time_limit" and result.x is None and result.bound is None
     assert outer._last_solve_result is None and result.wall_time == 31
     assert core._RECIPROCAL_SOURCE_CONTEXT.get() is None
+
+
+
+def test_timing_setup_exception_does_not_leak_context(monkeypatch):
+    from discopt import _timing
+    from discopt.modeling import core
+
+    m, _, _ = small()
+
+    def fail():
+        raise RuntimeError("timing setup failed")
+
+    monkeypatch.setattr(_timing, "snapshot", fail)
+    with pytest.raises(RuntimeError, match="timing setup failed"):
+        m.solve(time_limit=30)
+    assert core._RECIPROCAL_SOURCE_CONTEXT.get() is None
+    assert id(m) not in core._SOLVE_OWNED_MODELS.get()
