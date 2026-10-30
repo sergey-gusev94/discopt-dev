@@ -264,7 +264,13 @@ def _solve(model, budget, started, gap_tolerance, abs_gap_tolerance):
     objective_node = model._objective.expression
     for i, v in enumerate(model._variables):
         budget.charge()
-        if type(v) is not Variable or v.shape != () or v.model is not model or v._index != i:
+        if (
+            type(v) is not Variable
+            or v.shape != ()
+            or v.size != 1
+            or v.model is not model
+            or v._index != i
+        ):
             raise _Refuse
         columns[id(v)] = i
         boxes.append((budget.number(v.lb), budget.number(v.ub)))
@@ -432,6 +438,7 @@ def _solve(model, budget, started, gap_tolerance, abs_gap_tolerance):
             (expected_type is not None and v.var_type is not expected_type)
             or (i in selectors and v.var_type not in (VarType.INTEGER, VarType.BINARY))
             or v.shape != ()
+            or v.size != 1
             or v.model is not model
             or v._index != i
             or (budget.number(v.lb), budget.number(v.ub)) != boxes[i]
