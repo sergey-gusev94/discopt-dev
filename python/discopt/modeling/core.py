@@ -6168,12 +6168,16 @@ def _solve_leaves_model_unchanged(fn):
     @_functools.wraps(fn)
     def wrapper(model, *args, **kwargs):
         token = None
+        timing_before = None
         if (
             fn.__name__ == "solve"
             and _os.environ.get("DISCOPT_RECIPROCAL_RESOURCE_CERTIFICATE") == "1"
         ):
             # Start before the existing owner copies the caller's model.
             token = _RECIPROCAL_SOURCE_START.set(_time.perf_counter())
+            from discopt import _timing
+
+            timing_before = _timing.snapshot()
         try:
             with _solve_owns_model(model) as owner:
                 result = fn(model, *args, **kwargs)
@@ -6183,8 +6187,11 @@ def _solve_leaves_model_unchanged(fn):
                 setattr(result, "_problem_fingerprint", solution_state_fingerprint(model))
             if owner:
                 _attach_block_duals(model, result)
-            if getattr(result, "algorithm_route", None) == "reciprocal-resource-source-certificate":
+            if (timing_before is not None
+                and getattr(result, "algorithm_route", None)
+                == "reciprocal-resource-source-certificate"):
                 from discopt._relax.deadline import deadline_exceeded
+                from discopt._relax.reciprocal_resource import _stamp_timing
                 from discopt.solver import _role1_remaining
 
                 # Include owner snapshot/restoration and final fingerprint work.
@@ -6199,9 +6206,7 @@ def _solve_leaves_model_unchanged(fn):
                         python_time=elapsed, termination="time_limit",
                     )
                     model._last_solve_result = None
-                else:
-                    result.wall_time = elapsed
-                    result.python_time = elapsed
+                _stamp_timing(result, timing_before, started)
             return result
         finally:
             if token is not None:
@@ -10623,8 +10628,6 @@ class Model:
                     and not deadline_exceeded()
                     and (_rc_left is None or _rc_left > 0)
                 ):
-                    _rc_result.wall_time = _time.perf_counter() - _t_solve0
-                    _rc_result.python_time = _rc_result.wall_time
                     self._last_solve_result = _rc_result
                     return _rc_result
 
