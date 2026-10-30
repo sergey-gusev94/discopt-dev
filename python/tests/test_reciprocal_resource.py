@@ -539,3 +539,21 @@ def test_invalid_native_time_source_edit_cannot_enter_fallback(monkeypatch, edit
     monkeypatch.setattr(feasibility, "verify_point", mutate)
     with pytest.raises(ValueError, match="Duplicate variable name|never added"):
         m.solve(time_limit=30)
+
+
+def test_bounded_reauthentication_precedes_general_model_validation(monkeypatch):
+    from discopt.validation import feasibility
+
+    m, xs, _ = small()
+    real = feasibility.verify_point
+
+    def mutate(*args, **kwargs):
+        verdict = real(*args, **kwargs)
+        # Unsupported current bounds must be refused before general validation
+        # can broadcast/copy them. Two elements stand in for an arbitrary size.
+        xs[0]._lb = np.array([3.0, 3.0])
+        return verdict
+
+    monkeypatch.setattr(feasibility, "verify_point", mutate)
+    monkeypatch.setattr(m, "validate", lambda: pytest.fail("unbounded validation before refusal"))
+    assert attempt(m) is None
