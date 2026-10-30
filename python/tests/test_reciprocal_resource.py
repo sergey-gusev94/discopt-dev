@@ -517,3 +517,23 @@ def test_refusal_does_not_leave_a_prior_source_native_memo(monkeypatch):
     finally:
         coefficient.value[...] = old
         m.__dict__.pop("_readonly_repr_cache", None)
+
+
+@pytest.mark.parametrize("edit", ["duplicate_name", "unattached_gdp"])
+def test_invalid_native_time_source_edit_cannot_enter_fallback(monkeypatch, edit):
+    from discopt.validation import feasibility
+
+    m, xs, zs = small()
+    real = feasibility.verify_point
+
+    def mutate(*args, **kwargs):
+        verdict = real(*args, **kwargs)
+        if edit == "duplicate_name":
+            xs[0].name = zs[0][0].name
+        else:
+            m.disjunction([[xs[0] >= 6]])
+        return verdict
+
+    monkeypatch.setattr(feasibility, "verify_point", mutate)
+    with pytest.raises(ValueError, match="Duplicate variable name|never added"):
+        m.solve(time_limit=30)
