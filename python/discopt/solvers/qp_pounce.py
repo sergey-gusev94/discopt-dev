@@ -36,6 +36,7 @@ import scipy.sparse as sp
 
 from discopt import _timing
 from discopt.solvers import QPResult, SolveStatus, pounce_option_defaults
+from discopt.solvers._deadline import bounded_options, enclosing_deadline, expired
 from discopt.solvers.lp_pounce import (
     _INF,
     _LP_STATUS_MAP,
@@ -118,6 +119,62 @@ def solve_qp(
     options: Optional[dict] = None,
     certificate: bool = False,
     solve_report: bool = False,
+    *,
+    deadline: Optional[float] = None,
+) -> QPResult:
+    """Solve with one soft deadline shared by all recovery and verifier phases.
+
+    A stricter max_wall_time option also bounds the whole call. None preserves
+    no-limit operation. Opaque backend calls cannot be forcibly interrupted.
+    """
+    started = time.perf_counter()
+    deadline = enclosing_deadline(time_limit, deadline)
+    if options and "max_wall_time" in options:
+        deadline = enclosing_deadline(options["max_wall_time"], deadline)
+    if expired(deadline):
+        return QPResult(status=SolveStatus.TIME_LIMIT, wall_time=time.perf_counter() - started)
+    result = _solve_qp(
+        Q=Q,
+        c=c,
+        A_ub=A_ub,
+        b_ub=b_ub,
+        A_eq=A_eq,
+        b_eq=b_eq,
+        bounds=bounds,
+        integrality=integrality,
+        time_limit=time_limit,
+        gap_tolerance=gap_tolerance,
+        x0=x0,
+        options=options,
+        certificate=certificate,
+        solve_report=solve_report,
+        deadline=deadline,
+    )
+    if expired(deadline):
+        # Preserve ordinary point information; expired work grants no new proof.
+        result.status = SolveStatus.TIME_LIMIT
+        result.bound = result.gap = result.infeasibility_certificate = None
+    result.wall_time = time.perf_counter() - started
+    return result
+
+
+def _solve_qp(
+    Q: np.ndarray,
+    c: np.ndarray,
+    A_ub: Optional[Union[np.ndarray, sp.spmatrix]] = None,
+    b_ub: Optional[np.ndarray] = None,
+    A_eq: Optional[Union[np.ndarray, sp.spmatrix]] = None,
+    b_eq: Optional[np.ndarray] = None,
+    bounds: Optional[List[Tuple[float, float]]] = None,
+    integrality: Optional[np.ndarray] = None,
+    time_limit: Optional[float] = None,
+    gap_tolerance: float = 1e-4,
+    x0: Optional[np.ndarray] = None,
+    options: Optional[dict] = None,
+    certificate: bool = False,
+    solve_report: bool = False,
+    *,
+    deadline: Optional[float] = None,
 ) -> QPResult:
     """Solve ``min 0.5 x^T Q x + c^T x`` s.t. linear constraints via POUNCE.
 
@@ -188,7 +245,9 @@ def solve_qp(
     if time_limit is not None:
         opts.setdefault("max_wall_time", float(time_limit))
 
-    result = _solve_qp_core(Q_arr, c_arr, A, cl, cu, lb, ub, x0, opts, solve_report=solve_report)
+    result = _solve_qp_core(
+        Q_arr, c_arr, A, cl, cu, lb, ub, x0, opts, solve_report=solve_report, deadline=deadline
+    )
 
     # ---- infeasibility certificate (roadmap P0.2; same logic as lp_pounce) ---
     # Constraints are linear, so the elastic Phase-1 LP is a Farkas disambiguation
@@ -208,7 +267,7 @@ def solve_qp(
         SolveStatus.UNBOUNDED,
         SolveStatus.INFEASIBLE,
     ):
-        phase1 = _phase1_min_violation(A, cl, cu, lb, ub, opts)
+        phase1 = _phase1_min_violation(A, cl, cu, lb, ub, opts, deadline=deadline)
         verdict = (
             _phase1_verdict(phase1.slacks, cl, cu, phase1.row_activity)
             if phase1 is not None
@@ -221,7 +280,7 @@ def solve_qp(
             # by trusting exactly the raw code 2 that #1309/#1319 exist to stop
             # trusting. The constraint system is LINEAR even here, so the exact
             # simplex settles it and the answer comes back with a proof instead.
-            verdict = _simplex_feasibility_verdict(A, cl, cu, lb, ub)
+            verdict = _simplex_feasibility_verdict(A, cl, cu, lb, ub, deadline=deadline)
         if verdict == PHASE1_INFEASIBLE:
             return QPResult(
                 status=SolveStatus.INFEASIBLE,
@@ -276,7 +335,7 @@ def solve_qp(
     # ``Q``. Spelled out here rather than reusing the LP wrapper because the result
     # type differs and the quadratic term has to be threaded through (#940).
     if result.status == SolveStatus.UNBOUNDED and not _certify_unbounded_ray(
-        c_arr, A, cl, cu, lb, ub, opts, Q=Q_arr
+        c_arr, A, cl, cu, lb, ub, opts, Q=Q_arr, deadline=deadline
     ):
         return QPResult(
             status=SolveStatus.ERROR,
@@ -386,6 +445,8 @@ def _solve_qp_core(
     x0: np.ndarray,
     opts: dict,
     solve_report: bool = False,
+    *,
+    deadline=None,
 ) -> QPResult:
     """Single POUNCE entry point for the QP; mirrors lp_pounce._solve_core."""
     import pounce
@@ -406,6 +467,11 @@ def _solve_qp_core(
         except (TypeError, ValueError, RuntimeError):
             pass
 
+    opts = bounded_options(opts, deadline)
+    if opts is None:
+        return QPResult(status=SolveStatus.TIME_LIMIT)
+    if "max_wall_time" in opts:
+        problem.add_option("max_wall_time", opts["max_wall_time"])
     t0 = time.perf_counter()
     report = None
     with _timing.charge("pounce"):
@@ -417,6 +483,8 @@ def _solve_qp_core(
             x, info = problem.solve(x0)
     wall_time = time.perf_counter() - t0
 
+    if expired(deadline):
+        return QPResult(status=SolveStatus.TIME_LIMIT, wall_time=wall_time)
     status = _LP_STATUS_MAP.get(info.get("status", -100), SolveStatus.ERROR)
     iters = int(info.get("iter_count", 0))
 

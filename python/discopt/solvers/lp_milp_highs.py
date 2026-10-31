@@ -1033,7 +1033,14 @@ def phase1_infeasibility_proof(sf: StdForm, *, time_limit: Optional[float]) -> t
     pass_st, pass_why = _pass_model(h, highspy, work, integer=False)
     if pass_st == highspy.HighsStatus.kError:
         return False, f"phase-1 LP: {pass_why}"
+    if time_limit is not None:
+        rem = float(time_limit) - (time.perf_counter() - t0)
+        if rem <= 0.0:
+            return False, "phase-1 time budget exhausted"
+        _set_options(h, highspy, [("time_limit", rem)])
     h.run()
+    if time_limit is not None and time.perf_counter() >= t0 + float(time_limit):
+        return False, "phase-1 time budget exhausted"
     name = _status_name(h)
     if name != "kOptimal":
         return False, f"phase-1 LP {name}"
@@ -1063,6 +1070,7 @@ def recession_ray(sf: StdForm, *, time_limit: Optional[float]) -> Optional[np.nd
     value gives a ray. The caller still checks it with ``primal_ray_verified``, so this
     decides only whether a ray is found, never whether one is accepted.
     """
+    t0 = time.perf_counter()
     highspy = require_highspy()
     if time_limit is not None and time_limit <= 0.0:
         return None
@@ -1077,7 +1085,14 @@ def recession_ray(sf: StdForm, *, time_limit: Optional[float]) -> Optional[np.nd
     h = _new_highs(highspy, opts)
     if _pass_model(h, highspy, work, integer=False)[0] == highspy.HighsStatus.kError:
         return None
+    if time_limit is not None:
+        rem = float(time_limit) - (time.perf_counter() - t0)
+        if rem <= 0.0:
+            return None
+        _set_options(h, highspy, [("time_limit", rem)])
     h.run()
+    if time_limit is not None and time.perf_counter() >= t0 + float(time_limit):
+        return None
     if _status_name(h) != "kOptimal":
         return None
     d = np.asarray(h.getSolution().col_value, dtype=np.float64)
@@ -1657,6 +1672,11 @@ def solve_lp_std(sf: StdForm, *, time_limit: Optional[float] = None) -> HighsOut
         return None if time_limit is None else float(time_limit) - (time.perf_counter() - t0)
 
     def done(out: HighsOutcome) -> HighsOutcome:
+        if time_limit is not None and remaining() <= 0.0:
+            out.status = "time_limit"
+            out.bound = None
+            out.gap_certified = False
+            out.ray = None
         out.wall_time = time.perf_counter() - t0
         out.stats = {**stats, **out.stats}
         return out
@@ -1696,6 +1716,11 @@ def solve_lp_std(sf: StdForm, *, time_limit: Optional[float] = None) -> HighsOut
             # re-verified against ``sf`` itself, so a perturbed answer is refused, not
             # trusted.
             stats["lp/highs_pass_warning"] = 1.0
+        rem = remaining()
+        if rem is not None:
+            if rem <= 0.0:
+                return done(HighsOutcome("time_limit", message="LP setup exhausted budget"))
+            _set_options(h, highspy, [("time_limit", float(rem))])
         run_st = h.run()
         name = _status_name(h)
         info = h.getInfo()
@@ -4125,7 +4150,9 @@ def _solve_milp_std(
 # ─────────────────────────────────────────────────────────────
 
 
-def solve_lp(c, A_ub=None, b_ub=None, A_eq=None, b_eq=None, bounds=None, time_limit=None):
+def solve_lp(
+    c, A_ub=None, b_ub=None, A_eq=None, b_eq=None, bounds=None, time_limit=None, *, deadline=None
+):
     """``min cᵀx s.t. A_ub x <= b_ub, A_eq x = b_eq`` returning an ``LPResult``.
 
     Used for relaxation-dual recovery. Inequality rows get a nonnegative logical, so
@@ -4133,8 +4160,13 @@ def solve_lp(c, A_ub=None, b_ub=None, A_eq=None, b_eq=None, bounds=None, time_li
     ``_lp_qp_unpack_duals`` expects. ``OPTIMAL`` only for a certified outcome.
     """
     from discopt.solvers import LPResult, SolveStatus
+    from discopt.solvers._deadline import enclosing_deadline, expired, remaining
     from discopt.solvers.milp_simplex import _marshal_col_bounds
 
+    started = time.perf_counter()
+    deadline = enclosing_deadline(time_limit, deadline)
+    if expired(deadline):
+        return LPResult(status=SolveStatus.TIME_LIMIT)
     c = np.asarray(c, dtype=np.float64).ravel()
     n = c.shape[0]
     xl, xu = _marshal_col_bounds(bounds, n)
@@ -4158,13 +4190,17 @@ def solve_lp(c, A_ub=None, b_ub=None, A_eq=None, b_eq=None, bounds=None, time_li
         np.concatenate([xl, np.zeros(n_ub)]),
         np.concatenate([xu, np.full(n_ub, INF)]),
     )
-    out = solve_lp_std(sf, time_limit=time_limit)
+    if expired(deadline):
+        return LPResult(status=SolveStatus.TIME_LIMIT, wall_time=time.perf_counter() - started)
+    out = solve_lp_std(sf, time_limit=remaining(deadline))
     status = {
         "optimal": SolveStatus.OPTIMAL,
         "infeasible": SolveStatus.INFEASIBLE,
         "unbounded": SolveStatus.UNBOUNDED,
         "time_limit": SolveStatus.TIME_LIMIT,
     }.get(out.status, SolveStatus.ERROR)
+    if expired(deadline):
+        status = SolveStatus.TIME_LIMIT
     return LPResult(
         status=status,
         x=None if out.x is None else out.x[:n],
@@ -4172,5 +4208,5 @@ def solve_lp(c, A_ub=None, b_ub=None, A_eq=None, b_eq=None, bounds=None, time_li
         dual_values=out.row_dual,
         reduced_costs=None if out.col_dual is None else out.col_dual[:n],
         iterations=int(out.stats.get("lp/iters", 0)),
-        wall_time=out.wall_time,
+        wall_time=time.perf_counter() - started,
     )

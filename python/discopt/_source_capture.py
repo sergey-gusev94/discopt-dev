@@ -63,9 +63,15 @@ class Operation:
     def publish(self):
         if self._failure is not None:
             raise SourceRefusal(self._failure)
-        self.publication_capture_count += 1
-        if not self.repr.source_matches(self.model):
-            raise SourceRefusal("source changed during the operation")
+        try:
+            self.remaining_time()
+            self.publication_capture_count += 1
+            if not self.repr.source_matches(self.model):
+                raise SourceRefusal("source changed during the operation")
+            self.remaining_time()
+        except (SourceRefusal, RuntimeError) as exc:
+            self.latch_failure(exc)
+            raise
 
 
 def _active_operation():

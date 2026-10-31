@@ -34,6 +34,7 @@ from discopt.solvers import (
     SolveStatus,
     pounce_option_defaults,
 )
+from discopt.solvers._deadline import bounded_options, enclosing_deadline, expired, remaining
 
 logger = logging.getLogger(__name__)
 
@@ -215,6 +216,8 @@ def _certify_unbounded_ray(
     ub: np.ndarray,
     opts: dict,
     Q: Optional[np.ndarray] = None,
+    *,
+    deadline=None,
 ) -> bool:
     """Whether a genuine improving recession direction exists — an *earned*
     ``UNBOUNDED``, rather than one inferred from a numerical-failure code.
@@ -269,6 +272,8 @@ def _certify_unbounded_ray(
     Returns ``False`` whenever the ray LP does not itself reach a clean optimum,
     so an undecidable case never becomes a certificate (CLAUDE.md §1).
     """
+    if expired(deadline):
+        return False
     n = len(c)
     finite_lo = lb > -_INF
     finite_hi = ub < _INF
@@ -299,6 +304,7 @@ def _certify_unbounded_ray(
         d_hi,
         np.zeros(n),
         opts,
+        deadline=deadline,
     )
     threshold = -_RAY_COST_TOL * max(1.0, float(np.max(np.abs(c))) if n else 1.0)
     if (
@@ -309,7 +315,7 @@ def _certify_unbounded_ray(
     ):
         d = np.asarray(res.x, dtype=np.float64)[:n]
         if _ray_verified_exactly(d, c, A_ray, cl_ray, cu_ray, d_lo, d_hi):
-            return True
+            return not expired(deadline)
     # #1618 A-09: the interior-point ray LP returns an *interior* optimum of the
     # cone LP -- every column strictly inside its box, ~1e-8 off the faces -- whose
     # support is the whole cone, and the exact step can then reject it although a
@@ -317,7 +323,7 @@ def _certify_unbounded_ray(
     # refused). A vertex of the same LP has a minimal support. HiGHS (simplex with
     # crossover) proposes one, and the identical exact check decides it, so this
     # second candidate can only supply a proof, never loosen one.
-    return _ray_verified_exactly_highs(c, A_ray, cl_ray, cu_ray, d_lo, d_hi)
+    return _ray_verified_exactly_highs(c, A_ray, cl_ray, cu_ray, d_lo, d_hi, deadline=deadline)
 
 
 def _ray_verified_exactly(d, c, A_ray, cl_ray, cu_ray, d_lo, d_hi) -> bool:
@@ -385,7 +391,7 @@ def _ray_std_form(c, A_ray, cl_ray, cu_ray, d_lo, d_hi):
     )
 
 
-def _ray_verified_exactly_highs(c, A_ray, cl_ray, cu_ray, d_lo, d_hi) -> bool:
+def _ray_verified_exactly_highs(c, A_ray, cl_ray, cu_ray, d_lo, d_hi, *, deadline=None) -> bool:
     """A HiGHS vertex of the ray LP, decided by the same exact check (#1618 A-09).
 
     :func:`~discopt.solvers.lp_milp_highs.recession_ray` solves ``min c'd`` over the
@@ -396,10 +402,12 @@ def _ray_verified_exactly_highs(c, A_ray, cl_ray, cu_ray, d_lo, d_hi) -> bool:
     from discopt.solvers.lp_milp_highs import primal_ray_verified, recession_ray
 
     sf = _ray_std_form(c, A_ray, cl_ray, cu_ray, d_lo, d_hi)
-    d = recession_ray(sf, time_limit=None)
+    if expired(deadline):
+        return False
+    d = recession_ray(sf, time_limit=remaining(deadline))
     if d is None:
         return False
-    return primal_ray_verified(d, sf)
+    return primal_ray_verified(d, sf) and not expired(deadline)
 
 
 def _settle_ambiguous_unbounded(
@@ -411,6 +419,8 @@ def _settle_ambiguous_unbounded(
     lb: np.ndarray,
     ub: np.ndarray,
     opts: dict,
+    *,
+    deadline=None,
 ) -> LPResult:
     """Keep ``UNBOUNDED`` only when :func:`_certify_unbounded_ray` exhibits a ray.
 
@@ -420,7 +430,7 @@ def _settle_ambiguous_unbounded(
     """
     if result.status != SolveStatus.UNBOUNDED:
         return result
-    if _certify_unbounded_ray(c, A, cl, cu, lb, ub, opts):
+    if _certify_unbounded_ray(c, A, cl, cu, lb, ub, opts, deadline=deadline):
         return result
     logger.debug(
         "POUNCE exited with an ambiguous Ipopt code 3/4 and no improving recession "
@@ -576,6 +586,58 @@ def solve_lp(
     options: Optional[dict] = None,
     certificate: bool = False,
     solve_report: bool = False,
+    *,
+    deadline: Optional[float] = None,
+) -> LPResult:
+    """Solve with one soft deadline shared by all recovery and verifier phases.
+
+    A stricter max_wall_time option also bounds the whole call. None preserves
+    no-limit operation. Opaque backend calls cannot be forcibly interrupted.
+    """
+    started = time.perf_counter()
+    deadline = enclosing_deadline(time_limit, deadline)
+    if options and "max_wall_time" in options:
+        deadline = enclosing_deadline(options["max_wall_time"], deadline)
+    if expired(deadline):
+        return LPResult(status=SolveStatus.TIME_LIMIT, wall_time=time.perf_counter() - started)
+    result = _solve_lp(
+        c=c,
+        A_ub=A_ub,
+        b_ub=b_ub,
+        A_eq=A_eq,
+        b_eq=b_eq,
+        bounds=bounds,
+        warm_basis=warm_basis,
+        time_limit=time_limit,
+        x0=x0,
+        options=options,
+        certificate=certificate,
+        solve_report=solve_report,
+        deadline=deadline,
+    )
+    if expired(deadline):
+        # Preserve ordinary point information; expired work grants no new proof.
+        result.status = SolveStatus.TIME_LIMIT
+        result.infeasibility_certificate = None
+    result.wall_time = time.perf_counter() - started
+    return result
+
+
+def _solve_lp(
+    c: np.ndarray,
+    A_ub: Optional[Union[np.ndarray, sp.spmatrix]] = None,
+    b_ub: Optional[np.ndarray] = None,
+    A_eq: Optional[Union[np.ndarray, sp.spmatrix]] = None,
+    b_eq: Optional[np.ndarray] = None,
+    bounds: Optional[List[Tuple[float, float]]] = None,
+    warm_basis: Optional[object] = None,
+    time_limit: Optional[float] = None,
+    x0: Optional[np.ndarray] = None,
+    options: Optional[dict] = None,
+    certificate: bool = False,
+    solve_report: bool = False,
+    *,
+    deadline: Optional[float] = None,
 ) -> LPResult:
     """Solve ``min c^T x`` s.t. linear constraints and bounds via POUNCE.
 
@@ -670,7 +732,9 @@ def solve_lp(
     if time_limit is not None:
         opts.setdefault("max_wall_time", float(time_limit))
 
-    result = _solve_core(c_arr, A, cl, cu, lb, ub, x0, opts, solve_report=solve_report)
+    result = _solve_core(
+        c_arr, A, cl, cu, lb, ub, x0, opts, solve_report=solve_report, deadline=deadline
+    )
 
     # ---- infeasibility certificate (roadmap P0.2) ---------------------------
     # An IPM does not always certify infeasibility: an inconsistent system can
@@ -699,7 +763,7 @@ def solve_lp(
         SolveStatus.UNBOUNDED,
         SolveStatus.INFEASIBLE,
     ):
-        phase1 = _phase1_min_violation(A, cl, cu, lb, ub, opts)
+        phase1 = _phase1_min_violation(A, cl, cu, lb, ub, opts, deadline=deadline)
         verdict = (
             _phase1_verdict(phase1.slacks, cl, cu, phase1.row_activity)
             if phase1 is not None
@@ -711,7 +775,7 @@ def solve_lp(
             # so this is an LP question and the exact simplex decides it over the
             # box as declared. Only a proof is taken: a verified Farkas ray, or an
             # exhibited point that is re-checked here.
-            verdict = _simplex_feasibility_verdict(A, cl, cu, lb, ub)
+            verdict = _simplex_feasibility_verdict(A, cl, cu, lb, ub, deadline=deadline)
         if verdict == PHASE1_INFEASIBLE:
             return LPResult(
                 status=SolveStatus.INFEASIBLE,
@@ -771,7 +835,7 @@ def solve_lp(
     # code-3/4 exit. This settles the other one: UNBOUNDED survives only if a ray
     # is actually exhibited, so the certificate is earned rather than inferred from
     # a numerical-failure code (#940).
-    return _settle_ambiguous_unbounded(result, c_arr, A, cl, cu, lb, ub, opts)
+    return _settle_ambiguous_unbounded(result, c_arr, A, cl, cu, lb, ub, opts, deadline=deadline)
 
 
 def solve_lp_kkt(
@@ -999,6 +1063,8 @@ def _simplex_feasibility_verdict(
     cu: np.ndarray,
     lb: np.ndarray,
     ub: np.ndarray,
+    *,
+    deadline=None,
 ) -> str:
     """Decide ``{x : cl <= A x <= cu, lb <= x <= ub}`` exactly, with the Rust simplex.
 
@@ -1057,6 +1123,8 @@ def _simplex_feasibility_verdict(
             ub_rows.append(-A[i])
             ub_rhs.append(-lo)
 
+    if expired(deadline):
+        return PHASE1_UNDECIDED
     try:
         res = _simplex_solve_lp(
             np.zeros(n, dtype=np.float64),
@@ -1066,11 +1134,15 @@ def _simplex_feasibility_verdict(
             np.asarray(eq_rhs, dtype=np.float64) if eq_rows else None,
             list(zip(lb.tolist(), ub.tolist())),
             max_iter=_FEASIBILITY_ORACLE_MAX_ITER,
+            time_limit=remaining(deadline),
+            deadline=deadline,
         )
     except Exception as exc:  # noqa: BLE001 - the oracle may decline; it may not fail a solve
         logger.debug("feasibility oracle raised %s: %s", type(exc).__name__, exc)
         return PHASE1_UNDECIDED
 
+    if expired(deadline):
+        return PHASE1_UNDECIDED
     if res.status == SolveStatus.INFEASIBLE:
         # The engine exits Infeasible only on a Farkas ray it has verified
         # (``farkas_ray_certifies``), so this is a proof, not a label.
@@ -1131,6 +1203,8 @@ def _solve_core(
     x0: np.ndarray,
     opts: dict,
     solve_report: bool = False,
+    *,
+    deadline=None,
 ) -> LPResult:
     """Solve ``min c^T x`` over stacked rows ``cl <= A x <= cu`` and bounds.
 
@@ -1153,6 +1227,11 @@ def _solve_core(
         except (TypeError, ValueError, RuntimeError):
             pass
 
+    opts = bounded_options(opts, deadline)
+    if opts is None:
+        return LPResult(status=SolveStatus.TIME_LIMIT)
+    if "max_wall_time" in opts:
+        problem.add_option("max_wall_time", opts["max_wall_time"])
     t0 = time.perf_counter()
     report = None
     with _timing.charge("pounce"):
@@ -1164,6 +1243,8 @@ def _solve_core(
             x, info = problem.solve(x0)
     wall_time = time.perf_counter() - t0
 
+    if expired(deadline):
+        return LPResult(status=SolveStatus.TIME_LIMIT, wall_time=wall_time)
     status = _LP_STATUS_MAP.get(info.get("status", -100), SolveStatus.ERROR)
     iters = int(info.get("iter_count", 0))
 
@@ -1230,6 +1311,8 @@ def _phase1_min_violation(
     lb: np.ndarray,
     ub: np.ndarray,
     opts: dict,
+    *,
+    deadline=None,
 ) -> Optional[Phase1Solution]:
     """Per-row minimal constraint violation of ``cl <= A x <= cu`` over the box.
 
@@ -1244,6 +1327,8 @@ def _phase1_min_violation(
     alongside the row activity it was computed at (see :class:`Phase1Solution`),
     or ``None`` if even the (well-posed) Phase-1 solve did not reach optimality.
     """
+    if expired(deadline):
+        return None
     m, n = A.shape
     eye = np.eye(m, dtype=np.float64)
     # [A | -I] bounded above by cu;  [A | +I] bounded below by cl.
@@ -1255,7 +1340,7 @@ def _phase1_min_violation(
     ub2 = np.concatenate([ub, np.full(m, _INF)])
     x0 = np.concatenate([_interior_start(lb, ub), np.ones(m)])
 
-    res = _solve_core(c2, A2, cl2, cu2, lb2, ub2, x0, opts)
+    res = _solve_core(c2, A2, cl2, cu2, lb2, ub2, x0, opts, deadline=deadline)
     if res.status == SolveStatus.OPTIMAL and res.x is not None:
         # The slacks are the trailing m entries; clip tiny negatives from the
         # interior-point tolerance.
