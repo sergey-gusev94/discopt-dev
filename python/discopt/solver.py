@@ -51,6 +51,7 @@ from discopt._relax.problem_classifier import _DENSE_A_MAX_BYTES, _sp_issparse
 from discopt._relax.problem_classifier import dense_A as _dense_A
 from discopt._relax.problem_classifier import dense_Q as _dense_Q
 from discopt.modeling.core import _exact_source_solve
+from discopt.solvers._deadline import enclosing_deadline, expired, remaining
 
 if TYPE_CHECKING:
     from discopt._evaluator_cache import Fingerprint as _EvaluatorFingerprint
@@ -137,17 +138,18 @@ def _os_threads_available() -> bool:
     A capability probe, not a platform test: ``sys.platform == "emscripten"``
     would cover Pyodide and silently miss the next threadless environment (wasi,
     a sandbox that blocks ``clone``, a container already at its thread limit).
-    Spawning one thread asks exactly what Rayon is about to ask. Cached for the
+    Starting one thread asks what Rayon is about to ask, without waiting for
+    optional target completion. Cached for the
     process — ``lru_cache`` on a no-argument function.
     """
-    started = threading.Event()
     try:
-        worker = threading.Thread(target=started.set, daemon=True)
+        worker = threading.Thread(target=lambda: None, daemon=True)
         worker.start()
     except RuntimeError:  # "can't start new thread"
         return False
-    worker.join(timeout=30.0)
-    return started.is_set()
+    # A successful start answers the capability question. No independent join
+    # budget is needed. Thread.start itself is an opaque, nonpreemptible call.
+    return True
 
 
 def _verify_and_inject_candidate(
@@ -29235,6 +29237,8 @@ def _convex_qp_node_lower_bound(
     x,
     y=None,
     z=None,
+    *,
+    deadline=None,
 ) -> float:
     """A rigorous lower bound on ``min 1/2 x'Px + c'x + obj_const`` over the node
     ``G x <= h, A x = b, node_lb <= x <= node_ub`` from an IPM point ``x`` (#1537).
@@ -29258,6 +29262,8 @@ def _convex_qp_node_lower_bound(
     were summed is subtracted, since the expanded objective cancels terms of size
     ``obj_const``. ``-inf`` when neither applies: the node then stays open.
     """
+    if expired(deadline):
+        return float(-np.inf)
     x = np.asarray(x, dtype=np.float64)
     n = x.shape[0]
     lo = np.asarray(node_lb, dtype=np.float64)
@@ -29348,17 +29354,21 @@ def _convex_qp_node_lower_bound(
             max(
                 box_only,
                 closed,
-                _convex_qp_node_lower_bound(P, c, obj_const, G, h, A, b, node_lb, node_ub, x),
+                _convex_qp_node_lower_bound(
+                    P, c, obj_const, G, h, A, b, node_lb, node_ub, x, deadline=deadline
+                ),
             )
         )
 
     # Multiplier-free: f(x) + min over the node polyhedron of grad f(x) . (u - x).
-    if not _highs_lp_verifier_available():
+    if expired(deadline) or not _highs_lp_verifier_available():
         return box_only
     from discopt.solvers import SolveStatus
     from discopt.solvers.lp_milp_highs import solve_lp as _highs_solve_lp
 
     g0 = Px + cv
+    if expired(deadline):
+        return box_only
     res = _highs_solve_lp(
         g0,
         A_ub=_matrix_operand(G) if has_G else None,
@@ -29366,8 +29376,14 @@ def _convex_qp_node_lower_bound(
         A_eq=_matrix_operand(A) if has_A else None,
         b_eq=np.asarray(b, dtype=np.float64) if has_A else None,
         bounds=list(zip(np.asarray(node_lb, float).tolist(), np.asarray(node_ub, float).tolist())),
+        deadline=deadline,
     )
-    if res.status != SolveStatus.OPTIMAL or res.objective is None or res.x is None:
+    if (
+        expired(deadline)
+        or res.status != SolveStatus.OPTIMAL
+        or res.objective is None
+        or res.x is None
+    ):
         return box_only
     lin = float(res.objective) - float(g0 @ x)
     m3 = float(np.abs(g0) @ (np.abs(np.asarray(res.x, dtype=np.float64)) + ax))
@@ -29378,7 +29394,7 @@ def _convex_qp_node_lower_bound(
     return max(box_only, f + lin - lp_slack - eps * (mag + m3 + abs(f)))
 
 
-def _linear_node_verified_empty(A_ub, b_ub, A_eq, b_eq, node_lb, node_ub) -> bool:
+def _linear_node_verified_empty(A_ub, b_ub, A_eq, b_eq, node_lb, node_ub, *, deadline=None) -> bool:
     """Whether ``A_ub x <= b_ub, A_eq x = b_eq, node_lb <= x <= node_ub`` is PROVED empty.
 
     #1537: every POUNCE node path pruned on POUNCE's own ``primal_infeasible`` label
@@ -29395,6 +29411,8 @@ def _linear_node_verified_empty(A_ub, b_ub, A_eq, b_eq, node_lb, node_ub) -> boo
     """
     from discopt.solvers import SolveStatus
 
+    if expired(deadline):
+        return False
     lb = np.asarray(node_lb, dtype=np.float64)
     if not _highs_lp_verifier_available():
         # No Farkas verifier on this platform (WASM). Corroborate instead: the
@@ -29407,6 +29425,8 @@ def _linear_node_verified_empty(A_ub, b_ub, A_eq, b_eq, node_lb, node_ub) -> boo
         if not SIMPLEX_AVAILABLE:
             return False
         ub0 = np.asarray(node_ub, dtype=np.float64)
+        if expired(deadline):
+            return False
         res0 = _simplex_solve_lp(
             np.zeros(lb.shape[0]),
             A_ub=None if _matrix_rows(A_ub) == 0 else A_ub,
@@ -29414,11 +29434,15 @@ def _linear_node_verified_empty(A_ub, b_ub, A_eq, b_eq, node_lb, node_ub) -> boo
             A_eq=None if _matrix_rows(A_eq) == 0 else A_eq,
             b_eq=None if _matrix_rows(A_eq) == 0 else b_eq,
             bounds=list(zip(lb.tolist(), ub0.tolist())),
+            time_limit=remaining(deadline),
+            deadline=deadline,
         )
-        return bool(res0.status == SolveStatus.INFEASIBLE)
+        return bool(not expired(deadline) and res0.status == SolveStatus.INFEASIBLE)
     from discopt.solvers.lp_milp_highs import solve_lp as _highs_solve_lp
 
     ub = np.asarray(node_ub, dtype=np.float64)
+    if expired(deadline):
+        return False
     res = _highs_solve_lp(
         np.zeros(lb.shape[0]),
         A_ub=None if _matrix_rows(A_ub) == 0 else A_ub,
@@ -29426,8 +29450,9 @@ def _linear_node_verified_empty(A_ub, b_ub, A_eq, b_eq, node_lb, node_ub) -> boo
         A_eq=None if _matrix_rows(A_eq) == 0 else A_eq,
         b_eq=None if _matrix_rows(A_eq) == 0 else b_eq,
         bounds=list(zip(lb.tolist(), ub.tolist())),
+        deadline=deadline,
     )
-    return bool(res.status == SolveStatus.INFEASIBLE)
+    return bool(not expired(deadline) and res.status == SolveStatus.INFEASIBLE)
 
 
 def _recovered_point_passes_exit_gate(x, A_ub, b_ub, A_eq, b_eq, lb, ub) -> bool:
@@ -29539,6 +29564,8 @@ def _structured_node_recovery(
     b_eq,
     Q: Optional[np.ndarray] = None,
     time_limit: Optional[float] = None,
+    *,
+    deadline=None,
 ):
     """Re-solve a node relaxation with POUNCE's structured convex LP/QP engine.
 
@@ -29561,6 +29588,9 @@ def _structured_node_recovery(
     rows before being handed back, so a drifted iterate cannot seed a spurious
     bound or incumbent.
     """
+    deadline = enclosing_deadline(time_limit, deadline)
+    if expired(deadline):
+        return None
     try:
         import pounce
 
@@ -29577,6 +29607,8 @@ def _structured_node_recovery(
     b_ub_m = None if b_ub is None else np.asarray(b_ub, dtype=np.float64)
     A_eq_m = None if A_eq is None else _matrix_operand(A_eq)
     b_eq_m = None if b_eq is None else np.asarray(b_eq, dtype=np.float64)
+    if expired(deadline):
+        return None
     try:
         res = pounce.solve_qp(
             P=None if Q is None else _matrix_operand(Q),
@@ -29587,7 +29619,7 @@ def _structured_node_recovery(
             b=b_eq_m,
             lb=lb_n,
             ub=ub_n,
-            time_limit=time_limit,
+            time_limit=remaining(deadline),
         )
     except Exception as e:  # noqa: BLE001 - external backend; see comment
         # #1514: kept as a sound fallback. POUNCE is an external IPM whose native
@@ -29599,8 +29631,12 @@ def _structured_node_recovery(
         _warn_fallback_once("POUNCE structured node recovery", e, "leaving the node open")
         return None
 
+    if expired(deadline):
+        return None
     if res.status == "primal_infeasible":
-        if _linear_node_verified_empty(A_ub_m, b_ub_m, A_eq_m, b_eq_m, lb_n, ub_n):
+        if _linear_node_verified_empty(
+            A_ub_m, b_ub_m, A_eq_m, b_eq_m, lb_n, ub_n, deadline=deadline
+        ):
             return _NodeRecovery(certified_infeasible=True)
         return None  # #1537: an unverified label settles nothing
     if res.status != "optimal" or res.x is None or not np.isfinite(res.obj):
@@ -29624,7 +29660,10 @@ def _structured_node_recovery(
         x_sol,
         y=getattr(res, "y", None),
         z=getattr(res, "z", None),
+        deadline=deadline,
     )
+    if expired(deadline):
+        return None
     checked = _checked_recovery_point(
         x_sol, c, obj_const, Q, node_lb, node_ub, A_ub, b_ub, A_eq, b_eq
     )
@@ -29656,6 +29695,9 @@ def _pounce_recover_node_bound(
     Returns :class:`_NodeRecovery` or ``None``. Raw optimal status supplies
     neither an attained objective nor node-retirement authority by itself.
     """
+    deadline = t_start + time_limit
+    if expired(deadline):
+        return None
     try:
         if Q is None:
             from discopt.solvers.lp_pounce import POUNCE_AVAILABLE
@@ -29683,12 +29725,24 @@ def _pounce_recover_node_bound(
     # master (POUNCE main, 100 s budget, 31 nodes). A solve stopped at its budget
     # returns ``time_limit``, which settles nothing, and a skipped one returns
     # ``None`` -- either way the node stays open on its parent bound, the answer
-    # the deadline gives it anyway. The callback fallback keeps its 0.5 s floor.
-    remaining = time_limit - (time.perf_counter() - t_start)
-    if _tuning().structured_node_recovery and remaining > 0.0:
+    # the deadline gives it anyway. Every subsequent verifier shares this deadline.
+    left = remaining(deadline)
+    if _tuning().structured_node_recovery and left > 0.0:
         rec = _structured_node_recovery(
-            node_lb, node_ub, c, obj_const, A_ub, b_ub, A_eq, b_eq, Q=Q, time_limit=remaining
+            node_lb,
+            node_ub,
+            c,
+            obj_const,
+            A_ub,
+            b_ub,
+            A_eq,
+            b_eq,
+            Q=Q,
+            time_limit=left,
+            deadline=deadline,
         )
+        if expired(deadline):
+            return None
         if rec is not None:
             return rec
 
@@ -29711,6 +29765,7 @@ def _pounce_recover_node_bound(
         b_eq=b_eq,
         bounds=list(zip(np.asarray(node_lb).tolist(), np.asarray(node_ub).tolist())),
         time_limit=min(30.0, time_left),
+        deadline=deadline,
     )
     if Q is not None:
         kwargs["Q"] = Q
@@ -29725,6 +29780,8 @@ def _pounce_recover_node_bound(
         # backend cannot pass for a declining one.
         _warn_fallback_once("POUNCE node-bound recovery", e, "leaving the node open")
         return None
+    if expired(deadline):
+        return None
     if (
         res.status == SolveStatus.OPTIMAL
         and res.objective is not None
@@ -29738,11 +29795,13 @@ def _pounce_recover_node_bound(
             return None
         value, point = checked
         bound = _convex_qp_node_lower_bound(
-            Q, c, obj_const, A_ub, b_ub, A_eq, b_eq, node_lb, node_ub, point
+            Q, c, obj_const, A_ub, b_ub, A_eq, b_eq, node_lb, node_ub, point, deadline=deadline
         )
+        if expired(deadline):
+            return None
         return _NodeRecovery(bound, point, value)
     if res.status == SolveStatus.INFEASIBLE:
-        if _linear_node_verified_empty(A_ub, b_ub, A_eq, b_eq, node_lb, node_ub):
+        if _linear_node_verified_empty(A_ub, b_ub, A_eq, b_eq, node_lb, node_ub, deadline=deadline):
             return _NodeRecovery(certified_infeasible=True)
         return None  # #1537: an unverified label settles nothing
     return None
@@ -29986,7 +30045,7 @@ def _qp_batch_pool_width() -> int:
 
 
 def _solve_qp_batch_by_deadline(solve_qp_batch, problems: list, deadline: float) -> list:
-    """``solve_qp_batch(problems)`` in pool-width chunks that all end by ``deadline``.
+    """``solve_qp_batch(problems)`` in pool-width chunks sharing ``deadline``.
 
     Each chunk gets the whole remainder as its per-instance ``time_limit`` and is
     not started once nothing is left; its entries are then ``None`` (#1928
@@ -30150,6 +30209,7 @@ def _pounce_qp_relaxation_nodes(
     (the slacks are reconstructed, not solved for). Falls back to the serial
     callback path if ``solve_qp_batch`` is unavailable or the wave raises.
     """
+    deadline = t_start + time_limit
     n_batch = len(batch_lb)
     c = np.asarray(qp_data.c, dtype=np.float64)
     b_eq = np.asarray(qp_data.b_eq, dtype=np.float64)
@@ -30168,6 +30228,9 @@ def _pounce_qp_relaxation_nodes(
     x_vals = np.full((n_batch, n_total), np.nan, dtype=np.float64)
     obj_const = float(qp_data.obj_const)
 
+    if expired(deadline):
+        return clean, infeasible, obj_vals, lb_vals, x_vals
+
     # --- Batched structured-QP path (pounce-solver >= 0.5) ---
     solve_qp_batch = None
     try:
@@ -30181,7 +30244,7 @@ def _pounce_qp_relaxation_nodes(
     # exists on a threadless platform but cannot run there, and calling it
     # panics past the fallback below (see ``_os_threads_available``). Treating
     # that as unavailable is exactly what this function's docstring promises.
-    if solve_qp_batch is not None and not _os_threads_available():
+    if solve_qp_batch is not None and (expired(deadline) or not _os_threads_available()):
         logger.debug("No OS threads (%s); using the serial QP node path", sys.platform)
         solve_qp_batch = None
 
@@ -30258,7 +30321,8 @@ def _pounce_qp_relaxation_nodes(
         # deadline and took 9.5 s). POUNCE's ``time_limit`` is per instance, opening
         # when the instance starts, so the wave is submitted one pool-width at a
         # time, each chunk with the whole remainder: the instances of a chunk run
-        # side by side, and every chunk ends by the deadline. A chunk with nothing
+        # side by side. No new chunk starts after the deadline; opaque native work
+        # may overrun. A chunk with nothing
         # left is not started: its nodes stay open on their parent bounds (``clean``
         # stays False), the answer the deadline gives them anyway. Instances are
         # solved independently, so chunking changes no result inside the limit.
@@ -30271,6 +30335,8 @@ def _pounce_qp_relaxation_nodes(
                 _warn_fallback_once("batched POUNCE QP wave", e, "solving the wave serially")
         if results is not None:
             for i in range(n_batch):
+                if expired(deadline):
+                    break
                 res = results[i]
                 if res is None:  # its chunk was past the deadline: left open
                     continue
@@ -30298,12 +30364,22 @@ def _pounce_qp_relaxation_nodes(
                             x_s,
                             y=getattr(res, "y", None),
                             z=getattr(res, "z", None),
+                            deadline=deadline,
                         )
+                        if expired(deadline):
+                            clean[i] = False
+                            lb_vals[i] = -np.inf
                 elif res.status == "primal_infeasible":
                     # #1537: a label, not a certificate; unverified -> left untrusted
                     # (the caller's non-clean path keeps the node open).
                     infeasible[i] = _linear_node_verified_empty(
-                        A_ub_m, b_ub_m, A_eq_m, b_eq_m, problems[i]["lb"], problems[i]["ub"]
+                        A_ub_m,
+                        b_ub_m,
+                        A_eq_m,
+                        b_eq_m,
+                        problems[i]["lb"],
+                        problems[i]["ub"],
+                        deadline=deadline,
                     )
             return clean, infeasible, obj_vals, lb_vals, x_vals
 
@@ -30317,7 +30393,9 @@ def _pounce_qp_relaxation_nodes(
     slack_ub = np.full(n_slack, 1e20, dtype=np.float64)
 
     for i in range(n_batch):
-        time_left = max(0.5, time_limit - (time.perf_counter() - t_start))
+        time_left = remaining(deadline)
+        if time_left <= 0.0:
+            break
         lb_full = np.concatenate([np.asarray(batch_lb[i], dtype=np.float64), slack_lb])
         ub_full = np.concatenate([np.asarray(batch_ub[i], dtype=np.float64), slack_ub])
         bounds = list(zip(lb_full.tolist(), ub_full.tolist()))
@@ -30329,6 +30407,7 @@ def _pounce_qp_relaxation_nodes(
                 b_eq=b_eq,
                 bounds=bounds,
                 time_limit=min(30.0, time_left),
+                deadline=deadline,
             )
         except Exception as e:  # noqa: BLE001 - external backend; see comment
             # #1514: kept as a sound fallback. POUNCE's native layer can raise
@@ -30338,6 +30417,8 @@ def _pounce_qp_relaxation_nodes(
             # declining one.
             _warn_fallback_once("POUNCE node QP solve", e, "leaving the node open")
             continue
+        if expired(deadline):
+            break
         if (
             res.status == SolveStatus.OPTIMAL
             and res.x is not None
@@ -30351,11 +30432,26 @@ def _pounce_qp_relaxation_nodes(
                 x_vals[i] = x_full
                 # No structured multipliers on this path: the LP tangent bound.
                 lb_vals[i] = _convex_qp_node_lower_bound(
-                    Q, c, obj_const, None, None, A_eq, b_eq, lb_full, ub_full, x_full
+                    Q,
+                    c,
+                    obj_const,
+                    None,
+                    None,
+                    A_eq,
+                    b_eq,
+                    lb_full,
+                    ub_full,
+                    x_full,
+                    deadline=deadline,
                 )
+                if expired(deadline):
+                    clean[i] = False
+                    lb_vals[i] = -np.inf
         elif res.status == SolveStatus.INFEASIBLE:
             # #1537: verified on the slack form this path solved (slacks >= 0).
-            infeasible[i] = _linear_node_verified_empty(None, None, A_eq, b_eq, lb_full, ub_full)
+            infeasible[i] = _linear_node_verified_empty(
+                None, None, A_eq, b_eq, lb_full, ub_full, deadline=deadline
+            )
     return clean, infeasible, obj_vals, lb_vals, x_vals
 
 
@@ -30376,6 +30472,9 @@ def _solve_node_lp_pounce(
     Returns ``(lower_bound, solution_over_n_vars, "optimal")``,
     ``(sentinel, None, "infeasible")``, or ``None`` when POUNCE is unavailable
     or could not settle the node (the caller falls back / decertifies)."""
+    deadline = None if is_root else t_start + time_limit
+    if expired(deadline):
+        return None
     try:
         import pounce
 
@@ -30438,6 +30537,8 @@ def _solve_node_lp_pounce(
         # falls back or keeps it open). The first failure per solve is a WARNING.
         _warn_fallback_once("POUNCE convex node solve", e, "leaving the node unsettled")
         return None
+    if expired(deadline):
+        return None
     if res.status == "optimal" and res.x is not None and np.isfinite(res.obj):
         x_sol = np.asarray(res.x, dtype=np.float64)
         # Soundness gate: reject a node point that violates its own rows so a
@@ -30472,10 +30573,15 @@ def _solve_node_lp_pounce(
             x_sol,
             y=getattr(res, "y", None),
             z=getattr(res, "z", None),
+            deadline=deadline,
         )  # #1537: a rigorous bound, not c'x at the IPM point
+        if expired(deadline):
+            return None
         return (bound, x_sol[:n_vars], "optimal")
     if res.status == "primal_infeasible":
-        if _linear_node_verified_empty(A_ub_m, b_ub_m, A_eq_m, b_eq_m, lb_n, ub_n):
+        if _linear_node_verified_empty(
+            A_ub_m, b_ub_m, A_eq_m, b_eq_m, lb_n, ub_n, deadline=deadline
+        ):
             return (_INFEASIBILITY_SENTINEL, None, "infeasible")
         return None  # #1537: an unverified label settles nothing
     return None
@@ -30896,13 +31002,10 @@ def _pounce_round_incumbent(
         if attempt >= _ROUND_MAX_TRIES:
             break
         left = float(time_limit) - (time.perf_counter() - t_start)
-        # Floor each share at the same 0.5 s :func:`_pounce_recover_node_bound`
-        # already floors its own limit at. Without the floor an exhausted budget
-        # turns the whole ladder into a silent no-op that still reports "no
-        # feasible rounding" (CLAUDE.md §6) -- and the attempt cap, not the
-        # clock, is what bounds this loop.
-        share = max(0.5, left / float(max(1, _ROUND_MAX_TRIES - attempt)))
-        cand_tl = (time.perf_counter() - t_start) + share
+        if left <= 0.0:
+            break
+        share = left / float(max(1, _ROUND_MAX_TRIES - attempt))
+        cand_tl = min(time_limit, time_limit - left + share)
         fl = fl0.copy()
         fu = fu0.copy()
         fl[idx] = cand
@@ -30910,6 +31013,8 @@ def _pounce_round_incumbent(
         rec = _pounce_recover_node_bound(
             fl, fu, c, obj_const, A_ub, b_ub, A_eq, b_eq, t_start, cand_tl, Q=Q
         )
+        if time.perf_counter() >= t_start + cand_tl:
+            continue
         if rec is not None and not rec.certified_infeasible and rec.point is not None:
             x_cand = np.asarray(rec.point, dtype=np.float64).copy()
             if x_cand.shape != fl.shape:

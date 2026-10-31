@@ -141,6 +141,7 @@ def solve_lp(
     time_limit: Optional[float] = None,
     warm_basis: Optional[object] = None,  # accepted for compatibility; ignored
     max_iter: Optional[int] = None,
+    deadline: Optional[float] = None,
     **_kwargs: Any,
 ) -> LPResult:
     """Solve ``min c^T x  s.t.  A_ub x <= b_ub, A_eq x == b_eq, bounds`` exactly.
@@ -174,6 +175,12 @@ def solve_lp(
     raises :class:`TypeError` rather than being swallowed by ``**_kwargs`` — see
     :func:`_reject_unknown_kwargs`.
     """
+    from discopt.solvers._deadline import enclosing_deadline, expired, remaining
+
+    _t0 = time.perf_counter()
+    deadline = enclosing_deadline(time_limit, deadline)
+    if expired(deadline):
+        return LPResult(status=SolveStatus.TIME_LIMIT)
     _reject_unknown_kwargs(_kwargs)
 
     from discopt._rust import solve_lp_warm_csc_py
@@ -233,11 +240,11 @@ def solve_lp(
     # 0.1 s per-LP grant ran to optimality instead (``autocorr_bern30-23``: one
     # DBBT pass outlived a 60 s solve by 75 s). An exit on the deadline returns no
     # objective, like any non-optimal exit, so no caller can take a bound from it.
-    if time_limit is not None:
-        _warm_kw["time_limit_s"] = max(0.0, float(time_limit))
+    if expired(deadline):
+        return LPResult(status=SolveStatus.TIME_LIMIT, wall_time=time.perf_counter() - _t0)
+    if deadline is not None:
+        _warm_kw["time_limit_s"] = remaining(deadline)
     from discopt import _timing
-
-    _t0 = time.perf_counter()
 
     with _timing.charge("rust"):
         status, x_full, obj, iters, _cs, _bv, dual, _ray = solve_lp_warm_csc_py(
@@ -255,6 +262,8 @@ def solve_lp(
             **_warm_kw,
         )
 
+    if expired(deadline):
+        return LPResult(status=SolveStatus.TIME_LIMIT, wall_time=time.perf_counter() - _t0)
     status_map = {
         "optimal": SolveStatus.OPTIMAL,
         "infeasible": SolveStatus.INFEASIBLE,
@@ -284,12 +293,10 @@ def solve_lp(
 
         proved, _why = phase1_infeasibility_proof(
             StdForm.from_arrays(c_std, a_std, b_vec, lb_std, ub_std),
-            time_limit=(
-                None
-                if time_limit is None
-                else max(0.0, float(time_limit) - (time.perf_counter() - _t0))
-            ),
+            time_limit=remaining(deadline),
         )
+        if expired(deadline):
+            return LPResult(status=SolveStatus.TIME_LIMIT, wall_time=time.perf_counter() - _t0)
         if proved:
             return LPResult(status=SolveStatus.INFEASIBLE)
         return LPResult(status=st)
@@ -302,6 +309,8 @@ def solve_lp(
         verified = ray.shape == (n + m,) and primal_ray_verified(
             ray, StdForm.from_arrays(c_std, a_std, b_vec, lb_std, ub_std)
         )
+        if expired(deadline):
+            return LPResult(status=SolveStatus.TIME_LIMIT, wall_time=time.perf_counter() - _t0)
         return LPResult(status=st, ray_verified=bool(verified))
     if st != SolveStatus.OPTIMAL:
         return LPResult(status=st)

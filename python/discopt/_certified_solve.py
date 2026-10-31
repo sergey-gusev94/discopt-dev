@@ -199,9 +199,9 @@ def solve_entry(fn, model, args, kwargs, *, started=None):
                 "captured-original-domain" if result.x is not None else None
             )
             result.solver_stats["suspended_transforms"] = True
-            result.solver_stats["result_wall_time_stage"] = "before-final-source-publication"
+            result.solver_stats["result_wall_time_stage"] = "after-final-source-publication"
             result._model = model
-            result.wall_time = time.perf_counter() - start
+        result.wall_time = time.perf_counter() - start
         result.solver_stats["publication_capture_count"] = op.publication_capture_count
         if result.x is not None:
             model._last_solve_result = result
