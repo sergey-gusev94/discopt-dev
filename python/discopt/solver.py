@@ -29530,13 +29530,15 @@ class _NodeRecovery:
     certified_infeasible: bool = False
 
 
-def _checked_recovery_point(x, c, obj_const, Q, lb, ub, A_ub, b_ub, A_eq, b_eq):
+def _checked_recovery_point(x, c, obj_const, Q, lb, ub, A_ub, b_ub, A_eq, b_eq, *, deadline=None):
     """Evaluate the actual point after checking every supplied bound and row.
 
     Objective and row matrices may span only the structural prefix of an
     augmented point. Bounds cover the entire supplied frame, including slacks.
     No source/original-frame authority beyond these supplied arrays is implied.
     """
+    if expired(deadline):
+        return None
     x = np.asarray(x, dtype=np.float64)
     lo, hi = np.asarray(lb, dtype=np.float64), np.asarray(ub, dtype=np.float64)
     if x.ndim != 1 or x.shape != lo.shape or hi.shape != lo.shape or not np.all(np.isfinite(x)):
@@ -29562,7 +29564,10 @@ def _checked_recovery_point(x, c, obj_const, Q, lb, ub, A_ub, b_ub, A_eq, b_eq):
         if qm.shape != (xq.size, xq.size):
             return None
         value += 0.5 * float(xq @ (qm @ xq))
-    return (value, x.copy()) if np.isfinite(value) else None
+    if not np.isfinite(value):
+        return None
+    checked = value, x.copy()
+    return None if expired(deadline) else checked
 
 
 def _structured_node_recovery(
@@ -29680,12 +29685,13 @@ def _structured_node_recovery(
     if expired(deadline):
         return None
     checked = _checked_recovery_point(
-        x_sol, c, obj_const, Q, node_lb, node_ub, A_ub, b_ub, A_eq, b_eq
+        x_sol, c, obj_const, Q, node_lb, node_ub, A_ub, b_ub, A_eq, b_eq, deadline=deadline
     )
     if checked is None:
         return None
     value, point = checked
-    return _NodeRecovery(bound, point, value)
+    result = _NodeRecovery(bound, point, value)
+    return None if expired(deadline) else result
 
 
 def _pounce_recover_node_bound(
@@ -29804,7 +29810,7 @@ def _pounce_recover_node_bound(
     ):
         x_r = np.asarray(res.x, dtype=np.float64)
         checked = _checked_recovery_point(
-            x_r, c, obj_const, Q, node_lb, node_ub, A_ub, b_ub, A_eq, b_eq
+            x_r, c, obj_const, Q, node_lb, node_ub, A_ub, b_ub, A_eq, b_eq, deadline=deadline
         )
         if checked is None:
             return None
@@ -29814,7 +29820,8 @@ def _pounce_recover_node_bound(
         )
         if expired(deadline):
             return None
-        return _NodeRecovery(bound, point, value)
+        result = _NodeRecovery(bound, point, value)
+        return None if expired(deadline) else result
     if res.status == SolveStatus.INFEASIBLE:
         if _linear_node_verified_empty(A_ub, b_ub, A_eq, b_eq, node_lb, node_ub, deadline=deadline):
             return _NodeRecovery(certified_infeasible=True)
@@ -30740,6 +30747,9 @@ def _pounce_snap_incumbent(
     row/box checks before its evaluated value can be offered to the tree. Returns
     ``(objective, x)`` in minimization form, or ``None``.
     """
+    deadline = t_start + time_limit
+    if expired(deadline):
+        return None
     idx = [j for off, sz in zip(int_offsets, int_sizes) for j in range(off, off + int(sz))]
     if not idx:
         return None
@@ -30758,7 +30768,7 @@ def _pounce_snap_incumbent(
     rec = _pounce_recover_node_bound(
         fl, fu, c, obj_const, A_ub, b_ub, A_eq, b_eq, t_start, time_limit, Q=Q
     )
-    if rec is None or rec.certified_infeasible or rec.point is None:
+    if expired(deadline) or rec is None or rec.certified_infeasible or rec.point is None:
         return None
     x = np.asarray(rec.point, dtype=np.float64).copy()
     if x.shape != fl.shape:
@@ -30766,7 +30776,9 @@ def _pounce_snap_incumbent(
     # Pins are exact in the point claimed by this consumer. Check the rows again
     # after writing them: a tiny pin error can hide a large big-M row violation.
     x[idx] = snapped
-    return _checked_recovery_point(x, c, obj_const, Q, fl, fu, A_ub, b_ub, A_eq, b_eq)
+    return _checked_recovery_point(
+        x, c, obj_const, Q, fl, fu, A_ub, b_ub, A_eq, b_eq, deadline=deadline
+    )
 
 
 # #1064: round-fix-resolve tries at most this many candidate roundings per
@@ -31036,7 +31048,8 @@ def _pounce_round_incumbent(
                 continue
             x_cand[idx] = cand
             checked = _checked_recovery_point(
-                x_cand, c, obj_const, Q, fl, fu, A_ub, b_ub, A_eq, b_eq
+                x_cand, c, obj_const, Q, fl, fu, A_ub, b_ub, A_eq, b_eq,
+                deadline=t_start + cand_tl,
             )
             if checked is not None:
                 return checked

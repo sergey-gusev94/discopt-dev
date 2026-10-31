@@ -294,9 +294,10 @@ def test_native_module_backend_success_and_safe_decline():
     from discopt.solvers import lp_simplex
 
     rec = S._structured_node_recovery(**node(), Q=np.eye(1), time_limit=5)
-    assert rec is not None and rec[0] == "optimal"
-    assert rec[1] == pytest.approx(-2.0, abs=1e-5)
-    assert rec[2] == pytest.approx([2.0], abs=1e-4)
+    assert rec is not None and not rec.certified_infeasible
+    assert rec.lower_bound == pytest.approx(-2.0, abs=1e-5)
+    assert rec.primal_value == pytest.approx(-2.0, abs=1e-5)
+    assert rec.point == pytest.approx([2.0], abs=1e-4)
     assert S._structured_node_recovery(**node(), Q=np.eye(1), time_limit=0) is None
     assert S._linear_node_verified_empty(np.array([[1.0]]), np.array([-1.0]), None, None, [0], [1])
     result = lp_simplex.solve_lp(np.array([-1.0]), bounds=[(0, 1)], time_limit=5)
