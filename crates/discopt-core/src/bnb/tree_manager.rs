@@ -666,8 +666,8 @@ impl TreeManager {
             // Store solution for warm-starting children.
             node.parent_solution = Some(result.solution.clone());
         }
-        self.pending_results
-            .extend(results.iter().map(|r| PendingResult {
+        self.pending_results.extend(results.iter().map(|r| {
+            PendingResult {
                 node_id: r.node_id,
                 solution: r.solution.clone(),
                 is_feasible: r.is_feasible,
@@ -675,8 +675,14 @@ impl TreeManager {
                 // the optional checked primal value and the inherited floor.
                 bound_trusted: r.lower_bound.is_finite() && r.lower_bound < SENTINEL_THRESHOLD,
                 certified_infeasible: r.certified_infeasible,
-                primal_value: r.primal_value.filter(|v| v.is_finite()),
-            }));
+                // A failure/exclusion sentinel invalidates the attached point,
+                // including primal evidence left stale by a caller downgrade.
+                // Primal-only results instead use a raw dual floor of -inf.
+                primal_value: r
+                    .primal_value
+                    .filter(|v| v.is_finite() && r.lower_bound < SENTINEL_THRESHOLD),
+            }
+        }));
     }
 
     /// Process all evaluated nodes: prune, check integrality, branch.

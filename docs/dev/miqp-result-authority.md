@@ -31,7 +31,9 @@ of optimality or infeasibility.
 
 The Rust MILP driver now evaluates its checked integral vertex with its working
 cost vector, separately from its safe node dual bound. Failed and placeholder
-results carry no primal value. The legacy Python general-tree caller omits the
+results carry no primal value. Lazy veto-cap and failed-separator transitions
+clear primal authority too; the tree also ignores primals attached to
+failure/exclusion sentinels. The legacy Python general-tree caller omits the
 new field conservatively; it cannot implicitly promote a bound into an incumbent.
 Its existing checked incumbent funnel and all suspensions remain unchanged.
 

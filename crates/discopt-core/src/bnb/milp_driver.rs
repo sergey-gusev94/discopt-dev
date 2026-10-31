@@ -2703,10 +2703,13 @@ fn solve_milp_node_search(
                             // report `Feasible`, never a false `Optimal`.
                             out.result.lower_bound = INFEAS_SENTINEL;
                             out.result.is_feasible = false;
+                            out.result.primal_value = None;
                             gap_certified = false;
                             search_incomplete = true;
                         }
                         MilpLazyVerdict::Failed => {
+                            // The separator did not qualify this candidate.
+                            out.result.primal_value = None;
                             lazy_failed = true;
                         }
                     }
@@ -7863,6 +7866,11 @@ mod lazy_separation {
              exercise the exhaustion path",
             r.lazy_requeues
         );
+        assert_eq!(
+            r.obj,
+            f64::INFINITY,
+            "a vetoed or unqualified point is not an incumbent"
+        );
     }
 
     /// A separator failure is surfaced, not swallowed (CLAUDE.md §7): the search
@@ -7883,6 +7891,11 @@ mod lazy_separation {
         assert!(
             hook.calls.load(Ordering::SeqCst) > 0,
             "separator never fired"
+        );
+        assert_eq!(
+            r.obj,
+            f64::INFINITY,
+            "a vetoed or unqualified point is not an incumbent"
         );
     }
 

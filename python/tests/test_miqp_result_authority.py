@@ -219,3 +219,18 @@ def test_recovery_producers_carry_checked_primal_distinct_from_dual(monkeypatch,
 def test_model_miqp_suspension_remains():
     with pytest.raises(Exception, match="_solve_miqp_bb"):
         S._solve_miqp_bb(None, 1.0, 1e-6, 1, "best_first", 1, time.perf_counter())
+
+
+@pytest.mark.parametrize("exclusion", [False, True])
+def test_failure_and_exclusion_sentinels_cannot_adopt_stale_primal(exclusion):
+    tree, ids = _tree()
+    tree.import_results(
+        ids,
+        np.array([1e30]),
+        np.array([[1.0, 4.0]]),
+        np.array([False]),
+        sentinel_is_exclusion=np.array([exclusion]),
+        primal_values=np.array([-6.0]),
+    )
+    tree.process_evaluated()
+    assert tree.stats()["incumbent_value"] == np.inf
