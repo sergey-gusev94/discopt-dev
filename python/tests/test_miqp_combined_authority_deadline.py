@@ -1,5 +1,6 @@
 """Value/deadline interactions in production recovery and the native tree."""
 
+import time
 from types import SimpleNamespace
 
 import numpy as np
@@ -171,3 +172,51 @@ def test_structured_final_owned_point_copy_cannot_publish_after_expiry(monkeypat
 
     monkeypatch.setattr(np, "asarray", asarray)
     assert S._structured_node_recovery(**node(), deadline=101.0) is None
+
+
+@pytest.mark.parametrize("seed,late_call", [(None, 1), (0.0, 1), (0.0, 2)])
+def test_native_late_lazy_accept_cannot_publish_new_primal_or_closure(seed, late_call):
+    # Rust owns Instant: cross it with one bounded real callback. This asserts
+    # evidence/status, never a latency ratio or a machine-speed threshold.
+    calls = []
+
+    def accept(x):
+        calls.append(x.copy())
+        if len(calls) == late_call:
+            until = time.perf_counter() + 0.15
+            while time.perf_counter() < until:
+                pass
+        return []
+
+    kwargs = {} if seed is None else {"initial_incumbent": np.array([seed])}
+    result = _rust.solve_milp_lazy_csc_py(
+        np.array([-1.0, 0.0]),
+        1,
+        2,
+        np.array([0, 1, 2], dtype=np.int64),
+        np.array([0, 0], dtype=np.int64),
+        np.array([1.0, 1.0]),
+        np.array([1.0]),
+        np.array([0.0, 0.0]),
+        np.array([1.0, 1.0]),
+        np.array([0], dtype=np.int64),
+        1,
+        accept,
+        root_cuts=0,
+        cut_rounds=0,
+        gmi_cuts=False,
+        heuristics=False,
+        presolve=False,
+        strong_branch=False,
+        node_propagation=False,
+        reduced_cost_fixing=False,
+        time_limit_s=0.1,
+        **kwargs,
+    )
+    assert len(calls) == late_call  # the expiry boundary was exercised
+    assert result[3] == -np.inf
+    if seed == 0.0 and late_call == 2:
+        assert result[0] == "feasible" and result[2] == 0.0
+        np.testing.assert_array_equal(result[1], [0.0])
+    else:
+        assert result[0] == "node_limit" and result[2] == np.inf
