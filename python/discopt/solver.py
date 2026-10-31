@@ -29619,13 +29619,15 @@ def _structured_node_recovery(
     b_ub_m = None if b_ub is None else np.asarray(b_ub, dtype=np.float64)
     A_eq_m = None if A_eq is None else _matrix_operand(A_eq)
     b_eq_m = None if b_eq is None else np.asarray(b_eq, dtype=np.float64)
+    P_m = None if Q is None else _matrix_operand(Q)
+    c_m = np.asarray(c, dtype=np.float64)
     left = remaining(deadline)
     if left is not None and left <= 0.0:
         return None
     try:
         res = pounce.solve_qp(
-            P=None if Q is None else _matrix_operand(Q),
-            c=np.asarray(c, dtype=np.float64),
+            P=P_m,
+            c=c_m,
             G=A_ub_m,
             h=b_ub_m,
             A=A_eq_m,

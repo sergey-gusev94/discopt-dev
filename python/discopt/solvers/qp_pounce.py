@@ -150,11 +150,12 @@ def solve_qp(
         solve_report=solve_report,
         deadline=deadline,
     )
-    if expired(deadline):
+    finished = time.perf_counter()
+    if deadline is not None and finished >= deadline:
         # Preserve ordinary point information; expired work grants no new proof.
         result.status = SolveStatus.TIME_LIMIT
         result.bound = result.gap = result.infeasibility_certificate = None
-    result.wall_time = time.perf_counter() - started
+    result.wall_time = finished - started
     return result
 
 
@@ -456,8 +457,12 @@ def _solve_qp_core(
 
     n = len(c)
     m = A.shape[0]
+    callbacks = _QPCallbacks(Q, c, A)
+    opts = bounded_options(opts, deadline)
+    if opts is None:
+        return QPResult(status=SolveStatus.TIME_LIMIT)
     problem = pounce.Problem(
-        n=n, m=m, problem_obj=_QPCallbacks(Q, c, A), lb=lb, ub=ub, cl=cl, cu=cu
+        n=n, m=m, problem_obj=callbacks, lb=lb, ub=ub, cl=cl, cu=cu
     )
     for key, value in opts.items():
         try:

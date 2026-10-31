@@ -1687,12 +1687,13 @@ def solve_lp_std(sf: StdForm, *, time_limit: Optional[float] = None, deadline=No
         return deadline_remaining(deadline)
 
     def done(out: HighsOutcome) -> HighsOutcome:
-        if expired(deadline):
+        finished = time.perf_counter()
+        if deadline is not None and finished >= deadline:
             out.status = "time_limit"
             out.bound = None
             out.gap_certified = False
             out.ray = None
-        out.wall_time = time.perf_counter() - t0
+        out.wall_time = finished - t0
         out.stats = {**stats, **out.stats}
         return out
 
