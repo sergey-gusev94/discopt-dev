@@ -1395,6 +1395,20 @@ pub fn solve_milp_node_hooked(
     let deadline = opts
         .time_limit_s
         .map(|tl| t_start + std::time::Duration::from_secs_f64(tl));
+    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        return MilpResult {
+            status: MilpStatus::NodeLimit,
+            x: vec![0.0; opts.n_struct],
+            obj: f64::INFINITY,
+            bound: f64::NEG_INFINITY,
+            nodes: 0,
+            lp_iters: 0,
+            lazy_calls: 0,
+            lazy_requeues: 0,
+            node_calls: 0,
+            node_cuts_added: 0,
+        };
+    }
     let unscalable = has_unscalable_tiny_entry(&csc_w, m, n, l, u, b);
     let mut res = solve_milp_node_search(
         csc_w, m, n, c, l, u, b, obj_const, opts, hook, lazy, node, t_start, deadline,
@@ -1719,13 +1733,33 @@ fn solve_milp_node_search(
         }};
     }
 
+    // Last timely ordinary evidence, including a seed accepted before later
+    // setup or callbacks expire. Capturing checks both admission and copy cost.
+    let timely_snapshot = |tree: &TreeManager| {
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return None;
+        }
+        let inc = tree.incumbent().map(|(x, v)| (x.to_vec(), v));
+        let bound = tree.stats().global_lower_bound;
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            None
+        } else {
+            Some((inc, bound))
+        }
+    };
+    let (mut timely_incumbent, mut timely_bound) = (None, f64::NEG_INFINITY);
+
     // --- Caller-seeded incumbent: validate, then inject before the search ---
     // Runs on the pre-cut matrix (all rows are original rows here) with the
     // presolve-tightened bounds (FBBT never cuts a feasible point, so a
     // genuinely feasible seed survives the tightening). A seed that cannot be
     // proven feasible is dropped silently — seeding is an optimization and
     // must never be able to produce a false certificate.
-    if let Some(seed) = opts.initial_incumbent.as_ref() {
+    if let Some(seed) = opts
+        .initial_incumbent
+        .as_ref()
+        .filter(|_| !deadline.is_some_and(|d| std::time::Instant::now() >= d))
+    {
         if let Some((sx, sobj)) =
             validate_seed_incumbent(seed, ns, &is_int, &csc_w, &b_w, &c_w, &l_w, &u_w, m_w, n_w)
         {
@@ -1737,6 +1771,7 @@ fn solve_milp_node_search(
             // valid and the first batch boundary folds them in.
             let accept = match lazy {
                 None => true,
+                Some(_) if deadline.is_some_and(|d| std::time::Instant::now() >= d) => false,
                 Some(h) => {
                     lazy_calls += 1;
                     match h.separate(&sx) {
@@ -1755,6 +1790,11 @@ fn solve_milp_node_search(
             if accept && !deadline.is_some_and(|d| std::time::Instant::now() >= d) {
                 tm.inject_incumbent(sx, sobj + obj_const);
             }
+        }
+    }
+    if deadline.is_some() {
+        if let Some(snapshot) = timely_snapshot(&tm) {
+            (timely_incumbent, timely_bound) = snapshot;
         }
     }
 
@@ -2268,7 +2308,9 @@ fn solve_milp_node_search(
     let mut dbg_last_inc: f64 = f64::INFINITY;
     macro_rules! fire_dbg {
         ($cp:expr) => {{
-            if let Some(h) = hook {
+            if let Some(h) =
+                hook.filter(|_| !deadline.is_some_and(|d| std::time::Instant::now() >= d))
+            {
                 let s = tm.stats();
                 let inc = tm.incumbent().map(|(_, v)| v);
                 let state = MilpDebugState {
@@ -2285,7 +2327,8 @@ fn solve_milp_node_search(
                     batch_ub: None,
                     batch_ids: None,
                 };
-                matches!(h.checkpoint(&state), MilpDebugControl::Stop)
+                !deadline.is_some_and(|d| std::time::Instant::now() >= d)
+                    && matches!(h.checkpoint(&state), MilpDebugControl::Stop)
             } else {
                 false
             }
@@ -2301,29 +2344,24 @@ fn solve_milp_node_search(
     // A late node check, callback or tree reduction must not publish evidence
     // completed after expiry. Retain only the last timely ordinary snapshot;
     // this copies a point, never the search tree. No-limit solves pay no copy.
-    let mut timely_incumbent: Option<(Vec<f64>, f64)> = None;
-    let mut timely_bound = f64::NEG_INFINITY;
-
     'search: loop {
+        if deadline.is_some() {
+            if let Some(snapshot) = timely_snapshot(&tm) {
+                (timely_incumbent, timely_bound) = snapshot;
+            } else {
+                gap_certified = false;
+                search_incomplete = true;
+                break;
+            }
+        }
         if fire_dbg!(MilpCheckpoint::IterStart) {
             gap_certified = false;
             break;
         }
-        if let Some(dl) = deadline {
-            if std::time::Instant::now() >= dl {
-                gap_certified = false;
-                search_incomplete = true;
-                break;
-            }
-            let inc = tm.incumbent().map(|(x, v)| (x.to_vec(), v));
-            let bound = tm.stats().global_lower_bound;
-            if std::time::Instant::now() >= dl {
-                gap_certified = false;
-                search_incomplete = true;
-                break;
-            }
-            timely_incumbent = inc;
-            timely_bound = bound;
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            gap_certified = false;
+            search_incomplete = true;
+            break;
         }
         if tm.is_finished() || gap_closed(&tm, opts) {
             break;
@@ -2354,6 +2392,11 @@ fn solve_milp_node_search(
         // Interactive debugger: nodes selected — expose the batch's boxes/ids so
         // `print node <i>` works on this pure-Rust path too. Gated on the hook.
         if let Some(h) = hook {
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                gap_certified = false;
+                search_incomplete = true;
+                break 'search;
+            }
             let s = tm.stats();
             let inc = tm.incumbent().map(|(_, v)| v);
             let state = MilpDebugState {
@@ -2370,6 +2413,11 @@ fn solve_milp_node_search(
                 batch_ub: Some(&batch.ub),
                 batch_ids: Some(&batch.node_ids),
             };
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                gap_certified = false;
+                search_incomplete = true;
+                break 'search;
+            }
             if matches!(h.checkpoint(&state), MilpDebugControl::Stop) {
                 gap_certified = false;
                 break 'search;
@@ -2573,6 +2621,11 @@ fn solve_milp_node_search(
                 let accept = match lazy {
                     None => true,
                     Some(h) => {
+                        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                            gap_certified = false;
+                            search_incomplete = true;
+                            break 'search;
+                        }
                         lazy_calls += 1;
                         let verdict = h.separate(&cand);
                         if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
@@ -2675,6 +2728,11 @@ fn solve_milp_node_search(
                     && (rounds as usize) < opts.node_hook_rounds
                     && node_cuts_added < opts.node_hook_cut_cap
                 {
+                    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                        gap_certified = false;
+                        search_incomplete = true;
+                        break 'search;
+                    }
                     node_calls += 1;
                     let verdict = h.separate_node(&out.result.solution);
                     if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
@@ -2725,6 +2783,11 @@ fn solve_milp_node_search(
             }
             if let Some(h) = lazy {
                 if integral {
+                    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                        gap_certified = false;
+                        search_incomplete = true;
+                        break 'search;
+                    }
                     lazy_calls += 1;
                     let verdict = h.separate(&out.result.solution);
                     if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
@@ -2795,6 +2858,11 @@ fn solve_milp_node_search(
         }
         tm.import_results(&results);
         tm.process_evaluated();
+        if deadline.is_some() {
+            if let Some(snapshot) = timely_snapshot(&tm) {
+                (timely_incumbent, timely_bound) = snapshot;
+            }
+        }
 
         // --- A12 RINS: one improvement attempt at the batch boundary ---
         // Deliberately here, in the SEQUENTIAL reduce: every node's relaxation
@@ -2908,6 +2976,11 @@ fn solve_milp_node_search(
 
         // Interactive debugger: post prune/branch/fathom, plus the new-incumbent
         // event on a strict improvement (from any source this batch).
+        if deadline.is_some() {
+            if let Some(snapshot) = timely_snapshot(&tm) {
+                (timely_incumbent, timely_bound) = snapshot;
+            }
+        }
         if let Some(v) = tm.incumbent().map(|(_, v)| v) {
             if v < dbg_last_inc - 1e-9 {
                 dbg_last_inc = v;

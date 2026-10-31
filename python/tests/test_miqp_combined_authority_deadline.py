@@ -188,8 +188,19 @@ def test_native_late_lazy_accept_cannot_publish_new_primal_or_closure(seed, late
                 pass
         return []
 
+    result = _native_lazy(accept, seed=seed)
+    assert len(calls) == late_call  # the expiry boundary was exercised
+    assert result[3] == -np.inf
+    if seed == 0.0 and late_call == 2:
+        assert result[0] == "feasible" and result[2] == 0.0
+        np.testing.assert_array_equal(result[1], [0.0])
+    else:
+        assert result[0] == "node_limit" and result[2] == np.inf
+
+
+def _native_lazy(accept, *, seed=None, limit=0.1, debug=None):
     kwargs = {} if seed is None else {"initial_incumbent": np.array([seed])}
-    result = _rust.solve_milp_lazy_csc_py(
+    return _rust.solve_milp_lazy_csc_py(
         np.array([-1.0, 0.0]),
         1,
         2,
@@ -210,13 +221,36 @@ def test_native_late_lazy_accept_cannot_publish_new_primal_or_closure(seed, late
         strong_branch=False,
         node_propagation=False,
         reduced_cost_fixing=False,
-        time_limit_s=0.1,
+        time_limit_s=limit,
+        debug_hook=debug,
         **kwargs,
     )
-    assert len(calls) == late_call  # the expiry boundary was exercised
-    assert result[3] == -np.inf
-    if seed == 0.0 and late_call == 2:
-        assert result[0] == "feasible" and result[2] == 0.0
-        np.testing.assert_array_equal(result[1], [0.0])
-    else:
-        assert result[0] == "node_limit" and result[2] == np.inf
+
+
+def test_native_expired_seed_starts_no_callback():
+    calls = []
+    result = _native_lazy(lambda x: calls.append(x.copy()) or [], seed=0.0, limit=0.0)
+    assert calls == []
+    assert result[0] == "node_limit" and result[2] == np.inf and result[3] == -np.inf
+
+
+def test_native_timely_seed_survives_first_debug_callback_expiry():
+    accepted = []
+    checkpoints = []
+
+    def accept(x):
+        accepted.append(x.copy())
+        return []
+
+    def debug(state):
+        checkpoints.append(state["checkpoint"])
+        if state["checkpoint"] == "iter_start":
+            until = time.perf_counter() + 0.15
+            while time.perf_counter() < until:
+                pass
+        return "continue"
+
+    result = _native_lazy(accept, seed=0.0, debug=debug)
+    assert len(accepted) == 1 and "iter_start" in checkpoints
+    assert result[0] == "feasible" and result[2] == 0.0 and result[3] == -np.inf
+    np.testing.assert_array_equal(result[1], [0.0])
