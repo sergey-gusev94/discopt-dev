@@ -461,9 +461,7 @@ def _solve_qp_core(
     opts = bounded_options(opts, deadline)
     if opts is None:
         return QPResult(status=SolveStatus.TIME_LIMIT)
-    problem = pounce.Problem(
-        n=n, m=m, problem_obj=callbacks, lb=lb, ub=ub, cl=cl, cu=cu
-    )
+    problem = pounce.Problem(n=n, m=m, problem_obj=callbacks, lb=lb, ub=ub, cl=cl, cu=cu)
     for key, value in opts.items():
         try:
             if isinstance(value, (np.floating, float)):
