@@ -101,6 +101,9 @@ pub struct NodeResult {
     pub node_id: NodeId,
     /// Relaxation objective lower bound.
     pub lower_bound: f64,
+    /// Independently evaluated value at a row-checked feasible point. None for
+    /// placeholders or unchecked iterates. Never inferred from `lower_bound`.
+    pub primal_value: Option<f64>,
     /// Relaxation solution vector.
     pub solution: Vec<f64>,
     /// Whether the relaxation solution is integer-feasible.
@@ -199,25 +202,15 @@ struct PendingResult {
     node_id: NodeId,
     solution: Vec<f64>,
     is_feasible: bool,
-    /// Whether the imported result carried its **own** finite relaxation bound
-    /// (recorded from the RAW `NodeResult::lower_bound`, before
-    /// [`TreeManager::import_results`] floors it at the parent-inherited bound).
-    /// `false` means the node's relaxation FAILED (LP iter-limit / numerical
-    /// breakdown, or the orchestrator could not bound it and imported `-inf`):
-    /// the node's `local_lower_bound` is then only the parent's floor — still a
-    /// valid bound for pruning and for the global frontier minimum, but the
-    /// attached `solution` is an untrusted placeholder (e.g. the bound-box
-    /// midpoint) that must never fathom the node as integer-feasible or become
-    /// the incumbent (#598).
+    /// Whether the result carries its own finite dual bound. Used for branch
+    /// routing only; it grants no point or optimality authority. An inherited
+    /// finite floor remains valid when the current relaxation fails.
     bound_trusted: bool,
     /// Carried through from [`NodeResult::certified_infeasible`] — the node's
     /// region was PROVEN empty, so it prunes regardless of the incumbent (#956 T3').
     certified_infeasible: bool,
-    /// The RAW imported `NodeResult::lower_bound`, before the parent floor. For a
-    /// trusted integral node this is the relaxation's value AT the returned
-    /// point, which is what the incumbent must record (#1296): the floored value
-    /// is a bound on the box, not the objective of the point.
-    raw_lower_bound: f64,
+    /// Checked point value, independent of the raw or inherited dual floor.
+    primal_value: Option<f64>,
 }
 
 /// Record of a branching decision at a node, used for retroactive
@@ -655,10 +648,8 @@ impl TreeManager {
             // here installs a non-bound AS the node's bound, after which step 1
             // of `process_evaluated` prunes the node as "dominated" and
             // `update_global_lower_bound` can collapse the tree bound onto the
-            // incumbent — certifying a subtree that was never bounded. (One line
-            // below, `bound_trusted` already refuses to trust this same value for
-            // promotion to the incumbent; it must not be trusted as a bound
-            // either.) A *callback exclusion* is different — the caller really did
+            // incumbent — certifying a subtree that was never bounded.
+            // A *callback exclusion* is different — the caller really did
             // remove the region — so it keeps the sentinel and still prunes.
             let effective_lb = if sentinel_prune_guard()
                 && result.lower_bound >= SENTINEL_THRESHOLD
@@ -680,17 +671,11 @@ impl TreeManager {
                 node_id: r.node_id,
                 solution: r.solution.clone(),
                 is_feasible: r.is_feasible,
-                // Recorded from the RAW imported bound, before the floor above:
-                // a non-finite raw bound means the node's own relaxation failed
-                // and the floored `local_lower_bound` is only the inherited
-                // parent bound (valid for pruning, but the solution is an
-                // untrusted placeholder). See `PendingResult::bound_trusted`.
-                // The `1e30` failure/exclusion sentinel is finite but is equally
-                // not a proved bound (#1038) — a point carrying it must never be
-                // promoted to the incumbent, so it is untrusted here too.
+                // Raw dual authority governs branch routing, independently of
+                // the optional checked primal value and the inherited floor.
                 bound_trusted: r.lower_bound.is_finite() && r.lower_bound < SENTINEL_THRESHOLD,
                 certified_infeasible: r.certified_infeasible,
-                raw_lower_bound: r.lower_bound,
+                primal_value: r.primal_value.filter(|v| v.is_finite()),
             }));
     }
 
@@ -744,97 +729,52 @@ impl TreeManager {
                 continue;
             }
 
-            // 1. Prune if lower bound >= cutoff (node can't improve).
-            if node_lb >= self.cutoff_value() {
-                self.pool.prune(result.node_id);
-                stats.pruned += 1;
-                continue;
+            // A primal value is supplied only after the caller checks rows and
+            // evaluates this point in the objective frame. Check the tree-owned
+            // box and integrality here, independently of dual-bound availability.
+            let node = self.pool.get(result.node_id);
+            let primal = result.primal_value.filter(|_| {
+                result.solution.len() == self.global_lb.len()
+                    && result.solution.iter().enumerate().all(|(j, x)| {
+                        x.is_finite() && *x >= node.lb[j] - 1e-9 && *x <= node.ub[j] + 1e-9
+                    })
+                    && is_integer_feasible(&result.solution, &self.integer_vars)
+            });
+            if let Some(value) = primal {
+                if node_lb > value + 1e-6 * (1.0 + value.abs()) {
+                    self.bound_contradicted = true;
+                }
+                if value < self.incumbent_value {
+                    self.incumbent_value = value;
+                    self.incumbent_solution = Some(result.solution.clone());
+                    stats.incumbent_updates += 1;
+                }
             }
 
-            // 2. Check if solution is integer-feasible. A node whose LP failed
-            // (iteration limit / numerical) carries an untrusted solution (the
-            // bound-box midpoint); it must never be fathomed or promoted to the
-            // incumbent off that point — only branched, so its subtree is still
-            // explored. is_integer_feasible(midpoint) can spuriously be true
-            // when bounds are integral, so the fathom/promote arm below gates on
-            // `bound_trusted` — the RAW imported bound was finite, i.e. the
-            // node's own relaxation actually produced this bound and solution.
-            // (`node_lb` alone cannot detect a failed node: import_results
-            // floors the raw `-inf` at the parent-inherited bound, so a failed
-            // node below a solved ancestor carries a finite — valid, but
-            // inherited — bound. Fathoming on it would remove an unexplored
-            // subtree, and promoting it would inject a FALSE incumbent whose
-            // "objective" is the parent's lower bound at an unverified point;
-            // #598.)
-            // A node the orchestrator SENTINELLED (`INFEASIBILITY_SENTINEL` =
-            // 1e30) carries no bound its relaxation proved — it is how the Python
-            // side says "this node is excluded": the relaxation failed, or a user
-            // callback (`lazy_constraints` cut / `incumbent_callback` returning
-            // False) rejected the integer point it found. That exclusion is
-            // handled through `bound_trusted` (see `import_results`), NOT here:
-            // `trusted` governs ROUTING (branch vs fathom-as-unresolved), and a
-            // sentinelled node must keep routing exactly as before — it still
-            // spatially branches, and it must not flip `bound_unresolved`, which
-            // would discard the whole tree bound where the Python orchestrator
-            // deliberately keeps it via `_taint_floor_internal` (solver.py's
-            // "instead of discarding the entire tree bound", DECOMP-1). Widening
-            // `trusted` was measured to cost `m3` its certificate (bound
-            // 37.7999997 → none) for no soundness gain.
+            // Convex integer-point retirement uses explicit primal/dual closure
+            // under the existing numerical gap policy, never a raw solver status.
+            // A deliberately weak dual bound does not qualify. No separate
+            // numerical-QP optimality authority is implemented by this interface.
             let trusted = node_lb.is_finite();
             let int_feasible = trusted
                 && (result.is_feasible
                     || is_integer_feasible(&result.solution, &self.integer_vars));
+            if !self.nonconvex
+                && primal.is_some_and(|v| {
+                    trusted && node_lb <= v && v - node_lb <= 1e-8 * v.abs().max(1.0)
+                })
+            {
+                self.retire(result.node_id, NodeStatus::Fathomed);
+                stats.fathomed += 1;
+                continue;
+            }
 
-            if int_feasible {
-                if self.nonconvex {
-                    // Nonconvex mode: node_lb holds the convex RELAXATION
-                    // bound (not the NLP objective).  The Python side has
-                    // already injected the NLP objective as an incumbent
-                    // candidate via inject_incumbent().  Do NOT update the
-                    // incumbent from node_lb here.
-                    // Fall through to branching (step 3) to spatially branch
-                    // on continuous variables.
-                } else if result.bound_trusted {
-                    // Convex mode: NLP local optimum = global optimum for the
-                    // continuous subproblem.  Fathom the node.
-                    self.retire(result.node_id, NodeStatus::Fathomed);
-                    stats.fathomed += 1;
-
-                    // #1296: record the point's own value, not `node_lb`. The two
-                    // differ only when an ancestor's bound exceeds a value this
-                    // box actually attains — i.e. that bound was invalid. The
-                    // floored value then paired a point with an objective it does
-                    // not have (reported objective != c·x), and the tree's dual
-                    // bound is no longer a certificate.
-                    let value = result.raw_lower_bound;
-                    if node_lb > value + 1e-6 * (1.0 + value.abs()) {
-                        self.bound_contradicted = true;
-                    }
-                    if value < self.incumbent_value {
-                        self.incumbent_value = value;
-                        self.incumbent_solution = Some(result.solution.clone());
-                        stats.incumbent_updates += 1;
-                    }
-                    continue;
-                } else {
-                    // Failed-relaxation node whose box MIDPOINT happens to be
-                    // integral (typically: branching already fixed every integer
-                    // variable). `node_lb` is the parent's inherited bound, not
-                    // this box's objective, and the midpoint is not verified
-                    // feasible — fathoming/promoting here is the false-incumbent
-                    // path described above. Fall through to branching; if no
-                    // branch direction remains, the no-decision arm below
-                    // fathoms it into `unresolved_floor` (#598).
-                    //
-                    // #1038 routes here too: a node the orchestrator sentinelled
-                    // because a user callback VETOED its integer point is
-                    // `bound_trusted == false`, so it can neither be fathomed
-                    // here nor promoted below. Before that, 1e30 was *finite* and
-                    // read as a proved bound, and step 1 above cannot cut it
-                    // before the first incumbent exists (`1e30 >= +inf` is
-                    // false) — so the vetoed point became the incumbent and was
-                    // reported `optimal`.
-                }
+            // Pruning requires a dual floor. A primal-only iterate supplies no
+            // such floor; import_results retains only the inherited bound.
+            if node_lb >= self.cutoff_value() {
+                self.pool.prune(result.node_id);
+                stats.pruned += 1;
+                continue;
             }
 
             // 2b. Continuous SOS1 selector spatial branch (issue #196,
@@ -1190,23 +1130,9 @@ impl TreeManager {
                     self.record_branch_var(cont_var);
                 }
             } else {
-                // No fractional variable found — treat as fathomed. This branch
-                // is reached when the node produced no integer branch decision AND
-                // was not routed into the nonconvex spatial-branch block above —
-                // in particular when its bound is UNTRUSTED (`node_lb` non-finite),
-                // which forces `int_feasible = false`. An untrusted, unbranched
-                // node is not resolved: no relaxation proved a finite lower bound
-                // and (here) there was no branch direction, so fathoming it and
-                // letting `global_lower_bound` collapse to the incumbent would
-                // falsely certify a local/near-feasible incumbent as the global
-                // optimum on an unbounded-below / free-variable root (issue #467).
-                // Flag the tree bound unresolved so `update_global_lower_bound`
-                // pins the global bound at -inf (gap = ∞ → feasible/unknown). A
-                // trusted (finite-bound) node here IS resolved and stays certifiable.
-                //
-                // #1869: an untrusted node with an unbounded dimension is not a
-                // dead end -- split that dimension at a finite point instead
-                // (`select_unbounded_branch`); the bounded child can be bounded.
+                // No branch remains. Removing an unclosed region does not
+                // prove it optimal: retain its valid dual contribution below.
+                // Unbounded failed nodes can still split a free dimension.
                 if self.unbounded_branching && (!trusted || !result.bound_trusted) {
                     let (ulb, uub) = {
                         let node = self.pool.get(result.node_id);
@@ -1226,49 +1152,14 @@ impl TreeManager {
                 }
                 if !trusted {
                     self.bound_unresolved = true;
-                } else if !result.bound_trusted && node_lb < SENTINEL_THRESHOLD {
-                    // The node's own relaxation FAILED (raw import -inf) but a
-                    // valid finite bound for its box was inherited from an
-                    // ancestor (`import_results` floor), and no branch direction
-                    // remains — its subtree is removed UNPROVEN. Keep the global
-                    // dual bound honest by flooring it permanently at this
-                    // node's valid inherited bound (#598): the gap can then only
-                    // close if this removed subtree is provably within tolerance
-                    // of the incumbent, which keeps a gap-closed exit rigorous
-                    // without pinning the whole tree bound at -inf.
-                    //
-                    // A node still carrying the 1e30 sentinel in `node_lb` is
-                    // excluded from this floor: 1e30 is not a bound anything
-                    // proved, and `update_global_lower_bound` caps the floor at
-                    // the incumbent — so flooring at 1e30 would collapse the
-                    // global bound ONTO the incumbent and certify the very
-                    // subtree that was removed without proof. The orchestrator
-                    // already accounts for these nodes rigorously, flooring the
-                    // reported bound at their pop-time bound
-                    // (`_taint_floor_internal`, solver.py) and barring an
-                    // `infeasible` verdict (`_nonrigorous_fathom`).
-                    //
-                    // With `sentinel_prune_guard()` ON, a node that reaches here
-                    // carrying the sentinel is a CALLBACK EXCLUSION (#1038/#748)
-                    // — `import_results` no longer lets a *failure* sentinel
-                    // through, so a failed node arrives with its inherited parent
-                    // bound and takes the floor above, which is the sound
-                    // treatment this branch always wanted to give it. The
-                    // exclusion case keeps the pre-existing behaviour: the caller
-                    // removed the region deliberately, so no floor is owed.
+                } else if node_lb < SENTINEL_THRESHOLD {
+                    // Finite dual information survives even if no branch
+                    // remains and no primal/dual closure was established.
+                    // Callback exclusions retain their existing sentinel route.
                     self.unresolved_floor = self.unresolved_floor.min(node_lb);
                 }
                 self.retire(result.node_id, NodeStatus::Fathomed);
                 stats.fathomed += 1;
-                // Only a node that produced its OWN trusted bound may become the
-                // incumbent. A failed relaxation's untrusted bound-box midpoint
-                // must not — its floored `node_lb` is the parent's lower bound,
-                // not an objective achieved at a verified-feasible point (#598).
-                if result.bound_trusted && trusted && node_lb < self.incumbent_value {
-                    self.incumbent_value = node_lb;
-                    self.incumbent_solution = Some(result.solution.clone());
-                    stats.incumbent_updates += 1;
-                }
             }
         }
 
@@ -1840,6 +1731,7 @@ mod tests {
         tm.import_results(&[NodeResult {
             node_id: batch.node_ids[0],
             lower_bound: 1.2,
+            primal_value: None,
             solution: vec![0.5, 0.7],
             is_feasible: false,
             certified_infeasible: false,
@@ -1872,6 +1764,7 @@ mod tests {
         tm.import_results(&[NodeResult {
             node_id: batch.node_ids[0],
             lower_bound: 5.0,
+            primal_value: Some(5.0),
             solution: vec![1.0, 0.0],
             is_feasible: true,
             certified_infeasible: false,
@@ -1912,6 +1805,7 @@ mod tests {
         tm.import_results(&[NodeResult {
             node_id: batch.node_ids[0],
             lower_bound: 1e30,
+            primal_value: None,
             solution: vec![3.5],
             is_feasible: false,
             certified_infeasible: true,
@@ -1944,6 +1838,7 @@ mod tests {
         tm.import_results(&[NodeResult {
             node_id: batch.node_ids[0],
             lower_bound: 1e30,
+            primal_value: None,
             solution: vec![3.5],
             is_feasible: false,
             certified_infeasible: false,
@@ -1994,7 +1889,8 @@ mod tests {
 
         tm.import_results(&[NodeResult {
             node_id: batch.node_ids[0],
-            lower_bound: 1e30,   // the orchestrator's exclusion sentinel
+            lower_bound: 1e30, // the orchestrator's exclusion sentinel
+            primal_value: None,
             solution: vec![3.0], // INTEGER-feasible, and the excluded point
             is_feasible: true,
             certified_infeasible: false,
@@ -2067,6 +1963,7 @@ mod tests {
         tm.import_results(&[NodeResult {
             node_id: batch.node_ids[0],
             lower_bound: 1.0,
+            primal_value: None,
             solution: vec![3.5],
             is_feasible: false,
             certified_infeasible: false,
@@ -2085,6 +1982,7 @@ mod tests {
             NodeResult {
                 node_id: batch.node_ids[0],
                 lower_bound: 3.0,
+                primal_value: None,
                 solution: vec![2.5],
                 is_feasible: false,
                 certified_infeasible: false,
@@ -2093,6 +1991,7 @@ mod tests {
             NodeResult {
                 node_id: batch.node_ids[1],
                 lower_bound: 5.0,
+                primal_value: None,
                 solution: vec![5.5],
                 is_feasible: false,
                 certified_infeasible: false,
@@ -2135,6 +2034,7 @@ mod tests {
         tm.import_results(&[NodeResult {
             node_id: batch.node_ids[0],
             lower_bound: lb,
+            primal_value: None,
             solution: vec![3.5],
             is_feasible: false,
             certified_infeasible: false,
@@ -2533,6 +2433,7 @@ mod tests {
         tm.import_results(&[NodeResult {
             node_id: batch.node_ids[0],
             lower_bound: 3.0,
+            primal_value: None,
             solution: vec![1.0],
             is_feasible: true,
             certified_infeasible: false,
@@ -2564,6 +2465,7 @@ mod tests {
             tm.import_results(&[NodeResult {
                 node_id: batch.node_ids[0],
                 lower_bound: 1.0,
+                primal_value: None,
                 solution: vec![2.3, 1.7],
                 is_feasible: false,
                 certified_infeasible: false,
@@ -2603,6 +2505,7 @@ mod tests {
         tm.import_results(&[NodeResult {
             node_id: batch.node_ids[0],
             lower_bound: 10.0,
+            primal_value: Some(10.0),
             solution: vec![5.0],
             is_feasible: true,
             certified_infeasible: false,
@@ -2636,6 +2539,7 @@ mod tests {
         tm.import_results(&[NodeResult {
             node_id: batch.node_ids[0],
             lower_bound: f64::NEG_INFINITY,
+            primal_value: None,
             solution: vec![5.0],
             is_feasible: false,
             certified_infeasible: false,
@@ -2669,6 +2573,7 @@ mod tests {
         tm.import_results(&[NodeResult {
             node_id: batch.node_ids[0],
             lower_bound: 1.0,
+            primal_value: None,
             solution: vec![3.5, 4.5],
             is_feasible: false,
             certified_infeasible: false,
@@ -2687,6 +2592,7 @@ mod tests {
             NodeResult {
                 node_id: batch.node_ids[0],
                 lower_bound: 3.0, // LB improved by 2.0 from parent's 1.0
+                primal_value: None,
                 solution: vec![3.0, 4.5],
                 is_feasible: false,
                 certified_infeasible: false,
@@ -2695,6 +2601,7 @@ mod tests {
             NodeResult {
                 node_id: batch.node_ids[1],
                 lower_bound: 2.5, // LB improved by 1.5 from parent's 1.0
+                primal_value: None,
                 solution: vec![4.0, 4.5],
                 is_feasible: false,
                 certified_infeasible: false,
@@ -2722,6 +2629,7 @@ mod tests {
         tm.import_results(&[NodeResult {
             node_id: batch.node_ids[0],
             lower_bound: 0.0,
+            primal_value: None,
             solution: vec![0.5, 0.5],
             is_feasible: false,
             certified_infeasible: false,
@@ -2754,6 +2662,7 @@ mod tests {
         tm.import_results(&[NodeResult {
             node_id: batch.node_ids[0],
             lower_bound: 0.0,
+            primal_value: Some(0.0),
             solution: vec![0.5, 0.5],
             is_feasible: false,
             certified_infeasible: false,
@@ -2769,6 +2678,7 @@ mod tests {
             NodeResult {
                 node_id: batch.node_ids[0],
                 lower_bound: 1.0,
+                primal_value: Some(1.0),
                 solution: vec![0.0, 0.5],
                 is_feasible: false,
                 certified_infeasible: false,
@@ -2777,6 +2687,7 @@ mod tests {
             NodeResult {
                 node_id: batch.node_ids[1],
                 lower_bound: 0.5,
+                primal_value: Some(0.5),
                 solution: vec![1.0, 0.5],
                 is_feasible: false,
                 certified_infeasible: false,
@@ -2794,6 +2705,7 @@ mod tests {
             node_results.push(NodeResult {
                 node_id: nid,
                 lower_bound: (i as f64) + 1.0,
+                primal_value: Some((i as f64) + 1.0),
                 solution: batch.lb[i].clone(),
                 is_feasible: true,
                 certified_infeasible: false,
@@ -2856,6 +2768,7 @@ mod tests {
         tm.import_results(&[NodeResult {
             node_id: batch.node_ids[0],
             lower_bound: 1.0,
+            primal_value: None,
             solution: vec![0.5, 0.0],
             is_feasible: false,
             certified_infeasible: false,
@@ -2871,6 +2784,7 @@ mod tests {
             NodeResult {
                 node_id: batch.node_ids[0],
                 lower_bound: 2.0,
+                primal_value: None,
                 solution: {
                     let mut s = mid(&batch.lb[0], &batch.ub[0]);
                     s[1] = 0.5;
@@ -2883,6 +2797,7 @@ mod tests {
             NodeResult {
                 node_id: batch.node_ids[1],
                 lower_bound: 5.0,
+                primal_value: Some(5.0),
                 solution: batch.lb[1].clone(),
                 is_feasible: true,
                 certified_infeasible: false,
@@ -2901,6 +2816,7 @@ mod tests {
             NodeResult {
                 node_id: batch.node_ids[0],
                 lower_bound: f64::NEG_INFINITY,
+                primal_value: None,
                 solution: mid(&batch.lb[0], &batch.ub[0]),
                 is_feasible: false,
                 certified_infeasible: false,
@@ -2909,6 +2825,7 @@ mod tests {
             NodeResult {
                 node_id: batch.node_ids[1],
                 lower_bound: 6.0,
+                primal_value: None,
                 solution: mid(&batch.lb[1], &batch.ub[1]),
                 is_feasible: false,
                 certified_infeasible: false,
@@ -2968,6 +2885,7 @@ mod tests {
         tm.import_results(&[NodeResult {
             node_id: batch.node_ids[0],
             lower_bound: 1.5,
+            primal_value: None,
             solution: vec![0.5, 0.0],
             is_feasible: false,
             certified_infeasible: false,
@@ -2980,6 +2898,7 @@ mod tests {
         tm.import_results(&[NodeResult {
             node_id: batch.node_ids[0],
             lower_bound: f64::NEG_INFINITY,
+            primal_value: None,
             solution: mid(&batch.lb[0], &batch.ub[0]),
             is_feasible: false,
             certified_infeasible: false,
@@ -3016,6 +2935,7 @@ mod tests {
         tm.import_results(&[NodeResult {
             node_id: batch.node_ids[0],
             lower_bound: 2.0,
+            primal_value: Some(2.0),
             solution: vec![1.0, 0.0],
             is_feasible: true,
             certified_infeasible: false,
@@ -3073,6 +2993,7 @@ mod tests {
         tm.import_results(&[NodeResult {
             node_id: batch.node_ids[0],
             lower_bound: f64::NEG_INFINITY,
+            primal_value: None,
             solution: vec![0.5, 0.7],
             is_feasible: false,
             certified_infeasible: false,
@@ -3133,6 +3054,7 @@ mod tests {
         tm.import_results(&[NodeResult {
             node_id: batch.node_ids[0],
             lower_bound: root_lb,
+            primal_value: None,
             solution: vec![3.5],
             is_feasible: false,
             certified_infeasible: false,
@@ -3155,6 +3077,7 @@ mod tests {
         tm.import_results(&[NodeResult {
             node_id: child,
             lower_bound: 1.0,
+            primal_value: Some(1.0),
             solution: vec![3.0],
             is_feasible: true,
             certified_infeasible: false,
@@ -3175,6 +3098,7 @@ mod tests {
             tm.import_results(&[NodeResult {
                 node_id: child,
                 lower_bound: raw,
+                primal_value: Some(raw),
                 solution: vec![3.0],
                 is_feasible: true,
                 certified_infeasible: false,
@@ -3203,6 +3127,7 @@ mod tests {
         tm.import_results(&[NodeResult {
             node_id: batch.node_ids[0],
             lower_bound: 1.0,
+            primal_value: Some(1.0),
             solution: vec![0.5, 0.0],
             is_feasible: false,
             certified_infeasible: false,
@@ -3222,6 +3147,7 @@ mod tests {
             NodeResult {
                 node_id: batch.node_ids[0],
                 lower_bound: 1e30,
+                primal_value: None,
                 solution: mid(&batch.lb[0], &batch.ub[0]),
                 is_feasible: false,
                 certified_infeasible: false,
@@ -3231,6 +3157,7 @@ mod tests {
             NodeResult {
                 node_id: batch.node_ids[1],
                 lower_bound: 5.0,
+                primal_value: Some(5.0),
                 solution: batch.lb[1].clone(),
                 is_feasible: true,
                 certified_infeasible: false,
@@ -3329,6 +3256,7 @@ mod tests {
         tm.import_results(&[NodeResult {
             node_id: id,
             lower_bound: lb,
+            primal_value: None,
             solution: vec![5e-8],
             is_feasible: true,
             certified_infeasible: false,
@@ -3383,5 +3311,36 @@ mod tests {
         assert_eq!(ps.fathomed, 1, "reached the tight arm, not the prune");
         assert_eq!(tm.stats().unresolved_floor, f64::INFINITY);
         assert!(tm.take_tight_fathoms().is_empty());
+    }
+    #[test]
+    fn result_authority_weak_dual_is_not_primal() {
+        let mut tm = TreeManager::new(
+            2,
+            vec![0.0, 0.0],
+            vec![3.0, 12.0],
+            vec![VarBranchInfo {
+                offset: 0,
+                size: 2,
+                is_integer: true,
+            }],
+            SelectionStrategy::BestFirst,
+        );
+        tm.initialize();
+        let batch = tm.export_batch(1);
+        tm.import_results(&[NodeResult {
+            node_id: batch.node_ids[0],
+            lower_bound: -36.0,
+            primal_value: Some(-6.0),
+            solution: vec![1.0, 4.0],
+            is_feasible: true,
+            certified_infeasible: false,
+            sentinel_is_exclusion: false,
+        }]);
+        tm.process_evaluated();
+        assert_ne!(
+            tm.stats().incumbent_value,
+            -36.0,
+            "a dual floor is not an attained objective"
+        );
     }
 }

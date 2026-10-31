@@ -88,7 +88,7 @@ def test_flag_on_routes_through_structured_engine(monkeypatch):
         reset_current(tok)
 
     assert rec is not None, "structured recovery declined a feasible strictly-convex QP"
-    assert rec[0] == "optimal", rec[0]
+    assert not rec.certified_infeasible and rec.primal_value is not None
     assert structured_calls["n"] >= 1, "pounce.solve_qp was never called -- flag is a no-op"
     assert callback_calls["n"] == 0, "callback TNLP path ran even though the flag is ON"
 
@@ -119,15 +119,15 @@ def test_both_engines_agree_on_the_optimum():
         reset_current(tok)
 
     assert on is not None and off is not None
-    assert on[0] == off[0] == "optimal"
+    assert not on.certified_infeasible and not off.certified_infeasible
     # #1537: each arm now returns a RIGOROUS lower bound (not f at its point), so
     # both must sit at or below the true optimum -0.75 and within the looser arm's
     # slack of it: the callback arm has no multipliers and pays the HiGHS LP
     # route's own 1e-6 certification slack.
     for arm in (on, off):
-        assert arm[1] <= -0.75 + 1e-9, arm[1]
-        assert arm[1] == pytest.approx(-0.75, abs=3e-6), arm[1]
-    np.testing.assert_allclose(on[2][:3], off[2][:3], atol=1e-5)
+        assert arm.lower_bound <= -0.75 + 1e-9, arm.lower_bound
+        assert arm.lower_bound == pytest.approx(-0.75, abs=3e-6), arm.lower_bound
+    np.testing.assert_allclose(on.point[:3], off.point[:3], atol=1e-5)
 
 
 def test_infeasible_box_is_certified_by_both_engines():
@@ -151,9 +151,9 @@ def test_infeasible_box_is_certified_by_both_engines():
             )
         finally:
             reset_current(tok)
-        verdicts.append(None if rec is None else rec[0])
+        verdicts.append(None if rec is None else rec.certified_infeasible)
 
-    assert verdicts[0] == "infeasible", f"structured arm gave {verdicts[0]}"
+    assert verdicts[0] is True, f"structured arm gave {verdicts[0]}"
     assert verdicts[0] == verdicts[1], f"engines disagree on an empty box: {verdicts}"
 
 
@@ -189,6 +189,6 @@ def test_lp_case_needs_no_quadratic_term():
     """``P=None`` must work: recovery serves the MILP path too, not just MIQP."""
     lb, ub, c, k, A_ub, b_ub, A_eq, b_eq, _Q = _tiny_qp()
     rec = S._structured_node_recovery(lb, ub, c, k, A_ub, b_ub, A_eq, b_eq, Q=None)
-    assert rec is not None and rec[0] == "optimal"
+    assert rec is not None and not rec.certified_infeasible
     # min -x0 - x1 over the simplex with x0 - x1 <= 0.5 puts mass on x0,x1.
-    assert rec[1] < 0.0
+    assert rec.lower_bound < 0.0

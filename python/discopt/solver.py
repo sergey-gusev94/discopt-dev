@@ -29478,6 +29478,56 @@ def _recovered_point_respects_node(
     return True
 
 
+@dataclasses.dataclass(frozen=True)
+class _NodeRecovery:
+    """Node-scoped evidence, with no optimality inferred from a solver label.
+
+    The bound is a dual floor on the supplied node box. The optional point and
+    primal value are checked in that same matrix frame. Only verified emptiness
+    or a checked primal/dual gap can retire a region; a feasible point cannot.
+    """
+
+    lower_bound: float = -np.inf
+    point: Optional[np.ndarray] = None
+    primal_value: Optional[float] = None
+    certified_infeasible: bool = False
+
+
+def _checked_recovery_point(x, c, obj_const, Q, lb, ub, A_ub, b_ub, A_eq, b_eq):
+    """Evaluate the actual point after checking every supplied bound and row.
+
+    Objective and row matrices may span only the structural prefix of an
+    augmented point. Bounds cover the entire supplied frame, including slacks.
+    No source/original-frame authority beyond these supplied arrays is implied.
+    """
+    x = np.asarray(x, dtype=np.float64)
+    lo, hi = np.asarray(lb, dtype=np.float64), np.asarray(ub, dtype=np.float64)
+    if x.ndim != 1 or x.shape != lo.shape or hi.shape != lo.shape or not np.all(np.isfinite(x)):
+        return None
+    if not _matrix_solution_feasible(x, None, None, None, None, np.stack([lo, hi], axis=1)):
+        return None
+    for M, b, equality in ((A_ub, b_ub, False), (A_eq, b_eq, True)):
+        if M is None:
+            continue
+        xr = x[:M.shape[1]]
+        if xr.size != M.shape[1] or not _matrix_solution_feasible(
+            xr, None if equality else M, None if equality else b,
+            M if equality else None, b if equality else None, None
+        ):
+            return None
+    cv = np.asarray(c, dtype=np.float64)
+    if cv.ndim != 1 or cv.size > x.size:
+        return None
+    value = float(cv @ x[:cv.size]) + float(obj_const)
+    if Q is not None:
+        qm = _matrix_operand(Q)
+        xq = x[:qm.shape[0]]
+        if qm.shape != (xq.size, xq.size):
+            return None
+        value += 0.5 * float(xq @ (qm @ xq))
+    return (value, x.copy()) if np.isfinite(value) else None
+
+
 def _structured_node_recovery(
     node_lb: np.ndarray,
     node_ub: np.ndarray,
@@ -29492,8 +29542,7 @@ def _structured_node_recovery(
 ):
     """Re-solve a node relaxation with POUNCE's structured convex LP/QP engine.
 
-    Same contract as :func:`_pounce_recover_node_bound` — ``("optimal", bound,
-    x)``, ``("infeasible", None, None)``, or ``None`` — but over
+    Returns :class:`_NodeRecovery` evidence or ``None``, over
     ``pounce.solve_qp``'s native ``min ½x'Px + c'x s.t. Gx <= h, Ax = b,
     lb <= x <= ub`` form rather than the callback TNLP wrapper. ``P=None``
     degenerates to the LP case, so this serves both callers.
@@ -29505,10 +29554,9 @@ def _structured_node_recovery(
     020-150 / 025-040, with the callback arm returning *no* answer at all on
     every squfl020-150 attempt that this path settled.
 
-    Soundness carries over unchanged from the existing structured call sites:
-    ``optimal`` from the convex IPM is KKT-valid, ``primal_infeasible`` is
-    Phase-1-certified, and every other status returns ``None`` so the caller
-    keeps the node open. The returned point is checked against its own box and
+    Status selects a candidate for verification. An optimal label supplies no
+    node-retirement authority. Infeasibility requires the independent linear
+    verifier, and other statuses leave the node unsettled. The returned point is checked against its own box and
     rows before being handed back, so a drifted iterate cannot seed a spurious
     bound or incumbent.
     """
@@ -29552,7 +29600,7 @@ def _structured_node_recovery(
 
     if res.status == "primal_infeasible":
         if _linear_node_verified_empty(A_ub_m, b_ub_m, A_eq_m, b_eq_m, lb_n, ub_n):
-            return ("infeasible", None, None)
+            return _NodeRecovery(certified_infeasible=True)
         return None  # #1537: an unverified label settles nothing
     if res.status != "optimal" or res.x is None or not np.isfinite(res.obj):
         return None
@@ -29576,7 +29624,11 @@ def _structured_node_recovery(
         y=getattr(res, "y", None),
         z=getattr(res, "z", None),
     )
-    return ("optimal", bound, x_sol)  # #1537: a rigorous bound, not f(x_sol)
+    checked = _checked_recovery_point(x_sol, c, obj_const, Q, node_lb, node_ub, A_ub, b_ub, A_eq, b_eq)
+    if checked is None:
+        return None
+    value, point = checked
+    return _NodeRecovery(bound, point, value)
 
 
 def _pounce_recover_node_bound(
@@ -29594,14 +29646,12 @@ def _pounce_recover_node_bound(
 ):
     """Re-solve a stalled (non-KKT) MILP/MIQP node relaxation with POUNCE.
 
-    The JAX LP/QP IPM reports ``converged==3`` when it hits the iteration
-    limit; that objective is not a valid node lower bound. POUNCE is a true
-    filter IPM, so its OPTIMAL objective is KKT-valid and its INFEASIBLE is
-    Phase-1-certified — either recovers the node instead of decertifying the
-    whole gap (Phase 1 increment 2; mirrors the P0.3 polish-retry).
+    Solver status selects a point for independent feasibility and objective
+    checks and the convex lower-bound calculation. It supplies no node-optimality
+    authority. Infeasibility requires the independent linear verifier.
 
-    Returns ``("optimal", bound, x)``, ``("infeasible", None, None)``, or
-    ``None`` when POUNCE is unavailable / could not settle the node either.
+    Returns :class:`_NodeRecovery` or ``None``. Raw optimal status supplies
+    neither an attained objective nor node-retirement authority by itself.
     """
     try:
         if Q is None:
@@ -29678,13 +29728,17 @@ def _pounce_recover_node_bound(
         and np.isfinite(res.objective)
     ):
         x_r = np.asarray(res.x, dtype=np.float64)
+        checked = _checked_recovery_point(x_r, c, obj_const, Q, node_lb, node_ub, A_ub, b_ub, A_eq, b_eq)
+        if checked is None:
+            return None
+        value, point = checked
         bound = _convex_qp_node_lower_bound(
-            Q, c, obj_const, A_ub, b_ub, A_eq, b_eq, node_lb, node_ub, x_r
-        )  # #1537: a rigorous bound, not f(x_r)
-        return ("optimal", bound, x_r)
+            Q, c, obj_const, A_ub, b_ub, A_eq, b_eq, node_lb, node_ub, point
+        )
+        return _NodeRecovery(bound, point, value)
     if res.status == SolveStatus.INFEASIBLE:
         if _linear_node_verified_empty(A_ub, b_ub, A_eq, b_eq, node_lb, node_ub):
-            return ("infeasible", None, None)
+            return _NodeRecovery(certified_infeasible=True)
         return None  # #1537: an unverified label settles nothing
     return None
 
@@ -30578,81 +30632,15 @@ def _pounce_snap_incumbent(
     rec = _pounce_recover_node_bound(
         fl, fu, c, obj_const, A_ub, b_ub, A_eq, b_eq, t_start, time_limit, Q=Q
     )
-    if rec is None or rec[0] != "optimal":
+    if rec is None or rec.certified_infeasible or rec.point is None:
         return None
-
-    _raw = np.asarray(rec[2], dtype=np.float64)
-    _dev = float(np.max(np.abs(_raw[idx] - snapped)))
-    if _dev == 0.0:
-        # The engine honored every pin *exactly*, so `rec` already describes the
-        # very point this function claims, and its objective was computed there.
-        # Return it untouched: this is the overwhelmingly common case, and
-        # leaving it alone keeps the repair below strictly gated on the defect
-        # condition, so a solve that never meets that condition is bit-identical
-        # to the pre-#1414 path (CLAUDE.md §5, bound-neutral regime).
-        return rec[1], rec[2]
-
-    # #1414: do NOT trust the engine's value for a column this function FIXED.
-    # The fixed columns were pinned to `snapped` above, so the point being
-    # claimed is the one with those exact values; an engine that returns a
-    # pinned column off its bound by even a rounding error has returned a
-    # DIFFERENT point, and on a column with a large coefficient that error is
-    # not small in the rows. Measured on #1380's repro at M = 1e12
-    # (`min -x + 3z` s.t. `x <= 1e12 z`, `x in [0, 10]`, `z` binary): with `z`
-    # pinned to [0, 0] the re-solve returned `optimal` at `z = 1.336e-11`, and
-    # `1e12 * 1.336e-11 = 13.4` is enough row slack to carry `x = 10`. So the
-    # "purified incumbent" was neither integral nor feasible, yet it passed
-    # every downstream row check *because* the check used the engine's `z`. It
-    # was injected as an incumbent of -9.99999999994, whose cutoff closed the
-    # gap at the root, and the route reported `optimal` at that value against a
-    # true optimum of -7.0 — a false certificate.
-    #
-    # Write the pinned values back exactly, recompute the objective AT that
-    # point (never report a value computed elsewhere), and verify the rows
-    # there. Failing that verification means this snap has no feasible
-    # completion, which is `None` — the documented "no incumbent" answer every
-    # caller already handles — not a point to hand on.
-    x = _raw.copy()
+    x = np.asarray(rec.point, dtype=np.float64).copy()
+    if x.shape != fl.shape:
+        return None
+    # Pins are exact in the point claimed by this consumer. Check the rows again
+    # after writing them: a tiny pin error can hide a large big-M row violation.
     x[idx] = snapped
-    # The objective spans `c`; the rows span the matrices' own column count. Those
-    # differ between callers (some pass the declared columns, some the augmented
-    # standard form), so each is taken from the object that defines it rather than
-    # assumed equal -- a mismatch here would raise inside a solve.
-    _cv = np.asarray(c, dtype=np.float64)
-    _obj = float(np.dot(_cv, x[: _cv.size])) + float(obj_const)
-    if Q is not None:
-        _Qm = _matrix_operand(Q)
-        _xq = x[: _Qm.shape[0]]
-        _obj += 0.5 * float(_xq @ (_Qm @ _xq))
-    _nr = None
-    for _M in (A_ub, A_eq):
-        if _M is not None and getattr(_M, "ndim", 0) == 2:
-            _nr = int(_M.shape[1])
-            break
-    if _nr is None:
-        _nr = int(_cv.size)
-    _xr = x[:_nr]
-    if not _matrix_solution_feasible(
-        _xr, A_ub, b_ub, A_eq, b_eq, list(zip(fl[:_nr].tolist(), fu[:_nr].tolist()))
-    ):
-        # Observable, so a panel can tell "this guard never fired" from "it fired
-        # and changed nothing" (CLAUDE.md §6).
-        logger.debug(
-            "snap-incumbent: rejected (#1414) -- at its exact pinned integer "
-            "values the point leaves the declared rows; the engine had returned "
-            "the fixed columns off their bounds by up to %.3g.",
-            _dev,
-        )
-        return None
-    logger.debug(
-        "snap-incumbent: repaired (#1414) -- the engine returned pinned columns off "
-        "their bounds by up to %.3g; the rows still hold at the exact integral "
-        "point, whose objective is %.17g (the engine reported %.17g).",
-        _dev,
-        _obj,
-        float(rec[1]),
-    )
-    return _obj, x
+    return _checked_recovery_point(x, c, obj_const, Q, fl, fu, A_ub, b_ub, A_eq, b_eq)
 
 
 # #1064: round-fix-resolve tries at most this many candidate roundings per
@@ -30917,8 +30905,14 @@ def _pounce_round_incumbent(
         rec = _pounce_recover_node_bound(
             fl, fu, c, obj_const, A_ub, b_ub, A_eq, b_eq, t_start, cand_tl, Q=Q
         )
-        if rec is not None and rec[0] == "optimal":
-            return rec[1], rec[2]
+        if rec is not None and not rec.certified_infeasible and rec.point is not None:
+            x_cand = np.asarray(rec.point, dtype=np.float64).copy()
+            if x_cand.shape != fl.shape:
+                continue
+            x_cand[idx] = cand
+            checked = _checked_recovery_point(x_cand, c, obj_const, Q, fl, fu, A_ub, b_ub, A_eq, b_eq)
+            if checked is not None:
+                return checked
     return None
 
 

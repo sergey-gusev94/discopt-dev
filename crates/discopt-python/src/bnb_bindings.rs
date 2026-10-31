@@ -149,7 +149,13 @@ impl PyTreeManager {
     ///     node_ids: [N] array of node IDs.
     ///     lower_bounds: [N] array of relaxation lower bounds.
     ///     solutions: [N, n_vars] array of relaxation solutions.
-    ///     feasible: [N] boolean array (is solution integer-feasible?).
+    ///     feasible: [N] boolean array (integrality hint for branch routing).
+    ///     primal_values: [N] optional checked objectives in the same frame as
+    ///         solutions. The caller must verify original rows and node bounds
+    ///         and evaluate the actual point. NaN or omission supplies no primal
+    ///         authority. The tree independently checks its box and integrality.
+    ///         Only checked primal/dual closure can retire an integral convex
+    ///         node; a finite lower bound and raw status alone cannot.
     ///     sentinel_is_exclusion: [N] optional boolean array. True where the
     ///         node carries the 1e30 sentinel as a JUSTIFIED exclusion of its
     ///         region (a user-callback veto, #1038/#748), False where it carries
@@ -157,7 +163,7 @@ impl PyTreeManager {
     ///         proved. Omitted means "none are justified" — the conservative arm,
     ///         which treats a sentinel as unbounded rather than as grounds to
     ///         prune.
-    #[pyo3(signature = (node_ids, lower_bounds, solutions, feasible, certified_infeasible=None, sentinel_is_exclusion=None))]
+    #[pyo3(signature = (node_ids, lower_bounds, solutions, feasible, certified_infeasible=None, sentinel_is_exclusion=None, primal_values=None))]
     fn import_results(
         &mut self,
         node_ids: PyReadonlyArray1<i64>,
@@ -174,6 +180,9 @@ impl PyTreeManager {
         // arm that treats a sentinel as unbounded rather than as grounds to
         // prune.
         sentinel_is_exclusion: Option<PyReadonlyArray1<bool>>,
+        // Independently evaluated objectives at row-checked points; NaN/omitted
+        // means no primal authority. A finite lower bound never supplies it.
+        primal_values: Option<PyReadonlyArray1<f64>>,
     ) -> PyResult<()> {
         let ids = node_ids.as_array();
         let lbs = lower_bounds.as_array();
@@ -217,12 +226,21 @@ impl PyTreeManager {
                 ));
             }
         }
+        let primals = primal_values.as_ref().map(|a| a.as_array());
+        if primals.as_ref().is_some_and(|p| p.len() != n) {
+            return Err(PyValueError::new_err(
+                "primal_values must have the same length as node_ids",
+            ));
+        }
         let results: Vec<NodeResult> = (0..n)
             .map(|i| {
                 let nid = discopt_core::bnb::NodeId(ids[i] as usize);
                 NodeResult {
                     node_id: nid,
                     lower_bound: lbs[i],
+                    primal_value: primals
+                        .as_ref()
+                        .and_then(|p| p[i].is_finite().then_some(p[i])),
                     solution: sols.row(i).to_vec(),
                     is_feasible: feas[i],
                     certified_infeasible: cinf.as_ref().map(|c| c[i]).unwrap_or(false),

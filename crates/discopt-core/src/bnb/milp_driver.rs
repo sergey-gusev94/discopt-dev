@@ -3098,6 +3098,7 @@ fn solve_node(
             result: NodeResult {
                 node_id: id,
                 lower_bound: f64::NEG_INFINITY,
+                primal_value: None,
                 solution: Vec::new(),
                 is_feasible: false,
                 certified_infeasible: false,
@@ -3152,6 +3153,7 @@ fn solve_node(
                 result: NodeResult {
                     node_id: id,
                     lower_bound: INFEAS_SENTINEL,
+                    primal_value: None,
                     solution: vec![0.0; ctx.ns],
                     is_feasible: false,
                     certified_infeasible: false,
@@ -3268,6 +3270,7 @@ fn solve_node(
         result: NodeResult {
             node_id: id,
             lower_bound: 0.0,
+            primal_value: None,
             solution: Vec::new(),
             is_feasible: false,
             certified_infeasible: false,
@@ -3325,6 +3328,7 @@ fn solve_node(
                 out.result = NodeResult {
                     node_id: id,
                     lower_bound: f64::NEG_INFINITY,
+                    primal_value: None,
                     solution: midpoint(lb_k, ub_k),
                     is_feasible: false,
                     certified_infeasible: false,
@@ -3348,6 +3352,7 @@ fn solve_node(
                 out.result = NodeResult {
                     node_id: id,
                     lower_bound: f64::NEG_INFINITY,
+                    primal_value: None,
                     solution: midpoint(lb_k, ub_k),
                     is_feasible: false,
                     certified_infeasible: false,
@@ -3489,6 +3494,9 @@ fn solve_node(
             out.result = NodeResult {
                 node_id: id,
                 lower_bound: node_lp_bound + ctx.obj_const,
+                primal_value: feasible.then(|| {
+                    ctx.c_w.iter().zip(&sol.x).map(|(c, x)| c * x).sum::<f64>() + ctx.obj_const
+                }),
                 solution: xs.to_vec(),
                 is_feasible: feasible,
                 certified_infeasible: false,
@@ -3519,6 +3527,7 @@ fn solve_node(
                 out.result = NodeResult {
                     node_id: id,
                     lower_bound: INFEAS_SENTINEL, // pruned
+                    primal_value: None,
                     solution: vec![0.0; ctx.ns],
                     is_feasible: false,
                     certified_infeasible: false,
@@ -3528,6 +3537,7 @@ fn solve_node(
                 out.result = NodeResult {
                     node_id: id,
                     lower_bound: f64::NEG_INFINITY,
+                    primal_value: None,
                     solution: midpoint(lb_k, ub_k),
                     is_feasible: false,
                     certified_infeasible: false,
@@ -3555,6 +3565,7 @@ fn solve_node(
             out.result = NodeResult {
                 node_id: id,
                 lower_bound: f64::NEG_INFINITY,
+                primal_value: None,
                 solution: midpoint(lb_k, ub_k),
                 is_feasible: false,
                 certified_infeasible: false,
