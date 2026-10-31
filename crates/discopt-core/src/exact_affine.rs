@@ -236,6 +236,73 @@ struct Form {
     terms: BTreeMap<usize, Rational>,
 }
 
+/// Objective-only diagonal identity. The second form has zero constant and
+/// stores monomial coefficients, not Hessian entries. Affine rows never use it.
+#[derive(Clone, Debug)]
+struct Diagonal {
+    linear: Form,
+    square: Form,
+}
+
+impl Diagonal {
+    fn constant(x: Rational) -> Self {
+        Self {
+            linear: Form::constant(x),
+            square: Form::constant(Rational::ZERO),
+        }
+    }
+    fn copy(&self, work: &mut Work) -> Result<Self> {
+        Ok(Self {
+            linear: self.linear.copy(work)?,
+            square: self.square.copy(work)?,
+        })
+    }
+    fn scale(self, x: Rational, work: &mut Work) -> Result<Self> {
+        Ok(Self {
+            linear: self.linear.scale(x, work)?,
+            square: self.square.scale(x, work)?,
+        })
+    }
+    fn add(self, other: &Self, work: &mut Work) -> Result<Self> {
+        Ok(Self {
+            linear: self.linear.add(&other.linear, work)?,
+            square: self.square.add(&other.square, work)?,
+        })
+    }
+    fn is_constant(&self) -> bool {
+        self.linear.terms.is_empty() && self.square.terms.is_empty()
+    }
+    fn monomial(&self) -> Option<(usize, Rational)> {
+        if self.linear.constant.n != 0
+            || !self.square.terms.is_empty()
+            || self.linear.terms.len() != 1
+        {
+            return None;
+        }
+        self.linear.terms.iter().next().map(|(&j, &a)| (j, a))
+    }
+    fn product(self, other: Self, work: &mut Work) -> Result<Self> {
+        if self.is_constant() {
+            return other.scale(self.linear.constant, work);
+        }
+        if other.is_constant() {
+            return self.scale(other.linear.constant, work);
+        }
+        match (self.monomial(), other.monomial()) {
+            (Some((j, a)), Some((k, b))) if j == k => {
+                work.charge(1, 1)?;
+                let mut out = Self::constant(Rational::ZERO);
+                out.square.terms.insert(j, a.mul(b, work)?);
+                Ok(out)
+            }
+            _ => Err(Refusal::NotAffine),
+        }
+    }
+}
+
+/// Strict physical objective delivery: offset, sparse c, sparse diagonal Q.
+pub type DiagonalView = (f64, Vec<(usize, f64)>, Vec<(usize, f64)>);
+
 impl Form {
     fn constant(x: Rational) -> Self {
         Self {
@@ -367,6 +434,7 @@ pub struct Context {
     refusal: Option<Refusal>,
     work: Work,
     memo: Vec<Option<Result<Form>>>,
+    diagonal_memo: Option<Vec<Option<Result<Diagonal>>>>,
     active: Vec<bool>,
     height: Vec<usize>,
 }
@@ -499,6 +567,7 @@ impl Context {
             refusal: None,
             work,
             memo: vec![None; nodes],
+            diagonal_memo: None,
             active: vec![false; nodes],
             height: vec![0; nodes],
         };
@@ -1075,6 +1144,173 @@ impl Context {
         }
     }
 
+    fn diagonal_copy(&mut self, id: ExprId) -> Result<Diagonal> {
+        match self
+            .diagonal_memo
+            .as_ref()
+            .and_then(|m| m.get(id.0))
+            .and_then(|v| v.as_ref())
+        {
+            Some(Ok(value)) => value.copy(&mut self.work),
+            Some(Err(e)) => Err(*e),
+            None => Err(Refusal::Source),
+        }
+    }
+
+    fn diagonal(&mut self) -> Result<Diagonal> {
+        self.poll()?;
+        if self.diagonal_memo.is_none() {
+            let n = self.model.arena.len();
+            self.work
+                .reserve_payload(n + 1, n * std::mem::size_of::<Option<Result<Diagonal>>>())?;
+            self.diagonal_memo = Some(vec![None; n]);
+        }
+        // Source admission already validated cycles, heights and all children.
+        // This second memo has the same lifetime and cumulative allowance.
+        let mut stack = vec![(self.model.objective, false)];
+        while let Some((id, done)) = stack.pop() {
+            self.poll()?;
+            if self.diagonal_memo.as_ref().unwrap()[id.0].is_some() {
+                continue;
+            }
+            let children = self.children(id)?;
+            if !done {
+                if children.len() > 65_536 - self.work.edges {
+                    return Err(Refusal::Budget);
+                }
+                self.work.edges += children.len();
+                self.work.charge(1, children.len() + 1)?;
+                stack.push((id, true));
+                for child in children.into_iter().rev() {
+                    stack.push((child, false));
+                }
+                continue;
+            }
+            // Inspect every child, including unsupported operators and exponents,
+            // before arithmetic or zero/cancellation can erase any of them.
+            let refusal = children
+                .iter()
+                .filter_map(
+                    |c| match self.diagonal_memo.as_ref().unwrap()[c.0].as_ref().unwrap() {
+                        Err(e) => Some(*e),
+                        _ => None,
+                    },
+                )
+                .max_by_key(|e| usize::from(*e != Refusal::NotAffine));
+            let value = if let Some(e) = refusal {
+                Err(e)
+            } else {
+                self.combine_diagonal(id)
+            };
+            self.diagonal_memo.as_mut().unwrap()[id.0] = Some(value);
+        }
+        self.diagonal_copy(self.model.objective)
+    }
+
+    fn combine_diagonal(&mut self, id: ExprId) -> Result<Diagonal> {
+        let source = Arc::clone(&self.model);
+        match source.arena.get(id) {
+            ExprNode::Constant(x) => Ok(Diagonal::constant(Rational::from_f64(*x)?)),
+            ExprNode::Variable { index, .. } => {
+                self.work.charge(1, 1)?;
+                let mut out = Diagonal::constant(Rational::ZERO);
+                out.linear
+                    .terms
+                    .insert(source.variables[*index].offset, Rational::ONE);
+                Ok(out)
+            }
+            ExprNode::UnaryOp {
+                op: UnOp::Neg,
+                operand,
+            } => self
+                .diagonal_copy(*operand)?
+                .scale(Rational { n: -1, d: 1 }, &mut self.work),
+            ExprNode::BinaryOp { op, left, right } => {
+                let a = self.diagonal_copy(*left)?;
+                let b = self.diagonal_copy(*right)?;
+                match op {
+                    BinOp::Add => a.add(&b, &mut self.work),
+                    BinOp::Sub => a.add(
+                        &b.scale(Rational { n: -1, d: 1 }, &mut self.work)?,
+                        &mut self.work,
+                    ),
+                    BinOp::Mul => a.product(b, &mut self.work),
+                    BinOp::Div if b.is_constant() && b.linear.constant.n != 0 => a.scale(
+                        Rational::ONE.div(b.linear.constant, &mut self.work)?,
+                        &mut self.work,
+                    ),
+                    BinOp::Div if b.is_constant() => Err(Refusal::Source),
+                    BinOp::Pow
+                        if matches!(source.arena.get(*right), ExprNode::Constant(x) if *x == 2.0)
+                            && a.monomial().is_some() =>
+                    {
+                        let other = a.copy(&mut self.work)?;
+                        a.product(other, &mut self.work)
+                    }
+                    _ => Err(Refusal::NotAffine),
+                }
+            }
+            ExprNode::SumOver { terms } => {
+                let mut sum = Diagonal::constant(Rational::ZERO);
+                for term in terms {
+                    sum = sum.add(&self.diagonal_copy(*term)?, &mut self.work)?;
+                }
+                Ok(sum)
+            }
+            _ => Err(Refusal::NotAffine),
+        }
+    }
+
+    /// First pilot: minimization in original coordinates only. Convexity is
+    /// checked after exact collection; no bounds or binary substitutions enter.
+    pub fn diagonal_view(&mut self) -> Result<DiagonalView> {
+        let result = (|| {
+            let form = self.diagonal()?;
+            if self.model.objective_sense != crate::expr::ObjectiveSense::Minimize
+                || form.square.terms.values().any(|a| a.n < 0)
+            {
+                return Err(Refusal::NotAffine);
+            }
+            self.work
+                .charge(1, form.linear.terms.len() + form.square.terms.len() + 1)?;
+            let (d, c) = form.linear.numerical_view()?;
+            let two = Rational { n: 2, d: 1 };
+            let mut q = Vec::with_capacity(form.square.terms.len());
+            for (j, a) in form.square.terms {
+                q.push((j, a.mul(two, &mut self.work)?.export()?));
+            }
+            self.poll()?;
+            Ok((d, c, q))
+        })();
+        self.retain(result)
+    }
+
+    /// Explicit numerical objective API: binary64 multiply/add in original
+    /// column order on strictly exported canonical coefficients. This is an RN
+    /// numerical primal, not strict rational export or an exact upper witness.
+    pub fn diagonal_value(&mut self, point: &[f64]) -> Result<f64> {
+        let result = (|| {
+            if point.len() != self.model.n_vars || point.iter().any(|x| !x.is_finite()) {
+                return Err(Refusal::Source);
+            }
+            let (d, c, q) = self.diagonal_view()?;
+            self.work.charge(point.len() + c.len() + q.len() + 1, 0)?;
+            let mut value = d;
+            for (j, a) in c {
+                value += a * point[j];
+            }
+            for (j, a) in q {
+                value += (0.5 * a * point[j]) * point[j];
+            }
+            if !value.is_finite() {
+                return Err(Refusal::Arithmetic);
+            }
+            self.poll()?;
+            Ok(value)
+        })();
+        self.retain(result)
+    }
+
     fn point_rational(&mut self, root: ExprId, point: &[f64]) -> Result<Rational> {
         self.poll()?;
         if point.len() != self.model.n_vars {
@@ -1547,6 +1783,49 @@ mod tests {
 
     fn binary(m: &mut ModelRepr, op: BinOp, left: ExprId, right: ExprId) -> ExprId {
         m.arena.add(ExprNode::BinaryOp { op, left, right })
+    }
+
+    #[test]
+    fn diagonal_exact_collection_and_affine_rows_have_separate_grammars() {
+        let mut m = model();
+        let x = m.objective;
+        let six = m.arena.add(ExprNode::Constant(6.0));
+        let scaled = binary(&mut m, BinOp::Mul, six, x);
+        m.objective = binary(&mut m, BinOp::Mul, scaled, x);
+        let mut ctx = Context::new(&m, None).unwrap();
+        assert_eq!(ctx.affine_view(m.objective), Err(Refusal::NotAffine));
+        assert_eq!(ctx.diagonal_view().unwrap(), (0.0, vec![], vec![(0, 12.0)]));
+        assert_eq!(ctx.diagonal_value(&[0.5]).unwrap(), 1.5);
+        assert_eq!(ctx.affine_view(m.objective), Err(Refusal::NotAffine));
+    }
+
+    #[test]
+    fn diagonal_memo_cannot_renew_work_or_bypass_expiry() {
+        let mut m = model();
+        let x = m.objective;
+        m.objective = binary(&mut m, BinOp::Mul, x, x);
+        let mut ctx = Context::new(&m, None).unwrap();
+        ctx.diagonal_view().unwrap();
+        ctx.work.ops = 1_000_000;
+        assert_eq!(ctx.diagonal_view(), Err(Refusal::Budget));
+        ctx.work.ops = 0;
+        assert_eq!(ctx.diagonal_value(&[1.0]), Err(Refusal::Budget));
+        let mut ctx = Context::new(&m, None).unwrap();
+        ctx.diagonal_view().unwrap();
+        ctx.set_deadline(Some(Instant::now()));
+        assert_eq!(ctx.diagonal_view(), Err(Refusal::Budget));
+    }
+
+    #[test]
+    fn diagonal_hessian_doubling_checks_intermediate_range() {
+        let mut m = model();
+        let x = m.objective;
+        let a = m.arena.add(ExprNode::Constant(2.0f64.powi(125)));
+        let square = binary(&mut m, BinOp::Mul, x, x);
+        m.objective = binary(&mut m, BinOp::Mul, a, square);
+        let mut ctx = Context::new(&m, None).unwrap();
+        assert_eq!(ctx.diagonal_view(), Err(Refusal::Arithmetic));
+        assert_eq!(ctx.diagonal_value(&[0.0]), Err(Refusal::Arithmetic));
     }
 
     #[test]

@@ -110,6 +110,7 @@ def solve_entry(fn, model, args, kwargs, *, started=None):
         with operation(model, max(0.0, limit - (time.perf_counter() - start))) as op:
             rep = op.repr
             affine = rep.exact_affine(rep.objective_id()) is not None
+            diagonal = None if affine else rep.exact_diagonal()
             rows_affine = all(rep.exact_affine(r) is not None for r in rep.constraint_ids())
             if not rows_affine:
                 raise SourceRefusal("nonlinear row point authority is not qualified")
@@ -149,6 +150,10 @@ def solve_entry(fn, model, args, kwargs, *, started=None):
                 )
             elif affine and all(t == "continuous" for t in rep.var_types()):
                 result = _solve_affine_lp(model, op)
+            elif diagonal is not None:
+                from discopt._diagonal_solve import solve_diagonal
+
+                result = solve_diagonal(op, diagonal, opts)
             else:
                 # Integer affine models use the same private-box numerical
                 # search until an original-source MILP certificate is qualified.
@@ -161,7 +166,11 @@ def solve_entry(fn, model, args, kwargs, *, started=None):
             if point is not None and result.x is not None and affine:
                 result.objective = rep.exact_value(rep.objective_id(), point.tolist())
             elif point is not None and result.x is not None:
-                result.objective = rep.checked_value(rep.objective_id(), point.tolist())
+                result.objective = (
+                    rep.diagonal_value(point.tolist())
+                    if diagonal is not None
+                    else rep.checked_value(rep.objective_id(), point.tolist())
+                )
                 if result.objective is None:
                     result.x = None
                     _uncertified(result, "objective point domain is undefined or unqualified")

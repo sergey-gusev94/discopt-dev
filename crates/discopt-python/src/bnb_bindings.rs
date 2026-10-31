@@ -454,6 +454,7 @@ impl PyTreeManager {
         dict.set_item("global_lower_bound", s.global_lower_bound)?;
         dict.set_item("gap", s.gap)?;
         dict.set_item("bound_unresolved", s.bound_unresolved)?;
+        dict.set_item("bound_contradicted", s.bound_contradicted)?;
         dict.set_item("unresolved_floor", s.unresolved_floor)?;
         Ok(dict)
     }

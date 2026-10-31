@@ -442,6 +442,41 @@ impl PyModelRepr {
         }?;
         self.export_value(py, result)
     }
+    /// Objective-only original-coordinate convex diagonal view, or None for
+    /// unsupported structure. Strong refusal remains on the common owner.
+    fn exact_diagonal(&self, py: Python<'_>) -> PyResult<PyObject> {
+        if self.is_canonical {
+            self.refuse_exact(Refusal::Source);
+            return Err(exact_error(Refusal::Source));
+        }
+        let result = match self.exact_guard()?.diagonal_view() {
+            Ok(v) => Some(v),
+            Err(Refusal::NotAffine) => None,
+            Err(e) => return Err(exact_error(e)),
+        };
+        self.export_value(py, result)
+    }
+    fn diagonal_value(&self, point: &Bound<'_, PyAny>) -> PyResult<f64> {
+        if self.is_canonical {
+            self.refuse_exact(Refusal::Source);
+            return Err(exact_error(Refusal::Source));
+        }
+        let width = self.exact_guard()?.source().n_vars;
+        let point = self.read_proof_vector(point, width, true)?;
+        let value = self
+            .exact_guard()?
+            .diagonal_value(&point)
+            .map_err(exact_error)?;
+        self.exact_guard()?.poll().map_err(exact_error)?;
+        Ok(value)
+    }
+    /// Reserve route-owned numerical buffers and backend dense conversions
+    /// before allocation. No separate budget or renewed deadline is created.
+    fn reserve_exact_work(&self, ops: usize, payload: usize) -> PyResult<()> {
+        self.exact_guard()?
+            .charge_capture(ops, 0, payload)
+            .map_err(exact_error)
+    }
     fn exact_value(&self, root: usize, point: &Bound<'_, PyAny>) -> PyResult<PyObject> {
         if self.is_canonical {
             self.exact_guard()?.refuse(Refusal::Source);
