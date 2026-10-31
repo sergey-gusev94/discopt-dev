@@ -30615,8 +30615,8 @@ def _pounce_snap_incumbent(
     equality rows by ~the snap distance, so instead: round each integer
     coordinate that is within ``_SNAP_TOL`` of an integer, *fix* it there, and
     re-solve the continuous relaxation with POUNCE (Phase 1 increment 3).
-    An OPTIMAL result is an exactly feasible integer point with an exact
-    objective, suitable for ``tree.inject_incumbent``. Returns
+    The returned point uses exact integer pins and must pass the numerical
+    row/box checks before its evaluated value can be offered to the tree. Returns
     ``(objective, x)`` in minimization form, or ``None``.
     """
     idx = [j for off, sz in zip(int_offsets, int_sizes) for j in range(off, off + int(sz))]

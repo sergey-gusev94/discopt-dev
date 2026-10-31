@@ -164,7 +164,8 @@ def test_recovery_consumers_recheck_rows_after_exact_pins(monkeypatch, consumer)
     assert consumer(*args) is None
 
 
-def test_structural_augmented_child_and_original_frames():
+@pytest.mark.parametrize("offset", [0.0, 5.0])
+def test_structural_augmented_child_and_original_frames(offset):
     Q, c = np.diag([12.0, 0.0]), np.array([0.0, -3.0])
     x = np.array([1.0, 4.0, 0.0])
 
@@ -172,7 +173,7 @@ def test_structural_augmented_child_and_original_frames():
         return S._checked_recovery_point(
             point,
             c,
-            0.0,
+            offset,
             Q,
             lo,
             hi,
@@ -183,7 +184,7 @@ def test_structural_augmented_child_and_original_frames():
         )
 
     for hi in ([3.0, 1e15, 12.0], [3.0, 12.0, 12.0], [1.0, 4.0, 0.0]):
-        assert check([0.0, 0.0, 0.0], hi)[0] == -6.0
+        assert check([0.0, 0.0, 0.0], hi)[0] == -6.0 + offset
     assert check([2.0, 0.0, 0.0], [3.0, 12.0, 12.0]) is None
     assert check([0.0, 0.0, 0.0], [3.0, 12.0, 12.0], np.array([1.0, 5.0, -1.0])) is None
 
