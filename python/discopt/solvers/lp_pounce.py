@@ -401,10 +401,13 @@ def _ray_verified_exactly_highs(c, A_ray, cl_ray, cu_ray, d_lo, d_hi, *, deadlin
     """
     from discopt.solvers.lp_milp_highs import primal_ray_verified, recession_ray
 
-    sf = _ray_std_form(c, A_ray, cl_ray, cu_ray, d_lo, d_hi)
     if expired(deadline):
         return False
-    d = recession_ray(sf, time_limit=remaining(deadline))
+    sf = _ray_std_form(c, A_ray, cl_ray, cu_ray, d_lo, d_hi)
+    left = remaining(deadline)
+    if left is not None and left <= 0.0:
+        return False
+    d = recession_ray(sf, time_limit=left, deadline=deadline)
     if d is None:
         return False
     return primal_ray_verified(d, sf) and not expired(deadline)
@@ -1123,7 +1126,8 @@ def _simplex_feasibility_verdict(
             ub_rows.append(-A[i])
             ub_rhs.append(-lo)
 
-    if expired(deadline):
+    left = remaining(deadline)
+    if left is not None and left <= 0.0:
         return PHASE1_UNDECIDED
     try:
         res = _simplex_solve_lp(
@@ -1134,7 +1138,7 @@ def _simplex_feasibility_verdict(
             np.asarray(eq_rhs, dtype=np.float64) if eq_rows else None,
             list(zip(lb.tolist(), ub.tolist())),
             max_iter=_FEASIBILITY_ORACLE_MAX_ITER,
-            time_limit=remaining(deadline),
+            time_limit=left,
             deadline=deadline,
         )
     except Exception as exc:  # noqa: BLE001 - the oracle may decline; it may not fail a solve
@@ -1211,6 +1215,9 @@ def _solve_core(
     The single POUNCE entry point shared by :func:`solve_lp` and the Phase-1
     feasibility probe. Status is mapped via :data:`_LP_STATUS_MAP`.
     """
+    opts = bounded_options(opts, deadline)
+    if opts is None:
+        return LPResult(status=SolveStatus.TIME_LIMIT)
     import pounce
 
     n = len(c)

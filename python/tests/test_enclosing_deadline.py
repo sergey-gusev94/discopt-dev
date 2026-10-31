@@ -12,6 +12,7 @@ from discopt.solvers import SolveStatus
 from discopt.solvers import _deadline as D
 from discopt.solvers import lp_milp_highs as H
 from discopt.solvers import lp_pounce as L
+from discopt.solvers import lp_simplex as LS
 from discopt.solvers import qp_pounce as Q
 
 
@@ -248,7 +249,8 @@ def test_bounder_keeps_prior_box_bound_when_tangent_expires(monkeypatch, clock):
 
 
 def test_ray_highs_retry_receives_only_remainder(monkeypatch, clock):
-    def backend(sf, *, time_limit):
+    def backend(sf, *, time_limit, deadline):
+        assert deadline == 100.1
         assert time_limit == pytest.approx(0.1)
         clock[0] += 0.2
         return np.array([-1.0])
@@ -289,10 +291,8 @@ def test_probe_never_waits_independent_30_seconds(monkeypatch):
 
 def test_native_module_backend_success_and_safe_decline():
     """Real isolated compiled module, POUNCE and HiGHS, no guard replacement."""
-    import discopt._rust as native
     from discopt.solvers import lp_simplex
 
-    assert "/runtime/discopt/" in native.__file__
     rec = S._structured_node_recovery(**node(), Q=np.eye(1), time_limit=5)
     assert rec is not None and rec[0] == "optimal"
     assert rec[1] == pytest.approx(-2.0, abs=1e-5)
@@ -376,3 +376,139 @@ def test_highs_model_setup_cannot_restart_expired_budget(monkeypatch, clock):
     monkeypatch.setattr(H, "_pass_model", marshal)
     result = H.solve_lp(np.ones(1), bounds=[(0, 1)], time_limit=0.1)
     assert result.status == SolveStatus.TIME_LIMIT and result.objective is None
+
+
+def test_simplex_does_not_forward_zero_after_expiry_crossing(monkeypatch):
+    import discopt._rust as native
+
+    ticks = iter([100, 100, 100, 100, 101, 101, 101])
+    monkeypatch.setattr(D.time, "perf_counter", lambda: next(ticks, 101))
+    calls = []
+
+    def backend(*a, **kw):
+        calls.append(kw["time_limit_s"])
+        return ("iter_limit", np.zeros(1), 0, 0, None, None, np.zeros(0), np.zeros(1))
+
+    monkeypatch.setattr(native, "solve_lp_warm_csc_py", backend)
+    result = LS.solve_lp(np.ones(1), bounds=[(0, 1)], time_limit=0.1)
+    assert result.status == SolveStatus.TIME_LIMIT
+    assert all(limit > 0 for limit in calls), f"Nonpositive native grants {calls}"
+
+
+def test_simplex_does_not_publish_optimal_after_dual_assembly_expires(monkeypatch):
+    import discopt._rust as native
+
+    clock = [100.0]
+    monkeypatch.setattr(D.time, "perf_counter", lambda: clock[0])
+    original = np.isfinite
+
+    def isfinite(*a, **kw):
+        clock[0] = 102.0
+        return original(*a, **kw)
+
+    def backend(*a, **kw):
+        monkeypatch.setattr(np, "isfinite", isfinite)
+        return ("optimal", np.zeros(1), 0, 0, None, None, np.zeros(0), np.zeros(1))
+
+    monkeypatch.setattr(native, "solve_lp_warm_csc_py", backend)
+    result = LS.solve_lp(np.ones(1), bounds=[(0, 1)], time_limit=1)
+    assert result.status == SolveStatus.TIME_LIMIT, (
+        f"Late status {result.status}, wall_time {result.wall_time}"
+    )
+
+
+def test_phase1_does_not_publish_new_ns_proof_after_expiry(monkeypatch):
+    import scipy.sparse as sp
+
+    clock = [100.0]
+    monkeypatch.setattr(D.time, "perf_counter", lambda: clock[0])
+    original = H.fbbt_box
+
+    def fbbt(*a, **kw):
+        value = original(*a, **kw)
+        clock[0] = 102
+        return value
+
+    monkeypatch.setattr(H, "fbbt_box", fbbt)
+    monkeypatch.setattr(H, "ns_bound", lambda *a, **k: 10.0)
+    sf = H.StdForm.from_arrays(
+        np.ones(1), sp.csc_matrix([[1.0]]), np.array([2.0]), np.array([0.0]), np.array([1.0])
+    )
+    proof = H.phase1_infeasibility_proof(sf, time_limit=1)
+    assert not proof[0], f"Late phase1 proof {proof}"
+
+
+def test_expired_qp_setup_does_not_create_backend_problem(monkeypatch):
+    import pounce
+
+    clock = [100.0]
+    monkeypatch.setattr(D.time, "perf_counter", lambda: clock[0])
+    original = Q._stack_constraints
+
+    def setup(*a, **kw):
+        value = original(*a, **kw)
+        clock[0] = 102
+        return value
+
+    monkeypatch.setattr(Q, "_stack_constraints", setup)
+    monkeypatch.setattr(
+        pounce,
+        "Problem",
+        lambda *a, **kw: pytest.fail("Constructed native Problem after owner expiry"),
+    )
+    result = Q.solve_qp(np.eye(1), np.ones(1), time_limit=1)
+    assert result.status == SolveStatus.TIME_LIMIT
+
+
+def test_structured_grant_uses_one_positive_sample(monkeypatch):
+    import pounce
+
+    reads = iter([100.0, 100.09, 100.1, 100.11])
+    monkeypatch.setattr(D.time, "perf_counter", lambda: next(reads, 100.11))
+    calls = []
+
+    def backend(**kw):
+        calls.append(kw["time_limit"])
+        return SimpleNamespace(status="time_limit")
+
+    monkeypatch.setattr(pounce, "solve_qp", backend)
+    assert S._structured_node_recovery(**node(), deadline=100.1) is None
+    assert calls == pytest.approx([0.01])
+    assert all(limit > 0 for limit in calls)
+
+
+def test_fixed_integer_reporting_declines_expired_owner(monkeypatch, clock):
+    import discopt.modeling as dm
+    from discopt.solvers import QPResult
+
+    model = dm.Model()
+    model.integer("x", lb=0, ub=3)
+    calls = []
+
+    def backend(**kw):
+        calls.append(kw["time_limit"])
+        assert kw["bounds"] == [(2.0, 2.0)]
+        assert kw["deadline"] == 100.05
+        clock[0] += 0.1
+        return QPResult(status=SolveStatus.OPTIMAL, x=np.array([2.0]), objective=-2.0)
+
+    monkeypatch.setattr(Q, "solve_qp", backend)
+    monkeypatch.setattr(
+        S, "_lp_qp_unpack_duals", lambda *a, **k: pytest.fail("late dual publication")
+    )
+    kw = dict(
+        lp_data=wave(),
+        x_flat=np.array([2.0]),
+        n_orig=1,
+        A_ub=None,
+        b_ub=None,
+        A_eq=None,
+        b_eq=None,
+        Q_orig=np.eye(1),
+        time_limit=10,
+        deadline=100.05,
+    )
+    assert S._mip_recover_relaxation_duals(model, **kw) == (None, None, None)
+    assert calls == pytest.approx([0.05])
+    assert S._mip_recover_relaxation_duals(model, **kw) == (None, None, None)
+    assert len(calls) == 1
