@@ -248,9 +248,9 @@ def test_native_timely_seed_survives_first_debug_callback_expiry():
             until = time.perf_counter() + 0.15
             while time.perf_counter() < until:
                 pass
-        return "continue"
+        return False
 
     result = _native_lazy(accept, seed=0.0, debug=debug)
-    assert len(accepted) == 1 and "iter_start" in checkpoints
+    assert len(accepted) == 1 and checkpoints == ["iter_start"]
     assert result[0] == "feasible" and result[2] == 0.0 and result[3] == -np.inf
     np.testing.assert_array_equal(result[1], [0.0])
