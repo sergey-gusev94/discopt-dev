@@ -321,7 +321,7 @@ from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
 
-from discopt.modeling.core import Constant, Model, SolveResult
+from discopt.modeling.core import Constant, Model, SolveResult, _exact_source_solve
 from discopt.solvers._dfo_common import build_oracle, glce_merit, reported_objective
 
 logger = logging.getLogger(__name__)
@@ -1609,6 +1609,7 @@ def _offending_variable_names(model: Model, bad_mask: np.ndarray) -> list[str]:
     return names or ["<unknown>"]
 
 
+@_exact_source_solve
 def solve_surrogate(
     model: Model,
     *,

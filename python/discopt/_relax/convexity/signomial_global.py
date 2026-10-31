@@ -1209,6 +1209,9 @@ def solve_signomial_global(
     relaxation exactly (the differential-test reference). Box-only programs are
     untouched by the flag either way.
     """
+    from discopt._certified_views import suspend
+
+    suspend("solve_signomial_global")
     struct = classify_signomial_global(model)
     if struct is None:
         return None

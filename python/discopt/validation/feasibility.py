@@ -787,28 +787,23 @@ def _row_scales_and_gradients(evaluator, x_flat: np.ndarray, rows: np.ndarray, b
 
 
 def check_constraints(model, x_flat: np.ndarray, evaluator=None) -> VerifyResult:
-    """Every constraint row, enumerated from the evaluator's own row map."""
-    if evaluator is None:
-        # #75: via the dispatcher, so the selected backend is honoured and the
-        # jax import stays inside its fallback. A direct `cached_evaluator`
-        # import here put JAX on every solve that validates a point.
-        from discopt._tape_nlp_evaluator import make_evaluator
+    """Check admitted original rows using their shared exact authority."""
+    from discopt._source_capture import operation
 
-        evaluator = make_evaluator(model)
-    verdict = _row_verdicts(model, x_flat, evaluator)
-    if verdict.error is not None:
-        return VerifyResult(False, None, verdict.error)
-    if not np.any(verdict.failed):
-        return VerifyResult(True)
-    bad = np.nonzero(verdict.failed)[0]
-    w = int(bad[int(np.argmax(verdict.viol[bad] - verdict.allowed[bad]))])
-    if not verdict.scaled:
-        return VerifyResult(False, None, f"row {w} violated by {verdict.viol[w]:.3e}")
-    return VerifyResult(
-        False,
-        None,
-        f"row {w} violated by {verdict.viol[w]:.3e} (allowed {verdict.allowed[w]:.3e})",
-    )
+    try:
+        with operation(model) as op:
+            point = np.asarray(x_flat, dtype=np.float64)
+            if point.shape != (op.repr.n_vars,) or not np.isfinite(point).all():
+                return VerifyResult(False, None, "point must be a finite source-width vector")
+            values = point.tolist()
+            for i in range(op.repr.n_constraints):
+                if op.repr.exact_row(i, values) is not True:
+                    return VerifyResult(
+                        False, None, f"original exact row {i} violated or unqualified"
+                    )
+            return VerifyResult(True)
+    except (RuntimeError, TypeError, ValueError) as exc:
+        return VerifyResult(False, None, str(exc))
 
 
 @dataclass(frozen=True)
@@ -1436,100 +1431,25 @@ def verify_point(
     variables=None,
     logic: Optional[DeclaredLogic] = None,
 ) -> VerifyResult:
-    """Verify ``x_flat`` is feasible for ``model``; optionally return its objective.
-
-    The contract is strict, because callers use this to decide whether a value may
-    seed an incumbent cutoff and an unverified seed poisons every downstream
-    certificate: this returns ``ok=True`` ONLY when the evaluator successfully
-    evaluated every constraint row and every residual, bound and integrality
-    condition is within tolerance. Any evaluator failure, shape mismatch or
-    non-finite value yields ``ok=False`` — never an optimistic pass.
-
-    ``evaluator`` (#1561) supplies the rows instead of compiling them from
-    ``model`` now. ``Model.solve`` passes the evaluator it snapshotted BEFORE the
-    solve, because presolve may rewrite the constraint DAG in place and root cuts
-    may append rows; the rows judged are then the ones the caller declared. Bounds
-    and integrality are read from ``model`` unless ``variables`` is given.
-
-    ``variables`` (#1561) is the declared variable set -- a
-    :func:`declared_variables` snapshot -- that ``x_flat`` is laid out over and
-    that bounds and integrality are judged on. A solve can append auxiliary
-    columns to ``model._variables``; judging the declared point against the
-    extended list is a length mismatch, not a verdict. It requires ``evaluator``
-    (built on the same declared model), since the rows must match the columns.
-
-    ``logic`` (#1659) is a :class:`DeclaredLogic` for the model's disjunctive,
-    indicator, SOS and logical constraints, which the evaluator does not compile.
-    Without one it is built from ``model`` when the model declares any; with
-    ``variables`` it must be passed, built before the solve like the evaluator.
-    """
-    from discopt.modeling.core import ObjectiveSense
-
-    if variables is not None:
-        if evaluator is None:
-            raise ValueError("verify_point(variables=...) requires an explicit evaluator")
-        model = _DeclaredModelView(model, variables)
-
-    x_flat = np.asarray(x_flat, dtype=np.float64)
-    if x_flat.ndim != 1 or not np.all(np.isfinite(x_flat)):
-        return VerifyResult(False, None, "point is not a finite 1-D vector")
-    if variables is not None:
-        n_declared = sum(int(v.size) for v in model._variables)
-        if x_flat.shape[0] != n_declared:
-            return VerifyResult(
-                False, None, f"point has {x_flat.shape[0]} columns, declared {n_declared}"
-            )
-
-    res = check_variable_bounds(model, x_flat)
-    if not res.ok:
-        return res
-
-    # #1380: verify the point the solver is CLAIMING -- its integral realisation
-    # -- not the fractional point it computed. ``check_variable_bounds`` above has
-    # just proved every integer column is within INT_TOL of an integer, so the
-    # snap moves nothing further than that; what it removes is the ability of a
-    # column at 1e-6 to buy M*1e-6 of slack on a big-M row.
-    x_flat = snap_integers(model, x_flat)
-    res = check_variable_bounds(model, x_flat)
-    if not res.ok:
-        # The integral realisation is out of bounds -- the claim is not feasible.
-        return VerifyResult(False, None, f"{res.reason} (at the integral point)")
+    """Check original scalar rows exactly; numerical tolerance is no proof."""
+    from discopt._certified_solve import _checked_point
+    from discopt._source_capture import operation
 
     try:
-        # #75: via the dispatcher, so the selected backend is honoured and the
-        # jax import stays inside its fallback. A direct `cached_evaluator`
-        # import here put JAX on every solve that validates a point.
-        if evaluator is None:
-            from discopt._tape_nlp_evaluator import make_evaluator
-
-            evaluator = make_evaluator(model)
-        res = check_constraints(model, x_flat, evaluator=evaluator)
-        if not res.ok:
-            return res
-        if logic is None and has_declared_logic(model):
-            if variables is not None:
-                raise ValueError(
-                    "the model declares non-algebraic constraints; verify_point("
-                    "variables=...) needs the DeclaredLogic built with the evaluator"
-                )
-            logic = DeclaredLogic(model)
-        if logic:
-            res = logic.check(model, x_flat)
-            if not res.ok:
-                return res
-        if not with_objective:
-            return VerifyResult(True)
-        obj_min = float(evaluator.evaluate_objective(x_flat))
-    except Exception as exc:  # noqa: BLE001 - the evaluator could not vouch
-        logger.debug("feasibility verification declined (evaluator error): %s", exc)
-        return VerifyResult(False, None, f"evaluator error: {exc}")
-
-    if not math.isfinite(obj_min):
-        return VerifyResult(False, None, "non-finite objective")
-    # ``evaluate_objective`` minimises the negation for a MAXIMIZE model; undo
-    # that so the returned value is the objective in model units.
-    model_obj = -obj_min if model._objective.sense == ObjectiveSense.MAXIMIZE else obj_min
-    return VerifyResult(True, float(model_obj))
+        with operation(model) as op:
+            point = np.asarray(x_flat, dtype=np.float64)
+            if not _checked_point(op.repr, point):
+                return VerifyResult(False, None, "original exact row or domain violated")
+            value = None
+            if with_objective:
+                value = op.repr.checked_value(op.repr.objective_id(), point.tolist())
+                if value is None or not math.isfinite(value):
+                    return VerifyResult(
+                        False, None, "objective point domain is undefined or unqualified"
+                    )
+            return VerifyResult(True, value)
+    except (RuntimeError, TypeError, ValueError) as exc:
+        return VerifyResult(False, None, str(exc))
 
 
 # ── incumbent repair (#1537 E) ────────────────────────────────────────────────

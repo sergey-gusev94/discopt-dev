@@ -269,6 +269,9 @@ def solve_gbd(
         With a rigorous lower ``bound`` when the model is convex; ``bound=None``
         otherwise (heuristic mode).
     """
+    from discopt._certified_views import suspend
+
+    suspend("solve_gbd")
     from discopt._relax.convexity import classify_oa_cut_convexity
     from discopt._relax.gdp_reformulate import _extract_body_coeffs, _is_linear
     from discopt._tape_nlp_evaluator import make_evaluator

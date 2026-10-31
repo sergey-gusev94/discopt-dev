@@ -1,23 +1,9 @@
-"""Evaluate an expression at a point without JAX (#1873).
+"""Detached numerical expression callbacks.
 
-Several helpers off the B&B path only need the *value* of an expression at a flat
-point: the multi-objective sweeps' cross-evaluation, the GDP simplex lowering's
-source residuals, the nonsmooth lift's warm-start completion. They used the JAX
-DAG compiler for it, which put JAX on otherwise JAX-free solves and made those
-features fail on an install without the ``discopt[jax]`` extra.
-
-The POUNCE tape the NLP evaluator already uses lowers the same expressions to
-``NlExpr`` nodes whose ``eval`` returns a float64 value. JAX remains the fallback
-for an expression the tape has no opcode for (``dm.custom``, ...), which is the
-same rule ``build_evaluator`` applies, and it refuses with the named error when JAX
-is not installed. ``dm.external`` blocks and the spectral norm are numpy-evaluated
-holes (:mod:`discopt._tape_holes`, #1903), so they need no JAX here either.
-
-Parameters are compile-time constants on the tape, so a compiled expression is
-valid only for the parameter values it was built with. :class:`PointEvaluator`
-keys its cache on those values, which is what lets the multi-objective sweeps
-mutate ``Parameter.value`` between solves.
-"""
+Callbacks pin their canonical tape and never consult live source. Building a new
+callback captures current source; PointEvaluator does not retain identity-only
+cross-operation entries. Unsupported lowerings refuse instead of reading live
+expressions through another backend. Numerical values are not exact row proofs."""
 
 from __future__ import annotations
 
@@ -48,20 +34,17 @@ def _tape_or_none(expr: Any, model: Any) -> tuple[np.ndarray, list] | None:
 
 
 def _jax_fallback(expr: Any, model: Any, why: str) -> Callable[[np.ndarray], np.ndarray]:
-    from discopt._optional_jax import require_jax
+    """Live-source fallback has no authority after canonical-source refusal."""
+    from discopt._certified_views import suspend
 
-    require_jax(f"Evaluating this expression ({why})")
-    from discopt._relax.dag_compiler import compile_expression
-
-    fn = compile_expression(expr, model)
-    return lambda x: np.asarray(fn(x), dtype=np.float64)
+    suspend("source-backed point callback")
 
 
 def compile_point_fn(expr: Any, model: Any) -> Callable[[np.ndarray], np.ndarray]:
     """``fn(x_flat) -> value`` for ``expr``, with the same shape as the expression.
 
-    Parameters are taken at their current values, the same snapshot
-    ``dag_compiler.compile_expression`` takes.
+    Supported immutable scalar source is captured at compilation. Parameters
+    and unsupported source layouts refuse at the owning boundary.
     """
     lowered = _tape_or_none(expr, model)
     if lowered is None:
@@ -89,7 +72,7 @@ def evaluate_at(expr: Any, model: Any, x_flat: np.ndarray) -> np.ndarray:
 
 
 class PointEvaluator:
-    """Evaluate fixed expressions at points, re-lowering only when parameters change."""
+    """Recapture each call and evaluate through its detached numerical callback."""
 
     def __init__(self, model: Any) -> None:
         self._model = model
@@ -104,13 +87,5 @@ class PointEvaluator:
         )
 
     def __call__(self, expr: Any, x_flat: np.ndarray) -> np.ndarray:
-        params = self._param_key()
-        if params != self._params:
-            # Every lowering baked the old values in; none of them is valid now.
-            self._cache.clear()
-            self._params = params
-        fn = self._cache.get(id(expr))
-        if fn is None:
-            fn = compile_point_fn(expr, self._model)
-            self._cache[id(expr)] = fn
-        return fn(x_flat)
+        """Recapture between operations; the compiled function itself is detached."""
+        return compile_point_fn(expr, self._model)(x_flat)

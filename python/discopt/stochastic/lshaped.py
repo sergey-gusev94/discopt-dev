@@ -68,6 +68,10 @@ def solve_lshaped(
     structure without invoking the (backend-dependent) Benders solve — useful for
     inspecting or asserting the decomposition.
     """
+    if solve:
+        from discopt._certified_views import suspend
+
+        suspend("solve_lshaped")
     if method not in ("auto", "benders", "gbd"):
         raise ValueError(f"method must be 'auto', 'benders', or 'gbd', got {method!r}")
     risk = risk or Expectation()

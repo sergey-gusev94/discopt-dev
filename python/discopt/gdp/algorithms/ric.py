@@ -137,6 +137,9 @@ class RIC(LOA):
 
 def solve_ric(model: Model, **options: Any):
     """Run :class:`RIC` on ``model`` and return its ``SolveResult``."""
+    from discopt._certified_views import suspend
+
+    suspend("solve_ric")
     return RIC(model, **options).run()
 
 

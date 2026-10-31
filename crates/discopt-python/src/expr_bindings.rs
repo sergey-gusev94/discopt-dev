@@ -3,8 +3,12 @@
 //! Converts Python `jaxminlp_api.Model` objects to Rust `ModelRepr`,
 //! and exposes evaluation functions for round-trip verification.
 
+use discopt_core::exact_affine::{Context, Refusal, SharedContext};
+use numpy::{PyArrayDescrMethods, PyArrayMethods, PyUntypedArrayMethods};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PySlice, PyTuple};
+use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
+use pyo3::IntoPyObjectExt;
+use std::sync::{MutexGuard, OnceLock};
 
 use discopt_core::expr::{
     BinOp, ComplementarityRepr, ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode,
@@ -22,6 +26,13 @@ type NlSuffixEntry = (i32, String, Vec<(usize, f64)>);
 #[pyclass]
 pub struct PyModelRepr {
     inner: ModelRepr,
+    /// The same operation owner is retained by canonical and presolve views.
+    exact: OnceLock<Result<SharedContext, Refusal>>,
+    canonical: OnceLock<Result<(ModelRepr, Vec<ExprId>), Refusal>>,
+    is_canonical: bool,
+    source_pins: Vec<Py<PyAny>>,
+    source_stamp: Option<Vec<u8>>,
+    source_nodes: Vec<(usize, usize)>,
     /// Complementarity relations recovered from a `.nl` file (empty for models
     /// built any other way). Their `body` ids reference `inner.arena` (#658).
     complementarities: Vec<ComplementarityRepr>,
@@ -44,11 +55,6 @@ pub struct PyModelRepr {
     /// file order (#1921). Indexed by the file's numbering, so — like
     /// `initial_point` — empty for every repr a transform produces.
     suffixes: Vec<NlSuffixEntry>,
-    /// The #1568 expanded array-row FBBT view, built on the first
-    /// `in_tree_presolve` call that wants it and reused at every later node.
-    /// Keyed on the repr's structure, never its bounds (the node box overrides
-    /// those), so `tighten_var_bounds` leaves it valid.
-    array_row_cache: discopt_core::bnb::ArrayRowViewCache,
 }
 
 impl PyModelRepr {
@@ -56,6 +62,12 @@ impl PyModelRepr {
     /// complementarity relations and `x`-segment starting point (crate-internal).
     pub(crate) fn from_parsed_nl(parsed: discopt_core::nl_parser::ParsedNl) -> Self {
         Self {
+            exact: OnceLock::new(),
+            canonical: OnceLock::new(),
+            is_canonical: false,
+            source_pins: Vec::new(),
+            source_stamp: None,
+            source_nodes: Vec::new(),
             inner: parsed.model,
             complementarities: parsed.complementarities,
             initial_point: parsed.initial_point,
@@ -64,15 +76,567 @@ impl PyModelRepr {
                 .into_iter()
                 .map(|sfx| (sfx.kind, sfx.name, sfx.entries))
                 .collect(),
-            array_row_cache: Default::default(),
             // A repr recovered from a `.nl` parse has no builder rows.
             n_builder_constraints: 0,
         }
     }
 }
 
+impl PyModelRepr {
+    /// Read-only metadata stays diagnostic until an exact owner exists. Once
+    /// attached, exports spend that owner's remaining work without creating one.
+    fn attached_guard(&self) -> PyResult<Option<MutexGuard<'_, Context>>> {
+        match self.exact.get() {
+            None => Ok(None),
+            Some(Err(reason)) => Err(exact_error(*reason)),
+            Some(Ok(shared)) => {
+                let context = shared.lock().map_err(|_| exact_error(Refusal::Source))?;
+                context.poll().map_err(exact_error)?;
+                Ok(Some(context))
+            }
+        }
+    }
+    /// Convert all containers/classes before the final publication check.
+    /// Python allocation can run GC callbacks which shorten or refuse this
+    /// owner. No owner lock may be held during this conversion.
+    fn export_value<'py, T: IntoPyObject<'py>>(
+        &self,
+        py: Python<'py>,
+        value: T,
+    ) -> PyResult<PyObject> {
+        let output = value.into_py_any(py)?;
+        drop(self.attached_guard()?);
+        Ok(output)
+    }
+    fn affine_form(&self, root: usize) -> PyResult<Option<(f64, Vec<(usize, f64)>)>> {
+        if self.is_canonical {
+            self.exact_guard()?.refuse(Refusal::Source);
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "exact-affine:SourceRefusal:root ids require the original source representation",
+            ));
+        }
+        match self.exact_guard()?.affine_view(ExprId(root)) {
+            Ok(v) => Ok(Some(v)),
+            Err(Refusal::NotAffine) => Ok(None),
+            Err(e) => Err(exact_error(e)),
+        }
+    }
+    fn reserve_metadata(
+        &self,
+        ops: usize,
+        payload: Option<usize>,
+    ) -> PyResult<Option<MutexGuard<'_, Context>>> {
+        let mut owner = self.attached_guard()?;
+        metadata_charge(&mut owner, ops, payload)?;
+        Ok(owner)
+    }
+    fn require_raw_diagnostic(&self, route: &str) -> PyResult<()> {
+        if self.exact.get().is_some() {
+            self.refuse_exact(Refusal::Source);
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+                "exact-affine:SourceRefusal:{route} is a raw diagnostic outside the attached source operation",
+            )));
+        }
+        Ok(())
+    }
+    fn reject_metadata_index(&self) -> PyErr {
+        match self.exact.get() {
+            Some(Err(reason)) => return exact_error(*reason),
+            Some(Ok(shared)) => match shared.lock() {
+                Ok(mut context) => {
+                    if let Err(reason) = context.poll() {
+                        return exact_error(reason);
+                    }
+                    context.refuse(Refusal::Source);
+                }
+                Err(_) => return exact_error(Refusal::Source),
+            },
+            None => {}
+        }
+        pyo3::exceptions::PyIndexError::new_err("source metadata index out of range")
+    }
+    fn check_proof_width(&self, raw: &Bound<'_, PyAny>, expected: usize) -> PyResult<()> {
+        // Resolve NumPy's lazy C API before holding the non-reentrant owner.
+        let _array_type = raw.py().get_type::<numpy::PyUntypedArray>();
+        let mut context = self.exact_guard()?;
+        context.poll().map_err(exact_error)?;
+        match proof_vector_width(raw) {
+            Ok(width) if width == expected => Ok(()),
+            _ => {
+                context.refuse(Refusal::Source);
+                Err(pyo3::exceptions::PyRuntimeError::new_err(
+                    "exact-affine:SourceRefusal:proof input requires a source-width builtin list/tuple or immutable float64 vector",
+                ))
+            }
+        }
+    }
+    /// Copy only a bounded, checked proof input. Caller-owned numerical backend
+    /// workspace belongs to the separate evaluate_objective/constraint APIs.
+    fn read_proof_vector(
+        &self,
+        raw: &Bound<'_, PyAny>,
+        width: usize,
+        finite: bool,
+    ) -> PyResult<Vec<f64>> {
+        let _array_type = raw.py().get_type::<numpy::PyUntypedArray>();
+        let mut context = self.exact_guard()?;
+        context.poll().map_err(exact_error)?;
+        copy_proof_vector(&mut context, raw, width, finite)
+    }
+    fn refuse_exact(&self, reason: Refusal) {
+        if let Some(Ok(shared)) = self.exact.get() {
+            if let Ok(mut context) = shared.lock() {
+                context.refuse(reason);
+            }
+        } else {
+            let _ = self.exact.set(Err(reason));
+        }
+    }
+    fn exact_owner(&self) -> PyResult<&SharedContext> {
+        self.exact_owner_until(None)
+    }
+    fn exact_owner_until(&self, deadline: Option<std::time::Instant>) -> PyResult<&SharedContext> {
+        if !self.complementarities.is_empty() {
+            return Err(exact_error(Refusal::Source));
+        }
+        self.exact
+            .get_or_init(|| {
+                Context::new(&self.inner, deadline)
+                    .map(|c| std::sync::Arc::new(std::sync::Mutex::new(c)))
+            })
+            .as_ref()
+            .map_err(|e| exact_error(*e))
+    }
+    fn exact_guard(&self) -> PyResult<MutexGuard<'_, Context>> {
+        self.exact_owner()?
+            .lock()
+            .map_err(|_| exact_error(Refusal::Source))
+    }
+    fn exact_guard_until(
+        &self,
+        deadline: Option<std::time::Instant>,
+    ) -> PyResult<MutexGuard<'_, Context>> {
+        let mut context = self
+            .exact_owner_until(deadline)?
+            .lock()
+            .map_err(|_| exact_error(Refusal::Source))?;
+        context.set_deadline(deadline);
+        context.poll().map_err(exact_error)?;
+        Ok(context)
+    }
+    fn project_exact(
+        &self,
+        mut bounds: Vec<discopt_core::presolve::fbbt::Interval>,
+        max_iter: usize,
+        deadline: Option<std::time::Instant>,
+    ) -> PyResult<(
+        Vec<discopt_core::presolve::fbbt::Interval>,
+        Vec<usize>,
+        Vec<(usize, String)>,
+        bool,
+    )> {
+        let mut context = self.exact_guard_until(deadline)?;
+        if bounds.len() != context.source().n_vars
+            || bounds.iter().any(|b| b.lo.is_nan() || b.hi.is_nan())
+        {
+            context.refuse(Refusal::Source);
+            return Err(exact_error(Refusal::Source));
+        }
+        // An empty incoming box is a domain fact, never a source-row proof.
+        if bounds.iter().any(|b| b.lo > b.hi) {
+            context.poll().map_err(exact_error)?;
+            return Ok((bounds, Vec::new(), Vec::new(), true));
+        }
+        let mut contradictions = Vec::new();
+        let mut refusals = Vec::new();
+        let rows = context.source().constraints.len();
+        for _ in 0..max_iter {
+            let mut changed = 0;
+            for row in 0..rows {
+                context.poll().map_err(exact_error)?;
+                match context.project(row, &mut bounds) {
+                    Ok(p) => {
+                        changed += p.changes;
+                        if p.contradiction {
+                            if contradictions.len() == contradictions.capacity() {
+                                let next = contradictions
+                                    .capacity()
+                                    .max(2)
+                                    .checked_mul(2)
+                                    .ok_or_else(|| exact_error(Refusal::Budget))?;
+                                context
+                                    .charge_capture(
+                                        contradictions.len() + 1,
+                                        0,
+                                        next * std::mem::size_of::<usize>(),
+                                    )
+                                    .map_err(exact_error)?;
+                                contradictions.reserve_exact(next - contradictions.len());
+                            }
+                            contradictions.push(row);
+                            break;
+                        }
+                    }
+                    Err(Refusal::NotAffine) => {}
+                    Err(Refusal::Budget) => return Err(exact_error(Refusal::Budget)),
+                    Err(e) => {
+                        if refusals.len() == refusals.capacity() {
+                            let next = refusals
+                                .capacity()
+                                .max(2)
+                                .checked_mul(2)
+                                .ok_or_else(|| exact_error(Refusal::Budget))?;
+                            context
+                                .charge_capture(
+                                    refusals.len() + 1,
+                                    0,
+                                    next * std::mem::size_of::<(usize, String)>(),
+                                )
+                                .map_err(exact_error)?;
+                            refusals.reserve_exact(next - refusals.len());
+                        }
+                        context.charge_capture(1, 0, 32).map_err(exact_error)?;
+                        refusals.push((row, format!("{e:?}")));
+                    }
+                }
+            }
+            if !contradictions.is_empty() || changed == 0 {
+                break;
+            }
+        }
+        context.poll().map_err(exact_error)?;
+        Ok((bounds, contradictions, refusals, false))
+    }
+    fn canonical_data(&self) -> PyResult<&(ModelRepr, Vec<ExprId>)> {
+        self.exact_guard()?.poll().map_err(exact_error)?;
+        self.canonical
+            .get_or_init(|| {
+                self.exact_owner()
+                    .map_err(|_| Refusal::Source)?
+                    .lock()
+                    .map_err(|_| Refusal::Source)?
+                    .canonical_model()
+            })
+            .as_ref()
+            .map_err(|e| exact_error(*e))
+    }
+    fn numerical_model(&self) -> PyResult<&ModelRepr> {
+        self.exact_guard()?.poll().map_err(exact_error)?;
+        if self.is_canonical {
+            Ok(&self.inner)
+        } else {
+            Ok(&self.canonical_data()?.0)
+        }
+    }
+    fn reserve_model_clone(&self, model: &ModelRepr) -> PyResult<()> {
+        let mut context = self.exact_guard()?;
+        reserve_model_copy(&mut context, model)
+    }
+    fn clone_model(&self, model: &ModelRepr) -> PyResult<ModelRepr> {
+        self.reserve_model_clone(model)?;
+        Ok(model.clone())
+    }
+    fn shared_view(&self, py: Python<'_>, inner: ModelRepr) -> PyResult<Self> {
+        {
+            let mut context = self.exact_guard()?;
+            let payload = std::mem::size_of::<PyModelRepr>()
+                + self.source_pins.len() * std::mem::size_of::<Py<PyAny>>()
+                + self.source_stamp.as_ref().map_or(0, Vec::len)
+                + self.source_nodes.len() * std::mem::size_of::<(usize, usize)>()
+                + self.complementarities.len() * std::mem::size_of::<ComplementarityRepr>()
+                + self.initial_point.len() * std::mem::size_of::<(usize, f64)>();
+            context.charge_capture(1, 0, payload).map_err(exact_error)?;
+            let Some(suffix_bytes) = self
+                .suffixes
+                .len()
+                .checked_mul(std::mem::size_of::<NlSuffixEntry>())
+            else {
+                context.refuse(Refusal::Budget);
+                return Err(exact_error(Refusal::Budget));
+            };
+            context
+                .charge_capture(self.suffixes.len(), 0, suffix_bytes)
+                .map_err(exact_error)?;
+            for (_, name, entries) in &self.suffixes {
+                let Some(bytes) = entries
+                    .len()
+                    .checked_mul(std::mem::size_of::<(usize, f64)>())
+                    .and_then(|n| n.checked_add(name.len()))
+                else {
+                    context.refuse(Refusal::Budget);
+                    return Err(exact_error(Refusal::Budget));
+                };
+                context
+                    .charge_capture(entries.len(), 0, bytes)
+                    .map_err(exact_error)?;
+            }
+        }
+        let exact = OnceLock::new();
+        let _ = exact.set(Ok(self.exact_owner()?.clone()));
+        Ok(Self {
+            inner,
+            exact,
+            canonical: OnceLock::new(),
+            is_canonical: false,
+            source_pins: self.source_pins.iter().map(|p| p.clone_ref(py)).collect(),
+            source_stamp: self.source_stamp.clone(),
+            source_nodes: self.source_nodes.clone(),
+            complementarities: self.complementarities.clone(),
+            n_builder_constraints: self.n_builder_constraints,
+            initial_point: self.initial_point.clone(),
+            suffixes: self.suffixes.clone(),
+        })
+    }
+    fn affine_source_root(&self, row: Option<usize>) -> PyResult<ExprId> {
+        let context = self.exact_guard()?;
+        match row {
+            None => Ok(context.source().objective),
+            Some(i) => context
+                .source()
+                .constraints
+                .get(i)
+                .map(|c| c.body)
+                .ok_or_else(|| {
+                    pyo3::exceptions::PyIndexError::new_err("constraint index out of range")
+                }),
+        }
+    }
+}
+
 #[pymethods]
 impl PyModelRepr {
+    /// Start or tighten an operation deadline. Repeated calls never renew work.
+    #[pyo3(signature=(time_limit=None))]
+    fn begin_exact(&self, time_limit: Option<f64>) -> PyResult<()> {
+        let deadline = exact_deadline(time_limit).map_err(|error| {
+            self.refuse_exact(Refusal::Source);
+            error
+        })?;
+        drop(self.exact_guard_until(deadline)?);
+        Ok(())
+    }
+    /// Native source identities pinned by this capture; values are original ids.
+    fn source_objects(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let owner = self.reserve_metadata(
+            self.source_nodes.len(),
+            self.source_nodes
+                .len()
+                .checked_mul(std::mem::size_of::<(usize, usize)>()),
+        )?;
+        let objects = self.source_nodes.clone();
+        poll_metadata(&owner)?;
+        drop(owner);
+        self.export_value(py, objects)
+    }
+
+    /// An admitted exact source affine form. Nonlinear structure alone returns None.
+    fn exact_affine(&self, py: Python<'_>, root: usize) -> PyResult<PyObject> {
+        let form = self.affine_form(root)?;
+        self.export_value(py, form)
+    }
+    fn exact_row_view(&self, py: Python<'_>, row: usize) -> PyResult<PyObject> {
+        let result = match self.exact_guard()?.exact_row_view(row) {
+            Ok(v) => Ok(Some(v)),
+            Err(Refusal::NotAffine) => Ok(None),
+            Err(e) => Err(exact_error(e)),
+        }?;
+        self.export_value(py, result)
+    }
+    fn exact_value(&self, root: usize, point: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+        if self.is_canonical {
+            self.exact_guard()?.refuse(Refusal::Source);
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "exact-affine:SourceRefusal:root ids require the original source representation",
+            ));
+        }
+        let width = {
+            let mut context = self.exact_guard()?;
+            context.poll().map_err(exact_error)?;
+            if root >= context.source().arena.len() {
+                context.refuse(Refusal::Source);
+                return Err(exact_error(Refusal::Source));
+            }
+            context.source().n_vars
+        };
+        let py = point.py();
+        let point = self.read_proof_vector(point, width, true)?;
+        let result = match self.exact_guard()?.point_value(ExprId(root), &point) {
+            Ok(v) => Ok(Some(v)),
+            Err(Refusal::NotAffine) => Ok(None),
+            Err(e) => Err(exact_error(e)),
+        }?;
+        self.export_value(py, result)
+    }
+    fn exact_row(&self, row: usize, point: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+        let width = {
+            let mut context = self.exact_guard()?;
+            context.poll().map_err(exact_error)?;
+            if row >= context.source().constraints.len() {
+                context.refuse(Refusal::Source);
+                return Err(exact_error(Refusal::Source));
+            }
+            context.source().n_vars
+        };
+        let py = point.py();
+        let point = self.read_proof_vector(point, width, true)?;
+        let result = match self.exact_guard()?.point_row(row, &point) {
+            Ok(v) => Ok(Some(v)),
+            Err(Refusal::NotAffine) => Ok(None),
+            Err(e) => Err(exact_error(e)),
+        }?;
+        self.export_value(py, result)
+    }
+    /// Check a finite point on an authenticated original objective/row root.
+    /// None means invalid or unsupported point, never a model infeasibility proof.
+    fn checked_value(&self, root: usize, point: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+        if self.is_canonical {
+            self.refuse_exact(Refusal::Source);
+            return Err(exact_error(Refusal::Source));
+        }
+        let width = {
+            let mut context = self.exact_guard()?;
+            context.poll().map_err(exact_error)?;
+            let objective = context.source().objective;
+            if ExprId(root) != objective {
+                let rows = context.source().constraints.len();
+                context.charge_capture(rows, 0, 0).map_err(exact_error)?;
+                let mut found = false;
+                for i in 0..rows {
+                    let body = context.source().constraints[i].body;
+                    context.poll().map_err(exact_error)?;
+                    if body == ExprId(root) {
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    context.refuse(Refusal::Source);
+                    return Err(exact_error(Refusal::Source));
+                }
+            }
+            context.source().n_vars
+        };
+        let py = point.py();
+        let point = self.read_proof_vector(point, width, true)?;
+        let value = self
+            .exact_guard()?
+            .checked_value(ExprId(root), &point)
+            .map_err(exact_error)?;
+        self.export_value(py, value)
+    }
+    /// Canonical detached numeric source with original row/column slots retained.
+    fn canonical_repr(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let (model, map) = self.canonical_data()?;
+        self.exact_guard()?
+            .charge_capture(map.len(), 0, map.len() * std::mem::size_of::<usize>())
+            .map_err(exact_error)?;
+        let mut view = self.shared_view(py, self.clone_model(model)?)?;
+        view.is_canonical = true;
+        let roots: Vec<_> = map.iter().map(|r| r.0).collect();
+        self.export_value(py, (view, roots))
+    }
+    /// Remaining earliest native allowance for a cooperative backend handoff.
+    fn remaining_time(&self) -> PyResult<Option<f64>> {
+        self.exact_guard()?.remaining_time().map_err(exact_error)
+    }
+    /// Fixed-size diagnostic state. Inspecting it never admits a raw model.
+    /// Zero counters without owner_attached mean no attached counters, not a
+    /// claim that a failed admission performed no work.
+    fn exact_status(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let _gc = CaptureGcGuard::new(py);
+        let (owner_attached, refusal, ops, entries, payload, edges) = match self.exact.get() {
+            None => (false, None, 0, 0, 0, 0),
+            Some(Err(reason)) => (false, Some(*reason), 0, 0, 0, 0),
+            Some(Ok(shared)) => {
+                let context = shared.lock().map_err(|_| exact_error(Refusal::Source))?;
+                let stats = context.stats();
+                (
+                    true,
+                    context.refusal(),
+                    stats.ops,
+                    stats.entries,
+                    stats.payload,
+                    stats.edges,
+                )
+            }
+        };
+        let out = PyDict::new(py);
+        out.set_item("owner_attached", owner_attached)?;
+        out.set_item("refusal", refusal.map(|r| format!("{r:?}")))?;
+        out.set_item("ops", ops)?;
+        out.set_item("entries", entries)?;
+        out.set_item("payload", payload)?;
+        out.set_item("edges", edges)?;
+        out.set_item("source_nodes", self.source_nodes.len())?;
+        out.set_item("source_capture", self.source_stamp.is_some())?;
+        Ok(out.into())
+    }
+    /// Detached capture content plus original owner identities, for provenance.
+    fn source_content<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        let stamp = self
+            .source_stamp
+            .as_ref()
+            .ok_or_else(|| exact_error(Refusal::Source))?;
+        self.exact_guard()?
+            .charge_capture(0, 0, stamp.len())
+            .map_err(exact_error)?;
+        let out = PyBytes::new(py, stamp);
+        self.exact_guard()?.poll().map_err(exact_error)?;
+        Ok(out)
+    }
+    /// Publication-only content validation. Numeric callbacks never call this.
+    fn source_matches(&self, py: Python<'_>, model: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let expected = self
+            .source_stamp
+            .as_ref()
+            .ok_or_else(|| exact_error(Refusal::Source))?;
+        let mut context = self.exact_guard()?;
+        context.poll().map_err(exact_error)?;
+        context
+            .charge_capture(self.inner.variables.len() * 3, 0, 0)
+            .map_err(exact_error)?;
+        let original = context.source();
+        let mut original_domain = self.inner.variables.len() == original.variables.len();
+        for (view, source) in self.inner.variables.iter().zip(&original.variables) {
+            context.poll().map_err(exact_error)?;
+            original_domain &= view.lb.len() == source.lb.len()
+                && view.ub.len() == source.ub.len()
+                && view
+                    .lb
+                    .iter()
+                    .zip(&source.lb)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+                && view
+                    .ub
+                    .iter()
+                    .zip(&source.ub)
+                    .all(|(a, b)| a.to_bits() == b.to_bits());
+        }
+        if !original_domain {
+            context.refuse(Refusal::Source);
+            return Ok(false);
+        }
+        // This validation spends the original allowance, including before every
+        // bounded traversal allocation. It creates no new exact owner.
+        let candidate = match capture_scalar_source(py, model, None, Some(&mut context)) {
+            Ok(candidate) => candidate,
+            Err(error) => {
+                // Failed revalidation invalidates this operation. Preserve a
+                // previously latched resource reason; otherwise mark the source
+                // unavailable while returning the precise capture exception.
+                context.refuse(Refusal::Source);
+                return Err(error);
+            }
+        };
+        context.poll().map_err(exact_error)?;
+        let matches = &candidate.stamp == expected;
+        context.poll().map_err(exact_error)?;
+        if !matches {
+            context.refuse(Refusal::Source);
+        }
+        Ok(matches)
+    }
+
     /// Number of expression nodes in the arena.
     #[getter]
     fn n_nodes(&self) -> usize {
@@ -99,52 +663,98 @@ impl PyModelRepr {
 
     /// Objective sense as string.
     #[getter]
-    fn objective_sense(&self) -> &str {
-        match self.inner.objective_sense {
+    fn objective_sense(&self) -> PyResult<&str> {
+        let _owner = self.reserve_metadata(1, Some(0))?;
+        Ok(match self.inner.objective_sense {
             ObjectiveSense::Minimize => "minimize",
             ObjectiveSense::Maximize => "maximize",
-        }
+        })
     }
 
     /// Variable names.
-    fn var_names(&self) -> Vec<String> {
-        self.inner
-            .variables
-            .iter()
-            .map(|v| v.name.clone())
-            .collect()
+    fn var_names(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let n = self.inner.variables.len();
+        let mut owner = self.reserve_metadata(n, n.checked_mul(std::mem::size_of::<String>()))?;
+        let mut names = Vec::with_capacity(n);
+        for v in &self.inner.variables {
+            metadata_charge(&mut owner, 1, Some(v.name.len()))?;
+            names.push(v.name.clone());
+        }
+        poll_metadata(&owner)?;
+        drop(owner);
+        self.export_value(py, names)
     }
 
     /// Variable types as strings.
-    fn var_types(&self) -> Vec<String> {
-        self.inner
-            .variables
-            .iter()
-            .map(|v| match v.var_type {
-                VarType::Continuous => "continuous".to_string(),
-                VarType::Binary => "binary".to_string(),
-                VarType::Integer => "integer".to_string(),
-            })
-            .collect()
+    fn var_types(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let n = self.inner.variables.len();
+        let mut owner = self.reserve_metadata(n, n.checked_mul(std::mem::size_of::<String>()))?;
+        let mut types = Vec::with_capacity(n);
+        for v in &self.inner.variables {
+            let name = match v.var_type {
+                VarType::Continuous => "continuous",
+                VarType::Binary => "binary",
+                VarType::Integer => "integer",
+            };
+            metadata_charge(&mut owner, 1, Some(name.len()))?;
+            types.push(name.to_owned());
+        }
+        poll_metadata(&owner)?;
+        drop(owner);
+        self.export_value(py, types)
     }
 
     /// Variable shapes.
-    fn var_shapes(&self) -> Vec<Vec<usize>> {
-        self.inner
-            .variables
-            .iter()
-            .map(|v| v.shape.clone())
-            .collect()
+    fn var_shapes(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let n = self.inner.variables.len();
+        let mut owner =
+            self.reserve_metadata(n, n.checked_mul(std::mem::size_of::<Vec<usize>>()))?;
+        let mut shapes = Vec::with_capacity(n);
+        for v in &self.inner.variables {
+            metadata_charge(
+                &mut owner,
+                1,
+                v.shape.len().checked_mul(std::mem::size_of::<usize>()),
+            )?;
+            shapes.push(v.shape.clone());
+        }
+        poll_metadata(&owner)?;
+        drop(owner);
+        self.export_value(py, shapes)
     }
 
     /// Variable lower bounds (flat).
-    fn var_lb(&self, index: usize) -> Vec<f64> {
-        self.inner.variables[index].lb.clone()
+    fn var_lb(&self, py: Python<'_>, index: usize) -> PyResult<PyObject> {
+        let v = self
+            .inner
+            .variables
+            .get(index)
+            .ok_or_else(|| self.reject_metadata_index())?;
+        let owner = self.reserve_metadata(
+            v.lb.len(),
+            v.lb.len().checked_mul(std::mem::size_of::<f64>()),
+        )?;
+        let values = v.lb.clone();
+        poll_metadata(&owner)?;
+        drop(owner);
+        self.export_value(py, values)
     }
 
     /// Variable upper bounds (flat).
-    fn var_ub(&self, index: usize) -> Vec<f64> {
-        self.inner.variables[index].ub.clone()
+    fn var_ub(&self, py: Python<'_>, index: usize) -> PyResult<PyObject> {
+        let v = self
+            .inner
+            .variables
+            .get(index)
+            .ok_or_else(|| self.reject_metadata_index())?;
+        let owner = self.reserve_metadata(
+            v.ub.len(),
+            v.ub.len().checked_mul(std::mem::size_of::<f64>()),
+        )?;
+        let values = v.ub.clone();
+        poll_metadata(&owner)?;
+        drop(owner);
+        self.export_value(py, values)
     }
 
     /// `.nl` `x`-segment starting point as `[(column, value), ...]`, sorted by
@@ -156,16 +766,37 @@ impl PyModelRepr {
     /// did not come from a `.nl` file and for every model a transform on this
     /// class produces — those renumber columns, so inheriting the entries would
     /// mean inheriting stale indices (#1225).
-    fn initial_point(&self) -> Vec<(usize, f64)> {
-        self.initial_point.clone()
+    fn initial_point(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let n = self.initial_point.len();
+        let owner = self.reserve_metadata(n, n.checked_mul(std::mem::size_of::<(usize, f64)>()))?;
+        let values = self.initial_point.clone();
+        poll_metadata(&owner)?;
+        drop(owner);
+        self.export_value(py, values)
     }
 
     /// `.nl` suffix segments as `[(kind, name, [(index, value), ...]), ...]`, in
     /// file order (#1921). `kind & 3` is the entity (0 variable, 1 constraint,
     /// 2 objective, 3 problem) and `kind & 4` marks real values. Empty for a
     /// model that did not come from a `.nl` file and for every transformed repr.
-    fn suffixes(&self) -> Vec<NlSuffixEntry> {
-        self.suffixes.clone()
+    fn suffixes(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let n = self.suffixes.len();
+        let mut owner =
+            self.reserve_metadata(n, n.checked_mul(std::mem::size_of::<NlSuffixEntry>()))?;
+        for (_, name, entries) in &self.suffixes {
+            metadata_charge(
+                &mut owner,
+                entries.len(),
+                entries
+                    .len()
+                    .checked_mul(std::mem::size_of::<(usize, f64)>())
+                    .and_then(|n| n.checked_add(name.len())),
+            )?;
+        }
+        let values = self.suffixes.clone();
+        poll_metadata(&owner)?;
+        drop(owner);
+        self.export_value(py, values)
     }
 
     /// Tighten variable block `block_idx`'s element-wise bounds by
@@ -178,9 +809,22 @@ impl PyModelRepr {
     fn tighten_var_bounds(
         &mut self,
         block_idx: usize,
-        lb: Vec<f64>,
-        ub: Vec<f64>,
+        lb: &Bound<'_, PyAny>,
+        ub: &Bound<'_, PyAny>,
     ) -> PyResult<usize> {
+        let width = {
+            let mut context = self.exact_guard()?;
+            context.poll().map_err(exact_error)?;
+            let Some(v) = context.source().variables.get(block_idx) else {
+                context.refuse(Refusal::Source);
+                return Err(exact_error(Refusal::Source));
+            };
+            v.size
+        };
+        self.check_proof_width(lb, width)?;
+        self.check_proof_width(ub, width)?;
+        let lb = self.read_proof_vector(lb, width, false)?;
+        let ub = self.read_proof_vector(ub, width, false)?;
         if block_idx >= self.inner.variables.len() {
             return Err(pyo3::exceptions::PyIndexError::new_err(format!(
                 "block_idx {} out of range (n_blocks = {})",
@@ -208,112 +852,139 @@ impl PyModelRepr {
                 count += 1;
             }
         }
+        self.exact_guard()?.poll().map_err(exact_error)?;
         Ok(count)
     }
 
-    /// Is the objective linear?
-    fn is_objective_linear(&self) -> bool {
-        self.inner.arena.is_linear(self.inner.objective)
+    fn is_objective_linear(&self) -> PyResult<bool> {
+        Ok(self
+            .affine_form(self.affine_source_root(None)?.0)?
+            .is_some())
     }
-
-    /// Is the objective quadratic?
-    fn is_objective_quadratic(&self) -> bool {
-        self.inner.arena.is_quadratic(self.inner.objective)
+    fn is_objective_quadratic(&self) -> PyResult<bool> {
+        self.is_objective_linear()
     }
-
-    /// Is the objective bilinear?
     fn is_objective_bilinear(&self) -> bool {
-        self.inner.arena.is_bilinear(self.inner.objective)
+        false
     }
 
-    /// The objective as an exact sparse quadratic form, or `None` to decline.
-    ///
-    /// Returns `(qi, qj, qd, ci, cd, constant)`: the quadratic coefficients as
-    /// a COO triplet with `qi <= qj`, the linear coefficients as
-    /// `(index, value)` arrays, and the constant -- the same layout
-    /// `set_quadratic_objective` consumes in the other direction. Indices are
-    /// in this repr's flat variable space (`n_vars`).
-    ///
-    /// `qd[k]` is the FULL coefficient of `x[qi[k]] * x[qj[k]]`, not a
-    /// symmetric-matrix half: a caller assembling `Q` under the `0.5 x' Q x`
-    /// convention must double the off-diagonals.
-    ///
-    /// `None` means the walk declined -- the body is not a quadratic form, it
-    /// uses a construct the walk does not represent, or it would need more
-    /// than `max_terms` live coefficients (which is how a would-be dense `Q`
-    /// is refused before it is materialized). It is never an approximation, so
-    /// a caller may use the result directly without a verification pass.
-    ///
-    /// This exists because the Python QP extractor previously recovered these
-    /// coefficients by finite-difference probing at O(|support|^2) model
-    /// evaluations -- 71,330 s over the 150-instance MINLPLib MIQP family,
-    /// 28,288 s on `unitcommit_200_100_1_mod_8` alone, whose objective DAG has
-    /// only 56,299 nodes.
+    /// Compatibility layout containing only source-proved exact affine data.
+    /// Quadratic structure is suspended; proof refusal propagates as an error.
     #[pyo3(signature = (max_terms = 20_000_000))]
     #[allow(clippy::type_complexity)]
-    fn objective_quadratic_form(
-        &self,
-        max_terms: usize,
-    ) -> Option<(Vec<usize>, Vec<usize>, Vec<f64>, Vec<usize>, Vec<f64>, f64)> {
-        self.inner
-            .arena
-            .quadratic_form(self.inner.objective, max_terms)
-            .map(|q| q.to_coo())
+    fn objective_quadratic_form(&self, py: Python<'_>, max_terms: usize) -> PyResult<PyObject> {
+        let root = self.affine_source_root(None)?;
+        let Some((constant, terms)) = self.affine_form(root.0)? else {
+            return self.export_value(py, py.None());
+        };
+        if terms.len() > max_terms {
+            self.exact_guard()?.refuse(Refusal::Budget);
+            return Err(exact_error(Refusal::Budget));
+        }
+        self.exact_guard()?
+            .charge_capture(
+                terms.len(),
+                0,
+                terms.len() * std::mem::size_of::<(usize, f64)>(),
+            )
+            .map_err(exact_error)?;
+        let (indices, values): (Vec<usize>, Vec<f64>) = terms.into_iter().unzip();
+        self.export_value(
+            py,
+            Some((
+                Vec::<usize>::new(),
+                Vec::<usize>::new(),
+                Vec::<f64>::new(),
+                indices,
+                values,
+                constant,
+            )),
+        )
     }
-
-    /// Constraint `i`'s body as an exact sparse quadratic form, or `None`.
-    ///
-    /// Same layout and same decline semantics as
-    /// [`Self::objective_quadratic_form`].
     #[pyo3(signature = (i, max_terms = 20_000_000))]
     #[allow(clippy::type_complexity)]
     fn constraint_quadratic_form(
         &self,
+        py: Python<'_>,
         i: usize,
         max_terms: usize,
-    ) -> PyResult<Option<(Vec<usize>, Vec<usize>, Vec<f64>, Vec<usize>, Vec<f64>, f64)>> {
-        let c = self.inner.constraints.get(i).ok_or_else(|| {
-            PyErr::new::<pyo3::exceptions::PyIndexError, _>(format!(
-                "constraint index {i} out of range (model has {})",
-                self.inner.constraints.len()
-            ))
-        })?;
+    ) -> PyResult<PyObject> {
+        let root = self.affine_source_root(Some(i))?;
+        let Some((constant, terms)) = self.affine_form(root.0)? else {
+            return self.export_value(py, py.None());
+        };
+        if terms.len() > max_terms {
+            self.exact_guard()?.refuse(Refusal::Budget);
+            return Err(exact_error(Refusal::Budget));
+        }
+        self.exact_guard()?
+            .charge_capture(
+                terms.len(),
+                0,
+                terms.len() * std::mem::size_of::<(usize, f64)>(),
+            )
+            .map_err(exact_error)?;
+        let (indices, values): (Vec<usize>, Vec<f64>) = terms.into_iter().unzip();
+        self.export_value(
+            py,
+            Some((
+                Vec::<usize>::new(),
+                Vec::<usize>::new(),
+                Vec::<f64>::new(),
+                indices,
+                values,
+                constant,
+            )),
+        )
+    }
+
+    fn is_constraint_linear(&self, i: usize) -> PyResult<bool> {
         Ok(self
-            .inner
-            .arena
-            .quadratic_form(c.body, max_terms)
-            .map(|q| q.to_coo()))
+            .affine_form(self.affine_source_root(Some(i))?.0)?
+            .is_some())
     }
-
-    /// Is constraint i linear?
-    fn is_constraint_linear(&self, i: usize) -> bool {
-        self.inner.arena.is_linear(self.inner.constraints[i].body)
-    }
-
-    /// Is constraint i quadratic?
-    fn is_constraint_quadratic(&self, i: usize) -> bool {
-        self.inner
-            .arena
-            .is_quadratic(self.inner.constraints[i].body)
+    fn is_constraint_quadratic(&self, i: usize) -> PyResult<bool> {
+        self.is_constraint_linear(i)
     }
 
     /// Constraint name (or None).
-    fn constraint_name(&self, i: usize) -> Option<String> {
-        self.inner.constraints[i].name.clone()
+    fn constraint_name(&self, py: Python<'_>, i: usize) -> PyResult<PyObject> {
+        let row = self
+            .inner
+            .constraints
+            .get(i)
+            .ok_or_else(|| self.reject_metadata_index())?;
+        let owner = self.reserve_metadata(1, Some(row.name.as_ref().map_or(0, String::len)))?;
+        let name = row.name.clone();
+        poll_metadata(&owner)?;
+        drop(owner);
+        self.export_value(py, name)
     }
 
     /// Constraint sense as string ("<=", "==", or ">=").
-    fn constraint_sense(&self, i: usize) -> &str {
-        match self.inner.constraints[i].sense {
+    fn constraint_sense(&self, i: usize) -> PyResult<&str> {
+        let c = self
+            .inner
+            .constraints
+            .get(i)
+            .ok_or_else(|| self.reject_metadata_index())?;
+        let _owner = self.reserve_metadata(1, Some(0))?;
+        Ok(match c.sense {
             ConstraintSense::Le => "<=",
             ConstraintSense::Eq => "==",
             ConstraintSense::Ge => ">=",
-        }
+        })
     }
 
     /// Constraint right-hand side.
-    fn constraint_rhs(&self, i: usize) -> f64 {
-        self.inner.constraints[i].rhs
+    fn constraint_rhs(&self, i: usize) -> PyResult<f64> {
+        let c = self
+            .inner
+            .constraints
+            .get(i)
+            .ok_or_else(|| self.reject_metadata_index())?;
+        let _owner = self.reserve_metadata(1, Some(0))?;
+        Ok(c.rhs)
     }
 
     /// Number of nodes in the expression arena (alias for arena access).
@@ -323,13 +994,78 @@ impl PyModelRepr {
 
     /// Return a Python dict describing arena node at `idx`.
     fn get_node(&self, py: Python<'_>, idx: usize) -> PyResult<PyObject> {
+        let _gc = CaptureGcGuard::new(py);
         if idx >= self.inner.arena.len() {
+            drop(self.attached_guard()?);
+            let _ = self.reject_metadata_index();
             return Err(PyErr::new::<pyo3::exceptions::PyIndexError, _>(format!(
                 "node index {idx} out of range (arena has {} nodes)",
                 self.inner.arena.len()
             )));
         }
         let node = self.inner.arena.get(ExprId(idx));
+        let mut owner = self.reserve_metadata(1, Some(256))?;
+        match node {
+            ExprNode::ConstantArray(data, shape) => {
+                metadata_charge(
+                    &mut owner,
+                    data.len(),
+                    data.len().checked_mul(std::mem::size_of::<f64>()),
+                )?;
+                metadata_charge(
+                    &mut owner,
+                    shape.len(),
+                    shape.len().checked_mul(std::mem::size_of::<usize>()),
+                )?;
+            }
+            ExprNode::Variable { name, shape, .. } => {
+                metadata_charge(
+                    &mut owner,
+                    shape.len() + 1,
+                    shape
+                        .len()
+                        .checked_mul(std::mem::size_of::<usize>())
+                        .and_then(|n| n.checked_add(name.len())),
+                )?;
+            }
+            ExprNode::Parameter { name, value, shape } => {
+                metadata_charge(
+                    &mut owner,
+                    value.len() + 1,
+                    value
+                        .len()
+                        .checked_mul(std::mem::size_of::<f64>())
+                        .and_then(|n| n.checked_add(name.len())),
+                )?;
+                metadata_charge(
+                    &mut owner,
+                    shape.len(),
+                    shape.len().checked_mul(std::mem::size_of::<usize>()),
+                )?;
+            }
+            ExprNode::FunctionCall { args, .. } => metadata_charge(
+                &mut owner,
+                args.len(),
+                args.len().checked_mul(std::mem::size_of::<usize>()),
+            )?,
+            ExprNode::SumOver { terms } => metadata_charge(
+                &mut owner,
+                terms.len(),
+                terms.len().checked_mul(std::mem::size_of::<usize>()),
+            )?,
+            ExprNode::Index { index, .. } => match index {
+                IndexSpec::Scalar(_) => {}
+                IndexSpec::Tuple(indices) => metadata_charge(
+                    &mut owner,
+                    indices.len(),
+                    indices.len().checked_mul(std::mem::size_of::<usize>()),
+                )?,
+                IndexSpec::Multi(elements) => {
+                    metadata_charge(&mut owner, elements.len(), elements.len().checked_mul(128))?
+                }
+            },
+            _ => {}
+        }
         let dict = PyDict::new(py);
         match node {
             ExprNode::Constant(v) => {
@@ -427,7 +1163,11 @@ impl PyModelRepr {
                     .to_string()
                 };
                 dict.set_item("func", func_name)?;
-                let arg_indices: Vec<usize> = args.iter().map(|a| a.0).collect();
+                let mut arg_indices = Vec::with_capacity(args.len());
+                for arg in args {
+                    poll_metadata(&owner)?;
+                    arg_indices.push(arg.0);
+                }
                 dict.set_item("args", arg_indices)?;
             }
             ExprNode::Index { base, index } => {
@@ -441,6 +1181,7 @@ impl PyModelRepr {
                         // string slice spec like ":" / "1:3" / "::2".
                         let parts = pyo3::types::PyList::empty(py);
                         for e in elems {
+                            poll_metadata(&owner)?;
                             match e {
                                 IndexElem::Scalar(i) => parts.append(*i)?,
                                 IndexElem::Slice { start, stop, step } => {
@@ -466,10 +1207,15 @@ impl PyModelRepr {
             }
             ExprNode::SumOver { terms } => {
                 dict.set_item("type", "sum_over")?;
-                let term_indices: Vec<usize> = terms.iter().map(|t| t.0).collect();
+                let mut term_indices = Vec::with_capacity(terms.len());
+                for term in terms {
+                    poll_metadata(&owner)?;
+                    term_indices.push(term.0);
+                }
                 dict.set_item("terms", term_indices)?;
             }
         }
+        poll_metadata(&owner)?;
         Ok(dict.into())
     }
 
@@ -506,17 +1252,45 @@ impl PyModelRepr {
     /// Opcodes: 0 unsupported, 1 const, 2 var, 3 add, 4 sub, 5 mul, 6 div,
     /// 7 pow, 8 neg, 9 abs, 10 sumover, 20+ MathFunc in declaration order.
     #[allow(clippy::type_complexity)]
-    fn tape_program<'py>(
-        &self,
-        py: Python<'py>,
-    ) -> PyResult<(
-        Bound<'py, numpy::PyArray1<i32>>,
-        Bound<'py, numpy::PyArray1<i64>>,
-        Bound<'py, numpy::PyArray1<i64>>,
-        Bound<'py, numpy::PyArray1<f64>>,
-        Bound<'py, numpy::PyArray1<i64>>,
-        Bound<'py, numpy::PyArray1<i64>>,
-    )> {
+    fn tape_program<'py>(&self, py: Python<'py>) -> PyResult<PyObject> {
+        if !self.is_canonical {
+            self.exact_guard()?.refuse(Refusal::Source);
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "exact-affine:canonical_repr required for numerical lowering",
+            ));
+        }
+        let mut context = self.exact_guard()?;
+        context.poll().map_err(exact_error)?;
+        let n = self.inner.arena.len();
+        let mut argument_count = 0usize;
+        for i in 0..n {
+            context.charge_capture(1, 0, 0).map_err(exact_error)?;
+            if let ExprNode::SumOver { terms } = self.inner.arena.get(ExprId(i)) {
+                let Some(next) = argument_count.checked_add(terms.len()) else {
+                    context.refuse(Refusal::Budget);
+                    return Err(exact_error(Refusal::Budget));
+                };
+                argument_count = next;
+            }
+        }
+        let Some(payload) = n
+            .checked_mul(44)
+            .and_then(|v| argument_count.checked_mul(8).and_then(|a| v.checked_add(a)))
+            .and_then(|v| {
+                self.inner
+                    .variables
+                    .len()
+                    .checked_mul(8)
+                    .and_then(|a| v.checked_add(a))
+            })
+            .and_then(|v| v.checked_add(8 + 6 * 128))
+        else {
+            context.refuse(Refusal::Budget);
+            return Err(exact_error(Refusal::Budget));
+        };
+        context
+            .charge_capture(n + self.inner.variables.len() + argument_count, 0, payload)
+            .map_err(exact_error)?;
         use numpy::PyArray1;
 
         const OP_UNSUPPORTED: i32 = 0;
@@ -530,21 +1304,22 @@ impl PyModelRepr {
         let mut offsets: Vec<usize> = Vec::with_capacity(self.inner.variables.len());
         let mut run = 0usize;
         for v in &self.inner.variables {
+            context.poll().map_err(exact_error)?;
             offsets.push(v.offset.max(run.min(v.offset)));
             run = v.offset + v.size;
         }
 
-        let n = self.inner.arena.len();
         let mut op = vec![OP_UNSUPPORTED; n];
         let mut a = vec![-1i64; n];
         let mut b = vec![-1i64; n];
         let mut k = vec![0.0f64; n];
-        let mut args_flat: Vec<i64> = Vec::new();
+        let mut args_flat: Vec<i64> = Vec::with_capacity(argument_count);
         let mut args_ptr: Vec<i64> = Vec::with_capacity(n + 1);
         // Which variable block a node denotes, so an Index above it resolves.
         let mut block_of: Vec<i64> = vec![-1; n];
 
         for i in 0..n {
+            context.poll().map_err(exact_error)?;
             args_ptr.push(args_flat.len() as i64);
             match self.inner.arena.get(ExprId(i)) {
                 ExprNode::Constant(v) => {
@@ -598,7 +1373,10 @@ impl PyModelRepr {
                 }
                 ExprNode::SumOver { terms } => {
                     op[i] = OP_SUMOVER;
-                    for t in terms {
+                    for (j, t) in terms.iter().enumerate() {
+                        if j % 256 == 0 {
+                            context.poll().map_err(exact_error)?;
+                        }
                         args_flat.push(t.0 as i64);
                     }
                 }
@@ -607,35 +1385,22 @@ impl PyModelRepr {
         }
         args_ptr.push(args_flat.len() as i64);
 
-        Ok((
+        context.poll().map_err(exact_error)?;
+        drop(context);
+        let output = (
             PyArray1::from_vec(py, op),
             PyArray1::from_vec(py, a),
             PyArray1::from_vec(py, b),
             PyArray1::from_vec(py, k),
             PyArray1::from_vec(py, args_flat),
             PyArray1::from_vec(py, args_ptr),
-        ))
+        );
+        self.exact_guard()?.poll().map_err(exact_error)?;
+        self.export_value(py, output)
     }
 
-    /// The whole model as a fully SCALAR program, with array bodies fanned out.
-    ///
-    /// `tape_program` refuses an array-valued body -- one `Constraint`, many
-    /// rows -- because its encoding has one slot per arena node and cannot
-    /// expand. That refusal sent every vectorised model back to the Python DAG
-    /// walk, which is the shape that reaches solve-ready 36x faster
-    /// (`docs/dev/performance-plan.md` §41), so the fast models were paying the
-    /// slow path. This does the fan-out in Rust instead.
-    ///
-    /// Returns `(op, a, b, k, args_flat, args_ptr, objective_root, row_roots,
-    /// rows_per_constraint)` in the same opcode encoding `tape_program` uses.
-    /// `row_roots` is one instruction index per constraint ROW, in constraint
-    /// order; `rows_per_constraint` says how many rows each source constraint
-    /// produced, which is what a caller needs to attribute duals, row maps and
-    /// feasibility reports back to the `Constraint` they came from.
-    ///
-    /// Raises rather than returning a partial program: an expansion that cannot
-    /// be done exactly is a different model, and unlike a refusal it would not
-    /// announce itself.
+    /// Array expansion is outside admitted scalar source capture. This
+    /// diagnostic export is suspended rather than given a fresh allowance.
     #[allow(clippy::type_complexity)]
     fn tape_program_expanded<'py>(
         &self,
@@ -651,70 +1416,39 @@ impl PyModelRepr {
         Bound<'py, numpy::PyArray1<i64>>,
         Bound<'py, numpy::PyArray1<i64>>,
     )> {
-        use numpy::PyArray1;
-
-        let prog = discopt_core::expand::expand(&self.inner).map_err(|e| {
-            pyo3::exceptions::PyValueError::new_err(format!("cannot expand model: {e}"))
-        })?;
-        let rows: Vec<i64> = prog.rows_per_constraint.iter().map(|v| *v as i64).collect();
-        Ok((
-            PyArray1::from_vec(py, prog.op),
-            PyArray1::from_vec(py, prog.a),
-            PyArray1::from_vec(py, prog.b),
-            PyArray1::from_vec(py, prog.k),
-            PyArray1::from_vec(py, prog.args_flat),
-            PyArray1::from_vec(py, prog.args_ptr),
-            prog.objective_root,
-            PyArray1::from_vec(py, prog.row_roots),
-            PyArray1::from_vec(py, rows),
+        let _ = py;
+        self.refuse_exact(Refusal::Source);
+        Err(pyo3::exceptions::PyRuntimeError::new_err(
+            "exact-affine:SourceRefusal:expanded array tape export is suspended",
         ))
     }
 
-    /// The model as AMPL `.nl` text, written in Rust.
-    ///
-    /// The inverse of `nl_parser`, and the counterpart of `export/nl.py`, which
-    /// it is diffed byte-for-byte against. It exists because writing `.nl` was
-    /// the whole remaining external-solver performance gap: the Python writer
-    /// costs 16.17 us/row of a 16.21 us/row model-to-file pipeline against
-    /// oximo's 0.86 (`docs/dev/performance-plan.md` §43).
-    ///
-    /// Raises rather than returning partial text for any model the arena cannot
-    /// expand; the Python writer stays as the fallback for those.
-    /// `initial_point` is `(column, value)` in THIS repr's column numbering.
-    /// Passed in rather than read off `self.initial_point`, because that field
-    /// is only populated for a repr parsed from a `.nl` file -- a repr built
-    /// from a Python `Model` carries the point on the Model, and the caller is
-    /// the one that can resolve its `(name, element)` keys to columns.
-    #[pyo3(signature = (model_name, initial_point=Vec::new()))]
-    fn write_nl(&self, model_name: &str, initial_point: Vec<(usize, f64)>) -> PyResult<String> {
-        // The builder-row boundary travels with the repr rather than being
-        // passed in, so a caller cannot supply a count that does not match the
-        // constraint list it is describing.
-        discopt_core::nl_writer::write_nl(
-            &self.inner,
-            model_name,
-            self.n_builder_constraints,
-            &initial_point,
-        )
-        .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("cannot write .nl: {e}")))
+    /// NL coefficient partition/export is suspended pending source qualification.
+    #[pyo3(signature = (model_name, initial_point=None))]
+    fn write_nl(
+        &self,
+        model_name: &Bound<'_, PyAny>,
+        initial_point: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<String> {
+        let _ = (model_name, initial_point);
+        self.exact_guard()?.refuse(Refusal::Source);
+        Err(pyo3::exceptions::PyRuntimeError::new_err(
+            "exact-affine:suspended:nl coefficient export",
+        ))
     }
 
-    /// `write_nl`, plus the file's row map: `order[i]` is the model scalar row
-    /// written as `.nl` row `i` (#1562). `export/nl.py::nl_row_order` takes the
-    /// map from here so it describes the file this writer actually produced.
-    #[pyo3(signature = (model_name, initial_point=Vec::new()))]
+    /// The row-mapped NL export route has the same explicit suspension.
+    #[pyo3(signature = (model_name, initial_point=None))]
     fn write_nl_with_row_order(
         &self,
-        model_name: &str,
-        initial_point: Vec<(usize, f64)>,
+        model_name: &Bound<'_, PyAny>,
+        initial_point: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<(String, Vec<usize>)> {
-        discopt_core::nl_writer::write_nl_with_row_order(
-            &self.inner,
-            model_name,
-            self.n_builder_constraints,
-            &initial_point,
-        )
-        .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("cannot write .nl: {e}")))
+        let _ = (model_name, initial_point);
+        self.exact_guard()?.refuse(Refusal::Source);
+        Err(pyo3::exceptions::PyRuntimeError::new_err(
+            "exact-affine:suspended:nl coefficient export",
+        ))
     }
 
     /// How many leading constraints came from the Rust model builder.
@@ -727,19 +1461,37 @@ impl PyModelRepr {
     }
 
     /// ExprId (index) of each constraint expression root.
-    fn constraint_ids(&self) -> Vec<usize> {
-        self.inner.constraints.iter().map(|c| c.body.0).collect()
+    fn constraint_ids(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let n = self.inner.constraints.len();
+        let owner = self.reserve_metadata(n, n.checked_mul(std::mem::size_of::<usize>()))?;
+        let mut roots = Vec::with_capacity(n);
+        for c in &self.inner.constraints {
+            poll_metadata(&owner)?;
+            roots.push(c.body.0);
+        }
+        poll_metadata(&owner)?;
+        drop(owner);
+        self.export_value(py, roots)
     }
 
     /// (expr_id, sense, rhs) for constraint i.
-    fn constraint_info(&self, i: usize) -> (usize, String, f64) {
-        let c = &self.inner.constraints[i];
+    fn constraint_info(&self, py: Python<'_>, i: usize) -> PyResult<PyObject> {
+        let c = self
+            .inner
+            .constraints
+            .get(i)
+            .ok_or_else(|| self.reject_metadata_index())?;
+        let owner =
+            self.reserve_metadata(1, Some(std::mem::size_of::<(usize, String, f64)>() + 2))?;
         let sense = match c.sense {
-            ConstraintSense::Le => "<=".to_string(),
-            ConstraintSense::Eq => "==".to_string(),
-            ConstraintSense::Ge => ">=".to_string(),
+            ConstraintSense::Le => "<=",
+            ConstraintSense::Eq => "==",
+            ConstraintSense::Ge => ">=",
         };
-        (c.body.0, sense, c.rhs)
+        let result = (c.body.0, sense.to_owned(), c.rhs);
+        poll_metadata(&owner)?;
+        drop(owner);
+        self.export_value(py, result)
     }
 
     /// Number of complementarity relations recovered from a `.nl` file (#658).
@@ -772,33 +1524,39 @@ impl PyModelRepr {
     /// requiring a zero-copy slice. `as_slice()` returns `None` for a
     /// non-contiguous array, and unwrapping it panicked across the FFI boundary
     /// (Rust-2); collecting the elements evaluates the point instead.
-    fn evaluate_objective(&self, x: numpy::PyReadonlyArray1<f64>) -> f64 {
+    fn evaluate_objective(&self, x: numpy::PyReadonlyArray1<f64>) -> PyResult<f64> {
+        let model = self.numerical_model()?;
+        if x.len() != model.n_vars {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "numerical point width differs from model",
+            ));
+        }
         let x_vec: Vec<f64> = x.as_array().iter().copied().collect();
-        self.inner.evaluate_objective(&x_vec)
+        Ok(model.evaluate_objective(&x_vec))
     }
 
     /// Evaluate constraint body at a given point x.
     ///
     /// Accepts non-contiguous input by materializing a contiguous buffer (see
     /// [`Self::evaluate_objective`]); Rust-2.
-    fn evaluate_constraint(&self, i: usize, x: numpy::PyReadonlyArray1<f64>) -> f64 {
+    fn evaluate_constraint(&self, i: usize, x: numpy::PyReadonlyArray1<f64>) -> PyResult<f64> {
+        let model = self.numerical_model()?;
+        if x.len() != model.n_vars {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "numerical point width differs from model",
+            ));
+        }
         let x_vec: Vec<f64> = x.as_array().iter().copied().collect();
-        self.inner
-            .evaluate_expr(self.inner.constraints[i].body, &x_vec)
+        let row = model.constraints.get(i).ok_or_else(|| {
+            pyo3::exceptions::PyIndexError::new_err("constraint index out of range")
+        })?;
+        Ok(model.evaluate_expr(row.body, &x_vec))
     }
 
-    /// Run FBBT (Feasibility-Based Bound Tightening) on the model.
-    ///
-    /// `time_limit_ms` caps wall time (None / 0 = unlimited). FBBT is anytime: it
-    /// only ever tightens, and each constraint's inference is independently valid, so
-    /// on expiry it returns whatever it has contracted so far -- a valid, merely
-    /// looser box. Without a cap this runs `max_iter` full sweeps over every
-    /// constraint: on watercontamination0202 (106,711 vars / 107,209 rows) the root
-    /// call from `tighten_root_bounds_with_fbbt` ran for **>10 minutes** against a
-    /// 30 s solve budget with no way to interrupt it (issue #863).
-    ///
-    /// Returns (lower_bounds, upper_bounds) as numpy arrays, one element per
-    /// variable block (not per scalar variable).
+    /// Project admitted exact affine rows under the shared operation allowance.
+    /// Nonlinear rows are skipped. Unavailable finite-domain arithmetic raises a
+    /// typed inference refusal; a source-row contradiction is reported separately
+    /// from an already-empty incoming domain. Returns private bounds arrays.
     #[pyo3(signature = (max_iter, tol, time_limit_ms=None))]
     fn fbbt(
         &self,
@@ -806,20 +1564,44 @@ impl PyModelRepr {
         max_iter: usize,
         tol: f64,
         time_limit_ms: Option<u64>,
-    ) -> PyResult<(PyObject, PyObject)> {
-        use discopt_core::presolve::fbbt::fbbt_until;
-        let deadline = match time_limit_ms {
-            Some(ms) if ms > 0 => {
-                Some(std::time::Instant::now() + std::time::Duration::from_millis(ms))
-            }
-            _ => None,
-        };
-        let bounds = fbbt_until(&self.inner, max_iter, tol, deadline);
-        let lbs: Vec<f64> = bounds.iter().map(|b| b.lo).collect();
-        let ubs: Vec<f64> = bounds.iter().map(|b| b.hi).collect();
-        let lb_arr = numpy::PyArray1::from_vec(py, lbs);
-        let ub_arr = numpy::PyArray1::from_vec(py, ubs);
-        Ok((lb_arr.into_any().unbind(), ub_arr.into_any().unbind()))
+    ) -> PyResult<PyObject> {
+        let _ = tol;
+        let deadline = exact_deadline_ms(time_limit_ms)?;
+        self.exact_guard_until(deadline)?
+            .reserve_intervals(self.inner.n_vars, 2)
+            .map_err(exact_error)?;
+        let initial = self
+            .inner
+            .variables
+            .iter()
+            .map(|v| discopt_core::presolve::fbbt::Interval::new(v.lb[0], v.ub[0]))
+            .collect();
+        let (bounds, contradictions, refusals, domain_empty) =
+            self.project_exact(initial, max_iter, deadline)?;
+        if domain_empty {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "exact-affine:DomainContradiction:empty supplied domain",
+            ));
+        }
+        if let Some((row, reason)) = refusals.first() {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+                "exact-affine:InferenceRefusal:{row}:{reason}"
+            )));
+        }
+        if let Some(row) = contradictions.first() {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+                "exact-affine:SourceRowContradiction:{row}"
+            )));
+        }
+        let lbs: Vec<_> = bounds.iter().map(|b| b.lo).collect();
+        let ubs: Vec<_> = bounds.iter().map(|b| b.hi).collect();
+        self.export_value(
+            py,
+            (
+                numpy::PyArray1::from_vec(py, lbs).into_any().unbind(),
+                numpy::PyArray1::from_vec(py, ubs).into_any().unbind(),
+            ),
+        )
     }
 
     /// Curtis-Reid equilibration diagnostics for the linear part of the
@@ -847,8 +1629,25 @@ impl PyModelRepr {
     /// exceeded `compute_equilibration`'s operation-count budget and were
     /// skipped like non-polynomial rows; the ranges cover the others.
     fn scaling_diagnostics(&self, py: Python<'_>) -> PyResult<PyObject> {
+        self.require_raw_diagnostic("scaling_diagnostics")?;
+        let _gc = CaptureGcGuard::new(py);
         use discopt_core::presolve::scaling::compute_equilibration;
         let (_factors, stats) = compute_equilibration(&self.inner);
+        let row_name = stats
+            .worst_row_index
+            .and_then(|i| self.inner.constraints.get(i))
+            .and_then(|c| c.name.as_ref());
+        let col_name = stats
+            .worst_col_index
+            .and_then(|j| self.inner.variables.get(j))
+            .map(|v| &v.name);
+        let owner = self.reserve_metadata(
+            3,
+            row_name
+                .map_or(0, String::len)
+                .checked_add(col_name.map_or(0, String::len))
+                .and_then(|n| n.checked_add(256)),
+        )?;
         let dict = PyDict::new(py);
         dict.set_item("linear_rows_sampled", stats.linear_rows_sampled)?;
         dict.set_item("worst_row_dynamic_range", stats.worst_row_dynamic_range)?;
@@ -857,16 +1656,9 @@ impl PyModelRepr {
         dict.set_item("worst_col_index", stats.worst_col_index)?;
         // #1686: rows the deterministic expansion budget declined to examine.
         dict.set_item("rows_over_budget", stats.rows_over_budget)?;
-        let row_name = stats
-            .worst_row_index
-            .and_then(|i| self.inner.constraints.get(i))
-            .and_then(|c| c.name.clone());
-        let col_name = stats
-            .worst_col_index
-            .and_then(|j| self.inner.variables.get(j))
-            .map(|v| v.name.clone());
-        dict.set_item("worst_row_name", row_name)?;
-        dict.set_item("worst_col_name", col_name)?;
+        dict.set_item("worst_row_name", row_name.cloned())?;
+        dict.set_item("worst_col_name", col_name.cloned())?;
+        poll_metadata(&owner)?;
         Ok(dict.into())
     }
 
@@ -875,24 +1667,16 @@ impl PyModelRepr {
     ///
     /// Returns a new `PyModelRepr` plus a stats dict with keys
     /// `variables_fixed`, `constraints_removed`, `candidates_examined`.
-    fn eliminate_variables(&self, py: Python<'_>) -> PyResult<(PyModelRepr, PyObject)> {
-        use discopt_core::presolve::eliminate::eliminate_variables;
-        let (new_model, stats) = eliminate_variables(&self.inner);
+    fn eliminate_variables(&self, py: Python<'_>) -> PyResult<PyObject> {
         let dict = PyDict::new(py);
-        dict.set_item("variables_fixed", stats.variables_fixed)?;
-        dict.set_item("constraints_removed", stats.constraints_removed)?;
-        dict.set_item("candidates_examined", stats.candidates_examined)?;
-        Ok((
-            PyModelRepr {
-                n_builder_constraints: 0,
-                inner: new_model,
-                complementarities: Vec::new(),
-                initial_point: Vec::new(),
-                suffixes: Vec::new(),
-                array_row_cache: Default::default(),
-            },
-            dict.into(),
-        ))
+        dict.set_item("variables_fixed", 0)?;
+        dict.set_item("constraints_removed", 0)?;
+        dict.set_item("candidates_examined", 0)?;
+        dict.set_item("suspended", "exact-affine:elimination")?;
+        self.export_value(
+            py,
+            (self.shared_view(py, self.clone_model(&self.inner)?)?, dict),
+        )
     }
 
     /// Reformulate polynomial monomials of degree > 2 into bilinear
@@ -903,39 +1687,26 @@ impl PyModelRepr {
     /// `constraints_rewritten`, `constraints_skipped`,
     /// `aux_variables_introduced`, `aux_constraints_introduced`,
     /// `aux_bounds_derived`.
-    fn reformulate_polynomial(&self, py: Python<'_>) -> PyResult<(PyModelRepr, PyObject)> {
-        use discopt_core::presolve::polynomial::reformulate_polynomial;
-        let (new_model, stats) = reformulate_polynomial(&self.inner);
+    fn reformulate_polynomial(&self, py: Python<'_>) -> PyResult<PyObject> {
         let dict = PyDict::new(py);
-        dict.set_item("constraints_rewritten", stats.constraints_rewritten)?;
-        dict.set_item("constraints_skipped", stats.constraints_skipped)?;
-        dict.set_item("aux_variables_introduced", stats.aux_variables_introduced)?;
-        dict.set_item(
+        for key in [
+            "constraints_rewritten",
+            "constraints_skipped",
+            "aux_variables_introduced",
             "aux_constraints_introduced",
-            stats.aux_constraints_introduced,
-        )?;
-        dict.set_item("aux_bounds_derived", stats.aux_bounds_derived)?;
-        Ok((
-            PyModelRepr {
-                n_builder_constraints: 0,
-                inner: new_model,
-                complementarities: Vec::new(),
-                initial_point: Vec::new(),
-                suffixes: Vec::new(),
-                array_row_cache: Default::default(),
-            },
-            dict.into(),
-        ))
+            "aux_bounds_derived",
+        ] {
+            dict.set_item(key, 0)?;
+        }
+        dict.set_item("suspended", "exact-affine:polynomial reformulation")?;
+        self.export_value(
+            py,
+            (self.shared_view(py, self.clone_model(&self.inner)?)?, dict),
+        )
     }
 
-    /// Run FBBT with an optional incumbent cutoff bound.
-    ///
-    /// When `incumbent_bound` is provided, an additional synthetic constraint
-    /// is injected: `objective <= bound` (minimize) or `objective >= bound`
-    /// (maximize), allowing tighter bounds without LP solves.
-    ///
-    /// Returns (lower_bounds, upper_bounds) as numpy arrays, one element per
-    /// variable block.
+    /// Exact affine projection compatibility API. Incumbent cutoff propagation
+    /// is suspended; only original source rows can produce these private bounds.
     #[pyo3(signature = (max_iter, tol, incumbent_bound=None, time_limit_ms=None))]
     fn fbbt_with_cutoff(
         &self,
@@ -944,25 +1715,25 @@ impl PyModelRepr {
         tol: f64,
         incumbent_bound: Option<f64>,
         time_limit_ms: Option<u64>,
-    ) -> PyResult<(PyObject, PyObject)> {
-        use discopt_core::presolve::fbbt::fbbt_with_cutoff_until;
-        let deadline = match time_limit_ms {
-            Some(ms) if ms > 0 => {
-                Some(std::time::Instant::now() + std::time::Duration::from_millis(ms))
-            }
-            _ => None,
-        };
-        let bounds = fbbt_with_cutoff_until(&self.inner, max_iter, tol, incumbent_bound, deadline);
-        let lbs: Vec<f64> = bounds.iter().map(|b| b.lo).collect();
-        let ubs: Vec<f64> = bounds.iter().map(|b| b.hi).collect();
-        let lb_arr = numpy::PyArray1::from_vec(py, lbs);
-        let ub_arr = numpy::PyArray1::from_vec(py, ubs);
-        Ok((lb_arr.into_any().unbind(), ub_arr.into_any().unbind()))
+    ) -> PyResult<PyObject> {
+        // Cutoff propagation is suspended until its independent proof contract is qualified.
+        let _ = incumbent_bound;
+        self.fbbt(py, max_iter, tol, time_limit_ms)
     }
 
     /// Classify AMP nonlinear product terms using the Rust expression arena.
     fn classify_nonlinear_terms(&self, py: Python<'_>) -> PyResult<PyObject> {
+        self.require_raw_diagnostic("classify_nonlinear_terms")?;
+        let _gc = CaptureGcGuard::new(py);
         let terms = discopt_core::term_classifier::classify_nonlinear_terms(&self.inner);
+        let mut owner = self.reserve_metadata(1, Some(256))?;
+        for term_ids in terms.term_incidence.values() {
+            metadata_charge(
+                &mut owner,
+                term_ids.len(),
+                term_ids.len().checked_mul(std::mem::size_of::<usize>()),
+            )?;
+        }
         let dict = PyDict::new(py);
 
         dict.set_item("bilinear", terms.bilinear)?;
@@ -979,6 +1750,7 @@ impl PyModelRepr {
         }
         dict.set_item("term_incidence", incidence)?;
 
+        poll_metadata(&owner)?;
         Ok(dict.into())
     }
 
@@ -993,8 +1765,18 @@ impl PyModelRepr {
     /// not expressible as a polynomial (the kernel abstains rather
     /// than risk an unsound orbit emission).
     fn detect_symmetries(&self, py: Python<'_>) -> PyResult<PyObject> {
+        self.require_raw_diagnostic("detect_symmetries")?;
+        let _gc = CaptureGcGuard::new(py);
         use discopt_core::presolve::detect_symmetries;
         let (orbits, stats) = detect_symmetries(&self.inner);
+        let mut owner = self.reserve_metadata(orbits.len() + 1, Some(256))?;
+        for orbit in &orbits {
+            metadata_charge(
+                &mut owner,
+                orbit.vars.len(),
+                orbit.vars.len().checked_mul(std::mem::size_of::<usize>()),
+            )?;
+        }
         let result = PyDict::new(py);
         let orbit_list = pyo3::types::PyList::empty(py);
         for orb in &orbits {
@@ -1006,48 +1788,16 @@ impl PyModelRepr {
         result.set_item("variables_examined", stats.variables_examined)?;
         result.set_item("orbits_found", stats.orbits_found)?;
         result.set_item("total_orbit_members", stats.total_orbit_members)?;
+        poll_metadata(&owner)?;
         Ok(result.into_any().unbind())
     }
 
-    /// Run persistent in-tree FBBT at a B&B node (item B3 of issue #51).
-    ///
-    /// `node_lb` / `node_ub` override the model's declared variable
-    /// bounds with the node's branched-on bounds. They are PER SCALAR
-    /// variable (length `n_vars`, the flat B&B node box), not per block
-    /// (#1513): an array block's elements are propagated individually through a
-    /// per-scalar view of the model, so `x[i]` reads and tightens element `i`.
-    /// For a model whose blocks are all scalars the two layouts coincide and
-    /// the kernel is exactly the per-block one. A box of any other length, or a
-    /// repr whose variable layout is not contiguous, raises `ValueError`.
-    /// The pass is gated by
-    /// `depth_stride`: it runs only when `node_depth % depth_stride == 0`,
-    /// or skips and echoes the input bounds back unchanged. Setting
-    /// `depth_stride = 0` disables the pass entirely.
-    ///
-    /// When `probing = True`, a P3 branch-and-reduce probing pass runs after
-    /// FBBT: it tentatively fixes each discrete variable at a bound, re-runs
-    /// cutoff-aware FBBT, and contracts the domain on any proven-infeasible
-    /// fixing (binaries forced, integer endpoints peeled). At most
-    /// `probe_max_vars` discrete variables are probed per node. Sound —
-    /// contracts only on proven infeasibility, never loosens.
-    ///
-    /// Returns a dict with keys:
-    /// - `lb`, `ub`: numpy arrays of post-tightening per-variable bounds.
-    /// - `bounds_tightened`: int — number of half-bounds that tightened.
-    /// - `subtol_repaired`: int — sub-`FEAS_TOL` bound crossings repaired (#907).
-    /// - `infeasible`: bool — `True` if the kernel detected emptiness.
-    /// - `ran`: bool — `True` if the schedule actually fired at this depth.
-    /// - `array_rows`: str or None — how array-valued rows were seen (#1568):
-    ///   `"expanded"`, `"partial: <first refusal>"`, `"declined: <why>"`, or
-    ///   `None` for a scalar layout or with the expansion off.
-    /// - `array_rows_added`: int — scalar rows that replaced array-structured
-    ///   constraints at this call (0 when off, declined or skipped).
-    /// - `array_rows_on_hull`: int — array-structured constraints left in their
-    ///   proxy (hull) form at this call.
-    ///
-    /// `expand_array_rows` turns the #1568 elementwise row expansion on or off
-    /// for this call; `None` (the default) reads `DISCOPT_IN_TREE_ARRAY_ROWS`
-    /// (default ON; `=0` opts out). The expanded view is built once per repr and cached.
+    /// Project exact affine source rows on an explicitly supplied private node
+    /// box. Nonempty input intervals must be contained in the original source
+    /// domain; NaN refuses. An already-empty input domain is typed independently
+    /// of source-row contradictions. Every returned consequence retains the
+    /// input-domain bytes and scope. Probing, cutoffs and array expansion remain
+    /// suspended. This method never stores child bounds in the shared owner.
     #[pyo3(signature = (
         node_lb,
         node_ub,
@@ -1064,8 +1814,8 @@ impl PyModelRepr {
     fn in_tree_presolve(
         &self,
         py: Python<'_>,
-        node_lb: Vec<f64>,
-        node_ub: Vec<f64>,
+        node_lb: &Bound<'_, PyAny>,
+        node_ub: &Bound<'_, PyAny>,
         node_depth: usize,
         depth_stride: u32,
         max_iter: usize,
@@ -1075,59 +1825,99 @@ impl PyModelRepr {
         probe_max_vars: usize,
         expand_array_rows: Option<bool>,
     ) -> PyResult<PyObject> {
-        use discopt_core::bnb::{
-            run_in_tree_presolve_scalar_cached, ArrayRowsOutcome, InTreePresolveOptions,
+        let _ = (tol, incumbent, probing, probe_max_vars, expand_array_rows);
+        let width = {
+            let context = self.exact_guard()?;
+            context.poll().map_err(exact_error)?;
+            context.source().n_vars
         };
-        let opts = InTreePresolveOptions {
-            depth_stride,
-            max_iter,
-            tol,
-            probing,
-            probe_max_vars,
-            expand_array_rows,
-        };
-        // #1513: per-SCALAR box (length `n_vars`), the B&B node box as-is. A
-        // wrong length or an unscalarizable repr is a loud ValueError.
-        // #1568: the expanded array-row view is built once per repr and reused
-        // at every node (the cache rebuilds if the structure ever differs).
-        let delta = run_in_tree_presolve_scalar_cached(
-            &self.inner,
-            &self.array_row_cache,
-            &node_lb,
-            &node_ub,
-            node_depth,
-            incumbent,
-            &opts,
-        )
-        .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("in_tree_presolve: {e}")))?;
+        self.check_proof_width(node_lb, width)?;
+        self.check_proof_width(node_ub, width)?;
+        let node_lb = self.read_proof_vector(node_lb, width, false)?;
+        let node_ub = self.read_proof_vector(node_ub, width, false)?;
+        if node_lb.len() != self.inner.n_vars || node_ub.len() != self.inner.n_vars {
+            return Err(exact_error(Refusal::Source));
+        }
+        {
+            let mut context = self.exact_guard()?;
+            let mut invalid = false;
+            // A node domain is an explicitly supplied private descendant of
+            // the captured source box. It is never stored in the shared owner.
+            for (j, v) in context.source().variables.iter().enumerate() {
+                context.poll().map_err(exact_error)?;
+                if node_lb[j].is_nan()
+                    || node_ub[j].is_nan()
+                    || (node_lb[j] <= node_ub[j] && (node_lb[j] < v.lb[0] || node_ub[j] > v.ub[0]))
+                {
+                    invalid = true;
+                    break;
+                }
+            }
+            if invalid {
+                context.refuse(Refusal::Source);
+                return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                    "exact-affine:DomainRefusal:node box is not a source descendant",
+                ));
+            }
+        }
+        {
+            let mut context = self.exact_guard()?;
+            context
+                .reserve_intervals(self.inner.n_vars, 3)
+                .map_err(exact_error)?;
+            context
+                .charge_capture(self.inner.n_vars * 2, 0, self.inner.n_vars * 64 + 4096)
+                .map_err(exact_error)?;
+        }
+        let ran = depth_stride != 0 && node_depth % depth_stride as usize == 0;
+        let initial: Vec<_> = node_lb
+            .iter()
+            .zip(&node_ub)
+            .map(|(&lo, &hi)| discopt_core::presolve::fbbt::Interval::new(lo, hi))
+            .collect();
+        let (bounds, contradictions, refusals, input_domain_empty) =
+            self.project_exact(initial, if ran { max_iter } else { 0 }, None)?;
+        let changes = bounds
+            .iter()
+            .zip(node_lb.iter().zip(&node_ub))
+            .map(|(b, (&lo, &hi))| usize::from(b.lo != lo) + usize::from(b.hi != hi))
+            .sum::<usize>();
         let out = PyDict::new(py);
         out.set_item(
             "lb",
-            numpy::PyArray1::from_vec(py, delta.lb).into_any().unbind(),
+            numpy::PyArray1::from_vec(py, bounds.iter().map(|b| b.lo).collect())
+                .into_any()
+                .unbind(),
         )?;
         out.set_item(
             "ub",
-            numpy::PyArray1::from_vec(py, delta.ub).into_any().unbind(),
+            numpy::PyArray1::from_vec(py, bounds.iter().map(|b| b.hi).collect())
+                .into_any()
+                .unbind(),
         )?;
-        out.set_item("bounds_tightened", delta.bounds_tightened)?;
-        out.set_item("infeasible", delta.infeasible)?;
-        // #907: surfaced, not absorbed — a rising count is a numerical smell,
-        // and each of these events could previously have fathomed a live node.
-        out.set_item("subtol_repaired", delta.subtol_repaired)?;
-        out.set_item("ran", delta.ran)?;
-        // #1568: "expanded" / "partial: <first refusal>" / "declined: <why>" /
-        // None (scalar layout or expansion off), so a row left in proxy form or
-        // a decline back to the proxy view is counted, not silent.
-        let array_rows: Option<String> = match &delta.array_rows {
-            None => None,
-            Some(ArrayRowsOutcome::Expanded) => Some("expanded".to_string()),
-            Some(ArrayRowsOutcome::Partial(why)) => Some(format!("partial: {why}")),
-            Some(ArrayRowsOutcome::Declined(why)) => Some(format!("declined: {why}")),
-        };
-        out.set_item("array_rows", array_rows)?;
-        out.set_item("array_rows_added", delta.array_rows_added)?;
-        out.set_item("array_rows_on_hull", delta.array_rows_on_hull)?;
-        Ok(out.into_any().unbind())
+        out.set_item("bounds_tightened", changes)?;
+        out.set_item(
+            "infeasible",
+            input_domain_empty || !contradictions.is_empty(),
+        )?;
+        out.set_item("source_row_contradictions", contradictions)?;
+        out.set_item("exact_refusals", refusals)?;
+        out.set_item("domain_kind", "private_source_descendant")?;
+        out.set_item("domain_scope", "caller_supplied_private_box")?;
+        out.set_item("input_domain_empty", input_domain_empty)?;
+        out.set_item("domain_contradiction", input_domain_empty)?;
+        out.set_item(
+            "domain_empty",
+            input_domain_empty || bounds.iter().any(|b| b.lo > b.hi),
+        )?;
+        out.set_item("domain_lb", node_lb.clone())?;
+        out.set_item("domain_ub", node_ub.clone())?;
+        out.set_item("subtol_repaired", 0)?;
+        out.set_item("ran", ran)?;
+        out.set_item("array_rows", py.None())?;
+        out.set_item("array_rows_added", 0)?;
+        out.set_item("array_rows_on_hull", 0)?;
+        self.export_value(py, out)
     }
 
     /// Run the presolve orchestrator (item A1 of issue #53) to a fixed
@@ -1140,14 +1930,10 @@ impl PyModelRepr {
     /// `"fbbt"`, `"fbbt_fixed_point"`, `"probing"`, `"scaling"`,
     /// `"cliques"`, `"reduced_cost_fixing"`.
     ///
-    /// `reduced_cost_info`, when given, is a dict with keys
-    /// `lp_value: float`, `cutoff: float`, `reduced_costs: list[float]`
-    /// (one per variable block) and `reduced_cost_errors: list[float]`
-    /// (same length; an absolute error bound on each reduced cost —
-    /// `gamma(nnz_j + 2) * S_j` where `S_j = |c_j| + sum_i |a_ij y_i|`, #1409).
-    /// All four keys are required; a missing one raises. Required for the
-    /// `"reduced_cost_fixing"` pass to do anything; otherwise that pass
-    /// is a no-op.
+    /// `passes` must be a plain list or tuple of bounded pass names; native
+    /// copies/objects are reserved before conversion, even for zero iterations.
+    /// Reduced-cost inference is suspended. Providing its optional data refuses
+    /// before reading or copying any unused numerical vectors.
     /// Default order matches the historical
     /// `_relax/presolve_pipeline.py:run_root_presolve` behaviour:
     /// `["eliminate", "simplify", "fbbt", "probing"]`. Polynomial
@@ -1176,100 +1962,102 @@ impl PyModelRepr {
     fn presolve(
         &self,
         py: Python<'_>,
-        passes: Option<Vec<String>>,
+        passes: Option<&Bound<'_, PyAny>>,
         max_iterations: u32,
         time_limit_ms: u64,
         work_unit_budget: u64,
         fbbt_max_iter: usize,
         fbbt_tol: f64,
         reduced_cost_info: Option<Bound<'_, PyDict>>,
-    ) -> PyResult<(PyModelRepr, PyObject)> {
+    ) -> PyResult<PyObject> {
+        let deadline = exact_deadline_ms(Some(time_limit_ms))?;
+        drop(self.exact_guard_until(deadline)?);
+        if self.is_canonical {
+            self.exact_guard()?.refuse(Refusal::Source);
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "exact-affine:SourceRefusal:presolve requires original source representation",
+            ));
+        }
         use discopt_core::presolve::{
-            run_orchestrator, AggregatePass, CliquePass, CoefficientStrengtheningPass,
-            EliminatePass, FactorableElimPass, FbbtFixedPointPass, FbbtPass, ImpliedBoundsPass,
+            AggregatePass, CliquePass, CoefficientStrengtheningPass, EliminatePass,
+            FactorableElimPass, FbbtFixedPointPass, FbbtPass, ImpliedBoundsPass,
             OrchestratorOptions, PolynomialReformPass, PresolvePass, ProbingPass,
-            ReducedCostFixingPass, ReducedCostInfo, ReductionConstraintsPass, RedundancyPass,
-            ScalingPass, SimplifyPass,
+            ReducedCostFixingPass, ReductionConstraintsPass, RedundancyPass, ScalingPass,
+            SimplifyPass,
         };
 
-        // Parse the optional reduced-cost-fixing info dict once, up
-        // front, so that every "reduced_cost_fixing" pass instance
-        // shares the same input.
-        let rc_info: Option<ReducedCostInfo> = match reduced_cost_info {
-            Some(d) => {
-                let lp_value: f64 = d
-                    .get_item("lp_value")?
-                    .ok_or_else(|| {
-                        pyo3::exceptions::PyKeyError::new_err(
-                            "reduced_cost_info missing 'lp_value'",
-                        )
-                    })?
-                    .extract()?;
-                let cutoff: f64 = d
-                    .get_item("cutoff")?
-                    .ok_or_else(|| {
-                        pyo3::exceptions::PyKeyError::new_err("reduced_cost_info missing 'cutoff'")
-                    })?
-                    .extract()?;
-                let reduced_costs: Vec<f64> = d
-                    .get_item("reduced_costs")?
-                    .ok_or_else(|| {
-                        pyo3::exceptions::PyKeyError::new_err(
-                            "reduced_cost_info missing 'reduced_costs'",
-                        )
-                    })?
-                    .extract()?;
-                // #1409: the error bound is a required input, not an optional extra.
-                // `c̄_j = c_j − A_jᵀy` is a cancelling difference, so dividing the gap
-                // by an over-stated `|c̄_j|` can write a bound that excludes an
-                // improving point. Only the producer of `c̄_j` can bound it, so refuse
-                // at the boundary with the formula rather than assume exactness.
-                let reduced_cost_errors: Vec<f64> = d
-                    .get_item("reduced_cost_errors")?
-                    .ok_or_else(|| {
-                        pyo3::exceptions::PyKeyError::new_err(
-                            "reduced_cost_info missing 'reduced_cost_errors': an absolute \
-                             error bound per reduced cost is required (#1409). The reduced \
-                             cost c_j - A_j^T y is a cancelling difference whose round-off \
-                             is governed by S_j = |c_j| + sum_i |a_ij y_i|, not by |c_j-bar|; \
-                             supply gamma(nnz_j + 2) * S_j with gamma(k) = k*eps/(1 - k*eps) \
-                             and eps = 2**-52. Pass zeros only for exact literal reduced \
-                             costs.",
-                        )
-                    })?
-                    .extract()?;
-                if reduced_cost_errors.len() != reduced_costs.len() {
-                    return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                        "reduced_cost_info: 'reduced_cost_errors' has length {} but \
-                         'reduced_costs' has length {}; one error bound per reduced cost \
-                         is required (#1409)",
-                        reduced_cost_errors.len(),
-                        reduced_costs.len()
-                    )));
-                }
-                Some(ReducedCostInfo {
-                    lp_value,
-                    cutoff,
-                    reduced_costs,
-                    reduced_cost_errors,
-                })
+        // This consequence is suspended; never copy arbitrary unused vectors.
+        if reduced_cost_info.is_some() {
+            self.refuse_exact(Refusal::Source);
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "exact-affine:SourceRefusal:reduced-cost inference is suspended",
+            ));
+        }
+        let count = if let Some(raw) = passes {
+            if !raw.is_exact_instance_of::<pyo3::types::PyList>()
+                && !raw.is_exact_instance_of::<pyo3::types::PyTuple>()
+            {
+                self.refuse_exact(Refusal::Source);
+                return Err(exact_error(Refusal::Source));
             }
-            None => None,
+            raw.len()?
+        } else {
+            6
         };
-
-        let pass_names: Vec<String> = passes.unwrap_or_else(|| {
-            vec![
-                "eliminate".to_string(),
-                "factorable_elim".to_string(),
-                "simplify".to_string(),
-                "coefficient_strengthening".to_string(),
-                "fbbt".to_string(),
-                "probing".to_string(),
-            ]
-        });
+        let mut context = self.exact_guard()?;
+        let Some(payload) = count.checked_mul(512).and_then(|n| n.checked_add(512)) else {
+            context.refuse(Refusal::Budget);
+            return Err(exact_error(Refusal::Budget));
+        };
+        // Covers owned names, their bounded UTF8 conversion, trait objects and
+        // the two vectors. Caller-owned Python containers are not copied first.
+        context
+            .charge_capture(count * 2 + 1, 0, payload)
+            .map_err(exact_error)?;
+        let mut pass_names = Vec::with_capacity(count);
+        if let Some(raw) = passes {
+            for index in 0..count {
+                context.poll().map_err(exact_error)?;
+                let value = if let Ok(list) = raw.downcast::<pyo3::types::PyList>() {
+                    list.get_item(index)?
+                } else {
+                    raw.downcast::<pyo3::types::PyTuple>()?.get_item(index)?
+                };
+                if !value.is_exact_instance_of::<PyString>() {
+                    context.refuse(Refusal::Source);
+                    return Err(exact_error(Refusal::Source));
+                }
+                if value.len()? > 64 {
+                    context.refuse(Refusal::Budget);
+                    return Err(exact_error(Refusal::Budget));
+                }
+                let name = value.downcast::<PyString>()?.to_str()?;
+                if name.len() > 64 {
+                    context.refuse(Refusal::Budget);
+                    return Err(exact_error(Refusal::Budget));
+                }
+                pass_names.push(name.to_owned());
+            }
+        } else {
+            pass_names.extend(
+                [
+                    "eliminate",
+                    "factorable_elim",
+                    "simplify",
+                    "coefficient_strengthening",
+                    "fbbt",
+                    "probing",
+                ]
+                .into_iter()
+                .map(str::to_owned),
+            );
+        }
+        context.poll().map_err(exact_error)?;
+        drop(context);
 
         let mut pass_objs: Vec<Box<dyn PresolvePass>> = Vec::with_capacity(pass_names.len());
         for name in &pass_names {
+            self.exact_guard()?.poll().map_err(exact_error)?;
             let p: Box<dyn PresolvePass> = match name.as_str() {
                 "eliminate" => Box::new(EliminatePass::default()),
                 "aggregate" => Box::new(AggregatePass),
@@ -1288,9 +2076,7 @@ impl PyModelRepr {
                 }),
                 "scaling" => Box::new(ScalingPass),
                 "cliques" => Box::new(CliquePass),
-                "reduced_cost_fixing" => Box::new(ReducedCostFixingPass {
-                    info: rc_info.clone(),
-                }),
+                "reduced_cost_fixing" => Box::new(ReducedCostFixingPass::default()),
                 "reduction_constraints" => Box::new(ReductionConstraintsPass),
                 "coefficient_strengthening" => Box::new(CoefficientStrengtheningPass),
                 "factorable_elim" => Box::new(FactorableElimPass),
@@ -1311,11 +2097,56 @@ impl PyModelRepr {
             work_unit_budget,
             pass_order: pass_objs,
         };
-        let result = run_orchestrator(self.inner.clone(), opts);
+        self.exact_guard()?
+            .charge_capture(
+                self.inner.variables.len() * 2,
+                0,
+                self.inner.variables.len() * 16,
+            )
+            .map_err(exact_error)?;
+        let result = discopt_core::presolve::orchestrator::run_with_exact(
+            self.clone_model(&self.inner)?,
+            opts,
+            self.exact_owner()?.clone(),
+        );
 
-        // Build stats dict.
+        // Build stats dict. Exact identities are source-wide; this presolve
+        // consequence is scoped to precisely the wrapper's supplied domain.
+        self.exact_guard()?
+            .charge_capture(result.bounds.len() * 2, 0, result.bounds.len() * 16)
+            .map_err(exact_error)?;
         let stats = PyDict::new(py);
+        let scope = match &result.domain_scope {
+            discopt_core::presolve::pass::DomainScope::Original => "original_source_box",
+            discopt_core::presolve::pass::DomainScope::Restricted { .. } => {
+                "private_source_descendant"
+            }
+            discopt_core::presolve::pass::DomainScope::Refused => "refused",
+        };
+        stats.set_item("domain_scope", scope)?;
+        stats.set_item("domain_contradiction", result.domain_contradiction)?;
+        stats.set_item(
+            "input_domain_lb",
+            self.inner
+                .variables
+                .iter()
+                .map(|v| v.lb[0])
+                .collect::<Vec<_>>(),
+        )?;
+        stats.set_item(
+            "input_domain_ub",
+            self.inner
+                .variables
+                .iter()
+                .map(|v| v.ub[0])
+                .collect::<Vec<_>>(),
+        )?;
         stats.set_item("terminated_by", format!("{:?}", result.terminated_by))?;
+        stats.set_item("source_row_contradiction", result.source_row_contradiction)?;
+        stats.set_item(
+            "source_refusal",
+            result.source_refusal.map(|e| format!("{e:?}")),
+        )?;
         stats.set_item(
             "subtol_crossings_repaired",
             result.subtol_crossings_repaired,
@@ -1330,8 +2161,70 @@ impl PyModelRepr {
 
         let deltas_list = pyo3::types::PyList::empty(py);
         for d in &result.deltas {
+            {
+                let mut context = self.exact_guard()?;
+                context.charge_capture(1, 0, 512).map_err(exact_error)?;
+                for (count, size) in [
+                    (
+                        d.source_row_contradictions.len(),
+                        std::mem::size_of::<usize>(),
+                    ),
+                    (d.exact_refusals.len(), 128),
+                    (d.constraints_removed.len(), std::mem::size_of::<usize>()),
+                    (d.constraints_rewritten.len(), std::mem::size_of::<usize>()),
+                    (d.vars_fixed.len(), std::mem::size_of::<(usize, f64)>()),
+                    (
+                        d.structure.cliques.len(),
+                        std::mem::size_of::<(usize, usize)>(),
+                    ),
+                    (
+                        d.structure.convex_constraints.len(),
+                        std::mem::size_of::<usize>(),
+                    ),
+                    (
+                        d.structure.redundant_constraints.len(),
+                        std::mem::size_of::<usize>(),
+                    ),
+                ] {
+                    let Some(bytes) = count.checked_mul(size) else {
+                        context.refuse(Refusal::Budget);
+                        return Err(exact_error(Refusal::Budget));
+                    };
+                    context
+                        .charge_capture(count, 0, bytes)
+                        .map_err(exact_error)?;
+                }
+                for a in &d.vars_aggregated {
+                    context
+                        .charge_capture(
+                            a.sources.len() + a.coeffs.len() + 1,
+                            0,
+                            (a.sources.len() + a.coeffs.len()) * 8 + 128,
+                        )
+                        .map_err(exact_error)?;
+                }
+                for scales in [&d.row_scales, &d.col_scales].into_iter().flatten() {
+                    context
+                        .charge_capture(scales.len(), 0, scales.len() * 8)
+                        .map_err(exact_error)?;
+                }
+            }
             let dd = PyDict::new(py);
             dd.set_item("pass_name", d.pass_name)?;
+            dd.set_item(
+                "source_row_contradictions",
+                d.source_row_contradictions.clone(),
+            )?;
+            dd.set_item(
+                "exact_refusals",
+                d.exact_refusals
+                    .iter()
+                    .map(|(i, e)| (*i, format!("{e:?}")))
+                    .collect::<Vec<_>>(),
+            )?;
+            dd.set_item("source_refusal", d.source_refusal.map(|e| format!("{e:?}")))?;
+            dd.set_item("domain_contradiction", d.domain_contradiction)?;
+            dd.set_item("suspended", d.suspended)?;
             dd.set_item("pass_iter", d.pass_iter)?;
             dd.set_item("bounds_tightened", d.bounds_tightened)?;
             dd.set_item("aux_vars_introduced", d.aux_vars_introduced)?;
@@ -1383,81 +2276,45 @@ impl PyModelRepr {
         }
         stats.set_item("deltas", deltas_list)?;
 
-        Ok((
-            PyModelRepr {
-                n_builder_constraints: 0,
-                inner: result.model,
-                complementarities: Vec::new(),
-                initial_point: Vec::new(),
-                suffixes: Vec::new(),
-                array_row_cache: Default::default(),
-            },
-            stats.into(),
-        ))
+        self.export_value(py, (self.shared_view(py, result.model)?, stats))
     }
 
-    /// Run the batch substitution-graph aggregator (issue #844, P2(a′)).
-    ///
-    /// Returns `(reduced_repr, chain)`. `chain` is a [`PySubstitutionChain`]
-    /// that owns every intermediate model and knows how to lift a reduced
-    /// point back to the original variable space via `chain.postsolve(x)`.
-    ///
-    /// Refuses (returns the model unchanged, `chain.n_sweeps == 0`, with
-    /// `chain.refused` set) when the model carries complementarity relations:
-    /// those reference variable indices outside `ModelRepr`, which this pass
-    /// renumbers.
+    /// Substitution is suspended. Return an unchanged private-domain view and
+    /// an identity postsolve chain with an explicit refusal reason.
     #[pyo3(signature = (max_sweeps=4))]
-    fn substitute(&self, max_sweeps: usize) -> PyResult<(PyModelRepr, PySubstitutionChain)> {
-        use discopt_core::presolve::substitute_to_fixpoint;
-
-        if !self.complementarities.is_empty() {
-            return Ok((
-                PyModelRepr {
-                    // Refusal path: the model is returned unchanged, columns and
-                    // all, so the starting point is still valid and is kept.
-                    // The builder-row boundary does not survive a repr rebuilt
-                    // here, so it stays 0 as everywhere off `model_to_repr`.
-                    n_builder_constraints: 0,
-                    inner: self.inner.clone(),
-                    complementarities: self.complementarities.clone(),
-                    initial_point: self.initial_point.clone(),
-                    suffixes: self.suffixes.clone(),
-                    array_row_cache: Default::default(),
-                },
-                PySubstitutionChain {
-                    models: vec![self.inner.clone()],
-                    chain: Vec::new(),
-                    refused: Some("model carries complementarity relations".to_string()),
-                },
-            ));
-        }
-
-        let (models, chain) = substitute_to_fixpoint(&self.inner, max_sweeps);
-        let reduced = models.last().expect("seeded with the input model").clone();
-        Ok((
-            PyModelRepr {
-                n_builder_constraints: 0,
-                inner: reduced,
-                complementarities: Vec::new(),
-                initial_point: Vec::new(),
-                suffixes: Vec::new(),
-                array_row_cache: Default::default(),
-            },
-            PySubstitutionChain {
-                models,
-                chain,
-                refused: None,
-            },
-        ))
+    fn substitute(&self, max_sweeps: usize) -> PyResult<PyObject> {
+        let _ = max_sweeps;
+        self.exact_guard()?
+            .charge_capture(1, 0, std::mem::size_of::<PySubstitutionChain>() + 64)
+            .map_err(exact_error)?;
+        Python::with_gil(|py| {
+            self.export_value(
+                py,
+                (
+                    self.shared_view(py, self.clone_model(&self.inner)?)?,
+                    PySubstitutionChain {
+                        exact: self.exact_owner()?.clone(),
+                        chain: Vec::new(),
+                        refused: Some("exact-affine:suspended:substitution".to_string()),
+                    },
+                ),
+            )
+        })
     }
 
-    /// Evaluate the objective and the maximum constraint/bound violation of a
-    /// flat scalar point against **this** model. Used to feasibility-verify a
-    /// postsolved incumbent against the pristine model.
-    ///
+    /// Numerical objective and maximum violations on the detached canonical
+    /// view, using bounded finite proof-point input. These floating residuals
+    /// are approximate; exact_row supplies the separate original-row verdict.
     /// Returns `(objective, max_constraint_violation, max_bound_violation)`.
-    fn evaluate_point(&self, x: Vec<f64>) -> PyResult<(f64, f64, f64)> {
+    fn evaluate_point(&self, x: &Bound<'_, PyAny>) -> PyResult<PyObject> {
         use discopt_core::expr::ConstraintSense;
+        let width = {
+            let context = self.exact_guard()?;
+            context.poll().map_err(exact_error)?;
+            context.source().n_vars
+        };
+        let py = x.py();
+        let x = self.read_proof_vector(x, width, true)?;
         if x.len() != self.inner.n_vars {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
                 "point has {} entries, model has {} scalar vars",
@@ -1465,17 +2322,18 @@ impl PyModelRepr {
                 self.inner.n_vars
             )));
         }
-        let obj = self.inner.evaluate_objective(&x);
+        let model = self.numerical_model()?;
+        let obj = model.evaluate_objective(&x);
         let mut max_con = 0.0f64;
-        for c in &self.inner.constraints {
-            let v = self.inner.evaluate_expr(c.body, &x);
+        for c in &model.constraints {
+            let v = model.evaluate_expr(c.body, &x);
             let viol = match c.sense {
                 ConstraintSense::Eq => (v - c.rhs).abs(),
                 ConstraintSense::Le => (v - c.rhs).max(0.0),
                 ConstraintSense::Ge => (c.rhs - v).max(0.0),
             };
             if viol.is_nan() {
-                return Ok((obj, f64::NAN, f64::NAN));
+                return self.export_value(py, (obj, f64::NAN, f64::NAN));
             }
             max_con = max_con.max(viol);
         }
@@ -1488,18 +2346,18 @@ impl PyModelRepr {
                 max_bnd = max_bnd.max((lo - xi).max(0.0)).max((xi - hi).max(0.0));
             }
         }
-        Ok((obj, max_con, max_bnd))
+        self.export_value(py, (obj, max_con, max_bnd))
     }
 }
 
 /// Postsolve payload for [`PyModelRepr::substitute`].
 ///
-/// Owns every intermediate model produced by the substitution sweeps so that a
-/// reduced-space point can be lifted back to the original variable space
-/// without the caller having to keep them alive or re-derive the mapping.
+/// Retains the same source/work owner for the suspended identity transform.
+/// Nonempty unqualified reconstruction chains refuse rather than invoking a raw
+/// legacy postsolve helper.
 #[pyclass(name = "SubstitutionChain")]
 pub struct PySubstitutionChain {
-    models: Vec<ModelRepr>,
+    exact: SharedContext,
     chain: Vec<discopt_core::presolve::SubstitutionStats>,
     refused: Option<String>,
 }
@@ -1514,8 +2372,15 @@ impl PySubstitutionChain {
 
     /// Why the pass declined to run at all, if it did.
     #[getter]
-    fn refused(&self) -> Option<String> {
-        self.refused.clone()
+    fn refused(&self) -> PyResult<Option<String>> {
+        let mut context = self
+            .exact
+            .lock()
+            .map_err(|_| exact_error(Refusal::Source))?;
+        context
+            .charge_capture(1, 0, self.refused.as_ref().map_or(0, String::len))
+            .map_err(exact_error)?;
+        Ok(self.refused.clone())
     }
 
     /// Total variable blocks eliminated across all sweeps.
@@ -1526,6 +2391,19 @@ impl PySubstitutionChain {
 
     /// Per-sweep counter dicts, oldest first.
     fn sweep_stats(&self, py: Python<'_>) -> PyResult<PyObject> {
+        let _gc = CaptureGcGuard::new(py);
+        let mut context = self
+            .exact
+            .lock()
+            .map_err(|_| exact_error(Refusal::Source))?;
+        context
+            .charge_capture(self.chain.len() + 1, 0, 256)
+            .map_err(exact_error)?;
+        for st in &self.chain {
+            context
+                .charge_capture(1, 0, st.aborted.as_ref().map_or(0, String::len) + 256)
+                .map_err(exact_error)?;
+        }
         let out = pyo3::types::PyList::empty(py);
         for st in &self.chain {
             let d = PyDict::new(py);
@@ -1540,18 +2418,36 @@ impl PySubstitutionChain {
             d.set_item("aborted", st.aborted.clone())?;
             out.append(d)?;
         }
+        context.poll().map_err(exact_error)?;
         Ok(out.into_any().unbind())
     }
 
     /// Definition records for sweep `i`, as
     /// `{"eliminated_block", "kind", ...}` dicts.
     fn records(&self, py: Python<'_>, sweep: usize) -> PyResult<PyObject> {
+        let _gc = CaptureGcGuard::new(py);
+        let mut context = self
+            .exact
+            .lock()
+            .map_err(|_| exact_error(Refusal::Source))?;
+        context.poll().map_err(exact_error)?;
         let st = self
             .chain
             .get(sweep)
             .ok_or_else(|| pyo3::exceptions::PyIndexError::new_err(format!("no sweep {sweep}")))?;
+        context
+            .charge_capture(
+                st.records.len(),
+                0,
+                st.records
+                    .len()
+                    .checked_mul(256)
+                    .ok_or_else(|| exact_error(Refusal::Budget))?,
+            )
+            .map_err(exact_error)?;
         let out = pyo3::types::PyList::empty(py);
         for r in &st.records {
+            context.poll().map_err(exact_error)?;
             let rd = PyDict::new(py);
             rd.set_item("eliminated_block", r.eliminated_block)?;
             match r.def {
@@ -1572,16 +2468,33 @@ impl PySubstitutionChain {
             }
             out.append(rd)?;
         }
+        context.poll().map_err(exact_error)?;
         Ok(out.into_any().unbind())
     }
 
-    /// Lift a reduced-space flat point back to the original variable space.
-    ///
-    /// Raises `ValueError` when the point cannot be inverted — a solution that
-    /// cannot be recovered must be discarded, never reported.
-    fn postsolve(&self, x: Vec<f64>) -> PyResult<Vec<f64>> {
-        discopt_core::presolve::postsolve_chain(&self.models, &self.chain, &x)
-            .map_err(pyo3::exceptions::PyValueError::new_err)
+    /// Return a source-width identity point through the shared bounded input
+    /// protocol. Unqualified nonidentity reconstruction explicitly refuses.
+    fn postsolve(&self, x: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+        let _array_type = x.py().get_type::<numpy::PyUntypedArray>();
+        let mut context = self
+            .exact
+            .lock()
+            .map_err(|_| exact_error(Refusal::Source))?;
+        context.poll().map_err(exact_error)?;
+        if !self.chain.is_empty() {
+            context.refuse(Refusal::Source);
+            return Err(exact_error(Refusal::Source));
+        }
+        let width = context.source().n_vars;
+        let values = copy_proof_vector(&mut context, x, width, true)?;
+        drop(context);
+        let output = values.into_py_any(x.py())?;
+        self.exact
+            .lock()
+            .map_err(|_| exact_error(Refusal::Source))?
+            .poll()
+            .map_err(exact_error)?;
+        Ok(output)
     }
 }
 
@@ -1589,352 +2502,1014 @@ impl PySubstitutionChain {
 // model_to_repr: Convert Python Model -> Rust ModelRepr
 // ─────────────────────────────────────────────────────────────
 
-/// Convert a Python Model object to a Rust ModelRepr.
-///
-/// When `builder` is provided, starts from the builder's pre-populated arena
-/// (fast-API constraints) and merges in any expression-based constraints.
+/// Capture supported scalar source or reuse the same operation's detached image.
+/// Builder/array/logic/parameter layouts explicitly refuse; they cannot bypass
+/// the exact owner through a standalone representation conversion.
 #[pyfunction]
-#[pyo3(signature = (model, builder=None))]
+#[pyo3(signature = (model, builder=None, time_limit=None))]
 pub fn model_to_repr(
     py: Python<'_>,
     model: &Bound<'_, PyAny>,
     builder: Option<&mut PyModelBuilder>,
-) -> PyResult<PyModelRepr> {
-    // Determine whether we're in hybrid mode (builder provided) or pure-expression mode.
-    // Clone (not take) from builder so it can be reused across multiple calls.
-    let (
-        mut arena,
-        mut variables,
-        mut constraints,
-        builder_objective,
-        builder_sense,
-        n_vars_init,
-        builder_var_expr_ids,
-    ) = if let Some(b) = builder {
-        let a = b.inner.arena.clone();
-        let v = b.inner.variables.clone();
-        let c = b.inner.constraints.clone();
-        // Remember where the builder's rows end: they lead `constraints`, and the
-        // expression rows are appended after. `write_nl` reorders on this
-        // boundary so its output matches the Python writers'.
-        let obj = b.inner.objective;
-        let sense = b.inner.objective_sense;
-        let nv = b.inner.n_vars;
-        let ve = b.inner.var_expr_ids.clone();
-        (a, v, c, obj, Some(sense), nv, ve)
-    } else {
-        (
-            ExprArena::new(),
-            Vec::new(),
-            Vec::new(),
-            None,
-            None,
-            0usize,
-            Vec::new(),
-        )
-    };
-
-    // Where the builder's rows end. They lead `constraints`; the expression rows
-    // are appended below. `write_nl` reorders on this boundary so the Rust
-    // writer's row order matches every Python writer's (expression rows first,
-    // builder rows after) -- row order is how a solver's `.sol` duals map back.
-    let n_builder_constraints = constraints.len();
-
-    // Build variable info from model._variables for the expression path.
-    let py_vars = model.getattr("_variables")?;
-    let py_vars_list: Vec<Bound<'_, PyAny>> = py_vars.extract()?;
-
-    // Map from Python Variable object id -> ExprId.
-    let mut var_expr_ids: std::collections::HashMap<isize, ExprId> =
-        std::collections::HashMap::new();
-
-    if !builder_var_expr_ids.is_empty() {
-        // Builder mode: variables already registered in arena. Map Python objects
-        // to the builder's ExprIds using _builder_idx.
-        for py_var in &py_vars_list {
-            let py_id = py_var.as_ptr() as isize;
-            // Try to get _builder_idx — if the variable was registered via the builder
-            if let Ok(idx) = py_var.getattr("_builder_idx") {
-                if let Ok(bidx) = idx.extract::<usize>() {
-                    if bidx < builder_var_expr_ids.len() {
-                        var_expr_ids.insert(py_id, builder_var_expr_ids[bidx]);
-                    }
-                    // Refresh the variable box from the LIVE Python bounds
-                    // (correctness issue C-41). The builder records lb/ub once, at
-                    // registration — `Model._register_variable`, and for every
-                    // pre-existing variable when the builder is lazily created in
-                    // `Model._get_builder`. Cloning `b.inner.variables` above
-                    // therefore carries a box that is stale the moment any caller
-                    // mutates `var.lb` / `var.ub`, which is not misuse: `lb = ub` is
-                    // the only fixing route and in-tree code relies on it
-                    // (`estimate.py` fixing design variables, and the presolve /
-                    // node-reduce / root-reduce passes restoring boxes). Root
-                    // presolve then ran FBBT on the stale box and could return a
-                    // *certified* `infeasible` for a model whose true answer is
-                    // `optimal`.
-                    //
-                    // The pure-expression arm below has always read the live bounds;
-                    // this makes the two arms agree. It also removes an accidental
-                    // dependence on `_materialize_builder_linear_rows`, which masked
-                    // the defect for any model carrying a linear block by rebuilding
-                    // the builder (and so re-reading bounds) as a side effect.
-                    //
-                    // A length mismatch means the Python variable's shape no longer
-                    // matches its registration, which is a real inconsistency rather
-                    // than something to paper over, so it is refused loudly.
-                    if bidx < variables.len() {
-                        let expected = variables[bidx].size;
-                        let lb_obj = py_var.getattr("lb")?;
-                        let lb = extract_flat_f64(&lb_obj)?;
-                        let ub_obj = py_var.getattr("ub")?;
-                        let ub = extract_flat_f64(&ub_obj)?;
-                        if lb.len() != expected || ub.len() != expected {
-                            let name = &variables[bidx].name;
-                            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-                                "Variable '{name}' was registered with size \
-                                     {expected} but its bounds now have lengths \
-                                     ({}, {}); a variable's shape must not change \
-                                     after it is added to the model.",
-                                lb.len(),
-                                ub.len()
-                            )));
-                        }
-                        variables[bidx].lb = lb;
-                        variables[bidx].ub = ub;
-                    }
-                }
-            }
+    time_limit: Option<f64>,
+) -> PyResult<PyObject> {
+    let deadline = exact_deadline(time_limit);
+    // Resolve only operation ownership before source capture starts. This call
+    // reads a ContextVar and identity, never the mutable expression graph. A
+    // repeated direct conversion/fallback must retain the same remaining work.
+    let active = py
+        .import("discopt._source_capture")?
+        .getattr("_active_operation")?
+        .call0()?;
+    if builder.is_some() || deadline.is_err() {
+        if !active.is_none() {
+            active.call_method1("latch_failure", ("conversion layout or deadline refused",))?;
         }
-    } else {
-        // Pure-expression mode: build VarInfo and arena nodes from scratch.
-        let mut offset = 0usize;
-        for py_var in &py_vars_list {
-            let name: String = py_var.getattr("name")?.extract()?;
-            let shape_tuple: Vec<usize> = py_var.getattr("shape")?.extract()?;
-            let size: usize = py_var.getattr("size")?.extract()?;
-
-            let var_type_obj = py_var.getattr("var_type")?;
-            let var_type_str: String = var_type_obj.getattr("value")?.extract()?;
-            let var_type = match var_type_str.as_str() {
-                "continuous" => VarType::Continuous,
-                "binary" => VarType::Binary,
-                "integer" => VarType::Integer,
-                _ => {
-                    return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-                        "Unknown VarType: {var_type_str}"
-                    )));
-                }
-            };
-
-            let lb_obj = py_var.getattr("lb")?;
-            let lb = extract_flat_f64(&lb_obj)?;
-            let ub_obj = py_var.getattr("ub")?;
-            let ub = extract_flat_f64(&ub_obj)?;
-
-            let vi_idx = variables.len();
-            variables.push(VarInfo {
-                name: name.clone(),
-                var_type,
-                offset,
-                size,
-                shape: shape_tuple.clone(),
-                lb,
-                ub,
-            });
-
-            let expr_id = arena.add(ExprNode::Variable {
-                name,
-                index: vi_idx,
-                size,
-                shape: shape_tuple,
-            });
-            let py_id = py_var.as_ptr() as isize;
-            var_expr_ids.insert(py_id, expr_id);
-
-            offset += size;
-        }
+        return Err(deadline
+            .err()
+            .unwrap_or_else(|| exact_error(Refusal::Source)));
     }
-
-    let n_vars = if n_vars_init > 0 {
-        n_vars_init
-    } else {
-        variables.iter().map(|v| v.size).sum()
-    };
-
-    // Register parameters.
-    let py_params = model.getattr("_parameters")?;
-    let py_params_list: Vec<Bound<'_, PyAny>> = py_params.extract()?;
-    let mut param_expr_ids: std::collections::HashMap<isize, ExprId> =
-        std::collections::HashMap::new();
-    for py_param in &py_params_list {
-        let name: String = py_param.getattr("name")?.extract()?;
-        let value_obj = py_param.getattr("value")?;
-        let value = extract_flat_f64(&value_obj)?;
-        let shape: Vec<usize> = py_param.getattr("shape")?.extract()?;
-
-        let expr_id = arena.add(ExprNode::Parameter { name, value, shape });
-        let py_id = py_param.as_ptr() as isize;
-        param_expr_ids.insert(py_id, expr_id);
-    }
-
-    // Phase 4 CSE (hash-consing): intern nodes built by `convert_expr` for the
-    // objective and constraints so that structurally-identical subexpressions
-    // (repeated products, shared nonlinear terms, common constants) collapse to a
-    // single arena node instead of being duplicated per occurrence. Seeded from the
-    // variable/parameter/builder nodes already in the arena. Semantic-preserving by
-    // construction (see `ExprArena::intern`); disabled before the model leaves this
-    // function so downstream passes keep plain append semantics.
-    arena.enable_interning();
-    // Shared by the objective and every constraint: a subexpression reused across
-    // them is converted once.
-    let mut memo: ExprMemo<'_> = std::collections::HashMap::new();
-
-    // Determine objective: builder's objective takes priority, fall back to model._objective.
-    let py_objective = model.getattr("_objective")?;
-    let (objective, objective_sense) = if let Some(obj_id) = builder_objective {
-        // Builder has an objective. Check if model also has one (expression-based override).
-        if py_objective.is_none() {
-            // No Python objective — use builder's
-            (obj_id, builder_sense.unwrap_or(ObjectiveSense::Minimize))
-        } else {
-            // Python objective exists — check if it's a placeholder (from fast API)
-            let is_placeholder: bool = py_objective
-                .getattr("_is_placeholder")
-                .and_then(|v| v.extract())
-                .unwrap_or(false);
-            if is_placeholder {
-                (obj_id, builder_sense.unwrap_or(ObjectiveSense::Minimize))
-            } else {
-                // Expression-based objective overrides builder
-                let py_obj_expr = py_objective.getattr("expression")?;
-                let obj = convert_expr(
-                    py,
-                    &py_obj_expr,
-                    &mut arena,
-                    &var_expr_ids,
-                    &param_expr_ids,
-                    &mut memo,
-                )?;
-                let sense_obj = py_objective.getattr("sense")?;
-                let sense_str: String = sense_obj.getattr("value")?.extract()?;
-                let os = match sense_str.as_str() {
-                    "minimize" => ObjectiveSense::Minimize,
-                    "maximize" => ObjectiveSense::Maximize,
-                    _ => {
-                        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-                            "Unknown ObjectiveSense: {sense_str}"
-                        )));
-                    }
-                };
-                (obj, os)
-            }
+    let deadline = deadline?;
+    if !active.is_none() {
+        if !active.getattr("model")?.is(model) {
+            active.call_method1(
+                "latch_failure",
+                ("fallback source differs from active operation",),
+            )?;
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "exact-affine:SourceRefusal:fallback source differs from active operation",
+            ));
         }
-    } else {
-        // No builder objective — must come from Python model.
-        let py_obj_expr = py_objective.getattr("expression")?;
-        let obj = convert_expr(
-            py,
-            &py_obj_expr,
-            &mut arena,
-            &var_expr_ids,
-            &param_expr_ids,
-            &mut memo,
-        )?;
-        let sense_obj = py_objective.getattr("sense")?;
-        let sense_str: String = sense_obj.getattr("value")?.extract()?;
-        let os = match sense_str.as_str() {
-            "minimize" => ObjectiveSense::Minimize,
-            "maximize" => ObjectiveSense::Maximize,
-            _ => {
-                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-                    "Unknown ObjectiveSense: {sense_str}"
-                )));
-            }
+        let original = active.getattr("repr")?;
+        let original: PyRef<'_, PyModelRepr> = original.extract()?;
+        if original
+            .source_pins
+            .first()
+            .is_none_or(|p| !p.bind(py).is(model))
+        {
+            active.call_method1("latch_failure", ("operation source owner mismatch",))?;
+            return Err(exact_error(Refusal::Source));
+        }
+        let source = {
+            let mut context = original.exact_guard()?;
+            context.set_deadline(deadline);
+            context.poll().map_err(exact_error)?;
+            context.reserve_source_copy().map_err(exact_error)?;
+            context.source().clone()
         };
-        (obj, os)
-    };
-
-    // Convert expression-based constraints (only standard Constraint objects)
-    let py_constraints = model.getattr("_constraints")?;
-    let py_constraints_list: Vec<Bound<'_, PyAny>> = py_constraints.extract()?;
-    for py_con in &py_constraints_list {
-        let class_name = get_class_name(py_con)?;
-        if class_name != "Constraint" {
-            continue;
-        }
-        let body_expr = py_con.getattr("body")?;
-        let body = convert_expr(
-            py,
-            &body_expr,
-            &mut arena,
-            &var_expr_ids,
-            &param_expr_ids,
-            &mut memo,
-        )?;
-        let sense_str: String = py_con.getattr("sense")?.extract()?;
-        let sense = match sense_str.as_str() {
-            "<=" => ConstraintSense::Le,
-            "==" => ConstraintSense::Eq,
-            ">=" => ConstraintSense::Ge,
-            _ => {
-                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-                    "Unknown constraint sense: {sense_str}"
-                )));
-            }
-        };
-        let rhs: f64 = py_con.getattr("rhs")?.extract()?;
-        let name: Option<String> = py_con.getattr("name")?.extract()?;
-        constraints.push(ConstraintRepr {
-            body,
-            sense,
-            rhs,
-            name,
-        });
+        // Domain vectors are private to the returned view. A temporary narrowed
+        // repr cannot become the initial source box of a later conversion.
+        let view = original.shared_view(py, source)?;
+        return original.export_value(py, view);
     }
-    // Construction complete: drop the intern table so downstream mutating passes
-    // (presolve/reformulation) see plain, unshared append semantics.
-    arena.disable_interning();
-
-    let inner = ModelRepr {
-        arena,
-        objective,
-        objective_sense,
-        constraints,
-        variables,
-        n_vars,
-    };
-
-    Ok(PyModelRepr {
-        inner,
-        complementarities: Vec::new(),
-        n_builder_constraints,
-        // Built from a Python Model, not parsed from a `.nl` file: no `x` segment.
-        initial_point: Vec::new(),
-        suffixes: Vec::new(),
-        array_row_cache: Default::default(),
-    })
+    let captured = capture_scalar_model(py, model, deadline)?;
+    let owner = captured.exact_owner()?.clone();
+    let output = captured.into_py_any(py)?;
+    owner
+        .lock()
+        .map_err(|_| exact_error(Refusal::Source))?
+        .poll()
+        .map_err(exact_error)?;
+    Ok(output)
 }
 
 // ─────────────────────────────────────────────────────────────
 // Helpers
 // ─────────────────────────────────────────────────────────────
 
-/// Extract a numpy array (any dimension) into a flat Vec<f64>.
-fn extract_flat_f64(obj: &Bound<'_, PyAny>) -> PyResult<Vec<f64>> {
-    // Try extracting as a numpy array first, then fall back to list/scalar.
-    let arr: numpy::PyReadonlyArrayDyn<f64> = obj.extract()?;
-    let view = arr.as_array();
-    Ok(view.iter().copied().collect())
+/// Reserve every actual native model copy through the operation owner.
+fn reserve_model_copy(context: &mut Context, model: &ModelRepr) -> PyResult<()> {
+    context.reserve_model_copy(model).map_err(exact_error)
 }
 
-/// Get the Python class name of an object.
-fn get_class_name(obj: &Bound<'_, PyAny>) -> PyResult<String> {
-    obj.getattr("__class__")?.getattr("__name__")?.extract()
+fn metadata_charge(
+    owner: &mut Option<MutexGuard<'_, Context>>,
+    ops: usize,
+    payload: Option<usize>,
+) -> PyResult<()> {
+    if let Some(context) = owner.as_mut() {
+        let Some(payload) = payload else {
+            context.refuse(Refusal::Budget);
+            return Err(exact_error(Refusal::Budget));
+        };
+        context
+            .charge_capture(ops, 0, payload)
+            .map_err(exact_error)?;
+    }
+    Ok(())
+}
+fn poll_metadata(owner: &Option<MutexGuard<'_, Context>>) -> PyResult<()> {
+    if let Some(context) = owner.as_ref() {
+        context.poll().map_err(exact_error)?;
+    }
+    Ok(())
 }
 
-/// Converted nodes keyed by Python object identity. Each entry holds a reference to
-/// its object, so no address in the map can be freed and reused while it is alive.
-type ExprMemo<'py> = std::collections::HashMap<isize, (Bound<'py, PyAny>, ExprId)>;
+fn copy_proof_vector(
+    context: &mut Context,
+    raw: &Bound<'_, PyAny>,
+    width: usize,
+    finite: bool,
+) -> PyResult<Vec<f64>> {
+    context.poll().map_err(exact_error)?;
+    let result = (|| -> Result<Vec<f64>, Refusal> {
+        if proof_vector_width(raw)? != width {
+            return Err(Refusal::Source);
+        }
+        // Both conversion passes, the final owned f64 buffer, and fixed
+        // dtype/backing inspection are reserved before native allocation.
+        let payload = width
+            .checked_mul(std::mem::size_of::<f64>())
+            .and_then(|n| n.checked_add(256))
+            .ok_or(Refusal::Budget)?;
+        let ops = width
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(16))
+            .ok_or(Refusal::Budget)?;
+        context.charge_capture(ops, 0, payload)?;
+        let _gc = CaptureGcGuard::new(raw.py());
+        if raw.is_exact_instance_of::<PyList>() || raw.is_exact_instance_of::<PyTuple>() {
+            // Validate every scalar before allocating the native vector.
+            for i in 0..width {
+                context.poll()?;
+                let value = proof_sequence_item(raw, i)?;
+                proof_scalar(&value, finite)?;
+            }
+            let mut values = Vec::with_capacity(width);
+            for i in 0..width {
+                context.poll()?;
+                values.push(proof_scalar(&proof_sequence_item(raw, i)?, finite)?);
+            }
+            context.poll()?;
+            return Ok(values);
+        }
+        let array = immutable_proof_array(raw, width)?;
+        let borrow = array.try_readonly().map_err(|_| Refusal::Source)?;
+        let source = borrow.as_slice().map_err(|_| Refusal::Source)?;
+        for &value in source {
+            context.poll()?;
+            if value.is_nan() || finite && !value.is_finite() {
+                return Err(Refusal::Source);
+            }
+        }
+        let mut values = Vec::with_capacity(width);
+        for &value in source {
+            context.poll()?;
+            values.push(value);
+        }
+        context.poll()?;
+        Ok(values)
+    })();
+    match result {
+        Ok(values) => Ok(values),
+        Err(reason) => {
+            let reason = context.refuse(reason);
+            Err(exact_error(reason))
+        }
+    }
+}
+
+fn proof_vector_width(raw: &Bound<'_, PyAny>) -> Result<usize, Refusal> {
+    if raw.is_exact_instance_of::<PyList>() {
+        return Ok(raw.downcast::<PyList>().map_err(|_| Refusal::Source)?.len());
+    }
+    if raw.is_exact_instance_of::<PyTuple>() {
+        return Ok(raw
+            .downcast::<PyTuple>()
+            .map_err(|_| Refusal::Source)?
+            .len());
+    }
+    if !raw.is_exact_instance_of::<numpy::PyUntypedArray>() {
+        return Err(Refusal::Source);
+    }
+    let array = raw
+        .downcast::<numpy::PyUntypedArray>()
+        .map_err(|_| Refusal::Source)?;
+    if array.ndim() != 1 {
+        return Err(Refusal::Source);
+    }
+    Ok(array.shape()[0])
+}
+fn proof_sequence_item<'py>(
+    raw: &Bound<'py, PyAny>,
+    index: usize,
+) -> Result<Bound<'py, PyAny>, Refusal> {
+    if raw.is_exact_instance_of::<PyList>() {
+        raw.downcast::<PyList>()
+            .map_err(|_| Refusal::Source)?
+            .get_item(index)
+            .map_err(|_| Refusal::Source)
+    } else if raw.is_exact_instance_of::<PyTuple>() {
+        raw.downcast::<PyTuple>()
+            .map_err(|_| Refusal::Source)?
+            .get_item(index)
+            .map_err(|_| Refusal::Source)
+    } else {
+        Err(Refusal::Source)
+    }
+}
+fn proof_scalar(raw: &Bound<'_, PyAny>, finite: bool) -> Result<f64, Refusal> {
+    let value = if raw.is_exact_instance_of::<pyo3::types::PyFloat>() {
+        raw.extract::<f64>().map_err(|_| Refusal::Source)?
+    } else if raw.is_exact_instance_of::<pyo3::types::PyInt>() {
+        let integer = raw.extract::<i64>().map_err(|_| Refusal::Export)?;
+        let value = integer as f64;
+        if value as i128 != integer as i128 {
+            return Err(Refusal::Export);
+        }
+        value
+    } else {
+        return Err(Refusal::Source);
+    };
+    if value.is_nan() || finite && !value.is_finite() {
+        return Err(Refusal::Source);
+    }
+    Ok(value)
+}
+/// Establish the entire immutable native f64 span before any Rust data reference.
+fn immutable_proof_array<'py>(
+    raw: &Bound<'py, PyAny>,
+    width: usize,
+) -> Result<Bound<'py, numpy::PyArray1<f64>>, Refusal> {
+    if !raw.is_exact_instance_of::<numpy::PyUntypedArray>() {
+        return Err(Refusal::Source);
+    }
+    let untyped = raw
+        .downcast::<numpy::PyUntypedArray>()
+        .map_err(|_| Refusal::Source)?;
+    if untyped.ndim() != 1
+        || untyped.shape()[0] != width
+        || !untyped.is_c_contiguous()
+        || untyped.dtype().is_native_byteorder() != Some(true)
+    {
+        return Err(Refusal::Source);
+    }
+    let array = raw
+        .downcast::<numpy::PyArray1<f64>>()
+        .map_err(|_| Refusal::Source)?;
+    let mut base = raw.getattr("base").map_err(|_| Refusal::Source)?;
+    let mut backing = None;
+    for _ in 0..8 {
+        if base.is_exact_instance_of::<PyBytes>() {
+            backing = Some(base);
+            break;
+        }
+        if !base.is_exact_instance_of::<numpy::PyUntypedArray>() {
+            return Err(Refusal::Source);
+        }
+        base = base.getattr("base").map_err(|_| Refusal::Source)?;
+    }
+    let backing = backing.ok_or(Refusal::Source)?;
+    let bytes = backing
+        .downcast::<PyBytes>()
+        .map_err(|_| Refusal::Source)?
+        .as_bytes();
+    let start = bytes.as_ptr() as usize;
+    let address = array.data() as usize;
+    let length = width
+        .checked_mul(std::mem::size_of::<f64>())
+        .ok_or(Refusal::Budget)?;
+    let offset = address.checked_sub(start).ok_or(Refusal::Source)?;
+    if address % std::mem::align_of::<f64>() != 0
+        || offset.checked_add(length).ok_or(Refusal::Source)? > bytes.len()
+    {
+        return Err(Refusal::Source);
+    }
+    Ok(array.clone())
+}
+
+fn exact_error(reason: Refusal) -> PyErr {
+    pyo3::exceptions::PyRuntimeError::new_err(format!("exact-affine:{reason:?}"))
+}
+
+fn exact_deadline_ms(milliseconds: Option<u64>) -> PyResult<Option<std::time::Instant>> {
+    match milliseconds.filter(|&m| m > 0) {
+        None => Ok(None),
+        Some(m) => std::time::Instant::now()
+            .checked_add(std::time::Duration::from_millis(m))
+            .map(Some)
+            .ok_or_else(|| exact_error(Refusal::Budget)),
+    }
+}
+
+fn exact_deadline(seconds: Option<f64>) -> PyResult<Option<std::time::Instant>> {
+    match seconds {
+        None => Ok(None),
+        Some(s) if s.is_finite() && s >= 0.0 => {
+            let duration = std::time::Duration::try_from_secs_f64(s)
+                .map_err(|_| exact_error(Refusal::Budget))?;
+            std::time::Instant::now()
+                .checked_add(duration)
+                .map(Some)
+                .ok_or_else(|| exact_error(Refusal::Budget))
+        }
+        _ => Err(exact_error(Refusal::Source)),
+    }
+}
+
+/// Keep implicit cyclic-GC finalizers from running while instance dictionaries
+/// are materialized. The GIL stays held; the previous GC state is restored on
+/// every exit, including source/resource refusal.
+struct CaptureGcGuard<'py> {
+    was_enabled: bool,
+    _gil: Python<'py>,
+}
+impl<'py> CaptureGcGuard<'py> {
+    fn new(py: Python<'py>) -> Self {
+        // SAFETY: the caller holds the GIL; these C APIs only change GC state.
+        Self {
+            was_enabled: unsafe { pyo3::ffi::PyGC_Disable() != 0 },
+            _gil: py,
+        }
+    }
+}
+impl Drop for CaptureGcGuard<'_> {
+    fn drop(&mut self) {
+        if self.was_enabled {
+            // SAFETY: _gil pins this guard to the GIL-held capture lifetime.
+            unsafe {
+                pyo3::ffi::PyGC_Enable();
+            }
+        }
+    }
+}
+
+/// Raw dictionary access for one GIL-held capture. Validation is cached only
+/// during that capture; exact string keys prevent a colliding arbitrary key
+/// from dispatching Python __eq__ during a field lookup.
+struct SourceReader<'py, 'owner> {
+    dictionaries: std::collections::HashMap<usize, Bound<'py, PyDict>>,
+    charge: CaptureCharge,
+    owner: Option<&'owner mut Context>,
+    deadline: Option<std::time::Instant>,
+}
+impl<'py, 'owner> SourceReader<'py, 'owner> {
+    fn poll(&self) -> PyResult<()> {
+        if self
+            .deadline
+            .is_some_and(|d| std::time::Instant::now() >= d)
+        {
+            return Err(exact_error(Refusal::Budget));
+        }
+        if let Some(owner) = self.owner.as_deref() {
+            owner.poll().map_err(exact_error)?;
+        }
+        Ok(())
+    }
+    fn reserve(&mut self, nodes: usize, edges: usize, payload: usize) -> PyResult<()> {
+        self.poll()?;
+        self.charge.reserve(nodes, edges, payload, &mut self.owner)
+    }
+    fn dictionary(&mut self, obj: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
+        self.poll()?;
+        let id = obj.as_ptr() as usize;
+        if let Some(dict) = self.dictionaries.get(&id) {
+            return Ok(dict.clone());
+        }
+        // SAFETY: obj is alive and the GIL is held. GenericGetDict returns a
+        // new reference and bypasses Python attribute/property overrides.
+        let raw = unsafe {
+            Bound::<PyAny>::from_owned_ptr_or_err(
+                obj.py(),
+                pyo3::ffi::PyObject_GenericGetDict(obj.as_ptr(), std::ptr::null_mut()),
+            )?
+        };
+        let dict = raw.downcast::<PyDict>()?;
+        let count = dict.len();
+        if count > 512 {
+            return Err(exact_error(Refusal::Budget));
+        }
+        self.reserve(count + 1, 0, 128)?;
+        for (key, _) in dict.iter() {
+            self.poll()?;
+            if !key.is_exact_instance_of::<PyString>() {
+                return Err(exact_error(Refusal::Source));
+            }
+        }
+        self.dictionaries.insert(id, dict.clone());
+        Ok(dict.clone())
+    }
+    fn optional(
+        &mut self,
+        obj: &Bound<'py, PyAny>,
+        name: &str,
+    ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let dict = self.dictionary(obj)?;
+        // Pay for a worst-case bounded collision walk as well as validation.
+        self.reserve(dict.len() + 1, 0, 0)?;
+        dict.get_item(name)
+    }
+    fn field(&mut self, obj: &Bound<'py, PyAny>, name: &str) -> PyResult<Bound<'py, PyAny>> {
+        self.optional(obj, name)?
+            .ok_or_else(|| exact_error(Refusal::Source))
+    }
+}
+fn source_string(obj: &Bound<'_, PyAny>) -> PyResult<String> {
+    if !obj.is_exact_instance_of::<PyString>() {
+        return Err(exact_error(Refusal::Source));
+    }
+    if obj.len()? > 256 {
+        return Err(exact_error(Refusal::Budget));
+    }
+    let value = obj.downcast::<PyString>()?.to_str()?;
+    if value.len() > 256 {
+        return Err(exact_error(Refusal::Budget));
+    }
+    Ok(value.to_owned())
+}
+fn stamp_usize(stamp: &mut Vec<u8>, n: usize) {
+    stamp.extend_from_slice(&(n as u64).to_le_bytes());
+}
+fn stamp_string(stamp: &mut Vec<u8>, s: &str) {
+    stamp_usize(stamp, s.len());
+    stamp.extend_from_slice(s.as_bytes());
+}
+fn exact_scalar_buffer(
+    obj: &Bound<'_, PyAny>,
+    array_type: &Bound<'_, PyAny>,
+    finite: bool,
+) -> PyResult<f64> {
+    if !obj.get_type().is(array_type) {
+        return Err(exact_error(Refusal::Source));
+    }
+    // Establish immutable backing before creating any Rust reference to data.
+    let mut base = obj.getattr("base")?;
+    let mut immutable = false;
+    for _ in 0..8 {
+        if base.is_exact_instance_of::<PyBytes>() {
+            immutable = true;
+            break;
+        }
+        if !base.get_type().is(array_type) {
+            return Err(exact_error(Refusal::Source));
+        }
+        base = base.getattr("base")?;
+    }
+    if !immutable {
+        return Err(exact_error(Refusal::Source));
+    }
+    let untyped = obj.downcast::<numpy::PyUntypedArray>()?;
+    if untyped.dtype().is_native_byteorder() != Some(true) || !untyped.shape().is_empty() {
+        return Err(exact_error(Refusal::Source));
+    }
+    let raw_array = obj.downcast::<numpy::PyArrayDyn<f64>>()?;
+    let backing = base.downcast::<PyBytes>()?.as_bytes();
+    let start = backing.as_ptr() as usize;
+    let address = raw_array.data() as usize;
+    let offset = address.checked_sub(start);
+    if address % std::mem::align_of::<f64>() != 0
+        || offset
+            .and_then(|n| n.checked_add(std::mem::size_of::<f64>()))
+            .is_none_or(|end| end > backing.len())
+    {
+        return Err(exact_error(Refusal::Source));
+    }
+    // Only now may a typed Rust view borrow the scalar data.
+    let array: numpy::PyReadonlyArrayDyn<f64> = obj.extract()?;
+    let view = array.as_array();
+    if !view.shape().is_empty() {
+        return Err(exact_error(Refusal::Source));
+    }
+    let value = *view
+        .iter()
+        .next()
+        .ok_or_else(|| exact_error(Refusal::Source))?;
+    if finite && !value.is_finite() || value.is_nan() {
+        return Err(exact_error(Refusal::Source));
+    }
+    Ok(value)
+}
+
+/// Detached scalar capture. The GIL is held throughout this bounded native walk;
+/// exact source classes/dictionaries and immutable buffers exclude callbacks and
+/// buffer writers. No Python evaluator or conversion hook is called here.
+#[derive(Default)]
+struct CaptureCharge {
+    nodes: usize,
+    edges: usize,
+    payload: usize,
+}
+impl CaptureCharge {
+    fn reserve(
+        &mut self,
+        nodes: usize,
+        edges: usize,
+        payload: usize,
+        owner: &mut Option<&mut Context>,
+    ) -> PyResult<()> {
+        if nodes > 1_000_000 - self.nodes
+            || edges > 65_536 - self.edges
+            || payload > 32 * 1024 * 1024 - self.payload
+        {
+            return Err(exact_error(Refusal::Budget));
+        }
+        if let Some(context) = owner.as_deref_mut() {
+            context
+                .charge_capture(nodes, edges, payload)
+                .map_err(exact_error)?;
+        }
+        self.nodes += nodes;
+        self.edges += edges;
+        self.payload += payload;
+        Ok(())
+    }
+}
+struct ScalarCapture {
+    inner: ModelRepr,
+    pins: Vec<Py<PyAny>>,
+    stamp: Vec<u8>,
+    nodes: Vec<(usize, usize)>,
+    charge: CaptureCharge,
+}
+fn capture_scalar_source(
+    py: Python<'_>,
+    model: &Bound<'_, PyAny>,
+    deadline: Option<std::time::Instant>,
+    owner: Option<&mut Context>,
+) -> PyResult<ScalarCapture> {
+    use std::collections::{HashMap, HashSet};
+    if let Some(context) = owner.as_deref() {
+        context.poll().map_err(exact_error)?;
+    }
+    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        return Err(exact_error(Refusal::Budget));
+    }
+    let core = py.import("discopt.modeling.core")?;
+    let numpy = py.import("numpy")?;
+    // NumPy's first native type lookup imports its C-API capsule and can call
+    // Python module hooks. Finish it before reading any Model dictionaries.
+    let _native_array_type = py.get_type::<numpy::PyUntypedArray>();
+    let array_type = numpy.getattr("ndarray")?;
+    let names = [
+        "Model",
+        "Variable",
+        "Constant",
+        "BinaryOp",
+        "UnaryOp",
+        "FunctionCall",
+        "SumOverExpression",
+        "Constraint",
+        "Objective",
+        "VarType",
+        "ObjectiveSense",
+    ];
+    let classes: HashMap<&str, Bound<'_, PyAny>> = names
+        .iter()
+        .map(|&n| Ok((n, core.getattr(n)?)))
+        .collect::<PyResult<_>>()?;
+    if !model.get_type().is(&classes["Model"]) {
+        return Err(exact_error(Refusal::Source));
+    }
+    // Enum members carry semantic identity; mutable _value_ labels do not.
+    // Resolve these exports before any source graph reads begin.
+    let continuous_member = classes["VarType"].getattr("CONTINUOUS")?;
+    let binary_member = classes["VarType"].getattr("BINARY")?;
+    let integer_member = classes["VarType"].getattr("INTEGER")?;
+    let minimize_member = classes["ObjectiveSense"].getattr("MINIMIZE")?;
+    let maximize_member = classes["ObjectiveSense"].getattr("MAXIMIZE")?;
+    if let Some(context) = owner.as_deref() {
+        context.poll().map_err(exact_error)?;
+    }
+    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        return Err(exact_error(Refusal::Budget));
+    }
+    let _gc_guard = CaptureGcGuard::new(py);
+    let mut reader = SourceReader {
+        dictionaries: std::collections::HashMap::new(),
+        charge: CaptureCharge::default(),
+        owner,
+        deadline,
+    };
+    reader.reserve(0, 0, 1024)?;
+    for name in [
+        "_builder",
+        "_builder_linear_blocks",
+        "_builder_linear_objective",
+        "_builder_quadratic_objective",
+        "_parameters",
+        "_atan2_preconditions",
+        "_piecewise_domains",
+        "_ro_sign_preconditions",
+        "_simplex_lowerings",
+        "_complementarities",
+        "_gdp_factory_disjunctions",
+        "_gdp_factory_disjuncts",
+    ] {
+        if let Some(value) = reader.optional(model, name)? {
+            if !value.is_none() && (!value.is_exact_instance_of::<PyList>() || value.len()? != 0) {
+                return Err(exact_error(Refusal::Source));
+            }
+        }
+    }
+    let vars_obj = reader.field(model, "_variables")?;
+    let rows_obj = reader.field(model, "_constraints")?;
+    if !vars_obj.is_exact_instance_of::<PyList>() || !rows_obj.is_exact_instance_of::<PyList>() {
+        return Err(exact_error(Refusal::Source));
+    }
+    let n_vars = vars_obj.len()?;
+    let n_rows = rows_obj.len()?;
+    if n_vars > 16_384 || n_rows > 16_384 {
+        return Err(exact_error(Refusal::Budget));
+    }
+    reader.reserve(0, 0, (n_vars + n_rows) * 128)?;
+    let py_vars: Vec<Bound<'_, PyAny>> = vars_obj.extract()?;
+    let py_rows: Vec<Bound<'_, PyAny>> = rows_obj.extract()?;
+    let mut pins = vec![model.clone().unbind()];
+    let mut stamp = Vec::new();
+    stamp_usize(&mut stamp, model.as_ptr() as usize);
+    stamp_usize(&mut stamp, py_vars.len());
+    let mut arena = ExprArena::new();
+    let mut variables = Vec::new();
+    let mut variable_names = HashSet::new();
+    let mut memo: HashMap<usize, ExprId> = HashMap::new();
+    for (j, v) in py_vars.iter().enumerate() {
+        reader.poll()?;
+        reader.reserve(1, 0, 1024)?;
+        if !v.get_type().is(&classes["Variable"]) || !reader.field(v, "model")?.is(model) {
+            return Err(exact_error(Refusal::Source));
+        }
+        let shape = reader.field(v, "_shape")?;
+        if !shape.is_exact_instance_of::<PyTuple>() || shape.len()? != 0 {
+            return Err(exact_error(Refusal::Source));
+        }
+        let size_obj = reader.field(v, "_size")?;
+        let index_obj = reader.field(v, "_index")?;
+        if !size_obj.is_exact_instance_of::<pyo3::types::PyInt>()
+            || !index_obj.is_exact_instance_of::<pyo3::types::PyInt>()
+        {
+            return Err(exact_error(Refusal::Source));
+        }
+        let size: usize = size_obj
+            .extract()
+            .map_err(|_| exact_error(Refusal::Source))?;
+        let index: usize = index_obj
+            .extract()
+            .map_err(|_| exact_error(Refusal::Source))?;
+        if size != 1 || index != j {
+            return Err(exact_error(Refusal::Source));
+        }
+        let name = source_string(&reader.field(v, "name")?)?;
+        if !variable_names.insert(name.clone()) {
+            return Err(exact_error(Refusal::Source));
+        }
+        let vt = reader.field(v, "var_type")?;
+        if !vt.get_type().is(&classes["VarType"]) {
+            return Err(exact_error(Refusal::Source));
+        }
+        let (var_type, type_name) = if vt.is(&continuous_member) {
+            (VarType::Continuous, "continuous")
+        } else if vt.is(&binary_member) {
+            (VarType::Binary, "binary")
+        } else if vt.is(&integer_member) {
+            (VarType::Integer, "integer")
+        } else {
+            return Err(exact_error(Refusal::Source));
+        };
+        let lo_obj = reader.field(v, "_lb")?;
+        let hi_obj = reader.field(v, "_ub")?;
+        let lo = exact_scalar_buffer(&lo_obj, &array_type, false)?;
+        let hi = exact_scalar_buffer(&hi_obj, &array_type, false)?;
+        // Python Model treats default-magnitude finite sides as open. This
+        // adapter does not reinterpret those stored bytes as finite proof
+        // domains. Keep a conservative qualified range; real infinities remain
+        // supported metadata and no source bound is rewritten.
+        const FINITE_BOUND_LIMIT: f64 = 1.0e19;
+        if [lo, hi]
+            .iter()
+            .any(|bound| bound.is_finite() && bound.abs() >= FINITE_BOUND_LIMIT)
+        {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "exact-affine:SourceRefusal:finite scalar bounds with absolute value >= 1e19 are outside the qualified capture range; use explicit infinity for an open side",
+            ));
+        }
+        stamp_usize(&mut stamp, v.as_ptr() as usize);
+        stamp_string(&mut stamp, &name);
+        stamp_string(&mut stamp, &type_name);
+        stamp.extend_from_slice(&lo.to_bits().to_le_bytes());
+        stamp.extend_from_slice(&hi.to_bits().to_le_bytes());
+        let root = arena.add(ExprNode::Variable {
+            name: name.clone(),
+            index: j,
+            size: 1,
+            shape: Vec::new(),
+        });
+        if memo.insert(v.as_ptr() as usize, root).is_some() {
+            return Err(exact_error(Refusal::Source));
+        }
+        variables.push(VarInfo {
+            name,
+            var_type,
+            offset: j,
+            size: 1,
+            shape: Vec::new(),
+            lb: vec![lo],
+            ub: vec![hi],
+        });
+        pins.extend([v.clone().unbind(), lo_obj.unbind(), hi_obj.unbind()]);
+    }
+    let objective = reader.field(model, "_objective")?;
+    if !objective.get_type().is(&classes["Objective"]) {
+        return Err(exact_error(Refusal::Source));
+    }
+    let obj_expr = reader.field(&objective, "expression")?;
+    let sense = reader.field(&objective, "sense")?;
+    if !sense.get_type().is(&classes["ObjectiveSense"]) {
+        return Err(exact_error(Refusal::Source));
+    }
+    let (objective_sense, sense_name) = if sense.is(&minimize_member) {
+        (ObjectiveSense::Minimize, "minimize")
+    } else if sense.is(&maximize_member) {
+        (ObjectiveSense::Maximize, "maximize")
+    } else {
+        return Err(exact_error(Refusal::Source));
+    };
+    stamp_usize(&mut stamp, objective.as_ptr() as usize);
+    stamp_string(&mut stamp, &sense_name);
+    let mut roots = vec![obj_expr];
+    let mut row_meta = Vec::new();
+    stamp_usize(&mut stamp, py_rows.len());
+    for row in &py_rows {
+        reader.poll()?;
+        reader.reserve(1, 0, 1024)?;
+        if !row.get_type().is(&classes["Constraint"]) {
+            return Err(exact_error(Refusal::Source));
+        }
+        let body = reader.field(row, "body")?;
+        let sense = source_string(&reader.field(row, "sense")?)?;
+        let sense_enum = match sense.as_str() {
+            "<=" => ConstraintSense::Le,
+            "==" => ConstraintSense::Eq,
+            ">=" => ConstraintSense::Ge,
+            _ => return Err(exact_error(Refusal::Source)),
+        };
+        let rhs_obj = reader.field(row, "rhs")?;
+        if !rhs_obj.is_exact_instance_of::<pyo3::types::PyFloat>()
+            && !rhs_obj.is_exact_instance_of::<pyo3::types::PyInt>()
+        {
+            return Err(exact_error(Refusal::Source));
+        }
+        let rhs: f64 = if rhs_obj.is_exact_instance_of::<pyo3::types::PyInt>() {
+            let integer: i64 = rhs_obj
+                .extract()
+                .map_err(|_| exact_error(Refusal::Arithmetic))?;
+            let value = integer as f64;
+            if value as i128 != integer as i128 {
+                return Err(exact_error(Refusal::Export));
+            }
+            stamp.push(1);
+            value
+        } else {
+            stamp.push(0);
+            rhs_obj.extract()?
+        };
+        if !rhs.is_finite() {
+            return Err(exact_error(Refusal::Source));
+        }
+        if reader
+            .optional(row, "_name_family")?
+            .is_some_and(|v| !v.is_none())
+        {
+            return Err(exact_error(Refusal::Source));
+        }
+        let name = match reader.optional(row, "_name")? {
+            None => None,
+            Some(v) if v.is_none() => None,
+            Some(v) => Some(source_string(&v)?),
+        };
+        stamp_usize(&mut stamp, row.as_ptr() as usize);
+        stamp_string(&mut stamp, &sense);
+        stamp.extend_from_slice(&rhs.to_bits().to_le_bytes());
+        stamp.push(u8::from(name.is_some()));
+        stamp_string(&mut stamp, name.as_deref().unwrap_or(""));
+        roots.push(body);
+        row_meta.push((sense_enum, rhs, name));
+        pins.push(row.clone().unbind());
+    }
+    pins.push(objective.unbind());
+    enum Pending {
+        Binary(BinOp),
+        Unary(UnOp),
+        Function(MathFunc),
+        Sum,
+    }
+    enum Task<'py> {
+        Visit(Bound<'py, PyAny>, usize),
+        Build(Bound<'py, PyAny>, Pending, Vec<Bound<'py, PyAny>>),
+    }
+    let mut active = HashSet::new();
+    let mut edges = 0usize;
+    let mut source_roots = Vec::new();
+    for root in &roots {
+        let mut tasks = vec![Task::Visit(root.clone(), 0)];
+        while let Some(task) = tasks.pop() {
+            reader.poll()?;
+            match task {
+                Task::Visit(node, depth) => {
+                    let key = node.as_ptr() as usize;
+                    if memo.contains_key(&key) {
+                        continue;
+                    }
+                    if depth > 1024 || memo.len() + active.len() >= 16_384 {
+                        return Err(exact_error(Refusal::Budget));
+                    }
+                    reader.reserve(1, 0, 1024)?;
+                    if !active.insert(key) {
+                        return Err(exact_error(Refusal::Source));
+                    }
+                    stamp_usize(&mut stamp, key);
+                    let cls = node.get_type();
+                    if cls.is(&classes["Constant"]) {
+                        let value_obj = reader.field(&node, "_value")?;
+                        let value = exact_scalar_buffer(&value_obj, &array_type, true)?;
+                        stamp_string(&mut stamp, "constant");
+                        stamp.extend_from_slice(&value.to_bits().to_le_bytes());
+                        let id = arena.add(ExprNode::Constant(value));
+                        memo.insert(key, id);
+                        active.remove(&key);
+                        pins.extend([node.unbind(), value_obj.unbind()]);
+                        continue;
+                    }
+                    let (pending, children) = if cls.is(&classes["BinaryOp"]) {
+                        let op = source_string(&reader.field(&node, "op")?)?;
+                        stamp_string(&mut stamp, &op);
+                        reader.reserve(0, 2, 256)?;
+                        (
+                            Pending::Binary(parse_binop(&op)?),
+                            vec![reader.field(&node, "left")?, reader.field(&node, "right")?],
+                        )
+                    } else if cls.is(&classes["UnaryOp"]) {
+                        let op = source_string(&reader.field(&node, "op")?)?;
+                        stamp_string(&mut stamp, &op);
+                        let op = match op.as_str() {
+                            "neg" => UnOp::Neg,
+                            "abs" => UnOp::Abs,
+                            _ => return Err(exact_error(Refusal::Source)),
+                        };
+                        reader.reserve(0, 1, 128)?;
+                        (Pending::Unary(op), vec![reader.field(&node, "operand")?])
+                    } else if cls.is(&classes["FunctionCall"]) {
+                        let func = source_string(&reader.field(&node, "func_name")?)?;
+                        stamp_string(&mut stamp, &func);
+                        let args = reader.field(&node, "args")?;
+                        if !args.is_exact_instance_of::<PyTuple>() {
+                            return Err(exact_error(Refusal::Source));
+                        }
+                        let n = args.len()?;
+                        if n > 65_536 - edges {
+                            return Err(exact_error(Refusal::Budget));
+                        }
+                        reader.reserve(0, n, n * 128)?;
+                        (
+                            Pending::Function(parse_math_func(&func)?),
+                            args.extract::<Vec<_>>()?,
+                        )
+                    } else if cls.is(&classes["SumOverExpression"]) {
+                        stamp_string(&mut stamp, "sum_over");
+                        let terms = reader.field(&node, "terms")?;
+                        if !terms.is_exact_instance_of::<PyList>()
+                            && !terms.is_exact_instance_of::<PyTuple>()
+                        {
+                            return Err(exact_error(Refusal::Source));
+                        }
+                        let n = terms.len()?;
+                        if n > 65_536 - edges {
+                            return Err(exact_error(Refusal::Budget));
+                        }
+                        reader.reserve(0, n, n * 128)?;
+                        (Pending::Sum, terms.extract::<Vec<_>>()?)
+                    } else {
+                        return Err(exact_error(Refusal::Source));
+                    };
+                    if children.len() > 65_536 - edges {
+                        return Err(exact_error(Refusal::Budget));
+                    }
+                    edges += children.len();
+                    stamp_usize(&mut stamp, children.len());
+                    for child in &children {
+                        stamp_usize(&mut stamp, child.as_ptr() as usize);
+                    }
+                    tasks.push(Task::Build(node, pending, children.clone()));
+                    tasks.extend(
+                        children
+                            .into_iter()
+                            .rev()
+                            .map(|c| Task::Visit(c, depth + 1)),
+                    );
+                }
+                Task::Build(node, pending, children) => {
+                    let kids: Vec<ExprId> = children
+                        .iter()
+                        .map(|c| {
+                            memo.get(&(c.as_ptr() as usize))
+                                .copied()
+                                .ok_or_else(|| exact_error(Refusal::Source))
+                        })
+                        .collect::<PyResult<_>>()?;
+                    let expr = match pending {
+                        Pending::Binary(op) => ExprNode::BinaryOp {
+                            op,
+                            left: kids[0],
+                            right: kids[1],
+                        },
+                        Pending::Unary(op) => ExprNode::UnaryOp {
+                            op,
+                            operand: kids[0],
+                        },
+                        Pending::Function(func) => {
+                            if func == MathFunc::Centropy && kids.len() != 2 {
+                                return Err(exact_error(Refusal::Source));
+                            }
+                            ExprNode::FunctionCall { func, args: kids }
+                        }
+                        Pending::Sum => ExprNode::SumOver { terms: kids },
+                    };
+                    let key = node.as_ptr() as usize;
+                    let id = arena.add(expr);
+                    memo.insert(key, id);
+                    active.remove(&key);
+                    pins.push(node.unbind());
+                }
+            }
+            if stamp.len() > 32 * 1024 * 1024 {
+                return Err(exact_error(Refusal::Budget));
+            }
+        }
+        source_roots.push(
+            *memo
+                .get(&(root.as_ptr() as usize))
+                .ok_or_else(|| exact_error(Refusal::Source))?,
+        );
+        stamp_usize(&mut stamp, root.as_ptr() as usize);
+    }
+    let constraints = row_meta
+        .into_iter()
+        .zip(source_roots.iter().skip(1))
+        .map(|((sense, rhs, name), &body)| ConstraintRepr {
+            body,
+            sense,
+            rhs,
+            name,
+        })
+        .collect();
+    let inner = ModelRepr {
+        arena,
+        objective: source_roots[0],
+        objective_sense,
+        constraints,
+        n_vars: variables.len(),
+        variables,
+    };
+    reader.poll()?;
+    let mut nodes: Vec<_> = memo.into_iter().map(|(k, v)| (k, v.0)).collect();
+    nodes.sort_unstable();
+    Ok(ScalarCapture {
+        inner,
+        pins,
+        stamp,
+        nodes,
+        charge: reader.charge,
+    })
+}
+fn capture_scalar_model(
+    py: Python<'_>,
+    model: &Bound<'_, PyAny>,
+    deadline: Option<std::time::Instant>,
+) -> PyResult<PyModelRepr> {
+    let capture = capture_scalar_source(py, model, deadline, None)?;
+    // Precheck the initial detached source/context reservation together with
+    // capture before Context::new clones source or allocates memo storage.
+    let context_payload = (capture.inner.arena.len()
+        + capture.inner.variables.len()
+        + capture.inner.constraints.len())
+    .checked_mul(128)
+    .ok_or_else(|| exact_error(Refusal::Budget))?;
+    if context_payload > 32 * 1024 * 1024 - capture.charge.payload {
+        return Err(exact_error(Refusal::Budget));
+    }
+    let context = Context::new_with_capture(
+        &capture.inner,
+        deadline,
+        capture.charge.nodes,
+        capture.charge.edges,
+        capture.charge.payload,
+    )
+    .map_err(exact_error)?;
+    let exact = OnceLock::new();
+    let _ = exact.set(Ok(std::sync::Arc::new(std::sync::Mutex::new(context))));
+    Ok(PyModelRepr {
+        inner: capture.inner,
+        exact,
+        canonical: OnceLock::new(),
+        is_canonical: false,
+        source_pins: capture.pins,
+        source_stamp: Some(capture.stamp),
+        source_nodes: capture.nodes,
+        complementarities: Vec::new(),
+        n_builder_constraints: 0,
+        initial_point: Vec::new(),
+        suffixes: Vec::new(),
+    })
+}
 
 fn parse_binop(s: &str) -> PyResult<BinOp> {
     Ok(match s {
@@ -1999,197 +3574,6 @@ fn parse_math_func(func_str: &str) -> PyResult<MathFunc> {
             )));
         }
     })
-}
-
-/// Convert a Python Expression to ExprNode(s) in the arena.
-///
-/// Iterative post-order walk with an explicit stack, so neither a left-deep chain
-/// (#654: qap's objective is 42849 levels) nor a right-deep one (`x + (x + (...))`)
-/// recurses on the thread stack — a deep enough chain used to overflow it and kill
-/// the interpreter. Children are visited left to right exactly as the recursive
-/// build did, so `intern` sees the same sequence and the arena is identical.
-///
-/// `memo` maps an already-converted Python node to its id. Without it a DAG that
-/// reuses a subexpression (single shooting, `e = e + h*(u - e**2)`) was walked once
-/// per *path*, exponential in depth; interning made the result right but the walk
-/// still visited every path. The memo is shared across the objective and all
-/// constraints of one model.
-fn convert_expr<'py>(
-    _py: Python<'py>,
-    obj: &Bound<'py, PyAny>,
-    arena: &mut ExprArena,
-    var_ids: &std::collections::HashMap<isize, ExprId>,
-    param_ids: &std::collections::HashMap<isize, ExprId>,
-    memo: &mut ExprMemo<'py>,
-) -> PyResult<ExprId> {
-    // What to build once a node's `n` children are on the value stack.
-    enum Pending {
-        Bin(BinOp),
-        Un(UnOp),
-        Func(MathFunc),
-        Index(IndexSpec),
-        MatMul,
-        Sum(Option<usize>),
-        SumOver,
-    }
-    enum Task<'py> {
-        Visit(Bound<'py, PyAny>),
-        Build(Bound<'py, PyAny>, Pending, usize),
-    }
-
-    let mut tasks: Vec<Task<'py>> = vec![Task::Visit(obj.clone())];
-    let mut values: Vec<ExprId> = Vec::new();
-    while let Some(task) = tasks.pop() {
-        match task {
-            Task::Visit(node) => {
-                let key = node.as_ptr() as isize;
-                if let Some((_, id)) = memo.get(&key) {
-                    values.push(*id);
-                    continue;
-                }
-                let class_name = get_class_name(&node)?;
-                // Children in left-to-right order; pushed reversed so they pop in order.
-                let (pending, children): (Pending, Vec<Bound<'py, PyAny>>) =
-                    match class_name.as_str() {
-                        "Variable" => {
-                            let Some(&id) = var_ids.get(&key) else {
-                                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                                    "Variable not found in model",
-                                ));
-                            };
-                            values.push(id);
-                            continue;
-                        }
-                        "Parameter" => {
-                            let Some(&id) = param_ids.get(&key) else {
-                                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                                    "Parameter not found in model",
-                                ));
-                            };
-                            values.push(id);
-                            continue;
-                        }
-                        "Constant" => {
-                            let value_obj = node.getattr("value")?;
-                            let data = extract_flat_f64(&value_obj)?;
-                            let arr: numpy::PyReadonlyArrayDyn<f64> = value_obj.extract()?;
-                            let shape: Vec<usize> = arr.as_array().shape().to_vec();
-                            let id = if data.len() == 1 {
-                                arena.intern(ExprNode::Constant(data[0]))
-                            } else {
-                                arena.intern(ExprNode::ConstantArray(data, shape))
-                            };
-                            memo.insert(key, (node, id));
-                            values.push(id);
-                            continue;
-                        }
-                        "BinaryOp" => {
-                            let op = parse_binop(&node.getattr("op")?.extract::<String>()?)?;
-                            let (left, right) = (node.getattr("left")?, node.getattr("right")?);
-                            (Pending::Bin(op), vec![left, right])
-                        }
-                        "UnaryOp" => {
-                            let op_str: String = node.getattr("op")?.extract()?;
-                            let op = match op_str.as_str() {
-                                "neg" => UnOp::Neg,
-                                "abs" => UnOp::Abs,
-                                _ => {
-                                    return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                                        format!("Unknown UnOp: {op_str}"),
-                                    ));
-                                }
-                            };
-                            (Pending::Un(op), vec![node.getattr("operand")?])
-                        }
-                        "FunctionCall" => {
-                            let func_str: String = node.getattr("func_name")?.extract()?;
-                            let func = parse_math_func(&func_str)?;
-                            let args: Vec<Bound<'py, PyAny>> = node.getattr("args")?.extract()?;
-                            (Pending::Func(func), args)
-                        }
-                        "IndexExpression" => {
-                            let base = node.getattr("base")?;
-                            let py_index = node.getattr("index")?;
-                            // The base's shape is needed to normalize Python's negative
-                            // indices (`x[-1]`), which `IndexSpec` cannot represent -- its
-                            // scalar arms are `usize`. Without it every negative index
-                            // overflowed the extraction and aborted the whole conversion
-                            // (#944).
-                            let base_shape = python_shape(&base);
-                            let index_spec = convert_index_spec(&py_index, base_shape.as_deref())?;
-                            (Pending::Index(index_spec), vec![base])
-                        }
-                        "MatMulExpression" => {
-                            let (left, right) = (node.getattr("left")?, node.getattr("right")?);
-                            (Pending::MatMul, vec![left, right])
-                        }
-                        "SumExpression" => {
-                            let axis: Option<usize> = node.getattr("axis")?.extract()?;
-                            (Pending::Sum(axis), vec![node.getattr("operand")?])
-                        }
-                        "SumOverExpression" => {
-                            let terms: Vec<Bound<'py, PyAny>> = node.getattr("terms")?.extract()?;
-                            (Pending::SumOver, terms)
-                        }
-                        other => {
-                            return Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(format!(
-                                "Unknown expression type: {other}"
-                            )))
-                        }
-                    };
-                tasks.push(Task::Build(node, pending, children.len()));
-                tasks.extend(children.into_iter().rev().map(Task::Visit));
-            }
-            Task::Build(node, pending, n) => {
-                let mut kids = values.split_off(values.len() - n);
-                let id = match pending {
-                    Pending::Bin(op) => arena.intern(ExprNode::BinaryOp {
-                        op,
-                        left: kids[0],
-                        right: kids[1],
-                    }),
-                    Pending::Un(op) => arena.intern(ExprNode::UnaryOp {
-                        op,
-                        operand: kids[0],
-                    }),
-                    Pending::Func(func) => {
-                        // The core evaluates and bounds `centropy` from exactly two
-                        // operands; any other arity is a malformed model, refused here
-                        // rather than read as NaN downstream (#1661).
-                        if func == MathFunc::Centropy && kids.len() != 2 {
-                            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-                                "centropy takes 2 arguments, got {}",
-                                kids.len()
-                            )));
-                        }
-                        arena.intern(ExprNode::FunctionCall {
-                            func,
-                            args: std::mem::take(&mut kids),
-                        })
-                    }
-                    Pending::Index(index) => arena.intern(ExprNode::Index {
-                        base: kids[0],
-                        index,
-                    }),
-                    Pending::MatMul => arena.intern(ExprNode::MatMul {
-                        left: kids[0],
-                        right: kids[1],
-                    }),
-                    Pending::Sum(axis) => arena.intern(ExprNode::Sum {
-                        operand: kids[0],
-                        axis,
-                    }),
-                    Pending::SumOver => arena.intern(ExprNode::SumOver {
-                        terms: std::mem::take(&mut kids),
-                    }),
-                };
-                memo.insert(node.as_ptr() as isize, (node, id));
-                values.push(id);
-            }
-        }
-    }
-    debug_assert_eq!(values.len(), 1);
-    Ok(values[0])
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -2350,192 +3734,6 @@ fn parse_objective_sense(s: &str) -> PyResult<ObjectiveSense> {
         _ => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
             "Unknown objective sense: '{s}'. Expected 'minimize' or 'maximize'."
         ))),
-    }
-}
-
-/// Read a Python expression's `.shape` as a list of axis lengths.
-///
-/// Returns `None` when the attribute is missing or is not a tuple of
-/// non-negative ints -- callers then simply lose negative-index normalization
-/// and report the original out-of-range error, which is the pre-existing
-/// behaviour.
-fn python_shape(obj: &Bound<'_, PyAny>) -> Option<Vec<usize>> {
-    let shape = obj.getattr("shape").ok()?;
-    let dims: Vec<isize> = shape.extract().ok()?;
-    if dims.iter().any(|&d| d < 0) {
-        return None;
-    }
-    Some(dims.into_iter().map(|d| d as usize).collect())
-}
-
-/// Normalize one scalar subscript against the length of the axis it indexes.
-///
-/// Python/numpy semantics: a negative `i` means `i + len`, and the result must
-/// land in `[0, len)`. Out-of-range is an `IndexError` -- refused, never clamped
-/// or wrapped, because a wrong-but-in-range slot names a different variable and
-/// is silently accepted by everything downstream (the #941 failure mode).
-///
-/// `axis_len` is `None` when the base's shape could not be read; a non-negative
-/// index passes through unchanged and a negative one is refused with a message
-/// naming the real cause instead of an integer-conversion overflow.
-fn normalize_scalar_index(item: &Bound<'_, PyAny>, axis_len: Option<usize>) -> PyResult<usize> {
-    // bool is a subclass of int in Python, but numpy reads `x[True]` as a mask,
-    // not as `x[1]`; refuse rather than silently disagree with the evaluator.
-    if item.is_instance_of::<pyo3::types::PyBool>() {
-        return Err(PyErr::new::<pyo3::exceptions::PyIndexError, _>(
-            "boolean index is not supported in an expression subscript",
-        ));
-    }
-    // Only a Python/numpy integer is a scalar subscript. Anything else -- an
-    // integer or boolean array (numpy advanced indexing), a float, an
-    // expression -- has no `IndexSpec` form and is refused by name rather than
-    // with pyo3's bare integer-conversion error (#1516).
-    let raw: isize = item.extract().map_err(|_| {
-        let tname = item
-            .get_type()
-            .name()
-            .map(|n| n.to_string())
-            .unwrap_or_else(|_| "?".to_string());
-        PyErr::new::<pyo3::exceptions::PyTypeError, _>(format!(
-            "unsupported index component of type '{tname}' in an expression subscript: \
-             only integers, slices, None (np.newaxis) and '...' are representable"
-        ))
-    })?;
-    if raw >= 0 {
-        return Ok(raw as usize);
-    }
-    let len = axis_len.ok_or_else(|| {
-        PyErr::new::<pyo3::exceptions::PyIndexError, _>(format!(
-            "negative index {raw} cannot be resolved: the indexed expression has no shape"
-        ))
-    })?;
-    let shifted = raw + len as isize;
-    if shifted < 0 {
-        return Err(PyErr::new::<pyo3::exceptions::PyIndexError, _>(format!(
-            "index {raw} is out of bounds for axis of length {len}"
-        )));
-    }
-    Ok(shifted as usize)
-}
-
-/// Convert a Python index (int, slice, `None`/`np.newaxis`, `...`, or a tuple
-/// of those) to an IndexSpec.
-///
-/// `base_shape` is the shape of the expression being subscripted, used to turn
-/// Python's negative indices into the non-negative ones `IndexSpec` stores.
-///
-/// Every form numpy's *basic* indexing admits is represented exactly. Anything
-/// else (integer / boolean arrays -- numpy's advanced indexing -- floats,
-/// strings, expressions) is refused with a `TypeError` naming the offending
-/// component. Before #1516 a `None` reached `isize` extraction and failed with
-/// `'NoneType' object cannot be interpreted as an integer`, which every caller
-/// read as "no Rust repr for this model" -- so presolve and FBBT silently never
-/// ran on any collocation model with a control (`u[:, None]`).
-fn convert_index_spec(obj: &Bound<'_, PyAny>, base_shape: Option<&[usize]>) -> PyResult<IndexSpec> {
-    let axis_len = |axis: usize| base_shape.and_then(|s| s.get(axis).copied());
-    let is_tuple = obj.is_instance_of::<PyTuple>();
-    let items: Vec<Bound<'_, PyAny>> = if is_tuple {
-        let tuple: &Bound<'_, PyTuple> = obj.downcast()?;
-        tuple.iter().collect()
-    } else {
-        vec![obj.clone()]
-    };
-    let ellipsis = obj.py().Ellipsis();
-    let is_ellipsis = |item: &Bound<'_, PyAny>| item.is(&ellipsis);
-
-    if items.iter().filter(|it| is_ellipsis(it)).count() > 1 {
-        return Err(PyErr::new::<pyo3::exceptions::PyIndexError, _>(
-            "an index can only have a single ellipsis ('...')",
-        ));
-    }
-    // Elements that address a base axis: everything but `None` and `...`.
-    let n_base_addressing = items
-        .iter()
-        .filter(|it| !it.is_none() && !is_ellipsis(it))
-        .count();
-
-    let mut elems: Vec<IndexElem> = Vec::with_capacity(items.len());
-    let mut all_scalar = true;
-    // The BASE axis the next element addresses, used only to normalize a
-    // negative scalar. A `None` inserts an output axis and consumes none, so it
-    // must not use the element's position in the tuple (`x[None, -1]` indexes
-    // base axis 0). After a `...` the axis is known only when the base's rank
-    // is; otherwise `None`, and a negative index there is refused.
-    let mut base_axis: Option<usize> = Some(0);
-    for item in &items {
-        if item.is_none() {
-            elems.push(IndexElem::NewAxis);
-            all_scalar = false;
-        } else if is_ellipsis(item) {
-            // Kept symbolic: consumers resolve it against the base shape they
-            // hold, which the modelling layer does not always know here (a
-            // matmul's shape is untracked, and `h[..., 0]` squeezes one).
-            elems.push(IndexElem::Ellipsis);
-            base_axis = match (base_axis, base_shape) {
-                (Some(ax), Some(s)) => {
-                    let fill = s.len().checked_sub(n_base_addressing).ok_or_else(|| {
-                        PyErr::new::<pyo3::exceptions::PyIndexError, _>(format!(
-                            "too many indices for an expression of rank {}",
-                            s.len()
-                        ))
-                    })?;
-                    Some(ax + fill)
-                }
-                _ => None,
-            };
-            all_scalar = false;
-        } else if item.is_instance_of::<PySlice>() {
-            elems.push(slice_to_index_elem(item)?);
-            base_axis = base_axis.map(|a| a + 1);
-            all_scalar = false;
-        } else {
-            elems.push(IndexElem::Scalar(normalize_scalar_index(
-                item,
-                base_axis.and_then(axis_len),
-            )?));
-            base_axis = base_axis.map(|a| a + 1);
-        }
-    }
-
-    if !all_scalar {
-        return Ok(IndexSpec::Multi(elems));
-    }
-    // Pure integer index: keep the simple Scalar / Tuple forms.
-    let ints: Vec<usize> = elems
-        .into_iter()
-        .map(|e| match e {
-            IndexElem::Scalar(i) => i,
-            _ => unreachable!("all_scalar"),
-        })
-        .collect();
-    if is_tuple {
-        Ok(IndexSpec::Tuple(ints))
-    } else {
-        Ok(IndexSpec::Scalar(ints[0]))
-    }
-}
-
-/// Convert a Python slice to an IndexElem. Supports the full Python slice
-/// protocol: `None`/missing fields become defaults, negative indices are
-/// allowed, and `step` may be negative. A step of zero is rejected with the
-/// same error Python raises (`ValueError`).
-fn slice_to_index_elem(obj: &Bound<'_, PyAny>) -> PyResult<IndexElem> {
-    let start = optional_isize(&obj.getattr("start")?)?;
-    let stop = optional_isize(&obj.getattr("stop")?)?;
-    let step = optional_isize(&obj.getattr("step")?)?;
-    if step == Some(0) {
-        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-            "slice step cannot be zero",
-        ));
-    }
-    Ok(IndexElem::Slice { start, stop, step })
-}
-
-fn optional_isize(obj: &Bound<'_, PyAny>) -> PyResult<Option<isize>> {
-    if obj.is_none() {
-        Ok(None)
-    } else {
-        Ok(Some(obj.extract::<isize>()?))
     }
 }
 

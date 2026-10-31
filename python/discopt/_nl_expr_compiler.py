@@ -284,27 +284,12 @@ def _static_scalar_slot(expr: IndexExpression, model: Model) -> int | None:
 
 
 def compile_to_nl_array(expr: Expression, model: Model) -> np.ndarray:
-    """Compile ``expr`` to a numpy object array of ``pounce.NlExpr`` tape nodes.
-
-    The array carries ``expr``'s own shape (0-d for a scalar), and each element
-    supports ``.eval(x)`` / ``.gradient(x)`` for a flat ``x`` ordered exactly like
-    the JAX path's ``x_flat``, so the two are directly comparable point-for-point.
-
-    ``result.reshape(-1)`` is the row order the JAX evaluator concatenates
-    (``jnp.reshape(body, (-1,))``), which is what makes an array-valued constraint
-    body's rows line up across the two backends.
-
-    Raises:
-        UnsupportedForTape: if the DAG contains a node with no tape equivalent.
-    """
+    """Lower detached canonical scalar source, including exact affine subroots."""
     import pounce
 
-    E = pounce.NlExpr
-    # id(node) -> object array. The DAG is a DAG, not a tree: a node reachable by
-    # k references must be built once, or a linear DAG lowers in time exponential
-    # in its sharing depth (the same trap `dag_compiler` documents as issue #383).
-    memo: dict[int, Any] = {}
-    return _lower(expr, model, E, memo, _Budget())
+    from discopt._certified_views import expression_tape
+
+    return _wrap_scalar(expression_tape(expr, model, pounce.NlExpr))
 
 
 def compile_to_nl_expr(expr: Expression, model: Model) -> Any:

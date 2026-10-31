@@ -462,6 +462,9 @@ class LDSDA(GDPAlgorithm):
         return True
 
     def run(self):
+        from discopt._certified_views import suspend
+
+        suspend("run")
         result = super().run()
         if self.stop_reason == "exhausted" and self._dead_end is not None:
             result.solver_stats["stop_reason"] = self._dead_end
@@ -481,6 +484,9 @@ class LDSDA(GDPAlgorithm):
 
 def solve_ldsda(model: Model, **options: Any):
     """Run :class:`LDSDA` on ``model`` and return its ``SolveResult``."""
+    from discopt._certified_views import suspend
+
+    suspend("solve_ldsda")
     return LDSDA(model, **options).run()
 
 

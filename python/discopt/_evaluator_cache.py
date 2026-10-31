@@ -12,7 +12,6 @@ would be worse than two separate implementations, because it would look shared.
 
 from __future__ import annotations
 
-from collections import OrderedDict
 from typing import TYPE_CHECKING, Any, Callable
 
 import numpy as np
@@ -182,24 +181,5 @@ def cached_by_fingerprint(
     factory: Callable[["Model"], Any],
     maxsize: int = EVALUATOR_CACHE_MAXSIZE,
 ) -> Any:
-    """Return a per-model LRU-cached object built by ``factory``.
-
-    ``cache_attr`` names the attribute the LRU hangs off, so different backends
-    keep separate caches on the same model and a backend switch mid-process
-    cannot hand one backend's evaluator to the other.
-    """
-    fp = evaluator_fingerprint(model)
-    cache: "OrderedDict[Fingerprint, Any] | None" = getattr(model, cache_attr, None)
-    if cache is None:
-        cache = OrderedDict()
-        setattr(model, cache_attr, cache)
-    hit = cache.get(fp)
-    if hit is not None:
-        cache.move_to_end(fp)
-        return hit
-    built = factory(model)
-    cache[fp] = built
-    cache.move_to_end(fp)
-    while len(cache) > maxsize:
-        cache.popitem(last=False)  # evict least-recently-used
-    return built
+    """No evaluator or proof handle is reused across operation source images."""
+    return factory(model)

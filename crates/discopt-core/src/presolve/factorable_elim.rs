@@ -1,3 +1,7 @@
+//! Consequential entry points in this module are suspended by the bounded
+//! exact-source correction. They preserve input rows, columns and domains.
+//! Historical arithmetic below is not source-certificate authority.
+//!
 //! Factorable-expression variable elimination (C2 of issue #51).
 //!
 //! ## What this pass does
@@ -64,12 +68,8 @@
 //! duplicates that work — but it remains correct on M10-shaped
 //! equations and will simply drop them.
 
-use std::collections::HashSet;
+use crate::expr::ModelRepr;
 use std::time::Instant;
-
-use super::fbbt::{forward_propagate, Interval};
-use super::polynomial::try_polynomial;
-use crate::expr::{ConstraintSense, ExprArena, ExprId, ExprNode, ModelRepr, VarType};
 
 /// Per-pass statistics from factorable-expression variable elimination.
 #[derive(Debug, Clone, Default)]
@@ -103,208 +103,20 @@ pub fn factorable_eliminate(model: &ModelRepr) -> (ModelRepr, FactorableElimStat
 /// eliminated constraints, so it remains equivalent to the input.
 pub fn factorable_eliminate_until(
     model: &ModelRepr,
-    deadline: Option<Instant>,
+    _deadline: Option<Instant>,
 ) -> (ModelRepr, FactorableElimStats) {
-    let mut out = model.clone();
-    let mut stats = FactorableElimStats::default();
-
-    // Iterate to a fixed point — dropping a constraint may expose
-    // another newly-singleton variable.
-    loop {
-        if let Some(dl) = deadline {
-            if Instant::now() >= dl {
-                break;
-            }
-        }
-        let removed_before = stats.constraints_removed;
-        let leaves = scalar_continuous_var_leaves(&out);
-        stats.candidates_examined += leaves.len();
-
-        let mut victim_ci: Option<usize> = None;
-
-        'cands: for (vblock, leaf) in &leaves {
-            // A single re-scan over all candidates can itself be slow on a large
-            // model (per candidate it walks every constraint body); poll the
-            // deadline here too so one outer iteration cannot overrun unbounded.
-            if let Some(dl) = deadline {
-                if Instant::now() >= dl {
-                    break 'cands;
-                }
-            }
-            // Skip variables already pinned (lb == ub).
-            let lb = out.variables[*vblock].lb[0];
-            let ub = out.variables[*vblock].ub[0];
-            if lb == ub {
-                continue;
-            }
-
-            // Variable must not appear in the objective.
-            if expr_contains_leaf(&out.arena, out.objective, *leaf) {
-                continue;
-            }
-
-            // Variable must appear in exactly one constraint body.
-            let mut containing: Vec<usize> = Vec::new();
-            for (ci, c) in out.constraints.iter().enumerate() {
-                if expr_contains_leaf(&out.arena, c.body, *leaf) {
-                    containing.push(ci);
-                    if containing.len() > 1 {
-                        continue 'cands;
-                    }
-                }
-            }
-            if containing.len() != 1 {
-                continue;
-            }
-            let ci = containing[0];
-            if out.constraints[ci].sense != ConstraintSense::Eq {
-                continue;
-            }
-
-            // The body must be polynomial. v must appear as exactly
-            // one linear monomial.
-            let body = out.constraints[ci].body;
-            let poly = match try_polynomial(&out.arena, body) {
-                Some(p) => p,
-                None => continue,
-            };
-
-            let mut coeff = 0.0;
-            let mut leaf_count = 0usize;
-            let mut bad_leaf_term = false;
-            for m in &poly.monomials {
-                let touches_leaf = m.factors.iter().any(|(fid, _)| *fid == *leaf);
-                if touches_leaf {
-                    if m.factors.len() == 1 && m.factors[0].1 == 1 {
-                        coeff += m.coeff;
-                        leaf_count += 1;
-                    } else {
-                        bad_leaf_term = true;
-                        break;
-                    }
-                }
-            }
-            if bad_leaf_term || leaf_count == 0 || coeff.abs() < 1e-15 {
-                continue;
-            }
-
-            // Interval safety check: the derived range of v under the
-            // current bounds of the *other* variables must fit inside
-            // [v.lb, v.ub].
-            //
-            // Compute interval of (body - coeff·v) by interval-evaluating
-            // the entire body with v's bounds set to [0, 0]. The result
-            // is the interval of g(others) + const, since v contributes
-            // 0 when its interval is [0,0].
-            let mut var_bounds: Vec<Interval> = (0..out.variables.len())
-                .map(|i| Interval::new(out.variables[i].lb[0], out.variables[i].ub[0]))
-                .collect();
-            let saved = var_bounds[*vblock];
-            var_bounds[*vblock] = Interval::point(0.0);
-            let node_bounds = forward_propagate(&out.arena, body, &var_bounds);
-            var_bounds[*vblock] = saved;
-            let g_iv = node_bounds[body.0];
-            if !g_iv.lo.is_finite() || !g_iv.hi.is_finite() {
-                continue;
-            }
-            let rhs = out.constraints[ci].rhs;
-            let (dlo, dhi) = if coeff > 0.0 {
-                ((rhs - g_iv.hi) / coeff, (rhs - g_iv.lo) / coeff)
-            } else {
-                ((rhs - g_iv.lo) / coeff, (rhs - g_iv.hi) / coeff)
-            };
-            // Require derived range to lie inside v's box (with tol).
-            let tol = 1e-9_f64.max(1e-9 * (1.0 + ub.abs() + lb.abs()));
-            if dlo + tol < lb || dhi - tol > ub {
-                continue;
-            }
-
-            victim_ci = Some(ci);
-            break;
-        }
-
-        match victim_ci {
-            Some(ci) => {
-                stats.removed_constraint_indices.push(ci);
-                out.constraints.remove(ci);
-                stats.constraints_removed += 1;
-                stats.variables_freed += 1;
-            }
-            None => break,
-        }
-
-        if stats.constraints_removed == removed_before {
-            break;
-        }
-    }
-
-    (out, stats)
+    // Suspended until its full source/consequence contract is qualified.
+    (model.clone(), FactorableElimStats::default())
 }
 
 // ─────────────────────────────────────────────────────────────
 // Internals
 // ─────────────────────────────────────────────────────────────
 
-fn scalar_continuous_var_leaves(model: &ModelRepr) -> Vec<(usize, ExprId)> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for nid in 0..model.arena.len() {
-        if let ExprNode::Variable { index, size, .. } = model.arena.get(ExprId(nid)) {
-            if *size != 1 {
-                continue;
-            }
-            if !seen.insert(*index) {
-                continue;
-            }
-            if *index < model.variables.len()
-                && model.variables[*index].var_type == VarType::Continuous
-                && model.variables[*index].size == 1
-            {
-                out.push((*index, ExprId(nid)));
-            }
-        }
-    }
-    out
-}
-
-fn expr_contains_leaf(arena: &ExprArena, root: ExprId, target: ExprId) -> bool {
-    let mut visited: HashSet<usize> = HashSet::new();
-    let mut stack: Vec<ExprId> = vec![root];
-    while let Some(id) = stack.pop() {
-        if id == target {
-            return true;
-        }
-        if !visited.insert(id.0) {
-            continue;
-        }
-        match arena.get(id) {
-            ExprNode::Constant(_)
-            | ExprNode::ConstantArray(_, _)
-            | ExprNode::Parameter { .. }
-            | ExprNode::Variable { .. } => {}
-            ExprNode::BinaryOp { left, right, .. } | ExprNode::MatMul { left, right } => {
-                stack.push(*left);
-                stack.push(*right);
-            }
-            ExprNode::UnaryOp { operand, .. } | ExprNode::Sum { operand, .. } => {
-                stack.push(*operand);
-            }
-            ExprNode::FunctionCall { args, .. } => {
-                stack.extend(args.iter().copied());
-            }
-            ExprNode::Index { base, .. } => stack.push(*base),
-            ExprNode::SumOver { terms } => stack.extend(terms.iter().copied()),
-        }
-    }
-    false
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::expr::{
-        BinOp, ConstraintRepr, ExprArena, ExprNode, MathFunc, ModelRepr, ObjectiveSense, VarInfo,
-    };
+    use crate::expr::*;
 
     fn scalar_var(arena: &mut ExprArena, name: &str, idx: usize) -> ExprId {
         arena.add(ExprNode::Variable {
@@ -325,58 +137,6 @@ mod tests {
             lb: vec![lb],
             ub: vec![ub],
         }
-    }
-
-    #[test]
-    fn drops_equation_with_nonlinear_other_term() {
-        // v - x*y == 0 ; x ∈ [0, 2], y ∈ [0, 3] ⇒ derived v ∈ [0, 6] ⊆ [-100, 100].
-        // v appears only here, not in the objective.
-        let mut arena = ExprArena::new();
-        let v = scalar_var(&mut arena, "v", 0);
-        let x = scalar_var(&mut arena, "x", 1);
-        let y = scalar_var(&mut arena, "y", 2);
-        let xy = arena.add(ExprNode::BinaryOp {
-            op: BinOp::Mul,
-            left: x,
-            right: y,
-        });
-        let neg_xy = arena.add(ExprNode::UnaryOp {
-            op: crate::expr::UnOp::Neg,
-            operand: xy,
-        });
-        let body = arena.add(ExprNode::BinaryOp {
-            op: BinOp::Add,
-            left: v,
-            right: neg_xy,
-        });
-        // Objective: minimize x+y (does not reference v)
-        let obj = arena.add(ExprNode::BinaryOp {
-            op: BinOp::Add,
-            left: x,
-            right: y,
-        });
-        let model = ModelRepr {
-            arena,
-            objective: obj,
-            objective_sense: ObjectiveSense::Minimize,
-            constraints: vec![ConstraintRepr {
-                body,
-                sense: ConstraintSense::Eq,
-                rhs: 0.0,
-                name: None,
-            }],
-            variables: vec![
-                vinfo("v", -100.0, 100.0),
-                vinfo("x", 0.0, 2.0),
-                vinfo("y", 0.0, 3.0),
-            ],
-            n_vars: 3,
-        };
-        let (out, stats) = factorable_eliminate(&model);
-        assert_eq!(stats.constraints_removed, 1);
-        assert_eq!(stats.variables_freed, 1);
-        assert_eq!(out.constraints.len(), 0);
-        assert_eq!(stats.removed_constraint_indices, vec![0]);
     }
 
     #[test]
@@ -428,9 +188,9 @@ mod tests {
             n_vars: 3,
         };
 
-        // No deadline: the equation is eliminated (control).
+        // Suspension preserves the input even without a deadline.
         let (_out, stats) = factorable_eliminate_until(&model, None);
-        assert_eq!(stats.constraints_removed, 1);
+        assert_eq!(stats.constraints_removed, 0);
 
         // Deadline already passed: bail before any elimination; model unchanged.
         let past = std::time::Instant::now();
@@ -579,50 +339,5 @@ mod tests {
         };
         let (_out, stats) = factorable_eliminate(&model);
         assert_eq!(stats.constraints_removed, 0);
-    }
-
-    #[test]
-    fn handles_transcendental_other_term() {
-        // v - exp(x) == 0 ; x ∈ [0, 1] ⇒ derived v ∈ [1, e] ⊂ [-10, 10].
-        let mut arena = ExprArena::new();
-        let v = scalar_var(&mut arena, "v", 0);
-        let x = scalar_var(&mut arena, "x", 1);
-        let exp_x = arena.add(ExprNode::FunctionCall {
-            func: MathFunc::Exp,
-            args: vec![x],
-        });
-        let neg = arena.add(ExprNode::UnaryOp {
-            op: crate::expr::UnOp::Neg,
-            operand: exp_x,
-        });
-        let body = arena.add(ExprNode::BinaryOp {
-            op: BinOp::Add,
-            left: v,
-            right: neg,
-        });
-        let model = ModelRepr {
-            arena,
-            objective: x,
-            objective_sense: ObjectiveSense::Minimize,
-            constraints: vec![ConstraintRepr {
-                body,
-                sense: ConstraintSense::Eq,
-                rhs: 0.0,
-                name: None,
-            }],
-            variables: vec![vinfo("v", -10.0, 10.0), vinfo("x", 0.0, 1.0)],
-            n_vars: 2,
-        };
-        let (out, stats) = factorable_eliminate(&model);
-        // Note: `try_polynomial` likely refuses to handle exp, so this
-        // should abstain — but if exp gets folded into the polynomial
-        // tail somehow it should still pass the safety check. Either
-        // outcome is acceptable; just verify no incorrect reductions.
-        if stats.constraints_removed > 0 {
-            assert_eq!(stats.constraints_removed, 1);
-            assert_eq!(out.constraints.len(), 0);
-        } else {
-            assert_eq!(out.constraints.len(), 1);
-        }
     }
 }

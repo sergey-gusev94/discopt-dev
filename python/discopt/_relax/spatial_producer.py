@@ -479,6 +479,9 @@ def solve_with_native_kernel(model, bounds: Optional[tuple] = None, **config):
     """Convenience: produce the spec and run the native kernel. Returns the result
     dict from ``solve_spatial_tree_py`` (with ``meta_*`` echoed back), or ``None`` if
     the model is unsupported."""
+    from discopt._certified_views import suspend
+
+    suspend("solve_with_native_kernel")
     spec = build_spatial_kernel_spec(model, bounds=bounds)
     if spec is None:
         return None

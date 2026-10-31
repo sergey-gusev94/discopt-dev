@@ -1,36 +1,10 @@
-"""Root-stage presolve orchestrator (P1 of issue #53).
+"""Compatibility entry to the shared native exact presolve operation.
 
-This module is the Python-side entry point into the Rust presolve
-pipeline. It used to drive the kernels (`eliminate_variables`,
-`reformulate_polynomial`, `fbbt_with_cutoff`) one-shot in a fixed
-sequence; that role has moved into the Rust orchestrator
-(`crates/discopt-core/src/presolve/orchestrator.rs`), exposed via
-``PyModelRepr.presolve``.
-
-The public API on this module is preserved exactly so that
-``solver.py`` does not have to change:
-
-- :func:`run_root_presolve` — runs the orchestrator at the root and
-  returns ``(new_model_repr, stats)`` with the same dict shape callers
-  already log against.
-- :func:`propagate_bounds_to_model` — pushes tightened per-element
-  bounds back into the Python ``Model`` object.
-- :func:`run_reverse_ad_tightening` — Python-side reverse-mode interval
-  AD pass (M9 of #51); kept here unchanged because it operates on the
-  Python ``Model`` object, not the Rust ``ModelRepr``.
-
-Sequencing (matches the orchestrator's default pass order):
-
-1. ``eliminate`` — singleton-equality variable fixing.
-2. ``polynomial_reform`` — opt-in; rewrites high-degree monomials to
-   nested bilinear products with auxiliary variables.
-3. ``simplify`` — integer rounding, big-M strengthening, redundant-
-   constraint detection.
-4. ``fbbt`` — forward/backward bound propagation.
-5. ``probing`` — binary-variable probing.
-
-The orchestrator iterates the list to a fixed point under a global
-budget rather than running each pass once.
+Only scalar exact implied projection is active, including the FBBT adapters.
+Other named passes report deliberate suspension without rewriting the source.
+The operation retains source/refusal/domain lineage and original row slots.
+Python pass orchestration, reverse-AD tightening and bound writes to the live
+model are suspended at their owning entries.
 """
 
 from __future__ import annotations
@@ -63,40 +37,12 @@ def run_root_presolve(
     time_limit_ms: int = 0,
     python_passes=None,
 ) -> tuple[Any, dict]:
-    """Run the root-stage presolve sequence on ``model_repr``.
+    """Run requested compatibility passes under the existing native owner.
 
-    Args:
-        model_repr: a ``PyModelRepr`` produced by ``model_to_repr``.
-        eliminate: enable singleton-equality variable elimination (M10).
-        polynomial: enable polynomial reformulation (M4 + M5). Off by
-            default because it adds auxiliary variables and changes the
-            shape of the variable index space; downstream code that
-            assumes a fixed n_vars must opt in.
-        fbbt: enable forward/backward bound tightening.
-        fbbt_max_iter, fbbt_tol: forwarded to the FBBT kernel.
-        simplify: enable integer rounding / big-M / redundancy pass.
-        probing: enable binary-variable probing.
-        max_iterations: cap on full sweeps over the pass list. The
-            orchestrator stops earlier if a sweep makes no progress.
-        time_limit_ms: wall-clock cap (0 disables).
-        reduced_cost: enable reduced-cost fixing (E2).
-        reduced_cost_info: required by ``reduced_cost`` to do anything. A dict with
-            ``lp_value``, ``cutoff``, ``reduced_costs`` (one per variable block) and
-            ``reduced_cost_errors`` (same length). The last is an absolute bound on
-            each reduced cost's round-off and is **required**, not optional: a reduced
-            cost ``c_j - A_j^T y`` is a cancelling difference, so dividing the gap by
-            an over-stated ``|c_bar_j|`` can write a bound that excludes an improving
-            point (#1409). Compute it as ``gamma(nnz_j + 2) * S_j`` with
-            ``S_j = |c_j| + sum_i |a_ij y_i|`` and
-            ``gamma(k) = k * eps / (1 - k * eps)``, ``eps = 2**-52``; pass zeros only
-            when the reduced costs are exact literals. Omitting the key raises.
-
-    Returns:
-        ``(new_model_repr, stats)`` where ``stats`` is a dict mirroring
-        the historical keys (``elimination``, ``polynomial``, ``fbbt``)
-        plus the new orchestrator metadata (``iterations``,
-        ``terminated_by``, ``deltas``). Callers that only inspect the
-        legacy keys keep working unchanged.
+    Pass flags retain their names; suspended transforms have no effect and are
+    identified in native deltas. ``implied_bounds`` and scalar FBBT adapters
+    share exact affine projection, the earliest deadline and cumulative work.
+    Returned stats preserve original/private domain and contradiction typing.
     """
     pass_names: list[str] = []
     if eliminate:
@@ -170,6 +116,17 @@ def run_root_presolve(
         # smell, and before #907 each such event aborted the whole presolve.
         "subtol_crossings_repaired": raw.get("subtol_crossings_repaired", 0),
     }
+
+    for key in (
+        "domain_scope",
+        "domain_contradiction",
+        "input_domain_lb",
+        "input_domain_ub",
+        "source_row_contradiction",
+        "source_refusal",
+    ):
+        if key in raw:
+            stats[key] = raw[key]
 
     # Synthesize legacy per-pass dicts from the delta log for backward
     # compatibility with callers that grep for "elimination",
@@ -317,133 +274,10 @@ def run_root_presolve(
 
 
 def propagate_bounds_to_model(model, model_repr, presolve_stats: dict | None = None) -> int:
-    """Push tightened per-element bounds from ``model_repr`` back into ``model``.
+    """Original source is immutable; unqualified inference cannot write it."""
+    from discopt._certified_views import suspend
 
-    This is the bridge that lets the Rust-side presolve outcome influence
-    the Python-side relaxation compiler / branch-and-bound initialisation.
-    Only blocks whose count and flat element count are unchanged from the
-    original model are touched. Aux variables introduced by polynomial
-    reformulation have no Python-side counterpart and are silently
-    skipped.
-
-    ``presolve_stats`` is the second element of :func:`run_root_presolve`'s
-    return value. Pass it to also adopt the orchestrator's *own* final box
-    (``bounds_lo``/``bounds_hi``), which the Rust side deliberately keeps out of
-    the repr and which this function therefore could not see (#1061). Omitting
-    it preserves the historical repr-only behaviour exactly.
-
-    Returns the number of *scalar elements* whose ``lb`` or ``ub`` was
-    strictly tightened. Equal-or-looser updates are ignored.
-
-    Raises:
-        ValueError: if ``presolve_stats`` carries an optimality-derived box.
-            Those bounds are valid only for locating an optimum, not for the
-            feasible region, so adopting them as *declared* bounds could
-            manufacture a false infeasibility on a later re-solve. Refusing is
-            the intended behaviour (CLAUDE.md §3): silently skipping would make
-            an enabled tightening look applied when it was not.
-    """
-    import numpy as np
-
-    n_tightened = 0
-    py_blocks = list(model._variables)
-
-    # Map Rust blocks to Python variable blocks *by name*, not by position.
-    # Variable-eliminating passes (``aggregate``/``eliminate``) call
-    # ``variables.remove(elim_block)`` on the Rust side, which shifts every
-    # subsequent block index down. A positional ``min(len, n_blocks)`` mapping
-    # then silently cross-assigns each surviving block's (tighter) bounds onto
-    # the *wrong* Python variable — for models with adjacent fixed/negatively
-    # bounded variables (e.g. gastransnlp) this fabricates empty boxes and a
-    # false ``infeasible`` verdict. Matching on the Rust-side ``var_names``
-    # keeps the mapping correct regardless of how many variables were removed.
-    # #1520: no except. ``PyModelRepr.var_names`` is part of the binding this
-    # package ships with (crates/discopt-python/src/expr_bindings.rs); the "older
-    # repr without var_names" it guarded against cannot be loaded, so a raise is a
-    # defect rather than a reason to fall back to the positional mapping.
-    rust_names = list(model_repr.var_names())
-
-    if len(rust_names) == model_repr.n_var_blocks:
-        py_by_name = {blk.name: blk for blk in py_blocks}
-        block_iter = [(py_by_name[nm], ri) for ri, nm in enumerate(rust_names) if nm in py_by_name]
-    else:
-        # Fallback: only trust positional mapping when the index space is
-        # provably unchanged (no variable was eliminated). Otherwise skip
-        # propagation entirely — forgoing presolve tightening is sound; a
-        # misaligned positional copy is not.
-        if model_repr.n_var_blocks != len(py_blocks):
-            return 0
-        block_iter = [(py_blocks[bi], bi) for bi in range(len(py_blocks))]
-
-    # The orchestrator's own final box, one interval per surviving block, indexed
-    # by the same ``bi`` as ``model_repr.var_lb(bi)`` (#1061). A block interval is
-    # a valid *outer* bound for every element of its block -- the engine seeds a
-    # block from the element-wise union of its bounds (``seed_block_interval``,
-    # C-31) -- so stamping it onto every scalar slot and intersecting can only
-    # tighten and never excludes a feasible point. This is the same expansion
-    # ``tightening.fbbt_box`` performs.
-    box_lo = box_hi = None
-    if presolve_stats:
-        if presolve_stats.get("bounds_optimality_derived"):
-            raise ValueError(
-                "refusing to propagate an optimality-derived presolve box into the "
-                "model's declared bounds: reduced_cost_fixing / reduction_constraints "
-                "bounds hold only for locating an optimum, not for the feasible "
-                "region (#1061)"
-            )
-        lo_raw = presolve_stats.get("bounds_lo")
-        hi_raw = presolve_stats.get("bounds_hi")
-        if lo_raw is not None and hi_raw is not None:
-            box_lo = np.asarray(lo_raw, dtype=np.float64)
-            box_hi = np.asarray(hi_raw, dtype=np.float64)
-            if box_lo.size != model_repr.n_var_blocks or box_hi.size != model_repr.n_var_blocks:
-                # Misaligned arrays would stamp one block's interval onto another,
-                # which is unsound rather than merely useless. Drop the box; the
-                # repr-derived tightening below still applies.
-                box_lo = box_hi = None
-
-    for block, bi in block_iter:
-        py_lb = np.asarray(block.lb, dtype=np.float64)
-        py_ub = np.asarray(block.ub, dtype=np.float64)
-        rust_lb = np.asarray(model_repr.var_lb(bi), dtype=np.float64)
-        rust_ub = np.asarray(model_repr.var_ub(bi), dtype=np.float64)
-        if rust_lb.size != py_lb.size or rust_ub.size != py_ub.size:
-            continue
-        if box_lo is not None and box_hi is not None:
-            rust_lb = np.maximum(rust_lb, box_lo[bi])
-            rust_ub = np.minimum(rust_ub, box_hi[bi])
-        flat_py_lb = py_lb.reshape(-1).copy()
-        flat_py_ub = py_ub.reshape(-1).copy()
-        changed = False
-        for k in range(flat_py_lb.size):
-            new_lo = max(flat_py_lb[k], rust_lb[k])
-            new_hi = min(flat_py_ub[k], rust_ub[k])
-            if new_lo > flat_py_lb[k] + 1e-12:
-                flat_py_lb[k] = new_lo
-                n_tightened += 1
-                changed = True
-            if new_hi < flat_py_ub[k] - 1e-12:
-                flat_py_ub[k] = new_hi
-                n_tightened += 1
-                changed = True
-        if changed:
-            block.lb = flat_py_lb.reshape(py_lb.shape)
-            block.ub = flat_py_ub.reshape(py_ub.shape)
-        if box_lo is not None and box_hi is not None:
-            # Keep the repr's box in step with the model's. Downstream the two
-            # are read by different consumers, and letting them disagree costs
-            # bound rather than saving it: on 4stufen the model-only write gave
-            # a root bound of 20282.42 against 20712.17 with no propagation at
-            # all, while applying the identical box to both views gave 20712.43.
-            # The box is not the problem -- a smaller box cannot weaken a
-            # relaxation -- the disagreement is. ``tighten_var_bounds`` is
-            # intersection-only (it returns the count that strictly tightened),
-            # so this cannot loosen the repr, and it preserves the structural
-            # work presolve did to the repr that rebuilding it would discard.
-            # Confined to the #1061 path: without ``presolve_stats`` the repr is
-            # left exactly as the historical behaviour left it.
-            model_repr.tighten_var_bounds(bi, flat_py_lb, flat_py_ub)
-    return n_tightened
+    suspend("propagate_bounds_to_model")
 
 
 def run_reverse_ad_tightening(
@@ -452,80 +286,10 @@ def run_reverse_ad_tightening(
     max_iter: int = 25,
     tol: float = 1e-9,
 ) -> int:
-    """Tighten ``model`` variable bounds via reverse-mode interval AD (M9).
+    """Original source is immutable; unqualified inference cannot write it."""
+    from discopt._certified_views import suspend
 
-    Walks every constraint as ``(body, target_interval)`` where ``target``
-    is derived from the constraint sense and rhs, then iterates the
-    Gauss-Seidel reverse-AD propagation in ``interval_ad_reverse.tighten_box``
-    to a fixed point. The returned tightened intervals are intersected
-    with the current Python-side ``lb``/``ub`` and written back, so that
-    the relaxation compiler and B&B initialisation see the tighter box.
-
-    Returns the number of variable blocks whose bounds were strictly
-    tightened. Skips quietly when no constraints have polynomial /
-    differentiable bodies.
-    """
-    import numpy as np
-
-    from discopt._relax.convexity.interval import Interval
-    from discopt._relax.convexity.interval_ad_reverse import tighten_box
-
-    constraints: list = []
-    for c in model._constraints:
-        sense = getattr(c, "sense", None)
-        rhs = float(getattr(c, "rhs", 0.0))
-        body = getattr(c, "body", None)
-        if body is None or sense is None:
-            continue
-        if sense == "<=":
-            target = Interval(
-                np.asarray(-np.inf, dtype=np.float64),
-                np.asarray(rhs, dtype=np.float64),
-            )
-        elif sense == ">=":
-            target = Interval(
-                np.asarray(rhs, dtype=np.float64),
-                np.asarray(np.inf, dtype=np.float64),
-            )
-        elif sense == "==":
-            target = Interval(
-                np.asarray(rhs, dtype=np.float64),
-                np.asarray(rhs, dtype=np.float64),
-            )
-        else:
-            continue
-        constraints.append((body, target))
-    if not constraints:
-        return 0
-
-    # #1520: no except. ``tighten_box`` has no documented failure mode (an operator
-    # the reverse walk does not know simply contributes no tightening), so a raise
-    # is a defect -- not "0 bounds tightened", which ``solver.py`` reports as such.
-    new_box = tighten_box(constraints, model, max_iter=max_iter, tol=tol)
-
-    n_tightened = 0
-    for v, iv in new_box.items():
-        lo_arr = np.asarray(iv.lo, dtype=np.float64).ravel()
-        hi_arr = np.asarray(iv.hi, dtype=np.float64).ravel()
-        if lo_arr.size != 1 or hi_arr.size != 1:
-            # Vector / matrix interval bounds aren't supported by this
-            # propagation path yet.
-            continue
-        new_lo = float(lo_arr[0])
-        new_hi = float(hi_arr[0])
-        if not (np.isfinite(new_lo) and np.isfinite(new_hi)):
-            continue
-        py_lb = np.asarray(v.lb, dtype=np.float64).ravel()
-        py_ub = np.asarray(v.ub, dtype=np.float64).ravel()
-        if py_lb.size != 1 or py_ub.size != 1:
-            continue
-        cur_lo = float(py_lb[0])
-        cur_hi = float(py_ub[0])
-        if new_lo > cur_lo + 1e-12 or new_hi < cur_hi - 1e-12:
-            v.lb = np.broadcast_to(np.asarray(max(cur_lo, new_lo)), v.shape)
-            v.ub = np.broadcast_to(np.asarray(min(cur_hi, new_hi)), v.shape)
-            n_tightened += 1
-    return n_tightened
+    suspend("run_reverse_ad_tightening")
 
 
 __all__ = [

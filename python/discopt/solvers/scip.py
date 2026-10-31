@@ -448,6 +448,9 @@ def build_scip_model(model: Model):
     ``model`` must already be algebraic (GDP/indicator/SOS/logical relations
     lowered); :func:`discopt.solver` does that before calling here.
     """
+    from discopt._certified_views import suspend
+
+    suspend("build_scip_model")
     ps = _load_scip()
     b = _ScipBuilder(model, ps)
     scip = b.build()
@@ -493,6 +496,9 @@ def solve_scip(
     SCIP's log is hidden; ``options={"display/verblevel": 4}`` shows it, since the
     options are applied after the default is set.
     """
+    from discopt._certified_views import suspend
+
+    suspend("solve_scip")
     scip, cols, _, sites = build_scip_model(model)
     scip.hideOutput()
     if time_limit is not None and np.isfinite(time_limit):

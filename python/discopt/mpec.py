@@ -1571,6 +1571,9 @@ def solve_mpec(
         the ``sqrt(t)`` accuracy floor, so the achieved source residual is
         reported independently of the final homotopy parameter.
     """
+    from discopt._certified_views import suspend
+
+    suspend("solve_mpec")
     # The relations become the model's durable record (#1147) before anything is
     # lowered, so ``model._complementarities`` describes the model afterwards and a
     # later ``source_residuals(model, result)`` measures the relations that were

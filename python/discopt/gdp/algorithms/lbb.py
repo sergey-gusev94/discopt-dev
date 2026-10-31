@@ -360,6 +360,9 @@ def drop_undecided_nonlinear_rows(model: Model) -> int:
 
 def solve_lbb(model: Model, **options: Any):
     """Run :class:`LBB` on ``model`` and return its ``SolveResult``."""
+    from discopt._certified_views import suspend
+
+    suspend("solve_lbb")
     return LBB(model, **options).run()
 
 

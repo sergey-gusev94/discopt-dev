@@ -1,15 +1,4 @@
-"""
-Unified differentiable optimization: dispatch to LP/QP/NLP/MILP/MIQP solvers.
-
-Provides a single entry point that classifies the problem, solves it with the
-appropriate specialized solver, and supports JAX differentiation (jax.grad,
-jax.jvp) through the solve for all problem classes:
-
-  - LP: implicit KKT differentiation (Phase 2)
-  - QP: OptNet implicit differentiation (Phase 3)
-  - MILP/MIQP: LP/QP relaxation gradient or straight-through estimator (Phase 4/5)
-  - NLP/MINLP: envelope theorem or implicit KKT (existing L1/L2/L3)
-"""
+"""Raw matrix differentiable helpers; the original-Model solve owner is suspended."""
 
 from __future__ import annotations
 
@@ -21,9 +10,6 @@ import numpy as np
 
 from discopt._relax.problem_classifier import (
     ProblemClass,
-    classify_problem,
-    extract_lp_data,
-    extract_qp_data,
 )
 from discopt._relax.problem_classifier import (
     dense_A as _dense_A,
@@ -160,35 +146,10 @@ def _qp_forward(qp_data) -> tuple[float, np.ndarray]:
 
 
 def _solve_objective(model: Model, problem_class: ProblemClass) -> float | None:
-    """Solve a model and return just the objective value.
+    """Refuse this unqualified Model-to-objective/gradient helper."""
+    from discopt._certified_views import suspend
 
-    ``None`` when the NLP solve returns no objective. A failed LP/QP forward solve
-    raises (``PounceKKTError`` for a non-converged KKT point, ``ImportError``
-    without POUNCE) -- see #1520.
-    """
-    # #1520: no except. This used to return ``None`` on ANY exception, and
-    # ``gradient`` then left that parameter's entry at 0.0 -- a silently wrong
-    # sensitivity reported as a result. The forward solvers already refuse a
-    # non-converged point loudly (``PounceKKTError``); swallowing that refusal
-    # here defeated it.
-    if problem_class == ProblemClass.LP:
-        lp_data = extract_lp_data(model)
-        lp_obj, _ = _lp_forward(lp_data)
-        return lp_obj + lp_data.obj_const
-    elif problem_class == ProblemClass.QP:
-        qp_data = extract_qp_data(model)
-        qp_obj, _ = _qp_forward(qp_data)
-        return qp_obj + qp_data.obj_const
-    else:
-        from discopt._relax.nlp_evaluator import NLPEvaluator
-        from discopt.solvers.nlp_pounce import solve_nlp
-
-        evaluator = NLPEvaluator(model)
-        lb, ub = evaluator.variable_bounds
-        x0 = 0.5 * (np.clip(lb, -100, 100) + np.clip(ub, -100, 100))
-        nlp_result = solve_nlp(evaluator, x0)
-        obj = nlp_result.objective
-        return float(obj) if obj is not None else None
+    suspend("Model differentiable objective helper")
 
 
 def _unpack_solution(model: Model, x_flat):
@@ -210,133 +171,7 @@ def differentiable_solve(
     model: Model,
     method: str = "auto",
 ) -> UnifiedDiffResult:
-    """Solve a model and return a differentiable result.
+    """Refuse this unqualified original-Model consequence owner."""
+    from discopt._certified_views import suspend
 
-    Classifies the problem and dispatches to the appropriate solver. In every
-    case the *solve* is POUNCE's and the *derivative* is JAX's — the forward
-    point comes from a KKT solve in Rust, and differentiability is a post-solve
-    ``custom_jvp`` rule built from that KKT system (the implicit function
-    theorem), not from differentiating a solver written in JAX:
-      - LP → POUNCE ``solve_lp_kkt`` + implicit-KKT JVP (``differentiable_lp``)
-      - QP → POUNCE ``solve_qp_kkt`` + OptNet implicit diff (``differentiable_qp``)
-      - MILP → B&B with LP relaxations + STE gradient
-      - MIQP → B&B with QP relaxations + STE gradient
-      - NLP/MINLP → POUNCE NLP / B&B path
-
-    Args:
-        model: A discopt Model with objective and constraints.
-        method: "auto" to detect, or force "lp", "qp", "nlp", etc.
-
-    Returns:
-        UnifiedDiffResult with solution and gradient capabilities.
-    """
-    if method == "auto":
-        problem_class = classify_problem(model)
-    else:
-        problem_class = ProblemClass(method)
-
-    n_orig = sum(v.size for v in model._variables)
-
-    if problem_class == ProblemClass.LP:
-        lp_data = extract_lp_data(model)
-        obj, x = _lp_forward(lp_data)
-        x_flat = np.asarray(x[:n_orig])
-        return UnifiedDiffResult(
-            status="optimal",
-            objective=obj + lp_data.obj_const,
-            x=x_flat,
-            x_dict=_unpack_solution(model, x_flat),
-            problem_class=problem_class,
-            _model=model,
-        )
-
-    elif problem_class == ProblemClass.QP:
-        qp_data = extract_qp_data(model)
-        # ``status`` is unconditionally "optimal" here for the same reason the LP
-        # arm above does it: ``_qp_forward`` raises ``PounceKKTError`` rather than
-        # returning a non-converged point, so reaching this line means the KKT
-        # point is stationary. The old ``qp_ipm_solve`` call mapped its own
-        # convergence code to "iteration_limit" and returned the unconverged
-        # iterate anyway -- which, for a result whose purpose is to carry a
-        # gradient, is the silently-wrong-gradient case ``solve_qp_kkt`` refuses.
-        obj, x = _qp_forward(qp_data)
-        x_flat = np.asarray(x[:n_orig])
-        return UnifiedDiffResult(
-            status="optimal",
-            objective=obj + qp_data.obj_const,
-            x=x_flat,
-            x_dict=_unpack_solution(model, x_flat),
-            problem_class=problem_class,
-            _model=model,
-        )
-
-    elif problem_class in (ProblemClass.MILP, ProblemClass.MIQP):
-        # Use the existing B&B solver, then compute relaxation gradient
-        from discopt.solver import solve_model
-
-        result = solve_model(model)
-        relaxation_obj = None
-
-        from discopt.solvers.lp_pounce import PounceKKTError
-
-        # Compute LP/QP relaxation for gradient
-        try:
-            if problem_class == ProblemClass.MILP:
-                lp_data = extract_lp_data(model)
-                relaxation_obj, _ = _lp_forward(lp_data)
-            else:
-                qp_data = extract_qp_data(model)
-                relaxation_obj, _ = _qp_forward(qp_data)
-        except (ImportError, PounceKKTError) as exc:
-            # #1520: narrowed. The forward solvers' documented declines -- POUNCE not
-            # installed, or a KKT solve that did not converge (e.g. an unbounded or
-            # infeasible continuous relaxation). The result then honestly reports
-            # ``relaxation_obj=None``; any other exception is a defect and propagates.
-            logger.debug(
-                "relaxation objective unavailable for %s: %s: %s",
-                problem_class,
-                type(exc).__name__,
-                exc,
-            )
-
-        x_flat = None
-        x_dict = None
-        if result.x is not None:
-            x_dict = result.x
-            parts = []
-            for v in model._variables:
-                parts.append(result.x[v.name].flatten())
-            x_flat = np.concatenate(parts) if parts else None
-
-        return UnifiedDiffResult(
-            status=result.status,
-            objective=result.objective if result.objective is not None else float("inf"),
-            x=x_flat,
-            x_dict=x_dict,
-            problem_class=problem_class,
-            relaxation_obj=relaxation_obj,
-            _model=model,
-        )
-
-    else:
-        # NLP / MINLP — use existing solver
-        from discopt.solver import solve_model
-
-        result = solve_model(model)
-        x_flat = None
-        x_dict = None
-        if result.x is not None:
-            x_dict = result.x
-            parts = []
-            for v in model._variables:
-                parts.append(result.x[v.name].flatten())
-            x_flat = np.concatenate(parts) if parts else None
-
-        return UnifiedDiffResult(
-            status=result.status,
-            objective=result.objective if result.objective is not None else float("inf"),
-            x=x_flat,
-            x_dict=x_dict,
-            problem_class=problem_class,
-            _model=model,
-        )
+    suspend("unified differentiable Model solve")

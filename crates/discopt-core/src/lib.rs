@@ -7,6 +7,7 @@
 
 pub mod bnb;
 pub mod decomp;
+pub mod exact_affine;
 pub mod expand;
 pub mod expr;
 pub mod lp;

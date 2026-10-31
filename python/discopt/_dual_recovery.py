@@ -130,11 +130,13 @@ def row_metadata(evaluator):
     senses: list[str] = []
     rhss: list[float] = []
     labels: list[str] = []
-    for c, sz in zip(evaluator._source_constraints, evaluator._constraint_flat_sizes):
-        sz = int(sz)
+    for start, stop, c in evaluator.constraint_row_map():
+        sz = int(stop - start)
         senses.extend([c.sense] * sz)
         rhss.extend([float(c.rhs)] * sz)
-        cname = getattr(c, "name", None) or repr(c.body)[:40]
+        cname = getattr(c, "name", None)
+        if cname is None:
+            cname = f"row[{getattr(c, 'source_row', start)}]"
         if sz > 1:
             labels.extend([f"{cname}[{i}]" for i in range(sz)])
         else:

@@ -1,20 +1,4 @@
-"""Per-node Lagrangian dual bound for the MILP branch-and-bound loop.
-
-``solve_lagrangian`` (see :mod:`discopt.decomposition.lagrangian.solver`) runs a
-full dual loop as a standalone solver. For use *inside* the B&B tree we instead
-want a cheap, valid lower bound at each node: fix good multipliers ``λ*`` once at
-the root, then at a node with tightened bounds ``[node_lb, node_ub]`` solve the
-relaxed (coupling-dualized) subproblem as an integer program and return its
-objective. Because the dualized term is ``<= 0`` at any feasible point and the
-subproblem keeps its integrality, ``L(λ*)`` is a valid lower bound on the node's
-optimum — and it can dominate the node LP relaxation exactly when the subproblem
-has a nonzero integrality gap (the reason Lagrangian relaxation helps at all).
-
-The bound is computed in the same ``min(c·x + const)`` convention the B&B uses,
-so the driver can combine it with ``result_lbs[i] = max(result_lbs[i], L)``.
-v1 is restricted to **minimization, linear** models with coupling structure;
-``try_build`` returns ``None`` (hook disabled) otherwise.
-"""
+"""Numerical Lagrangian matrix helper with a suspended original-Model factory."""
 
 from __future__ import annotations
 
@@ -23,19 +7,17 @@ import time
 
 import numpy as np
 
-from discopt.decomposition._linear import extract_linear
-from discopt.decomposition.structure import detect_decomposition
-from discopt.modeling.core import Model, ObjectiveSense, VarType
+from discopt.modeling.core import Model
 from discopt.solvers import SolveStatus
 
 logger = logging.getLogger(__name__)
 
 
 class LagrangianNodeBounder:
-    """Computes a valid Lagrangian lower bound for a B&B node.
+    """Raw matrix numerical helper; no original-Model authority is established.
 
-    Build via :meth:`try_build` (returns ``None`` when the hook does not apply),
-    call :meth:`solve_root_dual` once, then :meth:`node_bound` per node.
+    The Model-taking factory is suspended. Explicit matrix callers retain the
+    numerical constructor/subproblem contract without a source certificate.
     """
 
     def __init__(
@@ -66,67 +48,10 @@ class LagrangianNodeBounder:
 
     @classmethod
     def try_build(cls, model: Model) -> "LagrangianNodeBounder | None":
-        """Build a bounder, or return ``None`` if the hook does not apply.
+        """Refuse this unqualified original-Model consequence owner."""
+        from discopt._certified_views import suspend
 
-        Applies only to minimization, linear models that have coupling
-        constraints (annotated via ``model.mark_coupling`` or auto-detected).
-
-        Takes no engine preference (#986): the relaxed subproblem it solves is a
-        *linear* MILP whose objective becomes a node lower bound, so it is pinned
-        to the exact-vertex simplex B&B below rather than routed by the caller's
-        ``nlp_solver``. The argument is removed rather than left as a dead flag.
-        """
-        obj = model._objective
-        if obj is not None and obj.sense != ObjectiveSense.MINIMIZE:
-            return None  # v1: minimization only (sign-alignment safety)
-        try:
-            lin = extract_linear(model)
-        except Exception:
-            # Nonlinear constraint/objective, or an unsupported construct (e.g.
-            # multi-dimensional index extraction): cleanly disable the hook.
-            return None
-        if not lin.minimize:
-            return None
-        try:
-            structure = detect_decomposition(model)
-        except Exception:
-            return None
-        coupling_src = set(structure.coupling_constraints)
-        if not coupling_src:
-            return None
-
-        n = lin.n
-        A_leq, b_leq, src_leq = lin.rows_leq()
-        Ac_rows, rc_rows, Ab_rows, rb_rows = [], [], [], []
-        for vec, rhs, src in zip(A_leq, b_leq, src_leq):
-            if src in coupling_src:
-                Ac_rows.append(vec)
-                rc_rows.append(rhs)
-            else:
-                Ab_rows.append(vec)
-                rb_rows.append(rhs)
-        if not Ac_rows:
-            return None
-        A_c = np.array(Ac_rows)
-        r_c = np.array(rc_rows)
-        A_b = np.array(Ab_rows) if Ab_rows else np.zeros((0, n))
-        r_b = np.array(rb_rows) if rb_rows else np.zeros(0)
-
-        integrality = np.zeros(n, dtype=np.int32)
-        off = 0
-        for v in model._variables:
-            if v.var_type in (VarType.BINARY, VarType.INTEGER):
-                integrality[off : off + v.size] = 1
-            off += v.size
-
-        from discopt.solvers.lp_backend import get_decomposition_master_solver
-
-        try:
-            # #1614 D-27: HiGHS when available (exact-vertex, as #986 requires).
-            milp, _ = get_decomposition_master_solver()
-        except ImportError:
-            return None
-        return cls(lin.c, lin.c_offset, A_c, r_c, A_b, r_b, integrality, milp)
+        suspend("LagrangianNodeBounder.try_build")
 
     # ── subproblem ────────────────────────────────────────────
 

@@ -190,6 +190,9 @@ def solve_benders(
     SolveResult
         With a rigorous lower ``bound`` (the master objective) on convergence.
     """
+    from discopt._certified_views import suspend
+
+    suspend("solve_benders")
     from discopt.solvers.lp_backend import (
         get_decomposition_master_solver,
         get_exact_dual_lp_solver,

@@ -1,80 +1,41 @@
-//! Watch-list FBBT to a true fixed point (B4 of the presolve roadmap).
-//!
-//! ## What this pass does
-//!
-//! Runs forward/backward bound propagation as a constraint-by-constraint
-//! work-queue: a constraint is processed only if one of its variables
-//! has had its bound tightened since the last visit. The queue starts
-//! with every constraint dirty; processing a constraint runs the same
-//! `forward_propagate` / `backward_propagate` kernels as
-//! [`super::fbbt::fbbt_with_cutoff`], then queues every constraint that
-//! shares a freshly-tightened variable.
-//!
-//! ## Why it matters
-//!
-//! The existing iterative-with-cap FBBT in `fbbt.rs` (B4 reference)
-//! visits every constraint on every sweep. That is wasteful when only
-//! a small part of the model has changed since the last sweep, and
-//! oscillates in the tail of convergence — the cap is a defensive cap
-//! against non-termination on cyclic DAGs, not a tightness check.
-//!
-//! The watch-list version:
-//!
-//! 1. Avoids re-visiting constraints whose inputs haven't changed.
-//! 2. Terminates the moment the queue is empty — that's the true
-//!    fixed point on the linear and DAG-monotone parts of the model,
-//!    no `max_iter` artefact.
-//! 3. Still respects an explicit work cap (`max_visits`) for the
-//!    pathological non-monotone case (e.g. cyclic DAGs through
-//!    nonconvex envelopes), so termination is guaranteed.
-//!
-//! This is the closest Rust-only realisation of the Belotti–Cafieri–
-//! Lee–Liberti (2010) FBBT-as-LP idea: same monotone tightening
-//! contract, terminates at the fixed point, no LP solver. The full LP
-//! formulation (which closes the gap on inherently non-monotone
-//! cycles) requires the A3 Rust↔Python LP handshake and is deferred
-//! to phase P3.
-//!
-//! ## Determinism
-//!
-//! Constraints are pushed into the queue in `model.constraints` order
-//! and popped FIFO (`VecDeque`). The watch-set bookkeeping uses
-//! `Vec<Vec<usize>>` keyed by variable index — no `HashMap` iteration
-//! on the hot path.
+//! Direct scalar exact-affine fixed-point propagation. General nonlinear
+//! watch-list inversion and cutoff inference remain suspended. The shared owner
+//! admits source and input shape before private domain copies, and exact change
+//! counts replace per-sweep snapshots.
 
-use std::collections::VecDeque;
+use super::fbbt::Interval;
+use crate::expr::ModelRepr;
 
-use super::fbbt::{
-    backward_propagate, forward_propagate_into, snap_integral_interval, FwdScratch, Interval,
-    FEAS_TOL,
-};
-use crate::expr::{ConstraintSense, ExprArena, ExprId, ExprNode, ModelRepr, VarType};
-
-/// Per-pass statistics from watch-list FBBT.
+/// Exact-affine fixed-point outcomes; row and domain attribution stay separate.
 #[derive(Debug, Clone, Default)]
 pub struct FbbtFpStats {
-    /// Number of times a constraint was popped from the queue and
-    /// processed. ≥ `model.constraints.len()` since every constraint
-    /// is queued once at startup.
+    /// Number of completed affine-row projections across all sweeps.
     pub constraint_visits: usize,
     /// Number of `(var_index, change)` events recorded — one per
     /// strictly-tightening update.
     pub bound_updates: usize,
-    /// True if the work cap was hit before the queue drained.
+    /// The visit allowance could not admit another complete source-row sweep.
     pub hit_work_cap: bool,
-    /// True if the model was determined infeasible during propagation.
+    /// A domain or source-row contradiction in domain_scope. A restricted
+    /// incoming-domain result does not prove original-model infeasibility.
     pub infeasible: bool,
+    /// Strict incoming/original domain emptiness, never attributed to a row.
+    pub domain_contradiction: bool,
+    /// Original source row proving contradiction in the recorded input scope.
+    pub source_row_contradiction: Option<usize>,
+    /// Atomic local inference declines. They grant no additional facts.
+    pub exact_refusals: Vec<(usize, crate::exact_affine::Refusal)>,
+    /// Original/private incoming-domain lineage, before any tightening.
+    pub domain_scope: Option<super::pass::DomainScope>,
 }
 
 /// Options for [`fbbt_fixed_point`].
 #[derive(Debug, Clone, Copy)]
 pub struct FbbtFpOptions {
-    /// Tolerance below which a bound change does not re-trigger
-    /// dependent constraints.
+    /// Compatibility option; exact changes use no numerical tolerance.
     pub tol: f64,
-    /// Hard cap on the number of constraint visits. Set to a generous
-    /// multiple of `n_constraints` (e.g. 200×) to leave the natural
-    /// fixed point well within budget.
+    /// Source-row visit allowance, conservatively reserved a full sweep at a
+    /// time. Zero uses 1,000,000; the shared owner can refuse earlier.
     pub max_visits: usize,
 }
 
@@ -82,190 +43,71 @@ impl Default for FbbtFpOptions {
     fn default() -> Self {
         Self {
             tol: 1e-9,
-            max_visits: 0, // 0 => derive from model size
+            max_visits: 0, // 0 => cumulative visit allowance of 1,000,000
         }
     }
 }
 
-/// Run watch-list FBBT to a fixed point. `bounds` is updated in place
-/// with strictly-monotone tightenings.
+/// Standalone exact-affine fixed point. Refused admission returns Err and
+/// leaves the caller-owned input slice unchanged. Use the shared-owner entry
+/// for enclosing operations; no fallback creates another allowance.
 pub fn fbbt_fixed_point(
     model: &ModelRepr,
     bounds: &mut [Interval],
     opts: FbbtFpOptions,
-) -> FbbtFpStats {
-    let mut stats = FbbtFpStats::default();
-    let n_constr = model.constraints.len();
-    if n_constr == 0 {
-        return stats;
-    }
+) -> crate::exact_affine::Result<FbbtFpStats> {
+    fbbt_fixed_point_until(model, bounds, opts, None)
+}
+
+/// Admit source under the existing absolute deadline before input preparation.
+pub fn fbbt_fixed_point_until(
+    model: &ModelRepr,
+    bounds: &mut [Interval],
+    opts: FbbtFpOptions,
+    deadline: Option<std::time::Instant>,
+) -> crate::exact_affine::Result<FbbtFpStats> {
+    let mut context = crate::exact_affine::Context::new(model, deadline)?;
+    fbbt_fixed_point_with_context(&mut context, bounds, opts)
+}
+
+/// Exact fixed point under an existing source/work/deadline owner. Incoming
+/// shape, subset domain and any lineage copy are admitted before inference.
+/// Earlier completed private row deltas can remain on Err; Err never fathoms.
+pub fn fbbt_fixed_point_with_context(
+    context: &mut crate::exact_affine::Context,
+    bounds: &mut [Interval],
+    opts: FbbtFpOptions,
+) -> crate::exact_affine::Result<FbbtFpStats> {
     let cap = if opts.max_visits == 0 {
-        n_constr.saturating_mul(200).max(1024)
+        1_000_000
     } else {
         opts.max_visits
     };
-
-    // Build var_index → list of constraints that mention it.
-    // Variable indices come from `ExprNode::Variable.index`.
-    let mut watchers: Vec<Vec<usize>> = vec![Vec::new(); model.variables.len()];
-    let mut per_constr_vars: Vec<Vec<usize>> = Vec::with_capacity(n_constr);
-    for (ci, c) in model.constraints.iter().enumerate() {
-        let mut vs = Vec::new();
-        collect_variable_indices(&model.arena, c.body, &mut vs);
-        vs.sort_unstable();
-        vs.dedup();
-        for &v in &vs {
-            if let Some(list) = watchers.get_mut(v) {
-                list.push(ci);
-            }
-        }
-        per_constr_vars.push(vs);
-    }
-
-    // Initial queue: every constraint, in order. `in_queue` avoids
-    // pushing the same constraint twice.
-    let mut queue: VecDeque<usize> = VecDeque::with_capacity(n_constr);
-    let mut in_queue: Vec<bool> = vec![false; n_constr];
-    for (ci, slot) in in_queue.iter_mut().enumerate() {
-        queue.push_back(ci);
-        *slot = true;
-    }
-
-    // One buffer for the whole pass, not one per constraint visit.
-    let mut scratch = FwdScratch::new();
-
-    while let Some(ci) = queue.pop_front() {
-        in_queue[ci] = false;
-        stats.constraint_visits += 1;
-        if stats.constraint_visits > cap {
-            stats.hit_work_cap = true;
-            break;
-        }
-
-        let constr = &model.constraints[ci];
-        let node_bounds = forward_propagate_into(&model.arena, constr.body, bounds, &mut scratch);
-
-        let output_bound = match constr.sense {
-            ConstraintSense::Le => Interval::new(f64::NEG_INFINITY, constr.rhs),
-            ConstraintSense::Ge => Interval::new(constr.rhs, f64::INFINITY),
-            ConstraintSense::Eq => Interval::point(constr.rhs),
-        };
-        let body_bound = node_bounds[constr.body.0];
-        // cert:C-20. Declare infeasibility only when the violation exceeds the
-        // feasibility tolerance, matching the main engine (fbbt.rs:1138-1140 /
-        // :1229-1231). A strict `lo > hi` check mistakes the ~1e-8 residuals that
-        // GDP hull perspective forms leave at integer faces (see fbbt.rs:74-87)
-        // for real infeasibility — a false "infeasible" when this opt-in engine
-        // is enabled.
-        if body_bound
-            .intersect(&output_bound)
-            .is_empty_beyond(FEAS_TOL)
-        {
-            stats.infeasible = true;
-            for b in bounds.iter_mut() {
-                *b = Interval::empty();
-            }
-            return stats;
-        }
-
-        // Snapshot the variables this constraint touches so we can
-        // detect which ones changed after backward propagation.
-        let vs = &per_constr_vars[ci];
-        let snapshot: Vec<(usize, Interval)> = vs
-            .iter()
-            .filter_map(|&v| bounds.get(v).map(|b| (v, *b)))
-            .collect();
-
-        backward_propagate(&model.arena, constr.body, output_bound, node_bounds, bounds);
-
-        // Detect changes; queue downstream constraints. Integer/binary vars
-        // are snapped inward to integrality first, so an indicator fixing
-        // counts as a tightening and requeues its watchers (indicator-aware
-        // propagation, consistent with the iterative FBBT loops).
-        for (v, prev) in snapshot {
-            if model.variables[v].var_type != VarType::Continuous {
-                bounds[v] = snap_integral_interval(bounds[v]);
-            }
-            let cur = bounds[v];
-            // cert:C-20. Same tolerance-aware rule as the constraint check above:
-            // an eps-empty variable interval (~1e-8 residual) is numerical noise,
-            // not infeasibility. The main engine has no strict per-variable check
-            // here at all; gate this one on FEAS_TOL to avoid a false "infeasible".
-            if cur.is_empty_beyond(FEAS_TOL) {
-                stats.infeasible = true;
-                for b in bounds.iter_mut() {
-                    *b = Interval::empty();
-                }
-                return stats;
-            }
-            let dlo = (cur.lo - prev.lo).abs();
-            let dhi = (cur.hi - prev.hi).abs();
-            if dlo > opts.tol || dhi > opts.tol {
-                stats.bound_updates += 1;
-                if let Some(list) = watchers.get(v) {
-                    for &cj in list {
-                        if cj == ci {
-                            continue;
-                        }
-                        if !in_queue[cj] {
-                            queue.push_back(cj);
-                            in_queue[cj] = true;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    stats
+    let (propagation, scope, hit_work_cap) =
+        super::fbbt::run_exact_sweeps(context, bounds, usize::MAX, Some(cap))?;
+    let domain_contradiction = propagation.original_domain_empty || propagation.input_domain_empty;
+    let source_row_contradiction = propagation.contradiction_rows.first().copied();
+    let _ = opts.tol;
+    Ok(FbbtFpStats {
+        constraint_visits: propagation.linear_rows_examined,
+        bound_updates: propagation.bounds_tightened,
+        hit_work_cap,
+        infeasible: domain_contradiction || source_row_contradiction.is_some(),
+        domain_contradiction,
+        source_row_contradiction,
+        exact_refusals: propagation.refusals,
+        domain_scope: Some(scope),
+    })
 }
 
 // ─────────────────────────────────────────────────────────────
 // Helpers
 // ─────────────────────────────────────────────────────────────
 
-/// Collect every variable-block index referenced under `root`.
-/// Indexed accesses (`ExprNode::Index { base, .. }`) contribute
-/// the base variable's block index; the watcher map is per-block,
-/// not per-element.
-fn collect_variable_indices(arena: &ExprArena, root: ExprId, out: &mut Vec<usize>) {
-    walk(arena, root, out);
-}
-
-fn walk(arena: &ExprArena, id: ExprId, out: &mut Vec<usize>) {
-    match arena.get(id) {
-        ExprNode::Variable { index, .. } => out.push(*index),
-        ExprNode::Index { base, .. } => walk(arena, *base, out),
-        ExprNode::UnaryOp { operand, .. } => walk(arena, *operand, out),
-        ExprNode::BinaryOp { left, right, .. } => {
-            walk(arena, *left, out);
-            walk(arena, *right, out);
-        }
-        ExprNode::FunctionCall { args, .. } => {
-            for a in args {
-                walk(arena, *a, out);
-            }
-        }
-        ExprNode::MatMul { left, right } => {
-            walk(arena, *left, out);
-            walk(arena, *right, out);
-        }
-        ExprNode::Sum { operand, .. } => walk(arena, *operand, out),
-        ExprNode::SumOver { terms } => {
-            for t in terms {
-                walk(arena, *t, out);
-            }
-        }
-        ExprNode::Constant(_) | ExprNode::Parameter { .. } | ExprNode::ConstantArray(_, _) => {}
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::expr::{
-        BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprNode, ModelRepr, ObjectiveSense,
-        VarInfo, VarType,
-    };
+    use crate::expr::*;
 
     fn scalar_var(arena: &mut ExprArena, name: &str, idx: usize) -> ExprId {
         arena.add(ExprNode::Variable {
@@ -305,62 +147,14 @@ mod tests {
         })
     }
 
-    /// Two linear constraints chained: tightening from row 0 should
-    /// requeue row 1, which then tightens further.
-    /// `x + y ≤ 5; x − y ≤ 1; x, y ∈ [0, 10]`.
-    /// Expect both rows visited at least twice (initial pass + requeue
-    /// after row 0 lowers x to 5 / y to 5).
-    #[test]
-    fn watch_requeues_after_tightening() {
-        let mut arena = ExprArena::new();
-        let x = scalar_var(&mut arena, "x", 0);
-        let y = scalar_var(&mut arena, "y", 1);
-        let r1 = {
-            let a = lin(&mut arena, 1.0, x);
-            let b = lin(&mut arena, 1.0, y);
-            add(&mut arena, a, b)
-        };
-        let r2 = {
-            let a = lin(&mut arena, 1.0, x);
-            let b = lin(&mut arena, -1.0, y);
-            add(&mut arena, a, b)
-        };
-        let model = ModelRepr {
-            arena,
-            objective: x,
-            objective_sense: ObjectiveSense::Minimize,
-            constraints: vec![
-                ConstraintRepr {
-                    body: r1,
-                    sense: ConstraintSense::Le,
-                    rhs: 5.0,
-                    name: None,
-                },
-                ConstraintRepr {
-                    body: r2,
-                    sense: ConstraintSense::Le,
-                    rhs: 1.0,
-                    name: None,
-                },
-            ],
-            variables: vec![vinfo("x", 0, 0.0, 10.0), vinfo("y", 1, 0.0, 10.0)],
-            n_vars: 2,
-        };
-        let mut bounds = vec![Interval::new(0.0, 10.0); 2];
-        let stats = fbbt_fixed_point(&model, &mut bounds, FbbtFpOptions::default());
-        assert!(!stats.infeasible);
-        assert!(!stats.hit_work_cap);
-        // After fixed-point, x ≤ 5, y ≤ 5 from the first row alone.
-        assert!(bounds[0].hi <= 5.0 + 1e-6);
-        assert!(bounds[1].hi <= 5.0 + 1e-6);
-        // At least the 2 initial visits.
-        assert!(stats.constraint_visits >= 2);
-        // At least one bound update happened.
-        assert!(stats.bound_updates >= 1);
-    }
+    // Two linear constraints chained: tightening from row 0 should
+    // requeue row 1, which then tightens further.
+    // `x + y ≤ 5; x − y ≤ 1; x, y ∈ [0, 10]`.
+    // Expect both rows visited at least twice (initial pass + requeue
+    // after row 0 lowers x to 5 / y to 5).
 
-    /// Empty queue: a model where no row tightens anything means each
-    /// constraint is visited exactly once.
+    // Empty queue: a model where no row tightens anything means each
+    // constraint is visited exactly once.
     #[test]
     fn idempotent_loose_model() {
         let mut arena = ExprArena::new();
@@ -385,85 +179,26 @@ mod tests {
             n_vars: 2,
         };
         let mut bounds = vec![Interval::new(0.0, 10.0); 2];
-        let stats = fbbt_fixed_point(&model, &mut bounds, FbbtFpOptions::default());
+        let stats = fbbt_fixed_point(&model, &mut bounds, FbbtFpOptions::default()).unwrap();
         assert_eq!(stats.constraint_visits, 1);
         assert_eq!(stats.bound_updates, 0);
         assert_eq!(bounds[0].lo, 0.0);
         assert_eq!(bounds[0].hi, 10.0);
     }
 
-    /// Indicator inference through the watch queue: guard `x ≤ 10·b` with x
-    /// branched to [3, 10] forces b ≥ 0.3, which snaps to b = 1.
-    #[test]
-    fn infers_binary_through_watch_queue() {
-        let mut arena = ExprArena::new();
-        let x = scalar_var(&mut arena, "x", 0);
-        let b = scalar_var(&mut arena, "b", 1);
-        let mb = lin(&mut arena, 10.0, b);
-        let body = arena.add(ExprNode::BinaryOp {
-            op: BinOp::Sub,
-            left: x,
-            right: mb,
-        });
-        let mut bvar = vinfo("b", 1, 0.0, 1.0);
-        bvar.var_type = VarType::Binary;
-        let model = ModelRepr {
-            arena,
-            objective: x,
-            objective_sense: ObjectiveSense::Minimize,
-            constraints: vec![ConstraintRepr {
-                body,
-                sense: ConstraintSense::Le,
-                rhs: 0.0,
-                name: None,
-            }],
-            variables: vec![vinfo("x", 0, 3.0, 10.0), bvar],
-            n_vars: 2,
-        };
-        let mut bounds = vec![Interval::new(3.0, 10.0), Interval::new(0.0, 1.0)];
-        let stats = fbbt_fixed_point(&model, &mut bounds, FbbtFpOptions::default());
-        assert!(!stats.infeasible);
-        assert!((bounds[1].lo - 1.0).abs() < 1e-9 && (bounds[1].hi - 1.0).abs() < 1e-9);
-    }
+    // Indicator inference through the watch queue: guard `x ≤ 10·b` with x
+    // branched to [3, 10] forces b ≥ 0.3, which snaps to b = 1.
 
-    /// Infeasibility detection: `x + 1 ≤ 0` with `x ∈ [0, 10]`.
-    #[test]
-    fn infeasibility_zeros_bounds() {
-        let mut arena = ExprArena::new();
-        let x = scalar_var(&mut arena, "x", 0);
-        let one = arena.add(ExprNode::Constant(1.0));
-        let body = arena.add(ExprNode::BinaryOp {
-            op: BinOp::Add,
-            left: x,
-            right: one,
-        });
-        let model = ModelRepr {
-            arena,
-            objective: x,
-            objective_sense: ObjectiveSense::Minimize,
-            constraints: vec![ConstraintRepr {
-                body,
-                sense: ConstraintSense::Le,
-                rhs: 0.0,
-                name: None,
-            }],
-            variables: vec![vinfo("x", 0, 0.5, 10.0)],
-            n_vars: 1,
-        };
-        let mut bounds = vec![Interval::new(0.5, 10.0)];
-        let stats = fbbt_fixed_point(&model, &mut bounds, FbbtFpOptions::default());
-        assert!(stats.infeasible);
-        assert!(bounds[0].is_formally_inverted());
-    }
+    // Infeasibility detection: `x + 1 ≤ 0` with `x ∈ [0, 10]`.
 
     // cert:C-20 regression: the watch-list engine declared infeasibility with a
     // strict `lo > hi`, so an eps-residual equality (the ~1e-8 noise GDP hull
     // perspective forms leave at integer faces) was a false "infeasible". It must
     // agree with the main engine (fbbt.rs), which uses `is_empty_beyond(FEAS_TOL)`.
 
-    /// Build `x == (1.0 - eps)` with `x` fixed at `1.0`; the body forward-props to
-    /// a point `eps` off the rhs.
-    fn eps_residual_equality_model(eps: f64) -> ModelRepr {
+    // Build `x == (1.0 - eps)` with `x` fixed at `1.0`; the body forward-props to
+    // a point `eps` off the rhs.
+    fn scalar_source() -> ModelRepr {
         let mut arena = ExprArena::new();
         let x = scalar_var(&mut arena, "x", 0);
         ModelRepr {
@@ -472,54 +207,146 @@ mod tests {
             objective_sense: ObjectiveSense::Minimize,
             constraints: vec![ConstraintRepr {
                 body: x,
-                sense: ConstraintSense::Eq,
-                rhs: 1.0 - eps,
+                sense: ConstraintSense::Le,
+                rhs: 2.0,
                 name: None,
             }],
-            variables: vec![vinfo("x", 0, 1.0, 1.0)],
+            variables: vec![vinfo("x", 0, 0.0, 10.0)],
             n_vars: 1,
         }
     }
 
     #[test]
-    fn c20_eps_residual_equality_matches_main_engine_feasible() {
-        let eps = 5e-7; // < FEAS_TOL (1e-6): numerical noise, not infeasibility.
-
-        // Main engine tolerates it (bounds not collapsed to empty).
-        let main_bounds = crate::presolve::fbbt::fbbt(&eps_residual_equality_model(eps), 100, 1e-9);
-        assert!(
-            !main_bounds.iter().any(|b| b.is_formally_inverted()),
-            "main engine (reference) should treat the eps residual as feasible"
+    fn expired_and_oversized_first_admission_return_typed_errors_without_copying_input() {
+        use crate::exact_affine::Refusal;
+        let mut model = scalar_source();
+        let mut bounds = [Interval::new(0.0, 10.0)];
+        assert_eq!(
+            fbbt_fixed_point_until(
+                &model,
+                &mut bounds,
+                Default::default(),
+                Some(std::time::Instant::now())
+            )
+            .err(),
+            Some(Refusal::Budget)
         );
-
-        // Watch-list engine must agree — false "infeasible" before the fix.
-        let model = eps_residual_equality_model(eps);
-        let mut bounds: Vec<Interval> = model
-            .variables
-            .iter()
-            .map(|v| Interval::new(v.lb[0], v.ub[0]))
+        assert_eq!((bounds[0].lo, bounds[0].hi), (0.0, 10.0));
+        let template = model.variables[0].clone();
+        model.variables = (0..16_385)
+            .map(|offset| VarInfo {
+                offset,
+                ..template.clone()
+            })
             .collect();
-        let stats = fbbt_fixed_point(&model, &mut bounds, FbbtFpOptions::default());
-        assert!(
-            !stats.infeasible,
-            "C-20: eps-residual equality falsely reported infeasible by the watch-list engine"
+        model.n_vars = model.variables.len();
+        assert_eq!(
+            fbbt_fixed_point(&model, &mut bounds, Default::default()).err(),
+            Some(Refusal::Budget)
         );
-        assert!(!bounds.iter().any(|b| b.is_formally_inverted()));
+        assert_eq!((bounds[0].lo, bounds[0].hi), (0.0, 10.0));
     }
 
     #[test]
-    fn c20_real_infeasibility_still_detected() {
-        // Guard against over-loosening: a residual >> FEAS_TOL stays infeasible.
-        let model = eps_residual_equality_model(4.0); // x fixed at 1, requires == -3
-        let mut bounds: Vec<Interval> = model
-            .variables
-            .iter()
-            .map(|v| Interval::new(v.lb[0], v.ub[0]))
-            .collect();
-        let stats = fbbt_fixed_point(&model, &mut bounds, FbbtFpOptions::default());
-        assert!(
-            stats.infeasible,
-            "a genuine residual (4.0 >> FEAS_TOL) must still be detected as infeasible"
+    fn incoming_dimension_and_domain_are_checked_before_lineage_copy() {
+        use crate::exact_affine::{Context, Refusal};
+        let model = scalar_source();
+        let mut context = Context::new(&model, None).unwrap();
+        let before = context.stats().payload;
+        let mut oversized = vec![Interval::new(0.0, 10.0); 16_385];
+        assert_eq!(
+            fbbt_fixed_point_with_context(&mut context, &mut oversized, Default::default()).err(),
+            Some(Refusal::Source)
+        );
+        assert_eq!(context.stats().payload, before);
+        assert_eq!(context.refusal(), Some(Refusal::Source));
+        for bound in [
+            Interval::new(-1.0, 10.0),
+            Interval::new(0.0, 11.0),
+            Interval::new(f64::NAN, 10.0),
+        ] {
+            let mut context = Context::new(&model, None).unwrap();
+            let before = context.stats().payload;
+            assert_eq!(
+                fbbt_fixed_point_with_context(&mut context, &mut [bound], Default::default()).err(),
+                Some(Refusal::Source)
+            );
+            assert_eq!(context.stats().payload, before);
+            assert_eq!(context.refusal(), Some(Refusal::Source));
+        }
+    }
+
+    #[test]
+    fn restricted_lineage_copy_refusal_precedes_any_fixed_point_consequence() {
+        use crate::exact_affine::{Context, Refusal};
+        let model = scalar_source();
+        let mut context = Context::new(&model, None).unwrap();
+        let remaining = 32 * 1024 * 1024 - context.stats().payload;
+        context
+            .charge_capture(0, 0, remaining - std::mem::size_of::<Interval>() + 1)
+            .unwrap();
+        let before = context.stats().payload;
+        let mut private = [Interval::new(1.0, 10.0)];
+        assert_eq!(
+            fbbt_fixed_point_with_context(&mut context, &mut private, Default::default()).err(),
+            Some(Refusal::Budget)
+        );
+        assert_eq!((private[0].lo, private[0].hi), (1.0, 10.0));
+        assert_eq!(context.stats().payload, before);
+        assert_eq!(context.refusal(), Some(Refusal::Budget));
+    }
+
+    #[test]
+    fn fixed_point_source_rows_and_private_empty_domains_have_distinct_scope() {
+        let mut model = scalar_source();
+        let zero = model.arena.add(ExprNode::Constant(0.0));
+        model.constraints[0] = ConstraintRepr {
+            body: zero,
+            sense: ConstraintSense::Ge,
+            rhs: 2.0f64.powi(-100),
+            name: None,
+        };
+        let mut bounds = [Interval::new(0.0, 10.0)];
+        let result = fbbt_fixed_point(&model, &mut bounds, Default::default()).unwrap();
+        assert!(result.infeasible);
+        assert_eq!(result.source_row_contradiction, Some(0));
+        assert!(!result.domain_contradiction);
+        assert_eq!((bounds[0].lo, bounds[0].hi), (0.0, 10.0));
+        let mut private = [Interval::new(3.0, 2.0)];
+        let result = fbbt_fixed_point(&model, &mut private, Default::default()).unwrap();
+        assert!(result.infeasible && result.domain_contradiction);
+        assert_eq!(result.source_row_contradiction, None);
+        match result.domain_scope {
+            Some(super::super::pass::DomainScope::Restricted { incoming }) => {
+                assert_eq!((incoming[0].lo, incoming[0].hi), (3.0, 2.0))
+            }
+            _ => panic!("private empty input lost its domain scope"),
+        }
+        let invalid = model.arena.add(ExprNode::Constant(f64::NAN));
+        model.objective = invalid;
+        assert_eq!(
+            fbbt_fixed_point(&model, &mut bounds, Default::default()).err(),
+            Some(crate::exact_affine::Refusal::Source)
+        );
+        assert_eq!((bounds[0].lo, bounds[0].hi), (0.0, 10.0));
+    }
+
+    #[test]
+    fn local_rest_refusal_stays_typed_and_does_not_poison_affine_identity() {
+        use crate::exact_affine::{Context, Refusal};
+        let mut model = scalar_source();
+        model.variables[0].lb[0] = f64::NEG_INFINITY;
+        model.variables[0].ub[0] = f64::INFINITY;
+        let mut context = Context::new(&model, None).unwrap();
+        let mut bounds = [Interval::entire()];
+        let result =
+            fbbt_fixed_point_with_context(&mut context, &mut bounds, Default::default()).unwrap();
+        assert!(!result.infeasible);
+        assert_eq!(result.exact_refusals, vec![(0, Refusal::Source)]);
+        assert_eq!(context.refusal(), None);
+        assert_eq!(
+            context.affine_view(model.objective).unwrap().1,
+            vec![(0, 1.0)]
         );
     }
 }

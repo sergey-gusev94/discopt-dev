@@ -104,6 +104,16 @@ pub struct VarAggregation {
 /// counter is positive *or* at least one collection is non-empty.
 #[derive(Debug, Clone)]
 pub struct PresolveDelta {
+    /// This transform is deliberately suspended and made no model/domain change.
+    pub suspended: bool,
+    /// Exact emptiness of the current declared/private domain, with no row attribution.
+    pub domain_contradiction: bool,
+    /// Exact contradictions attributed to original source row slots.
+    pub source_row_contradictions: Vec<usize>,
+    /// Atomic exact-inference refusals, distinct from proven contradiction.
+    pub exact_refusals: Vec<(usize, crate::exact_affine::Refusal)>,
+    /// Admission failure before row processing.
+    pub source_refusal: Option<crate::exact_affine::Refusal>,
     /// Stable identifier for the pass that produced this delta.
     pub pass_name: &'static str,
     /// Sweep iteration (0-based) in which this pass ran. Useful for
@@ -182,6 +192,11 @@ impl PresolveDelta {
     pub fn empty(pass_name: &'static str, iter: u32) -> Self {
         Self {
             pass_name,
+            suspended: false,
+            domain_contradiction: false,
+            source_row_contradictions: Vec::new(),
+            exact_refusals: Vec::new(),
+            source_refusal: None,
             pass_iter: iter,
             bounds_tightened: 0,
             var_bounds_after: None,
@@ -264,6 +279,8 @@ pub enum TerminationReason {
     WorkBudget,
     /// A pass detected infeasibility (e.g. FBBT empty interval).
     Infeasible,
+    /// Source authority or its cumulative deadline was refused.
+    SourceRefused,
 }
 
 /// Relative floor on what counts as a *tightening*, below which a moved
@@ -351,11 +368,11 @@ mod tests {
         assert!(d.made_progress());
     }
 
-    /// #1053: probing re-derives an identical implication set from
-    /// unchanged bounds on every sweep. Counting that as progress makes
-    /// `made_progress()` permanently true and the fixed point
-    /// unreachable. The actionable half of probing's output —
-    /// tightened bounds, fixed variables — is counted above.
+    // #1053: probing re-derives an identical implication set from
+    // unchanged bounds on every sweep. Counting that as progress makes
+    // `made_progress()` permanently true and the fixed point
+    // unreachable. The actionable half of probing's output —
+    // tightened bounds, fixed variables — is counted above.
     #[test]
     fn diagnostic_structure_alone_is_not_progress() {
         let mut d = PresolveDelta::empty("test", 0);
@@ -384,11 +401,11 @@ mod tests {
         assert_eq!(count_tightened(&before, &after), 2);
     }
 
-    /// #1053: last-bit movement is not progress.
-    ///
-    /// On `hda` the bound vector moved by 4.0e-14 across ten sweeps while
-    /// each of those sweeps reported 3-9 tightenings, so presolve never
-    /// reached its fixed point and burned its whole time budget.
+    // #1053: last-bit movement is not progress.
+    //
+    // On `hda` the bound vector moved by 4.0e-14 across ten sweeps while
+    // each of those sweeps reported 3-9 tightenings, so presolve never
+    // reached its fixed point and burned its whole time budget.
     #[test]
     fn count_tightened_ignores_numerical_noise() {
         let before = vec![Interval::new(0.0, 10.0), Interval::new(-500.0, 500.0)];
@@ -407,10 +424,10 @@ mod tests {
         assert_eq!(count_tightened(&before, &real), 4);
     }
 
-    /// An unbounded endpoint becoming finite is always progress, however the
-    /// tolerance is scaled. A threshold scaled by the *larger* magnitude would
-    /// be infinite here (or 1e11 for a 1e20 sentinel bound) and would discard
-    /// the single most valuable tightening presolve can make.
+    // An unbounded endpoint becoming finite is always progress, however the
+    // tolerance is scaled. A threshold scaled by the *larger* magnitude would
+    // be infinite here (or 1e11 for a 1e20 sentinel bound) and would discard
+    // the single most valuable tightening presolve can make.
     #[test]
     fn count_tightened_counts_an_infinite_bound_becoming_finite() {
         let before = vec![Interval::new(f64::NEG_INFINITY, f64::INFINITY)];
@@ -431,8 +448,8 @@ mod tests {
         assert_eq!(count_tightened(&sent, &nudged), 0);
     }
 
-    /// The tolerance must not let a *loosening* count, and must not let a
-    /// pass claim progress for a bound that did not move at all.
+    // The tolerance must not let a *loosening* count, and must not let a
+    // pass claim progress for a bound that did not move at all.
     #[test]
     fn count_tightened_ignores_loosening_and_no_ops() {
         let before = vec![Interval::new(0.0, 10.0)];

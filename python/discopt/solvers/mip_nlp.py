@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from typing import Any, Optional, cast
 
-from discopt.modeling.core import Model, ObjectiveSense, SolveResult
+from discopt.modeling.core import Model, ObjectiveSense, SolveResult, _exact_source_solve
 from discopt.solvers.mip_nlp_options import (
     FP_OPTION_KEYS,
     GOA_OPTION_KEYS,
@@ -825,6 +825,7 @@ def _normalize_method(method: Any) -> str:
     return normalized
 
 
+@_exact_source_solve
 def solve_mip_nlp(
     model: Model,
     *,

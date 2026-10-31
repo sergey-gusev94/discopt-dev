@@ -76,12 +76,51 @@ pub struct PresolveResult {
     /// presolve as `Infeasible`; it is surfaced rather than silently absorbed so
     /// that a *rising* count is visible as the numerical smell it is.
     pub subtol_crossings_repaired: usize,
+    /// Original source-row slot whose exact contradiction stopped presolve.
+    pub source_row_contradiction: Option<usize>,
+    /// Initial/current domain emptiness, separately attributed from source rows.
+    pub domain_contradiction: bool,
+    /// Source admission or cumulative resource refusal, never infeasibility.
+    pub source_refusal: Option<crate::exact_affine::Refusal>,
+    /// Enclosing exact operation owner retained for downstream consumers.
+    pub exact: Result<crate::exact_affine::SharedContext, crate::exact_affine::Refusal>,
+    /// Explicit original/private incoming-domain lineage of this result.
+    pub domain_scope: super::pass::DomainScope,
 }
 
 /// Run the fixed-point loop on `model` with the given options.
-pub fn run(model: crate::expr::ModelRepr, mut opts: OrchestratorOptions) -> PresolveResult {
+pub fn run(model: crate::expr::ModelRepr, opts: OrchestratorOptions) -> PresolveResult {
     let started = Instant::now();
-    let mut ctx = PresolveContext::from_model(model);
+    let deadline = (opts.time_limit_ms > 0)
+        .then(|| started + std::time::Duration::from_millis(opts.time_limit_ms));
+    run_context(
+        PresolveContext::from_model_until(model, deadline),
+        opts,
+        started,
+    )
+}
+
+/// Run presolve without recapturing or resetting an enclosing exact operation.
+pub fn run_with_exact(
+    model: crate::expr::ModelRepr,
+    opts: OrchestratorOptions,
+    exact: crate::exact_affine::SharedContext,
+) -> PresolveResult {
+    let started = Instant::now();
+    if let Ok(mut owner) = exact.lock() {
+        owner.set_deadline(
+            (opts.time_limit_ms > 0)
+                .then(|| started + std::time::Duration::from_millis(opts.time_limit_ms)),
+        );
+    }
+    run_context(PresolveContext::with_exact(model, exact), opts, started)
+}
+
+fn run_context(
+    mut ctx: PresolveContext,
+    mut opts: OrchestratorOptions,
+    started: Instant,
+) -> PresolveResult {
     // Expose the run deadline so long passes (probing) can bail mid-loop
     // instead of only being stopped by the between-passes check below.
     ctx.deadline = if opts.time_limit_ms > 0 {
@@ -89,17 +128,68 @@ pub fn run(model: crate::expr::ModelRepr, mut opts: OrchestratorOptions) -> Pres
     } else {
         None
     };
+    if let Ok(shared) = &ctx.exact {
+        if let Ok(mut owner) = shared.lock() {
+            owner.set_deadline(ctx.deadline);
+        }
+    }
+    let mut source_row_contradiction = None;
+    let mut source_refusal = match &ctx.exact {
+        Ok(owner) => match owner.lock() {
+            Ok(context) => context.poll().err(),
+            Err(_) => Some(crate::exact_affine::Refusal::Source),
+        },
+        Err(reason) => Some(*reason),
+    };
+    let mut domain_contradiction =
+        source_refusal.is_none() && ctx.bounds.iter().any(|bound| bound.lo > bound.hi);
     let mut deltas: Vec<PresolveDelta> = Vec::new();
-    let mut terminated_by = TerminationReason::IterationCap;
+    let mut terminated_by = if source_refusal.is_some() {
+        TerminationReason::SourceRefused
+    } else if domain_contradiction {
+        TerminationReason::Infeasible
+    } else {
+        TerminationReason::IterationCap
+    };
     let mut last_iter: u32 = 0;
     let mut subtol_crossings_repaired: usize = 0;
 
     'outer: for sweep in 0..opts.max_iterations {
+        if source_refusal.is_some() || domain_contradiction {
+            break;
+        }
         ctx.iter = sweep;
         last_iter = sweep + 1;
         let mut sweep_progress = false;
 
         for pass in opts.pass_order.iter_mut() {
+            // Reserve a complete new log buffer before growth, including work
+            // to move existing entries. Geometric growth bounds repeated copies.
+            let log_capacity = if deltas.len() == deltas.capacity() {
+                deltas.capacity().checked_mul(2).map(|n| n.max(1))
+            } else {
+                Some(0)
+            };
+            let log_payload =
+                log_capacity.and_then(|n| n.checked_mul(std::mem::size_of::<PresolveDelta>()));
+            let authority = match &ctx.exact {
+                Ok(shared) => match shared.lock() {
+                    Ok(mut owner) => match log_payload {
+                        Some(payload) => owner.charge_capture(1 + payload / 64, 0, payload),
+                        None => Err(owner.refuse(crate::exact_affine::Refusal::Budget)),
+                    },
+                    Err(_) => Err(crate::exact_affine::Refusal::Source),
+                },
+                Err(e) => Err(*e),
+            };
+            if let Err(e) = authority {
+                source_refusal = Some(e);
+                terminated_by = TerminationReason::SourceRefused;
+                break 'outer;
+            }
+            if let Some(capacity) = log_capacity.filter(|&capacity| capacity > 0) {
+                deltas.reserve_exact(capacity - deltas.len());
+            }
             // Snapshot category up front: invoking `run` may mutate the
             // pass's own state but the category is stable per impl.
             let category = pass.category();
@@ -147,6 +237,34 @@ pub fn run(model: crate::expr::ModelRepr, mut opts: OrchestratorOptions) -> Pres
                     delta.aux_vars_introduced,
                     delta.vars_aggregated.len(),
                 );
+            }
+
+            if let Err(reason) = &ctx.exact {
+                delta.source_refusal.get_or_insert(*reason);
+            }
+            if delta.domain_contradiction {
+                domain_contradiction = true;
+                deltas.push(delta);
+                terminated_by = TerminationReason::Infeasible;
+                break 'outer;
+            }
+            if let Some(row) = delta.source_row_contradictions.first() {
+                source_row_contradiction = Some(*row);
+                deltas.push(delta);
+                terminated_by = TerminationReason::Infeasible;
+                break 'outer;
+            }
+            if let Some(e) = delta.source_refusal.or_else(|| {
+                delta
+                    .exact_refusals
+                    .iter()
+                    .find(|(_, e)| *e == crate::exact_affine::Refusal::Budget)
+                    .map(|(_, e)| *e)
+            }) {
+                source_refusal = Some(e);
+                deltas.push(delta);
+                terminated_by = TerminationReason::SourceRefused;
+                break 'outer;
             }
 
             // #907. A bound crossing below `FEAS_TOL` is floating-point noise,
@@ -203,6 +321,23 @@ pub fn run(model: crate::expr::ModelRepr, mut opts: OrchestratorOptions) -> Pres
     // `bounds`; fixed-point detection within a single `run` already works
     // because `ctx.bounds` carries across sweeps.
 
+    // Final output preparation belongs to the same operation allowance, even
+    // when a pass ended the last sweep or reported an empty domain.
+    let final_refusal = match &ctx.exact {
+        Ok(owner) => owner
+            .lock()
+            .map_err(|_| crate::exact_affine::Refusal::Source)
+            .and_then(|context| context.poll())
+            .err(),
+        Err(reason) => Some(*reason),
+    };
+    if let Some(reason) = final_refusal {
+        source_refusal = Some(reason);
+        source_row_contradiction = None;
+        domain_contradiction = false;
+        terminated_by = TerminationReason::SourceRefused;
+        ctx.domain_scope = super::pass::DomainScope::Refused;
+    }
     PresolveResult {
         model: ctx.model,
         bounds: ctx.bounds,
@@ -210,11 +345,62 @@ pub fn run(model: crate::expr::ModelRepr, mut opts: OrchestratorOptions) -> Pres
         iterations: last_iter,
         terminated_by,
         subtol_crossings_repaired,
+        source_row_contradiction,
+        domain_contradiction,
+        source_refusal,
+        exact: ctx.exact,
+        domain_scope: ctx.domain_scope,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn final_publication_observes_expiry_from_last_pass() {
+        struct Expire;
+        impl PresolvePass for Expire {
+            fn name(&self) -> &'static str {
+                "expire"
+            }
+            fn category(&self) -> PassCategory {
+                PassCategory::BoundsOnly
+            }
+            fn run(&mut self, ctx: &mut PresolveContext) -> PresolveDelta {
+                ctx.exact
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .set_deadline(Some(Instant::now()));
+                PresolveDelta::empty(self.name(), ctx.iter)
+            }
+        }
+        let result = run(
+            trivial_model(),
+            OrchestratorOptions::with_passes(vec![Box::new(Expire)]),
+        );
+        assert_eq!(
+            result.source_refusal,
+            Some(crate::exact_affine::Refusal::Budget)
+        );
+        assert_eq!(result.terminated_by, TerminationReason::SourceRefused);
+        assert!(matches!(
+            result.domain_scope,
+            super::super::pass::DomainScope::Refused
+        ));
+        assert!(!result.domain_contradiction && result.source_row_contradiction.is_none());
+    }
+
+    // Fixtures must authenticate the same contiguous scalar-column layout as
+    // production capture; duplicate default offsets are malformed source.
+    fn with_offsets(mut model: crate::expr::ModelRepr) -> crate::expr::ModelRepr {
+        let mut offset = 0;
+        for variable in &mut model.variables {
+            variable.offset = offset;
+            offset += variable.size;
+        }
+        model
+    }
     use super::super::passes;
     use super::*;
     use crate::expr::*;
@@ -227,7 +413,7 @@ mod tests {
             size: 1,
             shape: vec![],
         });
-        ModelRepr {
+        with_offsets(ModelRepr {
             arena,
             objective: x,
             objective_sense: ObjectiveSense::Minimize,
@@ -242,7 +428,7 @@ mod tests {
                 ub: vec![1.0],
             }],
             n_vars: 1,
-        }
+        })
     }
 
     // ── #907: a sub-FEAS_TOL crossing must not abort the presolve sweep ──
@@ -254,7 +440,7 @@ mod tests {
     // after 1 sweep instead of 16 — and fired on zero instances with a crossing
     // above FEAS_TOL. Every abort it produced corpus-wide was spurious.
 
-    /// A pass that stamps a fixed interval onto variable 0, once.
+    // A pass that stamps a fixed interval onto variable 0, once.
     struct StampPass {
         iv: super::super::fbbt::Interval,
         done: bool,
@@ -298,7 +484,7 @@ mod tests {
         assert!(result.bounds[0].contains(226.699_999_999_999_9));
     }
 
-    /// ANTI-PERMISSIVENESS CONTROL: a crossing beyond FEAS_TOL must still abort.
+    // ANTI-PERMISSIVENESS CONTROL: a crossing beyond FEAS_TOL must still abort.
     #[test]
     fn genuine_crossing_still_aborts_sweep() {
         let iv = super::super::fbbt::Interval::new(1.0, 0.0); // crossing 1.0
@@ -320,18 +506,18 @@ mod tests {
         assert!(result.iterations >= 1);
     }
 
-    /// #1053: a pass that only *reports* structure must not keep the
-    /// orchestrator sweeping.
-    ///
-    /// `DiagnosticOnlyPass` mimics probing at its fixed point: it
-    /// re-derives the same implications and cliques on every sweep and
-    /// changes nothing. Before the fix, `made_progress()` counted
-    /// `structure.implications`, so a sweep containing such a pass always
-    /// claimed progress and the loop ran to `max_iterations`. Measured
-    /// standalone on MINLPLib `hda` at a 30 s presolve budget: 16 sweeps
-    /// / `IterationCap` / 22.68 s before, 6 sweeps / `NoProgress` /
-    /// 9.55 s after, with an identical reduction either way — sweeps
-    /// 7..16 were pure waste.
+    // #1053: a pass that only *reports* structure must not keep the
+    // orchestrator sweeping.
+    //
+    // `DiagnosticOnlyPass` mimics probing at its fixed point: it
+    // re-derives the same implications and cliques on every sweep and
+    // changes nothing. Before the fix, `made_progress()` counted
+    // `structure.implications`, so a sweep containing such a pass always
+    // claimed progress and the loop ran to `max_iterations`. Measured
+    // standalone on MINLPLib `hda` at a 30 s presolve budget: 16 sweeps
+    // / `IterationCap` / 22.68 s before, 6 sweeps / `NoProgress` /
+    // 9.55 s after, with an identical reduction either way — sweeps
+    // 7..16 were pure waste.
     #[test]
     fn diagnostic_only_pass_does_not_drive_sweeps() {
         const CAP: u32 = 8;
@@ -358,10 +544,10 @@ mod tests {
         assert!(!result.deltas[0].structure.redundant_constraints.is_empty());
     }
 
-    /// ANTI-VACUITY CONTROL for the test above: the #1053 contract check
-    /// must actually fire. A `BoundsOnly` pass that claims a model
-    /// change is a false progress signal, and the orchestrator refuses
-    /// it rather than looping to the cap on a lie.
+    // ANTI-VACUITY CONTROL for the test above: the #1053 contract check
+    // must actually fire. A `BoundsOnly` pass that claims a model
+    // change is a false progress signal, and the orchestrator refuses
+    // it rather than looping to the cap on a lie.
     #[test]
     #[should_panic(expected = "reported a model change it cannot have made")]
     #[cfg(debug_assertions)]
@@ -413,7 +599,7 @@ mod tests {
         }
     }
 
-    /// Build `cx·x + cy·y == rhs`; leaves must already be in `arena`.
+    // Build `cx·x + cy·y == rhs`; leaves must already be in `arena`.
     fn affine_eq(
         arena: &mut ExprArena,
         cx: f64,
@@ -465,7 +651,7 @@ mod tests {
             left: x0,
             right: x2,
         });
-        let model = ModelRepr {
+        let model = with_offsets(ModelRepr {
             arena,
             objective: obj,
             objective_sense: ObjectiveSense::Minimize,
@@ -476,7 +662,7 @@ mod tests {
                 vinfo("x2", 0.0, 10.0),
             ],
             n_vars: 3,
-        };
+        });
 
         let opts = OrchestratorOptions::with_passes(vec![Box::new(passes::AggregatePass)]);
         let result = run(model, opts);
@@ -487,8 +673,8 @@ mod tests {
             "C-16: feasible model reported infeasible after aggregation shrink"
         );
         // x1 removed → 2 survivors; x2 keeps its true [0, 10] bounds.
-        assert_eq!(result.bounds.len(), 2);
-        let x2_bounds = result.bounds[1];
+        assert_eq!(result.bounds.len(), 3);
+        let x2_bounds = result.bounds[2];
         assert!(
             (x2_bounds.lo - 0.0).abs() < 1e-9 && (x2_bounds.hi - 10.0).abs() < 1e-9,
             "C-16: unrelated survivor x2 bounds fused, got [{}, {}]",
@@ -512,7 +698,7 @@ mod tests {
             left: x0,
             right: x2,
         });
-        let model = ModelRepr {
+        let model = with_offsets(ModelRepr {
             arena,
             objective: obj,
             objective_sense: ObjectiveSense::Minimize,
@@ -523,14 +709,14 @@ mod tests {
                 vinfo("x2", 0.0, 10.0),
             ],
             n_vars: 3,
-        };
+        });
 
         let opts = OrchestratorOptions::with_passes(vec![Box::new(passes::AggregatePass)]);
         let result = run(model, opts);
 
         assert_ne!(result.terminated_by, TerminationReason::Infeasible);
-        assert_eq!(result.bounds.len(), 2);
-        let x2_bounds = result.bounds[1];
+        assert_eq!(result.bounds.len(), 3);
+        let x2_bounds = result.bounds[2];
         assert!(
             (x2_bounds.lo - 0.0).abs() < 1e-9 && (x2_bounds.hi - 10.0).abs() < 1e-9,
             "C-16: unrelated survivor x2 silently tightened to [{}, {}] (true [0, 10])",
@@ -608,14 +794,14 @@ mod tests {
             for (k, ov) in other_vals.iter().enumerate() {
                 variables.push(vinfo_at(&format!("o{k}"), *ov));
             }
-            let model = ModelRepr {
+            let model = with_offsets(ModelRepr {
                 arena,
                 objective: obj,
                 objective_sense: ObjectiveSense::Minimize,
                 constraints: vec![eq],
                 variables,
                 n_vars: n_surv + 1,
-            };
+            });
 
             let opts = OrchestratorOptions::with_passes(vec![Box::new(passes::AggregatePass)]);
             let result = run(model, opts);
@@ -627,11 +813,11 @@ mod tests {
             );
             assert_eq!(
                 result.bounds.len(),
-                n_surv,
-                "C-16 trial {trial}: expected {n_surv} survivors"
+                n_surv + 1,
+                "C-16 trial {trial}: suspended aggregation must preserve all columns"
             );
             // Survivor order after removing x_e: [s, o0, o1, ...].
-            let feasible: Vec<f64> = std::iter::once(s_val).chain(other_vals).collect();
+            let feasible: Vec<f64> = [s_val, x_e_val].into_iter().chain(other_vals).collect();
             for (k, &fv) in feasible.iter().enumerate() {
                 let b = result.bounds[k];
                 assert!(
@@ -642,5 +828,279 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn exact_constant_row_contradiction_keeps_attribution_without_box_changes() {
+        for with_variable in [false, true] {
+            let mut m = trivial_model();
+            if !with_variable {
+                m.variables.clear();
+                m.n_vars = 0;
+            }
+            let zero = m.arena.add(ExprNode::Constant(0.0));
+            m.objective = zero;
+            m.constraints = vec![ConstraintRepr {
+                body: zero,
+                sense: ConstraintSense::Ge,
+                rhs: 2.0f64.powi(-100),
+                name: Some("tiny false source row".into()),
+            }];
+            // Remove detached unused variable nodes for the zero-column image.
+            if !with_variable {
+                m.arena = ExprArena::new();
+                m.objective = m.arena.add(ExprNode::Constant(0.0));
+                m.constraints[0].body = m.objective;
+            }
+            let before: Vec<_> = m
+                .variables
+                .iter()
+                .map(|v| (v.lb.clone(), v.ub.clone()))
+                .collect();
+            let result = run(
+                m,
+                OrchestratorOptions::with_passes(vec![Box::new(passes::ImpliedBoundsPass)]),
+            );
+            assert_eq!(result.terminated_by, TerminationReason::Infeasible);
+            assert_eq!(result.source_row_contradiction, Some(0));
+            assert_eq!(result.deltas[0].bounds_tightened, 0);
+            assert!(result.deltas[0].vars_fixed.is_empty());
+            let after: Vec<_> = result
+                .model
+                .variables
+                .iter()
+                .map(|v| (v.lb.clone(), v.ub.clone()))
+                .collect();
+            assert_eq!(before, after);
+        }
+    }
+
+    #[test]
+    fn repeated_orchestrations_share_work_and_cannot_reset_expired_owner() {
+        let mut m = trivial_model();
+        m.constraints.push(ConstraintRepr {
+            body: m.objective,
+            sense: ConstraintSense::Le,
+            rhs: 1.0,
+            name: Some("shared accounting row".into()),
+        });
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::exact_affine::Context::new(&m, None).unwrap(),
+        ));
+        let opts = || OrchestratorOptions::with_passes(vec![Box::new(passes::ImpliedBoundsPass)]);
+        let first = run_with_exact(m.clone(), opts(), std::sync::Arc::clone(&shared));
+        assert_eq!(first.source_refusal, None);
+        let used = shared.lock().unwrap().stats().ops;
+        let second = run_with_exact(m.clone(), opts(), std::sync::Arc::clone(&shared));
+        assert_eq!(second.source_refusal, None);
+        assert!(shared.lock().unwrap().stats().ops > used);
+        shared.lock().unwrap().set_deadline(Some(Instant::now()));
+        let expired = run_with_exact(m, opts(), shared);
+        assert_eq!(expired.terminated_by, TerminationReason::SourceRefused);
+        assert_eq!(
+            expired.source_refusal,
+            Some(crate::exact_affine::Refusal::Budget)
+        );
+    }
+
+    #[test]
+    fn shared_owner_rejects_different_source_and_retains_private_domain_lineage() {
+        let mut source = trivial_model();
+        let coefficient = source.arena.add(ExprNode::Constant(2.0));
+        let body = source.arena.add(ExprNode::BinaryOp {
+            op: BinOp::Mul,
+            left: coefficient,
+            right: source.objective,
+        });
+        source.constraints.push(ConstraintRepr {
+            body,
+            sense: ConstraintSense::Le,
+            rhs: 1.0,
+            name: None,
+        });
+        let owner = || {
+            std::sync::Arc::new(std::sync::Mutex::new(
+                crate::exact_affine::Context::new(&source, None).unwrap(),
+            ))
+        };
+        let options =
+            || OrchestratorOptions::with_passes(vec![Box::new(passes::ImpliedBoundsPass)]);
+        let mut changed = source.clone();
+        changed.constraints[0].rhs = -2.0;
+        let result = run_with_exact(changed, options(), owner());
+        assert_eq!(
+            result.source_refusal,
+            Some(crate::exact_affine::Refusal::Source)
+        );
+        assert_eq!(result.source_row_contradiction, None);
+        assert!(result.deltas.is_empty());
+        assert!(result.bounds.is_empty());
+        let mut wrong_graph = trivial_model();
+        let coefficient = wrong_graph.arena.add(ExprNode::Constant(3.0));
+        let body = wrong_graph.arena.add(ExprNode::BinaryOp {
+            op: BinOp::Mul,
+            left: coefficient,
+            right: wrong_graph.objective,
+        });
+        wrong_graph.constraints.push(ConstraintRepr {
+            body,
+            sense: ConstraintSense::Le,
+            rhs: 1.0,
+            name: None,
+        });
+        assert_eq!(wrong_graph.arena.len(), source.arena.len());
+        let result = run_with_exact(wrong_graph, options(), owner());
+        assert_eq!(
+            result.source_refusal,
+            Some(crate::exact_affine::Refusal::Source)
+        );
+        assert!(result.deltas.is_empty());
+        let mut child = source.clone();
+        child.variables[0].lb[0] = 0.0;
+        let result = run_with_exact(child, options(), owner());
+        match result.domain_scope {
+            super::super::pass::DomainScope::Restricted { incoming } => {
+                assert_eq!((incoming[0].lo, incoming[0].hi), (0.0, 1.0))
+            }
+            _ => panic!("private box lost its lineage"),
+        }
+        assert_eq!(result.source_refusal, None);
+        let mut widened = source.clone();
+        widened.variables[0].ub[0] = 2.0;
+        let result = run_with_exact(widened, options(), owner());
+        assert_eq!(
+            result.source_refusal,
+            Some(crate::exact_affine::Refusal::Source)
+        );
+        assert_eq!(result.source_row_contradiction, None);
+    }
+
+    #[test]
+    fn later_source_refusal_prevents_earlier_constant_row_certification() {
+        use crate::exact_affine::Refusal;
+        for invalid_leaf in [false, true] {
+            let mut model = trivial_model();
+            let zero = model.arena.add(ExprNode::Constant(0.0));
+            let invalid = if invalid_leaf {
+                model.arena.add(ExprNode::Constant(f64::NAN))
+            } else {
+                model.arena.add(ExprNode::BinaryOp {
+                    op: BinOp::Div,
+                    left: zero,
+                    right: zero,
+                })
+            };
+            model.constraints = vec![
+                ConstraintRepr {
+                    body: zero,
+                    sense: ConstraintSense::Ge,
+                    rhs: 1.0,
+                    name: Some("earlier false row".into()),
+                },
+                ConstraintRepr {
+                    body: invalid,
+                    sense: ConstraintSense::Eq,
+                    rhs: 0.0,
+                    name: Some("later invalid source".into()),
+                },
+            ];
+            let standalone = crate::presolve::implied_bounds::propagate_implied_bounds(
+                &model,
+                &mut [super::super::fbbt::Interval::new(-1.0, 1.0)],
+            );
+            assert_eq!(standalone.source_refusal, Some(Refusal::Source));
+            assert!(standalone.contradiction_rows.is_empty());
+            let result = run(
+                model,
+                OrchestratorOptions::with_passes(vec![Box::new(passes::ImpliedBoundsPass)]),
+            );
+            assert_eq!(result.terminated_by, TerminationReason::SourceRefused);
+            assert_eq!(result.source_refusal, Some(Refusal::Source));
+            assert_eq!(result.source_row_contradiction, None);
+            assert!(result.deltas.is_empty());
+        }
+    }
+
+    #[test]
+    fn empty_original_and_private_domains_have_no_source_row_attribution() {
+        let options =
+            || OrchestratorOptions::with_passes(vec![Box::new(passes::ImpliedBoundsPass)]);
+        let mut original = trivial_model();
+        original.variables[0].lb[0] = 0.5;
+        original.variables[0].ub[0] = 0.5 - 1e-14;
+        let result = run(original, options());
+        assert_eq!(result.terminated_by, TerminationReason::Infeasible);
+        assert!(result.domain_contradiction);
+        assert_eq!(result.source_row_contradiction, None);
+        assert_eq!(result.subtol_crossings_repaired, 0);
+        assert!(matches!(
+            result.domain_scope,
+            super::super::pass::DomainScope::Original
+        ));
+        let source = trivial_model();
+        let owner = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::exact_affine::Context::new(&source, None).unwrap(),
+        ));
+        let mut private = source.clone();
+        private.variables[0].lb[0] = 0.5;
+        private.variables[0].ub[0] = 0.0;
+        let result = run_with_exact(private, options(), owner);
+        assert!(result.domain_contradiction);
+        assert_eq!(result.source_row_contradiction, None);
+        assert!(matches!(
+            result.domain_scope,
+            super::super::pass::DomainScope::Restricted { .. }
+        ));
+    }
+    #[test]
+    fn log_reservation_refuses_before_invoking_a_pass() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex,
+        };
+        struct CountPass(Arc<AtomicUsize>);
+        impl PresolvePass for CountPass {
+            fn name(&self) -> &'static str {
+                "count"
+            }
+            fn category(&self) -> PassCategory {
+                PassCategory::BoundsOnly
+            }
+            fn run(&mut self, ctx: &mut PresolveContext) -> PresolveDelta {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                PresolveDelta::empty("count", ctx.iter)
+            }
+        }
+        let model = trivial_model();
+        let owner = Arc::new(Mutex::new(
+            crate::exact_affine::Context::new(&model, None).unwrap(),
+        ));
+        let calls = Arc::new(AtomicUsize::new(0));
+        {
+            let mut exact = owner.lock().unwrap();
+            let remaining = 32 * 1024 * 1024 - exact.stats().payload;
+            let domains =
+                model.variables.len() * std::mem::size_of::<super::super::fbbt::Interval>();
+            exact
+                .charge_capture(
+                    0,
+                    0,
+                    remaining - domains - std::mem::size_of::<PresolveDelta>() + 1,
+                )
+                .unwrap();
+        }
+        let result = run_with_exact(
+            model,
+            OrchestratorOptions::with_passes(vec![Box::new(CountPass(Arc::clone(&calls)))]),
+            owner,
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(result.terminated_by, TerminationReason::SourceRefused);
+        assert_eq!(
+            result.source_refusal,
+            Some(crate::exact_affine::Refusal::Budget)
+        );
+        assert!(result.deltas.is_empty());
+        assert_eq!(result.source_row_contradiction, None);
     }
 }

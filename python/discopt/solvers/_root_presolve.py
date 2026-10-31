@@ -10,7 +10,7 @@ from typing import Any
 
 import numpy as np
 
-from discopt.modeling.core import Constraint, Model
+from discopt.modeling.core import Model
 
 logger = logging.getLogger(__name__)
 
@@ -151,71 +151,10 @@ def tighten_root_bounds_with_fbbt(
     tol: float = 1e-8,
     time_limit_ms: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray, bool, bool]:
-    """Run root FBBT and integer-bound rounding for solver tree bounds.
+    """Source bounds are immutable; exact tightening returns private vectors."""
+    from discopt._certified_views import suspend
 
-    Returns ``(tightened_lb, tightened_ub, infeasible, changed)``. If the Rust
-    FBBT binding is unavailable, this still performs sound integer rounding.
-
-    ``time_limit_ms`` caps the FBBT call's wall time (``None`` / 0 = unlimited).
-    FBBT is anytime — it only ever tightens, and each constraint's inference is
-    independently valid — so on expiry it returns the bounds contracted so far,
-    a valid but looser box, and the integer rounding below still runs.
-
-    The cap matters because this is the last step before tree creation and it has
-    no other escape: on ``watercontamination0202`` (106,711 vars / 107,209 rows)
-    ``max_iter=20`` full sweeps ran for **>10 minutes** against a 30 s solve
-    budget, with the deadline unreachable (issue #863).
-    """
-    orig_lb = np.asarray(lb, dtype=np.float64)
-    orig_ub = np.asarray(ub, dtype=np.float64)
-    tightened_lb = orig_lb.copy()
-    tightened_ub = orig_ub.copy()
-
-    if model_repr is None:
-        try:
-            from discopt._rust import model_to_repr
-
-            model_repr = model_to_repr(model, getattr(model, "_builder", None))
-        except Exception as exc:
-            logger.debug("Root FBBT model conversion skipped: %s", exc)
-            model_repr = None
-
-    fbbt_proved_empty = False
-    if model_repr is not None:
-        try:
-            fbbt_lbs, fbbt_ubs = model_repr.fbbt(
-                max_iter=max_iter, tol=tol, time_limit_ms=time_limit_ms
-            )
-            fbbt_lbs = np.asarray(fbbt_lbs, dtype=np.float64)
-            fbbt_ubs = np.asarray(fbbt_ubs, dtype=np.float64)
-            # #1852: the Rust pass reports a proven-empty box as the
-            # ``Interval::empty()`` sentinel ``[+inf, -inf]`` on every block
-            # (``fbbt_until`` marks all bounds empty once a row is violated past
-            # its feasibility tolerance). ``_flat_fbbt_bounds`` copies finite
-            # values only, so the proof was dropped: an infeasible model went on
-            # to an NLP that cannot certify infeasibility, and ended ``unknown``.
-            fbbt_proved_empty = bool(np.any(fbbt_lbs - fbbt_ubs > tol))
-            tightened_lb, tightened_ub = _flat_fbbt_bounds(
-                model,
-                fbbt_lbs,
-                fbbt_ubs,
-                tightened_lb,
-                tightened_ub,
-            )
-        except Exception as exc:
-            logger.debug("Root FBBT bound tightening skipped: %s", exc)
-
-    _round_integral_bounds(tightened_lb, tightened_ub, int_offsets, int_sizes)
-
-    infeasible = fbbt_proved_empty or bool(np.any(tightened_lb > tightened_ub + tol))
-    close = (tightened_lb > tightened_ub) & (tightened_lb <= tightened_ub + tol)
-    if np.any(close):
-        midpoint = 0.5 * (tightened_lb[close] + tightened_ub[close])
-        tightened_lb[close] = midpoint
-        tightened_ub[close] = midpoint
-
-    changed = bool(np.any(tightened_lb > orig_lb + tol) or np.any(tightened_ub < orig_ub - tol))
-    return tightened_lb, tightened_ub, infeasible, changed
+    suspend("root bound mutation")
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -580,178 +519,7 @@ def tighten_bigm_coefficients(
     tol: float = 1e-7,
     probe_time_ms: int = 5000,
 ) -> int:
-    """Activity-based big-M coefficient tightening on ``model`` (issue #282).
+    """Suspended until its source and consequence contract is qualified."""
+    from discopt._certified_views import suspend
 
-    Rewrites linear constraint rows that contain a binary variable, shrinking
-    the binary's coefficient toward the activity slack of the rest of the row
-    (both positive-coefficient Savelsbergh and negative-coefficient fixed-charge
-    cases). Iterates with bound tightening to a fixed point: each round's
-    tighter coefficients can tighten bounds, which enables further coefficient
-    tightening.
-
-    The transformation preserves the integer-feasible set EXACTLY — no feasible
-    point removed AND no infeasible point admitted (see the section comment for
-    the two-directional argument and the #772 post-mortem) — while the LP
-    relaxation only shrinks. Rewritten rows are REPLACED as new ``Constraint``
-    objects with the normalized ``rhs = 0.0`` invariant preserved. Returns the
-    total number of rows whose coefficients were tightened across all rounds
-    (0 when the flag is off or nothing tightens).
-
-    #1610 C-14 widened the scope:
-
-      * **Array blocks.** Rows are read over flat scalar slots, so a model built
-        from ``shape=(T,)`` variables is tightened exactly like its scalar twin.
-        A scalar row over ``x[t]`` is replaced in place; a vector-valued body
-        (``x <= 1000 * y``) is fanned out per element, and each tightened element
-        is APPENDED as its own scalar row — the original vector row stays (it is
-        implied by the appended one), so no constraint index shifts.
-      * **Per-element bounds.** Rust FBBT is block-level, so its bounds are
-        intersected with a per-element linear propagation
-        (:func:`_propagate_linear_rows`).
-      * **Implied fixings.** Discrete bounds the propagation (or root probing)
-        proves — e.g. ``y1 = 1`` from ``x1 >= 2`` and ``x1 <= 40·y1`` — are
-        written to the variable bounds, so they reach the tree instead of being
-        computed and discarded. The write lands on the solve's model, which
-        ``_solve_owns_model`` restores on exit (#1610 C2), so the caller's
-        declared bounds are untouched.
-
-    Scope (conservative, sound):
-      * only linear rows with an inequality sense and ≥1 binary are rewritten,
-      * only rows whose worst-case activity is finite under the current bounds
-        (unbounded activity ⇒ skipped, not guessed),
-      * only discrete bounds are written back; continuous bounds stay internal.
-    """
-    if not coef_tighten_enabled():
-        return 0
-
-    layout = _FlatLayout(model)
-    n = layout.n
-    if n == 0 or not np.any(layout.discrete):
-        return 0
-    rows = _collect_linear_rows(model, n)
-    if not any(any(layout.discrete[j] for j in r.terms) for r in rows):
-        return 0
-
-    flat_lb = layout.lb.copy()
-    flat_ub = layout.ub.copy()
-
-    total_changed = 0
-    for _round in range(max_rounds):
-        # One expensive probing pass for the first round (it exposes the most
-        # activity slack); cheap bare-FBBT for the compounding rounds.
-        fb = (
-            _strong_block_bounds(model, probe_time_ms)
-            if _round == 0
-            else _cheap_block_bounds(model)
-        )
-        if fb is None:
-            break
-        h_lb, h_ub = layout.block_hull_to_flat(*fb)
-        new_lb = np.maximum(flat_lb, h_lb)
-        new_ub = np.minimum(flat_ub, h_ub)
-        new_lb[layout.discrete] = np.ceil(new_lb[layout.discrete] - 1e-6)
-        new_ub[layout.discrete] = np.floor(new_ub[layout.discrete] + 1e-6)
-        if np.any(new_lb > new_ub + 1e-6):
-            break  # infeasible box: leave it to the solver to report
-        if _propagate_linear_rows(rows, new_lb, new_ub, layout.discrete):
-            break
-        flat_lb, flat_ub = new_lb, new_ub
-        lb, ub = flat_lb, flat_ub
-
-        round_changed = 0
-        for row in rows:
-            if row.sense not in ("<=", ">="):
-                continue
-            # Normalise to ``a·x ≤ rhs`` (fold const into rhs; reflect ≥).
-            sgn = -1.0 if row.sense == ">=" else 1.0
-            a = {j: sgn * c for j, c in row.terms.items() if abs(c) > 1e-12}
-            rhs = -sgn * row.const
-            # An integer variable with bounds [0, 1] IS binary-equivalent.
-            bins = [j for j in a if layout.discrete[j] and lb[j] == 0.0 and ub[j] == 1.0]
-            if not bins:
-                continue
-            # Worst-case (max) activity of each term over the box.
-            term_max = {j: max(a[j] * lb[j], a[j] * ub[j]) for j in a}
-            if not all(np.isfinite(v) for v in term_max.values()):
-                continue  # unbounded rest activity — cannot tighten yet
-            total_max = float(sum(term_max.values()))
-            row_changed = False
-            for k in bins:
-                ak = a[k]
-                u_rest = total_max - term_max[k]  # max activity of the rest (y_k excluded)
-                if ak > tol:
-                    slack = rhs - u_rest
-                    if slack > tol and slack + tol < ak:
-                        a[k] = ak - slack
-                        rhs -= slack
-                        row_changed = True
-                elif ak < -tol:
-                    new_ak = rhs - u_rest
-                    if new_ak > ak + tol and new_ak < -tol:
-                        a[k] = new_ak
-                        row_changed = True
-                else:
-                    continue
-                term_max[k] = max(a[k] * lb[k], a[k] * ub[k])
-                total_max = u_rest + term_max[k]
-            if not row_changed:
-                continue
-            # Back to the original orientation: ``sgn·(a·x − rhs) ⋈ 0``.
-            row.terms = {j: sgn * c for j, c in a.items()}
-            row.const = -sgn * rhs
-            row.changed = True
-            round_changed += 1
-            if row.n_elem == 1:
-                # Two hard requirements from the #772 post-mortem (see the
-                # section comment above): fold the ENTIRE tightened row into the
-                # body with ``rhs = 0.0``, and build a NEW Constraint object so
-                # the identity-keyed evaluator-cache fingerprint changes.
-                old = model._constraints[row.ci]
-                model._constraints[row.ci] = Constraint(
-                    _rebuild_linear_body(layout, row.terms, row.const),
-                    old.sense,
-                    0.0,
-                    row.name,
-                )
-        total_changed += round_changed
-        if round_changed == 0:
-            break
-
-    # Vector-valued rows: append each tightened element as its own scalar row.
-    # The original vector row stays in place (implied by these), so constraint
-    # indices are unchanged; ``_solve_owns_model`` removes the additions on exit.
-    for row in rows:
-        if row.changed and row.n_elem > 1:
-            model._constraints.append(
-                Constraint(
-                    _rebuild_linear_body(layout, row.terms, row.const),
-                    row.sense,
-                    0.0,
-                    None if row.name is None else f"{row.name}[{row.elem}]",
-                )
-            )
-
-    # Implied fixings: write the discrete bounds proven above to the variables.
-    n_fixed = 0
-    disc_idx = np.nonzero(layout.discrete)[0]
-    tighter = disc_idx[
-        (flat_lb[disc_idx] > layout.lb[disc_idx]) | (flat_ub[disc_idx] < layout.ub[disc_idx])
-    ]
-    if tighter.size:
-        for b in sorted({int(layout.block_of[j]) for j in tighter}):
-            var = layout.blocks[b]
-            sl = slice(int(layout.offsets[b]), int(layout.offsets[b + 1]))
-            new_lb = np.maximum(layout.lb[sl], flat_lb[sl])
-            new_ub = np.minimum(layout.ub[sl], flat_ub[sl])
-            var.lb = new_lb.reshape(var.shape)
-            var.ub = new_ub.reshape(var.shape)
-        n_fixed = int(tighter.size)
-
-    if total_changed or n_fixed:
-        logger.info(
-            "Big-M coefficient tightening (DISCOPT_COEF_TIGHTEN): strengthened %d "
-            "constraint rows, tightened %d discrete bounds",
-            total_changed,
-            n_fixed,
-        )
-    return total_changed
+    suspend("tighten_bigm_coefficients")

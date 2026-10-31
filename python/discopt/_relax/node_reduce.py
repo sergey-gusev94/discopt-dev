@@ -280,70 +280,7 @@ def reduce_node(
     fbbt_max_iter: int = 8,
     tol: float = 1e-8,
 ) -> NodeReduceResult:
-    """Cheap, sound per-node reduction unifying (i) cutoff-FBBT, (ii) free DBBT from
-    the node LP reduced costs, and (iii) integer RC-fixing.
+    """Suspended until its source and consequence contract is qualified."""
+    from discopt._certified_views import suspend
 
-    Parameters
-    ----------
-    model
-        The (reformulated) model.
-    node_lb, node_ub
-        The current node box.
-    lp_result
-        The :class:`MccormickLPResult` from the node LP *just solved* with
-        ``want_marginals=True`` — supplies ``reduced_costs`` (original columns) and
-        ``safe_bound`` (the NS-safe LP bound = ``z_lp``, the C-15 rule). If it lacks
-        marginals, moves (ii)/(iii) are skipped (still sound).
-    cutoff
-        A valid incumbent objective (upper bound on the optimum). With no finite
-        cutoff, moves (ii)/(iii) no-op (DBBT needs a gap) and (i) degrades to
-        structural FBBT.
-    model_repr
-        Optional persistent Rust repr (unused directly today; the FBBT stage rebuilds
-        a boxed repr — kept for signature stability / future reuse).
-
-    Returns a :class:`NodeReduceResult` (tighten-only; a subset box or an infeasible
-    fathom verdict). Never loosens a bound; a move that declines leaves the box
-    unchanged (an exception is a defect and propagates, #1520)."""
-    lb = np.asarray(node_lb, dtype=np.float64).copy()
-    ub = np.asarray(node_ub, dtype=np.float64).copy()
-    n = lb.size
-    is_int = _is_int_mask(model, n)
-    total_tight = 0
-
-    cutoff_f = float(cutoff) if cutoff is not None and np.isfinite(cutoff) else None
-
-    # (ii)+(iii): free DBBT / integer RC-fixing from the node LP reduced costs.
-    # z_lp = safe_bound (NEVER the raw LP objective) — the C-15 rule.
-    rc = getattr(lp_result, "reduced_costs", None)
-    safe_bound = getattr(lp_result, "safe_bound", None)
-    # #1397: ``rc_absum`` is the round-off scale of those reduced costs. An LP that
-    # reported reduced costs without one gives no way to tell a pressed bound from a
-    # cancellation residue, and moves (ii)/(iii) divide by that number -- so the
-    # reduction is skipped, exactly as it is skipped when marginals are absent
-    # entirely. Refusing is sound; guessing with an absolute deadband is not.
-    rc_absum = getattr(lp_result, "rc_absum", None)
-    if (
-        rc is not None
-        and rc_absum is not None
-        and safe_bound is not None
-        and cutoff_f is not None
-        and np.isfinite(safe_bound)
-    ):
-        lb, ub, nt, infeas = _dbbt_from_reduced_costs(
-            lb, ub, rc, float(safe_bound), cutoff_f, is_int, rc_absum
-        )
-        total_tight += nt
-        if infeas:
-            return NodeReduceResult(lb=lb, ub=ub, infeasible=True, n_tightened=total_tight)
-
-    # (i): cutoff-aware FBBT on the (possibly already DBBT-tightened) node box.
-    if do_fbbt:
-        lb, ub, nt, infeas = _fbbt_on_node(
-            model, model_repr, lb, ub, cutoff_f, max_iter=fbbt_max_iter, tol=tol
-        )
-        total_tight += nt
-        if infeas or np.any(lb > ub + 1e-9):
-            return NodeReduceResult(lb=lb, ub=ub, infeasible=True, n_tightened=total_tight)
-
-    return NodeReduceResult(lb=lb, ub=ub, infeasible=False, n_tightened=total_tight)
+    suspend("reduce_node")

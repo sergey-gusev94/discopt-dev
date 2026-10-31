@@ -113,7 +113,7 @@ from typing import Callable, Optional
 
 import numpy as np
 
-from discopt.modeling.core import Model, SolveResult
+from discopt.modeling.core import Model, SolveResult, _exact_source_solve
 from discopt.solvers._dfo_common import (
     build_oracle,
     glce_merit,
@@ -885,6 +885,7 @@ def _refine_locally(
     return float(result.objective), flat
 
 
+@_exact_source_solve
 def solve_direct(
     model: Model,
     *,

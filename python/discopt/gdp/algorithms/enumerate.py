@@ -208,6 +208,9 @@ class Enumerate(GDPAlgorithm):
 
 def solve_enumerate(model: Model, **options: Any):
     """Run :class:`Enumerate` on ``model`` and return its ``SolveResult``."""
+    from discopt._certified_views import suspend
+
+    suspend("solve_enumerate")
     return Enumerate(model, **options).run()
 
 

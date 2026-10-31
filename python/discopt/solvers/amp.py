@@ -3582,6 +3582,9 @@ def solve_amp(
     obbt_time_limit: float = 30.0,
     milp_solver: str = "auto",
 ) -> SolveResult:
+    from discopt._certified_views import suspend
+
+    suspend("solve_amp")
     saved_bounds = _snapshot_variable_bounds(model)
     try:
         return _solve_amp_impl(

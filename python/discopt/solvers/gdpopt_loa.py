@@ -86,6 +86,9 @@ def solve_gdpopt_loa(
     -------
     SolveResult
     """
+    from discopt._certified_views import suspend
+
+    suspend("solve_gdpopt_loa")
     cls = native_gdp_class(algorithm)
     if algorithm == "enumerate":
         # Every configuration is solved (or the run refuses up front): no master,

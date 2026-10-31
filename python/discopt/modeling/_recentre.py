@@ -681,6 +681,9 @@ def solve_recentred(outer: Model, rc: Recentring, solve_args: dict[str, Any]) ->
     -- are switched off for the inner solve; the caller computes them on the
     ORIGINAL model.
     """
+    from discopt._certified_views import suspend
+
+    suspend("solve_recentred")
     import dataclasses
 
     from discopt.modeling.core import _withhold_false_primal

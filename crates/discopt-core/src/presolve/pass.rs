@@ -30,7 +30,9 @@ use std::time::Instant;
 
 use super::delta::PresolveDelta;
 use super::fbbt::Interval;
+use crate::exact_affine::{Context, Refusal, SharedContext};
 use crate::expr::ModelRepr;
+use std::sync::{Arc, Mutex};
 
 /// Whether a pass mutates only bounds, or also rewrites the model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +46,21 @@ pub enum PassCategory {
     RewritesModel,
 }
 
+/// Domain under which a presolve result was derived. The shared source owner
+/// identifies the original model; a private subdomain never becomes that source.
+#[derive(Clone, Debug)]
+pub enum DomainScope {
+    /// Original declared source domain, byte-for-byte.
+    Original,
+    /// Private source subdomain supplied by the caller.
+    Restricted {
+        /// Incoming scalar-column box for this consequence, before inference.
+        incoming: Vec<Interval>,
+    },
+    /// Source/domain admission refused before any consequence.
+    Refused,
+}
+
 /// Mutable state passed through the fixed-point loop.
 ///
 /// All pass kernels operate against this struct. A pass mutates
@@ -53,6 +70,10 @@ pub enum PassCategory {
 pub struct PresolveContext {
     /// Current model. May be replaced by `RewritesModel` passes.
     pub model: ModelRepr,
+    /// Shared detached operation authority; bounds remain private to this scope.
+    pub exact: Result<SharedContext, Refusal>,
+    /// Original or private incoming-domain lineage for this run.
+    pub domain_scope: DomainScope,
     /// Variable bounds, one entry per variable *block* (matching
     /// `model.variables.len()`). Indexed identically to
     /// `fbbt::fbbt_with_cutoff`'s return value.
@@ -80,13 +101,79 @@ impl PresolveContext {
     /// C-31: seeding from element 0 alone collapsed heterogeneous array blocks
     /// onto element-0's interval, cutting feasible points of the other elements.
     pub fn from_model(model: ModelRepr) -> Self {
-        let bounds: Vec<Interval> = model
-            .variables
-            .iter()
-            .map(super::fbbt::seed_block_interval)
-            .collect();
+        Self::from_model_until(model, None)
+    }
+
+    /// Start standalone presolve with source admission under the existing deadline.
+    pub fn from_model_until(model: ModelRepr, deadline: Option<Instant>) -> Self {
+        let mut exact = Context::new(&model, deadline).map(|c| Arc::new(Mutex::new(c)));
+        if let Ok(owner) = &exact {
+            let result = owner
+                .lock()
+                .map_err(|_| Refusal::Source)
+                .and_then(|mut context| context.reserve_intervals(model.variables.len(), 1));
+            if let Err(e) = result {
+                exact = Err(e);
+            }
+        }
+        let bounds = if exact.is_ok() {
+            model
+                .variables
+                .iter()
+                .map(super::fbbt::seed_block_interval)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let domain_scope = if exact.is_ok() {
+            DomainScope::Original
+        } else {
+            DomainScope::Refused
+        };
         Self {
             model,
+            exact,
+            domain_scope,
+            bounds,
+            iter: 0,
+            work_units_used: 0,
+            time_used_ms: 0.0,
+            deadline,
+        }
+    }
+
+    /// Retain an enclosing operation only after actual source content and the
+    /// private incoming domain have been validated under its remaining budget.
+    pub fn with_exact(model: ModelRepr, owner: SharedContext) -> Self {
+        let validation = match owner.lock() {
+            Ok(mut context) => context.validate_model(&model, true).and_then(|original| {
+                let copies = if original { 1 } else { 2 };
+                context.reserve_intervals(model.variables.len(), copies)?;
+                Ok(original)
+            }),
+            Err(_) => Err(Refusal::Source),
+        };
+        let bounds: Vec<Interval> = if validation.is_ok() {
+            model
+                .variables
+                .iter()
+                .map(super::fbbt::seed_block_interval)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let domain_scope = match validation {
+            Ok(true) => DomainScope::Original,
+            Ok(false) => DomainScope::Restricted {
+                incoming: bounds.clone(),
+            },
+            Err(_) => DomainScope::Refused,
+        };
+        let exact = validation.map(|_| owner);
+        Self {
+            model,
+            exact,
+            domain_scope,
             bounds,
             iter: 0,
             work_units_used: 0,
@@ -116,6 +203,17 @@ impl PresolveContext {
         // shrink rebuild `bounds` from the new model directly (the stale positional
         // tightening it drops is re-derived by the fixpoint loop) rather than
         // intersecting a mis-aligned vector.
+        let reservation = match &self.exact {
+            Ok(shared) => shared
+                .lock()
+                .map_err(|_| Refusal::Source)
+                .and_then(|mut owner| owner.reserve_intervals(n, 1)),
+            Err(error) => Err(*error),
+        };
+        if let Err(error) = reservation {
+            self.exact = Err(error);
+            return;
+        }
         let shrank = n < self.bounds.len();
         let mut new_bounds = Vec::with_capacity(n);
         for (i, v) in self.model.variables.iter().enumerate() {

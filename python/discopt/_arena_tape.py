@@ -1,61 +1,10 @@
-"""Build the POUNCE AD tape from the Rust expression arena instead of the Python DAG.
+"""Numerical tapes from the operation's detached canonical source.
 
-Measured motivation (#1215): at foundation scale (100k rows) the tape build is
-**59% of the whole build -> solve-ready pipeline**, and **93-94% of that is
-:mod:`discopt._nl_expr_compiler` walking the Python expression DAG**
-(57.9-64.6 us/row) while POUNCE's own ``build_nl_problem`` is 4.1-4.4 us/row and
-flat. ``model_to_repr`` has *already* walked the same structure into a typed Rust
-arena moments earlier, so the Python walk is a second pass over data that is
-already in a form a machine can scan.
-
-``PyModelRepr.tape_program()`` returns that arena as six flat numpy arrays. The
-arena is append-only, so a child's ``ExprId`` is always lower than its parent's:
-lowering is a single forward **array scan** with a ``cache[i]`` table -- no
-recursion, no ``id()``-keyed memo, and no exponential blow-up on shared
-subtrees.
-
-Why this is allowed to be silent-fallback rather than silent-substitute
-----------------------------------------------------------------------
-
-A tape is the derivative source for the whole NLP path. A tape that is merely
-*plausible* is worse than no tape: it yields wrong gradients, hence wrong
-incumbents, hence a wrong certificate (CLAUDE.md §1). So this module never
-guesses:
-
-* ``tape_program`` emits ``OP_UNSUPPORTED`` -- never a skip -- for every arena
-  node the flat encoding does not cover (array variables, matmul, axis sums,
-  constant arrays, shaped parameters, non-integer indexing, ``MathFunc``\\ s
-  outside the mapped set). Unsupportedness propagates up through every parent.
-* :func:`try_build_arena_tape` returns ``None`` -- not a partial tape -- if the
-  objective or *any* constraint root is unsupported, if the model carries
-  builder-resident rows (whose arena order differs from the Python order, see
-  below), or if the arena's flat variable offsets disagree with the model's.
-  The caller then walks the Python DAG exactly as before.
-
-Bit-identity, not approximate agreement
----------------------------------------
-
-The emission rules below mirror :mod:`discopt._nl_expr_compiler` node for node,
-including its additive-chain flattening: a maximal ``+``/``-`` chain of at least
-:data:`~discopt._nl_expr_compiler._FLATTEN_MIN_TERMS` leaves becomes one n-ary
-``E.sum`` in *left-to-right leaf order*, and a shorter chain keeps its original
-binary nesting. That threshold is imported rather than repeated so the two paths
-cannot drift. Matching it is not cosmetic: emitting a binary ``+`` chain where
-the Python path emits ``E.sum`` would rebuild the depth-N nesting that
-``NlExpr.max_depth`` refuses at 10 000 terms, and flattening where Python does
-not would reassociate the sum (``a+(b+c)`` is not ``(a+b)+c`` in IEEE).
-
-Row order
----------
-
-``model_to_repr`` clones the builder's constraint vector first and appends the
-expression-path rows after it (``expr_bindings.rs``), whereas the evaluator
-enumerates ``(*model._constraints, *model._builder_linear_constraints())`` --
-the opposite order. Rather than reorder on an invariant that is only true today,
-this module refuses any model carrying builder rows, so arena index ``i`` is
-``model._constraints[i]`` by construction. Builder rows are the linear
-fast-construction path and are cheap to lower on the Python side anyway.
-"""
+Maximal admitted affine subexpressions use exact exported coefficients, one
+entry per original column. Both tape arms consume this image; disabling arena
+lowering selects the same canonical data through the Python compiler. A source
+or export refusal never selects the old expression collector. Original row
+slots, objective sense and source maps stay with the operation."""
 
 from __future__ import annotations
 
@@ -120,12 +69,9 @@ _ENV = "DISCOPT_ARENA_TAPE"
 
 
 def arena_tape_enabled() -> bool:
-    """Whether the arena lowering is used. ``DISCOPT_ARENA_TAPE=0`` opts out.
+    """Select the arena arm; the Python arm uses the same canonical source.
 
-    Read at call time, not import time, so a test can flip it without reloading.
-    The legacy Python-DAG path stays intact and is still the fallback for every
-    model this lowering refuses, so the opt-out is a switch between two live
-    paths, not a dead flag.
+    This flag changes lowering only. It cannot disable exact source authority.
     """
     return os.environ.get(_ENV, "1") not in ("0", "false", "False")
 
@@ -139,10 +85,9 @@ def _num(obj: Any, attr: str) -> Any:
 class _Program:
     """The six flat arrays of the arena's tape encoding, n-ary operands sliced out.
 
-    Built either from ``tape_program()`` (one slot per arena node; refuses array
-    bodies) or from ``tape_program_expanded()`` (fully scalar, array bodies fanned
-    out in Rust). Both emit the same opcodes and the same
-    operands-have-lower-indices invariant, so :func:`lower` serves both.
+    Built from the source owner's ``tape_program()`` (one slot per arena node;
+    refuses array bodies). The unqualified expanded array export is suspended.
+    Operands have lower indices than their parents, as required by :func:`lower`.
     """
 
     __slots__ = ("op", "a", "b", "k", "_args_flat", "_args_ptr", "n")
@@ -439,92 +384,19 @@ def _offsets_agree(repr_: Any, model: Any) -> bool:
 
 
 def try_build_arena_tape(model: Any, E: Any) -> Optional[tuple[Any, list]]:
-    """``(objective_node, constraint_nodes)`` from the arena, or ``None`` to fall back.
-
-    ``None`` is returned -- never a partial or approximate tape -- when the model
-    carries builder-resident rows (row-order mismatch, see the module docstring),
-    when the arena's variable slots disagree with the evaluator's ordering, or
-    when the objective or any constraint root reaches an unsupported arena node.
-
-    The objective is returned *unnegated*; the caller applies the maximise
-    negation exactly as it does on the Python path.
-    """
+    """Lower the same canonical image as the Python compiler arm."""
     if not arena_tape_enabled():
         return None
-    # Builder rows would land ahead of the expression rows in the arena while the
-    # evaluator enumerates them after -- refuse rather than reorder.
-    #
-    # Asked in O(1) off `_builder_linear_blocks`. The obvious spelling,
-    # `if model._builder_linear_constraints():`, MATERIALISES ONE `Constraint`
-    # OBJECT PER ROW to answer a yes/no question; the same line in the `.nl`
-    # writer's refusal measured at 7.12 us/row on a 20 000-row model, against 9.4
-    # for the writer it was guarding (performance-plan.md §52).
-    if has_builder_only_constraint_rows(model):
-        return None
-    if getattr(model, "_objective", None) is None:
-        return None
-    # A builder-resident objective (`add_linear_objective`) is folded into the
-    # arena's objective root, but the evaluator lowers `model._objective.expression`
-    # alone. Taking the arena root for such a model would silently OPTIMISE A
-    # DIFFERENT FUNCTION, so refuse instead.
-    from discopt.export._common import builder_objective
+    from discopt._certified_views import SourceRefusal
+    from discopt._source_capture import operation
 
-    if builder_objective(model) is not None:
-        return None
-
-    from discopt._repr_cache import readonly_model_repr
-
-    try:
-        repr_ = readonly_model_repr(model)  # only queried below
-    except Exception as exc:  # noqa: BLE001 -- see below; deliberately broad
-        # "This model has no arena representation" is how `convert_expr` reports
-        # several distinct cases, each with its own exception type and wording:
-        # `TypeError: Unknown expression type: CustomCall` for an opaque callable,
-        # `ValueError: Unknown MathFunc: centropy` for an operator the core IR
-        # does not carry, and more as the modelling layer grows. An allowlist of
-        # message substrings was tried first and was wrong within one test run --
-        # it caught the CustomCall wording and let `centropy` escape, turning a
-        # model that used to solve into a crash.
-        #
-        # This is not a swallowed error (§7). Before this module existed the
-        # evaluator never called `model_to_repr` at all, so a failure here is not
-        # a regression being hidden -- it is new information about a model the
-        # Python walk below still lowers correctly. And nothing is suppressed:
-        # the solve path calls `model_to_repr` again, unguarded, so a genuine
-        # defect in it still surfaces there with its own traceback. What is
-        # caught is only this speculative attempt.
-        #
-        # `Exception`, not `BaseException`: a pyo3 `PanicException` derives from
-        # `BaseException` and must keep propagating.
-        _LOG.debug("arena tape declined; model_to_repr refused: %s: %s", type(exc).__name__, exc)
-        return None
-    if not _offsets_agree(repr_, model):
-        return None
-
-    con_ids = [int(c) for c in _num(repr_, "constraint_ids")]
-    # One arena row per expression constraint: an array-valued body is ONE arena
-    # node and MANY tape rows, so a count mismatch means the fan-out this path
-    # cannot do is required. (Such a body also roots at an unsupported node, but
-    # the count is checked first so the refusal names the real reason.)
-    from discopt.modeling.core import Constraint
-
-    expr_cons = [c for c in model._constraints if isinstance(c, Constraint)]
-    if len(con_ids) != len(expr_cons):
-        return None
-
-    obj_id = int(_num(repr_, "objective_id"))
-    prog = _Program(repr_.tape_program())
-    if obj_id < 0 or obj_id >= prog.n:
-        return None
-
-    cache = lower(prog, [obj_id, *con_ids], E)
-    obj = cache[obj_id]
-    if obj is None:
-        return None
-    cons = [cache[cid] for cid in con_ids]
-    if any(c is None for c in cons):
-        return None
-    return obj, cons
+    with operation(model) as op:
+        rep = op.canonical
+        roots = [rep.objective_id(), *rep.constraint_ids()]
+        cache = lower(_Program(rep.tape_program()), roots, E)
+        if any(cache[r] is None for r in roots):
+            raise SourceRefusal("canonical source has no arena tape")
+        return cache[roots[0]], [cache[r] for r in roots[1:]]
 
 
 def try_build_expanded_tape(model: Any, E: Any) -> Optional[tuple[Any, list, list[int]]]:

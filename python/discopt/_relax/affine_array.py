@@ -41,6 +41,7 @@ from discopt.modeling.core import (
     Expression,
     IndexExpression,
     MatMulExpression,
+    Model,
     Parameter,
     SumExpression,
     SumOverExpression,
@@ -327,41 +328,19 @@ def affine_of(
     allow_parameters: bool = True,
     memo: Optional[dict[int, tuple[Expression, Affine]]] = None,
 ) -> Affine:
-    """The exact affine map of ``expr`` over the ``n`` flat variable slots.
+    """Scalar adapter; arrays and arbitrary offset callbacks are unqualified."""
+    from discopt._certified_views import SourceRefusal
+    from discopt._source_capture import operation
 
-    ``offset_of(var)`` returns the first flat slot of ``var``. A ``Parameter`` is
-    read at its current value; ``allow_parameters=False`` refuses one instead, for
-    a caller that caches the map across parameter updates. Raises
-    :class:`NotAffineError` when ``expr`` is not affine or uses a construct this
-    walk does not represent.
-
-    Iterative post-order with a memo keyed by node identity, so a shared
-    sub-DAG is evaluated once and a deep left-leaning ``((a + b) + c) + ...``
-    chain (the ``.nl`` shape, #1064) costs no Python recursion.
-
-    ``memo`` lets a caller share that memo across several calls with the same
-    ``offset_of``, ``n`` and ``allow_parameters`` -- the rows of one model, whose
-    bodies share their variable and element nodes (``x[i, j]`` is one cached
-    node, #1215). Each entry holds its node, so no id in it can be recycled onto
-    another object while the memo lives (#1329). The maps are the same either way.
-    """
-    if memo is None:
-        memo = {}
-    stack: list[tuple[Expression, bool]] = [(expr, False)]
-    while stack:
-        node, expanded = stack.pop()
-        key = id(node)
-        if key in memo:
-            continue
-        kids = _children(node)
-        if not expanded and kids:
-            stack.append((node, True))
-            for kid in reversed(kids):
-                if id(kid) not in memo:
-                    stack.append((kid, False))
-            continue
-        memo[key] = (
-            node,
-            _combine(node, [memo[id(k)][1] for k in kids], offset_of, n, allow_parameters),
+    model = getattr(offset_of, "__self__", None)
+    if not isinstance(model, Model):
+        raise SourceRefusal("affine_of requires the original model column owner")
+    with operation(model) as op:
+        view = op.repr.exact_affine(op.expr_id(expr))
+        if view is None:
+            raise NotAffineError("structurally nonlinear expression")
+        c, terms = view
+        M = sp.csr_matrix(
+            ([a for j, a in terms], ([0] * len(terms), [j for j, a in terms])), shape=(1, n)
         )
-    return memo[id(expr)][1]
+        return Affine(M, np.asarray([c]), ())

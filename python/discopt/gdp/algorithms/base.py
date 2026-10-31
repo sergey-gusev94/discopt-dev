@@ -204,6 +204,9 @@ class GDPAlgorithm:
         raise NotImplementedError
 
     def run(self) -> SolveResult:
+        from discopt._certified_views import suspend
+
+        suspend("run")
         while True:
             if self.converged():
                 self.stop_reason = "converged"

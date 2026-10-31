@@ -1,52 +1,49 @@
-//! Adapter shims wrapping each existing presolve kernel as a
-//! [`PresolvePass`].
+//! Exact-affine bound adapters and explicitly suspended presolve passes.
 //!
-//! The kernels live in `fbbt.rs`, `simplify.rs`, `probing.rs`,
-//! `eliminate.rs`, and `polynomial.rs`. They retain their original
-//! function signatures and tests; this module adds thin adapter structs
-//! that conform to the orchestrator's [`PresolvePass`] trait.
-//!
-//! # OBBT
-//!
-//! `obbt.rs` is intentionally not wrapped here. OBBT requires an LP
-//! solver, which lives on the Python side; integration via the A3
-//! Rust↔Python handshake is deferred to phase P3 of the roadmap.
-//!
-//! # Determinism
-//!
-//! Every wrapper is a pure function of `(model, bounds)`; no RNG,
-//! no unsorted-iteration sources. See `tests/presolve_determinism.rs`.
+//! Exact adapters share the enclosing source, work and deadline owner. Other
+//! adapters return a charged no-effect delta; they allocate neither source
+//! copies nor bound snapshots and do not invoke unqualified transforms.
 
-use super::aggregate::aggregate_variables_until;
-use super::cliques::extract_cliques;
-use super::coefficient_strengthening::coefficient_strengthening;
-use super::delta::{count_tightened, Implication as DeltaImpl, PresolveDelta, VarAggregation};
-use super::duality::{reduced_cost_fixing, ReducedCostInfo};
-use super::eliminate::eliminate_variables_until;
-use super::factorable_elim::factorable_eliminate_until;
-use super::fbbt::{fbbt_with_cutoff_until, Interval};
-use super::fbbt_fp::{fbbt_fixed_point, FbbtFpOptions};
-use super::implied_bounds::propagate_implied_bounds;
+#[cfg(test)]
+use super::delta::Implication as DeltaImpl;
+use super::delta::{count_tightened, PresolveDelta};
+use super::duality::ReducedCostInfo;
 use super::pass::{PassCategory, PresolveContext, PresolvePass};
-use super::polynomial::reformulate_polynomial;
-use super::probing::probe_binary_vars_until;
-use super::reduction_constraints::detect_reduction_constraints;
-use super::redundancy::detect_row_redundancy;
-use super::scaling::compute_equilibration;
-use super::simplify::simplify_until;
+
+// Suspension still consumes the enclosing operation's work. Do not call old
+// no-effect kernels here: their compatibility return values clone source data.
+fn suspended_delta(ctx: &mut PresolveContext, name: &'static str) -> PresolveDelta {
+    let mut delta = PresolveDelta::empty(name, ctx.iter);
+    delta.suspended = true;
+    let result = match &ctx.exact {
+        Ok(shared) => shared
+            .lock()
+            .map_err(|_| crate::exact_affine::Refusal::Source)
+            .and_then(|mut owner| {
+                owner.set_deadline(ctx.deadline);
+                owner.charge_capture(1, 0, 0)
+            }),
+        Err(error) => Err(*error),
+    };
+    match result {
+        Ok(()) => delta.work_units = 1,
+        Err(error) => delta.source_refusal = Some(error),
+    }
+    delta
+}
 
 // ─────────────────────────────────────────────────────────────────
 // FBBT
 // ─────────────────────────────────────────────────────────────────
 
-/// Adapter for `fbbt::fbbt_with_cutoff`.
+/// Exact-affine bound adapter; nonlinear FBBT and incumbent cutoffs are suspended.
 #[derive(Debug, Clone)]
 pub struct FbbtPass {
-    /// Maximum forward/backward sweeps inside the FBBT kernel.
+    /// Compatibility option; exact row projection uses one source-row sweep.
     pub max_iter: usize,
-    /// Convergence tolerance for the FBBT inner loop.
+    /// Compatibility option; exact projection applies no numerical tolerance.
     pub tol: f64,
-    /// Optional incumbent objective bound for cutoff propagation.
+    /// Compatibility option; incumbent cutoff propagation is suspended.
     pub incumbent_bound: Option<f64>,
 }
 
@@ -68,34 +65,7 @@ impl PresolvePass for FbbtPass {
         PassCategory::BoundsOnly
     }
     fn run(&mut self, ctx: &mut PresolveContext) -> PresolveDelta {
-        let before = ctx.bounds.clone();
-        // `_until`: `max_iter` full sweeps over every constraint, with the
-        // orchestrator's budget checked only between passes, made this pass overrun a
-        // 7.5 s budget by >12x on watercontamination0202 (#863). FBBT is anytime, so
-        // bailing yields a valid looser box.
-        let new_bounds = fbbt_with_cutoff_until(
-            &ctx.model,
-            self.max_iter,
-            self.tol,
-            self.incumbent_bound,
-            ctx.deadline,
-        );
-        // Intersect with the orchestrator's running bounds — the kernel
-        // ignores the caller's current state and re-derives from the
-        // model's declared bounds, so we have to fold in any prior
-        // tightening.
-        let mut after = ctx.bounds.clone();
-        let n = after.len().min(new_bounds.len());
-        for i in 0..n {
-            after[i] = after[i].intersect(&new_bounds[i]);
-        }
-        ctx.bounds = after.clone();
-
-        let mut delta = PresolveDelta::empty("fbbt", ctx.iter);
-        delta.bounds_tightened = count_tightened(&before, &ctx.bounds);
-        delta.var_bounds_after = Some(ctx.bounds.clone());
-        delta.work_units = self.max_iter as u64;
-        delta
+        exact_bound_delta(ctx, "fbbt")
     }
 }
 
@@ -103,7 +73,8 @@ impl PresolvePass for FbbtPass {
 // Simplify
 // ─────────────────────────────────────────────────────────────────
 
-/// Adapter for `simplify::simplify`.
+/// Suspended `SimplifyPass` adapter. Reports a charged no-effect result until
+/// its source, consequence and reconstruction contract is qualified.
 #[derive(Debug, Default, Clone)]
 pub struct SimplifyPass;
 
@@ -115,25 +86,7 @@ impl PresolvePass for SimplifyPass {
         PassCategory::BoundsOnly
     }
     fn run(&mut self, ctx: &mut PresolveContext) -> PresolveDelta {
-        let before = ctx.bounds.clone();
-        // `_until`: the big-M and redundancy scans run a forward_propagate per
-        // constraint, and the orchestrator's budget is checked only between passes.
-        // >90 s against a 7.5 s budget on watercontamination0202 (#863). Bailing
-        // records fewer strengthenings / removals, never wrong ones.
-        let result = simplify_until(&ctx.model, &mut ctx.bounds, ctx.deadline);
-        let mut delta = PresolveDelta::empty("simplify", ctx.iter);
-        delta.bounds_tightened = count_tightened(&before, &ctx.bounds);
-        delta.var_bounds_after = Some(ctx.bounds.clone());
-        // #1053: DETECTED, not removed. This pass is `BoundsOnly` and
-        // holds `&ctx.model` — it cannot drop a row. Stamping these into
-        // `delta.constraints_removed` made `made_progress()` true on
-        // every sweep forever, since the rows stay in the model and are
-        // re-detected identically next time.
-        delta.structure.redundant_constraints = result.redundant_constraints.clone();
-        delta.work_units = (result.bigm_tightened
-            + result.integer_bounds_tightened
-            + result.constraints_removed) as u64;
-        delta
+        suspended_delta(ctx, "simplify")
     }
 }
 
@@ -141,7 +94,8 @@ impl PresolvePass for SimplifyPass {
 // Probing
 // ─────────────────────────────────────────────────────────────────
 
-/// Adapter for `probing::probe_binary_vars`.
+/// Suspended `ProbingPass` adapter. Reports a charged no-effect result until
+/// its source, consequence and reconstruction contract is qualified.
 #[derive(Debug, Default, Clone)]
 pub struct ProbingPass;
 
@@ -153,38 +107,7 @@ impl PresolvePass for ProbingPass {
         PassCategory::BoundsOnly
     }
     fn run(&mut self, ctx: &mut PresolveContext) -> PresolveDelta {
-        let before = ctx.bounds.clone();
-        let result = probe_binary_vars_until(&ctx.model, &ctx.bounds, ctx.deadline);
-        // probing returns full tightened-bounds vector; intersect with
-        // existing.
-        let n = ctx.bounds.len().min(result.tightened_bounds.len());
-        for i in 0..n {
-            ctx.bounds[i] = ctx.bounds[i].intersect(&result.tightened_bounds[i]);
-        }
-        // Also pin any fixed vars.
-        for &(idx, val) in &result.fixed_vars {
-            if idx < ctx.bounds.len() {
-                ctx.bounds[idx] = Interval::point(val);
-            }
-        }
-
-        let mut delta = PresolveDelta::empty("probing", ctx.iter);
-        delta.bounds_tightened = count_tightened(&before, &ctx.bounds);
-        delta.var_bounds_after = Some(ctx.bounds.clone());
-        delta.vars_fixed = result.fixed_vars.clone();
-        delta.structure.implications = result
-            .implications
-            .iter()
-            .map(|imp| DeltaImpl {
-                binary_var: imp.binary_var,
-                binary_val: imp.binary_val,
-                implied_var: imp.implied_var,
-                implied_lo: imp.implied_bound.lo,
-                implied_hi: imp.implied_bound.hi,
-            })
-            .collect();
-        delta.work_units = result.implications.len() as u64;
-        delta
+        suspended_delta(ctx, "probing")
     }
 }
 
@@ -192,7 +115,8 @@ impl PresolvePass for ProbingPass {
 // Eliminate (M10 — variable elimination via singleton equality)
 // ─────────────────────────────────────────────────────────────────
 
-/// Adapter for `eliminate::eliminate_variables`.
+/// Suspended `EliminatePass` adapter. Reports a charged no-effect result until
+/// its source, consequence and reconstruction contract is qualified.
 #[derive(Debug, Default, Clone)]
 pub struct EliminatePass;
 
@@ -204,34 +128,7 @@ impl PresolvePass for EliminatePass {
         PassCategory::RewritesModel
     }
     fn run(&mut self, ctx: &mut PresolveContext) -> PresolveDelta {
-        let n_constr_before = ctx.model.constraints.len();
-        // `_until`, not the deadline-less form: the orchestrator only checks its time
-        // budget BETWEEN passes, and this pass's fixed-point loop fixes one variable
-        // per outer iteration while re-scanning every candidate against every
-        // constraint. On watercontamination0202 it ran >90 s against a 7.5 s budget
-        // (#863). Bailing early performs fewer sound eliminations, never wrong ones.
-        let (new_model, stats) = eliminate_variables_until(&ctx.model, ctx.deadline);
-        let n_constr_after = new_model.constraints.len();
-        ctx.model = new_model;
-        // resync_bounds_after_rewrite is called by the orchestrator.
-
-        let mut delta = PresolveDelta::empty("eliminate", ctx.iter);
-        // We don't have per-index removal lists from the kernel; record
-        // the count using a synthetic "removed" range. For diagnostics
-        // only — downstream code uses counts, not specific indices.
-        if stats.constraints_removed > 0 {
-            delta.constraints_removed = (n_constr_after..n_constr_before).collect::<Vec<usize>>();
-        }
-        // vars_fixed: the kernel pins lb=ub but doesn't list which.
-        // We don't reconstruct it here; the count is implied by
-        // stats.variables_fixed. Leave list empty to avoid lying.
-        delta.work_units = stats.candidates_examined as u64;
-        // Use the count directly — the empty `vars_fixed` would not
-        // signal progress otherwise.
-        if stats.variables_fixed > 0 {
-            delta.bounds_tightened = (stats.variables_fixed * 2) as u32;
-        }
-        delta
+        suspended_delta(ctx, "eliminate")
     }
 }
 
@@ -239,14 +136,8 @@ impl PresolvePass for EliminatePass {
 // Aggregate (C1 — variable aggregation / affine substitution)
 // ─────────────────────────────────────────────────────────────────
 
-/// Adapter for `aggregate::aggregate_variables` (C1 of the roadmap).
-///
-/// Removes a continuous scalar variable when it appears in exactly one
-/// constraint — an equality of the form `c_x · x + c_y · y + c0 == rhs` —
-/// and nowhere else. The variable's block is dropped, the equality is
-/// dropped, and the surviving variable's bounds are tightened from the
-/// implied interval. Each successful aggregation is recorded in
-/// `delta.vars_aggregated` for downstream post-solve recovery.
+/// Suspended `AggregatePass` adapter. Reports a charged no-effect result until
+/// its source, consequence and reconstruction contract is qualified.
 #[derive(Debug, Default, Clone)]
 pub struct AggregatePass;
 
@@ -258,35 +149,7 @@ impl PresolvePass for AggregatePass {
         PassCategory::RewritesModel
     }
     fn run(&mut self, ctx: &mut PresolveContext) -> PresolveDelta {
-        let n_constr_before = ctx.model.constraints.len();
-        let n_vars_before = ctx.model.variables.len();
-        // `_until`: same reason as EliminatePass -- the orchestrator's time check is
-        // between passes only, and this fixed-point loop rescans every constraint per
-        // aggregation. >90 s against a 7.5 s budget on watercontamination0202 (#863).
-        let (new_model, stats) = aggregate_variables_until(&ctx.model, ctx.deadline);
-        let n_constr_after = new_model.constraints.len();
-        let n_vars_after = new_model.variables.len();
-        ctx.model = new_model;
-
-        let mut delta = PresolveDelta::empty("aggregate", ctx.iter);
-        delta.work_units = stats.candidates_examined as u64;
-        if stats.variables_aggregated > 0 {
-            delta.constraints_removed = (n_constr_after..n_constr_before).collect::<Vec<usize>>();
-            // Use bounds_tightened to expose progress to the
-            // orchestrator's `made_progress()` check, since dropping a
-            // variable block also tightens (in fact, replaces) bounds
-            // for the surviving variable.
-            delta.bounds_tightened = (n_vars_before.saturating_sub(n_vars_after)) as u32;
-            for r in &stats.aggregations {
-                delta.vars_aggregated.push(VarAggregation {
-                    target: r.eliminated_block,
-                    sources: vec![r.source_block],
-                    coeffs: vec![r.coeff],
-                    constant: r.offset,
-                });
-            }
-        }
-        delta
+        suspended_delta(ctx, "aggregate")
     }
 }
 
@@ -294,12 +157,8 @@ impl PresolvePass for AggregatePass {
 // Redundancy (C3 — parallel-row / duplicate constraint detection)
 // ─────────────────────────────────────────────────────────────────
 
-/// Adapter for `redundancy::detect_row_redundancy` (C3 of the roadmap).
-///
-/// Drops constraints whose linear part is a positive scalar multiple
-/// of another constraint with a looser RHS, or duplicates of an
-/// equality. Pure structural redundancy: independent of variable
-/// bounds (the bound-driven case is `simplify`'s job).
+/// Suspended `RedundancyPass` adapter. Reports a charged no-effect result until
+/// its source, consequence and reconstruction contract is qualified.
 #[derive(Debug, Default, Clone)]
 pub struct RedundancyPass;
 
@@ -311,13 +170,7 @@ impl PresolvePass for RedundancyPass {
         PassCategory::RewritesModel
     }
     fn run(&mut self, ctx: &mut PresolveContext) -> PresolveDelta {
-        let (new_model, stats) = detect_row_redundancy(&ctx.model);
-        ctx.model = new_model;
-
-        let mut delta = PresolveDelta::empty("redundancy", ctx.iter);
-        delta.constraints_removed = stats.removed_indices.clone();
-        delta.work_units = stats.pairs_examined as u64;
-        delta
+        suspended_delta(ctx, "redundancy")
     }
 }
 
@@ -325,14 +178,8 @@ impl PresolvePass for RedundancyPass {
 // Equilibration scaling (E1 — Curtis–Reid row/col scale factors)
 // ─────────────────────────────────────────────────────────────────
 
-/// Adapter for `scaling::compute_equilibration` (E1 of the roadmap).
-///
-/// Computes Curtis–Reid geometric-mean scale factors for the linear
-/// part of the model and exposes them on the delta (`row_scales`,
-/// `col_scales`). The pass does not modify the model or bounds — it
-/// only emits the numbers, so its delta does NOT count as progress
-/// for the orchestrator's fixed-point check. Downstream LP/NLP
-/// solvers consume the factors from the delta log.
+/// Suspended `ScalingPass` adapter. Reports a charged no-effect result until
+/// its source, consequence and reconstruction contract is qualified.
 #[derive(Debug, Default, Clone)]
 pub struct ScalingPass;
 
@@ -344,19 +191,7 @@ impl PresolvePass for ScalingPass {
         PassCategory::BoundsOnly
     }
     fn run(&mut self, ctx: &mut PresolveContext) -> PresolveDelta {
-        let (factors, stats) = compute_equilibration(&ctx.model);
-        let mut delta = PresolveDelta::empty("scaling", ctx.iter);
-        delta.row_scales = Some(factors.row_scales);
-        delta.col_scales = Some(factors.col_scales);
-        // `compute_equilibration` has always returned these two, and this
-        // adapter used to keep only `linear_rows_sampled`, dropping both
-        // dynamic ranges here — the one place they could have left the pass.
-        // They are the "is this model badly scaled?" numbers a user actually
-        // wants, so carry them on the delta beside the factors.
-        delta.worst_row_dynamic_range = Some(stats.worst_row_dynamic_range);
-        delta.worst_col_dynamic_range = Some(stats.worst_col_dynamic_range);
-        delta.work_units = stats.linear_rows_sampled as u64;
-        delta
+        suspended_delta(ctx, "scaling")
     }
 }
 
@@ -364,18 +199,13 @@ impl PresolvePass for ScalingPass {
 // Watch-list FBBT (B4 — fixed-point bound propagation)
 // ─────────────────────────────────────────────────────────────────
 
-/// Adapter for `fbbt_fp::fbbt_fixed_point` (B4 of the roadmap).
-///
-/// Runs forward/backward bound propagation as a constraint work-queue,
-/// re-queuing only constraints that share a freshly-tightened
-/// variable. Terminates at the true fixed point on monotone-DAG
-/// instances and on the linear subset; the outer cap covers
-/// pathological non-monotone cycles.
+/// Exact-affine bound adapter sharing the same operation as FbbtPass.
+/// Nonlinear work-queue propagation is suspended.
 #[derive(Debug, Clone)]
 pub struct FbbtFixedPointPass {
-    /// Convergence tolerance — bound changes below this don't requeue.
+    /// Compatibility option; exact projection applies no numerical tolerance.
     pub tol: f64,
-    /// Hard cap on constraint visits (0 ⇒ derive from model size).
+    /// Compatibility option; the shared owner enforces cumulative work.
     pub max_visits: usize,
 }
 
@@ -396,21 +226,7 @@ impl PresolvePass for FbbtFixedPointPass {
         PassCategory::BoundsOnly
     }
     fn run(&mut self, ctx: &mut PresolveContext) -> PresolveDelta {
-        let before = ctx.bounds.clone();
-        let stats = fbbt_fixed_point(
-            &ctx.model,
-            &mut ctx.bounds,
-            FbbtFpOptions {
-                tol: self.tol,
-                max_visits: self.max_visits,
-            },
-        );
-
-        let mut delta = PresolveDelta::empty("fbbt_fixed_point", ctx.iter);
-        delta.bounds_tightened = count_tightened(&before, &ctx.bounds);
-        delta.var_bounds_after = Some(ctx.bounds.clone());
-        delta.work_units = stats.constraint_visits as u64;
-        delta
+        exact_bound_delta(ctx, "fbbt_fp")
     }
 }
 
@@ -418,15 +234,55 @@ impl PresolvePass for FbbtFixedPointPass {
 // Implied-bound propagation (B1 — linear-row activity tightening)
 // ─────────────────────────────────────────────────────────────────
 
-/// Adapter for `implied_bounds::propagate_implied_bounds` (B1 of the
-/// roadmap).
-///
-/// Sweeps every linear constraint once and tightens `ctx.bounds` from
-/// the row activity. Complements `FbbtPass` by being a pure linear
-/// pass with no DAG traversal — typically faster on the linear
-/// subset of a model.
+/// Project each exact-affine source row under the shared operation allowance.
+/// Source-row contradictions and inference refusals retain original attribution.
 #[derive(Debug, Default, Clone)]
 pub struct ImpliedBoundsPass;
+
+/// All exact-bound pass adapters share this operation owner. No fallback
+/// creates a fresh budget, and a contradiction is never encoded as a fixing.
+fn exact_bound_delta(ctx: &mut PresolveContext, name: &'static str) -> PresolveDelta {
+    let mut delta = PresolveDelta::empty(name, ctx.iter);
+    let shared = match &ctx.exact {
+        Ok(owner) => std::sync::Arc::clone(owner),
+        Err(e) => {
+            delta.source_refusal = Some(*e);
+            return delta;
+        }
+    };
+    let mut owner = match shared.lock() {
+        Ok(owner) => owner,
+        Err(_) => {
+            delta.source_refusal = Some(crate::exact_affine::Refusal::Source);
+            return delta;
+        }
+    };
+    owner.set_deadline(ctx.deadline);
+    // Reserve both actual snapshots before the first row can change a box.
+    if let Err(e) = owner.reserve_intervals(ctx.bounds.len(), 2) {
+        delta.source_refusal = Some(e);
+        return delta;
+    }
+    let before = ctx.bounds.clone();
+    let stats =
+        super::implied_bounds::propagate_implied_bounds_with_context(&mut owner, &mut ctx.bounds);
+    delta.bounds_tightened = count_tightened(&before, &ctx.bounds);
+    delta.var_bounds_after = Some(ctx.bounds.clone());
+    delta.work_units = stats.linear_rows_examined as u64;
+    delta.domain_contradiction = stats.original_domain_empty || stats.input_domain_empty;
+    delta.source_row_contradictions = stats.contradiction_rows;
+    delta.exact_refusals = stats.refusals;
+    delta.source_refusal = stats.source_refusal;
+    if let Err(reason) = owner.poll() {
+        delta.source_refusal = Some(reason);
+        delta.bounds_tightened = 0;
+        delta.var_bounds_after = None;
+        delta.domain_contradiction = false;
+        delta.source_row_contradictions.clear();
+        ctx.domain_scope = super::pass::DomainScope::Refused;
+    }
+    delta
+}
 
 impl PresolvePass for ImpliedBoundsPass {
     fn name(&self) -> &'static str {
@@ -436,14 +292,7 @@ impl PresolvePass for ImpliedBoundsPass {
         PassCategory::BoundsOnly
     }
     fn run(&mut self, ctx: &mut PresolveContext) -> PresolveDelta {
-        let before = ctx.bounds.clone();
-        let stats = propagate_implied_bounds(&ctx.model, &mut ctx.bounds);
-
-        let mut delta = PresolveDelta::empty("implied_bounds", ctx.iter);
-        delta.bounds_tightened = count_tightened(&before, &ctx.bounds);
-        delta.var_bounds_after = Some(ctx.bounds.clone());
-        delta.work_units = stats.linear_rows_examined as u64;
-        delta
+        exact_bound_delta(ctx, "implied_bounds")
     }
 }
 
@@ -451,14 +300,8 @@ impl PresolvePass for ImpliedBoundsPass {
 // Implied-clique extraction (F2 — pairwise binary conflicts)
 // ─────────────────────────────────────────────────────────────────
 
-/// Adapter for `cliques::extract_cliques` (F2 of the roadmap).
-///
-/// Detects pairs of binary variables that cannot simultaneously be 1
-/// under some linear constraint. Edges land in
-/// `delta.structure.cliques`. Diagnostic only — never modifies the
-/// model or bounds, so the delta does NOT count as progress for the
-/// orchestrator's fixed-point check (otherwise the orchestrator would
-/// loop forever as long as conflict edges exist).
+/// Suspended `CliquePass` adapter. Reports a charged no-effect result until
+/// its source, consequence and reconstruction contract is qualified.
 #[derive(Debug, Default, Clone)]
 pub struct CliquePass;
 
@@ -470,11 +313,7 @@ impl PresolvePass for CliquePass {
         PassCategory::BoundsOnly
     }
     fn run(&mut self, ctx: &mut PresolveContext) -> PresolveDelta {
-        let (set, stats) = extract_cliques(&ctx.model);
-        let mut delta = PresolveDelta::empty("cliques", ctx.iter);
-        delta.structure.cliques = set.edges;
-        delta.work_units = stats.linear_rows_scanned as u64;
-        delta
+        suspended_delta(ctx, "cliques")
     }
 }
 
@@ -482,16 +321,8 @@ impl PresolvePass for CliquePass {
 // Reduced-cost fixing (E2 — domain reduction via LP duality)
 // ─────────────────────────────────────────────────────────────────
 
-/// Adapter for `duality::reduced_cost_fixing` (E2 of the roadmap).
-///
-/// Holds the LP-duality information (`lp_value`, `cutoff`,
-/// `reduced_costs`) needed to apply reduced-cost fixing. The orchestrator
-/// runs this pass after the relaxation has been solved upstream; the
-/// pass adapter is constructed with the LP info already populated.
-///
-/// When `info` is `None` the pass is a no-op — the LP info has not been
-/// supplied. This lets the pass be present in a default pipeline before
-/// the A3 Rust↔Python handshake (P3) is wired through.
+/// Suspended `ReducedCostFixingPass` adapter. Reports a charged no-effect result until
+/// its source, consequence and reconstruction contract is qualified.
 #[derive(Debug, Clone, Default)]
 pub struct ReducedCostFixingPass {
     /// LP / NLP relaxation info. `None` ⇒ no-op.
@@ -506,18 +337,7 @@ impl PresolvePass for ReducedCostFixingPass {
         PassCategory::BoundsOnly
     }
     fn run(&mut self, ctx: &mut PresolveContext) -> PresolveDelta {
-        let mut delta = PresolveDelta::empty("reduced_cost_fixing", ctx.iter);
-        let info = match &self.info {
-            Some(i) => i,
-            None => return delta,
-        };
-        let before = ctx.bounds.clone();
-        let stats = reduced_cost_fixing(&ctx.model, &mut ctx.bounds, info);
-        delta.bounds_tightened = count_tightened(&before, &ctx.bounds);
-        delta.var_bounds_after = Some(ctx.bounds.clone());
-        delta.vars_fixed = stats.vars_fixed;
-        delta.work_units = stats.blocks_examined as u64;
-        delta
+        suspended_delta(ctx, "reduced_cost_fixing")
     }
 }
 
@@ -525,7 +345,8 @@ impl PresolvePass for ReducedCostFixingPass {
 // Polynomial reformulation (M4 + M5)
 // ─────────────────────────────────────────────────────────────────
 
-/// Adapter for `polynomial::reformulate_polynomial`.
+/// Suspended `PolynomialReformPass` adapter. Reports a charged no-effect result until
+/// its source, consequence and reconstruction contract is qualified.
 #[derive(Debug, Default, Clone)]
 pub struct PolynomialReformPass;
 
@@ -537,27 +358,7 @@ impl PresolvePass for PolynomialReformPass {
         PassCategory::RewritesModel
     }
     fn run(&mut self, ctx: &mut PresolveContext) -> PresolveDelta {
-        let n_constr_before = ctx.model.constraints.len();
-        let (new_model, stats) = reformulate_polynomial(&ctx.model);
-        let n_constr_after = new_model.constraints.len();
-        ctx.model = new_model;
-
-        let mut delta = PresolveDelta::empty("polynomial_reform", ctx.iter);
-        delta.aux_vars_introduced = stats.aux_variables_introduced as u32;
-        delta.aux_constraints_introduced = (n_constr_after.saturating_sub(n_constr_before)) as u32;
-        // Constraints "rewritten" — we know the count but not specific
-        // indices. Leaving the index list empty; the count is implied
-        // by stats.constraints_rewritten and made_progress() picks up
-        // on aux_vars_introduced or aux_constraints_introduced.
-        if stats.constraints_rewritten > 0 && delta.aux_constraints_introduced == 0 {
-            // Edge case: rewritten in place without adding aux constraints.
-            // Mark progress via a single-entry vec to satisfy made_progress().
-            delta.constraints_rewritten.push(0);
-        }
-        delta.work_units = (stats.constraints_rewritten + stats.constraints_skipped) as u64;
-        delta.structure.reformulated_polynomial_constraints =
-            (0..stats.constraints_rewritten).collect();
-        delta
+        suspended_delta(ctx, "polynomial_reform")
     }
 }
 
@@ -565,19 +366,8 @@ impl PresolvePass for PolynomialReformPass {
 // Reduction-constraint detection (D3 of #53)
 // ─────────────────────────────────────────────────────────────────
 
-/// Adapter for `reduction_constraints::detect_reduction_constraints`.
-///
-/// Detects sum-of-squares (or sum-of-even-powers) inequalities of the
-/// form `Σ cᵢ · ∏ xⱼ^(2 kⱼ) ≤ r` with `r ≤ 0`, and tightens every
-/// participating variable's bounds to `[0, 0]`. The constraint is then
-/// implied by those bounds; its index is reported in
-/// `delta.structure.redundant_constraints`. Surfaces structural
-/// infeasibility immediately (e.g. `x² ≤ -1`).
-///
-/// The redundancy report is a *detection*: this pass is `BoundsOnly`,
-/// nothing consumes the list to drop the row, and the row stays in the
-/// model. It therefore must not count as progress — until #1053 these
-/// indices went into `delta.constraints_removed`, which does.
+/// Suspended `ReductionConstraintsPass` adapter. Reports a charged no-effect result until
+/// its source, consequence and reconstruction contract is qualified.
 #[derive(Debug, Default, Clone)]
 pub struct ReductionConstraintsPass;
 
@@ -589,23 +379,7 @@ impl PresolvePass for ReductionConstraintsPass {
         PassCategory::BoundsOnly
     }
     fn run(&mut self, ctx: &mut PresolveContext) -> PresolveDelta {
-        let before = ctx.bounds.clone();
-        let stats = detect_reduction_constraints(&ctx.model, &mut ctx.bounds);
-        let mut delta = PresolveDelta::empty("reduction_constraints", ctx.iter);
-        delta.bounds_tightened = count_tightened(&before, &ctx.bounds);
-        delta.var_bounds_after = Some(ctx.bounds.clone());
-        delta.vars_fixed = stats
-            .vars_fixed_to_zero
-            .into_iter()
-            .map(|b| (b, 0.0))
-            .collect();
-        delta.structure.redundant_constraints = stats.constraints_made_redundant;
-        delta.work_units = stats.constraints_examined as u64;
-        // Infeasibility surfaces through the bounds array (the kernel
-        // writes an empty Interval); the orchestrator's standard
-        // is_empty() check terminates the loop with TerminationReason::
-        // Infeasible.
-        delta
+        suspended_delta(ctx, "reduction_constraints")
     }
 }
 
@@ -613,12 +387,8 @@ impl PresolvePass for ReductionConstraintsPass {
 // Coefficient strengthening (C4 — Savelsbergh row strengthening)
 // ─────────────────────────────────────────────────────────────────
 
-/// Adapter for `coefficient_strengthening::coefficient_strengthening`
-/// (C4 of the roadmap).
-///
-/// Tightens the coefficient of every binary variable whose
-/// LP-slack-when-fixed-to-1 is smaller than its current coefficient.
-/// Bound-preserving on integer corners; tightens the LP relaxation.
+/// Suspended `CoefficientStrengtheningPass` adapter. Reports a charged no-effect result until
+/// its source, consequence and reconstruction contract is qualified.
 #[derive(Debug, Default, Clone)]
 pub struct CoefficientStrengtheningPass;
 
@@ -630,13 +400,7 @@ impl PresolvePass for CoefficientStrengtheningPass {
         PassCategory::RewritesModel
     }
     fn run(&mut self, ctx: &mut PresolveContext) -> PresolveDelta {
-        let (new_model, stats) = coefficient_strengthening(&ctx.model);
-        ctx.model = new_model;
-
-        let mut delta = PresolveDelta::empty("coefficient_strengthening", ctx.iter);
-        delta.constraints_rewritten = stats.rewritten_indices.clone();
-        delta.work_units = stats.rows_examined as u64;
-        delta
+        suspended_delta(ctx, "coefficient_strengthening")
     }
 }
 
@@ -644,15 +408,8 @@ impl PresolvePass for CoefficientStrengtheningPass {
 // Factorable-expression variable elimination (C2 of issue #51)
 // ─────────────────────────────────────────────────────────────────
 
-/// Adapter for `factorable_elim::factorable_eliminate` (C2 of the
-/// roadmap).
-///
-/// Drops equality constraints that uniquely determine a continuous
-/// scalar variable that appears nowhere else in the model. Generalises
-/// M10 (`EliminatePass`) to factorable right-hand sides — the
-/// determining equation may contain arbitrary nonlinear terms in
-/// *other* variables, so long as the candidate variable itself enters
-/// only as a single linear monomial.
+/// Suspended `FactorableElimPass` adapter. Reports a charged no-effect result until
+/// its source, consequence and reconstruction contract is qualified.
 #[derive(Debug, Default, Clone)]
 pub struct FactorableElimPass;
 
@@ -664,13 +421,7 @@ impl PresolvePass for FactorableElimPass {
         PassCategory::RewritesModel
     }
     fn run(&mut self, ctx: &mut PresolveContext) -> PresolveDelta {
-        let (new_model, stats) = factorable_eliminate_until(&ctx.model, ctx.deadline);
-        ctx.model = new_model;
-
-        let mut delta = PresolveDelta::empty("factorable_elim", ctx.iter);
-        delta.constraints_removed = stats.removed_constraint_indices.clone();
-        delta.work_units = stats.candidates_examined as u64;
-        delta
+        suspended_delta(ctx, "factorable_elim")
     }
 }
 
@@ -759,5 +510,162 @@ impl PresolvePass for LyingBoundsOnlyPass {
         let mut delta = PresolveDelta::empty("lying_bounds_only", ctx.iter);
         delta.constraints_removed = vec![0];
         delta
+    }
+}
+
+#[cfg(test)]
+mod accounting_tests {
+    use super::*;
+    use crate::exact_affine::{Context, Refusal};
+    use crate::expr::{
+        ConstraintRepr, ConstraintSense, ExprArena, ExprNode, ModelRepr, ObjectiveSense, VarInfo,
+        VarType,
+    };
+    use crate::presolve::fbbt::Interval;
+    use std::sync::{Arc, Mutex};
+
+    fn model() -> ModelRepr {
+        let mut arena = ExprArena::new();
+        let x = arena.add(ExprNode::Variable {
+            name: "x".into(),
+            index: 0,
+            size: 1,
+            shape: vec![],
+        });
+        ModelRepr {
+            arena,
+            objective: x,
+            objective_sense: ObjectiveSense::Minimize,
+            n_vars: 1,
+            variables: vec![VarInfo {
+                name: "x".into(),
+                var_type: VarType::Continuous,
+                offset: 0,
+                size: 1,
+                shape: vec![],
+                lb: vec![0.0],
+                ub: vec![10.0],
+            }],
+            constraints: vec![ConstraintRepr {
+                body: x,
+                sense: ConstraintSense::Le,
+                rhs: 2.0,
+                name: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn suspended_passes_consume_work_without_copying_models_or_domains() {
+        let mut source = model();
+        source.variables[0].name = "large metadata".repeat(16_384);
+        let mut ctx = PresolveContext::from_model(source);
+        let owner = Arc::clone(ctx.exact.as_ref().unwrap());
+        let before = owner.lock().unwrap().stats();
+        let mut passes: Vec<Box<dyn PresolvePass>> = vec![
+            Box::new(SimplifyPass),
+            Box::new(ProbingPass),
+            Box::new(EliminatePass),
+            Box::new(AggregatePass),
+            Box::new(RedundancyPass),
+            Box::new(ScalingPass),
+            Box::new(CliquePass),
+            Box::new(ReducedCostFixingPass::default()),
+            Box::new(PolynomialReformPass),
+            Box::new(ReductionConstraintsPass),
+            Box::new(CoefficientStrengtheningPass),
+            Box::new(FactorableElimPass),
+        ];
+        for pass in &mut passes {
+            let delta = pass.run(&mut ctx);
+            assert!(delta.suspended);
+            assert!(!delta.made_progress());
+            assert!(delta.var_bounds_after.is_none());
+            assert_eq!(delta.source_refusal, None);
+        }
+        let after = owner.lock().unwrap().stats();
+        assert_eq!(after.payload, before.payload);
+        assert_eq!(after.ops, before.ops + passes.len());
+        assert_eq!((ctx.bounds[0].lo, ctx.bounds[0].hi), (0.0, 10.0));
+        {
+            let mut exact = owner.lock().unwrap();
+            let remaining = 1_000_000 - exact.stats().ops - 2;
+            exact.charge_capture(remaining, 0, 0).unwrap();
+        }
+        assert_eq!(SimplifyPass.run(&mut ctx).source_refusal, None);
+        assert_eq!(EliminatePass.run(&mut ctx).source_refusal, None);
+        let refused = ProbingPass.run(&mut ctx);
+        assert!(refused.suspended);
+        assert_eq!(refused.source_refusal, Some(Refusal::Budget));
+        assert_eq!(owner.lock().unwrap().refusal(), Some(Refusal::Budget));
+        assert_eq!((ctx.bounds[0].lo, ctx.bounds[0].hi), (0.0, 10.0));
+    }
+
+    #[test]
+    fn exact_pass_reserves_both_snapshots_before_any_bound_consequence() {
+        let mut ctx = PresolveContext::from_model(model());
+        let owner = Arc::clone(ctx.exact.as_ref().unwrap());
+        let before = owner.lock().unwrap().stats().payload;
+        let delta = ImpliedBoundsPass.run(&mut ctx);
+        assert_eq!(delta.source_refusal, None);
+        assert_eq!(ctx.bounds[0].hi, 2.0);
+        assert_eq!(delta.var_bounds_after.as_ref().unwrap()[0].hi, 2.0);
+        assert!(
+            owner.lock().unwrap().stats().payload >= before + 2 * std::mem::size_of::<Interval>()
+        );
+
+        let mut refused = PresolveContext::from_model(model());
+        let shared = Arc::clone(refused.exact.as_ref().unwrap());
+        {
+            let mut owner = shared.lock().unwrap();
+            let remaining = 32 * 1024 * 1024 - owner.stats().payload;
+            owner
+                .charge_capture(0, 0, remaining - 2 * std::mem::size_of::<Interval>() + 1)
+                .unwrap();
+        }
+        let delta = FbbtPass::default().run(&mut refused);
+        assert_eq!(delta.source_refusal, Some(Refusal::Budget));
+        assert!(delta.var_bounds_after.is_none());
+        assert!(delta.source_row_contradictions.is_empty());
+        assert_eq!(delta.bounds_tightened, 0);
+        assert_eq!((refused.bounds[0].lo, refused.bounds[0].hi), (0.0, 10.0));
+    }
+
+    #[test]
+    fn restricted_incoming_box_copy_is_charged_and_refusal_is_atomic() {
+        let source = model();
+        let mut private = source.clone();
+        private.variables[0].ub[0] = 5.0;
+        let owner = Arc::new(Mutex::new(Context::new(&source, None).unwrap()));
+        let before = owner.lock().unwrap().stats().payload;
+        let mut context = PresolveContext::with_exact(private.clone(), Arc::clone(&owner));
+        assert!(context.exact.is_ok());
+        assert_eq!(
+            owner.lock().unwrap().stats().payload - before,
+            2 * std::mem::size_of::<Interval>()
+        );
+        context.bounds[0].hi = 2.0;
+        match context.domain_scope {
+            super::super::pass::DomainScope::Restricted { incoming } => {
+                assert_eq!(incoming[0].hi, 5.0)
+            }
+            _ => panic!("private domain lineage missing"),
+        }
+        let owner = Arc::new(Mutex::new(Context::new(&source, None).unwrap()));
+        {
+            let mut exact = owner.lock().unwrap();
+            let remaining = 32 * 1024 * 1024 - exact.stats().payload;
+            exact
+                .charge_capture(0, 0, remaining - 2 * std::mem::size_of::<Interval>() + 1)
+                .unwrap();
+        }
+        let refused = PresolveContext::with_exact(private, Arc::clone(&owner));
+        assert!(matches!(refused.exact, Err(Refusal::Budget)));
+        assert!(matches!(
+            refused.domain_scope,
+            super::super::pass::DomainScope::Refused
+        ));
+        assert!(refused.bounds.is_empty());
+        assert_eq!(owner.lock().unwrap().refusal(), Some(Refusal::Budget));
     }
 }

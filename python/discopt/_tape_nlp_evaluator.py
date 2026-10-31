@@ -58,7 +58,6 @@ from typing import TYPE_CHECKING, Any, Optional, cast
 
 import numpy as np
 
-from discopt._arena_tape import arena_tape_enabled, try_build_arena_tape
 from discopt._nl_expr_compiler import (
     UnsupportedForTape,
     compile_builder_row,
@@ -210,43 +209,30 @@ class TapeNLPEvaluator:
     timing_bucket = "rust"
 
     def __init__(self, model: "Model") -> None:
+        """Pin detached numerical source and original scalar row metadata."""
         import pounce
 
-        from discopt.modeling.core import Constraint, ObjectiveSense
+        from discopt._certified_views import source_rows
+        from discopt._source_capture import operation
 
-        if model._objective is None:
-            raise ValueError("Model has no objective set.")
-        self._gauss_newton_requested = bool(getattr(model, "_gauss_newton_hessian", False))
-        # `_build` re-runs whenever a `Parameter.value` moves, which in a fitting
-        # loop is every iteration; warn once per evaluator, not once per rebuild.
-        self._gn_decline_logged = False
-        self._model = model
-        self._pounce = pounce
-        self._negate = model._objective.sense == ObjectiveSense.MAXIMIZE
-        self._n_variables = sum(v.size for v in model._variables)
-
-        # Same source list as the JAX evaluator, including the #840 fast-path
-        # builder rows. Reading only ``model._constraints`` both misses those and
-        # mis-indexes the ones it does read.
-        # ``lazy=True`` (#1712): a builder row's body is built only if something
-        # reads it; ``_build_tape_nodes`` lowers it from its coefficients instead.
-        self._source_constraints: list[Constraint] = [
-            c
-            for c in (*model._constraints, *model._builder_linear_constraints(lazy=True))
-            if isinstance(c, Constraint)
-        ]
-
-        # Parameters are baked into the tape as constants (a tape is built for
-        # fixed structure). The JAX evaluator instead plumbs them as runtime args
-        # and `evaluator_fingerprint` DELIBERATELY excludes `Parameter.value` for
-        # that reason. So a tape cached under that fingerprint would serve stale
-        # derivatives after a re-bind. Snapshot the values and rebuild when they
-        # move -- a tape build is milliseconds, unlike a JAX trace.
-        self._parameters = list(model._parameters)
-        self._param_snapshot = self._snapshot_params()
-        self._rebuild_param_watch()
-
-        self._build()
+        with operation(model) as op:
+            rep = op.repr
+            self._canonical_rep = op.canonical
+            self._gauss_newton_requested = False
+            self._gn_decline_logged = False
+            self._model = model
+            self._pounce = pounce
+            self._negate = rep.objective_sense == "maximize"
+            self._n_variables = rep.n_vars
+            self._source_constraints = source_rows(rep)
+            self._source_bounds = (
+                np.asarray([rep.var_lb(j)[0] for j in range(rep.n_var_blocks)]),
+                np.asarray([rep.var_ub(j)[0] for j in range(rep.n_var_blocks)]),
+            )
+            self._parameters = []
+            self._param_snapshot = ()
+            self._rebuild_param_watch()
+            self._build()
 
     # -- construction -------------------------------------------------------
 
@@ -315,8 +301,6 @@ class TapeNLPEvaluator:
         acceptable outcome (CLAUDE.md §1).
         """
         model = self._model
-        objective = model._objective
-        assert objective is not None  # refused in __init__
 
         # Prefer lowering the Rust arena, which `model_to_repr` has already built
         # from the same structure, over a second walk of the Python DAG: measured
@@ -363,56 +347,16 @@ class TapeNLPEvaluator:
         self._gn_base_map: Optional[np.ndarray] = None
 
     def _build_tape_nodes(self, model: "Model") -> tuple[Any, list, list[int]]:
-        """``(objective, constraint rows, rows-per-constraint)``, arena path first.
+        """All tape modes consume the pinned canonical image, with original slots."""
+        from discopt._arena_tape import _Program, lower
+        from discopt._certified_views import SourceRefusal
 
-        The arena lowering covers scalar-bodied expression-path models, which is
-        the shape the NLP path actually meets; everything else -- array-valued
-        bodies, builder-resident rows, ``dm.custom`` -- comes back as ``None``
-        and falls through to the Python DAG walk unchanged.
-
-        The row-count assertion is not defensive noise. ``_constraint_flat_sizes``
-        maps solver rows back to ``Constraint`` objects for duals, the row map and
-        feasibility reporting, so a lowering that returned a different number of
-        rows than the evaluator enumerated would mis-attribute every one of them
-        silently. The arena path already refuses on a count mismatch; this catches
-        a future divergence between what it counts and what the evaluator does.
-        """
-        built = None
-        if arena_tape_enabled():
-            built = try_build_arena_tape(model, self._pounce.NlExpr)
-        if built is not None:
-            # Named apart from the `cons` the Python walk below builds: that one
-            # is annotated `list[Any]`, and re-using one name for both makes the
-            # second binding a redefinition.
-            arena_obj, arena_cons = built
-            if len(arena_cons) != len(self._source_constraints):
-                raise AssertionError(
-                    f"arena tape produced {len(arena_cons)} rows for "
-                    f"{len(self._source_constraints)} constraints; row attribution "
-                    f"(duals, row map, feasibility) would be wrong"
-                )
-            # Every arena row is scalar by construction -- the path refuses any
-            # body that fans out -- so each constraint contributes exactly one.
-            #
-            # It deliberately does NOT use `try_build_expanded_tape`, which CAN
-            # fan array bodies out (in Rust). Measured, that is 1.77x SLOWER
-            # here: the Python walk below lowers array-at-a-time -- 242
-            # `_lower_uncached` calls for 20 000 rows -- and lets numpy's
-            # `frompyfunc` build the per-element POUNCE nodes in C, while an
-            # expanded program has to be consumed one scalar instruction at a
-            # time from Python. See performance-plan.md §45.
-            return arena_obj, arena_cons, [1] * len(arena_cons)
-
-        if model._objective is None:
-            raise ValueError("Model has no objective set.")
-        from discopt._tape_holes import hole_sink
-
-        # #1903: numpy-evaluated holes (`dm.external`, the spectral norm) are
-        # accepted on this walk; `_build` folds them back into x-space.
-        with hole_sink(self._n_variables) as sink:
-            obj, cons, sizes = self._walk_tape_nodes(model)
-        self._holes = list(sink.holes)
-        return obj, cons, sizes
+        rep = self._canonical_rep
+        roots = [rep.objective_id(), *rep.constraint_ids()]
+        cache = lower(_Program(rep.tape_program()), roots, self._pounce.NlExpr)
+        if any(cache[r] is None for r in roots):
+            raise SourceRefusal("canonical source has no numerical tape")
+        return cache[roots[0]], [cache[r] for r in roots[1:]], [1] * (len(roots) - 1)
 
     def _walk_tape_nodes(self, model: "Model") -> tuple[Any, list, list[int]]:
         """The Python DAG walk of :meth:`_build_tape_nodes` (arena path declined)."""
@@ -439,55 +383,8 @@ class TapeNLPEvaluator:
         return obj, cons, sizes
 
     def _build_residual_exprs(self) -> Optional[list]:
-        """Residual tapes ``r_i`` for Gauss-Newton, or ``None`` to use the exact Hessian.
-
-        Mirrors ``NLPEvaluator._build_gauss_newton_obj_hessian``'s applicability
-        rules exactly, so that flipping ``DISCOPT_NLP_EVAL`` cannot change whether
-        a model gets the approximation: GN is off for a MAXIMIZE objective, and
-        off when the objective is not a recognized non-negative-weighted sum of
-        squares. Both decline to the exact Hessian, which is the conservative
-        direction -- exact curvature is always a valid answer, an unwarranted
-        ``2 JᵀJ`` is not. Both also warn rather than log at INFO, for the reason
-        given at the JAX arm: the caller set an option that then did nothing.
-        """
-        if not self._gauss_newton_requested:
-            return None
-        if self._holes:
-            self._warn_gn_declined(
-                "gauss_newton ignored: the model contains a numpy-evaluated node "
-                "(dm.external or a spectral matrix norm); using the exact Hessian."
-            )
-            return None
-        if self._negate:
-            self._warn_gn_declined(
-                "gauss_newton ignored: objective is maximized (not a minimized "
-                "sum of squares); using the exact tape Hessian."
-            )
-            return None
-
-        from discopt._relax.least_squares import extract_residuals
-
-        # refused in __init__ when there is no objective
-        residuals = extract_residuals(self._model._objective_expression())
-        if not residuals:
-            self._warn_gn_declined(
-                "gauss_newton requested but the objective is not a recognized "
-                "non-negative-weighted sum of squares, so the exact tape Hessian "
-                "is used instead. Recognized forms are `r**2`, `r*r`, `c*<square>` "
-                "with c >= 0, `<square>/c` with c > 0, and sums of those."
-            )
-            return None
-        # Every residual is a subexpression of an objective that already lowered,
-        # so this cannot introduce a new UnsupportedForTape -- and if it somehow
-        # does, it must propagate to `try_build` and degrade to JAX, not be caught.
-        #
-        # An array-valued residual contributes one row per element, in the order the
-        # JAX arm's `residual_vector` concatenates them (`jnp.reshape(r, (-1,))` per
-        # residual): `compile_to_nl_array(r).reshape(-1)` is that order by contract.
-        out: list = []
-        for r in residuals:
-            out.extend(compile_to_nl_array(r, self._model).reshape(-1).tolist())
-        return out
+        """Gauss-Newton source decomposition is outside this qualified scalar view."""
+        return None
 
     def _warn_gn_declined(self, message: str) -> None:
         if self._gn_decline_logged:
@@ -579,13 +476,8 @@ class TapeNLPEvaluator:
 
     @property
     def variable_bounds(self) -> tuple[np.ndarray, np.ndarray]:
-        lbs, ubs = [], []
-        for v in self._model._variables:
-            lbs.append(np.asarray(v.lb).flatten())
-            ubs.append(np.asarray(v.ub).flatten())
-        if not lbs:
-            return np.zeros(0), np.zeros(0)
-        return np.concatenate(lbs), np.concatenate(ubs)
+        """Private detached domain; callers cannot change the stored source box."""
+        return tuple(a.copy() for a in self._source_bounds)
 
     def constraint_row_map(self) -> list[tuple[int, int, "Constraint"]]:
         """``(start, stop, constraint)`` per source constraint; see the JAX arm's
@@ -1228,23 +1120,10 @@ def make_evaluator(model: "Model") -> Any:
 
 
 def jax_fallback_evaluator(model: "Model") -> Any:
-    """The cached legacy JAX evaluator, the fallback of :func:`build_evaluator`.
+    """A tape refusal cannot select a mutable-source callback backend."""
+    from discopt._certified_views import suspend
 
-    JAX is the optional ``discopt[jax]`` extra (#1873). Without it there is no
-    evaluator for a model the tape declines, so this refuses loudly and says why
-    the tape declined -- the operator to rewrite, or the extra to install --
-    rather than letting ``No module named 'jax'`` surface from deep in a solve.
-    """
-    from discopt._optional_jax import jax_available, missing_jax_error
-
-    if not jax_available():
-        raise missing_jax_error(
-            f"Evaluating this model needs the legacy JAX NLP evaluator because "
-            f"{_tape_decline_reason(model)}; it"
-        )
-    from discopt._relax.nlp_evaluator import cached_evaluator
-
-    return cached_evaluator(model)
+    suspend("JAX evaluator fallback")
 
 
 def _tape_decline_reason(model: "Model") -> str:

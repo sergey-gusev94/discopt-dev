@@ -61,9 +61,12 @@ pub use eliminate::{eliminate_variables, eliminate_variables_until, EliminationS
 pub use factorable_elim::{factorable_eliminate, FactorableElimStats};
 pub use fbbt::{
     backward_propagate, fbbt, fbbt_until, fbbt_with_cutoff, fbbt_with_cutoff_until,
-    forward_propagate, Interval,
+    forward_propagate, FbbtOutcome, Interval,
 };
-pub use fbbt_fp::{fbbt_fixed_point, FbbtFpOptions, FbbtFpStats};
+pub use fbbt_fp::{
+    fbbt_fixed_point, fbbt_fixed_point_until, fbbt_fixed_point_with_context, FbbtFpOptions,
+    FbbtFpStats,
+};
 pub use implied_bounds::{propagate_implied_bounds, ImpliedBoundsStats};
 pub use obbt::{apply_obbt_bounds, extract_linear_rows, obbt_candidates, LinearRow, ObbtResult};
 pub use orchestrator::{run as run_orchestrator, OrchestratorOptions, PresolveResult};

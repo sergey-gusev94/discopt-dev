@@ -165,6 +165,9 @@ class GLOA(LOA):
 
 def solve_gloa(model: Model, **options: Any):
     """Run :class:`GLOA` on ``model`` and return its ``SolveResult``."""
+    from discopt._certified_views import suspend
+
+    suspend("solve_gloa")
     return GLOA(model, **options).run()
 
 

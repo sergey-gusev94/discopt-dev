@@ -422,6 +422,9 @@ class LOA(GDPAlgorithm):
         return True
 
     def run(self) -> "SolveResult":
+        from discopt._certified_views import suspend
+
+        suspend("run")
         if not self.deadline.expired():
             self.initialize()
         return super().run()
@@ -429,6 +432,9 @@ class LOA(GDPAlgorithm):
 
 def solve_loa(model: Model, **options: Any):
     """Run :class:`LOA` on ``model`` and return its ``SolveResult``."""
+    from discopt._certified_views import suspend
+
+    suspend("solve_loa")
     return LOA(model, **options).run()
 
 

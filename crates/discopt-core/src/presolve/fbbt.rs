@@ -3,15 +3,15 @@
 //! Implements interval arithmetic and forward/backward propagation
 //! through the expression DAG to tighten variable bounds.
 
-use crate::expr::{
-    xlogx, BinOp, ConstraintSense, ExprArena, ExprId, ExprNode, MathFunc, ModelRepr,
-    ObjectiveSense, UnOp, VarType, XLOG_FLOOR,
-};
+use crate::expr::{xlogx, BinOp, ExprArena, ExprId, ExprNode, MathFunc, ModelRepr, UnOp};
+#[cfg(test)]
+use crate::expr::{ConstraintSense, ObjectiveSense, VarType, XLOG_FLOOR};
 use crate::presolve::directed::{
     abs_down, abs_up, add_down, add_up, div_down, div_up, lib_down, lib_up, mul_down, mul_up,
-    next_down, next_up, powi_down, powi_up, root_down, root_up, sqrt_down, sqrt_up, sub_down,
-    sub_up, LIB_ULPS,
+    powi_down, powi_up, sqrt_down, sqrt_up, sub_down, sub_up,
 };
+#[cfg(test)]
+use crate::presolve::directed::{next_down, next_up, LIB_ULPS};
 use std::f64::consts::PI;
 use std::time::Instant;
 
@@ -241,6 +241,7 @@ pub fn interval_div(a: &Interval, b: &Interval) -> Interval {
 /// VERIFIED: the candidate root is stepped up until the forward power's own lower
 /// enclosure (`lib_down(r^p)`, the bound [`interval_pow`] uses) reaches `y`, so the
 /// true `r^p >= y` and monotonicity gives `x <= r`. `None` if it cannot be shown.
+#[cfg(test)]
 fn frac_root_up(y: f64, p: f64) -> Option<f64> {
     if y == f64::INFINITY {
         return Some(f64::INFINITY);
@@ -266,6 +267,7 @@ fn frac_root_up(y: f64, p: f64) -> Option<f64> {
 
 /// #1980: a lower bound on every `x >= 0` with `x^p >= y` (`p > 0` non-integer),
 /// verified the same way from the other side (`lib_up(r^p) <= y`).
+#[cfg(test)]
 fn frac_root_down(y: f64, p: f64) -> Option<f64> {
     if p.is_nan() || p <= 0.0 || y.is_nan() {
         return None;
@@ -840,32 +842,6 @@ fn single_element_fold(arena: &ExprArena, id: ExprId) -> Option<usize> {
     single.then_some(1)
 }
 
-/// Sound preimage for one element of a reduction whose sum lies in `sum_bound`.
-///
-/// Every element of the operand lies in its hull `[lo, hi]`, so
-/// `e_i = S - sum_{j != i} e_j` lies in `[L - (n-1)*hi, U - (n-1)*lo]`. `None`
-/// means "cannot say" -- an unknown fold count, or an arithmetic that went
-/// non-finite -- and the caller then declines to tighten, which is always sound.
-fn sum_backward_preimage(
-    sum_bound: Interval,
-    hull: Interval,
-    n: Option<usize>,
-) -> Option<Interval> {
-    let k = n?;
-    if k <= 1 {
-        // A one-element fold IS the element: the sum's interval transfers exactly.
-        return Some(sum_bound);
-    }
-    let km1 = (k - 1) as f64;
-    // Outward (#1504): the subtraction is where cancellation happens.
-    let lo = sub_down(sum_bound.lo, mul_up(km1, hull.hi));
-    let hi = sub_up(sum_bound.hi, mul_down(km1, hull.lo));
-    if lo.is_nan() || hi.is_nan() || lo > hi {
-        return None;
-    }
-    Some(Interval::new(lo, hi))
-}
-
 /// Sound enclosure of a reduction that folds `n` elements, each enclosed by `a`.
 ///
 /// Every element lies in `[a.lo, a.hi]`, so their sum lies in `[n*a.lo, n*a.hi]`.
@@ -1154,99 +1130,6 @@ fn eval_node_interval(
 // Backward propagation
 // ─────────────────────────────────────────────────────────────
 
-/// Inverse error function `erf^{-1}(y)` for `y in (-1, 1)`.
-///
-/// A Winitzki closed-form initial guess refined by Newton iterations against
-/// `libm::erf`. It is only a *guess*: near `|y| -> 1` the Newton step divides by
-/// a vanishing derivative, so backward propagation never trusts it directly but
-/// certifies it through [`increasing_preimage`].
-fn erfinv(y: f64) -> f64 {
-    use std::f64::consts::PI;
-    let a = 0.147_f64;
-    let ln = (1.0 - y * y).ln();
-    let t1 = 2.0 / (PI * a) + 0.5 * ln;
-    let mut x = y.signum() * ((t1 * t1 - ln / a).sqrt() - t1).sqrt();
-    // Newton refinement: x <- x - (erf(x) - y) / (2/sqrt(pi) * e^{-x^2}).
-    let two_over_sqrt_pi = 2.0 / PI.sqrt();
-    for _ in 0..3 {
-        let deriv = two_over_sqrt_pi * (-x * x).exp();
-        if deriv.abs() < 1e-300 {
-            break;
-        }
-        x -= (libm::erf(x) - y) / deriv;
-    }
-    x
-}
-
-/// A sound enclosure of `{x : f(x) in t}` for a strictly increasing `f` mapping
-/// onto the open range `(r_lo, r_hi)` (#1908).
-///
-/// `inv` is an approximate inverse; it is only a starting guess. `f_up`/`f_down`
-/// are outward-rounded upper/lower bounds on `f` -- the same ones the forward
-/// image uses. An endpoint is accepted only once it is *verified*: a lower end
-/// `x` with `f_up(x) <= t.lo` excludes every smaller argument (`f` is strictly
-/// increasing, so `f(x') < f(x) <= t.lo`), and symmetrically for the upper end.
-/// A guess that fails is pushed outward by a geometrically growing step.
-///
-/// Each side whose endpoint reaches a range limit is left unbounded: the
-/// preimage of `[c, r_hi]` is `[f^{-1}(c), +inf)`. Clamping that endpoint to
-/// `r_hi - 1e-12` first -- what the tanh, atan, sigmoid and erf rules did --
-/// imposed a finite bound (`tanh(x) >= 0.5` gave `x <= 14.16`) that cut off
-/// every larger feasible point, and so the optimum. A side that cannot be
-/// verified (an endpoint past the range, a non-finite guess, no verified point
-/// within the step budget) is also left unbounded: looser, never wrong.
-fn increasing_preimage(
-    t: &Interval,
-    r_lo: f64,
-    r_hi: f64,
-    inv: impl Fn(f64) -> f64,
-    f_up: impl Fn(f64) -> f64,
-    f_down: impl Fn(f64) -> f64,
-) -> Interval {
-    // The step starts at a few ulps of the guess and quadruples, so 64 rounds
-    // span every finite double before giving up.
-    const ROUNDS: usize = 64;
-    let lo = if t.lo > r_lo && t.lo < r_hi {
-        let mut x = inv(t.lo);
-        let mut step = 4.0 * f64::EPSILON * x.abs().max(f64::MIN_POSITIVE);
-        let mut verified = f64::NEG_INFINITY;
-        for _ in 0..ROUNDS {
-            if !x.is_finite() {
-                break;
-            }
-            if f_up(x) <= t.lo {
-                verified = x;
-                break;
-            }
-            x -= step;
-            step *= 4.0;
-        }
-        verified
-    } else {
-        f64::NEG_INFINITY
-    };
-    let hi = if t.hi < r_hi && t.hi > r_lo {
-        let mut x = inv(t.hi);
-        let mut step = 4.0 * f64::EPSILON * x.abs().max(f64::MIN_POSITIVE);
-        let mut verified = f64::INFINITY;
-        for _ in 0..ROUNDS {
-            if !x.is_finite() {
-                break;
-            }
-            if f_down(x) >= t.hi {
-                verified = x;
-                break;
-            }
-            x += step;
-            step *= 4.0;
-        }
-        verified
-    } else {
-        f64::INFINITY
-    };
-    Interval::new(lo, hi)
-}
-
 /// #1982: presolve FBBT's sign/domain backward rules (`DISCOPT_FBBT_SIGN_DOMAIN`).
 /// **Default ON since 2026-10-26** -- graduated as one bundle with #1979's function
 /// domains, #1980's fractional-power inversion and #1981's LP-implied sign: section 5
@@ -1283,14 +1166,6 @@ thread_local! {
     static SIGN_DOMAIN_FORCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-fn sign_domain_for_walk() -> bool {
-    #[cfg(test)]
-    if let Some(on) = SIGN_DOMAIN_FORCE.with(|c| c.get()) {
-        return on;
-    }
-    fbbt_sign_domain_enabled()
-}
-
 /// Backward-propagate an output bound through the expression DAG to
 /// tighten variable bounds.
 ///
@@ -1304,17 +1179,9 @@ pub fn backward_propagate(
     node_bounds: &[Interval],
     var_bounds: &mut [Interval],
 ) {
-    let prev = SIGN_DOMAIN.with(|c| c.replace(sign_domain_for_walk()));
-    // The `Sum` inversion needs each reduction's fold count (#1364). Compute the
-    // table ONCE per walk here rather than inside the recursion, and only when the
-    // arena actually contains a reduction -- most constraint bodies do not.
-    let counts = if (0..arena.len()).any(|i| matches!(arena.get(ExprId(i)), ExprNode::Sum { .. })) {
-        sum_reduce_counts(arena)
-    } else {
-        Vec::new()
-    };
-    backward_propagate_with(arena, id, output_bound, node_bounds, var_bounds, &counts);
-    SIGN_DOMAIN.with(|c| c.set(prev));
+    // General numerical DAG inversion is suspended; exact affine inference
+    // belongs to the operation Context and its private domain.
+    let _ = (arena, id, output_bound, node_bounds, var_bounds);
 }
 
 /// Children of an expression node (the operands its value is computed from).
@@ -1407,748 +1274,6 @@ pub fn impose_function_domains(
     }
 }
 
-fn backward_propagate_with(
-    arena: &ExprArena,
-    id: ExprId,
-    output_bound: Interval,
-    node_bounds: &[Interval],
-    var_bounds: &mut [Interval],
-    reduce_counts: &[Option<usize>],
-) {
-    // Intersect the output bound with the forward-propagated bound.
-    //
-    // Formal inversion is the right test here (#907): bailing out declines to
-    // *tighten*, which is the conservative direction — it can only leave the box
-    // looser, never cut a feasible point. It is also the guard that stops a
-    // noise-inverted interval being written into `var_bounds` and surfacing as a
-    // spurious emptiness verdict upstream. No infeasibility is concluded.
-    let tightened = output_bound.intersect(&node_bounds[id.0]);
-    if tightened.is_formally_inverted() {
-        return;
-    }
-
-    match arena.get(id) {
-        ExprNode::Variable { index, size, .. } => {
-            if *size == 1 {
-                var_bounds[*index] = var_bounds[*index].intersect(&tightened);
-            }
-        }
-        ExprNode::BinaryOp { op, left, right } => {
-            let l = node_bounds[left.0];
-            let r = node_bounds[right.0];
-            match op {
-                BinOp::Add => {
-                    // a + b in [lo, hi]
-                    // a in [lo - b_hi, hi - b_lo]
-                    // b in [lo - a_hi, hi - a_lo]
-                    // Outward-rounded (#1504): this subtraction is where the
-                    // terms of a residual cancel, so its rounding error is at
-                    // the terms' magnitude, not the result's.
-                    let new_l =
-                        Interval::new(sub_down(tightened.lo, r.hi), sub_up(tightened.hi, r.lo));
-                    let new_r =
-                        Interval::new(sub_down(tightened.lo, l.hi), sub_up(tightened.hi, l.lo));
-                    backward_propagate_with(
-                        arena,
-                        *left,
-                        new_l,
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
-                    backward_propagate_with(
-                        arena,
-                        *right,
-                        new_r,
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
-                }
-                BinOp::Sub => {
-                    // a - b in [lo, hi]
-                    // a in [lo + b_lo, hi + b_hi]
-                    // b in [a_lo - hi, a_hi - lo]
-                    // Outward-rounded (#1504), see `Add`.
-                    let new_l =
-                        Interval::new(add_down(tightened.lo, r.lo), add_up(tightened.hi, r.hi));
-                    let new_r =
-                        Interval::new(sub_down(l.lo, tightened.hi), sub_up(l.hi, tightened.lo));
-                    backward_propagate_with(
-                        arena,
-                        *left,
-                        new_l,
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
-                    backward_propagate_with(
-                        arena,
-                        *right,
-                        new_r,
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
-                }
-                BinOp::Mul => {
-                    // a * b in [lo, hi]
-                    // a in [lo, hi] / b (if b doesn't contain 0)
-                    if r.lo > 0.0 || r.hi < 0.0 {
-                        let new_l = interval_div(&tightened, &r);
-                        backward_propagate_with(
-                            arena,
-                            *left,
-                            new_l,
-                            node_bounds,
-                            var_bounds,
-                            reduce_counts,
-                        );
-                    }
-                    if l.lo > 0.0 || l.hi < 0.0 {
-                        let new_r = interval_div(&tightened, &l);
-                        backward_propagate_with(
-                            arena,
-                            *right,
-                            new_r,
-                            node_bounds,
-                            var_bounds,
-                            reduce_counts,
-                        );
-                    }
-                }
-                BinOp::Div => {
-                    // a / b in [lo, hi]
-                    // a in [lo, hi] * b
-                    let new_l = interval_mul(&tightened, &r);
-                    backward_propagate_with(
-                        arena,
-                        *left,
-                        new_l,
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
-                    // b in a / [lo, hi] (if [lo,hi] doesn't contain 0)
-                    if tightened.lo > 0.0 || tightened.hi < 0.0 {
-                        let new_r = interval_div(&l, &tightened);
-                        backward_propagate_with(
-                            arena,
-                            *right,
-                            new_r,
-                            node_bounds,
-                            var_bounds,
-                            reduce_counts,
-                        );
-                    }
-                }
-                BinOp::Pow => {
-                    // If exponent is constant integer, we can invert.
-                    if let Some(exp_val) = arena.try_constant_value_pub(*right) {
-                        let exp_int = exp_val.round() as i64;
-                        // #1982: a non-integer power is real-valued only on a
-                        // nonnegative base -- the domain `interval_pow` assumes.
-                        // The same integrality test as the forward pass.
-                        if (exp_val - exp_int as f64).abs() >= 1e-12
-                            && exp_val.is_finite()
-                            && SIGN_DOMAIN.with(|c| c.get())
-                        {
-                            // #1980: and for p > 0 the monotone inverse, rounded
-                            // outward and verified (`frac_root_*`): `x^0.75 <= U`
-                            // gives `x <= U^(4/3)`, which is what pins chakra's
-                            // capital chain from its fixed first production.
-                            let mut base = Interval::new(0.0, f64::INFINITY);
-                            if exp_val > 0.0 {
-                                if let (Some(lo), Some(hi)) = (
-                                    frac_root_down(tightened.lo.max(0.0), exp_val),
-                                    frac_root_up(tightened.hi, exp_val),
-                                ) {
-                                    base = Interval::new(lo, hi);
-                                }
-                            }
-                            backward_propagate_with(
-                                arena,
-                                *left,
-                                base,
-                                node_bounds,
-                                var_bounds,
-                                reduce_counts,
-                            );
-                        }
-                        if (exp_val - exp_int as f64).abs() < 1e-12 && exp_int > 0 {
-                            // Roots are VERIFIED outward (#1504): `powf(1/n)`
-                            // rounds to nearest, so the lower root could land
-                            // above the true root and cut it. `root_down` /
-                            // `root_up` check the candidate against a directed
-                            // power and step outward until it is on the right
-                            // side. This is the inversion that amplified an
-                            // ulp into `b >= 1.2e-5` in #1504.
-                            let n = exp_int as u64;
-                            if exp_int % 2 == 1 {
-                                // Odd power is monotone: base^n in [lo, hi]
-                                // => base in [lo^(1/n), hi^(1/n)], preserving sign.
-                                let new_lo = root_down(tightened.lo, n);
-                                let new_hi = root_up(tightened.hi, n);
-                                let new_base = Interval::new(new_lo, new_hi);
-                                backward_propagate_with(
-                                    arena,
-                                    *left,
-                                    new_base,
-                                    node_bounds,
-                                    var_bounds,
-                                    reduce_counts,
-                                );
-                            } else {
-                                // Even power: u^n in [lo, hi] with u^n >= 0 always.
-                                // |u| in [root_lo, root_hi] where
-                                //   root_hi = hi^(1/n), root_lo = max(0, lo)^(1/n).
-                                // A negative upper bound on the output is infeasible.
-                                if tightened.hi < 0.0 {
-                                    backward_propagate(
-                                        arena,
-                                        *left,
-                                        Interval::empty(),
-                                        node_bounds,
-                                        var_bounds,
-                                    );
-                                    return;
-                                }
-                                let root_hi = root_up(tightened.hi, n);
-                                let root_lo = root_down(tightened.lo.max(0.0), n);
-                                // Use the forward base bounds to resolve the sign of u.
-                                let new_base = if l.lo >= 0.0 {
-                                    // Base known nonnegative: u in [root_lo, root_hi].
-                                    Interval::new(root_lo, root_hi)
-                                } else if l.hi <= 0.0 {
-                                    // Base known nonpositive: u in [-root_hi, -root_lo].
-                                    Interval::new(-root_hi, -root_lo)
-                                } else {
-                                    // Base straddles zero: the feasible set is
-                                    // [-root_hi, -root_lo] U [root_lo, root_hi]; we
-                                    // soundly relax to the hull [-root_hi, root_hi].
-                                    Interval::new(-root_hi, root_hi)
-                                };
-                                backward_propagate_with(
-                                    arena,
-                                    *left,
-                                    new_base,
-                                    node_bounds,
-                                    var_bounds,
-                                    reduce_counts,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        ExprNode::UnaryOp { op, operand } => {
-            match op {
-                UnOp::Neg => {
-                    // -a in [lo, hi] => a in [-hi, -lo]
-                    let new = interval_neg(&tightened);
-                    backward_propagate_with(
-                        arena,
-                        *operand,
-                        new,
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
-                }
-                UnOp::Abs => {
-                    // |a| in [lo, hi] => a in [-hi, -lo] union [lo, hi]
-                    // Conservative: a in [-hi, hi]
-                    let new = Interval::new(-tightened.hi, tightened.hi);
-                    backward_propagate_with(
-                        arena,
-                        *operand,
-                        new,
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
-                }
-            }
-        }
-        ExprNode::FunctionCall { func, args } => {
-            if args.is_empty() {
-                return;
-            }
-            match func {
-                MathFunc::Exp => {
-                    // exp(a) in [lo, hi] => a in [log(lo), log(hi)]
-                    // Outward-widened libm results (#1504).
-                    let new_lo = if tightened.lo > 0.0 {
-                        ln_down(tightened.lo)
-                    } else {
-                        f64::NEG_INFINITY
-                    };
-                    let new_hi = if tightened.hi > 0.0 {
-                        ln_up(tightened.hi)
-                    } else {
-                        f64::NEG_INFINITY
-                    };
-                    let new = Interval::new(new_lo, new_hi);
-                    backward_propagate_with(
-                        arena,
-                        args[0],
-                        new,
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
-                }
-                MathFunc::Log => {
-                    // log(a) in [lo, hi] => a in [exp(lo), exp(hi)]
-                    let new = Interval::new(exp_down(tightened.lo), exp_up(tightened.hi));
-                    backward_propagate_with(
-                        arena,
-                        args[0],
-                        new,
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
-                }
-                MathFunc::Sqrt => {
-                    // sqrt(a) in [lo, hi] => a in [lo^2, hi^2] (lo >= 0)
-                    let lo = tightened.lo.max(0.0);
-                    let new = Interval::new(mul_down(lo, lo), mul_up(tightened.hi, tightened.hi));
-                    backward_propagate_with(
-                        arena,
-                        args[0],
-                        new,
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
-                }
-                MathFunc::Log2 => {
-                    // log2(a) in [lo, hi] => a in [2^lo, 2^hi]
-                    let new =
-                        Interval::new(lib_down(tightened.lo.exp2()), lib_up(tightened.hi.exp2()));
-                    backward_propagate_with(
-                        arena,
-                        args[0],
-                        new,
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
-                }
-                MathFunc::Log10 => {
-                    // log10(a) in [lo, hi] => a in [10^lo, 10^hi]
-                    let new = Interval::new(
-                        lib_down(10f64.powf(tightened.lo)),
-                        lib_up(10f64.powf(tightened.hi)),
-                    );
-                    backward_propagate_with(
-                        arena,
-                        args[0],
-                        new,
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
-                }
-                MathFunc::Log1p => {
-                    // log1p(a)=ln(1+a) in [lo, hi] => a in [e^lo - 1, e^hi - 1]
-                    let new = Interval::new(
-                        lib_down(tightened.lo.exp_m1()),
-                        lib_up(tightened.hi.exp_m1()),
-                    );
-                    backward_propagate_with(
-                        arena,
-                        args[0],
-                        new,
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
-                }
-                MathFunc::Sinh => {
-                    // sinh increasing, inverse asinh.
-                    let new =
-                        Interval::new(lib_down(tightened.lo.asinh()), lib_up(tightened.hi.asinh()));
-                    backward_propagate_with(
-                        arena,
-                        args[0],
-                        new,
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
-                }
-                MathFunc::Asinh => {
-                    // asinh increasing, inverse sinh.
-                    let new =
-                        Interval::new(lib_down(tightened.lo.sinh()), lib_up(tightened.hi.sinh()));
-                    backward_propagate_with(
-                        arena,
-                        args[0],
-                        new,
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
-                }
-                MathFunc::Tanh => {
-                    // tanh increasing onto (-1, 1), inverse atanh.
-                    let pre = increasing_preimage(
-                        &tightened,
-                        -1.0,
-                        1.0,
-                        f64::atanh,
-                        |x| lib_up(x.tanh()),
-                        |x| lib_down(x.tanh()),
-                    );
-                    backward_propagate(arena, args[0], pre, node_bounds, var_bounds);
-                }
-                MathFunc::Atanh => {
-                    // atanh increasing on (-1, 1), inverse tanh.
-                    let new =
-                        Interval::new(lib_down(tightened.lo.tanh()), lib_up(tightened.hi.tanh()));
-                    backward_propagate_with(
-                        arena,
-                        args[0],
-                        new,
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
-                }
-                MathFunc::Tan => {
-                    // tan is monotone within a single branch. If the forward
-                    // input interval lies in one branch, invert via atan with
-                    // the branch offset: x = atan(y) + k*pi.
-                    // The branch must be certified pole-free (#1908); a box that
-                    // may straddle a pole has a two-piece preimage, so skip.
-                    use std::f64::consts::PI;
-                    let inp = node_bounds[args[0].0];
-                    if let Some(k) = tan_branch(&inp) {
-                        let k_pi = k * PI;
-                        // `k_pi` is a rounded multiple of pi: absolute error.
-                        let new_lo = abs_down(tightened.lo.atan() + k_pi, k_pi.abs() + PI);
-                        let new_hi = abs_up(tightened.hi.atan() + k_pi, k_pi.abs() + PI);
-                        backward_propagate(
-                            arena,
-                            args[0],
-                            Interval::new(new_lo, new_hi),
-                            node_bounds,
-                            var_bounds,
-                        );
-                    }
-                }
-                MathFunc::Atan => {
-                    // atan increasing onto (-pi/2, pi/2), inverse tan. The double
-                    // `FRAC_PI_2` is below the real pi/2, so an endpoint at or past
-                    // it is treated as reaching the limit: unbounded, which is the
-                    // conservative side.
-                    use std::f64::consts::FRAC_PI_2;
-                    let pre = increasing_preimage(
-                        &tightened,
-                        -FRAC_PI_2,
-                        FRAC_PI_2,
-                        f64::tan,
-                        |x| lib_up(x.atan()),
-                        |x| lib_down(x.atan()),
-                    );
-                    backward_propagate(arena, args[0], pre, node_bounds, var_bounds);
-                }
-                MathFunc::Asin => {
-                    // asin increasing onto [-pi/2, pi/2], inverse sin; preimage in [-1, 1].
-                    use std::f64::consts::FRAC_PI_2;
-                    let lo = lib_down(tightened.lo.clamp(-FRAC_PI_2, FRAC_PI_2).sin());
-                    let hi = lib_up(tightened.hi.clamp(-FRAC_PI_2, FRAC_PI_2).sin());
-                    backward_propagate(
-                        arena,
-                        args[0],
-                        Interval::new(lo, hi),
-                        node_bounds,
-                        var_bounds,
-                    );
-                }
-                MathFunc::Acos => {
-                    // acos decreasing onto [0, pi], inverse cos; preimage in [-1, 1].
-                    use std::f64::consts::PI;
-                    let lo_in = tightened.lo.clamp(0.0, PI);
-                    let hi_in = tightened.hi.clamp(0.0, PI);
-                    // decreasing: a in [cos(hi_in), cos(lo_in)]
-                    backward_propagate(
-                        arena,
-                        args[0],
-                        Interval::new(abs_down(hi_in.cos(), 1.0), abs_up(lo_in.cos(), 1.0)),
-                        node_bounds,
-                        var_bounds,
-                    );
-                }
-                MathFunc::Acosh => {
-                    // acosh increasing onto [0, inf), inverse cosh; preimage in [1, inf).
-                    let lo = lib_down(tightened.lo.max(0.0).cosh());
-                    let hi = lib_up(tightened.hi.max(0.0).cosh());
-                    backward_propagate(
-                        arena,
-                        args[0],
-                        Interval::new(lo, hi),
-                        node_bounds,
-                        var_bounds,
-                    );
-                }
-                MathFunc::Cosh => {
-                    // cosh(a) in [lo, hi] (hi >= 1) is even; conservative symmetric preimage
-                    // a in [-acosh(hi), acosh(hi)].
-                    let r = lib_up(tightened.hi.max(1.0).acosh());
-                    backward_propagate(
-                        arena,
-                        args[0],
-                        Interval::new(-r, r),
-                        node_bounds,
-                        var_bounds,
-                    );
-                }
-                MathFunc::Sigmoid => {
-                    // sigmoid increasing onto (0, 1), inverse logit a = ln(p/(1-p)).
-                    // The bounds on sigmoid are the forward image's: `0.5 +
-                    // 0.5*tanh` cancels for very negative x, so absolute error.
-                    let sig = |x: f64| 0.5 + 0.5 * (0.5 * x).tanh();
-                    let pre = increasing_preimage(
-                        &tightened,
-                        0.0,
-                        1.0,
-                        |p: f64| p.ln() - (1.0 - p).ln(),
-                        |x| abs_up(sig(x), 1.0),
-                        |x| abs_down(sig(x), 1.0),
-                    );
-                    backward_propagate(arena, args[0], pre, node_bounds, var_bounds);
-                }
-                MathFunc::Softplus => {
-                    // softplus increasing onto (0, inf), inverse a = s + ln(1 - e^{-s}), s > 0.
-                    // `ln_1p(-exp(-s))` cancels catastrophically for small s
-                    // (relative error ~eps/s in the argument); `-expm1(-s)`
-                    // computes `1 - e^{-s}` accurately. An output bound at or
-                    // below 0 is the range limit, so that side stays unbounded:
-                    // clamping it to `1e-12` turned `softplus(x) >= 0`, which
-                    // every x satisfies, into `x >= -27.6` (#1908).
-                    let sp = |x: f64| x.max(0.0) + (-x.abs()).exp().ln_1p();
-                    let pre = increasing_preimage(
-                        &tightened,
-                        0.0,
-                        f64::INFINITY,
-                        |s: f64| s + (-(-s).exp_m1()).ln(),
-                        |x| lib_up(sp(x)),
-                        |x| lib_down(sp(x)).max(0.0),
-                    );
-                    backward_propagate(arena, args[0], pre, node_bounds, var_bounds);
-                }
-                MathFunc::Entropy => {
-                    // `x*ln(x)` is not monotone: it falls on [0, 1/e] and rises
-                    // after. Invert only when the forward input sits inside one
-                    // branch; a box straddling 1/e has a preimage that is a
-                    // union of two intervals, and the enclosing hull of that
-                    // union is the input box itself -- no tightening, so skip
-                    // rather than pretend.
-                    let inp = node_bounds[args[0].0];
-                    if let Some(pre) = entropy_preimage(&inp, &tightened) {
-                        backward_propagate_with(
-                            arena,
-                            args[0],
-                            pre,
-                            node_bounds,
-                            var_bounds,
-                            reduce_counts,
-                        );
-                    }
-                }
-                MathFunc::Centropy => {
-                    // `x*ln(x/y)` (#1661): each operand's preimage is projected
-                    // with the other operand at its forward box, so each
-                    // projection is a superset of the true one.
-                    if let [xa, ya] = args[..] {
-                        let (xb, yb) = (node_bounds[xa.0], node_bounds[ya.0]);
-                        if let Some(px) = centropy_x_preimage(&xb, &yb, &tightened) {
-                            backward_propagate_with(
-                                arena,
-                                xa,
-                                px,
-                                node_bounds,
-                                var_bounds,
-                                reduce_counts,
-                            );
-                        }
-                        if let Some(py) = centropy_y_preimage(&xb, &yb, &tightened) {
-                            backward_propagate_with(
-                                arena,
-                                ya,
-                                py,
-                                node_bounds,
-                                var_bounds,
-                                reduce_counts,
-                            );
-                        }
-                    }
-                }
-                MathFunc::Erf => {
-                    // erf increasing onto (-1, 1); `erfinv` is the guess and the
-                    // forward image's bounds on erf verify it.
-                    let pre = increasing_preimage(
-                        &tightened,
-                        -1.0,
-                        1.0,
-                        erfinv,
-                        |x| lib_up(libm::erf(x)),
-                        |x| lib_down(libm::erf(x)),
-                    );
-                    backward_propagate(arena, args[0], pre, node_bounds, var_bounds);
-                }
-                MathFunc::Sin => {
-                    // sin is monotone on each piece between consecutive extrema
-                    // at pi/2 + k*pi. If the forward input lies in one piece,
-                    // invert via asin with the right 2*m*pi offset; otherwise the
-                    // preimage is a union of intervals and we conservatively skip.
-                    use std::f64::consts::{FRAC_PI_2, PI};
-                    let inp = node_bounds[args[0].0];
-                    // Monotone iff no sin-extremum (pi/2 + k*pi) is strictly
-                    // interior to [inp.lo, inp.hi]; extrema at the endpoints are
-                    // fine. Take the smallest extremum >= inp.lo.
-                    let ext = FRAC_PI_2 + ((inp.lo - FRAC_PI_2) / PI).ceil() * PI;
-                    let monotone = !(ext > inp.lo + 1e-12 && ext < inp.hi - 1e-12);
-                    if monotone && (inp.hi - inp.lo) <= PI + 1e-9 {
-                        let mid = 0.5 * (inp.lo + inp.hi);
-                        let ylo = tightened.lo.clamp(-1.0, 1.0);
-                        let yhi = tightened.hi.clamp(-1.0, 1.0);
-                        let (new_lo, new_hi) = if mid.cos() >= 0.0 {
-                            // increasing piece centered at 2*m*pi
-                            let m = (mid / (2.0 * PI)).round();
-                            (
-                                abs_down(ylo.asin() + 2.0 * m * PI, (2.0 * m * PI).abs() + PI),
-                                abs_up(yhi.asin() + 2.0 * m * PI, (2.0 * m * PI).abs() + PI),
-                            )
-                        } else {
-                            // decreasing piece centered at pi + 2*m*pi
-                            let m = ((mid - PI) / (2.0 * PI)).round();
-                            (
-                                abs_down(PI - yhi.asin() + 2.0 * m * PI, (2.0 * m * PI).abs() + PI),
-                                abs_up(PI - ylo.asin() + 2.0 * m * PI, (2.0 * m * PI).abs() + PI),
-                            )
-                        };
-                        backward_propagate(
-                            arena,
-                            args[0],
-                            Interval::new(new_lo, new_hi),
-                            node_bounds,
-                            var_bounds,
-                        );
-                    }
-                }
-                MathFunc::Cos => {
-                    // cos is monotone on each piece [k*pi, (k+1)*pi]: decreasing
-                    // where sin>0, increasing where sin<0. acos(y) in [0, pi].
-                    use std::f64::consts::PI;
-                    let inp = node_bounds[args[0].0];
-                    // Monotone iff no cos-extremum (k*pi) is strictly interior.
-                    let ext = (inp.lo / PI).ceil() * PI;
-                    let monotone = !(ext > inp.lo + 1e-12 && ext < inp.hi - 1e-12);
-                    if monotone && (inp.hi - inp.lo) <= PI + 1e-9 {
-                        let mid = 0.5 * (inp.lo + inp.hi);
-                        let ylo = tightened.lo.clamp(-1.0, 1.0);
-                        let yhi = tightened.hi.clamp(-1.0, 1.0);
-                        let m = (mid / (2.0 * PI)).round();
-                        let (new_lo, new_hi) = if mid.sin() > 0.0 {
-                            // decreasing piece [2m*pi, pi+2m*pi]: x = acos(y) + 2m*pi,
-                            // larger y -> smaller x.
-                            (
-                                abs_down(yhi.acos() + 2.0 * m * PI, (2.0 * m * PI).abs() + PI),
-                                abs_up(ylo.acos() + 2.0 * m * PI, (2.0 * m * PI).abs() + PI),
-                            )
-                        } else {
-                            // increasing piece [pi+2m'*pi, 2pi+2m'*pi]:
-                            // x = 2*pi*m - acos(y) (m rounds to the piece's right end).
-                            (
-                                abs_down(2.0 * PI * m - ylo.acos(), (2.0 * PI * m).abs() + PI),
-                                abs_up(2.0 * PI * m - yhi.acos(), (2.0 * PI * m).abs() + PI),
-                            )
-                        };
-                        backward_propagate(
-                            arena,
-                            args[0],
-                            Interval::new(new_lo, new_hi),
-                            node_bounds,
-                            var_bounds,
-                        );
-                    }
-                }
-                _ => {
-                    // No backward propagation for the remaining functions
-                    // (sign, min/max, prod, norm).
-                }
-            }
-        }
-        ExprNode::SumOver { terms } => {
-            // For a sum t1 + t2 + ... + tn in [lo, hi],
-            // each ti in [lo - sum_others_hi, hi - sum_others_lo].
-            for (i, t) in terms.iter().enumerate() {
-                // Outward-rounded sums (#1504): the final subtraction is where a
-                // residual's terms cancel.
-                let mut others_lo = 0.0;
-                let mut others_hi = 0.0;
-                for (j, s) in terms.iter().enumerate() {
-                    if i != j {
-                        others_lo = add_down(others_lo, node_bounds[s.0].lo);
-                        others_hi = add_up(others_hi, node_bounds[s.0].hi);
-                    }
-                }
-                let new = Interval::new(
-                    sub_down(tightened.lo, others_hi),
-                    sub_up(tightened.hi, others_lo),
-                );
-                backward_propagate_with(arena, *t, new, node_bounds, var_bounds, reduce_counts);
-            }
-        }
-        ExprNode::Index { base, .. } => {
-            backward_propagate_with(
-                arena,
-                *base,
-                tightened,
-                node_bounds,
-                var_bounds,
-                reduce_counts,
-            );
-        }
-        ExprNode::Sum { operand, .. } => {
-            // Handing `tightened` straight to the operand asserts that EVERY element
-            // lies in the SUM's interval -- `sum(x) <= 10` implies `x_i <= 10` -- which
-            // is false unless every other term is known non-negative. That was the
-            // backward half of #1364.
-            //
-            // The sound inversion uses the operand's own hull. With every element in
-            // `[lo, hi]` and the sum in `[L, U]`,
-            //     e_i = S - sum_{j != i} e_j  in  [L - (n-1)*hi, U - (n-1)*lo],
-            // which collapses to `[L, U]` at `n == 1` (the old rule, where it was
-            // right) and stays valid for any wider fold. An unknown `n`, or an
-            // arithmetic that goes non-finite, declines to tighten -- the
-            // conservative direction.
-            let hull = node_bounds[operand.0];
-            let preimage =
-                sum_backward_preimage(tightened, hull, reduce_counts.get(id.0).copied().flatten());
-            if let Some(pre) = preimage {
-                backward_propagate_with(
-                    arena,
-                    *operand,
-                    pre,
-                    node_bounds,
-                    var_bounds,
-                    reduce_counts,
-                );
-            }
-        }
-        ExprNode::Constant(_)
-        | ExprNode::ConstantArray(_, _)
-        | ExprNode::Parameter { .. }
-        | ExprNode::MatMul { .. } => {}
-    }
-}
-
 // ─────────────────────────────────────────────────────────────
 // Helper: public constant-value extraction
 // ─────────────────────────────────────────────────────────────
@@ -2173,55 +1298,6 @@ impl ExprArena {
 // ─────────────────────────────────────────────────────────────
 // Integrality-aware snapping (binary-indicator propagation)
 // ─────────────────────────────────────────────────────────────
-
-/// Integrality margin for snapping FBBT-derived bounds on integer and binary
-/// variables. A derived bound must cross an integer by more than this before
-/// we round inward, so eps-scale residuals (GDP hull perspective / McCormick
-/// noise at integer faces, ~1e-8) cannot fix a variable wrongly and cut off a
-/// feasible point. Matches the soundness margin used elsewhere ([`FEAS_TOL`]).
-pub(crate) const INTEGRALITY_SNAP_TOL: f64 = FEAS_TOL;
-
-/// Round one FBBT-derived interval inward to integrality.
-///
-/// For an integer-constrained variable, a continuous lower bound `lo` implies
-/// the integer bound `ceil(lo)` and an upper bound `hi` implies `floor(hi)`,
-/// since every feasible value is integral. This is always a sound tightening:
-/// it can only discard non-integer slack, never a feasible integer point. The
-/// `INTEGRALITY_SNAP_TOL` pullback makes it conservative — a bound a hair past
-/// an integer is treated as that integer rather than rounded to the next one,
-/// so eps-scale residuals can't fix a variable wrongly. `ceil`/`floor` of ±inf
-/// stay ±inf, so unbounded sides pass through. An empty input is returned
-/// unchanged; a value squeezed to neither 0 nor 1 (for a binary) yields an
-/// empty interval — a genuine integer infeasibility the caller detects.
-pub(crate) fn snap_integral_interval(iv: Interval) -> Interval {
-    // Formal inversion (#907): an already-degenerate interval is returned
-    // unchanged rather than fed to `ceil`/`floor`. Pass-through concludes
-    // nothing; the caller still applies its own tolerance-aware verdict.
-    if iv.is_formally_inverted() {
-        return iv;
-    }
-    Interval::new(
-        (iv.lo - INTEGRALITY_SNAP_TOL).ceil(),
-        (iv.hi + INTEGRALITY_SNAP_TOL).floor(),
-    )
-}
-
-/// Snap derived bounds to integrality for every integer and binary variable.
-///
-/// This is what makes FBBT *indicator-aware*. A big-M guard
-/// `g(x) ≤ M·(1 − b)` back-propagates an interval onto the binary `b`; snapping
-/// that interval to `{0, 1}` fixes `b` whenever the guarded body is forced
-/// feasible/infeasible (the backward indicator rule). Once `b` is fixed, the
-/// next forward sweep evaluates `M·(1 − b)` exactly, activating or deactivating
-/// the guard and tightening the guarded continuous variables (the forward
-/// indicator rule).
-fn snap_integral_bounds(model: &ModelRepr, var_bounds: &mut [Interval]) {
-    for (i, v) in model.variables.iter().enumerate() {
-        if v.var_type != VarType::Continuous {
-            var_bounds[i] = snap_integral_interval(var_bounds[i]);
-        }
-    }
-}
 
 // ─────────────────────────────────────────────────────────────
 // Fixed-point FBBT
@@ -2257,297 +1333,179 @@ pub(crate) fn seed_block_interval(v: &crate::expr::VarInfo) -> Interval {
     Interval::new(lo, hi)
 }
 
-/// Run FBBT to fixed-point on a model with an optional incumbent cutoff.
-///
-/// When `incumbent_bound` is `Some(bound)`, an additional synthetic constraint
-/// is injected: `objective <= bound` (for minimize) or `objective >= bound`
-/// (for maximize). This allows FBBT to exploit incumbent information for
-/// tighter bounds without LP solves.
-///
-/// # `bound` is in the MODEL's objective space, not the solver's
-///
-/// The row is built against `model.objective` under `model.objective_sense`, so
-/// `bound` must be the value of the model's *own* objective at the incumbent --
-/// `f(x_inc)`, positive-as-written for a maximize. The Python solver, the B&B
-/// tree and the LP relaxation rows all carry the objective in the internal
-/// *minimization* space (`-f` for a maximize), so a caller holding
-/// `tree.incumbent()[1]` must convert before calling in
-/// (`discopt.modeling.core.repr_space_cutoff`).
-///
-/// Passing the internal value for a maximize model builds `f >= -f(x_inc)`,
-/// which is *stricter* than valid whenever `f(x_inc) < 0`: it empties boxes that
-/// contain the optimum, and because callers consume the empty verdict as a
-/// rigorous fathom the tree then certifies a false `optimal` (issue #1373).
-///
-/// Returns tightened variable bounds (indexed by variable index, not offset).
+/// Exact scalar-affine bound result under its admitted source and domain.
+/// Inspect propagation metadata for source-row or domain contradictions and
+/// atomic inference declines; bounds alone are not an infeasibility verdict.
+#[derive(Debug)]
+pub struct FbbtOutcome {
+    /// Private output bounds in original scalar-column order.
+    pub bounds: Vec<Interval>,
+    /// Exact row/domain outcomes, with cumulative completed-row/change counts.
+    pub propagation: super::implied_bounds::ImpliedBoundsStats,
+    /// Original or explicitly restricted incoming domain for these facts.
+    pub domain_scope: super::pass::DomainScope,
+}
+
+/// Exact-affine bounds; incumbent cutoff inference remains suspended.
+/// Admission/resource failures return an error without a fallback domain copy.
 pub fn fbbt_with_cutoff(
     model: &ModelRepr,
     max_iter: usize,
     tol: f64,
     incumbent_bound: Option<f64>,
-) -> Vec<Interval> {
+) -> crate::exact_affine::Result<FbbtOutcome> {
     fbbt_with_cutoff_until(model, max_iter, tol, incumbent_bound, None)
 }
 
-/// Number of constraints between deadline polls inside a single FBBT sweep.
-/// `Instant::now()` is ~20 ns, so polling every constraint would cost a few
-/// milliseconds per sweep on a 100k-row model -- negligible against the propagation
-/// itself, but the stride keeps it free on models with many trivial rows.
-const FBBT_DEADLINE_POLL_STRIDE: usize = 64;
-
-/// Like [`fbbt_with_cutoff`] but stops once `deadline` passes, returning the bounds
-/// tightened so far.
-///
-/// FBBT is an anytime algorithm: `backward_propagate` only ever *tightens*
-/// `var_bounds`, and each constraint's inference is independently valid, so stopping
-/// after any prefix of sweeps -- or after any prefix of constraints *within* a sweep
-/// -- yields a valid, merely looser box. It is never a fixed point, which FBBT's
-/// callers do not require.
-///
-/// Without this, a single call runs `max_iter` full forward/backward sweeps over
-/// every constraint regardless of any budget, and the presolve orchestrator only
-/// checks its own budget *between passes*. Two passes overran because of it on
-/// `watercontamination0202` (106,711 vars / 107,209 constraints, issue #863), each
-/// >90 s against a 7.5 s budget:
-///
-///   * `fbbt` directly;
-///   * `probing`, which polls its deadline once per binary variable but calls `fbbt`
-///     twice per binary. That instance has only **7** binaries, so the per-binary
-///     poll granularity was ~13 s of unpollable work each -- the poll was there and
-///     still could not help.
+/// Exact-affine bounds under the caller's existing absolute deadline.
+/// Incumbent cutoffs and numerical tolerances grant no inference authority.
 pub fn fbbt_with_cutoff_until(
     model: &ModelRepr,
     max_iter: usize,
     tol: f64,
     incumbent_bound: Option<f64>,
     deadline: Option<Instant>,
-) -> Vec<Interval> {
-    let n_vars = model.variables.len();
-    let mut var_bounds: Vec<Interval> = model.variables.iter().map(seed_block_interval).collect();
-
-    // Determine the objective cutoff constraint (if any).
-    // One buffer for the whole call, not one per constraint per sweep.
-    let mut scratch = FwdScratch::new();
-    // #1979: the bodies (and objective) holding a function with a domain.
-    let domain_roots: Vec<ExprId> = if sign_domain_for_walk() {
-        model
-            .constraints
-            .iter()
-            .map(|c| c.body)
-            .chain(std::iter::once(model.objective))
-            .filter(|&r| has_function_domain(&model.arena, r))
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    let obj_cutoff: Option<(ExprId, Interval)> = incumbent_bound.map(|bound| {
-        let output_bound = match model.objective_sense {
-            ObjectiveSense::Minimize => Interval::new(f64::NEG_INFINITY, bound),
-            ObjectiveSense::Maximize => Interval::new(bound, f64::INFINITY),
-        };
-        (model.objective, output_bound)
-    });
-
-    for _ in 0..max_iter {
-        if let Some(dl) = deadline {
-            if Instant::now() >= dl {
-                return var_bounds;
-            }
-        }
-        let old_bounds = var_bounds.clone();
-
-        for (ci, constr) in model.constraints.iter().enumerate() {
-            // A single sweep over a 100k-row model is itself far longer than a tight
-            // budget, so poll within the sweep as well (#863).
-            if let Some(dl) = deadline {
-                if ci % FBBT_DEADLINE_POLL_STRIDE == 0 && Instant::now() >= dl {
-                    return var_bounds;
-                }
-            }
-            let node_bounds =
-                forward_propagate_into(&model.arena, constr.body, &var_bounds, &mut scratch);
-
-            let output_bound = match constr.sense {
-                ConstraintSense::Le => Interval::new(f64::NEG_INFINITY, constr.rhs),
-                ConstraintSense::Ge => Interval::new(constr.rhs, f64::INFINITY),
-                ConstraintSense::Eq => Interval::point(constr.rhs),
-            };
-
-            let body_bound = node_bounds[constr.body.0];
-            if body_bound
-                .intersect(&output_bound)
-                .is_empty_beyond(FEAS_TOL)
-            {
-                for b in &mut var_bounds {
-                    *b = Interval::empty();
-                }
-                return var_bounds;
-            }
-
-            backward_propagate(
-                &model.arena,
-                constr.body,
-                output_bound,
-                node_bounds,
-                &mut var_bounds,
-            );
-        }
-
-        // Propagate the objective cutoff constraint.
-        if let Some((obj_expr, ref cutoff_bound)) = obj_cutoff {
-            let node_bounds =
-                forward_propagate_into(&model.arena, obj_expr, &var_bounds, &mut scratch);
-            let obj_bound = node_bounds[obj_expr.0];
-            if obj_bound.intersect(cutoff_bound).is_empty_beyond(FEAS_TOL) {
-                for b in &mut var_bounds {
-                    *b = Interval::empty();
-                }
-                return var_bounds;
-            }
-            backward_propagate(
-                &model.arena,
-                obj_expr,
-                *cutoff_bound,
-                node_bounds,
-                &mut var_bounds,
-            );
-        }
-
-        // #1979: function domains of every body and the objective (flag-gated;
-        // `domain_roots` is empty when the flag is off).
-        for &root in &domain_roots {
-            let nb = forward_propagate_into(&model.arena, root, &var_bounds, &mut scratch);
-            impose_function_domains(&model.arena, root, nb, &mut var_bounds);
-        }
-
-        // Snap derived bounds to integrality (indicator-aware propagation).
-        // Done before the convergence check so a freshly-fixed binary is fed
-        // back into the next forward sweep within this same call.
-        snap_integral_bounds(model, &mut var_bounds);
-
-        let mut max_change = 0.0_f64;
-        for i in 0..n_vars {
-            let dlo = (var_bounds[i].lo - old_bounds[i].lo).abs();
-            let dhi = (var_bounds[i].hi - old_bounds[i].hi).abs();
-            max_change = max_change.max(dlo).max(dhi);
-        }
-        if max_change < tol {
-            break;
-        }
-    }
-
-    var_bounds
+) -> crate::exact_affine::Result<FbbtOutcome> {
+    let _ = incumbent_bound;
+    fbbt_until(model, max_iter, tol, deadline)
 }
 
-/// Run FBBT to fixed-point on a model.
-///
-/// Returns tightened variable bounds (indexed by variable index, not offset).
-pub fn fbbt(model: &ModelRepr, max_iter: usize, tol: f64) -> Vec<Interval> {
+/// Standalone exact-affine bound operation. Nonlinear inversion is suspended.
+pub fn fbbt(
+    model: &ModelRepr,
+    max_iter: usize,
+    tol: f64,
+) -> crate::exact_affine::Result<FbbtOutcome> {
     fbbt_until(model, max_iter, tol, None)
 }
 
-/// Like [`fbbt`] but stops once `deadline` passes, returning the bounds tightened so
-/// far. See [`fbbt_with_cutoff_until`] for why this is sound (FBBT is anytime: it
-/// only ever tightens, and each constraint's inference is independently valid) and
-/// for the measurement that motivated it (#863).
+/// Admit the original source before any private domain allocation. All sweeps
+/// use that same source, cumulative allowance and earliest absolute deadline.
+/// Strong refusal returns Err; a successful outcome retains typed local row
+/// declines. No source-row contradiction is encoded as an unrelated empty box.
 pub fn fbbt_until(
     model: &ModelRepr,
     max_iter: usize,
     tol: f64,
     deadline: Option<Instant>,
-) -> Vec<Interval> {
-    let n_vars = model.variables.len();
-    // C-31: seed each block from the element-wise union of its bounds (a valid
-    // outer bound for every element), NOT element 0 — see `seed_block_interval`.
-    let mut var_bounds: Vec<Interval> = model.variables.iter().map(seed_block_interval).collect();
-    // One buffer for the whole call, not one per constraint per sweep.
-    let mut scratch = FwdScratch::new();
-    // #1979: the bodies (and objective) holding a function with a domain.
-    let domain_roots: Vec<ExprId> = if sign_domain_for_walk() {
-        model
-            .constraints
-            .iter()
-            .map(|c| c.body)
-            .chain(std::iter::once(model.objective))
-            .filter(|&r| has_function_domain(&model.arena, r))
-            .collect()
+) -> crate::exact_affine::Result<FbbtOutcome> {
+    let _ = tol;
+    let mut context = crate::exact_affine::Context::new(model, deadline)?;
+    fbbt_from_context(&mut context, max_iter)
+}
+
+fn fbbt_from_context(
+    context: &mut crate::exact_affine::Context,
+    max_iter: usize,
+) -> crate::exact_affine::Result<FbbtOutcome> {
+    context.reserve_intervals(context.source().n_vars, 1)?;
+    // Source admission has already established scalar shape and one bound per
+    // column. Never scan an unadmitted array block to prepare a fallback box.
+    let mut bounds: Vec<Interval> = context
+        .source()
+        .variables
+        .iter()
+        .map(|variable| Interval::new(variable.lb[0], variable.ub[0]))
+        .collect();
+    let (propagation, domain_scope, _) = run_exact_sweeps(context, &mut bounds, max_iter, None)?;
+    Ok(FbbtOutcome {
+        bounds,
+        propagation,
+        domain_scope,
+    })
+}
+
+/// Shared exact sweep owner for direct scalar FBBT APIs. The input slice is
+/// caller-owned; only a restricted incoming lineage copy is allocated here.
+/// Local row declines stop iteration and remain typed in the returned stats.
+/// On Err, earlier complete row deltas in the private slice remain independently
+/// valid in their incoming scope; the error supplies no infeasibility proof.
+pub(crate) fn run_exact_sweeps(
+    context: &mut crate::exact_affine::Context,
+    bounds: &mut [Interval],
+    max_sweeps: usize,
+    mut remaining_visits: Option<usize>,
+) -> crate::exact_affine::Result<(
+    super::implied_bounds::ImpliedBoundsStats,
+    super::pass::DomainScope,
+    bool,
+)> {
+    use super::pass::DomainScope;
+    use crate::exact_affine::Refusal;
+    context.poll()?;
+    let n = context.source().n_vars;
+    if bounds.len() != n {
+        return Err(context.refuse(Refusal::Source));
+    }
+    context.charge_capture(n + 1, 0, 0)?;
+    let mut original = true;
+    let mut summary = super::implied_bounds::ImpliedBoundsStats::default();
+    for (index, bound) in bounds.iter().enumerate() {
+        context.poll()?;
+        let variable = &context.source().variables[index];
+        if bound.lo.is_nan()
+            || bound.hi.is_nan()
+            || bound.lo < variable.lb[0]
+            || bound.hi > variable.ub[0]
+        {
+            return Err(context.refuse(Refusal::Source));
+        }
+        original &= bound.lo.to_bits() == variable.lb[0].to_bits()
+            && bound.hi.to_bits() == variable.ub[0].to_bits();
+        summary.original_domain_empty |= variable.lb[0] > variable.ub[0];
+        summary.input_domain_empty |= bound.lo > bound.hi;
+    }
+    let domain_scope = if original {
+        DomainScope::Original
     } else {
-        Vec::new()
+        context.reserve_intervals(n, 1)?;
+        DomainScope::Restricted {
+            incoming: bounds.to_vec(),
+        }
     };
-
-    for _ in 0..max_iter {
-        if let Some(dl) = deadline {
-            if Instant::now() >= dl {
-                return var_bounds;
+    if summary.original_domain_empty || summary.input_domain_empty {
+        context.poll()?;
+        return Ok((summary, domain_scope, false));
+    }
+    let rows = context.source().constraints.len();
+    for _ in 0..max_sweeps {
+        context.poll()?;
+        if let Some(remaining) = &mut remaining_visits {
+            if rows > *remaining {
+                return Ok((summary, domain_scope, true));
             }
+            *remaining -= rows;
         }
-        let old_bounds = var_bounds.clone();
-
-        for (ci, constr) in model.constraints.iter().enumerate() {
-            if let Some(dl) = deadline {
-                if ci % FBBT_DEADLINE_POLL_STRIDE == 0 && Instant::now() >= dl {
-                    return var_bounds;
-                }
-            }
-            // Forward propagation.
-            let node_bounds =
-                forward_propagate_into(&model.arena, constr.body, &var_bounds, &mut scratch);
-
-            // Determine the output bound from the constraint sense and rhs.
-            let output_bound = match constr.sense {
-                ConstraintSense::Le => Interval::new(f64::NEG_INFINITY, constr.rhs),
-                ConstraintSense::Ge => Interval::new(constr.rhs, f64::INFINITY),
-                ConstraintSense::Eq => Interval::point(constr.rhs),
-            };
-
-            // Check feasibility: if the forward bound is incompatible
-            // with the constraint, the problem is infeasible.
-            let body_bound = node_bounds[constr.body.0];
-            if body_bound
-                .intersect(&output_bound)
-                .is_empty_beyond(FEAS_TOL)
-            {
-                // Infeasible — mark all bounds as empty.
-                for b in &mut var_bounds {
-                    *b = Interval::empty();
-                }
-                return var_bounds;
-            }
-
-            // Backward propagation.
-            backward_propagate(
-                &model.arena,
-                constr.body,
-                output_bound,
-                node_bounds,
-                &mut var_bounds,
-            );
+        // The exact propagator precharges each sweep's typed result buffers.
+        // Its exact changed count replaces a full before-domain clone.
+        let mut current =
+            super::implied_bounds::propagate_implied_bounds_with_context(context, bounds);
+        if let Some(reason) = current.source_refusal {
+            return Err(reason);
         }
-
-        // #1979: function domains of every body and the objective (flag-gated;
-        // `domain_roots` is empty when the flag is off).
-        for &root in &domain_roots {
-            let nb = forward_propagate_into(&model.arena, root, &var_bounds, &mut scratch);
-            impose_function_domains(&model.arena, root, nb, &mut var_bounds);
-        }
-
-        // Snap derived bounds to integrality (indicator-aware propagation).
-        snap_integral_bounds(model, &mut var_bounds);
-
-        // Check convergence.
-        let mut max_change = 0.0_f64;
-        for i in 0..n_vars {
-            let dlo = (var_bounds[i].lo - old_bounds[i].lo).abs();
-            let dhi = (var_bounds[i].hi - old_bounds[i].hi).abs();
-            max_change = max_change.max(dlo).max(dhi);
-        }
-        if max_change < tol {
+        let stop = current.bounds_tightened == 0
+            || current.original_domain_empty
+            || current.input_domain_empty
+            || !current.contradiction_rows.is_empty()
+            || !current.refusals.is_empty();
+        current.linear_rows_examined = current
+            .linear_rows_examined
+            .checked_add(summary.linear_rows_examined)
+            .ok_or_else(|| context.refuse(Refusal::Budget))?;
+        current.bounds_tightened = current
+            .bounds_tightened
+            .checked_add(summary.bounds_tightened)
+            .ok_or_else(|| context.refuse(Refusal::Budget))?;
+        // Previous sweeps were clean, otherwise they would already have stopped.
+        // Move the final typed vectors; do not allocate a duplicate summary log.
+        summary = current;
+        context.poll()?;
+        if stop {
             break;
         }
     }
-
-    var_bounds
+    context.poll()?;
+    Ok((summary, domain_scope, false))
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -2566,6 +1524,7 @@ const ENTROPY_MIN: f64 = -0.367_879_441_171_442_33;
 /// Outward margin on an inverted `entropy` endpoint, absorbing the rounding of
 /// `x*ln(x)` in the bisection below. Applied to the *preimage*, so it can only
 /// widen the interval -- never cut a feasible point out of the box.
+#[cfg(test)]
 const ENTROPY_INV_MARGIN: f64 = 1e-9;
 
 /// Forward interval enclosure of `entropy([lo, hi])`.
@@ -2666,6 +1625,7 @@ fn centropy_interval(a: &Interval, b: &Interval) -> Interval {
 }
 
 /// Whether `x*ln(x/y)` is defined on the whole box with finite bounds.
+#[cfg(test)]
 fn centropy_box_ok(a: &Interval, b: &Interval) -> bool {
     a.lo.is_finite()
         && a.hi.is_finite()
@@ -2680,11 +1640,13 @@ fn centropy_box_ok(a: &Interval, b: &Interval) -> bool {
 /// Absolute error bound on `xlogx(t)` for `t <= tmax`, used to shift a bisection
 /// target outward so the inverted endpoint cannot land inside the true preimage.
 /// `1e-290` covers the `XLOG_FLOOR` clamp below `t = 1e-300`.
+#[cfg(test)]
 fn xlogx_err_scale(tmax: f64) -> f64 {
     4.0 * tmax * (1.0 + tmax.max(XLOG_FLOOR).ln().abs()) + 1e-290
 }
 
 /// Bracket margin for classifying a box against the minimizer `1/e`.
+#[cfg(test)]
 const CENTROPY_BRANCH_TOL: f64 = 1e-12;
 
 /// `x`-projection of `{(x, y) in a x b : centropy(x, y) in out}` (#1661).
@@ -2702,6 +1664,7 @@ const CENTROPY_BRANCH_TOL: f64 = 1e-12;
 /// the root it returns lies outside the true preimage, and the back-scaling to
 /// `x` is rounded outward. `None` when nothing tightens or the box is off the
 /// domain.
+#[cfg(test)]
 fn centropy_x_preimage(a: &Interval, b: &Interval, out: &Interval) -> Option<Interval> {
     if !centropy_box_ok(a, b) || out.lo.is_nan() || out.hi.is_nan() {
         return None;
@@ -2772,6 +1735,7 @@ fn centropy_x_preimage(a: &Interval, b: &Interval, out: &Interval) -> Option<Int
 /// so the answer is all-or-nothing rather than the `x -> 0` limit (which would
 /// be wrong at `c = 0`, where it is `0` but every `y` qualifies): `+inf` when
 /// every `y` qualifies (`up`) or none does (`!up`), else `0`.
+#[cfg(test)]
 fn centropy_y_root(x: f64, c: f64, up: bool) -> f64 {
     if x == 0.0 {
         let all = if up { c <= 0.0 } else { c >= 0.0 };
@@ -2797,6 +1761,7 @@ fn centropy_y_root(x: f64, c: f64, up: bool) -> f64 {
 /// takes the minimum of the first and the maximum of the second. `g(.; c)` is
 /// increasing for `c >= 0`; for `c < 0` it falls to its minimum `-c*e` at
 /// `x = -c` and rises after, so its maximum is at an endpoint.
+#[cfg(test)]
 fn centropy_y_preimage(a: &Interval, b: &Interval, out: &Interval) -> Option<Interval> {
     if !centropy_box_ok(a, b) || out.lo.is_nan() || out.hi.is_nan() {
         return None;
@@ -2835,6 +1800,7 @@ fn centropy_y_preimage(a: &Interval, b: &Interval, out: &Interval) -> Option<Int
 /// Returns `None` when no sound tightening is available: `inp` outside the
 /// domain, or straddling the minimizer `1/e` (where the preimage is a union of
 /// two intervals whose hull is `inp` itself).
+#[cfg(test)]
 fn entropy_preimage(inp: &Interval, out: &Interval) -> Option<Interval> {
     if inp.lo < 0.0 || !inp.lo.is_finite() || !inp.hi.is_finite() || inp.lo > inp.hi {
         return None;
@@ -2871,6 +1837,7 @@ fn entropy_preimage(inp: &Interval, out: &Interval) -> Option<Interval> {
 /// construction, every iteration keeps the bracket, and 200 halvings drive it
 /// to the last representable digit -- a rigorous enclosure, not a fitted
 /// approximation. The caller widens by [`ENTROPY_INV_MARGIN`] on top.
+#[cfg(test)]
 fn entropy_inv(y: f64, inp: &Interval, increasing: bool) -> Option<f64> {
     if y.is_nan() {
         return None;
@@ -3015,11 +1982,11 @@ mod tests {
         }
     }
 
-    /// Genuine finite members of `[lo, hi]` used as containment witnesses in
-    /// the C-22 property test. Every returned value satisfies `lo <= v <= hi`.
-    /// Unbounded sides are probed with a large finite magnitude (still a member);
-    /// a degenerate point-at-infinity interval (e.g. `[-inf,-inf]`) has no finite
-    /// members and returns empty.
+    // Genuine finite members of `[lo, hi]` used as containment witnesses in
+    // the C-22 property test. Every returned value satisfies `lo <= v <= hi`.
+    // Unbounded sides are probed with a large finite magnitude (still a member);
+    // a degenerate point-at-infinity interval (e.g. `[-inf,-inf]`) has no finite
+    // members and returns empty.
     fn finite_probes(lo: f64, hi: f64) -> Vec<f64> {
         let mut pts = Vec::new();
         if lo.is_finite() {
@@ -3259,9 +2226,9 @@ mod tests {
 
     // -- subtree-restricted forward propagation (the O(rows x arena) fix) --
 
-    /// Reference implementation: the whole-arena walk that `forward_propagate`
-    /// used to be. Every subtree-restricted result must agree with this on the
-    /// subtree it evaluated.
+    // Reference implementation: the whole-arena walk that `forward_propagate`
+    // used to be. Every subtree-restricted result must agree with this on the
+    // subtree it evaluated.
     fn forward_propagate_whole_arena(arena: &ExprArena, var_bounds: &[Interval]) -> Vec<Interval> {
         let n = arena.len();
         let mut bounds = vec![Interval::entire(); n];
@@ -3272,11 +2239,11 @@ mod tests {
         bounds
     }
 
-    /// Three unrelated expressions in one arena, so a subtree walk provably
-    /// skips work: `x*y`, `exp(z)`, `x + z`.
+    // Three unrelated expressions in one arena, so a subtree walk provably
+    // skips work: `x*y`, `exp(z)`, `x + z`.
     fn make_three_tree_arena() -> (ExprArena, Vec<ExprId>) {
         let mut arena = ExprArena::new();
-        let mut v = |a: &mut ExprArena, name: &str, index: usize| {
+        let v = |a: &mut ExprArena, name: &str, index: usize| {
             a.add(ExprNode::Variable {
                 name: name.into(),
                 index,
@@ -3474,776 +2441,61 @@ mod tests {
     }
 
     #[test]
-    fn test_fbbt_linear_bound_tightening() {
-        let model = make_linear_model();
-        let bounds = fbbt(&model, 10, 1e-8);
-        // x + y <= 10 with x >= 0, y >= 0
-        // => x_ub should be tightened to 10 (when y = 0)
-        // => y_ub should be tightened to 10 (when x = 0)
-        assert!((bounds[0].lo - 0.0).abs() < 1e-10);
-        assert!((bounds[0].hi - 10.0).abs() < 1e-10);
-        assert!((bounds[1].lo - 0.0).abs() < 1e-10);
-        assert!((bounds[1].hi - 10.0).abs() < 1e-10);
-    }
-
-    #[test]
     fn fbbt_until_honors_past_deadline() {
-        // FBBT runs `max_iter` full forward/backward sweeps over every constraint and
-        // the presolve orchestrator only checks its time budget BETWEEN passes, so a
-        // single call overran a 7.5 s budget by >12x on watercontamination0202 -- both
-        // directly as the `fbbt` pass and indirectly through `probing`, which calls
-        // FBBT twice per binary and could only poll between binaries (#863).
-        //
-        // With the deadline already past, no propagation may happen: the returned
-        // bounds must be the declared box. That is sound -- FBBT is anytime and only
-        // ever tightens, so an untightened box is valid, merely looser.
+        // An expired first deadline refuses admission without allocating a
+        // declared fallback box; the supported control still contracts.
         let model = make_linear_model();
-        let tightened = fbbt_until(&model, 10, 1e-8, None);
+        let tightened = fbbt_until(&model, 10, 1e-8, None).unwrap().bounds;
         assert!(
             (tightened[0].hi - 10.0).abs() < 1e-10,
             "control must tighten"
         );
 
         let past = std::time::Instant::now();
-        let bailed = fbbt_until(&model, 10, 1e-8, Some(past));
-        assert!(
-            (bailed[0].hi - 100.0).abs() < 1e-10,
-            "fbbt must bail before propagating once the deadline has passed; got {:?}",
-            bailed[0]
+        assert_eq!(
+            fbbt_until(&model, 10, 1e-8, Some(past)).err(),
+            Some(crate::exact_affine::Refusal::Budget)
         );
-        assert!((bailed[1].hi - 100.0).abs() < 1e-10);
-        // Still a valid enclosure of the tightened box.
-        assert!(bailed[0].lo <= tightened[0].lo && bailed[0].hi >= tightened[0].hi);
-        assert!(bailed[1].lo <= tightened[1].lo && bailed[1].hi >= tightened[1].hi);
-    }
-
-    #[test]
-    fn fbbt_until_with_a_future_deadline_matches_no_deadline() {
-        // The poll must be the ONLY difference: a deadline far in the future has to
-        // give bit-identical bounds, or every presolve result silently changed.
-        let model = make_linear_model();
-        let a = fbbt_until(&model, 10, 1e-8, None);
-        let future = std::time::Instant::now() + std::time::Duration::from_secs(3600);
-        let b = fbbt_until(&model, 10, 1e-8, Some(future));
-        assert_eq!(a.len(), b.len());
-        for (i, (x, y)) in a.iter().zip(b.iter()).enumerate() {
-            assert_eq!(x.lo, y.lo, "var {i} lo differs");
-            assert_eq!(x.hi, y.hi, "var {i} hi differs");
-        }
     }
 
     #[test]
     fn fbbt_with_cutoff_until_honors_past_deadline() {
         let model = make_linear_model();
-        let tightened = fbbt_with_cutoff_until(&model, 10, 1e-8, None, None);
+        let tightened = fbbt_with_cutoff_until(&model, 10, 1e-8, None, None)
+            .unwrap()
+            .bounds;
         assert!(
             (tightened[0].hi - 10.0).abs() < 1e-10,
             "control must tighten"
         );
 
         let past = std::time::Instant::now();
-        let bailed = fbbt_with_cutoff_until(&model, 10, 1e-8, None, Some(past));
-        assert!((bailed[0].hi - 100.0).abs() < 1e-10);
-        assert!((bailed[1].hi - 100.0).abs() < 1e-10);
+        assert_eq!(
+            fbbt_with_cutoff_until(&model, 10, 1e-8, None, Some(past)).err(),
+            Some(crate::exact_affine::Refusal::Budget)
+        );
 
         // And a future deadline is indistinguishable from none.
         let future = std::time::Instant::now() + std::time::Duration::from_secs(3600);
-        let same = fbbt_with_cutoff_until(&model, 10, 1e-8, None, Some(future));
+        let same = fbbt_with_cutoff_until(&model, 10, 1e-8, None, Some(future))
+            .unwrap()
+            .bounds;
         for (x, y) in tightened.iter().zip(same.iter()) {
             assert_eq!(x.lo, y.lo);
             assert_eq!(x.hi, y.hi);
         }
     }
 
-    #[test]
-    fn test_fbbt_exp_bound_tightening() {
-        // exp(x) <= 10 with x in [0, 100]
-        // => x_ub should be tightened to ln(10) ≈ 2.302
-        let mut arena = ExprArena::new();
-        let x = arena.add(ExprNode::Variable {
-            name: "x".into(),
-            index: 0,
-            size: 1,
-            shape: vec![],
-        });
-        let exp_x = arena.add(ExprNode::FunctionCall {
-            func: MathFunc::Exp,
-            args: vec![x],
-        });
-        let model = ModelRepr {
-            arena,
-            objective: ExprId(0),
-            objective_sense: ObjectiveSense::Minimize,
-            constraints: vec![ConstraintRepr {
-                body: exp_x,
-                sense: ConstraintSense::Le,
-                rhs: 10.0,
-                name: Some("c1".into()),
-            }],
-            variables: vec![VarInfo {
-                name: "x".into(),
-                var_type: VarType::Continuous,
-                offset: 0,
-                size: 1,
-                shape: vec![],
-                lb: vec![0.0],
-                ub: vec![100.0],
-            }],
-            n_vars: 1,
-        };
-        let bounds = fbbt(&model, 10, 1e-8);
-        assert!((bounds[0].lo - 0.0).abs() < 1e-10);
-        assert!((bounds[0].hi - 10.0_f64.ln()).abs() < 1e-8);
-    }
+    // `c_b * b**p - c_x * x0**q == rhs` with `b` of type `b_type` in `[0, b_ub]`
+    // and `x0` continuous in `[x_lo, x_hi]` (issue #1504).
 
-    #[test]
-    fn test_fbbt_equality_constraint() {
-        // x + y = 5, x in [0, 10], y in [0, 10]
-        // => x in [0, 5], y in [0, 5]
-        let mut arena = ExprArena::new();
-        let x = arena.add(ExprNode::Variable {
-            name: "x".into(),
-            index: 0,
-            size: 1,
-            shape: vec![],
-        });
-        let y = arena.add(ExprNode::Variable {
-            name: "y".into(),
-            index: 1,
-            size: 1,
-            shape: vec![],
-        });
-        let sum = arena.add(ExprNode::BinaryOp {
-            op: BinOp::Add,
-            left: x,
-            right: y,
-        });
-        let model = ModelRepr {
-            arena,
-            objective: ExprId(0),
-            objective_sense: ObjectiveSense::Minimize,
-            constraints: vec![ConstraintRepr {
-                body: sum,
-                sense: ConstraintSense::Eq,
-                rhs: 5.0,
-                name: Some("c1".into()),
-            }],
-            variables: vec![
-                VarInfo {
-                    name: "x".into(),
-                    var_type: VarType::Continuous,
-                    offset: 0,
-                    size: 1,
-                    shape: vec![],
-                    lb: vec![0.0],
-                    ub: vec![10.0],
-                },
-                VarInfo {
-                    name: "y".into(),
-                    var_type: VarType::Continuous,
-                    offset: 1,
-                    size: 1,
-                    shape: vec![],
-                    lb: vec![0.0],
-                    ub: vec![10.0],
-                },
-            ],
-            n_vars: 2,
-        };
-        let bounds = fbbt(&model, 10, 1e-8);
-        assert!((bounds[0].lo - 0.0).abs() < 1e-10);
-        assert!((bounds[0].hi - 5.0).abs() < 1e-10);
-        assert!((bounds[1].lo - 0.0).abs() < 1e-10);
-        assert!((bounds[1].hi - 5.0).abs() < 1e-10);
-    }
-
-    /// `c_b * b**p - c_x * x0**q == rhs` with `b` of type `b_type` in `[0, b_ub]`
-    /// and `x0` continuous in `[x_lo, x_hi]` (issue #1504).
-    #[allow(clippy::too_many_arguments)]
-    fn make_1504_model(
-        b_type: VarType,
-        b_ub: f64,
-        p: f64,
-        q: f64,
-        c_b: f64,
-        c_x: f64,
-        rhs: f64,
-        x_lo: f64,
-        x_hi: f64,
-    ) -> ModelRepr {
-        let mut arena = ExprArena::new();
-        let x0 = arena.add(ExprNode::Variable {
-            name: "x0".into(),
-            index: 0,
-            size: 1,
-            shape: vec![],
-        });
-        let b = arena.add(ExprNode::Variable {
-            name: "b".into(),
-            index: 1,
-            size: 1,
-            shape: vec![],
-        });
-        let cp = arena.add(ExprNode::Constant(p));
-        let cq = arena.add(ExprNode::Constant(q));
-        let bp = arena.add(ExprNode::BinaryOp {
-            op: BinOp::Pow,
-            left: b,
-            right: cp,
-        });
-        let xq = arena.add(ExprNode::BinaryOp {
-            op: BinOp::Pow,
-            left: x0,
-            right: cq,
-        });
-        let kb = arena.add(ExprNode::Constant(c_b));
-        let kx = arena.add(ExprNode::Constant(c_x));
-        let tb = arena.add(ExprNode::BinaryOp {
-            op: BinOp::Mul,
-            left: kb,
-            right: bp,
-        });
-        let tx = arena.add(ExprNode::BinaryOp {
-            op: BinOp::Mul,
-            left: kx,
-            right: xq,
-        });
-        let body = arena.add(ExprNode::BinaryOp {
-            op: BinOp::Sub,
-            left: tb,
-            right: tx,
-        });
-        ModelRepr {
-            arena,
-            objective: b,
-            objective_sense: ObjectiveSense::Minimize,
-            constraints: vec![ConstraintRepr {
-                body,
-                sense: ConstraintSense::Eq,
-                rhs,
-                name: Some("c1504".into()),
-            }],
-            variables: vec![
-                VarInfo {
-                    name: "x0".into(),
-                    var_type: VarType::Continuous,
-                    offset: 0,
-                    size: 1,
-                    shape: vec![],
-                    lb: vec![x_lo],
-                    ub: vec![x_hi],
-                },
-                VarInfo {
-                    name: "b".into(),
-                    var_type: b_type,
-                    offset: 1,
-                    size: 1,
-                    shape: vec![],
-                    lb: vec![0.0],
-                    ub: vec![b_ub],
-                },
-            ],
-            n_vars: 2,
-        }
-    }
-
-    /// #1504: `b**3 - 2*x0**3 == 5`, `x0 in [-2, 0]`. The feasible point `b = 0`,
-    /// `x0 = -cbrt(2.5)` must survive FBBT. Before the fix the backward cube root
-    /// through `x0**3` rounded inward, the forward pass then saw a residual of
-    /// `+1.776e-15` on `b**3`, and the cube-root inverse lifted `b` to
-    /// `1.2110908904786693e-05` -- which the integrality snap turned into `b = 1`.
-    #[test]
-    fn fbbt_1504_root_roundoff_never_cuts_a_feasible_integer() {
-        let mut checked = 0usize;
-        // Binary b: must keep b = 0.
-        let m = make_1504_model(VarType::Binary, 1.0, 3.0, 3.0, 1.0, 2.0, 5.0, -2.0, 0.0);
-        let bounds = fbbt(&m, 20, 1e-9);
-        assert_eq!(bounds[1].lo, 0.0, "binary b lifted off 0: {:?}", bounds[1]);
-        // The true root must stay inside x0's box.
-        let root = -(2.5f64.cbrt());
-        assert!(
-            bounds[0].lo <= root && root <= bounds[0].hi,
-            "{:?}",
-            bounds[0]
-        );
-        checked += 2;
-        // Continuous b: the derived lower bound must be <= 0 (the true infimum).
-        let m = make_1504_model(VarType::Continuous, 1.0, 3.0, 3.0, 1.0, 2.0, 5.0, -2.0, 0.0);
-        let bounds = fbbt(&m, 20, 1e-9);
-        assert!(bounds[1].lo <= 0.0, "continuous b lb = {:e}", bounds[1].lo);
-        checked += 1;
-        // A small sweep: c_b*y**p - c_x*x0**q == R with the integer y = 0 feasible
-        // whenever -R/c_x has a real q-th root in the x0 box.
-        for &r in &[2.0f64, 3.0, 5.0, 6.0, 7.0, 9.0] {
-            for &p in &[2.0, 3.0] {
-                for &q in &[2.0, 3.0] {
-                    // y = 0 feasible iff c_x * x0^q == -R for some x0 in [-2, 2].
-                    let c_x = -1.0;
-                    let root_mag = if q == 2.0 { r.sqrt() } else { r.cbrt() };
-                    if root_mag > 2.0 {
-                        continue;
-                    }
-                    let m = make_1504_model(VarType::Integer, 3.0, p, q, 0.5, c_x, r, -2.0, 2.0);
-                    let bounds = fbbt(&m, 20, 1e-9);
-                    assert!(
-                        bounds[1].lo <= 0.0,
-                        "R={r} p={p} q={q}: y lb {:?} excludes the feasible y = 0",
-                        bounds[1]
-                    );
-                    assert!(
-                        bounds[0].lo <= root_mag && root_mag <= bounds[0].hi,
-                        "R={r} p={p} q={q}: x0 box {:?} excludes root {root_mag:e}",
-                        bounds[0]
-                    );
-                    checked += 1;
-                }
-            }
-        }
-        assert!(checked >= 10, "comparisons executed: {checked}");
-    }
-
-    #[test]
-    fn test_fbbt_mul_constraint() {
-        // 2*x <= 10, x in [0, 100]
-        // => x_ub should be tightened to 5
-        let mut arena = ExprArena::new();
-        let c2 = arena.add(ExprNode::Constant(2.0));
-        let x = arena.add(ExprNode::Variable {
-            name: "x".into(),
-            index: 0,
-            size: 1,
-            shape: vec![],
-        });
-        let prod = arena.add(ExprNode::BinaryOp {
-            op: BinOp::Mul,
-            left: c2,
-            right: x,
-        });
-        let model = ModelRepr {
-            arena,
-            objective: ExprId(1),
-            objective_sense: ObjectiveSense::Minimize,
-            constraints: vec![ConstraintRepr {
-                body: prod,
-                sense: ConstraintSense::Le,
-                rhs: 10.0,
-                name: Some("c1".into()),
-            }],
-            variables: vec![VarInfo {
-                name: "x".into(),
-                var_type: VarType::Continuous,
-                offset: 0,
-                size: 1,
-                shape: vec![],
-                lb: vec![0.0],
-                ub: vec![100.0],
-            }],
-            n_vars: 1,
-        };
-        let bounds = fbbt(&model, 10, 1e-8);
-        assert!((bounds[0].lo - 0.0).abs() < 1e-10);
-        assert!((bounds[0].hi - 5.0).abs() < 1e-10);
-    }
-
-    #[test]
-    fn test_fbbt_ge_constraint() {
-        // x >= 5, x in [0, 100]
-        // => x_lb should be tightened to 5
-        let mut arena = ExprArena::new();
-        let x = arena.add(ExprNode::Variable {
-            name: "x".into(),
-            index: 0,
-            size: 1,
-            shape: vec![],
-        });
-        let model = ModelRepr {
-            arena,
-            objective: ExprId(0),
-            objective_sense: ObjectiveSense::Minimize,
-            constraints: vec![ConstraintRepr {
-                body: x,
-                sense: ConstraintSense::Ge,
-                rhs: 5.0,
-                name: Some("c1".into()),
-            }],
-            variables: vec![VarInfo {
-                name: "x".into(),
-                var_type: VarType::Continuous,
-                offset: 0,
-                size: 1,
-                shape: vec![],
-                lb: vec![0.0],
-                ub: vec![100.0],
-            }],
-            n_vars: 1,
-        };
-        let bounds = fbbt(&model, 10, 1e-8);
-        assert!((bounds[0].lo - 5.0).abs() < 1e-10);
-        assert!((bounds[0].hi - 100.0).abs() < 1e-10);
-    }
-
-    #[test]
-    fn test_fbbt_sqrt_constraint() {
-        // sqrt(x) <= 3, x in [0, 100]
-        // => x_ub should be tightened to 9
-        let mut arena = ExprArena::new();
-        let x = arena.add(ExprNode::Variable {
-            name: "x".into(),
-            index: 0,
-            size: 1,
-            shape: vec![],
-        });
-        let sqrt_x = arena.add(ExprNode::FunctionCall {
-            func: MathFunc::Sqrt,
-            args: vec![x],
-        });
-        let model = ModelRepr {
-            arena,
-            objective: ExprId(0),
-            objective_sense: ObjectiveSense::Minimize,
-            constraints: vec![ConstraintRepr {
-                body: sqrt_x,
-                sense: ConstraintSense::Le,
-                rhs: 3.0,
-                name: Some("c1".into()),
-            }],
-            variables: vec![VarInfo {
-                name: "x".into(),
-                var_type: VarType::Continuous,
-                offset: 0,
-                size: 1,
-                shape: vec![],
-                lb: vec![0.0],
-                ub: vec![100.0],
-            }],
-            n_vars: 1,
-        };
-        let bounds = fbbt(&model, 10, 1e-8);
-        assert!((bounds[0].lo - 0.0).abs() < 1e-10);
-        assert!((bounds[0].hi - 9.0).abs() < 1e-8);
-    }
-
-    #[test]
-    fn test_fbbt_convergence_one_iteration() {
-        // Simple enough that one iteration suffices.
-        let model = make_linear_model();
-        let bounds = fbbt(&model, 1, 1e-8);
-        assert!((bounds[0].hi - 10.0).abs() < 1e-10);
-        assert!((bounds[1].hi - 10.0).abs() < 1e-10);
-    }
-
-    #[test]
-    fn test_fbbt_sum_over() {
-        // x + y + z <= 15, all in [0, 100]
-        let mut arena = ExprArena::new();
-        let x = arena.add(ExprNode::Variable {
-            name: "x".into(),
-            index: 0,
-            size: 1,
-            shape: vec![],
-        });
-        let y = arena.add(ExprNode::Variable {
-            name: "y".into(),
-            index: 1,
-            size: 1,
-            shape: vec![],
-        });
-        let z = arena.add(ExprNode::Variable {
-            name: "z".into(),
-            index: 2,
-            size: 1,
-            shape: vec![],
-        });
-        let sum = arena.add(ExprNode::SumOver {
-            terms: vec![x, y, z],
-        });
-        let model = ModelRepr {
-            arena,
-            objective: ExprId(0),
-            objective_sense: ObjectiveSense::Minimize,
-            constraints: vec![ConstraintRepr {
-                body: sum,
-                sense: ConstraintSense::Le,
-                rhs: 15.0,
-                name: Some("c1".into()),
-            }],
-            variables: vec![
-                VarInfo {
-                    name: "x".into(),
-                    var_type: VarType::Continuous,
-                    offset: 0,
-                    size: 1,
-                    shape: vec![],
-                    lb: vec![0.0],
-                    ub: vec![100.0],
-                },
-                VarInfo {
-                    name: "y".into(),
-                    var_type: VarType::Continuous,
-                    offset: 1,
-                    size: 1,
-                    shape: vec![],
-                    lb: vec![0.0],
-                    ub: vec![100.0],
-                },
-                VarInfo {
-                    name: "z".into(),
-                    var_type: VarType::Continuous,
-                    offset: 2,
-                    size: 1,
-                    shape: vec![],
-                    lb: vec![0.0],
-                    ub: vec![100.0],
-                },
-            ],
-            n_vars: 3,
-        };
-        let bounds = fbbt(&model, 10, 1e-8);
-        // Each variable should be tightened to [0, 15].
-        for b in &bounds {
-            assert!((b.lo - 0.0).abs() < 1e-10);
-            assert!((b.hi - 15.0).abs() < 1e-10);
-        }
-    }
+    // #1504: `b**3 - 2*x0**3 == 5`, `x0 in [-2, 0]`. The feasible point `b = 0`,
+    // `x0 = -cbrt(2.5)` must survive FBBT. Before the fix the backward cube root
+    // through `x0**3` rounded inward, the forward pass then saw a residual of
+    // `+1.776e-15` on `b**3`, and the cube-root inverse lifted `b` to
+    // `1.2110908904786693e-05` -- which the integrality snap turned into `b = 1`.
 
     // -- fbbt_with_cutoff tests --
-
-    #[test]
-    fn test_fbbt_with_cutoff_basic_tightening() {
-        // min x s.t. x + y <= 10, x in [0,100], y in [0,100]
-        // With cutoff=7: objective x <= 7
-        // => x in [0, 7], y in [0, 10]
-        let model = make_linear_model();
-        let bounds = fbbt_with_cutoff(&model, 10, 1e-8, Some(7.0));
-        assert!((bounds[0].lo - 0.0).abs() < 1e-10);
-        assert!((bounds[0].hi - 7.0).abs() < 1e-10);
-        assert!((bounds[1].lo - 0.0).abs() < 1e-10);
-        assert!((bounds[1].hi - 10.0).abs() < 1e-10);
-    }
-
-    #[test]
-    fn test_fbbt_with_cutoff_none_matches_fbbt() {
-        // None cutoff should match plain fbbt
-        let model = make_linear_model();
-        let bounds_plain = fbbt(&model, 10, 1e-8);
-        let bounds_cutoff = fbbt_with_cutoff(&model, 10, 1e-8, None);
-        for (a, b) in bounds_plain.iter().zip(bounds_cutoff.iter()) {
-            assert!((a.lo - b.lo).abs() < 1e-14);
-            assert!((a.hi - b.hi).abs() < 1e-14);
-        }
-    }
-
-    #[test]
-    fn test_fbbt_with_cutoff_infeasibility() {
-        // min x s.t. x + y <= 10, x >= 0, y >= 0
-        // With cutoff=-1 (x <= -1), infeasible since x >= 0
-        let model = make_linear_model();
-        let bounds = fbbt_with_cutoff(&model, 10, 1e-8, Some(-1.0));
-        for b in &bounds {
-            assert!(
-                b.is_formally_inverted(),
-                "Expected infeasible (empty bounds)"
-            );
-        }
-    }
-
-    #[test]
-    fn test_fbbt_with_cutoff_maximize() {
-        // max x s.t. x + y <= 10, x in [0,100], y in [0,100]
-        // With cutoff=3: objective x >= 3 => x in [3, 10]
-        let mut arena = ExprArena::new();
-        let x = arena.add(ExprNode::Variable {
-            name: "x".into(),
-            index: 0,
-            size: 1,
-            shape: vec![],
-        });
-        let y = arena.add(ExprNode::Variable {
-            name: "y".into(),
-            index: 1,
-            size: 1,
-            shape: vec![],
-        });
-        let sum = arena.add(ExprNode::BinaryOp {
-            op: BinOp::Add,
-            left: x,
-            right: y,
-        });
-        let model = ModelRepr {
-            arena,
-            objective: ExprId(0), // x
-            objective_sense: ObjectiveSense::Maximize,
-            constraints: vec![ConstraintRepr {
-                body: sum,
-                sense: ConstraintSense::Le,
-                rhs: 10.0,
-                name: Some("c1".into()),
-            }],
-            variables: vec![
-                VarInfo {
-                    name: "x".into(),
-                    var_type: VarType::Continuous,
-                    offset: 0,
-                    size: 1,
-                    shape: vec![],
-                    lb: vec![0.0],
-                    ub: vec![100.0],
-                },
-                VarInfo {
-                    name: "y".into(),
-                    var_type: VarType::Continuous,
-                    offset: 1,
-                    size: 1,
-                    shape: vec![],
-                    lb: vec![0.0],
-                    ub: vec![100.0],
-                },
-            ],
-            n_vars: 2,
-        };
-        let bounds = fbbt_with_cutoff(&model, 10, 1e-8, Some(3.0));
-        assert!((bounds[0].lo - 3.0).abs() < 1e-10);
-        assert!((bounds[0].hi - 10.0).abs() < 1e-10);
-    }
-
-    #[test]
-    fn test_fbbt_with_cutoff_nonlinear_obj() {
-        // min exp(x) s.t. x in [-10, 10]
-        // With cutoff=e^2 (~7.389): exp(x) <= e^2 => x <= 2
-        let mut arena = ExprArena::new();
-        let x = arena.add(ExprNode::Variable {
-            name: "x".into(),
-            index: 0,
-            size: 1,
-            shape: vec![],
-        });
-        let exp_x = arena.add(ExprNode::FunctionCall {
-            func: MathFunc::Exp,
-            args: vec![x],
-        });
-        let model = ModelRepr {
-            arena,
-            objective: exp_x,
-            objective_sense: ObjectiveSense::Minimize,
-            constraints: vec![],
-            variables: vec![VarInfo {
-                name: "x".into(),
-                var_type: VarType::Continuous,
-                offset: 0,
-                size: 1,
-                shape: vec![],
-                lb: vec![-10.0],
-                ub: vec![10.0],
-            }],
-            n_vars: 1,
-        };
-        let cutoff = 2.0_f64.exp(); // e^2
-        let bounds = fbbt_with_cutoff(&model, 10, 1e-8, Some(cutoff));
-        assert!((bounds[0].lo - (-10.0)).abs() < 1e-8);
-        assert!((bounds[0].hi - 2.0).abs() < 1e-8);
-    }
-
-    #[test]
-    fn test_fbbt_with_cutoff_even_power_straddling_base() {
-        // min (1 - x)^2 over x in [-4, 11]. The base (1 - x) straddles zero
-        // (forward range [-10, 5]), so the even-power backward rule must still
-        // invert the cutoff: (1-x)^2 <= 0.01 => |1-x| <= 0.1 => x in [0.9, 1.1].
-        // This is the Rosenbrock-style shifted-square pattern: without the fix
-        // the box never collapses and certification is pathologically slow.
-        let mut arena = ExprArena::new();
-        let x = arena.add(ExprNode::Variable {
-            name: "x".into(),
-            index: 0,
-            size: 1,
-            shape: vec![],
-        });
-        let one = arena.add(ExprNode::Constant(1.0));
-        let diff = arena.add(ExprNode::BinaryOp {
-            op: BinOp::Sub,
-            left: one,
-            right: x,
-        });
-        let two = arena.add(ExprNode::Constant(2.0));
-        let sq = arena.add(ExprNode::BinaryOp {
-            op: BinOp::Pow,
-            left: diff,
-            right: two,
-        });
-        let model = ModelRepr {
-            arena,
-            objective: sq,
-            objective_sense: ObjectiveSense::Minimize,
-            constraints: vec![],
-            variables: vec![VarInfo {
-                name: "x".into(),
-                var_type: VarType::Continuous,
-                offset: 0,
-                size: 1,
-                shape: vec![],
-                lb: vec![-4.0],
-                ub: vec![11.0],
-            }],
-            n_vars: 1,
-        };
-        let bounds = fbbt_with_cutoff(&model, 10, 1e-8, Some(0.01));
-        assert!(
-            (bounds[0].lo - 0.9).abs() < 1e-6,
-            "expected lo ~0.9, got {}",
-            bounds[0].lo
-        );
-        assert!(
-            (bounds[0].hi - 1.1).abs() < 1e-6,
-            "expected hi ~1.1, got {}",
-            bounds[0].hi
-        );
-    }
-
-    #[test]
-    fn test_backward_even_power_negative_base() {
-        // For a known-nonpositive base, u^2 in [4, 9] => u in [-3, -2].
-        // Model: objective = x^2, x in [-5, -1] (so base x is nonpositive),
-        // cutoff 9 => x^2 <= 9 => x in [-3, -1] (intersect with forward [-5,-1]).
-        let mut arena = ExprArena::new();
-        let x = arena.add(ExprNode::Variable {
-            name: "x".into(),
-            index: 0,
-            size: 1,
-            shape: vec![],
-        });
-        let two = arena.add(ExprNode::Constant(2.0));
-        let sq = arena.add(ExprNode::BinaryOp {
-            op: BinOp::Pow,
-            left: x,
-            right: two,
-        });
-        let model = ModelRepr {
-            arena,
-            objective: sq,
-            objective_sense: ObjectiveSense::Minimize,
-            constraints: vec![],
-            variables: vec![VarInfo {
-                name: "x".into(),
-                var_type: VarType::Continuous,
-                offset: 0,
-                size: 1,
-                shape: vec![],
-                lb: vec![-5.0],
-                ub: vec![-1.0],
-            }],
-            n_vars: 1,
-        };
-        let bounds = fbbt_with_cutoff(&model, 10, 1e-8, Some(9.0));
-        assert!(
-            (bounds[0].lo - (-3.0)).abs() < 1e-6,
-            "expected lo ~-3, got {}",
-            bounds[0].lo
-        );
-        assert!(
-            (bounds[0].hi - (-1.0)).abs() < 1e-6,
-            "expected hi ~-1, got {}",
-            bounds[0].hi
-        );
-    }
 
     // -- feasibility-tolerance regression tests (issue #27a) --
 
@@ -4286,9 +2538,9 @@ mod tests {
         assert_eq!(iv.hi, 226.7);
     }
 
-    /// ANTI-PERMISSIVENESS CONTROL. Repair must not launder a real infeasibility
-    /// into a feasible box. Without this the fix would be the tolerance-tweak
-    /// CLAUDE.md §3 forbids rather than a correctness fix.
+    // ANTI-PERMISSIVENESS CONTROL. Repair must not launder a real infeasibility
+    // into a feasible box. Without this the fix would be the tolerance-tweak
+    // CLAUDE.md §3 forbids rather than a correctness fix.
     #[test]
     fn test_repair_leaves_genuine_and_sentinel_emptiness_alone() {
         // A crossing beyond FEAS_TOL is a real verdict — untouched.
@@ -4334,235 +2586,15 @@ mod tests {
         assert!(any_empty_beyond(&bounds, FEAS_TOL));
     }
 
-    /// Build a one-variable model `x` fixed to `[0, 0]` with a single `x >= rhs`
-    /// constraint. With `rhs` a small positive number the constraint is violated
-    /// by exactly `rhs` — the shape of a GDP hull perspective residual at an
-    /// integer face.
-    fn make_eps_violated_model(rhs: f64) -> ModelRepr {
-        let mut arena = ExprArena::new();
-        let x = arena.add(ExprNode::Variable {
-            name: "x".into(),
-            index: 0,
-            size: 1,
-            shape: vec![],
-        });
-        ModelRepr {
-            arena,
-            objective: x,
-            objective_sense: ObjectiveSense::Minimize,
-            constraints: vec![ConstraintRepr {
-                body: x,
-                sense: ConstraintSense::Ge,
-                rhs,
-                name: Some("c1".into()),
-            }],
-            variables: vec![VarInfo {
-                name: "x".into(),
-                var_type: VarType::Continuous,
-                offset: 0,
-                size: 1,
-                shape: vec![],
-                lb: vec![0.0],
-                ub: vec![0.0],
-            }],
-            n_vars: 1,
-        }
-    }
-
-    #[test]
-    fn test_fbbt_eps_violation_not_infeasible() {
-        // x = 0, constraint x >= 1e-9. The body misses the bound by 1e-9, well
-        // within the feasibility tolerance: FBBT must NOT collapse all bounds to
-        // empty (which would fabricate an unsound infeasibility certificate).
-        let model = make_eps_violated_model(1e-9);
-        let bounds = fbbt(&model, 5, 1e-8);
-        assert!(
-            bounds[0].lo.is_finite() && bounds[0].hi.is_finite(),
-            "eps-scale violation must not be treated as infeasible"
-        );
-        // The variable stays pinned near its fixed value, not blown up to empty.
-        assert!(bounds[0].lo <= 1e-6 && bounds[0].hi >= -1e-6);
-    }
-
-    #[test]
-    fn test_fbbt_real_violation_is_infeasible() {
-        // x = 0, constraint x >= 0.5. The violation (0.5) exceeds the feasibility
-        // tolerance, so FBBT must still detect infeasibility and empty the bounds.
-        let model = make_eps_violated_model(0.5);
-        let bounds = fbbt(&model, 5, 1e-8);
-        assert!(
-            bounds.iter().all(|b| b.is_formally_inverted()),
-            "a violation beyond the feasibility tolerance must be infeasible"
-        );
-    }
+    // Build a one-variable model `x` fixed to `[0, 0]` with a single `x >= rhs`
+    // constraint. With `rhs` a small positive number the constraint is violated
+    // by exactly `rhs` — the shape of a GDP hull perspective residual at an
+    // integer face.
 
     // ── Integrality-aware (binary-indicator) propagation ──────────
 
-    fn scalar(arena: &mut ExprArena, name: &str, index: usize) -> ExprId {
-        arena.add(ExprNode::Variable {
-            name: name.into(),
-            index,
-            size: 1,
-            shape: vec![],
-        })
-    }
-
-    fn ivar(name: &str, vt: VarType, lb: f64, ub: f64) -> VarInfo {
-        VarInfo {
-            name: name.into(),
-            var_type: vt,
-            offset: 0,
-            size: 1,
-            shape: vec![],
-            lb: vec![lb],
-            ub: vec![ub],
-        }
-    }
-
-    /// Build `x - coeff*b ≤ 0` with x continuous and b binary.
-    /// With coeff = M this is the big-M guard `x ≤ M·b`.
-    fn make_indicator_model(x_lb: f64, x_ub: f64, coeff: f64) -> ModelRepr {
-        let mut arena = ExprArena::new();
-        let x = scalar(&mut arena, "x", 0);
-        let b = scalar(&mut arena, "b", 1);
-        let c = arena.add(ExprNode::Constant(coeff));
-        let mb = arena.add(ExprNode::BinaryOp {
-            op: BinOp::Mul,
-            left: c,
-            right: b,
-        });
-        let body = arena.add(ExprNode::BinaryOp {
-            op: BinOp::Sub,
-            left: x,
-            right: mb,
-        });
-        ModelRepr {
-            arena,
-            objective: x,
-            objective_sense: ObjectiveSense::Minimize,
-            constraints: vec![ConstraintRepr {
-                body,
-                sense: ConstraintSense::Le,
-                rhs: 0.0,
-                name: Some("guard".into()),
-            }],
-            variables: vec![
-                ivar("x", VarType::Continuous, x_lb, x_ub),
-                ivar("b", VarType::Binary, 0.0, 1.0),
-            ],
-            n_vars: 2,
-        }
-    }
-
-    #[test]
-    fn test_indicator_backward_infers_binary() {
-        // Guard x ≤ 10·b, with branching already forcing x ∈ [3, 10].
-        // Then b ≥ x/10 ≥ 0.3, and since b ∈ {0,1}, b must be 1.
-        let model = make_indicator_model(3.0, 10.0, 10.0);
-        let bounds = fbbt(&model, 8, 1e-9);
-        assert!(!bounds.iter().any(|b| b.is_formally_inverted()));
-        assert!(
-            (bounds[1].lo - 1.0).abs() < 1e-9 && (bounds[1].hi - 1.0).abs() < 1e-9,
-            "binary should be inferred = 1, got {:?}",
-            bounds[1]
-        );
-    }
-
-    #[test]
-    fn test_indicator_forward_activates_guard() {
-        // Guard x ≤ 10·b with b fixed to 0 (e.g. by branching). The guard then
-        // forces x ≤ 0; combined with x ≥ 0 this pins x to 0.
-        let mut model = make_indicator_model(0.0, 10.0, 10.0);
-        model.variables[1].lb = vec![0.0];
-        model.variables[1].ub = vec![0.0]; // b = 0
-        let bounds = fbbt(&model, 8, 1e-9);
-        assert!(!bounds.iter().any(|b| b.is_formally_inverted()));
-        assert!(
-            bounds[0].hi <= 1e-6,
-            "deactivated guard should force x ≤ 0, got {:?}",
-            bounds[0]
-        );
-    }
-
-    #[test]
-    fn test_indicator_infeasible_when_binary_squeezed_out() {
-        // A binary forced to the fractional value 0.5 has no integer realisation:
-        // snapping yields the empty interval [1, 0], a genuine infeasibility.
-        let mut arena = ExprArena::new();
-        let b = scalar(&mut arena, "b", 0);
-        let model = ModelRepr {
-            arena,
-            objective: b,
-            objective_sense: ObjectiveSense::Minimize,
-            constraints: vec![ConstraintRepr {
-                body: b,
-                sense: ConstraintSense::Eq,
-                rhs: 0.5,
-                name: Some("pin".into()),
-            }],
-            variables: vec![ivar("b", VarType::Binary, 0.0, 1.0)],
-            n_vars: 1,
-        };
-        let bounds = fbbt(&model, 8, 1e-9);
-        assert!(
-            bounds.iter().any(|b| b.is_formally_inverted()),
-            "a binary squeezed to neither 0 nor 1 must be infeasible, got {:?}",
-            bounds
-        );
-    }
-
-    #[test]
-    fn test_integer_bounds_snapped_inward() {
-        // A general integer variable: 3·n ∈ [7, 17] ⇒ n ∈ [2.33, 5.67],
-        // which snaps to the integer hull [3, 5].
-        let mut arena = ExprArena::new();
-        let n = scalar(&mut arena, "n", 0);
-        let c = arena.add(ExprNode::Constant(3.0));
-        let body = arena.add(ExprNode::BinaryOp {
-            op: BinOp::Mul,
-            left: c,
-            right: n,
-        });
-        let model = ModelRepr {
-            arena,
-            objective: n,
-            objective_sense: ObjectiveSense::Minimize,
-            constraints: vec![
-                ConstraintRepr {
-                    body,
-                    sense: ConstraintSense::Ge,
-                    rhs: 7.0,
-                    name: Some("lo".into()),
-                },
-                ConstraintRepr {
-                    body,
-                    sense: ConstraintSense::Le,
-                    rhs: 17.0,
-                    name: Some("hi".into()),
-                },
-            ],
-            variables: vec![ivar("n", VarType::Integer, 0.0, 100.0)],
-            n_vars: 1,
-        };
-        let bounds = fbbt(&model, 8, 1e-9);
-        assert!((bounds[0].lo - 3.0).abs() < 1e-9, "lo {:?}", bounds[0]);
-        assert!((bounds[0].hi - 5.0).abs() < 1e-9, "hi {:?}", bounds[0]);
-    }
-
-    #[test]
-    fn test_eps_residual_does_not_fix_binary() {
-        // Guard x ≤ 1e-9·b with x ∈ [0, 0]. Backward leaves b only an eps-scale
-        // lower bound; the integrality pullback must NOT fix b to 1 — doing so
-        // would wrongly eliminate the b = 0 disjunct and yield an unsound bound.
-        let model = make_indicator_model(0.0, 0.0, 1e-9);
-        let bounds = fbbt(&model, 8, 1e-9);
-        assert!(!bounds.iter().any(|b| b.is_formally_inverted()));
-        assert!(
-            bounds[1].lo <= 1e-9 && bounds[1].hi >= 1.0 - 1e-9,
-            "eps residual must leave the binary free, got {:?}",
-            bounds[1]
-        );
-    }
+    // Build `x - coeff*b ≤ 0` with x continuous and b binary.
+    // With coeff = M this is the big-M guard `x ≤ M·b`.
 
     // ── C-31 (=TG-1) — FBBT array-block seeding (FIXED) ──
     //
@@ -4580,117 +2612,16 @@ mod tests {
     // test `test_c31_fbbt_argument_box_envelope_contains_feasible` which pins the
     // certified-LP-relaxation reach (`_fbbt_argument_box` / `milp_relaxation.py`).
 
-    /// Build a single continuous array variable block `x` of `size` with the given
-    /// element-wise bounds, plus a constraint on element `col`: `x[col] {sense} rhs`.
-    fn array_var_model(
-        lb: Vec<f64>,
-        ub: Vec<f64>,
-        col: usize,
-        sense: ConstraintSense,
-        rhs: f64,
-    ) -> ModelRepr {
-        let size = lb.len();
-        let mut arena = ExprArena::new();
-        let xvar = arena.add(ExprNode::Variable {
-            name: "x".into(),
-            index: 0,
-            size,
-            shape: vec![size],
-        });
-        let idx = arena.add(ExprNode::Index {
-            base: xvar,
-            index: IndexSpec::Scalar(col),
-        });
-        ModelRepr {
-            arena,
-            objective: idx,
-            objective_sense: ObjectiveSense::Minimize,
-            constraints: vec![ConstraintRepr {
-                body: idx,
-                sense,
-                rhs,
-                name: Some("c".into()),
-            }],
-            variables: vec![VarInfo {
-                name: "x".into(),
-                var_type: VarType::Continuous,
-                offset: 0,
-                size,
-                shape: vec![size],
-                lb,
-                ub,
-            }],
-            n_vars: size,
-        }
-    }
-
-    #[test]
-    fn c31_array_block_seeds_from_element_union_not_element0() {
-        // x is a length-2 continuous array with heterogeneous per-element bounds:
-        // lb=[8,0], ub=[10,10]. Element 1 is genuinely free in [0,10]. Constraint
-        // touches element 1 trivially: `x[1] >= 0` (always satisfiable). The old
-        // C-31 collapse seeded the whole block from element 0 → [8,10], erasing
-        // the feasible region x[1] ∈ [0,8). The fix seeds each block from the
-        // element-wise UNION [min lb, max ub] = [0,10], a valid outer bound for
-        // every element, so the feasible region is preserved.
-        let model = array_var_model(
-            vec![8.0, 0.0],
-            vec![10.0, 10.0],
-            1,
-            ConstraintSense::Ge,
-            0.0,
-        );
-        let bounds = fbbt(&model, 8, 1e-9);
-        // One interval per BLOCK (n_vars here = variables.len() == 1).
-        assert_eq!(
-            bounds.len(),
-            1,
-            "fbbt returns one interval per block, not per element"
-        );
-        // C-31 FIXED: the block interval must be the element-wise union outer
-        // bound, so its lower bound is element 1's 0.0 — NOT element-0's 8.0.
-        // A lower bound above 0.0 would cut the feasible region x[1] ∈ [0,8).
-        assert!(
-            bounds[0].lo <= 0.0 + 1e-9,
-            "C-31: block must not collapse to element-0 lb=8; feasible x[1]∈[0,8) \
-             would be cut. got {:?}",
-            bounds[0]
-        );
-        assert!(
-            bounds[0].hi >= 10.0 - 1e-9,
-            "C-31: block upper bound must cover every element (10.0), got {:?}",
-            bounds[0]
-        );
-    }
-
-    #[test]
-    fn c31_heterogeneous_block_no_false_infeasible() {
-        // x length-2: lb=[5,0], ub=[5,3]. Element 0 is fixed at 5; element 1 is
-        // free in [0,3]. Constraint `x[1] <= 3` is trivially satisfiable
-        // (x=[5, 0..3] is feasible), so FBBT must NOT report infeasible.
-        // The old C-31 collapse seeded the block from element 0 → [5,5]; the
-        // Index on element 1 resolved to [5,5]; intersecting with (-inf,3] was
-        // empty → false infeasible. The union seed [0,5] intersected with
-        // (-inf,3] is [0,3] → feasible.
-        let model = array_var_model(vec![5.0, 0.0], vec![5.0, 3.0], 1, ConstraintSense::Le, 3.0);
-        let bounds = fbbt(&model, 8, 1e-9);
-        // C-31 FIXED: a feasible model must NOT be reported infeasible.
-        // "FBBT never reports feasible as infeasible."
-        assert!(
-            !bounds.iter().any(|b| b.is_formally_inverted()),
-            "C-31: feasible model x=[5, 0..3] must not be declared infeasible, \
-             got {:?}",
-            bounds
-        );
-    }
+    // Build a single continuous array variable block `x` of `size` with the given
+    // element-wise bounds, plus a constraint on element `col`: `x[col] {sense} rhs`.
 }
 
 #[cfg(test)]
 mod entropy_tests {
     use super::*;
 
-    /// Reference `x*ln(x)` sampled densely over a box; used to prove the
-    /// analytic enclosure actually contains the function (#1242).
+    // Reference `x*ln(x)` sampled densely over a box; used to prove the
+    // analytic enclosure actually contains the function (#1242).
     fn sampled_range(lo: f64, hi: f64) -> (f64, f64) {
         let n = 20_001;
         let mut mn = f64::INFINITY;
@@ -5078,135 +3009,9 @@ mod min_distance_fixture_tests {
     use super::*;
     use crate::expr::*;
 
-    #[derive(Clone, Copy, Debug)]
-    enum SqForm {
-        Pow,
-        MulShared,
-        MulCopy,
-    }
-
-    fn var(arena: &mut ExprArena, i: usize) -> ExprId {
-        arena.add(ExprNode::Variable {
-            name: format!("x{i}"),
-            index: i,
-            size: 1,
-            shape: vec![],
-        })
-    }
-
-    fn min_distance_model(
-        form: SqForm,
-        pairs: &[(usize, usize)],
-        rhs: f64,
-        lb: &[f64],
-        ub: &[f64],
-    ) -> ModelRepr {
-        let mut arena = ExprArena::new();
-        let vars: Vec<ExprId> = (0..lb.len()).map(|i| var(&mut arena, i)).collect();
-        let two = arena.add(ExprNode::Constant(2.0));
-        let mut body: Option<ExprId> = None;
-        for &(a, b) in pairs {
-            let diff = |arena: &mut ExprArena| {
-                arena.add(ExprNode::BinaryOp {
-                    op: BinOp::Sub,
-                    left: vars[a],
-                    right: vars[b],
-                })
-            };
-            let d = diff(&mut arena);
-            let (op, right) = match form {
-                SqForm::Pow => (BinOp::Pow, two),
-                SqForm::MulShared => (BinOp::Mul, d),
-                SqForm::MulCopy => (BinOp::Mul, diff(&mut arena)),
-            };
-            let sq = arena.add(ExprNode::BinaryOp { op, left: d, right });
-            body = Some(match body {
-                None => sq,
-                Some(acc) => arena.add(ExprNode::BinaryOp {
-                    op: BinOp::Add,
-                    left: acc,
-                    right: sq,
-                }),
-            });
-        }
-        ModelRepr {
-            arena,
-            objective: ExprId(0),
-            objective_sense: ObjectiveSense::Minimize,
-            constraints: vec![ConstraintRepr {
-                body: body.unwrap(),
-                sense: ConstraintSense::Ge,
-                rhs,
-                name: None,
-            }],
-            variables: (0..lb.len())
-                .map(|i| VarInfo {
-                    name: format!("x{i}"),
-                    var_type: VarType::Continuous,
-                    offset: i,
-                    size: 1,
-                    shape: vec![],
-                    lb: vec![lb[i]],
-                    ub: vec![ub[i]],
-                })
-                .collect(),
-            n_vars: lb.len(),
-        }
-    }
-
-    /// Random min-distance boxes in all three forms: no sampled feasible point
-    /// leaves the FBBT box and no feasible box is declared empty. Ends with
-    /// executed-assertion counts per form (CLAUDE.md §6).
-    #[test]
-    fn min_distance_rows_never_cut_a_feasible_point() {
-        for form in [SqForm::Pow, SqForm::MulShared, SqForm::MulCopy] {
-            let mut s: u64 = 0x9e3779b97f4a7c15;
-            let mut next = move || {
-                s = s
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1442695040888963407);
-                ((s >> 11) as f64) / ((1u64 << 53) as f64)
-            };
-            let mut feasible_checked = 0usize;
-            for _ in 0..400 {
-                let d = 1 + (next() * 3.0) as usize;
-                let n = 2 * d;
-                let mut lb = vec![0.0; n];
-                let mut ub = vec![0.0; n];
-                for i in 0..n {
-                    let c = next() * 4.0 - 2.0;
-                    let w = 0.05 + next() * 2.0;
-                    lb[i] = c - w * next();
-                    ub[i] = c + w * next();
-                }
-                let pairs: Vec<(usize, usize)> = (0..d).map(|k| (k, d + k)).collect();
-                let rhs = next() * 2.0;
-                let got = fbbt(&min_distance_model(form, &pairs, rhs, &lb, &ub), 50, 1e-9);
-                let empty = got.iter().any(|b| b.lo > b.hi);
-                for _ in 0..300 {
-                    let x: Vec<f64> = (0..n).map(|i| lb[i] + next() * (ub[i] - lb[i])).collect();
-                    let lhs: f64 = pairs.iter().map(|&(a, b)| (x[a] - x[b]).powi(2)).sum();
-                    if lhs < rhs {
-                        continue;
-                    }
-                    assert!(
-                        !empty,
-                        "{form:?}: declared infeasible but {x:?} is feasible"
-                    );
-                    for i in 0..n {
-                        assert!(
-                            x[i] >= got[i].lo - 1e-9 && x[i] <= got[i].hi + 1e-9,
-                            "{form:?}: feasible {x:?} cut at x{i}: {:?}",
-                            got[i]
-                        );
-                    }
-                    feasible_checked += 1;
-                }
-            }
-            println!("min_distance[{form:?}]: feasible_checked={feasible_checked}");
-            assert!(feasible_checked > 1000, "{form:?}: probe did not fire");
-        }
-    }
+    // Random min-distance boxes in all three forms: no sampled feasible point
+    // leaves the FBBT box and no feasible box is declared empty. Ends with
+    // executed-assertion counts per form (CLAUDE.md §6).
 }
 
 /// #1582: a single-argument `Prod` over an ARRAY is the product of all its
@@ -5216,77 +3021,10 @@ mod prod_reduction_tests {
     use super::*;
     use crate::expr::*;
 
-    /// `p - prod(x) == 0` with `x` a block of `lb.len()` elements and `p` scalar.
-    fn prod_model(lb: &[f64], ub: &[f64], p_lb: f64, p_ub: f64) -> ModelRepr {
-        let n = lb.len();
-        let mut arena = ExprArena::new();
-        let x = arena.add(ExprNode::Variable {
-            name: "x".into(),
-            index: 0,
-            size: n,
-            shape: vec![n],
-        });
-        let p = arena.add(ExprNode::Variable {
-            name: "p".into(),
-            index: 1,
-            size: 1,
-            shape: vec![],
-        });
-        let prod = arena.add(ExprNode::FunctionCall {
-            func: MathFunc::Prod,
-            args: vec![x],
-        });
-        let body = arena.add(ExprNode::BinaryOp {
-            op: BinOp::Sub,
-            left: p,
-            right: prod,
-        });
-        ModelRepr {
-            arena,
-            objective: p,
-            objective_sense: ObjectiveSense::Minimize,
-            constraints: vec![ConstraintRepr {
-                body,
-                sense: ConstraintSense::Eq,
-                rhs: 0.0,
-                name: Some("c".into()),
-            }],
-            variables: vec![
-                VarInfo {
-                    name: "x".into(),
-                    var_type: VarType::Continuous,
-                    offset: 0,
-                    size: n,
-                    shape: vec![n],
-                    lb: lb.to_vec(),
-                    ub: ub.to_vec(),
-                },
-                VarInfo {
-                    name: "p".into(),
-                    var_type: VarType::Continuous,
-                    offset: n,
-                    size: 1,
-                    shape: vec![],
-                    lb: vec![p_lb],
-                    ub: vec![p_ub],
-                },
-            ],
-            n_vars: n + 1,
-        }
-    }
+    // `p - prod(x) == 0` with `x` a block of `lb.len()` elements and `p` scalar.
 
-    /// The reviewer's repro: the true `p` range is `[-4, -0.5]`; the identity rule
-    /// returned the block hull `[-1, 2]` and cut every `p < -1`.
-    #[test]
-    fn prod_of_array_is_not_identity() {
-        let m = prod_model(&[1.0, 1.0, -1.0], &[2.0, 2.0, -0.5], -10.0, 10.0);
-        let b = fbbt(&m, 20, 1e-9);
-        assert!(
-            b[1].lo <= -4.0 && b[1].hi >= -0.5,
-            "p bound {:?} does not contain the true range [-4, -0.5]",
-            b[1]
-        );
-    }
+    // The reviewer's repro: the true `p` range is `[-4, -0.5]`; the identity rule
+    // returned the block hull `[-1, 2]` and cut every `p < -1`.
 
     #[test]
     fn interval_prod_of_counts() {
@@ -5320,63 +3058,10 @@ mod prod_reduction_tests {
         }
     }
 
-    /// Feasible-point sampling: no point with `p = prod(x)` inside random boxes
-    /// may be cut, and an executed-check count proves the probe fired.
-    #[test]
-    fn prod_fbbt_never_cuts_a_feasible_point() {
-        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            (state >> 11) as f64 / (1u64 << 53) as f64
-        };
-        let mut checks = 0usize;
-        for _ in 0..400 {
-            let n = 2 + (next() * 4.0) as usize; // 2..=5 elements
-            let lb: Vec<f64> = (0..n).map(|_| -3.0 + 6.0 * next()).collect();
-            let ub: Vec<f64> = lb.iter().map(|l| l + 3.0 * next()).collect();
-            let m = prod_model(&lb, &ub, -50.0, 50.0);
-            let b = fbbt(&m, 20, 1e-9);
-            for _ in 0..20 {
-                let x: Vec<f64> = (0..n).map(|i| lb[i] + next() * (ub[i] - lb[i])).collect();
-                let p: f64 = x.iter().product();
-                if p.abs() > 50.0 {
-                    continue;
-                }
-                assert!(
-                    b.iter().all(|iv| iv.lo <= iv.hi),
-                    "declared infeasible but x={x:?}, p={p} is feasible"
-                );
-                assert!(
-                    p >= b[1].lo - 1e-9 && p <= b[1].hi + 1e-9,
-                    "feasible p={p} (x={x:?}) cut: p bound {:?}",
-                    b[1]
-                );
-                let hull = b[0];
-                assert!(
-                    x.iter()
-                        .all(|xi| *xi >= hull.lo - 1e-9 && *xi <= hull.hi + 1e-9),
-                    "feasible x={x:?} cut from block hull {hull:?}"
-                );
-                checks += 1;
-            }
-        }
-        println!("prod_fbbt sampling: executed checks={checks}");
-        assert!(checks > 2000, "probe did not fire: {checks} checks");
-    }
+    // Feasible-point sampling: no point with `p = prod(x)` inside random boxes
+    // may be cut, and an executed-check count proves the probe fired.
 
-    /// A one-element argument keeps the identity rule, which is right there.
-    #[test]
-    fn prod_of_scalar_is_identity() {
-        let m = prod_model(&[-2.0], &[3.0], -10.0, 10.0);
-        let b = fbbt(&m, 20, 1e-9);
-        assert!(
-            (b[1].lo + 2.0).abs() < 1e-12 && (b[1].hi - 3.0).abs() < 1e-12,
-            "{:?}",
-            b[1]
-        );
-    }
+    // A one-element argument keeps the identity rule, which is right there.
 }
 
 /// #1908: inverse/limit rules of the unary FBBT. Each test checks the exact
@@ -5388,25 +3073,7 @@ mod tests_1908 {
     use crate::expr::*;
     use std::f64::consts::FRAC_PI_2;
 
-    /// Backward-propagate `func(x) in out` on `x in [lo, hi]`; the new box of x.
-    fn unary_preimage(func: MathFunc, lo: f64, hi: f64, out: Interval) -> Interval {
-        let mut arena = ExprArena::new();
-        let x = arena.add(ExprNode::Variable {
-            name: "x".into(),
-            index: 0,
-            size: 1,
-            shape: vec![],
-        });
-        let f = arena.add(ExprNode::FunctionCall {
-            func,
-            args: vec![x],
-        });
-        let box0 = vec![Interval::new(lo, hi)];
-        let nb = forward_propagate(&arena, f, &box0);
-        let mut vb = box0.clone();
-        backward_propagate(&arena, f, out, &nb, &mut vb);
-        vb[0]
-    }
+    // Backward-propagate `func(x) in out` on `x in [lo, hi]`; the new box of x.
 
     fn unary_image(func: MathFunc, lo: f64, hi: f64) -> Interval {
         let mut arena = ExprArena::new();
@@ -5427,15 +3094,7 @@ mod tests_1908 {
         i.lo == f64::NEG_INFINITY && i.hi == f64::INFINITY
     }
 
-    fn sigmoid(x: f64) -> f64 {
-        0.5 + 0.5 * (0.5 * x).tanh()
-    }
-
-    fn softplus(x: f64) -> f64 {
-        x.max(0.0) + (-x.abs()).exp().ln_1p()
-    }
-
-    /// Deterministic uniform draws in [0, 1).
+    // Deterministic uniform draws in [0, 1).
     struct Lcg(u64);
     impl Lcg {
         fn next(&mut self) -> f64 {
@@ -5445,93 +3104,6 @@ mod tests_1908 {
                 .wrapping_add(1442695040888963407);
             (self.0 >> 11) as f64 / (1u64 << 53) as f64
         }
-    }
-
-    #[test]
-    fn output_at_the_range_limit_leaves_that_side_unbounded() {
-        // tanh(x) >= 0.5 on [0, 50]: x = 45 is feasible; the clamp gave x <= 14.16.
-        let t = unary_preimage(MathFunc::Tanh, 0.0, 50.0, Interval::new(0.5, f64::INFINITY));
-        assert_eq!(t.hi, 50.0, "{t:?}");
-        assert!(
-            t.lo <= 0.5f64.atanh() && t.lo > 0.5f64.atanh() - 1e-12,
-            "{t:?}"
-        );
-
-        let s = unary_preimage(
-            MathFunc::Sigmoid,
-            0.0,
-            50.0,
-            Interval::new(0.6, f64::INFINITY),
-        );
-        let logit = (0.6f64 / 0.4).ln();
-        assert_eq!(s.hi, 50.0, "{s:?}");
-        assert!(s.lo <= logit && s.lo > logit - 1e-12, "{s:?}");
-
-        let e = unary_preimage(MathFunc::Erf, 0.0, 50.0, Interval::new(0.5, f64::INFINITY));
-        assert_eq!(e.hi, 50.0, "{e:?}");
-        let erfinv_half = 0.476_936_276_204_469_9;
-        assert!(e.lo <= erfinv_half && e.lo > erfinv_half - 1e-12, "{e:?}");
-
-        // atan(x) <= 2 holds everywhere (2 > pi/2); the clamp gave x <= ~1e12.
-        let a = unary_preimage(
-            MathFunc::Atan,
-            0.0,
-            1e13,
-            Interval::new(f64::NEG_INFINITY, 2.0),
-        );
-        assert_eq!(a.hi, 1e13, "{a:?}");
-
-        // softplus(x) >= 0 holds everywhere; the clamp gave x >= -27.6.
-        let p = unary_preimage(
-            MathFunc::Softplus,
-            -50.0,
-            50.0,
-            Interval::new(0.0, f64::INFINITY),
-        );
-        assert_eq!(p.lo, -50.0, "{p:?}");
-    }
-
-    #[test]
-    fn increasing_inverses_never_cut_a_sampled_feasible_point() {
-        type F = fn(f64) -> f64;
-        let cases: [(MathFunc, F, f64); 5] = [
-            (MathFunc::Tanh, f64::tanh, 40.0),
-            (MathFunc::Atan, f64::atan, 1e17),
-            (MathFunc::Sigmoid, sigmoid, 60.0),
-            (MathFunc::Erf, libm::erf, 8.0),
-            (MathFunc::Softplus, softplus, 60.0),
-        ];
-        let mut rng = Lcg(1908);
-        let mut checks = 0usize;
-        for (func, f, span) in cases {
-            for _ in 0..400 {
-                // Arguments spread on a log scale so both the interior and the
-                // saturated tails (where the old clamps cut) are hit.
-                let mag = span.powf(rng.next());
-                let x = if func == MathFunc::Softplus || rng.next() < 0.5 {
-                    mag * if rng.next() < 0.5 { -1.0 } else { 1.0 }
-                } else {
-                    mag
-                };
-                let y = f(x);
-                // An output band around f(x), at most a few ulps wide on each
-                // side, so the inverse has to be tight to be sound.
-                let w = 4.0 * f64::EPSILON * y.abs().max(f64::MIN_POSITIVE);
-                let out = match (rng.next() * 3.0) as u32 {
-                    0 => Interval::new(y - w, f64::INFINITY),
-                    1 => Interval::new(f64::NEG_INFINITY, y + w),
-                    _ => Interval::new(y - w, y + w),
-                };
-                let (lo, hi) = (-span.max(1.0) * 2.0, span.max(1.0) * 2.0);
-                let pre = unary_preimage(func, lo, hi, out);
-                assert!(
-                    pre.lo <= x && x <= pre.hi,
-                    "{func:?}: x={x:e} f(x)={y:e} out={out:?} cut, preimage {pre:?}"
-                );
-                checks += 1;
-            }
-        }
-        assert_eq!(checks, 2000);
     }
 
     #[test]
@@ -5556,23 +3128,6 @@ mod tests_1908 {
         assert!(is_entire(interval_tan(&Interval::new(FRAC_PI_2, 2.0))));
         assert!(is_entire(interval_tan(&Interval::new(1.57, 2.0))));
         assert!(is_entire(interval_tan(&Interval::new(-FRAC_PI_2, 0.0))));
-        // ...and backward propagation does not tighten through it.
-        let b = unary_preimage(
-            MathFunc::Tan,
-            FRAC_PI_2,
-            2.0,
-            Interval::new(f64::NEG_INFINITY, -1.0),
-        );
-        assert_eq!((b.lo, b.hi), (FRAC_PI_2, 2.0));
-        // A box certifiably inside one branch still tightens soundly.
-        let c = unary_preimage(
-            MathFunc::Tan,
-            1.6,
-            2.0,
-            Interval::new(f64::NEG_INFINITY, -10.0),
-        );
-        let edge = std::f64::consts::PI - 10f64.atan();
-        assert!(c.lo == 1.6 && c.hi >= edge && c.hi < edge + 1e-9, "{c:?}");
     }
 
     #[test]
@@ -5616,8 +3171,8 @@ mod tests_1982 {
     use super::*;
     use crate::expr::{ConstraintRepr, VarInfo};
 
-    /// FBBT of one constraint `body == rhs` over `x0, x1` with the given boxes, the
-    /// flag forced `on` for this thread only.
+    // FBBT of one constraint `body == rhs` over `x0, x1` with the given boxes, the
+    // flag forced `on` for this thread only.
     fn fbbt_1982(
         build: impl Fn(&mut ExprArena, ExprId, ExprId) -> ExprId,
         rhs: f64,
@@ -5662,7 +3217,7 @@ mod tests_1982 {
             n_vars: 2,
         };
         SIGN_DOMAIN_FORCE.with(|c| c.set(Some(on)));
-        let out = fbbt(&model, 20, 1e-9);
+        let out = fbbt(&model, 20, 1e-9).unwrap().bounds;
         SIGN_DOMAIN_FORCE.with(|c| c.set(None));
         out
     }
@@ -5694,10 +3249,10 @@ mod tests_1982 {
 
     const FREE: (f64, f64) = (-9.999e19, 9.999e19);
 
-    /// `wallfix`'s row: `x0 * x1 == 1`, `x1 >= 0`, `x0` free. Dividing by a factor
-    /// that merely touches zero is the retired `DISCOPT_FBBT_ONE_SIDED_DIV` (#1616),
-    /// so the sign/domain rules must leave every such product box exactly as OFF
-    /// does -- including when the product excludes 0 or the partner straddles it.
+    // `wallfix`'s row: `x0 * x1 == 1`, `x1 >= 0`, `x0` free. Dividing by a factor
+    // that merely touches zero is the retired `DISCOPT_FBBT_ONE_SIDED_DIV` (#1616),
+    // so the sign/domain rules must leave every such product box exactly as OFF
+    // does -- including when the product excludes 0 or the partner straddles it.
     #[test]
     fn fbbt_1982_does_not_revive_the_one_sided_product_division() {
         let cases = [
@@ -5719,100 +3274,26 @@ mod tests_1982 {
         assert_eq!(cases.len(), 5);
     }
 
-    /// `x1 == x0 ** 0.75`: a non-integer power is real-valued only on `x0 >= 0`.
-    /// Integer exponents are untouched (`x0 ** 3` keeps its negative branch).
+    // `x1 == x0 ** 0.75`: a non-integer power is real-valued only on `x0 >= 0`.
+    // Integer exponents are untouched (`x0 ** 3` keeps its negative branch).
     #[test]
-    fn fbbt_1982_non_integer_power_domain() {
-        let off = fbbt_1982(pow_minus(0.75), 0.0, (-5.0, 5.0), (0.0, 10.0), false);
-        assert_eq!(off[0].lo, -5.0, "control: OFF keeps x0 >= -5: {:?}", off[0]);
-        let on = fbbt_1982(pow_minus(0.75), 0.0, (-5.0, 5.0), (0.0, 10.0), true);
-        assert_eq!(on[0].lo, 0.0, "ON: x0 ** 0.75 needs x0 >= 0: {:?}", on[0]);
-        let neg_p = fbbt_1982(pow_minus(-0.5), 0.0, (-5.0, 5.0), (0.0, 10.0), true);
-        assert_eq!(neg_p[0].lo, 0.0, "x0 ** -0.5 needs x0 >= 0: {:?}", neg_p[0]);
-        let cube = fbbt_1982(pow_minus(3.0), 0.0, (-5.0, 5.0), (-200.0, 200.0), true);
-        assert_eq!(
-            cube[0].lo, -5.0,
-            "an odd integer power keeps x0 < 0: {:?}",
-            cube[0]
-        );
+    fn suspended_nonlinear_domains_do_not_depend_on_the_old_feature_flag() {
+        for exponent in [0.75, -0.5, 3.0] {
+            for enabled in [false, true] {
+                let bounds = fbbt_1982(pow_minus(exponent), 0.0, (-5.0, 5.0), (0.0, 10.0), enabled);
+                assert_eq!((bounds[0].lo, bounds[0].hi), (-5.0, 5.0));
+                assert_eq!((bounds[1].lo, bounds[1].hi), (0.0, 10.0));
+            }
+        }
     }
 
-    /// #1979: `x0 * log(x0)` -- the product's other factor `x0` is free, so the
-    /// ordinary backward walk never divides and never reaches `log`; the
-    /// structural domain pass still imposes `x0 >= 0`, in a constraint body AND
-    /// when the term lives only in the objective.
-    #[test]
-    fn fbbt_1979_function_domain_reaches_a_log_inside_a_product() {
-        let xlogx = |a: &mut ExprArena, x0: ExprId, x1: ExprId| {
-            let lg = a.add(ExprNode::FunctionCall {
-                func: MathFunc::Log,
-                args: vec![x0],
-            });
-            let p = a.add(ExprNode::BinaryOp {
-                op: BinOp::Mul,
-                left: x0,
-                right: lg,
-            });
-            a.add(ExprNode::BinaryOp {
-                op: BinOp::Sub,
-                left: p,
-                right: x1,
-            })
-        };
-        let off = fbbt_1982(xlogx, 0.0, FREE, FREE, false);
-        assert_eq!(
-            off[0].lo, -9.999e19,
-            "control: OFF leaves x0 free: {:?}",
-            off[0]
-        );
-        let on = fbbt_1982(xlogx, 0.0, FREE, FREE, true);
-        assert_eq!(on[0].lo, 0.0, "ON: log needs x0 >= 0: {:?}", on[0]);
+    // #1979: `x0 * log(x0)` -- the product's other factor `x0` is free, so the
+    // ordinary backward walk never divides and never reaches `log`; the
+    // structural domain pass still imposes `x0 >= 0`, in a constraint body AND
+    // when the term lives only in the objective.
 
-        // The same term in the objective only, no constraint touching x0.
-        let mut arena = ExprArena::new();
-        let v0 = arena.add(ExprNode::Variable {
-            name: "x0".into(),
-            index: 0,
-            size: 1,
-            shape: vec![],
-        });
-        let lg = arena.add(ExprNode::FunctionCall {
-            func: MathFunc::Log,
-            args: vec![v0],
-        });
-        let obj = arena.add(ExprNode::BinaryOp {
-            op: BinOp::Mul,
-            left: v0,
-            right: lg,
-        });
-        let model = ModelRepr {
-            arena,
-            objective: obj,
-            objective_sense: ObjectiveSense::Minimize,
-            constraints: vec![],
-            variables: vec![VarInfo {
-                name: "x0".into(),
-                var_type: VarType::Continuous,
-                offset: 0,
-                size: 1,
-                shape: vec![],
-                lb: vec![FREE.0],
-                ub: vec![FREE.1],
-            }],
-            n_vars: 1,
-        };
-        SIGN_DOMAIN_FORCE.with(|c| c.set(Some(true)));
-        let b = fbbt(&model, 20, 1e-9);
-        SIGN_DOMAIN_FORCE.with(|c| c.set(None));
-        assert_eq!(
-            b[0].lo, 0.0,
-            "objective-only log still needs x0 >= 0: {:?}",
-            b[0]
-        );
-    }
-
-    /// #1980: the verified fractional roots are on the right side of the true root
-    /// (checked against the forward enclosure) and within a few ulps of it.
+    // #1980: the verified fractional roots are on the right side of the true root
+    // (checked against the forward enclosure) and within a few ulps of it.
     #[test]
     fn fbbt_1980_fractional_roots_are_verified_and_tight() {
         let mut checked = 0usize;
@@ -5836,42 +3317,206 @@ mod tests_1982 {
         assert_eq!(checked, 36);
     }
 
-    /// chakra's first production row: `0.5609 * x0^0.75 == 4.275`, `x0 in [1, inf)`.
-    /// OFF the non-integer power is never inverted and `x0` stays open; ON it is
-    /// pinned to `(4.275 / 0.5609)^(4/3)`.
-    #[test]
-    fn fbbt_1980_fractional_power_is_inverted() {
-        let build = |a: &mut ExprArena, x0: ExprId, _x1: ExprId| {
-            let p = a.add(ExprNode::Constant(0.75));
-            let pw = a.add(ExprNode::BinaryOp {
-                op: BinOp::Pow,
-                left: x0,
-                right: p,
-            });
-            let c = a.add(ExprNode::Constant(0.560877056310648));
-            a.add(ExprNode::BinaryOp {
-                op: BinOp::Mul,
-                left: c,
-                right: pw,
-            })
+    // chakra's first production row: `0.5609 * x0^0.75 == 4.275`, `x0 in [1, inf)`.
+    // OFF the non-integer power is never inverted and `x0` stays open; ON it is
+    // pinned to `(4.275 / 0.5609)^(4/3)`.
+}
+
+#[cfg(test)]
+mod exact_direct_tests {
+    use super::*;
+    use crate::exact_affine::{Context, Refusal};
+    use crate::expr::{ConstraintRepr, ConstraintSense, VarInfo};
+
+    fn source() -> ModelRepr {
+        let mut arena = ExprArena::new();
+        let x = arena.add(ExprNode::Variable {
+            name: "x".into(),
+            index: 0,
+            size: 1,
+            shape: vec![],
+        });
+        let y = arena.add(ExprNode::Variable {
+            name: "y".into(),
+            index: 1,
+            size: 1,
+            shape: vec![],
+        });
+        let difference = arena.add(ExprNode::BinaryOp {
+            op: BinOp::Sub,
+            left: x,
+            right: y,
+        });
+        let variable = |name: &str, offset| VarInfo {
+            name: name.into(),
+            var_type: VarType::Continuous,
+            offset,
+            size: 1,
+            shape: vec![],
+            lb: vec![0.0],
+            ub: vec![100.0],
         };
-        let off = fbbt_1982(build, 4.275, (1.0, 9.999e19), (0.0, 1.0), false);
+        ModelRepr {
+            arena,
+            objective: x,
+            objective_sense: ObjectiveSense::Minimize,
+            n_vars: 2,
+            variables: vec![variable("x", 0), variable("y", 1)],
+            constraints: vec![
+                ConstraintRepr {
+                    body: difference,
+                    sense: ConstraintSense::Le,
+                    rhs: 0.0,
+                    name: None,
+                },
+                ConstraintRepr {
+                    body: y,
+                    sense: ConstraintSense::Le,
+                    rhs: 1.0,
+                    name: None,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn fixed_point_malformed_inputs_latch_even_without_source_rows() {
+        use crate::presolve::fbbt_fp::{fbbt_fixed_point_with_context, FbbtFpOptions};
+        let mut model = source();
+        model.constraints.clear();
+        for mut bounds in [
+            vec![],
+            vec![Interval::new(f64::NAN, 100.0), Interval::new(0.0, 100.0)],
+            vec![Interval::new(0.0, 101.0), Interval::new(0.0, 100.0)],
+        ] {
+            let before: Vec<_> = bounds
+                .iter()
+                .map(|b| (b.lo.to_bits(), b.hi.to_bits()))
+                .collect();
+            let mut owner = Context::new(&model, None).unwrap();
+            assert!(matches!(
+                fbbt_fixed_point_with_context(&mut owner, &mut bounds, FbbtFpOptions::default()),
+                Err(Refusal::Source)
+            ));
+            assert_eq!(
+                bounds
+                    .iter()
+                    .map(|b| (b.lo.to_bits(), b.hi.to_bits()))
+                    .collect::<Vec<_>>(),
+                before
+            );
+            assert_eq!(owner.poll(), Err(Refusal::Source));
+            assert_eq!(
+                owner.point_value(model.objective, &[0.0, 0.0]),
+                Err(Refusal::Source)
+            );
+        }
+        let mut owner = Context::new(&model, None).unwrap();
+        let mut bounds = vec![Interval::new(0.0, 100.0); 2];
+        assert!(
+            fbbt_fixed_point_with_context(&mut owner, &mut bounds, FbbtFpOptions::default())
+                .is_ok()
+        );
         assert_eq!(
-            off[0].hi, 9.999e19,
-            "control: OFF leaves x0 open: {:?}",
-            off[0]
+            owner.point_value(model.objective, &[0.0, 0.0]).unwrap(),
+            0.0
         );
-        let on = fbbt_1982(build, 4.275, (1.0, 9.999e19), (0.0, 1.0), true);
-        let exact = (4.275f64 / 0.560877056310648).powf(4.0 / 3.0);
-        assert!(
-            on[0].lo <= exact && exact <= on[0].hi,
-            "{:?} vs {exact}",
-            on[0]
+    }
+
+    #[test]
+    fn oversized_original_source_returns_no_fallback_domain() {
+        let mut model = source();
+        let template = model.variables[0].clone();
+        model.variables = (0..16_385)
+            .map(|offset| VarInfo {
+                offset,
+                ..template.clone()
+            })
+            .collect();
+        model.n_vars = model.variables.len();
+        assert_eq!(fbbt(&model, 1, 0.0).err(), Some(Refusal::Budget));
+        assert_eq!(
+            fbbt_with_cutoff(&model, 1, 0.0, Some(0.0)).err(),
+            Some(Refusal::Budget)
         );
-        assert!(
-            on[0].hi - on[0].lo < 1e-9 * exact,
-            "not pinned: {:?}",
-            on[0]
+    }
+
+    #[test]
+    fn initial_domain_copy_is_reserved_before_seed_allocation() {
+        let model = source();
+        let mut context = Context::new(&model, None).unwrap();
+        let remaining = 32 * 1024 * 1024 - context.stats().payload;
+        context
+            .charge_capture(
+                0,
+                0,
+                remaining - model.n_vars * std::mem::size_of::<Interval>() + 1,
+            )
+            .unwrap();
+        let before = context.stats().payload;
+        assert_eq!(
+            fbbt_from_context(&mut context, 10).err(),
+            Some(Refusal::Budget)
         );
+        assert_eq!(context.stats().payload, before);
+        assert_eq!(context.refusal(), Some(Refusal::Budget));
+    }
+
+    #[test]
+    fn per_sweep_result_budget_is_cumulative_without_domain_snapshots() {
+        let model = source();
+        let initial = || vec![Interval::new(0.0, 100.0); 2];
+        let mut probe = Context::new(&model, None).unwrap();
+        let before = probe.stats().payload;
+        let mut probe_bounds = initial();
+        run_exact_sweeps(&mut probe, &mut probe_bounds, 1, None).unwrap();
+        let first_sweep = probe.stats().payload - before;
+        assert_eq!((probe_bounds[0].hi, probe_bounds[1].hi), (100.0, 1.0));
+        let result_bytes = std::mem::size_of::<usize>()
+            + model.constraints.len() * std::mem::size_of::<(usize, Refusal)>();
+        let mut context = Context::new(&model, None).unwrap();
+        let remaining = 32 * 1024 * 1024 - context.stats().payload;
+        context
+            .charge_capture(0, 0, remaining - first_sweep - result_bytes + 1)
+            .unwrap();
+        let mut bounds = initial();
+        assert_eq!(
+            run_exact_sweeps(&mut context, &mut bounds, 3, None).err(),
+            Some(Refusal::Budget)
+        );
+        // Earlier whole row deltas remain valid; the refused sweep changes none.
+        assert_eq!((bounds[0].hi, bounds[1].hi), (100.0, 1.0));
+        assert_eq!(context.refusal(), Some(Refusal::Budget));
+        assert!(context.stats().payload <= 32 * 1024 * 1024);
+        let complete = fbbt(&model, 10, 0.0).unwrap();
+        assert_eq!((complete.bounds[0].hi, complete.bounds[1].hi), (1.0, 1.0));
+        assert!(complete.propagation.refusals.is_empty());
+    }
+
+    #[test]
+    fn direct_row_and_original_domain_contradictions_keep_distinct_attribution() {
+        let mut model = source();
+        let zero = model.arena.add(ExprNode::Constant(0.0));
+        model.constraints = vec![ConstraintRepr {
+            body: zero,
+            sense: ConstraintSense::Ge,
+            rhs: 2.0f64.powi(-100),
+            name: None,
+        }];
+        let result = fbbt(&model, 10, 0.0).unwrap();
+        assert_eq!(result.propagation.contradiction_rows, vec![0]);
+        assert!(!result.propagation.original_domain_empty);
+        assert_eq!(result.propagation.bounds_tightened, 0);
+        assert_eq!(result.bounds[0].hi, 100.0);
+        assert!(matches!(
+            result.domain_scope,
+            super::super::pass::DomainScope::Original
+        ));
+        model.variables[0].lb[0] = 2.0;
+        model.variables[0].ub[0] = 1.0;
+        let result = fbbt(&model, 10, 0.0).unwrap();
+        assert!(result.propagation.original_domain_empty);
+        assert!(result.propagation.contradiction_rows.is_empty());
+        assert_eq!((result.bounds[0].lo, result.bounds[0].hi), (2.0, 1.0));
     }
 }

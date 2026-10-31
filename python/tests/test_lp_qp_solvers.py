@@ -515,49 +515,6 @@ class TestMILPDispatch:
 # ---------------------------------------------------------------
 
 
-class TestUnifiedDiffSolve:
-    """Test the unified differentiable_solve API."""
-
-    def test_lp_diff_solve(self):
-        """differentiable_solve on LP returns correct result."""
-        from discopt._relax.differentiable_solve import differentiable_solve
-
-        m = dm.Model("lp")
-        x = m.continuous("x", lb=0, ub=10)
-        y = m.continuous("y", lb=0, ub=10)
-        m.minimize(x + 2 * y)
-        m.subject_to(x + y <= 5)
-
-        result = differentiable_solve(m)
-        assert result.status == "optimal"
-        assert result.objective is not None
-
-    def test_qp_diff_solve(self):
-        """differentiable_solve on QP returns correct result."""
-        from discopt._relax.differentiable_solve import differentiable_solve
-
-        m = dm.Model("qp")
-        x = m.continuous("x", lb=-5, ub=5)
-        y = m.continuous("y", lb=-5, ub=5)
-        m.minimize(x**2 + y**2)
-
-        result = differentiable_solve(m)
-        assert result.status == "optimal"
-        assert abs(result.objective) < 0.01
-
-    def test_problem_class_reported(self):
-        """differentiable_solve should report the detected problem class."""
-        from discopt._relax.differentiable_solve import differentiable_solve
-        from discopt._relax.problem_classifier import ProblemClass
-
-        m = dm.Model("lp")
-        x = m.continuous("x", lb=0, ub=10)
-        m.minimize(x)
-
-        result = differentiable_solve(m)
-        assert result.problem_class == ProblemClass.LP
-
-
 # ---------------------------------------------------------------
 # 9. LP/QP Batch Solve Tests
 # ---------------------------------------------------------------

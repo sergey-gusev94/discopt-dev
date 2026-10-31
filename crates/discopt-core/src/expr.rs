@@ -410,36 +410,6 @@ pub struct ExprArena {
     /// Keyed lookup only (never iterated on an ordering-sensitive path), so
     /// node-id assignment stays deterministic and byte-reproducible.
     intern: Option<std::collections::HashMap<StructuralKey, ExprId>>,
-    /// Memo of [`ExprArena::var_offset_map`] (#1712).
-    var_offsets: VarOffsetCache,
-}
-
-/// [`ExprArena::var_offset_map`], memoized against the arena length (#1712).
-///
-/// The map is a pure function of the arena's `Variable` nodes, and the arena is
-/// append-only (`add` is its only mutator; no node is ever rewritten in place),
-/// so an unchanged `len()` means an unchanged map. Without it every
-/// `quadratic_form` call rescanned the WHOLE arena: extracting a 600-row LP whose
-/// arena holds ~800k nodes cost 2.6 s in that scan alone, O(rows x arena).
-///
-/// A clone starts empty rather than sharing: correctness never depends on the
-/// memo, which is rebuilt on first use.
-#[derive(Default)]
-struct VarOffsetCache(std::sync::Mutex<Option<(usize, VarOffsets)>>);
-
-/// Variable index -> flat column offset, as [`ExprArena::var_offset_map`] returns it.
-type VarOffsets = std::sync::Arc<std::collections::HashMap<usize, usize>>;
-
-impl Clone for VarOffsetCache {
-    fn clone(&self) -> Self {
-        Self::default()
-    }
-}
-
-impl std::fmt::Debug for VarOffsetCache {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("VarOffsetCache")
-    }
 }
 
 impl Default for ExprArena {
@@ -454,7 +424,6 @@ impl ExprArena {
         Self {
             nodes: Vec::new(),
             intern: None,
-            var_offsets: VarOffsetCache::default(),
         }
     }
 
@@ -463,7 +432,6 @@ impl ExprArena {
         Self {
             nodes: Vec::with_capacity(cap),
             intern: None,
-            var_offsets: VarOffsetCache::default(),
         }
     }
 
@@ -1087,384 +1055,13 @@ impl ExprArena {
     // (crates/discopt-python/src/expr_bindings.rs) already accepts in the
     // other direction; this is that function's missing inverse.
 
-    /// Build the flat-offset map for every variable in the arena, in one pass.
-    ///
-    /// Reproduces [`Self::var_offset`] exactly (distinct `index`, sorted,
-    /// prefix-summed `size`), but computes it once instead of re-scanning
-    /// every node per variable occurrence -- which would itself be quadratic
-    /// on a model with many variables.
-    fn var_offset_map(&self) -> VarOffsets {
-        let mut slot = self
-            .var_offsets
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some((len, map)) = slot.as_ref() {
-            if *len == self.nodes.len() {
-                return std::sync::Arc::clone(map);
-            }
-        }
-        let map = std::sync::Arc::new(self.compute_var_offset_map());
-        *slot = Some((self.nodes.len(), std::sync::Arc::clone(&map)));
-        map
-    }
-
-    /// The uncached scan behind [`ExprArena::var_offset_map`].
-    fn compute_var_offset_map(&self) -> std::collections::HashMap<usize, usize> {
-        let mut vars: Vec<(usize, usize)> = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for node in &self.nodes {
-            if let ExprNode::Variable { index, size, .. } = node {
-                if seen.insert(*index) {
-                    vars.push((*index, *size));
-                }
-            }
-        }
-        vars.sort_by_key(|(idx, _)| *idx);
-        let mut map = std::collections::HashMap::with_capacity(vars.len());
-        let mut off = 0usize;
-        for (idx, sz) in vars {
-            map.insert(idx, off);
-            off += sz;
-        }
-        map
-    }
-
-    /// The direct children of a node, in no particular order.
-    fn quad_children(&self, id: ExprId) -> Vec<ExprId> {
-        match self.get(id) {
-            ExprNode::BinaryOp { left, right, .. } | ExprNode::MatMul { left, right } => {
-                vec![*left, *right]
-            }
-            ExprNode::UnaryOp { operand, .. } | ExprNode::Sum { operand, .. } => vec![*operand],
-            ExprNode::FunctionCall { args, .. } => args.clone(),
-            ExprNode::SumOver { terms } => terms.clone(),
-            // `Index` deliberately does NOT descend: the base is consumed
-            // structurally below (only a Variable / ConstantArray / Parameter
-            // base is representable), never as a polynomial value.
-            _ => Vec::new(),
-        }
-    }
-
-    /// Extract the objective/constraint body `id` as an exact sparse quadratic
-    /// form over the arena's flat variable space.
-    ///
-    /// Returns `None` -- decline, never an approximation -- when the
-    /// expression is not a quadratic form, when it uses a construct this walk
-    /// does not represent, or when the accumulated coefficient count would
-    /// exceed `max_terms` *live* coefficients (a dense `Q` on a large model
-    /// is exactly the
-    /// materialization this is meant to avoid; the caller keeps its fallback).
-    ///
-    /// The semantics mirror [`Self::evaluate`] / [`Self::collect_array_values`]
-    /// node for node, including the `Sum { axis: Some(_) }` refusal (#1160) and
-    /// the `abs`-of-a-variable refusal (#739). A caller that wants belt and
-    /// braces can evaluate the returned form against `evaluate` at a random
-    /// point; they agree to machine precision by construction.
+    /// Suspended numerical collector. This arena-only interface cannot bind
+    /// exact source/column ownership. Use the operation Context's affine views;
+    /// a decline never authorizes an approximate certificate fallback.
     pub fn quadratic_form(&self, id: ExprId, max_terms: usize) -> Option<QuadForm> {
-        let offsets = self.var_offset_map();
-        let mut memo: std::collections::HashMap<ExprId, Option<std::rc::Rc<Vec<QuadForm>>>> =
-            std::collections::HashMap::new();
-        // Static shape of every node combined so far (#1845). The flat value
-        // vectors carry no shape, and combining them by flat length alone was
-        // wrong whenever two operands' shapes differed: a 2-D `A @ X`
-        // contracted both flat vectors into one scalar, and `(2,1) * (1,2)`
-        // zipped two length-2 vectors instead of broadcasting to `(2, 2)`.
-        let mut shapes = ShapeMemo::default();
-
-        // In-degree over the reachable sub-DAG, counting multiplicity (`x * x`
-        // consumes `x` twice). A memo entry is dropped the moment its last
-        // parent has consumed it, which is what keeps peak memory proportional
-        // to the *live* frontier rather than to the whole DAG: a left-nested
-        // `+` chain accumulating a dense form would otherwise memoize every
-        // prefix, at O(terms^2).
-        let mut indeg: std::collections::HashMap<ExprId, usize> = std::collections::HashMap::new();
-        let mut seen = std::collections::HashSet::new();
-        seen.insert(id);
-        let mut walk = vec![id];
-        while let Some(cur) = walk.pop() {
-            for c in self.quad_children(cur) {
-                *indeg.entry(c).or_insert(0) += 1;
-                if seen.insert(c) {
-                    walk.push(c);
-                }
-            }
-        }
-
-        let mut live = 0usize;
-
-        // Iterative post-order: push (node, children_done). A `.nl` objective
-        // is a deeply left-nested chain, so this must not recurse.
-        let mut stack: Vec<(ExprId, bool)> = vec![(id, false)];
-        while let Some((cur, done)) = stack.pop() {
-            if memo.contains_key(&cur) {
-                continue;
-            }
-            if !done {
-                stack.push((cur, true));
-                // Push children in REVERSE so they pop left-to-right. A `.nl`
-                // objective is a left-nested `+` chain, and popping the right
-                // operand first would compute and hold every term on the way
-                // down -- peak live memory O(chain length) instead of O(1).
-                for c in self.quad_children(cur).into_iter().rev() {
-                    if !memo.contains_key(&c) {
-                        stack.push((c, false));
-                    }
-                }
-            } else {
-                shapes.record(self, cur);
-                let v = self.quad_combine(cur, &offsets, &memo, &shapes);
-                if let Some(rc) = v.as_ref() {
-                    live += rc.iter().map(|q| q.n_terms()).sum::<usize>();
-                    // Declining here keeps a would-be dense `Q` from ever being
-                    // materialized; the caller keeps its fallback.
-                    if live > max_terms {
-                        return None;
-                    }
-                }
-                memo.insert(cur, v);
-
-                // Release every child whose last parent was this node. The
-                // entry is tombstoned rather than removed so the
-                // `contains_key` guards above stay valid; a stale read would
-                // see `None` and decline, never a wrong answer.
-                for c in self.quad_children(cur) {
-                    if c == id {
-                        continue;
-                    }
-                    if let Some(rem) = indeg.get_mut(&c) {
-                        *rem -= 1;
-                        if *rem == 0 {
-                            if let Some(Some(rc)) = memo.get(&c) {
-                                live -= rc.iter().map(|q| q.n_terms()).sum::<usize>();
-                            }
-                            memo.insert(c, None);
-                        }
-                    }
-                }
-            }
-        }
-
-        let vals = memo.get(&id)?.clone()?;
-        if vals.len() != 1 {
-            // An array-valued objective is not a scalar quadratic form.
-            return None;
-        }
-        let mut out = vals[0].clone();
-        // Drop exact zeros once, at the end. Pruning inside the accumulation
-        // loop would re-scan the whole accumulator per term and reintroduce
-        // the quadratic behaviour this function exists to remove.
-        out.linear.retain(|_, v| *v != 0.0);
-        out.quadratic.retain(|_, v| *v != 0.0);
-
-        // Refuse a non-finite coefficient rather than emit one. `scaled(0.0)`
-        // collapses `0 * x` to the constant 0, which differs from `evaluate`'s
-        // `0 * inf = NaN`; division by an infinite constant is the reachable
-        // route to that divergence. Checking the output once (O(nnz)) is
-        // cheaper and more general than case-analysing every operator, and a
-        // decline costs only the caller's fallback -- never a wrong model.
-        if !out.is_finite() {
-            return None;
-        }
-        Some(out)
-    }
-
-    /// Combine a node's already-computed children into its polynomial value.
-    fn quad_combine(
-        &self,
-        id: ExprId,
-        offsets: &std::collections::HashMap<usize, usize>,
-        memo: &std::collections::HashMap<ExprId, Option<std::rc::Rc<Vec<QuadForm>>>>,
-        shapes: &ShapeMemo,
-    ) -> Option<std::rc::Rc<Vec<QuadForm>>> {
-        let child = |c: &ExprId| -> Option<std::rc::Rc<Vec<QuadForm>>> { memo.get(c)?.clone() };
-        // Operand shapes for the array-aware arms; `None` (decline) when a
-        // shape is unknown.
-        let shape = |c: &ExprId| -> Option<&Vec<usize>> { shapes.get(*c) };
-
-        let vals: Vec<QuadForm> = match self.get(id) {
-            ExprNode::Constant(v) => vec![QuadForm::constant(*v)],
-            ExprNode::ConstantArray(data, _) => {
-                data.iter().map(|v| QuadForm::constant(*v)).collect()
-            }
-            ExprNode::Parameter { value, .. } => {
-                value.iter().map(|v| QuadForm::constant(*v)).collect()
-            }
-            ExprNode::Variable { index, size, .. } => {
-                let off = *offsets.get(index)?;
-                (0..*size).map(|k| QuadForm::variable(off + k)).collect()
-            }
-            ExprNode::BinaryOp { op, left, right } => {
-                let l = child(left)?;
-                let r = child(right)?;
-                let (ls, rs) = (shape(left)?, shape(right)?);
-                let broadcast = |l: &[QuadForm], r: &[QuadForm], f| broadcast(l, ls, r, rs, f);
-                match op {
-                    BinOp::Add => broadcast(&l, &r, &|a, b| {
-                        let mut o = a.clone();
-                        o.add_assign_scaled(b, 1.0);
-                        Some(o)
-                    })?,
-                    BinOp::Sub => broadcast(&l, &r, &|a, b| {
-                        let mut o = a.clone();
-                        o.add_assign_scaled(b, -1.0);
-                        Some(o)
-                    })?,
-                    BinOp::Mul => broadcast(&l, &r, &|a, b| a.mul(b))?,
-                    BinOp::Div => broadcast(&l, &r, &|a, b| {
-                        // A variable in the denominator is not polynomial;
-                        // a zero denominator is not representable either.
-                        //
-                        // A non-finite denominator is refused for a subtler
-                        // reason: `1.0 / inf` is `0.0`, and scaling by zero
-                        // would report `x / inf` as the exact constant 0 while
-                        // `evaluate` yields 0 only for finite `x` and NaN for
-                        // `inf / inf`. Declining costs the caller its probe
-                        // fallback; collapsing would hand back a coefficient
-                        // the walk cannot stand behind.
-                        if b.degree() != 0 || !b.constant.is_finite() || b.constant == 0.0 {
-                            None
-                        } else {
-                            Some(a.scaled(1.0 / b.constant))
-                        }
-                    })?,
-                    BinOp::Pow => broadcast(&l, &r, &|a, e| {
-                        if e.degree() != 0 {
-                            return None; // variable exponent
-                        }
-                        let p = e.constant;
-                        if a.degree() == 0 {
-                            return Some(QuadForm::constant(a.constant.powf(p)));
-                        }
-                        // Non-constant base: only integer powers 0, 1, 2, and
-                        // only when the result stays within degree 2.
-                        let n = p as i64;
-                        if (p - n as f64).abs() != 0.0 || n < 0 {
-                            return None;
-                        }
-                        match n {
-                            0 => Some(QuadForm::constant(1.0)),
-                            1 => Some(a.clone()),
-                            2 => a.mul(a),
-                            _ => None,
-                        }
-                    })?,
-                }
-            }
-            ExprNode::UnaryOp { op, operand } => {
-                let v = child(operand)?;
-                match op {
-                    UnOp::Neg => v.iter().map(|a| a.scaled(-1.0)).collect(),
-                    // `abs` of anything variable-dependent is piecewise, not
-                    // polynomial. Treating it as degree 1 is what certified a
-                    // false optimum in #739; `max_degree` refuses it too.
-                    UnOp::Abs => {
-                        let mut out = Vec::with_capacity(v.len());
-                        for a in v.iter() {
-                            if a.degree() != 0 {
-                                return None;
-                            }
-                            out.push(QuadForm::constant(a.constant.abs()));
-                        }
-                        out
-                    }
-                }
-            }
-            // Every named function is transcendental or piecewise; none is a
-            // quadratic form of its argument.
-            ExprNode::FunctionCall { .. } => return None,
-            ExprNode::Index { base, index } => match self.get(*base) {
-                ExprNode::Variable {
-                    shape,
-                    index: vi,
-                    size,
-                    ..
-                } => {
-                    let off = *offsets.get(vi)?;
-                    let flat = index_spec_collect_flat(index, shape);
-                    let mut out = Vec::with_capacity(flat.len());
-                    for f in flat {
-                        if f >= *size {
-                            return None;
-                        }
-                        out.push(QuadForm::variable(off + f));
-                    }
-                    out
-                }
-                ExprNode::ConstantArray(data, shape) => {
-                    let mut out = Vec::new();
-                    for f in index_spec_collect_flat(index, shape) {
-                        out.push(QuadForm::constant(*data.get(f)?));
-                    }
-                    out
-                }
-                ExprNode::Parameter { value, shape, .. } => {
-                    let mut out = Vec::new();
-                    for f in index_spec_collect_flat(index, shape) {
-                        out.push(QuadForm::constant(*value.get(f)?));
-                    }
-                    out
-                }
-                // Indexing a compound expression needs shape inference the
-                // arena does not carry; `evaluate` returns NaN here.
-                _ => return None,
-            },
-            ExprNode::MatMul { left, right } => {
-                let l = child(left)?;
-                let r = child(right)?;
-                // Numpy `@` over the operands' shapes (#1845). This used to
-                // contract the two flat vectors whatever their rank, which is
-                // `@` only for `(k,) @ (k,)`: `A @ X` with a 2-D `X` became
-                // one scalar, and `sum(B * (A @ X))` was certified wrong.
-                let (ls, rs) = (shape(left)?, shape(right)?);
-                crate::expand::matmul_shape(ls, rs).ok()?;
-                if l.len() != crate::expand::numel(ls) || r.len() != crate::expand::numel(rs) {
-                    return None;
-                }
-                let inner = if ls.len() == 1 { ls[0] } else { ls[1] };
-                let rows = if ls.len() == 1 { 1 } else { ls[0] };
-                let cols = if rs.len() == 1 { 1 } else { rs[1] };
-                let mut out = Vec::with_capacity(rows * cols);
-                for i in 0..rows {
-                    for j in 0..cols {
-                        let mut acc = QuadForm::default();
-                        for p in 0..inner {
-                            let lf = if ls.len() == 1 { p } else { i * inner + p };
-                            let rf = if rs.len() == 1 { p } else { p * cols + j };
-                            acc.add_assign_scaled(&l[lf].mul(&r[rf])?, 1.0);
-                        }
-                        out.push(acc);
-                    }
-                }
-                out
-            }
-            ExprNode::Sum { operand, axis } => {
-                if axis.is_some() {
-                    // An axis reduction is array-valued; collapsing it to a
-                    // full sum answers a DIFFERENT model (#1160).
-                    return None;
-                }
-                let v = child(operand)?;
-                let mut acc = QuadForm::default();
-                for a in v.iter() {
-                    acc.add_assign_scaled(a, 1.0);
-                }
-                vec![acc]
-            }
-            ExprNode::SumOver { terms } => {
-                let mut acc = QuadForm::default();
-                for t in terms {
-                    let v = child(t)?;
-                    if v.len() != 1 {
-                        return None; // `evaluate` treats each term as scalar
-                    }
-                    acc.add_assign_scaled(&v[0], 1.0);
-                }
-                vec![acc]
-            }
-        };
-
-        Some(std::rc::Rc::new(vals))
+        // Suspended until its full source/consequence contract is qualified.
+        let _ = (id, max_terms);
+        None
     }
 
     /// Compute the maximum polynomial degree of an expression.
@@ -2345,18 +1942,8 @@ mod tests {
 
     // ── Symbolic quadratic-form extraction ────────────────────────────────
 
-    /// Evaluate a [`QuadForm`] at `x`, for cross-checking against
-    /// [`ExprArena::evaluate`].
-    fn qf_eval(q: &QuadForm, x: &[f64]) -> f64 {
-        let mut v = q.constant;
-        for (i, c) in &q.linear {
-            v += c * x[*i];
-        }
-        for ((i, j), c) in &q.quadratic {
-            v += c * x[*i] * x[*j];
-        }
-        v
-    }
+    // Evaluate a [`QuadForm`] at `x`, for cross-checking against
+    // [`ExprArena::evaluate`].
 
     fn var(arena: &mut ExprArena, name: &str, index: usize, size: usize) -> ExprId {
         let shape = if size == 1 { vec![] } else { vec![size] };
@@ -2391,112 +1978,13 @@ mod tests {
             "a non-finite coefficient must be declined, not emitted"
         );
 
-        // The finite twin still extracts, so the guard is not a blanket refusal.
+        // The arena-only interface also declines finite inputs: exact affine
+        // extraction requires its owning operation and authenticated columns.
         let mut b = ExprArena::new();
         let x2 = var(&mut b, "x0", 0, 1);
         let two = b.add(ExprNode::Constant(2.0));
-        let ok = bin(&mut b, BinOp::Div, x2, two);
-        let f = b
-            .quadratic_form(ok, 1_000)
-            .expect("x/2 is a quadratic form");
-        assert_eq!(f.linear.get(&0).copied(), Some(0.5));
-    }
-
-    #[test]
-    fn test_quadratic_form_coefficients() {
-        // 2*x0*x0 + 3*x0*x1 - x1 + 5
-        let mut a = ExprArena::new();
-        let x0 = var(&mut a, "x0", 0, 1);
-        let x1 = var(&mut a, "x1", 1, 1);
-        let c2 = a.add(ExprNode::Constant(2.0));
-        let c3 = a.add(ExprNode::Constant(3.0));
-        let c5 = a.add(ExprNode::Constant(5.0));
-        let sq = bin(&mut a, BinOp::Mul, x0, x0);
-        let t1 = bin(&mut a, BinOp::Mul, c2, sq);
-        let x0x1 = bin(&mut a, BinOp::Mul, x0, x1);
-        let t2 = bin(&mut a, BinOp::Mul, c3, x0x1);
-        let s1 = bin(&mut a, BinOp::Add, t1, t2);
-        let s2 = bin(&mut a, BinOp::Sub, s1, x1);
-        let root = bin(&mut a, BinOp::Add, s2, c5);
-
-        let q = a.quadratic_form(root, 1_000).expect("should extract");
-        assert_eq!(q.constant, 5.0);
-        assert_eq!(q.linear.len(), 1);
-        assert_eq!(q.linear[&1], -1.0);
-        assert_eq!(q.quadratic.len(), 2);
-        assert_eq!(q.quadratic[&(0, 0)], 2.0);
-        assert_eq!(q.quadratic[&(0, 1)], 3.0);
-        // The (i, j) key carries the FULL cross coefficient, not a half.
-        assert!(!q.quadratic.contains_key(&(1, 0)));
-    }
-
-    #[test]
-    fn test_quadratic_form_offset_memo_follows_appended_variables() {
-        // #1712: the var-offset memo must not survive an append that moves an
-        // offset. `y` (index 1) sits at column 0 until `x` (index 0, size 2)
-        // joins the arena, after which it sits at column 2.
-        let mut a = ExprArena::new();
-        let y = var(&mut a, "y", 1, 1);
-        let c3 = a.add(ExprNode::Constant(3.0));
-        let ty = bin(&mut a, BinOp::Mul, c3, y);
-        let before = a.quadratic_form(ty, 1_000).expect("linear");
-        assert_eq!(before.linear[&0], 3.0);
-        // Repeated calls on an unchanged arena hit the memo and agree.
-        let again = a.quadratic_form(ty, 1_000).expect("linear");
-        assert_eq!(again.to_coo(), before.to_coo());
-
-        let _x = var(&mut a, "x", 0, 2);
-        let after = a.quadratic_form(ty, 1_000).expect("linear");
-        assert_eq!(after.linear.len(), 1);
-        assert_eq!(after.linear[&2], 3.0);
-        // A clone starts with an empty memo and computes the same map.
-        let b = a.clone();
-        assert_eq!(
-            b.quadratic_form(ty, 1_000).expect("linear").to_coo(),
-            after.to_coo()
-        );
-    }
-
-    #[test]
-    fn test_quadratic_form_matches_evaluate() {
-        // Cross-check the symbolic walk against the arena's own evaluator on a
-        // mix of forms: powers, negation, division by a constant, nested sums.
-        let mut a = ExprArena::new();
-        let x0 = var(&mut a, "x0", 0, 1);
-        let x1 = var(&mut a, "x1", 1, 1);
-        let x2 = var(&mut a, "x2", 2, 1);
-        let two = a.add(ExprNode::Constant(2.0));
-        let seven = a.add(ExprNode::Constant(7.0));
-        let four = a.add(ExprNode::Constant(4.0));
-
-        let p = bin(&mut a, BinOp::Pow, x0, two); // x0^2
-        let neg = a.add(ExprNode::UnaryOp {
-            op: UnOp::Neg,
-            operand: x1,
-        });
-        let prod = bin(&mut a, BinOp::Mul, x1, x2);
-        let div = bin(&mut a, BinOp::Div, prod, four); // x1*x2/4
-        let s = bin(&mut a, BinOp::Add, p, neg);
-        let s = bin(&mut a, BinOp::Add, s, div);
-        let root = bin(&mut a, BinOp::Sub, s, seven);
-
-        let q = a.quadratic_form(root, 1_000).expect("should extract");
-        let mut checked = 0;
-        for pt in [
-            [0.0, 0.0, 0.0],
-            [1.0, 2.0, 3.0],
-            [-1.5, 0.25, 4.0],
-            [1e3, -1e3, 1e-3],
-        ] {
-            let want = a.evaluate(root, &pt);
-            let got = qf_eval(&q, &pt);
-            assert!(
-                (want - got).abs() <= 1e-9 * want.abs().max(1.0),
-                "point {pt:?}: evaluate={want} quadratic_form={got}"
-            );
-            checked += 1;
-        }
-        assert_eq!(checked, 4);
+        let finite = bin(&mut b, BinOp::Div, x2, two);
+        assert!(b.quadratic_form(finite, 1_000).is_none());
     }
 
     #[test]
@@ -2558,146 +2046,6 @@ mod tests {
             a.quadratic_form(axis_sum, 1_000).is_none(),
             "axis sum is refused"
         );
-    }
-
-    #[test]
-    fn test_quadratic_form_deep_chain_does_not_overflow() {
-        // A `.nl` objective is a left-nested chain -- 18,499 `+` nodes deep on
-        // `unitcommit_200_100_1_mod_8`. A recursive walk blows the stack here.
-        let mut a = ExprArena::new();
-        let n = 100_000usize;
-        let x = var(&mut a, "x", 0, 1);
-        let mut acc = a.add(ExprNode::Constant(0.0));
-        for k in 0..n {
-            let c = a.add(ExprNode::Constant((k % 7) as f64));
-            let t = bin(&mut a, BinOp::Mul, c, x);
-            acc = bin(&mut a, BinOp::Add, acc, t);
-        }
-        // A budget of 16 live coefficients proves the walk holds only the
-        // frontier: the chain has 100,000 terms but never more than a handful
-        // alive at once.
-        let q = a
-            .quadratic_form(acc, 16)
-            .expect("deep chain should extract");
-        let want: f64 = (0..n).map(|k| (k % 7) as f64).sum();
-        assert_eq!(q.linear[&0], want);
-        assert_eq!(q.constant, 0.0);
-    }
-
-    #[test]
-    fn test_quadratic_form_array_matmul() {
-        // x' x for a 3-vector, via MatMul -- the array path.
-        let mut a = ExprArena::new();
-        let x = var(&mut a, "x", 0, 3);
-        let root = a.add(ExprNode::MatMul { left: x, right: x });
-        let q = a.quadratic_form(root, 1_000).expect("should extract");
-        assert_eq!(q.quadratic.len(), 3);
-        for i in 0..3 {
-            assert_eq!(q.quadratic[&(i, i)], 1.0);
-        }
-        let pt = [1.0, -2.0, 3.0];
-        assert_eq!(qf_eval(&q, &pt), a.evaluate(root, &pt));
-    }
-
-    #[test]
-    fn test_quadratic_form_2d_matmul_follows_numpy_1845() {
-        // sum(B * (A @ X)) with X (2, 2): the walk used to contract A's and X's
-        // flat vectors into one scalar. Coefficient of X[p, j] is
-        // sum_i B[i, j] * A[i, p].
-        let mut a = ExprArena::new();
-        let x = a.add(ExprNode::Variable {
-            name: "X".into(),
-            index: 0,
-            size: 4,
-            shape: vec![2, 2],
-        });
-        let am = [2.0, -1.0, 0.5, 1.0];
-        let bm = [1.0, 0.0, 3.0, -2.0];
-        let ca = a.add(ExprNode::ConstantArray(am.to_vec(), vec![2, 2]));
-        let cb = a.add(ExprNode::ConstantArray(bm.to_vec(), vec![2, 2]));
-        let mm = a.add(ExprNode::MatMul { left: ca, right: x });
-        let prod = bin(&mut a, BinOp::Mul, cb, mm);
-        let root = a.add(ExprNode::Sum {
-            operand: prod,
-            axis: None,
-        });
-        let q = a.quadratic_form(root, 1_000).expect("should extract");
-        assert!(q.quadratic.is_empty());
-        for p in 0..2 {
-            for j in 0..2 {
-                let want: f64 = (0..2).map(|i| bm[i * 2 + j] * am[i * 2 + p]).sum();
-                assert_eq!(q.linear.get(&(p * 2 + j)).copied().unwrap_or(0.0), want);
-            }
-        }
-        // The scalar evaluator has no array semantics for a 2-D matmul: NaN
-        // (decline), not the flat dot product it used to return.
-        assert!(a.evaluate(mm, &[1.0, 0.5, 0.2, 1.0]).is_nan());
-    }
-
-    #[test]
-    fn test_quadratic_form_broadcasts_by_shape_1845() {
-        // (2, 1) * (1, 2) is a (2, 2) outer product; zipping the two length-2
-        // flat vectors (what flat-length broadcasting did) is a different sum.
-        let mut a = ExprArena::new();
-        let x = a.add(ExprNode::Variable {
-            name: "x".into(),
-            index: 0,
-            size: 2,
-            shape: vec![1, 2],
-        });
-        let col = a.add(ExprNode::ConstantArray(vec![3.0, 5.0], vec![2, 1]));
-        let prod = bin(&mut a, BinOp::Mul, col, x);
-        let root = a.add(ExprNode::Sum {
-            operand: prod,
-            axis: None,
-        });
-        let q = a.quadratic_form(root, 1_000).expect("should extract");
-        assert_eq!(q.linear[&0], 8.0);
-        assert_eq!(q.linear[&1], 8.0);
-    }
-
-    #[test]
-    fn test_quadratic_form_respects_term_budget() {
-        // The budget exists so a would-be dense `Q` is never materialized.
-        // A 200-variable dense form is 20,100 coefficients.
-        let mut a = ExprArena::new();
-        let x = var(&mut a, "x", 0, 200);
-        let root = a.add(ExprNode::MatMul { left: x, right: x });
-        assert!(
-            a.quadratic_form(root, 10).is_none(),
-            "should decline under budget"
-        );
-        assert!(
-            a.quadratic_form(root, 1_000_000).is_some(),
-            "should extract with budget"
-        );
-    }
-
-    #[test]
-    fn test_quadratic_form_coo_is_sorted_and_deterministic() {
-        // COO output must be byte-reproducible: iterating the hash maps
-        // directly would not be.
-        let mut a = ExprArena::new();
-        let x = var(&mut a, "x", 0, 40);
-        let root = a.add(ExprNode::MatMul { left: x, right: x });
-        let q = a.quadratic_form(root, 1_000_000).unwrap();
-        let first = q.to_coo();
-        for _ in 0..5 {
-            let again = a.quadratic_form(root, 1_000_000).unwrap().to_coo();
-            assert_eq!(first, again);
-        }
-        let (qi, qj, _, _, _, _) = &first;
-        let mut keys: Vec<(usize, usize)> = qi.iter().copied().zip(qj.iter().copied()).collect();
-        let sorted = {
-            let mut k = keys.clone();
-            k.sort();
-            k
-        };
-        assert_eq!(keys, sorted, "COO entries must be in ascending key order");
-        keys.dedup();
-        assert_eq!(keys.len(), qi.len(), "no duplicate COO keys");
-        // i <= j for every entry.
-        assert!(qi.iter().zip(qj.iter()).all(|(i, j)| i <= j));
     }
 
     #[test]
@@ -3253,12 +2601,12 @@ mod tests {
         assert_eq!(arena.len(), 1);
     }
 
-    /// Build a moderately deep expression with heavy structural sharing, once
-    /// with interning ON and once with interning OFF, then assert both arenas
-    /// evaluate the same objective id to within 1e-12 on random points — the
-    /// deduped arena must be evaluation-equivalent to the naive one. Returns the
-    /// (deduped_len, naive_len) node counts so the test can also assert dedup
-    /// actually removed nodes.
+    // Build a moderately deep expression with heavy structural sharing, once
+    // with interning ON and once with interning OFF, then assert both arenas
+    // evaluate the same objective id to within 1e-12 on random points — the
+    // deduped arena must be evaluation-equivalent to the naive one. Returns the
+    // (deduped_len, naive_len) node counts so the test can also assert dedup
+    // actually removed nodes.
     fn build_shared_expr(intern: bool) -> (ExprArena, ExprId) {
         let mut a = ExprArena::new();
         // Three variables, added first (identity by index).
@@ -3544,43 +2892,6 @@ impl QuadForm {
 /// the constant term. Named so the tuple stays one thing at every call site
 /// rather than six positional vectors clippy has to read as a type.
 pub type QuadFormCoo = (Vec<usize>, Vec<usize>, Vec<f64>, Vec<usize>, Vec<f64>, f64);
-
-/// Apply a binary operation elementwise over two flat polynomial arrays,
-/// broadcasting a length-1 operand against a longer one.
-///
-/// Any other length pairing is refused rather than zipped: truncating to the
-/// shorter operand would silently answer a different model.
-fn broadcast(
-    l: &[QuadForm],
-    ls: &[usize],
-    r: &[QuadForm],
-    rs: &[usize],
-    f: &dyn Fn(&QuadForm, &QuadForm) -> Option<QuadForm>,
-) -> Option<Vec<QuadForm>> {
-    use crate::expand::{broadcast_flat, idx_of, numel};
-    // Numpy broadcasting by SHAPE (#1845), not by flat length: `(2,1) * (1,2)`
-    // is a `(2, 2)` outer product even though both operands have two entries.
-    if l.len() != numel(ls) || r.len() != numel(rs) {
-        return None;
-    }
-    let out_shape = crate::expand::broadcast(ls, rs)?;
-    let n = numel(&out_shape);
-    let mut out = Vec::with_capacity(n);
-    if ls == rs {
-        for k in 0..n {
-            out.push(f(&l[k], &r[k])?);
-        }
-        return Some(out);
-    }
-    for k in 0..n {
-        let idx = idx_of(k, &out_shape);
-        out.push(f(
-            &l[broadcast_flat(&idx, ls)],
-            &r[broadcast_flat(&idx, rs)],
-        )?);
-    }
-    Some(out)
-}
 
 /// Static shapes of the nodes [`ExprArena::quadratic_form`] has combined, keyed
 /// by node; `None` for a node whose shape cannot be inferred (#1845).

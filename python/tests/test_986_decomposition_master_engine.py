@@ -179,21 +179,14 @@ def test_lagrangian_master_is_not_routed_by_nlp_solver(monkeypatch):
         )
 
 
-def test_lagrangian_node_bounder_is_not_routed_by_nlp_solver(monkeypatch):
-    selections = _record_milp_selection(monkeypatch)
+def test_lagrangian_model_factory_refuses_before_engine_selection(monkeypatch):
+    from discopt._certified_views import SourceRefusal
     from discopt.decomposition.lagrangian.node_bounder import LagrangianNodeBounder
 
-    m = _two_stage(3)
-    bounder = LagrangianNodeBounder.try_build(m)
-    if bounder is None:
-        pytest.skip("the node-bounder hook does not apply to this instance")
-
-    assert selections, "no MILP engine was selected; the test measured nothing"
-    for sel in selections:
-        assert sel["engine"] in _EXACT_ENGINES, (
-            f"the node bounder ran on {sel['engine']!r}; its objective "
-            "is a node lower bound and must come from the exact engine"
-        )
+    selections = _record_milp_selection(monkeypatch)
+    with pytest.raises(SourceRefusal):
+        LagrangianNodeBounder.try_build(_two_stage(3))
+    assert not selections
 
 
 # ── and the certificate the exact master now reports is sound ──

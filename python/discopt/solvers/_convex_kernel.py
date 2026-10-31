@@ -191,54 +191,10 @@ def _as_const(node) -> Optional[float]:
 
 
 def _decompose(node, offsets) -> _Decomp:
-    """Decompose into affine + composite-univariate terms, or raise."""
-    d = _Decomp()
-    c = _as_const(node)
-    if c is not None:
-        d.const = c
-        return d
-    if isinstance(node, (Variable, IndexExpression)):
-        d.aff[_col_of(node, offsets)] = 1.0
-        return d
-    if isinstance(node, UnaryOp):
-        if node.op == "neg":
-            return _decompose(node.operand, offsets).scale(-1.0)
-        raise NotConvexKernel(f"unary {node.op}")
-    if isinstance(node, BinaryOp):
-        if node.op == "+":
-            return _decompose(node.left, offsets).add(_decompose(node.right, offsets))
-        if node.op == "-":
-            return _decompose(node.left, offsets).add(_decompose(node.right, offsets).scale(-1.0))
-        if node.op == "*":
-            lc, rc = _as_const(node.left), _as_const(node.right)
-            if lc is not None:
-                return _decompose(node.right, offsets).scale(lc)
-            if rc is not None:
-                return _decompose(node.left, offsets).scale(rc)
-            # Neither factor is constant. Before declaring it bilinear, try the
-            # PERSPECTIVE shape `s · h(·/s)` (#865): if one factor is an affine `s`
-            # and the other is built from `·/s` ratios, the product is a sum of
-            # affine terms and perspectives — convex, not bilinear.
-            return _try_perspective(node, offsets)
-        if node.op == "/":
-            rc = _as_const(node.right)
-            if rc is not None and rc != 0.0:
-                return _decompose(node.left, offsets).scale(1.0 / rc)
-            raise NotConvexKernel("division by non-constant")
-        if node.op == "**":
-            return _pow_as_sqr(node, _decompose, offsets)
-        raise NotConvexKernel(f"binary {node.op}")
-    if isinstance(node, FunctionCall):
-        if node.func_name not in _FUNC:
-            raise NotConvexKernel(f"unsupported func {node.func_name}")
-        if len(node.args) != 1:
-            raise NotConvexKernel(f"multi-arg func {node.func_name}")
-        arg = _decompose(node.args[0], offsets)
-        if arg.terms:
-            raise NotConvexKernel("non-affine function argument")
-        d.terms.append(_term(1.0, node.func_name, arg.aff, arg.const))
-        return d
-    raise NotConvexKernel(f"node {type(node).__name__}")
+    """Suspended until its source and consequence contract is qualified."""
+    from discopt._certified_views import suspend
+
+    suspend("_decompose")
 
 
 def _pow_as_sqr(node, decompose_fn, offsets) -> _Decomp:
@@ -466,15 +422,10 @@ _ROUTE = "convex-kernel: discopt Rust convex LP-OA branch-and-cut kernel (big-M)
 
 
 def build_convex_spec(model, bounds=None) -> Optional[dict]:
-    """Marshal `model` into the flat arrays for `solve_convex_tree_py`, or `None`.
+    """Suspended until its source and consequence contract is qualified."""
+    from discopt._certified_views import suspend
 
-    Returns ``None`` (→ keep the NLP-BB path) whenever the model is not provably a
-    convex composite-of-affine MINLP per the soundness gate in the module docstring.
-    """
-    try:
-        return _build(model, bounds)
-    except NotConvexKernel:
-        return None
+    suspend("build_convex_spec")
 
 
 def _degree_linear(m) -> bool:
@@ -519,219 +470,10 @@ def _proven_linear(m):
 
 
 def _build(model, bounds) -> dict:
-    from discopt._relax.model_utils import flat_variable_bounds
-    from discopt._tape_nlp_evaluator import make_evaluator
-    from discopt.modeling.core import VarType
-    from discopt.transformations import get as _get_transformation
+    """Suspended until its source and consequence contract is qualified."""
+    from discopt._certified_views import suspend
 
-    # Big-M is not a hard-coded override of the caller's choice (#1678): the one
-    # caller, ``Model.solve``, enters this kernel only when ``gdp_method`` is
-    # ``"big-m"`` (its default), so this IS the requested lowering. Per-disjunction
-    # ``method=`` overrides are still honoured (``respect_disjunction_methods``
-    # defaults to True). ``gdp_method="hull"``/``"loa"``/... never reach here.
-    m = _get_transformation("gdp").apply(model, method="big-m")
-    lb, ub = flat_variable_bounds(m)
-    n = len(lb)
-    lb = lb.astype(float)
-    ub = ub.astype(float)
-
-    is_int = np.zeros(n, bool)
-    k = 0
-    for v in m._variables:
-        for _ in range(v.size):
-            if v.var_type in (VarType.BINARY, VarType.INTEGER):
-                is_int[k] = True
-            k += 1
-
-    # #1712: both refusals below that need no evaluator are asked BEFORE building
-    # one. The tape build walks every expression node in Python -- 17 s on a
-    # 90k-term per-element LP -- only to reach a refusal these two facts decide:
-    # * no integer variable -> the ``not is_int.any()`` refusal further down;
-    # * linear objective and rows by degree -> constant gradient and Jacobian on
-    #   the tape, so the ``lin_rows.all()`` "no nonlinear row" refusal (or an
-    #   earlier one) always fires.
-    # Every refusal returns ``None`` from :func:`build_convex_spec`, so asking them
-    # in a different order changes no outcome.
-    if not is_int.any():
-        raise NotConvexKernel("no integer variable: a continuous convex NLP keeps the NLP path")
-    if _degree_linear(m):
-        raise NotConvexKernel("no nonlinear row: an LP/MILP belongs to the LP/MILP route")
-
-    ev = make_evaluator(m)  # #1063: canonical funnel, not the JAX ctor
-    senses = [c.sense if isinstance(c.sense, str) else c.sense.value for c in m._constraints]
-    if m._objective is None or m._objective.sense.name not in ("MAXIMIZE", "MINIMIZE"):
-        raise NotConvexKernel("no usable objective")
-    sense_max = m._objective.sense.name == "MAXIMIZE"
-
-    # Objective must be LINEAR (constant gradient) to be an LP objective.
-    rng = np.random.default_rng(0)
-    lo = np.where(np.isfinite(lb), lb, 0.0)
-    hi = np.where(np.isfinite(ub), ub, lo + 5.0)
-    xa = lo + rng.random(n) * (hi - lo)
-    xb = lo + rng.random(n) * (hi - lo)
-    ga = np.asarray(ev.evaluate_gradient(xa), float)
-    gb = np.asarray(ev.evaluate_gradient(xb), float)
-    if not np.allclose(ga, gb, atol=1e-9):
-        raise NotConvexKernel("nonlinear objective")
-    # Two gradients agreeing to ``isclose`` is a sample, not a proof: ``1e6*x - x**2``
-    # passes it on [0, 1] (rtol 1e-5). Only the degree analysis proves linearity.
-    proven = _proven_linear(m)
-    if proven is None or not proven[0]:
-        raise NotConvexKernel("objective not proven linear")
-    negate = bool(getattr(ev, "_negate", sense_max))
-    c = (-ga if negate else ga).astype(float)
-    # ... and the objective's CONSTANT term. ``c`` is the gradient, so the
-    # kernel optimises ``c @ x`` while the model's objective is ``c @ x + f(0)``.
-    # Dropping it does not merely weaken a bound -- the kernel's incumbent IS
-    # the reported ``objective``, so a model with a constant came back with a
-    # CERTIFIED WRONG optimal value. Measured on ``min -3x + 4y + K`` s.t.
-    # ``exp(x) <= 20y`` with ``K = -4321.5``: reported objective
-    # -4.987196820759 at a point whose true objective is -4326.487196821, with
-    # ``bound`` -4.987196820767 (above the true optimum) and
-    # ``gap_certified=True``. Same defect as the one fixed in
-    # ``solvers/_root_cuts.py``; found by auditing that fix's class.
-    #
-    # Equal constants at BOTH sampled points is the affine check the gradient
-    # comparison alone cannot make: two gradients can coincide on a nonlinear
-    # objective, and then ``c @ x + c0`` is not the objective at all.
-    _c0a = float(ev.evaluate_objective(xa)) - float(ga @ xa)
-    _c0b = float(ev.evaluate_objective(xb)) - float(gb @ xb)
-    if not (np.isfinite(_c0a) and np.isfinite(_c0b)) or abs(_c0a - _c0b) > 1e-9 * max(
-        1.0, abs(_c0a), abs(_c0b)
-    ):
-        raise NotConvexKernel("objective is not affine")
-    obj_const = float(-_c0a if negate else _c0a)
-
-    # #1680: the two model-level refusals below used to run only AFTER the row
-    # classification, which scattered the constraint Jacobian into two DENSE
-    # ``(m, n)`` arrays (plus an ``isclose`` temporary of the same size) -- on a
-    # bulk-row LP (``add_linear_constraints``) that is quadratic memory spent only
-    # to refuse: 12k x 12k peaked at 5.1 GB. Both refusals depend on nothing the
-    # classification computes, so asking them first returns ``None`` for exactly
-    # the same models, without the scatter.
-    if not is_int.any():
-        # See the matching refusal at the end of this function (#1346): a model
-        # with no integer variable keeps the NLP path whatever its rows are.
-        raise NotConvexKernel("no integer variable: a continuous convex NLP keeps the NLP path")
-    if int(ev.n_constraints) != len(senses):
-        # ``senses[i]`` / ``_constraint_expr(m, i)`` index ``m._constraints`` by
-        # Jacobian ROW. That is only valid when every constraint is one scalar row
-        # and there are no builder rows (``add_linear_constraints``, fast families)
-        # appended after them. Otherwise the loop below indexed past ``senses`` and
-        # raised ``IndexError`` -- which ``Model.solve`` swallowed as "no kernel" --
-        # so refusing here keeps that outcome while making it explicit.
-        raise NotConvexKernel("constraint rows do not map 1:1 onto scalar constraints")
-
-    # Classify rows linear (constant Jacobian) vs nonlinear. Sparse throughout
-    # (#1680): the tape's Jacobian is natively COO, and both evaluations share the
-    # structure, so the summed CSR patterns coincide and ``isclose`` on the stored
-    # values is exactly the dense ``isclose`` (implicit zeros compare equal).
-    ja = _sparse_jacobian(ev, xa, n)
-    jb = _sparse_jacobian(ev, xb, n)
-    if ja.shape != jb.shape or not (
-        np.array_equal(ja.indptr, jb.indptr) and np.array_equal(ja.indices, jb.indices)
-    ):
-        # Patterns differ (cannot happen for a fixed tape; guard the assumption
-        # rather than trust it): compare on the union pattern instead.
-        jb = jb + 0.0 * ja
-        ja = ja + 0.0 * jb
-        ja.sort_indices()
-        jb.sort_indices()
-    close = np.isclose(ja.data, jb.data, atol=1e-9)
-    row_of_entry = np.repeat(np.arange(ja.shape[0]), np.diff(ja.indptr))
-    n_bad = np.bincount(row_of_entry[~close], minlength=ja.shape[0])
-    # A row is linear only when the degree analysis PROVES it (#1955 sweep). The
-    # sampled test alone classified ``1e6*x - x**2 + z <= 5`` (x in [0, 1]) as linear
-    # -- the two Jacobians agree within numpy's default rtol 1e-5 -- so the row was
-    # replaced by one tangent, skipped ``_assert_convex_le`` and the kernel certified
-    # 5.2874 on a model whose optimum is 5 + ln 2. An unproven row takes the
-    # nonlinear path, whose convexity check and OA cuts are valid for linear rows too.
-    lin_rows = (n_bad == 0) & proven[1]
-    if (n_bad == 0).all():
-        # Same refusal as the ``not nl_specs`` one below (#1346): every row is
-        # linear, so ``nl_specs`` would stay empty. Asked here so an LP/MILP never
-        # reaches the per-row densification. The SAMPLED test decides this one, not
-        # ``lin_rows``: refusing needs no proof (a declined model goes to a sound
-        # route), and the degree analysis does not prove ``x + 0.0*(x+y)**2`` linear
-        # although the exact classifier routes it to the LP/MILP route (A-21).
-        raise NotConvexKernel("no nonlinear row: an LP/MILP belongs to the LP/MILP route")
-    g0 = np.asarray(ev.evaluate_constraints(xa), float)
-    const = g0 - np.asarray(ja @ xa, float).ravel()
-    offsets = _flat_offsets(m)
-
-    le_rows, eq_rows = [], []  # each: (cols, coeffs, rhs)
-    nl_specs = []  # convex rows: (lin_aff, lin_const, terms, rhs=0)
-    for i in range(ja.shape[0]):
-        s = senses[i]
-        if lin_rows[i]:
-            a = ja.getrow(i).toarray().ravel().astype(float)
-            ci = float(const[i])
-            if s == "<=":
-                le_rows.append((a, -ci))
-            elif s == ">=":
-                le_rows.append((-a, ci))
-            else:
-                eq_rows.append((a, -ci))
-            continue
-        # Nonlinear row: decompose g_i (constraint g_i {sense} 0) and gate convexity.
-        if s not in ("<=", ">="):
-            raise NotConvexKernel("nonlinear equality constraint")
-        expr = _constraint_expr(m, i)
-        d = _decompose(expr, offsets)
-        if s == ">=":  # normalize g ≥ 0 → (−g) ≤ 0
-            d.scale(-1.0)
-        _assert_convex_le(d, lb, ub)
-        if not d.terms:
-            # The row's nonlinearity cancelled under decomposition (a perspective
-            # whose every term was a bare ratio, e.g. `ε·(x/ε) ≤ 0`). It is exactly
-            # linear now — emit it as a linear row rather than a term-less "convex"
-            # one, so the kernel sees it in its natural form.
-            a = np.zeros(n)
-            # `coef`, not `k`: `k` is the integer column counter above, and reusing
-            # it for a float coefficient is a type error mypy (correctly) flags.
-            for col, coef in d.aff.items():
-                a[col] = coef
-            le_rows.append((a, -d.const))
-            continue
-        nl_specs.append(d)
-
-    if not nl_specs:
-        # #1346: a model with NO nonlinear row is an LP or a MILP, and it belongs to
-        # the routes built for it -- `lp_milp_highs.py` (HiGHS with discopt-verified
-        # certificates, `docs/dev/lp-milp-highs-routing-plan.md`) and the Rust MILP
-        # engine -- not to an outer-approximation tree that has nothing to
-        # outer-approximate. It would "qualify" trivially: a linear objective and
-        # zero nonlinear rows pass every clause of the convexity gate, so before this
-        # refusal the gate claimed every pure LP and MILP in the library.
-        #
-        # This was invisible while the flag was opt-in and became a routing hijack
-        # the moment it graduated: 17 smoke tests failed, almost all of them MILP or
-        # HiGHS-route tests, because `Model.solve()` consulted the kernel first. The
-        # §5 panel did NOT catch it -- the in-repo `.nl` corpus classified only 3
-        # instances eligible and contains no pure LP/MILP member, so a corpus-wide
-        # panel can pass while the change breaks a route the corpus never exercises.
-        # The corpus bounds what a panel can see; it is not a proof of safety.
-        raise NotConvexKernel("no nonlinear row: an LP/MILP belongs to the LP/MILP route")
-    if not is_int.any():
-        # #1346, the same defect from the other side: a model with no integer
-        # variable is a continuous convex NLP, not a MINLP. A branch-and-cut tree
-        # has nothing to branch on, and -- the part that bites -- the kernel's
-        # ``SolveResult`` carries **no duals**, while the NLP path returns them.
-        #
-        # Routing one therefore silently drops `constraint_duals` and
-        # `bound_duals_upper` from a result that used to carry them, which is
-        # exactly the regression #1037 was opened to fix. Caught by the HiGHS-route
-        # CI lane: 8 failures in `test_solver_duals.py`, all "duals were withheld",
-        # on the ``minimize -x s.t. x^2 + y^2 <= r^2`` model -- linear objective, one
-        # convex row, zero integers, claimed by every other clause of the gate.
-        #
-        # NOT fixable by handing back the tree's LP duals: those are multipliers of
-        # the OUTER APPROXIMATION, not of the model's own nonlinear row. Reporting
-        # them would be "duals of a different problem" -- the precise thing #1037's
-        # withholding message exists to prevent -- so the sound fix is to leave the
-        # model on the path that can produce real ones.
-        raise NotConvexKernel("no integer variable: a continuous convex NLP keeps the NLP path")
-    return _marshal(n, c, sense_max, is_int, lb, ub, le_rows, eq_rows, nl_specs, obj_const)
+    suspend("_build")
 
 
 def _sparse_jacobian(ev, x, n):
@@ -1181,46 +923,10 @@ def dominated_cols_enabled() -> bool:
 
 
 def solve_convex_tree(spec: dict, *, time_limit_s: Optional[float] = None, **cfg) -> dict:
-    """Run the native convex kernel on a marshaled `spec` (from build_convex_spec).
+    """Suspended until its source and consequence contract is qualified."""
+    from discopt._certified_views import suspend
 
-    The single chokepoint for the objective's constant term. ``spec["c"]`` is the
-    objective GRADIENT, so the kernel optimises ``c @ x`` while the model's
-    objective is ``c @ x + obj_const``; the constant is popped here (it is not a
-    kernel input) and added back to the incumbent and the bound on the way out.
-    Both must be corrected: the incumbent IS the reported ``objective``, and a
-    bound left on the shifted scale is a false dual bound. Doing it here rather
-    than at the call site means a new caller cannot forget it.
-
-    ``initial_incumbent`` is given in the MODEL's objective values, so it is
-    shifted the other way before it goes in.
-    """
-    import discopt._rust as _rust
-
-    spec = dict(spec)
-    obj_const = float(spec.pop("obj_const", 0.0))
-    _init_inc = cfg.get("initial_incumbent", None)
-    if _init_inc is not None:
-        _init_inc = float(_init_inc) - obj_const
-
-    params = dict(
-        max_nodes=cfg.get("max_nodes", 100000),
-        gap_tol=cfg.get("gap_tol", 1e-4),
-        int_tol=cfg.get("int_tol", 1e-5),
-        oa_tol=cfg.get("oa_tol", 1e-6),
-        max_oa_rounds=cfg.get("max_oa_rounds", 60),
-        max_sep_rounds=cfg.get("max_sep_rounds", 12),
-        fbbt_rounds=cfg.get("fbbt_rounds", 20),
-        dominated_cols=cfg.get("dominated_cols", dominated_cols_enabled()),
-        initial_incumbent=_init_inc,
-        time_limit_s=time_limit_s,
-    )
-    result: dict = dict(_rust.solve_convex_tree_py(**spec, **params))
-    if obj_const:
-        for _key in ("incumbent", "bound"):
-            _v = result.get(_key)
-            if _v is not None:
-                result[_key] = float(_v) + obj_const
-    return result
+    suspend("solve_convex_tree")
 
 
 # Wall spent on the LAST convex-kernel attempt on this thread, whether or not the

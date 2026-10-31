@@ -665,6 +665,9 @@ def solve_gp(model: Model, **solve_kwargs) -> Optional[SolveResult]:
     Returns a :class:`SolveResult` in the original ``x``-space, or
     ``None`` if ``model`` is not a geometric program.
     """
+    from discopt._certified_views import suspend
+
+    suspend("solve_gp")
     gp = as_geometric_program(model)
     if gp is None:
         return None
@@ -942,6 +945,9 @@ def solve_gp_minlp(
     failed to converge) reports the best incumbent with the frontier's dual
     bound and ``gap_certified=False`` — never an over-claim.
     """
+    from discopt._certified_views import suspend
+
+    suspend("solve_gp_minlp")
     info = classify_gp_minlp(model)
     if info is None:
         return None

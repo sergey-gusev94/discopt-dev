@@ -1042,6 +1042,9 @@ class PWLTransformation:
             ``x`` holds the original model's variables only. See the module
             docstring for the status contract of each mode.
         """
+        from discopt._certified_views import suspend
+
+        suspend("solve")
         from discopt.modeling.core import SolveResult
 
         if max_rounds < 1:

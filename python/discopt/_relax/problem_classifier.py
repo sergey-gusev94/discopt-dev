@@ -1,17 +1,13 @@
-"""
-Problem classification and standard-form extraction for LP, QP, QCP, MILP,
-MIQP, MIQCP, NLP, MINLP.
+"""Source-bound scalar affine classification and standard-form assembly.
 
-Uses existing Rust structure detection (is_linear, is_quadratic) via PyO3 bindings
-to classify problems, then extracts standard-form data using the JAX DAG compiler.
-"""
+Admitted affine data comes from one native operation. Unqualified quadratic,
+array, algebraic and numerical-probing certificate ladders are suspended."""
 
 from __future__ import annotations
 
 import contextlib
 import contextvars
 import logging
-import math
 from enum import Enum
 from typing import TYPE_CHECKING, Any, NamedTuple, Optional, cast
 
@@ -30,23 +26,16 @@ if TYPE_CHECKING:
 # annotations``), so importing this module — done on every ``Model.solve`` to
 # route the problem class — does not pull in JAX. That keeps LP/MILP/MIQP solves
 # free of JAX/XLA cold-start.
-from discopt._flat_index import resolve_scalar_slot
-from discopt._relax.scalarize import sum_is_full_reduction
 from discopt._relax.std_form import logical_block as _logical_block
 from discopt.modeling.core import (
     BinaryOp,
     Constant,
-    Constraint,
     IndexExpression,
-    MatMulExpression,
     Model,
     SumExpression,
     SumOverExpression,
     UnaryOp,
     Variable,
-    VarType,
-    affine_array_sum,
-    quadratic_array_sum,
 )
 
 logger = logging.getLogger(__name__)
@@ -68,73 +57,20 @@ class ProblemClass(Enum):
 
 
 def classify_problem(model: Model) -> ProblemClass:
-    """Classify a model into LP, QP, QCP, MILP, MIQP, MIQCP, NLP, or MINLP.
+    """Classify admitted affine forms; nonlinear forms confer no convex proof."""
+    from discopt._source_capture import operation
 
-    Uses Rust structure detection for degree analysis of the objective
-    and constraints. Falls back to NLP/MINLP if Rust bindings unavailable.
-
-    Args:
-        model: A discopt Model with objective and constraints.
-
-    Returns:
-        ProblemClass enum value.
-    """
-    has_integer = any(v.var_type in (VarType.BINARY, VarType.INTEGER) for v in model._variables)
-
-    # #1520: narrowed. Only ``model_to_repr``'s documented declines (plus a missing
-    # extension, which the docstring promises to survive) fall back to NLP/MINLP,
-    # the always-valid class. The degree queries below are infallible Rust calls, so
-    # they sit outside the try: a defect there must not read as "not an LP".
-    if _repr_needs_objective(model):
-        # No objective to classify: NLP/MINLP, exactly what the pre-#1520 blanket
-        # handler answered for the AttributeError ``model_to_repr`` raises here.
-        return ProblemClass.MINLP if has_integer else ProblemClass.NLP
-    try:
-        from discopt._repr_cache import readonly_model_repr
-
-        repr = readonly_model_repr(model)  # only degree / quadratic-form queries
-    except (ImportError, *_MODEL_TO_REPR_DECLINES) as exc:
-        # Not merely an optimization: misrouting an LP/QP to the MINLP path is the
-        # difference between the fast family and full spatial B&B, so a silent
-        # degradation here reads as "the fast family didn't trigger".
-        logger.debug(
-            "Rust structure detection unavailable, classifying as NLP/MINLP: %s: %s",
-            type(exc).__name__,
-            exc,
+    with operation(model) as op:
+        rep = op.repr
+        integer = any(t != "continuous" for t in rep.var_types())
+        affine = all(
+            rep.exact_affine(r) is not None for r in [rep.objective_id(), *rep.constraint_ids()]
         )
-        return ProblemClass.MINLP if has_integer else ProblemClass.NLP
-
-    obj_linear = repr.is_objective_linear()
-    obj_quadratic = repr.is_objective_quadratic()
-    # #1614 A-21: the degree analysis is syntactic, so ``0.0*(x+y)**2`` reads as
-    # degree 2 and an LP left for the QP route. The exact arena walk already sums
-    # the literal coefficients; a quadratic form whose Q has no entries is linear.
-    if obj_quadratic and not obj_linear:
-        obj_linear = _quadratic_form_is_linear(repr.objective_quadratic_form())
-    nonlinear_rows = [i for i in range(repr.n_constraints) if not repr.is_constraint_linear(i)]
-    if hasattr(repr, "is_constraint_quadratic"):
-        all_constraints_quadratic = all(repr.is_constraint_quadratic(i) for i in nonlinear_rows)
-    else:
-        all_constraints_quadratic = not nonlinear_rows
-    # Same for constraint rows. Short-circuits on the first row with a genuine
-    # quadratic term, so a real QCP pays for at most one extra walk here.
-    all_constraints_linear = all_constraints_quadratic and all(
-        _quadratic_form_is_linear(repr.constraint_quadratic_form(i)) for i in nonlinear_rows
-    )
-
-    if all_constraints_linear:
-        if obj_linear:
-            return ProblemClass.MILP if has_integer else ProblemClass.LP
-        if obj_quadratic:
-            return ProblemClass.MIQP if has_integer else ProblemClass.QP
-
-    if all_constraints_quadratic:
-        if obj_linear:
-            return ProblemClass.MIQCP if has_integer else ProblemClass.QCP
-        if obj_quadratic:
-            return ProblemClass.MIQCQP if has_integer else ProblemClass.QCQP
-
-    return ProblemClass.MINLP if has_integer else ProblemClass.NLP
+        return (
+            (ProblemClass.MILP if integer else ProblemClass.LP)
+            if affine
+            else (ProblemClass.MINLP if integer else ProblemClass.NLP)
+        )
 
 
 def _quadratic_form_is_linear(form) -> bool:
@@ -389,24 +325,14 @@ class QCPData(NamedTuple):
 
 
 def _get_variable_bounds(model: Model):
-    """Extract flat lower and upper bounds from model variables.
+    """Use the captured domain, never a live or temporary Python box."""
+    from discopt._repr_cache import readonly_model_repr
 
-    Returns numpy arrays to avoid JAX device-transfer overhead during
-    extraction.  POUNCE's ``solve_lp_kkt``/``solve_qp_kkt`` consume numpy
-    directly; only the ``custom_jvp`` differentiation wrappers convert to
-    ``jnp.array``, and only for the tangent solve.
-    """
-    lb_parts = []
-    ub_parts = []
-    for v in model._variables:
-        lb_parts.append(v.lb.flatten())
-        ub_parts.append(v.ub.flatten())
-    n = sum(v.size for v in model._variables)
-    if n == 0:
-        return np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.float64)
-    lb = np.concatenate(lb_parts).astype(np.float64)
-    ub = np.concatenate(ub_parts).astype(np.float64)
-    return lb, ub
+    rep = readonly_model_repr(model)
+    return (
+        np.asarray([rep.var_lb(j)[0] for j in range(rep.n_var_blocks)]),
+        np.asarray([rep.var_ub(j)[0] for j in range(rep.n_var_blocks)]),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -490,224 +416,34 @@ def _repr_needs_objective(model: Model) -> bool:
 
 
 def _model_repr_or_decline(model: Model, decline: type[Exception]):
-    """``model_to_repr(model, model._builder)``, re-raising its documented declines
-    as ``decline`` (one of :data:`_EXTRACTION_DECLINES`) so an extraction ladder can
-    absorb exactly the declines and nothing else (#1520)."""
-    from discopt._rust import model_to_repr
+    """Reuse the active operation; source refusal never selects another collector."""
+    from discopt._repr_cache import readonly_model_repr
 
-    if _repr_needs_objective(model):
-        raise decline("model has no objective, so it has no Rust repr")
-    try:
-        return model_to_repr(model, getattr(model, "_builder", None))
-    except _MODEL_TO_REPR_DECLINES as exc:
-        raise decline(f"model has no Rust repr: {type(exc).__name__}: {exc}") from exc
+    return readonly_model_repr(model)
 
 
 def _extract_linear_coefficients(expr, model: Model, n: int):
-    """Walk an expression tree to extract linear coefficients and constant.
-
-    Returns (coefficients, constant) where:
-      - coefficients is a numpy array of shape (n,) with coefficient for each variable slot
-      - constant is a float scalar
-
-    Dense wrapper over :func:`_extract_linear_coefficients_sparse`; bit-identical to
-    it, because the dict accumulates exactly the same additions in the same order
-    starting from the same 0.0. Callers that assemble many rows should use the sparse
-    form directly and never materialise the full-width vector (#863).
-
-    Raises _NotLinearError if the expression is not linear.
-    """
-    terms, const = _extract_linear_coefficients_sparse(expr, model, n)
-    c = np.zeros(n, dtype=np.float64)
-    for _i, _v in terms.items():
-        c[_i] = _v
-    return c, const
+    """Dense compatibility view of the operation's exact sparse scalar form."""
+    terms, constant = _extract_linear_coefficients_sparse(expr, model, n)
+    out = np.zeros(n)
+    for column, coefficient in terms.items():
+        out[column] = coefficient
+    return out, constant
 
 
 def _extract_linear_coefficients_sparse(expr, model: Model, n: int):
-    """As :func:`_extract_linear_coefficients`, but keeping the row SPARSE.
+    """Sparse scalar coefficients from the same detached exact operation."""
+    from discopt._certified_views import SourceRefusal
+    from discopt._source_capture import operation
 
-    Returns ``(terms, constant)`` where ``terms`` is ``{flat_index: coefficient}``
-    in first-touch order. This is what lets ``_extract_constraints_algebraic``
-    assemble a (107,209 x 106,711) matrix without a 91.5 GB dense intermediate
-    (#863) — the dense full-width row per constraint was never needed, only its
-    nonzeros are.
-
-    Raises _NotLinearError if the expression is not linear.
-    """
-    terms: dict[int, float] = {}
-    const = 0.0
-
-    def _add(i: int, v: float) -> None:
-        # The dense predecessor got this bound check for free from numpy (and, for a
-        # negative index, silently wrote the WRONG slot via numpy wraparound).
-        # _NotLinearError rather than IndexError so the dispatcher falls through to
-        # the next extractor exactly as it did on the IndexError before.
-        if not 0 <= i < n:
-            raise _NotLinearError(f"variable slot {i} outside the model's {n} flat slots")
-        terms[i] = terms.get(i, 0.0) + v
-
-    def _walk(root, root_scale=1.0, root_allow_array=False):
-        # ``allow_array`` is True only inside a ``sum(...)`` reduction, where a
-        # size>1 (sub)expression contributes a single scalar row (its element sum
-        # with a *uniform* scale). Outside a sum, encountering a size>1 array node
-        # in scalar position means the whole body is vector-valued: the algebraic
-        # extractor would collapse it to one summed row (C-29), certifying an
-        # infeasible point. Refuse instead so extract_lp_data() routes the body to
-        # the per-component autodiff extractor (one LP row per element).
-        #
-        # **Iterative, not recursive (#1064).** A ``.nl`` body is a left-leaning
-        # ``((((a+b)+c)+d)+...)`` chain one node deep per term, so a recursive walk
-        # needs one Python frame per term and dies on ordinary corpus instances:
-        # ``sporttournament40``, ``edgecross24-057`` and 15 others raised
-        # ``RecursionError`` here, which the caller reports as "this row is not
-        # linear" -- indistinguishable from a genuinely nonlinear row. Children are
-        # pushed in reverse so they pop in source order, keeping the floating-point
-        # accumulation into ``terms``/``const`` bit-identical (CLAUDE.md §5 regime 1).
-        nonlocal const
-
-        stack: list[tuple[object, float, bool]] = [(root, root_scale, root_allow_array)]
-        while stack:
-            node, scale, allow_array = stack.pop()
-
-            if isinstance(node, Constant):
-                val = node.value
-                if val.ndim == 0 or val.size == 1:
-                    const += scale * float(val.reshape(()))
-                else:
-                    raise _NotLinearError("Array constant in unexpected position")
-                continue
-
-            if isinstance(node, Variable):
-                offset = _compute_var_offset(node, model)
-                if node.size == 1:
-                    _add(offset, scale)
-                elif allow_array:
-                    # Inside sum(): sum(scale * x) = scale * Σ x_j (uniform scale).
-                    for j in range(node.size):
-                        _add(offset + j, scale)
-                else:
-                    raise _NotLinearError(
-                        "Array variable in scalar position (vector-valued body); "
-                        "routing to the per-component extractor"
-                    )
-                continue
-
-            if isinstance(node, IndexExpression):
-                if isinstance(node.base, Variable):
-                    # One resolver for every index form (#1952, the #941 pattern):
-                    # the old fast path computed ``offset + int(idx)``, so ``a[-1]``
-                    # named the slot of the variable declared before ``a`` and a
-                    # partial index ``A[1]`` on a 2-D variable named ``A[0, 1]``.
-                    slot = resolve_scalar_slot(node, model)
-                    if slot is None:
-                        # Sliced/partial/out-of-range subscript or a gather: this
-                        # scalar extractor cannot express it.
-                        raise _NotLinearError(
-                            f"non-scalar index {node.index!r} on {node.base.name}"
-                        )
-                    _add(slot, scale)
-                    continue
-                raise _NotLinearError(f"IndexExpression on non-variable: {type(node.base)}")
-
-            if isinstance(node, BinaryOp):
-                if node.op == "+":
-                    stack.append((node.right, scale, allow_array))
-                    stack.append((node.left, scale, allow_array))
-                    continue
-                if node.op == "-":
-                    stack.append((node.right, -scale, allow_array))
-                    stack.append((node.left, scale, allow_array))
-                    continue
-                if node.op == "*":
-                    # One side must be a scalar constant for linearity. A size>1 array
-                    # constant here raises _NotLinearError from _eval_const (the scale
-                    # would differ per element), which routes to the per-component
-                    # extractor rather than collapsing.
-                    if _is_const_expr(node.left):
-                        cval = _eval_const(node.left)
-                        stack.append((node.right, scale * cval, allow_array))
-                        continue
-                    if _is_const_expr(node.right):
-                        cval = _eval_const(node.right)
-                        stack.append((node.left, scale * cval, allow_array))
-                        continue
-                    raise _NotLinearError("Product of two variable expressions")
-                if node.op == "/":
-                    if _is_const_expr(node.right):
-                        cval = _eval_const(node.right)
-                        stack.append((node.left, scale / cval, allow_array))
-                        continue
-                    raise _NotLinearError("Division by variable expression")
-                raise _NotLinearError(f"Non-linear operator: {node.op}")
-
-            if isinstance(node, UnaryOp):
-                if node.op == "neg":
-                    stack.append((node.operand, -scale, allow_array))
-                    continue
-                raise _NotLinearError(f"Non-linear unary op: {node.op}")
-
-            if isinstance(node, SumOverExpression):
-                for term in reversed(node.terms):
-                    stack.append((term, scale, allow_array))
-                continue
-
-            if isinstance(node, SumExpression):
-                # A FULL reduction sums its operand to a scalar: element-collapse
-                # is legitimate here (uniform scale), so allow array nodes beneath
-                # this point. An AXIS reduction is array-valued — ``sum(A, axis=1)``
-                # is one row per row of ``A`` — so descending would fold rows the
-                # model keeps apart and emit ``sum(A) <= b`` for ``sum(A, axis=1)
-                # <= b``, a strictly larger feasible set certified as the answer
-                # (#1160). Refuse so ``extract_lp_data()`` routes the body to the
-                # tape/autodiff extractor, which fans it out into one row per
-                # element. Under ``allow_array`` an enclosing reduction already
-                # sums every element with this same uniform scale, and summing a
-                # partial sum's elements is summing the operand's, so the collapse
-                # is exact there and stays allowed.
-                if not allow_array and not sum_is_full_reduction(node):
-                    raise _NotLinearError(
-                        "axis-reduced sum in scalar position (vector-valued body); "
-                        "routing to the per-component extractor"
-                    )
-                # ``dm.sum(C * x)``: one coefficient per entry. The generic descent
-                # below refuses the array ``C`` (a non-uniform scale), which sent
-                # the vectorized form -- and #1712's ``dm.sum`` fold -- to the
-                # per-component extractor, or out of the affine-square proof.
-                affine = affine_array_sum(node)
-                if affine is not None:
-                    var, coefs = affine
-                    offset = _compute_var_offset(var, model)
-                    for j in range(coefs.size):
-                        _add(offset + j, scale * float(coefs[j]))
-                    continue
-                stack.append((node.operand, scale, True))
-                continue
-
-            if isinstance(node, MatMulExpression):
-                # Only the scalar dot product ``c @ x`` / ``x @ c`` of a 1-D
-                # constant and a 1-D variable of the same length is read here.
-                # Any other rank is array-valued: ``c @ X`` with a 2-D ``X`` read
-                # ``c[j]`` for every flat entry of ``X`` (an IndexError, or a wrong
-                # coefficient when the sizes happened to fit; #1845). Decline so the
-                # per-component rungs, which follow numpy's shapes, take the row.
-                if isinstance(node.left, Constant) and isinstance(node.right, Variable):
-                    mat, var = node.left.value, node.right
-                elif isinstance(node.right, Constant) and isinstance(node.left, Variable):
-                    mat, var = node.right.value, node.left
-                else:
-                    raise _NotLinearError("MatMul between non-trivial expressions")
-                if mat.ndim != 1 or len(var.shape) != 1 or mat.shape[0] != var.size:
-                    raise _NotLinearError("MatMul returning an array in scalar context")
-                offset = _compute_var_offset(var, model)
-                for j in range(var.size):
-                    _add(offset + j, scale * float(mat[j]))
-                continue
-
-            raise _NotLinearError(f"Unhandled expression type: {type(node).__name__}")
-
-    _walk(expr)
-    return terms, const
+    with operation(model) as op:
+        if n != op.repr.n_vars:
+            raise SourceRefusal("affine extraction width differs from source columns")
+        view = op.repr.exact_affine(op.expr_id(expr))
+        if view is None:
+            raise SourceRefusal("expression is not affine")
+        constant, terms = view
+        return dict(terms), constant
 
 
 def _materialise_Q(terms: dict[tuple[int, int], float], n: int) -> np.ndarray:
@@ -767,319 +503,24 @@ def _quadratic_terms_nonempty(terms: dict[tuple[int, int], float], tol: float = 
 
 
 def _extract_quadratic_coefficients(expr, model: Model, n: int):
-    """Walk expression tree to extract quadratic and linear coefficients.
+    """Suspended until its source/consequence contract is qualified."""
+    from discopt._certified_views import suspend
 
-    Returns (Q, c, constant) where:
-      - Q is the Hessian (f = 0.5 x'Qx + c'x + const): a dense (n, n) numpy array
-        while that fits ``_QP_DENSE_Q_MAX_BYTES``, scipy CSR beyond it (#863) --
-        consumers densify through :func:`dense_Q`
-      - c is (n,) numpy array of linear coefficients
-      - constant is a float scalar
-
-    Callers that only need the *predicate* "does this have quadratic terms" or the
-    nonzero entries should use :func:`_extract_quadratic_terms` and avoid
-    materialising anything.
-
-    Raises _NotQuadraticError if the expression has degree > 2.
-    """
-    terms, c, const = _extract_quadratic_terms(expr, model, n)
-    return _materialise_Q(terms, n), c, const
+    suspend("_extract_quadratic_coefficients")
 
 
 def _extract_quadratic_terms(expr, model: Model, n: int):
-    """As :func:`_extract_quadratic_coefficients`, but keeping the Hessian SPARSE.
+    """Suspended until its source/consequence contract is qualified."""
+    from discopt._certified_views import suspend
 
-    Returns ``(terms, c, constant)`` with ``terms`` a ``{(row, col): value}`` dict in
-    first-touch order. The full-width ``(n, n)`` Hessian was never needed by the
-    walk, only its nonzeros; see :func:`_materialise_Q` for why it must not be
-    allocated on a wide model.
-    """
-    # #1397: each Hessian cell keeps the LIST of contributions and is summed
-    # exactly by ``math.fsum`` at the end, not accumulated with a running ``+=``.
-    # A running sum makes the cell's error ``O(n * u * sum|v|)``, and the cell's
-    # *sign* is read downstream as a convexity certificate: ``perspective.py``
-    # gates on ``Q[j, j] <= _ZERO_TOL`` (1e-12) to decide a term is not a positive
-    # square. Measured on ``1e16*x*x - 1.0*x*x - 1e16*x*x + 0.5*x*x``, whose exact
-    # ``Q[0,0]`` is -1.0: the running sum loses the -1.0 below ulp(1e16) = 2.0,
-    # cancels the two large terms to 0.0, and lands on **+1.0**. A *concave* term
-    # was therefore offered as a perspective candidate with ``q = 0.5`` and
-    # emitted -- a perspective lift is only valid for a convex square, so the
-    # strengthened relaxation cuts off feasible points and the bound is false.
-    # Every coefficient is a double, hence an exact binary rational, so the exact
-    # sum of a cell is representable and ``fsum`` returns it correctly rounded
-    # once: the sign and zero-ness downstream become exact rather than
-    # order-dependent. See docs/dev/1397-absolute-tolerance-audit-2026-09-20.md §6.11.
-    q_contrib: dict[tuple[int, int], list[float]] = {}
-    c = np.zeros(n, dtype=np.float64)
-    const = 0.0
-
-    def _qadd(i: int, j: int, v: float) -> None:
-        # The dense predecessor got this bound check for free from numpy (and, for a
-        # negative index, silently wrote the WRONG cell via numpy wraparound).
-        # _NotQuadraticError rather than IndexError so the dispatcher falls through
-        # to the next extractor exactly as it did on the IndexError before.
-        if not (0 <= i < n and 0 <= j < n):
-            raise _NotQuadraticError(f"Hessian cell ({i}, {j}) outside the model's {n} flat slots")
-        q_contrib.setdefault((i, j), []).append(v)
-
-    def _get_var_index(node):
-        """Get the flat variable index for a variable-like node, or None."""
-        if isinstance(node, Variable):
-            if node.size != 1:
-                return None
-            return _compute_var_offset(node, model)
-        if isinstance(node, IndexExpression):
-            # #941: the bare-int fast path was `offset + int(idx)`, wrong for a
-            # negative index. (The `ravel_multi_index` fallback below it already
-            # refused negatives, by raising — so only the fast path was unsound.)
-            return resolve_scalar_slot(node, model)
-        return None
-
-    def _walk(root, root_scale=1.0, root_allow_array=False):
-        # See _extract_linear_coefficients._walk: ``allow_array`` is True only
-        # inside a sum() reduction, where a size>1 array variable legitimately
-        # collapses to a single scalar term. Outside a sum, an array variable in
-        # scalar position means a vector-valued body that must NOT be collapsed to
-        # one row (C-29) — refuse so the caller routes to the autodiff extractor.
-        #
-        # **Iterative, not recursive (#1064).** A ``.nl`` objective is a
-        # left-leaning ``((((a+b)+c)+d)+...)`` chain one node deep per term, so a
-        # recursive walk needs one Python frame per term and dies on the ordinary
-        # case: ``squfl025-040`` (1000 terms) and ``squfl015-080`` (1200) both
-        # raised ``RecursionError`` here, which ``_extract_quadratic_coefficients``
-        # reports as "not quadratic". A genuinely convex separable MIQP therefore
-        # failed to be *recognised* as one — no Hessian, no convex route, no
-        # perspective structure — purely because its objective was long. The work
-        # stack removes the depth limit; nothing else about the walk changes.
-        #
-        # Children are pushed in reverse so they pop in source order: the
-        # accumulations into ``c``/``const`` are floating-point sums, and reordering
-        # them would perturb the last ulp of every extracted coefficient — a
-        # bound-neutral change under CLAUDE.md §5 regime 1 must be bit-identical, so
-        # the order is preserved deliberately. (``q_terms`` no longer depends on this:
-        # #1397 made each Hessian cell an exact ``math.fsum`` of its contributions, so
-        # it is order-independent by construction. ``c``/``const`` still are, which is
-        # why the order still matters here.)
-        nonlocal const
-
-        stack: list[tuple[object, float, bool]] = [(root, root_scale, root_allow_array)]
-        while stack:
-            node, scale, allow_array = stack.pop()
-
-            if isinstance(node, Constant):
-                val = node.value
-                if val.ndim == 0 or val.size == 1:
-                    const += scale * float(val.reshape(()))
-                else:
-                    raise _NotQuadraticError("Array constant in unexpected position")
-                continue
-
-            if isinstance(node, (Variable, IndexExpression)):
-                idx = _get_var_index(node)
-                if idx is not None:
-                    c[idx] += scale
-                    continue
-                if isinstance(node, Variable) and node.size > 1:
-                    if not allow_array:
-                        raise _NotQuadraticError(
-                            "Array variable in scalar position (vector-valued body); "
-                            "routing to the per-component extractor"
-                        )
-                    offset = _compute_var_offset(node, model)
-                    for j in range(node.size):
-                        c[offset + j] += scale
-                    continue
-                raise _NotQuadraticError(f"Cannot extract index from {node}")
-
-            if isinstance(node, BinaryOp):
-                if node.op == "+":
-                    stack.append((node.right, scale, allow_array))
-                    stack.append((node.left, scale, allow_array))
-                    continue
-                if node.op == "-":
-                    stack.append((node.right, -scale, allow_array))
-                    stack.append((node.left, scale, allow_array))
-                    continue
-                if node.op == "*":
-                    # Check: const * expr, expr * const, or var * var
-                    if _is_const_expr(node.left):
-                        cval = _eval_const(node.left)
-                        stack.append((node.right, scale * cval, allow_array))
-                        continue
-                    if _is_const_expr(node.right):
-                        cval = _eval_const(node.right)
-                        stack.append((node.left, scale * cval, allow_array))
-                        continue
-                    # var * var => quadratic term
-                    # Q is the Hessian: f = 0.5 x'Qx, so d²(c*xi*xj)/dxi dxj = c,
-                    # but d²(c*xi²)/dxi² = 2c. We store the Hessian directly.
-                    idx_l = _get_var_index(node.left)
-                    idx_r = _get_var_index(node.right)
-                    if idx_l is not None and idx_r is not None:
-                        if idx_l == idx_r:
-                            _qadd(idx_l, idx_r, 2.0 * scale)
-                        else:
-                            _qadd(idx_l, idx_r, scale)
-                            _qadd(idx_r, idx_l, scale)
-                        continue
-                    # Handle (const * var) * var or var * (const * var):
-                    # e.g., (Q[i,j] * x[i]) * x[j] from left-to-right evaluation
-                    cv_l = _try_extract_const_var(node.left, model)
-                    if cv_l is not None and idx_r is not None:
-                        cval, idx_l2 = cv_l
-                        if idx_l2 == idx_r:
-                            _qadd(idx_l2, idx_r, 2.0 * scale * cval)
-                        else:
-                            _qadd(idx_l2, idx_r, scale * cval)
-                            _qadd(idx_r, idx_l2, scale * cval)
-                        continue
-                    cv_r = _try_extract_const_var(node.right, model)
-                    if cv_r is not None and idx_l is not None:
-                        cval, idx_r2 = cv_r
-                        if idx_l == idx_r2:
-                            _qadd(idx_l, idx_r2, 2.0 * scale * cval)
-                        else:
-                            _qadd(idx_l, idx_r2, scale * cval)
-                            _qadd(idx_r2, idx_l, scale * cval)
-                        continue
-                    raise _NotQuadraticError("Product of non-simple variable expressions")
-                if node.op == "/":
-                    if _is_const_expr(node.right):
-                        cval = _eval_const(node.right)
-                        stack.append((node.left, scale / cval, allow_array))
-                        continue
-                    raise _NotQuadraticError("Division by variable expression")
-                if node.op == "**":
-                    # x**2 => quadratic
-                    if _is_const_expr(node.right):
-                        pval = _eval_const(node.right)
-                        if abs(pval - 2.0) < 1e-12:
-                            idx = _get_var_index(node.left)
-                            if idx is not None:
-                                _qadd(idx, idx, 2.0 * scale)  # x^2 = 0.5 * 2 * x^2
-                                continue
-                        if abs(pval - 1.0) < 1e-12:
-                            stack.append((node.left, scale, allow_array))
-                            continue
-                        if abs(pval) < 1e-12:
-                            const += scale
-                            continue
-                    raise _NotQuadraticError(f"Power with exponent {node.right}")
-                raise _NotQuadraticError(f"Unknown binary op: {node.op}")
-
-            if isinstance(node, UnaryOp):
-                if node.op == "neg":
-                    stack.append((node.operand, -scale, allow_array))
-                    continue
-                raise _NotQuadraticError(f"Non-linear unary op: {node.op}")
-
-            if isinstance(node, SumOverExpression):
-                for term in reversed(node.terms):
-                    stack.append((term, scale, allow_array))
-                continue
-
-            if isinstance(node, SumExpression):
-                # Full reduction: array collapse legitimate below here. Axis
-                # reduction: array-valued, one row per surviving element, so
-                # descending would fold separate rows into one (#1160) — see the
-                # matching guard in ``_extract_linear_coefficients_sparse``.
-                if not allow_array and not sum_is_full_reduction(node):
-                    raise _NotQuadraticError(
-                        "axis-reduced sum in scalar position (vector-valued body); "
-                        "routing to the per-component extractor"
-                    )
-                # ``dm.sum(C * x)``: see ``_extract_linear_coefficients_sparse``.
-                affine = affine_array_sum(node)
-                if affine is not None:
-                    var, coefs = affine
-                    offset = _compute_var_offset(var, model)
-                    for j in range(coefs.size):
-                        c[offset + j] += scale * float(coefs[j])
-                    continue
-                # ``dm.sum(V * x[R] * x[C])``, a builder quadratic objective
-                # (#1802): each entry is the scalar ``v * x_r * x_c`` of the
-                # var*var arm above, with the same Hessian convention.
-                quad = quadratic_array_sum(node)
-                if quad is not None:
-                    var, rows, cols, vals = quad
-                    offset = _compute_var_offset(var, model)
-                    for r, cc, v in zip(rows.tolist(), cols.tolist(), vals.tolist()):
-                        if r == cc:
-                            _qadd(offset + r, offset + r, 2.0 * scale * v)
-                        else:
-                            _qadd(offset + r, offset + cc, scale * v)
-                            _qadd(offset + cc, offset + r, scale * v)
-                    continue
-                stack.append((node.operand, scale, True))
-                continue
-
-            if isinstance(node, MatMulExpression):
-                # Linear parts of QP rows: the 1-D dot product only (#1845; see
-                # the same arm of the LP walk).
-                if isinstance(node.left, Constant) and isinstance(node.right, Variable):
-                    mat, var = node.left.value, node.right
-                elif isinstance(node.right, Constant) and isinstance(node.left, Variable):
-                    mat, var = node.right.value, node.left
-                else:
-                    raise _NotQuadraticError("MatMul between non-trivial expressions")
-                if mat.ndim != 1 or len(var.shape) != 1 or mat.shape[0] != var.size:
-                    raise _NotQuadraticError("MatMul returning an array")
-                offset = _compute_var_offset(var, model)
-                for j in range(var.size):
-                    c[offset + j] += scale * float(mat[j])
-                continue
-
-            raise _NotQuadraticError(f"Unhandled expression type: {type(node).__name__}")
-
-    _walk(expr)
-    # #1397: exact per-cell sums, in first-touch order (dicts preserve insertion
-    # order), so the returned contract is unchanged apart from the rounding.
-    q_terms = {key: math.fsum(vals) for key, vals in q_contrib.items()}
-    return q_terms, c, const
+    suspend("_extract_quadratic_terms")
 
 
 def _try_extract_const_var(expr, model: Model):
-    """Try to decompose expr as (constant * variable).
+    """Suspended until its source/consequence contract is qualified."""
+    from discopt._certified_views import suspend
 
-    Returns (constant_value, flat_var_index) if expr is of the form
-    Constant * Variable/IndexExpr or Variable/IndexExpr * Constant,
-    or just a bare Variable/IndexExpr (constant = 1.0).
-
-    Returns None if the expression is not of this form.
-    """
-    # Bare variable => coefficient 1.0
-    if isinstance(expr, (Variable, IndexExpression)):
-        if isinstance(expr, Variable) and expr.size != 1:
-            return None
-        if isinstance(expr, IndexExpression) and isinstance(expr.base, Variable):
-            # resolve_scalar_slot normalises negative indices and refuses partial,
-            # out-of-range and gather subscripts (#1952, the #941 pattern).
-            slot = resolve_scalar_slot(expr, model)
-            return None if slot is None else (1.0, slot)
-        if isinstance(expr, Variable):
-            return (1.0, _compute_var_offset(expr, model))
-        return None
-
-    # const * var or var * const
-    if isinstance(expr, BinaryOp) and expr.op == "*":
-        if _is_const_expr(expr.left):
-            cval = _eval_const(expr.left)
-            inner = _try_extract_const_var(expr.right, model)
-            if inner is not None:
-                return (cval * inner[0], inner[1])
-        if _is_const_expr(expr.right):
-            cval = _eval_const(expr.right)
-            inner = _try_extract_const_var(expr.left, model)
-            if inner is not None:
-                return (cval * inner[0], inner[1])
-
-    # neg(var) => -1.0 * var
-    if isinstance(expr, UnaryOp) and expr.op == "neg":
-        inner = _try_extract_const_var(expr.operand, model)
-        if inner is not None:
-            return (-inner[0], inner[1])
-
-    return None
+    suspend("_try_extract_const_var")
 
 
 def _is_const_expr(expr) -> bool:
@@ -1100,142 +541,17 @@ def _is_const_expr(expr) -> bool:
 
 
 def _eval_const(expr) -> float:  # type: ignore[return-value]
-    """Evaluate a constant expression to a float scalar.
+    """Suspended until its source/consequence contract is qualified."""
+    from discopt._certified_views import suspend
 
-    Raises ``_NotLinearError`` (NOT ``ValueError``) on a non-scalar array
-    constant. C-30: a raw ``ValueError`` from ``float(v.item())`` on a size>1
-    array (e.g. ``sum(np.array([1,1]) * x)``) used to abort the algebraic walk
-    and mis-route to a fallback that dropped the objective sense. Refusing with
-    ``_NotLinearError`` routes such bodies to the row- and sense-correct autodiff
-    extractor instead.
-    """
-    if isinstance(expr, Constant):
-        v = expr.value
-        if v.ndim == 0 or v.size == 1:
-            return float(v.reshape(()))
-        raise _NotLinearError(
-            "Non-scalar array constant cannot be evaluated as a scalar coefficient; "
-            "routing to the per-component extractor"
-        )
-    if isinstance(expr, BinaryOp):
-        lv = _eval_const(expr.left)
-        r = _eval_const(expr.right)
-        if expr.op == "+":
-            return lv + r
-        if expr.op == "-":
-            return lv - r
-        if expr.op == "*":
-            return lv * r
-        if expr.op == "/":
-            return lv / r
-        if expr.op == "**":
-            return float(lv**r)
-        raise ValueError(f"Unknown op in const eval: {expr.op}")
-    if isinstance(expr, UnaryOp):
-        uv = _eval_const(expr.operand)
-        if expr.op == "neg":
-            return float(-uv)
-        if expr.op == "abs":
-            return float(abs(uv))
-        raise ValueError(f"Unknown unary op in const eval: {expr.op}")
-    if isinstance(expr, SumOverExpression):
-        return sum(_eval_const(t) for t in expr.terms)
-    if isinstance(expr, SumExpression):
-        return _eval_const(expr.operand)
-    raise ValueError(f"Not a constant expression: {type(expr).__name__}")
+    suspend("_eval_const")
 
 
 def _extract_constraints_algebraic(model: Model, n_orig: int, *, for_qp: bool = False):
-    """Extract linear constraint data algebraically (shared by LP and QP paths).
+    """Suspended until its source/consequence contract is qualified."""
+    from discopt._certified_views import suspend
 
-    Returns (A_eq, b_eq, x_l, x_u, n_slack, row_sense) where logical (slack)
-    columns are
-    appended per :mod:`discopt._relax.std_form` — one per inequality row, plus
-    one fixed at zero per equality row under the row-logical layout. ``A_eq`` is
-    dense while it fits ``_DENSE_A_MAX_BYTES`` and scipy CSR beyond it (#863) —
-    consumers densify via ``dense_A()``.
-
-    ``for_qp`` pins the inequality-only block regardless of the layout flag: the
-    QP consumer is POUNCE's interior-point solver, which needs no logical for an
-    equality row and would only gain a structurally singular KKT direction from
-    one.
-
-    Raises _NotLinearError if any constraint is not linear.
-    """
-    constraints = [con for con in model._constraints if isinstance(con, Constraint)]
-
-    eq_terms: list[dict[int, float]] = []
-    eq_rhs: list[float] = []
-    ineq_terms: list[dict[int, float]] = []
-    ineq_senses: list[str] = []
-    ineq_rhs: list[float] = []
-
-    for con in constraints:
-        # Sparse walk: the dense full-width row per constraint was never needed,
-        # only its nonzeros (#863).
-        terms, const = _extract_linear_coefficients_sparse(con.body, model, n_orig)
-        if con.sense == "==":
-            eq_terms.append(terms)
-            eq_rhs.append(-const)
-        elif con.sense == "<=":
-            ineq_terms.append(terms)
-            ineq_senses.append("le")
-            ineq_rhs.append(-const)
-        elif con.sense == ">=":
-            ineq_terms.append(terms)
-            ineq_senses.append("ge")
-            ineq_rhs.append(-const)
-
-    n_eq = len(eq_terms)
-    n_ineq = len(ineq_terms)
-
-    # One logical column per row, or only per inequality row: the layout decision
-    # is :mod:`discopt._relax.std_form`'s, never this extractor's (all four
-    # extractors here used to make it independently, and drifted).
-    # ``eq_logicals=False`` on the QP route: POUNCE's IPM wants ``A x = b``
-    # without a zero-fixed column per equality (see that module's docstring).
-    block = _logical_block(
-        ["eq"] * n_eq + list(ineq_senses),
-        n_orig,
-        eq_logicals=False if for_qp else None,
-        inf_value=1e20,
-    )
-    n_slack = block.n_logical
-    n_total = n_orig + n_slack
-
-    # COO triples, not np.stack() of dense (n_total,) rows: that stack is
-    # 107,209 x 106,711 float64 = 91.5 GB on watercontamination0202, and it needs
-    # every row resident simultaneously (#863).
-    coo_rows: list[int] = []
-    coo_cols: list[int] = []
-    coo_vals: list[float] = []
-    b_vals: list[float] = []
-
-    for i in range(n_eq):
-        _append_row_coo(coo_rows, coo_cols, coo_vals, i, eq_terms[i])
-        b_vals.append(eq_rhs[i])
-
-    for i in range(n_ineq):
-        r = n_eq + i
-        _append_row_coo(coo_rows, coo_cols, coo_vals, r, ineq_terms[i])
-        b_vals.append(ineq_rhs[i])
-
-    # body <= 0 becomes body + s = 0; body >= 0 becomes body - s = 0; s >= 0.
-    # An equality's logical (row-logical layout only) is fixed at 0 by its box.
-    _lrows, _lcols, _lvals = block.entries()
-    coo_rows.extend(int(v) for v in _lrows)
-    coo_cols.extend(int(v) for v in _lcols)
-    coo_vals.extend(float(v) for v in _lvals)
-
-    m_total = n_eq + n_ineq
-    A_eq = _materialise_A(coo_rows, coo_cols, coo_vals, m_total, n_total)
-    b_eq = np.array(b_vals, dtype=np.float64)
-
-    x_l_orig, x_u_orig = _get_variable_bounds(model)
-    x_l = np.concatenate([x_l_orig, block.lb])
-    x_u = np.concatenate([x_u_orig, block.ub])
-
-    return A_eq, b_eq, x_l, x_u, n_slack, block.row_sense
+    suspend("_extract_constraints_algebraic")
 
 
 def _quadratic_row_has_terms(Q: np.ndarray, tol: float = 1e-12) -> bool:
@@ -1337,228 +653,41 @@ def _extract_qcp_constraints_algebraic(
     model: Model,
     n_orig: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, tuple[QuadraticConstraintData, ...]]:
-    """Extract linear and quadratic rows without introducing slack variables."""
+    """Suspended until its source/consequence contract is qualified."""
+    from discopt._certified_views import suspend
 
-    constraints = [con for con in model._constraints if isinstance(con, Constraint)]
-
-    # COO accumulators rather than lists of dense rows (#863): a row is reduced to
-    # its nonzeros as soon as it is produced, so an (m, n_orig) dense stack is never
-    # built. The per-QUADRATIC-row Hessian is accumulated sparsely for the same
-    # reason and materialised once, dense or CSR per ``_materialise_Q``'s budget —
-    # a LINEAR row never materialises one at all.
-    ub_coo: tuple[list[int], list[int], list[float]] = ([], [], [])
-    ub_rhs: list[float] = []
-    eq_coo: tuple[list[int], list[int], list[float]] = ([], [], [])
-    eq_rhs: list[float] = []
-    q_rows: list[QuadraticConstraintData] = []
-
-    for con in constraints:
-        q_terms, c_vec, const = _extract_quadratic_terms(con.body, model, n_orig)
-        rhs = float(con.rhs) - float(const)
-        if _quadratic_terms_nonempty(q_terms):
-            Q = _materialise_Q(q_terms, n_orig)
-            q_rows.append(
-                QuadraticConstraintData(
-                    # Preserve sparsity: np.asarray() on a sparse matrix silently
-                    # yields a 0-d object array rather than raising (#863).
-                    # Consumers densify via dense_Q().
-                    Q=Q if _sp_issparse(Q) else np.asarray(Q),  # type: ignore[arg-type]
-                    c=np.asarray(c_vec),  # type: ignore[arg-type]
-                    sense=con.sense,
-                    rhs=rhs,
-                )
-            )
-            continue
-
-        if con.sense == "==":
-            _append_dense_row_coo(*eq_coo, len(eq_rhs), c_vec)
-            eq_rhs.append(rhs)
-        elif con.sense == "<=":
-            _append_dense_row_coo(*ub_coo, len(ub_rhs), c_vec)
-            ub_rhs.append(rhs)
-        elif con.sense == ">=":
-            _append_dense_row_coo(*ub_coo, len(ub_rhs), -c_vec)
-            ub_rhs.append(-rhs)
-        else:
-            raise _NotQuadraticError(f"Unknown constraint sense: {con.sense}")
-
-    A_ub = _materialise_A(*ub_coo, len(ub_rhs), n_orig)
-    b_ub = np.asarray(ub_rhs, dtype=np.float64)
-    A_eq = _materialise_A(*eq_coo, len(eq_rhs), n_orig)
-    b_eq = np.asarray(eq_rhs, dtype=np.float64)
-    return A_ub, b_ub, A_eq, b_eq, tuple(q_rows)
+    suspend("_extract_qcp_constraints_algebraic")
 
 
 def extract_lp_data_algebraic(model: Model, *, for_qp: bool = False) -> LPData:
-    """Extract LP standard form by walking the expression DAG algebraically.
-
-    Much faster than extract_lp_data() because it avoids JAX tracing/autodiff.
-    Returns numpy arrays — the solver converts to jnp at solve time.
-
-    Raises _NotLinearError if the model is not linear.
-    """
-
-    from discopt.modeling.core import ObjectiveSense
-
-    n_orig = sum(v.size for v in model._variables)
-    assert model._objective is not None
-    obj_expr = model._objective.expression
-
-    c, obj_const = _extract_linear_coefficients(obj_expr, model, n_orig)
-
-    A_eq, b_eq, x_l, x_u, n_slack, row_sense = _extract_constraints_algebraic(
-        model, n_orig, for_qp=for_qp
-    )
-    c_full = np.concatenate([c, np.zeros(n_slack, dtype=np.float64)])
-
-    # Handle objective sense: negate for maximization
-    if model._objective.sense == ObjectiveSense.MAXIMIZE:
-        c_full = -c_full
-        obj_const = -obj_const
-
-    return LPData(
-        c=np.asarray(c_full),  # type: ignore[arg-type]
-        A_eq=A_eq,
-        b_eq=b_eq,
-        x_l=x_l,
-        x_u=x_u,
-        obj_const=obj_const,
-        row_sense=row_sense,
-    )
+    """Compatibility entry using the same native owner, with no float collector."""
+    return _extract_lp_data_from_repr(model, for_qp=for_qp)
 
 
 def extract_qp_data_algebraic(model: Model) -> QPData:
-    """Extract QP standard form by walking the expression DAG algebraically.
+    """Suspended until its source and consequence contract is qualified."""
+    from discopt._certified_views import suspend
 
-    Much faster than extract_qp_data() because it avoids jax.hessian tracing.
-    Returns numpy arrays — the solver converts to jnp at solve time.
-
-    Raises _NotQuadraticError if the objective is not quadratic.
-    """
-
-    from discopt.modeling.core import ObjectiveSense
-
-    n_orig = sum(v.size for v in model._variables)
-    assert model._objective is not None
-    obj_expr = model._objective.expression
-
-    Q, c_vec, obj_const = _extract_quadratic_coefficients(obj_expr, model, n_orig)
-
-    A_eq, b_eq, x_l, x_u, n_slack, row_sense = _extract_constraints_algebraic(
-        model, n_orig, for_qp=True
-    )
-
-    if n_slack > 0:
-        n_total = n_orig + n_slack
-        import scipy.sparse as _sp
-
-        if _sp.issparse(Q):
-            # Pad sparsely: densifying here would defeat the whole point (#863).
-            Q_full = _sp.block_diag((Q, _sp.csr_matrix((n_slack, n_slack))), format="csr")
-        else:
-            Q_full = np.zeros((n_total, n_total), dtype=np.float64)
-            Q_full[:n_orig, :n_orig] = Q
-        c_full = np.concatenate([c_vec, np.zeros(n_slack, dtype=np.float64)])
-    else:
-        Q_full = Q
-        c_full = c_vec
-
-    # Handle objective sense: negate for maximization
-    if model._objective.sense == ObjectiveSense.MAXIMIZE:
-        Q_full = -Q_full
-        c_full = -c_full
-        obj_const = -obj_const
-
-    return QPData(
-        # Preserve sparsity: np.asarray() on a sparse matrix silently yields a 0-d
-        # object array rather than raising, which would smuggle garbage into every
-        # consumer (#863). Consumers densify via dense_Q().
-        Q=Q_full if _sp_issparse(Q_full) else np.asarray(Q_full),  # type: ignore[arg-type]
-        c=np.asarray(c_full),  # type: ignore[arg-type]
-        A_eq=A_eq,
-        b_eq=b_eq,
-        x_l=x_l,
-        x_u=x_u,
-        obj_const=obj_const,
-        row_sense=row_sense,
-    )
+    suspend("extract_qp_data_algebraic")
 
 
 def extract_qcp_data_algebraic(model: Model) -> QCPData:
-    """Extract QCP/QCQP data by walking the expression DAG algebraically."""
+    """Suspended until its source and consequence contract is qualified."""
+    from discopt._certified_views import suspend
 
-    from discopt.modeling.core import ObjectiveSense
-
-    n_orig = sum(v.size for v in model._variables)
-    assert model._objective is not None
-    obj_expr = model._objective.expression
-
-    Q, c_vec, obj_const = _extract_quadratic_coefficients(obj_expr, model, n_orig)
-    A_ub, b_ub, A_eq, b_eq, q_rows = _extract_qcp_constraints_algebraic(model, n_orig)
-    x_l, x_u = _get_variable_bounds(model)
-
-    if model._objective.sense == ObjectiveSense.MAXIMIZE:
-        Q = -Q
-        c_vec = -c_vec
-        obj_const = -obj_const
-
-    return QCPData(
-        # ``Q`` may now be sparse too (#863) — same np.asarray hazard, same fix.
-        Q=Q if _sp_issparse(Q) else np.asarray(Q),  # type: ignore[arg-type]
-        c=np.asarray(c_vec),  # type: ignore[arg-type]
-        # Preserve sparsity: np.asarray() on a sparse matrix silently yields a 0-d
-        # object array rather than raising, which would smuggle garbage into every
-        # consumer (#863). Consumers densify via dense_A().
-        A_ub=A_ub if _sp_issparse(A_ub) else np.asarray(A_ub),  # type: ignore[arg-type]
-        b_ub=np.asarray(b_ub),  # type: ignore[arg-type]
-        A_eq=A_eq if _sp_issparse(A_eq) else np.asarray(A_eq),  # type: ignore[arg-type]
-        b_eq=np.asarray(b_eq),  # type: ignore[arg-type]
-        quadratic_constraints=q_rows,
-        x_l=np.asarray(x_l),  # type: ignore[arg-type]
-        x_u=np.asarray(x_u),  # type: ignore[arg-type]
-        obj_const=obj_const,
-    )
+    suspend("extract_qcp_data_algebraic")
 
 
 def _linear_terms_from_repr(repr_, n: int, constraint: int | None):
-    """``(terms, const)`` for one linear row: ``{col: coef}`` and the value at 0.
+    """One source owner's exact exported coefficients, without a fallback."""
+    from discopt._certified_views import SourceRefusal
 
-    ``constraint is None`` selects the objective; otherwise row ``constraint``.
-
-    Read off the expression arena. ``quadratic_form`` returns a symbolic
-    ``(quadratic, linear, constant)`` decomposition; a row is linear exactly when
-    its quadratic map is empty, and then its linear map *is* the row -- in time
-    proportional to the DAG, not to ``n``. The walk prunes exact zeros, so an
-    empty quadratic map is a stronger statement than its degree counter.
-
-    There used to be a numeric probe here, recovering the row by evaluating the
-    Rust repr at ``n`` unit vectors (``A_ij = g_i(e_j) - g_i(0)``). A model with
-    ``m`` rows cost ``m * n`` full constraint evaluations plus ``m * n`` dense
-    ``(n,)`` allocations; on ``acopf_case13659pegase_qcqp`` (n = 199,281,
-    m = 191,097) that is 3.8e10 evaluations to recover coefficients the arena was
-    already holding. It is gone -- see the module header.
-
-    Raises :class:`_NotQuadraticError` when the walk declines. It does NOT fall
-    back here: the only caller is :func:`_extract_lp_data_from_repr`, one rung of
-    the ``extract_lp_data`` ladder, and the rungs below it -- the algebraic walk,
-    then :func:`_extract_lp_data_tape` -- are the fallback. Catching it here
-    would shadow the tape rung, which is the one that handles the vector-valued
-    bodies this function cannot represent at all (#75).
-    """
-    form = (
-        repr_.objective_quadratic_form()
-        if constraint is None
-        else repr_.constraint_quadratic_form(constraint)
-    )
-    if form is None or len(form[0]) != 0:
-        raise _NotQuadraticError(
-            f"the arena walk did not prove "
-            f"{'the objective' if constraint is None else f'constraint {constraint}'} "
-            f"linear (a second-order term, an unsupported construct, a "
-            f"vector-valued body, or over the term budget)"
-        )
-    ci, cd, const = form[3], form[4], form[5]
-    return {int(j): float(v) for j, v in zip(ci, cd) if v != 0.0}, float(const)
+    root = repr_.objective_id() if constraint is None else repr_.constraint_ids()[constraint]
+    view = repr_.exact_affine(root)
+    if view is None:
+        raise SourceRefusal("row is structurally nonlinear")
+    constant, terms = view
+    return dict(terms), constant
 
 
 class _LPRows(NamedTuple):
@@ -1607,20 +736,19 @@ def _lp_rows_from_repr(model: Model, repr_, *, for_qp: bool = False) -> _LPRows:
 
     for i in range(n_con):
         sense = repr_.constraint_sense(i)
-        rhs_val = repr_.constraint_rhs(i)
         row_terms, g_at_zero = _linear_terms_from_repr(repr_, n_orig, i)
 
         if sense == "==":
             eq_terms.append(row_terms)
-            eq_rhs.append(rhs_val - g_at_zero)
+            eq_rhs.append(repr_.exact_row_view(i)[0])
         elif sense == "<=":
             ineq_terms.append(row_terms)
             ineq_senses.append("le")
-            ineq_rhs.append(rhs_val - g_at_zero)
+            ineq_rhs.append(repr_.exact_row_view(i)[0])
         elif sense == ">=":
             ineq_terms.append(row_terms)
             ineq_senses.append("ge")
-            ineq_rhs.append(rhs_val - g_at_zero)
+            ineq_rhs.append(repr_.exact_row_view(i)[0])
 
     n_eq = len(eq_terms)
     n_ineq = len(ineq_terms)
@@ -1661,18 +789,16 @@ def _lp_rows_from_repr(model: Model, repr_, *, for_qp: bool = False) -> _LPRows:
     A_eq = _materialise_A(coo_rows, coo_cols, coo_vals, m_total, n_total)
     b_eq = np.array(b_vals, dtype=np.float64)
 
-    x_l_orig, x_u_orig = _get_variable_bounds(model)
+    x_l_orig = np.asarray([repr_.var_lb(j)[0] for j in range(n_orig)])
+    x_u_orig = np.asarray([repr_.var_ub(j)[0] for j in range(n_orig)])
     x_l = np.concatenate([x_l_orig, block.lb])
     x_u = np.concatenate([x_u_orig, block.ub])
 
     # This extractor reduces each constraint to a single scalar row. Vector-/
     # matrix-valued constraints (DAE collocation residuals, `Variable @ Constant`
     # MOL stencils) cannot be represented that way, so a non-finite coefficient
-    # here means the repr path silently mis-extracted the model. Decline instead
-    # of returning corrupt data: `extract_lp_data` then falls through to the tape
-    # and autodiff paths, which expand such constraints into one row per
-    # component. (A NaN reaching the LP solver otherwise crashes/hangs HiGHS —
-    # issue surfaced via test_mol_collocation_solves.)
+    # here cannot supply a valid LP. Refuse before backend delivery; suspended
+    # tape/autodiff collectors cannot restart this source operation.
     for _name, _arr in (("A_eq", A_eq), ("b_eq", b_eq)):
         if not _all_finite(_arr):
             raise _NotLinearError(
@@ -1686,230 +812,73 @@ def _lp_rows_from_repr(model: Model, repr_, *, for_qp: bool = False) -> _LPRows:
 
 
 def _extract_lp_data_from_repr(model: Model, *, for_qp: bool = False) -> LPData:
-    """Extract LP standard form by reading the coefficients off the Rust arena.
+    """Assemble one captured scalar LP and validate source publication."""
+    from discopt._source_capture import operation
 
-    One :func:`_linear_terms_from_repr` call per row -- that function does the
-    reading, and documents what replaced the unit-vector probe this used to run --
-    over the constraint block :func:`_lp_rows_from_repr` builds. Works for
-    fast-API and ``from_nl`` models alike, where Python expression trees don't
-    exist for the algebraic walk to traverse.
-    """
-    repr_ = _model_repr_or_decline(model, _NotLinearError)
-    n_orig = repr_.n_vars
+    with operation(model) as op:
+        repr_ = op.repr
+        n_orig = repr_.n_vars
 
-    rows = _lp_rows_from_repr(model, repr_, for_qp=for_qp)
-    A_eq, b_eq, x_l, x_u, n_slack = rows.A_eq, rows.b_eq, rows.x_l, rows.x_u, rows.n_slack
+        rows = _lp_rows_from_repr(model, repr_, for_qp=for_qp)
+        A_eq, b_eq, x_l, x_u, n_slack = rows.A_eq, rows.b_eq, rows.x_l, rows.x_u, rows.n_slack
 
-    obj_terms, obj_at_zero = _linear_terms_from_repr(repr_, n_orig, None)
-    c_full = np.zeros(n_orig + n_slack, dtype=np.float64)
-    for _j, _v in obj_terms.items():
-        c_full[_j] = _v
+        obj_terms, obj_at_zero = _linear_terms_from_repr(repr_, n_orig, None)
+        c_full = np.zeros(n_orig + n_slack, dtype=np.float64)
+        for _j, _v in obj_terms.items():
+            c_full[_j] = _v
 
-    if repr_.objective_sense == "maximize":
-        c_full = -c_full
-        obj_at_zero = -obj_at_zero
+        if repr_.objective_sense == "maximize":
+            c_full = -c_full
+            obj_at_zero = -obj_at_zero
 
-    if not _all_finite(c_full):
-        raise _NotLinearError(
-            "repr-based LP extraction produced non-finite c; the model has a "
-            "vector-valued objective that is not scalar-representable"
+        if not _all_finite(c_full):
+            raise _NotLinearError(
+                "repr-based LP extraction produced non-finite c; the model has a "
+                "vector-valued objective that is not scalar-representable"
+            )
+
+        return LPData(
+            c=np.asarray(c_full),  # type: ignore[arg-type]
+            # Preserve sparsity: np.asarray() on a sparse matrix silently yields a 0-d
+            # object array rather than raising, which would smuggle garbage into every
+            # consumer (#863). Consumers densify via dense_A().
+            A_eq=A_eq if _sp_issparse(A_eq) else np.asarray(A_eq),  # type: ignore[arg-type]
+            b_eq=np.asarray(b_eq),  # type: ignore[arg-type]
+            x_l=np.asarray(x_l),  # type: ignore[arg-type]
+            x_u=np.asarray(x_u),  # type: ignore[arg-type]
+            obj_const=obj_at_zero,
+            row_sense=rows.row_sense,
         )
-
-    return LPData(
-        c=np.asarray(c_full),  # type: ignore[arg-type]
-        # Preserve sparsity: np.asarray() on a sparse matrix silently yields a 0-d
-        # object array rather than raising, which would smuggle garbage into every
-        # consumer (#863). Consumers densify via dense_A().
-        A_eq=A_eq if _sp_issparse(A_eq) else np.asarray(A_eq),  # type: ignore[arg-type]
-        b_eq=np.asarray(b_eq),  # type: ignore[arg-type]
-        x_l=np.asarray(x_l),  # type: ignore[arg-type]
-        x_u=np.asarray(x_u),  # type: ignore[arg-type]
-        obj_const=obj_at_zero,
-        row_sense=rows.row_sense,
-    )
 
 
 def _extract_qp_data_symbolic(model: Model) -> QPData:
-    """Extract QP standard form by reading the coefficients off the expression DAG.
+    """Suspended until its source/consequence contract is qualified."""
+    from discopt._certified_views import suspend
 
-    This is the first rung of the ``extract_qp_data`` ladder.
-    The Rust arena already walks the whole DAG to answer ``is_quadratic`` -- a
-    *degree* question whose answer is a bool -- and
-    ``ModelRepr.objective_quadratic_form`` emits the coefficients that walk
-    already sees, as a sparse COO triplet, in O(nodes).
-
-    Why this exists. The probe recovers the same numbers from
-    ``f(e_i + e_j) - f(e_i) - f(e_j) + f(0)``, one model evaluation per variable
-    *pair*: O(|support|^2). Measured over the 150-instance MINLPLib MIQP family
-    (BQP/IQP/MBQP/MIQP), probing costs **71,330 s** and this walk costs
-    **5.99 s** -- and the walk declines on none of them. Per instance the worst
-    case is ``unitcommit_200_100_1_mod_8`` (n = 25,700): 28,288 s of probing
-    against 0.042 s here, for a Q with 4,662 nonzeros whose dense form is 5.3 GB.
-
-    It is also *more accurate*, not merely faster. Every coefficient here is a
-    sum of products of literals in the DAG, so there is no subtractive
-    cancellation; the probe identities are differences of nearly-equal floats,
-    which is what returned ``Q = 0`` for a sum of squares and certified a false
-    optimum in #866. On ``chimera_mis-01`` the probe spends 275 s and then fails
-    its own #866 verification (-171.42 against a true -174.09), so the work is
-    discarded and redone by the tape.
-
-    Verified against ``repr_.evaluate_objective`` at 5 random points on each of
-    the 150 instances: 750 comparisons, worst relative error 6.9e-14, zero
-    mismatches.
-
-    Raises :class:`_NotQuadraticError` when the walk declines -- the objective
-    is not a quadratic form, it uses a construct the walk does not represent, or
-    its coefficients would not fit the term budget. The walk never approximates,
-    so a decline is the only failure mode and the dispatcher falls through.
-    """
-    repr_ = _model_repr_or_decline(model, _NotQuadraticError)
-    n_orig = repr_.n_vars
-
-    form = repr_.objective_quadratic_form()
-    if form is None:
-        raise _NotQuadraticError(
-            "the objective is not representable as a quadratic form by the "
-            "symbolic DAG walk (not degree 2, an unsupported construct, or over "
-            "the coefficient budget) — falling through to the next extractor"
-        )
-    Q, c_vec, obj_const = _quadratic_form_to_coefficients(form, n_orig)
-    return _assemble_qp_from_repr(model, repr_, n_orig, Q, c_vec, obj_const)
+    suspend("_extract_qp_data_symbolic")
 
 
 def _quadratic_form_to_coefficients(form, n: int):
-    """Convert a ``(qi, qj, qd, ci, cd, constant)`` COO quadratic form -- what
-    ``ModelRepr.objective_quadratic_form`` / ``.constraint_quadratic_form``
-    return -- into the ``0.5 x' Q x + c'x + d`` triple every consumer here
-    expects.
+    """Suspended until its source/consequence contract is qualified."""
+    from discopt._certified_views import suspend
 
-    The walk returns the FULL coefficient of ``x_i * x_j``; QPData carries the
-    ``0.5 x' Q x`` convention with a symmetric Q. So a diagonal coefficient
-    doubles (``0.5 * Q[i,i] * x_i^2 == qd * x_i^2`` requires ``Q[i,i] = 2*qd``)
-    and an off-diagonal splits across the two symmetric halves
-    (``0.5 * 2 * Q[i,j] == qd`` requires ``Q[i,j] = Q[j,i] = qd``).
-
-    The doubling is on THIS arm only. :func:`_tape_quadratic_coefficients`, the
-    fallback when the walk declines, returns a Hessian -- and the Hessian of
-    ``0.5 x' Q x`` is already ``Q``, diagonal included -- so applying the same
-    correction there would double every diagonal a second time. Each function
-    documents its own convention because the two arms feed the same consumers.
-
-    Shared by the objective arm and the quadratic-constraint arm so the two
-    conventions cannot drift apart.
-    """
-    qi, qj, qd, ci, cd, const = form
-    qi = np.asarray(qi, dtype=np.int64)
-    qj = np.asarray(qj, dtype=np.int64)
-    qd = np.asarray(qd, dtype=np.float64)
-
-    _is_diag = qi == qj
-    rows = np.concatenate([qi[_is_diag], qi[~_is_diag], qj[~_is_diag]])
-    cols = np.concatenate([qj[_is_diag], qj[~_is_diag], qi[~_is_diag]])
-    vals = np.concatenate([2.0 * qd[_is_diag], qd[~_is_diag], qd[~_is_diag]])
-
-    c_vec = np.zeros(n, dtype=np.float64)
-    if len(ci):
-        c_vec[np.asarray(ci, dtype=np.int64)] = np.asarray(cd, dtype=np.float64)
-
-    # Dense while it comfortably fits, sparse beyond that (#863) -- consumers
-    # accept either, and a dense Q is 5.3 GB at n = 25,700.
-    if (n * n * 8) <= _QP_DENSE_Q_MAX_BYTES and not _FORCE_SPARSE_Q.get():
-        Q = np.zeros((n, n), dtype=np.float64)
-        if len(rows):
-            Q[rows, cols] = vals
-    else:
-        import scipy.sparse as _sp
-
-        Q = cast(np.ndarray, _sp.csr_matrix((vals, (rows, cols)), shape=(n, n)))
-
-    return Q, c_vec, float(const)
+    suspend("_quadratic_form_to_coefficients")
 
 
 def _quadratic_coefficients(
     repr_, n_vars: int, constraint: int | None, tape_factory=None, maximize: bool = False
 ):
-    """``(Q, c, d)`` for the objective (``constraint is None``) or one constraint.
+    """Suspended until its source/consequence contract is qualified."""
+    from discopt._certified_views import suspend
 
-    Reads the coefficients off the expression arena. When the walk declines -- an
-    unsupported construct, a vector-valued body, or a form over the term budget --
-    falls back to :func:`_tape_quadratic_coefficients`, one AD-tape Hessian for
-    that row. Both arms are exact; neither probes.
-
-    ``tape_factory`` is a zero-argument callable returning the shared
-    :class:`TapeNLPEvaluator` for this model (or ``None`` when the model is not
-    representable). A factory rather than an evaluator for two reasons: it is
-    called only when the walk actually declines, so the common path never pays to
-    build a tape; and the caller memoises it, so a model with ``m`` declining rows
-    builds one tape rather than ``m``. ``tape_factory=None`` means the caller has
-    no tape to offer, and a decline is then a loud :class:`_NotQuadraticError`
-    rather than a guess.
-
-    This is the QCP/QCQP counterpart of :func:`_extract_qp_data_symbolic`, and the
-    per-row cost mattered more here than on the objective: the numeric probe this
-    replaced ran **once per constraint**, so a model with ``m`` quadratic rows paid
-    ``m`` separate O(|support|^2) pair sweeps.
-    """
-    form = (
-        repr_.objective_quadratic_form()
-        if constraint is None
-        else repr_.constraint_quadratic_form(constraint)
-    )
-    if form is not None:
-        return _quadratic_form_to_coefficients(form, n_vars)
-
-    tape = tape_factory() if tape_factory is not None else None
-    if tape is None:
-        raise _NotQuadraticError(
-            f"the arena walk declined "
-            f"{'the objective' if constraint is None else f'constraint {constraint}'} "
-            f"(unsupported construct, vector-valued body, or over the term budget) "
-            f"and no AD tape is available to fall back on"
-        )
-    return _tape_quadratic_coefficients(tape, n_vars, constraint, maximize=maximize)
+    suspend("_quadratic_coefficients")
 
 
 def _tape_quadratic_coefficients(tape, n_vars: int, constraint: int | None, maximize: bool = False):
-    """``(Q, c, d)`` for one row from the AD tape -- the analytical fallback.
+    """Suspended until its source/consequence contract is qualified."""
+    from discopt._certified_views import suspend
 
-    The row is quadratic by classification, so its Hessian is constant and one
-    evaluation at the origin gives it exactly.
-
-    In the ``0.5 x' Q x + c'x + d`` convention every consumer here uses, ``Q`` IS
-    the Hessian (the Hessian of ``0.5 x' Q x`` is ``Q``), so no factor of two is
-    applied on this arm. :func:`_quadratic_form_to_coefficients` documents why the
-    arena arm needs one and this arm does not -- the walk emits the FULL
-    coefficient of ``x_i x_j``, a second derivative is already doubled on the
-    diagonal.
-
-    ``evaluate_lagrangian_hessian(x, obj_factor=0, lambda_=e_i)`` isolates
-    ``H(g_i)``: it is the only way to get a single constraint's curvature out of a
-    Lagrangian evaluator, and a nonzero ``obj_factor`` here would silently add the
-    objective's Hessian into every constraint row.
-
-    ``maximize`` is the MODEL's sense, passed in rather than read off the tape --
-    the tape's own flag is private and means "I already negated it", which is the
-    opposite question. The objective arm undoes that flip so it returns in the
-    model's own sense, matching the arena arm, because the caller applies one
-    shared negation to whichever arm ran. :func:`_qp_terms_tape` documents the
-    same correction, where omitting it handed a maximisation to a minimiser and
-    produced a false optimum. Constraint rows are never flipped.
-    """
-    x0 = np.zeros(n_vars, dtype=np.float64)
-    if constraint is None:
-        Q = np.asarray(tape.evaluate_hessian(x0), dtype=np.float64)
-        c_vec = np.asarray(tape.evaluate_gradient(x0), dtype=np.float64)
-        const = float(tape.evaluate_objective(x0))
-        if maximize:
-            Q, c_vec, const = -Q, -c_vec, -const
-        return Q, c_vec, const
-
-    lam = np.zeros(tape.n_constraints, dtype=np.float64)
-    lam[constraint] = 1.0
-    Q = np.asarray(tape.evaluate_lagrangian_hessian(x0, 0.0, lam), dtype=np.float64)
-    c_vec = np.asarray(tape.evaluate_jacobian(x0), dtype=np.float64)[constraint]
-    const = float(np.asarray(tape.evaluate_constraints(x0), dtype=np.float64)[constraint])
-    return Q, np.asarray(c_vec, dtype=np.float64), const
+    suspend("_tape_quadratic_coefficients")
 
 
 def _extraction_tape(model: Model, repr_, n_orig: int):
@@ -1938,827 +907,71 @@ def _extraction_tape(model: Model, repr_, n_orig: int):
 
 
 def _assemble_qp_from_repr(model, repr_, n_orig: int, Q, c_vec, d: float) -> QPData:
-    """Attach constraints, slack padding and objective sense to a recovered
-    ``(Q, c, d)`` and package it as :class:`QPData`.
+    """Suspended until its source/consequence contract is qualified."""
+    from discopt._certified_views import suspend
 
-    Shared by every rung that recovers ``(Q, c, d)`` from the repr, so they
-    cannot drift: they differ only in how ``Q`` and ``c`` are recovered, and
-    everything downstream of that -- the LP constraint extraction, the
-    slack block, the maximize negation (#28) -- is this one function.
-
-    ``Q`` follows the ``0.5 x' Q x + c'x + d`` convention and is symmetric;
-    it may be dense or sparse and is passed through unchanged.
-    """
-    # Constraints only: this caller supplies its own (quadratic) objective, and
-    # the arena walk would refuse to read that one as linear. See _lp_rows_from_repr.
-    # ``for_qp``: the IPM consumer takes ``A x = b`` and wants no zero-fixed
-    # logical per equality row (discopt._relax.std_form).
-    rows = _lp_rows_from_repr(model, repr_, for_qp=True)
-    n_slack = rows.n_slack
-
-    if n_slack > 0:
-        n_total = n_orig + n_slack
-        import scipy.sparse as _sp
-
-        if _sp.issparse(Q):
-            # Pad sparsely: densifying here would defeat the whole point (#863).
-            Q_full = _sp.block_diag((Q, _sp.csr_matrix((n_slack, n_slack))), format="csr")
-        else:
-            Q_full = np.zeros((n_total, n_total), dtype=np.float64)
-            Q_full[:n_orig, :n_orig] = Q
-        c_full = np.concatenate([c_vec, np.zeros(n_slack, dtype=np.float64)])
-    else:
-        Q_full = Q
-        c_full = c_vec
-
-    # Maximize → minimize -f: the QP backends always minimize, so negate the
-    # whole quadratic (Q, c, constant). Without this the repr path returns the
-    # raw maximize form — an indefinite Q for a concave-maximize objective — which
-    # the QP solver rejects (and the autodiff fallback would have handled
-    # correctly), silently yielding a wrong optimum. Mirrors the negation in
-    # `_extract_lp_data_from_repr` and `_extract_qp_data_autodiff`. (Surfaced via
-    # test_maximize_objective_sign_not_negated, issue #28.)
-    if repr_.objective_sense == "maximize":
-        Q_full = -Q_full
-        c_full = -c_full
-        d = -d
-
-    return QPData(
-        # Preserve sparsity: np.asarray() on a sparse matrix silently yields a
-        # 0-d object array rather than raising, which would smuggle garbage into
-        # every consumer (#863). Consumers densify via dense_Q().
-        Q=Q_full if _sp_issparse(Q_full) else np.asarray(Q_full),  # type: ignore[arg-type]
-        c=np.asarray(c_full),  # type: ignore[arg-type]
-        A_eq=rows.A_eq,  # type: ignore[arg-type]
-        b_eq=rows.b_eq,  # type: ignore[arg-type]
-        x_l=rows.x_l,  # type: ignore[arg-type]
-        x_u=rows.x_u,  # type: ignore[arg-type]
-        obj_const=d,
-        row_sense=rows.row_sense,
-    )
+    suspend("_assemble_qp_from_repr")
 
 
 def _extract_qcp_data_from_repr(model: Model) -> QCPData:
-    """Extract QCP/QCQP data by evaluating the Rust ModelRepr."""
+    """Suspended until its source and consequence contract is qualified."""
+    from discopt._certified_views import suspend
 
-    repr_ = _model_repr_or_decline(model, _NotQuadraticError)
-
-    n_orig = repr_.n_vars
-
-    # One-slot memo. An empty list means "not built yet"; a one-element list means
-    # "built", and that one element may legitimately be None (the model is not
-    # tape-representable). Distinguishing those two states is the whole point -- a
-    # plain ``None`` sentinel would rebuild the tape on every declining row.
-    _tape_memo: list = []
-
-    def _tape():
-        if not _tape_memo:
-            _tape_memo.append(_extraction_tape(model, repr_, n_orig))
-        return _tape_memo[0]
-
-    Q, c_vec, obj_const = _quadratic_coefficients(
-        repr_, n_orig, None, tape_factory=_tape, maximize=repr_.objective_sense == "maximize"
-    )
-
-    # COO accumulators rather than lists of dense rows (#863); see _materialise_A.
-    ub_coo: tuple[list[int], list[int], list[float]] = ([], [], [])
-    ub_rhs: list[float] = []
-    eq_coo: tuple[list[int], list[int], list[float]] = ([], [], [])
-    eq_rhs: list[float] = []
-    q_rows: list[QuadraticConstraintData] = []
-
-    for i in range(repr_.n_constraints):
-        row_Q, row_c, row_const = _quadratic_coefficients(repr_, n_orig, i, tape_factory=_tape)
-        sense = repr_.constraint_sense(i)
-        rhs = float(repr_.constraint_rhs(i)) - float(row_const)
-        if _quadratic_row_has_terms(row_Q):
-            q_rows.append(
-                QuadraticConstraintData(
-                    # Preserve sparsity (see dense_Q / #863): np.asarray() on a scipy
-                    # sparse matrix returns a 0-d object array instead of raising.
-                    Q=row_Q if _sp_issparse(row_Q) else np.asarray(row_Q),  # type: ignore[arg-type]
-                    c=np.asarray(row_c),  # type: ignore[arg-type]
-                    sense=sense,
-                    rhs=rhs,
-                )
-            )
-            continue
-        if sense == "==":
-            _append_dense_row_coo(*eq_coo, len(eq_rhs), row_c)
-            eq_rhs.append(rhs)
-        elif sense == "<=":
-            _append_dense_row_coo(*ub_coo, len(ub_rhs), row_c)
-            ub_rhs.append(rhs)
-        elif sense == ">=":
-            _append_dense_row_coo(*ub_coo, len(ub_rhs), -row_c)
-            ub_rhs.append(-rhs)
-
-    x_l, x_u = _get_variable_bounds(model)
-    A_ub = _materialise_A(*ub_coo, len(ub_rhs), n_orig)
-    b_ub = np.asarray(ub_rhs, dtype=np.float64)
-    A_eq = _materialise_A(*eq_coo, len(eq_rhs), n_orig)
-    b_eq = np.asarray(eq_rhs, dtype=np.float64)
-
-    if repr_.objective_sense == "maximize":
-        Q = -Q
-        c_vec = -c_vec
-        obj_const = -obj_const
-
-    return QCPData(
-        # Preserve sparsity (see dense_Q / #863, #875).
-        Q=Q if _sp_issparse(Q) else np.asarray(Q),  # type: ignore[arg-type]
-        c=np.asarray(c_vec),  # type: ignore[arg-type]
-        # Preserve sparsity (see dense_A / #863).
-        A_ub=A_ub if _sp_issparse(A_ub) else np.asarray(A_ub),  # type: ignore[arg-type]
-        b_ub=np.asarray(b_ub),  # type: ignore[arg-type]
-        A_eq=A_eq if _sp_issparse(A_eq) else np.asarray(A_eq),  # type: ignore[arg-type]
-        b_eq=np.asarray(b_eq),  # type: ignore[arg-type]
-        quadratic_constraints=tuple(q_rows),
-        x_l=np.asarray(x_l),  # type: ignore[arg-type]
-        x_u=np.asarray(x_u),  # type: ignore[arg-type]
-        obj_const=float(obj_const),
-    )
+    suspend("_extract_qcp_data_from_repr")
 
 
 def extract_lp_data(model: Model, *, for_qp: bool = False) -> LPData:
-    """Extract LP standard form from a model classified as LP.
-
-    Tries Rust repr-based extraction first (for fast-API models), then
-    algebraic extraction (for expression-based), then falls back to
-    autodiff-based extraction if the DAG walk fails.
-
-    Constraints are converted to equalities with a logical (slack) column per
-    :mod:`discopt._relax.std_form` — that module owns the layout, and every rung
-    of this ladder produces the same one:
-      - body <= 0 becomes body + s = 0, s >= 0
-      - body >= 0 becomes body - s = 0, s >= 0
-      - body == 0 becomes body + s = 0, s == 0 (row-logical layout only)
-
-    Args:
-        model: A Model classified as ProblemClass.LP.
-        for_qp: The caller is marshaling for POUNCE's interior-point QP solver,
-            which wants no zero-fixed logical on an equality row. Pins the
-            inequality-only block whatever the layout flag says.
-
-    Returns:
-        LPData with c, A_eq, b_eq, x_l, x_u.
-    """
-    # The arena walk goes first, unconditionally. It used to be gated on
-    # ``_builder is not None`` with a second, ungated copy of the same call further
-    # down the ladder -- because it was a numeric probe then, cheap on a fast-API
-    # model and something you wanted to defer on anything else. It reads the
-    # arena now (see ``_linear_terms_from_repr``), so it is O(nodes) either way
-    # and there is exactly one rung. The ``_builder`` gate was never about
-    # correctness: ``model_to_repr`` accepts ``_builder=None``.
-    # #1520: narrowed. Each rung raises one of ``_EXTRACTION_DECLINES`` when it
-    # cannot represent the model (``model_to_repr``'s own refusals are re-raised as
-    # one); any other exception is a defect in the rung and propagates.
-    try:
-        return _extract_lp_data_from_repr(model, for_qp=for_qp)
-    except _EXTRACTION_DECLINES as exc:
-        # Each rung of this ladder is a *fast path*: a silent fall-through turns
-        # "the repr extractor declined" into an unexplained measurement.
-        logger.debug("LP repr extraction declined: %s: %s", type(exc).__name__, exc)
-
-    # #1520: narrowed (see above).
-    try:
-        return extract_lp_data_algebraic(model, for_qp=for_qp)
-    except _EXTRACTION_DECLINES as exc:
-        logger.debug("LP algebraic extraction declined: %s: %s", type(exc).__name__, exc)
-
-    # #75: the last JAX-free rung. The three above all reduce a constraint to one
-    # scalar row, so a vector-valued body (DAE collocation residual, MOL spatial
-    # stencil) reached `_extract_lp_data_autodiff` and imported JAX on a default
-    # solve. The tape fans such a body out into one row per component, which is
-    # the only thing `jax.jacobian` was still being used for here.
-    _tape_lp = _extract_lp_data_tape(model, for_qp=for_qp)
-    if _tape_lp is not None:
-        return _tape_lp
-
-    # #1720: the tape declines a body too dense for its node budget
-    # (``_MAX_TAPE_NODES``) -- exactly the array-native form (``sum(C * x)``,
-    # ``sum(x, axis=k) <= v``) that is cheapest to read sparsely. The array-affine
-    # walk reads it as sparse matrices in O(nnz). It sits *after* the tape so that
-    # every model an earlier rung already handled is extracted exactly as before.
-    _vec_lp = _extract_lp_data_vectorized(model, for_qp=for_qp)
-    if _vec_lp is not None:
-        return _vec_lp
-
-    return _extract_lp_data_autodiff(model, for_qp=for_qp)
+    """Assemble LP data from the one admitted source; refusal propagates."""
+    return _extract_lp_data_from_repr(model, for_qp=for_qp)
 
 
 def _extract_lp_data_vectorized(model: Model, *, for_qp: bool = False) -> LPData | None:
-    """Extract LP standard form with the array-native affine walk, or ``None`` (#1720).
+    """Suspended until its source and consequence contract is qualified."""
+    from discopt._certified_views import suspend
 
-    :func:`discopt._relax.affine_array.affine_of` maps each constraint body and
-    the objective to its exact affine map ``M @ x + b`` with ``M`` a scipy CSR
-    matrix, so ``sum(C * x)`` with an ndarray ``C`` and ``sum(x, axis=k) <= v``
-    become sparse-matrix products on their nonzeros -- no per-element expansion
-    (the tape's node budget) and no dense Jacobian (the JAX rung, which needed
-    16 GB for the 1000x1000 transport LP of #1720 and was SIGKILLed).
-
-    An array-valued body fans out into one row per element in C order, rows
-    ordered equalities first and then inequalities, each in constraint order --
-    the layout :func:`_extract_lp_data_tape` produces, so the two rungs agree row
-    for row on any model both accept.
-
-    Exact by construction: the walk evaluates nothing numerically and refuses
-    (``NotAffineError``) on any construct it cannot represent, including a
-    product of two variable-carrying operands, so a non-affine body is a decline,
-    never a linearisation. Returns ``None`` on any decline; the caller falls back.
-    """
-    from discopt._relax.affine_array import NotAffineError, affine_of
-    from discopt.modeling.core import ObjectiveSense
-
-    n_orig = sum(v.size for v in model._variables)
-    assert model._objective is not None
-    if getattr(model, "_builder_linear_blocks", None):
-        # Builder-resident rows (#840) are not in ``model._constraints``; walking
-        # only that list would silently drop them -- a larger feasible set.
-        logger.debug("LP vectorized extraction declined: model has builder-resident rows")
-        return None
-
-    def _offset(var: Variable) -> int:
-        return _compute_var_offset(var, model)
-
-    # One memo across the objective and every row (#1987): the bodies share their
-    # variable and element nodes.
-    memo: dict = {}
-    try:
-        obj = affine_of(model._objective.expression, _offset, n_orig, memo=memo)
-        if obj.size != 1:
-            logger.debug("LP vectorized extraction declined: objective has shape %s", obj.shape)
-            return None
-        eq_blocks: list[tuple[Any, str]] = []
-        ineq_blocks: list[tuple[Any, str]] = []
-        for con in model._constraints:
-            if not isinstance(con, Constraint):
-                continue
-            if con.sense not in ("==", "<=", ">="):
-                logger.debug("LP vectorized extraction declined: unsupported sense %r", con.sense)
-                return None
-            aff = affine_of(con.body, _offset, n_orig, memo=memo)
-            (eq_blocks if con.sense == "==" else ineq_blocks).append((aff, con.sense))
-    except NotAffineError as exc:
-        logger.debug("LP vectorized extraction declined: %s", exc)
-        return None
-
-    import scipy.sparse as _sp
-
-    def _rows(aff) -> Any:
-        if aff.M is None:
-            return _sp.csr_matrix((aff.size, n_orig), dtype=np.float64)
-        return aff.M
-
-    blocks = eq_blocks + ineq_blocks
-    if blocks:
-        A_orig = _sp.vstack([_rows(aff) for aff, _ in blocks], format="csr")
-        body0 = np.concatenate([aff.b for aff, _ in blocks])
-    else:
-        A_orig = _sp.csr_matrix((0, n_orig), dtype=np.float64)
-        body0 = np.zeros(0, dtype=np.float64)
-    c_vec = (
-        np.zeros(n_orig, dtype=np.float64)
-        if obj.M is None
-        else np.asarray(obj.M.toarray(), dtype=np.float64).reshape(-1)
-    )
-    obj_const = float(obj.b[0])
-
-    # NaN/inf coefficients are a defect in the data, not something to hand an LP
-    # solver; decline so the fallback (and its own checks) sees the model.
-    if not (
-        np.all(np.isfinite(A_orig.data))
-        and np.all(np.isfinite(body0))
-        and np.all(np.isfinite(c_vec))
-        and math.isfinite(obj_const)
-    ):
-        logger.debug("LP vectorized extraction declined: non-finite coefficient")
-        return None
-
-    n_eq = sum(aff.size for aff, _ in eq_blocks)
-    senses = ["eq"] * n_eq + [
-        "le" if sense == "<=" else "ge" for aff, sense in ineq_blocks for _ in range(aff.size)
-    ]
-    m_rows = len(senses)
-    block = _logical_block(
-        senses,
-        n_orig,
-        eq_logicals=False if for_qp else None,
-        inf_value=np.inf,
-    )
-    n_slack = block.n_logical
-    n_total = n_orig + n_slack
-
-    # body <= 0 becomes body + s = 0; body >= 0 becomes body - s = 0; s >= 0.
-    # An equality's logical (row-logical layout only) is fixed at 0 by its box.
-    coo = A_orig.tocoo()
-    slack_rows, slack_cols, slack_vals = block.entries()
-    A_eq = _materialise_A(
-        np.concatenate([coo.row, slack_rows]),  # type: ignore[arg-type]
-        np.concatenate([coo.col, slack_cols]),  # type: ignore[arg-type]
-        np.concatenate([coo.data, slack_vals]),  # type: ignore[arg-type]
-        m_rows,
-        n_total,
-    )
-    b_eq = -body0
-
-    x_l_orig, x_u_orig = _get_variable_bounds(model)
-    c_full = np.concatenate([c_vec, np.zeros(n_slack, dtype=np.float64)])
-    x_l = np.concatenate([x_l_orig, block.lb])
-    x_u = np.concatenate([x_u_orig, block.ub])
-
-    # Handle objective sense: negate for maximization (solvers always minimize).
-    if model._objective.sense == ObjectiveSense.MAXIMIZE:
-        c_full = -c_full
-        obj_const = -obj_const
-
-    return LPData(
-        c=c_full,  # type: ignore[arg-type]
-        A_eq=A_eq,  # type: ignore[arg-type]
-        b_eq=b_eq,  # type: ignore[arg-type]
-        x_l=x_l,  # type: ignore[arg-type]
-        x_u=x_u,  # type: ignore[arg-type]
-        obj_const=obj_const,
-        row_sense=block.row_sense,
-    )
+    suspend("_extract_lp_data_vectorized")
 
 
 def _extract_lp_data_tape(model: Model, *, for_qp: bool = False) -> LPData | None:
-    """Extract LP standard form from the JAX-free tape evaluator, or ``None``.
+    """Suspended until its source and consequence contract is qualified."""
+    from discopt._certified_views import suspend
 
-    This is the rung that takes **vector-valued constraint bodies** off JAX.
-    Every other JAX-free extractor collapses a constraint to one scalar row:
-    ``_extract_lp_data_from_repr`` reads one scalar row per constraint off the
-    arena, and cannot represent an array-valued body at all, while
-    ``_extract_linear_coefficients_sparse`` refuses an array variable in scalar
-    position outright (C-29 — collapsing it to one summed row certifies
-    infeasible points). So a DAE collocation model or an MOL spatial stencil
-    fell all the way through to ``_extract_lp_data_autodiff`` and imported JAX on
-    a default solve; measured on a 3-element/3-point Radau collocation model,
-    210 ``jax*`` modules.
-
-    ``TapeNLPEvaluator`` already has exactly the fan-out ``jax.jacobian`` was
-    being used for: ``_build`` compiles each body with
-    ``compile_to_nl_array(...).reshape(-1)``, so an array-valued body is one
-    ``Constraint`` and many tape rows, in the same C order the JAX evaluator
-    concatenates. ``constraint_row_map()`` gives the ``(start, stop,
-    Constraint)`` back, which is what turns tape rows into LP rows with the
-    right sense and the right slack column.
-
-    Returns ``None`` — never a guess — when the tape cannot represent the model,
-    when its variable layout disagrees with this module's flat order, or when
-    the affine check below fails; the caller then falls back to JAX.
-    """
-    from discopt._tape_nlp_evaluator import try_build
-    from discopt.modeling.core import ObjectiveSense
-
-    n_orig = sum(v.size for v in model._variables)
-    ev = try_build(model)
-    if ev is None:
-        return None
-    if ev.n_variables != n_orig:
-        # Same guard as `_qp_terms_tape`: the columns are this module's flat slot
-        # order, so a differing width means the two disagree about the layout and
-        # every coefficient would land in the wrong column — silently.
-        logger.debug(
-            "LP tape extraction skipped: tape has %d variables, model flat width is %d",
-            ev.n_variables,
-            n_orig,
-        )
-        return None
-
-    x_zero = np.zeros(n_orig, dtype=np.float64)
-    body0 = np.asarray(ev.evaluate_constraints(x_zero), dtype=np.float64).reshape(-1)
-    m_rows = int(body0.shape[0])
-
-    # Row -> sense, via the map the tape builds from the same list its rows come
-    # from. `""` marks a row no source constraint claimed; that would mean the
-    # map and the row list have drifted, so decline rather than emit a row whose
-    # sense is a guess.
-    row_sense: list[str] = [""] * m_rows
-    for start, stop, con in ev.constraint_row_map():
-        if con.sense not in ("==", "<=", ">="):
-            logger.debug("LP tape extraction declined: unsupported sense %r", con.sense)
-            return None
-        if stop > m_rows:
-            logger.debug("LP tape extraction declined: row map overruns %d tape rows", m_rows)
-            return None
-        for r in range(start, stop):
-            row_sense[r] = con.sense
-    if any(s == "" for s in row_sense):
-        logger.debug("LP tape extraction declined: row map does not cover every tape row")
-        return None
-
-    jac_rows, jac_cols = ev.jacobian_structure()
-    jac_vals = np.asarray(ev.evaluate_jacobian_values(x_zero), dtype=np.float64)
-
-    # Soundness gate, not a sanity check. `c`/`A` here are the *affine model* of
-    # the objective and bodies at the origin, which is the true model only when
-    # both are affine. `classify_problem` says LP/QP, but this extractor is the
-    # last rung before JAX and a mis-classification would linearise a nonlinear
-    # body and hand the B&B a relaxation that cuts off feasible points — a false
-    # `optimal`, with no symptom. Two extra tape evaluations rule that out.
-    # Two points, not one: a single point can agree by coincidence (``x*(x -
-    # 1/7)`` matches its origin tangent exactly at ``x = 1/7``, which is the
-    # first pattern), and the second pattern is not a multiple of the first.
-    # Deterministic, not random, so a decline is reproducible.
-    lb_p, ub_p = _get_variable_bounds(model)
-    for _period, _scale in ((7, 1.0), (5, -0.5)):
-        x_probe = np.array(
-            [_scale * ((j % _period) + 1) / _period for j in range(n_orig)], dtype=np.float64
-        )
-        x_probe = np.clip(x_probe, lb_p, ub_p)
-        x_probe = np.where(np.isfinite(x_probe), x_probe, 0.0)
-        body_probe = np.asarray(ev.evaluate_constraints(x_probe), dtype=np.float64).reshape(-1)
-        affine_probe = body0.copy()
-        if jac_vals.size:
-            np.add.at(affine_probe, jac_rows, jac_vals * x_probe[jac_cols])
-        tol = 1e-7 * (1.0 + np.abs(body_probe))
-        if body_probe.shape != affine_probe.shape or not np.all(
-            np.abs(body_probe - affine_probe) <= tol
-        ):
-            logger.debug("LP tape extraction declined: constraint bodies are not affine")
-            return None
-
-    # `c`/`obj_const` are the affine model of the objective at the origin, which
-    # is what `jax.grad(obj_fn)(0)` / `obj_fn(0)` give in the JAX arm. No affine
-    # gate on the objective, deliberately: `_extract_qp_data_autodiff` calls this
-    # function *for the constraints* on a QP, where the objective is quadratic by
-    # construction and this `c` is discarded. Gating on it would decline every QP.
-    c_vec = np.asarray(ev.evaluate_gradient(x_zero), dtype=np.float64)
-    obj_const = float(ev.evaluate_objective(x_zero))
-
-    assert model._objective is not None
-    _maximize = model._objective.sense == ObjectiveSense.MAXIMIZE
-    if _maximize:
-        # Back to the MODEL's sense: `TapeNLPEvaluator._build` negates a MAXIMIZE
-        # objective, so the tape already minimises. Undo it here and let the
-        # shared negation at the tail apply, so this arm's sense handling is
-        # literally the same code as every other extractor's. Eliding this pair
-        # is what made `_qp_terms_tape` hand a maximisation to a minimiser.
-        c_vec = -c_vec
-        obj_const = -obj_const
-
-    # Equalities first, then inequalities with one slack each — the row order
-    # every other extractor in this module produces.
-    eq_src = [r for r in range(m_rows) if row_sense[r] == "=="]
-    ineq_src = [r for r in range(m_rows) if row_sense[r] != "=="]
-    n_eq = len(eq_src)
-    block = _logical_block(
-        ["eq"] * n_eq + ["le" if row_sense[r] == "<=" else "ge" for r in ineq_src],
-        n_orig,
-        eq_logicals=False if for_qp else None,
-        inf_value=np.inf,
-    )
-    n_slack = block.n_logical
-    n_total = n_orig + n_slack
-
-    new_row = np.full(m_rows, -1, dtype=np.int64)
-    for k, r in enumerate(eq_src):
-        new_row[r] = k
-    for k, r in enumerate(ineq_src):
-        new_row[r] = n_eq + k
-
-    if m_rows and n_orig and jac_vals.size:
-        # Sum duplicate (row, col) entries the way `evaluate_jacobian`'s
-        # `np.add.at` does — `_materialise_A` *assigns*, so a repeated structure
-        # entry would otherwise drop every contribution but the last.
-        key = new_row[jac_rows] * np.int64(n_orig) + jac_cols.astype(np.int64)
-        uniq, inverse = np.unique(key, return_inverse=True)
-        summed = np.bincount(inverse, weights=jac_vals, minlength=uniq.shape[0])
-        coo_rows = (uniq // np.int64(n_orig)).astype(np.intp)
-        coo_cols = (uniq % np.int64(n_orig)).astype(np.intp)
-        coo_vals = summed.astype(np.float64)
-    else:
-        coo_rows = np.zeros(0, dtype=np.intp)
-        coo_cols = np.zeros(0, dtype=np.intp)
-        coo_vals = np.zeros(0, dtype=np.float64)
-
-    # body <= 0 becomes body + s = 0; body >= 0 becomes body - s = 0; s >= 0.
-    # An equality's logical (row-logical layout only) is fixed at 0 by its box.
-    slack_rows, slack_cols, slack_vals = block.entries()
-
-    coo_rows = np.concatenate([coo_rows, slack_rows])
-    coo_cols = np.concatenate([coo_cols, slack_cols])
-    coo_vals = np.concatenate([coo_vals, slack_vals])
-
-    b_eq = np.zeros(m_rows, dtype=np.float64)
-    if m_rows:
-        b_eq[new_row] = -body0
-
-    A_eq = _materialise_A(
-        coo_rows,  # type: ignore[arg-type]  # arrays, not lists: nnz can be millions
-        coo_cols,  # type: ignore[arg-type]
-        coo_vals,  # type: ignore[arg-type]
-        m_rows,
-        n_total,
-    )
-
-    x_l_orig, x_u_orig = _get_variable_bounds(model)
-    c_full = np.concatenate([c_vec, np.zeros(n_slack, dtype=np.float64)])
-    x_l = np.concatenate([x_l_orig, block.lb])
-    x_u = np.concatenate([x_u_orig, block.ub])
-
-    # Handle objective sense: negate for maximization (solvers always minimize).
-    if _maximize:
-        c_full = -c_full
-        obj_const = -obj_const
-
-    return LPData(
-        # numpy, not jnp — see `_extract_qp_data_autodiff`'s note.
-        c=c_full,  # type: ignore[arg-type]
-        A_eq=A_eq,  # type: ignore[arg-type]
-        b_eq=b_eq,  # type: ignore[arg-type]
-        x_l=x_l,  # type: ignore[arg-type]
-        x_u=x_u,  # type: ignore[arg-type]
-        obj_const=obj_const,
-        row_sense=block.row_sense,
-    )
+    suspend("_extract_lp_data_tape")
 
 
 def _extract_lp_data_autodiff(model: Model, *, for_qp: bool = False) -> LPData:
-    """Extract LP standard form using autodiff (original slow path).
+    """Suspended until its source and consequence contract is qualified."""
+    from discopt._certified_views import suspend
 
-    Uses ``jax.jacobian`` rather than ``jax.grad`` so that vector-valued
-    constraint bodies (DAE collocation residuals, MOL spatial residuals)
-    are handled the same way as scalar bodies: each component contributes
-    one row in the LP matrix, and inequalities get one slack per row.
-    """
-    from discopt._optional_jax import require_jax
-
-    require_jax("the legacy autodiff LP/QP extractor (the fallback behind the tape)")
-    import jax
-    import jax.numpy as jnp
-
-    from discopt._relax.dag_compiler import compile_constraint, compile_objective
-    from discopt.modeling.core import ObjectiveSense
-
-    n_orig = sum(v.size for v in model._variables)
-    obj_fn = compile_objective(model)
-
-    # Extract c and constant: obj(x) = c'x + d, so grad(obj)(0) = c, obj(0) = d
-    x_zero = jnp.zeros(n_orig, dtype=jnp.float64)
-    c = jax.grad(obj_fn)(x_zero)
-    obj_const = float(obj_fn(x_zero))
-
-    # Extract constraint coefficients
-    constraints = [con for con in model._constraints if isinstance(con, Constraint)]
-
-    # First pass: compile each constraint and probe its row count by
-    # evaluating at zero. Scalar bodies become a single row; vector bodies
-    # contribute one row per component.
-    eq_blocks: list[tuple[jnp.ndarray, jnp.ndarray]] = []  # (J, body0)
-    ineq_blocks: list[tuple[jnp.ndarray, jnp.ndarray, str]] = []  # (J, body0, sense)
-
-    dense_rows = 0
-    for con in constraints:
-        con_fn = compile_constraint(con, model)
-        # Flatten any vector / matrix constraint body into a length-k vector;
-        # each component becomes its own LP row.
-        body0 = jnp.asarray(con_fn(x_zero), dtype=jnp.float64).reshape(-1)
-        # #1720: refuse before the dense Jacobian exists, not after the kernel
-        # kills the process for it. Checked per constraint, before its
-        # ``jax.jacobian``, so the refusal costs one body evaluation.
-        dense_rows += int(body0.shape[0])
-        if dense_rows * n_orig * 8 > _AUTODIFF_DENSE_MAX_BYTES:
-            raise LPExtractionTooLargeError(
-                f"LP extraction fell through to the dense autodiff extractor, which "
-                f"would build a dense Jacobian of at least {dense_rows} x {n_orig} "
-                f"float64 (> {_AUTODIFF_DENSE_MAX_BYTES / 2**30:.0f} GiB). Every sparse "
-                f"extractor declined this model; run with logging at DEBUG for "
-                f"'discopt._relax.problem_classifier' to see why each one did."
-            )
-        jac_raw = jax.jacobian(lambda x, _f=con_fn: jnp.asarray(_f(x)).reshape(-1))(x_zero)
-        jac = jnp.asarray(jac_raw, dtype=jnp.float64).reshape(body0.shape[0], n_orig)
-        if con.sense == "==":
-            eq_blocks.append((jac, body0))
-        elif con.sense == "<=":
-            ineq_blocks.append((jac, body0, "le"))
-        elif con.sense == ">=":
-            ineq_blocks.append((jac, body0, "ge"))
-
-    n_eq_rows = sum(int(j.shape[0]) for j, _ in eq_blocks)
-    n_ineq_rows = sum(int(j.shape[0]) for j, _, _ in ineq_blocks)
-    # Layout owned by :mod:`discopt._relax.std_form`; ``for_qp`` pins the
-    # inequality-only block for the IPM consumer. Rows are equalities first,
-    # then inequalities, matching the assembly order below.
-    block = _logical_block(
-        ["eq"] * n_eq_rows
-        + [sense for jac, _, sense in ineq_blocks for _ in range(int(jac.shape[0]))],
-        n_orig,
-        eq_logicals=False if for_qp else None,
-        inf_value=np.inf,
-    )
-    n_slack = block.n_logical
-    n_total = n_orig + n_slack
-
-    A_rows: list[jnp.ndarray] = []
-    b_vals: list[float] = []
-
-    def _logical_col(row: int, sense_coef: float) -> jnp.ndarray:
-        """The row's logical column as a dense length-``n_slack`` vector."""
-        col = jnp.zeros(n_slack)
-        j = int(block.col_of_row[row])
-        if j < 0:  # legacy layout: an equality row carries no logical
-            return col
-        return col.at[j - n_orig].set(sense_coef)
-
-    row_idx = 0
-    for jac, body0 in eq_blocks:
-        for r in range(jac.shape[0]):
-            # An equality's logical (row-logical layout only) is fixed at 0 by
-            # its box, so the +1 entry adds a column but no freedom.
-            A_rows.append(jnp.concatenate([jac[r], _logical_col(row_idx, 1.0)]))
-            b_vals.append(-float(body0[r]))
-            row_idx += 1
-
-    for jac, body0, sense in ineq_blocks:
-        for r in range(jac.shape[0]):
-            sign = 1.0 if sense == "le" else -1.0
-            # body ≤ 0 → body + s = 0, s ≥ 0; body ≥ 0 → body − s = 0, s ≥ 0.
-            A_rows.append(jnp.concatenate([jac[r], _logical_col(row_idx, sign)]))
-            b_vals.append(-float(body0[r]))
-            row_idx += 1
-
-    m_total = n_eq_rows + n_ineq_rows
-    if m_total > 0:
-        A_eq = jnp.stack(A_rows)
-        b_eq = jnp.array(b_vals, dtype=jnp.float64)
-    else:
-        A_eq = jnp.zeros((0, n_total), dtype=jnp.float64)
-        b_eq = jnp.zeros(0, dtype=jnp.float64)
-
-    # Bounds: original vars keep their bounds, slack vars >= 0
-    x_l_orig, x_u_orig = _get_variable_bounds(model)
-    c_full = jnp.concatenate([c, jnp.zeros(n_slack)])
-    x_l = jnp.concatenate([x_l_orig, jnp.asarray(block.lb)])
-    x_u = jnp.concatenate([x_u_orig, jnp.asarray(block.ub)])
-
-    # Handle objective sense: negate for maximization (solvers always minimize).
-    # C-30: this autodiff fallback previously dropped the maximize negation that
-    # every other extractor applies (extract_lp_data_algebraic:743,
-    # _extract_lp_data_from_repr:927, _extract_qp_data_autodiff:1375), so a
-    # `maximize` model routed here (e.g. a vector `sum(const*var)` body that the
-    # algebraic walk refuses) was silently minimized and returned 0.
-    assert model._objective is not None
-    if model._objective.sense == ObjectiveSense.MAXIMIZE:
-        c_full = -c_full
-        obj_const = -obj_const
-
-    return LPData(
-        c=c_full,
-        A_eq=A_eq,
-        b_eq=b_eq,
-        x_l=x_l,
-        x_u=x_u,
-        obj_const=obj_const,
-        row_sense=block.row_sense,
-    )
+    suspend("_extract_lp_data_autodiff")
 
 
 def extract_qp_data(model: Model) -> QPData:
-    """Extract QP standard form from a model classified as QP.
+    """Suspended until its source and consequence contract is qualified."""
+    from discopt._certified_views import suspend
 
-    Three analytical rungs, in increasing generality and cost: the symbolic walk
-    over the Rust expression arena, then the Python-side algebraic walk, then the
-    AD tape. Every rung reads the coefficients the model already carries; none of
-    them measures the objective. Each declines loudly rather than approximating,
-    so falling through costs only the walk that declined.
-
-    There used to be a fourth rung -- a numeric probe -- ahead of the tape, and it
-    ran by default. It is gone; see the module header for the measurement and for
-    why its position was justified by a comment that had stopped being true.
-
-    Args:
-        model: A Model classified as ProblemClass.QP.
-
-    Returns:
-        QPData with Q, c, A_eq, b_eq, x_l, x_u.
-    """
-    # The symbolic walk needs neither a ``_builder`` nor Python-level expression
-    # objects, so it covers both the API-built and the ``from_nl`` arms.
-    # #1520: narrowed. A rung that cannot represent the model raises one of
-    # ``_EXTRACTION_DECLINES``; anything else is a defect and propagates.
-    try:
-        return _extract_qp_data_symbolic(model)
-    except _EXTRACTION_DECLINES as exc:
-        # Logged, never silent: a fast path that disappears without evidence that
-        # it did is how the probe stayed the default for as long as it did.
-        logger.debug("QP symbolic extraction declined: %s: %s", type(exc).__name__, exc)
-
-    # #1520: narrowed (see above).
-    try:
-        return extract_qp_data_algebraic(model)
-    except _EXTRACTION_DECLINES as exc:
-        logger.debug("QP algebraic extraction declined: %s: %s", type(exc).__name__, exc)
-
-    return _extract_qp_data_autodiff(model)
+    suspend("extract_qp_data")
 
 
 def extract_qcp_data(model: Model) -> QCPData:
-    """Extract QCP/QCQP data from a model classified as QCP/QCQP/MIQCP/MIQCQP."""
-    _builder = getattr(model, "_builder", None)
-    if _builder is not None:
-        # #1520: narrowed. The repr rung declines with ``_NotQuadraticError`` (a row
-        # neither the arena walk nor the tape can read, or no Rust repr); any other
-        # exception is a defect and propagates.
-        try:
-            return _extract_qcp_data_from_repr(model)
-        except _EXTRACTION_DECLINES as exc:
-            logger.debug("QCP repr extraction failed: %s: %s", type(exc).__name__, exc)
+    """Suspended until its source and consequence contract is qualified."""
+    from discopt._certified_views import suspend
 
-    return extract_qcp_data_algebraic(model)
+    suspend("extract_qcp_data")
 
 
 def _qp_terms_tape(model: Model, n_orig: int) -> tuple[Any, np.ndarray, float] | None:
-    """``(Q, c, d)`` of a quadratic objective from the JAX-free tape evaluator.
+    """Suspended until its source/consequence contract is qualified."""
+    from discopt._certified_views import suspend
 
-    Returns ``None`` when the tape cannot represent the model, so the caller
-    falls back to the JAX extractor rather than guessing.
-
-    The objective here is quadratic by construction — this function is only
-    reached for models ``classify_problem`` put in the QP/MIQP family — so its
-    Hessian is constant and one evaluation at the origin gives ``Q`` exactly.
-    That is the same identity the JAX branch below uses; only the differentiator
-    changes.
-
-    Returned in the MODEL's own sense, exactly as ``_qp_terms_jax`` is, so the
-    caller's shared ``MAXIMIZE`` negation applies to both arms identically. The
-    tape itself minimises — ``TapeNLPEvaluator._build`` does ``obj = -obj`` for a
-    maximisation — so this function has to undo that. Without the undo the caller
-    negated an already-negated objective and handed a *maximisation* to a
-    minimiser: measured on ``maximize -(x-2)**2`` the tape arm produced
-    ``Q=-2, c=+4, d=-4`` where the JAX arm produced ``Q=+2, c=-4, d=+4``. That is
-    a false optimum, not a slow path.
-    """
-    from discopt._tape_nlp_evaluator import try_build
-    from discopt.modeling.core import ObjectiveSense
-
-    ev = try_build(model)
-    if ev is None:
-        return None
-    # Guard the flat-slot correspondence: Q/c are indexed by this module's
-    # variable order, so a differing width means the two disagree about the
-    # layout and the result would be silently misaligned rather than wrong-loud.
-    if ev.n_variables != n_orig:
-        logger.debug(
-            "QP tape extraction skipped: tape has %d variables, model flat width is %d",
-            ev.n_variables,
-            n_orig,
-        )
-        return None
-
-    x_zero = np.zeros(n_orig, dtype=np.float64)
-    Q: Any
-    if (n_orig * n_orig * 8) <= _QP_DENSE_Q_MAX_BYTES and not _FORCE_SPARSE_Q.get():
-        Q = np.asarray(ev.evaluate_hessian(x_zero), dtype=np.float64)
-    else:
-        # #1679: the tape's Hessian is natively lower-triangle COO. Scattering it
-        # into a dense (n, n) array ignored ``sparse_qp_matrices`` (and the #863
-        # size cap), so the ``solver="pounce"`` QP route handed POUNCE a dense
-        # Hessian for every model that reaches this rung -- e.g. an MPC QP whose
-        # objective is ``dm.sum(x**2)``. Same values as the dense arm: ``coo`` sums
-        # duplicates exactly as ``np.add.at`` does, and the strict lower triangle
-        # is mirrored the same way.
-        import scipy.sparse as _sp
-
-        rows, cols = ev.hessian_structure()
-        vals = ev.evaluate_hessian_values(x_zero, 1.0, np.zeros(ev.n_constraints))
-        lower = _sp.coo_matrix(
-            (np.asarray(vals, dtype=np.float64), (rows, cols)), shape=(n_orig, n_orig)
-        ).tocsr()
-        Q = (lower + _sp.tril(lower, -1).T).tocsr()
-    c_vec = np.asarray(ev.evaluate_gradient(x_zero), dtype=np.float64)
-    obj_const = float(ev.evaluate_objective(x_zero))
-    assert model._objective is not None
-    if model._objective.sense == ObjectiveSense.MAXIMIZE:
-        # Undo the tape's internal minimisation flip; see the docstring.
-        Q, c_vec, obj_const = -Q, -c_vec, -obj_const
-    return Q, c_vec, obj_const
+    suspend("_qp_terms_tape")
 
 
 def _qp_terms_jax(model: Model, n_orig: int) -> tuple[np.ndarray, np.ndarray, float]:
-    """``(Q, c, d)`` via JAX — the legacy differentiator, kept as the fallback."""
-    from discopt._optional_jax import require_jax
+    """Suspended until its source/consequence contract is qualified."""
+    from discopt._certified_views import suspend
 
-    require_jax("the legacy JAX QP-term extractor (the fallback behind the tape)")
-    import jax
-    import jax.numpy as jnp
-
-    from discopt._relax.dag_compiler import compile_objective
-
-    obj_fn = compile_objective(model)
-    x_zero = jnp.zeros(n_orig, dtype=jnp.float64)
-
-    # Q = hessian(obj) — constant for QP
-    Q = np.asarray(jax.hessian(obj_fn)(x_zero), dtype=np.float64)
-
-    # c = grad(obj)(0) = Q*0 + c = c (linear part)
-    c_vec = np.asarray(jax.grad(obj_fn)(x_zero), dtype=np.float64)
-
-    # Constant term: f(0) = 0.5*0'Q*0 + c'*0 + d = d
-    obj_const = float(obj_fn(x_zero))
-    return Q, c_vec, obj_const
+    suspend("_qp_terms_jax")
 
 
 def _extract_qp_data_autodiff(model: Model) -> QPData:

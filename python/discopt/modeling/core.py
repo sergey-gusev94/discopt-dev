@@ -1332,7 +1332,11 @@ def _non_numeric_constant_message(value) -> str:
 
 
 class Constant(Expression):
-    """A numeric constant in the expression DAG."""
+    """A numeric constant with immutable stored bytes.
+
+    Assign ``value`` to replace it between operations. In-place buffer edits
+    refuse so native source capture can exclude concurrent buffer mutation.
+    """
 
     def __init__(self, value: Union[float, int, np.ndarray]):
         if isinstance(value, np.ndarray):
@@ -1356,6 +1360,21 @@ class Constant(Expression):
                 raise TypeError(_non_numeric_constant_message(value))
             self.value = np.asarray(value, dtype=np.float64)
 
+    @property
+    def value(self):
+        return self._value
+
+    @value.setter
+    def value(self, value):
+        # Immutable bytes exclude concurrent buffer writes during source capture.
+        # Assign a replacement value to change a Constant between operations.
+        array = np.asarray(value, dtype=np.float64)
+        self._value = np.frombuffer(array.tobytes(), dtype=np.float64).reshape(array.shape)
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self.value = self._value
+
     def __repr__(self):
         if self.value.ndim == 0:
             return f"{float(self.value):.6g}"
@@ -1368,26 +1387,18 @@ _FLOAT64 = np.dtype(np.float64)
 def _bound_is_owned_frozen(arr) -> bool:
     """Is *arr* a box this module already built and froze?
 
-    True exactly for the shape :func:`_readonly_bound` returns: a read-only
-    view over a read-only base. Nothing writable aliases such an array, so it
+    True for float64 views whose ultimate base is immutable bytes. No writable
+    alias exists, so it
     can be installed again with no copy -- which is what keeps the node loop's
     ``v.lb, v.ub = v._bound_stack.pop()`` and ``saved_bounds`` restores free of
     a per-node allocation.
     """
     if type(arr) is not np.ndarray or arr.dtype != _FLOAT64:
         return False
-    base = arr.base
-    # The base check alone settles it: numpy will not let a view over a
-    # read-only base be writable, so ``base is frozen`` implies ``arr is
-    # frozen``. Checking ``arr.flags`` as well would double the cost of the
-    # hot path -- `.flags` builds a new flagsobj on every access -- for an
-    # answer already implied.
-    #
-    # The base must be an ndarray: an array numpy rebuilt from a pickle can be a
-    # view over the raw ``bytes`` it was read from, which has no ``.flags`` --
-    # unpickling a model then raised ``AttributeError`` here. Such a box is not
-    # one this module froze, so it takes the copying path like any foreign array.
-    return type(base) is np.ndarray and not base.flags.writeable
+    base = arr
+    while type(base) is np.ndarray:
+        base = base.base
+    return type(base) is bytes
 
 
 def _bound_context(what: Optional[str], name: Optional[str], side: str) -> str:
@@ -1426,12 +1437,10 @@ def _readonly_bound(
     for an array that is already one of ours (:func:`_bound_is_owned_frozen`),
     which is the case on every hot restore path.
 
-    What is returned is a read-only VIEW over a read-only base. Both halves
-    matter: a read-only array that owns its data can have ``writeable`` set
-    back to True (numpy allows it for an owner), so an owner alone would leave
-    ``x.lb.flags.writeable = True`` working. Re-enabling the flag on the base
-    is still possible -- numpy offers no permanently-immutable array -- but
-    that is two deliberate steps past the API.
+    The returned array is backed by immutable bytes. Neither the view nor its
+    base can enable writes. Replacement assignments still pass through this
+    validation, while native capture can read these bytes without a buffer
+    writer racing it.
 
     *shape*, when given, is the variable's shape: a scalar broadcasts to it and
     anything not broadcastable is refused here rather than at solve time, where
@@ -1495,9 +1504,7 @@ def _readonly_bound(
             base = np.array(base.reshape(shape), dtype=np.float64)
     if var_type is not None:
         base = _validated_discrete_bound(base, var_type, _bound_context(what, name, side))
-    base.flags.writeable = False
-    frozen: np.ndarray = np.broadcast_to(base, base.shape)
-    return frozen
+    return np.frombuffer(base.tobytes(), dtype=np.float64).reshape(base.shape)
 
 
 #: How far outside its declared domain a discrete bound may land before it is a
@@ -4535,8 +4542,10 @@ _NON_GAP_CERTIFICATE_STATUSES = frozenset({"infeasible"})
 #:   ``bound_valid=True``: SCIP's presolve was measured certifying a bound past
 #:   the true optimum of MINLPLib ``ex1252a`` on a faithfully translated model,
 #:   so the number is information, not a certificate.
+#: * ``"exact_affine"`` -- an exact constant source objective or the exact
+#:   objective on a feasible singleton proved by original-domain affine projection.
 BOUND_SOURCES = frozenset(
-    {"bnb_tree", "convex_proof", "root_relaxation", "lp_dual", "external_solver"}
+    {"bnb_tree", "convex_proof", "root_relaxation", "lp_dual", "external_solver", "exact_affine"}
 )
 
 #: Statuses that make no claim about the GLOBAL problem (#1148). Imported from
@@ -5816,7 +5825,7 @@ def last_solve_prework_seconds() -> float:
 
 
 def _is_model_cache(key: str) -> bool:
-    return key.endswith("_cache") or key in _MODEL_UNNAMED_CACHES
+    return key.endswith("_cache") or key in _MODEL_UNNAMED_CACHES or key == "_last_solve_result"
 
 
 class _DetachedNlRepr:
@@ -6150,6 +6159,21 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
             _SOLVE_OWNED_MODELS.reset(token)
 
 
+def _exact_source_solve(fn):
+    """All public solve entries use one detached exact-source operation."""
+
+    @_functools.wraps(fn)
+    def wrapper(model, *args, **kwargs):
+        import time
+
+        started = time.perf_counter()
+        from discopt._certified_solve import solve_entry
+
+        return solve_entry(fn, model, args, kwargs, started=started)
+
+    return wrapper
+
+
 def _solve_leaves_model_unchanged(fn):
     """Run ``fn(model, ...)`` under :func:`_solve_owns_model` (#1610).
 
@@ -6221,39 +6245,10 @@ def _post_solve_abs_gap_tol(result: "SolveResult", abs_gap_tolerance: Optional[f
 
 
 def _affine_scalar_terms(expr) -> Optional[tuple[dict, float]]:
-    """``({Variable: coef}, const)`` for an affine expression over SCALAR variables,
-    else ``None``. Used only to restrict an ``if_else`` branch's enclosure box."""
-    if isinstance(expr, Constant):
-        v = np.asarray(expr.value)
-        return ({}, float(v.reshape(()))) if v.size == 1 else None
-    if isinstance(expr, Variable):
-        return ({expr: 1.0}, 0.0) if expr.size == 1 and expr.shape in ((), (1,)) else None
-    if isinstance(expr, UnaryOp) and expr.op == "neg":
-        r = _affine_scalar_terms(expr.operand)
-        return None if r is None else ({k: -a for k, a in r[0].items()}, -r[1])
-    if isinstance(expr, BinaryOp):
-        if expr.op in ("+", "-"):
-            left, right = _affine_scalar_terms(expr.left), _affine_scalar_terms(expr.right)
-            if left is None or right is None:
-                return None
-            sgn = 1.0 if expr.op == "+" else -1.0
-            coef = dict(left[0])
-            for k, a in right[0].items():
-                coef[k] = coef.get(k, 0.0) + sgn * a
-            return coef, left[1] + sgn * right[1]
-        if expr.op in ("*", "/"):
-            left, right = _affine_scalar_terms(expr.left), _affine_scalar_terms(expr.right)
-            if left is None or right is None:
-                return None
-            if expr.op == "/":
-                if right[0] or right[1] == 0.0:
-                    return None
-                return {k: a / right[1] for k, a in left[0].items()}, left[1] / right[1]
-            if not left[0]:
-                return {k: left[1] * a for k, a in right[0].items()}, left[1] * right[1]
-            if not right[0]:
-                return {k: right[1] * a for k, a in left[0].items()}, right[1] * left[1]
-    return None
+    """Suspended until its source and consequence contract is qualified."""
+    from discopt._certified_views import suspend
+
+    suspend("_affine_scalar_terms")
 
 
 def _scalar_binary_leaf_key(expr) -> Optional[tuple[int, int]]:
@@ -6277,37 +6272,10 @@ def _scalar_binary_leaf_key(expr) -> Optional[tuple[int, int]]:
 
 
 def _affine_binary_terms(expr) -> Optional[tuple[dict, float]]:
-    """``({key: (leaf, coef)}, const)`` for an expression affine in single binary
-    columns (see :func:`_scalar_binary_leaf_key`), else ``None``."""
-    if isinstance(expr, Constant):
-        v = np.asarray(expr.value)
-        return ({}, float(v.reshape(()))) if v.size == 1 else None
-    key = _scalar_binary_leaf_key(expr)
-    if key is not None:
-        return ({key: (expr, 1.0)}, 0.0)
-    if isinstance(expr, UnaryOp) and expr.op == "neg":
-        r = _affine_binary_terms(expr.operand)
-        return None if r is None else ({k: (e, -a) for k, (e, a) in r[0].items()}, -r[1])
-    if isinstance(expr, BinaryOp) and expr.op in ("+", "-", "*", "/"):
-        left, right = _affine_binary_terms(expr.left), _affine_binary_terms(expr.right)
-        if left is None or right is None:
-            return None
-        if expr.op in ("+", "-"):
-            sgn = 1.0 if expr.op == "+" else -1.0
-            terms = dict(left[0])
-            for k, (e, a) in right[0].items():
-                e0, a0 = terms.get(k, (e, 0.0))
-                terms[k] = (e0, a0 + sgn * a)
-            return terms, left[1] + sgn * right[1]
-        if expr.op == "/":
-            if right[0] or right[1] == 0.0:
-                return None
-            return {k: (e, a / right[1]) for k, (e, a) in left[0].items()}, left[1] / right[1]
-        if not left[0]:
-            return {k: (e, left[1] * a) for k, (e, a) in right[0].items()}, left[1] * right[1]
-        if not right[0]:
-            return {k: (e, right[1] * a) for k, (e, a) in left[0].items()}, right[1] * left[1]
-    return None
+    """Suspended until its source and consequence contract is qualified."""
+    from discopt._certified_views import suspend
+
+    suspend("_affine_binary_terms")
 
 
 def _require_binary_indicator(indicator, where: str) -> None:
@@ -6910,12 +6878,13 @@ class Model:
 
     # ``copy.copy`` also goes through ``__getstate__``/``__setstate__`` once they
     # exist. Keep it what it was before they did -- a plain shallow copy sharing
-    # every attribute -- since callers (``relax_objective_defining_equality``)
+    # source attribute -- since callers (``relax_objective_defining_equality``)
     # rely on it being cheap and on it changing nothing but what they reassign.
+    # Operation caches and historical certificates belong to their original owner.
     def __copy__(self) -> "Model":
         cls = type(self)
         new = cls.__new__(cls)
-        new.__dict__.update(self.__dict__)
+        new.__dict__.update({k: v for k, v in self.__dict__.items() if not _is_model_cache(k)})
         return new
 
     def clone(self) -> "Model":
@@ -6924,8 +6893,7 @@ class Model:
         The copy owns new :class:`Variable`, :class:`Constraint` and
         :class:`Parameter` objects (a variable of the copy is *not* a variable of
         the original, and fixing one leaves the other alone). Solve caches are
-        not carried -- the copy starts cold -- but the last solve result and the
-        ``.nl`` source path are, since the copy is still the same model. Works on
+        not carried -- the copy starts cold. The ``.nl`` source path is retained. Works on
         fresh, solved, ``from_nl`` and fast-API-built models.
 
         This is the copy :func:`discopt.transformations.create_using` runs a
@@ -9434,7 +9402,7 @@ class Model:
     # ── Solve ──
 
     @_counts_solve_depth
-    @_solve_leaves_model_unchanged
+    @_exact_source_solve
     def solve(
         self,
         time_limit: float = 3600,
@@ -12171,61 +12139,10 @@ class Model:
         options: Optional[dict] = None,
         at=None,
     ):
-        """Solve and return every derivative of the solution -- the unified entry point.
+        """Sensitivity requires its own source-bound derivative/certificate adapter."""
+        from discopt._certified_views import suspend
 
-        Where :meth:`solve` answers "what is the optimum", this answers "how does
-        the optimum move". One call gives the solution together with ``dx*/dp``,
-        ``dλ*/dp``, optionally ``d²x*/dp²``, the total derivative of *any* model
-        expression through the solution map, a first-order re-solve, and the JAX
-        layer form -- instead of choosing between
-        :meth:`SolveResult.gradient`, :func:`discopt.solvers.sipopt.pounce_sensitivity`,
-        :func:`discopt.modeling.argmin_layer` and
-        :func:`discopt.parametric.compile_expression` and then lining up flat
-        indices by hand.
-
-        The derivatives come from the implicit function theorem applied to the KKT
-        system at the solution, so they describe the smooth branch the solution
-        currently sits on; continuous variables and scalar Parameters only.
-
-        Parameters
-        ----------
-        wrt : Parameter, str, or sequence, optional
-            Parameters (or their names) to differentiate with respect to.
-            Defaults to every Parameter the model declares.
-        order : int, default 1
-            2 also computes ``d²x*/dp²``.
-        method : {"exact", "fd"}, default "exact"
-            ``"exact"`` differentiates the compiled model symbolically; ``"fd"``
-            central-differences the right-hand side as a cross-check.
-        options : dict, optional
-            POUNCE options for the solve.
-        at : SolveResult, dict, or array, optional
-            The solution to differentiate at. Defaults to this model's last
-            successful :meth:`solve` result, so ``m.solve(); m.sensitivity()``
-            describes the solution ``solve`` returned rather than whichever local
-            one a fixed start point reaches (#1313). The returned object's
-            ``matches_reference`` says whether the two agree, and a mismatch also
-            raises a ``RuntimeWarning``.
-
-        Returns
-        -------
-        discopt.sensitivity.Sensitivity
-
-        Examples
-        --------
-        >>> s = m.sensitivity(wrt=[cost])           # doctest: +SKIP
-        >>> s.d("flow")                             # dflow*/dcost, shaped like flow
-        >>> s.d(price * flow)                       # total derivative of revenue
-        >>> s.predict({cost: 2.1})                  # linearised re-solve
-
-        See Also
-        --------
-        discopt.sensitivity.sensitivity : the function form.
-        solve : the flag ``solve(sensitivity=True)`` for ``d(obj*)/dp`` alone.
-        """
-        from discopt.sensitivity import sensitivity as _sensitivity
-
-        return _sensitivity(self, wrt, order=order, method=method, options=options, at=at)
+        suspend("sensitivity")
 
     def _solve_streaming(self, **kwargs) -> Iterator["SolveUpdate"]:
         """Streaming solve that yields updates during B&B.

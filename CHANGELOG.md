@@ -207,6 +207,8 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- Share bounded exact-affine source authority across scalar solve, derivative, feasibility and presolve routes; suspend unqualified Model transforms and certificate owners, narrowing supported models and APIs.
+
 - **Bound tightening no longer cuts feasible points near tanh/atan/sigmoid/erf/
   softplus/atanh limits or across a tan pole (#1908).** These gave wrong `optimal`
   values and false `infeasible` verdicts.

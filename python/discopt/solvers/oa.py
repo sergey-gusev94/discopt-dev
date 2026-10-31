@@ -35,7 +35,14 @@ from typing import TYPE_CHECKING, Any, Callable, Optional, Union, cast
 
 import numpy as np
 
-from discopt.modeling.core import Constraint, Model, ObjectiveSense, SolveResult, VarType
+from discopt.modeling.core import (
+    Constraint,
+    Model,
+    ObjectiveSense,
+    SolveResult,
+    VarType,
+    _exact_source_solve,
+)
 from discopt.solvers import pounce_incumbent_options, pounce_option_defaults
 from discopt.solvers._gap import (
     GAP_ABS_TOL,
@@ -5413,6 +5420,7 @@ def _lp_nlp_bb_exit_status(
     return status, termination_reason
 
 
+@_exact_source_solve
 def solve_feasibility_pump(
     model: Model,
     time_limit: float = 3600.0,
@@ -5750,6 +5758,7 @@ def _format_lazy_master_cut(
     )
 
 
+@_exact_source_solve
 def solve_lp_nlp_bb(
     model: Model,
     time_limit: float = 3600.0,
@@ -6827,6 +6836,7 @@ def solve_lp_nlp_bb(
     )
 
 
+@_exact_source_solve
 def solve_goa(
     model: Model,
     time_limit: float = 3600.0,
@@ -7020,6 +7030,7 @@ def solve_goa(
 # ── Main Algorithm ────────────────────────────────────────────
 
 
+@_exact_source_solve
 def solve_oa(
     model: Model,
     time_limit: float = 3600.0,

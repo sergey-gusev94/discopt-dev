@@ -435,6 +435,9 @@ def solve_lp_spatial_bb(
     ``False`` also means a *new* call site inherits the conservative gate instead of
     silently shipping the widening, which is the same reason ``row_scan_is_anytime``
     defaults to ``False`` in the tightening rules."""
+    from discopt._certified_views import suspend
+
+    suspend("solve_lp_spatial_bb")
     # The budget clock starts at ENTRY (#1757): ``classify_nonlinear_terms`` below
     # is not free (~1.6 s on QPLIB_3709's 165,300 products), and starting the clock
     # after it let a caller's grant overrun by exactly that much.

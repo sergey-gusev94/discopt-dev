@@ -1,24 +1,8 @@
-"""Exact row and objective evaluation of an all-affine model, with no evaluator build.
+"""Numerical evaluation of admitted scalar affine source views.
 
-#1743. After the HiGHS LP route has solved a model, four consumers re-read it:
-dual recovery (``solver._matched_row_constraint_duals``), the certified-incumbent
-backstop (#1561), incumbent repair (#1537 E) and objective reconciliation. The
-last three used to build a general NLP evaluator -- the POUNCE tape, or, when the
-model is past the tape's node cap, the JAX evaluator, whose trace over a 1M-term
-per-element transport LP did not finish in 700 s after HiGHS had solved it.
-
-They need very little of it: row values, the row Jacobian, the row map and the
-objective value. For a model whose objective and constraints are all affine, every
-one of those is exact from :func:`discopt._relax.affine_array.affine_of`: ``J`` and
-``g(0)`` in the evaluators' own row layout, and the objective as ``c x + c0``.
-That costs O(nnz) and no tape or trace.
-
-Nothing here is an approximation of the evaluator it replaces: the Jacobian of an
-affine map is constant, the row map is the same lazy constraints in the same
-order, and the values differ from a tape's only by summation order (round-off).
-A model that is not all-affine is declined (``None``) and the caller builds the
-evaluator as before.
-"""
+Coefficients and constants come from the shared native exact owner. Evaluation
+uses ordinary floating arithmetic; original-row feasibility uses exact_row,
+separately. Row slots, offsets and objective constants are retained."""
 
 from __future__ import annotations
 
@@ -27,7 +11,7 @@ from typing import Any, Optional
 import numpy as np
 import scipy.sparse as sp
 
-from discopt.modeling.core import Constraint, Model, ObjectiveSense
+from discopt.modeling.core import Model
 
 
 def _csr_rows(A: Any, n_cols: int) -> Any:
@@ -43,74 +27,10 @@ def _csr_rows(A: Any, n_cols: int) -> Any:
 def affine_constraint_rows(
     model: Model, n_orig: int, memo: Optional[dict] = None
 ) -> Optional[tuple[Any, np.ndarray, list[tuple[int, int, Any]]]]:
-    """``(J, g(0), row_map)`` of an all-affine constraint set, or ``None`` (#1720).
+    """Adapt the operation's admitted affine rows, preserving original slots."""
+    from discopt._certified_views import affine_rows
 
-    Read off :func:`discopt._relax.affine_array.affine_of`: exact, sparse, O(nnz),
-    and in the evaluator's row layout -- one row per element of each body in C
-    order, constraints in ``model._constraints`` order -- so ``row_map`` has the
-    shape :meth:`constraint_row_map` returns. ``None`` when any body is not affine;
-    the caller then uses an evaluator.
-
-    Builder-resident rows (#840: ``add_linear_constraints`` and the
-    ``Model.constraint`` linear fast path) follow, one scalar row each, read off
-    their retained CSR blocks (#1743). Before, any such row declined the whole
-    walk, and a per-element 1000x1000 transport LP -- past the tape's node cap --
-    fell through to a JAX evaluator trace over 1M terms after HiGHS had solved it.
-    The rows are named by the same lazy constraints both evaluators list after
-    ``model._constraints``, and each body is the one
-    :func:`discopt.modeling.core._builder_row_constraint` builds: ``a x - b`` for
-    ``<=``/``==``, ``b - a x`` (sense ``<=``) for ``>=``.
-    """
-    from discopt._relax.affine_array import NotAffineError, affine_of
-
-    # One memo for every row (#1987): the bodies share their variable and element
-    # nodes, which a per-row walk rebuilt as a sparse matrix once per row.
-    if memo is None:
-        memo = {}
-    blocks = []
-    row_map: list[tuple[int, int, Any]] = []
-    start = 0
-    try:
-        for con in model._constraints:
-            if not isinstance(con, Constraint):
-                continue
-            aff = affine_of(con.body, model._flat_var_offset, n_orig, memo=memo)
-            M = aff.M if aff.M is not None else sp.csr_matrix((aff.size, n_orig))
-            blocks.append((M, aff.b))
-            row_map.append((start, start + aff.size, con))
-            start += aff.size
-    except NotAffineError:
-        return None
-    builder_blocks = getattr(model, "_builder_linear_blocks", None)
-    if builder_blocks:
-        lazy_rows = [
-            c for c in model._builder_linear_constraints(lazy=True) if isinstance(c, Constraint)
-        ]
-        r = 0
-        for A, x, sense, b, _name in builder_blocks:
-            A = sp.csr_matrix(A, dtype=np.float64)
-            k, n_local = int(A.shape[0]), int(A.shape[1])
-            off = int(model._flat_var_offset(x))
-            if off < 0 or off + n_local > n_orig or sense not in ("<=", ">=", "=="):
-                return None
-            M = sp.csr_matrix((A.data, A.indices + off, A.indptr), shape=(k, n_orig))
-            rhs = np.broadcast_to(np.asarray(b, dtype=np.float64), (k,)).copy()
-            if sense == ">=":
-                M, g = -M, rhs
-            else:
-                g = -rhs
-            blocks.append((M.tocsr(), g))
-            for con in lazy_rows[r : r + k]:
-                row_map.append((start, start + 1, con))
-                start += 1
-            r += k
-        if r != len(lazy_rows):
-            return None
-    if not blocks:
-        return _csr_rows(sp.csr_matrix((0, n_orig)), n_orig), np.zeros(0), row_map
-    J = _csr_rows(sp.vstack([M for M, _ in blocks], format="csr"), n_orig)
-    g0 = np.concatenate([b for _, b in blocks]).astype(np.float64)
-    return J, g0, row_map
+    return affine_rows(model)
 
 
 class AffineEvaluator:
@@ -134,10 +54,15 @@ class AffineEvaluator:
         c: Any,
         c0: float,
     ) -> None:
-        if model._objective is None:
-            raise ValueError("AffineEvaluator needs a model with an objective")
+        from discopt._repr_cache import readonly_model_repr
+
+        rep = readonly_model_repr(model)
         self._model = model
-        self._negate = model._objective.sense == ObjectiveSense.MAXIMIZE
+        self._negate = rep.objective_sense == "maximize"
+        self._source_bounds = (
+            np.asarray([rep.var_lb(j)[0] for j in range(rep.n_var_blocks)]),
+            np.asarray([rep.var_ub(j)[0] for j in range(rep.n_var_blocks)]),
+        )
         self._J = J
         self._g0 = g0
         self._row_map = row_map
@@ -147,35 +72,22 @@ class AffineEvaluator:
 
     @classmethod
     def try_build(cls, model: Model) -> Optional["AffineEvaluator"]:
-        """The evaluator when ``model``'s objective and every constraint are affine.
+        """Build only from admitted native affine data."""
+        from discopt._source_capture import operation
 
-        Gated by the LP/QP family test the incumbent-verification snapshot already
-        uses (``_is_fast_linear_quadratic_family``) and a degree-1 objective, both
-        pure-Python degree walks, so a nonlinear model is declined before any
-        matrix is assembled.
-        """
-        from discopt._relax.affine_array import NotAffineError, affine_of
-        from discopt.modeling.core import _expression_degree, _is_fast_linear_quadratic_family
-
-        if model._objective is None or not _is_fast_linear_quadratic_family(model):
-            return None
-        obj = model._objective_expression()
-        if _expression_degree(obj) > 1:
-            return None
-        n = int(sum(int(v.size) for v in model._variables))
-        memo: dict = {}
-        rows = affine_constraint_rows(model, n, memo)
-        if rows is None:
-            return None
-        try:
-            aff = affine_of(obj, model._flat_var_offset, n, memo=memo)
-        except NotAffineError:
-            return None
-        if aff.size != 1:
-            return None
-        J, g0, row_map = rows
-        c = None if aff.M is None else _csr_rows(aff.M, n)
-        return cls(model, J, g0, row_map, c, float(aff.b[0]))
+        with operation(model) as op:
+            rep = op.repr
+            view = rep.exact_affine(rep.objective_id())
+            rows = affine_constraint_rows(model, rep.n_vars)
+            if view is None or rows is None:
+                return None
+            c0, terms = view
+            c = sp.csr_matrix(
+                ([a for j, a in terms], ([0] * len(terms), [j for j, a in terms])),
+                shape=(1, rep.n_vars),
+            )
+            J, g0, row_map = rows
+            return cls(model, J, g0, row_map, c, c0)
 
     @property
     def n_variables(self) -> int:
@@ -187,13 +99,8 @@ class AffineEvaluator:
 
     @property
     def variable_bounds(self) -> tuple[np.ndarray, np.ndarray]:
-        lbs, ubs = [], []
-        for v in self._model._variables:
-            lbs.append(np.asarray(v.lb, dtype=np.float64).flatten())
-            ubs.append(np.asarray(v.ub, dtype=np.float64).flatten())
-        if not lbs:
-            return np.zeros(0), np.zeros(0)
-        return np.concatenate(lbs), np.concatenate(ubs)
+        """Return the detached captured box, not a live model bound view."""
+        return tuple(a.copy() for a in self._source_bounds)
 
     def constraint_row_map(self) -> list[tuple[int, int, Any]]:
         return list(self._row_map)
@@ -235,17 +142,10 @@ _DECLINED = object()
 
 
 def _affine_evaluator(model: Model) -> Optional[AffineEvaluator]:
-    """:meth:`AffineEvaluator.try_build`, memoized per model structure (#1987).
+    """Build from the active detached source, or recapture for a new operation.
 
-    Three post-solve consumers (objective reconciliation, incumbent repair, the
-    certificate backstop) each built it afresh: measured on a 488-column,
-    572-row facility-location MILP, the builds were ~1.4 s of a 2.2 s solve.
-    Keyed on :func:`~discopt._evaluator_cache.evaluator_fingerprint` (the objects
-    the rows and objective are built from, pinned so an id cannot be recycled,
-    #1329). That fingerprint leaves out ``Parameter.value``, which ``affine_of``
-    would bake in; it cannot go stale here because ``try_build`` declines any
-    model with a parameter in a row (``_expression_degree`` is ``inf`` for one).
-    Variable bounds are read live from the model.
+    The compatibility cache helper does not retain cross-operation authority.
+    Evaluator bounds and row metadata stay pinned to this captured image.
     """
     from discopt._evaluator_cache import cached_by_fingerprint
 

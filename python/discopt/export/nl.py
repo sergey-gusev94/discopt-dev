@@ -83,76 +83,10 @@ def to_nl(
     initial_point: Union[dict, None] = None,
     block_structure_file: Union[str, Path, None] = None,
 ) -> Union[str, None]:
-    """Export a discopt Model to AMPL .nl text format.
+    """NL export requires an exact source/column/row-preserving writer."""
+    from discopt._certified_views import suspend
 
-    Parameters
-    ----------
-    model : Model
-        A discopt optimization model.
-    path : str or Path, optional
-        If provided, write the .nl string to this file and return ``None``.
-        Otherwise return the .nl string.
-    initial_point : dict, optional
-        ``{Variable: value}`` starting guess, in the same form
-        :meth:`Model.solve`'s ``initial_solution`` takes. Written as the ``.nl``
-        ``x`` section so the reading solver starts from it; variables left out
-        of the dict are left out of the section (no guess is invented for them).
-        Values are validated, bound-clamped and integrality-rounded by
-        :func:`discopt.warm_start.validate_initial_solution` first.
-
-        ``None`` (the default) writes the point **attached to the model** —
-        ``from_nl`` attaches a source file's ``x`` segment (#1225), and
-        :meth:`Model.set_initial_point` attaches one explicitly — or no section
-        at all when the model carries none. Passing ``{}`` writes no section
-        even when the model does carry one; an explicit argument always wins.
-    block_structure_file : str or Path, optional
-        Also write the model's declared block partition (#1370) beside the
-        ``.nl``, in the companion format POUNCE's CLI reads: first line ``n m``,
-        then n variable labels and m constraint labels, whitespace-separated,
-        negative for the shared border. Requires a declaration
-        (:meth:`Model.set_block`); a model that declares nothing raises.
-
-        Passing this **forces the Python writer** for the ``.nl`` itself. The
-        labels have to be written in the ``.nl``'s own column order, which is a
-        permutation of the model's (:meth:`_NLWriter._reorder_vars_canonical`),
-        and the Python writer is the one that can hand over the permutation it
-        used. The two writers are diffed byte-for-byte, so the file is the same
-        one the Rust writer would have produced — taking the mapping from the
-        writer that actually ran is simply the only way the labels cannot drift
-        from the columns they name.
-
-    Returns
-    -------
-    str or None
-        The .nl text if *path* is ``None``, otherwise ``None``.
-    """
-    if block_structure_file is not None:
-        return _to_nl_with_block_structure(
-            model,
-            path,
-            initial_point=initial_point,
-            block_structure_file=block_structure_file,
-        )
-    # Ahead of the Rust fast path on purpose. `_NLWriter.write()` makes this same
-    # call (#1218), but `to_nl` only reaches that writer when `_rust_nl_text`
-    # declines -- so relying on it would make the refusal depend on whether the
-    # fast path happened to choke on a disjunctive row, rather than on the model.
-    refuse_non_algebraic_relations(model, ".nl")
-
-    # ``for_solve=False``: this writer *honours* ``Constraint.rhs`` — it folds the
-    # body constant into the r-section row bound — so a row the solve path refuses
-    # as unrepresentable (#909) is still exported faithfully here. Refusing it
-    # would block a correct export over a defect that only affects solving.
-    # Measured: ``Constraint(w, ">=", 5.0)`` emits ``r`` entry ``2 5.0``.
-    model.validate(for_solve=False)
-    text = _rust_nl_text(model, initial_point)
-    if text is None:
-        writer = _NLWriter(model, initial_point=initial_point)
-        text = writer.write()
-    if path is not None:
-        Path(path).write_text(text)
-        return None
-    return text
+    suspend("NL export")
 
 
 def _to_nl_with_block_structure(

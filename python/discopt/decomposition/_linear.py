@@ -30,7 +30,7 @@ except Exception:  # pragma: no cover - scipy is a hard dependency in practice
     _sp = None  # type: ignore[assignment]
     _HAVE_SCIPY = False
 
-from discopt.modeling.core import Constraint, Model, ObjectiveSense
+from discopt.modeling.core import Constraint, Model
 
 
 @dataclass
@@ -212,87 +212,33 @@ def first_nonlinear_reason(model: Model, *, algebraic_only: bool = False) -> str
 
 
 def extract_linear(model: Model, *, algebraic_only: bool = False) -> LinearModel:
-    """Extract the native linear rows and a linear objective.
+    """Extract one original row per source slot from the native exact owner."""
+    from discopt._certified_views import SourceRefusal, affine_rows
+    from discopt._source_capture import operation
 
-    Raises ``NotImplementedError`` for nonlinear constraints/objectives or
-    non-algebraic constraints (SOS, indicator, ...). ``algebraic_only=True``
-    skips the non-algebraic rows instead (the result then omits them; used only
-    to *ask* about linearity, never to build a solve).
-    """
-    from discopt._relax.gdp_reformulate import _extract_body_coeffs, _is_linear
-
-    n = sum(v.size for v in model._variables)
-    arena = _ArenaRows(model, n)
-
-    rows: list[np.ndarray] = []
-    b_vals: list[float] = []
-    senses: list[str] = []
-    row_source: list[int] = []
-
-    def _coeffs(expr, what: str, index: int | None):
-        # The Python walker goes first, so every model it already handled keeps
-        # bit-identical rows; the arena only answers the spellings it cannot read
-        # (array/slice sums, ``c @ x``; #1657).
-        exc: Exception | None = None
-        res = None
-        if index is None or _is_linear(expr):
-            # ``_extract_body_coeffs`` raises (e.g. a TypeError on
-            # multi-dimensional indexed variables) rather than returning None for
-            # some unsupported constructs; any failure falls to the arena reader
-            # and, failing that, a clean NotImplementedError so the solvers report
-            # "unsupported", not a stray internal error.
-            try:
-                res = _extract_body_coeffs(expr, model, n)
-            except Exception as e:  # noqa: BLE001 - re-raised below if the arena declines too
-                exc = e
-        if res is None:
-            res = arena.row(index)
-        if res is not None:
-            return res
-        where = what if index is None else f"{what} (model._constraints[{index}]: {expr!r:.80})"
-        raise NotImplementedError(
-            f"Decomposition v1 requires a linear {where}; could not extract its "
-            "coefficients (a nonlinear term or an unsupported construct)"
-        ) from exc
-
-    for src, c in enumerate(model._constraints):
-        if not isinstance(c, Constraint):
-            if algebraic_only:
-                continue
-            raise NotImplementedError(
-                "Decomposition v1 supports only algebraic linear constraints "
-                f"(got {type(c).__name__})."
-            )
-        vec, off = _coeffs(c.body, "constraint", src)
-        # Constraint is ``body <sense> 0`` with ``body = vec·x + off``, i.e.
-        # ``vec·x <sense> -off``. Keep one row with the original sense.
-        rows.append(np.asarray(vec, dtype=np.float64))
-        b_vals.append(-float(off))
-        senses.append(c.sense)
-        row_source.append(src)
-
-    if rows:
-        dense = np.array(rows, dtype=np.float64)
-        A: object = _sp.csr_matrix(dense) if _HAVE_SCIPY else dense
-    else:
-        A = _sp.csr_matrix((0, n)) if _HAVE_SCIPY else np.zeros((0, n))
-    b = np.array(b_vals, dtype=np.float64) if b_vals else np.zeros(0)
-
-    obj = model._objective
-    if obj is None:
-        c_vec = np.zeros(n)
-        c_off = 0.0
-        minimize = True
-    else:
-        oc = _coeffs(obj.expression, "objective", None)
-        c_vec = np.asarray(oc[0], dtype=np.float64)
-        c_off = float(oc[1])
-        minimize = obj.sense == ObjectiveSense.MINIMIZE
-    if not minimize:
-        c_vec = -c_vec
-        c_off = -c_off
-
-    return LinearModel(n, A, b, senses, row_source, c_vec, c_off, minimize)
+    with operation(model) as op:
+        rep = op.repr
+        rows = affine_rows(model)
+        obj = rep.exact_affine(rep.objective_id())
+        if rows is None or obj is None:
+            raise SourceRefusal("decomposition requires admitted affine data")
+        J, g0, _ = rows
+        b = np.asarray([rep.exact_row_view(i)[0] for i in range(rep.n_constraints)])
+        c0, terms = obj
+        c = np.zeros(rep.n_vars)
+        for j, a in terms:
+            c[j] = a
+        minimize = rep.objective_sense == "minimize"
+        return LinearModel(
+            rep.n_vars,
+            J,
+            b,
+            [rep.constraint_sense(i) for i in range(rep.n_constraints)],
+            list(range(rep.n_constraints)),
+            c if minimize else -c,
+            c0 if minimize else -c0,
+            minimize,
+        )
 
 
 def relative_gap(ub: float, lb: float) -> float:

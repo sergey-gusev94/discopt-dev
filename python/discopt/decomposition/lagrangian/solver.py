@@ -107,6 +107,9 @@ def solve_lagrangian(
         ``bound`` is the rigorous Lagrangian dual lower bound; ``objective`` is
         the best feasible value found by the recovery heuristic (if any).
     """
+    from discopt._certified_views import suspend
+
+    suspend("solve_lagrangian")
     from discopt.solvers.lp_backend import (
         get_decomposition_master_solver,
         get_lp_solver,

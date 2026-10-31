@@ -50,7 +50,6 @@ from __future__ import annotations
 
 import logging
 import os
-import time
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -250,134 +249,10 @@ def run_root_fixpoint(
     prefer_pounce: bool = True,
     measure_bound: bool = True,
 ) -> RootReduceResult:
-    """Iterate the R1 reduce stages {S2 cutoff-FBBT, S3 cutoff-OBBT} to a fixpoint.
+    """Suspended until its source and consequence contract is qualified."""
+    from discopt._certified_views import suspend
 
-    Parameters
-    ----------
-    model, lb, ub
-        The (already reformulated) model and the current root box.
-    incumbent_cutoff
-        A valid upper bound on the optimum (an incumbent objective) in the
-        **internal minimization space** — ``-f(x_inc)`` for a MAXIMIZE model,
-        the space ``tree.incumbent()[1]`` carries. Both cutoff-using stages read
-        it in that one space: S3 forwards it to :func:`obbt_tighten_root`, whose
-        rows are internal, and S2 converts it to the repr's own sense with
-        ``repr_space_cutoff`` before handing it to the Rust kernel (#1373). When
-        None the cutoff-using stages degrade to their structural subset (still
-        sound).
-    deadline
-        Absolute ``time.perf_counter()`` budget for the whole loop; each stage is
-        additionally deadline-clamped. The loop stops the moment it is reached.
-    tol
-        Convergence tolerance on the root-bound move between rounds.
-    stages
-        Deterministic stage order; a subset/reorder of ``("fbbt", "obbt")``.
-    max_rounds
-        Fixpoint iteration cap (R1: converges in ≤2 iters).
-    obbt_stage_frac
-        Fraction of the *remaining* per-round budget handed to S3 OBBT (R1: S3≈85%,
-        S2≈15%).
-
-    Returns a :class:`RootReduceResult`. Tighten-only and deadline-safe: a declining
-    stage or a timeout returns the best box tightened so far, never a loosened one.
-    """
-    lb = np.asarray(lb, dtype=np.float64).copy()
-    ub = np.asarray(ub, dtype=np.float64).copy()
-
-    result = RootReduceResult(lb=lb, ub=ub)
-
-    cutoff = (
-        float(incumbent_cutoff)
-        if incumbent_cutoff is not None and np.isfinite(incumbent_cutoff)
-        else None
-    )
-
-    if measure_bound:
-        result.root_bound_before = _root_lp_bound(model, lb, ub)
-
-    prev_bound = result.root_bound_before
-
-    for _round in range(max(1, max_rounds)):
-        if deadline is not None and time.perf_counter() >= deadline:
-            break
-        round_tightened = 0
-
-        for stage in stages:
-            if deadline is not None and time.perf_counter() >= deadline:
-                break
-            remaining = None if deadline is None else max(0.0, deadline - time.perf_counter())
-
-            if stage == "fbbt":
-                t0 = time.perf_counter()
-                lb2, ub2, nt, infeas = _stage_fbbt_with_cutoff(
-                    model, lb, ub, cutoff, max_iter=fbbt_max_iter, tol=tol
-                )
-                result.stage_time["fbbt"] += time.perf_counter() - t0
-                if infeas:
-                    result.infeasible = True
-                    result.lb, result.ub = lb, ub
-                    return result
-                # Intersect (defensive: the stage already returns tighten-only).
-                new_lb = np.maximum(lb, lb2)
-                new_ub = np.minimum(ub, ub2)
-                round_tightened += nt
-                lb, ub = new_lb, new_ub
-
-            elif stage == "obbt":
-                # S3 gets the lion's share of the per-round budget (R1: ≈85%).
-                obbt_budget = None
-                if remaining is not None:
-                    obbt_budget = remaining * float(obbt_stage_frac)
-                obbt_deadline = None if obbt_budget is None else time.perf_counter() + obbt_budget
-                t0 = time.perf_counter()
-                lb, ub, obbt_infeas, nt = _stage_obbt(
-                    model,
-                    lb,
-                    ub,
-                    cutoff,
-                    rounds=obbt_rounds,
-                    deadline=obbt_deadline,
-                    prefer_pounce=prefer_pounce,
-                )
-                result.stage_time["obbt"] += time.perf_counter() - t0
-                if obbt_infeas:
-                    result.infeasible = True
-                    result.lb, result.ub = lb, ub
-                    return result
-                round_tightened += nt
-
-            if np.any(lb > ub + 1e-9):
-                result.infeasible = True
-                result.lb, result.ub = lb, ub
-                return result
-
-        result.n_tightened += round_tightened
-        result.n_rounds = _round + 1
-
-        # Convergence: no bounds moved this round, or the root bound stalled.
-        if round_tightened == 0:
-            break
-        if measure_bound:
-            cur_bound = _root_lp_bound(model, lb, ub)
-            if (
-                cur_bound is not None
-                and prev_bound is not None
-                and np.isfinite(cur_bound)
-                and np.isfinite(prev_bound)
-                and abs(cur_bound - prev_bound) < tol * (1.0 + abs(prev_bound))
-            ):
-                prev_bound = cur_bound
-                break
-            prev_bound = cur_bound if cur_bound is not None else prev_bound
-
-    if measure_bound:
-        result.root_bound_after = (
-            _root_lp_bound(model, lb, ub) if prev_bound is None else prev_bound
-        )
-
-    result.lb = lb
-    result.ub = ub
-    return result
+    suspend("run_root_fixpoint")
 
 
 def _stage_obbt(
