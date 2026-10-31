@@ -181,11 +181,12 @@ def solve_lp(
     deadline = enclosing_deadline(time_limit, deadline)
 
     def done(result):
-        if expired(deadline):
+        finished = time.perf_counter()
+        if deadline is not None and finished >= deadline:
             result.status = SolveStatus.TIME_LIMIT
             result.infeasibility_certificate = None
             result.ray_verified = None
-        result.wall_time = time.perf_counter() - _t0
+        result.wall_time = finished - _t0
         return result
 
     if expired(deadline):
@@ -249,6 +250,19 @@ def solve_lp(
     # 0.1 s per-LP grant ran to optimality instead (``autocorr_bern30-23``: one
     # DBBT pass outlived a 60 s solve by 75 s). An exit on the deadline returns no
     # objective, like any non-optimal exit, so no caller can take a bound from it.
+    native_args = (
+        np.ascontiguousarray(c_std),
+        m,
+        n + m,
+        np.ascontiguousarray(a_std.indptr, dtype=np.int64),
+        np.ascontiguousarray(a_std.indices, dtype=np.int64),
+        np.ascontiguousarray(a_std.data, dtype=np.float64),
+        np.ascontiguousarray(b_vec),
+        np.ascontiguousarray(lb_std),
+        np.ascontiguousarray(ub_std),
+        None,  # no warm basis (cold solve)
+        None,
+    )
     left = remaining(deadline)
     if left is not None:
         if left <= 0.0:
@@ -258,18 +272,7 @@ def solve_lp(
 
     with _timing.charge("rust"):
         status, x_full, obj, iters, _cs, _bv, dual, _ray = solve_lp_warm_csc_py(
-            np.ascontiguousarray(c_std),
-            m,
-            n + m,
-            np.ascontiguousarray(a_std.indptr, dtype=np.int64),
-            np.ascontiguousarray(a_std.indices, dtype=np.int64),
-            np.ascontiguousarray(a_std.data, dtype=np.float64),
-            np.ascontiguousarray(b_vec),
-            np.ascontiguousarray(lb_std),
-            np.ascontiguousarray(ub_std),
-            None,  # no warm basis (cold solve)
-            None,
-            **_warm_kw,
+            *native_args, **_warm_kw
         )
 
     if expired(deadline):

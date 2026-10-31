@@ -618,11 +618,12 @@ def solve_lp(
         solve_report=solve_report,
         deadline=deadline,
     )
-    if expired(deadline):
+    finished = time.perf_counter()
+    if deadline is not None and finished >= deadline:
         # Preserve ordinary point information; expired work grants no new proof.
         result.status = SolveStatus.TIME_LIMIT
         result.infeasibility_certificate = None
-    result.wall_time = time.perf_counter() - started
+    result.wall_time = finished - started
     return result
 
 
@@ -1222,7 +1223,11 @@ def _solve_core(
 
     n = len(c)
     m = A.shape[0]
-    problem = pounce.Problem(n=n, m=m, problem_obj=_LPCallbacks(c, A), lb=lb, ub=ub, cl=cl, cu=cu)
+    callbacks = _LPCallbacks(c, A)
+    opts = bounded_options(opts, deadline)
+    if opts is None:
+        return LPResult(status=SolveStatus.TIME_LIMIT)
+    problem = pounce.Problem(n=n, m=m, problem_obj=callbacks, lb=lb, ub=ub, cl=cl, cu=cu)
     for key, value in opts.items():
         try:
             if isinstance(value, (np.floating, float)):
