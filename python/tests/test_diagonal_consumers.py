@@ -164,3 +164,33 @@ def test_late_backend_answer_cannot_reach_tree(monkeypatch):
 
             monkeypatch.setattr(S, "_structured_node_recovery", late)
             solve_diagonal(op, op.repr.exact_diagonal(), {})
+
+
+def test_normalized_sentinel_guard_revokes_raw_tree_closure(monkeypatch):
+    from types import SimpleNamespace
+
+    import pounce
+
+    m = dm.Model()
+    x = m.continuous("x", lb=0.0, ub=9e14)
+    m.minimize(2**-39 * x * x - 9e14 * x)
+    monkeypatch.setattr(
+        pounce,
+        "solve_qp",
+        lambda **kw: SimpleNamespace(
+            status="optimal",
+            x=np.array([9e14]),
+            obj=-8.1e29,
+            y=None,
+            z=None,
+        ),
+    )
+    # Actual bound producer, native tree and public normalization are exercised.
+    with operation(m, 10) as op:
+        result = solve_diagonal(op, op.repr.exact_diagonal(), {})
+        assert result.x is not None and result.objective < -1e29
+        assert result.status == "feasible" and result.termination == "unresolved"
+        assert result.bound is None and result.gap is None
+        assert not result.bound_valid and not result.gap_certified
+        assert result.bound_source is None
+        assert not result.solver_stats["global_bound_qualified"]

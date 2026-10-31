@@ -250,5 +250,17 @@ def solve_diagonal(op, view, opts):
         solver_stats=stats,
         algorithm_route="source-bound:convex-diagonal-native-tree",
     )
+    # The public result owner normalizes sentinel/nonfinite bounds and flags.
+    # A raw tree closure cannot survive removal of either public gap endpoint
+    # or its authority. Check the normalized tuple, never bypass its guard.
+    if result.status == "optimal" and (
+        result.objective is None
+        or result.bound is None
+        or not result.bound_valid
+        or not result.gap_certified
+    ):
+        result.status = "feasible" if result.x is not None else "unknown"
+        result.termination = "unresolved"
+    result.solver_stats["global_bound_qualified"] = result.bound_valid
     op.remaining_time()
     return result
