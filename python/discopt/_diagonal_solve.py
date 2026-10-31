@@ -27,7 +27,7 @@ def _reserve(rep, n, m, *, backend=False):
     rep.reserve_exact_work(n + m + 1, payload)
 
 
-def _point(op, point, lower, upper, c, q, d, integer):
+def _point(op, point, lower, upper, c, q, d, integer, *, rows=(None, None, None, None)):
     from discopt._certified_solve import _checked_point
     from discopt.solver import _checked_recovery_point
 
@@ -46,9 +46,7 @@ def _point(op, point, lower, upper, c, q, d, integer):
         return None
     now = time.perf_counter()
     deadline = now + op.remaining_time()
-    checked = _checked_recovery_point(
-        x, c, d, q, lower, upper, None, None, None, None, deadline=deadline
-    )
+    checked = _checked_recovery_point(x, c, d, q, lower, upper, *rows, deadline=deadline)
     if checked is None:
         return None
     matrix_value, x = checked
@@ -66,7 +64,9 @@ def solve_diagonal(op, view, opts):
 
     rep = op.repr
     n, m = rep.n_vars, rep.n_constraints
-    _reserve(rep, n, m)
+    # Admit sparse triplets, CSR/index/indptr buffers and split row copies before
+    # staging. nnz can be n*m even when no search node will be requested.
+    _reserve(rep, n, m, backend=True)
     d, linear, curvature = view
     c, qdiag = np.zeros(n), np.zeros(n)
     for j, a in linear:
@@ -136,6 +136,7 @@ def solve_diagonal(op, view, opts):
     rhs = np.asarray(rhs)
     ae, be = (matrix[equal], rhs[equal]) if equal.any() else (None, None)
     au, bu = (matrix[~equal], rhs[~equal]) if (~equal).any() else (None, None)
+    rows = (au, bu, ae, be)
     integer = [j for j, kind in enumerate(rep.var_types()) if kind != "continuous"]
     tree = _rust.PyTreeManager(
         n, lo.tolist(), hi.tolist(), integer, [1] * len(integer), "best_first"
@@ -144,7 +145,15 @@ def solve_diagonal(op, view, opts):
     initial = opts.get("initial_solution")
     if initial is not None:
         candidate = _point(
-            op, [float(initial[name]) for name in rep.var_names()], lo, hi, c, q, d, integer
+            op,
+            [float(initial[name]) for name in rep.var_names()],
+            lo,
+            hi,
+            c,
+            q,
+            d,
+            integer,
+            rows=rows,
         )
         if candidate is not None:
             tree.inject_incumbent(*candidate)
@@ -170,7 +179,7 @@ def solve_diagonal(op, view, opts):
                 floor = rec.lower_bound
             if rec.point is not None:
                 point = np.asarray(rec.point)
-                candidate = _point(op, point, lower[0], upper[0], c, q, d, integer)
+                candidate = _point(op, point, lower[0], upper[0], c, q, d, integer, rows=rows)
                 if candidate is not None:
                     point, primal = candidate
                     feasible = True
@@ -192,7 +201,9 @@ def solve_diagonal(op, view, opts):
     _reserve(rep, n, m)
     final = tree.stats()
     incumbent = tree.incumbent()
-    candidate = None if incumbent is None else _point(op, incumbent[0], lo, hi, c, q, d, integer)
+    candidate = (
+        None if incumbent is None else _point(op, incumbent[0], lo, hi, c, q, d, integer, rows=rows)
+    )
     point, value = (None, None) if candidate is None else candidate
     bound = float(final["global_lower_bound"])
     drift = candidate is not None and abs(value - incumbent[1]) > 1e-8 * max(1.0, abs(value))

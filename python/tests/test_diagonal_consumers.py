@@ -72,6 +72,42 @@ def test_backend_payload_is_reserved_before_dense_conversion():
             _reserve(op.repr, 1000, 1000, backend=True)
 
 
+def test_supplied_matrix_rows_are_checked_after_integer_pins():
+    # Source-feasible alone is insufficient when a supplied frame disagrees.
+    # This deliberately mismatched frame must decline instead of granting a
+    # primal to any native incumbent funnel.
+    with operation(model(), 10) as op:
+        args = (
+            op,
+            [1.0, 4.0],
+            np.array([0.0, 0.0]),
+            np.array([3.0, 12.0]),
+            np.array([0.0, -3.0]),
+            np.diag([12.0, 0.0]),
+            0.0,
+            [0, 1],
+        )
+        assert (
+            _point(*args, rows=(np.array([[-4.0, 1.0]]), np.array([0.0]), None, None)) is not None
+        )
+        assert _point(*args, rows=(np.array([[1.0, 0.0]]), np.array([0.0]), None, None)) is None
+
+
+def test_row_staging_admission_precedes_export_even_without_nodes(monkeypatch):
+    import discopt._diagonal_solve as route
+
+    original = route._reserve
+    with pytest.raises(RuntimeError, match="Budget"):
+        with operation(model(), 10) as op:
+
+            def full_payload(rep, n, m, *, backend=False):
+                assert backend  # the very first reserve covers row nnz/copies
+                original(rep, 1000, 1000, backend=backend)
+
+            monkeypatch.setattr(route, "_reserve", full_payload)
+            solve_diagonal(op, op.repr.exact_diagonal(), {"max_nodes": 0})
+
+
 def test_expiry_after_new_point_objective_work_cannot_escape(monkeypatch):
     import discopt._diagonal_solve as route
 
