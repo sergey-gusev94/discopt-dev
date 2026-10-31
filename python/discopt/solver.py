@@ -29556,7 +29556,8 @@ def _structured_node_recovery(
 
     Status selects a candidate for verification. An optimal label supplies no
     node-retirement authority. Infeasibility requires the independent linear
-    verifier, and other statuses leave the node unsettled. The returned point is checked against its own box and
+    verifier, and other statuses leave the node unsettled. The returned point
+    is checked against its own box and
     rows before being handed back, so a drifted iterate cannot seed a spurious
     bound or incumbent.
     """
@@ -29624,7 +29625,9 @@ def _structured_node_recovery(
         y=getattr(res, "y", None),
         z=getattr(res, "z", None),
     )
-    checked = _checked_recovery_point(x_sol, c, obj_const, Q, node_lb, node_ub, A_ub, b_ub, A_eq, b_eq)
+    checked = _checked_recovery_point(
+        x_sol, c, obj_const, Q, node_lb, node_ub, A_ub, b_ub, A_eq, b_eq
+    )
     if checked is None:
         return None
     value, point = checked
@@ -29728,7 +29731,9 @@ def _pounce_recover_node_bound(
         and np.isfinite(res.objective)
     ):
         x_r = np.asarray(res.x, dtype=np.float64)
-        checked = _checked_recovery_point(x_r, c, obj_const, Q, node_lb, node_ub, A_ub, b_ub, A_eq, b_eq)
+        checked = _checked_recovery_point(
+            x_r, c, obj_const, Q, node_lb, node_ub, A_ub, b_ub, A_eq, b_eq
+        )
         if checked is None:
             return None
         value, point = checked
@@ -30910,7 +30915,9 @@ def _pounce_round_incumbent(
             if x_cand.shape != fl.shape:
                 continue
             x_cand[idx] = cand
-            checked = _checked_recovery_point(x_cand, c, obj_const, Q, fl, fu, A_ub, b_ub, A_eq, b_eq)
+            checked = _checked_recovery_point(
+                x_cand, c, obj_const, Q, fl, fu, A_ub, b_ub, A_eq, b_eq
+            )
             if checked is not None:
                 return checked
     return None
