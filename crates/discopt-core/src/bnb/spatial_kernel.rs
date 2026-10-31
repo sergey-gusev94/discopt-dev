@@ -193,7 +193,7 @@ pub struct SpatialKernelSpec {
 }
 
 /// The assembled standard-form node LP `[A | I] z = b`, ready for the simplex.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct AssembledLp {
     /// Constraint matrix in CSC (structural columns then `m` slack columns).
     pub sp: SparseCols,
@@ -212,6 +212,10 @@ pub struct AssembledLp {
 /// Result of one native spatial node.
 #[derive(Clone, Debug)]
 pub struct SpatialNodeResult {
+    /// Diagnostic only: the actual unscaled assembly passed to this solve.
+    pub diagnostic_lp: AssembledLp,
+    /// Actual start of this LP, including any ordinary OA warm extension.
+    pub diagnostic_start: Option<crate::lp::basis::Basis>,
     /// LP status of the node relaxation solve.
     pub status: LpStatus,
     /// Rigorous Neumaier–Shcherbina safe lower bound for the node relaxation
@@ -603,6 +607,8 @@ pub fn solve_spatial_node_with_cuts(
     }
 
     SpatialNodeResult {
+        diagnostic_lp: lp,
+        diagnostic_start: start.cloned(),
         status: sol.status,
         bound,
         x: sol.x,

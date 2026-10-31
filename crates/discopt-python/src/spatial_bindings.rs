@@ -16,9 +16,7 @@
 //! `fixed_cols`/`fixed_coeffs`, plus `fixed_rhs` (each row is `<= rhs`).
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 
-use discopt_core::bnb::spatial_kernel::{
-    assemble_node_lp, BlfTerm, EnvTerm, FixedRow, SpatialKernelSpec,
-};
+use discopt_core::bnb::spatial_kernel::{BlfTerm, EnvTerm, FixedRow, SpatialKernelSpec};
 use discopt_core::bnb::spatial_tree::{
     solve_spatial_tree_observed, IncumbentPrice, IncumbentValueFn, NodeObservation, NodeObserver,
     PrimalHook, SpatialTreeConfig, TreeStatus,
@@ -54,7 +52,7 @@ use std::time::{Duration, Instant};
     scale_free_branching=false, pseudocost_branching=false,
     pseudocost_reliability=0, warm_start_children=false, warm_flip_boxed=false,
     node_observer=None, cut_rounds_root=0, cut_rounds_node=0, max_cuts_per_round=50,
-    int_fix_probe=false, spatial_score=false, spatial_pscost_weight=0.0,
+    diagnostic_probe=false, int_fix_probe=false, spatial_score=false, spatial_pscost_weight=0.0,
     spatial_midpull=0.0, undecided_unpropagated_retry=false,
 ))]
 pub fn solve_spatial_tree_py<'py>(
@@ -113,6 +111,7 @@ pub fn solve_spatial_tree_py<'py>(
     cut_rounds_root: usize,
     cut_rounds_node: usize,
     max_cuts_per_round: usize,
+    diagnostic_probe: bool,
     int_fix_probe: bool,
     spatial_score: bool,
     spatial_pscost_weight: f64,
@@ -343,6 +342,7 @@ pub fn solve_spatial_tree_py<'py>(
         return Err(PyValueError::new_err("spatial_midpull must be in [0, 1]"));
     }
     let cfg = SpatialTreeConfig {
+        diagnostic_probe,
         max_nodes,
         deadline,
         gap_tol,
@@ -475,7 +475,6 @@ pub fn solve_spatial_tree_py<'py>(
         } else {
             None
         };
-        let spec_ref = &spec;
         let mut observe = |o: &NodeObservation<'_>| {
             if observer_err.is_some() {
                 return;
@@ -483,8 +482,8 @@ pub fn solve_spatial_tree_py<'py>(
             let Some(cb) = node_observer.as_ref() else {
                 return;
             };
-            let lp = assemble_node_lp(spec_ref, o.lo, o.hi);
-            let mut c = spec_ref.c.clone();
+            let lp = &o.result.diagnostic_lp;
+            let mut c = spec.c.clone();
             c.resize(lp.n_total, 0.0);
             let (col_ptr, row_idx, vals) = lp.sp.raw();
             let r = o.result;
@@ -497,6 +496,63 @@ pub fn solve_spatial_tree_py<'py>(
             };
             let res: PyResult<()> = Python::with_gil(|py| {
                 let d = PyDict::new(py);
+                d.set_item("checkpoint", o.checkpoint)?;
+                d.set_item("source_n_cols", spec.n_cols)?;
+                d.set_item("source_n_orig", spec.n_orig)?;
+                d.set_item("source_descriptors", format!("{:?}", spec))?;
+                d.set_item("source_lo", PyArray1::from_slice(py, o.lo))?;
+                d.set_item("source_hi", PyArray1::from_slice(py, o.hi))?;
+                d.set_item("x", PyArray1::from_slice(py, &r.x))?;
+                d.set_item("dual", PyArray1::from_slice(py, &r.dual))?;
+                d.set_item("end_basic_vars", r.basis.basic_vars.clone())?;
+                d.set_item("checkpoint_lp_solves", o.n_lp_solves)?;
+                d.set_item("checkpoint_pivots", o.n_pivots)?;
+                d.set_item("oa_rounds", o.oa_rounds)?;
+                d.set_item("oa_added", o.oa_added)?;
+                d.set_item("actual_cut_rows", format!("{:?}", o.cuts))?;
+                d.set_item(
+                    "probe_stages",
+                    (
+                        o.probe.proposed,
+                        o.probe.accepted,
+                        o.probe.stored,
+                        o.probe.applied,
+                        o.probe.reoptimized,
+                    ),
+                )?;
+                d.set_item("probe_disposition", o.probe.disposition)?;
+                d.set_item(
+                    "probe_paid_work",
+                    (o.probe.paid_lp_solves, o.probe.paid_pivots),
+                )?;
+                let certs: Vec<_> = o
+                    .probe
+                    .certificates
+                    .iter()
+                    .map(|c| {
+                        (
+                            c.i,
+                            c.j,
+                            c.ci,
+                            c.vi,
+                            c.vj,
+                            c.row.cols.clone(),
+                            c.row.coeffs.clone(),
+                            c.row.rhs,
+                        )
+                    })
+                    .collect();
+                d.set_item("probe_certificates", certs)?;
+                let rows: Vec<_> = o
+                    .cuts
+                    .iter()
+                    .map(|r| (r.cols.clone(), r.coeffs.clone(), r.rhs))
+                    .collect();
+                d.set_item("cut_rows", rows)?;
+                if let Some(b) = &r.diagnostic_start {
+                    d.set_item("actual_start_col_status", b.col_status.clone())?;
+                    d.set_item("actual_start_basic_vars", b.basic_vars.clone())?;
+                }
                 d.set_item("id", o.id)?;
                 d.set_item("parent", o.parent)?;
                 d.set_item("m", lp.m)?;

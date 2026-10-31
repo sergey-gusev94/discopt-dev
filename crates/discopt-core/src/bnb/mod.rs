@@ -26,3 +26,6 @@ pub use in_tree_presolve::{
 pub use node::{Node, NodeId, NodeStatus};
 pub use pool::{NodePool, SelectionStrategy};
 pub use tree_manager::{ExportBatch, NodeResult, ProcessingStats, TreeManager, TreeStats};
+
+/// Local source-bound diagnostic; no production qualification.
+pub mod diagnostic_root;

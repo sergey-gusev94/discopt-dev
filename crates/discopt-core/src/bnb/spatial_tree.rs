@@ -200,6 +200,8 @@ fn gap_closed(bound: f64, inc: f64, config: &SpatialTreeConfig) -> bool {
 /// Tunables for [`solve_spatial_tree`].
 #[derive(Clone, Copy, Debug)]
 pub struct SpatialTreeConfig {
+    /// Local diagnostic branch only; never a production release switch.
+    pub diagnostic_probe: bool,
     /// Maximum nodes to process before returning [`TreeStatus::NodeLimit`].
     pub max_nodes: usize,
     /// Absolute monotonic-clock deadline. Checked before every node so an expired
@@ -374,6 +376,7 @@ pub struct SpatialTreeConfig {
 impl Default for SpatialTreeConfig {
     fn default() -> Self {
         Self {
+            diagnostic_probe: false,
             max_nodes: 100_000,
             deadline: None,
             gap_tol: 1e-6,
@@ -524,6 +527,20 @@ pub struct SpatialTreeResult {
 
 /// One solved node, as a [`NodeObserver`] sees it (#1935 engine comparison).
 pub struct NodeObservation<'a> {
+    /// Diagnostic counters at this checkpoint, including paid unsuccessful work.
+    pub checkpoint: &'static str,
+    /// Reported tree LP solves including pending retained result.
+    pub n_lp_solves: usize,
+    /// Reported tree pivots including pending retained result.
+    pub n_pivots: usize,
+    /// Completed ordinary OA rounds.
+    pub oa_rounds: usize,
+    /// Ordinary OA rows added.
+    pub oa_added: usize,
+    /// Complete active cut block of the retained LP.
+    pub cuts: &'a [FixedRow],
+    /// Local probe stages and certificates.
+    pub probe: &'a crate::bnb::diagnostic_root::ProbeRecord,
     /// This node's id (the tree's `node_count` when it was solved; the root is 1).
     pub id: usize,
     /// The id of the node that pushed it; `None` at the root.
@@ -1069,6 +1086,38 @@ pub fn solve_spatial_tree_observed(
                 }
             }
         }
+        if node_count == 1 && config.diagnostic_probe {
+            if let Some(obs) = observer.as_mut() {
+                obs(&NodeObservation {
+                    checkpoint: "actual_post_oa_before_probe",
+                    n_lp_solves: n_lp_solves + node.n_lp_solves,
+                    n_pivots: n_node_pivots + node.n_pivots,
+                    oa_rounds: n_cut_rounds,
+                    oa_added: n_cuts_added,
+                    cuts: &node_cuts,
+                    probe: &Default::default(),
+                    id: node_count,
+                    parent: parent_id,
+                    lo: &lo,
+                    hi: &hi,
+                    start: parent_basis.as_deref(),
+                    result: &node,
+                });
+            }
+        }
+        let probe = if node_count == 1 && config.diagnostic_probe {
+            diagnostic_probe_root(
+                spec,
+                (&lo, &hi),
+                &node_opts,
+                &mut node,
+                &mut node_cuts,
+                &mut n_lp_solves,
+                &mut n_node_pivots,
+            )
+        } else {
+            crate::bnb::diagnostic_root::ProbeRecord::default()
+        };
         let node_time = t_node.elapsed();
         node_lp_s += node_time.as_secs_f64();
         n_lp_solves += node.n_lp_solves;
@@ -1077,6 +1126,17 @@ pub fn solve_spatial_tree_observed(
         n_warm_shape_mismatch += usize::from(node.warm_shape_mismatch);
         if let Some(obs) = observer.as_mut() {
             obs(&NodeObservation {
+                checkpoint: if config.diagnostic_probe && node_count == 1 {
+                    "actual_after_probe"
+                } else {
+                    "actual_post_oa_control"
+                },
+                n_lp_solves,
+                n_pivots: n_node_pivots,
+                oa_rounds: n_cut_rounds,
+                oa_added: n_cuts_added,
+                cuts: &node_cuts,
+                probe: &probe,
                 id: node_count,
                 parent: parent_id,
                 lo: &lo,
@@ -2083,7 +2143,6 @@ fn separation_loop(
     n_lp_solves: &mut usize,
     n_node_pivots: &mut usize,
 ) -> (Rc<Vec<FixedRow>>, usize, usize) {
-    use crate::lp::basis::BASIC;
     let mut cuts: Vec<FixedRow> = inherited.as_ref().clone();
     let mut best_bound = node.bound;
     let mut done = 0usize;
@@ -2100,13 +2159,8 @@ fn separation_loop(
             break;
         }
         let k = new.len();
-        let mut warm = node.basis.clone();
-        let n_total = warm.col_status.len();
-        warm.col_status.extend(std::iter::repeat_n(BASIC, k));
-        warm.basic_vars.extend(n_total..n_total + k);
         let base_len = cuts.len();
-        cuts.extend(new);
-        let next = solve_spatial_node_with_cuts(spec, lo, hi, false, opts, Some(&warm), &cuts);
+        let next = solve_appended_rows(spec, (lo, hi), opts, node, &mut cuts, new);
         *n_lp_solves += next.n_lp_solves;
         *n_node_pivots += next.n_pivots;
         match next.status {
@@ -2147,6 +2201,97 @@ fn separation_loop(
     }
     node.bound = best_bound;
     (Rc::new(cuts), done, added)
+}
+
+/// The existing OA warm append/solve operation, shared by the local diagnostic.
+fn solve_appended_rows(
+    spec: &SpatialKernelSpec,
+    (lo, hi): (&[f64], &[f64]),
+    opts: &SimplexOptions,
+    node: &SpatialNodeResult,
+    cuts: &mut Vec<FixedRow>,
+    new: Vec<FixedRow>,
+) -> SpatialNodeResult {
+    use crate::lp::basis::BASIC;
+    let k = new.len();
+    let mut warm = node.basis.clone();
+    let n_total = warm.col_status.len();
+    warm.col_status.extend(std::iter::repeat_n(BASIC, k));
+    warm.basic_vars.extend(n_total..n_total + k);
+    cuts.extend(new);
+    solve_spatial_node_with_cuts(spec, lo, hi, false, opts, Some(&warm), cuts)
+}
+
+fn diagnostic_probe_root(
+    spec: &SpatialKernelSpec,
+    bounds: (&[f64], &[f64]),
+    opts: &SimplexOptions,
+    node: &mut SpatialNodeResult,
+    cuts: &mut Rc<Vec<FixedRow>>,
+    solves: &mut usize,
+    pivots: &mut usize,
+) -> crate::bnb::diagnostic_root::ProbeRecord {
+    let mut record =
+        crate::bnb::diagnostic_root::propose(spec, node, bounds.0, bounds.1, opts.deadline);
+    if record.stored == 0 || opts.deadline.is_some_and(|d| Instant::now() >= d) {
+        if record.stored > 0 {
+            record.disposition = "deadline_before_apply";
+        }
+        return record;
+    }
+    let mut extended = cuts.as_ref().clone();
+    let next = solve_appended_rows(
+        spec,
+        bounds,
+        opts,
+        node,
+        &mut extended,
+        record.certificates.iter().map(|c| c.row.clone()).collect(),
+    );
+    record.applied = record.stored;
+    record.reoptimized = record.stored;
+    record.paid_lp_solves = next.n_lp_solves;
+    record.paid_pivots = next.n_pivots;
+    finish_diagnostic(node, cuts, extended, next, &mut record, solves, pivots);
+
+    record
+}
+
+/// Commit only a decided warm result; always pay the attempted work.
+pub(super) fn finish_diagnostic(
+    node: &mut SpatialNodeResult,
+    cuts: &mut Rc<Vec<FixedRow>>,
+    extended: Vec<FixedRow>,
+    next: SpatialNodeResult,
+    record: &mut crate::bnb::diagnostic_root::ProbeRecord,
+    solves: &mut usize,
+    pivots: &mut usize,
+) {
+    match next.status {
+        LpStatus::Optimal | LpStatus::Infeasible => {
+            // Caller still owes the retained node's work. Pay it before replace;
+            // caller will pay the new result once, exactly as on the ordinary path.
+            *solves += node.n_lp_solves;
+            *pivots += node.n_pivots;
+            let safe = node.bound.max(next.bound);
+            let tightened = std::mem::take(&mut node.tightened);
+            let (ws, wm) = (node.warm_started, node.warm_shape_mismatch);
+            *node = next;
+            if node.status == LpStatus::Optimal {
+                node.bound = safe;
+                node.tightened = tightened;
+            }
+            node.warm_started = ws;
+            node.warm_shape_mismatch = wm;
+            *cuts = Rc::new(extended);
+            record.disposition = "committed_decided";
+        }
+        _ => {
+            *solves += next.n_lp_solves;
+            *pivots += next.n_pivots;
+            record.disposition = "dropped_undecided_paid";
+        }
+    }
 }
 
 /// #1962: the cuts a node hands its children -- those whose slack is NONBASIC
