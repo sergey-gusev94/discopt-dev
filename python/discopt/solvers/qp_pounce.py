@@ -449,6 +449,9 @@ def _solve_qp_core(
     deadline=None,
 ) -> QPResult:
     """Single POUNCE entry point for the QP; mirrors lp_pounce._solve_core."""
+    opts = bounded_options(opts, deadline)
+    if opts is None:
+        return QPResult(status=SolveStatus.TIME_LIMIT)
     import pounce
 
     n = len(c)

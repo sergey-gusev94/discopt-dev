@@ -179,8 +179,17 @@ def solve_lp(
 
     _t0 = time.perf_counter()
     deadline = enclosing_deadline(time_limit, deadline)
+
+    def done(result):
+        if expired(deadline):
+            result.status = SolveStatus.TIME_LIMIT
+            result.infeasibility_certificate = None
+            result.ray_verified = None
+        result.wall_time = time.perf_counter() - _t0
+        return result
+
     if expired(deadline):
-        return LPResult(status=SolveStatus.TIME_LIMIT)
+        return done(LPResult(status=SolveStatus.TIME_LIMIT))
     _reject_unknown_kwargs(_kwargs)
 
     from discopt._rust import solve_lp_warm_csc_py
@@ -240,10 +249,11 @@ def solve_lp(
     # 0.1 s per-LP grant ran to optimality instead (``autocorr_bern30-23``: one
     # DBBT pass outlived a 60 s solve by 75 s). An exit on the deadline returns no
     # objective, like any non-optimal exit, so no caller can take a bound from it.
-    if expired(deadline):
-        return LPResult(status=SolveStatus.TIME_LIMIT, wall_time=time.perf_counter() - _t0)
-    if deadline is not None:
-        _warm_kw["time_limit_s"] = remaining(deadline)
+    left = remaining(deadline)
+    if left is not None:
+        if left <= 0.0:
+            return done(LPResult(status=SolveStatus.TIME_LIMIT))
+        _warm_kw["time_limit_s"] = left
     from discopt import _timing
 
     with _timing.charge("rust"):
@@ -263,7 +273,7 @@ def solve_lp(
         )
 
     if expired(deadline):
-        return LPResult(status=SolveStatus.TIME_LIMIT, wall_time=time.perf_counter() - _t0)
+        return done(LPResult(status=SolveStatus.TIME_LIMIT, wall_time=time.perf_counter() - _t0))
     status_map = {
         "optimal": SolveStatus.OPTIMAL,
         "infeasible": SolveStatus.INFEASIBLE,
@@ -294,12 +304,15 @@ def solve_lp(
         proved, _why = phase1_infeasibility_proof(
             StdForm.from_arrays(c_std, a_std, b_vec, lb_std, ub_std),
             time_limit=remaining(deadline),
+            deadline=deadline,
         )
         if expired(deadline):
-            return LPResult(status=SolveStatus.TIME_LIMIT, wall_time=time.perf_counter() - _t0)
+            return done(
+                LPResult(status=SolveStatus.TIME_LIMIT, wall_time=time.perf_counter() - _t0)
+            )
         if proved:
-            return LPResult(status=SolveStatus.INFEASIBLE)
-        return LPResult(status=st)
+            return done(LPResult(status=SolveStatus.INFEASIBLE))
+        return done(LPResult(status=st))
     if st == SolveStatus.UNBOUNDED:
         # The simplex's ray is a candidate (see ``LpSolution::ray``); decide it
         # exactly over the same standard form the simplex solved (#1286).
@@ -310,10 +323,12 @@ def solve_lp(
             ray, StdForm.from_arrays(c_std, a_std, b_vec, lb_std, ub_std)
         )
         if expired(deadline):
-            return LPResult(status=SolveStatus.TIME_LIMIT, wall_time=time.perf_counter() - _t0)
-        return LPResult(status=st, ray_verified=bool(verified))
+            return done(
+                LPResult(status=SolveStatus.TIME_LIMIT, wall_time=time.perf_counter() - _t0)
+            )
+        return done(LPResult(status=st, ray_verified=bool(verified)))
     if st != SolveStatus.OPTIMAL:
-        return LPResult(status=st)
+        return done(LPResult(status=st))
 
     x = np.asarray(x_full, dtype=np.float64)[:n].copy()
     # Snap small numerical bound violations onto the box. An LP optimum is a
@@ -360,16 +375,18 @@ def solve_lp(
             reduced_costs = rc
             rc_absum = absum
 
-    return LPResult(
-        status=SolveStatus.OPTIMAL,
-        x=x,
-        objective=float(obj),
-        dual_values=dual_values,
-        reduced_costs=reduced_costs,
-        rc_absum=rc_absum,
-        basis=None,
-        # #1754: the pivot count, so the native route reports ``lp/iters``.
-        iterations=int(iters),
+    return done(
+        LPResult(
+            status=SolveStatus.OPTIMAL,
+            x=x,
+            objective=float(obj),
+            dual_values=dual_values,
+            reduced_costs=reduced_costs,
+            rc_absum=rc_absum,
+            basis=None,
+            # #1754: the pivot count, so the native route reports ``lp/iters``.
+            iterations=int(iters),
+        )
     )
 
 

@@ -27461,6 +27461,7 @@ def _mip_recover_relaxation_duals(
     Q_orig: Optional[np.ndarray] = None,
     prefer_pounce: bool = False,
     backend: Optional[str] = None,
+    deadline: Optional[float] = None,
 ) -> tuple[
     Optional[dict[str, np.ndarray]],
     Optional[dict[str, np.ndarray]],
@@ -27483,6 +27484,9 @@ def _mip_recover_relaxation_duals(
     the returned dicts — they reflect the act of fixing, not feasibility of
     the original integer-feasible point.
     """
+    deadline = enclosing_deadline(time_limit, deadline)
+    if expired(deadline):
+        return None, None, None
     if backend not in (None, "highs"):
         raise ValueError(f"unknown dual-recovery backend {backend!r}")
     try:
@@ -27527,6 +27531,9 @@ def _mip_recover_relaxation_duals(
 
     c_orig = np.asarray(lp_data.c[:n_orig])
 
+    left = remaining(deadline)
+    if left is not None and left <= 0.0:
+        return None, None, None
     try:
         relax: Any
         if Q_orig is None:
@@ -27537,7 +27544,8 @@ def _mip_recover_relaxation_duals(
                 A_eq=A_eq,
                 b_eq=b_eq,
                 bounds=bounds_fixed,
-                time_limit=time_limit,
+                time_limit=left,
+                deadline=deadline,
             )
         else:
             relax = _recover_qp(
@@ -27549,13 +27557,14 @@ def _mip_recover_relaxation_duals(
                 b_eq=b_eq,
                 bounds=bounds_fixed,
                 integrality=None,
-                time_limit=time_limit,
+                time_limit=left,
+                deadline=deadline,
             )
     except Exception as exc:
         logger.debug("MIP-relaxation dual recovery failed: %s", exc)
         return None, None, None
 
-    if relax.status != SolveStatus.OPTIMAL:
+    if expired(deadline) or relax.status != SolveStatus.OPTIMAL:
         return None, None, None
 
     n_eq_rows = A_eq.shape[0] if A_eq is not None else 0
@@ -27586,6 +27595,8 @@ def _mip_recover_relaxation_duals(
                     bdu[v.name] = np.zeros_like(bdu[v.name])
             offset += sz
 
+    if expired(deadline):
+        return None, None, None
     return cd, bdl, bdu
 
 
@@ -29425,7 +29436,8 @@ def _linear_node_verified_empty(A_ub, b_ub, A_eq, b_eq, node_lb, node_ub, *, dea
         if not SIMPLEX_AVAILABLE:
             return False
         ub0 = np.asarray(node_ub, dtype=np.float64)
-        if expired(deadline):
+        left = remaining(deadline)
+        if left is not None and left <= 0.0:
             return False
         res0 = _simplex_solve_lp(
             np.zeros(lb.shape[0]),
@@ -29434,7 +29446,7 @@ def _linear_node_verified_empty(A_ub, b_ub, A_eq, b_eq, node_lb, node_ub, *, dea
             A_eq=None if _matrix_rows(A_eq) == 0 else A_eq,
             b_eq=None if _matrix_rows(A_eq) == 0 else b_eq,
             bounds=list(zip(lb.tolist(), ub0.tolist())),
-            time_limit=remaining(deadline),
+            time_limit=left,
             deadline=deadline,
         )
         return bool(not expired(deadline) and res0.status == SolveStatus.INFEASIBLE)
@@ -29558,7 +29570,8 @@ def _structured_node_recovery(
     b_ub_m = None if b_ub is None else np.asarray(b_ub, dtype=np.float64)
     A_eq_m = None if A_eq is None else _matrix_operand(A_eq)
     b_eq_m = None if b_eq is None else np.asarray(b_eq, dtype=np.float64)
-    if expired(deadline):
+    left = remaining(deadline)
+    if left is not None and left <= 0.0:
         return None
     try:
         res = pounce.solve_qp(
@@ -29570,7 +29583,7 @@ def _structured_node_recovery(
             b=b_eq_m,
             lb=lb_n,
             ub=ub_n,
-            time_limit=remaining(deadline),
+            time_limit=left,
         )
     except Exception as e:  # noqa: BLE001 - external backend; see comment
         # #1514: kept as a sound fallback. POUNCE is an external IPM whose native

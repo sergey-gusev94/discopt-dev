@@ -44,6 +44,9 @@ from typing import Any, Optional
 import numpy as np
 import scipy.sparse as sp
 
+from discopt.solvers._deadline import enclosing_deadline, expired
+from discopt.solvers._deadline import remaining as deadline_remaining
+
 logger = logging.getLogger(__name__)
 
 #: discopt's open-bound sentinel (CLAUDE.md: test the bound, never a product).
@@ -1000,7 +1003,9 @@ def exact_ns_bound(
     return g, ""
 
 
-def phase1_infeasibility_proof(sf: StdForm, *, time_limit: Optional[float]) -> tuple[bool, str]:
+def phase1_infeasibility_proof(
+    sf: StdForm, *, time_limit: Optional[float], deadline=None
+) -> tuple[bool, str]:
     """Prove ``{A x = b, xl <= x <= xu}`` empty without a Farkas ray.
 
     The phase-1 LP ``min 1ᵀ(p + q)  s.t.  A x + p - q = b`` over ``x`` in the FBBT box of
@@ -1010,8 +1015,10 @@ def phase1_infeasibility_proof(sf: StdForm, *, time_limit: Optional[float]) -> t
     through ``ns_bound``, then ``exact_ns_bound``. Returns ``(True, provenance)`` or
     ``(False, reason)``.
     """
+    deadline = enclosing_deadline(time_limit, deadline)
+    if expired(deadline):
+        return False, "phase-1 time budget exhausted"
     highspy = require_highspy()
-    t0 = time.perf_counter()
     m, n = sf.m, sf.n
     if m == 0:
         return False, "no rows"
@@ -1033,13 +1040,13 @@ def phase1_infeasibility_proof(sf: StdForm, *, time_limit: Optional[float]) -> t
     pass_st, pass_why = _pass_model(h, highspy, work, integer=False)
     if pass_st == highspy.HighsStatus.kError:
         return False, f"phase-1 LP: {pass_why}"
-    if time_limit is not None:
-        rem = float(time_limit) - (time.perf_counter() - t0)
+    if deadline is not None:
+        rem = deadline_remaining(deadline)
         if rem <= 0.0:
             return False, "phase-1 time budget exhausted"
         _set_options(h, highspy, [("time_limit", rem)])
     h.run()
-    if time_limit is not None and time.perf_counter() >= t0 + float(time_limit):
+    if expired(deadline):
         return False, "phase-1 time budget exhausted"
     name = _status_name(h)
     if name != "kOptimal":
@@ -1050,18 +1057,23 @@ def phase1_infeasibility_proof(sf: StdForm, *, time_limit: Optional[float]) -> t
     box = fbbt_box(work, n)
     margin = RAY_REL * (1.0 + float(np.abs(sf.b).sum()))
     g = ns_bound(y, box)
+    if expired(deadline):
+        return False, "phase-1 verification exhausted budget"
     if g is not None and g > margin:
         return True, "phase1-ns-fbbt-box"
     # The caller's own time_limit only; the work is capped by count (EXACT_MAX_WORK).
-    deadline = None if time_limit is None else t0 + float(time_limit)
     g2, why = exact_ns_bound(y, box, deadline=deadline)
+    if expired(deadline):
+        return False, "phase-1 verification exhausted budget"
     if g2 is not None and g2 > margin:
         return True, "phase1-exact-dual-correction"
     best = max((v for v in (g, g2) if v is not None), default=None)
     return False, f"phase-1 bound {best} does not exceed {margin:.3g}{'; ' + why if why else ''}"
 
 
-def recession_ray(sf: StdForm, *, time_limit: Optional[float]) -> Optional[np.ndarray]:
+def recession_ray(
+    sf: StdForm, *, time_limit: Optional[float], deadline=None
+) -> Optional[np.ndarray]:
     """A candidate descent ray of ``{A x = b, xl <= x <= xu}``, or ``None``.
 
     Solves ``min cᵀd  s.t.  A d = 0`` with ``d_j`` in ``[-1, 0]`` on an open lower side,
@@ -1070,7 +1082,9 @@ def recession_ray(sf: StdForm, *, time_limit: Optional[float]) -> Optional[np.nd
     value gives a ray. The caller still checks it with ``primal_ray_verified``, so this
     decides only whether a ray is found, never whether one is accepted.
     """
-    t0 = time.perf_counter()
+    deadline = enclosing_deadline(time_limit, deadline)
+    if expired(deadline):
+        return None
     highspy = require_highspy()
     if time_limit is not None and time_limit <= 0.0:
         return None
@@ -1085,18 +1099,18 @@ def recession_ray(sf: StdForm, *, time_limit: Optional[float]) -> Optional[np.nd
     h = _new_highs(highspy, opts)
     if _pass_model(h, highspy, work, integer=False)[0] == highspy.HighsStatus.kError:
         return None
-    if time_limit is not None:
-        rem = float(time_limit) - (time.perf_counter() - t0)
+    if deadline is not None:
+        rem = deadline_remaining(deadline)
         if rem <= 0.0:
             return None
         _set_options(h, highspy, [("time_limit", rem)])
     h.run()
-    if time_limit is not None and time.perf_counter() >= t0 + float(time_limit):
+    if expired(deadline):
         return None
     if _status_name(h) != "kOptimal":
         return None
     d = np.asarray(h.getSolution().col_value, dtype=np.float64)
-    return d if float(sf.c @ d) < 0.0 else None
+    return d if float(sf.c @ d) < 0.0 and not expired(deadline) else None
 
 
 # ─────────────────────────────────────────────────────────────
@@ -1661,18 +1675,19 @@ def _new_highs(highspy, opts: list[tuple[str, Any]]):
 # ─────────────────────────────────────────────────────────────
 
 
-def solve_lp_std(sf: StdForm, *, time_limit: Optional[float] = None) -> HighsOutcome:
+def solve_lp_std(sf: StdForm, *, time_limit: Optional[float] = None, deadline=None) -> HighsOutcome:
     """Solve the continuous relaxation of ``sf`` under the §3.1 contract."""
-    highspy = require_highspy()
     t0 = time.perf_counter()
+    deadline = enclosing_deadline(time_limit, deadline)
+    highspy = require_highspy()
     sf = sf.relaxed() if sf.int_idx.size else sf
     stats: dict[str, float] = {"route/lp_milp_backend": 1.0}
 
     def remaining() -> Optional[float]:
-        return None if time_limit is None else float(time_limit) - (time.perf_counter() - t0)
+        return deadline_remaining(deadline)
 
     def done(out: HighsOutcome) -> HighsOutcome:
-        if time_limit is not None and remaining() <= 0.0:
+        if expired(deadline):
             out.status = "time_limit"
             out.bound = None
             out.gap_certified = False
@@ -1762,7 +1777,6 @@ def solve_lp_std(sf: StdForm, *, time_limit: Optional[float] = None) -> HighsOut
                 "feasible", x=x, objective=obj, row_dual=y, col_dual=rc, highs_status=name
             )
             # The caller's own time_limit only; the work is capped by count.
-            deadline = None if time_limit is None else t0 + float(time_limit)
             ns, provenance, why = certify_lp_dual(y, sf, obj, deadline=deadline)
             if why:
                 out.message = f"exact dual correction: {why}"
@@ -1809,7 +1823,7 @@ def solve_lp_std(sf: StdForm, *, time_limit: Optional[float] = None) -> HighsOut
             if point_ok and (d is None or not primal_ray_verified(d, sf)):
                 # HiGHS can label an LP unbounded with no ray (measured: ``min x`` over a
                 # free column and no rows, highspy 1.12 and 1.15). Look for one directly.
-                d = recession_ray(sf, time_limit=remaining())
+                d = recession_ray(sf, time_limit=remaining(), deadline=deadline)
                 if d is not None:
                     stats["lp/recession_ray_lp"] = 1.0
             if d is not None and point_ok and primal_ray_verified(d, sf):
@@ -1842,7 +1856,9 @@ def solve_lp_std(sf: StdForm, *, time_limit: Optional[float] = None) -> HighsOut
 
         if presolve_off:
             if name == "kInfeasible":
-                proved, how = phase1_infeasibility_proof(sf, time_limit=remaining())
+                proved, how = phase1_infeasibility_proof(
+                    sf, time_limit=remaining(), deadline=deadline
+                )
                 stats["lp/phase1_proof_ran"] = 1.0
                 if proved:
                     out = HighsOutcome("infeasible", gap_certified=True, highs_status=name)
@@ -4160,7 +4176,7 @@ def solve_lp(
     ``_lp_qp_unpack_duals`` expects. ``OPTIMAL`` only for a certified outcome.
     """
     from discopt.solvers import LPResult, SolveStatus
-    from discopt.solvers._deadline import enclosing_deadline, expired, remaining
+    from discopt.solvers._deadline import enclosing_deadline, expired
     from discopt.solvers.milp_simplex import _marshal_col_bounds
 
     started = time.perf_counter()
@@ -4190,9 +4206,10 @@ def solve_lp(
         np.concatenate([xl, np.zeros(n_ub)]),
         np.concatenate([xu, np.full(n_ub, INF)]),
     )
-    if expired(deadline):
+    left = deadline_remaining(deadline)
+    if left is not None and left <= 0.0:
         return LPResult(status=SolveStatus.TIME_LIMIT, wall_time=time.perf_counter() - started)
-    out = solve_lp_std(sf, time_limit=remaining(deadline))
+    out = solve_lp_std(sf, time_limit=left, deadline=deadline)
     status = {
         "optimal": SolveStatus.OPTIMAL,
         "infeasible": SolveStatus.INFEASIBLE,
