@@ -273,18 +273,11 @@ impl Context {
                 )
             })
             .ok_or(Refusal::Budget)?;
-        // Native plan feasibility plus a conservative publication margin, not
-        // a credit or refund. Actual later copies/recaptures still charge Work.
-        // Final integrated Python inventory is a separate mandatory gate.
-        let margin_ops = 100_000usize;
-        let margin_bytes = 8 * 1024 * 1024usize;
-        let fits = ops
-            .checked_add(margin_ops)
-            .is_some_and(|n| n <= 1_000_000 - self.work.ops)
+        // Binding publication reservation is charged on the same owner before
+        // this plan. No arbitrary local headroom stands in for event costs.
+        let fits = ops <= 1_000_000 - self.work.ops
             && entries <= 262_144 - self.work.entries
-            && bytes
-                .checked_add(entries * 128)
-                .and_then(|n| n.checked_add(margin_bytes))
+            && bytes.checked_add(entries * 128)
                 .is_some_and(|n| n <= 32 * 1024 * 1024 - self.work.payload);
         Ok(NumericPlan {
             counts,

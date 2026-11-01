@@ -36,6 +36,9 @@ class Operation:
         self._failure = None
         self._nodes = dict(self.repr.source_objects())
         self._canonical = None
+        self._scope_depth = 1
+        self._label_prepared = False
+        self._label_results = []
 
     @property
     def canonical(self):
@@ -49,9 +52,81 @@ class Operation:
         except KeyError as exc:
             raise SourceRefusal("expression is outside the captured source image") from exc
 
+    def prepare_exact_label(self):
+        """Reserve explicit Python result work before native numeric storage.
+
+        The native integrator must separately preflight actual capture capacities
+        and entries for _scope_depth enclosing publications. This payload debit
+        is not that native preflight (see the stage allocation inventory).
+        """
+        self.remaining_time()
+        self._label_prepared = True
+        self.remaining_time()
+
+    def stage_exact_label(self, result, proof, started):
+        """Retain this same result and its source pins until outer publication."""
+        self.remaining_time()
+        if not self._label_prepared:
+            raise SourceRefusal("exact_label public work was not reserved")
+        self.repr.reserve_exact_work(32 + len(self._label_results),
+                                     512 + 64*len(self._label_results))
+        self._label_results.append((result, proof, started))
+        self.remaining_time()
+
+    def _withdraw_labels(self, reason):
+        for result, _proof, _started in self._label_results:
+            result._withdraw_exact_label(str(reason))
+        if self._label_prepared:
+            # The exact captured model owns this cache slot. Avoid user setters.
+            object.__getattribute__(self.model, "__dict__")["_last_solve_result"] = None
+        for result, _proof, started in self._label_results:
+            result.wall_time = time.perf_counter() - started
+
+    def _publish_labels(self, *, final):
+        """Narrow label boundary; unrelated routes keep their existing policy."""
+        import gc
+
+        was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            self.remaining_time()
+            # Prepare every tracked allocating conversion/telemetry field before
+            # the final native source recapture. Native validate rechecks the
+            # final original-order point and authoritative scalar on each scope.
+            for result, proof, _started in self._label_results:
+                self.repr.reserve_exact_work(128 + 64*self.repr.n_vars,
+                                             16384 + 1024*self.repr.n_vars)
+                stats = result.solver_stats
+                stats["exact_source"] = self.repr.exact_status()
+                stats["exact_source_stage"] = "before-current-source-publication"
+                stats["publication_capture_count"] = self.publication_capture_count + 1
+                result._validate_exact_label(self, proof)
+            self.publication_capture_count += 1
+            if not self.repr.source_matches(self.model):
+                raise SourceRefusal("source changed during the operation")
+            # With GC disabled and the GIL retained, only builtin clock floats
+            # and existing-key/reference writes follow recapture. No point,
+            # stats dict, result or cache copy is created at this boundary.
+            for result, _proof, started in self._label_results:
+                result.wall_time = time.perf_counter() - started
+            self.remaining_time()
+            if final:
+                cache = object.__getattribute__(self.model, "__dict__")
+                result = self._label_results[-1][0]
+                cache["_last_solve_result"] = result if result.x is not None else None
+                self.remaining_time()
+        except BaseException as exc:
+            self.latch_failure(exc)
+            raise
+        finally:
+            if was_enabled:
+                gc.enable()
+
+
     def latch_failure(self, reason):
         if self._failure is None:
             self._failure = str(reason)
+        self._withdraw_labels(self._failure)
 
     def remaining_time(self):
         """Read the same native deadline, including direct native shortening."""
@@ -60,9 +135,12 @@ class Operation:
         remaining = self.repr.remaining_time()
         return float("inf") if remaining is None else remaining
 
-    def publish(self):
+    def publish(self, *, final=False):
         if self._failure is not None:
             raise SourceRefusal(self._failure)
+        if self._label_results:
+            self._publish_labels(final=final)
+            return
         try:
             self.remaining_time()
             self.publication_capture_count += 1
@@ -93,7 +171,11 @@ def operation(model, time_limit=None):
             raise SourceRefusal("a fallback cannot replace the operation source")
         if active._failure is not None:
             raise SourceRefusal(active._failure)
+        if active._label_results:
+            active.latch_failure("additional publication scope after exact_label staging")
+            raise SourceRefusal("additional publication scope after exact_label staging")
         active.operation_reuse_count += 1
+        active._scope_depth += 1
         try:
             if time_limit is not None:
                 active.repr.begin_exact(time_limit)
@@ -105,9 +187,15 @@ def operation(model, time_limit=None):
             active.latch_failure(exc)
             raise
         except RuntimeError as exc:
-            if str(exc).startswith("exact-affine:"):
+            if str(exc).startswith("exact-affine:") or active._label_prepared:
                 active.latch_failure(exc)
             raise
+        except BaseException as exc:
+            if active._label_prepared:
+                active.latch_failure(exc)
+            raise
+        finally:
+            active._scope_depth -= 1
         return
     owned = Operation(model, time_limit)
     token = _ACTIVE.set(owned)
@@ -115,12 +203,16 @@ def operation(model, time_limit=None):
         yield owned
         # A prior explicit point check/publication is not authority for later
         # work. Validate again at the final successful operation boundary.
-        owned.publish()
+        owned.publish(final=True)
     except SourceRefusal as exc:
         owned.latch_failure(exc)
         raise
     except RuntimeError as exc:
-        if str(exc).startswith("exact-affine:"):
+        if str(exc).startswith("exact-affine:") or owned._label_prepared:
+            owned.latch_failure(exc)
+        raise
+    except BaseException as exc:
+        if owned._label_prepared:
             owned.latch_failure(exc)
         raise
     finally:

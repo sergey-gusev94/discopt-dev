@@ -254,12 +254,12 @@ impl Context {
                 || form.terms.len() != 3
                 || Rational::from_f64(row.rhs)?
                     != Rational::ONE.add(form.constant, &mut self.work)?
-                || form.terms.values().any(|&v| v != Rational::ONE)
+                || form.terms.iter().any(|&(_, v)| v != Rational::ONE)
             {
                 return Ok(None);
             }
             let mut group = [0; 3];
-            for (k, &j) in form.terms.keys().enumerate() {
+            for (k, &(j, _)) in form.terms.iter().enumerate() {
                 if owner[j] != usize::MAX {
                     return Ok(None);
                 }

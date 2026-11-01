@@ -127,4 +127,4 @@ def test_preflight_inventory_is_not_numeric_authority():
         assert p["numeric_table_allocated"] is False
         assert p["integrated_publication_qualified"] is False
         capacities = op.repr._source_capture_capacities()
-        assert len(capacities) == 19 and capacities[-1] > 0
+        assert len(capacities) == 21 and capacities[18] > 0 and capacities[19] > 0

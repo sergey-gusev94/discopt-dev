@@ -41,7 +41,7 @@ import time as _time
 import warnings
 import warnings as _warnings
 import weakref
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from dataclasses import replace as _dc_replace
 from enum import Enum
 from typing import (
@@ -4544,8 +4544,10 @@ _NON_GAP_CERTIFICATE_STATUSES = frozenset({"infeasible"})
 #:   so the number is information, not a certificate.
 #: * ``"exact_affine"`` -- an exact constant source objective or the exact
 #:   objective on a feasible singleton proved by original-domain affine projection.
+#: * ``"exact_label"`` -- a complete native original-source label-root proof,
+#:   admitted only by the private constructor with its opaque live proof.
 BOUND_SOURCES = frozenset(
-    {"bnb_tree", "convex_proof", "root_relaxation", "lp_dual", "external_solver", "exact_affine"}
+    {"bnb_tree", "convex_proof", "root_relaxation", "lp_dual", "external_solver", "exact_affine", "exact_label"}
 )
 
 #: Statuses that make no claim about the GLOBAL problem (#1148). Imported from
@@ -5015,7 +5017,9 @@ class SolveResult:
     # that bound against the final incumbent, using the same floored abs/rel
     # convention as ``gap``. ``root_time`` is the wall-clock seconds elapsed
     # from the whole-solve clock to that moment. All three are ``None`` when
-    # the path never builds a root relaxation (e.g. an early infeasibility exit).
+    # the path never builds a root relaxation (e.g. an early infeasibility exit),
+    # except exact_label: its complete original-source root proof records
+    # the exact optimum and measured proof completion without a relaxation.
     root_bound: Optional[float] = None
     root_gap: Optional[float] = None
     root_time: Optional[float] = None
@@ -5278,7 +5282,163 @@ class SolveResult:
             return {}
         return {v.name: self.x[v.name] for v in model._variables if v.name in self.x}
 
-    def __post_init__(self) -> None:
+    _exact_label_proof: InitVar[object] = None
+
+    @classmethod
+    def _from_exact_label_root(cls, op, proof, objective, point, started):
+        """Construct once from the opaque native proof under its current owner.
+
+        Route-owned Python storage is reserved before native computation by
+        Operation.prepare_exact_label. Native export/validation owns its copies.
+        """
+        from discopt._rust import PyLabelRootProof
+        from discopt._source_capture import current_operation
+
+        if (type(proof) is not PyLabelRootProof or current_operation(op.model) is not op
+                or not op._label_prepared):
+            raise ValueError("exact_label requires its live original native proof owner")
+        op.remaining_time()
+        if type(objective) is not float or not math.isfinite(objective):
+            raise ValueError("exact_label requires a strict finite objective float")
+        if type(point) is not list or len(point) != op.repr.n_vars:
+            raise ValueError("exact_label requires the full original point list")
+        if any(type(v) is not float or v not in (0.0, 1.0) for v in point):
+            raise ValueError("exact_label requires finite binary-coordinate floats")
+        if proof.validate(op.repr, point, objective) is not True:
+            raise ValueError("native exact_label point/scalar validation refused")
+        names = op.repr.var_names()
+        if len(names) != len(point):
+            raise ValueError("exact_label original scalar name map has the wrong width")
+        x = {name: np.asarray(point[j], dtype=np.float64) for j, name in enumerate(names)}
+        if len(x) != len(point):
+            raise ValueError("exact_label original scalar name map is not one-to-one")
+        elapsed = _time.perf_counter() - started
+        return cls(
+            status="optimal", objective=objective, bound=objective, gap=0.0,
+            x=x, wall_time=elapsed, root_bound=objective, root_gap=0.0,
+            root_time=elapsed, node_count=0, mip_count=0, bound_valid=True,
+            gap_certified=True, bound_source="exact_label", termination="gap",
+            algorithm_route="source-bound:exact-label-root", _model=op.model,
+            solver_stats={
+                "certificate_scope": "captured-original-domain",
+                "primal_scope": "captured-original-domain",
+                "source_point_checked": True,
+                "global_bound_qualified": True,
+                "source_refusal": None,
+            },
+            _exact_label_proof=proof,
+        )
+
+    def _exact_label_point(self, rep):
+        """Strict original-order public point, without user conversion hooks."""
+        if type(self.x) is not dict or len(self.x) != rep.n_vars:
+            return None
+        names = rep.var_names()
+        if len(names) != rep.n_vars:
+            return None
+        point = []
+        for name in names:
+            value = self.x.get(name)
+            if (type(value) is not np.ndarray or value.shape != ()
+                    or value.dtype != np.dtype(np.float64)):
+                return None
+            scalar = float(value)
+            if not math.isfinite(scalar) or scalar not in (0.0, 1.0):
+                return None
+            point.append(scalar)
+        return point
+
+    def _exact_label_tuple_complete(self):
+        """Integrity only: this predicate cannot create native authority."""
+        v = self.objective
+        stats = self.solver_stats
+        return (
+            type(v) is float and math.isfinite(v)
+            and type(self.bound) is float and self.bound == v
+            and type(self.root_bound) is float and self.root_bound == v
+            and self.x is not None and self.bound_source == "exact_label"
+            and self.bound_valid is True and self.gap_certified is True
+            and type(self.gap) is float and self.gap == 0.0
+            and type(self.root_gap) is float and self.root_gap == 0.0
+            and self.status == "optimal" and self.termination == "gap"
+            and type(self.root_time) is float and math.isfinite(self.root_time)
+            and type(self.wall_time) is float and math.isfinite(self.wall_time)
+            and 0.0 <= self.root_time <= self.wall_time
+            and type(self.node_count) is int and self.node_count == 0
+            and type(self.mip_count) is int and self.mip_count == 0
+            and self.constraint_duals is None and self.bound_duals_lower is None
+            and self.bound_duals_upper is None and self.kkt is None
+            and self.solve_report is None and self.pounce_qp_iterate is None
+            and self.infeasibility_certificate is None
+            and self.convex_fast_path is False and self.nlp_bb is False
+            and self.error is None
+            and self.algorithm_route == "source-bound:exact-label-root"
+            and type(stats) is dict
+            and stats.get("certificate_scope") == "captured-original-domain"
+            and stats.get("primal_scope") == "captured-original-domain"
+            and stats.get("source_point_checked") is True
+            and stats.get("global_bound_qualified") is True
+        )
+
+    def _withdraw_exact_label(self, reason, *, keep_primal=False):
+        """Only withdraw; strong failures also withdraw the original attainer."""
+        self.bound = self.root_bound = self.root_gap = self.root_time = self.gap = None
+        self.bound_valid = self.gap_certified = False
+        self.bound_source = self.termination = None
+        self.constraint_duals = self.bound_duals_lower = self.bound_duals_upper = None
+        self.kkt = self.solve_report = self.pounce_qp_iterate = None
+        self.infeasibility_certificate = None
+        self.convex_fast_path = self.nlp_bb = False
+        if not keep_primal:
+            self.x = self.objective = None
+        self.status = "feasible" if self.x is not None and self.objective is not None else "error"
+        self.algorithm_route = "source-bound:exact-label-withdrawn"
+        if type(self.solver_stats) is dict:
+            self.solver_stats["source_refusal"] = reason
+            self.solver_stats["certificate_scope"] = None
+            self.solver_stats["global_bound_qualified"] = False
+            self.solver_stats["source_point_checked"] = self.x is not None
+            self.solver_stats["primal_scope"] = (
+                "captured-original-domain" if self.x is not None else None
+            )
+        self.error = None if self.status == "feasible" else reason
+
+    def _validate_exact_label(self, op, proof):
+        from discopt._rust import PyLabelRootProof
+        from discopt._source_capture import current_operation
+
+        if (type(proof) is not PyLabelRootProof or current_operation(op.model) is not op
+                or self._model is not op.model or not op._label_prepared):
+            raise ValueError("exact_label original operation/proof identity was lost")
+        op.remaining_time()
+        point = self._exact_label_point(op.repr)
+        if (point is None or type(self.objective) is not float
+                or not math.isfinite(self.objective)):
+            self._withdraw_exact_label("exact_label original point/scalar is absent")
+            return False
+        if proof.validate(op.repr, point, self.objective) is not True:
+            raise ValueError("native exact_label point/scalar validation refused")
+        if not self._exact_label_tuple_complete():
+            self._withdraw_exact_label("exact_label normalized tuple was withdrawn", keep_primal=True)
+            return False
+        op.remaining_time()
+        return True
+
+
+    def __post_init__(self, _exact_label_proof=None) -> None:
+        label = self.bound_source == "exact_label" or _exact_label_proof is not None
+        if label:
+            from discopt._source_capture import current_operation
+
+            if self.bound_source != "exact_label":
+                raise ValueError("exact_label proof requires its constructor provenance")
+            op = current_operation(self._model)
+            if op is None:
+                raise ValueError("exact_label requires its live original operation")
+            # Check before normalization too: ordinary flag derivation must
+            # never restore a missing member of this complete tuple.
+            self._validate_exact_label(op, _exact_label_proof)
+
         # A2 (correctness/API): the failure/no-relaxation sentinel must never
         # escape through the public bound/gap surface. Internally the solver
         # stores ``INFEASIBILITY_SENTINEL`` (``1e30``) as the "lower bound" of a
@@ -5422,6 +5582,10 @@ class SolveResult:
                 f"{sorted(BOUND_SOURCES)}."
             )
 
+        if label:
+            # No field is restored after ordinary endpoint normalization.
+            self._validate_exact_label(op, _exact_label_proof)
+
     def _set_bound(
         self,
         bound: Optional[float],
@@ -5458,6 +5622,10 @@ class SolveResult:
         a caller cannot install an inconsistent pair: no bound means no claim,
         and the provenance vocabulary is closed.
         """
+        if self.bound_source == "exact_label":
+            self._withdraw_exact_label("exact_label bound was changed")
+        if source == "exact_label":
+            raise ValueError("exact_label can only be installed by its proof constructor")
         if self.status == "infeasible":
             bound = None  # #1856: an infeasibility certificate carries no bound
         self.bound = bound

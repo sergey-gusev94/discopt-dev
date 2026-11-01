@@ -2,7 +2,8 @@
 
 Affine models use the existing verified HiGHS LP backend. A nonlinear objective
 with affine rows can search private integer boxes and return checked primal
-points; this route makes no global optimality or infeasibility claim.
+points. A complete opaque native exact-label proof can close the original
+root before numerical search; numerical search makes no global claim.
 """
 
 from __future__ import annotations
@@ -64,6 +65,8 @@ def solve_entry(fn, model, args, kwargs, *, started=None):
     if not math.isfinite(limit) or limit < 0:
         raise ValueError("time_limit must be finite and nonnegative")
     result = None
+    label_proof = None
+    label_attempted = False
     model._last_solve_result = None
     try:
         supported = {
@@ -155,10 +158,27 @@ def solve_entry(fn, model, args, kwargs, *, started=None):
 
                 result = solve_diagonal(op, diagonal, opts)
             else:
-                # Integer affine models use the same private-box numerical
-                # search until an original-source MILP certificate is qualified.
-                result = _numerical_search(model, op, opts)
-            point = _flat_result(rep, result)
+                # Try only at the existing numerical dispatch boundary,
+                # with the spent counters and earliest deadline intact.
+                label_attempted = True
+                op.prepare_exact_label()
+                label_proof = rep.exact_label_root(op._scope_depth)
+                if label_proof is None:
+                    op.remaining_time()
+                    result = _numerical_search(model, op, opts)
+                else:
+                    from discopt._rust import PyLabelRootProof
+
+                    if type(label_proof) is not PyLabelRootProof:
+                        raise SourceRefusal("exact_label returned a non-native proof")
+                    value, original_point = label_proof.export(rep)
+                    result = SolveResult._from_exact_label_root(
+                        op, label_proof, value, original_point, start
+                    )
+                    op.stage_exact_label(result, label_proof, start)
+            # Native proof checks the full original point/scalar itself.
+            # In particular, checked_value must not replace its exact scalar.
+            point = None if label_proof is not None else _flat_result(rep, result)
             if point is not None and not _checked_point(rep, point):
                 result.x = None
                 result.objective = None
@@ -175,7 +195,8 @@ def solve_entry(fn, model, args, kwargs, *, started=None):
                     result.x = None
                     _uncertified(result, "objective point domain is undefined or unqualified")
             if (
-                result.status == "optimal"
+                label_proof is None
+                and result.status == "optimal"
                 and result.objective is not None
                 and result.bound is not None
             ):
@@ -208,20 +229,36 @@ def solve_entry(fn, model, args, kwargs, *, started=None):
                 "captured-original-domain" if result.x is not None else None
             )
             result.solver_stats["suspended_transforms"] = True
-            result.solver_stats["result_wall_time_stage"] = "after-final-source-publication"
+            result.solver_stats["result_wall_time_stage"] = (
+                "through-latest-label-publication" if label_proof is not None
+                else "after-final-source-publication"
+            )
+            result.solver_stats["exact_source_stage"] = "before-current-source-publication"
             result._model = model
-        result.wall_time = time.perf_counter() - start
-        result.solver_stats["publication_capture_count"] = op.publication_capture_count
-        if result.x is not None:
-            model._last_solve_result = result
+        if label_proof is None:
+            result.wall_time = time.perf_counter() - start
+            result.solver_stats["publication_capture_count"] = op.publication_capture_count
+            if result.x is not None:
+                model._last_solve_result = result
     except (SourceRefusal, RuntimeError, TypeError, ValueError, KeyError) as exc:
         # No extraction or backend exception can restart the legacy solve ladder.
         if result is None:
             result = SolveResult(status="error", gap_certified=False, bound_valid=False)
         model._last_solve_result = None
-        result.x = None
-        result.objective = None
-        _uncertified(result, str(exc))
+        if label_attempted:
+            result.solver_stats = dict(result.solver_stats or {})
+            result._withdraw_exact_label(str(exc))
+            # Diagnostic only: no failure snapshot can restore proof authority.
+            # exact_status reports the existing owner, including its first
+            # refusal, without admitting or restarting an exact operation.
+            result.solver_stats["source_refusal"] = str(exc)
+            result.solver_stats["global_bound_qualified"] = False
+            result.solver_stats["exact_source"] = rep.exact_status()
+            result.solver_stats["exact_source_stage"] = "after-label-failure-withdrawal"
+        else:
+            result.x = None
+            result.objective = None
+            _uncertified(result, str(exc))
         result._model = model
         result.wall_time = time.perf_counter() - start
     return result

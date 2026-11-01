@@ -9,7 +9,6 @@ use crate::expr::{
     VarInfo,
 };
 use crate::presolve::fbbt::Interval;
-use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -236,7 +235,7 @@ fn reserve_model_copy_work(model: &ModelRepr, work: &mut Work) -> Result<()> {
 #[derive(Clone, Debug)]
 struct Form {
     constant: Rational,
-    terms: BTreeMap<usize, Rational>,
+    terms: Vec<(usize, Rational)>,
 }
 
 /// Objective-only diagonal identity. The second form has zero constant and
@@ -282,7 +281,7 @@ impl Diagonal {
         {
             return None;
         }
-        self.linear.terms.iter().next().map(|(&j, &a)| (j, a))
+        self.linear.terms.iter().next().map(|&(j, a)| (j, a))
     }
     fn product(self, other: Self, work: &mut Work) -> Result<Self> {
         if self.is_constant() {
@@ -295,7 +294,8 @@ impl Diagonal {
             (Some((j, a)), Some((k, b))) if j == k => {
                 work.charge(1, 1)?;
                 let mut out = Self::constant(Rational::ZERO);
-                out.square.terms.insert(j, a.mul(b, work)?);
+                work.reserve_payload(1, std::mem::size_of::<(usize, Rational)>())?;
+                out.square.terms = vec![(j, a.mul(b, work)?)];
                 Ok(out)
             }
             _ => Err(Refusal::NotAffine),
@@ -310,38 +310,45 @@ impl Form {
     fn constant(x: Rational) -> Self {
         Self {
             constant: x,
-            terms: BTreeMap::new(),
+            terms: Vec::new(),
         }
     }
+    // Sorted unique columns. Every owned buffer requests its full capacity
+    // after charging it; merging never invokes an implicit growth policy.
     fn copy(&self, work: &mut Work) -> Result<Self> {
-        work.charge(0, self.terms.len() + 1)?;
-        Ok(self.clone())
+        work.charge(self.terms.len(), self.terms.len() + 1)?;
+        work.reserve_payload(1, self.terms.len() * std::mem::size_of::<(usize, Rational)>())?;
+        Ok(Self { constant: self.constant, terms: self.terms.to_vec() })
     }
     fn scale(mut self, x: Rational, work: &mut Work) -> Result<Self> {
         self.constant = self.constant.mul(x, work)?;
-        for value in self.terms.values_mut() {
+        for (_, value) in &mut self.terms {
             *value = value.mul(x, work)?;
         }
-        self.terms.retain(|_, x| x.n != 0);
+        self.terms.retain(|(_, x)| x.n != 0);
         Ok(self)
     }
-    fn add(mut self, other: &Self, work: &mut Work) -> Result<Self> {
-        self.constant = self.constant.add(other.constant, work)?;
-        work.charge(0, other.terms.len())?;
-        for (&column, &value) in &other.terms {
-            let result = self
-                .terms
-                .get(&column)
-                .copied()
-                .unwrap_or(Rational::ZERO)
-                .add(value, work)?;
-            if result.n == 0 {
-                self.terms.remove(&column);
+    fn add(self, other: &Self, work: &mut Work) -> Result<Self> {
+        let constant = self.constant.add(other.constant, work)?;
+        let capacity = self.terms.len().checked_add(other.terms.len()).ok_or(Refusal::Budget)?;
+        work.charge(capacity, capacity)?;
+        work.reserve_payload(1, capacity.checked_mul(std::mem::size_of::<(usize, Rational)>()).ok_or(Refusal::Budget)?)?;
+        let mut terms = Vec::with_capacity(capacity);
+        let (mut i, mut j) = (0, 0);
+        while i < self.terms.len() || j < other.terms.len() {
+            work.poll()?;
+            if j == other.terms.len() || (i < self.terms.len() && self.terms[i].0 < other.terms[j].0) {
+                terms.push(self.terms[i]); i += 1;
+            } else if i == self.terms.len() || other.terms[j].0 < self.terms[i].0 {
+                terms.push(other.terms[j]); j += 1;
             } else {
-                self.terms.insert(column, result);
+                let (column, a) = self.terms[i];
+                let value = a.add(other.terms[j].1, work)?;
+                if value.n != 0 { terms.push((column, value)); }
+                i += 1; j += 1;
             }
         }
-        Ok(self)
+        Ok(Self { constant, terms })
     }
     /// Export exact point coefficients. No coefficient threshold is applied.
     fn numerical_view(&self) -> Result<(f64, Vec<(usize, f64)>)> {
@@ -349,7 +356,7 @@ impl Form {
             self.constant.export()?,
             self.terms
                 .iter()
-                .map(|(&j, &a)| Ok((j, a.export()?)))
+                .map(|&(j, a)| Ok((j, a.export()?)))
                 .collect::<Result<_>>()?,
         ))
     }
@@ -767,6 +774,14 @@ impl Context {
         self.retain(result)
     }
 
+    /// Reserve known label publication entries, operations and explicit bytes
+    /// on this owner before numeric storage. This is cost, never proof authority.
+    pub fn reserve_label_publication(&mut self, ops: usize, entries: usize, bytes: usize) -> Result<()> {
+        let result = self.work.charge(ops, entries)
+            .and_then(|()| self.work.reserve_payload(0, bytes));
+        self.retain(result)
+    }
+
     /// Reserve a copy of this immutable source without borrowing it across a
     /// mutable owner call. The caller may clone source() only after success.
     pub fn reserve_source_copy(&mut self) -> Result<()> {
@@ -984,7 +999,10 @@ impl Context {
 
     /// Derive a scalar form without bound substitution. Shared edges retain multiplicity.
     fn extract(&mut self, root: ExprId) -> Result<Form> {
-        let mut stack = vec![(root, false, 0usize)];
+        let capacity = self.model.arena.len() + self.work.edges + 1;
+        self.work.reserve_payload(1, capacity * std::mem::size_of::<(ExprId, bool, usize)>())?;
+        let mut stack = Vec::with_capacity(capacity);
+        stack.push((root, false, 0usize));
         while let Some((id, done, depth)) = stack.pop() {
             self.work.poll()?;
             if id.0 >= self.memo.len() {
@@ -1094,7 +1112,8 @@ impl Context {
                 }
                 self.work.charge(0, 2)?;
                 let mut form = Form::constant(Rational::ZERO);
-                form.terms.insert(v.offset, Rational::ONE);
+                self.work.reserve_payload(1, std::mem::size_of::<(usize, Rational)>())?;
+                form.terms = vec![(v.offset, Rational::ONE)];
                 Ok(form)
             }
             ExprNode::UnaryOp {
@@ -1217,9 +1236,8 @@ impl Context {
             ExprNode::Variable { index, .. } => {
                 self.work.charge(1, 1)?;
                 let mut out = Diagonal::constant(Rational::ZERO);
-                out.linear
-                    .terms
-                    .insert(source.variables[*index].offset, Rational::ONE);
+                self.work.reserve_payload(1, std::mem::size_of::<(usize, Rational)>())?;
+                out.linear.terms = vec![(source.variables[*index].offset, Rational::ONE)];
                 Ok(out)
             }
             ExprNode::UnaryOp {
@@ -1270,7 +1288,7 @@ impl Context {
         let result = (|| {
             let form = self.diagonal()?;
             if self.model.objective_sense != crate::expr::ObjectiveSense::Minimize
-                || form.square.terms.values().any(|a| a.n < 0)
+                || form.square.terms.iter().any(|(_, a)| a.n < 0)
             {
                 return Err(Refusal::NotAffine);
             }
@@ -1321,7 +1339,7 @@ impl Context {
         }
         let form = self.extract(root)?;
         let mut value = form.constant;
-        for (&column, &coefficient) in &form.terms {
+        for &(column, coefficient) in &form.terms {
             let x = Rational::from_f64(*point.get(column).ok_or(Refusal::Source)?)?;
             value = value.add(coefficient.mul(x, &mut self.work)?, &mut self.work)?;
         }
@@ -1675,7 +1693,7 @@ impl Context {
         }
         let mut products = Vec::new();
         self.work.charge(0, form.terms.len() * 8 + 2)?;
-        for (&column, &coefficient) in &form.terms {
+        for &(column, coefficient) in &form.terms {
             let b = bounds.get(column).ok_or(Refusal::Source)?;
             if b.lo > b.hi {
                 return Err(Refusal::Source);
