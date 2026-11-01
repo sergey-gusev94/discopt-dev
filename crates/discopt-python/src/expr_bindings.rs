@@ -142,6 +142,20 @@ impl PyLabelRootProof {
     }
 }
 
+// CPython context APIs are present in the pinned interpreter but excluded
+// from pyo3-ffi's abi3 namespace. Keep the pinned C signatures local.
+unsafe extern "C" {
+    #[link_name = "PyContextVar_Type"]
+    static mut LABEL_CONTEXTVAR_TYPE: pyo3::ffi::PyTypeObject;
+    #[link_name = "PyContextVar_Get"]
+    fn label_ffi_context_get(var:*mut pyo3::ffi::PyObject, default:*mut pyo3::ffi::PyObject,
+        value:*mut *mut pyo3::ffi::PyObject)->std::os::raw::c_int;
+    #[link_name = "PyContextVar_Set"]
+    fn label_ffi_context_set(var:*mut pyo3::ffi::PyObject,value:*mut pyo3::ffi::PyObject)->*mut pyo3::ffi::PyObject;
+    #[link_name = "PyContextVar_Reset"]
+    fn label_ffi_context_reset(var:*mut pyo3::ffi::PyObject,token:*mut pyo3::ffi::PyObject)->std::os::raw::c_int;
+}
+
 // One protected Model slot and one protected Operation slot, not a registry.
 struct LabelSlotBinding {
     model_class: Py<PyAny>, model_member: Py<PyAny>,
@@ -223,13 +237,13 @@ fn label_callback<'py>(py:Python<'py>,name:&str)->PyResult<Bound<'py,PyAny>>{
 }
 fn label_context_get<'py>(py:Python<'py>,variable:&Bound<'py,PyAny>)->PyResult<Bound<'py,PyAny>>{
     let mut value=std::ptr::null_mut();
-    if unsafe{pyo3::ffi::PyContextVar_Get(variable.as_ptr(),std::ptr::null_mut(),&mut value)}!=0{
+    if unsafe{label_ffi_context_get(variable.as_ptr(),std::ptr::null_mut(),&mut value)}!=0{
         return Err(PyErr::fetch(py));
     }
     if value.is_null(){Ok(py.None().into_bound(py))}else{Ok(unsafe{Bound::<PyAny>::from_owned_ptr(py,value)})}
 }
 fn label_context_reset(py:Python<'_>,variable:&Bound<'_,PyAny>,token:&Bound<'_,PyAny>)->PyResult<()>{
-    if unsafe{pyo3::ffi::PyContextVar_Reset(variable.as_ptr(),token.as_ptr())}!=0{return Err(PyErr::fetch(py));}
+    if unsafe{label_ffi_context_reset(variable.as_ptr(),token.as_ptr())}!=0{return Err(PyErr::fetch(py));}
     Ok(())
 }
 
@@ -1482,7 +1496,7 @@ impl PyModelRepr {
                 || pyo3::ffi::Py_TYPE(operation.as_ptr())!=std::ptr::addr_of_mut!(pyo3::ffi::PyType_Type)
                 || pyo3::ffi::Py_TYPE(mm.as_ptr())!=std::ptr::addr_of_mut!(pyo3::ffi::PyMemberDescr_Type)
                 || pyo3::ffi::Py_TYPE(om.as_ptr())!=std::ptr::addr_of_mut!(pyo3::ffi::PyMemberDescr_Type)
-                || pyo3::ffi::Py_TYPE(variable.as_ptr())!=std::ptr::addr_of_mut!(pyo3::ffi::PyContextVar_Type){
+                || pyo3::ffi::Py_TYPE(variable.as_ptr())!=std::ptr::addr_of_mut!(LABEL_CONTEXTVAR_TYPE){
                 return Err(exact_error(Refusal::Source));
             }
         }
@@ -1529,7 +1543,7 @@ impl PyModelRepr {
         if scope.borrow().cell.is_none() || !scope.borrow().operation.as_ref().is_some_and(|v|v.bind(py).is(operation)){
             return Err(exact_error(Refusal::Source));
         }
-        let raw=unsafe{pyo3::ffi::PyContextVar_Set(variable.as_ptr(),operation.as_ptr())};
+        let raw=unsafe{label_ffi_context_set(variable.as_ptr(),operation.as_ptr())};
         let token=unsafe{Bound::<PyAny>::from_owned_ptr_or_err(py,raw)?};
         scope.borrow_mut().token=Some(token.clone().unbind());
         Ok(token.unbind())
