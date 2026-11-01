@@ -207,8 +207,30 @@ fn raw_dictionary<'py>(value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>
     }
     Ok(dict)
 }
+// Pinned CPython 3.13: materialization reuses cached keys and requests
+// at most a 64-byte dict plus (31*8 + 32) values/order bytes.
+// 384 covers their 344-byte cumulative requested payload.
+// Validate the bounded current namespace before any string-key lookup.
+fn label_dictionary<'py>(
+    rep: &PyModelRepr, value: &Bound<'py, PyAny>, limit: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    rep.exact_guard()?.reserve_label_publication(limit + 30, 1, 384)
+        .map_err(exact_error)?;
+    let raw = unsafe {
+        Bound::<PyAny>::from_owned_ptr_or_err(
+            value.py(), pyo3::ffi::PyObject_GenericGetDict(value.as_ptr(), std::ptr::null_mut()),
+        )?
+    };
+    let dict = raw.downcast_into::<PyDict>()?;
+    if dict.len() > limit || dict.iter().any(|(k, _)| !k.is_exact_instance_of::<PyString>()) {
+        return Err(exact_error(Refusal::Source));
+    }
+    Ok(dict)
+}
 impl<'py> LabelPublication<'py> {
-    fn capture(py: Python<'py>, rep: &PyModelRepr, entered: std::time::Instant) -> PyResult<Self> {
+    fn capture(py: Python<'py>, rep: &PyModelRepr, entered: std::time::Instant,
+        expected: Option<&Bound<'py, PyTuple>>,
+    ) -> PyResult<Self> {
         let mut out = Self {
             results: Vec::new(),
             elapsed: Vec::new(),
@@ -222,28 +244,37 @@ impl<'py> LabelPublication<'py> {
             owned: None,
             entries: Vec::new(),
         };
-        let (variable, operation) = label_operation(py)?;
-        if operation.is_none() {
-            return Ok(out);
-        }
-        let fields = raw_dictionary(&operation)?;
-        if fields.len() > 64 {
-            return Err(exact_error(Refusal::Source));
-        }
-        let raw = fields
-            .get_item("_label_results")?
-            .ok_or_else(|| exact_error(Refusal::Source))?;
-        if !raw.is_exact_instance_of::<PyList>() {
-            return Err(exact_error(Refusal::Source));
-        }
-        let staged = raw.downcast_into::<PyList>()?;
-        let raw = fields
-            .get_item("_label_owned_results")?
-            .ok_or_else(|| exact_error(Refusal::Source))?;
-        if !raw.is_exact_instance_of::<PyTuple>() {
-            return Err(exact_error(Refusal::Source));
-        }
-        let owned = raw.downcast_into::<PyTuple>()?;
+        let (variable, observed) = label_operation(py)?;
+        let (operation, fields, staged, owned) = if let Some(expected) = expected {
+            if !expected.is_exact_instance_of::<PyTuple>() || expected.len() != 4 {
+                return Err(exact_error(Refusal::Source));
+            }
+            let operation = expected.get_item(0)?;
+            let fields = expected.get_item(1)?.downcast_into::<PyDict>()?;
+            let staged = expected.get_item(2)?.downcast_into::<PyList>()?;
+            let owned = expected.get_item(3)?.downcast_into::<PyTuple>()?;
+            if !observed.is(&operation)
+                || !label_dictionary(rep, &operation, 64)?.is(&fields)
+                || owned.is_empty()
+            {
+                return Err(exact_error(Refusal::Source));
+            }
+            (operation, fields, staged, owned)
+        } else {
+            if observed.is_none() {
+                return Ok(out);
+            }
+            let fields = label_dictionary(rep, &observed, 64)?;
+            let staged = fields.get_item("_label_results")?
+                .ok_or_else(|| exact_error(Refusal::Source))?.downcast_into::<PyList>()?;
+            let owned = fields.get_item("_label_owned_results")?
+                .ok_or_else(|| exact_error(Refusal::Source))?.downcast_into::<PyTuple>()?;
+            // Staged label publication must carry the pre-callback population.
+            if !owned.is_empty() || !staged.is_empty() {
+                return Err(exact_error(Refusal::Source));
+            }
+            (observed, fields, staged, owned)
+        };
         let count = owned.len();
         rep.exact_guard()?
             .reserve_label_publication(
@@ -281,6 +312,10 @@ impl<'py> LabelPublication<'py> {
         let Some(fields) = &self.fields else {
             return Ok(());
         };
+        // The owning object must still expose the namespace we retained.
+        if !label_dictionary(rep, self.operation.as_ref().unwrap(), 64)?.is(fields) {
+            return Err(exact_error(Refusal::Source));
+        }
         if fields.len() > 64 {
             return Err(exact_error(Refusal::Source));
         }
@@ -350,6 +385,13 @@ impl<'py> LabelPublication<'py> {
         }
         self.stage_matches(rep)?;
         let fields = self.fields.as_ref().unwrap();
+        if !fields.get_item("model")?.is_some_and(|v| v.is(model))
+            || !fields.get_item("repr")?.is_some_and(|v|
+                v.is_exact_instance_of::<PyModelRepr>() &&
+                v.extract::<PyRef<'_, PyModelRepr>>().is_ok_and(|r| std::ptr::eq(&*r, rep)))
+        {
+            return Err(exact_error(Refusal::Source));
+        }
         let count = self.entries.len();
         if count == 0 {
             return Ok(());
@@ -362,7 +404,7 @@ impl<'py> LabelPublication<'py> {
             if !result.get_type().is(&types.classes["SolveResult"]) {
                 return Err(exact_error(Refusal::Source));
             }
-            let dict = raw_dictionary(&result)?;
+            let dict = label_dictionary(rep, &result, 160)?;
             let stats_raw = dict
                 .get_item("solver_stats")?
                 .ok_or_else(|| exact_error(Refusal::Source))?;
@@ -410,6 +452,11 @@ impl<'py> LabelPublication<'py> {
         // All Python callbacks are complete. The remaining point/slot checks,
         // prepared source walk, comparison and reference writes use native APIs.
         for (entry, dict) in self.entries.iter().zip(&self.results) {
+            let result = entry.get_item(0)?;
+            // A detached dictionary cannot certify the current public object.
+            if !label_dictionary(rep, &result, 160)?.is(dict) {
+                return Err(exact_error(Refusal::Source));
+            }
             let proof_raw = entry.get_item(1)?;
             let proof = proof_raw.extract::<PyRef<'_, PyLabelRootProof>>()?;
             if !std::sync::Arc::ptr_eq(
@@ -482,7 +529,7 @@ impl<'py> LabelPublication<'py> {
             {
                 return Err(exact_error(Refusal::Source));
             }
-            let cache = raw_dictionary(model)?;
+            let cache = label_dictionary(rep, model, 160)?;
             if !cache
                 .get_item("_last_solve_result")?
                 .is_some_and(|v| v.is_none())
@@ -1121,11 +1168,11 @@ impl PyModelRepr {
                     .and_then(|x| x.checked_add(checks.checked_mul(per_check)?))
                     .ok_or(Refusal::Budget)?;
                 let entries = d
-                    .checked_mul(rep.source_nodes.len() + capacity[20] + n + r + 457)
+                    .checked_mul(rep.source_nodes.len() + capacity[20] + n + r + 463)
                     .and_then(|x| x.checked_add(checks.checked_mul(3 * n + 1)?))
                     .ok_or(Refusal::Budget)?;
                 let ops = d
-                    .checked_mul(capacity[19] + 128 + 128 + 160 * 160 + 64 * 64 + 512 + 8 * n + 32)
+                    .checked_mul(capacity[19] + 128 + 128 + 160 * 160 + 64 * 64 + 512 + 8 * n + 32 + 64 + 3 * (64 + 30) + 3 * (160 + 30))
                     .and_then(|x| x.checked_add(checks.checked_mul(8 * n + 32)?))
                     .and_then(|x| x.checked_add(160 + 64 + 8 * n + r))
                     .ok_or(Refusal::Budget)?;
@@ -1138,7 +1185,8 @@ impl PyModelRepr {
                             + (160 + 64) * 16
                             + 256
                             + 64
-                            + (164 + 64) * 128,
+                            + (164 + 64) * 128
+                            + 128 + 6 * 384,
                     )
                     .and_then(|x| x.checked_add(python))
                     .ok_or(Refusal::Budget)?;
@@ -1310,13 +1358,16 @@ impl PyModelRepr {
         Ok(out)
     }
     /// Publication-only content validation. Numeric callbacks never call this.
-    fn source_matches<'py>(&self, py: Python<'py>, model: &Bound<'py, PyAny>) -> PyResult<bool> {
+    #[pyo3(signature=(model, _label_expected=None))]
+    fn source_matches<'py>(&self, py: Python<'py>, model: &Bound<'py, PyAny>,
+        _label_expected: Option<&Bound<'py, PyTuple>>,
+    ) -> PyResult<bool> {
         let entered = std::time::Instant::now();
         let _gc = CaptureGcGuard::new(py);
         self.exact_guard()?
             .charge_capture(128, 0, 8192)
             .map_err(exact_error)?;
-        let mut publication = LabelPublication::capture(py, self, entered).map_err(|error| {
+        let mut publication = LabelPublication::capture(py, self, entered, _label_expected).map_err(|error| {
             self.refuse_exact(Refusal::Source);
             error
         })?;

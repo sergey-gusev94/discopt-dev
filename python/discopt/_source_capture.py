@@ -76,13 +76,13 @@ class Operation:
         self._label_results.append(entry)
         self.remaining_time()
 
-    def _withdraw_labels(self, reason, retained=None):
+    def _withdraw_labels(self, reason, retained=None, model=None):
         labels = self._label_owned_results if retained is None else retained
         for result, _proof, _started in labels:
             result._withdraw_exact_label(str(reason))
-        if self._label_prepared:
+        if model is not None or self._label_prepared:
             # The exact captured model owns this cache slot. Avoid user setters.
-            object.__getattribute__(self.model, "__dict__")["_last_solve_result"] = None
+            object.__getattribute__(self.model if model is None else model, "__dict__")["_last_solve_result"] = None
         for result, _proof, started in labels:
             result.wall_time = time.perf_counter() - started
 
@@ -90,7 +90,15 @@ class Operation:
         """Narrow label boundary; unrelated routes keep their existing policy."""
         # Keep the actual population even if hookable preparation edits its
         # mutable inspection list. The immutable owner tuple predates all hooks.
-        retained = self._label_owned_results
+        fields = object.__getattribute__(self, "__dict__")
+        retained = fields["_label_owned_results"]
+        staged = fields["_label_results"]
+        model = fields["model"]
+        representation = fields["repr"]
+        # Pin references before any validator, telemetry, import or clock.
+        # This tuple conveys association only; native proof authority is unchanged.
+        representation.reserve_exact_work(64, 128)
+        expected = (self, fields, staged, retained)
         import gc
 
         was_enabled = gc.isenabled()
@@ -115,13 +123,16 @@ class Operation:
             self.publication_capture_count += 1
             # The final complete validation runs inside native preparation,
             # after this clock anchor and every hookable import/owner lookup.
-            if not self.repr.source_matches(self.model):
+            if not representation.source_matches(model, expected):
                 raise SourceRefusal("source changed during the operation")
             # Native source_matches performs final timing and cache reference
             # writes under the GIL after its last charged source/deadline check.
             # There are no Python conversions or cache writes after it returns.
         except BaseException as exc:
-            self.latch_failure(exc, retained)
+            # Use the pinned population and original model even if the owner's
+            # current namespace no longer contains its original fields.
+            self._withdraw_labels(exc, retained, model)
+            fields["_failure"] = str(exc)
             raise
         finally:
             if was_enabled:
