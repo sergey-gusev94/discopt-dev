@@ -154,8 +154,9 @@ def test_late_public_point_mutation_during_clock_is_rechecked(monkeypatch):
         op=capture._active_operation()
         if op and op._label_results:
             r=op._label_results[0][0]
-            v=next(iter(r.x.values()))
-            v[...] = 1. - float(v)
+            if r.x is not None:
+                v=next(iter(r.x.values()))
+                v[...] = 1. - float(v)
         return real_clock()
     monkeypatch.setattr(capture.time,'perf_counter',clock)
     r=m.solve(time_limit=20,threads=1)
