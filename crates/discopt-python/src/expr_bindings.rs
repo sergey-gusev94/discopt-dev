@@ -237,6 +237,29 @@ fn withdraw_label_owner(py: Python<'_>, owner: &LabelOwner) -> PyResult<()> {
     }
     Ok(())
 }
+// contextlib can clear the exhausted operation generator before delivering
+// the original exception. Keep the original Python operation on that same
+// exception too, so discarded namespace finalizers cannot run in that gap.
+// This is failure lifetime storage, never proof authority or a native cycle.
+fn retain_label_failure(py: Python<'_>, owner: &LabelOwner, reason: &Bound<'_, PyAny>) -> PyResult<()> {
+    if owner.withdrawn { return Ok(()); }
+    if unsafe { pyo3::ffi::PyExceptionInstance_Check(reason.as_ptr()) } == 0 {
+        return Err(exact_error(Refusal::Source));
+    }
+    let old = unsafe { Bound::<PyAny>::from_owned_ptr_or_err(py,
+        pyo3::ffi::PyObject_GenericGetDict(reason.as_ptr(), std::ptr::null_mut()))? };
+    let old = old.downcast::<PyDict>()?;
+    let fields = PyDict::new(py);
+    for (key, value) in old.iter().take(64) {
+        if key.is_exact_instance_of::<PyString>() { fields.set_item(key, value)?; }
+    }
+    fields.set_item("_exact_label_discarded_exception_namespace", old)?;
+    fields.set_item("_exact_label_operation", owner.operation.bind(py))?;
+    if unsafe { pyo3::ffi::PyObject_GenericSetDict(reason.as_ptr(), fields.as_ptr(), std::ptr::null_mut()) } != 0 {
+        return Err(PyErr::fetch(py));
+    }
+    Ok(())
+}
 // Prepared label-only publication. All Python calls, dict validation, point
 // copies and possible old-value destruction precede the final capture. The
 // successful commit replaces only exact float/None references in existing keys.
@@ -1039,9 +1062,10 @@ impl PyModelRepr {
         // slots use the entry API, including its separate modeled payload.
         self.exact_guard()?.charge_capture(0, 1, 0).map_err(exact_error)?;
         // One bounded model namespace (164 slots) and operation namespace
-        // (64 copied keys plus five retained/failure fields, rounded to72).
-        self.exact_guard()?.reserve_label_publication(64 + 160 + 64, 164 + 72,
-            std::mem::size_of::<LabelOwner>() + (164 + 72) * 128)
+        // (64 copied keys plus five retained/failure fields, rounded to72),
+        // plus72 slots for the original exception's bounded retention namespace.
+        self.exact_guard()?.reserve_label_publication(64 + 160 + 64 + 64, 164 + 72 + 72,
+            std::mem::size_of::<LabelOwner>() + (164 + 72 + 72) * 128)
             .map_err(exact_error)?;
         let fields = label_dictionary(self, operation, 64)?;
         let staged = fields.get_item("_label_results")?
@@ -1115,10 +1139,11 @@ impl PyModelRepr {
         ])?.into_any().unbind()))
     }
     /// Cleanup never depends on a healthy remaining allowance or mutable fields.
-    fn _withdraw_label_owner(&self, py: Python<'_>, _reason: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn _withdraw_label_owner(&self, py: Python<'_>, reason: &Bound<'_, PyAny>) -> PyResult<()> {
         let _gc = CaptureGcGuard::new(py);
         self.refuse_exact(Refusal::Source);
         if let Some(owner) = self.retained_label_owner(py)? {
+            retain_label_failure(py, &owner, reason)?;
             withdraw_label_owner(py, &owner)?;
             if let Some(lock) = self.label_owner.get() {
                 if let Some(owner) = lock.lock().map_err(|_| exact_error(Refusal::Source))?.as_mut() {
@@ -1143,6 +1168,9 @@ impl PyModelRepr {
             if let Some(owner) = &owner {
                 // Detachment is unconditional even if a raw allocation fails.
                 // Preserve the release refusal as the primary exception.
+                if let Err(error) = &check {
+                    let _ = retain_label_failure(py, owner, error.value_bound(py));
+                }
                 let _ = withdraw_label_owner(py, owner);
             }
         }
