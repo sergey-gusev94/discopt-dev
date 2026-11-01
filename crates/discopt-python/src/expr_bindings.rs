@@ -3,7 +3,7 @@
 //! Converts Python `jaxminlp_api.Model` objects to Rust `ModelRepr`,
 //! and exposes evaluation functions for round-trip verification.
 
-use discopt_core::exact_affine::{Context, Refusal, SharedContext};
+use discopt_core::exact_affine::{Context, LabelRootProof, Refusal, SharedContext};
 use numpy::{PyArrayDescrMethods, PyArrayMethods, PyUntypedArrayMethods};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
@@ -33,6 +33,7 @@ pub struct PyModelRepr {
     source_pins: Vec<Py<PyAny>>,
     source_stamp: Option<Vec<u8>>,
     source_nodes: Vec<(usize, usize)>,
+    source_capture_capacities: Option<[usize; 19]>,
     /// Complementarity relations recovered from a `.nl` file (empty for models
     /// built any other way). Their `body` ids reference `inner.arena` (#658).
     complementarities: Vec<ComplementarityRepr>,
@@ -57,6 +58,84 @@ pub struct PyModelRepr {
     suffixes: Vec<NlSuffixEntry>,
 }
 
+/// A native complete root proof. No Python constructor or mutable authority.
+#[pyclass(frozen)]
+pub struct PyLabelRootProof {
+    proof: LabelRootProof,
+    representation: Py<PyModelRepr>,
+}
+
+impl PyLabelRootProof {
+    fn representation<'py>(
+        &self,
+        py: Python<'py>,
+        raw: &Bound<'py, PyAny>,
+    ) -> PyResult<PyRef<'py, PyModelRepr>> {
+        let original = self.representation.bind(py);
+        if !raw.is_exact_instance_of::<PyModelRepr>() || !raw.is(original) {
+            original.borrow().refuse_exact(Refusal::Source);
+            return Err(exact_error(Refusal::Source));
+        }
+        raw.extract()
+    }
+}
+
+#[pymethods]
+impl PyLabelRootProof {
+    fn export(&self, py: Python<'_>, rep: &Bound<'_, PyAny>) -> PyResult<PyObject> {
+        let rep = self.representation(py, rep)?;
+        let value = {
+            let mut context = rep.exact_guard()?;
+            // CPython float/list/tuple payload and wrapper envelopes, additional
+            // to the exact native vector clone reserved by proof.export.
+            let n = context.source().n_vars;
+            context
+                .charge_capture(
+                    n + 1,
+                    0,
+                    n.checked_mul(64)
+                        .and_then(|n| n.checked_add(512))
+                        .ok_or_else(|| exact_error(Refusal::Budget))?,
+                )
+                .map_err(exact_error)?;
+            self.proof.export(&mut context).map_err(exact_error)?
+        };
+        rep.export_value(py, value)
+    }
+
+    fn validate(
+        &self,
+        py: Python<'_>,
+        rep: &Bound<'_, PyAny>,
+        point: &Bound<'_, PyAny>,
+        objective: &Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        let rep = self.representation(py, rep)?;
+        if !objective.is_exact_instance_of::<pyo3::types::PyFloat>() {
+            rep.refuse_exact(Refusal::Source);
+            return Err(exact_error(Refusal::Source));
+        }
+        let value: f64 = objective.extract()?;
+        let width = rep.inner.n_vars;
+        // Existing strict scalar/copy boundary excludes conversion hooks.
+        let point = match rep.read_proof_vector(point, width, true) {
+            Ok(point) => point,
+            Err(error) => {
+                let mut context = rep.exact_guard()?;
+                if let Err(reason) = context.poll() {
+                    context.refuse(reason);
+                }
+                return Err(error);
+            }
+        };
+        self.proof
+            .validate(&mut *rep.exact_guard()?, &point, value)
+            .map_err(exact_error)?;
+        drop(rep.attached_guard()?);
+        Ok(true)
+    }
+}
+
 impl PyModelRepr {
     /// Create a PyModelRepr from a `.nl` parse, carrying the recovered
     /// complementarity relations and `x`-segment starting point (crate-internal).
@@ -68,6 +147,7 @@ impl PyModelRepr {
             source_pins: Vec::new(),
             source_stamp: None,
             source_nodes: Vec::new(),
+            source_capture_capacities: None,
             inner: parsed.model,
             complementarities: parsed.complementarities,
             initial_point: parsed.initial_point,
@@ -381,6 +461,7 @@ impl PyModelRepr {
             source_pins: self.source_pins.iter().map(|p| p.clone_ref(py)).collect(),
             source_stamp: self.source_stamp.clone(),
             source_nodes: self.source_nodes.clone(),
+            source_capture_capacities: self.source_capture_capacities,
             complementarities: self.complementarities.clone(),
             n_builder_constraints: self.n_builder_constraints,
             initial_point: self.initial_point.clone(),
@@ -421,7 +502,8 @@ impl PyModelRepr {
             self.source_nodes.len(),
             self.source_nodes
                 .len()
-                .checked_mul(std::mem::size_of::<(usize, usize)>()),
+                .checked_mul(std::mem::size_of::<(usize, usize)>() + 256)
+                .and_then(|n| n.checked_add(512)),
         )?;
         let objects = self.source_nodes.clone();
         poll_metadata(&owner)?;
@@ -570,6 +652,88 @@ impl PyModelRepr {
         let roots: Vec<_> = map.iter().map(|r| r.0).collect();
         self.export_value(py, (view, roots))
     }
+    /// Complete original-source root proof, never a caller-supplied certificate.
+    fn exact_label_root(slf: Py<Self>, py: Python<'_>) -> PyResult<Option<Py<PyLabelRootProof>>> {
+        let proof = {
+            let rep = slf.borrow(py);
+            if rep.is_canonical || rep.source_stamp.is_none() {
+                rep.refuse_exact(Refusal::Source);
+                return Err(exact_error(Refusal::Source));
+            }
+            let mut context = rep.exact_guard()?;
+            context
+                .charge_capture(1, 0, std::mem::size_of::<PyLabelRootProof>() + 256)
+                .map_err(exact_error)?;
+            let capacity = rep
+                .source_capture_capacities
+                .ok_or_else(|| exact_error(Refusal::Source))?;
+            let publication_bytes = capacity[18]
+                .checked_mul(2)
+                .and_then(|n| n.checked_add(1024 * 1024))
+                .ok_or_else(|| exact_error(Refusal::Budget))?;
+            // Two local recaptures plus the bounded Python result construction
+            // margin. Integration must account for every enclosing scope;
+            // this reservation grants no arbitrary nesting/publication pass.
+            context
+                .charge_capture(100_000, 0, publication_bytes)
+                .map_err(exact_error)?;
+            context.label_root_proof().map_err(exact_error)?
+        };
+        let Some(proof) = proof else {
+            return Ok(None);
+        };
+        // No owner Mutex is held while allocating a Python object.
+        let output = Py::new(
+            py,
+            PyLabelRootProof {
+                proof,
+                representation: slf.clone_ref(py),
+            },
+        )?;
+        drop(slf.borrow(py).attached_guard()?);
+        Ok(Some(output))
+    }
+
+    /// Actual retained and transient capture capacities, for private audit only.
+    fn _source_capture_capacities(&self, py: Python<'_>) -> PyResult<PyObject> {
+        self.exact_guard()?
+            .charge_capture(32, 0, 4096)
+            .map_err(exact_error)?;
+        self.export_value(py, self.source_capture_capacities)
+    }
+
+    /// Private full numeric inventory for fixed refusal controls; no optimization.
+    fn _label_preflight(&self, py: Python<'_>) -> PyResult<PyObject> {
+        if self.is_canonical || self.source_stamp.is_none() {
+            self.refuse_exact(Refusal::Source);
+            return Err(exact_error(Refusal::Source));
+        }
+        let plan = self.exact_guard()?.label_preflight().map_err(exact_error)?;
+        self.exact_guard()?
+            .charge_capture(32, 0, 4096)
+            .map_err(exact_error)?;
+        let Some(p) = plan else {
+            return self.export_value(py, Option::<usize>::None);
+        };
+        let out = PyDict::new(py);
+        out.set_item("groups", p.groups)?;
+        out.set_item("states", p.states)?;
+        out.set_item("max_separator", p.max_separator)?;
+        out.set_item("remaining_native_operations", p.operations)?;
+        out.set_item("remaining_native_entries", p.entries)?;
+        out.set_item("remaining_native_explicit_bytes", p.explicit_bytes)?;
+        out.set_item("local_margin_ops", 100_000)?;
+        out.set_item("local_margin_bytes", 8 * 1024 * 1024)?;
+        out.set_item(
+            "fits_native_with_local_margin",
+            p.fits_native_with_local_margin,
+        )?;
+        out.set_item("numeric_table_allocated", false)?;
+        out.set_item("integrated_publication_qualified", false)?;
+        self.exact_guard()?.poll().map_err(exact_error)?;
+        Ok(out.into())
+    }
+
     /// Private diagnostic: admitted source and fixed plan only, never a proof.
     /// Numeric label tables and public result authority are deliberately absent.
     fn _label_inventory(&self, py: Python<'_>) -> PyResult<PyObject> {
@@ -650,7 +814,14 @@ impl PyModelRepr {
             .as_ref()
             .ok_or_else(|| exact_error(Refusal::Source))?;
         self.exact_guard()?
-            .charge_capture(0, 0, stamp.len())
+            .charge_capture(
+                stamp.len() / 64 + 1,
+                0,
+                stamp
+                    .len()
+                    .checked_add(512)
+                    .ok_or_else(|| exact_error(Refusal::Budget))?,
+            )
             .map_err(exact_error)?;
         let out = PyBytes::new(py, stamp);
         self.exact_guard()?.poll().map_err(exact_error)?;
@@ -3092,6 +3263,7 @@ struct ScalarCapture {
     stamp: Vec<u8>,
     nodes: Vec<(usize, usize)>,
     charge: CaptureCharge,
+    capacities: [usize; 19],
 }
 fn capture_scalar_source(
     py: Python<'_>,
@@ -3106,6 +3278,15 @@ fn capture_scalar_source(
     if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
         return Err(exact_error(Refusal::Budget));
     }
+    let mut reader = SourceReader {
+        dictionaries: std::collections::HashMap::new(),
+        charge: CaptureCharge::default(),
+        owner,
+        deadline,
+    };
+    // Fixed imports/type references/classes plus Operation/hash prefix. No
+    // independent allowance: revalidation charges the existing owner first.
+    reader.reserve(128, 0, 8192)?;
     let core = py.import("discopt.modeling.core")?;
     let numpy = py.import("numpy")?;
     // NumPy's first native type lookup imports its C-API capsule and can call
@@ -3139,20 +3320,8 @@ fn capture_scalar_source(
     let integer_member = classes["VarType"].getattr("INTEGER")?;
     let minimize_member = classes["ObjectiveSense"].getattr("MINIMIZE")?;
     let maximize_member = classes["ObjectiveSense"].getattr("MAXIMIZE")?;
-    if let Some(context) = owner.as_deref() {
-        context.poll().map_err(exact_error)?;
-    }
-    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-        return Err(exact_error(Refusal::Budget));
-    }
+    reader.poll()?;
     let _gc_guard = CaptureGcGuard::new(py);
-    let mut reader = SourceReader {
-        dictionaries: std::collections::HashMap::new(),
-        charge: CaptureCharge::default(),
-        owner,
-        deadline,
-    };
-    reader.reserve(0, 0, 1024)?;
     for name in [
         "_builder",
         "_builder_linear_blocks",
@@ -3196,7 +3365,7 @@ fn capture_scalar_source(
     let mut memo: HashMap<usize, ExprId> = HashMap::new();
     for (j, v) in py_vars.iter().enumerate() {
         reader.poll()?;
-        reader.reserve(1, 0, 1024)?;
+        reader.reserve(1, 0, 4096)?;
         if !v.get_type().is(&classes["Variable"]) || !reader.field(v, "model")?.is(model) {
             return Err(exact_error(Refusal::Source));
         }
@@ -3302,7 +3471,7 @@ fn capture_scalar_source(
     stamp_usize(&mut stamp, py_rows.len());
     for row in &py_rows {
         reader.poll()?;
-        reader.reserve(1, 0, 1024)?;
+        reader.reserve(1, 0, 4096)?;
         if !row.get_type().is(&classes["Constraint"]) {
             return Err(exact_error(Refusal::Source));
         }
@@ -3368,9 +3537,21 @@ fn capture_scalar_source(
         Visit(Bound<'py, PyAny>, usize),
         Build(Bound<'py, PyAny>, Pending, Vec<Bound<'py, PyAny>>),
     }
+    // The per-edge envelope includes both child-reference copies, ExprIds,
+    // stamp addresses and cumulative task-stack growth. The node envelope
+    // additionally includes arena/memo/active/dictionary/pin/stamp growth and
+    // all <=256-byte names. See native capacity inventory for the bounds.
+    if std::mem::size_of::<Task<'_>>() > 64
+        || std::mem::size_of::<ExprNode>() > 128
+        || std::mem::size_of::<VarInfo>() > 128
+        || std::mem::size_of::<ConstraintRepr>() > 64
+    {
+        return Err(exact_error(Refusal::Budget));
+    }
     let mut active = HashSet::new();
     let mut edges = 0usize;
     let mut source_roots = Vec::new();
+    let mut task_capacities = 0;
     for root in &roots {
         let mut tasks = vec![Task::Visit(root.clone(), 0)];
         while let Some(task) = tasks.pop() {
@@ -3384,7 +3565,7 @@ fn capture_scalar_source(
                     if depth > 1024 || memo.len() + active.len() >= 16_384 {
                         return Err(exact_error(Refusal::Budget));
                     }
-                    reader.reserve(1, 0, 1024)?;
+                    reader.reserve(1, 0, 4096)?;
                     if !active.insert(key) {
                         return Err(exact_error(Refusal::Source));
                     }
@@ -3404,7 +3585,7 @@ fn capture_scalar_source(
                     let (pending, children) = if cls.is(&classes["BinaryOp"]) {
                         let op = source_string(&reader.field(&node, "op")?)?;
                         stamp_string(&mut stamp, &op);
-                        reader.reserve(0, 2, 256)?;
+                        reader.reserve(0, 2, 2 * 512)?;
                         (
                             Pending::Binary(parse_binop(&op)?),
                             vec![reader.field(&node, "left")?, reader.field(&node, "right")?],
@@ -3417,7 +3598,7 @@ fn capture_scalar_source(
                             "abs" => UnOp::Abs,
                             _ => return Err(exact_error(Refusal::Source)),
                         };
-                        reader.reserve(0, 1, 128)?;
+                        reader.reserve(0, 1, 512)?;
                         (Pending::Unary(op), vec![reader.field(&node, "operand")?])
                     } else if cls.is(&classes["FunctionCall"]) {
                         let func = source_string(&reader.field(&node, "func_name")?)?;
@@ -3430,7 +3611,7 @@ fn capture_scalar_source(
                         if n > 65_536 - edges {
                             return Err(exact_error(Refusal::Budget));
                         }
-                        reader.reserve(0, n, n * 128)?;
+                        reader.reserve(0, n, n * 512)?;
                         (
                             Pending::Function(parse_math_func(&func)?),
                             args.extract::<Vec<_>>()?,
@@ -3447,7 +3628,7 @@ fn capture_scalar_source(
                         if n > 65_536 - edges {
                             return Err(exact_error(Refusal::Budget));
                         }
-                        reader.reserve(0, n, n * 128)?;
+                        reader.reserve(0, n, n * 512)?;
                         (Pending::Sum, terms.extract::<Vec<_>>()?)
                     } else {
                         return Err(exact_error(Refusal::Source));
@@ -3506,6 +3687,7 @@ fn capture_scalar_source(
                 return Err(exact_error(Refusal::Budget));
             }
         }
+        task_capacities += tasks.capacity();
         source_roots.push(
             *memo
                 .get(&(root.as_ptr() as usize))
@@ -3513,6 +3695,36 @@ fn capture_scalar_source(
         );
         stamp_usize(&mut stamp, root.as_ptr() as usize);
     }
+    let mut operand_capacity = 0;
+    for i in 0..arena.len() {
+        match arena.get(ExprId(i)) {
+            ExprNode::SumOver { terms } | ExprNode::FunctionCall { args: terms, .. } => {
+                operand_capacity += terms.capacity()
+            }
+            _ => {}
+        }
+    }
+    let mut capacities = [
+        classes.capacity(),
+        reader.dictionaries.capacity(),
+        py_vars.capacity(),
+        py_rows.capacity(),
+        pins.capacity(),
+        stamp.capacity(),
+        variables.capacity(),
+        variable_names.capacity(),
+        memo.capacity(),
+        active.capacity(),
+        roots.capacity(),
+        row_meta.capacity(),
+        source_roots.capacity(),
+        0,
+        arena.node_capacity(),
+        operand_capacity,
+        task_capacities,
+        std::mem::size_of::<Task<'_>>(),
+        reader.charge.payload,
+    ];
     let constraints = row_meta
         .into_iter()
         .zip(source_roots.iter().skip(1))
@@ -3534,12 +3746,14 @@ fn capture_scalar_source(
     reader.poll()?;
     let mut nodes: Vec<_> = memo.into_iter().map(|(k, v)| (k, v.0)).collect();
     nodes.sort_unstable();
+    capacities[13] = nodes.capacity();
     Ok(ScalarCapture {
         inner,
         pins,
         stamp,
         nodes,
         charge: reader.charge,
+        capacities,
     })
 }
 fn capture_scalar_model(
@@ -3576,6 +3790,7 @@ fn capture_scalar_model(
         source_pins: capture.pins,
         source_stamp: Some(capture.stamp),
         source_nodes: capture.nodes,
+        source_capture_capacities: Some(capture.capacities),
         complementarities: Vec::new(),
         n_builder_constraints: 0,
         initial_point: Vec::new(),

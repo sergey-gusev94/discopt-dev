@@ -435,6 +435,11 @@ impl ExprArena {
         }
     }
 
+    /// Actual explicit node capacity, for same-owner source-copy accounting.
+    pub fn node_capacity(&self) -> usize {
+        self.nodes.capacity()
+    }
+
     /// Enable content-addressed hash-consing for subsequent [`ExprArena::intern`]
     /// calls. Seeds the intern table from any nodes already present so that
     /// interning a node equal to a pre-existing one returns that existing id.

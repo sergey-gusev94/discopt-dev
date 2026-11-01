@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 mod label;
-pub use label::LabelInventory;
+pub use label::{LabelInventory, LabelPreflight, LabelRootProof};
 
 const LIMIT: i128 = (1i128 << 126) - 1;
 

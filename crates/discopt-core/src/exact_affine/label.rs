@@ -1,7 +1,8 @@
-//! Private source admission and storage planning for the three-label root route.
-//! No numerical table is allocated by this module's inventory operation.
+//! Complete three-label elimination under the original exact source owner.
 use super::*;
 use crate::expr::{ObjectiveSense, VarType};
+mod proof;
+pub use proof::{LabelPreflight, LabelRootProof};
 
 #[derive(Clone, Copy)]
 struct Term {
@@ -25,6 +26,7 @@ pub struct LabelInventory {
     pub states: Vec<usize>,
     /// Native sizes used by this inventory, not an allocation/RSS claim.
     pub layout: [usize; 4],
+    weights: Vec<Rational>,
 }
 
 impl Context {
@@ -269,6 +271,8 @@ impl Context {
         if owner.contains(&usize::MAX) {
             return Ok(None);
         }
+        self.work.charge(g * g, g * g)?;
+        let mut weights = vec![Rational::ZERO; g * g];
         self.work.reserve_payload(g * g + g + 1, g * g + g + 1)?;
         let mut graph = vec![false; g * g];
         let mut edges = 0;
@@ -286,6 +290,8 @@ impl Context {
                         }
                     }
                 }
+                weights[a * g + b] = w;
+                weights[b * g + a] = w;
                 if w != Rational::ZERO {
                     graph[a * g + b] = true;
                     graph[b * g + a] = true;
@@ -379,6 +385,7 @@ impl Context {
             order,
             separators,
             states,
+            weights,
             layout: [
                 std::mem::size_of::<Rational>(),
                 std::mem::size_of::<Term>(),
