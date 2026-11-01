@@ -52,7 +52,7 @@ def test_raw_tags_setters_and_replace_cannot_install():
     with pytest.raises(ValueError): SolveResult(bound_source='exact_label', status='optimal')
     m, _ = model(); r=m.solve(time_limit=20,threads=1); assert_closed(r)
     with pytest.raises(ValueError): dataclasses.replace(r)
-    with pytest.raises(ValueError): r._set_bound(-2, True, 'exact_label')
+    with pytest.raises(ValueError): r._set_bound(-2, valid=True, source='exact_label')
     assert not r.bound_valid and r.root_bound is None and r.status == 'error'
 
 
@@ -129,7 +129,7 @@ def test_pinned_python_numpy_capacity_bounds():
     assert sys.maxsize == 2**63-1
     assert sys.getsizeof(np.asarray(1.,dtype=np.float64)) <= 256
     assert len(dataclasses.fields(SolveResult)) <= 160
-    assert sys.getsizeof(SolveResult()) + sys.getsizeof(SolveResult().__dict__) <= 160*128
+    assert sys.getsizeof(SolveResult(status='error')) + sys.getsizeof(SolveResult(status='error').__dict__) <= 160*128
     for n in (0,1,9,48,256):
         assert sys.getsizeof([0.]*n) <= 64 + 16*n
         assert sys.getsizeof({str(j):None for j in range(n)}) <= 256 + 128*n
@@ -145,3 +145,19 @@ def test_unchanged_constructed_affine_and_diagonal_routes():
     m=dm.Model();x=m.continuous('x',lb=0,ub=1);m.minimize(x*x-x)
     r=m.solve(time_limit=20,threads=1)
     assert r.status=='optimal' and abs(r.objective+.25)<1e-12 and r.bound_source!='exact_label'
+
+
+def test_late_public_point_mutation_during_clock_is_rechecked(monkeypatch):
+    import discopt._source_capture as capture
+    m,_=model();real_clock=capture.time.perf_counter
+    def clock():
+        op=capture._active_operation()
+        if op and op._label_results:
+            r=op._label_results[0][0]
+            v=next(iter(r.x.values()))
+            v[...] = 1. - float(v)
+        return real_clock()
+    monkeypatch.setattr(capture.time,'perf_counter',clock)
+    r=m.solve(time_limit=20,threads=1)
+    assert r.status=='error' and r.x is r.objective is r.bound is None
+    assert m._last_solve_result is None

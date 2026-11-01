@@ -1241,7 +1241,14 @@ impl Context {
         }
         // Source admission already validated cycles, heights and all children.
         // This second memo has the same lifetime and cumulative allowance.
-        let mut stack = vec![(self.model.objective, false)];
+        if self.diagonal_memo.as_ref().unwrap()[self.model.objective.0].is_some() {
+            return self.diagonal_copy(self.model.objective);
+        }
+        let capacity = self.model.arena.len() + self.source_edges + 1;
+        self.work
+            .reserve_payload(1, capacity * std::mem::size_of::<(ExprId, bool)>())?;
+        let mut stack = Vec::with_capacity(capacity);
+        stack.push((self.model.objective, false));
         while let Some((id, done)) = stack.pop() {
             self.poll()?;
             if self.diagonal_memo.as_ref().unwrap()[id.0].is_some() {

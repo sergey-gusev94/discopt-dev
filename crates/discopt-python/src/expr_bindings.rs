@@ -285,11 +285,11 @@ impl<'py> LabelPublication<'py> {
                 ));
             }
         }
-        rep.exact_guard()?.poll().map_err(exact_error)?;
         if !matches {
             rep.refuse_exact(Refusal::Source);
             return Ok(false);
         }
+        rep.exact_guard()?.poll().map_err(exact_error)?;
         for (dict, time) in self.results.iter().zip(times) {
             dict.set_item("wall_time", time)?;
         }
