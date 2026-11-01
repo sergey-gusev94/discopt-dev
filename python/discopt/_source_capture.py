@@ -41,6 +41,7 @@ class Operation:
         self._label_results = []
         self._label_owned_results = ()
         self._label_publication_final = False
+        self.repr._pin_label_owner(self, model)
 
     @property
     def canonical(self):
@@ -69,11 +70,7 @@ class Operation:
         self.remaining_time()
         if not self._label_prepared:
             raise SourceRefusal("exact_label public work was not reserved")
-        self.repr.reserve_exact_work(32 + len(self._label_results),
-                                     512 + 64*len(self._label_results))
-        entry = (result, proof, started)
-        self._label_owned_results += (entry,)
-        self._label_results.append(entry)
+        self.repr._stage_label(self, result, proof, started)
         self.remaining_time()
 
     def _withdraw_labels(self, reason, retained=None, model=None):
@@ -86,41 +83,36 @@ class Operation:
         for result, _proof, started in labels:
             result.wall_time = time.perf_counter() - started
 
-    def _publish_labels(self, *, final):
+    def _publish_labels(self, *, final, expected, representation, model):
         """Narrow label boundary; unrelated routes keep their existing policy."""
         # Keep the actual population even if hookable preparation edits its
         # mutable inspection list. The immutable owner tuple predates all hooks.
-        fields = object.__getattribute__(self, "__dict__")
-        retained = fields["_label_owned_results"]
-        staged = fields["_label_results"]
-        model = fields["model"]
-        representation = fields["repr"]
-        # Pin references before any validator, telemetry, import or clock.
-        # This tuple conveys association only; native proof authority is unchanged.
-        representation.reserve_exact_work(64, 128)
-        expected = (self, fields, staged, retained)
-        import gc
-
-        was_enabled = gc.isenabled()
-        gc.disable()
+        _owner, fields, staged, retained = expected
         try:
-            self.remaining_time()
-            # Withdrawal precedes timing updates: a missing normalized wall
-            # field must not be restored into an otherwise certified tuple.
-            for result, proof, _started in retained:
-                result._validate_exact_label(self, proof)
-            # Prepare every tracked allocating conversion/telemetry field before
-            # the final native source recapture. Native validate rechecks the
-            # final original-order point and authoritative scalar on each scope.
-            for result, proof, _started in retained:
-                stats = result.solver_stats
-                stats["exact_source"] = self.repr.exact_status()
-                stats["exact_source_stage"] = "before-current-source-publication"
-                stats["publication_capture_count"] = self.publication_capture_count + 1
-            for result, _proof, started in retained:
-                result.wall_time = time.perf_counter() - started
-            self._label_publication_final = final
-            self.publication_capture_count += 1
+            import gc
+            was_enabled = gc.isenabled()
+            try:
+                gc.disable()
+                self.remaining_time()
+                # Withdrawal precedes timing updates: a missing normalized wall
+                # field must not be restored into an otherwise certified tuple.
+                for result, proof, _started in retained:
+                    result._validate_exact_label(self, proof)
+                # Prepare every tracked allocating conversion/telemetry field before
+                # the final native source recapture. Native validate rechecks the
+                # final original-order point and authoritative scalar on each scope.
+                for result, proof, _started in retained:
+                    stats = result.solver_stats
+                    stats["exact_source"] = self.repr.exact_status()
+                    stats["exact_source_stage"] = "before-current-source-publication"
+                    stats["publication_capture_count"] = self.publication_capture_count + 1
+                for result, _proof, started in retained:
+                    result.wall_time = time.perf_counter() - started
+                self._label_publication_final = final
+                self.publication_capture_count += 1
+            finally:
+                if was_enabled:
+                    gc.enable()
             # The final complete validation runs inside native preparation,
             # after this clock anchor and every hookable import/owner lookup.
             if not representation.source_matches(model, expected):
@@ -134,12 +126,15 @@ class Operation:
             self._withdraw_labels(exc, retained, model)
             fields["_failure"] = str(exc)
             raise
-        finally:
-            if was_enabled:
-                gc.enable()
 
 
-    def latch_failure(self, reason, retained=None):
+    def latch_failure(self, reason, retained=None, model=None):
+        if model is not None:
+            # Namespace restoration is preparation; original-population cleanup
+            # follows it even if the namespace or live stage fields changed.
+            object.__getattribute__(self, "__dict__")["_failure"] = str(reason)
+            self._withdraw_labels(reason, retained, model)
+            return
         if self._failure is None:
             self._failure = str(reason)
         self._withdraw_labels(self._failure, retained)
@@ -151,12 +146,16 @@ class Operation:
         remaining = self.repr.remaining_time()
         return float("inf") if remaining is None else remaining
 
-    def publish(self, *, final=False):
+    def publish(self, *, final=False, _representation=None, _model=None):
+        representation = self.repr if _representation is None else _representation
+        model = self.model if _model is None else _model
+        expected = representation._label_expected()
+        if expected is not None:
+            self._publish_labels(final=final, expected=expected,
+                                 representation=representation, model=model)
+            return
         if self._failure is not None:
             raise SourceRefusal(self._failure)
-        if self._label_owned_results:
-            self._publish_labels(final=final)
-            return
         try:
             self.remaining_time()
             self.publication_capture_count += 1
@@ -192,44 +191,35 @@ def operation(model, time_limit=None):
             raise SourceRefusal("additional publication scope after exact_label staging")
         active.operation_reuse_count += 1
         active._scope_depth += 1
+        representation = active.repr
         try:
             if time_limit is not None:
                 active.repr.begin_exact(time_limit)
             yield active
             # Every successful scope validates before returning a view or
             # verdict. Reuse shares the source and allowance, not a bypass.
-            active.publish()
-        except SourceRefusal as exc:
-            active.latch_failure(exc)
-            raise
-        except RuntimeError as exc:
-            if str(exc).startswith("exact-affine:") or active._label_prepared:
-                active.latch_failure(exc)
-            raise
+            active.publish(_representation=representation, _model=model)
         except BaseException as exc:
-            if active._label_prepared:
-                active.latch_failure(exc)
+            representation._withdraw_label_owner(exc)
             raise
         finally:
             active._scope_depth -= 1
         return
     owned = Operation(model, time_limit)
-    token = _ACTIVE.set(owned)
+    representation = owned.repr
+    token = None
     try:
+        token = _ACTIVE.set(owned)
         yield owned
         # A prior explicit point check/publication is not authority for later
         # work. Validate again at the final successful operation boundary.
-        owned.publish(final=True)
-    except SourceRefusal as exc:
-        owned.latch_failure(exc)
-        raise
-    except RuntimeError as exc:
-        if str(exc).startswith("exact-affine:") or owned._label_prepared:
-            owned.latch_failure(exc)
-        raise
+        owned.publish(final=True, _representation=representation, _model=model)
     except BaseException as exc:
-        if owned._label_prepared:
-            owned.latch_failure(exc)
+        representation._withdraw_label_owner(exc)
         raise
     finally:
-        _ACTIVE.reset(token)
+        try:
+            if token is not None:
+                _ACTIVE.reset(token)
+        finally:
+            representation._release_label_owner()

@@ -34,6 +34,7 @@ pub struct PyModelRepr {
     source_stamp: Option<Vec<u8>>,
     source_nodes: Vec<(usize, usize)>,
     source_capture_capacities: Option<[usize; 21]>,
+    label_owner: OnceLock<std::sync::Mutex<Option<LabelOwner>>>,
     /// Complementarity relations recovered from a `.nl` file (empty for models
     /// built any other way). Their `body` ids reference `inner.arena` (#658).
     complementarities: Vec<ComplementarityRepr>,
@@ -136,6 +137,24 @@ impl PyLabelRootProof {
     }
 }
 
+// Native retention spans staging, dispatcher telemetry and every owning scope.
+// It is association storage, not proof authority; only the opaque proof validates.
+struct LabelOwner {
+    operation: Py<PyAny>,
+    fields: Py<PyDict>,
+    staged: Py<PyList>,
+    owned: Py<PyTuple>,
+    model: Py<PyAny>,
+}
+impl LabelOwner {
+    fn clone_refs(&self, py: Python<'_>) -> Self {
+        Self {
+            operation: self.operation.clone_ref(py), fields: self.fields.clone_ref(py),
+            staged: self.staged.clone_ref(py), owned: self.owned.clone_ref(py),
+            model: self.model.clone_ref(py),
+        }
+    }
+}
 // Prepared label-only publication. All Python calls, dict validation, point
 // copies and possible old-value destruction precede the final capture. The
 // successful commit replaces only exact float/None references in existing keys.
@@ -574,6 +593,13 @@ impl<'py> LabelPublication<'py> {
 }
 
 impl PyModelRepr {
+    fn retained_label_owner(&self, py: Python<'_>) -> PyResult<Option<LabelOwner>> {
+        match self.label_owner.get() {
+            None => Ok(None),
+            Some(lock) => Ok(lock.lock().map_err(|_| exact_error(Refusal::Source))?
+                .as_ref().map(|owner| owner.clone_refs(py))),
+        }
+    }
     /// Create a PyModelRepr from a `.nl` parse, carrying the recovered
     /// complementarity relations and `x`-segment starting point (crate-internal).
     pub(crate) fn from_parsed_nl(parsed: discopt_core::nl_parser::ParsedNl) -> Self {
@@ -585,6 +611,7 @@ impl PyModelRepr {
             source_stamp: None,
             source_nodes: Vec::new(),
             source_capture_capacities: None,
+            label_owner: OnceLock::new(),
             inner: parsed.model,
             complementarities: parsed.complementarities,
             initial_point: parsed.initial_point,
@@ -897,6 +924,7 @@ impl PyModelRepr {
             source_stamp: self.source_stamp.clone(),
             source_nodes: self.source_nodes.clone(),
             source_capture_capacities: self.source_capture_capacities,
+            label_owner: OnceLock::new(),
             complementarities: self.complementarities.clone(),
             n_builder_constraints: self.n_builder_constraints,
             initial_point: self.initial_point.clone(),
@@ -921,6 +949,103 @@ impl PyModelRepr {
 
 #[pymethods]
 impl PyModelRepr {
+    /// Bind once, before the operation is exposed to Python work.
+    fn _pin_label_owner(&self, py: Python<'_>, operation: &Bound<'_, PyAny>,
+        model: &Bound<'_, PyAny>) -> PyResult<()> {
+        let _gc = CaptureGcGuard::new(py);
+        self.exact_guard()?.charge_capture(64, 1, std::mem::size_of::<LabelOwner>())
+            .map_err(exact_error)?;
+        let fields = label_dictionary(self, operation, 64)?;
+        let staged = fields.get_item("_label_results")?
+            .ok_or_else(|| exact_error(Refusal::Source))?.downcast_into::<PyList>()?;
+        let owned = fields.get_item("_label_owned_results")?
+            .ok_or_else(|| exact_error(Refusal::Source))?.downcast_into::<PyTuple>()?;
+        if !staged.is_empty() || !owned.is_empty()
+            || !fields.get_item("model")?.is_some_and(|v| v.is(model))
+            || !fields.get_item("repr")?.is_some_and(|v|
+                v.extract::<PyRef<'_, PyModelRepr>>().is_ok_and(|r| std::ptr::eq(&*r, self))) {
+            return Err(exact_error(Refusal::Source));
+        }
+        self.label_owner.set(std::sync::Mutex::new(Some(LabelOwner {
+            operation: operation.clone().unbind(), fields: fields.unbind(),
+            staged: staged.unbind(), owned: owned.unbind(), model: model.clone().unbind(),
+        }))).map_err(|_| exact_error(Refusal::Source))?;
+        Ok(())
+    }
+    /// Stage under the native GIL/GC boundary before dispatcher telemetry.
+    fn _stage_label(&self, py: Python<'_>, operation: &Bound<'_, PyAny>,
+        result: &Bound<'_, PyAny>, proof: &Bound<'_, PyAny>, started: &Bound<'_, PyAny>
+    ) -> PyResult<()> {
+        let _gc = CaptureGcGuard::new(py);
+        self.exact_guard()?.reserve_label_publication(256, 1, 1024).map_err(exact_error)?;
+        let owner = self.retained_label_owner(py)?
+            .ok_or_else(|| exact_error(Refusal::Source))?;
+        let fields = label_dictionary(self, operation, 64)?;
+        let (_, current) = label_operation(py)?;
+        if !current.is(operation) || !operation.is(owner.operation.bind(py))
+            || !fields.is(owner.fields.bind(py))
+            || !fields.get_item("_label_results")?.is_some_and(|v| v.is(owner.staged.bind(py)))
+            || !fields.get_item("_label_owned_results")?.is_some_and(|v| v.is(owner.owned.bind(py)))
+            || !started.is_exact_instance_of::<pyo3::types::PyFloat>()
+            || !proof.is_exact_instance_of::<PyLabelRootProof>() {
+            return Err(exact_error(Refusal::Source));
+        }
+        let native = proof.extract::<PyRef<'_, PyLabelRootProof>>()?;
+        if !std::ptr::eq(&*native.representation.bind(py).borrow(), self) {
+            return Err(exact_error(Refusal::Source));
+        }
+        let count = owner.owned.bind(py).len();
+        if owner.staged.bind(py).len() != count
+            || owner.owned.bind(py).iter().enumerate()
+                .any(|(i,v)| !owner.staged.bind(py).get_item(i).is_ok_and(|x| x.is(&v))) {
+            return Err(exact_error(Refusal::Source));
+        }
+        self.exact_guard()?.charge_capture(32 + count, 0, 512 + 64 * count).map_err(exact_error)?;
+        let entry = PyTuple::new(py, [result, proof, started])?;
+        let owned = PyTuple::new(py, owner.owned.bind(py).iter()
+            .chain(std::iter::once(entry.clone().into_any())))?;
+        // Retain before writing either mutable inspection field.
+        self.label_owner.get().unwrap().lock().map_err(|_| exact_error(Refusal::Source))?
+            .as_mut().ok_or_else(|| exact_error(Refusal::Source))?.owned = owned.clone().unbind();
+        fields.set_item("_label_owned_results", &owned)?;
+        owner.staged.bind(py).append(entry)?;
+        Ok(())
+    }
+    /// Snapshot original associations even when mutable stage fields disappeared.
+    fn _label_expected(&self, py: Python<'_>) -> PyResult<Option<PyObject>> {
+        let _gc = CaptureGcGuard::new(py);
+        let Some(owner) = self.retained_label_owner(py)? else { return Ok(None); };
+        if owner.owned.bind(py).is_empty() { return Ok(None); }
+        self.exact_guard()?.charge_capture(64, 0, 128).map_err(exact_error)?;
+        Ok(Some(PyTuple::new(py, [
+            owner.operation.bind(py), owner.fields.bind(py).as_any(),
+            owner.staged.bind(py).as_any(), owner.owned.bind(py).as_any(),
+        ])?.into_any().unbind()))
+    }
+    /// Cleanup never depends on a healthy remaining allowance or mutable fields.
+    fn _withdraw_label_owner(&self, py: Python<'_>, reason: &Bound<'_, PyAny>) -> PyResult<()> {
+        if let Some(owner) = self.retained_label_owner(py)? {
+            owner.operation.bind(py).call_method1("latch_failure",
+                (reason, owner.owned.bind(py), owner.model.bind(py)))?;
+        }
+        Ok(())
+    }
+    /// Break representation/proof/operation retention cycles at outer scope exit.
+    fn _release_label_owner(&self, py: Python<'_>) -> PyResult<()> {
+        let check = self.exact_guard().and_then(|mut c|
+            c.charge_capture(32, 0, 0).map_err(exact_error));
+        if check.is_err() {
+            if let Some(owner) = self.retained_label_owner(py)? {
+                owner.operation.bind(py).call_method1("latch_failure",
+                    ("exact_label owner expired during release", owner.owned.bind(py), owner.model.bind(py)))?;
+            }
+        }
+        if let Some(lock) = self.label_owner.get() {
+            let old = lock.lock().map_err(|_| exact_error(Refusal::Source))?.take();
+            drop(old);
+        }
+        check
+    }
     /// Start or tighten an operation deadline. Repeated calls never renew work.
     #[pyo3(signature=(time_limit=None))]
     fn begin_exact(&self, time_limit: Option<f64>) -> PyResult<()> {
@@ -1169,11 +1294,11 @@ impl PyModelRepr {
                     .and_then(|x| x.checked_add(checks.checked_mul(per_check)?))
                     .ok_or(Refusal::Budget)?;
                 let entries = d
-                    .checked_mul(rep.source_nodes.len() + capacity[20] + n + r + 463)
+                    .checked_mul(rep.source_nodes.len() + capacity[20] + n + r + 465)
                     .and_then(|x| x.checked_add(checks.checked_mul(3 * n + 1)?))
                     .ok_or(Refusal::Budget)?;
                 let ops = d
-                    .checked_mul(capacity[19] + 128 + 128 + 160 * 160 + 64 * 64 + 512 + 8 * n + 32 + 64 + 3 * (64 + 30) + 3 * (160 + 30))
+                    .checked_mul(capacity[19] + 128 + 128 + 160 * 160 + 64 * 64 + 512 + 8 * n + 32 + 64 + 3 * (64 + 30) + 3 * (160 + 30) + 256 + 94 + 32)
                     .and_then(|x| x.checked_add(checks.checked_mul(8 * n + 32)?))
                     .and_then(|x| x.checked_add(160 + 64 + 8 * n + r))
                     .ok_or(Refusal::Budget)?;
@@ -1187,7 +1312,7 @@ impl PyModelRepr {
                             + 256
                             + 64
                             + (164 + 64) * 128
-                            + 128 + 6 * 384,
+                            + 128 + 6 * 384 + 1024 + 384,
                     )
                     .and_then(|x| x.checked_add(python))
                     .ok_or(Refusal::Budget)?;
@@ -4427,6 +4552,7 @@ fn capture_scalar_model(
         source_stamp: Some(capture.stamp),
         source_nodes: capture.nodes,
         source_capture_capacities: Some(capture.capacities),
+        label_owner: OnceLock::new(),
         complementarities: Vec::new(),
         n_builder_constraints: 0,
         initial_point: Vec::new(),
