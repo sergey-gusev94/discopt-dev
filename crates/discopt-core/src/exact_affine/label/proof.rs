@@ -275,10 +275,17 @@ impl Context {
             .ok_or(Refusal::Budget)?;
         // Binding publication reservation is charged on the same owner before
         // this plan. No arbitrary local headroom stands in for event costs.
-        let fits = ops <= 1_000_000 - self.work.ops
-            && entries <= 262_144 - self.work.entries
+        let (pub_ops, pub_entries, pub_bytes) = self.label_publication_cost;
+        let fits = ops
+            .checked_add(pub_ops)
+            .is_some_and(|x| x <= 1_000_000 - self.work.ops)
+            && entries
+                .checked_add(pub_entries)
+                .is_some_and(|x| x <= 262_144 - self.work.entries)
             && bytes
                 .checked_add(entries * 128)
+                .and_then(|x| x.checked_add(pub_bytes))
+                .and_then(|x| x.checked_add(pub_entries.checked_mul(128)?))
                 .is_some_and(|n| n <= 32 * 1024 * 1024 - self.work.payload);
         Ok(NumericPlan {
             counts,

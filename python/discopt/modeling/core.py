@@ -5294,7 +5294,7 @@ class SolveResult:
         from discopt._rust import PyLabelRootProof
         from discopt._source_capture import current_operation
 
-        if (type(proof) is not PyLabelRootProof or current_operation(op.model) is not op
+        if (cls is not SolveResult or type(proof) is not PyLabelRootProof or current_operation(op.model) is not op
                 or not op._label_prepared):
             raise ValueError("exact_label requires its live original native proof owner")
         op.remaining_time()
@@ -5306,6 +5306,8 @@ class SolveResult:
             raise ValueError("exact_label requires finite binary-coordinate floats")
         if proof.validate(op.repr, point, objective) is not True:
             raise ValueError("native exact_label point/scalar validation refused")
+        op.repr.reserve_exact_work(160 + 64 + 8*len(point),
+                                   (160 + 64)*128 + len(point)*(256 + 128))
         names = op.repr.var_names()
         if len(names) != len(point):
             raise ValueError("exact_label original scalar name map has the wrong width")
@@ -5407,7 +5409,7 @@ class SolveResult:
         from discopt._rust import PyLabelRootProof
         from discopt._source_capture import current_operation
 
-        if (type(proof) is not PyLabelRootProof or current_operation(op.model) is not op
+        if (type(self) is not SolveResult or type(proof) is not PyLabelRootProof or current_operation(op.model) is not op
                 or self._model is not op.model or not op._label_prepared):
             raise ValueError("exact_label original operation/proof identity was lost")
         op.remaining_time()

@@ -470,6 +470,7 @@ pub struct Context {
     active: Vec<bool>,
     height: Vec<usize>,
     source_edges: usize,
+    label_publication_cost: (usize, usize, usize),
 }
 
 impl Context {
@@ -604,6 +605,7 @@ impl Context {
             active: vec![false; nodes],
             height: vec![0; nodes],
             source_edges,
+            label_publication_cost: (0, 0, 0),
         };
         // Admission inspects every authoritative root before any consequence.
         // A later invalid row cannot hide behind an earlier contradiction.
@@ -796,6 +798,20 @@ impl Context {
             .poll()
             .and_then(|()| reserve_model_copy_work(model, &mut self.work));
         self.retain(result)
+    }
+
+    /// Bind the known remaining publication cost before label computation.
+    /// The feasibility check includes later actual debits as well as this
+    /// conservative reservation; no credit is spent or refunded afterward.
+    pub fn prepare_label_publication(
+        &mut self,
+        ops: usize,
+        entries: usize,
+        bytes: usize,
+    ) -> Result<()> {
+        self.reserve_label_publication(ops, entries, bytes)?;
+        self.label_publication_cost = (ops, entries, bytes);
+        Ok(())
     }
 
     /// Reserve known label publication entries, operations and explicit bytes

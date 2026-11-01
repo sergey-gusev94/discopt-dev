@@ -56,9 +56,8 @@ class Operation:
     def prepare_exact_label(self):
         """Reserve explicit Python result work before native numeric storage.
 
-        The native integrator must separately preflight actual capture capacities
-        and entries for _scope_depth enclosing publications. This payload debit
-        is not that native preflight (see the stage allocation inventory).
+        exact_label_root receives this operation's actual active scope count
+        and preflights native and public storage on the same spent owner.
         """
         self.remaining_time()
         self._label_prepared = True
@@ -95,8 +94,6 @@ class Operation:
             # the final native source recapture. Native validate rechecks the
             # final original-order point and authoritative scalar on each scope.
             for result, proof, _started in self._label_results:
-                self.repr.reserve_exact_work(128 + 64*self.repr.n_vars,
-                                             16384 + 1024*self.repr.n_vars)
                 stats = result.solver_stats
                 stats["exact_source"] = self.repr.exact_status()
                 stats["exact_source_stage"] = "before-current-source-publication"

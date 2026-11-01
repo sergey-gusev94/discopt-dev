@@ -867,12 +867,12 @@ impl PyModelRepr {
                     .and_then(|x| x.checked_add(checks.checked_mul(3 * n + 1)?))
                     .ok_or(Refusal::Budget)?;
                 let ops = d
-                    .checked_mul(capacity[19] + 3 * n + 1)
+                    .checked_mul(capacity[19] + 128 + 8 * n + 32)
                     .and_then(|x| x.checked_add(checks.checked_mul(8 * n + 32)?))
                     .and_then(|x| x.checked_add(160 + 64 + 8 * n + r))
                     .ok_or(Refusal::Budget)?;
                 let bytes = d
-                    .checked_mul(capacity[18])
+                    .checked_mul(capacity[18] + 8192 + n * 256 + 1024)
                     .and_then(|x| x.checked_add(python))
                     .ok_or(Refusal::Budget)?;
                 Ok((ops, entries, bytes))
@@ -885,7 +885,7 @@ impl PyModelRepr {
                 }
             };
             context
-                .reserve_label_publication(ops, entries, bytes)
+                .prepare_label_publication(ops, entries, bytes)
                 .map_err(exact_error)?;
             context.label_root_proof().map_err(exact_error)?
         };
@@ -1040,7 +1040,16 @@ impl PyModelRepr {
     /// Publication-only content validation. Numeric callbacks never call this.
     fn source_matches<'py>(&self, py: Python<'py>, model: &Bound<'py, PyAny>) -> PyResult<bool> {
         let _gc = CaptureGcGuard::new(py);
-        let publication = LabelPublication::prepare(py, self, model)?;
+        self.exact_guard()?
+            .charge_capture(128, 0, 8192)
+            .map_err(exact_error)?;
+        let publication = match LabelPublication::prepare(py, self, model) {
+            Ok(v) => v,
+            Err(e) => {
+                self.refuse_exact(Refusal::Source);
+                return Err(e);
+            }
+        };
         let expected = self
             .source_stamp
             .as_ref()
