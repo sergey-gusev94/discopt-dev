@@ -98,11 +98,12 @@ class Operation:
                 stats["exact_source"] = self.repr.exact_status()
                 stats["exact_source_stage"] = "before-current-source-publication"
                 stats["publication_capture_count"] = self.publication_capture_count + 1
-                result._validate_exact_label(self, proof)
             for result, _proof, started in self._label_results:
                 result.wall_time = time.perf_counter() - started
             self._label_publication_final = final
             self.publication_capture_count += 1
+            for result, proof, _started in self._label_results:
+                result._validate_exact_label(self, proof)
             if not self.repr.source_matches(self.model):
                 raise SourceRefusal("source changed during the operation")
             # Native source_matches performs final timing and cache reference

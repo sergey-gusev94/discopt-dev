@@ -5354,6 +5354,12 @@ class SolveResult:
         """Integrity only: this predicate cannot create native authority."""
         v = self.objective
         stats = self.solver_stats
+        if (any(type(value) is not str for value in
+                (self.status, self.bound_source, self.termination, self.algorithm_route))
+                or type(stats) is not dict or any(type(key) is not str for key in stats)
+                or any(type(stats.get(key)) is not str for key in
+                       ("certificate_scope", "primal_scope"))):
+            return False
         return (
             type(v) is float and math.isfinite(v)
             and type(self.bound) is float and self.bound == v

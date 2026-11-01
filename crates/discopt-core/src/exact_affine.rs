@@ -470,7 +470,7 @@ pub struct Context {
     active: Vec<bool>,
     height: Vec<usize>,
     source_edges: usize,
-    label_publication_cost: (usize, usize, usize),
+    label_publication_cost: (usize, usize, usize, usize),
 }
 
 impl Context {
@@ -605,7 +605,7 @@ impl Context {
             active: vec![false; nodes],
             height: vec![0; nodes],
             source_edges,
-            label_publication_cost: (0, 0, 0),
+            label_publication_cost: (0, 0, 0, 0),
         };
         // Admission inspects every authoritative root before any consequence.
         // A later invalid row cannot hide behind an earlier contradiction.
@@ -808,9 +808,13 @@ impl Context {
         ops: usize,
         entries: usize,
         bytes: usize,
+        edges: usize,
     ) -> Result<()> {
+        if edges > 65_536 - self.work.edges {
+            return self.retain(Err(Refusal::Budget));
+        }
         self.reserve_label_publication(ops, entries, bytes)?;
-        self.label_publication_cost = (ops, entries, bytes);
+        self.label_publication_cost = (ops, entries, bytes, edges);
         Ok(())
     }
 
