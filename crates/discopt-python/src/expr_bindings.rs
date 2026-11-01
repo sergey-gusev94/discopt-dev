@@ -259,6 +259,13 @@ impl<'py> LabelPublication<'py> {
             .get_item("_label_publication_final")?
             .is_some_and(|v| v.is_truthy().unwrap_or(false))
         {
+            let depth = fields
+                .get_item("_scope_depth")?
+                .ok_or_else(|| exact_error(Refusal::Source))?;
+            if !depth.is_exact_instance_of::<pyo3::types::PyInt>() || depth.extract::<usize>()? != 1
+            {
+                return Err(exact_error(Refusal::Source));
+            }
             let cache = raw_dictionary(model)?;
             if !cache
                 .get_item("_last_solve_result")?
@@ -824,6 +831,39 @@ impl PyModelRepr {
         py: Python<'_>,
         publication_scopes: usize,
     ) -> PyResult<Option<Py<PyLabelRootProof>>> {
+        // Cost metadata must describe this actual active Operation. A caller
+        // cannot understate its enclosing publication depth to admit storage.
+        {
+            let rep = slf.borrow(py);
+            rep.exact_guard()?
+                .charge_capture(16, 0, 8 * 128)
+                .map_err(exact_error)?;
+            let active = py
+                .import("discopt._source_capture")?
+                .getattr("_active_operation")?
+                .call0()?;
+            let actual = if active.is_none() {
+                1
+            } else {
+                let fields = raw_dictionary(&active)?;
+                let original = fields
+                    .get_item("repr")?
+                    .ok_or_else(|| exact_error(Refusal::Source))?;
+                let depth = fields
+                    .get_item("_scope_depth")?
+                    .ok_or_else(|| exact_error(Refusal::Source))?;
+                if !original.is(slf.bind(py)) || !depth.is_exact_instance_of::<pyo3::types::PyInt>()
+                {
+                    rep.refuse_exact(Refusal::Source);
+                    return Err(exact_error(Refusal::Source));
+                }
+                depth.extract::<usize>()?
+            };
+            if publication_scopes != actual || actual == 0 {
+                rep.refuse_exact(Refusal::Source);
+                return Err(exact_error(Refusal::Source));
+            }
+        }
         let proof = {
             let rep = slf.borrow(py);
             if rep.is_canonical || rep.source_stamp.is_none() {

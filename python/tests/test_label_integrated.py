@@ -162,3 +162,22 @@ def test_late_public_point_mutation_during_clock_is_rechecked(monkeypatch):
     r=m.solve(time_limit=20,threads=1)
     assert r.status=='error' and r.x is r.objective is r.bound is None
     assert m._last_solve_result is None
+
+
+def test_scope_cost_metadata_cannot_understate_actual_enclosing_scopes():
+    m,_=model()
+    with pytest.raises(RuntimeError,match='Source'):
+        with operation(m,20) as op:
+            with operation(m,20):
+                op.repr.exact_label_root(1)
+    assert op.repr.exact_status()['refusal']=='Source'
+
+
+def test_caller_final_flag_cannot_commit_inside_existing_nested_scope():
+    m,_=model()
+    with pytest.raises(RuntimeError,match='Source'):
+        with operation(m,20) as op:
+            with operation(m,20):
+                r=m.solve(time_limit=20,threads=1);assert_closed(r)
+                op.publish(final=True)
+    assert r.x is r.objective is r.bound is None and m._last_solve_result is None
