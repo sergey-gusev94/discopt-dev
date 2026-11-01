@@ -994,7 +994,7 @@ impl PyModelRepr {
                     .and_then(|x| x.checked_add(checks.checked_mul(3 * n + 1)?))
                     .ok_or(Refusal::Budget)?;
                 let ops = d
-                    .checked_mul(capacity[19] + 160 * 160 + 64 * 64 + 512 + 8 * n + 32)
+                    .checked_mul(capacity[19] + 128 + 160 * 160 + 64 * 64 + 512 + 8 * n + 32)
                     .and_then(|x| x.checked_add(checks.checked_mul(8 * n + 32)?))
                     .and_then(|x| x.checked_add(160 + 64 + 8 * n + r))
                     .ok_or(Refusal::Budget)?;
