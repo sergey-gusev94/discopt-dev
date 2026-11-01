@@ -1616,7 +1616,13 @@ impl PyModelRepr {
                 None=>None,
             };
             if self.source_matches(py,model,expected_tuple)? {Ok(())}
-            else {Err(exact_error(Refusal::Source))}
+            else {
+                // Preserve the Python source-change exception contract. Create
+                // it before failure retention/withdrawal, never after delivery.
+                let error=label_callback(py,"SourceRefusal")?
+                    .call1(("source changed during the operation",))?;
+                Err(PyErr::from_value(error))
+            }
         });
         let mut owner=self.label_owner.get().unwrap().lock().map_err(|_|exact_error(Refusal::Source))?
             .take().ok_or_else(||exact_error(Refusal::Source))?;
