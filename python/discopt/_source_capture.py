@@ -75,8 +75,12 @@ class Operation:
 
     def _withdraw_labels(self, reason, retained=None, model=None):
         labels = self._label_owned_results if retained is None else retained
+        try:
+            message = str(reason)
+        except BaseException:
+            message = "exact_label operation failed"
         for result, _proof, _started in labels:
-            result._withdraw_exact_label(str(reason))
+            result._withdraw_exact_label(message)
         if model is not None or self._label_prepared:
             # The exact captured model owns this cache slot. Avoid user setters.
             object.__getattribute__(self.model if model is None else model, "__dict__")["_last_solve_result"] = None
@@ -123,8 +127,10 @@ class Operation:
         except BaseException as exc:
             # Use the pinned population and original model even if the owner's
             # current namespace no longer contains its original fields.
-            self._withdraw_labels(exc, retained, model)
-            fields["_failure"] = str(exc)
+            try:
+                representation._withdraw_label_owner(exc)
+            except BaseException:
+                pass
             raise
 
 
@@ -132,8 +138,8 @@ class Operation:
         if model is not None:
             # Namespace restoration is preparation; original-population cleanup
             # follows it even if the namespace or live stage fields changed.
-            object.__getattribute__(self, "__dict__")["_failure"] = str(reason)
             self._withdraw_labels(reason, retained, model)
+            object.__getattribute__(self, "__dict__")["_failure"] = "exact_label operation failed"
             return
         if self._failure is None:
             self._failure = str(reason)
@@ -192,6 +198,7 @@ def operation(model, time_limit=None):
         active.operation_reuse_count += 1
         active._scope_depth += 1
         representation = active.repr
+        scope_failed = False
         try:
             if time_limit is not None:
                 active.repr.begin_exact(time_limit)
@@ -200,14 +207,29 @@ def operation(model, time_limit=None):
             # verdict. Reuse shares the source and allowance, not a bypass.
             active.publish(_representation=representation, _model=model)
         except BaseException as exc:
-            representation._withdraw_label_owner(exc)
+            scope_failed = True
+            try:
+                representation._withdraw_label_owner(exc)
+            except BaseException:
+                # Native cleanup retains the original population; delivery of
+                # the operation's exception takes precedence over diagnostics.
+                pass
             raise
         finally:
-            active._scope_depth -= 1
+            try:
+                active._scope_depth -= 1
+            except BaseException as exc:
+                try:
+                    representation._withdraw_label_owner(exc)
+                except BaseException:
+                    pass
+                if not scope_failed:
+                    raise
         return
     owned = Operation(model, time_limit)
     representation = owned.repr
     token = None
+    operation_failed = False
     try:
         token = _ACTIVE.set(owned)
         yield owned
@@ -215,11 +237,27 @@ def operation(model, time_limit=None):
         # work. Validate again at the final successful operation boundary.
         owned.publish(final=True, _representation=representation, _model=model)
     except BaseException as exc:
-        representation._withdraw_label_owner(exc)
+        operation_failed = True
+        try:
+            representation._withdraw_label_owner(exc)
+        except BaseException:
+            pass
         raise
     finally:
         try:
             if token is not None:
                 _ACTIVE.reset(token)
+        except BaseException as exc:
+            try:
+                representation._withdraw_label_owner(exc)
+            except BaseException:
+                pass
+            if not operation_failed:
+                operation_failed = True
+                raise
         finally:
-            representation._release_label_owner()
+            try:
+                representation._release_label_owner()
+            except BaseException:
+                if not operation_failed:
+                    raise

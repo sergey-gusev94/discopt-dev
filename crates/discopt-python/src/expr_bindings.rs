@@ -145,15 +145,78 @@ struct LabelOwner {
     staged: Py<PyList>,
     owned: Py<PyTuple>,
     model: Py<PyAny>,
+    withdrawn: bool,
 }
 impl LabelOwner {
     fn clone_refs(&self, py: Python<'_>) -> Self {
         Self {
             operation: self.operation.clone_ref(py), fields: self.fields.clone_ref(py),
             staged: self.staged.clone_ref(py), owned: self.owned.clone_ref(py),
-            model: self.model.clone_ref(py),
+            model: self.model.clone_ref(py), withdrawn: self.withdrawn,
         }
     }
+}
+// Failure storage is reserved at owner creation. This path uses only raw
+// dictionaries and builtin values: no exception formatting, method dispatch,
+// clock, user equality/hash, or decref of discarded namespace contents.
+fn withdraw_label_owner(py: Python<'_>, owner: &LabelOwner) -> PyResult<()> {
+    if owner.withdrawn { return Ok(()); }
+    for entry in owner.owned.bind(py).iter() {
+        let entry = entry.downcast::<PyTuple>()?;
+        let result = entry.get_item(0)?;
+        let old = unsafe { Bound::<PyAny>::from_owned_ptr_or_err(py,
+            pyo3::ffi::PyObject_GenericGetDict(result.as_ptr(), std::ptr::null_mut()))? };
+        let fields = PyDict::new(py);
+        for key in ["x", "objective", "bound", "root_bound", "root_gap", "root_time",
+            "gap", "wall_time", "bound_source", "termination", "constraint_duals",
+            "bound_duals_lower", "bound_duals_upper", "kkt", "solve_report",
+            "pounce_qp_iterate", "infeasibility_certificate", "last_iterate",
+            "last_iterate_violation", "mip_nlp_trace", "validation_report"] {
+            fields.set_item(key, py.None())?;
+        }
+        for key in ["bound_valid", "gap_certified", "convex_fast_path", "nlp_bb"] {
+            fields.set_item(key, false)?;
+        }
+        fields.set_item("status", "error")?;
+        fields.set_item("algorithm_route", "source-bound:exact-label-withdrawn")?;
+        fields.set_item("error", "exact_label operation failed")?;
+        fields.set_item("node_count", 0)?;
+        fields.set_item("mip_count", 0)?;
+        fields.set_item("_model", owner.model.bind(py))?;
+        let stats = PyDict::new(py);
+        stats.set_item("source_refusal", "exact_label operation failed")?;
+        for key in ["global_bound_qualified", "source_point_checked"] { stats.set_item(key, false)?; }
+        for key in ["certificate_scope", "primal_scope"] { stats.set_item(key, py.None())?; }
+        fields.set_item("solver_stats", stats)?;
+        fields.set_item("_exact_label_discarded_namespace", old)?;
+        if unsafe { pyo3::ffi::PyObject_GenericSetDict(result.as_ptr(), fields.as_ptr(), std::ptr::null_mut()) } != 0 {
+            return Err(PyErr::fetch(py));
+        }
+    }
+    // Preserve all bounded exact model fields, retaining its original namespace
+    // so removing the old cache cannot invoke a finalizer during cleanup.
+    let model = owner.model.bind(py);
+    let old = unsafe { Bound::<PyAny>::from_owned_ptr_or_err(py,
+        pyo3::ffi::PyObject_GenericGetDict(model.as_ptr(), std::ptr::null_mut()))? };
+    let old = old.downcast::<PyDict>()?;
+    let fields = PyDict::new(py);
+    for (key, value) in old.iter().take(160) {
+        if key.is_exact_instance_of::<PyString>() { fields.set_item(key, value)?; }
+    }
+    fields.set_item("_last_solve_result", py.None())?;
+    fields.set_item("_exact_label_discarded_namespace", old)?;
+    if unsafe { pyo3::ffi::PyObject_GenericSetDict(model.as_ptr(), fields.as_ptr(), std::ptr::null_mut()) } != 0 {
+        return Err(PyErr::fetch(py));
+    }
+    // Owner fields were captured before hooks. Set only after checking keys;
+    // the native sticky refusal is authoritative if that namespace was damaged.
+    let fields = owner.fields.bind(py);
+    if fields.len() <= 64 && fields.iter().all(|(k,_)| k.is_exact_instance_of::<PyString>()) {
+        if fields.get_item("_failure")?.is_some_and(|v| v.is_none() || v.is_exact_instance_of::<PyString>()) {
+            fields.set_item("_failure", "exact_label operation failed")?;
+        }
+    }
+    Ok(())
 }
 // Prepared label-only publication. All Python calls, dict validation, point
 // copies and possible old-value destruction precede the final capture. The
@@ -953,7 +1016,8 @@ impl PyModelRepr {
     fn _pin_label_owner(&self, py: Python<'_>, operation: &Bound<'_, PyAny>,
         model: &Bound<'_, PyAny>) -> PyResult<()> {
         let _gc = CaptureGcGuard::new(py);
-        self.exact_guard()?.charge_capture(64, 1, std::mem::size_of::<LabelOwner>())
+        self.exact_guard()?.charge_capture(64 + 160 + 48, 1 + 164 + 48,
+            std::mem::size_of::<LabelOwner>() + (164 + 48) * 128)
             .map_err(exact_error)?;
         let fields = label_dictionary(self, operation, 64)?;
         let staged = fields.get_item("_label_results")?
@@ -968,7 +1032,7 @@ impl PyModelRepr {
         }
         self.label_owner.set(std::sync::Mutex::new(Some(LabelOwner {
             operation: operation.clone().unbind(), fields: fields.unbind(),
-            staged: staged.unbind(), owned: owned.unbind(), model: model.clone().unbind(),
+            staged: staged.unbind(), owned: owned.unbind(), model: model.clone().unbind(), withdrawn: false,
         }))).map_err(|_| exact_error(Refusal::Source))?;
         Ok(())
     }
@@ -1025,27 +1089,38 @@ impl PyModelRepr {
         ])?.into_any().unbind()))
     }
     /// Cleanup never depends on a healthy remaining allowance or mutable fields.
-    fn _withdraw_label_owner(&self, py: Python<'_>, reason: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn _withdraw_label_owner(&self, py: Python<'_>, _reason: &Bound<'_, PyAny>) -> PyResult<()> {
+        let _gc = CaptureGcGuard::new(py);
+        self.refuse_exact(Refusal::Source);
         if let Some(owner) = self.retained_label_owner(py)? {
-            owner.operation.bind(py).call_method1("latch_failure",
-                (reason, owner.owned.bind(py), owner.model.bind(py)))?;
+            withdraw_label_owner(py, &owner)?;
+            if let Some(lock) = self.label_owner.get() {
+                if let Some(owner) = lock.lock().map_err(|_| exact_error(Refusal::Source))?.as_mut() {
+                    owner.withdrawn = true;
+                }
+            }
         }
         Ok(())
     }
     /// Break representation/proof/operation retention cycles at outer scope exit.
     fn _release_label_owner(&self, py: Python<'_>) -> PyResult<()> {
+        let _gc = CaptureGcGuard::new(py);
         let check = self.exact_guard().and_then(|mut c|
             c.charge_capture(32, 0, 0).map_err(exact_error));
+        // Detach before callback-capable withdrawal. Even a cleanup exception
+        // must not leave the operation/proof/representation cycle installed.
+        let owner = match self.label_owner.get() {
+            Some(lock) => lock.lock().map_err(|_| exact_error(Refusal::Source))?.take(),
+            None => None,
+        };
         if check.is_err() {
-            if let Some(owner) = self.retained_label_owner(py)? {
-                owner.operation.bind(py).call_method1("latch_failure",
-                    ("exact_label owner expired during release", owner.owned.bind(py), owner.model.bind(py)))?;
+            if let Some(owner) = &owner {
+                // Detachment is unconditional even if a raw allocation fails.
+                // Preserve the release refusal as the primary exception.
+                let _ = withdraw_label_owner(py, owner);
             }
         }
-        if let Some(lock) = self.label_owner.get() {
-            let old = lock.lock().map_err(|_| exact_error(Refusal::Source))?.take();
-            drop(old);
-        }
+        drop(owner);
         check
     }
     /// Start or tighten an operation deadline. Repeated calls never renew work.
