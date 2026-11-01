@@ -161,6 +161,25 @@ impl LabelOwner {
 // clock, user equality/hash, or decref of discarded namespace contents.
 fn withdraw_label_owner(py: Python<'_>, owner: &LabelOwner) -> PyResult<()> {
     if owner.withdrawn { return Ok(()); }
+    // The native anchor may be the last reference to a detached operation
+    // namespace or stage list. Move those references onto the original Python
+    // operation before the last withdrawal; release must not finalize them.
+    let operation = owner.operation.bind(py);
+    let current = unsafe { Bound::<PyAny>::from_owned_ptr_or_err(py,
+        pyo3::ffi::PyObject_GenericGetDict(operation.as_ptr(), std::ptr::null_mut()))? };
+    let current = current.downcast::<PyDict>()?;
+    let operation_fields = PyDict::new(py);
+    for (key, value) in current.iter().take(64) {
+        if key.is_exact_instance_of::<PyString>() { operation_fields.set_item(key, value)?; }
+    }
+    operation_fields.set_item("_exact_label_discarded_namespace", owner.fields.bind(py))?;
+    operation_fields.set_item("_exact_label_discarded_current_namespace", current)?;
+    operation_fields.set_item("_exact_label_discarded_staged", owner.staged.bind(py))?;
+    operation_fields.set_item("_exact_label_discarded_owned", owner.owned.bind(py))?;
+    operation_fields.set_item("_failure", "exact_label operation failed")?;
+    if unsafe { pyo3::ffi::PyObject_GenericSetDict(operation.as_ptr(), operation_fields.as_ptr(), std::ptr::null_mut()) } != 0 {
+        return Err(PyErr::fetch(py));
+    }
     for entry in owner.owned.bind(py).iter() {
         let entry = entry.downcast::<PyTuple>()?;
         let result = entry.get_item(0)?;
@@ -1016,8 +1035,13 @@ impl PyModelRepr {
     fn _pin_label_owner(&self, py: Python<'_>, operation: &Bound<'_, PyAny>,
         model: &Bound<'_, PyAny>) -> PyResult<()> {
         let _gc = CaptureGcGuard::new(py);
-        self.exact_guard()?.charge_capture(64 + 160 + 48, 1 + 164 + 48,
-            std::mem::size_of::<LabelOwner>() + (164 + 48) * 128)
+        // Preserve the existing single association edge. Logical cleanup
+        // slots use the entry API, including its separate modeled payload.
+        self.exact_guard()?.charge_capture(0, 1, 0).map_err(exact_error)?;
+        // One bounded model namespace (164 slots) and operation namespace
+        // (64 copied keys plus five retained/failure fields, rounded to72).
+        self.exact_guard()?.reserve_label_publication(64 + 160 + 64, 164 + 72,
+            std::mem::size_of::<LabelOwner>() + (164 + 72) * 128)
             .map_err(exact_error)?;
         let fields = label_dictionary(self, operation, 64)?;
         let staged = fields.get_item("_label_results")?
@@ -1041,7 +1065,9 @@ impl PyModelRepr {
         result: &Bound<'_, PyAny>, proof: &Bound<'_, PyAny>, started: &Bound<'_, PyAny>
     ) -> PyResult<()> {
         let _gc = CaptureGcGuard::new(py);
-        self.exact_guard()?.reserve_label_publication(256, 1, 1024).map_err(exact_error)?;
+        // Each staged result can fail before publication capture. Reserve its
+        // fixed strong-withdrawal namespace/statistics here, not only later.
+        self.exact_guard()?.reserve_label_publication(256 + 48, 1 + 48, 1024 + 48 * 128).map_err(exact_error)?;
         let owner = self.retained_label_owner(py)?
             .ok_or_else(|| exact_error(Refusal::Source))?;
         let fields = label_dictionary(self, operation, 64)?;
@@ -1371,11 +1397,11 @@ impl PyModelRepr {
                     .and_then(|x| x.checked_add(checks.checked_mul(per_check)?))
                     .ok_or(Refusal::Budget)?;
                 let entries = d
-                    .checked_mul(rep.source_nodes.len() + capacity[20] + n + r + 465)
+                    .checked_mul(rep.source_nodes.len() + capacity[20] + n + r + 465 + 48)
                     .and_then(|x| x.checked_add(checks.checked_mul(3 * n + 1)?))
                     .ok_or(Refusal::Budget)?;
                 let ops = d
-                    .checked_mul(capacity[19] + 128 + 128 + 160 * 160 + 64 * 64 + 512 + 8 * n + 32 + 64 + 3 * (64 + 30) + 3 * (160 + 30) + 256 + 94 + 32)
+                    .checked_mul(capacity[19] + 128 + 128 + 160 * 160 + 64 * 64 + 512 + 8 * n + 32 + 64 + 3 * (64 + 30) + 3 * (160 + 30) + 256 + 48 + 94 + 32)
                     .and_then(|x| x.checked_add(checks.checked_mul(8 * n + 32)?))
                     .and_then(|x| x.checked_add(160 + 64 + 8 * n + r))
                     .ok_or(Refusal::Budget)?;
@@ -1389,7 +1415,7 @@ impl PyModelRepr {
                             + 256
                             + 64
                             + (164 + 64) * 128
-                            + 128 + 6 * 384 + 1024 + 384,
+                            + 128 + 6 * 384 + 1024 + 48 * 128 + 384,
                     )
                     .and_then(|x| x.checked_add(python))
                     .ok_or(Refusal::Budget)?;
