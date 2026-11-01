@@ -106,3 +106,63 @@ def test_publication_validator_frame_bounds():
                    Operation.remaining_time):
         assert method.__code__.co_stacksize<=64
         assert method.__code__.co_nlocals<=32
+
+
+@pytest.mark.parametrize('field,value', [('bound',1.),('root_bound',1.),('gap_certified',False)])
+def test_late_clock_tuple_change_cannot_publish_closure(monkeypatch,field,value):
+    import discopt._source_capture as capture
+    m,_=tiny_model();clock=capture.time.perf_counter;changed=[]
+    def hook():
+        op=capture._active_operation()
+        if op and op._label_results and not changed:
+            setattr(op._label_results[0][0],field,value);changed.append(True)
+        return clock()
+    monkeypatch.setattr(capture.time,'perf_counter',hook)
+    r=m.solve(time_limit=20,threads=1)
+    assert changed and (r.status!='optimal' or r._exact_label_tuple_complete())
+    assert not r.gap_certified
+
+
+def stage_two_results(op):
+    import time
+    op.prepare_exact_label();proof=op.repr.exact_label_root(op._scope_depth)
+    value,point=proof.export(op.repr);results=[]
+    for _ in range(2):
+        start=time.perf_counter()
+        r=core.SolveResult._from_exact_label_root(op,proof,value,point,start)
+        op.stage_exact_label(r,proof,start);results.append(r)
+    return results
+
+
+def test_multiple_result_success_commits_only_final_candidate():
+    from discopt._source_capture import operation
+    m,_=tiny_model()
+    with operation(m,20) as op:
+        results=stage_two_results(op)
+        assert m._last_solve_result is None
+    assert m._last_solve_result is results[-1]
+    assert all(r._exact_label_tuple_complete() for r in results)
+
+
+def test_later_native_validator_cannot_change_earlier_candidate(monkeypatch):
+    import discopt._source_capture as capture
+    m,_=tiny_model();phase=[];changed=[]
+    with pytest.raises(RuntimeError,match='Source'):
+        with capture.operation(m,20) as op:
+            results=stage_two_results(op)
+            lookup=capture._active_operation
+            validate=core.SolveResult._validate_exact_label
+            def mark_native():
+                active=lookup()
+                if active is op and active._label_results:phase.append(True)
+                return active
+            def later(self,owner,proof):
+                result=validate(self,owner,proof)
+                if phase and self is results[-1] and not changed:
+                    results[0].bound=1.;changed.append(True)
+                return result
+            monkeypatch.setattr(capture,'_active_operation',mark_native)
+            monkeypatch.setattr(core.SolveResult,'_validate_exact_label',later)
+    assert changed
+    assert all(r.x is r.objective is r.bound is None for r in results)
+    assert m._last_solve_result is None
