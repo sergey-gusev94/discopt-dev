@@ -106,8 +106,8 @@ class Operation:
                 result.wall_time = time.perf_counter() - started
             self._label_publication_final = final
             self.publication_capture_count += 1
-            for result, proof, _started in self._label_results:
-                result._validate_exact_label(self, proof)
+            # The final complete validation runs inside native preparation,
+            # after this clock anchor and every hookable import/owner lookup.
             if not self.repr.source_matches(self.model):
                 raise SourceRefusal("source changed during the operation")
             # Native source_matches performs final timing and cache reference

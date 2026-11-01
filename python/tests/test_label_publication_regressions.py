@@ -166,3 +166,25 @@ def test_later_native_validator_cannot_change_earlier_candidate(monkeypatch):
     assert changed
     assert all(r.x is r.objective is r.bound is None for r in results)
     assert m._last_solve_result is None
+
+
+def test_post_clock_validation_time_is_included(monkeypatch):
+ import time
+ import discopt._source_capture as capture
+ clock=capture.time.perf_counter;validate=core.SolveResult._validate_exact_label
+ seen=[];delays=[]
+ def anchor():
+  op=capture._active_operation()
+  if op and op._label_results:seen.append(True)
+  return clock()
+ def delayed(self,op,proof):
+  result=validate(self,op,proof)
+  if seen and not delays:
+   time.sleep(.05);delays.append(True)
+  return result
+ monkeypatch.setattr(capture.time,"perf_counter",anchor)
+ monkeypatch.setattr(core.SolveResult,"_validate_exact_label",delayed)
+ m,_=tiny_model();r=m.solve(time_limit=20,threads=1)
+ assert r.status=="optimal",r.error
+ assert len(delays)==1
+ assert r.wall_time>=.05, r.wall_time
