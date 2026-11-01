@@ -34,7 +34,12 @@ def test_ordinary_real_type_exact_objective_and_approximate_bypass(monkeypatch):
 
 
 @pytest.mark.parametrize('field,value', [('bound',None),('bound_valid',False),('root_bound',None),
-    ('root_gap',None),('gap_certified',False),('termination',None),('node_count',1),('root_time',None)])
+    ('root_gap',None),('gap_certified',False),('termination',None),('node_count',1),('root_time',None),
+    ('mip_count',1),('gap',None),('bound_source',None),('status','feasible'),
+    ('wall_time',None),('constraint_duals',{}),('bound_duals_lower',{}),
+    ('bound_duals_upper',{}),('kkt',{}),('solve_report',{}),('pounce_qp_iterate',{}),
+    ('infeasibility_certificate',{}),('convex_fast_path',True),('nlp_bb',True),
+    ('error','normalized loss'),('algorithm_route','withdrawn')])
 def test_whole_tuple_normalization_withdrawal(monkeypatch, field, value):
     original = SolveResult.__post_init__
     def normalized(self, proof=None):
