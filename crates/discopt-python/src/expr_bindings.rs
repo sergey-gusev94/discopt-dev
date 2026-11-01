@@ -1002,8 +1002,10 @@ impl PyModelRepr {
         }
         self.exact_guard()?.charge_capture(32 + count, 0, 512 + 64 * count).map_err(exact_error)?;
         let entry = PyTuple::new(py, [result, proof, started])?;
-        let owned = PyTuple::new(py, owner.owned.bind(py).iter()
-            .chain(std::iter::once(entry.clone().into_any())))?;
+        let mut items = Vec::with_capacity(count + 1);
+        items.extend(owner.owned.bind(py).iter());
+        items.push(entry.clone().into_any());
+        let owned = PyTuple::new(py, items)?;
         // Retain before writing either mutable inspection field.
         self.label_owner.get().unwrap().lock().map_err(|_| exact_error(Refusal::Source))?
             .as_mut().ok_or_else(|| exact_error(Refusal::Source))?.owned = owned.clone().unbind();
