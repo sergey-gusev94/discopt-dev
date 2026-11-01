@@ -1604,23 +1604,43 @@ impl PyModelRepr {
             }
             owner.admit(py,false)?
         };
-        // Python callbacks run with no owner/Context mutex held.
-        let callback=operation.call_method1("_prepare_label_publication",(final_flag,));
+        // Preparation and destruction of its return value precede the final
+        // native check. Python preparation cannot certify its own later state.
+        let callback=operation.call_method1("_prepare_label_publication",(final_flag,))
+            .map(|value| drop(value));
         let _gc=CaptureGcGuard::new(py);
+        let checked=callback.and_then(|_| {
+            let expected=self._label_expected(py)?;
+            let expected_tuple=match expected.as_ref(){
+                Some(value)=>Some(value.bind(py).downcast::<PyTuple>()?),
+                None=>None,
+            };
+            if self.source_matches(py,model,expected_tuple)? {Ok(())}
+            else {Err(exact_error(Refusal::Source))}
+        });
         let mut owner=self.label_owner.get().unwrap().lock().map_err(|_|exact_error(Refusal::Source))?
             .take().ok_or_else(||exact_error(Refusal::Source))?;
         let terminal=owner.consume(id).and_then(|_|{
-            if let Err(error)=&callback{
+            if let Err(error)=&checked{
                 self.refuse_exact(Refusal::Source);
                 retain_label_failure(py,&mut owner,error.value_bound(py))?;
                 withdraw_label_owner(py,&mut owner)?;
             }Ok(())
         });
         *self.label_owner.get().unwrap().lock().map_err(|_|exact_error(Refusal::Source))?=Some(owner);
-        callback?;terminal
+        checked?;terminal
     }
     fn _label_accounting(&self,py:Python<'_>)->PyResult<PyObject>{
-        let owner=self.retained_label_owner(py)?;
+        // clone_refs intentionally omits the cell vector. Snapshot its live
+        // length while locked, then release the lock before Python allocation.
+        let (owner,outstanding_cells)=match self.label_owner.get(){
+            None=>(None,0),
+            Some(lock)=>{
+                let live=lock.lock().map_err(|_|exact_error(Refusal::Source))?;
+                (live.as_ref().map(|o|o.clone_refs(py)),
+                 live.as_ref().map_or(0,|o|o.cells.len()))
+            },
+        };
         let cost=owner.as_ref().map(|o|o.attempts).or_else(||self.label_final_cost.get().copied())
             .ok_or_else(||exact_error(Refusal::Source))?;
         let d=PyDict::new(py);
@@ -1633,7 +1653,7 @@ impl PyModelRepr {
         d.set_item("pre_entry_total_payload_lower_bound",overhead.unwrap_or(u64::MAX))?;
         d.set_item("runtime_cost_qualified",false)?;
         if let Some(o)=owner.as_ref(){
-            d.set_item("scope_depth",o.depth)?;d.set_item("outstanding_cells",o.cells.len())?;
+            d.set_item("scope_depth",o.depth)?;d.set_item("outstanding_cells",outstanding_cells)?;
             d.set_item("retirement_capacity",o.retired.bind(py).len())?;
         }
         Ok(d.into_any().unbind())

@@ -111,13 +111,8 @@ class Operation:
             finally:
                 if was_enabled:
                     gc.enable()
-            # The final complete validation runs inside native preparation,
-            # after this clock anchor and every hookable import/owner lookup.
-            if not representation.source_matches(model, expected):
-                raise SourceRefusal("source changed during the operation")
-            # Native source_matches performs final timing and cache reference
-            # writes under the GIL after its last charged source/deadline check.
-            # There are no Python conversions or cache writes after it returns.
+            # The native publication boundary performs the final source and
+            # tuple check after this preparation and its return value are gone.
         except BaseException as exc:
             # Use the pinned population and original model even if the owner's
             # current namespace no longer contains its original fields.
@@ -158,8 +153,7 @@ class Operation:
         try:
             self.remaining_time()
             self.publication_capture_count += 1
-            if not self.repr.source_matches(self.model):
-                raise SourceRefusal("source changed during the operation")
+            # The native boundary validates after all Python preparation.
             self.remaining_time()
         except (SourceRefusal, RuntimeError) as exc:
             self.latch_failure(exc)
