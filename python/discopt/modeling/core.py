@@ -6632,6 +6632,10 @@ class Model:
     >>> result.value(x)
     """
 
+    # Native ownership survives dictionary replacement. The native boundary
+    # captures this builtin member descriptor and installs a read-only facade.
+    __slots__ = ("_native_label_owner", "__dict__", "__weakref__")
+
     def __init__(self, name: str = "model"):
         self.name = name
         self._variables: list[Variable] = []

@@ -11,6 +11,8 @@ from __future__ import annotations
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
+from discopt._rust import PyModelRepr as _NativeOperation
+from discopt.modeling.core import Model as _Model
 
 from discopt._certified_views import SourceRefusal
 
@@ -18,7 +20,10 @@ _ACTIVE = ContextVar("discopt_exact_source_operation", default=None)
 
 
 class Operation:
-    def __init__(self, model, time_limit=None):
+    __slots__ = ("_native_label_owner", "__dict__", "__weakref__")
+
+    def __init__(self, model, time_limit=None, _scope=None):
+        _NativeOperation._label_constructor_guard(model, _scope)
         started = time.perf_counter()
         from discopt._rust import model_to_repr
 
@@ -74,18 +79,7 @@ class Operation:
         self.remaining_time()
 
     def _withdraw_labels(self, reason, retained=None, model=None):
-        labels = self._label_owned_results if retained is None else retained
-        try:
-            message = str(reason)
-        except BaseException:
-            message = "exact_label operation failed"
-        for result, _proof, _started in labels:
-            result._withdraw_exact_label(message)
-        if model is not None or self._label_prepared:
-            # The exact captured model owns this cache slot. Avoid user setters.
-            object.__getattribute__(self.model if model is None else model, "__dict__")["_last_solve_result"] = None
-        for result, _proof, started in labels:
-            result.wall_time = time.perf_counter() - started
+        self.repr._withdraw_label_owner(reason)
 
     def _publish_labels(self, *, final, expected, representation, model):
         """Narrow label boundary; unrelated routes keep their existing policy."""
@@ -135,15 +129,7 @@ class Operation:
 
 
     def latch_failure(self, reason, retained=None, model=None):
-        if model is not None:
-            # Namespace restoration is preparation; original-population cleanup
-            # follows it even if the namespace or live stage fields changed.
-            self._withdraw_labels(reason, retained, model)
-            object.__getattribute__(self, "__dict__")["_failure"] = "exact_label operation failed"
-            return
-        if self._failure is None:
-            self._failure = str(reason)
-        self._withdraw_labels(self._failure, retained)
+        self.repr._withdraw_label_owner(reason)
 
     def remaining_time(self):
         """Read the same native deadline, including direct native shortening."""
@@ -153,8 +139,15 @@ class Operation:
         return float("inf") if remaining is None else remaining
 
     def publish(self, *, final=False, _representation=None, _model=None):
-        representation = self.repr if _representation is None else _representation
+        representation = _NativeOperation._label_operation_rep(self) if _representation is None else _representation
+        # Native boundary validates the original model association; the model
+        # argument is inspection data and cannot create a replacement Context.
         model = self.model if _model is None else _model
+        return representation._publish_label_boundary(self, final, model)
+
+    def _prepare_label_publication(self, final):
+        representation = self.repr
+        model = self.model
         expected = representation._label_expected()
         if expected is not None:
             self._publish_labels(final=final, expected=expected,
@@ -183,8 +176,15 @@ def current_operation(model):
     return active if active is not None and active.model is model else None
 
 
-@contextmanager
+_NativeOperation._install_label_slots(_Model, Operation, _ACTIVE, globals())
+
+
 def operation(model, time_limit=None):
+    return _NativeOperation._label_scope(model, time_limit)
+
+
+@contextmanager
+def _operation_body(model, time_limit=None, _scope=None):
     active = _ACTIVE.get()
     if active is not None:
         if active.model is not model:
@@ -226,12 +226,13 @@ def operation(model, time_limit=None):
                 if not scope_failed:
                     raise
         return
-    owned = Operation(model, time_limit)
+    owned = Operation(model, time_limit, _scope)
     representation = owned.repr
+    representation._admit_label_scope(_scope)
     token = None
     operation_failed = False
     try:
-        token = _ACTIVE.set(owned)
+        token = _NativeOperation._set_label_active(_scope, owned)
         yield owned
         # A prior explicit point check/publication is not authority for later
         # work. Validate again at the final successful operation boundary.
