@@ -971,7 +971,7 @@ impl PyModelRepr {
                     a.checked_add(v.name.len()).ok_or(Refusal::Budget)
                 })?;
                 let d = publication_scopes;
-                // One export, three constructor checks and one check per exit;
+                // One export, three constructor checks and two checks per exit;
                 // each check copies n native doubles and original Python names.
                 // CPython/NumPy bounds: 256 per scalar array, 128 per scalar or
                 // dict slot, 128+4L per Unicode string, 64+16n per list.
@@ -3694,7 +3694,7 @@ impl<'py> CaptureTypes<'py> {
             "VarType",
             "ObjectiveSense",
         ];
-        let classes: HashMap<&str, Bound<'_, PyAny>> = names
+        let classes: std::collections::HashMap<&str, Bound<'_, PyAny>> = names
             .iter()
             .map(|&n| Ok((n, core.getattr(n)?)))
             .collect::<PyResult<_>>()?;
@@ -3837,11 +3837,11 @@ fn capture_scalar_source<'py>(
         if !vt.get_type().is(&classes["VarType"]) {
             return Err(exact_error(Refusal::Source));
         }
-        let (var_type, type_name) = if vt.is(&continuous_member) {
+        let (var_type, type_name) = if vt.is(continuous_member) {
             (VarType::Continuous, "continuous")
-        } else if vt.is(&binary_member) {
+        } else if vt.is(binary_member) {
             (VarType::Binary, "binary")
-        } else if vt.is(&integer_member) {
+        } else if vt.is(integer_member) {
             (VarType::Integer, "integer")
         } else {
             return Err(exact_error(Refusal::Source));
@@ -3897,9 +3897,9 @@ fn capture_scalar_source<'py>(
     if !sense.get_type().is(&classes["ObjectiveSense"]) {
         return Err(exact_error(Refusal::Source));
     }
-    let (objective_sense, sense_name) = if sense.is(&minimize_member) {
+    let (objective_sense, sense_name) = if sense.is(minimize_member) {
         (ObjectiveSense::Minimize, "minimize")
-    } else if sense.is(&maximize_member) {
+    } else if sense.is(maximize_member) {
         (ObjectiveSense::Maximize, "maximize")
     } else {
         return Err(exact_error(Refusal::Source));
