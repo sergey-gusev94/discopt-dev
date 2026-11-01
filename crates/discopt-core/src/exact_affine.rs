@@ -13,6 +13,9 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+mod label;
+pub use label::LabelInventory;
+
 const LIMIT: i128 = (1i128 << 126) - 1;
 
 /// An unavailable exact proof. None of these outcomes is a numerical fact.

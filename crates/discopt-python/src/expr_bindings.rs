@@ -570,6 +570,43 @@ impl PyModelRepr {
         let roots: Vec<_> = map.iter().map(|r| r.0).collect();
         self.export_value(py, (view, roots))
     }
+    /// Private diagnostic: admitted source and fixed plan only, never a proof.
+    /// Numeric label tables and public result authority are deliberately absent.
+    fn _label_inventory(&self, py: Python<'_>) -> PyResult<PyObject> {
+        if self.is_canonical || self.source_stamp.is_none() {
+            self.refuse_exact(Refusal::Source);
+            return Err(exact_error(Refusal::Source));
+        }
+        let inventory = self.exact_guard()?.label_inventory().map_err(exact_error)?;
+        let Some(inventory) = inventory else {
+            return self.export_value(py, Option::<usize>::None);
+        };
+        let slots = inventory.groups.len() * 3
+            + inventory.order.len()
+            + inventory.states.len()
+            + inventory.separators.iter().map(Vec::len).sum::<usize>();
+        // Explicit diagnostic export envelope. This is not the unimplemented
+        // proof/result/NumPy/publication allocation inventory.
+        self.exact_guard()?
+            .charge_capture(
+                slots + 1,
+                0,
+                slots * 64 + (inventory.groups.len() + inventory.separators.len() + 16) * 128,
+            )
+            .map_err(exact_error)?;
+        let out = PyDict::new(py);
+        out.set_item("groups", inventory.groups)?;
+        out.set_item("edges", inventory.edges)?;
+        out.set_item("order", inventory.order)?;
+        out.set_item("separators", inventory.separators)?;
+        out.set_item("states", inventory.states)?;
+        out.set_item("layout_rational_term_node_form", inventory.layout)?;
+        out.set_item("numeric_table_allocated", false)?;
+        out.set_item("proof_authority", false)?;
+        self.exact_guard()?.poll().map_err(exact_error)?;
+        Ok(out.into())
+    }
+
     /// Remaining earliest native allowance for a cooperative backend handoff.
     fn remaining_time(&self) -> PyResult<Option<f64>> {
         self.exact_guard()?.remaining_time().map_err(exact_error)
