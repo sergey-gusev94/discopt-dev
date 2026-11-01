@@ -90,6 +90,10 @@ class Operation:
         gc.disable()
         try:
             self.remaining_time()
+            # Withdrawal precedes timing updates: a missing normalized wall
+            # field must not be restored into an otherwise certified tuple.
+            for result, proof, _started in self._label_results:
+                result._validate_exact_label(self, proof)
             # Prepare every tracked allocating conversion/telemetry field before
             # the final native source recapture. Native validate rechecks the
             # final original-order point and authoritative scalar on each scope.

@@ -971,13 +971,13 @@ impl PyModelRepr {
                     a.checked_add(v.name.len()).ok_or(Refusal::Budget)
                 })?;
                 let d = publication_scopes;
-                // One export, three constructor checks and two checks per exit;
+                // One export, three constructor checks and three checks per exit;
                 // each check copies n native doubles and original Python names.
                 // CPython/NumPy bounds: 256 per scalar array, 128 per scalar or
                 // dict slot, 128+4L per Unicode string, 64+16n per list.
                 // 160 result fields and 64 stat slots bound fixed containers.
                 let checks = d
-                    .checked_mul(2)
+                    .checked_mul(3)
                     .and_then(|x| x.checked_add(3))
                     .ok_or(Refusal::Budget)?;
                 let per_check = n
