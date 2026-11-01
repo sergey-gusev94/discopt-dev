@@ -277,7 +277,8 @@ impl Context {
         // this plan. No arbitrary local headroom stands in for event costs.
         let fits = ops <= 1_000_000 - self.work.ops
             && entries <= 262_144 - self.work.entries
-            && bytes.checked_add(entries * 128)
+            && bytes
+                .checked_add(entries * 128)
                 .is_some_and(|n| n <= 32 * 1024 * 1024 - self.work.payload);
         Ok(NumericPlan {
             counts,

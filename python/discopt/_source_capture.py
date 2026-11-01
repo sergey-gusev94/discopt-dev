@@ -39,6 +39,7 @@ class Operation:
         self._scope_depth = 1
         self._label_prepared = False
         self._label_results = []
+        self._label_publication_final = False
 
     @property
     def canonical(self):
@@ -101,20 +102,15 @@ class Operation:
                 stats["exact_source_stage"] = "before-current-source-publication"
                 stats["publication_capture_count"] = self.publication_capture_count + 1
                 result._validate_exact_label(self, proof)
+            for result, _proof, started in self._label_results:
+                result.wall_time = time.perf_counter() - started
+            self._label_publication_final = final
             self.publication_capture_count += 1
             if not self.repr.source_matches(self.model):
                 raise SourceRefusal("source changed during the operation")
-            # With GC disabled and the GIL retained, only builtin clock floats
-            # and existing-key/reference writes follow recapture. No point,
-            # stats dict, result or cache copy is created at this boundary.
-            for result, _proof, started in self._label_results:
-                result.wall_time = time.perf_counter() - started
-            self.remaining_time()
-            if final:
-                cache = object.__getattribute__(self.model, "__dict__")
-                result = self._label_results[-1][0]
-                cache["_last_solve_result"] = result if result.x is not None else None
-                self.remaining_time()
+            # Native source_matches performs final timing and cache reference
+            # writes under the GIL after its last charged source/deadline check.
+            # There are no Python conversions or cache writes after it returns.
         except BaseException as exc:
             self.latch_failure(exc)
             raise

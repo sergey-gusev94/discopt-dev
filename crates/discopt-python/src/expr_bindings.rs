@@ -136,6 +136,173 @@ impl PyLabelRootProof {
     }
 }
 
+// Prepared label-only publication. All Python calls, dict validation, point
+// copies and possible old-value destruction precede the final capture. The
+// successful commit replaces only exact float/None references in existing keys.
+struct LabelPublication<'py> {
+    results: Vec<Bound<'py, PyDict>>,
+    elapsed: Vec<f64>,
+    cache: Option<Bound<'py, PyDict>>,
+    last: Option<Bound<'py, PyAny>>,
+    entered: std::time::Instant,
+}
+fn raw_dictionary<'py>(value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
+    let raw = unsafe {
+        Bound::<PyAny>::from_owned_ptr_or_err(
+            value.py(),
+            pyo3::ffi::PyObject_GenericGetDict(value.as_ptr(), std::ptr::null_mut()),
+        )?
+    };
+    let dict = raw.downcast_into::<PyDict>()?;
+    if dict
+        .iter()
+        .any(|(k, _)| !k.is_exact_instance_of::<PyString>())
+    {
+        return Err(exact_error(Refusal::Source));
+    }
+    Ok(dict)
+}
+impl<'py> LabelPublication<'py> {
+    fn prepare(py: Python<'py>, rep: &PyModelRepr, model: &Bound<'py, PyAny>) -> PyResult<Self> {
+        let mut out = Self {
+            results: Vec::new(),
+            elapsed: Vec::new(),
+            cache: None,
+            last: None,
+            entered: std::time::Instant::now(),
+        };
+        let module = py.import("discopt._source_capture")?;
+        let op = module.getattr("_active_operation")?.call0()?;
+        if op.is_none() {
+            return Ok(out);
+        }
+        let fields = raw_dictionary(&op)?;
+        let staged = fields
+            .get_item("_label_results")?
+            .ok_or_else(|| exact_error(Refusal::Source))?;
+        let staged = staged.downcast::<PyList>()?;
+        if staged.is_empty() {
+            return Ok(out);
+        }
+        rep.exact_guard()?
+            .reserve_label_publication(
+                staged.len() * 4,
+                staged.len() * 2,
+                staged.len() * (std::mem::size_of::<Bound<'_, PyDict>>() + 40),
+            )
+            .map_err(exact_error)?;
+        out.results = Vec::with_capacity(staged.len());
+        out.elapsed = Vec::with_capacity(staged.len());
+        for entry in staged.iter() {
+            let entry = entry.downcast::<PyTuple>()?;
+            let result = entry.get_item(0)?;
+            let proof = entry.get_item(1)?;
+            let proof = proof.extract::<PyRef<'_, PyLabelRootProof>>()?;
+            if !std::sync::Arc::ptr_eq(
+                proof.representation.bind(py).borrow().exact_owner()?,
+                rep.exact_owner()?,
+            ) {
+                return Err(exact_error(Refusal::Source));
+            }
+            let dict = raw_dictionary(&result)?;
+            let x = dict
+                .get_item("x")?
+                .ok_or_else(|| exact_error(Refusal::Source))?;
+            let x = x.downcast::<PyDict>()?;
+            if x.len() != rep.inner.n_vars
+                || x.iter().any(|(k, _)| !k.is_exact_instance_of::<PyString>())
+            {
+                return Err(exact_error(Refusal::Source));
+            }
+            let n = rep.inner.n_vars;
+            rep.exact_guard()?
+                .reserve_label_publication(2 * n + 1, n, n * 8)
+                .map_err(exact_error)?;
+            let mut point = Vec::with_capacity(n);
+            for var in &rep.inner.variables {
+                let scalar = x
+                    .get_item(&var.name)?
+                    .ok_or_else(|| exact_error(Refusal::Source))?;
+                if !scalar.is_exact_instance_of::<numpy::PyUntypedArray>() {
+                    return Err(exact_error(Refusal::Source));
+                }
+                let scalar = scalar.downcast::<numpy::PyArray0<f64>>()?;
+                point.push(
+                    *scalar
+                        .try_readonly()?
+                        .as_array()
+                        .first()
+                        .ok_or_else(|| exact_error(Refusal::Source))?,
+                );
+            }
+            let value = dict
+                .get_item("objective")?
+                .ok_or_else(|| exact_error(Refusal::Source))?;
+            if !value.is_exact_instance_of::<pyo3::types::PyFloat>() {
+                return Err(exact_error(Refusal::Source));
+            }
+            proof
+                .proof
+                .validate(&mut *rep.exact_guard()?, &point, value.extract()?)
+                .map_err(exact_error)?;
+            let wall = dict
+                .get_item("wall_time")?
+                .ok_or_else(|| exact_error(Refusal::Source))?;
+            if !wall.is_exact_instance_of::<pyo3::types::PyFloat>() {
+                return Err(exact_error(Refusal::Source));
+            }
+            out.elapsed.push(wall.extract()?);
+            out.results.push(dict);
+            out.last = Some(result);
+        }
+        if fields
+            .get_item("_label_publication_final")?
+            .is_some_and(|v| v.is_truthy().unwrap_or(false))
+        {
+            let cache = raw_dictionary(model)?;
+            if !cache
+                .get_item("_last_solve_result")?
+                .is_some_and(|v| v.is_none())
+            {
+                return Err(exact_error(Refusal::Source));
+            }
+            out.cache = Some(cache);
+        }
+        out.entered = std::time::Instant::now();
+        Ok(out)
+    }
+    fn finish(self, rep: &PyModelRepr, matches: bool) -> PyResult<bool> {
+        // Allocate clock floats before the final check; old slots are strict
+        // builtin floats, and the cache slot is exactly None, so decrefs cannot
+        // invoke a destructor. Rust retains every dict and result through commit.
+        let py = self.results.first().map(|d| d.py());
+        let mut times = Vec::with_capacity(self.results.len());
+        if let Some(py) = py {
+            for elapsed in &self.elapsed {
+                times.push(pyo3::types::PyFloat::new(
+                    py,
+                    elapsed + self.entered.elapsed().as_secs_f64(),
+                ));
+            }
+        }
+        rep.exact_guard()?.poll().map_err(exact_error)?;
+        if !matches {
+            rep.refuse_exact(Refusal::Source);
+            return Ok(false);
+        }
+        for (dict, time) in self.results.iter().zip(times) {
+            dict.set_item("wall_time", time)?;
+        }
+        if let (Some(cache), Some(last)) = (self.cache, self.last) {
+            cache.set_item("_last_solve_result", last)?;
+        }
+        // Any expiry during reference writes fails closed; Python withdrawal
+        // clears these same objects and the cache before an exception escapes.
+        rep.exact_guard()?.poll().map_err(exact_error)?;
+        Ok(true)
+    }
+}
+
 impl PyModelRepr {
     /// Create a PyModelRepr from a `.nl` parse, carrying the recovered
     /// complementarity relations and `x`-segment starting point (crate-internal).
@@ -652,7 +819,11 @@ impl PyModelRepr {
     }
     /// Complete original-source root proof, never a caller-supplied certificate.
     #[pyo3(signature = (publication_scopes=1))]
-    fn exact_label_root(slf: Py<Self>, py: Python<'_>, publication_scopes: usize) -> PyResult<Option<Py<PyLabelRootProof>>> {
+    fn exact_label_root(
+        slf: Py<Self>,
+        py: Python<'_>,
+        publication_scopes: usize,
+    ) -> PyResult<Option<Py<PyLabelRootProof>>> {
         let proof = {
             let rep = slf.borrow(py);
             if rep.is_canonical || rep.source_stamp.is_none() {
@@ -667,10 +838,14 @@ impl PyModelRepr {
                 .source_capture_capacities
                 .ok_or_else(|| exact_error(Refusal::Source))?;
             let reservation = (|| -> Result<(usize, usize, usize), Refusal> {
-                if publication_scopes == 0 { return Err(Refusal::Source); }
+                if publication_scopes == 0 {
+                    return Err(Refusal::Source);
+                }
                 let n = rep.inner.n_vars;
                 let r = rep.inner.constraints.len();
-                let names = rep.inner.variables.iter().try_fold(0usize, |a, v| a.checked_add(v.name.len()).ok_or(Refusal::Budget))?;
+                let names = rep.inner.variables.iter().try_fold(0usize, |a, v| {
+                    a.checked_add(v.name.len()).ok_or(Refusal::Budget)
+                })?;
                 let d = publication_scopes;
                 // One export, three constructor checks and one check per exit;
                 // each check copies n native doubles and original Python names.
@@ -678,28 +853,40 @@ impl PyModelRepr {
                 // dict slot, 128+4L per Unicode string, 64+16n per list.
                 // 160 result fields and 64 stat slots bound fixed containers.
                 let checks = d.checked_add(3).ok_or(Refusal::Budget)?;
-                let per_check = n.checked_mul(512).and_then(|x| x.checked_add(4*names + 256)).ok_or(Refusal::Budget)?;
-                let python = (160usize + 64).checked_mul(128)
-                    .and_then(|x| x.checked_add(n* (256 + 128*8) + r*128))
+                let per_check = n
+                    .checked_mul(512)
+                    .and_then(|x| x.checked_add(4 * names + 256))
+                    .ok_or(Refusal::Budget)?;
+                let python = (160usize + 64)
+                    .checked_mul(128)
+                    .and_then(|x| x.checked_add(n * (256 + 128 * 8) + r * 128))
                     .and_then(|x| x.checked_add(checks.checked_mul(per_check)?))
                     .ok_or(Refusal::Budget)?;
-                let entries = d.checked_mul(rep.source_nodes.len() + capacity[20] + n + r)
-                    .and_then(|x| x.checked_add(checks.checked_mul(3*n + 1)?))
+                let entries = d
+                    .checked_mul(rep.source_nodes.len() + capacity[20] + n + r)
+                    .and_then(|x| x.checked_add(checks.checked_mul(3 * n + 1)?))
                     .ok_or(Refusal::Budget)?;
-                let ops = d.checked_mul(capacity[19] + 3*n + 1)
-                    .and_then(|x| x.checked_add(checks.checked_mul(8*n + 32)?))
-                    .and_then(|x| x.checked_add(160 + 64 + 8*n + r))
+                let ops = d
+                    .checked_mul(capacity[19] + 3 * n + 1)
+                    .and_then(|x| x.checked_add(checks.checked_mul(8 * n + 32)?))
+                    .and_then(|x| x.checked_add(160 + 64 + 8 * n + r))
                     .ok_or(Refusal::Budget)?;
-                let bytes = d.checked_mul(capacity[18])
+                let bytes = d
+                    .checked_mul(capacity[18])
                     .and_then(|x| x.checked_add(python))
                     .ok_or(Refusal::Budget)?;
                 Ok((ops, entries, bytes))
             })();
             let (ops, entries, bytes) = match reservation {
                 Ok(v) => v,
-                Err(e) => { context.refuse(e); return Err(exact_error(e)); }
+                Err(e) => {
+                    context.refuse(e);
+                    return Err(exact_error(e));
+                }
             };
-            context.reserve_label_publication(ops, entries, bytes).map_err(exact_error)?;
+            context
+                .reserve_label_publication(ops, entries, bytes)
+                .map_err(exact_error)?;
             context.label_root_proof().map_err(exact_error)?
         };
         let Some(proof) = proof else {
@@ -851,7 +1038,9 @@ impl PyModelRepr {
         Ok(out)
     }
     /// Publication-only content validation. Numeric callbacks never call this.
-    fn source_matches(&self, py: Python<'_>, model: &Bound<'_, PyAny>) -> PyResult<bool> {
+    fn source_matches<'py>(&self, py: Python<'py>, model: &Bound<'py, PyAny>) -> PyResult<bool> {
+        let _gc = CaptureGcGuard::new(py);
+        let publication = LabelPublication::prepare(py, self, model)?;
         let expected = self
             .source_stamp
             .as_ref()
@@ -885,16 +1074,17 @@ impl PyModelRepr {
         // This validation spends the original allowance, including before every
         // bounded traversal allocation. It creates no new exact owner.
         drop(context);
-        let candidate = match capture_scalar_source(py, model, None, Some(self.exact_owner()?.clone())) {
-            Ok(candidate) => candidate,
-            Err(error) => {
-                // Failed revalidation invalidates this operation. Preserve a
-                // previously latched resource reason; otherwise mark the source
-                // unavailable while returning the precise capture exception.
-                self.refuse_exact(Refusal::Source);
-                return Err(error);
-            }
-        };
+        let candidate =
+            match capture_scalar_source(py, model, None, Some(self.exact_owner()?.clone())) {
+                Ok(candidate) => candidate,
+                Err(error) => {
+                    // Failed revalidation invalidates this operation. Preserve a
+                    // previously latched resource reason; otherwise mark the source
+                    // unavailable while returning the precise capture exception.
+                    self.refuse_exact(Refusal::Source);
+                    return Err(error);
+                }
+            };
         let mut context = self.exact_guard()?;
         context.poll().map_err(exact_error)?;
         let matches = &candidate.stamp == expected;
@@ -902,7 +1092,8 @@ impl PyModelRepr {
         if !matches {
             context.refuse(Refusal::Source);
         }
-        Ok(matches)
+        drop(context);
+        publication.finish(self, matches)
     }
 
     /// Number of expression nodes in the arena.
@@ -942,7 +1133,11 @@ impl PyModelRepr {
     /// Variable names.
     fn var_names(&self, py: Python<'_>) -> PyResult<PyObject> {
         let n = self.inner.variables.len();
-        let mut owner = self.reserve_metadata(n, n.checked_mul(std::mem::size_of::<String>() + 128).and_then(|v| v.checked_add(64)))?;
+        let mut owner = self.reserve_metadata(
+            n,
+            n.checked_mul(std::mem::size_of::<String>() + 128)
+                .and_then(|v| v.checked_add(64)),
+        )?;
         let mut names = Vec::with_capacity(n);
         for v in &self.inner.variables {
             metadata_charge(&mut owner, 1, v.name.len().checked_mul(5))?;
@@ -956,7 +1151,11 @@ impl PyModelRepr {
     /// Variable types as strings.
     fn var_types(&self, py: Python<'_>) -> PyResult<PyObject> {
         let n = self.inner.variables.len();
-        let mut owner = self.reserve_metadata(n, n.checked_mul(std::mem::size_of::<String>() + 128).and_then(|v| v.checked_add(64)))?;
+        let mut owner = self.reserve_metadata(
+            n,
+            n.checked_mul(std::mem::size_of::<String>() + 128)
+                .and_then(|v| v.checked_add(64)),
+        )?;
         let mut types = Vec::with_capacity(n);
         for v in &self.inner.variables {
             let name = match v.var_type {
@@ -1000,7 +1199,9 @@ impl PyModelRepr {
             .ok_or_else(|| self.reject_metadata_index())?;
         let owner = self.reserve_metadata(
             v.lb.len(),
-            v.lb.len().checked_mul(std::mem::size_of::<f64>() + 32).and_then(|x| x.checked_add(64)),
+            v.lb.len()
+                .checked_mul(std::mem::size_of::<f64>() + 32)
+                .and_then(|x| x.checked_add(64)),
         )?;
         let values = v.lb.clone();
         poll_metadata(&owner)?;
@@ -1017,7 +1218,9 @@ impl PyModelRepr {
             .ok_or_else(|| self.reject_metadata_index())?;
         let owner = self.reserve_metadata(
             v.ub.len(),
-            v.ub.len().checked_mul(std::mem::size_of::<f64>() + 32).and_then(|x| x.checked_add(64)),
+            v.ub.len()
+                .checked_mul(std::mem::size_of::<f64>() + 32)
+                .and_then(|x| x.checked_add(64)),
         )?;
         let values = v.ub.clone();
         poll_metadata(&owner)?;
@@ -2879,7 +3082,11 @@ fn copy_proof_vector(
     width: usize,
     finite: bool,
 ) -> PyResult<Vec<f64>> {
-    owner.lock().map_err(|_| exact_error(Refusal::Source))?.poll().map_err(exact_error)?;
+    owner
+        .lock()
+        .map_err(|_| exact_error(Refusal::Source))?
+        .poll()
+        .map_err(exact_error)?;
     let result = (|| -> Result<Vec<f64>, Refusal> {
         if proof_vector_width(raw)? != width {
             return Err(Refusal::Source);
@@ -2894,7 +3101,10 @@ fn copy_proof_vector(
             .checked_mul(2)
             .and_then(|n| n.checked_add(16))
             .ok_or(Refusal::Budget)?;
-        owner.lock().map_err(|_| Refusal::Source)?.reserve_label_publication(ops, width, payload)?;
+        owner
+            .lock()
+            .map_err(|_| Refusal::Source)?
+            .reserve_label_publication(ops, width, payload)?;
         let _gc = CaptureGcGuard::new(raw.py());
         if raw.is_exact_instance_of::<PyList>() || raw.is_exact_instance_of::<PyTuple>() {
             // Validate every scalar before allocating the native vector.
@@ -2931,7 +3141,10 @@ fn copy_proof_vector(
     match result {
         Ok(values) => Ok(values),
         Err(reason) => {
-            let reason = owner.lock().map_err(|_| exact_error(Refusal::Source))?.refuse(reason);
+            let reason = owner
+                .lock()
+                .map_err(|_| exact_error(Refusal::Source))?
+                .refuse(reason);
             Err(exact_error(reason))
         }
     }
@@ -3120,7 +3333,11 @@ impl<'py> SourceReader<'py> {
             return Err(exact_error(Refusal::Budget));
         }
         if let Some(owner) = self.owner.as_ref() {
-            owner.lock().map_err(|_| exact_error(Refusal::Source))?.poll().map_err(exact_error)?;
+            owner
+                .lock()
+                .map_err(|_| exact_error(Refusal::Source))?
+                .poll()
+                .map_err(exact_error)?;
         }
         Ok(())
     }
@@ -3272,7 +3489,9 @@ impl CaptureCharge {
             return Err(exact_error(Refusal::Budget));
         }
         if let Some(context) = owner.as_ref() {
-            context.lock().map_err(|_| exact_error(Refusal::Source))?
+            context
+                .lock()
+                .map_err(|_| exact_error(Refusal::Source))?
                 .charge_capture(nodes, edges, payload)
                 .map_err(exact_error)?;
         }
@@ -3298,7 +3517,11 @@ fn capture_scalar_source(
 ) -> PyResult<ScalarCapture> {
     use std::collections::{HashMap, HashSet};
     if let Some(context) = owner.as_ref() {
-        context.lock().map_err(|_| exact_error(Refusal::Source))?.poll().map_err(exact_error)?;
+        context
+            .lock()
+            .map_err(|_| exact_error(Refusal::Source))?
+            .poll()
+            .map_err(exact_error)?;
     }
     if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
         return Err(exact_error(Refusal::Budget));

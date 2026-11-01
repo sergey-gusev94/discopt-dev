@@ -317,8 +317,14 @@ impl Form {
     // after charging it; merging never invokes an implicit growth policy.
     fn copy(&self, work: &mut Work) -> Result<Self> {
         work.charge(self.terms.len(), self.terms.len() + 1)?;
-        work.reserve_payload(1, self.terms.len() * std::mem::size_of::<(usize, Rational)>())?;
-        Ok(Self { constant: self.constant, terms: self.terms.to_vec() })
+        work.reserve_payload(
+            1,
+            self.terms.len() * std::mem::size_of::<(usize, Rational)>(),
+        )?;
+        Ok(Self {
+            constant: self.constant,
+            terms: self.terms.to_vec(),
+        })
     }
     fn scale(mut self, x: Rational, work: &mut Work) -> Result<Self> {
         self.constant = self.constant.mul(x, work)?;
@@ -330,22 +336,38 @@ impl Form {
     }
     fn add(self, other: &Self, work: &mut Work) -> Result<Self> {
         let constant = self.constant.add(other.constant, work)?;
-        let capacity = self.terms.len().checked_add(other.terms.len()).ok_or(Refusal::Budget)?;
+        let capacity = self
+            .terms
+            .len()
+            .checked_add(other.terms.len())
+            .ok_or(Refusal::Budget)?;
         work.charge(capacity, capacity)?;
-        work.reserve_payload(1, capacity.checked_mul(std::mem::size_of::<(usize, Rational)>()).ok_or(Refusal::Budget)?)?;
+        work.reserve_payload(
+            1,
+            capacity
+                .checked_mul(std::mem::size_of::<(usize, Rational)>())
+                .ok_or(Refusal::Budget)?,
+        )?;
         let mut terms = Vec::with_capacity(capacity);
         let (mut i, mut j) = (0, 0);
         while i < self.terms.len() || j < other.terms.len() {
             work.poll()?;
-            if j == other.terms.len() || (i < self.terms.len() && self.terms[i].0 < other.terms[j].0) {
-                terms.push(self.terms[i]); i += 1;
+            if j == other.terms.len()
+                || (i < self.terms.len() && self.terms[i].0 < other.terms[j].0)
+            {
+                terms.push(self.terms[i]);
+                i += 1;
             } else if i == self.terms.len() || other.terms[j].0 < self.terms[i].0 {
-                terms.push(other.terms[j]); j += 1;
+                terms.push(other.terms[j]);
+                j += 1;
             } else {
                 let (column, a) = self.terms[i];
                 let value = a.add(other.terms[j].1, work)?;
-                if value.n != 0 { terms.push((column, value)); }
-                i += 1; j += 1;
+                if value.n != 0 {
+                    terms.push((column, value));
+                }
+                i += 1;
+                j += 1;
             }
         }
         Ok(Self { constant, terms })
@@ -447,6 +469,7 @@ pub struct Context {
     diagonal_memo: Option<Vec<Option<Result<Diagonal>>>>,
     active: Vec<bool>,
     height: Vec<usize>,
+    source_edges: usize,
 }
 
 impl Context {
@@ -580,6 +603,7 @@ impl Context {
             diagonal_memo: None,
             active: vec![false; nodes],
             height: vec![0; nodes],
+            source_edges,
         };
         // Admission inspects every authoritative root before any consequence.
         // A later invalid row cannot hide behind an earlier contradiction.
@@ -776,8 +800,15 @@ impl Context {
 
     /// Reserve known label publication entries, operations and explicit bytes
     /// on this owner before numeric storage. This is cost, never proof authority.
-    pub fn reserve_label_publication(&mut self, ops: usize, entries: usize, bytes: usize) -> Result<()> {
-        let result = self.work.charge(ops, entries)
+    pub fn reserve_label_publication(
+        &mut self,
+        ops: usize,
+        entries: usize,
+        bytes: usize,
+    ) -> Result<()> {
+        let result = self
+            .work
+            .charge(ops, entries)
             .and_then(|()| self.work.reserve_payload(0, bytes));
         self.retain(result)
     }
@@ -999,8 +1030,12 @@ impl Context {
 
     /// Derive a scalar form without bound substitution. Shared edges retain multiplicity.
     fn extract(&mut self, root: ExprId) -> Result<Form> {
-        let capacity = self.model.arena.len() + self.work.edges + 1;
-        self.work.reserve_payload(1, capacity * std::mem::size_of::<(ExprId, bool, usize)>())?;
+        if self.memo.get(root.0).is_some_and(Option::is_some) {
+            return self.copy(root);
+        }
+        let capacity = self.model.arena.len() + self.source_edges + 1;
+        self.work
+            .reserve_payload(1, capacity * std::mem::size_of::<(ExprId, bool, usize)>())?;
         let mut stack = Vec::with_capacity(capacity);
         stack.push((root, false, 0usize));
         while let Some((id, done, depth)) = stack.pop() {
@@ -1112,7 +1147,8 @@ impl Context {
                 }
                 self.work.charge(0, 2)?;
                 let mut form = Form::constant(Rational::ZERO);
-                self.work.reserve_payload(1, std::mem::size_of::<(usize, Rational)>())?;
+                self.work
+                    .reserve_payload(1, std::mem::size_of::<(usize, Rational)>())?;
                 form.terms = vec![(v.offset, Rational::ONE)];
                 Ok(form)
             }
@@ -1236,7 +1272,8 @@ impl Context {
             ExprNode::Variable { index, .. } => {
                 self.work.charge(1, 1)?;
                 let mut out = Diagonal::constant(Rational::ZERO);
-                self.work.reserve_payload(1, std::mem::size_of::<(usize, Rational)>())?;
+                self.work
+                    .reserve_payload(1, std::mem::size_of::<(usize, Rational)>())?;
                 out.linear.terms = vec![(source.variables[*index].offset, Rational::ONE)];
                 Ok(out)
             }
