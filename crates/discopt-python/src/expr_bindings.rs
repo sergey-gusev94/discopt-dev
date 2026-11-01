@@ -308,7 +308,7 @@ impl<'py> LabelPublication<'py> {
         out.owned = Some(owned);
         Ok(out)
     }
-    fn stage_matches(&self, rep: &PyModelRepr) -> PyResult<()> {
+    fn stage_matches(&self, rep: &PyModelRepr, model: &Bound<'py, PyAny>) -> PyResult<()> {
         let Some(fields) = &self.fields else {
             return Ok(());
         };
@@ -325,6 +325,13 @@ impl<'py> LabelPublication<'py> {
         if fields
             .iter()
             .any(|(k, _)| !k.is_exact_instance_of::<PyString>())
+        {
+            return Err(exact_error(Refusal::Source));
+        }
+        if !fields.get_item("model")?.is_some_and(|v| v.is(model))
+            || !fields.get_item("repr")?.is_some_and(|v|
+                v.is_exact_instance_of::<PyModelRepr>() &&
+                v.extract::<PyRef<'_, PyModelRepr>>().is_ok_and(|r| std::ptr::eq(&*r, rep)))
         {
             return Err(exact_error(Refusal::Source));
         }
@@ -383,15 +390,8 @@ impl<'py> LabelPublication<'py> {
         if !observed.is(op) {
             return Err(exact_error(Refusal::Source));
         }
-        self.stage_matches(rep)?;
+        self.stage_matches(rep, model)?;
         let fields = self.fields.as_ref().unwrap();
-        if !fields.get_item("model")?.is_some_and(|v| v.is(model))
-            || !fields.get_item("repr")?.is_some_and(|v|
-                v.is_exact_instance_of::<PyModelRepr>() &&
-                v.extract::<PyRef<'_, PyModelRepr>>().is_ok_and(|r| std::ptr::eq(&*r, rep)))
-        {
-            return Err(exact_error(Refusal::Source));
-        }
         let count = self.entries.len();
         if count == 0 {
             return Ok(());
@@ -435,7 +435,7 @@ impl<'py> LabelPublication<'py> {
             let proof = entry.get_item(1)?;
             result.call_method1("_validate_exact_label", (&op, proof))?;
         }
-        self.stage_matches(rep)?;
+        self.stage_matches(rep, model)?;
         for (dict, image) in &snapshots {
             if dict.len() != image.len() {
                 return Err(exact_error(Refusal::Source));
@@ -454,7 +454,8 @@ impl<'py> LabelPublication<'py> {
         for (entry, dict) in self.entries.iter().zip(&self.results) {
             let result = entry.get_item(0)?;
             // A detached dictionary cannot certify the current public object.
-            if !label_dictionary(rep, &result, 160)?.is(dict) {
+            if !result.get_type().is(&types.classes["SolveResult"])
+                || !label_dictionary(rep, &result, 160)?.is(dict) {
                 return Err(exact_error(Refusal::Source));
             }
             let proof_raw = entry.get_item(1)?;

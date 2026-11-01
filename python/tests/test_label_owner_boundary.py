@@ -84,3 +84,32 @@ def test_label_later_validator_cannot_detach_earlier_namespace(monkeypatch):
     assert changed
     assert all(r.x is r.objective is r.bound is r.root_bound is None and not r.gap_certified for r in results)
     assert model._last_solve_result is None
+
+@pytest.mark.parametrize("change", ["namespace", "model", "representation"])
+def test_label_current_owner_association(monkeypatch, change):
+    model, _ = tiny_model()
+    other, _ = tiny_model()
+    lookup = capture._active_operation
+    validate = core.SolveResult._validate_exact_label
+    phase = []; changed = []
+    def mark():
+        op = lookup()
+        if op is not None and op._label_results: phase.append(True)
+        return op
+    def after(result, op, proof):
+        answer = validate(result, op, proof)
+        if phase and not changed:
+            changed.append(result)
+            if change == "namespace":
+                object.__setattr__(op, "__dict__", op.__dict__.copy())
+            elif change == "model":
+                op.model = other
+            else:
+                op.repr = object()
+        return answer
+    monkeypatch.setattr(capture, "_active_operation", mark)
+    monkeypatch.setattr(core.SolveResult, "_validate_exact_label", after)
+    result = model.solve(time_limit=20, threads=1)
+    assert changed and changed[0] is result
+    assert result.x is result.objective is result.bound is result.root_bound is None
+    assert not result.gap_certified and model._last_solve_result is None
