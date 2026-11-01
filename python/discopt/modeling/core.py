@@ -5390,6 +5390,34 @@ class SolveResult:
 
     def _withdraw_exact_label(self, reason, *, keep_primal=False):
         """Only withdraw; strong failures also withdraw the original attainer."""
+        namespace = object.__getattribute__(self, "__dict__")
+        unsafe_keys = len(namespace) > 160 or any(type(key) is not str for key in namespace)
+        stats = None if unsafe_keys else namespace.get("solver_stats")
+        unsafe_stats = type(stats) is dict and (
+            len(stats) > 64 or any(type(key) is not str for key in stats)
+        )
+        if unsafe_keys or unsafe_stats:
+            # Copy only exact keys, without hashing/comparing an untrusted key.
+            # Retain the discarded dictionary so its keys/values cannot run
+            # finalizers during failure timing and same-object withdrawal.
+            safe = {}
+            for i, (key, value) in enumerate(namespace.items()):
+                if i == 160:
+                    break
+                if type(key) is str:
+                    safe[key] = value
+            old_stats = safe.get("solver_stats")
+            clean_stats = {}
+            if type(old_stats) is dict:
+                for i, (key, value) in enumerate(old_stats.items()):
+                    if i == 64:
+                        break
+                    if type(key) is str:
+                        clean_stats[key] = value
+            safe["solver_stats"] = clean_stats
+            safe["_exact_label_discarded_namespace"] = namespace
+            object.__setattr__(self, "__dict__", safe)
+            keep_primal = False
         self.bound = self.root_bound = self.root_gap = self.root_time = self.gap = None
         self.bound_valid = self.gap_certified = False
         self.bound_source = self.termination = None

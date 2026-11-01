@@ -39,6 +39,7 @@ class Operation:
         self._scope_depth = 1
         self._label_prepared = False
         self._label_results = []
+        self._label_owned_results = ()
         self._label_publication_final = False
 
     @property
@@ -70,20 +71,26 @@ class Operation:
             raise SourceRefusal("exact_label public work was not reserved")
         self.repr.reserve_exact_work(32 + len(self._label_results),
                                      512 + 64*len(self._label_results))
-        self._label_results.append((result, proof, started))
+        entry = (result, proof, started)
+        self._label_owned_results += (entry,)
+        self._label_results.append(entry)
         self.remaining_time()
 
-    def _withdraw_labels(self, reason):
-        for result, _proof, _started in self._label_results:
+    def _withdraw_labels(self, reason, retained=None):
+        labels = self._label_owned_results if retained is None else retained
+        for result, _proof, _started in labels:
             result._withdraw_exact_label(str(reason))
         if self._label_prepared:
             # The exact captured model owns this cache slot. Avoid user setters.
             object.__getattribute__(self.model, "__dict__")["_last_solve_result"] = None
-        for result, _proof, started in self._label_results:
+        for result, _proof, started in labels:
             result.wall_time = time.perf_counter() - started
 
     def _publish_labels(self, *, final):
         """Narrow label boundary; unrelated routes keep their existing policy."""
+        # Keep the actual population even if hookable preparation edits its
+        # mutable inspection list. The immutable owner tuple predates all hooks.
+        retained = self._label_owned_results
         import gc
 
         was_enabled = gc.isenabled()
@@ -92,17 +99,17 @@ class Operation:
             self.remaining_time()
             # Withdrawal precedes timing updates: a missing normalized wall
             # field must not be restored into an otherwise certified tuple.
-            for result, proof, _started in self._label_results:
+            for result, proof, _started in retained:
                 result._validate_exact_label(self, proof)
             # Prepare every tracked allocating conversion/telemetry field before
             # the final native source recapture. Native validate rechecks the
             # final original-order point and authoritative scalar on each scope.
-            for result, proof, _started in self._label_results:
+            for result, proof, _started in retained:
                 stats = result.solver_stats
                 stats["exact_source"] = self.repr.exact_status()
                 stats["exact_source_stage"] = "before-current-source-publication"
                 stats["publication_capture_count"] = self.publication_capture_count + 1
-            for result, _proof, started in self._label_results:
+            for result, _proof, started in retained:
                 result.wall_time = time.perf_counter() - started
             self._label_publication_final = final
             self.publication_capture_count += 1
@@ -114,17 +121,17 @@ class Operation:
             # writes under the GIL after its last charged source/deadline check.
             # There are no Python conversions or cache writes after it returns.
         except BaseException as exc:
-            self.latch_failure(exc)
+            self.latch_failure(exc, retained)
             raise
         finally:
             if was_enabled:
                 gc.enable()
 
 
-    def latch_failure(self, reason):
+    def latch_failure(self, reason, retained=None):
         if self._failure is None:
             self._failure = str(reason)
-        self._withdraw_labels(self._failure)
+        self._withdraw_labels(self._failure, retained)
 
     def remaining_time(self):
         """Read the same native deadline, including direct native shortening."""
@@ -136,7 +143,7 @@ class Operation:
     def publish(self, *, final=False):
         if self._failure is not None:
             raise SourceRefusal(self._failure)
-        if self._label_results:
+        if self._label_owned_results:
             self._publish_labels(final=final)
             return
         try:
@@ -169,7 +176,7 @@ def operation(model, time_limit=None):
             raise SourceRefusal("a fallback cannot replace the operation source")
         if active._failure is not None:
             raise SourceRefusal(active._failure)
-        if active._label_results:
+        if active._label_owned_results:
             active.latch_failure("additional publication scope after exact_label staging")
             raise SourceRefusal("additional publication scope after exact_label staging")
         active.operation_reuse_count += 1
