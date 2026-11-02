@@ -2,6 +2,7 @@
 
 import math
 import random
+import re
 import time
 from fractions import Fraction
 from itertools import product
@@ -303,3 +304,33 @@ def test_disabled_switch_imports_no_feature_code(monkeypatch):
 
     monkeypatch.setattr(builtins, "__import__", checked)
     solve_model(model, time_limit=30)
+
+
+def _marker_model():
+    return _model([1, -1, 1], {(1, 0): 1, (2, 1): -1})[0]
+
+
+def test_marker_line_reports_the_gate_once_per_solve(monkeypatch, capfd):
+    monkeypatch.setenv("DISCOPT_BINARY_COUNT_FOREST", "1")
+    result = _marker_model().solve(time_limit=10)
+    assert result.algorithm_route == "binary-count-forest"
+    lines = [ln for ln in capfd.readouterr().out.splitlines() if ln.startswith("[feature]")]
+    assert len(lines) == 1
+    assert re.fullmatch(
+        r"\[feature\] name=binary-count-forest applicable=1 acted=1 seconds=\d+\.\d+", lines[0]
+    )
+
+
+def test_marker_line_says_a_refused_model_is_not_applicable(capfd):
+    m = dm.Model()
+    x = m.continuous("x", lb=0, ub=1)
+    y = m.continuous("y", lb=0, ub=1)
+    m.minimize(x * y)
+    assert _result(m) is None
+    assert "name=binary-count-forest applicable=0 acted=0 " in capfd.readouterr().out
+
+
+def test_no_marker_line_with_the_switch_off(monkeypatch, capfd):
+    monkeypatch.delenv("DISCOPT_BINARY_COUNT_FOREST", raising=False)
+    _marker_model().solve(time_limit=10)
+    assert "[feature]" not in capfd.readouterr().out

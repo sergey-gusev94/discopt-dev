@@ -452,7 +452,27 @@ def _rounded(value, upward):
 
 
 def try_solve(model, *, time_limit, gap_tolerance, abs_gap_tolerance):
-    """Publish only an original feasible attainer of a complete exact optimum."""
+    """Publish only an original feasible attainer of a complete exact optimum.
+
+    Prints the feature's marker line: applicable means the source was captured,
+    acted means a result is returned.
+    """
+    started = time.perf_counter()
+    admitted: list[bool] = []
+    result = None
+    try:
+        result = _try_solve(model, time_limit, gap_tolerance, abs_gap_tolerance, admitted)
+        return result
+    finally:
+        print(
+            f"[feature] name=binary-count-forest applicable={int(bool(admitted))} "
+            f"acted={int(result is not None)} seconds={time.perf_counter() - started:.6f}",
+            flush=True,
+        )
+
+
+def _try_solve(model, time_limit, gap_tolerance, abs_gap_tolerance, admitted):
+    """The attempt itself. Appends to ``admitted`` once the source is captured."""
     import numpy as np
 
     from discopt.modeling.core import SolveResult
@@ -462,6 +482,7 @@ def try_solve(model, *, time_limit, gap_tolerance, abs_gap_tolerance):
     work = _Work(started + min(0.5, max(0.0, time_limit)))
     try:
         source = _capture(model, work)
+        admitted.append(True)
         descriptor, objective, rows, sign = source
         value, point, types, messages = _minimize(objective, len(descriptor), work)
         for polynomial, sense in rows:
