@@ -8,8 +8,9 @@ sees a different row from the one written, and a solve can certify the wrong mod
 No single collector can fix that, so the row itself is replaced.
 
 A row is replaced only when a running float sum differs materially from the
-correctly rounded exact sum (:func:`math.fsum`). All other rows keep their expression
-object, so ordinary models solve exactly as before.
+correctly rounded exact sum (:func:`math.fsum`), relative to the row's largest
+coefficient. All other rows keep their expression object, so ordinary models solve
+exactly as before. An error too small against that coefficient stays in the row.
 
 Not covered, and unchanged by this module:
 
@@ -49,9 +50,13 @@ logger = logging.getLogger(__name__)
 
 _CONSTANT = -1
 
-#: Relative disagreement above this is cancellation. Without cancellation a running
-#: sum of k terms is off by at most about ``k * 2**-53``, so a long ordinary row is
-#: left alone. The threshold is far below any solver feasibility tolerance.
+#: Disagreement above this, relative to the row's scale, is cancellation. Without
+#: cancellation a running sum of k terms is off by at most about ``k * 2**-53``, so a
+#: long ordinary row is left alone. The threshold is far below any solver feasibility
+#: tolerance. The scale is the largest exact coefficient: relative to itself, a
+#: coefficient that is only rounding noise would always look cancelled. The constant
+#: is left out, because a large right-hand side says nothing about how much a wrong
+#: coefficient moves the row: ``-x + y == 1e13`` is not ``y == 1e13``.
 _CANCELLATION_TOL = 2.0**-40
 
 
@@ -74,8 +79,10 @@ def _exact_affine_body(model: Model, expr: Expression, n: int) -> Optional[Expre
         # a deep product overflows the stack, and fsum refuses inf - inf.
         return None
 
+    largest = max((abs(exact.get(slot, value)) for slot, value in terms.items()), default=0.0)
+
     def cancelled(key: int, running: float) -> bool:
-        return abs(running - exact[key]) > _CANCELLATION_TOL * abs(exact[key])
+        return abs(running - exact[key]) > _CANCELLATION_TOL * max(abs(exact[key]), largest)
 
     if not any(cancelled(key, const if key == _CONSTANT else terms[key]) for key in parts):
         return None

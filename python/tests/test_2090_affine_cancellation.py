@@ -231,6 +231,18 @@ def test_evaluators_built_before_the_solve_do_not_keep_the_old_objective():
     assert r.objective == pytest.approx(1.0, abs=1e-6)
 
 
+def test_a_large_constant_does_not_hide_a_wrong_coefficient():
+    """Exactly y == 1e13, so x is free; the float sum reads -x + y == 1e13, so x == 0."""
+    m = dm.Model()
+    x = m.continuous("x", lb=0, ub=10)
+    y = m.continuous("y", lb=0, ub=1e13)
+    t = M * x
+    m.subject_to(((t + x) - t) - x + y == 1e13)
+    m.maximize(x)
+    assert rewrite_cancelled_affine_rows(m) == 1
+    assert m.solve(time_limit=30, threads=1).objective == pytest.approx(10.0, abs=1e-6)
+
+
 def test_second_pass_finds_nothing():
     m, _ = _minlp()
     assert rewrite_cancelled_affine_rows(m) == 1
@@ -250,6 +262,7 @@ def test_ordinary_rows_keep_their_expression():
         dm.exp(x) + M * y[0] + y[0] - M * y[0] <= 9,  # nonlinear: out of scope
         M * x + p * x - M * x <= 9,  # parameter: must stay symbolic
         dm.sum(y) + y[0] <= 3,
+        x / 3 + x / 3 + x / 3 - x + y[0] <= 1,  # x's exact coefficient is only noise
     ]
     for row in rows:
         m.subject_to(row)
