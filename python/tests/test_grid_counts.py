@@ -1,6 +1,7 @@
 """Exact grid-clique recognition, count optimality, and public route contracts."""
 
 import random
+import re
 import time
 from itertools import combinations, product
 
@@ -228,3 +229,21 @@ def test_off_switch_does_not_call_recognition(monkeypatch):
     model, _ = assignment_grid()
     with pytest.raises(RuntimeError, match="ordinary path"):
         solver.solve_model(model)
+
+
+def test_marker_line_reports_the_gate_once_per_solve(monkeypatch, capfd):
+    monkeypatch.setenv("DISCOPT_GRID_COUNTS", "1")
+    model, _ = assignment_grid()
+    model.solve(time_limit=100)
+    lines = [ln for ln in capfd.readouterr().out.splitlines() if ln.startswith("[feature]")]
+    assert len(lines) == 1
+    assert re.fullmatch(
+        r"\[feature\] name=grid-counts applicable=1 acted=1 seconds=\d+\.\d+", lines[0]
+    )
+
+
+def test_marker_line_says_an_unrecognized_model_is_not_applicable(capfd):
+    model = Model("small")
+    model.continuous("x", lb=0, ub=1)
+    assert exact_solve(model) is None
+    assert "name=grid-counts applicable=0 acted=0 " in capfd.readouterr().out

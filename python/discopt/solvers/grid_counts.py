@@ -390,7 +390,29 @@ def _recognize(model: Model, parser: _Quadratic) -> _Grid:
 
 
 def solve_grid_counts(model: Model, *, started: float, deadline: float) -> SolveResult | None:
-    """Return a checked exact optimum, or decline without modifying ``model``."""
+    """Return a checked exact optimum, or decline without modifying ``model``.
+
+    Prints the feature's marker line: applicable means the model was recognized,
+    acted means a checked result is returned.
+    """
+    gate_started = time.perf_counter()
+    recognized: list[bool] = []
+    result = None
+    try:
+        result = _solve_grid_counts(model, started, deadline, recognized)
+        return result
+    finally:
+        print(
+            f"[feature] name=grid-counts applicable={int(bool(recognized))} "
+            f"acted={int(result is not None)} seconds={time.perf_counter() - gate_started:.6f}",
+            flush=True,
+        )
+
+
+def _solve_grid_counts(
+    model: Model, started: float, deadline: float, recognized: list[bool]
+) -> SolveResult | None:
+    """The attempt itself. Appends to ``recognized`` once the grid is recognized."""
     # The enabled path is also cheap on unrelated large models: do not allocate
     # a variable-index map until the fixed dimensions admit recognition.
     if (
@@ -402,6 +424,7 @@ def solve_grid_counts(model: Model, *, started: float, deadline: float) -> Solve
     parser = _Quadratic(model._variables, deadline)
     try:
         grid = _recognize(model, parser)
+        recognized.append(True)
         counts = [0] * len(grid.groups)
         queue = [(grid.marginal(g, 0), g) for g in range(len(counts))]
         heapq.heapify(queue)
