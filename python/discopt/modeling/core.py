@@ -10139,6 +10139,10 @@ class Model:
             kwargs.get("use_learned_relaxations", False),
         )
         self.validate()
+        # #2090: every route below reads these rows, in floats, as written.
+        from discopt._relax.exact_rows import rewrite_cancelled_affine_rows
+
+        rewrite_cancelled_affine_rows(self)
         # #1775 G2.6: which user big-M disjunctions this solve's lowerings read.
         from discopt.gdp.user_big_m import use_counts as _ubm_use_counts
 

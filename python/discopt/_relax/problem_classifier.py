@@ -454,6 +454,11 @@ class LPExtractionTooLargeError(RuntimeError):
     """The only extractor that accepts the model would need a dense matrix too large to build."""
 
 
+#: Node visits per row for the cancellation check; see ``parts`` in
+#: :func:`_extract_linear_coefficients_sparse`.
+_PARTS_MAX_VISITS = 1_000_000
+
+
 class _NotLinearError(Exception):
     """Raised when an expression is not linear."""
 
@@ -524,7 +529,9 @@ def _extract_linear_coefficients(expr, model: Model, n: int):
     return c, const
 
 
-def _extract_linear_coefficients_sparse(expr, model: Model, n: int):
+def _extract_linear_coefficients_sparse(
+    expr, model: Model, n: int, *, parts: Optional[dict[int, list[float]]] = None
+):
     """As :func:`_extract_linear_coefficients`, but keeping the row SPARSE.
 
     Returns ``(terms, constant)`` where ``terms`` is ``{flat_index: coefficient}``
@@ -533,10 +540,17 @@ def _extract_linear_coefficients_sparse(expr, model: Model, n: int):
     (#863) — the dense full-width row per constraint was never needed, only its
     nonzeros are.
 
+    ``terms`` and ``constant`` are running binary64 sums. When ``parts`` is given,
+    it receives the contributions behind them, for :mod:`discopt._relax.exact_rows`:
+    a list for each slot touched more than once, and the constant's list under key
+    ``-1``. The walk then also declines (``_NotLinearError``) past
+    ``_PARTS_MAX_VISITS`` node visits, since a shared DAG is walked as a tree.
+
     Raises _NotLinearError if the expression is not linear.
     """
     terms: dict[int, float] = {}
     const = 0.0
+    visits = 0
 
     def _add(i: int, v: float) -> None:
         # The dense predecessor got this bound check for free from numpy (and, for a
@@ -545,6 +559,8 @@ def _extract_linear_coefficients_sparse(expr, model: Model, n: int):
         # the next extractor exactly as it did on the IndexError before.
         if not 0 <= i < n:
             raise _NotLinearError(f"variable slot {i} outside the model's {n} flat slots")
+        if parts is not None and i in terms:
+            parts.setdefault(i, [terms[i]]).append(v)
         terms[i] = terms.get(i, 0.0) + v
 
     def _walk(root, root_scale=1.0, root_allow_array=False):
@@ -564,16 +580,24 @@ def _extract_linear_coefficients_sparse(expr, model: Model, n: int):
         # linear" -- indistinguishable from a genuinely nonlinear row. Children are
         # pushed in reverse so they pop in source order, keeping the floating-point
         # accumulation into ``terms``/``const`` bit-identical (CLAUDE.md §5 regime 1).
-        nonlocal const
+        nonlocal const, visits
 
         stack: list[tuple[object, float, bool]] = [(root, root_scale, root_allow_array)]
         while stack:
             node, scale, allow_array = stack.pop()
 
+            if parts is not None:
+                visits += 1
+                if visits > _PARTS_MAX_VISITS:
+                    raise _NotLinearError("row too large to check for cancellation")
+
             if isinstance(node, Constant):
                 val = node.value
                 if val.ndim == 0 or val.size == 1:
-                    const += scale * float(val.reshape(()))
+                    v = scale * float(val.reshape(()))
+                    const += v
+                    if parts is not None:
+                        parts.setdefault(-1, []).append(v)
                 else:
                     raise _NotLinearError("Array constant in unexpected position")
                 continue
