@@ -471,6 +471,28 @@ def _float_exact(value: Fraction) -> float:
 def try_solve_boolean(model: Model, *, deadline: float | None = None) -> SolveResult | None:
     """Try a complete source-checked Boolean solve without changing ``model``.
 
+    Prints the feature's marker line: applicable means the source was admitted,
+    acted means a verified result is returned.
+    """
+    started = time.perf_counter()
+    admitted: list[bool] = []
+    result = None
+    try:
+        result = _try_solve_boolean(model, deadline, admitted)
+        return result
+    finally:
+        print(
+            f"[feature] name=boolean-exact applicable={int(bool(admitted))} "
+            f"acted={int(result is not None)} seconds={time.perf_counter() - started:.6f}",
+            flush=True,
+        )
+
+
+def _try_solve_boolean(
+    model: Model, deadline: float | None, admitted: list[bool]
+) -> SolveResult | None:
+    """The attempt itself. Appends to ``admitted`` once the source is captured.
+
     Supports scalar polynomial syntax and scalar indices into variable arrays;
     an optional free continuous objective variable must occur linearly in the
     objective and in its sole defining equality or binding one-sided row.
@@ -496,6 +518,7 @@ def try_solve_boolean(model: Model, *, deadline: float | None = None) -> SolveRe
         source = _Source(model, budget)
         objective = source.polynomial(model._objective.expression)
         rows = [(source.polynomial(row.body), row.sense) for row in model._constraints]
+        admitted.append(True)
         sign = -1 if model._objective.sense == ObjectiveSense.MAXIMIZE else 1
         aux_value = None
         if source.auxiliary is not None:

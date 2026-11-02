@@ -1,6 +1,7 @@
 """Exact Boolean root solving: independently enumerated answers and refusals."""
 
 import random
+import re
 import sys
 import time
 from fractions import Fraction
@@ -302,3 +303,36 @@ def test_exact_row_verification_bounds_rational_denominator_growth():
     # residual at the all-ones attainer needs a denominator larger than512bits.
     # Refusal preserves the resource contract without making a partial claim.
     assert try_solve_boolean(m) is None
+
+
+def _marker_model():
+    m = dm.Model()
+    x = m.binary("x", shape=(3,))
+    m.minimize(x[0] * x[1] - x[1] * x[2] + x[0] - x[2])
+    return m
+
+
+def test_marker_line_reports_the_gate_once_per_solve(monkeypatch, capfd):
+    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT", "1")
+    result = _marker_model().solve(time_limit=10)
+    assert result.bound_source == "exact_search"
+    lines = [ln for ln in capfd.readouterr().out.splitlines() if ln.startswith("[feature]")]
+    assert len(lines) == 1
+    assert re.fullmatch(
+        r"\[feature\] name=boolean-exact applicable=1 acted=1 seconds=\d+\.\d+", lines[0]
+    )
+
+
+def test_marker_line_says_a_refused_model_is_not_applicable(capfd):
+    m = dm.Model()
+    x = m.continuous("x", lb=0, ub=1)
+    y = m.continuous("y", lb=0, ub=1)
+    m.minimize(x * y)
+    assert try_solve_boolean(m) is None
+    assert "name=boolean-exact applicable=0 acted=0 " in capfd.readouterr().out
+
+
+def test_no_marker_line_with_the_switch_off(monkeypatch, capfd):
+    monkeypatch.delenv("DISCOPT_BOOLEAN_EXACT", raising=False)
+    _marker_model().solve(time_limit=10)
+    assert "[feature]" not in capfd.readouterr().out
