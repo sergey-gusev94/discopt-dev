@@ -3,6 +3,16 @@
 This optional root method reads the original scalar model. It either proves a
 complete optimum and checks an original-model witness, or returns ``None``.
 It never publishes a result from an interrupted enumeration.
+
+The exact tests read stored binary64 values, while the solver accepts points
+within a tolerance, so ``0.1 * 3 <= 0.3`` is false here and true there. Every
+test that can exclude a point has three outcomes. Satisfied exactly: the point
+may be accepted. Violated by more than a margin that covers the solver's
+tolerances: the point may be excluded. Anything in between: the whole attempt
+refuses and changes nothing. This covers rows at a point, false constant
+equalities, quadratic fibers and bounds. Interval pruning judges a box, not a
+point: it removes a value only if the whole box clearly misses the row, and
+otherwise keeps the value for the point tests to decide.
 """
 
 from __future__ import annotations
@@ -26,6 +36,16 @@ from discopt.modeling.core import (
     Variable,
     VarType,
 )
+
+#: Share of ``max(1, |rhs|, max|J x|)`` that ``_check_constraint_feasibility`` accepts.
+_POINT_TOLERANCE = Fraction(1, 10_000)
+#: Distance from an integer at which the solver counts a coordinate as integral.
+_INTEGRALITY_TOLERANCE = Fraction(1, 100_000)
+#: Doubling covers floating-point rounding in the solver's own evaluation.
+_MARGIN_FACTOR = 2
+#: A bound missed by at most this could still be rounded onto an integer: the
+#: solver rounds an integer column's bounds with an absolute tolerance of 1e-5.
+_BOUND_MARGIN = _MARGIN_FACTOR * (_POINT_TOLERANCE + _INTEGRALITY_TOLERANCE)
 
 
 class _Decline(Exception):
@@ -266,8 +286,38 @@ def _capture(model, budget):
     )
 
 
-def _supported(value, sense):
-    return value <= 0 if sense == "<=" else value >= 0 if sense == ">=" else value == 0
+def _violation(value, sense):
+    return value if sense == "<=" else -value if sense == ">=" else abs(value)
+
+
+def _margin(poly, magnitudes, budget):
+    """A larger violation means the solver rejects the point too, in ``poly``'s scaled units.
+
+    ``magnitudes`` holds the largest ``|x_i|`` being judged, for every coordinate a
+    term uses. The margin covers the solver's scaled tolerance there, and how far
+    the row can move for a coordinate within the integrality tolerance.
+    """
+    largest = Fraction(poly.scale)
+    jacobian_times_point = moved = Fraction(0)
+    for powers, coefficient in poly.terms:
+        term = near = Fraction(abs(coefficient))
+        degree = 0
+        for i, exponent in enumerate(powers):
+            if not exponent:
+                continue
+            budget.charge()
+            step = _INTEGRALITY_TOLERANCE if exponent > 0 else -_INTEGRALITY_TOLERANCE
+            if magnitudes[i] + step <= 0:
+                raise _Decline("coordinate inside the integrality tolerance of a pole")
+            term = budget.rational(term * magnitudes[i] ** exponent)
+            near = budget.rational(near * (magnitudes[i] + step) ** exponent)
+            degree += abs(exponent)
+        if degree:
+            jacobian_times_point = budget.rational(jacobian_times_point + degree * term)
+        else:
+            largest = max(largest, term)
+        moved = budget.rational(moved + near - term)
+    return _MARGIN_FACTOR * (_POINT_TOLERANCE * max(largest, jacobian_times_point) + moved)
 
 
 def _interval(poly, box, budget):
@@ -297,8 +347,21 @@ def _interval(poly, box, budget):
 
 
 def _row_possible(poly, sense, box, budget):
+    """False only if every point of the box clearly misses the row."""
     lo, hi = _interval(poly, box, budget)
-    return lo <= 0 if sense == "<=" else hi >= 0 if sense == ">=" else lo <= 0 <= hi
+    miss = lo if sense == "<=" else -hi if sense == ">=" else max(lo, -hi)
+    if miss <= 0:
+        return True
+    magnitudes = [None if b is None else max(abs(b[0]), abs(b[1])) for b in box]
+    return miss <= _margin(poly, magnitudes, budget)
+
+
+def _integer_range(lo, hi):
+    """The integers in a box, refusing if one just outside could still be accepted."""
+    lower, upper = math.ceil(lo), math.floor(hi)
+    if Fraction(lo) - (lower - 1) <= _BOUND_MARGIN or (upper + 1) - Fraction(hi) <= _BOUND_MARGIN:
+        raise _Decline("integer bound inside the solver tolerance")
+    return lower, upper
 
 
 def _integer_ranges(source):
@@ -312,7 +375,7 @@ def _integer_ranges(source):
             ):
                 raise _Decline("empty fixed integer domain")
         elif i in source.integer:
-            lo, hi = math.ceil(lo), math.floor(hi)
+            lo, hi = _integer_range(lo, hi)
             if v.var_type == VarType.BINARY:
                 lo, hi = max(0, lo), min(1, hi)
             if lo > hi:
@@ -366,7 +429,8 @@ def _decode_images(source, domains, fixed, budget):
         lower, upper = source.bounds[y]
         if not math.isfinite(lower) or not math.isfinite(upper):
             continue
-        lo, hi = max(lo, math.ceil(lower)), min(hi, math.floor(upper))
+        image_lo, image_hi = _integer_range(lower, upper)
+        lo, hi = max(lo, image_lo), min(hi, image_hi)
         if lo > hi:
             raise _Decline("empty image domain")
         for child in children:
@@ -406,6 +470,9 @@ def _complete(values, source, rows, removed, decoders, budget):
                 continue
             a = coefficient.get(((i, 1),), 0)
             if a:
+                # A row this flat in the column does not determine it for the solver.
+                if abs(a) <= _MARGIN_FACTOR * _POINT_TOLERANCE * poly.scale:
+                    raise _Decline("coefficient inside the solver tolerance")
                 values[i] = budget.rational(-Fraction(coefficient.get((), 0), a))
                 remaining.remove(i)
                 progress = True
@@ -424,24 +491,37 @@ def _complete(values, source, rows, removed, decoders, budget):
 
 
 def _feasible(source, point, budget):
+    """True if the point holds exactly, False if clearly not; otherwise refuse."""
+    undecided = False
     for i, (x, (lo, hi)) in enumerate(zip(point, source.bounds)):
-        if (
-            x < lo
-            or x > hi
-            or i in source.integer
-            and (
-                x.denominator != 1
-                or source.variables[i].var_type == VarType.BINARY
-                and x not in (0, 1)
-            )
+        if i in source.integer and (
+            x.denominator != 1 or source.variables[i].var_type == VarType.BINARY and x not in (0, 1)
         ):
             return False
+        for bound, direction in ((lo, 1), (hi, -1)):
+            if not math.isfinite(bound):
+                continue
+            miss = direction * (Fraction(bound) - x)
+            if miss > 0:
+                if miss > _BOUND_MARGIN * max(1, abs(Fraction(bound))):
+                    return False
+                undecided = True
     try:
-        return all(poly.evaluate(point, budget) != 0 for poly in source.domains) and all(
-            _supported(poly.evaluate(point, budget), sense) for poly, sense in source.rows
-        )
+        if any(poly.evaluate(point, budget) == 0 for poly in source.domains):
+            return False
+        magnitudes = [abs(x) for x in point]
+        for poly, sense in source.rows:
+            violation = _violation(poly.evaluate(point, budget), sense)
+            if violation <= 0:
+                continue
+            if violation > _margin(poly, magnitudes, budget) / poly.scale:
+                return False
+            undecided = True
     except ZeroDivisionError:
         return False
+    if undecided:
+        raise _Decline("point inside the solver tolerance")
+    return True
 
 
 def _product_image(source, domains, fixed, rows, removed, decoders, budget):
@@ -540,10 +620,26 @@ def _product_image(source, domains, fixed, rows, removed, decoders, budget):
     )
 
 
-def _quadratic_segments(a, b, c, lower, upper, budget):
-    """Integer intervals where a*x*x+b*x+c<=0, using exact monotonicity."""
+def _quadratic_segments(a, b, c, lower, upper, margin, budget):
+    """Integer intervals where a*x*x+b*x+c<=0, using exact monotonicity.
+
+    ``margin(x)`` is the row's margin at integer ``x``, and grows with ``|x|``. Each
+    monotone piece rises away from its feasible part, so its excluded integers are
+    walked outward until one misses by more than the margin anywhere in the domain;
+    any integer on the way inside its own margin refuses the attempt.
+    """
     if lower > upper:
         return []
+
+    def excluded(start, end):
+        largest = max(margin(lower), margin(upper))
+        step = 1 if end >= start else -1
+        for x in range(start, end + step, step):
+            violation = value(x)
+            if violation > largest:
+                return
+            if violation <= margin(x):
+                raise _Decline("quadratic fiber inside the solver tolerance")
 
     def value(x):
         budget.charge()
@@ -562,6 +658,10 @@ def _quadratic_segments(a, b, c, lower, upper, budget):
         if fl <= 0 and fh <= 0:
             result.append((lo, hi))
         elif fl > 0 and fh > 0:
+            if fl <= fh:
+                excluded(lo, hi)
+            else:
+                excluded(hi, lo)
             continue
         else:
             first, last = lo, hi
@@ -578,7 +678,14 @@ def _quadratic_segments(a, b, c, lower, upper, budget):
                         last = mid
                     else:
                         first = mid + 1
-            result.append((lo, first) if fl <= 0 else (first, hi))
+            if fl <= 0:
+                if first < hi:
+                    excluded(first + 1, hi)
+                result.append((lo, first))
+            else:
+                if first > lo:
+                    excluded(first - 1, lo)
+                result.append((first, hi))
     result.sort()
     merged = []
     for lo, hi in result:
@@ -679,14 +786,21 @@ def _enumerate_fibers(source, domains, fixed, rows, removed, decoders, budget):
                     best = value, point
             continue
         intervals = [domains[j]]
+        magnitudes = {i: abs(x) for i, x in values.items()}
         for poly, sense in rows:
             coeff = _fiber_coefficients(poly, values, j, budget)
             a, b, c = (coeff.get(e, 0) for e in (2, 1, 0))
+
+            def margin(x, poly=poly):
+                return _margin(poly, {**magnitudes, j: Fraction(abs(x))}, budget)
+
             if sense in ("<=", "=="):
-                intervals = _intersect(intervals, _quadratic_segments(a, b, c, *domains[j], budget))
+                intervals = _intersect(
+                    intervals, _quadratic_segments(a, b, c, *domains[j], margin, budget)
+                )
             if sense in (">=", "=="):
                 intervals = _intersect(
-                    intervals, _quadratic_segments(-a, -b, -c, *domains[j], budget)
+                    intervals, _quadratic_segments(-a, -b, -c, *domains[j], margin, budget)
                 )
             if not intervals:
                 break
@@ -723,16 +837,19 @@ def _enumerate_fibers(source, domains, fixed, rows, removed, decoders, budget):
     return *best, "rational-fibers", checked
 
 
-def prove(model, *, deadline, max_work=2_000_000):
+def prove(model, *, deadline, max_work=2_000_000, admitted=None):
     """Return an exact oriented optimum and witness, or decline with ``None``.
 
     The finite image search uses sorted image tables and nearest-value lookup;
     the fiber search enumerates at most 10,000 exact quadratic fibers or finite
     core assignments. The complete source is re-read before a proof is issued.
+    A list given as ``admitted`` is appended to once the source is captured.
     """
     budget = _Budget(deadline, max_work)
     try:
         source = _capture(model, budget)
+        if admitted is not None:
+            admitted.append(True)
         original_domains, fixed = _integer_ranges(source)
         domains = dict(original_domains)
         rows, removed, decoders = _decode_images(source, domains, fixed, budget)
@@ -764,11 +881,33 @@ def _outward(value, upwards):
 
 
 def solve(model, *, solve_started, time_limit, gap_tolerance, abs_gap_tolerance):
-    """Run the optional proof and verify its representable original point."""
+    """Run the optional proof and verify its representable original point.
+
+    Prints the feature's marker line: applicable means the source was captured,
+    acted means a result is returned.
+    """
+    started = time.perf_counter()
+    admitted: list[bool] = []
+    result = None
+    try:
+        result = _solve(
+            model, solve_started, time_limit, gap_tolerance, abs_gap_tolerance, admitted
+        )
+        return result
+    finally:
+        print(
+            f"[feature] name=finite-fibers applicable={int(bool(admitted))} "
+            f"acted={int(result is not None)} seconds={time.perf_counter() - started:.6f}",
+            flush=True,
+        )
+
+
+def _solve(model, solve_started, time_limit, gap_tolerance, abs_gap_tolerance, admitted):
+    """The attempt itself. ``admitted`` is passed on to :func:`prove`."""
     allowance = min(2.0, max(0.0, float(time_limit) - (time.perf_counter() - solve_started)))
     if allowance <= 0:
         return None
-    answer = prove(model, deadline=time.perf_counter() + allowance)
+    answer = prove(model, deadline=time.perf_counter() + allowance, admitted=admitted)
     if answer is None:
         return None
     sign, value, point, method, count, work = answer

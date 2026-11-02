@@ -2,6 +2,7 @@
 
 import math
 import random
+import re
 import subprocess
 import sys
 import time
@@ -10,7 +11,15 @@ from itertools import product
 
 import discopt.modeling as dm
 import pytest
-from discopt.solvers.finite_fibers import _Budget, _quadratic_segments, prove
+from discopt.solvers.finite_fibers import (
+    _Budget,
+    _Decline,
+    _Polynomial,
+    _quadratic_segments,
+    _row_possible,
+    prove,
+    solve,
+)
 
 
 def proof(model, **kwargs):
@@ -24,7 +33,7 @@ def test_quadratic_feasible_intervals_match_integer_grid():
         a, b, c = (rng.randrange(-30, 31) for _ in range(3))
         lower = rng.randrange(-20, 1)
         upper = rng.randrange(0, 21)
-        intervals = _quadratic_segments(a, b, c, lower, upper, budget)
+        intervals = _quadratic_segments(a, b, c, lower, upper, lambda x: 0, budget)
         actual = {x for lo, hi in intervals for x in range(lo, hi + 1)}
         expected = {x for x in range(lower, upper + 1) if a * x * x + b * x + c <= 0}
         assert actual == expected
@@ -359,3 +368,181 @@ def test_custom_callback_retains_owning_search(monkeypatch):
     m.minimize(x)
     r = m.solve(time_limit=30, max_nodes=3, incumbent_callback=lambda *args, **kwargs: True)
     assert r.algorithm_route != "finite-fibers:rational-fibers"
+
+
+def _integer_model(row, objective=lambda x: (x - 10) ** 2, ub=10):
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=ub)
+    model.subject_to(row(x))
+    model.minimize(objective(x))
+    return model
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        lambda x: 0.1 * x <= 0.3,  # 0.1 * 3 exceeds 0.3 by 2.8e-17 as stored
+        lambda x: 0.1 * x == 0.3,
+        lambda x: -0.1 * x >= -0.3,
+        lambda x: 0.1 * x * x <= 0.9,  # a quadratic fiber: 0.1 * 9 exceeds 0.9
+    ],
+    ids=["le", "eq", "ge", "quadratic"],
+)
+def test_a_row_inside_the_solver_tolerance_refuses(row):
+    assert proof(_integer_model(row)) is None
+
+
+def test_refusing_keeps_the_answer_the_ordinary_solve_gives(monkeypatch):
+    """The exact test alone reported 64 at x = 2."""
+    monkeypatch.setenv("DISCOPT_FINITE_FIBERS", "1")
+    result = _integer_model(lambda x: 0.1 * x <= 0.3).solve(time_limit=30)
+    assert not str(result.algorithm_route).startswith("finite-fibers")
+    assert result.objective == pytest.approx(49.0, abs=1e-6)
+
+
+def test_an_equality_inside_the_solver_tolerance_is_not_infeasible(monkeypatch):
+    """The exact test alone reported infeasible; x = 3 is accepted and gives 9."""
+    monkeypatch.setenv("DISCOPT_FINITE_FIBERS", "1")
+    result = _integer_model(lambda x: 0.1 * x == 0.3, lambda x: x**2, 5).solve(time_limit=30)
+    assert result.status == "optimal"
+    assert result.objective == pytest.approx(9.0, abs=1e-6)
+
+
+def test_a_false_constant_equality_inside_the_tolerance_refuses():
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=4)
+    y = model.integer("y", lb=3, ub=3)
+    model.subject_to(0.1 * y == 0.3)
+    model.minimize((x - 2) ** 2)
+    assert proof(model) is None
+
+
+@pytest.mark.parametrize(
+    "row,expected",
+    [
+        (lambda x: 0.25 * x <= 0.5, 64),  # x = 3 misses by 0.25; x = 2 holds exactly
+        (lambda x: 0.25 * x <= 0.75, 49),  # x = 3 holds exactly
+        (lambda x: 0.25 * x * x <= 2.25, 49),  # a quadratic fiber, holds exactly at 3
+        (lambda x: 0.25 * x * x <= 1.0, 64),  # a quadratic fiber, x = 3 clearly fails
+    ],
+    ids=["clear", "exact", "quadratic-exact", "quadratic-clear"],
+)
+def test_rows_outside_the_grey_zone_still_decide(row, expected):
+    answer = proof(_integer_model(row))
+    assert answer is not None
+    assert answer[1] == expected
+
+
+@pytest.mark.parametrize("ub", [0.3 / 0.1, 3 - 1e-9], ids=["decimal", "short"])
+def test_a_bound_just_past_an_integer_refuses(ub):
+    """0.3 / 0.1 is stored as 2.9999999999999996, whose exact floor is 2."""
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=ub)
+    model.minimize((x - 10) ** 2)
+    assert proof(model) is None
+
+
+def test_a_large_exact_integer_bound_does_not_refuse():
+    model = dm.Model()
+    x = model.integer("x", lb=-500_000, ub=500_000)
+    model.minimize((x - 2) ** 2)
+    answer = proof(model)
+    assert answer is not None
+    assert answer[1] == 0
+
+
+def _row(values):
+    return _Polynomial.from_rationals(values, _Budget(math.inf))
+
+
+def test_interval_pruning_removes_only_what_the_whole_box_clearly_misses():
+    budget = _Budget(math.inf)
+    # 0.1 * x - 0.3 on x = 3 is above zero by 2.8e-17.
+    row = _row({(1,): F(0.1), (0,): -F(0.3)})
+    assert _row_possible(row, "<=", [(F(3), F(3))], budget) is True  # kept for the point tests
+    assert _row_possible(row, "<=", [(F(2), F(2))], budget) is True
+    assert _row_possible(row, "<=", [(F(4), F(4))], budget) is False
+    assert _row_possible(row, ">=", [(F(4), F(4))], budget) is True
+
+
+def test_a_value_pruning_keeps_is_still_refused_at_the_point():
+    """Two coordinates, so pruning runs before the fiber: x + y = 3 is inside the tolerance."""
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=5)
+    y = model.integer("y", lb=0, ub=5)
+    model.subject_to(0.1 * x + 0.1 * y <= 0.3)
+    model.minimize((x - 2) ** 2 + (y - 2) ** 2)
+    assert proof(model) is None
+
+
+def test_a_wide_box_does_not_refuse_integer_rows():
+    """Every miss is at least 1, far below the margin at the corner of the box (nvs11)."""
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=200)
+    y = model.integer("y", lb=0, ub=200)
+    model.subject_to(5 * x**2 + 10 * x * y + 8 * y**2 <= 1000)
+    model.minimize(-(x**2) - 2 * y)
+    answer = proof(model)
+    assert answer is not None
+    exact = min(
+        -(a**2) - 2 * b
+        for a in range(0, 15)
+        for b in range(0, 15)
+        if 5 * a * a + 10 * a * b + 8 * b * b <= 1000
+    )
+    assert answer[1] == exact
+
+
+def test_quadratic_fiber_judges_each_excluded_value_by_its_own_margin():
+    budget = _Budget(math.inf)
+    # x * x - 9 <= 0 on [0, 10]: 4 misses by 7 and 5 by 16.
+    assert _quadratic_segments(1, 0, -9, 0, 10, lambda x: 1, budget) == [(0, 3)]
+    with pytest.raises(_Decline):
+        _quadratic_segments(1, 0, -9, 0, 10, lambda x: 8, budget)
+    # A margin that grows with x does not refuse: 4 misses by more than 4, and 5 by more than 10.
+    assert _quadratic_segments(1, 0, -9, 0, 10, lambda x: x, budget) == [(0, 3)]
+    # A margin that catches an excluded value further out does: 5 misses by 16.
+    with pytest.raises(_Decline):
+        _quadratic_segments(
+            1, 0, -9, 0, 10, lambda x: 17 if x == 5 else 18 if x == 10 else 1, budget
+        )
+    # The whole domain is excluded, by at least 7 at x = 4.
+    assert _quadratic_segments(1, 0, -9, 4, 10, lambda x: 1, budget) == []
+    with pytest.raises(_Decline):
+        _quadratic_segments(1, 0, -9, 4, 10, lambda x: 8, budget)
+
+
+def _marker_model():
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=10)
+    model.minimize((x - 3) ** 2)
+    return model
+
+
+def test_marker_line_reports_the_gate_once_per_solve(monkeypatch, capfd):
+    monkeypatch.setenv("DISCOPT_FINITE_FIBERS", "1")
+    result = _marker_model().solve(time_limit=10)
+    assert str(result.algorithm_route).startswith("finite-fibers")
+    lines = [ln for ln in capfd.readouterr().out.splitlines() if ln.startswith("[feature]")]
+    assert len(lines) == 1
+    assert re.fullmatch(
+        r"\[feature\] name=finite-fibers applicable=1 acted=1 seconds=\d+\.\d+", lines[0]
+    )
+
+
+def test_marker_line_says_a_refused_model_is_not_applicable(capfd):
+    model = dm.Model()
+    x = model.continuous("x", lb=0, ub=1)
+    model.minimize(x**2)
+    started = time.perf_counter()
+    result = solve(
+        model, solve_started=started, time_limit=5, gap_tolerance=1e-4, abs_gap_tolerance=1e-6
+    )
+    assert result is None
+    assert "name=finite-fibers applicable=0 acted=0 " in capfd.readouterr().out
+
+
+def test_no_marker_line_with_the_switch_off(monkeypatch, capfd):
+    monkeypatch.delenv("DISCOPT_FINITE_FIBERS", raising=False)
+    _marker_model().solve(time_limit=10)
+    assert "[feature]" not in capfd.readouterr().out
