@@ -584,6 +584,75 @@ def test_a_row_on_a_completed_column_within_its_radius_refuses():
     assert proof(model) is None
 
 
+def _chained_objective(objective, *rows):
+    """y3 reads 2.8e-3 at x = 1 in exact arithmetic, but rounding in y1 reaches it amplified."""
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=1)
+    y1, y2, y3 = (model.continuous(f"y{i}", lb=0, ub=1) for i in (1, 2, 3))
+    model.subject_to(y1 == 0.1 * x + 0.2 * x - 0.3 * x)
+    model.subject_to(y2 == 1e7 * y1)
+    model.subject_to(y3 == 1e7 * y2)
+    for row in rows:
+        model.subject_to(row(x))
+    model.minimize(objective(x, y3))
+    return model
+
+
+@pytest.mark.parametrize(
+    "objective,expected",
+    [
+        (lambda x, y3: (x - 5) ** 2 + 1e4 * y3, 16.0),
+        (lambda x, y3: 10000 * y3 + (x - 1) ** 2, 0.0),
+    ],
+    ids=["16-not-25", "0-not-1"],
+)
+def test_rounding_that_can_change_the_winner_refuses(monkeypatch, objective, expected):
+    assert proof(_chained_objective(objective)) is None
+    monkeypatch.setenv("DISCOPT_FINITE_FIBERS", "1")
+    result = _chained_objective(objective).solve(time_limit=30, threads=1)
+    assert not str(result.algorithm_route).startswith("finite-fibers")
+    assert result.objective == pytest.approx(expected, abs=1e-3)
+
+
+def test_rounding_above_the_gap_tolerance_refuses_with_no_rival(monkeypatch):
+    """Only x = 1 is feasible, so there is no lead, but rounding moves the objective far."""
+
+    def build():
+        return _chained_objective(lambda x, y3: 1e4 * y3 + x * x, lambda x: x >= 1)
+
+    assert proof(build()) is not None
+    monkeypatch.setenv("DISCOPT_FINITE_FIBERS", "1")
+    result = build().solve(time_limit=30, threads=1)
+    assert not str(result.algorithm_route).startswith("finite-fibers")
+
+
+def test_an_objective_carrier_with_a_clear_lead_still_acts(monkeypatch):
+    """y == x * x has rounding far below the gap tolerance and below the lead of 1."""
+    monkeypatch.setenv("DISCOPT_FINITE_FIBERS", "1")
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=3)
+    y = model.continuous("y", lb=0, ub=9)
+    model.subject_to(y == x * x)
+    model.minimize(y - 2 * x)
+    result = model.solve(time_limit=30, threads=1)
+    assert str(result.algorithm_route).startswith("finite-fibers")
+    assert result.objective == pytest.approx(-1.0, abs=1e-9)
+
+
+def test_a_tied_rival_with_a_wide_reach_goes_to_the_gap_test(monkeypatch):
+    """x = 0 and x = 1 tie at 0 exactly, and only x = 1 has terms of 1e12 behind its column."""
+    monkeypatch.setenv("DISCOPT_FINITE_FIBERS", "1")
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=1)
+    y = model.continuous("y", lb=0, ub=1)
+    model.subject_to(y == 1e12 * x * x - (1e12 - 1) * x)
+    model.minimize(y - x + x * x - x)
+    assert proof(model) is not None
+    assert not str(model.solve(time_limit=30, threads=1).algorithm_route).startswith(
+        "finite-fibers"
+    )
+
+
 def _marker_model():
     model = dm.Model()
     x = model.integer("x", lb=0, ub=10)

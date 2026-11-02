@@ -18,6 +18,10 @@ A continuous column is completed exactly from its equality, while the solver's
 value only has to satisfy that row within its margin. Each completed column
 therefore has a radius, which is that margin carried through earlier columns'
 radii and divided by the column's coefficient, and the tests above add it in.
+The objective reads a column's exact value. Those radii are too wide to judge it,
+since their scale exceeds the gap tolerance, so it gets a second radius from
+rounding alone. A result refuses if that moves the objective by more than the gap
+tolerance, or by more than the winner's lead over another candidate.
 """
 
 from __future__ import annotations
@@ -52,6 +56,8 @@ _MARGIN_FACTOR = 2
 #: solver rounds an integer column's bounds with an absolute tolerance of 1e-5.
 _BOUND_MARGIN = _MARGIN_FACTOR * (_POINT_TOLERANCE + _INTEGRALITY_TOLERANCE)
 _NO_RADII: dict = {}
+#: Stands in for ``_POINT_TOLERANCE`` in the radius that covers rounding alone.
+_ROUNDING = Fraction(1, 2**52)
 
 
 class _Decline(Exception):
@@ -296,26 +302,35 @@ def _violation(value, sense):
     return value if sense == "<=" else -value if sense == ">=" else abs(value)
 
 
-def _term_reach(coefficient, powers, magnitudes, radii, budget):
+def _term_reach(
+    coefficient, powers, magnitudes, radii, budget, integrality=_INTEGRALITY_TOLERANCE
+):
     """A term's size at ``magnitudes``, and the most it reaches if its coordinates move.
 
-    A coordinate moves by the integrality tolerance plus its radius in ``radii``.
+    A coordinate moves by ``integrality`` plus its radius in ``radii``.
     """
     term = near = Fraction(abs(coefficient))
     for i, exponent in enumerate(powers):
         if not exponent:
             continue
         budget.charge()
-        reach = _INTEGRALITY_TOLERANCE + radii.get(i, 0)
+        reach = integrality + radii.get(i, 0)
         step = reach if exponent > 0 else -reach
-        if magnitudes[i] + step <= 0:
+        if exponent < 0 and magnitudes[i] <= reach:
             raise _Decline("coordinate inside its tolerance of a pole")
         term = budget.rational(term * magnitudes[i] ** exponent)
         near = budget.rational(near * (magnitudes[i] + step) ** exponent)
     return term, near
 
 
-def _margin(poly, magnitudes, budget, radii=_NO_RADII):
+def _margin(
+    poly,
+    magnitudes,
+    budget,
+    radii=_NO_RADII,
+    tolerance=_POINT_TOLERANCE,
+    integrality=_INTEGRALITY_TOLERANCE,
+):
     """A larger violation means the solver rejects the point too, in ``poly``'s scaled units.
 
     ``magnitudes`` holds the largest ``|x_i|`` being judged, for every coordinate a
@@ -325,14 +340,14 @@ def _margin(poly, magnitudes, budget, radii=_NO_RADII):
     largest = Fraction(poly.scale)
     jacobian_times_point = moved = Fraction(0)
     for powers, coefficient in poly.terms:
-        term, near = _term_reach(coefficient, powers, magnitudes, radii, budget)
+        term, near = _term_reach(coefficient, powers, magnitudes, radii, budget, integrality)
         degree = sum(abs(exponent) for exponent in powers)
         if degree:
             jacobian_times_point = budget.rational(jacobian_times_point + degree * term)
         else:
             largest = max(largest, term)
         moved = budget.rational(moved + near - term)
-    return _MARGIN_FACTOR * (_POINT_TOLERANCE * max(largest, jacobian_times_point) + moved)
+    return _MARGIN_FACTOR * (tolerance * max(largest, jacobian_times_point) + moved)
 
 
 def _interval(poly, box, budget):
@@ -457,10 +472,29 @@ def _decode_images(source, domains, fixed, budget):
     return [r for r in rows if r is not None], removed, decoders
 
 
+def _radius(poly, i, a, magnitudes, radii, budget, tolerance, integrality):
+    """How far a column's value can be from the exact solution of its row, ``a`` its coefficient."""
+    # The coefficient itself can move with the other coordinates.
+    spread = 0
+    for powers, c in poly.terms:
+        if powers[i]:
+            others = powers[:i] + (0,) + powers[i + 1 :]
+            term, near = _term_reach(c, others, magnitudes, radii, budget, integrality)
+            spread = budget.rational(spread + near - term)
+    if abs(a) <= spread:
+        raise _Decline("coefficient inside its own uncertainty")
+    margin = _margin(poly, magnitudes, budget, radii, tolerance, integrality)
+    return budget.rational(margin / (abs(a) - spread))
+
+
 def _complete(values, source, rows, removed, decoders, budget):
-    """Return the full point, and how far the solver's value of each completed column can be."""
+    """Return the full point, and how far the solver's value of each completed column can be.
+
+    The last result holds the distance from rounding alone, for judging the objective.
+    """
     remaining = set(range(len(source.variables))) - values.keys() - removed
     radii = {}
+    rounding = {}
     while remaining:
         progress = False
         for poly, sense in rows:
@@ -492,19 +526,15 @@ def _complete(values, source, rows, removed, decoders, budget):
                     raise _Decline("coefficient inside the solver tolerance")
                 values[i] = budget.rational(-Fraction(coefficient.get((), 0), a))
                 magnitudes = {k: abs(x) for k, x in values.items()}
-                # The coefficient itself can move with the other coordinates.
-                spread = 0
-                for powers, c in poly.terms:
-                    if any(e and k not in values for k, e in enumerate(powers)):
-                        raise _Decline("row uses a column not yet completed")
-                    if powers[i]:
-                        others = powers[:i] + (0,) + powers[i + 1 :]
-                        term, near = _term_reach(c, others, magnitudes, radii, budget)
-                        spread = budget.rational(spread + near - term)
-                if abs(a) <= spread:
-                    raise _Decline("coefficient inside its own uncertainty")
-                margin = _margin(poly, magnitudes, budget, radii)
-                radii[i] = budget.rational(margin / (abs(a) - spread))
+                if any(
+                    e and k not in values for powers, _ in poly.terms for k, e in enumerate(powers)
+                ):
+                    raise _Decline("row uses a column not yet completed")
+                radius = _radius(
+                    poly, i, a, magnitudes, radii, budget, _POINT_TOLERANCE, _INTEGRALITY_TOLERANCE
+                )
+                rounding[i] = _radius(poly, i, a, magnitudes, rounding, budget, _ROUNDING, 0)
+                radii[i] = radius
                 remaining.remove(i)
                 progress = True
         if not progress:
@@ -518,7 +548,7 @@ def _complete(values, source, rows, removed, decoders, budget):
                 raise _Decline("noninteger encoded image")
             for k, child in enumerate(children):
                 values[child] = Fraction((int(value) >> k) & 1)
-    return tuple(values[i] for i in range(len(source.variables))), radii
+    return tuple(values[i] for i in range(len(source.variables))), radii, rounding
 
 
 def _feasible(source, point, radii, budget):
@@ -556,6 +586,17 @@ def _feasible(source, point, radii, budget):
     if undecided:
         raise _Decline("point inside the solver tolerance")
     return True
+
+
+def _objective_reach(source, point, rounding, budget):
+    """How far rounding in the completed columns can move the objective at this point."""
+    magnitudes = [abs(x) for x in point]
+    reach = 0
+    for powers, coefficient in source.objective.terms:
+        if any(powers[i] for i in rounding):
+            term, near = _term_reach(coefficient, powers, magnitudes, rounding, budget, 0)
+            reach = budget.rational(reach + near - term)
+    return Fraction(reach, source.objective.scale)
 
 
 def _product_image(source, domains, fixed, rows, removed, decoders, budget):
@@ -642,14 +683,15 @@ def _product_image(source, domains, fixed, rows, removed, decoders, budget):
                 values.update({i: Fraction(lo) for i, (lo, _) in domains.items()})
                 values.update(zip(halves[0], map(Fraction, tables[0][lhs])))
                 values.update(zip(halves[1], map(Fraction, rhs)))
-                point, radii = _complete(values, source, rows, removed, decoders, budget)
-                best = value, point, radii
+                point, radii, _ = _complete(values, source, rows, removed, decoders, budget)
+                best = value, point, radii, 0
     if best is None or not _feasible(source, best[1], best[2], budget):
         return None
     return (
         Fraction(best[0], source.objective.scale),
         best[1],
         best[2],
+        best[3],
         "product-image",
         len(left) + len(tables[1]),
     )
@@ -807,6 +849,7 @@ def _enumerate_fibers(source, domains, fixed, rows, removed, decoders, budget):
         return None
     others = [i for i in domains if i != j]
     best = None
+    scored = []
     checked = 0
     for assignment in product(*(range(domains[i][0], domains[i][1] + 1) for i in others)):
         budget.charge()
@@ -814,11 +857,13 @@ def _enumerate_fibers(source, domains, fixed, rows, removed, decoders, budget):
         values.update(zip(others, map(Fraction, assignment)))
         checked += 1
         if j is None:
-            point, radii = _complete(values, source, rows, removed, decoders, budget)
+            point, radii, rounding = _complete(values, source, rows, removed, decoders, budget)
             if _feasible(source, point, radii, budget):
                 value = source.objective.evaluate(point, budget)
+                reach = _objective_reach(source, point, rounding, budget)
+                scored.append((value, reach))
                 if best is None or value < best[0]:
-                    best = value, point, radii
+                    best = value, point, radii, reach
             continue
         intervals = [domains[j]]
         magnitudes = {i: abs(x) for i, x in values.items()}
@@ -864,11 +909,19 @@ def _enumerate_fibers(source, domains, fixed, rows, removed, decoders, budget):
                 value = Fraction((a * x + b) * x + c, source.objective.scale)
                 if best is None or value < best[0]:
                     point_values = {**values, j: Fraction(x)}
-                    point, radii = _complete(point_values, source, rows, removed, decoders, budget)
+                    point, radii, _ = _complete(
+                        point_values, source, rows, removed, decoders, budget
+                    )
                     if _feasible(source, point, radii, budget):
-                        best = value, point, radii
+                        best = value, point, radii, 0
     if best is None:
         return None
+    if scored:
+        # An exact tie has no lead to lose, so its reach goes to the gap test instead.
+        reach = max(r for value, r in scored if value == best[0])
+        if any(r + reach > value - best[0] for value, r in scored if value != best[0]):
+            raise _Decline("rounding can change the winner")
+        best = (*best[:3], reach)
     return *best, "rational-fibers", checked
 
 
@@ -898,10 +951,10 @@ def prove(model, *, deadline, max_work=2_000_000, admitted=None):
             )
         if result is None or time.perf_counter() >= deadline:
             return None
-        value, point, radii, method, count = result
+        value, point, radii, reach, method, count = result
         if source != _capture(model, budget) or not _feasible(source, point, radii, budget):
             return None
-        return source.sign, value, point, method, count, budget.work
+        return source.sign, value, point, method, count, budget.work, reach
     except (_Decline, ZeroDivisionError, OverflowError, RecursionError):
         return None
 
@@ -945,8 +998,10 @@ def _solve(model, solve_started, time_limit, gap_tolerance, abs_gap_tolerance, a
     answer = prove(model, deadline=time.perf_counter() + allowance, admitted=admitted)
     if answer is None:
         return None
-    sign, value, point, method, count, work = answer
+    sign, value, point, method, count, work, reach = answer
     try:
+        if reach > abs_gap_tolerance and reach / max(abs(value), 1e-10) > gap_tolerance:
+            return None
         if any(Fraction(float(x)) != x for x in point):
             return None
         import numpy as np
