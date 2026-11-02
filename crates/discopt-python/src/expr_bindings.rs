@@ -260,28 +260,65 @@ const LABEL_CELL_RESULT_OPS:usize=10_000;
 const LABEL_CELL_BASE_ENTRIES:usize=368;
 const LABEL_CELL_RESULT_ENTRIES:usize=52;
 fn label_cell_slots(n:usize)->PyResult<usize>{
-    n.checked_mul(2).and_then(|n|n.checked_add(16)).ok_or_else(||exact_error(Refusal::Budget))
+    n.checked_mul(4).and_then(|n|n.checked_add(48)).ok_or_else(||exact_error(Refusal::Budget))
 }
-fn empty_retirement<'py>(py:Python<'py>,capacity:usize)->PyResult<Bound<'py,PyList>>{
-    let list=unsafe{Bound::<PyAny>::from_owned_ptr_or_err(py,pyo3::ffi::PyList_New(capacity as isize))?}
-        .downcast_into::<PyList>()?;
-    for i in 0..capacity{list.set_item(i,py.None())?;}
-    Ok(list)
+// Snapshots share both storage and cursor. No Python inspection field owns
+// capacity. Slots are visited by the containing representation's GC traversal.
+struct LabelArena { slots: Vec<Option<PyObject>>, used: usize }
+type SharedLabelArena = std::sync::Arc<std::sync::Mutex<LabelArena>>;
+fn label_retire(_py:Python<'_>,owner:&mut LabelOwner,value:&Bound<'_,PyAny>)->PyResult<()>{
+    let mut arena=owner.retired.lock().map_err(|_|exact_error(Refusal::Source))?;
+    let i=arena.used;
+    if i>=arena.slots.len(){return Err(exact_error(Refusal::Budget));}
+    arena.slots[i]=Some(value.clone().unbind()); arena.used=i+1; Ok(())
 }
-fn label_retire(py:Python<'_>,owner:&mut LabelOwner,value:&Bound<'_,PyAny>)->PyResult<()>{
-    if owner.retired_used>=owner.retired.bind(py).len(){return Err(exact_error(Refusal::Budget));}
-    owner.retired.bind(py).set_item(owner.retired_used,value)?;
-    owner.retired_used+=1;Ok(())
-}
-fn label_grow_retirement(py:Python<'_>,owner:&mut LabelOwner,extra:usize)->PyResult<()>{
-    let old=owner.retired.bind(py);
-    let capacity=old.len().checked_add(extra).ok_or_else(||exact_error(Refusal::Budget))?;
-    // Exact whole requested array, not a net-live/amortized delta.
+fn label_grow_retirement(_py:Python<'_>,owner:&mut LabelOwner,extra:usize)->PyResult<()>{
+    let mut arena=owner.retired.lock().map_err(|_|exact_error(Refusal::Source))?;
+    let old=arena.slots.len();
+    let capacity=old.checked_add(extra).ok_or_else(||exact_error(Refusal::Budget))?;
     owner.context.lock().map_err(|_|exact_error(Refusal::Source))?
-        .reserve_label_publication(old.len()+capacity,capacity,64+8*capacity).map_err(exact_error)?;
-    let next=empty_retirement(py,capacity)?;
-    for i in 0..owner.retired_used{next.set_item(i,old.get_item(i)?)?;}
-    owner.retired=next.unbind();Ok(())
+        .reserve_label_publication(4*(old+capacity)+64,old+capacity,
+            (old+capacity)*std::mem::size_of::<Option<PyObject>>()+128).map_err(exact_error)?;
+    let mut slots=Vec::with_capacity(capacity); slots.resize_with(capacity,||None);
+    for (target,source) in slots.iter_mut().zip(arena.slots.iter_mut()){*target=source.take();}
+    arena.slots=slots; Ok(())
+}
+// This marker is native, nonweak and covers every decref in a release, including
+// scope/representation default drops. Never keep an owner/arena lock over it.
+std::thread_local!{static LABEL_RELEASING:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};}
+struct LabelReleaseGuard;
+impl LabelReleaseGuard {
+    fn new()->Self{LABEL_RELEASING.with(|v|v.set(v.get()+1));Self}
+    fn check()->PyResult<()>{
+        if LABEL_RELEASING.with(|v|v.get()!=0){Err(exact_error(Refusal::Source))}else{Ok(())}
+    }
+}
+impl Drop for LabelReleaseGuard{fn drop(&mut self){LABEL_RELEASING.with(|v|v.set(v.get()-1));}}
+// Release a completed association before a new operation is admitted. All old
+// guards are destroyed inside the native marker, even if a weak scope is dead.
+fn label_release_completed(py:Python<'_>,model:&Bound<'_,PyAny>)->PyResult<()>{
+    LabelReleaseGuard::check()?;
+    let _release=LabelReleaseGuard::new();
+    let association=label_slot_read(py,model,true)?;
+    if let Ok(rep)=association.extract::<PyRef<'_,PyModelRepr>>(){
+        let old=if let Some(lock)=rep.label_owner.get(){
+            let mut guard=lock.lock().map_err(|_|exact_error(Refusal::Source))?;
+            if guard.as_ref().is_some_and(|o|o.completed){guard.take()}else{None}
+        }else{None};
+        if let Some(old)=old{
+            label_slot_write(py,model,true,&py.None().into_bound(py))?;
+            label_slot_write(py,old.operation.bind(py),false,&py.None().into_bound(py))?;
+            // Retire closed scopes with the association. Their fields may own
+            // destructor-sensitive manager return values.
+            let slots=std::mem::take(&mut old.retired.lock().map_err(|_|exact_error(Refusal::Source))?.slots);
+            for value in slots.into_iter().flatten(){
+                if let Ok(scope)=value.bind(py).downcast::<LabelScope>(){scope.borrow_mut().clear_refs(py);}
+                drop(value);
+            }
+            drop(old);
+        }
+    }
+    Ok(())
 }
 impl LabelOwner{
     fn admit(&mut self,py:Python<'_>,scope:bool)->PyResult<usize>{
@@ -325,7 +362,7 @@ impl LabelOwner{
                 cells.checked_mul(LABEL_CELL_RESULT_ENTRIES*128).ok_or_else(||exact_error(Refusal::Budget))?)
                 .map_err(exact_error)?;
         }
-        label_grow_retirement(py,self,cells.checked_mul(2).ok_or_else(||exact_error(Refusal::Budget))?)
+        label_grow_retirement(py,self,cells.checked_mul(4).ok_or_else(||exact_error(Refusal::Budget))?)
     }
 }
 // Pinned 64-bit CPython3.13 dictionary layout. Capacity is checked before
@@ -334,15 +371,45 @@ impl LabelOwner{
 struct LabelDictHeader{object:pyo3::ffi::PyObject,used:isize,version:u64,keys:*const LabelKeysHeader,values:*const std::ffi::c_void}
 #[repr(C)]
 struct LabelKeysHeader{refs:isize,log_size:u8,log_indices:u8,kind:u8,pad:u8,version:u32,usable:isize,entries:isize}
-fn bounded_label_dictionary(dict:&Bound<'_,PyDict>,limit:usize)->bool{
+fn label_dictionary_shape(dict:&Bound<'_,PyDict>,limit:usize)->PyResult<(usize,usize)>{
     unsafe{
-        if std::mem::size_of::<pyo3::ffi::PyObject>()!=16 || std::mem::size_of::<LabelKeysHeader>()!=32
-            || !std::ffi::CStr::from_ptr(pyo3::ffi::Py_GetVersion()).to_bytes().starts_with(b"3.13."){return false;}
+        if !dict.is_exact_instance_of::<PyDict>() || std::mem::size_of::<pyo3::ffi::PyObject>()!=16
+            || std::mem::size_of::<LabelKeysHeader>()!=32
+            || !std::ffi::CStr::from_ptr(pyo3::ffi::Py_GetVersion()).to_bytes().starts_with(b"3.13."){
+            return Err(exact_error(Refusal::Source));
+        }
         let header=&*(dict.as_ptr() as *const LabelDictHeader);
-        if header.keys.is_null(){return false;}
+        if header.keys.is_null(){return Err(exact_error(Refusal::Source));}
         let keys=&*header.keys;
-        keys.entries>=0 && keys.entries as usize<=limit && keys.log_size<=9
+        let slots=1usize.checked_shl(keys.log_size as u32).ok_or_else(||exact_error(Refusal::Budget))?;
+        let envelope=limit.checked_mul(4).and_then(|n|n.checked_add(32))
+            .and_then(usize::checked_next_power_of_two).ok_or_else(||exact_error(Refusal::Budget))?;
+        if header.used<0 || keys.entries<0 || header.used as usize>limit
+            || keys.entries as usize>limit || slots>envelope{
+            return Err(exact_error(Refusal::Budget));
+        }
+        Ok((keys.entries as usize,slots))
     }
+}
+fn bounded_label_dictionary(dict:&Bound<'_,PyDict>,limit:usize)->bool{
+    label_dictionary_shape(dict,limit).is_ok()
+}
+// Admission precedes iteration, string conversion and every following lookup
+// span. GIL held, GC disabled, and only exact builtin strings are admitted.
+fn label_admit_dictionary(rep:&PyModelRepr,dict:&Bound<'_,PyDict>,limit:usize,lookups:usize)->PyResult<()>{
+    let (entries,slots)=label_dictionary_shape(dict,limit)?;
+    rep.exact_guard()?.reserve_label_publication(entries+1,0,0).map_err(exact_error)?;
+    let mut names=0usize;let mut longest=0usize;
+    for (key,_) in dict.iter(){
+        if !key.is_exact_instance_of::<PyString>(){return Err(exact_error(Refusal::Source));}
+        let n=unsafe{pyo3::ffi::PyUnicode_GetLength(key.as_ptr())} as usize;
+        if n>256{return Err(exact_error(Refusal::Budget));}
+        names=names.checked_add(n*4).ok_or_else(||exact_error(Refusal::Budget))?;
+        longest=longest.max(n);
+    }
+    let probes=lookups.checked_mul(slots).and_then(|n|n.checked_mul(2+longest))
+        .and_then(|n|n.checked_add(names+entries)).ok_or_else(||exact_error(Refusal::Budget))?;
+    rep.exact_guard()?.reserve_label_publication(probes,0,names).map_err(exact_error)
 }
 fn label_namespace_copy<'py>(py:Python<'py>,old:&Bound<'py,PyDict>,limit:usize)->PyResult<Bound<'py,PyDict>>{
     let fields=PyDict::new(py);
@@ -386,6 +453,23 @@ struct LabelScope {
     limit:Option<f64>,cell:Option<usize>,entered:bool,closed:bool,
     constructor_ready:bool,capture_ready:bool,root:bool,pending:LabelAttemptCost,native_thread:std::thread::ThreadId,
 }
+impl LabelScope {
+    fn clear_refs(&mut self,py:Python<'_>){
+        let _release=LabelReleaseGuard::new();
+        self.manager=None;self.operation=None;self.teardown=None;
+        self.close_failure=None;self.token=None;self.representation=None;
+        self.model=py.None();self.variable=py.None();
+    }
+}
+impl Drop for LabelScope{fn drop(&mut self){Python::with_gil(|py|self.clear_refs(py));}}
+impl PyModelRepr {
+    fn clear_refs(&mut self,_py:Python<'_>){
+        let _release=LabelReleaseGuard::new();
+        let owner=self.label_owner.get().and_then(|lock|lock.lock().ok().and_then(|mut o|o.take()));
+        self.source_pins.clear();drop(owner);
+    }
+}
+impl Drop for PyModelRepr{fn drop(&mut self){Python::with_gil(|py|self.clear_refs(py));}}
 #[pymethods]
 impl LabelScope{
     fn __traverse__(&self,visit:pyo3::class::gc::PyVisit<'_>)->Result<(),pyo3::class::gc::PyTraverseError>{
@@ -394,14 +478,13 @@ impl LabelScope{
         if let Some(v)=&self.representation{visit.call(v)?;}if let Some(v)=&self.teardown{visit.call(v)?;}
         if let Some(v)=&self.token{visit.call(v)?;}if let Some(v)=&self.close_failure{visit.call(v)?;}Ok(())
     }
-    fn __clear__(&mut self){
-        self.manager=None;self.operation=None;self.representation=None;self.teardown=None;self.close_failure=None;self.token=None;
-    }
+    fn __clear__(&mut self,py:Python<'_>){self.clear_refs(py);}
     #[getter]
     fn gen(&self,py:Python<'_>)->PyResult<PyObject>{
         Ok(self.manager.as_ref().ok_or_else(||exact_error(Refusal::Source))?.bind(py).getattr("gen")?.unbind())
     }
     fn __enter__(slf:Py<Self>,py:Python<'_>)->PyResult<PyObject>{
+        LabelReleaseGuard::check()?;
         let _gc=CaptureGcGuard::new(py);
         let (model,variable,limit)={
             let mut s=slf.borrow_mut(py);
@@ -418,6 +501,7 @@ impl LabelScope{
                 return Err(exact_error(Refusal::Source));
             }
         }
+        label_release_completed(py,model.bind(py))?;
         let association=label_slot_read(py,model.bind(py),true)?;
         if let Some(root)=label_active_root(py)?{
             if let Some(rep)=root.borrow(py).representation.as_ref(){
@@ -532,37 +616,46 @@ fn finish_label_scope(py:Python<'_>,scope:&Py<LabelScope>,primary:Option<&PyErr>
             }
         }else{None}
     }else{None};
-    let selected=primary.or(reset_error.as_ref());
     let r=rep.bind(py).borrow();
-    let mut owner=r.label_owner.get().ok_or_else(||exact_error(Refusal::Source))?
-        .lock().map_err(|_|exact_error(Refusal::Source))?.take().ok_or_else(||exact_error(Refusal::Source))?;
-    // Original model slot is detached before fallible final mutation.
-    let detach=if root{
-        label_clear_root();
-        label_slot_write(py,model.bind(py),true,&py.None().into_bound(py))
+    {
+        let mut lock=r.label_owner.get().ok_or_else(||exact_error(Refusal::Source))?
+            .lock().map_err(|_|exact_error(Refusal::Source))?;
+        let owner=lock.as_mut().ok_or_else(||exact_error(Refusal::Source))?;
+        label_retire(py,owner,scope.bind(py).as_any())?;
+        if let Some(error)=reset_error.as_ref(){label_retire(py,owner,error.value_bound(py))?;}
+    }
+    let terminal=if primary.is_none() && reset_error.is_none(){
+        let expected=r._label_expected(py)?;
+        let tuple=expected.as_ref().map(|v|v.bind(py).downcast::<PyTuple>()).transpose()?;
+        r.source_matches_native(py,model.bind(py),tuple,true).and_then(|matches|{
+            if matches{Ok(())}else{
+                let error=label_callback(py,"SourceRefusal")?.call1(("source changed during the operation",))?;
+                Err(PyErr::from_value(error))
+            }
+        })
     }else{Ok(())};
-    let result=(||{
-        let consumed=owner.consume(cell);
+    let selected=primary.or(reset_error.as_ref()).or(terminal.as_ref().err());
+    let mut owner=r.label_owner.get().unwrap().lock().map_err(|_|exact_error(Refusal::Source))?
+        .take().ok_or_else(||exact_error(Refusal::Source))?;
+    let cleanup=(||{
         if let Some(error)=selected{
             r.refuse_exact(Refusal::Source);
-            label_retire(py,&mut owner,scope.bind(py).as_any())?;
             retain_label_failure(py,&mut owner,error.value_bound(py))?;
             withdraw_label_owner(py,&mut owner)?;
         }
-        owner.terminating=false;
-        consumed
+        // An accepted cell remains live until actual-error retention and the
+        // complete original population/cache withdrawal are finished.
+        owner.consume(cell)?;
+        owner.terminating=false;owner.completed=root;
+        Ok(())
     })();
-    if root{
-        let _=r.label_final_cost.set(owner.attempts);
-    }else{
-        *r.label_owner.get().unwrap().lock().map_err(|_|exact_error(Refusal::Source))?=Some(owner);
-    }
-    // Preserve primary identity on failure; never return a certified success
-    // from an unsuccessful cleanup. Universal OOM recovery is unqualified.
+    if root{let _=r.label_final_cost.set(owner.attempts);label_clear_root();}
+    *r.label_owner.get().unwrap().lock().map_err(|_|exact_error(Refusal::Source))?=Some(owner);
     if primary.is_some(){return Ok(());}
     if let Some(error)=reset_error{return Err(error);}
+    terminal?;cleanup?;
     if enter_failure{return Err(exact_error(Refusal::Source));}
-    detach?;result
+    Ok(())
 }
 
 static LABEL_VARIABLE: OnceLock<Py<PyAny>>=OnceLock::new();
@@ -576,8 +669,8 @@ struct LabelOwner {
     owned: Py<PyTuple>,
     model: Py<PyAny>,
     context: SharedContext,
-    retired: Py<PyList>,
-    retired_used: usize,
+    retired: SharedLabelArena,
+    completed: bool,
     cells: Vec<LabelCell>,
     next_cell: usize,
     depth: usize,
@@ -591,7 +684,7 @@ impl LabelOwner {
             operation: self.operation.clone_ref(py), fields: self.fields.clone_ref(py),
             staged: self.staged.clone_ref(py), owned: self.owned.clone_ref(py),
             model: self.model.clone_ref(py), context:self.context.clone(),
-            retired:self.retired.clone_ref(py),retired_used:self.retired_used,
+            retired:self.retired.clone(),completed:self.completed,
             cells:Vec::new(),next_cell:self.next_cell,depth:self.depth,
             attempts:self.attempts,terminating:self.terminating,native_thread:self.native_thread,
         }
@@ -612,7 +705,7 @@ fn withdraw_label_owner(py: Python<'_>, owner: &mut LabelOwner) -> PyResult<()> 
     label_retire(py,owner,current.as_any())?;
     let operation_fields = label_namespace_copy(py,current,64)?;
     label_retire(py,owner,operation_fields.as_any())?;
-    operation_fields.set_item("_exact_label_retirement",owner.retired.bind(py))?;
+    operation_fields.set_item("_exact_label_retirement",py.None())?;
     operation_fields.set_item("_exact_label_discarded_namespace", owner.fields.bind(py))?;
     operation_fields.set_item("_exact_label_discarded_current_namespace", current)?;
     operation_fields.set_item("_exact_label_discarded_staged", owner.staged.bind(py))?;
@@ -686,6 +779,7 @@ fn withdraw_label_owner(py: Python<'_>, owner: &mut LabelOwner) -> PyResult<()> 
 // exception too, so discarded namespace finalizers cannot run in that gap.
 // This is failure lifetime storage, never proof authority or a native cycle.
 fn retain_label_failure(py: Python<'_>, owner: &mut LabelOwner, reason: &Bound<'_, PyAny>) -> PyResult<()> {
+    label_retire(py,owner,reason)?;
     if unsafe { pyo3::ffi::PyExceptionInstance_Check(reason.as_ptr()) } == 0 {
         return Err(exact_error(Refusal::Source));
     }
@@ -695,13 +789,49 @@ fn retain_label_failure(py: Python<'_>, owner: &mut LabelOwner, reason: &Bound<'
     label_retire(py,owner,old.as_any())?;
     let fields=label_namespace_copy(py,old,64)?;
     label_retire(py,owner,fields.as_any())?;
-    fields.set_item("_exact_label_retirement",owner.retired.bind(py))?;
+    fields.set_item("_exact_label_retirement",py.None())?;
     fields.set_item("_exact_label_discarded_exception_namespace", old)?;
     fields.set_item("_exact_label_operation", owner.operation.bind(py))?;
     if unsafe { pyo3::ffi::PyObject_GenericSetDict(reason.as_ptr(), fields.as_ptr(), std::ptr::null_mut()) } != 0 {
         return Err(PyErr::fetch(py));
     }
     Ok(())
+}
+fn label_tuple_complete(rep:&PyModelRepr,d:&Bound<'_,PyDict>)->PyResult<bool>{
+    label_admit_dictionary(rep,d,160,40)?;
+    let get=|name:&str|d.get_item(name)?.ok_or_else(||exact_error(Refusal::Source));
+    let text=|name:&str,want:&str|->PyResult<bool>{let v=get(name)?;
+        Ok(v.is_exact_instance_of::<PyString>() && v.extract::<&str>()?==want)};
+    let number=|name:&str|->PyResult<Option<f64>>{let v=get(name)?;
+        if !v.is_exact_instance_of::<pyo3::types::PyFloat>(){return Ok(None);}
+        let n=v.extract::<f64>()?;Ok(n.is_finite().then_some(n))};
+    let flag=|name:&str,want:bool|->PyResult<bool>{let v=get(name)?;
+        Ok(v.is_exact_instance_of::<pyo3::types::PyBool>() && v.extract::<bool>()?==want)};
+    let Some(value)=number("objective")? else{return Ok(false);};
+    for name in ["bound","root_bound"]{if number(name)?!=Some(value){return Ok(false);}}
+    for name in ["gap","root_gap"]{if number(name)?!=Some(0.0){return Ok(false);}}
+    let (Some(root),Some(wall))=(number("root_time")?,number("wall_time")?)else{return Ok(false);};
+    if root<0.0 || wall<root{return Ok(false);}
+    for (name,want) in [("status","optimal"),("bound_source","exact_label"),("termination","gap"),
+        ("algorithm_route","source-bound:exact-label-root")]{if !text(name,want)?{return Ok(false);}}
+    for (name,want) in [("bound_valid",true),("gap_certified",true),("convex_fast_path",false),("nlp_bb",false)]{
+        if !flag(name,want)?{return Ok(false);}
+    }
+    for name in ["node_count","mip_count"]{let v=get(name)?;
+        if !v.is_exact_instance_of::<pyo3::types::PyInt>() || v.extract::<i64>()?!=0{return Ok(false);}}
+    for name in ["constraint_duals","bound_duals_lower","bound_duals_upper","kkt","solve_report",
+        "pounce_qp_iterate","infeasibility_certificate","error"]{if !get(name)?.is_none(){return Ok(false);}}
+    let raw=get("solver_stats")?;
+    let Ok(stats)=raw.downcast::<PyDict>()else{return Ok(false);};
+    label_admit_dictionary(rep,stats,64,5)?;
+    for name in ["certificate_scope","primal_scope"]{
+        let Some(v)=stats.get_item(name)? else{return Ok(false);};
+        if !v.is_exact_instance_of::<PyString>() || v.extract::<&str>()?!="captured-original-domain"{return Ok(false);}
+    }
+    for name in ["source_point_checked","global_bound_qualified"]{
+        if !stats.get_item(name)?.is_some_and(|v|v.is(&true.into_pyobject(d.py()).unwrap())){return Ok(false);}
+    }
+    Ok(true)
 }
 // Prepared label-only publication. All Python calls, dict validation, point
 // copies and possible old-value destruction precede the final capture. The
@@ -718,6 +848,7 @@ struct LabelPublication<'py> {
     staged: Option<Bound<'py, PyList>>,
     owned: Option<Bound<'py, PyTuple>>,
     entries: Vec<Bound<'py, PyTuple>>,
+    terminal: bool,
 }
 // Get the real ContextVar through raw module dictionaries. ContextVar cannot
 // be subclassed; its builtin get invokes no Python owner-lookup hook.
@@ -762,14 +893,12 @@ fn label_dictionary<'py>(
         )?
     };
     let dict = raw.downcast_into::<PyDict>()?;
-    if !bounded_label_dictionary(&dict,limit) || dict.len() > limit || dict.iter().any(|(k, _)| !k.is_exact_instance_of::<PyString>()) {
-        return Err(exact_error(Refusal::Source));
-    }
+    label_admit_dictionary(rep,&dict,limit,1)?;
     Ok(dict)
 }
 impl<'py> LabelPublication<'py> {
     fn capture(py: Python<'py>, rep: &PyModelRepr, entered: std::time::Instant,
-        expected: Option<&Bound<'py, PyTuple>>,
+        expected: Option<&Bound<'py, PyTuple>>, terminal:bool,
     ) -> PyResult<Self> {
         let mut out = Self {
             results: Vec::new(),
@@ -782,7 +911,7 @@ impl<'py> LabelPublication<'py> {
             variable: None,
             staged: None,
             owned: None,
-            entries: Vec::new(),
+            entries: Vec::new(),terminal,
         };
         let (variable, observed) = label_operation(py)?;
         let (operation, fields, staged, owned) = if let Some(expected) = expected {
@@ -793,7 +922,7 @@ impl<'py> LabelPublication<'py> {
             let fields = expected.get_item(1)?.downcast_into::<PyDict>()?;
             let staged = expected.get_item(2)?.downcast_into::<PyList>()?;
             let owned = expected.get_item(3)?.downcast_into::<PyTuple>()?;
-            if !observed.is(&operation)
+            if (!terminal && !observed.is(&operation))
                 || !label_dictionary(rep, &operation, 64)?.is(&fields)
                 || owned.is_empty()
             {
@@ -892,7 +1021,7 @@ impl<'py> LabelPublication<'py> {
         {
             return Err(exact_error(Refusal::Source));
         }
-        if !label_context_get(model.py(),self.variable.as_ref().unwrap())?
+        if !self.terminal && !label_context_get(model.py(),self.variable.as_ref().unwrap())?
             .is(self.operation.as_ref().unwrap())
         {
             return Err(exact_error(Refusal::Source));
@@ -909,17 +1038,7 @@ impl<'py> LabelPublication<'py> {
         model: &Bound<'py, PyAny>,
         types: &CaptureTypes<'py>,
     ) -> PyResult<()> {
-        let observed = label_callback(py,"_active_operation")?.call0()?;
-        let Some(op) = &self.operation else {
-            return if observed.is_none() {
-                Ok(())
-            } else {
-                Err(exact_error(Refusal::Source))
-            };
-        };
-        if !observed.is(op) {
-            return Err(exact_error(Refusal::Source));
-        }
+        if self.operation.is_none(){return Ok(());}
         self.stage_matches(rep, model)?;
         let fields = self.fields.as_ref().unwrap();
         let count = self.entries.len();
@@ -928,7 +1047,6 @@ impl<'py> LabelPublication<'py> {
         }
         self.results = Vec::with_capacity(count);
         self.elapsed = Vec::with_capacity(count);
-        let mut snapshots = Vec::with_capacity(2 * count);
         for entry in &self.entries {
             let result = entry.get_item(0)?;
             if !result.get_type().is(&types.classes["SolveResult"]) {
@@ -942,6 +1060,7 @@ impl<'py> LabelPublication<'py> {
                 return Err(exact_error(Refusal::Source));
             }
             let stats = stats_raw.downcast_into::<PyDict>()?;
+            label_admit_dictionary(rep,&stats,64,16)?;
             if dict.len() > 160
                 || stats.len() > 64
                 || stats
@@ -950,34 +1069,8 @@ impl<'py> LabelPublication<'py> {
             {
                 return Err(exact_error(Refusal::Source));
             }
-            for image in [&dict, &stats] {
-                let mut items = Vec::with_capacity(image.len());
-                for pair in image.iter() {
-                    items.push(pair);
-                }
-                snapshots.push((image.clone(), items));
-            }
             self.results.push(dict);
             self.last = Some(result);
-        }
-        for entry in &self.entries {
-            let result = entry.get_item(0)?;
-            let proof = entry.get_item(1)?;
-            result.call_method1("_validate_exact_label", (&op, proof))?;
-        }
-        self.stage_matches(rep, model)?;
-        for (dict, image) in &snapshots {
-            if dict.len() != image.len() {
-                return Err(exact_error(Refusal::Source));
-            }
-            for ((key, value), (saved_key, saved_value)) in dict.iter().zip(image.iter()) {
-                if !key.is_exact_instance_of::<PyString>()
-                    || !key.is(saved_key)
-                    || !value.is(saved_value)
-                {
-                    return Err(exact_error(Refusal::Source));
-                }
-            }
         }
         // All Python callbacks are complete. The remaining point/slot checks,
         // prepared source walk, comparison and reference writes use native APIs.
@@ -986,6 +1079,10 @@ impl<'py> LabelPublication<'py> {
             // A detached dictionary cannot certify the current public object.
             if !result.get_type().is(&types.classes["SolveResult"])
                 || !label_dictionary(rep, &result, 160)?.is(dict) {
+                return Err(exact_error(Refusal::Source));
+            }
+            if !label_tuple_complete(rep, &dict)?
+                || !dict.get_item("_model")?.is_some_and(|v|v.is(model)){
                 return Err(exact_error(Refusal::Source));
             }
             let proof_raw = entry.get_item(1)?;
@@ -1003,6 +1100,9 @@ impl<'py> LabelPublication<'py> {
                 return Err(exact_error(Refusal::Source));
             }
             let x = x_raw.downcast::<PyDict>()?;
+            let point_limit=rep.inner.n_vars.checked_mul(2).and_then(|n|n.checked_add(16))
+                .ok_or_else(||exact_error(Refusal::Budget))?;
+            label_admit_dictionary(rep,x,point_limit,rep.inner.n_vars)?;
             if x.len() != rep.inner.n_vars
                 || x.iter().any(|(k, _)| !k.is_exact_instance_of::<PyString>())
             {
@@ -1063,7 +1163,7 @@ impl<'py> LabelPublication<'py> {
             let cache = label_dictionary(rep, model, 160)?;
             if !cache
                 .get_item("_last_solve_result")?
-                .is_some_and(|v| v.is_none())
+                .is_some_and(|v| v.is_none() || (self.terminal && self.last.as_ref().is_some_and(|last|v.is(last))))
             {
                 return Err(exact_error(Refusal::Source));
             }
@@ -1249,6 +1349,7 @@ impl PyModelRepr {
         self.exact_owner_until(None)
     }
     fn exact_owner_until(&self, deadline: Option<std::time::Instant>) -> PyResult<&SharedContext> {
+        LabelReleaseGuard::check()?;
         if !self.complementarities.is_empty() {
             return Err(exact_error(Refusal::Source));
         }
@@ -1458,6 +1559,98 @@ impl PyModelRepr {
     }
 }
 
+impl PyModelRepr {
+    fn source_matches_native<'py>(&self, py: Python<'py>, model: &Bound<'py, PyAny>,
+        _label_expected: Option<&Bound<'py, PyTuple>>, terminal:bool,
+    ) -> PyResult<bool> {
+        let entered = std::time::Instant::now();
+        let _gc = CaptureGcGuard::new(py);
+        self.exact_guard()?
+            .charge_capture(128, 0, 8192)
+            .map_err(exact_error)?;
+        let mut publication = LabelPublication::capture(py, self, entered, _label_expected,terminal).map_err(|error| {
+            self.refuse_exact(Refusal::Source);
+            error
+        })?;
+        let result = (|| -> PyResult<bool> {
+            let types = CaptureTypes::new(py)?;
+            if let Some(lock)=self.label_owner.get(){
+                let mut guard=lock.lock().map_err(|_|exact_error(Refusal::Source))?;
+                if let Some(owner)=guard.as_mut(){
+                    for value in types.classes.values(){label_retire(py,owner,value)?;}
+                    for value in [&types.array_type,&types.continuous_member,&types.binary_member,
+                        &types.integer_member,&types.minimize_member,&types.maximize_member]{label_retire(py,owner,value)?;}
+                }
+            }
+            publication.prepare(py, self, model, &types)?;
+            let expected = self
+                .source_stamp
+                .as_ref()
+                .ok_or_else(|| exact_error(Refusal::Source))?;
+            let mut context = self.exact_guard()?;
+            context.poll().map_err(exact_error)?;
+            context
+                .charge_capture(self.inner.variables.len() * 3, 0, 0)
+                .map_err(exact_error)?;
+            let original = context.source();
+            let mut original_domain = self.inner.variables.len() == original.variables.len();
+            for (view, source) in self.inner.variables.iter().zip(&original.variables) {
+                context.poll().map_err(exact_error)?;
+                original_domain &= view.lb.len() == source.lb.len()
+                    && view.ub.len() == source.ub.len()
+                    && view
+                        .lb
+                        .iter()
+                        .zip(&source.lb)
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                    && view
+                        .ub
+                        .iter()
+                        .zip(&source.ub)
+                        .all(|(a, b)| a.to_bits() == b.to_bits());
+            }
+            if !original_domain {
+                context.refuse(Refusal::Source);
+                return Ok(false);
+            }
+            // This validation spends the original allowance, including before every
+            // bounded traversal allocation. It creates no new exact owner.
+            drop(context);
+            let candidate = match capture_scalar_source(
+                py,
+                model,
+                None,
+                Some(self.exact_owner()?.clone()),
+                Some(&types),
+            ) {
+                Ok(candidate) => candidate,
+                Err(error) => {
+                    // Failed revalidation invalidates this operation. Preserve a
+                    // previously latched resource reason; otherwise mark the source
+                    // unavailable while returning the precise capture exception.
+                    self.refuse_exact(Refusal::Source);
+                    return Err(error);
+                }
+            };
+            let mut context = self.exact_guard()?;
+            context.poll().map_err(exact_error)?;
+            let matches = &candidate.stamp == expected;
+            context.poll().map_err(exact_error)?;
+            if !matches {
+                context.refuse(Refusal::Source);
+            }
+            drop(context);
+            publication.finish(self, matches)
+        })();
+        if !matches!(&result, Ok(true)) {
+            self.refuse_exact(Refusal::Source);
+            publication.withdraw();
+        }
+        result
+    }
+
+}
+
 #[pymethods]
 impl PyModelRepr {
     fn __traverse__(&self,visit:pyo3::class::gc::PyVisit<'_>)->Result<(),pyo3::class::gc::PyTraverseError>{
@@ -1466,18 +1659,13 @@ impl PyModelRepr {
             if let Ok(guard)=lock.lock(){
                 if let Some(o)=guard.as_ref(){
                     visit.call(&o.operation)?;visit.call(&o.fields)?;visit.call(&o.staged)?;
-                    visit.call(&o.owned)?;visit.call(&o.model)?;visit.call(&o.retired)?;
+                    visit.call(&o.owned)?;visit.call(&o.model)?;
+                    if let Ok(arena)=o.retired.lock(){for v in arena.slots.iter().flatten(){visit.call(v)?;}}
                 }
             }
         }Ok(())
     }
-    fn __clear__(&mut self){
-        self.source_pins.clear();
-        let retired=if let Some(lock)=self.label_owner.get(){
-            lock.lock().ok().and_then(|mut owner|owner.take())
-        }else{None};
-        drop(retired);
-    }
+    fn __clear__(&mut self,py:Python<'_>){self.clear_refs(py);}
     #[staticmethod]
     fn _install_label_slots(py:Python<'_>,model:&Bound<'_,PyAny>,operation:&Bound<'_,PyAny>,variable:&Bound<'_,PyAny>,namespace:&Bound<'_,PyDict>)->PyResult<()>{
         let _gc=CaptureGcGuard::new(py);
@@ -1515,6 +1703,7 @@ impl PyModelRepr {
     }
     #[staticmethod]
     fn _label_scope(py:Python<'_>,model:&Bound<'_,PyAny>,time_limit:Option<f64>)->PyResult<Py<LabelScope>>{
+        LabelReleaseGuard::check()?;
         let variable=LABEL_VARIABLE.get().ok_or_else(||exact_error(Refusal::Source))?;
         // Include requests during initial capture in the same eventual owner
         // account, before a representation or Python owner dictionary exists.
@@ -1626,13 +1815,13 @@ impl PyModelRepr {
         });
         let mut owner=self.label_owner.get().unwrap().lock().map_err(|_|exact_error(Refusal::Source))?
             .take().ok_or_else(||exact_error(Refusal::Source))?;
-        let terminal=owner.consume(id).and_then(|_|{
+        let terminal=(||{
             if let Err(error)=&checked{
                 self.refuse_exact(Refusal::Source);
                 retain_label_failure(py,&mut owner,error.value_bound(py))?;
                 withdraw_label_owner(py,&mut owner)?;
-            }Ok(())
-        });
+            }owner.consume(id)
+        })();
         *self.label_owner.get().unwrap().lock().map_err(|_|exact_error(Refusal::Source))?=Some(owner);
         checked?;terminal
     }
@@ -1658,13 +1847,55 @@ impl PyModelRepr {
         d.set_item("pre_entry_schedule",(10_000u64,24u64,8192u64))?;
         d.set_item("pre_entry_total_payload_lower_bound",overhead.unwrap_or(u64::MAX))?;
         d.set_item("runtime_cost_qualified",false)?;
-        if let Some(o)=owner.as_ref(){
+        if let Some(o)=owner.as_ref().filter(|o|!o.completed){
             d.set_item("scope_depth",o.depth)?;d.set_item("outstanding_cells",outstanding_cells)?;
-            d.set_item("retirement_capacity",o.retired.bind(py).len())?;
+            d.set_item("retirement_capacity",o.retired.lock().map_err(|_|exact_error(Refusal::Source))?.slots.len())?;
         }
         Ok(d.into_any().unbind())
     }
 
+    fn _admit_label_telemetry(&self,py:Python<'_>,result:&Bound<'_,PyAny>)->PyResult<()>{
+        let _gc=CaptureGcGuard::new(py);
+        let dict=label_dictionary(self,result,160)?;
+        let stats=dict.get_item("solver_stats")?.ok_or_else(||exact_error(Refusal::Source))?;
+        let stats=stats.downcast::<PyDict>()?;
+        label_admit_dictionary(self,stats,64,8)
+    }
+    #[staticmethod]
+    fn _label_tuple_complete(py:Python<'_>,result:&Bound<'_,PyAny>)->PyResult<bool>{
+        let _gc=CaptureGcGuard::new(py);
+        let dict=raw_dictionary(result)?;
+        let model=dict.get_item("_model")?.ok_or_else(||exact_error(Refusal::Source))?;
+        let raw=label_slot_read(py,&model,true)?;
+        let rep=raw.extract::<PyRef<'_,PyModelRepr>>()?;
+        label_tuple_complete(&rep,&dict)
+    }
+    fn _validate_label_result(&self,py:Python<'_>,result:&Bound<'_,PyAny>,operation:&Bound<'_,PyAny>,
+        proof:&Bound<'_,PyAny>)->PyResult<bool>{
+        let _gc=CaptureGcGuard::new(py);
+        let owner=self.retained_label_owner(py)?.ok_or_else(||exact_error(Refusal::Source))?;
+        if owner.completed || !owner.operation.bind(py).is(operation)
+            || !label_context_get(py,LABEL_VARIABLE.get().unwrap().bind(py))?.is(operation){return Err(exact_error(Refusal::Source));}
+        let dict=label_dictionary(self,result,160)?;
+        if !dict.get_item("_model")?.is_some_and(|v|v.is(owner.model.bind(py)))
+            || !label_tuple_complete(self,&dict)?{return Ok(false);}
+        let proof=proof.extract::<PyRef<'_,PyLabelRootProof>>()?;
+        if !std::ptr::eq(&*proof.representation.bind(py).borrow(),self){return Err(exact_error(Refusal::Source));}
+        let x=dict.get_item("x")?.ok_or_else(||exact_error(Refusal::Source))?;
+        let x=x.downcast::<PyDict>()?;
+        label_admit_dictionary(self,x,2*self.inner.n_vars+16,self.inner.n_vars)?;
+        if x.len()!=self.inner.n_vars{return Ok(false);}
+        self.exact_guard()?.reserve_label_publication(self.inner.n_vars+1,self.inner.n_vars,self.inner.n_vars*8).map_err(exact_error)?;
+        let mut point=Vec::with_capacity(self.inner.n_vars);
+        for var in &self.inner.variables{
+            let raw=x.get_item(&var.name)?.ok_or_else(||exact_error(Refusal::Source))?;
+            if !raw.is_exact_instance_of::<numpy::PyUntypedArray>(){return Ok(false);}
+            point.push(*raw.downcast::<numpy::PyArray0<f64>>()?.try_readonly()?.as_array().first().ok_or_else(||exact_error(Refusal::Source))?);
+        }
+        let value=dict.get_item("objective")?.unwrap().extract::<f64>()?;
+        proof.proof.validate(&mut *self.exact_guard()?,&point,value).map_err(exact_error)?;
+        Ok(true)
+    }
     /// Bind once, before the operation is exposed to Python work.
     fn _pin_label_owner(&self, py: Python<'_>, operation: &Bound<'_, PyAny>,
         model: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -1698,13 +1929,14 @@ impl PyModelRepr {
             return Err(exact_error(Refusal::Source));
         }
         self.exact_guard()?.reserve_label_publication(64,4,512).map_err(exact_error)?;
-        let retired=empty_retirement(py,3)?;
-        retired.set_item(0,&fields)?;retired.set_item(1,&staged)?;retired.set_item(2,&owned)?;
+        let retired=std::sync::Arc::new(std::sync::Mutex::new(LabelArena{
+            slots:vec![Some(fields.clone().into_any().unbind()),Some(staged.clone().into_any().unbind()),
+                Some(owned.clone().into_any().unbind())],used:3}));
         let context=self.exact_owner()?.clone();
         self.label_owner.set(std::sync::Mutex::new(Some(LabelOwner {
             operation: operation.clone().unbind(), fields: fields.unbind(),
             staged: staged.unbind(), owned: owned.unbind(), model: model.clone().unbind(), context,
-            retired:retired.unbind(),retired_used:3,cells:Vec::new(),next_cell:0,depth:0,
+            retired,completed:false,cells:Vec::new(),next_cell:0,depth:0,
             attempts:construction.borrow(py).pending,
             terminating:false,native_thread:std::thread::current().id(),
         }))).map_err(|_| exact_error(Refusal::Source))?;
@@ -1770,7 +2002,7 @@ impl PyModelRepr {
     fn _label_expected(&self, py: Python<'_>) -> PyResult<Option<PyObject>> {
         let _gc = CaptureGcGuard::new(py);
         let Some(owner) = self.retained_label_owner(py)? else { return Ok(None); };
-        if owner.owned.bind(py).is_empty() { return Ok(None); }
+        if owner.completed || owner.owned.bind(py).is_empty() { return Ok(None); }
         self.exact_guard()?.charge_capture(64, 0, 128).map_err(exact_error)?;
         Ok(Some(PyTuple::new(py, [
             owner.operation.bind(py), owner.fields.bind(py).as_any(),
@@ -2228,87 +2460,11 @@ impl PyModelRepr {
         self.exact_guard()?.poll().map_err(exact_error)?;
         Ok(out)
     }
-    /// Publication-only content validation. Numeric callbacks never call this.
+    /// Publication-only content validation; terminal authority is not exported.
     #[pyo3(signature=(model, _label_expected=None))]
-    fn source_matches<'py>(&self, py: Python<'py>, model: &Bound<'py, PyAny>,
-        _label_expected: Option<&Bound<'py, PyTuple>>,
-    ) -> PyResult<bool> {
-        let entered = std::time::Instant::now();
-        let _gc = CaptureGcGuard::new(py);
-        self.exact_guard()?
-            .charge_capture(128, 0, 8192)
-            .map_err(exact_error)?;
-        let mut publication = LabelPublication::capture(py, self, entered, _label_expected).map_err(|error| {
-            self.refuse_exact(Refusal::Source);
-            error
-        })?;
-        let result = (|| -> PyResult<bool> {
-            let types = CaptureTypes::new(py)?;
-            publication.prepare(py, self, model, &types)?;
-            let expected = self
-                .source_stamp
-                .as_ref()
-                .ok_or_else(|| exact_error(Refusal::Source))?;
-            let mut context = self.exact_guard()?;
-            context.poll().map_err(exact_error)?;
-            context
-                .charge_capture(self.inner.variables.len() * 3, 0, 0)
-                .map_err(exact_error)?;
-            let original = context.source();
-            let mut original_domain = self.inner.variables.len() == original.variables.len();
-            for (view, source) in self.inner.variables.iter().zip(&original.variables) {
-                context.poll().map_err(exact_error)?;
-                original_domain &= view.lb.len() == source.lb.len()
-                    && view.ub.len() == source.ub.len()
-                    && view
-                        .lb
-                        .iter()
-                        .zip(&source.lb)
-                        .all(|(a, b)| a.to_bits() == b.to_bits())
-                    && view
-                        .ub
-                        .iter()
-                        .zip(&source.ub)
-                        .all(|(a, b)| a.to_bits() == b.to_bits());
-            }
-            if !original_domain {
-                context.refuse(Refusal::Source);
-                return Ok(false);
-            }
-            // This validation spends the original allowance, including before every
-            // bounded traversal allocation. It creates no new exact owner.
-            drop(context);
-            let candidate = match capture_scalar_source(
-                py,
-                model,
-                None,
-                Some(self.exact_owner()?.clone()),
-                Some(&types),
-            ) {
-                Ok(candidate) => candidate,
-                Err(error) => {
-                    // Failed revalidation invalidates this operation. Preserve a
-                    // previously latched resource reason; otherwise mark the source
-                    // unavailable while returning the precise capture exception.
-                    self.refuse_exact(Refusal::Source);
-                    return Err(error);
-                }
-            };
-            let mut context = self.exact_guard()?;
-            context.poll().map_err(exact_error)?;
-            let matches = &candidate.stamp == expected;
-            context.poll().map_err(exact_error)?;
-            if !matches {
-                context.refuse(Refusal::Source);
-            }
-            drop(context);
-            publication.finish(self, matches)
-        })();
-        if !matches!(&result, Ok(true)) {
-            self.refuse_exact(Refusal::Source);
-            publication.withdraw();
-        }
-        result
+    fn source_matches<'py>(&self,py:Python<'py>,model:&Bound<'py,PyAny>,
+        _label_expected:Option<&Bound<'py,PyTuple>>)->PyResult<bool>{
+        self.source_matches_native(py,model,_label_expected,false)
     }
 
     /// Number of expression nodes in the arena.
@@ -4199,6 +4355,8 @@ pub fn model_to_repr(
     builder: Option<&mut PyModelBuilder>,
     time_limit: Option<f64>,
 ) -> PyResult<PyObject> {
+    LabelReleaseGuard::check()?;
+    label_release_completed(py,model)?;
     let deadline = exact_deadline(time_limit);
     // Resolve only operation ownership before source capture starts. This call
     // reads a ContextVar and identity, never the mutable expression graph. A
@@ -4588,30 +4746,21 @@ impl<'py> SourceReader<'py> {
     fn dictionary(&mut self, obj: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
         self.poll()?;
         let id = obj.as_ptr() as usize;
-        if let Some(dict) = self.dictionaries.get(&id) {
-            return Ok(dict.clone());
+        self.reserve(1,0,384)?;
+        let raw = unsafe {Bound::<PyAny>::from_owned_ptr_or_err(
+            obj.py(),pyo3::ffi::PyObject_GenericGetDict(obj.as_ptr(),std::ptr::null_mut()))?};
+        let dict=raw.downcast::<PyDict>()?;
+        let (entries,slots)=label_dictionary_shape(dict,512)?;
+        self.reserve(entries+1,0,0)?;
+        let mut bytes=0usize;let mut longest=0usize;
+        for (key,_) in dict.iter(){
+            if !key.is_exact_instance_of::<PyString>(){return Err(exact_error(Refusal::Source));}
+            let n=unsafe{pyo3::ffi::PyUnicode_GetLength(key.as_ptr())} as usize;
+            if n>256{return Err(exact_error(Refusal::Budget));}
+            longest=longest.max(n);bytes+=4*n;
         }
-        // SAFETY: obj is alive and the GIL is held. GenericGetDict returns a
-        // new reference and bypasses Python attribute/property overrides.
-        let raw = unsafe {
-            Bound::<PyAny>::from_owned_ptr_or_err(
-                obj.py(),
-                pyo3::ffi::PyObject_GenericGetDict(obj.as_ptr(), std::ptr::null_mut()),
-            )?
-        };
-        let dict = raw.downcast::<PyDict>()?;
-        let count = dict.len();
-        if count > 512 {
-            return Err(exact_error(Refusal::Budget));
-        }
-        self.reserve(count + 1, 0, 128)?;
-        for (key, _) in dict.iter() {
-            self.poll()?;
-            if !key.is_exact_instance_of::<PyString>() {
-                return Err(exact_error(Refusal::Source));
-            }
-        }
-        self.dictionaries.insert(id, dict.clone());
+        self.reserve(entries+slots*(2+longest)+bytes,0,bytes)?;
+        self.dictionaries.insert(id,dict.clone());
         Ok(dict.clone())
     }
     fn optional(

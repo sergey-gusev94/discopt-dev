@@ -92,14 +92,11 @@ class Operation:
             try:
                 gc.disable()
                 self.remaining_time()
-                # Withdrawal precedes timing updates: a missing normalized wall
-                # field must not be restored into an otherwise certified tuple.
-                for result, proof, _started in retained:
-                    result._validate_exact_label(self, proof)
                 # Prepare every tracked allocating conversion/telemetry field before
                 # the final native source recapture. Native validate rechecks the
                 # final original-order point and authoritative scalar on each scope.
                 for result, proof, _started in retained:
+                    representation._admit_label_telemetry(result)
                     stats = result.solver_stats
                     stats["exact_source"] = self.repr.exact_status()
                     stats["exact_source_stage"] = "before-current-source-publication"

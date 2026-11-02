@@ -5351,42 +5351,9 @@ class SolveResult:
         return point
 
     def _exact_label_tuple_complete(self):
-        """Integrity only: this predicate cannot create native authority."""
-        v = self.objective
-        stats = self.solver_stats
-        if (any(type(value) is not str for value in
-                (self.status, self.bound_source, self.termination, self.algorithm_route))
-                or type(stats) is not dict or any(type(key) is not str for key in stats)
-                or any(type(stats.get(key)) is not str for key in
-                       ("certificate_scope", "primal_scope"))):
-            return False
-        return (
-            type(v) is float and math.isfinite(v)
-            and type(self.bound) is float and self.bound == v
-            and type(self.root_bound) is float and self.root_bound == v
-            and self.x is not None and self.bound_source == "exact_label"
-            and self.bound_valid is True and self.gap_certified is True
-            and type(self.gap) is float and self.gap == 0.0
-            and type(self.root_gap) is float and self.root_gap == 0.0
-            and self.status == "optimal" and self.termination == "gap"
-            and type(self.root_time) is float and math.isfinite(self.root_time)
-            and type(self.wall_time) is float and math.isfinite(self.wall_time)
-            and 0.0 <= self.root_time <= self.wall_time
-            and type(self.node_count) is int and self.node_count == 0
-            and type(self.mip_count) is int and self.mip_count == 0
-            and self.constraint_duals is None and self.bound_duals_lower is None
-            and self.bound_duals_upper is None and self.kkt is None
-            and self.solve_report is None and self.pounce_qp_iterate is None
-            and self.infeasibility_certificate is None
-            and self.convex_fast_path is False and self.nlp_bb is False
-            and self.error is None
-            and self.algorithm_route == "source-bound:exact-label-root"
-            and type(stats) is dict
-            and stats.get("certificate_scope") == "captured-original-domain"
-            and stats.get("primal_scope") == "captured-original-domain"
-            and stats.get("source_point_checked") is True
-            and stats.get("global_bound_qualified") is True
-        )
+        """Read the native normalized tuple predicate; this creates no proof."""
+        from discopt._rust import PyModelRepr
+        return PyModelRepr._label_tuple_complete(self)
 
     def _withdraw_exact_label(self, reason, *, keep_primal=False):
         """Only withdraw; strong failures also withdraw the original attainer."""
@@ -5440,25 +5407,7 @@ class SolveResult:
         self.error = None if self.status == "feasible" else reason
 
     def _validate_exact_label(self, op, proof):
-        from discopt._rust import PyLabelRootProof
-        from discopt._source_capture import current_operation
-
-        if (type(self) is not SolveResult or type(proof) is not PyLabelRootProof or current_operation(op.model) is not op
-                or self._model is not op.model or not op._label_prepared):
-            raise ValueError("exact_label original operation/proof identity was lost")
-        op.remaining_time()
-        point = self._exact_label_point(op.repr)
-        if (point is None or type(self.objective) is not float
-                or not math.isfinite(self.objective)):
-            self._withdraw_exact_label("exact_label original point/scalar is absent")
-            return False
-        if proof.validate(op.repr, point, self.objective) is not True:
-            raise ValueError("native exact_label point/scalar validation refused")
-        if not self._exact_label_tuple_complete():
-            self._withdraw_exact_label("exact_label normalized tuple was withdrawn", keep_primal=True)
-            return False
-        op.remaining_time()
-        return True
+        return op.repr._validate_label_result(self, op, proof)
 
 
     def __post_init__(self, _exact_label_proof=None) -> None:
