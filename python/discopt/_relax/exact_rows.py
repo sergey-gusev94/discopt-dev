@@ -36,11 +36,13 @@ from discopt._relax.problem_classifier import (
     _NotLinearError,
 )
 from discopt.modeling.core import (
+    _MODEL_INIT_CACHES,
     Constant,
     Constraint,
     Expression,
     Model,
     SumOverExpression,
+    _is_model_cache,
 )
 
 logger = logging.getLogger(__name__)
@@ -95,7 +97,8 @@ def rewrite_cancelled_affine_rows(model: Model) -> int:
 
     Returns how many were replaced. Solving again finds nothing to do, because a
     replaced row touches each slot once. The row objects stay the same, so anything
-    keyed on them still holds; what is keyed on a body's identity sees a new body.
+    keyed on them still holds, except the caches built from the old bodies:
+    ``evaluator_fingerprint`` identifies rows, not bodies, so those are dropped here.
     """
     n = sum(var.size for var in model._variables)
     replaced = 0
@@ -116,6 +119,9 @@ def rewrite_cancelled_affine_rows(model: Model) -> int:
         # must not read it.
         model.__dict__.pop("_source_nl_path", None)
         model.__dict__.pop("_source_nl_sha256", None)
+        for key in list(model.__dict__):
+            if _is_model_cache(key) and key not in _MODEL_INIT_CACHES:
+                del model.__dict__[key]
         logger.warning(
             "%d affine row(s) lose accuracy to cancellation in floating point; "
             "using their exact coefficients.",

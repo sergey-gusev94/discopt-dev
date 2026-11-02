@@ -1,8 +1,10 @@
 """#2090: like terms that cancel in floats must not change the row being solved."""
 
 import discopt.modeling as dm
+import numpy as np
 import pytest
 from discopt._relax.exact_rows import rewrite_cancelled_affine_rows
+from discopt.validation.feasibility import verify_point
 
 pytestmark = pytest.mark.smoke
 
@@ -215,6 +217,18 @@ def test_sum_over_equal_shapes_is_still_rewritten():
     m.maximize(dm.sum(x))
     assert rewrite_cancelled_affine_rows(m) == 1
     assert m.solve(time_limit=60, threads=1).objective == pytest.approx(6.0, abs=1e-6)
+
+
+def test_evaluators_built_before_the_solve_do_not_keep_the_old_objective():
+    m = dm.Model()
+    x = m.continuous("x", lb=1, ub=2)
+    m.subject_to(x * x <= 4)
+    m.minimize((M * x + x) - M * x)  # exactly x; the float sum reads it as 0
+    assert verify_point(m, np.array([1.0]), with_objective=True).ok  # warms the tape cache
+    r = m.solve(time_limit=30, threads=1)
+    assert r.status == "optimal"
+    assert r.gap_certified
+    assert r.objective == pytest.approx(1.0, abs=1e-6)
 
 
 def test_second_pass_finds_nothing():
