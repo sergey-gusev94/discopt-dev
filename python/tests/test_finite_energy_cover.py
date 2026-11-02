@@ -758,6 +758,41 @@ def test_a_balance_row_is_used_only_if_every_nonzero_miss_is_clear():
     assert not _clearly_separated({(0,): F(1), (1,): F(-1)}, None)  # unbounded
 
 
+def _decimal_balance():
+    """Each column is in two rows, so the chord route applies; x = (1, 1, 1) misses by 2.8e-17."""
+    model = dm.Model()
+    x = [model.binary(f"x{i}") for i in range(3)]
+    row = 0.1 * x[0] + 0.2 * x[1] - 0.3 * x[2]
+    model.subject_to(row == 0)
+    model.subject_to(-row == 0)
+    model.minimize(-x[0] * x[1])
+    return model
+
+
+def test_a_decimal_balance_row_keeps_the_chord_route_out():
+    """The exact flow test alone excluded x = (1, 1, 1) and reported 0."""
+    assert _proof(_decimal_balance()) is None
+
+
+def test_a_decimal_balance_row_gives_the_ordinary_answer():
+    result = _decimal_balance().solve(time_limit=30, tuning=SolverTuning(finite_energy_cover=True))
+    assert "finite energy cover" not in str(result.algorithm_route)
+    assert result.objective == pytest.approx(-1.0, abs=1e-6)
+
+
+def test_a_balance_row_this_small_keeps_the_rectangle_route_out():
+    """1e-5 * (x + y) == 0 accepts x + y == 1, which is no circulation around the center."""
+    model = dm.Model()
+    x = model.integer("x", shape=(2, 2), lb=-2, ub=2)
+    for i in range(2):
+        model.subject_to(1e-5 * x[i, 0] + 1e-5 * x[i, 1] == 0)
+    for j in range(2):
+        model.subject_to(1e-5 * x[0, j] + 1e-5 * x[1, j] == 0)
+    model.subject_to(sum(x[i, j] ** 2 for i in range(2) for j in range(2)) <= 5)
+    model.minimize(-sum((i + 1) * (j + 1) * x[i, j] ** 2 for i in range(2) for j in range(2)))
+    assert _proof(model) is None
+
+
 def _scaled_energy(weight, slack, ub=2):
     """x = (0, 0) meets weight * (x0**2 + x1**2) <= weight - slack; x = (1, 0) misses by slack."""
     model = dm.Model()
