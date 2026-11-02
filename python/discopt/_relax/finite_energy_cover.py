@@ -14,6 +14,15 @@ increments and a bounded complete scan.
 
 Only exact original scalar quadratic source is accepted. No partial scan or
 unverified relaxed minimizer supplies an optimization certificate.
+
+The exact tests read stored binary64 values, while the solver accepts points
+within a tolerance, so ``0.1 + 0.2 <= 0.3`` is false here and true there. Every
+test of a point has three outcomes. Satisfied exactly: the point may be
+accepted. Violated by more than a margin that covers the solver's tolerances:
+the point may be excluded. Anything in between: the whole attempt refuses and
+changes nothing. A cover is built, and its thresholds are checked, with the
+energy budget enlarged by that margin, and a balance row is used only if every
+nonzero miss at an integer point clearly exceeds the margin.
 """
 
 from __future__ import annotations
@@ -48,11 +57,23 @@ _MAX_BITS = 256
 _MAX_EXPLICIT_POINTS = 2048
 _MAX_BINARY_CHORDS = 8
 _MAX_MIDPOINT_PAIRS = 32
-_ENERGY_MARGIN = F(1e-6)
+#: Share of ``max(1, |rhs|, max|J x|)`` that ``_check_constraint_feasibility`` accepts.
+_POINT_TOLERANCE = F(1, 10_000)
+#: Distance from an integer at which the solver counts a coordinate as integral.
+_INTEGRALITY_TOLERANCE = F(1, 100_000)
+#: Doubling covers floating-point rounding in the solver's own evaluation.
+_MARGIN_FACTOR = 2
+#: A bound missed by at most this could still be rounded onto an integer: the
+#: solver rounds an integer column's bounds with an absolute tolerance of 1e-5.
+_BOUND_MARGIN = _MARGIN_FACTOR * (_POINT_TOLERANCE + _INTEGRALITY_TOLERANCE)
 
 
 class _Decline(Exception):
     """The exact source or proof does not fit this finite-cover route."""
+
+
+class _Refuse(Exception):
+    """A point is inside the solver's tolerance, so no route may finish the attempt."""
 
 
 @dataclass
@@ -307,6 +328,127 @@ def _evaluate(poly: dict, point: dict, work: _Work) -> F:
     return value
 
 
+def _margin(poly: dict, magnitudes: dict, work: _Work) -> F | None:
+    """A larger violation means the solver rejects the point too; None if unbounded.
+
+    ``magnitudes`` holds the largest ``|x_i|`` being judged, for every column. The
+    margin covers the solver's scaled tolerance there, and how far the row can move
+    for a coordinate within the integrality tolerance.
+    """
+    work.charge(len(poly))
+    largest = F(1)
+    jacobian_times_point = moved = F(0)
+    for monomial, coefficient in poly.items():
+        term = near = abs(coefficient)
+        for column in monomial:
+            magnitude = magnitudes.get(column)
+            if magnitude is None:
+                return None
+            term *= magnitude
+            near *= magnitude + _INTEGRALITY_TOLERANCE
+        if monomial:
+            jacobian_times_point += len(monomial) * term
+        else:
+            largest = max(largest, term)
+        moved += near - term
+    return _MARGIN_FACTOR * (_POINT_TOLERANCE * max(largest, jacobian_times_point) + moved)
+
+
+@dataclass(frozen=True)
+class _RowMargin:
+    """What a row's margin can be, away from any one point.
+
+    ``box`` bounds it over the whole box, None if the box is unbounded. For a row
+    separable in the active columns, it is also at most
+    ``base + sum(quadratic[i] * x_i**2 + linear[i] * |x_i|)``, so its growth can be
+    charged to the same coordinates as the row's own growth. ``base`` is None otherwise.
+    """
+
+    box: F | None
+    base: F | None = None
+    quadratic: dict | None = None
+    linear: dict | None = None
+
+    def at(self, point: dict) -> F:
+        return self.base + sum(
+            self.quadratic.get(i, F(0)) * value * value + self.linear.get(i, F(0)) * abs(value)
+            for i, value in point.items()
+        )
+
+
+def _row_margin(poly: dict, fixed: dict, magnitudes: dict, work: _Work) -> _RowMargin:
+    work.charge(len(poly))
+    box = _margin(poly, magnitudes, work)
+    scale = F(1)
+    fixed_jacobian = F(0)
+    base = F(0)
+    quadratic: dict = {}
+    linear: dict = {}
+    for monomial, coefficient in poly.items():
+        magnitude = abs(coefficient)
+        near = abs(coefficient)
+        free = []
+        for column in monomial:
+            if column in fixed:
+                magnitude *= abs(fixed[column])
+                near *= abs(fixed[column]) + _INTEGRALITY_TOLERANCE
+            else:
+                free.append(column)
+        if not free:
+            if monomial:
+                fixed_jacobian += len(monomial) * magnitude
+            else:
+                scale = max(scale, magnitude)
+            base += _MARGIN_FACTOR * (near - magnitude)
+        elif len(free) == 1:
+            i = free[0]
+            linear[i] = linear.get(i, F(0)) + _MARGIN_FACTOR * (
+                _POINT_TOLERANCE * len(monomial) * magnitude + near - magnitude
+            )
+            base += _MARGIN_FACTOR * _INTEGRALITY_TOLERANCE * near
+        elif len(free) == 2 and free[0] == free[1]:
+            i = free[0]
+            quadratic[i] = (
+                quadratic.get(i, F(0)) + _MARGIN_FACTOR * _POINT_TOLERANCE * 2 * magnitude
+            )
+            linear[i] = (
+                linear.get(i, F(0)) + _MARGIN_FACTOR * 2 * _INTEGRALITY_TOLERANCE * magnitude
+            )
+            base += _MARGIN_FACTOR * _INTEGRALITY_TOLERANCE**2 * magnitude
+        else:
+            return _RowMargin(box)
+    base += _MARGIN_FACTOR * _POINT_TOLERANCE * max(scale, fixed_jacobian)
+    return _RowMargin(box, base, quadratic, linear)
+
+
+def _mean_margin(first: _RowMargin, second: _RowMargin) -> _RowMargin:
+    """A point accepted on both rows is within the mean of their margins on their mean."""
+
+    def mean(left, right):
+        return {i: (left.get(i, F(0)) + right.get(i, F(0))) / 2 for i in left.keys() | right.keys()}
+
+    return _RowMargin(
+        None,
+        (first.base + second.base) / 2,
+        mean(first.quadratic, second.quadratic),
+        mean(first.linear, second.linear),
+    )
+
+
+def _common_divisor(poly: dict) -> F:
+    """At an integer point, the row's value is a multiple of this."""
+    scale = math.lcm(*(coefficient.denominator for coefficient in poly.values()))
+    return F(
+        math.gcd(*(int(coefficient * scale) for coefficient in poly.values())),
+        scale,
+    )
+
+
+def _clearly_separated(poly: dict, margin: F | None) -> bool:
+    """Every integer point either satisfies this equality exactly or clearly misses it."""
+    return margin is not None and _common_divisor(poly) > margin
+
+
 def _substitute_fixed(poly: dict, fixed: dict, work: _Work) -> dict:
     work.charge(len(poly))
     result = {}
@@ -359,6 +501,11 @@ def _prepare(source: _Source, work: _Work) -> _Model:
         elif kind in (VarType.INTEGER, VarType.BINARY):
             lo = math.ceil(lower) if math.isfinite(lower) else None
             hi = math.floor(upper) if math.isfinite(upper) else None
+            # An integer just outside a bound may still be one the solver accepts.
+            if (lo is not None and F(lower) - (lo - 1) <= _BOUND_MARGIN) or (
+                hi is not None and (hi + 1) - F(upper) <= _BOUND_MARGIN
+            ):
+                raise _Refuse
             if lo is not None and hi is not None and lo == hi:
                 fixed[i] = _check(F(lo))
             else:
@@ -366,7 +513,15 @@ def _prepare(source: _Source, work: _Work) -> _Model:
         else:
             continuous.append(i)
     objective = _substitute_fixed(source.obj, fixed, work)
-    rows = [(_substitute_fixed(poly, fixed, work), sense) for poly, sense in source.rows]
+    magnitudes = {
+        i: abs(fixed[i]) if i in fixed else F(max(abs(lower), abs(upper)))
+        for i, (lower, upper) in enumerate(source.bounds)
+        if i in fixed or (math.isfinite(lower) and math.isfinite(upper))
+    }
+    rows = [
+        (_substitute_fixed(poly, fixed, work), sense, _row_margin(poly, fixed, magnitudes, work))
+        for poly, sense in source.rows
+    ]
     carrier = None
     if continuous:
         column = continuous[0]
@@ -375,12 +530,12 @@ def _prepare(source: _Source, work: _Work) -> _Model:
         ):
             raise _Decline
         appearances = [
-            index for index, (poly, _) in enumerate(rows) if any(column in m for m in poly)
+            index for index, (poly, _, _) in enumerate(rows) if any(column in m for m in poly)
         ]
         if len(appearances) != 1:
             raise _Decline
         index = appearances[0]
-        poly, sense = rows[index]
+        poly, sense, _ = rows[index]
         if not poly.get((column,)) or any(column in m and m != (column,) for m in poly):
             raise _Decline
         coefficient = poly[(column,)]
@@ -395,7 +550,7 @@ def _prepare(source: _Source, work: _Work) -> _Model:
             _check(-objective[(column,)] / coefficient),
         )
         carrier = (column, coefficient, remainder)
-        rows = [(p, s) for j, (p, s) in enumerate(rows) if j != index]
+        rows = [row for j, row in enumerate(rows) if j != index]
     if not active:
         raise _Decline
     sign = F(1 if source.minimize else -1)
@@ -442,9 +597,44 @@ def _integer_minimum_and_gap(a: F, b: F, lower: float, upper: float, work: _Work
     return F(point), minimum, gap
 
 
+def _clear_gap(a: F, b: F, quadratic: F, linear: F, point: F, bounds, work: _Work) -> F | None:
+    """The smallest rise of a*t**2+b*t away from ``point``, less the margin's growth at t."""
+    work.charge(16)
+    curvature = a - quadratic
+    if curvature <= 0:
+        raise _Decline
+    lower, upper = bounds
+    lo = math.ceil(lower) if math.isfinite(lower) else None
+    hi = math.floor(upper) if math.isfinite(upper) else None
+
+    def clamp(t):
+        if lo is not None:
+            t = max(t, lo)
+        if hi is not None:
+            t = min(t, hi)
+        return t
+
+    # Both sides of zero are convex, so each one's minimum is next to its vertex, at
+    # the edge of its range, or, if that is ``point`` itself, next to ``point``.
+    candidates = {clamp(0), point - 1, point + 1}
+    for slope in (b - linear, b + linear):
+        vertex = _check(-slope / (2 * curvature))
+        floor = vertex.numerator // vertex.denominator
+        candidates.update((clamp(floor), clamp(floor + 1)))
+    base = a * point * point + b * point
+    gaps = [
+        _check(a * t * t + b * t - quadratic * t * t - linear * abs(t) - base)
+        for t in candidates
+        if t != point and (lo is None or t >= lo) and (hi is None or t <= hi)
+    ]
+    return min(gaps) if gaps else None
+
+
 def _unique_energy_minimum(model: _Model, work: _Work, energy_rows=None):
     """The zero-deviation cover from a strict integer alternative-energy gap."""
-    for raw, sense in model.rows if energy_rows is None else energy_rows:
+    for raw, sense, margin in model.rows if energy_rows is None else energy_rows:
+        if margin.base is None:
+            continue
         orientations = (1, -1) if sense == "==" else (1,) if sense == "<=" else (-1,)
         for orientation in orientations:
             work.charge(len(raw) + len(model.active))
@@ -465,9 +655,29 @@ def _unique_energy_minimum(model: _Model, work: _Work, energy_rows=None):
                 continue
             point = {i: value[0] for i, value in minima.items()}
             minimum = _evaluate(q, point, work)
-            if minimum <= 0 and all(
-                gap is None or -minimum + _ENERGY_MARGIN < gap for _, _, gap in minima.values()
-            ):
+            if minimum > 0:
+                continue
+            # Away from the point, every moved coordinate raises the row by more than
+            # it raises the margin, so the point is forced if the smallest such rise
+            # exceeds the budget the point leaves, enlarged by its margin.
+            try:
+                gaps = [
+                    _clear_gap(
+                        q[(i, i)],
+                        q.get((i,), F(0)),
+                        margin.quadratic.get(i, F(0)),
+                        margin.linear.get(i, F(0)),
+                        point[i],
+                        model.source.bounds[i],
+                        work,
+                    )
+                    for i in model.active
+                ]
+            except _Decline:
+                work.finish()
+                continue
+            budget = _check(-minimum + margin.at(point))
+            if all(gap is None or budget < gap for gap in gaps):
                 if _feasible(model, point, work):
                     return point, _evaluate(model.objective, point, work)
     raise _Decline
@@ -485,7 +695,7 @@ class _Graph:
 def _balance_graph(model: _Model, work: _Work) -> _Graph:
     balances = []
     incidence = {i: [] for i in model.active}
-    for poly, sense in model.rows:
+    for poly, sense, margin in model.rows:
         if sense != "==" or any(len(m) > 1 for m in poly):
             continue
         linear = {m[0]: coefficient for m, coefficient in poly.items() if len(m) == 1}
@@ -494,6 +704,8 @@ def _balance_graph(model: _Model, work: _Work) -> _Graph:
         coefficient = next(iter(linear.values()))
         if any(value != coefficient for value in linear.values()):
             continue
+        if not _clearly_separated(poly, margin.box):
+            raise _Decline
         vertex = len(balances)
         rhs = _check(-poly.get((), F(0)) / coefficient)
         balances.append((linear.keys(), rhs))
@@ -562,7 +774,9 @@ def _has_potentials(graph: _Graph, values: dict, work: _Work) -> bool:
 
 
 def _energy_center(model: _Model, graph: _Graph, work: _Work, energy_rows=None):
-    for raw, sense in model.rows if energy_rows is None else energy_rows:
+    for raw, sense, margin in model.rows if energy_rows is None else energy_rows:
+        if margin.base is None:
+            continue
         orientations = (1, -1) if sense == "==" else (1,) if sense == "<=" else (-1,)
         for orientation in orientations:
             work.charge(len(raw) + len(model.active))
@@ -607,13 +821,25 @@ def _energy_center(model: _Model, graph: _Graph, work: _Work, energy_rows=None):
                 budget = -_evaluate(q, center, work)
                 if budget < 0:
                     continue
-                sorted_weights = sorted(weights.values())
-                e4 = _checked_sum(sorted_weights[:4], work) if len(weights) >= 4 else None
-                e6 = _checked_sum(sorted_weights[:6], work) if len(weights) >= 6 else None
-                if (e4 is None or budget + _ENERGY_MARGIN < 4 * e4) and (
-                    e6 is None or budget + _ENERGY_MARGIN < e6
-                ):
-                    return center, weights, budget
+                # The cover must hold every point the solver accepts, so the budget
+                # it is built with is the one its thresholds are checked with. At an
+                # integer move h, the margin grows by at most this share of h_i**2.
+                budget = _check(budget + margin.at(center))
+                effective = {
+                    i: _check(
+                        weights[i]
+                        - margin.quadratic.get(i, F(0)) * (2 * abs(center[i]) + 1)
+                        - margin.linear.get(i, F(0))
+                    )
+                    for i in model.active
+                }
+                if any(w <= 0 for w in effective.values()):
+                    continue
+                sorted_weights = sorted(effective.values())
+                e4 = _checked_sum(sorted_weights[:4], work) if len(effective) >= 4 else None
+                e6 = _checked_sum(sorted_weights[:6], work) if len(effective) >= 6 else None
+                if (e4 is None or budget < 4 * e4) and (e6 is None or budget < e6):
+                    return center, effective, budget
     raise _Decline
 
 
@@ -659,20 +885,29 @@ def _point(center: dict, direction: dict, work: _Work) -> dict:
 
 
 def _feasible(model: _Model, point: dict, work: _Work) -> bool:
+    """True if the point holds exactly, False if clearly not; otherwise refuse."""
     original = model.original_point(point, work)
-    if not _in_bounds(model.source, original):
-        return False
+    undecided = False
+    for i, value in original.items():
+        for bound, direction in zip(model.source.bounds[i], (1, -1)):
+            if not math.isfinite(bound):
+                continue
+            miss = direction * (F(bound) - value)
+            if miss > 0:
+                if miss > _BOUND_MARGIN * max(1, abs(F(bound))):
+                    return False
+                undecided = True
+    magnitudes = {i: abs(value) for i, value in original.items()}
     for poly, sense in model.source.rows:
         value = _evaluate(poly, original, work)
-        if (
-            sense == "=="
-            and value != 0
-            or sense == "<="
-            and value > 0
-            or sense == ">="
-            and value < 0
-        ):
+        violation = value if sense == "<=" else -value if sense == ">=" else abs(value)
+        if violation <= 0:
+            continue
+        if violation > _margin(poly, magnitudes, work):
             return False
+        undecided = True
+    if undecided:
+        raise _Refuse
     return True
 
 
@@ -783,12 +1018,14 @@ def _binary_chord_minimum(model: _Model, work: _Work):
             raise _Decline
     rows = []
     incidences = {i: [] for i in model.active}
-    for poly, sense in model.rows:
+    for poly, sense, margin in model.rows:
         if sense != "==" or any(len(m) > 1 for m in poly):
             continue
         coefficients = {m[0]: coefficient for m, coefficient in poly.items() if len(m) == 1}
         if not coefficients:
             continue
+        if not _clearly_separated(poly, margin.box):
+            raise _Decline
         row = len(rows)
         rows.append((coefficients, -poly.get((), F(0))))
         for column, coefficient in coefficients.items():
@@ -946,7 +1183,9 @@ def _midpoint_resource_minimum(model: _Model, work: _Work):
     Derived rows are never inserted into the original model or paired again.
     """
     resources = []
-    for raw, sense in model.rows:
+    for raw, sense, margin in model.rows:
+        if margin.base is None:
+            continue
         orientations = (1, -1) if sense == "==" else (1,) if sense == "<=" else (-1,)
         for sign in orientations:
             work.charge(len(raw) + len(model.active))
@@ -954,18 +1193,18 @@ def _midpoint_resource_minimum(model: _Model, work: _Work):
                 sign * raw.get((i, i), F(0)) <= 0 for i in model.active
             ):
                 continue
-            resources.append((raw, sign))
+            resources.append((raw, sign, margin))
     graph = None
     graph_checked = False
     for pair_index, (first, second) in enumerate(combinations(resources, 2)):
         if pair_index == _MAX_MIDPOINT_PAIRS:
             break
         work.charge()
-        first_row, first_sign = first
-        second_row, second_sign = second
+        first_row, first_sign, first_margin = first
+        second_row, second_sign, second_margin = second
         mean = _sum_polys({}, first_row, work, F(first_sign, 2))
         mean = _sum_polys(mean, second_row, work, F(second_sign, 2))
-        energy_rows = ((mean, "<="),)
+        energy_rows = ((mean, "<=", _mean_margin(first_margin, second_margin)),)
         try:
             point, value = _unique_energy_minimum(model, work, energy_rows)
             return point, value, "midpoint-unique-energy-minimum"
@@ -987,12 +1226,33 @@ def _midpoint_resource_minimum(model: _Model, work: _Work):
 
 
 def solve_finite_energy_cover(model, deadline: float) -> FiniteEnergyProof | None:
-    """Return a verified finite-cover optimum, or leave the ordinary solve alone."""
+    """Return a verified finite-cover optimum, or leave the ordinary solve alone.
+
+    Prints the feature's marker line: applicable means the source was captured and
+    prepared, acted means a proof is returned.
+    """
+    started = time.perf_counter()
+    admitted: list[bool] = []
+    proof = None
+    try:
+        proof = _solve_finite_energy_cover(model, deadline, admitted)
+        return proof
+    finally:
+        print(
+            f"[feature] name=finite-energy-cover applicable={int(bool(admitted))} "
+            f"acted={int(proof is not None)} seconds={time.perf_counter() - started:.6f}",
+            flush=True,
+        )
+
+
+def _solve_finite_energy_cover(model, deadline, admitted):
+    """The attempt itself. Appends to ``admitted`` once the source is prepared."""
     work = _Work(deadline)
     try:
         work.finish()
         source = _Source(model, work)
         prepared = _prepare(source, work)
+        admitted.append(True)
         try:
             point, value, method = _single_resource_minimum(prepared, work)
         except _Decline:
@@ -1014,5 +1274,5 @@ def solve_finite_energy_cover(model, deadline: float) -> FiniteEnergyProof | Non
             raise _Decline
         work.finish()
         return FiniteEnergyProof(result, objective, method, _MAX_OPERATIONS - work.remaining)
-    except _Decline:
+    except (_Decline, _Refuse):
         return None

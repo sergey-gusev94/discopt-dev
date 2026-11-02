@@ -2,13 +2,15 @@
 
 import itertools
 import random
+import re
 import time
+from fractions import Fraction as F
 
 import discopt.modeling as dm
 import numpy as np
 import pytest
 from discopt import SolverTuning
-from discopt._relax.finite_energy_cover import solve_finite_energy_cover
+from discopt._relax.finite_energy_cover import _clearly_separated, solve_finite_energy_cover
 from discopt.constants import SENTINEL_THRESHOLD
 from discopt.modeling.core import Constant
 
@@ -711,3 +713,111 @@ def test_disabled_or_explicit_route_does_not_inspect_network(monkeypatch, enable
     model.minimize(x)
     result = model.solve(time_limit=30, tuning=SolverTuning(finite_energy_cover=enabled), **options)
     assert result.status == "optimal" and result.objective == 0
+
+
+def _binary_cycle(extra_row, scale=1.0):
+    """x1 = x2 = x3, written as a 3-cycle of equalities, so the binary chord route applies."""
+    model = dm.Model()
+    x = [model.binary(f"x{i}") for i in range(3)]
+    model.subject_to(scale * x[0] - scale * x[1] == 0)
+    model.subject_to(scale * x[1] - scale * x[2] == 0)
+    model.subject_to(scale * x[2] - scale * x[0] == 0)
+    if extra_row is not None:
+        model.subject_to(extra_row(x))
+    model.minimize(-x[0] * x[1])
+    return model
+
+
+def test_a_row_inside_the_solver_tolerance_refuses():
+    """0.1 + 0.2 exceeds 0.3 by 2.8e-17 as stored, and the solver accepts x = (1, 1, 1)."""
+    assert _proof(_binary_cycle(lambda x: 0.1 * x[0] + 0.2 * x[1] <= 0.3)) is None
+
+
+def test_refusing_keeps_the_answer_the_ordinary_solve_gives():
+    """The exact test alone reported 0 instead of -1."""
+    model = _binary_cycle(lambda x: 0.1 * x[0] + 0.2 * x[1] <= 0.3)
+    result = model.solve(time_limit=30, tuning=SolverTuning(finite_energy_cover=True))
+    assert "finite energy cover" not in str(result.algorithm_route)
+    assert result.objective == pytest.approx(-1.0, abs=1e-6)
+
+
+def test_a_row_outside_the_grey_zone_still_decides():
+    proof = _proof(_binary_cycle(lambda x: 0.25 * x[0] + 0.25 * x[1] <= 0.5))
+    assert proof is not None and proof.objective == -1
+    proof = _proof(_binary_cycle(lambda x: 0.25 * x[0] + 0.25 * x[1] <= 0.25))
+    assert proof is not None and proof.objective == 0
+
+
+def test_a_balance_row_is_used_only_if_every_nonzero_miss_is_clear():
+    margin = F(1, 1000)
+    # 0.1 * x + 0.1 * y misses only by multiples of the stored 0.1.
+    assert _clearly_separated({(0,): F(0.1), (1,): F(0.1)}, margin)
+    # 0.1 * x + 0.2 * y - 0.3 can miss by 2.8e-17, which the solver accepts.
+    assert not _clearly_separated({(0,): F(0.1), (1,): F(0.2), (): -F(0.3)}, margin)
+    assert _clearly_separated({(0,): F(1), (1,): F(-1), (): F(3)}, margin)
+    assert not _clearly_separated({(0,): F(1), (1,): F(-1)}, None)  # unbounded
+
+
+def _scaled_energy(weight, slack, ub=2):
+    """x = (0, 0) meets weight * (x0**2 + x1**2) <= weight - slack; x = (1, 0) misses by slack."""
+    model = dm.Model()
+    x = [model.integer(f"x{i}", lb=-ub, ub=ub) for i in range(2)]
+    model.subject_to(weight * x[0] ** 2 + weight * x[1] ** 2 <= weight - slack)
+    model.minimize(-x[0] - x[1])
+    return model
+
+
+def test_a_flat_energy_margin_is_too_small_for_a_scaled_row():
+    """The solver accepts x = (1, 0) at this scale, so x = (0, 0) is not forced."""
+    assert _proof(_scaled_energy(1000.0, 0.05)) is None
+
+
+def test_the_enlarged_budget_still_forces_a_point_clearly_alone():
+    proof = _proof(_scaled_energy(1000.0, 500.0))
+    assert proof is not None and proof.objective == 0
+
+
+def test_a_cover_budget_inside_the_margin_refuses_the_rectangle():
+    """The budget just reaches the four-cycles; the enlarged one reaches 4 * E4 too."""
+    model, _ = _table(budget=16 - 1e-3)
+    assert _proof(model) is None
+
+
+def test_a_bound_just_past_an_integer_refuses():
+    """0.3 / 0.1 is stored as 2.9999999999999996, whose exact floor is 2."""
+    model = dm.Model()
+    x = [model.integer(f"x{i}", lb=0, ub=0.3 / 0.1) for i in range(2)]
+    model.subject_to(x[0] ** 2 + x[1] ** 2 <= 25)
+    model.minimize(-x[0] - x[1])
+    assert _proof(model) is None
+
+
+def test_marker_line_reports_the_gate_once_per_solve(capfd):
+    model = dm.Model()
+    x = model.integer("x", shape=10, lb=-1, ub=1)
+    model.subject_to(sum(x[i] ** 2 - 0.987421 * x[i] for i in range(10)) <= 0)
+    model.minimize(-sum(x[i] for i in range(10)))
+    result = model.solve(time_limit=10, tuning=SolverTuning(finite_energy_cover=True))
+    assert "finite energy cover" in str(result.algorithm_route)
+    lines = [ln for ln in capfd.readouterr().out.splitlines() if ln.startswith("[feature]")]
+    assert len(lines) == 1
+    assert re.fullmatch(
+        r"\[feature\] name=finite-energy-cover applicable=1 acted=1 seconds=\d+\.\d+", lines[0]
+    )
+
+
+def test_marker_line_says_a_refused_model_is_not_applicable(capfd):
+    model = dm.Model()
+    x = model.continuous("x", lb=0, ub=1)
+    y = model.continuous("y", lb=0, ub=1)
+    model.minimize(x * y)
+    assert _proof(model) is None
+    assert "name=finite-energy-cover applicable=0 acted=0 " in capfd.readouterr().out
+
+
+def test_no_marker_line_with_the_switch_off(capfd):
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=3)
+    model.minimize((x - 1) ** 2)
+    model.solve(time_limit=10, tuning=SolverTuning(finite_energy_cover=False))
+    assert "[feature]" not in capfd.readouterr().out
