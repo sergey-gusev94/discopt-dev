@@ -497,7 +497,7 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
     ),
     (
         "solver.py",
-        "deadline = _role2_horizon(time.perf_counter() + float(_NATIVE_SEED_HEURISTIC_S))",
+        "deadline = _role2_deadline(time.perf_counter() + float(_NATIVE_SEED_HEURISTIC_S))",
         "residual",
     ),
     (

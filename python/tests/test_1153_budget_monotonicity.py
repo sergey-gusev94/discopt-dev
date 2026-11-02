@@ -288,7 +288,7 @@ def _scan() -> dict[tuple[str, str], int]:
 
     A set keyed on ``(path, first source line)`` is not enough, and the gap is the
     one this ratchet exists to close. Several recorded lines are generic prefixes
-    of a widened multi-line expression — ``deadline=min(``, ``_route_budget =
+    of a widened multi-line expression — ``_cms_deadline = _role2_deadline(``, ``_route_budget =
     max(``, ``float(time_limit)`` — so a NEW unbounded carve whose widened
     expression happens to start with the same text is absorbed by the existing
     entry and reported clean, while ``test_recorded_carves_still_exist`` also
@@ -385,7 +385,7 @@ KNOWN: tuple[tuple[str, str, int, str], ...] = (
     ),
     (
         "solver.py",
-        "deadline=min(",
+        "_cms_deadline = _role2_deadline(",
         1,
         "derived",  # an absolute deadline; the duration inside ceilings at 15 s
     ),
