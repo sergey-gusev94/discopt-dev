@@ -3,6 +3,7 @@
 import inspect
 import itertools
 import math
+import re
 import time
 from decimal import Context, Decimal, localcontext
 
@@ -220,3 +221,33 @@ def test_new_tuning_switch_preserves_positional_constructor_contract():
     assert SolverTuning(False).node_numerical_dual_bound is False
     parameters = inspect.signature(SolverTuning).parameters
     assert parameters["diagonal_attainment"].kind is inspect.Parameter.KEYWORD_ONLY
+
+
+@pytest.mark.unit
+def test_marker_line_reports_the_gate_once_per_solve(monkeypatch, capfd):
+    monkeypatch.setenv("DISCOPT_DIAGONAL_ATTAINMENT", "1")
+    model, _ = _model()
+    result = model.solve(time_limit=10)
+    assert result.bound_source == "exact_search"
+    lines = [ln for ln in capfd.readouterr().out.splitlines() if ln.startswith("[feature]")]
+    assert len(lines) == 1
+    assert re.fullmatch(
+        r"\[feature\] name=diagonal-attainment applicable=1 acted=1 seconds=\d+\.\d+", lines[0]
+    )
+
+
+@pytest.mark.unit
+def test_marker_line_says_a_refused_model_is_not_applicable(monkeypatch, capfd):
+    monkeypatch.setenv("DISCOPT_DIAGONAL_ATTAINMENT", "1")
+    model, variables = _model()
+    model.subject_to(variables[0] + variables[1] <= 5)
+    model.solve(time_limit=10, max_nodes=2)
+    assert "name=diagonal-attainment applicable=0 acted=0 " in capfd.readouterr().out
+
+
+@pytest.mark.unit
+def test_no_marker_line_with_the_switch_off(monkeypatch, capfd):
+    monkeypatch.delenv("DISCOPT_DIAGONAL_ATTAINMENT", raising=False)
+    model, _ = _model()
+    model.solve(time_limit=10, max_nodes=2)
+    assert "[feature]" not in capfd.readouterr().out

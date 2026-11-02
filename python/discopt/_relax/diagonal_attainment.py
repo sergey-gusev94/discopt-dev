@@ -340,14 +340,18 @@ def _float_outward(value, *, lower):
     return result
 
 
-def prove_diagonal_attainment(model, *, deadline):
+def prove_diagonal_attainment(model, *, deadline, admitted=None):
     """Return a strict unique-attainment proof, or None without model mutation.
 
     The caller supplies a complete-solve deadline. The fixed source/domain caps
     also bound this optional method independently of the caller's time limit.
+    A list given as ``admitted`` is appended to once the source is captured, which
+    the solver's marker line reports as applicable.
     """
     try:
         nodes, root, domain, exponents = _capture(model, deadline)
+        if admitted is not None:
+            admitted.append(True)
         if len(nodes) * (domain[1] - domain[0] + 1) > 100_000:
             return None
         arithmetic = _Intervals()

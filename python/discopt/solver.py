@@ -15198,13 +15198,23 @@ def solve_model(
         ):
             from discopt._relax.diagonal_attainment import prove_diagonal_attainment
 
+            _diagonal_started = time.perf_counter()
+            _diagonal_admitted: list[bool] = []
             _diagonal = prove_diagonal_attainment(
                 model,
                 deadline=min(model._solve_deadline, _role2_deadline(time.perf_counter() + 0.1)),
+                admitted=_diagonal_admitted,
             )
-            if _diagonal is not None and _gap_values_converged(
+            _diagonal_acted = _diagonal is not None and _gap_values_converged(
                 _diagonal.upper, _diagonal.lower, gap_tolerance, abs_gap_tol
-            ):
+            )
+            print(
+                f"[feature] name=diagonal-attainment applicable={int(bool(_diagonal_admitted))} "
+                f"acted={int(_diagonal_acted)} "
+                f"seconds={time.perf_counter() - _diagonal_started:.6f}",
+                flush=True,
+            )
+            if _diagonal_acted:
                 return SolveResult(
                     status="optimal",
                     objective=_diagonal.upper,
