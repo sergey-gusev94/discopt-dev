@@ -2,6 +2,7 @@
 
 import math
 import random
+import re
 import time
 from fractions import Fraction
 from itertools import product
@@ -255,3 +256,114 @@ def test_disabled_switch_does_not_import_the_feature(monkeypatch):
     monkeypatch.setattr(builtins, "__import__", checked_import)
     result = solve_model(model, time_limit=30)
     assert result.algorithm_route != "integer-quadratic"
+
+
+def _solve(model):
+    return try_solve(model, time_limit=10, gap_tolerance=1e-4, abs_gap_tolerance=1e-6)
+
+
+def _decimal_row(build_row, center=2.625, ub=5):
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=ub)
+    model.subject_to(build_row(x))
+    model.minimize((x - center) ** 2)
+    return model
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        lambda x: 0.1 * x <= 0.3,  # 0.1 * 3 exceeds 0.3 by 2.8e-17 as stored
+        lambda x: 0.1 * x == 0.3,
+        lambda x: -0.1 * x >= -0.3,
+        lambda x: 0.1 * x + 0.2 * x <= 0.9,
+    ],
+    ids=["le", "eq", "ge", "sum"],
+)
+def test_a_row_inside_the_solver_tolerance_refuses(row):
+    assert _solve(_decimal_row(row)) is None
+
+
+def test_refusing_keeps_the_answer_the_ordinary_solve_gives(monkeypatch):
+    """The exact test alone reported 0.390625 at x = 2."""
+    monkeypatch.setenv("DISCOPT_INTEGER_QUADRATIC", "1")
+    result = _decimal_row(lambda x: 0.1 * x <= 0.3).solve(time_limit=30)
+    assert result.algorithm_route != "integer-quadratic"
+    assert result.objective == pytest.approx(0.140625, abs=1e-6)
+
+
+def test_a_row_clearly_violated_still_excludes_the_point():
+    """x = 3 misses the row by 0.1, far above the margin, and x = 2 holds exactly."""
+    result = _solve(_decimal_row(lambda x: 0.25 * x <= 0.5, center=2.625))
+    assert result is not None and result.objective == pytest.approx(0.390625)
+
+
+def test_a_row_exactly_satisfied_accepts_the_point():
+    result = _solve(_decimal_row(lambda x: 0.25 * x <= 0.75, center=2.625))
+    assert result is not None and result.objective == pytest.approx(0.140625)
+
+
+def test_the_margin_grows_with_the_row_scale():
+    """1e5 * x <= 3e5 + 1 is exact, so x = 3 holds; 1e5 * x <= 3e5 - 1 is only 1 short."""
+    assert _solve(_decimal_row(lambda x: 1e5 * x <= 3e5 - 1)) is None
+    result = _solve(_decimal_row(lambda x: 1e5 * x <= 3e5 + 1))
+    assert result is not None and result.objective == pytest.approx(0.140625)
+
+
+@pytest.mark.parametrize(
+    "lb,ub",
+    [(0, 0.3 / 0.1), (0.3 / 0.1 - 3 + 1e-15, 5), (0.1 + 0.2 - 0.3, 5)],
+    ids=["ub-below-integer", "lb-above-zero", "lb-rounding-noise"],
+)
+def test_a_bound_just_past_an_integer_refuses(lb, ub):
+    """0.3 / 0.1 is stored as 2.9999999999999996, whose exact floor is 2."""
+    model = dm.Model()
+    x = model.integer("x", lb=lb, ub=ub)
+    model.minimize((x - 2.625) ** 2)
+    assert _solve(model) is None
+
+
+def test_a_bound_far_from_an_integer_rounds_normally():
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=2.5)
+    model.minimize((x - 2.625) ** 2)
+    result = _solve(model)
+    assert result is not None and result.objective == pytest.approx(0.390625)
+
+
+def test_a_large_exact_integer_bound_does_not_refuse():
+    model = dm.Model()
+    x = model.integer("x", lb=-500_000, ub=500_000)
+    model.minimize((x - 2.625) ** 2)
+    result = _solve(model)
+    assert result is not None and result.objective == pytest.approx(0.140625)
+
+
+def test_marker_line_reports_the_gate_once_per_solve(monkeypatch, capfd):
+    monkeypatch.setenv("DISCOPT_INTEGER_QUADRATIC", "1")
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=5)
+    model.minimize((x - 2.625) ** 2)
+    assert model.solve(time_limit=10).algorithm_route == "integer-quadratic"
+    lines = [ln for ln in capfd.readouterr().out.splitlines() if ln.startswith("[feature]")]
+    assert len(lines) == 1
+    assert re.fullmatch(
+        r"\[feature\] name=integer-quadratic applicable=1 acted=1 seconds=\d+\.\d+", lines[0]
+    )
+
+
+def test_marker_line_says_a_refused_model_is_not_applicable(capfd):
+    model = dm.Model()
+    x = model.continuous("x", lb=0, ub=1)
+    model.minimize(x**2)
+    assert _solve(model) is None
+    assert "name=integer-quadratic applicable=0 acted=0 " in capfd.readouterr().out
+
+
+def test_no_marker_line_with_the_switch_off(monkeypatch, capfd):
+    monkeypatch.delenv("DISCOPT_INTEGER_QUADRATIC", raising=False)
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=5)
+    model.minimize((x - 2.625) ** 2)
+    model.solve(time_limit=10)
+    assert "[feature]" not in capfd.readouterr().out

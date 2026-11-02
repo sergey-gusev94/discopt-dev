@@ -4,12 +4,29 @@ This optional root method returns an answer only after a complete search.
 Every scalar binary64 coefficient is treated as its exact rational value.
 Unsupported expressions, nonpositive LDL pivots and exhausted work budgets
 leave the ordinary solver responsible for the problem.
+
+The exact tests read stored binary64 values, while the solver accepts points
+within a tolerance, so ``0.1 * 3 <= 0.3`` is false here and true there. Every
+test of a row or bound therefore has three outcomes. Satisfied exactly: the
+point may be accepted. Violated by more than a margin that covers the solver's
+tolerances: the point may be excluded. Anything in between: the whole attempt
+refuses and changes nothing.
 """
 
 import math
 import time
 from fractions import Fraction
 from itertools import product
+
+#: Share of ``max(1, |rhs|, max|J x|)`` that ``_check_constraint_feasibility`` accepts.
+_POINT_TOLERANCE = Fraction(1, 10_000)
+#: Distance from an integer at which the solver counts a coordinate as integral.
+_INTEGRALITY_TOLERANCE = Fraction(1, 100_000)
+#: Doubling covers floating-point rounding in the solver's own evaluation.
+_MARGIN_FACTOR = 2
+#: A bound missed by at most this could still be rounded onto the integer: the
+#: solver rounds an integer column's bounds with an absolute tolerance of 1e-5.
+_BOUND_MARGIN = _MARGIN_FACTOR * (_POINT_TOLERANCE + _INTEGRALITY_TOLERANCE)
 
 
 class _Decline(Exception):
@@ -210,6 +227,9 @@ def _capture(model, work):
         if not -1_000_000 <= lo <= hi <= 1_000_000:
             raise _Decline
         lower, upper = math.ceil(lo), math.floor(hi)
+        # An integer just outside a bound may still be one the solver accepts.
+        if lo - (lower - 1) <= _BOUND_MARGIN or (upper + 1) - hi <= _BOUND_MARGIN:
+            raise _Decline
         if variable.var_type is VarType.BINARY:
             lower, upper = max(lower, 0), min(upper, 1)
         if lower > upper:
@@ -245,15 +265,43 @@ def _evaluate(polynomial, point, work):
     return total
 
 
+def _row_margin(polynomial, point, work):
+    """A violation above this at an integer point means the solver rejects it too.
+
+    It covers the solver's scaled tolerance at the point, and how far the row can
+    move for a coordinate within the integrality tolerance of that point.
+    """
+    scale = Fraction(1)
+    moved = Fraction(0)
+    jacobian_times_point = Fraction(0)
+    for key, coefficient in polynomial.items():
+        term = near = abs(coefficient)
+        for index in key:
+            term *= abs(point[index])
+            near *= abs(point[index]) + _INTEGRALITY_TOLERANCE
+        if key:
+            jacobian_times_point += len(key) * term
+        else:
+            scale = max(scale, term)
+        moved += near - term
+        work.check(jacobian_times_point, moved)
+    scale = max(scale, jacobian_times_point)
+    return _MARGIN_FACTOR * (_POINT_TOLERANCE * scale + moved)
+
+
 def _feasible(rows, point, work):
+    """True if every row holds exactly, False if one is clearly violated; else refuse."""
+    undecided = False
     for polynomial, sense in rows:
         value = _evaluate(polynomial, point, work)
-        if (
-            (sense == "<=" and value > 0)
-            or (sense == ">=" and value < 0)
-            or (sense == "==" and value != 0)
-        ):
+        violation = value if sense == "<=" else -value if sense == ">=" else abs(value)
+        if violation <= 0:
+            continue
+        if violation > _row_margin(polynomial, point, work):
             return False
+        undecided = True
+    if undecided:
+        raise _Decline
     return True
 
 
@@ -383,8 +431,25 @@ def try_solve(model, *, time_limit, gap_tolerance, abs_gap_tolerance):
 
     The caller reads the default-off switch before importing this module.
     A refusal publishes no partial bound and charges its work to the caller's
-    existing whole-solve clock.
+    existing whole-solve clock. Prints the feature's marker line: applicable means
+    the source was captured, acted means a result is returned.
     """
+    started = time.perf_counter()
+    admitted = []
+    result = None
+    try:
+        result = _try_solve(model, time_limit, gap_tolerance, abs_gap_tolerance, admitted)
+        return result
+    finally:
+        print(
+            f"[feature] name=integer-quadratic applicable={int(bool(admitted))} "
+            f"acted={int(result is not None)} seconds={time.perf_counter() - started:.6f}",
+            flush=True,
+        )
+
+
+def _try_solve(model, time_limit, gap_tolerance, abs_gap_tolerance, admitted):
+    """The attempt itself. Appends to ``admitted`` once the source is captured."""
     import numpy as np
 
     from discopt.modeling.core import SolveResult
@@ -394,6 +459,7 @@ def try_solve(model, *, time_limit, gap_tolerance, abs_gap_tolerance):
     work = _Work(started + min(0.5, max(0.0, time_limit)))
     try:
         source = _capture(model, work)
+        admitted.append(True)
         descriptor, bounds, polynomial, rows, sign = source
         value, point, visited = _minimize(polynomial, rows, bounds, work)
         if _capture(model, work) != source:
