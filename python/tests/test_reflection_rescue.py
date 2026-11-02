@@ -3,6 +3,7 @@
 import math
 import os
 import random
+import re
 import subprocess
 import sys
 import time
@@ -315,3 +316,22 @@ print('one disabled-route assertion executed')
         timeout=60,
     )
     assert "one disabled-route assertion executed" in result.stdout
+
+
+def test_marker_line_reports_the_gate_once_per_solve(monkeypatch, capfd):
+    monkeypatch.setenv("DISCOPT_REFLECTION_RESCUE", "1")
+    model, _ = _chain()
+    assert model.solve(time_limit=60).bound_source == "exact_search"
+    lines = [ln for ln in capfd.readouterr().out.splitlines() if ln.startswith("[feature]")]
+    assert len(lines) == 1
+    assert re.fullmatch(
+        r"\[feature\] name=reflection-rescue applicable=1 acted=1 seconds=\d+\.\d+", lines[0]
+    )
+
+
+def test_marker_line_says_a_refused_model_is_not_applicable(capfd):
+    model = dm.Model()
+    model.minimize(model.continuous("x", lb=0, ub=1))
+    start = time.perf_counter()
+    assert rr.try_reflection_rescue(model, started=start, deadline=start + 1) is None
+    assert "name=reflection-rescue applicable=0 acted=0 " in capfd.readouterr().out

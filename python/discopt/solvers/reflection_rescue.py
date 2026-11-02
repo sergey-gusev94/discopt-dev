@@ -498,9 +498,30 @@ def minimize(polynomial, n, budget=None, *, production=True):
 
 
 def try_reflection_rescue(model, *, started, deadline):
+    """Return a checked exact result, or decline without modifying ``model``.
+
+    Prints the feature's marker line: applicable means the source was captured,
+    acted means a checked result is returned.
+    """
+    gate_started = time.perf_counter()
+    captured = []
+    result = None
+    try:
+        result = _try_reflection_rescue(model, started, deadline, captured)
+        return result
+    finally:
+        print(
+            f"[feature] name=reflection-rescue applicable={int(bool(captured))} "
+            f"acted={int(result is not None)} seconds={time.perf_counter() - gate_started:.6f}",
+            flush=True,
+        )
+
+
+def _try_reflection_rescue(model, started, deadline, captured):
     budget = Budget(deadline)
     try:
         variables, binary, carrier, relation, sign, snapshot = _capture(model, budget)
+        captured.append(True)
         polynomial = snapshot[-1]
         value, bits, stats = minimize(polynomial, len(binary), budget)
         point = [Q(0)] * len(variables)
