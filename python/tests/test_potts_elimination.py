@@ -3,6 +3,8 @@
 import itertools
 import math
 import random
+import re
+import time
 
 import discopt.modeling as dm
 import numpy as np
@@ -224,3 +226,33 @@ def test_invalid_branching_selector_still_raises_with_feature_on(monkeypatch):
     model, _ = _model([[0, 1], [1, 0]], {})
     with pytest.raises(ValueError, match="branching_rule|native MILP tree"):
         model.solve(branching_rule="invalid", time_limit=120)
+
+
+def _marker_model():
+    return _model([[0, 1], [1, 0], [2, 0]], {(0, 1): 1, (1, 2): -1})[0]
+
+
+def test_marker_line_reports_the_gate_once_per_solve(monkeypatch, capfd):
+    monkeypatch.setenv("DISCOPT_POTTS_ELIMINATION", "1")
+    result = _marker_model().solve(time_limit=10)
+    assert result.bound_source == "exact_search"
+    lines = [ln for ln in capfd.readouterr().out.splitlines() if ln.startswith("[feature]")]
+    assert len(lines) == 1
+    assert re.fullmatch(
+        r"\[feature\] name=potts-elimination applicable=1 acted=1 seconds=\d+\.\d+", lines[0]
+    )
+
+
+def test_marker_line_says_a_refused_model_is_not_applicable(capfd):
+    m = dm.Model()
+    x = m.continuous("x", lb=0, ub=1)
+    y = m.continuous("y", lb=0, ub=1)
+    m.minimize(x * y)
+    assert pe.certify(m, deadline=time.perf_counter() + 1) is None
+    assert "name=potts-elimination applicable=0 acted=0 " in capfd.readouterr().out
+
+
+def test_no_marker_line_with_the_switch_off(monkeypatch, capfd):
+    monkeypatch.delenv("DISCOPT_POTTS_ELIMINATION", raising=False)
+    _marker_model().solve(time_limit=10)
+    assert "[feature]" not in capfd.readouterr().out

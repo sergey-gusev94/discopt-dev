@@ -530,11 +530,32 @@ class PottsProof:
 
 
 def certify(model, *, deadline):
-    """Return a completed source-owned exact optimum or None; never a partial bound."""
+    """Return a completed source-owned exact optimum or None; never a partial bound.
+
+    Prints the feature's marker line: applicable means the source has the Potts
+    form, acted means a proof is returned.
+    """
+    started = time.perf_counter()
+    admitted: list[bool] = []
+    proof = None
+    try:
+        proof = _certify(model, deadline, admitted)
+        return proof
+    finally:
+        print(
+            f"[feature] name=potts-elimination applicable={int(bool(admitted))} "
+            f"acted={int(proof is not None)} seconds={time.perf_counter() - started:.6f}",
+            flush=True,
+        )
+
+
+def _certify(model, deadline, admitted):
+    """The attempt itself. Appends to ``admitted`` once the Potts form is read."""
     work = _Work(deadline)
     try:
         source = _capture(model, work)
         constant, unary, edges, denominator = _potts(source, work)
+        admitted.append(True)
         if all(len(set(row)) == 1 for row in unary):
             cost, colors, stats = _symmetric_eliminate(unary, edges, work)
         else:
