@@ -243,6 +243,22 @@ def test_a_large_constant_does_not_hide_a_wrong_coefficient():
     assert m.solve(time_limit=30, threads=1).objective == pytest.approx(10.0, abs=1e-6)
 
 
+def test_sos_rows_are_left_alone():
+    """SOS rows have no body to read; a plain row beside them is still rewritten."""
+    m = dm.Model()
+    x = m.continuous("x", shape=(3,), lb=0, ub=1)
+    m.sos1(x)
+    sos = m._constraints[-1]
+    t = M * x[0]
+    m.subject_to(((t + x[0]) - t) - x[0] == 0)
+    m.maximize(dm.sum(x))
+    assert rewrite_cancelled_affine_rows(m) == 1
+    assert m._constraints[0] is sos
+    r = m.solve(time_limit=30, threads=1)
+    assert r.status == "optimal"
+    assert r.objective == pytest.approx(1.0, abs=1e-6)
+
+
 def test_second_pass_finds_nothing():
     m, _ = _minlp()
     assert rewrite_cancelled_affine_rows(m) == 1
