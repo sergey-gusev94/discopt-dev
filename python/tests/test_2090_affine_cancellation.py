@@ -259,6 +259,65 @@ def test_sos_rows_are_left_alone():
     assert r.objective == pytest.approx(1.0, abs=1e-6)
 
 
+def _noise_row(body):
+    """A row whose x coefficient is exactly 5.55e-17 and sums to 0 in floats."""
+    m = dm.Model()
+    x = m.continuous("x", lb=1, ub=2)
+    m.subject_to(body(x, x / 3 + x / 3 + x / 3 - x))
+    m.maximize(x)
+    return m, x
+
+
+@pytest.mark.parametrize(
+    "body",
+    [lambda x, noise: noise >= 0, lambda x, noise: noise == 0, lambda x, noise: noise <= 0],
+    ids=[">=", "==", "<="],
+)
+def test_rounding_noise_is_not_a_row(body):
+    m, _ = _noise_row(body)
+    r = m.solve(time_limit=30, threads=1)
+    assert r.status == "optimal"
+    assert r.gap_certified
+    assert r.objective == pytest.approx(2.0, abs=1e-6)
+
+
+def test_rounding_noise_does_not_reach_a_nonlinear_row():
+    m, x = _noise_row(lambda x, noise: noise >= 0)
+    y = m.continuous("y", lb=0, ub=2)
+    m.subject_to(y * y <= x)
+    m.maximize(y)
+    r = m.solve(time_limit=30, threads=1)
+    assert r.status == "optimal"
+    assert r.objective == pytest.approx(2**0.5, abs=1e-6)
+
+
+def test_rounding_noise_beside_a_real_cancellation_keeps_its_running_value():
+    """y's sum takes its exact value 0. x keeps 0.0, not the exact 5.55e-17."""
+    m = dm.Model()
+    x = m.continuous("x", lb=1, ub=2)
+    y = m.continuous("y", lb=1, ub=2)
+    t = M * y
+    m.subject_to(x / 3 + x / 3 + x / 3 - x + ((t + y) - t) - y >= 0)
+    m.maximize(x)
+    assert rewrite_cancelled_affine_rows(m) == 1
+    r = m.solve(time_limit=30, threads=1)
+    assert r.status == "optimal"
+    assert r.objective == pytest.approx(2.0, abs=1e-6)
+
+
+def test_an_error_below_the_row_scale_stays_as_written():
+    """Accepted: exactly 1e13 * y == 1e13, read as -x + 1e13 * y == 1e13 (see the module)."""
+    m = dm.Model()
+    x = m.continuous("x", lb=0, ub=10)
+    y = m.continuous("y", lb=0, ub=1)
+    t = M * x
+    m.subject_to(1e13 * y + ((t + x) - t) - x == 1e13)
+    m.maximize(x)
+    body = m._constraints[0].body
+    assert rewrite_cancelled_affine_rows(m) == 0
+    assert m._constraints[0].body is body
+
+
 def test_second_pass_finds_nothing():
     m, _ = _minlp()
     assert rewrite_cancelled_affine_rows(m) == 1

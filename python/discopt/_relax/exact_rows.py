@@ -8,15 +8,20 @@ sees a different row from the one written, and a solve can certify the wrong mod
 No single collector can fix that, so the row itself is replaced.
 
 A row is replaced only when a running float sum differs materially from the
-correctly rounded exact sum (:func:`math.fsum`), relative to the row's largest
-coefficient. All other rows keep their expression object, so ordinary models solve
-exactly as before. An error too small against that coefficient stays in the row.
+correctly rounded exact sum (:func:`math.fsum`). All other rows keep their expression
+object, so ordinary models solve exactly as before. In a replaced row, only the sums
+that differ materially take their exact value. The others keep their running value,
+so rounding noise never becomes a coefficient.
 
-Not covered, and unchanged by this module:
+Not covered, and unchanged by this module, so these rows give the same result as if
+it did not exist:
 
+* an error below ``2**-40`` relative to the larger of the row's largest coefficient
+  and 1, such as ``1e13 * y + ((t + x) - t) - x == 1e13``;
 * a row with any nonlinear term, or one with a :class:`Parameter`;
 * vector-valued rows, and rows past ``_PARTS_MAX_VISITS`` node visits;
-* a ``dm.sum`` that broadcasts its operands, as in ``dm.sum(x + 1)``;
+* a ``dm.sum`` that broadcasts its operands, as in ``dm.sum(x + 1)``, including one
+  that also cancels, as in ``dm.sum(t + x - t + 1)``;
 * rows inside an indicator or a disjunction;
 * :meth:`Model.to_nl` and other readers of a model that has not been solved;
 * rounding in a product of constants, as in ``(1 + e) * ((1 - e) * x)``: each
@@ -53,10 +58,11 @@ _CONSTANT = -1
 #: Disagreement above this, relative to the row's scale, is cancellation. Without
 #: cancellation a running sum of k terms is off by at most about ``k * 2**-53``, so a
 #: long ordinary row is left alone. The threshold is far below any solver feasibility
-#: tolerance. The scale is the largest exact coefficient: relative to itself, a
-#: coefficient that is only rounding noise would always look cancelled. The constant
-#: is left out, because a large right-hand side says nothing about how much a wrong
-#: coefficient moves the row: ``-x + y == 1e13`` is not ``y == 1e13``.
+#: tolerance. The scale is the largest exact coefficient, floored at 1: relative to
+#: itself, a coefficient that is only rounding noise would always look cancelled, and
+#: ``5.55e-17 * x <= 0`` from ``x/3 + x/3 + x/3 - x >= 0`` makes ``x >= 1`` infeasible.
+#: The constant is left out, because a large right-hand side says nothing about how
+#: much a wrong coefficient moves the row: ``-x + y == 1e13`` is not ``y == 1e13``.
 _CANCELLATION_TOL = 2.0**-40
 
 
@@ -81,19 +87,21 @@ def _exact_affine_body(model: Model, expr: Expression, n: int) -> Optional[Expre
 
     largest = max((abs(exact.get(slot, value)) for slot, value in terms.items()), default=0.0)
 
-    def cancelled(key: int, running: float) -> bool:
-        return abs(running - exact[key]) > _CANCELLATION_TOL * max(abs(exact[key]), largest)
+    def cancelled(key: int) -> bool:
+        running = const if key == _CONSTANT else terms[key]
+        return abs(running - exact[key]) > _CANCELLATION_TOL * max(abs(exact[key]), largest, 1.0)
 
-    if not any(cancelled(key, const if key == _CONSTANT else terms[key]) for key in parts):
+    flagged = {key for key in parts if cancelled(key)}
+    if not flagged:
         return None
 
     offsets = [model._flat_var_offset(var) for var in model._variables]
     body: list[Expression] = []
     for slot in sorted(terms):
-        coefficient = exact.get(slot, terms[slot])
+        coefficient = exact[slot] if slot in flagged else terms[slot]
         if coefficient != 0.0:
             body.append(Constant(coefficient) * _slot_expression(model, offsets, slot))
-    constant = exact.get(_CONSTANT, const)
+    constant = exact[_CONSTANT] if _CONSTANT in flagged else const
     if constant != 0.0 or not body:
         body.append(Constant(constant))
     return SumOverExpression(body) if len(body) > 1 else body[0]
