@@ -13,6 +13,11 @@ refuses and changes nothing. This covers rows at a point, false constant
 equalities, quadratic fibers and bounds. Interval pruning judges a box, not a
 point: it removes a value only if the whole box clearly misses the row, and
 otherwise keeps the value for the point tests to decide.
+
+A continuous column is completed exactly from its equality, while the solver's
+value only has to satisfy that row within its margin. Each completed column
+therefore has a radius, which is that margin carried through earlier columns'
+radii and divided by the column's coefficient, and the tests above add it in.
 """
 
 from __future__ import annotations
@@ -46,6 +51,7 @@ _MARGIN_FACTOR = 2
 #: A bound missed by at most this could still be rounded onto an integer: the
 #: solver rounds an integer column's bounds with an absolute tolerance of 1e-5.
 _BOUND_MARGIN = _MARGIN_FACTOR * (_POINT_TOLERANCE + _INTEGRALITY_TOLERANCE)
+_NO_RADII: dict = {}
 
 
 class _Decline(Exception):
@@ -290,28 +296,37 @@ def _violation(value, sense):
     return value if sense == "<=" else -value if sense == ">=" else abs(value)
 
 
-def _margin(poly, magnitudes, budget):
+def _term_reach(coefficient, powers, magnitudes, radii, budget):
+    """A term's size at ``magnitudes``, and the most it reaches if its coordinates move.
+
+    A coordinate moves by the integrality tolerance plus its radius in ``radii``.
+    """
+    term = near = Fraction(abs(coefficient))
+    for i, exponent in enumerate(powers):
+        if not exponent:
+            continue
+        budget.charge()
+        reach = _INTEGRALITY_TOLERANCE + radii.get(i, 0)
+        step = reach if exponent > 0 else -reach
+        if magnitudes[i] + step <= 0:
+            raise _Decline("coordinate inside its tolerance of a pole")
+        term = budget.rational(term * magnitudes[i] ** exponent)
+        near = budget.rational(near * (magnitudes[i] + step) ** exponent)
+    return term, near
+
+
+def _margin(poly, magnitudes, budget, radii=_NO_RADII):
     """A larger violation means the solver rejects the point too, in ``poly``'s scaled units.
 
     ``magnitudes`` holds the largest ``|x_i|`` being judged, for every coordinate a
     term uses. The margin covers the solver's scaled tolerance there, and how far
-    the row can move for a coordinate within the integrality tolerance.
+    the row can move for coordinates within the integrality tolerance and ``radii``.
     """
     largest = Fraction(poly.scale)
     jacobian_times_point = moved = Fraction(0)
     for powers, coefficient in poly.terms:
-        term = near = Fraction(abs(coefficient))
-        degree = 0
-        for i, exponent in enumerate(powers):
-            if not exponent:
-                continue
-            budget.charge()
-            step = _INTEGRALITY_TOLERANCE if exponent > 0 else -_INTEGRALITY_TOLERANCE
-            if magnitudes[i] + step <= 0:
-                raise _Decline("coordinate inside the integrality tolerance of a pole")
-            term = budget.rational(term * magnitudes[i] ** exponent)
-            near = budget.rational(near * (magnitudes[i] + step) ** exponent)
-            degree += abs(exponent)
+        term, near = _term_reach(coefficient, powers, magnitudes, radii, budget)
+        degree = sum(abs(exponent) for exponent in powers)
         if degree:
             jacobian_times_point = budget.rational(jacobian_times_point + degree * term)
         else:
@@ -443,7 +458,9 @@ def _decode_images(source, domains, fixed, budget):
 
 
 def _complete(values, source, rows, removed, decoders, budget):
+    """Return the full point, and how far the solver's value of each completed column can be."""
     remaining = set(range(len(source.variables))) - values.keys() - removed
+    radii = {}
     while remaining:
         progress = False
         for poly, sense in rows:
@@ -474,6 +491,20 @@ def _complete(values, source, rows, removed, decoders, budget):
                 if abs(a) <= _MARGIN_FACTOR * _POINT_TOLERANCE * poly.scale:
                     raise _Decline("coefficient inside the solver tolerance")
                 values[i] = budget.rational(-Fraction(coefficient.get((), 0), a))
+                magnitudes = {k: abs(x) for k, x in values.items()}
+                # The coefficient itself can move with the other coordinates.
+                spread = 0
+                for powers, c in poly.terms:
+                    if any(e and k not in values for k, e in enumerate(powers)):
+                        raise _Decline("row uses a column not yet completed")
+                    if powers[i]:
+                        others = powers[:i] + (0,) + powers[i + 1 :]
+                        term, near = _term_reach(c, others, magnitudes, radii, budget)
+                        spread = budget.rational(spread + near - term)
+                if abs(a) <= spread:
+                    raise _Decline("coefficient inside its own uncertainty")
+                margin = _margin(poly, magnitudes, budget, radii)
+                radii[i] = budget.rational(margin / (abs(a) - spread))
                 remaining.remove(i)
                 progress = True
         if not progress:
@@ -487,10 +518,10 @@ def _complete(values, source, rows, removed, decoders, budget):
                 raise _Decline("noninteger encoded image")
             for k, child in enumerate(children):
                 values[child] = Fraction((int(value) >> k) & 1)
-    return tuple(values[i] for i in range(len(source.variables)))
+    return tuple(values[i] for i in range(len(source.variables))), radii
 
 
-def _feasible(source, point, budget):
+def _feasible(source, point, radii, budget):
     """True if the point holds exactly, False if clearly not; otherwise refuse."""
     undecided = False
     for i, (x, (lo, hi)) in enumerate(zip(point, source.bounds)):
@@ -503,18 +534,21 @@ def _feasible(source, point, budget):
                 continue
             miss = direction * (Fraction(bound) - x)
             if miss > 0:
-                if miss > _BOUND_MARGIN * max(1, abs(Fraction(bound))):
+                if miss > _BOUND_MARGIN * max(1, abs(Fraction(bound))) + radii.get(i, 0):
                     return False
                 undecided = True
     try:
-        if any(poly.evaluate(point, budget) == 0 for poly in source.domains):
-            return False
+        for poly in source.domains:
+            if poly.evaluate(point, budget) == 0:
+                if any(powers[i] for powers, _ in poly.terms for i in radii):
+                    raise _Decline("completed column inside its tolerance of a pole")
+                return False
         magnitudes = [abs(x) for x in point]
         for poly, sense in source.rows:
             violation = _violation(poly.evaluate(point, budget), sense)
             if violation <= 0:
                 continue
-            if violation > _margin(poly, magnitudes, budget) / poly.scale:
+            if violation > _margin(poly, magnitudes, budget, radii) / poly.scale:
                 return False
             undecided = True
     except ZeroDivisionError:
@@ -608,13 +642,14 @@ def _product_image(source, domains, fixed, rows, removed, decoders, budget):
                 values.update({i: Fraction(lo) for i, (lo, _) in domains.items()})
                 values.update(zip(halves[0], map(Fraction, tables[0][lhs])))
                 values.update(zip(halves[1], map(Fraction, rhs)))
-                point = _complete(values, source, rows, removed, decoders, budget)
-                best = value, point
-    if best is None or not _feasible(source, best[1], budget):
+                point, radii = _complete(values, source, rows, removed, decoders, budget)
+                best = value, point, radii
+    if best is None or not _feasible(source, best[1], best[2], budget):
         return None
     return (
         Fraction(best[0], source.objective.scale),
         best[1],
+        best[2],
         "product-image",
         len(left) + len(tables[1]),
     )
@@ -779,11 +814,11 @@ def _enumerate_fibers(source, domains, fixed, rows, removed, decoders, budget):
         values.update(zip(others, map(Fraction, assignment)))
         checked += 1
         if j is None:
-            point = _complete(values, source, rows, removed, decoders, budget)
-            if _feasible(source, point, budget):
+            point, radii = _complete(values, source, rows, removed, decoders, budget)
+            if _feasible(source, point, radii, budget):
                 value = source.objective.evaluate(point, budget)
                 if best is None or value < best[0]:
-                    best = value, point
+                    best = value, point, radii
             continue
         intervals = [domains[j]]
         magnitudes = {i: abs(x) for i, x in values.items()}
@@ -829,9 +864,9 @@ def _enumerate_fibers(source, domains, fixed, rows, removed, decoders, budget):
                 value = Fraction((a * x + b) * x + c, source.objective.scale)
                 if best is None or value < best[0]:
                     point_values = {**values, j: Fraction(x)}
-                    point = _complete(point_values, source, rows, removed, decoders, budget)
-                    if _feasible(source, point, budget):
-                        best = value, point
+                    point, radii = _complete(point_values, source, rows, removed, decoders, budget)
+                    if _feasible(source, point, radii, budget):
+                        best = value, point, radii
     if best is None:
         return None
     return *best, "rational-fibers", checked
@@ -863,8 +898,8 @@ def prove(model, *, deadline, max_work=2_000_000, admitted=None):
             )
         if result is None or time.perf_counter() >= deadline:
             return None
-        value, point, method, count = result
-        if source != _capture(model, budget) or not _feasible(source, point, budget):
+        value, point, radii, method, count = result
+        if source != _capture(model, budget) or not _feasible(source, point, radii, budget):
             return None
         return source.sign, value, point, method, count, budget.work
     except (_Decline, ZeroDivisionError, OverflowError, RecursionError):

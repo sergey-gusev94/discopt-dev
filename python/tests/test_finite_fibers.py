@@ -512,6 +512,78 @@ def test_quadratic_fiber_judges_each_excluded_value_by_its_own_margin():
         _quadratic_segments(1, 0, -9, 4, 10, lambda x: 8, budget)
 
 
+def _amplified_noise():
+    """y == 1e16 * (0.1 * x - 0.3) * (x - 2) makes y 0.28 at x = 3, past its bound of 0.1."""
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=5)
+    y = model.continuous("y", lb=0, ub=0.1)
+    model.subject_to(y == 1e16 * (0.1 * x - 0.3) * (x - 2))
+    model.minimize((x - 2.625) ** 2)
+    return model, 0.140625
+
+
+def _chained_noise():
+    """The 2.8e-17 in y1 reaches y3 as 2.8e-3 through two equalities, and y3 <= 0 reads it."""
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=1)
+    y1, y2, y3 = (model.continuous(f"y{i}", lb=-1, ub=1) for i in (1, 2, 3))
+    model.subject_to(y1 == 0.1 * x + 0.2 * x - 0.3 * x)
+    model.subject_to(y2 == 1e7 * y1)
+    model.subject_to(y3 == 1e7 * y2)
+    model.subject_to(y3 <= 0)
+    model.minimize((x - 5) ** 2)
+    return model, 16.0
+
+
+def _cancelling_noise():
+    """y2 == 1e14 * y1 - 3e13 * x is 1.7e-3 at x = 1, not 0, and y2 <= 1e-5 reads it."""
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=1)
+    y1, y2 = (model.continuous(f"y{i}", lb=-1, ub=1) for i in (1, 2))
+    model.subject_to(y1 == 0.1 * x + 0.2 * x)
+    model.subject_to(y2 == 1e14 * y1 - 3e13 * x)
+    model.subject_to(y2 <= 1e-5)
+    model.minimize((x - 5) ** 2)
+    return model, 16.0
+
+
+@pytest.mark.parametrize("build", [_amplified_noise, _chained_noise, _cancelling_noise])
+def test_noise_amplified_through_equalities_refuses(build):
+    assert proof(build()[0]) is None
+
+
+@pytest.mark.parametrize("build", [_amplified_noise, _chained_noise, _cancelling_noise])
+def test_amplified_noise_keeps_the_answer_the_ordinary_solve_gives(monkeypatch, build):
+    monkeypatch.setenv("DISCOPT_FINITE_FIBERS", "1")
+    model, expected = build()
+    result = model.solve(time_limit=30, threads=1)
+    assert not str(result.algorithm_route).startswith("finite-fibers")
+    assert result.objective == pytest.approx(expected, abs=1e-6)
+
+
+def test_a_completed_column_clearly_outside_its_bound_is_still_excluded():
+    """y == x * x is exact, and its margin is far below the miss at every excluded x."""
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=5)
+    y = model.continuous("y", lb=0, ub=4)
+    model.subject_to(y == x * x)
+    model.minimize((x - 5) ** 2)
+    answer = proof(model)
+    assert answer is not None
+    assert answer[1] == 9
+
+
+def test_a_row_on_a_completed_column_within_its_radius_refuses():
+    """At x = 2, y = 1.9 misses the equality by 9e-5, so the solver accepts it with y <= 1.9."""
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=2)
+    y = model.continuous("y", lb=-10, ub=10)
+    model.subject_to(1e-3 * y == 1e-3 * x - 1e-5)
+    model.subject_to(y <= 1.9)
+    model.minimize((x - 2) ** 2)
+    assert proof(model) is None
+
+
 def _marker_model():
     model = dm.Model()
     x = model.integer("x", lb=0, ub=10)
