@@ -147,6 +147,76 @@ G0 2
     assert getattr(m, "_source_nl_path", None) is None  # the file holds the row as written
 
 
+def _sum_broadcasts_variable():
+    """sum(t + x - t + y) <= 6 is sum(x) + 3 * y <= 6, so y <= 2."""
+    m = dm.Model()
+    x = m.continuous("x", shape=(3,), lb=0, ub=1)
+    y = m.continuous("y", lb=0, ub=10)
+    t = M * x
+    m.subject_to(dm.sum(t + x - t + y) <= 6)
+    m.maximize(y)
+    return m, 2.0
+
+
+def _sum_broadcasts_constant():
+    """sum(t + x - t + 1) <= 6 is sum(x) + 3 <= 6, so sum(x) <= 3."""
+    m = dm.Model()
+    x = m.continuous("x", shape=(3,), lb=0, ub=10)
+    t = M * x
+    m.subject_to(dm.sum(t + x - t + 1) <= 6)
+    m.maximize(dm.sum(x))
+    return m, 3.0
+
+
+def _cancellation_beside_a_broadcasting_sum():
+    """sum(x + 1) + 0 <= 4 is sum(x) + 2 <= 4, so sum(x) <= 2."""
+    m = dm.Model()
+    x = m.continuous("x", shape=(2,), lb=0, ub=10)
+    z = m.continuous("z", lb=0, ub=0)
+    t = M * z
+    m.subject_to(dm.sum(x + 1) + ((t + z) - t) - z <= 4)
+    m.maximize(dm.sum(x))
+    return m, 2.0
+
+
+@pytest.mark.parametrize(
+    "build",
+    [_sum_broadcasts_variable, _sum_broadcasts_constant, _cancellation_beside_a_broadcasting_sum],
+)
+def test_broadcasting_sum_is_declined(build):
+    m, _ = build()
+    body = m._constraints[0].body
+    assert rewrite_cancelled_affine_rows(m) == 0
+    assert m._constraints[0].body is body
+
+
+@pytest.mark.parametrize(
+    "build", [_sum_broadcasts_variable, _cancellation_beside_a_broadcasting_sum]
+)
+def test_declined_broadcasting_sum_solves_correctly(build):
+    m, optimum = build()
+    r = m.solve(time_limit=60, threads=1)
+    assert r.status == "optimal"
+    assert r.objective == pytest.approx(optimum, abs=1e-6)
+
+
+@pytest.mark.xfail(strict=True, reason="a declined row keeps the float cancellation (30, not 3)")
+def test_declined_cancelling_sum_is_still_wrong():
+    m, optimum = _sum_broadcasts_constant()
+    assert m.solve(time_limit=60, threads=1).objective == pytest.approx(optimum, abs=1e-6)
+
+
+def test_sum_over_equal_shapes_is_still_rewritten():
+    m = dm.Model()
+    x = m.continuous("x", shape=(3,), lb=0, ub=10)
+    y = m.continuous("y", shape=(3,), lb=0, ub=10)
+    t = M * x
+    m.subject_to(dm.sum(t + x - t + y) <= 6)  # exactly sum(x) + sum(y) <= 6
+    m.maximize(dm.sum(x))
+    assert rewrite_cancelled_affine_rows(m) == 1
+    assert m.solve(time_limit=60, threads=1).objective == pytest.approx(6.0, abs=1e-6)
+
+
 def test_second_pass_finds_nothing():
     m, _ = _minlp()
     assert rewrite_cancelled_affine_rows(m) == 1

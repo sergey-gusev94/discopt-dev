@@ -15,6 +15,7 @@ Not covered, and unchanged by this module:
 
 * a row with any nonlinear term, or one with a :class:`Parameter`;
 * vector-valued rows, and rows past ``_PARTS_MAX_VISITS`` node visits;
+* a ``dm.sum`` that broadcasts its operands, as in ``dm.sum(x + 1)``;
 * rows inside an indicator or a disjunction;
 * :meth:`Model.to_nl` and other readers of a model that has not been solved;
 * rounding in a product of constants, as in ``(1 + e) * ((1 - e) * x)``: each

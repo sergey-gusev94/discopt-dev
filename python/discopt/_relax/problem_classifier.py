@@ -31,7 +31,7 @@ if TYPE_CHECKING:
 # route the problem class — does not pull in JAX. That keeps LP/MILP/MIQP solves
 # free of JAX/XLA cold-start.
 from discopt._flat_index import resolve_scalar_slot
-from discopt._relax.scalarize import sum_is_full_reduction
+from discopt._relax.scalarize import static_shape, sum_is_full_reduction
 from discopt._relax.std_form import logical_block as _logical_block
 from discopt.modeling.core import (
     BinaryOp,
@@ -463,6 +463,13 @@ class _NotLinearError(Exception):
     """Raised when an expression is not linear."""
 
 
+def _decline_broadcast(*operands) -> None:
+    """Raise unless elementwise *operands* have one known shape, so none is repeated."""
+    shapes = {static_shape(operand) for operand in operands}
+    if None in shapes or len(shapes) > 1:
+        raise _NotLinearError("a sum over broadcast operands repeats elements")
+
+
 class _NotQuadraticError(Exception):
     """Raised when an expression is not quadratic (at most degree 2)."""
 
@@ -544,7 +551,9 @@ def _extract_linear_coefficients_sparse(
     it receives the contributions behind them, for :mod:`discopt._relax.exact_rows`:
     a list for each slot touched more than once, and the constant's list under key
     ``-1``. The walk then also declines (``_NotLinearError``) past
-    ``_PARTS_MAX_VISITS`` node visits, since a shared DAG is walked as a tree.
+    ``_PARTS_MAX_VISITS`` node visits, since a shared DAG is walked as a tree, and
+    when a sum broadcasts its operands, since it reads ``sum(x + 1)`` as
+    ``sum(x) + 1`` and the contributions would then not be the row's.
 
     Raises _NotLinearError if the expression is not linear.
     """
@@ -635,6 +644,8 @@ def _extract_linear_coefficients_sparse(
                 raise _NotLinearError(f"IndexExpression on non-variable: {type(node.base)}")
 
             if isinstance(node, BinaryOp):
+                if parts is not None and allow_array and node.op in ("+", "-"):
+                    _decline_broadcast(node.left, node.right)
                 if node.op == "+":
                     stack.append((node.right, scale, allow_array))
                     stack.append((node.left, scale, allow_array))
@@ -672,6 +683,8 @@ def _extract_linear_coefficients_sparse(
                 raise _NotLinearError(f"Non-linear unary op: {node.op}")
 
             if isinstance(node, SumOverExpression):
+                if parts is not None and allow_array:
+                    _decline_broadcast(*node.terms)
                 for term in reversed(node.terms):
                     stack.append((term, scale, allow_array))
                 continue
