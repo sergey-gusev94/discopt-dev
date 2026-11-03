@@ -937,7 +937,6 @@ def test_nested_early_return_proof_uses_outer_deadline(monkeypatch, same_model):
     assert core._RECIPROCAL_SOURCE_CONTEXT.get() is None
 
 
-
 def test_timing_setup_exception_does_not_leak_context(monkeypatch):
     from discopt import _timing
     from discopt.modeling import core
