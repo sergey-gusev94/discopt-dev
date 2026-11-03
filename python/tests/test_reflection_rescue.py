@@ -320,7 +320,8 @@ print('one disabled-route assertion executed')
 
 def test_marker_line_reports_the_gate_once_per_solve(monkeypatch, capfd):
     monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
-    # This hook runs first and would print its own refusal line.
+    # These hooks run first and would print their own refusal lines.
+    monkeypatch.setenv("DISCOPT_INTEGER_QUADRATIC", "0")
     monkeypatch.setenv("DISCOPT_GRID_COUNTS", "0")
     monkeypatch.setenv("DISCOPT_REFLECTION_RESCUE", "1")
     model, _ = _chain()

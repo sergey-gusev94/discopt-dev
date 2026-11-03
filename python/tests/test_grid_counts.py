@@ -233,6 +233,8 @@ def test_off_switch_does_not_call_recognition(monkeypatch):
 
 def test_marker_line_reports_the_gate_once_per_solve(monkeypatch, capfd):
     monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    # This hook runs first and would print its own refusal line.
+    monkeypatch.setenv("DISCOPT_INTEGER_QUADRATIC", "0")
     monkeypatch.setenv("DISCOPT_GRID_COUNTS", "1")
     model, _ = assignment_grid()
     model.solve(time_limit=100)
