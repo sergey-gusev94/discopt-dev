@@ -15340,7 +15340,7 @@ def solve_model(
     # Complete finite proofs inspect the original model, before reformulations
     # or presolve. Explicit engines and callbacks retain their owning route.
     # With the switch off no feature module is imported or source inspected.
-    if os.environ.get("DISCOPT_FINITE_FIBERS", "0") == "1":
+    if os.environ.get("DISCOPT_FINITE_FIBERS", "1") == "1":
         if (
             _solver in (None, "bb") and not _feasibility_callbacks
             and node_callback is None and cut_callback is None

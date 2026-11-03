@@ -261,8 +261,8 @@ def test_flag_routes_public_solve_and_retains_safe_bound(monkeypatch):
     assert F(r.bound) <= exact <= F(r.objective)
 
 
-def test_default_switch_does_not_import_feature(monkeypatch):
-    monkeypatch.delenv("DISCOPT_FINITE_FIBERS", raising=False)
+def test_off_switch_does_not_import_feature(monkeypatch):
+    monkeypatch.setenv("DISCOPT_FINITE_FIBERS", "0")
     program = """
 import sys
 import discopt.modeling as dm
@@ -686,8 +686,14 @@ def test_marker_line_says_a_refused_model_is_not_applicable(monkeypatch, capfd):
     assert "name=finite-fibers applicable=0 acted=0 " in capfd.readouterr().out
 
 
+def test_the_method_is_on_by_default(monkeypatch):
+    monkeypatch.delenv("DISCOPT_FINITE_FIBERS", raising=False)
+    result = _marker_model().solve(time_limit=10)
+    assert str(result.algorithm_route).startswith("finite-fibers")
+
+
 def test_no_marker_line_with_the_switch_off(monkeypatch, capfd):
     monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
-    monkeypatch.delenv("DISCOPT_FINITE_FIBERS", raising=False)
+    monkeypatch.setenv("DISCOPT_FINITE_FIBERS", "0")
     _marker_model().solve(time_limit=10)
     assert "name=finite-fibers" not in capfd.readouterr().out
