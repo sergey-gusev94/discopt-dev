@@ -6222,6 +6222,8 @@ def _solve_leaves_model_unchanged(fn):
             fn.__name__ == "solve"
             and _os.environ.get("DISCOPT_RECIPROCAL_RESOURCE_CERTIFICATE") == "1"
         ):
+            from discopt._relax.reciprocal_resource import inside_solve_model as _inside_solve_model
+
             # Start before the existing owner copies the caller's model.
             source_context = {
                 "started": _time.perf_counter(),
@@ -6229,7 +6231,7 @@ def _solve_leaves_model_unchanged(fn):
                 "model": model,
                 "parent": _RECIPROCAL_SOURCE_CONTEXT.get(),
                 # Only inside another solve do role-1 and global deadlines apply.
-                "enclosed": bool(_SOLVE_OWNED_MODELS.get()),
+                "enclosed": _inside_solve_model(),
             }
             from discopt import _timing
 

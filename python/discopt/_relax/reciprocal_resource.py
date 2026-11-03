@@ -113,6 +113,18 @@ def _unsupported(model):
     )
 
 
+def inside_solve_model():
+    """Whether this thread is inside a ``solve_model`` call.
+
+    ``debug.outermost_solve`` keeps that depth for every ``solve_model``. Owning
+    a model is not the same: other entry points, such as ``nonlinear_to_pwl``'s
+    solve, own a model without starting a solve.
+    """
+    from discopt import debug
+
+    return getattr(debug._TLS, "depth", 0) > 0
+
+
 def outer_deadline_passed(enclosed):
     """Whether an enclosing solve's deadline has passed.
 
@@ -301,19 +313,21 @@ def _source_state(model, columns, budget):
     return state
 
 
-def try_solve(model, *, started, deadline, gap_tolerance, abs_gap_tolerance, enclosed=True):
+def try_solve(model, *, started, deadline, gap_tolerance, abs_gap_tolerance, enclosed=None):
     """Return a complete checked result or None; refusal publishes nothing.
 
     Reports the feature's marker line: applicable means the reciprocal one-hot
     and resource structure was recognized, acted means a checked result is
     returned. Model.solve may still discard that result if its deadline passes.
     ``enclosed`` says whether an enclosing solve's deadlines apply (see
-    :func:`outer_deadline_passed`).
+    :func:`outer_deadline_passed`); by default, whether a ``solve_model`` is running.
     """
     from discopt import _timing
     from discopt.solver import _role1_deadline
 
     attempt_started = time.perf_counter()
+    if enclosed is None:
+        enclosed = inside_solve_model()
     admitted = []
     result = None
     inherited = _role1_deadline() if enclosed else None

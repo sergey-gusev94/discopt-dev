@@ -19,6 +19,16 @@ def enabled(monkeypatch):
     monkeypatch.setenv("DISCOPT_RECIPROCAL_RESOURCE_CERTIFICATE", "1")
 
 
+@pytest.fixture(autouse=True)
+def no_leftover_role1_deadline():
+    """Start without a role-1 deadline that an earlier test may have left set."""
+    from discopt import solver
+
+    token = solver._ROLE1_DEADLINE.set(None)
+    yield
+    solver._ROLE1_DEADLINE.reset(token)
+
+
 def small(costs=(6000.0, 12000.0), choices=(3.0, 6.0), budget=9.0, integer=False):
     m = dm.Model("arbitrary renamed source")
     xs, zs = [], []
@@ -269,11 +279,13 @@ def test_resource_refusal(monkeypatch, kind):
     assert attempt(m) is None
 
 
-def test_inherited_deadline_refusal():
-    from discopt import solver
+def test_inherited_deadline_refusal(monkeypatch):
+    from discopt import debug, solver
     from discopt._relax.deadline import deadline_scope
 
     m, _, _ = small()
+    # These deadlines belong to an enclosing solve_model.
+    monkeypatch.setattr(debug._TLS, "depth", 1, raising=False)
     with deadline_scope(0):
         assert attempt(m) is None
     token = solver._ROLE1_DEADLINE.set(time.perf_counter() - 1)
@@ -289,16 +301,21 @@ def test_deadlines_left_outside_a_solve_are_ignored():
     # from a caller that set the context variable and never reset it.
     from discopt import solver
     from discopt._relax.deadline import deadline_scope
+    from discopt.modeling import core
 
     m, _, _ = small()
     token = solver._ROLE1_DEADLINE.set(time.perf_counter() - 1)
     try:
         with deadline_scope(0):
             r = m.solve(time_limit=30)
+        # Owning another model, as nonlinear_to_pwl's solve does, is not a solve.
+        with core._solve_owns_model(dm.Model()):
+            owned = m.solve(time_limit=30)
     finally:
         solver._ROLE1_DEADLINE.reset(token)
-    assert r.algorithm_route == "reciprocal-resource-source-certificate"
-    assert r.status == "optimal"
+    for result in (r, owned):
+        assert result.algorithm_route == "reciprocal-resource-source-certificate"
+        assert result.status == "optimal"
 
 
 def test_endpoint_direction_and_strict_zero_gap():
@@ -918,10 +935,12 @@ def test_final_proof_guard_after_fingerprint_and_duals(monkeypatch, exit_kind):
         with pytest.raises(RuntimeError, match="final owner failure"):
             m.solve(time_limit=30)
     else:
-        # Role-1 and global deadlines belong to an enclosing solve, so solve
-        # inside one; elsewhere they are ignored.
-        with core._solve_owns_model(dm.Model()):
-            result = m.solve(time_limit=30)
+        # Role-1 and global deadlines belong to an enclosing solve_model, so
+        # solve inside one; elsewhere they are ignored.
+        from discopt import debug
+
+        monkeypatch.setattr(debug._TLS, "depth", 1, raising=False)
+        result = m.solve(time_limit=30)
         assert result.status == "time_limit" and not result.gap_certified
         assert result.x is None and result.objective is None and result.bound is None
     assert seen and m._last_solve_result is None
