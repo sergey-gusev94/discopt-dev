@@ -1,7 +1,7 @@
 # Exact root search for small integer quadratics
 
-`DISCOPT_INTEGER_QUADRATIC=1` enables an optional root method. Its default is
-off. It attempts a complete exact search before ordinary presolve. A successful
+`DISCOPT_INTEGER_QUADRATIC` switches a root method. It is on by default;
+`DISCOPT_INTEGER_QUADRATIC=0` turns it off. It attempts a complete exact search before ordinary presolve. A successful
 result reports `algorithm_route="integer-quadratic"`,
 `bound_source="exact_search"`, and `integer_quadratic/closed=1` in
 `solver_stats`. An unsupported or unfinished attempt falls back to the ordinary

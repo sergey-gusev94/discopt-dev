@@ -431,7 +431,7 @@ def _rounded(value, upward):
 def try_solve(model, *, time_limit, gap_tolerance, abs_gap_tolerance):
     """Return a certified result, or ``None`` without mutating the model.
 
-    The caller reads the default-off switch before importing this module.
+    The caller reads the switch before importing this module.
     A refusal publishes no partial bound and charges its work to the caller's
     existing whole-solve clock. Reports the feature's marker line: applicable means
     the source was captured, acted means a result is returned.

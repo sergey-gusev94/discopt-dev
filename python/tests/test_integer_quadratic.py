@@ -246,7 +246,7 @@ def test_disabled_switch_does_not_import_the_feature(monkeypatch):
     model = dm.Model()
     x = model.integer("x", lb=0, ub=2)
     model.minimize((x - 0.25) ** 2)
-    monkeypatch.delenv("DISCOPT_INTEGER_QUADRATIC", raising=False)
+    monkeypatch.setenv("DISCOPT_INTEGER_QUADRATIC", "0")
     original_import = builtins.__import__
 
     def checked_import(name, *args, **kwargs):
@@ -362,9 +362,17 @@ def test_marker_line_says_a_refused_model_is_not_applicable(monkeypatch, capfd):
     assert "name=integer-quadratic applicable=0 acted=0 " in capfd.readouterr().out
 
 
+def test_the_method_is_on_by_default(monkeypatch):
+    monkeypatch.delenv("DISCOPT_INTEGER_QUADRATIC", raising=False)
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=5)
+    model.minimize((x - 2.625) ** 2)
+    assert model.solve(time_limit=10).algorithm_route == "integer-quadratic"
+
+
 def test_no_marker_line_with_the_switch_off(monkeypatch, capfd):
     monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
-    monkeypatch.delenv("DISCOPT_INTEGER_QUADRATIC", raising=False)
+    monkeypatch.setenv("DISCOPT_INTEGER_QUADRATIC", "0")
     model = dm.Model()
     x = model.integer("x", lb=0, ub=5)
     model.minimize((x - 2.625) ** 2)

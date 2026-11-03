@@ -14661,7 +14661,7 @@ def solve_model(
 
     # Optional complete exact search before reformulation or nonlinear work.
     # Explicit backend choices and callback solves retain their owning route.
-    if os.environ.get("DISCOPT_INTEGER_QUADRATIC", "0") == "1":
+    if os.environ.get("DISCOPT_INTEGER_QUADRATIC", "1") == "1":
         from discopt._relax.integer_quadratic import default_route, try_solve
 
         if not _EXPLICIT_TUNING.get() and default_route(_ipx_entry_args, solve_model):
