@@ -310,6 +310,7 @@ _BUDGET_HOME = {
     # ``truck`` forced (81.5 s across 10.9 M correctly-budgeted iterations).
     "PresolveDeadline": "discopt._relax.presolve_deadline",
     "_SOC_SCAN_WORK_BUDGET": "discopt._relax.soc_rewrite",
+    "_MAX_WORK": "discopt._relax.nuclear_root_bounds",
 }
 
 _CATEGORIES = ("terminal", "bounded", "wall", "trivial", "residual")
@@ -421,6 +422,8 @@ INVENTORY: tuple[tuple[str, str, str, str], ...] = (
     # each exact on its own) when the work allowance is spent.
     ("discopt._relax.soc_rewrite", "rewrite_squared_soc", "bounded", "_SOC_SCAN_WORK_BUDGET"),
     ("discopt._relax.soc_rewrite", "rewrite_squared_soc_rows", "bounded", "_SOC_SCAN_WORK_BUDGET"),
+    # Optional nuclear eigenvalue bound: refuses, changing nothing, past its work units.
+    ("discopt._relax.nuclear_root_bounds", "eigenvalue_bound", "bounded", "_MAX_WORK"),
     # --- wall: role 2, recorded in the #912 inventory -------------------------
     ("discopt._relax.nonlinear_bound_tightening", "tighten_nonlinear_bounds", "wall", "NBT"),
     ("discopt._relax.presolve_pipeline", "run_reverse_ad_tightening", "wall", "reverse-AD"),
