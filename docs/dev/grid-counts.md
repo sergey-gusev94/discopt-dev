@@ -1,7 +1,7 @@
 # Exact assignment clique counts
 
-`DISCOPT_GRID_COUNTS=1` enables an optional exact presolver. It is off by
-default. It recognizes the complete model, without using instance names or
+`DISCOPT_GRID_COUNTS` switches an exact presolver. It is on by default;
+`DISCOPT_GRID_COUNTS=0` turns it off. It recognizes the complete model, without using instance names or
 reference answers, and leaves unsupported models unchanged.
 
 Each scalar variable is binary or integer with its full domain `[0, 1]`.

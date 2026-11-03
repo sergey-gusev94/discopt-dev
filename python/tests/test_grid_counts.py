@@ -216,7 +216,7 @@ def test_off_switch_does_not_call_recognition(monkeypatch):
     import discopt.solver as solver
     import discopt.solvers.grid_counts as grids
 
-    monkeypatch.delenv("DISCOPT_GRID_COUNTS", raising=False)
+    monkeypatch.setenv("DISCOPT_GRID_COUNTS", "0")
 
     def recognition(*args, **kwargs):
         raise AssertionError("off path entered recognition")

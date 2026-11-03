@@ -15177,7 +15177,7 @@ def solve_model(
 
     # Optional exact assignment-clique presolve. The off path reads only its
     # switch; imports and model recognition occur only in the enabled arm.
-    if os.environ.get("DISCOPT_GRID_COUNTS", "0") == "1":
+    if os.environ.get("DISCOPT_GRID_COUNTS", "1") == "1":
         if (
             _solver in (None, "bb")
             and presolve
