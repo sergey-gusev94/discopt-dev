@@ -17,6 +17,13 @@ import time
 import discopt.modeling as dm
 import discopt.solver as S
 import numpy as np
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _no_finite_fibers(monkeypatch):
+    """finite-fibers would solve these small models before the route under test runs."""
+    monkeypatch.setenv("DISCOPT_FINITE_FIBERS", "0")
 
 
 # ---------------------------------------------------------------------------

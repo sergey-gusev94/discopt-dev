@@ -431,6 +431,7 @@ INVENTORY: tuple[tuple[str, str, str, str], ...] = (
     ("discopt._relax.diagonal_attainment", "prove_diagonal_attainment", "wall", "0.1 s"),
     ("discopt._relax.integer_quadratic", "try_solve", "wall", "0.5 s"),
     ("discopt.solvers.boolean_exact", "try_solve_boolean", "wall", "at most 0.5 s"),
+    ("discopt.solvers.finite_fibers", "_solve_finite_fibers", "wall", "2 s"),
     ("discopt.solvers.grid_counts", "solve_grid_counts", "wall", "1 s"),
     ("discopt.solvers.reflection_rescue", "try_reflection_rescue", "wall", "8 s"),
     # --- trivial: linear in model size by construction ------------------------
