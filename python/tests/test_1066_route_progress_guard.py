@@ -426,6 +426,9 @@ class TestRouteBudgetWiring:
 
     @staticmethod
     def _capture(monkeypatch):
+        # binary-aliases charges its preparation to the limit it passes on, so
+        # the route would not see the exact split pinned here.
+        monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "0")
         seen = {}
         import discopt.solvers.mip_nlp as mn
 
