@@ -15176,7 +15176,7 @@ def solve_model(
         )
 
     # Complete optional finite proof. The disabled path reads only its switch.
-    if os.environ.get("DISCOPT_REFLECTION_RESCUE", "0") == "1":
+    if os.environ.get("DISCOPT_REFLECTION_RESCUE", "1") == "1":
         if (
             _solver in (None, "bb")
             and presolve

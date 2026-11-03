@@ -1,7 +1,7 @@
 # Exact bounded reflection rescue
 
-`DISCOPT_REFLECTION_RESCUE=1` enables a new optional original-model optimizer.
-It defaults off. With the switch off, dispatch reads only that switch and
+`DISCOPT_REFLECTION_RESCUE` switches an original-model optimizer. It is on by
+default; `DISCOPT_REFLECTION_RESCUE=0` turns it off. With the switch off, dispatch reads only that switch and
 performs no feature import or source work. The branch starts from frozen
 baseline `8740242d1688072bd9b444cc106a5b2370ccad86`; it is qualified separately
 under `minlp-bench/PROTOCOL.md`. No source-name gate or reference objective is
