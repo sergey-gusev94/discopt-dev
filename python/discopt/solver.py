@@ -43,8 +43,8 @@ import numpy as np
 # does not pull in JAX. The JAX-dependent helpers (NLPEvaluator, alphaBB,
 # nonlinear bound tightening) are imported lazily at their nonlinear-path call
 # sites, so a pure LP/MILP/MIQP solve never pays JAX/XLA cold-start.
-from discopt._feature_markers import feature_marker
 from discopt import _timing
+from discopt._feature_markers import feature_marker
 from discopt._relax import _fallback
 from discopt._relax._numeric import roundoff_slack
 from discopt._relax.model_utils import flat_variable_bounds
@@ -15181,6 +15181,7 @@ def solve_model(
     # on with a copy of the model whose objective variable has the bound, so the
     # caller's model keeps its declared box. Options that hold objects of the
     # caller's model keep the model itself.
+    _caller_model = model
     if os.environ.get("DISCOPT_NUCLEAR_ROOT_BOUNDS", "0") == "1":
         _nuclear_started = time.perf_counter()
         _nuclear_match = None
@@ -15343,7 +15344,9 @@ def solve_model(
     from discopt._relax.soc_rewrite import record_squared_soc_rows, rewrite_squared_soc_rows
 
     _presolve_deadline = PresolveDeadline(_deadline_exhausted)
-    _soc_caller_model = model
+    # Row records go to the caller's model; a copy made above keeps its rows
+    # and variable order.
+    _soc_caller_model = _caller_model
     _soc_rows: list = []
     if _presolve_deadline.afford("squared_soc"):
         model, _soc_rows = rewrite_squared_soc_rows(

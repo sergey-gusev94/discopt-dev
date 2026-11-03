@@ -39,6 +39,7 @@ from __future__ import annotations
 import math
 import time
 from fractions import Fraction
+from typing import Any
 
 #: Size caps. Larger models refuse before any expression is read.
 _MAX_VARIABLES = 1024
@@ -119,7 +120,7 @@ def _multiply(left: dict, right: dict, work: _Work) -> dict:
     return result
 
 
-def _polynomial(expression, index: dict, cache: dict, work: _Work) -> dict:
+def _polynomial(expression, index: dict, cache: dict[int, dict], work: _Work) -> dict:
     """Expand ``expression`` into ``{(): c, (i,): c, (i, j): c}`` with ``i <= j``.
 
     Supported nodes are scalar variables and constants, ``+``, ``-``, ``*``,
@@ -156,7 +157,7 @@ def _polynomial(expression, index: dict, cache: dict, work: _Work) -> dict:
         if kind is Variable:
             if id(node) not in index:
                 raise _Refuse
-            result = {(index[id(node)],): Fraction(1)}
+            result: dict = {(index[id(node)],): Fraction(1)}
         elif kind is Constant:
             value = work.exact(_number(node.value))
             result = {(): value} if value else {}
@@ -189,6 +190,8 @@ def _polynomial(expression, index: dict, cache: dict, work: _Work) -> dict:
                     raise _Refuse
             else:
                 raise _Refuse
+        # Negation, division and copies build up to _MAX_TERMS values each.
+        work.charge(len(result))
         cache[id(node)] = result
     return cache[id(expression)]
 
@@ -232,10 +235,12 @@ class _Structure:
         self.variables = variables
         self.lower = [float(v.lb) for v in variables]
         self.selector_domain = [
-            v.var_type in (VarType.INTEGER, VarType.BINARY) and float(v.lb) == 0 and float(v.ub) == 1
+            v.var_type in (VarType.INTEGER, VarType.BINARY)
+            and float(v.lb) == 0
+            and float(v.ub) == 1
             for v in variables
         ]
-        cache: dict = {}
+        cache: dict[int, dict] = {}
         target = _polynomial(objective.expression, index, cache, work)
         if len(target) != 1:
             raise _Refuse
@@ -280,11 +285,11 @@ def _product(a: int, b: int) -> tuple:
     return (a, b) if a <= b else (b, a)
 
 
-def _other(key: tuple, i: int) -> int:
+def _other(key: tuple[int, ...], i: int) -> int:
     return key[1] if key[0] == i else key[0]
 
 
-def _unique(candidates: list):
+def _unique(candidates: list) -> Any:
     if len(candidates) != 1:
         raise _Refuse
     return candidates[0]
@@ -458,15 +463,13 @@ def _recognize(model, work: _Work):
     # Node rows: sum of the node's selectors == 1.
     for selectors in node_selectors:
         wanted = set(selectors)
-        found = False
         for row in s.linear_in.get(selectors[0], ()):
             work.charge(len(row.terms))
             if {k[0] for k in row.terms} == wanted and all(
                 len(k) == 1 and c == row.rhs for k, c in row.terms.items()
             ):
-                found = True
                 break
-        if not found:
+        else:
             raise _Refuse
 
     # Type rows: sum_i V_i y_i == 1 with one selector per node and one role.
@@ -505,7 +508,7 @@ def _recognize(model, work: _Work):
     for h, kappa in enumerate(type_role):
         if kappa is None:
             continue
-        candidates = []
+        sources: list[int] = []
         for row in s.linear_in.get(kappa, ()):
             work.charge(len(row.terms))
             if row.rhs != 0 or len(row.terms) != nodes + 1:
@@ -520,14 +523,14 @@ def _recognize(model, work: _Work):
                     break
                 y = key[0] if key[0] in selector_node else key[1]
                 k = _other(key, y)
-                i = selector_node.get(y)
-                if i is None or node_of_terminal.get(k) != i or c != -weights[i]:
+                owner = selector_node.get(y)
+                if owner is None or node_of_terminal.get(k) != owner or c != -weights[owner]:
                     ok = False
                     break
                 types.add(selector_type[y])
             if ok and len(types) == 1:
-                candidates.append(types.pop())
-        predecessor[h] = _unique(candidates)
+                sources.append(types.pop())
+        predecessor[h] = _unique(sources)
     for start in predecessor:
         h, steps = start, 0
         while h in predecessor:

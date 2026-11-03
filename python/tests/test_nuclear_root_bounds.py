@@ -21,15 +21,15 @@ def _reload_model(change=None, matrix=G, rates=(RATE, RATE)):
     m = dm.Model()
     nodes, times = range(2), range(3)
     phi_lb = -1.0 if change == "free flux" else 0.0
-    k = {(i, t): m.continuous(f"k{i}{t}", lb=0) for i in nodes for t in times}
+    k_lb = -1.0 if change == "negative fuel" else 0.0
+    k = {(i, t): m.continuous(f"k{i}{t}", lb=k_lb) for i in nodes for t in times}
     phi = {(i, t): m.continuous(f"phi{i}{t}", lb=phi_lb) for i in nodes for t in times}
     if change == "shared flux":
         phi[1, times[-1]] = phi[0, times[-1]]
-    lam = {t: m.continuous(f"lam{t}", lb=0) for t in times}
+    lam_lb = -1.0 if change == "negative eigenvalue" else 0.0
+    lam = {t: m.continuous(f"lam{t}", lb=lam_lb) for t in times}
     selector_ub = 2 if change == "wide selector" else 1
-    y = {
-        (i, s): m.integer(f"y{i}{s}", lb=0, ub=selector_ub) for i in nodes for s in ("f", "h")
-    }
+    y = {(i, s): m.integer(f"y{i}{s}", lb=0, ub=selector_ub) for i in nodes for s in ("f", "h")}
     kappa = m.continuous("kappa", lb=-10, ub=10)
     last = times[-1]
     m.minimize(-lam[1] if change == "objective" else -lam[last])
@@ -43,13 +43,16 @@ def _reload_model(change=None, matrix=G, rates=(RATE, RATE)):
             m.subject_to(phi[i, t] * k[i, t] <= PEAK)
         m.subject_to(sum(V[i] * phi[i, t] * k[i, t] for i in nodes) == 1)
     for i in nodes:
-        m.subject_to(k[i, 0] == K * y[i, "f"] + y[i, "h"] * kappa)
+        fresh = 1.1 if change == "two fresh values" and i == 1 else K
+        m.subject_to(k[i, 0] == fresh * y[i, "f"] + y[i, "h"] * kappa)
         if change != "no node row":
             m.subject_to(y[i, "f"] + y[i, "h"] == 1)
     for s in ("f", "h"):
         m.subject_to(sum(V[i] * y[i, s] for i in nodes) == 1)
     source = "h" if change == "cycle" else "f"
-    m.subject_to(kappa == sum(V[i] * y[i, source] * k[i, last] for i in nodes))
+    weight = 2.0 if change == "average weight" else 1.0
+    other = (lambda i: 1 - i) if change == "swapped average" else (lambda i: i)
+    m.subject_to(kappa == sum(weight * V[i] * y[i, source] * k[other(i), last] for i in nodes))
     return m, lam[last]
 
 
@@ -102,6 +105,11 @@ def test_each_burn_row_may_have_its_own_rate():
         "no node row",
         "cycle",
         "shared flux",
+        "negative fuel",
+        "negative eigenvalue",
+        "two fresh values",
+        "average weight",
+        "swapped average",
     ],
 )
 def test_a_model_outside_the_proof_is_refused(change):
@@ -155,6 +163,12 @@ def test_the_switch_bounds_the_solve_and_leaves_the_model_alone(monkeypatch, cap
 
 @pytest.mark.integration
 def test_with_the_switch_off_nothing_is_reported(monkeypatch, capfd):
+    import discopt._relax.nuclear_root_bounds as feature
+
+    def never(*args, **kwargs):
+        raise AssertionError("the recognizer ran with the switch off")
+
+    monkeypatch.setattr(feature, "eigenvalue_bound", never)
     model, _ = _reload_model()
     monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     monkeypatch.delenv("DISCOPT_NUCLEAR_ROOT_BOUNDS", raising=False)
