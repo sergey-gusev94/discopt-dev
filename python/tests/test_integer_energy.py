@@ -73,6 +73,61 @@ def test_sub_tolerance_margin_does_not_hide_later_impossible_row():
     assert find_infeasible_integer_energy_row(model) == (1, Fraction(1))
 
 
+def test_a_bound_inside_the_solver_tolerance_refuses():
+    # Exactly, the integer minimum is 5e-5 > 0. The solver accepts such a row.
+    model, x, y = _model()
+    model.subject_to(y**2 - y + 5e-5 <= 0)
+    assert find_infeasible_integer_energy_row(model) is None
+
+
+def test_the_margin_grows_with_the_row_scale():
+    # 1e-3 clears the absolute tolerance, but not 1e-6 of a row with terms of 1e4.
+    model, x, y = _model()
+    model.subject_to(10_000 * y**2 - 10_000 * y + 1e-3 <= 0)
+    assert find_infeasible_integer_energy_row(model) is None
+    model, x, y = _model()
+    model.subject_to(y**2 - y + 1e-3 <= 0)
+    assert find_infeasible_integer_energy_row(model) == (0, Fraction(1e-3))
+
+
+def test_a_bound_just_above_an_integer_refuses():
+    # The solver may round 1e-6 down to 0, where the row holds.
+    model = dm.Model()
+    y = model.integer("y", lb=1e-6, ub=5)
+    model.minimize(y)
+    model.subject_to(y**2 - 2 * y + Fraction(1, 2) <= 0)
+    assert find_infeasible_integer_energy_row(model) is None
+
+
+def test_admitted_reports_an_integer_quadratic_row():
+    model, x, y = _model()
+    model.subject_to(x + y <= 0)
+    admitted = []
+    assert find_infeasible_integer_energy_row(model, admitted) is None
+    assert admitted == []
+    model.subject_to(y**2 - y <= 0)
+    assert find_infeasible_integer_energy_row(model, admitted) is None
+    assert admitted == [True]
+
+
+def test_marker_line_reports_the_proof(monkeypatch, capfd):
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    model, x, y = _model()
+    model.subject_to(y**2 - y + 1 <= 0)
+    model.solve(tuning=SolverTuning(integer_energy=True), time_limit=30, threads=1)
+    lines = [ln for ln in capfd.readouterr().out.splitlines() if "name=integer-energy " in ln]
+    assert len(lines) == 1
+    assert lines[0].startswith("[feature] name=integer-energy applicable=1 acted=1 seconds=")
+
+
+def test_no_marker_line_with_the_switch_off(monkeypatch, capfd):
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    model, x, y = _model()
+    model.subject_to(y**2 - y + 1 <= 0)
+    model.solve(tuning=SolverTuning(integer_energy=False), time_limit=30, threads=1)
+    assert "name=integer-energy" not in capfd.readouterr().out
+
+
 def test_array_coordinate_identity_and_negative_index():
     model = dm.Model()
     x = model.integer("x", shape=(2, 3), lb=-2, ub=3)

@@ -9,6 +9,11 @@ A positive lower bound contradicts a row whose upper bound is zero.
 The parser reads the original scalar expression DAG with rational arithmetic.
 Unsupported expressions and fixed work limits decline without changing the
 model. In particular, it never cancels an unsupported function under zero.
+
+The exact test reads stored binary64 values, while the solver accepts points
+within a tolerance. A row therefore proves infeasibility only if it misses every
+integer point by more than a margin that covers the solver's tolerances there.
+A positive lower bound inside that margin refuses: the row proves nothing.
 """
 
 from __future__ import annotations
@@ -35,10 +40,21 @@ _MAX_ROWS = 2048
 _MAX_TERMS = 8192
 _MAX_WORK = 100_000
 _MAX_BITS = 256
-# Exact infeasibility is stronger than the ordinary numerical row contract.
-# Leave contradictions within the usual absolute feasibility tolerance to the
-# ordinary solver, and keep scanning later rows for a larger contradiction.
-_MIN_MARGIN = Fraction(1e-6)
+#: The solver accepts a row violated by at most the larger of an absolute 1e-4
+#: (``_check_constraint_feasibility``) and 1e-6 of the row's scale at the snapped
+#: integer point (``verify_point``). The margin bounds that larger value by the sum
+#: ``_ABSOLUTE + _RELATIVE * (1 + |constant| + |J x|)``. integer-quadratic uses
+#: ``1e-4 * max(1, |rhs|, |J x|)`` instead, which is looser than either and would
+#: refuse the rows this proof is for: ``ball_mk4_10`` misses by 1 where |J x| ~ 7500.
+_ABSOLUTE_TOLERANCE = Fraction(1, 10_000)
+_RELATIVE_TOLERANCE = Fraction(1, 1_000_000)
+#: Distance from an integer at which the solver counts a coordinate as integral.
+_INTEGRALITY_TOLERANCE = Fraction(1, 100_000)
+#: Doubling covers floating-point rounding in the solver's own evaluation.
+_MARGIN_FACTOR = 2
+#: A bound missed by at most this could still be rounded onto the integer: the
+#: solver rounds an integer column's bounds with an absolute tolerance of 1e-5.
+_BOUND_MARGIN = _MARGIN_FACTOR * (_ABSOLUTE_TOLERANCE + _INTEGRALITY_TOLERANCE)
 
 
 class _Decline(Exception):
@@ -238,6 +254,11 @@ def _lower_bound(polynomial: dict, domains: list, sign: int = 1) -> Fraction:
         kind, lo, hi = domains[i]
         if kind not in (VarType.INTEGER, VarType.BINARY):
             raise _Decline
+        # An integer just outside a bound may still be one the solver accepts.
+        if (math.isfinite(lo) and lo - (math.ceil(lo) - 1) <= _BOUND_MARGIN) or (
+            math.isfinite(hi) and (math.floor(hi) + 1) - hi <= _BOUND_MARGIN
+        ):
+            raise _Decline
         constant = _checked(
             constant
             + _integer_minimum(diagonal.get(i, Fraction(0)), linear.get(i, Fraction(0)), lo, hi)
@@ -245,13 +266,52 @@ def _lower_bound(polynomial: dict, domains: list, sign: int = 1) -> Fraction:
     return constant
 
 
-def find_infeasible_integer_energy_row(model) -> tuple[int, Fraction] | None:
-    """Return an exact row lower bound greater than 1e-6, or decline.
+def _margin(polynomial: dict) -> dict:
+    """A separable quadratic ``m0 + sum m_i x_i**2`` that bounds, at every point x,
+    the solver's tolerance on the row plus how far the row moves for coordinates
+    within the integrality tolerance of x.
+
+    The tolerance is at most ``1e-4 + 1e-6 * (1 + |constant| + sum deg*|term(x)|)``.
+    The row moves by ``|c| * eps`` for a linear term and by
+    ``|c| * (eps*(|x_i|+|x_j|) + eps**2)`` for a product. Then
+    ``2|x_i x_j| <= x_i**2 + x_j**2`` and ``|x_i| <= (x_i**2 + 1)/2``. The result is
+    returned as a polynomial to subtract from the row.
+    """
+    tolerance, eps = _RELATIVE_TOLERANCE, _INTEGRALITY_TOLERANCE
+    out = {(): _ABSOLUTE_TOLERANCE + tolerance * (1 + abs(polynomial.get((), Fraction(0))))}
+
+    def add(key, value):
+        out[key] = _checked(out.get(key, Fraction(0)) + value)
+
+    def absolute(i, weight):  # weight * |x_i| <= weight * (x_i**2 + 1) / 2
+        add((i, i), weight / 2)
+        add((), weight / 2)
+
+    for monomial, coefficient in polynomial.items():
+        c = abs(coefficient)
+        if len(monomial) == 1:
+            absolute(monomial[0], tolerance * c)
+            add((), c * eps)
+        elif len(monomial) == 2:
+            i, j = monomial
+            add((i, i), tolerance * c)
+            add((j, j), tolerance * c)
+            absolute(i, c * eps)
+            absolute(j, c * eps)
+            add((), c * eps * eps)
+    return {key: _checked(_MARGIN_FACTOR * value) for key, value in out.items()}
+
+
+def find_infeasible_integer_energy_row(
+    model, admitted: list | None = None
+) -> tuple[int, Fraction] | None:
+    """Return a row and an exact lower bound that clearly exceeds the margin, or decline.
 
     Only ordinary globally imposed scalar constraint rows are inspected. The
     objective and other constraints need no recognition: an impossible row
     already makes their intersection empty. Source coefficients are the exact
-    values stored by the original binary64 expression graph.
+    values stored by the original binary64 expression graph. ``admitted`` gets an
+    entry for the first integer quadratic row whose lower bound could be computed.
     """
     if len(model._constraints) > _MAX_ROWS:
         return None
@@ -279,8 +339,17 @@ def find_infeasible_integer_energy_row(model) -> tuple[int, Fraction] | None:
         for sign in signs:
             try:
                 lower = _lower_bound(polynomial, domains, sign)
+                if admitted is not None and not admitted and any(len(m) == 2 for m in polynomial):
+                    admitted.append(True)
+                if lower <= 0:
+                    continue
+                # Subtract the margin, so the bound must hold with room to spare.
+                adjusted = {m: _checked(sign * v) for m, v in polynomial.items()}
+                budget.spend(len(polynomial))
+                for monomial, value in _margin(adjusted).items():
+                    adjusted[monomial] = _checked(adjusted.get(monomial, Fraction(0)) - value)
+                if _lower_bound(adjusted, domains) > 0:
+                    return index, lower
             except _Decline:
                 continue
-            if lower > _MIN_MARGIN:
-                return index, lower
     return None

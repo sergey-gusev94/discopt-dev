@@ -15194,9 +15194,18 @@ def solve_model(
             and gdp_method == "big-m"
             and not _deadline_exhausted()
         ):
+            from discopt._feature_markers import feature_marker
             from discopt._relax.integer_energy import find_infeasible_integer_energy_row
 
-            _energy_proof = find_infeasible_integer_energy_row(model)
+            _energy_started = time.perf_counter()
+            _energy_admitted: list[bool] = []
+            _energy_proof = find_infeasible_integer_energy_row(model, _energy_admitted)
+            feature_marker(
+                "integer-energy",
+                applicable=_energy_admitted,
+                acted=_energy_proof is not None,
+                seconds=time.perf_counter() - _energy_started,
+            )
             if _energy_proof is not None:
                 _energy_row, _energy_lower = _energy_proof
                 logger.info(
