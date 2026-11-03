@@ -52,9 +52,24 @@ _RELATIVE_TOLERANCE = Fraction(1, 1_000_000)
 _INTEGRALITY_TOLERANCE = Fraction(1, 100_000)
 #: Doubling covers floating-point rounding in the solver's own evaluation.
 _MARGIN_FACTOR = 2
-#: A bound missed by at most this could still be rounded onto the integer: the
-#: solver rounds an integer column's bounds with an absolute tolerance of 1e-5.
-_BOUND_MARGIN = _MARGIN_FACTOR * (_ABSOLUTE_TOLERANCE + _INTEGRALITY_TOLERANCE)
+#: ``verify_point`` accepts a coordinate within ``1e-6 + 1e-4*|bound|`` of a bound.
+_BOUND_ABSOLUTE = Fraction(1, 1_000_000)
+_BOUND_RELATIVE = Fraction(1, 10_000)
+
+
+def _integer_box(lower: float, upper: float) -> tuple:
+    """The integers the solver may accept in ``[lower, upper]``, widened by its
+    bound tolerance with the safety factor. Infinite ends stay infinite."""
+
+    def widened(bound: float, direction: int):
+        if not math.isfinite(bound):
+            return bound
+        exact = Fraction(bound)
+        allowance = _MARGIN_FACTOR * (_BOUND_ABSOLUTE + _BOUND_RELATIVE * abs(exact))
+        moved = exact + direction * allowance
+        return math.floor(moved) if direction > 0 else math.ceil(moved)
+
+    return widened(lower, -1), widened(upper, 1)
 
 
 class _Decline(Exception):
@@ -118,8 +133,14 @@ def _multiply(left: dict, right: dict, budget: _Budget) -> dict:
     return result
 
 
-def _polynomial(root, columns: dict, budget: _Budget) -> dict:
-    """Expand a scalar degree-at-most-two DAG without recursive Python calls."""
+def _polynomial(root, columns: dict, budget: _Budget) -> tuple[dict, dict]:
+    """Expand a scalar degree-at-most-two DAG without recursive Python calls.
+
+    Returns the exact polynomial and a magnitude polynomial, expanded with
+    absolute values and no cancellation. At ``|x|`` the latter bounds every
+    intermediate value of the solver's floating-point evaluation, such as the
+    ``1e16`` in ``(q + 1e16) - 1e16``.
+    """
     values = {}
     stack = [(root, False)]
     while stack:
@@ -131,11 +152,12 @@ def _polynomial(root, columns: dict, budget: _Budget) -> dict:
         if isinstance(node, Variable):
             if node.shape != () or id(node) not in columns:
                 raise _Decline
-            values[key] = {(columns[id(node)][0],): Fraction(1)}
+            single = {(columns[id(node)][0],): Fraction(1)}
+            values[key] = (single, single)
             continue
         if type(node) is Constant:
             value = _number(node.value)
-            values[key] = {(): value} if value else {}
+            values[key] = ({(): value}, {(): abs(value)}) if value else ({}, {})
             continue
         if type(node) is IndexExpression:
             base = node.base
@@ -155,7 +177,8 @@ def _polynomial(root, columns: dict, budget: _Budget) -> dict:
             if any(i < 0 or i >= n for i, n in zip(adjusted, base.shape)):
                 raise _Decline
             offset = int(np.ravel_multi_index(adjusted, base.shape))
-            values[key] = {(columns[id(base)][0] + offset,): Fraction(1)}
+            single = {(columns[id(base)][0] + offset,): Fraction(1)}
+            values[key] = (single, single)
             continue
         if type(node) is BinaryOp:
             children = (node.left, node.right)
@@ -171,33 +194,39 @@ def _polynomial(root, columns: dict, budget: _Budget) -> dict:
             stack.extend((child, False) for child in reversed(children) if id(child) not in values)
             continue
         if type(node) is UnaryOp:
-            values[key] = {m: -v for m, v in values[id(node.operand)].items()}
+            exact, size = values[id(node.operand)]
+            values[key] = ({m: -v for m, v in exact.items()}, size)
         elif type(node) is SumOverExpression:
-            result = {}
+            result, magnitude = {}, {}
             for child in children:
-                result = _add(result, values[id(child)], budget)
-            values[key] = result
+                result = _add(result, values[id(child)][0], budget)
+                magnitude = _add(magnitude, values[id(child)][1], budget)
+            values[key] = (result, magnitude)
         else:
-            left, right = values[id(node.left)], values[id(node.right)]
+            (left, left_size), (right, right_size) = values[id(node.left)], values[id(node.right)]
             if node.op in ("+", "-"):
                 result = _add(left, right, budget, 1 if node.op == "+" else -1)
+                magnitude = _add(left_size, right_size, budget)
             elif node.op == "*":
                 result = _multiply(left, right, budget)
+                magnitude = _multiply(left_size, right_size, budget)
             elif node.op == "/" and len(right) == 1 and () in right:
                 divisor = right[()]
                 if not divisor:
                     raise _Decline
-                budget.spend(len(left))
+                budget.spend(2 * len(left))
                 result = {m: _checked(v / divisor) for m, v in left.items()}
+                magnitude = {m: _checked(v / abs(divisor)) for m, v in left_size.items()}
             elif node.op == "**" and right == {(): Fraction(2)}:
                 result = _multiply(left, left, budget)
+                magnitude = _multiply(left_size, left_size, budget)
             elif node.op == "**" and right == {(): Fraction(1)}:
-                result = left
+                result, magnitude = left, left_size
             else:
                 # In particular x**0 is not simplified: its input could have
                 # a source-domain restriction even when the result is constant.
                 raise _Decline
-            values[key] = result
+            values[key] = (result, magnitude)
     return values[id(root)]
 
 
@@ -255,10 +284,7 @@ def _lower_bound(polynomial: dict, domains: list, sign: int = 1) -> Fraction:
         if kind not in (VarType.INTEGER, VarType.BINARY):
             raise _Decline
         # An integer just outside a bound may still be one the solver accepts.
-        if (math.isfinite(lo) and lo - (math.ceil(lo) - 1) <= _BOUND_MARGIN) or (
-            math.isfinite(hi) and (math.floor(hi) + 1) - hi <= _BOUND_MARGIN
-        ):
-            raise _Decline
+        lo, hi = _integer_box(lo, hi)
         constant = _checked(
             constant
             + _integer_minimum(diagonal.get(i, Fraction(0)), linear.get(i, Fraction(0)), lo, hi)
@@ -271,7 +297,10 @@ def _margin(polynomial: dict) -> dict:
     the solver's tolerance on the row plus how far the row moves for coordinates
     within the integrality tolerance of x.
 
-    The tolerance is at most ``1e-4 + 1e-6 * (1 + |constant| + sum deg*|term(x)|)``.
+    ``polynomial`` is the row's magnitude polynomial, so it bounds every term and
+    intermediate value of the solver's evaluation. The tolerance is at most
+    ``1e-4 + 1e-6 * (1 + |constant| + sum deg*|term(x)|)``. Floating-point rounding
+    within the work cap is far below the ``1e-6`` share, and the factor 2 covers it.
     The row moves by ``|c| * eps`` for a linear term and by
     ``|c| * (eps*(|x_i|+|x_j|) + eps**2)`` for a product. Then
     ``2|x_i x_j| <= x_i**2 + x_j**2`` and ``|x_i| <= (x_i**2 + 1)/2``. The result is
@@ -310,8 +339,9 @@ def find_infeasible_integer_energy_row(
     Only ordinary globally imposed scalar constraint rows are inspected. The
     objective and other constraints need no recognition: an impossible row
     already makes their intersection empty. Source coefficients are the exact
-    values stored by the original binary64 expression graph. ``admitted`` gets an
-    entry for the first integer quadratic row whose lower bound could be computed.
+    values stored by the original binary64 expression graph. Only rows with a
+    quadratic term are used. ``admitted`` gets an entry for the first such row
+    whose lower bound could be computed.
     """
     if len(model._constraints) > _MAX_ROWS:
         return None
@@ -330,23 +360,25 @@ def find_infeasible_integer_energy_row(
         if type(row) is not Constraint or row.rhs != 0 or row.sense not in ("<=", ">=", "=="):
             continue
         try:
-            polynomial = _polynomial(row.body, columns, budget)
+            polynomial, magnitude = _polynomial(row.body, columns, budget)
         except _Decline:
             if budget.remaining < 0:
                 return None
+            continue
+        if not any(len(m) == 2 for m in polynomial):
             continue
         signs = (1, -1) if row.sense == "==" else (1,) if row.sense == "<=" else (-1,)
         for sign in signs:
             try:
                 lower = _lower_bound(polynomial, domains, sign)
-                if admitted is not None and not admitted and any(len(m) == 2 for m in polynomial):
+                if admitted is not None and not admitted:
                     admitted.append(True)
                 if lower <= 0:
                     continue
                 # Subtract the margin, so the bound must hold with room to spare.
                 adjusted = {m: _checked(sign * v) for m, v in polynomial.items()}
                 budget.spend(len(polynomial))
-                for monomial, value in _margin(adjusted).items():
+                for monomial, value in _margin(magnitude).items():
                     adjusted[monomial] = _checked(adjusted.get(monomial, Fraction(0)) - value)
                 if _lower_bound(adjusted, domains) > 0:
                     return index, lower

@@ -90,13 +90,31 @@ def test_the_margin_grows_with_the_row_scale():
     assert find_infeasible_integer_energy_row(model) == (0, Fraction(1e-3))
 
 
-def test_a_bound_just_above_an_integer_refuses():
-    # The solver may round 1e-6 down to 0, where the row holds.
+@pytest.mark.parametrize("lb, ub", [(1e-6, 5), (-5, -1e-6), (10000.5, 10002)])
+def test_integers_the_bound_tolerance_admits_are_kept(lb, ub):
+    # The solver accepts an integer within 1e-6 + 1e-4*|bound| outside a bound,
+    # where this row holds: y = 0, or y = 10000.
     model = dm.Model()
-    y = model.integer("y", lb=1e-6, ub=5)
+    y = model.integer("y", lb=lb, ub=ub)
     model.minimize(y)
-    model.subject_to(y**2 - 2 * y + Fraction(1, 2) <= 0)
+    target = 10_000 if lb > 1 else 0
+    model.subject_to((y - target) ** 2 - Fraction(1, 2) <= 0)
     assert find_infeasible_integer_energy_row(model) is None
+
+
+def test_cancelled_large_constants_count_in_the_margin():
+    # Exactly the row is y**2 - y + 1 >= 1; in floating point the 1e16 absorbs it.
+    model, x, y = _model()
+    model.subject_to((y**2 - y + 1) + 1e16 - 1e16 <= 0)
+    assert find_infeasible_integer_energy_row(model) is None
+
+
+def test_rows_without_a_quadratic_term_are_not_used():
+    model, x, y = _model()
+    model.subject_to(x - x + 1 <= 0)
+    admitted = []
+    assert find_infeasible_integer_energy_row(model, admitted) is None
+    assert admitted == []
 
 
 def test_admitted_reports_an_integer_quadratic_row():
