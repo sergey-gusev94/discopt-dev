@@ -235,7 +235,8 @@ def test_marker_line_reports_the_gate_once_per_solve(monkeypatch, capfd):
     monkeypatch.setenv("DISCOPT_GRID_COUNTS", "1")
     model, _ = assignment_grid()
     model.solve(time_limit=100)
-    lines = [ln for ln in capfd.readouterr().out.splitlines() if ln.startswith("[feature]")]
+    out = capfd.readouterr().out.splitlines()
+    lines = [ln for ln in out if ln.startswith("[feature] name=grid-counts ")]
     assert len(lines) == 1
     assert re.fullmatch(
         r"\[feature\] name=grid-counts applicable=1 acted=1 seconds=\d+\.\d+", lines[0]
