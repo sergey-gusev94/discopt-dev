@@ -320,8 +320,9 @@ def test_autocorr_end_to_end_certifies_within_budget(caplog, monkeypatch):
     route certifies the brute-force optimum in seconds."""
     import logging
 
-    # boolean-exact would solve this model before the pass under test runs.
+    # boolean-exact and finite-fibers would solve this model before the pass under test runs.
     monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT", "0")
+    monkeypatch.setenv("DISCOPT_FINITE_FIBERS", "0")
     n, K = 8, 7
     ref = brute_force_autocorr(n, K)
     m, _ = build_autocorr(n, K)

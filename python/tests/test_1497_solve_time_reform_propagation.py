@@ -26,6 +26,12 @@ from discopt._relax import disjunctive_config_bound as dcb
 from discopt._relax import integer_product_reform as ipr
 
 
+@pytest.fixture(autouse=True)
+def _no_finite_fibers(monkeypatch):
+    """finite-fibers would solve these small models before the route under test runs."""
+    monkeypatch.setenv("DISCOPT_FINITE_FIBERS", "0")
+
+
 class _Boom(RuntimeError):
     """The injected defect; a distinct type so the assertion cannot match by luck."""
 
