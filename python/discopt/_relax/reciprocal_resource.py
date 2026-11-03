@@ -102,15 +102,30 @@ def _unsupported(model):
     )
 
 
+def outer_deadline_passed(enclosed):
+    """Whether an enclosing solve's deadline has passed.
+
+    The role-1 deadline and the process-global deadline belong to an enclosing
+    ``solve_model``, which scopes them. Outside any solve they can only be values
+    another caller left behind, so they are ignored there.
+    """
+    if not enclosed:
+        return False
+    from discopt._relax.deadline import deadline_exceeded
+    from discopt.solver import _role1_remaining
+
+    left = _role1_remaining()
+    return deadline_exceeded() or (left is not None and left <= 0)
+
+
 class _Budget:
-    def __init__(self, deadline):
+    def __init__(self, deadline, enclosed=True):
         self.deadline = deadline
+        self.enclosed = enclosed
         self.work = 0
 
     def expired(self):
-        from discopt._relax.deadline import deadline_exceeded
-
-        return time.perf_counter() >= self.deadline or deadline_exceeded()
+        return time.perf_counter() >= self.deadline or outer_deadline_passed(self.enclosed)
 
     def charge(self, n=1):
         self.work += n
@@ -275,12 +290,14 @@ def _source_state(model, columns, budget):
     return state
 
 
-def try_solve(model, *, started, deadline, gap_tolerance, abs_gap_tolerance):
+def try_solve(model, *, started, deadline, gap_tolerance, abs_gap_tolerance, enclosed=True):
     """Return a complete checked result or None; refusal publishes nothing.
 
     Reports the feature's marker line: applicable means the reciprocal one-hot
     and resource structure was recognized, acted means a checked result is
     returned. Model.solve may still discard that result if its deadline passes.
+    ``enclosed`` says whether an enclosing solve's deadlines apply (see
+    :func:`outer_deadline_passed`).
     """
     from discopt import _timing
     from discopt.solver import _role1_deadline
@@ -288,8 +305,10 @@ def try_solve(model, *, started, deadline, gap_tolerance, abs_gap_tolerance):
     attempt_started = time.perf_counter()
     admitted = []
     result = None
-    inherited = _role1_deadline()
-    budget = _Budget(min(deadline, inherited) if inherited is not None else deadline)
+    inherited = _role1_deadline() if enclosed else None
+    budget = _Budget(
+        min(deadline, inherited) if inherited is not None else deadline, enclosed=enclosed
+    )
     before = _timing.snapshot()
     try:
         result = _solve(model, budget, started, gap_tolerance, abs_gap_tolerance, admitted)

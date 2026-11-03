@@ -284,6 +284,23 @@ def test_inherited_deadline_refusal():
     assert attempt(m) is not None
 
 
+def test_deadlines_left_outside_a_solve_are_ignored():
+    # A role-1 or global deadline outside any solve is a leftover, for example
+    # from a caller that set the context variable and never reset it.
+    from discopt import solver
+    from discopt._relax.deadline import deadline_scope
+
+    m, _, _ = small()
+    token = solver._ROLE1_DEADLINE.set(time.perf_counter() - 1)
+    try:
+        with deadline_scope(0):
+            r = m.solve(time_limit=30)
+    finally:
+        solver._ROLE1_DEADLINE.reset(token)
+    assert r.algorithm_route == "reciprocal-resource-source-certificate"
+    assert r.status == "optimal"
+
+
 def test_endpoint_direction_and_strict_zero_gap():
     for q in [
         Fraction(1, 3),
@@ -901,7 +918,10 @@ def test_final_proof_guard_after_fingerprint_and_duals(monkeypatch, exit_kind):
         with pytest.raises(RuntimeError, match="final owner failure"):
             m.solve(time_limit=30)
     else:
-        result = m.solve(time_limit=30)
+        # Role-1 and global deadlines belong to an enclosing solve, so solve
+        # inside one; elsewhere they are ignored.
+        with core._solve_owns_model(dm.Model()):
+            result = m.solve(time_limit=30)
         assert result.status == "time_limit" and not result.gap_certified
         assert result.x is None and result.objective is None and result.bound is None
     assert seen and m._last_solve_result is None

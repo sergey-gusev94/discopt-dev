@@ -6228,6 +6228,8 @@ def _solve_leaves_model_unchanged(fn):
                 "attempted": False,
                 "model": model,
                 "parent": _RECIPROCAL_SOURCE_CONTEXT.get(),
+                # Only inside another solve do role-1 and global deadlines apply.
+                "enclosed": bool(_SOLVE_OWNED_MODELS.get()),
             }
             from discopt import _timing
 
@@ -6243,24 +6245,23 @@ def _solve_leaves_model_unchanged(fn):
             if owner:
                 _attach_block_duals(model, result)
             if source_context is not None and source_context["attempted"]:
-                from discopt._relax.deadline import deadline_exceeded
-                from discopt._relax.reciprocal_resource import _CertificateResult, _stamp_timing
-                from discopt.solver import _role1_remaining
+                from discopt._relax.reciprocal_resource import (
+                    _CertificateResult,
+                    _stamp_timing,
+                    outer_deadline_passed,
+                )
 
                 # Include attempted/refused work, fallback and final owner work.
                 started = source_context["started"]
                 grant = float(kwargs.get("time_limit", args[0] if args else 3600))
                 elapsed = _time.perf_counter() - started
-                inherited_left = _role1_remaining()
                 # Only a feature-produced proof depends on this final expiry
                 # guard. Ordinary fallback owns its result policy, including
                 # valid information returned after an indivisible overrun.
                 # A private result type carries provenance across nested solves
                 # and copies; public route/status strings confer no authority.
                 if type(result) is _CertificateResult and (
-                    elapsed >= grant
-                    or deadline_exceeded()
-                    or (inherited_left is not None and inherited_left <= 0)
+                    elapsed >= grant or outer_deadline_passed(source_context["enclosed"])
                 ):
                     result = SolveResult(
                         status="time_limit",
@@ -10899,24 +10900,22 @@ class Model:
             and not validate
             and nlp_bb is None
         ):
-            from discopt._relax.deadline import deadline_exceeded
-            from discopt._relax.reciprocal_resource import try_solve
-            from discopt.solver import _role1_remaining
+            from discopt._relax.reciprocal_resource import outer_deadline_passed, try_solve
 
+            _rc_enclosed = True
             if _rc_context is not None:
                 _rc_context["attempted"] = True
+                _rc_enclosed = _rc_context["enclosed"]
             _rc_result = try_solve(
                 self,
                 started=_t_solve0,
                 deadline=_t_solve0 + float(time_limit),
                 gap_tolerance=gap_tolerance,
                 abs_gap_tolerance=abs_gap_tolerance,
+                enclosed=_rc_enclosed,
             )
-            _rc_left = _role1_remaining()
-            if (
-                _time.perf_counter() >= _t_solve0 + float(time_limit)
-                or deadline_exceeded()
-                or (_rc_left is not None and _rc_left <= 0)
+            if _time.perf_counter() >= _t_solve0 + float(time_limit) or outer_deadline_passed(
+                _rc_enclosed
             ):
                 self._last_solve_result = None
                 return SolveResult(
