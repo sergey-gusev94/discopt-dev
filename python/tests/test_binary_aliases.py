@@ -233,6 +233,52 @@ def test_endpoint_requires_equality_and_exact_extreme_alignment(relation):
     assert aliases.prepare(model) is None
 
 
+def test_endpoint_row_inside_the_solver_tolerance_refuses():
+    # The identities hold exactly, but a point off them misses the row by 2**-16,
+    # which the solver accepts.
+    model = dm.Model()
+    z, u, v = [model.binary(name) for name in "zuv"]
+    model.subject_to(2**-15 * z - 2**-16 * u - 2**-16 * v == 0)
+    model.minimize((u - v) ** 2)
+    assert aliases.prepare(model) is None
+    model = dm.Model()
+    z, u, v = [model.binary(name) for name in "zuv"]
+    model.subject_to(2**-5 * z - 2**-6 * u - 2**-6 * v == 0)
+    model.minimize((u - v) ** 2)
+    assert aliases.prepare(model) is not None
+
+
+@pytest.mark.parametrize("kind", ["endpoint", "refused", "unsupported"])
+def test_marker_line_reports_the_attempt_once(monkeypatch, capfd, kind):
+    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "1")
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS", "0")
+    if kind == "endpoint":
+        model, expected = _endpoint_model(), "applicable=1 acted=1"
+    else:
+        model = dm.Model()
+        if kind == "refused":
+            x, y = model.binary("x"), model.binary("y")
+            model.subject_to(x + y <= 1)
+            model.minimize(x * y - x)
+            expected = "applicable=1 acted=0"
+        else:
+            x = model.continuous("x", lb=0, ub=1)
+            model.minimize(x)
+            expected = "applicable=0 acted=0"
+    model.solve(time_limit=30, threads=1)
+    lines = [ln for ln in capfd.readouterr().out.splitlines() if "name=binary-aliases " in ln]
+    assert len(lines) == 1
+    assert lines[0].startswith(f"[feature] name=binary-aliases {expected} seconds=")
+
+
+def test_no_marker_line_with_the_switch_off(monkeypatch, capfd):
+    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "0")
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    _endpoint_model().solve(time_limit=30, threads=1)
+    assert "name=binary-aliases" not in capfd.readouterr().out
+
+
 @pytest.mark.parametrize("hidden", ["zero_log", "power_zero", "zero_division", "foreign", "cycle"])
 def test_raw_source_is_validated_before_zero_or_cancellation(hidden):
     model = _endpoint_model()

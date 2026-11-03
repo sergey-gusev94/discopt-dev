@@ -5,6 +5,11 @@ instead retain every optimum of a row-free binary cube. The latter are model
 transformations, never globally valid cuts. Both routes use an exact quotient
 objective on a private model with the original coordinates and all source rows.
 No result is published until the original point and objective have been checked.
+
+Endpoint identities come from exact tests on stored binary64 values, while the
+solver accepts points within a tolerance. Every binary point an identity removes
+misses its row by at least the smallest other coefficient. If that is not more
+than a margin covering the solver's tolerances, the whole attempt refuses.
 """
 
 from __future__ import annotations
@@ -19,6 +24,7 @@ from fractions import Fraction
 
 import numpy as np
 
+from discopt._feature_markers import feature_marker
 from discopt.modeling.core import (
     BinaryOp,
     Constant,
@@ -37,6 +43,16 @@ _ACTIVE = contextvars.ContextVar("discopt_binary_aliases_active", default=False)
 _PREFIX = "binary_aliases/"
 Poly = dict[tuple[int, ...], Fraction]
 Relation = tuple[int, int | None, int]
+
+#: The solver accepts a row violated by at most the larger of an absolute 1e-4
+#: (``_check_constraint_feasibility``) and 1e-6 of the row's scale at the snapped
+#: integer point (``verify_point``); the margin bounds it by their sum.
+_ABSOLUTE_TOLERANCE = Fraction(1, 10_000)
+_RELATIVE_TOLERANCE = Fraction(1, 1_000_000)
+#: Distance from an integer at which the solver counts a coordinate as integral.
+_INTEGRALITY_TOLERANCE = Fraction(1, 100_000)
+#: Doubling covers floating-point rounding in the solver's own evaluation.
+_MARGIN_FACTOR = 2
 
 
 class _Refusal(Exception):
@@ -264,6 +280,22 @@ def _quotient(poly: Poly, aliases: _Aliases, budget: _Budget) -> Poly:
     return out
 
 
+def _row_margin(source: Poly, budget: _Budget) -> Fraction:
+    """A violation above this at a binary point means the solver rejects it too.
+
+    For a linear row over [0, 1] coordinates, ``|J x|`` and the row's movement per
+    unit of integrality tolerance are both at most the sum of the coefficients.
+    """
+    total = Fraction(0)
+    for key, value in source.items():
+        budget.tick()
+        if key:
+            total = budget.number(total + abs(value))
+    scale = 1 + abs(source.get((), Fraction(0))) + total
+    tolerance = _ABSOLUTE_TOLERANCE + _RELATIVE_TOLERANCE * scale
+    return budget.number(_MARGIN_FACTOR * (tolerance + _INTEGRALITY_TOLERANCE * total))
+
+
 def _endpoint_relations(rows, fixed, budget) -> list[Relation]:
     relations: list[Relation] = []
     for source, sense in rows:
@@ -297,6 +329,11 @@ def _endpoint_relations(rows, fixed, budget) -> list[Relation]:
             opposite = budget.number(b - a)
             if lo == hi or {b, opposite} != {lo, hi}:
                 continue
+            # A binary point off these identities moves the other terms away from
+            # their endpoint, so it misses the row by at least the smallest of them.
+            smallest = min(abs(value) for i, value in coefficients.items() if i != selector)
+            if smallest <= _row_margin(source, budget):
+                raise _Refusal("row inside the solver tolerance")
             # At xs=0, all other terms must attain the endpoint b. Their
             # signs then determine xi(0); at xs=1 every participating bit flips.
             for i, value in sorted(coefficients.items()):
@@ -497,7 +534,10 @@ def _expression(poly: Poly, variables):
     return terms[0]
 
 
-def _prepare(model: Model, *, time_limit: float, started: float) -> Plan | None:
+def _prepare(
+    model: Model, *, time_limit: float, started: float, admitted: list | None = None
+) -> Plan | None:
+    """Build the plan. Appends to ``admitted`` once the source is captured."""
     budget = _Budget(started, time_limit)
     if type(model) is not Model or not model._objective:
         raise _Refusal("unsupported model")
@@ -553,6 +593,8 @@ def _prepare(model: Model, *, time_limit: float, started: float) -> Plan | None:
     _validate_sources(roots, owned, budget)
     objective = _polynomial(roots[0], owned, budget)
     rows = [(_polynomial(row.body, owned, budget), row.sense) for row in constraints]
+    if admitted is not None:
+        admitted.append(True)
     aliases = _Aliases(len(variables), fixed)
     if rows:
         kind = "endpoint"
@@ -825,15 +867,22 @@ def solve_with_binary_aliases(fn, args: tuple, kwargs: dict, started: float):
         return result
 
     token = _ACTIVE.set(True)
+    admitted: list[bool] = []
+    accepted = False
+    gate_seconds = 0.0
     try:
         stats = {_PREFIX + "activated": 0}
         try:
             plan = _prepare(
-                original, time_limit=float(bound.arguments["time_limit"]), started=started
+                original,
+                time_limit=float(bound.arguments["time_limit"]),
+                started=started,
+                admitted=admitted,
             )
         except _Refusal as exc:
             plan = None
             stats[_PREFIX + "refusal"] = str(exc)
+        gate_seconds = time.perf_counter() - started
         remaining = float(bound.arguments["time_limit"]) - (time.perf_counter() - started)
         if remaining <= 0:
             # No transformed solve has started. Preserve the ordinary entry's
@@ -863,8 +912,11 @@ def solve_with_binary_aliases(fn, args: tuple, kwargs: dict, started: float):
         stats.update(plan.stats)
         bound.arguments["model"] = plan.model
         transformed = ordinary_call()
+        validation_started = time.perf_counter()
         reason = _validate_result(plan, original, transformed)
+        gate_seconds += time.perf_counter() - validation_started
         if reason is None:
+            accepted = True
             # Quotient multipliers do not represent original objective/row KKT
             # multipliers, even though primal coordinates are unchanged.
             transformed.constraint_duals = None
@@ -898,3 +950,6 @@ def solve_with_binary_aliases(fn, args: tuple, kwargs: dict, started: float):
         return _finish(result, started, phases, stats, original)
     finally:
         _ACTIVE.reset(token)
+        # Applicable: the source was captured. Acted: a transformed result was
+        # published. Seconds: preparation and validation, not the solves.
+        feature_marker("binary-aliases", applicable=admitted, acted=accepted, seconds=gate_seconds)
