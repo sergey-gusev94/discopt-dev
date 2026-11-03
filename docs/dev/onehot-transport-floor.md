@@ -17,7 +17,11 @@ at least `ceil(total/max_capacity)` occupied labels and thus span at least that
 number minus one. A spanning tree with minimum source edge weight `lambda`
 crosses every nontrivial ordered threshold. Coarea gives the global integer
 floor `L + lambda*span`. Extra affine rows remain in the source and native model.
-This is a lower bound, with no primal or infeasibility authority. On the
+This is a lower bound, with no primal or infeasibility authority.
+Capacity rows are read exactly, while the solver accepts a row within its
+tolerance. A capacity count is used only if every label set it excludes misses
+a capacity row by more than `2*(1e-4 + 1e-6*(1 + cap + total) + 1e-5*total)`;
+otherwise the attempt refuses. On the
 previously authenticated crossdock fixture the fractional floor remains 12992;
 the integer floor is 13092. Neither is asserted to be the original optimum.
 
@@ -31,6 +35,12 @@ native kernel consumes the row in every node LP; the normal numerical safe-dual
 calculation and incumbent feasibility checks retain their authority. A timed-out
 or undecided LP may still return a weaker bound. Metadata alone never seeds a
 search floor.
+
+With `DISCOPT_FEATURE_MARKERS=1`, each producer call prints the line
+`[feature] name=onehot-transport-floor applicable=<0|1> acted=<0|1> seconds=<s>`:
+applicable once the one-of source is captured, acted when the row is published.
+A producer call that only probes whether the native kernel covers a model also
+prints it, although that spec is then not used.
 
 OFF reads only the new switch and imports no floor module. Enabled refusals
 return the existing spec unchanged. No model mutation, persistent cache, transport
