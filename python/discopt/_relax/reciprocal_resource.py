@@ -54,16 +54,27 @@ class _SourceChanged(ValueError):
         super().__init__(message)
 
 
-def _stamp_timing(result, before, started):
-    """Use the solver's existing FFI buckets, including the final owner work."""
+def _stamp_timing(result, before, started, keep_reported=False):
+    """Use the solver's existing FFI buckets, including the final owner work.
+
+    With ``keep_reported``, for an ordinary result after a refused attempt, no
+    figure falls below what the ordinary solve reported: it may credit work the
+    buckets do not see, such as an attempt billed to its wall time.
+    """
     from discopt import _timing
 
+    def reported(name):
+        value = getattr(result, name, None) if keep_reported else None
+        return float(value) if isinstance(value, (int, float)) and math.isfinite(value) else 0.0
+
     spent = _timing.since(before)
-    result.wall_time = time.perf_counter() - started
-    result.rust_time = min(spent["rust"] + spent["pounce"], result.wall_time)
-    result.pounce_time = min(spent["pounce"], result.rust_time)
+    result.wall_time = max(time.perf_counter() - started, reported("wall_time"))
+    result.rust_time = min(
+        max(spent["rust"] + spent["pounce"], reported("rust_time")), result.wall_time
+    )
+    result.pounce_time = min(max(spent["pounce"], reported("pounce_time")), result.rust_time)
     result.python_time = max(0.0, result.wall_time - result.rust_time)
-    result.jax_time = min(spent["jax"], result.python_time)
+    result.jax_time = min(max(spent["jax"], reported("jax_time")), result.python_time)
 
 
 def _timed_native(method):

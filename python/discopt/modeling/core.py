@@ -6270,7 +6270,12 @@ def _solve_leaves_model_unchanged(fn):
                         termination="time_limit",
                     )
                     model._last_solve_result = None
-                _stamp_timing(result, timing_before, started)
+                _stamp_timing(
+                    result,
+                    timing_before,
+                    started,
+                    keep_reported=type(result) is not _CertificateResult,
+                )
             return result
         except BaseException:
             if source_context is not None and source_context["attempted"]:
@@ -10889,6 +10894,7 @@ class Model:
             and solver is None
             and not kwargs.keys() - {"max_nodes"}
             and kwargs.get("max_nodes", 100_000) > 0
+            and float(time_limit) > 0
             and lazy_constraints is None
             and incumbent_callback is None
             and node_callback is None
