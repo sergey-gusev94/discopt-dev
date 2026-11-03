@@ -378,3 +378,12 @@ def test_no_marker_line_with_the_switch_off(monkeypatch, capfd):
     model.minimize((x - 2.625) ** 2)
     model.solve(time_limit=10)
     assert "name=integer-quadratic" not in capfd.readouterr().out
+
+
+def test_a_wrapped_solve_keeps_the_ordinary_route():
+    from discopt._relax.integer_quadratic import default_route
+
+    def wrapper(*args, **kwargs):
+        return None
+
+    assert default_route({"model": None, "batch_size": 16, "kwargs": {}}, wrapper) is False

@@ -39,7 +39,9 @@ def default_route(arguments, solve):
     """Keep explicit algorithm and callback requests on their owning route.
 
     Read the solve signature rather than duplicate its option defaults. Newly
-    added options therefore cannot silently be ignored by this shortcut.
+    added options therefore cannot silently be ignored by this shortcut. If
+    ``solve`` has been replaced by a wrapper whose signature lacks an option,
+    the defaults are unknown and the ordinary route keeps the solve.
     """
     import inspect
 
@@ -61,6 +63,8 @@ def default_route(arguments, solve):
             if value:
                 return False
             continue
+        if name not in parameters:
+            return False
         default = parameters[name].default
         if value is default:
             continue
