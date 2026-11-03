@@ -663,6 +663,8 @@ def _marker_model():
 def test_marker_line_reports_the_gate_once_per_solve(monkeypatch, capfd):
     monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     monkeypatch.setenv("DISCOPT_FINITE_FIBERS", "1")
+    # integer-quadratic runs first and would solve this model itself.
+    monkeypatch.setenv("DISCOPT_INTEGER_QUADRATIC", "0")
     result = _marker_model().solve(time_limit=10)
     assert str(result.algorithm_route).startswith("finite-fibers")
     out = capfd.readouterr().out.splitlines()
@@ -688,6 +690,8 @@ def test_marker_line_says_a_refused_model_is_not_applicable(monkeypatch, capfd):
 
 def test_the_method_is_on_by_default(monkeypatch):
     monkeypatch.delenv("DISCOPT_FINITE_FIBERS", raising=False)
+    # integer-quadratic runs first and would solve this model itself.
+    monkeypatch.setenv("DISCOPT_INTEGER_QUADRATIC", "0")
     result = _marker_model().solve(time_limit=10)
     assert str(result.algorithm_route).startswith("finite-fibers")
 

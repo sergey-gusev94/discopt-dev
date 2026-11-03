@@ -198,6 +198,8 @@ def test_callbacks_and_explicit_routes_keep_ordinary_path(monkeypatch, options):
     import discopt.solvers.grid_counts as grids
 
     monkeypatch.setenv("DISCOPT_GRID_COUNTS", "1")
+    # finite-fibers would solve this model before the ordinary route.
+    monkeypatch.setenv("DISCOPT_FINITE_FIBERS", "0")
 
     def bad_shortcut(*args, **kwargs):
         raise AssertionError("optional presolver must not run")
@@ -217,6 +219,8 @@ def test_off_switch_does_not_call_recognition(monkeypatch):
     import discopt.solvers.grid_counts as grids
 
     monkeypatch.setenv("DISCOPT_GRID_COUNTS", "0")
+    # finite-fibers would solve this model before the ordinary route.
+    monkeypatch.setenv("DISCOPT_FINITE_FIBERS", "0")
 
     def recognition(*args, **kwargs):
         raise AssertionError("off path entered recognition")
