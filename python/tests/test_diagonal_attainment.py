@@ -228,7 +228,7 @@ def test_marker_line_reports_the_gate_once_per_solve(monkeypatch, capfd):
     monkeypatch.setenv("DISCOPT_DIAGONAL_ATTAINMENT", "1")
     monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     # These hooks run first and would print their own refusal lines.
-    for other in ("GRID_COUNTS", "REFLECTION_RESCUE"):
+    for other in ("INTEGER_QUADRATIC", "GRID_COUNTS", "REFLECTION_RESCUE"):
         monkeypatch.setenv(f"DISCOPT_{other}", "0")
     model, _ = _model()
     result = model.solve(time_limit=10)
