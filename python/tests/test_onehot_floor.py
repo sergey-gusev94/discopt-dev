@@ -91,6 +91,23 @@ def test_capacity_count_inside_the_solver_tolerance_refuses(monkeypatch, slack, 
         assert out is s
 
 
+def test_a_large_capacity_row_uses_its_relative_tolerance(monkeypatch):
+    # Two items of weight 1e8 and capacity 2e8 - 0.05 per label: on one label the
+    # load misses by 0.05, which the solver accepts at 1e-6 of the row's scale.
+    from discopt.validation.feasibility import verify_point
+
+    m = dm.Model()
+    x = {(g, k): m.integer(f"x{g}{k}", lb=0, ub=1) for g in range(2) for k in range(2)}
+    for g in range(2):
+        m.subject_to(x[g, 0] + x[g, 1] == 1)
+    for k in range(2):
+        m.subject_to(1e8 * x[0, k] + 1e8 * x[1, k] <= 2e8 - 0.05)
+    m.minimize(sum((1 + abs(i - j)) * x[0, i] * x[1, j] for i in range(2) for j in range(2)))
+    assert verify_point(m, np.array([1.0, 0.0, 1.0, 0.0])).ok
+    s = spec(m, monkeypatch)
+    assert add_floor(m, s) is s
+
+
 def test_marker_line_reports_each_attempt(monkeypatch, capfd):
     monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     m = model()
