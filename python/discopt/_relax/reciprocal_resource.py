@@ -279,7 +279,8 @@ def try_solve(model, *, started, deadline, gap_tolerance, abs_gap_tolerance):
     """Return a complete checked result or None; refusal publishes nothing.
 
     Reports the feature's marker line: applicable means the reciprocal one-hot
-    and resource structure was recognized, acted means a result is returned.
+    and resource structure was recognized, acted means a checked result is
+    returned. Model.solve may still discard that result if its deadline passes.
     """
     from discopt import _timing
     from discopt.solver import _role1_deadline

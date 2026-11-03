@@ -10880,7 +10880,8 @@ class Model:
             if was_certified and not res.gap_certified:
                 stats["certificate/repair_decertified"] = 1.0
 
-        # The source certificate sees this original model before any lowering.
+        # The source certificate sees this model after validation, which rewrites
+        # like terms exactly, and before any lowering.
         # OFF reads only the switch; its module and all discovery stay lazy.
         if (
             _os.environ.get("DISCOPT_RECIPROCAL_RESOURCE_CERTIFICATE") == "1"
