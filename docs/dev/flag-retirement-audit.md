@@ -176,7 +176,7 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 49 -->
+<!-- live-solver-math-gates: 50 -->
 
 _48 -> 49 (2026-11-01, #1917): `DISCOPT_OBBT_NS_STRICT` added default-OFF; §5 corpus panel run, kept OFF as a documented opt-out (row below)._
 
@@ -606,3 +606,9 @@ Two things are worth carrying forward:
    the caller "falls back to JAX"; it falls through to the tape. A docstring that
    describes a mechanism the tree does not ship is worse than a missing one — this
    audit's own `HEUR_ENTRY_SHARE` row was wrong *because* it trusted that docstring.
+
+## MINLP benchmark campaign: DISCOPT_INTEGER_ENERGY
+
+| Flag | Mechanism | Evidence and disposition |
+| --- | --- | --- |
+| `DISCOPT_INTEGER_ENERGY` | Exact infeasibility proof for an integer quadratic row by graph-square decomposition, with a margin covering the solver's tolerances. | Default OFF. **Panel owed**: the MINLP benchmark campaign measures it on its 60 s `full` run and decides it there. |

@@ -298,6 +298,7 @@ _BUDGET_HOME = {
     "_SCAN_WORK_BUDGET": "discopt._relax.dependent_vars",
     "_MAX_EXPAND_OPS": "discopt._relax.binary_multilinear_reform",
     "_MAX_MONOMIALS": "discopt._relax.binary_multilinear_reform",
+    "_MAX_WORK": "discopt._relax.integer_energy",
     "_DISTRIBUTE_TERM_BUDGET": "discopt._relax.term_classifier",
     # The per-PASS distribution budget: what a pass that distributes every body
     # of the model may spend in total (#1456, johnall: 191 bodies x the per-call
@@ -330,6 +331,13 @@ INVENTORY: tuple[tuple[str, str, str, str], ...] = (
     ("discopt.solvers.mip_nlp", "solve_mip_nlp", "terminal", ""),
     ("discopt.solvers.surrogate", "solve_surrogate", "terminal", ""),
     # --- bounded: carries a deterministic work budget -------------------------
+    # The optional integer-energy proof: one exact pass over the rows, capped.
+    (
+        "discopt._relax.integer_energy",
+        "find_infeasible_integer_energy_row",
+        "bounded",
+        "_MAX_WORK",
+    ),
     (
         "discopt._relax.binary_multilinear_reform",
         "has_binary_multilinear_work",
@@ -427,6 +435,7 @@ INVENTORY: tuple[tuple[str, str, str, str], ...] = (
     ("discopt._relax.presolve_pipeline", "run_root_presolve", "wall", "OBBT"),
     ("discopt.solvers._root_presolve", "tighten_root_bounds_with_fbbt", "wall", "root FBBT"),
     # --- trivial: linear in model size by construction ------------------------
+    ("discopt._feature_markers", "feature_marker", "trivial", "prints one line"),
     (
         "discopt._relax.binary_multilinear_reform",
         "extend_initial_point",
