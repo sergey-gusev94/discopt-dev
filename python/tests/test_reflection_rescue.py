@@ -322,7 +322,8 @@ def test_marker_line_reports_the_gate_once_per_solve(monkeypatch, capfd):
     monkeypatch.setenv("DISCOPT_REFLECTION_RESCUE", "1")
     model, _ = _chain()
     assert model.solve(time_limit=60).bound_source == "exact_search"
-    lines = [ln for ln in capfd.readouterr().out.splitlines() if ln.startswith("[feature]")]
+    out = capfd.readouterr().out.splitlines()
+    lines = [ln for ln in out if ln.startswith("[feature] name=reflection-rescue ")]
     assert len(lines) == 1
     assert re.fullmatch(
         r"\[feature\] name=reflection-rescue applicable=1 acted=1 seconds=\d+\.\d+", lines[0]
