@@ -517,6 +517,8 @@ class Plan:
     relations: list[Relation]
     rows: list[tuple[Poly, str]]
     fixed: dict[int, int]
+    #: Per row, the violation above which the solver rejects a binary point.
+    margins: list[Fraction]
 
 
 def _exact_float(value: Fraction) -> float:
@@ -654,7 +656,8 @@ def _prepare(
         _PREFIX + "terms_before": len(objective),
         _PREFIX + "terms_after": len(quotient),
     }
-    return Plan(transformed, stats, kind, objective, quotient, relations, rows, fixed)
+    margins = [_row_margin(scale, budget) for scale in scales]
+    return Plan(transformed, stats, kind, objective, quotient, relations, rows, fixed, margins)
 
 
 def prepare(model: Model, *, time_limit: float = 60.0, started: float | None = None) -> Plan | None:
@@ -715,16 +718,13 @@ def _check_result(plan: Plan, original: Model, result: SolveResult) -> str | Non
         bits.append(int(value))
     if any(bits[i] != value for i, value in plan.fixed.items()):
         return "declared fixed domain"
-    for poly, sense in plan.rows:
+    # The transformed solve kept every source row and judged it with the solver's
+    # tolerance. Reject only a clear miss, so a decimal row such as
+    # 0.1u + 0.2v <= 0.3 at u = v = 1 does not cost a second solve.
+    for (poly, sense), margin in zip(plan.rows, plan.margins, strict=True):
         value = _evaluate(poly, bits)
-        if (
-            sense == "=="
-            and value != 0
-            or sense == "<="
-            and value > 0
-            or sense == ">="
-            and value < 0
-        ):
+        violation = abs(value) if sense == "==" else value if sense == "<=" else -value
+        if violation > margin:
             return "original row"
     for i, j, bit in plan.relations:
         if bits[i] != (bit if j is None else bits[j] ^ bit):
@@ -881,7 +881,7 @@ def solve_with_binary_aliases(fn, args: tuple, kwargs: dict, started: float):
 
     token = _ACTIVE.set(True)
     admitted: list[bool] = []
-    accepted = False
+    transformed_solve = False
     gate_seconds = 0.0
     try:
         stats = {_PREFIX + "activated": 0}
@@ -924,12 +924,13 @@ def solve_with_binary_aliases(fn, args: tuple, kwargs: dict, started: float):
             )
         stats.update(plan.stats)
         bound.arguments["model"] = plan.model
+        # The solve is changed from here on, even if its result is then rejected.
+        transformed_solve = True
         transformed = ordinary_call()
         validation_started = time.perf_counter()
         reason = _validate_result(plan, original, transformed)
         gate_seconds += time.perf_counter() - validation_started
         if reason is None:
-            accepted = True
             # Quotient multipliers do not represent original objective/row KKT
             # multipliers, even though primal coordinates are unchanged.
             transformed.constraint_duals = None
@@ -963,6 +964,8 @@ def solve_with_binary_aliases(fn, args: tuple, kwargs: dict, started: float):
         return _finish(result, started, phases, stats, original)
     finally:
         _ACTIVE.reset(token)
-        # Applicable: the source was captured. Acted: a transformed result was
-        # published. Seconds: preparation and validation, not the solves.
-        feature_marker("binary-aliases", applicable=admitted, acted=accepted, seconds=gate_seconds)
+        # Applicable: the source was captured. Acted: the transformed model was
+        # solved. Seconds: preparation and validation, not the solves.
+        feature_marker(
+            "binary-aliases", applicable=admitted, acted=transformed_solve, seconds=gate_seconds
+        )

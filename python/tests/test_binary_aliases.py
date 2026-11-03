@@ -240,7 +240,8 @@ def test_endpoint_row_inside_the_solver_tolerance_refuses():
     z, u, v = [model.binary(name) for name in "zuv"]
     model.subject_to(2**-15 * z - 2**-16 * u - 2**-16 * v == 0)
     model.minimize((u - v) ** 2)
-    assert aliases.prepare(model) is None
+    with pytest.raises(aliases._Refusal, match="row inside the solver tolerance"):
+        aliases._prepare(model, time_limit=60, started=time.perf_counter())
     model = dm.Model()
     z, u, v = [model.binary(name) for name in "zuv"]
     model.subject_to(2**-5 * z - 2**-6 * u - 2**-6 * v == 0)
@@ -255,19 +256,40 @@ def test_endpoint_margin_counts_terms_hidden_by_idempotence():
     x, y = model.binary("x"), model.binary("y")
     model.subject_to(x - y + 2**40 * (x * x - x) == 0)
     model.minimize(y - x)
-    assert aliases.prepare(model) is None
+    with pytest.raises(aliases._Refusal, match="row inside the solver tolerance"):
+        aliases._prepare(model, time_limit=60, started=time.perf_counter())
 
 
-@pytest.mark.parametrize("kind", ["endpoint", "refused", "unsupported"])
+def test_a_decimal_side_row_within_tolerance_does_not_reject_the_point(exact_public_evaluator):
+    # Exactly, 0.1 + 0.2 > 0.3 in binary64; the solver accepts u = v = 1.
+    model = dm.Model()
+    z, u, v = [model.binary(name) for name in "zuv"]
+    model.subject_to(2 * z - u - v == 0)
+    model.subject_to(0.1 * u + 0.2 * v <= 0.3)
+    model.minimize((u - v) ** 2 - z)
+    plan = aliases.prepare(model)
+    assert plan is not None
+    result = _result({"z": 1, "u": 1, "v": 1}, objective=-1.0, bound=-1.0)
+    assert aliases._validate_result(plan, model, result) is None
+    result = _result({"z": 1, "u": 1, "v": 1}, objective=-1.0, bound=-1.0)
+    model.subject_to(0.1 * u + 0.2 * v <= 0.2)
+    plan = aliases.prepare(model)
+    assert aliases._validate_result(plan, model, result) == "original row"
+
+
+@pytest.mark.parametrize("kind", ["endpoint", "rejected", "no_relation", "unsupported"])
 def test_marker_line_reports_the_attempt_once(monkeypatch, capfd, kind):
     monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "1")
     monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS", "0")
-    if kind == "endpoint":
+    if kind in ("endpoint", "rejected"):
         model, expected = _endpoint_model(), "applicable=1 acted=1"
+        if kind == "rejected":
+            # A rejected transformed result still changed the solve.
+            monkeypatch.setattr(aliases, "_validate_result", lambda *args: "rejected by the test")
     else:
         model = dm.Model()
-        if kind == "refused":
+        if kind == "no_relation":
             x, y = model.binary("x"), model.binary("y")
             model.subject_to(x + y <= 1)
             model.minimize(x * y - x)
