@@ -1,0 +1,258 @@
+"""Finite exchangeable objectives: exact-source admission and solver publication."""
+
+import inspect
+import itertools
+import math
+import re
+import time
+from decimal import Context, Decimal, localcontext
+
+import discopt.modeling as dm
+import pytest
+from discopt import SolverTuning
+from discopt._relax.diagonal_attainment import (
+    _capture,
+    _evaluate,
+    _Intervals,
+    prove_diagonal_attainment,
+)
+
+
+def _model(n=2, lo=1, hi=4):
+    model = dm.Model("exchangeable")
+    variables = [model.integer(f"x{i}", lb=lo, ub=hi) for i in range(n)]
+    product = variables[0]
+    for x in variables[1:]:
+        product = product * x
+    model.minimize(sum((x - 2) ** 4 for x in variables) - product**0.5)
+    return model, variables
+
+
+def _prove(model):
+    return prove_diagonal_attainment(model, deadline=time.perf_counter() + 10)
+
+
+@pytest.mark.unit
+def test_diagonal_point_matches_independent_complete_search():
+    model, variables = _model(n=3)
+    result = _prove(model)
+    assert result is not None
+    brute = min(
+        (sum((x - 2) ** 4 for x in point) - math.prod(point) ** 0.5, point)
+        for point in itertools.product(range(1, 5), repeat=3)
+    )
+    assert brute[1] == (result.value,) * len(variables)
+    assert result.lower <= brute[0] <= result.upper
+
+
+@pytest.mark.unit
+def test_literal_exponent_is_binary64_value_not_rational_fifth():
+    model, variables = _model(n=10, lo=3, hi=9)
+    product = variables[0]
+    for x in variables[1:]:
+        product = product * x
+    model.minimize(sum(dm.log(x - 2) ** 2 + dm.log(10 - x) ** 2 for x in variables) - product**0.2)
+    deadline = time.perf_counter() + 10
+    nodes, root, _, exponents = _capture(model, deadline)
+    lower, upper = _evaluate(nodes, root, 9, _Intervals(), deadline)
+    with localcontext(Context(prec=160)):
+        reference = (
+            10 * Decimal(7).ln() ** 2 - (Decimal(9**10).ln() * Decimal.from_float(0.2)).exp()
+        )
+        fifth = 10 * Decimal(7).ln() ** 2 - (Decimal(9**10).ln() * Decimal("0.2")).exp()
+    assert lower <= reference <= upper
+    assert not lower <= fifth <= upper
+    assert exponents == (0.2,)
+    assert _prove(model).value == 9
+
+
+@pytest.mark.unit
+def test_multiple_negative_aggregates_and_positive_product_scale():
+    model, (x, y) = _model()
+    model.minimize((x - 2) ** 4 + (y - 2) ** 4 - (2 * x * y) ** 0.5 - (x * y) ** -0.5)
+    result = _prove(model)
+    assert result is not None and result.value == 2
+    assert result.source_exponents == (0.5, -0.5)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "change", ["asymmetric", "positive", "repeated", "subset", "row", "bounds", "continuous"]
+)
+def test_source_and_domain_changes_refuse(change):
+    model, (x, y, z) = _model(n=3)
+    if change == "asymmetric":
+        model.minimize(x**2 + y**2 + 2 * z**2 - (x * y * z) ** 0.5)
+    elif change == "positive":
+        model.minimize(x**2 + y**2 + z**2 + (x * y * z) ** 0.5)
+    elif change == "repeated":
+        model.minimize(x**2 + y**2 + z**2 - (x * y * z * x) ** 0.5)
+    elif change == "subset":
+        model.minimize(x**2 + y**2 + z**2 - (x * y) ** 0.5)
+    elif change == "row":
+        model.subject_to(x + y + z <= 5)
+    elif change == "bounds":
+        z.ub = 3
+    else:
+        z.var_type = dm.VarType.CONTINUOUS
+    assert _prove(model) is None
+
+
+@pytest.mark.unit
+def test_zero_weight_does_not_hide_undefined_logarithm():
+    model, (x, y) = _model(lo=1, hi=3)
+    model.minimize(0 * dm.log(x - 1) + 0 * dm.log(y - 1) - (x * y) ** 0.5)
+    assert _prove(model) is None
+
+
+@pytest.mark.unit
+def test_tied_diagonals_do_not_authorize_unique_fixing():
+    model, (x, y) = _model()
+    model.minimize(-((x * y) ** 0))
+    assert _prove(model) is None
+
+
+@pytest.mark.unit
+def test_public_bound_sentinel_range_refuses_instead_of_losing_certificate():
+    model, (x, y) = _model()
+    model.minimize(1e25 + (x - 2) ** 4 + (y - 2) ** 4 - (x * y) ** 0.5)
+    assert _prove(model) is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_outward_rounding_cannot_step_into_public_sentinel_range(sign):
+    model, (x, y) = _model()
+    anchor = math.nextafter(sign * 1e19, 0)
+    model.minimize(anchor + (x - 2) ** 4 + (y - 2) ** 4 + sign * 1000 - (x * y) ** 0.5)
+    assert _prove(model) is None
+
+
+@pytest.mark.unit
+def test_expired_deadline_and_oversized_domain_decline():
+    model, _ = _model()
+    assert prove_diagonal_attainment(model, deadline=time.perf_counter() - 1) is None
+    model, _ = _model(hi=100)
+    assert _prove(model) is None
+
+
+@pytest.mark.unit
+def test_shared_multiplication_dag_refuses_without_expanding_exponentially():
+    model, (x, y) = _model()
+    product = x * y
+    for _ in range(60):
+        product = product * product
+    model.minimize(-(product**0.5))
+    assert _prove(model) is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("options", [{"nlp_bb": True}, {"presolve": False}])
+def test_explicit_search_controls_keep_their_route(monkeypatch, options):
+    monkeypatch.setenv("DISCOPT_DIAGONAL_ATTAINMENT", "1")
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("explicit search control reached diagonal recognizer")
+
+    monkeypatch.setattr("discopt._relax.diagonal_attainment.prove_diagonal_attainment", forbidden)
+    model = dm.Model("explicit_route")
+    x = model.integer("x", lb=1, ub=2)
+    model.minimize(x)
+    result = model.solve(time_limit=120, max_nodes=3, **options)
+    assert result.algorithm_route != "diagonal_attainment"
+
+
+@pytest.mark.unit
+def test_enabled_method_preserves_explicit_option_validation(monkeypatch):
+    monkeypatch.setenv("DISCOPT_DIAGONAL_ATTAINMENT", "1")
+    model, _ = _model()
+    with pytest.raises(ValueError, match="milp_backend='native'"):
+        model.solve(time_limit=120, branching_rule="invalid-rule")
+    monkeypatch.setenv("DISCOPT_LP_MILP_BACKEND", "invalid-backend")
+    with pytest.raises(ValueError, match="DISCOPT_LP_MILP_BACKEND"):
+        model.solve(time_limit=120)
+
+
+@pytest.mark.unit
+def test_interval_arithmetic_is_independent_of_ambient_decimal_context():
+    model, _ = _model(n=3)
+    expected = _prove(model)
+    with localcontext(Context(prec=2, Emax=9, Emin=-9)):
+        assert _prove(model) == expected
+
+
+@pytest.mark.unit
+def test_solver_route_preserves_original_model_and_certifies_interval(monkeypatch):
+    monkeypatch.setenv("DISCOPT_DIAGONAL_ATTAINMENT", "1")
+    model, variables = _model(n=3)
+    objective = model._objective.expression
+    domains = [(float(v.lb), float(v.ub)) for v in variables]
+    result = model.solve(time_limit=120, deterministic=True, max_nodes=5, threads=1)
+    assert result.status == "optimal" and result.gap_certified and result.bound_valid
+    assert result.bound_source == "exact_search"
+    assert result.algorithm_route == "diagonal_attainment" and result.node_count == 0
+    assert result.solver_stats["diagonal_attainment/domain_size"] == 4
+    assert [float(result.x[v.name]) for v in variables] == [2, 2, 2]
+    assert result.bound <= -math.sqrt(8) <= result.objective
+    assert model._objective.expression is objective
+    assert domains == [(float(v.lb), float(v.ub)) for v in variables]
+
+
+@pytest.mark.unit
+def test_default_on_and_explicit_off_does_not_call_recognizer(monkeypatch):
+    monkeypatch.delenv("DISCOPT_DIAGONAL_ATTAINMENT", raising=False)
+    assert SolverTuning().diagonal_attainment is True
+    monkeypatch.setenv("DISCOPT_DIAGONAL_ATTAINMENT", "0")
+    assert SolverTuning().diagonal_attainment is False
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("off switch reached diagonal recognizer")
+
+    monkeypatch.setattr("discopt._relax.diagonal_attainment.prove_diagonal_attainment", forbidden)
+    model = dm.Model("lp")
+    x = model.continuous("x", lb=1, ub=2)
+    model.minimize(x)
+    result = model.solve(tuning=SolverTuning(diagonal_attainment=False), time_limit=120)
+    assert result.status == "optimal" and result.objective == pytest.approx(1)
+
+
+@pytest.mark.unit
+def test_new_tuning_switch_preserves_positional_constructor_contract():
+    assert SolverTuning(False).node_numerical_dual_bound is False
+    parameters = inspect.signature(SolverTuning).parameters
+    assert parameters["diagonal_attainment"].kind is inspect.Parameter.KEYWORD_ONLY
+
+
+@pytest.mark.unit
+def test_marker_line_reports_the_gate_once_per_solve(monkeypatch, capfd):
+    monkeypatch.setenv("DISCOPT_DIAGONAL_ATTAINMENT", "1")
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    # These hooks run first and would print their own refusal lines.
+    for other in ("GRID_COUNTS", "REFLECTION_RESCUE"):
+        monkeypatch.setenv(f"DISCOPT_{other}", "0")
+    model, _ = _model()
+    result = model.solve(time_limit=10)
+    assert result.bound_source == "exact_search"
+    lines = [ln for ln in capfd.readouterr().out.splitlines() if ln.startswith("[feature]")]
+    assert len(lines) == 1
+    assert re.fullmatch(
+        r"\[feature\] name=diagonal-attainment applicable=1 acted=1 seconds=\d+\.\d+", lines[0]
+    )
+
+
+@pytest.mark.unit
+def test_marker_line_says_a_refused_model_is_not_applicable(monkeypatch, capfd):
+    monkeypatch.setenv("DISCOPT_DIAGONAL_ATTAINMENT", "1")
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    model, variables = _model()
+    model.subject_to(variables[0] + variables[1] <= 5)
+    model.solve(time_limit=10, max_nodes=2)
+    assert "name=diagonal-attainment applicable=0 acted=0 " in capfd.readouterr().out
+
+
+@pytest.mark.unit
+def test_no_marker_line_with_the_switch_off(monkeypatch, capfd):
+    monkeypatch.setenv("DISCOPT_DIAGONAL_ATTAINMENT", "0")
+    model, _ = _model()
+    model.solve(time_limit=10, max_nodes=2)
+    assert "[feature]" not in capfd.readouterr().out

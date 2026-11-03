@@ -794,6 +794,30 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "None if math.isinf(left) else time.perf_counter() + 0.5 * left",
         "residual",
     ),
+    # Optional exact proofs that run before the ordinary solve. The clock decides
+    # whether a proof finishes or refuses, so machine speed can change the route,
+    # though not the answer: a refusal keeps nothing and the ordinary solve goes on.
+    # Not converted. The first two stay on the clock under ``deterministic``.
+    (
+        "solver.py",
+        "deadline=min(_solve_t0 + float(time_limit), time.perf_counter() + 1.0),",
+        "residual",
+    ),
+    (
+        "solver.py",
+        "time.perf_counter() + min(0.5, 0.05 * float(time_limit)),",
+        "residual",
+    ),
+    (
+        "solver.py",
+        "_reflection_deadline = _role2_deadline(time.perf_counter() + 8.0)",
+        "residual",
+    ),
+    (
+        "solver.py",
+        "deadline=min(model._solve_deadline, _role2_deadline(time.perf_counter() + 0.1)),",
+        "residual",
+    ),
 )
 
 _KNOWN_KEYS = {(p, s) for p, s, _ in KNOWN}
@@ -886,8 +910,10 @@ def test_residual_count_is_visible():
     # panel). A wall-clock observation by design -- it races two exact formulations
     # because no structural predictor survived -- and off under ``deterministic``;
     # see its KNOWN entry.
-    assert len(residual) == 23, (
-        f"the #912 residual inventory changed ({len(residual)} entries, expected 23). "
+    # 23 -> 27: the clocks of four optional exact proofs (grid-counts, boolean-exact,
+    # reflection-rescue, diagonal-attainment); see their KNOWN entries.
+    assert len(residual) == 27, (
+        f"the #912 residual inventory changed ({len(residual)} entries, expected 27). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "
         "backlog — see the module docstring for the evidence and the condition that "
@@ -1032,8 +1058,9 @@ def test_1116_wrapped_gates_stay_wrapped():
         "— this probe has stopped measuring (rule 6)"
     )
     # 11 -> 12: LOA's convexity-certification slice (#1775 G4.1).
-    assert len(wrapped) == 12, (
-        f"the #1116 role-2 suppression count changed ({len(wrapped)} gates, expected 12).\n"
+    # 12 -> 14: the reflection-rescue and diagonal-attainment hooks' clocks.
+    assert len(wrapped) == 14, (
+        f"the #1116 role-2 suppression count changed ({len(wrapped)} gates, expected 14).\n"
         + "\n".join(f"  {p}: {s}" for p, s in sorted(wrapped))
     )
     for path, line in wrapped:
