@@ -319,18 +319,21 @@ print('one disabled-route assertion executed')
 
 
 def test_marker_line_reports_the_gate_once_per_solve(monkeypatch, capfd):
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    # This hook runs first and would print its own refusal line.
+    monkeypatch.setenv("DISCOPT_GRID_COUNTS", "0")
     monkeypatch.setenv("DISCOPT_REFLECTION_RESCUE", "1")
     model, _ = _chain()
     assert model.solve(time_limit=60).bound_source == "exact_search"
-    out = capfd.readouterr().out.splitlines()
-    lines = [ln for ln in out if ln.startswith("[feature] name=reflection-rescue ")]
+    lines = [ln for ln in capfd.readouterr().out.splitlines() if ln.startswith("[feature]")]
     assert len(lines) == 1
     assert re.fullmatch(
         r"\[feature\] name=reflection-rescue applicable=1 acted=1 seconds=\d+\.\d+", lines[0]
     )
 
 
-def test_marker_line_says_a_refused_model_is_not_applicable(capfd):
+def test_marker_line_says_a_refused_model_is_not_applicable(monkeypatch, capfd):
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     model = dm.Model()
     model.minimize(model.continuous("x", lb=0, ub=1))
     start = time.perf_counter()

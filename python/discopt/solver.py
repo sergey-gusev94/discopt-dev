@@ -43,6 +43,7 @@ import numpy as np
 # does not pull in JAX. The JAX-dependent helpers (NLPEvaluator, alphaBB,
 # nonlinear bound tightening) are imported lazily at their nonlinear-path call
 # sites, so a pure LP/MILP/MIQP solve never pays JAX/XLA cold-start.
+from discopt._feature_markers import feature_marker
 from discopt import _timing
 from discopt._relax import _fallback
 from discopt._relax._numeric import roundoff_slack
@@ -15308,11 +15309,11 @@ def solve_model(
             _diagonal_acted = _diagonal is not None and _gap_values_converged(
                 _diagonal.upper, _diagonal.lower, gap_tolerance, abs_gap_tol
             )
-            print(
-                f"[feature] name=diagonal-attainment applicable={int(bool(_diagonal_admitted))} "
-                f"acted={int(_diagonal_acted)} "
-                f"seconds={time.perf_counter() - _diagonal_started:.6f}",
-                flush=True,
+            feature_marker(
+                "diagonal-attainment",
+                applicable=_diagonal_admitted,
+                acted=_diagonal_acted,
+                seconds=time.perf_counter() - _diagonal_started,
             )
             if _diagonal_acted:
                 return SolveResult(
