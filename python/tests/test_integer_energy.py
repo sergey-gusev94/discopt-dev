@@ -80,7 +80,7 @@ def test_a_bound_inside_the_solver_tolerance_refuses():
     assert find_infeasible_integer_energy_row(model) is None
 
 
-def test_the_margin_grows_with_the_row_scale():
+def test_the_margin_grows_with_the_row_terms():
     # 1e-3 clears the absolute tolerance, but not 1e-6 of a row with terms of 1e4.
     model, x, y = _model()
     model.subject_to(10_000 * y**2 - 10_000 * y + 1e-3 <= 0)
@@ -109,6 +109,31 @@ def test_cancelled_large_constants_count_in_the_margin():
     assert find_infeasible_integer_energy_row(model) is None
 
 
+def test_a_linear_only_bounded_variable_keeps_the_proof():
+    model = dm.Model()
+    y = model.integer("y", lb=-5, ub=5)
+    z = model.integer("z", lb=1, ub=5)
+    model.minimize(y + z)
+    model.subject_to(y**2 + z - 0.5 <= 0)
+    assert find_infeasible_integer_energy_row(model) == (0, Fraction(1, 2))
+
+
+def test_a_ball_row_with_a_large_jacobian_still_proves():
+    # The method chapter's example: 30 integers, 15 disjoint pairs, a_i = 100,
+    # b_i = -98, d_ij = -4 and constant 1, so the exact lower bound is 1 while
+    # |J x| is in the thousands at the minimizer.
+    model = dm.Model()
+    x = [model.integer(f"x{i}", lb=-100, ub=float("inf")) for i in range(30)]
+    model.minimize(x[0])
+    row = 1
+    for i in range(30):
+        row = row + 100 * x[i] ** 2 - 98 * x[i]
+    for k in range(15):
+        row = row - 4 * x[2 * k] * x[2 * k + 1]
+    model.subject_to(row <= 0)
+    assert find_infeasible_integer_energy_row(model) == (0, Fraction(1))
+
+
 def test_rows_without_a_quadratic_term_are_not_used():
     model, x, y = _model()
     model.subject_to(x - x + 1 <= 0)
@@ -128,14 +153,15 @@ def test_admitted_reports_an_integer_quadratic_row():
     assert admitted == [True]
 
 
-def test_marker_line_reports_the_proof(monkeypatch, capfd):
+@pytest.mark.parametrize("constant, acted", [(1, 1), (0, 0)])
+def test_marker_line_reports_the_proof(monkeypatch, capfd, constant, acted):
     monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     model, x, y = _model()
-    model.subject_to(y**2 - y + 1 <= 0)
+    model.subject_to(y**2 - y + constant <= 0)
     model.solve(tuning=SolverTuning(integer_energy=True), time_limit=30, threads=1)
     lines = [ln for ln in capfd.readouterr().out.splitlines() if "name=integer-energy " in ln]
     assert len(lines) == 1
-    assert lines[0].startswith("[feature] name=integer-energy applicable=1 acted=1 seconds=")
+    assert lines[0].startswith(f"[feature] name=integer-energy applicable=1 acted={acted} seconds=")
 
 
 def test_no_marker_line_with_the_switch_off(monkeypatch, capfd):
@@ -266,7 +292,7 @@ def test_existing_positional_tuning_constructor_keeps_its_meaning(monkeypatch):
 def test_disabled_switch_does_not_inspect_source(monkeypatch):
     import discopt._relax.integer_energy as energy
 
-    def forbidden(model):
+    def forbidden(model, admitted=None):
         raise AssertionError("off switch inspected the model")
 
     monkeypatch.setattr(energy, "find_infeasible_integer_energy_row", forbidden)
@@ -291,7 +317,7 @@ def test_disabled_switch_does_not_inspect_source(monkeypatch):
 def test_explicit_routes_do_not_run_optional_exact_hook(monkeypatch, options):
     import discopt._relax.integer_energy as energy
 
-    def forbidden(model):
+    def forbidden(model, admitted=None):
         raise AssertionError("explicit route was superseded by exact hook")
 
     monkeypatch.setattr(energy, "find_infeasible_integer_energy_row", forbidden)

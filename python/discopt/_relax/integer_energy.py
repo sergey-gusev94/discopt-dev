@@ -292,7 +292,7 @@ def _lower_bound(polynomial: dict, domains: list, sign: int = 1) -> Fraction:
     return constant
 
 
-def _margin(polynomial: dict) -> dict:
+def _margin(polynomial: dict, domains: list) -> dict:
     """A separable quadratic ``m0 + sum m_i x_i**2`` that bounds, at every point x,
     the solver's tolerance on the row plus how far the row moves for coordinates
     within the integrality tolerance of x.
@@ -303,8 +303,10 @@ def _margin(polynomial: dict) -> dict:
     within the work cap is far below the ``1e-6`` share, and the factor 2 covers it.
     The row moves by ``|c| * eps`` for a linear term and by
     ``|c| * (eps*(|x_i|+|x_j|) + eps**2)`` for a product. Then
-    ``2|x_i x_j| <= x_i**2 + x_j**2`` and ``|x_i| <= (x_i**2 + 1)/2``. The result is
-    returned as a polynomial to subtract from the row.
+    ``2|x_i x_j| <= x_i**2 + x_j**2``, and ``|x_i| <= (x_i**2 + 1)/2``. A bounded
+    variable with no square in the row uses the larger end of its widened integer
+    box instead, which keeps its remainder linear. The result is returned as a
+    polynomial to subtract from the row.
     """
     tolerance, eps = _RELATIVE_TOLERANCE, _INTEGRALITY_TOLERANCE
     out = {(): _ABSOLUTE_TOLERANCE + tolerance * (1 + abs(polynomial.get((), Fraction(0))))}
@@ -312,9 +314,13 @@ def _margin(polynomial: dict) -> dict:
     def add(key, value):
         out[key] = _checked(out.get(key, Fraction(0)) + value)
 
-    def absolute(i, weight):  # weight * |x_i| <= weight * (x_i**2 + 1) / 2
-        add((i, i), weight / 2)
-        add((), weight / 2)
+    def absolute(i, weight):
+        lo, hi = _integer_box(domains[i][1], domains[i][2])
+        if (i, i) not in polynomial and math.isfinite(lo) and math.isfinite(hi):
+            add((), weight * max(abs(lo), abs(hi)))
+        else:  # weight * |x_i| <= weight * (x_i**2 + 1) / 2
+            add((i, i), weight / 2)
+            add((), weight / 2)
 
     for monomial, coefficient in polynomial.items():
         c = abs(coefficient)
@@ -378,7 +384,7 @@ def find_infeasible_integer_energy_row(
                 # Subtract the margin, so the bound must hold with room to spare.
                 adjusted = {m: _checked(sign * v) for m, v in polynomial.items()}
                 budget.spend(len(polynomial))
-                for monomial, value in _margin(magnitude).items():
+                for monomial, value in _margin(magnitude, domains).items():
                     adjusted[monomial] = _checked(adjusted.get(monomial, Fraction(0)) - value)
                 if _lower_bound(adjusted, domains) > 0:
                     return index, lower

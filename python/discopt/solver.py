@@ -13958,6 +13958,19 @@ def _validate_gdp_options(gdp_method: str, gdp_options: object) -> dict[str, Any
     return dict(gdp_options)
 
 
+def _is_outermost_solve_model() -> bool:
+    """False inside the solves ``solve_model`` starts itself: the integer-bilinear
+    race arms and cheap-first probe on the same model, and sub-solves on another
+    model (RENS). A proof there would repeat, or speak about a restricted model."""
+    from discopt.modeling.core import _SOLVE_OWNED_MODELS
+
+    return (
+        _IPX_RACE_ARM.get() is None
+        and not _IPX_CHEAP_FIRST_IN_PROBE.get()
+        and len(_SOLVE_OWNED_MODELS.get()) <= 1
+    )
+
+
 @_solve_leaves_model_unchanged
 @_refusing_on_callback_failure
 @_scoped_fallback_warnings
@@ -15193,6 +15206,7 @@ def solve_model(
             and not kwargs
             and gdp_method == "big-m"
             and not _deadline_exhausted()
+            and _is_outermost_solve_model()
         ):
             from discopt._feature_markers import feature_marker
             from discopt._relax.integer_energy import find_infeasible_integer_energy_row
