@@ -75,6 +75,41 @@ def test_capacity_removal_and_change_are_recomputed_without_cache(monkeypatch):
     assert add_floor(m, s)["meta_onehot_floor"] == 4
 
 
+@pytest.mark.parametrize("slack, published", [(2**-20, False), (2**-6, True)])
+def test_capacity_count_inside_the_solver_tolerance_refuses(monkeypatch, slack, published):
+    # Capacity 1.5 - slack needs three labels for three items. On two labels one
+    # label carries 1.5, which misses the capacity by only the slack.
+    m = model()
+    s = spec(m, monkeypatch)
+    for r in m._constraints[3:]:
+        r.rhs = 0.5 - slack
+    out = add_floor(m, s)
+    if published:
+        assert out["meta_onehot_floor"] == 5
+    else:
+        assert out is s
+
+
+def test_marker_line_reports_each_attempt(monkeypatch, capfd):
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    m = model()
+    s = spec(m, monkeypatch)
+    add_floor(m, s)
+    m.continuous("uncovered", lb=0, ub=1)
+    add_floor(m, s)
+    lines = [ln for ln in capfd.readouterr().out.splitlines() if "onehot-transport-floor" in ln]
+    assert [ln.split(" seconds=")[0] for ln in lines] == [
+        "[feature] name=onehot-transport-floor applicable=1 acted=1",
+        "[feature] name=onehot-transport-floor applicable=0 acted=0",
+    ]
+
+
+def test_no_marker_line_with_the_switch_off(monkeypatch, capfd):
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    spec(model(), monkeypatch)
+    assert "onehot-transport-floor" not in capfd.readouterr().out
+
+
 @pytest.mark.parametrize(
     "mutation",
     ["constant", "unary", "coefficient", "continuous", "overlap", "unknown", "foreign", "builder"],

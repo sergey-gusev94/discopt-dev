@@ -3,6 +3,11 @@
 Only the native spatial producer calls this, behind its default-OFF switch.
 There is no model cache: each call authenticates the current model and the actual
 native objective. A refusal leaves the producer's spec unchanged.
+
+Capacity rows are read exactly from stored binary64 values, while the solver
+accepts points within a tolerance. A capacity count is used only if every point
+it removes misses a capacity row by more than a margin covering the solver's
+tolerances; otherwise the whole attempt refuses.
 """
 
 from __future__ import annotations
@@ -13,7 +18,18 @@ from fractions import Fraction as F
 
 import numpy as np
 
+from discopt._feature_markers import feature_marker
 from discopt.modeling import core as c
+
+#: The solver accepts a row violated by at most the larger of an absolute 1e-4
+#: (``_check_constraint_feasibility``) and 1e-6 of the row's scale at the snapped
+#: integer point (``verify_point``); the margin bounds it by their sum.
+_ABSOLUTE_TOLERANCE = F(1, 10_000)
+_RELATIVE_TOLERANCE = F(1, 1_000_000)
+#: Distance from an integer at which the solver counts a coordinate as integral.
+_INTEGRALITY_TOLERANCE = F(1, 100_000)
+#: Doubling covers floating-point rounding in the solver's own evaluation.
+_MARGIN_FACTOR = 2
 
 
 class _Refuse(Exception):
@@ -258,6 +274,14 @@ def _floor(obj, rows, groups, budget):
         # Even infeasible capacities cannot confer an infeasibility claim here.
         if occupied > nlabels:
             raise _Refuse("infeasible capacity family")
+        # A point on fewer labels loads one of them to at least total/(occupied-1).
+        # The solver must reject that, so it has to miss the capacity by more than
+        # the row's tolerance at a [0, 1] point plus its integrality movement.
+        if occupied > 1:
+            tolerance = _ABSOLUTE_TOLERANCE + _RELATIVE_TOLERANCE * (1 + cap + total)
+            margin = _MARGIN_FACTOR * (tolerance + _INTEGRALITY_TOLERANCE * total)
+            if budget.check(total / (occupied - 1) - cap) <= margin:
+                raise _Refuse("capacity inside the solver tolerance")
         span = max(span, occupied - 1)
     # Maximum-bottleneck spanning tree; validity needs only connectivity and
     # the minimum authenticated edge, not Kruskal's optimality.
@@ -322,7 +346,26 @@ def add_floor(model, spec, deadline=None):
 
     A fresh returned dict owns fresh fixed-row arrays; the original spec/model
     remain untouched. The native kernel consumes these fixed rows at every node.
+    Reports the feature's marker line: applicable means the one-of source was
+    captured, acted means the row is published.
     """
+    started = time.perf_counter()
+    admitted = []
+    result = spec
+    try:
+        result = _add_floor(model, spec, deadline, admitted)
+        return result
+    finally:
+        feature_marker(
+            "onehot-transport-floor",
+            applicable=admitted,
+            acted=result is not spec,
+            seconds=time.perf_counter() - started,
+        )
+
+
+def _add_floor(model, spec, deadline, admitted):
+    """The attempt itself. Appends to ``admitted`` once the source is captured."""
     budget = _Budget(deadline)
     try:
         # Bound extra copies of an already large ordinary relaxation before
@@ -334,6 +377,7 @@ def add_floor(model, spec, deadline=None):
         ):
             raise _Refuse("native publication allocation cap")
         obj, rows, groups = _source(model, budget)
+        admitted.append(True)
         base, floor = _floor(obj, rows, groups, budget)
         _native_objective(spec, obj, budget)
         value = float(floor)
