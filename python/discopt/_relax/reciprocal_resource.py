@@ -15,6 +15,7 @@ from functools import wraps
 
 import numpy as np
 
+from discopt._feature_markers import feature_marker
 from discopt.modeling.core import (
     BinaryOp,
     Constant,
@@ -275,26 +276,43 @@ def _source_state(model, columns, budget):
 
 
 def try_solve(model, *, started, deadline, gap_tolerance, abs_gap_tolerance):
-    """Return a complete checked result or None; refusal publishes nothing."""
+    """Return a complete checked result or None; refusal publishes nothing.
+
+    Reports the feature's marker line: applicable means the reciprocal one-hot
+    and resource structure was recognized, acted means a result is returned.
+    """
     from discopt import _timing
     from discopt.solver import _role1_deadline
 
+    attempt_started = time.perf_counter()
+    admitted = []
+    result = None
     inherited = _role1_deadline()
     budget = _Budget(min(deadline, inherited) if inherited is not None else deadline)
     before = _timing.snapshot()
     try:
-        result = _solve(model, budget, started, gap_tolerance, abs_gap_tolerance)
+        result = _solve(model, budget, started, gap_tolerance, abs_gap_tolerance, admitted)
         _stamp_timing(result, before, started)
         budget.charge()
         return result
     except _SourceChanged:
+        result = None
         model._last_solve_result = None
         raise
     except (_Refuse, ArithmeticError, ValueError, TypeError, RecursionError, ImportError):
+        result = None
         return None
+    finally:
+        feature_marker(
+            "reciprocal-resource-certificate",
+            applicable=admitted,
+            acted=result is not None,
+            seconds=time.perf_counter() - attempt_started,
+        )
 
 
-def _solve(model, budget, started, gap_tolerance, abs_gap_tolerance):
+def _solve(model, budget, started, gap_tolerance, abs_gap_tolerance, admitted):
+    """The attempt itself. Appends to ``admitted`` once the structure is recognized."""
     from discopt import debug
 
     budget.charge()
@@ -386,6 +404,7 @@ def _solve(model, budget, started, gap_tolerance, abs_gap_tolerance):
         owned.update(ds)
     if owned != selectors:
         raise _Refuse
+    admitted.append(True)
     bound = Fraction(0)
     point = [Fraction(0) for _ in range(n)]
     duals = []

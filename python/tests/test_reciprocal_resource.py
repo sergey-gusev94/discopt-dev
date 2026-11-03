@@ -69,6 +69,36 @@ def test_actual_loaded_source_ordinary_delivery():
     assert r.termination == "gap" and r.bound_source == "root_relaxation"
 
 
+def _marker_lines(capfd):
+    out = capfd.readouterr().out.splitlines()
+    return [ln.split(" seconds=")[0] for ln in out if "reciprocal-resource-certificate" in ln]
+
+
+def test_marker_line_reports_each_attempt(monkeypatch, capfd):
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    m = dm.from_nl(str(Path(__file__).parent / "fixtures/reciprocal_resource.nl"))
+    m.solve(time_limit=30, threads=1)
+    m, xs, zs = small(budget=1.0)
+    assert attempt(m) is None
+    m = dm.Model()
+    m.minimize(m.continuous("x", lb=1, ub=2))
+    assert attempt(m) is None
+    name = "[feature] name=reciprocal-resource-certificate"
+    assert _marker_lines(capfd) == [
+        f"{name} applicable=1 acted=1",
+        f"{name} applicable=1 acted=0",
+        f"{name} applicable=0 acted=0",
+    ]
+
+
+def test_no_marker_line_with_the_switch_off(monkeypatch, capfd):
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    monkeypatch.setenv("DISCOPT_RECIPROCAL_RESOURCE_CERTIFICATE", "0")
+    m, xs, zs = small()
+    m.solve(time_limit=30, threads=1)
+    assert _marker_lines(capfd) == []
+
+
 def test_renamed_permuted_and_changed_coefficients():
     m, xs, zs = small(costs=(6100.0, 12100.0))
     # Permute rows and expression order, with no fixture/name/position admission.
