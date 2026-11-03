@@ -20,6 +20,7 @@ from fractions import Fraction
 
 import numpy as np
 
+from discopt._feature_markers import feature_marker
 from discopt.constants import SENTINEL_THRESHOLD
 from discopt.modeling.core import (
     BinaryOp,
@@ -481,10 +482,11 @@ def try_solve_boolean(model: Model, *, deadline: float | None = None) -> SolveRe
         result = _try_solve_boolean(model, deadline, admitted)
         return result
     finally:
-        print(
-            f"[feature] name=boolean-exact applicable={int(bool(admitted))} "
-            f"acted={int(result is not None)} seconds={time.perf_counter() - started:.6f}",
-            flush=True,
+        feature_marker(
+            "boolean-exact",
+            applicable=admitted,
+            acted=result is not None,
+            seconds=time.perf_counter() - started,
         )
 
 

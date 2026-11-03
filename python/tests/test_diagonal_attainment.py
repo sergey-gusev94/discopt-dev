@@ -226,11 +226,14 @@ def test_new_tuning_switch_preserves_positional_constructor_contract():
 @pytest.mark.unit
 def test_marker_line_reports_the_gate_once_per_solve(monkeypatch, capfd):
     monkeypatch.setenv("DISCOPT_DIAGONAL_ATTAINMENT", "1")
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    # These hooks run first and would print their own refusal lines.
+    for other in ("GRID_COUNTS", "REFLECTION_RESCUE"):
+        monkeypatch.setenv(f"DISCOPT_{other}", "0")
     model, _ = _model()
     result = model.solve(time_limit=10)
     assert result.bound_source == "exact_search"
-    out = capfd.readouterr().out.splitlines()
-    lines = [ln for ln in out if ln.startswith("[feature] name=diagonal-attainment ")]
+    lines = [ln for ln in capfd.readouterr().out.splitlines() if ln.startswith("[feature]")]
     assert len(lines) == 1
     assert re.fullmatch(
         r"\[feature\] name=diagonal-attainment applicable=1 acted=1 seconds=\d+\.\d+", lines[0]
@@ -240,6 +243,7 @@ def test_marker_line_reports_the_gate_once_per_solve(monkeypatch, capfd):
 @pytest.mark.unit
 def test_marker_line_says_a_refused_model_is_not_applicable(monkeypatch, capfd):
     monkeypatch.setenv("DISCOPT_DIAGONAL_ATTAINMENT", "1")
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     model, variables = _model()
     model.subject_to(variables[0] + variables[1] <= 5)
     model.solve(time_limit=10, max_nodes=2)
@@ -251,4 +255,4 @@ def test_no_marker_line_with_the_switch_off(monkeypatch, capfd):
     monkeypatch.setenv("DISCOPT_DIAGONAL_ATTAINMENT", "0")
     model, _ = _model()
     model.solve(time_limit=10, max_nodes=2)
-    assert "[feature] name=diagonal-attainment " not in capfd.readouterr().out
+    assert "[feature]" not in capfd.readouterr().out

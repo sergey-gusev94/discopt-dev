@@ -314,17 +314,21 @@ def _marker_model():
 
 def test_marker_line_reports_the_gate_once_per_solve(monkeypatch, capfd):
     monkeypatch.delenv("DISCOPT_BOOLEAN_EXACT", raising=False)  # on by default
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    # These hooks run first and would print their own refusal lines.
+    for other in ("GRID_COUNTS", "REFLECTION_RESCUE", "DIAGONAL_ATTAINMENT"):
+        monkeypatch.setenv(f"DISCOPT_{other}", "0")
     result = _marker_model().solve(time_limit=10)
     assert result.bound_source == "exact_search"
-    out = capfd.readouterr().out.splitlines()
-    lines = [ln for ln in out if ln.startswith("[feature] name=boolean-exact ")]
+    lines = [ln for ln in capfd.readouterr().out.splitlines() if ln.startswith("[feature]")]
     assert len(lines) == 1
     assert re.fullmatch(
         r"\[feature\] name=boolean-exact applicable=1 acted=1 seconds=\d+\.\d+", lines[0]
     )
 
 
-def test_marker_line_says_a_refused_model_is_not_applicable(capfd):
+def test_marker_line_says_a_refused_model_is_not_applicable(monkeypatch, capfd):
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     m = dm.Model()
     x = m.continuous("x", lb=0, ub=1)
     y = m.continuous("y", lb=0, ub=1)
@@ -336,4 +340,4 @@ def test_marker_line_says_a_refused_model_is_not_applicable(capfd):
 def test_no_marker_line_with_the_switch_off(monkeypatch, capfd):
     monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT", "0")
     _marker_model().solve(time_limit=10)
-    assert "[feature] name=boolean-exact " not in capfd.readouterr().out
+    assert "[feature]" not in capfd.readouterr().out

@@ -15,6 +15,7 @@ from fractions import Fraction as Q
 
 import numpy as np
 
+from discopt._feature_markers import feature_marker
 from discopt.modeling.core import (
     BinaryOp,
     Constant,
@@ -510,10 +511,11 @@ def try_reflection_rescue(model, *, started, deadline):
         result = _try_reflection_rescue(model, started, deadline, captured)
         return result
     finally:
-        print(
-            f"[feature] name=reflection-rescue applicable={int(bool(captured))} "
-            f"acted={int(result is not None)} seconds={time.perf_counter() - gate_started:.6f}",
-            flush=True,
+        feature_marker(
+            "reflection-rescue",
+            applicable=captured,
+            acted=result is not None,
+            seconds=time.perf_counter() - gate_started,
         )
 
 

@@ -16,6 +16,7 @@ from itertools import combinations
 
 import numpy as np
 
+from discopt._feature_markers import feature_marker
 from discopt.modeling.core import (
     BinaryOp,
     Constant,
@@ -402,10 +403,11 @@ def solve_grid_counts(model: Model, *, started: float, deadline: float) -> Solve
         result = _solve_grid_counts(model, started, deadline, recognized)
         return result
     finally:
-        print(
-            f"[feature] name=grid-counts applicable={int(bool(recognized))} "
-            f"acted={int(result is not None)} seconds={time.perf_counter() - gate_started:.6f}",
-            flush=True,
+        feature_marker(
+            "grid-counts",
+            applicable=recognized,
+            acted=result is not None,
+            seconds=time.perf_counter() - gate_started,
         )
 
 
