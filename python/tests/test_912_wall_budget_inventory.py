@@ -794,6 +794,18 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "None if math.isinf(left) else time.perf_counter() + 0.5 * left",
         "residual",
     ),
+    # The onehot-transport-floor recognition clock: 0.5 s per producer call.
+    # On expiry it refuses and the producer's spec is unchanged.
+    (
+        "_relax/onehot_floor.py",
+        "min(time.perf_counter() + 0.5, deadline)",
+        "residual",
+    ),
+    (
+        "_relax/onehot_floor.py",
+        "else time.perf_counter() + 0.5",
+        "residual",
+    ),
 )
 
 _KNOWN_KEYS = {(p, s) for p, s, _ in KNOWN}
@@ -886,8 +898,9 @@ def test_residual_count_is_visible():
     # panel). A wall-clock observation by design -- it races two exact formulations
     # because no structural predictor survived -- and off under ``deterministic``;
     # see its KNOWN entry.
-    assert len(residual) == 23, (
-        f"the #912 residual inventory changed ({len(residual)} entries, expected 23). "
+    # 23 -> 25: the onehot-transport-floor recognition clock; see its KNOWN entries.
+    assert len(residual) == 25, (
+        f"the #912 residual inventory changed ({len(residual)} entries, expected 25). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "
         "backlog — see the module docstring for the evidence and the condition that "

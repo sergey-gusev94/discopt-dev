@@ -231,6 +231,12 @@ def test_off_and_enabled_nonmatch_preserve_actual_specs(monkeypatch):
     assert all(np.array_equal(off[k], on[k]) for k in off)
 
 
+def _is_unit_constant(node):
+    from discopt.modeling import core
+
+    return type(node) is core.Constant and float(node.value) == 1
+
+
 def test_extended_precision_stored_constants_are_refused(monkeypatch):
     if np.dtype(np.longdouble).itemsize <= 8:
         pytest.skip("platform longdouble has no wider precision")
@@ -238,18 +244,24 @@ def test_extended_precision_stored_constants_are_refused(monkeypatch):
 
     m = model(capacity=False)
     s = spec(m, monkeypatch)
+    # Scalar constants are interned and shared by every model, so give this one
+    # node its own Constant rather than editing the shared one.
+    wide = core.Constant(1.0)
+    wide.value = np.asarray(np.longdouble("0.9999999999999999999"))
     stack = [m._objective.expression]
     while stack:
         node = stack.pop()
-        if type(node) is core.Constant and float(node.value) == 1:
-            node.value = np.asarray(np.longdouble("0.9999999999999999999"))
-            break
         if type(node) is core.BinaryOp:
+            sides = [s for s in ("left", "right") if _is_unit_constant(getattr(node, s))]
+            if sides:
+                setattr(node, sides[0], wide)
+                break
             stack.extend((node.left, node.right))
         elif type(node) is core.SumOverExpression:
             stack.extend(node.terms)
     else:
         pytest.fail("fixture has no unit coefficient")
+    assert float(core._wrap(1.0).value) == 1.0 and core._wrap(1.0).value.dtype == np.float64
     assert add_floor(m, s) is s
     with pytest.raises(_Refuse):
         _Budget(None).scalar(np.longdouble("0.9999999999999999999"))
