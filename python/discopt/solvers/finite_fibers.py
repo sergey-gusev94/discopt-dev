@@ -33,6 +33,7 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 from itertools import product
 
+from discopt._feature_markers import feature_marker
 from discopt.modeling.core import (
     BinaryOp,
     Constant,
@@ -971,7 +972,7 @@ def _outward(value, upwards):
 def solve(model, *, solve_started, time_limit, gap_tolerance, abs_gap_tolerance):
     """Run the optional proof and verify its representable original point.
 
-    Prints the feature's marker line: applicable means the source was captured,
+    Reports the feature's marker line: applicable means the source was captured,
     acted means a result is returned.
     """
     started = time.perf_counter()
@@ -983,10 +984,11 @@ def solve(model, *, solve_started, time_limit, gap_tolerance, abs_gap_tolerance)
         )
         return result
     finally:
-        print(
-            f"[feature] name=finite-fibers applicable={int(bool(admitted))} "
-            f"acted={int(result is not None)} seconds={time.perf_counter() - started:.6f}",
-            flush=True,
+        feature_marker(
+            "finite-fibers",
+            applicable=admitted,
+            acted=result is not None,
+            seconds=time.perf_counter() - started,
         )
 
 
