@@ -248,6 +248,16 @@ def test_endpoint_row_inside_the_solver_tolerance_refuses():
     assert aliases.prepare(model) is not None
 
 
+def test_endpoint_margin_counts_terms_hidden_by_idempotence():
+    # 2**40*(x*x - x) vanishes on binary points but sets the solver's row scale,
+    # within which (1, 0) is accepted.
+    model = dm.Model()
+    x, y = model.binary("x"), model.binary("y")
+    model.subject_to(x - y + 2**40 * (x * x - x) == 0)
+    model.minimize(y - x)
+    assert aliases.prepare(model) is None
+
+
 @pytest.mark.parametrize("kind", ["endpoint", "refused", "unsupported"])
 def test_marker_line_reports_the_attempt_once(monkeypatch, capfd, kind):
     monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "1")

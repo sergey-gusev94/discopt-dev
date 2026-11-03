@@ -151,19 +151,27 @@ def _validate_sources(roots, owned: dict[int, int], budget: _Budget):
             stack.extend((child, False) for child in reversed(children))
 
 
-def _polynomial(root, owned: dict[int, int], budget: _Budget) -> Poly:
+def _polynomial(root, owned: dict[int, int], budget: _Budget, raw: list | None = None) -> Poly:
+    """Expand the source into an idempotent polynomial.
+
+    ``raw`` gets the source's scale before ``x*x == x`` and cancellation: the sum
+    over expanded products of ``|coefficient| * max(1, degree)``. At any point of
+    the [0, 1] cube it bounds the terms' total magnitude and ``|J x|``.
+    """
     # Distribute using an explicit work stack, rather than copying a growing
     # polynomial for every prefix of the long sums reconstructed from .nl.
     out: Poly = {}
-    pending = [(Fraction(1), (), (root,))]
+    scale = Fraction(0)
+    pending = [(Fraction(1), (), (root,), 0)]
     while pending:
-        coefficient, indices, factors = pending.pop()
+        coefficient, indices, factors, degree = pending.pop()
         while factors:
             budget.tick()
             node, factors = factors[-1], factors[:-1]
             if type(node) is Constant:
                 coefficient = budget.number(coefficient * _scalar(node.value))
             elif type(node) is Variable:
+                degree += 1
                 indices = tuple(sorted(set((*indices, owned[id(node)]))))
                 if len(indices) > 2:
                     raise _Refusal("nonquadratic source")
@@ -178,6 +186,7 @@ def _polynomial(root, owned: dict[int, int], budget: _Budget) -> Poly:
                         coefficient if node.op == "+" else -coefficient,
                         indices,
                         factors + (node.right,),
+                        degree,
                     )
                 )
                 factors += (node.left,)
@@ -189,6 +198,12 @@ def _polynomial(root, owned: dict[int, int], budget: _Budget) -> Poly:
             else:  # validated integer power, including the already-validated x**0
                 factors += (node.left,) * int(_scalar(node.right.value))
         _add(out, indices, coefficient, budget)
+        if raw is not None:
+            if degree > 64:
+                raise _Refusal("source degree")
+            scale = budget.number(scale + abs(coefficient) * max(1, degree))
+    if raw is not None:
+        raw.append(scale)
     return out
 
 
@@ -280,25 +295,22 @@ def _quotient(poly: Poly, aliases: _Aliases, budget: _Budget) -> Poly:
     return out
 
 
-def _row_margin(source: Poly, budget: _Budget) -> Fraction:
+def _row_margin(scale: Fraction, budget: _Budget) -> Fraction:
     """A violation above this at a binary point means the solver rejects it too.
 
-    For a linear row over [0, 1] coordinates, ``|J x|`` and the row's movement per
-    unit of integrality tolerance are both at most the sum of the coefficients.
+    ``scale`` is the source row's scale from :func:`_polynomial`, measured before
+    idempotence and cancellation, which can hide large terms the solver evaluates.
+    It bounds the row's terms and ``|J x|`` on the cube. A coordinate within the
+    integrality tolerance ``eps`` moves a product of degree ``d <= 64`` by at most
+    ``2*d*eps`` times its coefficient, so the movement is at most ``2*eps*scale``.
     """
-    total = Fraction(0)
-    for key, value in source.items():
-        budget.tick()
-        if key:
-            total = budget.number(total + abs(value))
-    scale = 1 + abs(source.get((), Fraction(0))) + total
-    tolerance = _ABSOLUTE_TOLERANCE + _RELATIVE_TOLERANCE * scale
-    return budget.number(_MARGIN_FACTOR * (tolerance + _INTEGRALITY_TOLERANCE * total))
+    tolerance = _ABSOLUTE_TOLERANCE + _RELATIVE_TOLERANCE * (1 + scale)
+    return budget.number(_MARGIN_FACTOR * (tolerance + 2 * _INTEGRALITY_TOLERANCE * scale))
 
 
-def _endpoint_relations(rows, fixed, budget) -> list[Relation]:
+def _endpoint_relations(rows, scales, fixed, budget) -> list[Relation]:
     relations: list[Relation] = []
-    for source, sense in rows:
+    for (source, sense), scale in zip(rows, scales, strict=True):
         if sense != "==" or any(len(key) > 1 for key in source):
             continue
         constant = source.get((), Fraction(0))
@@ -332,7 +344,7 @@ def _endpoint_relations(rows, fixed, budget) -> list[Relation]:
             # A binary point off these identities moves the other terms away from
             # their endpoint, so it misses the row by at least the smallest of them.
             smallest = min(abs(value) for i, value in coefficients.items() if i != selector)
-            if smallest <= _row_margin(source, budget):
+            if smallest <= _row_margin(scale, budget):
                 raise _Refusal("row inside the solver tolerance")
             # At xs=0, all other terms must attain the endpoint b. Their
             # signs then determine xi(0); at xs=1 every participating bit flips.
@@ -592,13 +604,14 @@ def _prepare(
     roots = [model._objective.expression] + [row.body for row in constraints]
     _validate_sources(roots, owned, budget)
     objective = _polynomial(roots[0], owned, budget)
-    rows = [(_polynomial(row.body, owned, budget), row.sense) for row in constraints]
+    scales: list[Fraction] = []
+    rows = [(_polynomial(row.body, owned, budget, scales), row.sense) for row in constraints]
     if admitted is not None:
         admitted.append(True)
     aliases = _Aliases(len(variables), fixed)
     if rows:
         kind = "endpoint"
-        proposed = _endpoint_relations(rows, fixed, budget)
+        proposed = _endpoint_relations(rows, scales, fixed, budget)
     else:
         kind = "strict"
         cube_objective = _quotient(objective, aliases, budget) if fixed else objective
