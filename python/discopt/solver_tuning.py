@@ -604,7 +604,7 @@ class SolverTuning:
     """Trilinear RLT rows (``DISCOPT_TRILINEAR_RLT``, default on)."""
 
     diagonal_attainment: bool = field(
-        default_factory=lambda: _env_flag("DISCOPT_DIAGONAL_ATTAINMENT", default=False),
+        default_factory=lambda: _env_flag("DISCOPT_DIAGONAL_ATTAINMENT", default=True),
         kw_only=True,
     )
     """Prove finite exchangeable integer objectives by diagonal attainment.
@@ -612,7 +612,7 @@ class SolverTuning:
     Requires an independent positive common integer box, identical univariate
     terms and concave full-product aggregate terms. Unsupported source semantics,
     unresolved interval comparisons and bounded-work exhaustion keep the usual
-    solver path (``DISCOPT_DIAGONAL_ATTAINMENT``, default off).
+    solver path (``DISCOPT_DIAGONAL_ATTAINMENT``, default on).
     """
 
     integer_multilinear_reform: bool = field(

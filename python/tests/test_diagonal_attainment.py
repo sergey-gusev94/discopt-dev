@@ -199,11 +199,11 @@ def test_solver_route_preserves_original_model_and_certifies_interval(monkeypatc
 
 
 @pytest.mark.unit
-def test_default_and_explicit_off_do_not_call_recognizer(monkeypatch):
+def test_default_on_and_explicit_off_does_not_call_recognizer(monkeypatch):
     monkeypatch.delenv("DISCOPT_DIAGONAL_ATTAINMENT", raising=False)
-    assert SolverTuning().diagonal_attainment is False
-    monkeypatch.setenv("DISCOPT_DIAGONAL_ATTAINMENT", "1")
     assert SolverTuning().diagonal_attainment is True
+    monkeypatch.setenv("DISCOPT_DIAGONAL_ATTAINMENT", "0")
+    assert SolverTuning().diagonal_attainment is False
 
     def forbidden(*args, **kwargs):
         raise AssertionError("off switch reached diagonal recognizer")
@@ -247,7 +247,7 @@ def test_marker_line_says_a_refused_model_is_not_applicable(monkeypatch, capfd):
 
 @pytest.mark.unit
 def test_no_marker_line_with_the_switch_off(monkeypatch, capfd):
-    monkeypatch.delenv("DISCOPT_DIAGONAL_ATTAINMENT", raising=False)
+    monkeypatch.setenv("DISCOPT_DIAGONAL_ATTAINMENT", "0")
     model, _ = _model()
     model.solve(time_limit=10, max_nodes=2)
     assert "[feature]" not in capfd.readouterr().out
