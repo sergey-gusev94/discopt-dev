@@ -203,13 +203,13 @@ def test_budget_refusal_keeps_no_partial_authority():
     # an exponential table; no incumbent or bound is returned.
 
 
-def test_default_off_does_not_import_optional_module(monkeypatch):
+def test_switch_off_does_not_import_optional_module(monkeypatch):
     import discopt.solver as solver
 
     m = dm.Model()
     x = m.binary("x")
     m.minimize(x)
-    monkeypatch.delenv("DISCOPT_BOOLEAN_EXACT", raising=False)
+    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT", "0")
     monkeypatch.setitem(sys.modules, "discopt.solvers.boolean_exact", None)
     result = solver.solve_model(m, time_limit=30, deterministic=True, max_nodes=10)
     assert result.status == "optimal" and result.objective == pytest.approx(0, abs=1e-12)
@@ -313,7 +313,7 @@ def _marker_model():
 
 
 def test_marker_line_reports_the_gate_once_per_solve(monkeypatch, capfd):
-    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT", "1")
+    monkeypatch.delenv("DISCOPT_BOOLEAN_EXACT", raising=False)  # on by default
     result = _marker_model().solve(time_limit=10)
     assert result.bound_source == "exact_search"
     lines = [ln for ln in capfd.readouterr().out.splitlines() if ln.startswith("[feature]")]
@@ -333,6 +333,6 @@ def test_marker_line_says_a_refused_model_is_not_applicable(capfd):
 
 
 def test_no_marker_line_with_the_switch_off(monkeypatch, capfd):
-    monkeypatch.delenv("DISCOPT_BOOLEAN_EXACT", raising=False)
+    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT", "0")
     _marker_model().solve(time_limit=10)
     assert "[feature]" not in capfd.readouterr().out

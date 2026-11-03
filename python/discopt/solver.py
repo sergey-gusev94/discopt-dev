@@ -16153,7 +16153,7 @@ def solve_model(
     )
     # Optional complete Boolean optimization. The disabled path reads only its
     # switch; source recognition and imports are charged to this solve's clock.
-    if os.environ.get("DISCOPT_BOOLEAN_EXACT", "0").strip().lower() in ("1", "true", "yes", "on"):
+    if os.environ.get("DISCOPT_BOOLEAN_EXACT", "1").strip().lower() in ("1", "true", "yes", "on"):
         if (
             _solver is None
             and milp_backend is None
