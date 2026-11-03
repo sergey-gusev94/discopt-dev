@@ -340,6 +340,7 @@ def test_a_large_exact_integer_bound_does_not_refuse():
 
 
 def test_marker_line_reports_the_gate_once_per_solve(monkeypatch, capfd):
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     monkeypatch.setenv("DISCOPT_INTEGER_QUADRATIC", "1")
     model = dm.Model()
     x = model.integer("x", lb=0, ub=5)
@@ -352,7 +353,8 @@ def test_marker_line_reports_the_gate_once_per_solve(monkeypatch, capfd):
     )
 
 
-def test_marker_line_says_a_refused_model_is_not_applicable(capfd):
+def test_marker_line_says_a_refused_model_is_not_applicable(monkeypatch, capfd):
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     model = dm.Model()
     x = model.continuous("x", lb=0, ub=1)
     model.minimize(x**2)
@@ -361,9 +363,10 @@ def test_marker_line_says_a_refused_model_is_not_applicable(capfd):
 
 
 def test_no_marker_line_with_the_switch_off(monkeypatch, capfd):
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     monkeypatch.delenv("DISCOPT_INTEGER_QUADRATIC", raising=False)
     model = dm.Model()
     x = model.integer("x", lb=0, ub=5)
     model.minimize((x - 2.625) ** 2)
     model.solve(time_limit=10)
-    assert "[feature]" not in capfd.readouterr().out
+    assert "name=integer-quadratic" not in capfd.readouterr().out

@@ -18,6 +18,8 @@ import time
 from fractions import Fraction
 from itertools import product
 
+from discopt._feature_markers import feature_marker
+
 #: Share of ``max(1, |rhs|, max|J x|)`` that ``_check_constraint_feasibility`` accepts.
 _POINT_TOLERANCE = Fraction(1, 10_000)
 #: Distance from an integer at which the solver counts a coordinate as integral.
@@ -431,7 +433,7 @@ def try_solve(model, *, time_limit, gap_tolerance, abs_gap_tolerance):
 
     The caller reads the default-off switch before importing this module.
     A refusal publishes no partial bound and charges its work to the caller's
-    existing whole-solve clock. Prints the feature's marker line: applicable means
+    existing whole-solve clock. Reports the feature's marker line: applicable means
     the source was captured, acted means a result is returned.
     """
     started = time.perf_counter()
@@ -441,10 +443,11 @@ def try_solve(model, *, time_limit, gap_tolerance, abs_gap_tolerance):
         result = _try_solve(model, time_limit, gap_tolerance, abs_gap_tolerance, admitted)
         return result
     finally:
-        print(
-            f"[feature] name=integer-quadratic applicable={int(bool(admitted))} "
-            f"acted={int(result is not None)} seconds={time.perf_counter() - started:.6f}",
-            flush=True,
+        feature_marker(
+            "integer-quadratic",
+            applicable=admitted,
+            acted=result is not None,
+            seconds=time.perf_counter() - started,
         )
 
 
