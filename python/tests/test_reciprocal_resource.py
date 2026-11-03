@@ -740,13 +740,21 @@ def test_expired_native_attempt_does_not_enter_fallback(monkeypatch):
 @pytest.mark.parametrize("refusal", ["native", "nonattainment"])
 def test_refused_attempt_cost_survives_fallback(monkeypatch, refusal):
     from discopt import _timing, solver
-    from discopt.modeling.core import BinaryOp, Constant
 
-    m, _, zs = small(budget=9.0 if refusal == "native" else 10.0)
+    m, _, _ = small(budget=9.0 if refusal == "native" else 10.0)
     if refusal == "native":
-        a = zs[0][0]
-        term = BinaryOp("*", Constant(float(2**53)), a)
-        m.subject_to(((term + a) - term) - a == 0)
+        # The native check runs for real, so its work is charged; its verdict
+        # then fails. A cancelling 2**53 row no longer makes it fail: on this
+        # base, Model.solve's validate() rewrites like terms exactly, to 0.
+        from discopt.validation import feasibility
+
+        real_verify = feasibility.verify_point
+
+        def reject(*args, **kwargs):
+            verdict = real_verify(*args, **kwargs)
+            return feasibility.VerifyResult(False, verdict.objective, "rejected by the test")
+
+        monkeypatch.setattr(feasibility, "verify_point", reject)
     attempted = []
     real = rc.try_solve
 
