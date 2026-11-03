@@ -316,7 +316,7 @@ def test_marker_line_reports_the_gate_once_per_solve(monkeypatch, capfd):
     monkeypatch.delenv("DISCOPT_BOOLEAN_EXACT", raising=False)  # on by default
     monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     # These hooks run first and would print their own refusal lines.
-    for other in ("GRID_COUNTS", "REFLECTION_RESCUE", "DIAGONAL_ATTAINMENT"):
+    for other in ("INTEGER_QUADRATIC", "GRID_COUNTS", "REFLECTION_RESCUE", "DIAGONAL_ATTAINMENT"):
         monkeypatch.setenv(f"DISCOPT_{other}", "0")
     result = _marker_model().solve(time_limit=10)
     assert result.bound_source == "exact_search"

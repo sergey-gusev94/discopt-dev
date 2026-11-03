@@ -24,6 +24,8 @@ NVS13_OPT = -585.2
 def _solve(monkeypatch, on: bool, reliability: int = 1):
     monkeypatch.setenv("DISCOPT_KERNEL_PSEUDOCOST", "1" if on else "0")
     monkeypatch.setenv("DISCOPT_KERNEL_PSEUDOCOST_RELIABILITY", str(reliability))
+    # integer-quadratic would solve this model before the route under test runs.
+    monkeypatch.setenv("DISCOPT_INTEGER_QUADRATIC", "0")
     r = dm.from_nl(str(NVS13)).solve(time_limit=60, gap_tolerance=1e-4)
     assert r.algorithm_route.startswith("native-spatial"), r.algorithm_route
     return r

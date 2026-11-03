@@ -36,6 +36,8 @@ def _solve_with_kernel_spy(monkeypatch, **solve_kwargs):
     out to keep the probe as hard as when these exits were measured; the gate
     under test is independent of how the kernel's node LP is strengthened."""
     monkeypatch.setenv("DISCOPT_KERNEL_CONVEX_CUTS", "0")
+    # integer-quadratic would solve this model before the route under test runs.
+    monkeypatch.setenv("DISCOPT_INTEGER_QUADRATIC", "0")
     outcomes: list[str] = []
     original = solver_mod._try_native_spatial_kernel
 

@@ -354,6 +354,12 @@ def _scan() -> dict[tuple[str, str], int]:
 #             real one.
 KNOWN: tuple[tuple[str, str, int, str], ...] = (
     (
+        "_relax/integer_quadratic.py",
+        "radius_squared = remaining / diagonal[i]",
+        1,
+        "derived",  # a squared radius in the ellipsoid search, not a time budget
+    ),
+    (
         "_relax/root_reduce.py",
         "obbt_budget = remaining * float(obbt_stage_frac)",
         1,
