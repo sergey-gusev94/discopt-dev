@@ -99,6 +99,15 @@ def test_no_marker_line_with_the_switch_off(monkeypatch, capfd):
     assert _marker_lines(capfd) == []
 
 
+@pytest.mark.parametrize("power", [60, 62])
+def test_native_objective_must_agree_with_the_certified_value(power):
+    # Exactly, ((6000/x + t) - t) is 6000/x. In floating point it is not.
+    m, xs, _ = small()
+    t = 2.0**power / xs[0]
+    m.minimize(((6000.0 / xs[0] + t) - t) + 12000.0 / xs[1])
+    assert attempt(m) is None
+
+
 def test_renamed_permuted_and_changed_coefficients():
     m, xs, zs = small(costs=(6100.0, 12100.0))
     # Permute rows and expression order, with no fixture/name/position admission.

@@ -557,6 +557,12 @@ def _solve(model, budget, started, gap_tolerance, abs_gap_tolerance, admitted):
         raise _Refuse
     if verdict.objective is None or abs(verdict.objective) >= 1e19:
         raise _Refuse
+    # The solver evaluates the objective in floating point. Its value at the point
+    # must meet the certified interval within the gap tolerance, or the solver's
+    # own evaluation could contradict the bound (for example after cancellation).
+    native = float(verdict.objective)
+    if not _gap_values_converged(max(upper, native), min(lower, native), gap_tolerance, atol):
+        raise _Refuse
     if debug.is_attached():
         raise _Refuse
     from discopt._evaluator_cache import solution_state_fingerprint
