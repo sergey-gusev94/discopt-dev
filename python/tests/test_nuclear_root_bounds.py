@@ -7,6 +7,7 @@ from fractions import Fraction
 import discopt.modeling as dm
 import pytest
 from discopt._relax.nuclear_root_bounds import BETA, eigenvalue_bound
+from discopt.modeling.core import Constant, SumOverExpression
 
 #: Two nodes, two burn times, one fresh type ``f`` and one reloaded type ``h``
 #: whose predecessor is ``f``.
@@ -15,13 +16,15 @@ V = (1.0, 1.0)
 G = ((1.1, 0.3), (0.2, 0.9))
 
 
-def _reload_model(change=None):
+def _reload_model(change=None, matrix=G, rates=(RATE, RATE)):
     """A complete reload model; ``change`` names one defect to build instead."""
     m = dm.Model()
     nodes, times = range(2), range(3)
     phi_lb = -1.0 if change == "free flux" else 0.0
     k = {(i, t): m.continuous(f"k{i}{t}", lb=0) for i in nodes for t in times}
     phi = {(i, t): m.continuous(f"phi{i}{t}", lb=phi_lb) for i in nodes for t in times}
+    if change == "shared flux":
+        phi[1, times[-1]] = phi[0, times[-1]]
     lam = {t: m.continuous(f"lam{t}", lb=0) for t in times}
     selector_ub = 2 if change == "wide selector" else 1
     y = {
@@ -32,10 +35,10 @@ def _reload_model(change=None):
     m.minimize(-lam[1] if change == "objective" else -lam[last])
     for i in nodes:
         for t in times[:-1]:
-            m.subject_to(k[i, t + 1] == k[i, t] - RATE * phi[i, t] * k[i, t])
+            m.subject_to(k[i, t + 1] == k[i, t] - rates[i] * phi[i, t] * k[i, t])
     for t in times:
         for i in nodes:
-            g = G[i] if change != "negative matrix" else (G[i][0], -G[i][1])
+            g = matrix[i] if change != "negative matrix" else (matrix[i][0], -matrix[i][1])
             m.subject_to(lam[t] * phi[i, t] == sum(g[j] * phi[j, t] * k[j, t] for j in nodes))
             m.subject_to(phi[i, t] * k[i, t] <= PEAK)
         m.subject_to(sum(V[i] * phi[i, t] * k[i, t] for i in nodes) == 1)
@@ -75,16 +78,31 @@ def test_the_bound_is_the_exact_knapsack_value_rounded_up():
 @pytest.mark.unit
 def test_rows_written_in_another_order_or_scale_are_recognized():
     model, _ = _reload_model()
+    reference = _bound(model)
     model._constraints.reverse()
-    for row in model._constraints[:5]:
-        row.body = -3 * row.body if row.sense == "==" else row.body
+    for row in model._constraints:
+        row.body = (-3 if row.sense == "==" else 2) * row.body
+    assert _bound(model) == reference
+
+
+@pytest.mark.unit
+def test_each_burn_row_may_have_its_own_rate():
+    model, _ = _reload_model(rates=(0.1, 0.3))
     assert _bound(model) is not None
 
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
     "change",
-    ["objective", "free flux", "wide selector", "negative matrix", "no node row", "cycle"],
+    [
+        "objective",
+        "free flux",
+        "wide selector",
+        "negative matrix",
+        "no node row",
+        "cycle",
+        "shared flux",
+    ],
 )
 def test_a_model_outside_the_proof_is_refused(change):
     model, _ = _reload_model(change)
@@ -96,6 +114,22 @@ def test_an_unsupported_row_is_refused():
     model, _ = _reload_model()
     x = model.continuous("x", lb=1, ub=2)
     model.subject_to(dm.exp(x) <= 5)
+    assert _bound(model) is None
+
+
+@pytest.mark.unit
+def test_a_bound_too_large_for_binary64_is_refused():
+    model, _ = _reload_model(matrix=((1e308, 1e308), (1e308, 1e308)))
+    assert _bound(model) is None
+
+
+@pytest.mark.unit
+def test_a_wide_sum_is_refused_within_the_budget():
+    model, _ = _reload_model()
+    zero = Constant(0.0)
+    # Once ``zero`` is cached, the wide sum's children cost nothing to expand.
+    model.subject_to(SumOverExpression([zero]) == 0)
+    model.subject_to(SumOverExpression([zero] * 100_000) == 0)
     assert _bound(model) is None
 
 

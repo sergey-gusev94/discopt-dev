@@ -45,8 +45,9 @@ _MAX_VARIABLES = 1024
 _MAX_ROWS = 1024
 #: Terms in any polynomial, including intermediate ones.
 _MAX_TERMS = 64
-#: Expression nodes read over the whole model.
+#: Expression nodes read over the whole model, and children of one sum.
 _MAX_VISITS = 20_000
+_MAX_CHILDREN = 1024
 #: Work units shared by every step: node visits, term operations and checks.
 _MAX_WORK = 2_000_000
 #: Numerator and denominator bit lengths of any exact value.
@@ -131,6 +132,7 @@ def _polynomial(expression, index: dict, cache: dict, work: _Work) -> dict:
     stack = [(expression, False)]
     while stack:
         node, ready = stack.pop()
+        work.charge()
         if id(node) in cache:
             continue
         kind = type(node)
@@ -145,6 +147,8 @@ def _polynomial(expression, index: dict, cache: dict, work: _Work) -> dict:
             elif kind is UnaryOp:
                 stack.append((node.operand, False))
             elif kind is SumOverExpression:
+                if len(node.terms) > _MAX_CHILDREN:
+                    raise _Refuse
                 stack.extend((term, False) for term in reversed(node.terms))
             elif kind not in (Variable, Constant):
                 raise _Refuse
@@ -162,6 +166,7 @@ def _polynomial(expression, index: dict, cache: dict, work: _Work) -> dict:
             result = {key: -value for key, value in cache[id(node.operand)].items()}
         elif kind is SumOverExpression:
             result = {}
+            work.charge(len(node.terms))
             for term in node.terms:
                 _add_into(result, cache[id(term)], Fraction(1), work)
         else:
@@ -560,9 +565,9 @@ def eigenvalue_bound(model, deadline: float):
     work = _Work(deadline)
     try:
         target, bound = _recognize(model, work)
-    except (_Refuse, ZeroDivisionError, OverflowError):
+    except (_Refuse, ZeroDivisionError):
         return None
-    upper = _round_up(bound)
-    if not math.isfinite(upper) or abs(upper) > _MAX_BOUND:
+    # The bound is at least beta > 0, so only its size can fail.
+    if bound > _MAX_BOUND:
         return None
-    return target, upper
+    return target, _round_up(bound)
