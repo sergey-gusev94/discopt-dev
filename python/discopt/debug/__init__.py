@@ -60,6 +60,7 @@ __all__ = [
     "rust_hook",
     "make_session",
     "outermost_solve",
+    "solve_depth",
 ]
 
 # Thread-local active session. ``None`` => detached => fire() is a no-op.
@@ -102,6 +103,11 @@ def outermost_solve(fn: Callable[_P, _R]) -> Callable[_P, _R]:
             _TLS.depth = depth
 
     return wrapper
+
+
+def solve_depth() -> int:
+    """How many :func:`outermost_solve`-wrapped solves run on this thread; 1 in the outermost."""
+    return getattr(_TLS, "depth", 0)
 
 
 def attach(session: Optional[DebugSession] = None, **kwargs: Any) -> "_AttachGuard":

@@ -10,13 +10,21 @@ Endpoint identities come from exact tests on stored binary64 values, while the
 solver accepts points within a tolerance. Every binary point an identity removes
 misses its row by at least the smallest other coefficient. If that is not more
 than a margin covering the solver's tolerances, the whole attempt refuses.
+
+The transformed model has the original's optimal value: the endpoint identities hold
+at every feasible point, strict reductions keep every optimum, and the quotient
+objective equals the original one wherever the relations hold. Its valid dual bound
+is therefore a bound for the original. A transformed result is judged like a row:
+an objective that equals the exact value is published, one off by more than the
+margin is rejected, and one in between refuses the attempt. A result that is not
+published still keeps what it proved: its bound and any incumbent feasible for the
+original, merged with an ordinary fallback solve when budget remains.
 """
 
 from __future__ import annotations
 
 import contextvars
 import heapq
-import inspect
 import math
 import time
 from dataclasses import dataclass
@@ -39,6 +47,9 @@ from discopt.modeling.core import (
     VarType,
 )
 
+#: Set during an attempt. ``solve_model`` tries aliases only in the outermost solve on
+#: a thread; this also covers a nested solve moved to a deep-recursion worker thread,
+#: which copies the context but starts its own solve depth.
 _ACTIVE = contextvars.ContextVar("discopt_binary_aliases_active", default=False)
 _PREFIX = "binary_aliases/"
 Poly = dict[tuple[int, ...], Fraction]
@@ -295,8 +306,11 @@ def _quotient(poly: Poly, aliases: _Aliases, budget: _Budget) -> Poly:
     return out
 
 
-def _row_margin(scale: Fraction, budget: _Budget) -> Fraction:
-    """A violation above this at a binary point means the solver rejects it too.
+def _margin(scale: Fraction, budget: _Budget) -> Fraction:
+    """A miss above this at a binary point cannot come from the solver's tolerances.
+
+    It bounds both a row violation the solver still accepts and the error in an
+    objective value the solver reports.
 
     ``scale`` is the source row's scale from :func:`_polynomial`, measured before
     idempotence and cancellation, which can hide large terms the solver evaluates.
@@ -306,6 +320,17 @@ def _row_margin(scale: Fraction, budget: _Budget) -> Fraction:
     """
     tolerance = _ABSOLUTE_TOLERANCE + _RELATIVE_TOLERANCE * (1 + scale)
     return budget.number(_MARGIN_FACTOR * (tolerance + 2 * _INTEGRALITY_TOLERANCE * scale))
+
+
+def _objective_margin(objective: Poly) -> Fraction:
+    """:func:`_margin` for the objective, with its scale summed in binary64.
+
+    The exact scale can need rationals past the coefficient budget. Its rounding
+    only moves a result between rejection and refusal, which keep the same results.
+    """
+    scale = math.fsum(abs(float(value)) * max(1, len(key)) for key, value in objective.items())
+    tolerance = float(_ABSOLUTE_TOLERANCE) + float(_RELATIVE_TOLERANCE) * (1 + scale)
+    return Fraction(_MARGIN_FACTOR * (tolerance + 2 * float(_INTEGRALITY_TOLERANCE) * scale))
 
 
 def _endpoint_relations(rows, scales, fixed, budget) -> list[Relation]:
@@ -344,7 +369,7 @@ def _endpoint_relations(rows, scales, fixed, budget) -> list[Relation]:
             # A binary point off these identities moves the other terms away from
             # their endpoint, so it misses the row by at least the smallest of them.
             smallest = min(abs(value) for i, value in coefficients.items() if i != selector)
-            if smallest <= _row_margin(scale, budget):
+            if smallest <= _margin(scale, budget):
                 raise _Refusal("row inside the solver tolerance")
             # At xs=0, all other terms must attain the endpoint b. Their
             # signs then determine xi(0); at xs=1 every participating bit flips.
@@ -519,6 +544,8 @@ class Plan:
     fixed: dict[int, int]
     #: Per row, the violation above which the solver rejects a binary point.
     margins: list[Fraction]
+    #: The objective's error above which a reported value is wrong.
+    objective_margin: Fraction
 
 
 def _exact_float(value: Fraction) -> float:
@@ -656,8 +683,19 @@ def _prepare(
         _PREFIX + "terms_before": len(objective),
         _PREFIX + "terms_after": len(quotient),
     }
-    margins = [_row_margin(scale, budget) for scale in scales]
-    return Plan(transformed, stats, kind, objective, quotient, relations, rows, fixed, margins)
+    margins = [_margin(scale, budget) for scale in scales]
+    return Plan(
+        transformed,
+        stats,
+        kind,
+        objective,
+        quotient,
+        relations,
+        rows,
+        fixed,
+        margins,
+        _objective_margin(objective),
+    )
 
 
 def prepare(model: Model, *, time_limit: float = 60.0, started: float | None = None) -> Plan | None:
@@ -684,27 +722,21 @@ def _evaluate(poly: Poly, bits: list[int]) -> Fraction:
     return total
 
 
-def _check_result(plan: Plan, original: Model, result: SolveResult) -> str | None:
-    if not isinstance(result, SolveResult):
-        return "non-result"
-    if "unbounded" in result.status or (plan.kind == "strict" and result.status == "infeasible"):
-        return "impossible cube status"
-    finite_objective = result.objective is not None and math.isfinite(float(result.objective))
-    if result.objective is not None and not finite_objective:
-        return "nonfinite objective"
-    if result.bound_valid and (result.bound is None or not math.isfinite(float(result.bound))):
-        return "nonfinite valid bound"
-    if result.status == "infeasible" and (finite_objective or result.x is not None):
-        return "infeasible incumbent"
-    needs_point = (
-        finite_objective
-        or result.x is not None
-        or result.status in ("optimal", "feasible", "local_optimal")
-    )
-    if not needs_point:
-        return None
-    if not finite_objective or not isinstance(result.x, dict):
-        return "missing incumbent"
+@dataclass
+class _Judgement:
+    """The verdict on a transformed result, and what it proved for the original model."""
+
+    #: "accept" publishes the result; "reject" and "refuse" keep only what it proved.
+    outcome: str
+    reason: str | None = None
+    #: The incumbent's point and its original objective, when the point is feasible
+    #: for the original model, whatever the outcome.
+    bits: list[int] | None = None
+    objective: float | None = None
+
+
+def _point(plan: Plan, original: Model, result: SolveResult) -> list[int] | str:
+    """The incumbent as a point feasible for the original model, or why it is not one."""
     bits = []
     for variable in original._variables:
         if variable.name not in result.x:
@@ -726,51 +758,139 @@ def _check_result(plan: Plan, original: Model, result: SolveResult) -> str | Non
         violation = abs(value) if sense == "==" else value if sense == "<=" else -value
         if violation > margin:
             return "original row"
-    for i, j, bit in plan.relations:
-        if bits[i] != (bit if j is None else bits[j] ^ bit):
-            return "certified relation"
-    value = _evaluate(plan.source_objective, bits)
-    if value != _evaluate(plan.quotient, bits):
-        return "exact quotient objective"
-    try:
-        objective = _exact_float(value)
-    except _Refusal:
-        return "unrepresentable incumbent objective"
-    if objective != float(result.objective):
-        return "reported objective"
-    # This is the actual evaluator that Model.solve uses later to reconcile its
-    # result, not an assumed source AST evaluation order or best-effort check.
+    return bits
+
+
+def _public_objective(original: Model, bits: list[int]) -> float | None:
+    """The original objective at ``bits`` from the evaluator ``Model.solve`` reconciles with."""
     try:
         from discopt._affine_evaluator import post_solve_evaluator
 
         evaluator = post_solve_evaluator(original)
-        public_value = float(evaluator.evaluate_objective(np.asarray(bits, dtype=float)))
+        value = float(evaluator.evaluate_objective(np.asarray(bits, dtype=float)))
         if getattr(evaluator, "_negate", False):
-            public_value = -public_value
+            value = -value
     except Exception:
-        return "original public evaluator failure"
-    if not math.isfinite(public_value) or public_value != objective:
-        return "original public objective"
-    if result.bound_valid and result.bound is not None and math.isfinite(float(result.bound)):
-        if original._objective.sense == ObjectiveSense.MAXIMIZE:
-            if float(result.bound) < objective:
-                return "bound below maximum incumbent"
-        elif float(result.bound) > objective:
-            return "bound above minimum incumbent"
-    return None
+        return None
+    return value if math.isfinite(value) else None
 
 
-def _validate_result(plan: Plan, original: Model, result: SolveResult) -> str | None:
+def _compare(value: Fraction, exact: Fraction, margin: Fraction) -> str:
+    """Equal: "accept". Apart by more than ``margin``: "reject". Otherwise "refuse"."""
+    if value == exact:
+        return "accept"
+    return "reject" if abs(value - exact) > margin else "refuse"
+
+
+def _judge(plan: Plan, original: Model, result: SolveResult) -> _Judgement:
+    if not isinstance(result, SolveResult):
+        return _Judgement("reject", "non-result")
     try:
-        return _check_result(plan, original, result)
+        point = _point(plan, original, result) if isinstance(result.x, dict) else None
+        bits = point if isinstance(point, list) else None
+        public = None if bits is None else _public_objective(original, bits)
+        kept = {"bits": bits, "objective": public} if public is not None else {}
+        outcome, reason = _verdict(plan, original, result, point, public)
     except _Refusal as exc:
-        return str(exc)
+        return _Judgement("refuse", str(exc))
+    return _Judgement(outcome, reason, **kept)
 
 
-def _compatible(bound, signature) -> bool:
-    values = bound.arguments
+def _verdict(plan, original, result, point, public) -> tuple[str, str | None]:
+    if "unbounded" in result.status or (plan.kind == "strict" and result.status == "infeasible"):
+        return "reject", "impossible cube status"
+    finite_objective = result.objective is not None and math.isfinite(float(result.objective))
+    if result.objective is not None and not finite_objective:
+        return "reject", "nonfinite objective"
+    if result.bound_valid and (result.bound is None or not math.isfinite(float(result.bound))):
+        return "reject", "nonfinite valid bound"
+    if result.status == "infeasible" and (finite_objective or result.x is not None):
+        return "reject", "infeasible incumbent"
+    needs_point = (
+        finite_objective
+        or result.x is not None
+        or result.status in ("optimal", "feasible", "local_optimal")
+    )
+    if not needs_point:
+        return "accept", None
+    if not finite_objective or point is None:
+        return "reject", "missing incumbent"
+    if isinstance(point, str):
+        return "reject", point
+    for i, j, bit in plan.relations:
+        if point[i] != (bit if j is None else point[j] ^ bit):
+            return "reject", "certified relation"
+    exact = _evaluate(plan.source_objective, point)
+    if exact != _evaluate(plan.quotient, point):
+        return "reject", "exact quotient objective"
+    # The solver sums the objective in binary64, and Model.solve later reads it
+    # from the public evaluator. Publish only when both equal the exact value.
+    outcome = _compare(Fraction(float(result.objective)), exact, plan.objective_margin)
+    if outcome != "accept":
+        return outcome, "reported objective"
+    if public is None:
+        return "refuse", "original public objective"
+    outcome = _compare(Fraction(public), exact, plan.objective_margin)
+    if outcome != "accept":
+        return outcome, "original public objective"
+    if result.bound_valid and result.bound is not None:
+        if original._objective.sense == ObjectiveSense.MAXIMIZE:
+            if float(result.bound) < public:
+                return "reject", "bound below maximum incumbent"
+        elif float(result.bound) > public:
+            return "reject", "bound above minimum incumbent"
+    return "accept", None
+
+
+def _is_maximize(model: Model) -> bool:
+    return model._objective.sense == ObjectiveSense.MAXIMIZE
+
+
+def _kept(original: Model, transformed, judgement: _Judgement, status: str) -> SolveResult:
+    """What a transformed solve that was not accepted still proved for the original.
+
+    The transformed model has the original's optimal value (module docstring), so its
+    valid dual bound holds for the original. A bound past the kept incumbent is
+    evidently wrong and is dropped, as in the route merge.
+    """
+    kept = SolveResult(status, gap_certified=False)
+    if judgement.objective is not None:
+        kept.status = "feasible"
+        kept.objective = judgement.objective
+        # The values were checked to be exactly 0 or 1; keep their shapes.
+        kept.x = {
+            variable.name: np.array(transformed.x[variable.name], dtype=float)
+            for variable in original._variables
+        }
+    bound = getattr(transformed, "bound", None)
+    if (
+        isinstance(transformed, SolveResult)
+        and transformed.bound_valid
+        and bound is not None
+        and math.isfinite(float(bound))
+    ):
+        from discopt.solver import _bound_crosses_objective
+        from discopt.solvers._gap import reported_gap
+
+        if not _bound_crosses_objective(float(bound), kept.objective, _is_maximize(original)):
+            kept._set_bound(float(bound), valid=True, source=transformed.bound_source)
+            kept.gap = reported_gap(kept.objective, kept.bound)
+    return kept
+
+
+def _merge(kept: SolveResult, fallback, original: Model):
+    """The fallback, improved by the kept incumbent and bound where they are better."""
+    if not isinstance(fallback, SolveResult) or (kept.objective is None and kept.bound is None):
+        return fallback
+    from discopt.solver import _merge_route_and_fallback
+
+    return _merge_route_and_fallback(kept, fallback, _is_maximize(original))
+
+
+def _compatible(values: dict) -> bool:
     # Invalid calls and explicit alternative algorithms retain their ordinary
-    # validation. Warm starts/streams/callbacks have contracts beyond this pass.
+    # validation. Warm starts/streams/callbacks have contracts beyond this pass,
+    # and HiGHS options would be scoped once more by each nested solve.
     excluded = (
         "solver",
         "decomposition",
@@ -784,13 +904,13 @@ def _compatible(bound, signature) -> bool:
         "initial_point",
         "pounce_scaling",
         "milp_backend",
+        "highs_options",
     )
     if any(values.get(name) is not None for name in excluded) or not values.get("presolve", True):
         return False
-    extras = values.get("kwargs", {})
-    # Model.solve always forwards its (normally None) tuning argument through
-    # **kwargs; it is not a hidden callback or an explicit alternate algorithm.
-    if any(key != "tuning" or value is not None for key, value in extras.items()):
+    # ``tuning`` never arrives here: ``solve_model``'s scope takes it, and the caller
+    # checks for an explicit one. Any other extra is an unknown option.
+    if values.get("kwargs"):
         return False
     if (
         values.get("subnlp_backend", "auto") != "auto"
@@ -812,7 +932,19 @@ def _compatible(bound, signature) -> bool:
     )
 
 
+def _call(solve, entry: dict, started: float, **changes):
+    """Re-enter the public solve with the caller's arguments and ``changes``."""
+    offset = time.perf_counter() - started
+    arguments = {name: value for name, value in entry.items() if name != "kwargs"}
+    result = solve(**{**arguments, **changes})
+    if isinstance(result, SolveResult) and result.root_time is not None:
+        result.root_time += offset
+    return result
+
+
 def _finish(result, started, phases, stats, original, *, changed_model=False):
+    # The layer buckets (rust, pounce, python, jax) are stamped afterwards by the
+    # enclosing solve's ``_stamp_layer_timing``, over the whole attempt.
     if not isinstance(result, SolveResult):
         return result
     result._model = original
@@ -820,12 +952,7 @@ def _finish(result, started, phases, stats, original, *, changed_model=False):
         from discopt._evaluator_cache import solution_state_fingerprint
 
         result._problem_fingerprint = solution_state_fingerprint(original)
-    wall = time.perf_counter() - started
-    result.wall_time = wall
-    result.rust_time = min(wall, sum(max(0.0, r.rust_time) for r in phases))
-    result.python_time = wall - result.rust_time
-    result.pounce_time = min(result.rust_time, sum(max(0.0, r.pounce_time) for r in phases))
-    result.jax_time = min(result.python_time, sum(max(0.0, r.jax_time) for r in phases))
+    result.wall_time = time.perf_counter() - started
     if all(type(r.node_count) is int and r.node_count >= 0 for r in phases):
         result.node_count = sum(r.node_count for r in phases)
     elif phases:
@@ -835,102 +962,48 @@ def _finish(result, started, phases, stats, original, *, changed_model=False):
     return result
 
 
-def solve_with_binary_aliases(fn, args: tuple, kwargs: dict, started: float):
-    """Own the complete ordinary call, including its final route-result merge."""
-    if _ACTIVE.get():
-        return fn(*args, **kwargs)
-    signature = inspect.signature(fn)
-    bound = signature.bind(*args, **kwargs)
-    bound.apply_defaults()
-    if not _compatible(bound, signature):
-        return fn(*args, **kwargs)
-    original = bound.arguments["model"]
-    original_limit = float(bound.arguments["time_limit"])
-    entry_arguments = dict(bound.arguments)
-    positions = {
-        name: index
-        for index, name in enumerate(
-            name
-            for name, parameter in signature.parameters.items()
-            if parameter.kind
-            in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-        )
-    }
+def solve_with_binary_aliases(entry: dict, solve) -> SolveResult | None:
+    """Solve ``entry["model"]`` through binary aliases, or leave the solve to the caller.
 
-    def ordinary_call():
-        offset = time.perf_counter() - started
-        # Inspection defaults are not call arguments. Ordinary scope decorators
-        # inspect keyword presence (notably deterministic/highs_options), so
-        # preserve exactly how the caller supplied every unchanged option.
-        call_args, call_kwargs = list(args), dict(kwargs)
-        for name in ("model", "time_limit", "max_nodes", "incumbent_time_extension"):
-            if name not in entry_arguments:
-                continue
-            value, previous = bound.arguments[name], entry_arguments[name]
-            changed = value is not previous if name == "model" else value != previous
-            if changed:
-                position = positions.get(name)
-                if position is not None and position < len(call_args):
-                    call_args[position] = value
-                else:
-                    call_kwargs[name] = value
-        result = fn(*call_args, **call_kwargs)
-        if isinstance(result, SolveResult) and result.root_time is not None:
-            result.root_time += offset
-        return result
-
-    token = _ACTIVE.set(True)
+    ``entry`` holds ``solve_model``'s arguments as it received them, and ``solve`` is
+    the public ``solve_model``. The transformed solve and any fallback re-enter it
+    with the caller's options, as the lift race does. ``None`` means that no
+    transformed solve ran: the caller continues its ordinary solve, and ``entry``
+    then holds the budgets left after the gate.
+    """
+    started = time.perf_counter()
+    if _ACTIVE.get() or not _compatible(entry):
+        return None
+    original = entry["model"]
+    limit = float(entry["time_limit"])
     admitted: list[bool] = []
-    transformed_solve = False
+    acted = False
     gate_seconds = 0.0
+    token = _ACTIVE.set(True)
     try:
-        stats = {_PREFIX + "activated": 0}
         try:
-            plan = _prepare(
-                original,
-                time_limit=float(bound.arguments["time_limit"]),
-                started=started,
-                admitted=admitted,
-            )
-        except _Refusal as exc:
+            plan = _prepare(original, time_limit=limit, started=started, admitted=admitted)
+        except _Refusal:
             plan = None
-            stats[_PREFIX + "refusal"] = str(exc)
         gate_seconds = time.perf_counter() - started
-        remaining = float(bound.arguments["time_limit"]) - (time.perf_counter() - started)
+        remaining = limit - gate_seconds
         if remaining <= 0:
-            # No transformed solve has started. Preserve the ordinary entry's
-            # early validation and its own zero-budget termination semantics,
-            # rather than masking invalid options behind a synthetic result.
-            bound.arguments["time_limit"] = 0.0
-            if "incumbent_time_extension" in bound.arguments:
-                bound.arguments["incumbent_time_extension"] = 0.0
-            result = ordinary_call()
-            return _finish(
-                result,
-                started,
-                [result] if isinstance(result, SolveResult) else [],
-                stats,
-                original,
-            )
-        bound.arguments["time_limit"] = remaining
+            # No transformed solve has started. The ordinary solve keeps its own
+            # early validation and zero-budget termination.
+            entry["time_limit"] = 0.0
+            entry["incumbent_time_extension"] = 0.0
+            return None
         if plan is None:
-            result = ordinary_call()
-            return _finish(
-                result,
-                started,
-                [result] if isinstance(result, SolveResult) else [],
-                stats,
-                original,
-            )
-        stats.update(plan.stats)
-        bound.arguments["model"] = plan.model
-        # The solve is changed from here on, even if its result is then rejected.
-        transformed_solve = True
-        transformed = ordinary_call()
-        validation_started = time.perf_counter()
-        reason = _validate_result(plan, original, transformed)
-        gate_seconds += time.perf_counter() - validation_started
-        if reason is None:
+            entry["time_limit"] = remaining
+            return None
+        stats = dict(plan.stats)
+        # The solve is changed from here on, even if its result is not accepted.
+        acted = True
+        transformed = _call(solve, entry, started, model=plan.model, time_limit=remaining)
+        judging = time.perf_counter()
+        judgement = _judge(plan, original, transformed)
+        gate_seconds += time.perf_counter() - judging
+        if judgement.outcome == "accept":
             # Quotient multipliers do not represent original objective/row KKT
             # multipliers, even though primal coordinates are unchanged.
             transformed.constraint_duals = None
@@ -940,32 +1013,26 @@ def solve_with_binary_aliases(fn, args: tuple, kwargs: dict, started: float):
             transformed.pounce_qp_iterate = None
             transformed.infeasibility_certificate = None
             return _finish(transformed, started, [transformed], stats, original, changed_model=True)
-        stats[_PREFIX + "rejected"] = reason
+        stats[_PREFIX + ("rejected" if judgement.outcome == "reject" else "refused")] = (
+            judgement.reason
+        )
         phases = [transformed] if isinstance(transformed, SolveResult) else []
-        remaining = original_limit - (time.perf_counter() - started)
+        remaining = limit - (time.perf_counter() - started)
+        kept = _kept(
+            original, transformed, judgement, "time_limit" if remaining <= 0 else "node_limit"
+        )
         nodes = getattr(transformed, "node_count", None)
-        if (
-            remaining <= 0
-            or type(nodes) is not int
-            or nodes < 0
-            or nodes >= bound.arguments["max_nodes"]
-        ):
-            result = SolveResult(
-                "time_limit" if remaining <= 0 else "node_limit", gap_certified=False
-            )
-        else:
-            bound.arguments["model"] = original
-            bound.arguments["time_limit"] = remaining
-            bound.arguments["max_nodes"] -= nodes
-            stats[_PREFIX + "fallback"] = 1
-            result = ordinary_call()
-            if isinstance(result, SolveResult):
-                phases.append(result)
-        return _finish(result, started, phases, stats, original)
+        if remaining <= 0 or type(nodes) is not int or nodes < 0 or nodes >= entry["max_nodes"]:
+            return _finish(kept, started, phases, stats, original)
+        stats[_PREFIX + "fallback"] = 1
+        fallback = _call(
+            solve, entry, started, time_limit=remaining, max_nodes=entry["max_nodes"] - nodes
+        )
+        if isinstance(fallback, SolveResult):
+            phases.append(fallback)
+        return _finish(_merge(kept, fallback, original), started, phases, stats, original)
     finally:
         _ACTIVE.reset(token)
         # Applicable: the source was captured. Acted: the transformed model was
-        # solved. Seconds: preparation and validation, not the solves.
-        feature_marker(
-            "binary-aliases", applicable=admitted, acted=transformed_solve, seconds=gate_seconds
-        )
+        # solved. Seconds: preparation and judging, not the solves.
+        feature_marker("binary-aliases", applicable=admitted, acted=acted, seconds=gate_seconds)
