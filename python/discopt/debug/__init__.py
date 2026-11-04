@@ -61,6 +61,7 @@ __all__ = [
     "make_session",
     "outermost_solve",
     "solve_depth",
+    "carry_solve_depth",
 ]
 
 # Thread-local active session. ``None`` => detached => fire() is a no-op.
@@ -108,6 +109,15 @@ def outermost_solve(fn: Callable[_P, _R]) -> Callable[_P, _R]:
 def solve_depth() -> int:
     """How many :func:`outermost_solve`-wrapped solves run on this thread; 1 in the outermost."""
     return getattr(_TLS, "depth", 0)
+
+
+def carry_solve_depth(depth: int) -> None:
+    """Start a fresh worker thread at ``depth``, the depth of the solve that moved there.
+
+    A solve moved to a worker thread (the deep-recursion runner) is still nested in
+    its caller's solves, and must not count as the outermost one.
+    """
+    _TLS.depth = depth
 
 
 def attach(session: Optional[DebugSession] = None, **kwargs: Any) -> "_AttachGuard":

@@ -3,6 +3,7 @@
 import builtins
 import collections
 import inspect
+import logging
 import sys
 import time
 from fractions import Fraction
@@ -15,7 +16,6 @@ import pytest
 from discopt.modeling.core import (
     BinaryOp,
     Constant,
-    ObjectiveSense,
     SolveResult,
     UnaryOp,
     Variable,
@@ -135,26 +135,13 @@ def _entry(model, **changes):
     return entry
 
 
+def _attempt(entry, solve):
+    """One alias attempt at the default absolute gap tolerance."""
+    return aliases.solve_with_binary_aliases(entry, solve, 1e-6)
+
+
 def _no_solve(**arguments):
     raise AssertionError("no solve was expected")
-
-
-@pytest.fixture
-def exact_public_evaluator(monkeypatch):
-    """Keep unit tests independent of a native NLP build, but use its public hook."""
-    from discopt import _affine_evaluator
-
-    def make(model):
-        names = [var.name for var in model._variables]
-        sign = -1 if model._objective.sense == ObjectiveSense.MAXIMIZE else 1
-        return SimpleNamespace(
-            _negate=sign < 0,
-            evaluate_objective=lambda point: (
-                sign * float(_value(model._objective.expression, dict(zip(names, point))))
-            ),
-        )
-
-    monkeypatch.setattr(_affine_evaluator, "post_solve_evaluator", make)
 
 
 @pytest.mark.parametrize("complement", [False, True])
@@ -284,7 +271,7 @@ def test_endpoint_margin_counts_terms_hidden_by_idempotence():
         aliases._prepare(model, time_limit=60, started=time.perf_counter())
 
 
-def test_a_decimal_side_row_within_tolerance_does_not_reject_the_point(exact_public_evaluator):
+def test_a_decimal_side_row_within_tolerance_does_not_reject_the_point():
     # Exactly, 0.1 + 0.2 > 0.3 in binary64; the solver accepts u = v = 1.
     model = dm.Model()
     z, u, v = [model.binary(name) for name in "zuv"]
@@ -497,7 +484,7 @@ def test_preparation_expiry_leaves_the_ordinary_solve_no_budget(monkeypatch):
 
     monkeypatch.setattr(aliases, "_prepare", preparation)
     entry = _entry(_endpoint_model(), time_limit=1, incumbent_time_extension=20)
-    assert aliases.solve_with_binary_aliases(entry, _no_solve) is None
+    assert _attempt(entry, _no_solve) is None
     # The ordinary solve continues with these, and keeps its zero-budget semantics.
     assert entry["time_limit"] == 0.0 and entry["incumbent_time_extension"] == 0.0
 
@@ -514,7 +501,7 @@ def test_preparation_expiry_leaves_the_ordinary_solve_no_budget(monkeypatch):
         "unknown",
     ],
 )
-def test_exact_original_incumbent_is_validated_for_every_status(status, exact_public_evaluator):
+def test_exact_original_incumbent_is_validated_for_every_status(status):
     original = _endpoint_model()
     plan = aliases.prepare(original)
     result = _result({"x": 1, "y": 1}, status=status)
@@ -531,9 +518,7 @@ def test_exact_original_incumbent_is_validated_for_every_status(status, exact_pu
         {"x": 0, "y": 1},
     ],
 )
-def test_scaled_alias_residual_or_incomplete_point_cannot_be_published(
-    values, exact_public_evaluator
-):
+def test_scaled_alias_residual_or_incomplete_point_cannot_be_published(values):
     original = _endpoint_model(scaled=True)
     plan = aliases.prepare(original)
     assert _verdict(plan, original, _result(values)) is not None
@@ -551,18 +536,35 @@ def test_scaled_alias_residual_or_incomplete_point_cannot_be_published(
         "unknown",
     ],
 )
-def test_finite_objective_without_a_point_is_an_incumbent_claim(status, exact_public_evaluator):
+def test_finite_objective_without_a_point_is_an_incumbent_claim(status):
     original = _endpoint_model()
     plan = aliases.prepare(original)
     assert _verdict(plan, original, _result(status=status)) is not None
 
 
-@pytest.mark.parametrize("status", ["time_limit", "node_limit", "iteration_limit", "unknown"])
-def test_bound_only_exit_does_not_require_an_incumbent(status):
+@pytest.mark.parametrize("status", ["time_limit", "node_limit"])
+def test_budget_exit_does_not_require_an_incumbent(status):
     original = _endpoint_model()
     plan = aliases.prepare(original)
     result = _result(status=status, objective=None, bound=-1)
     assert _verdict(plan, original, result) is None
+
+
+@pytest.mark.parametrize("status", ["iteration_limit", "unknown", "error", "no_feasible_point"])
+def test_other_exit_without_a_point_falls_back_and_keeps_its_bound(status):
+    original = _endpoint_model()
+    calls = []
+
+    def solve(model, **options):
+        calls.append(model)
+        if model is not original:
+            return _result(status=status, objective=None, bound=-1.0, nodes=1)
+        return _result({"x": 0, "y": 0}, status="feasible", objective=0.0, bound=-2.0)
+
+    result = _attempt(_entry(original), solve)
+    assert len(calls) == 2 and calls[1] is original
+    assert result.solver_stats["binary_aliases/refused"] == f"no incumbent at status {status}"
+    assert result.objective == 0 and result.bound == -1.0
 
 
 def test_original_public_evaluator_disagreement_rejects_exact_quotient_point(monkeypatch):
@@ -608,7 +610,7 @@ def test_original_public_evaluator_must_complete_finitely(monkeypatch, failure):
     assert _verdict(plan, original, _result({"x": 0, "y": 0})) is not None
 
 
-def test_maximization_bound_is_checked_in_original_sense(exact_public_evaluator):
+def test_maximization_bound_is_checked_in_original_sense():
     original = _endpoint_model()
     original.maximize(original._objective.expression + 5)
     plan = aliases.prepare(original)
@@ -620,7 +622,7 @@ def test_maximization_bound_is_checked_in_original_sense(exact_public_evaluator)
 
 @pytest.mark.parametrize("bound", [None, np.nan, np.inf, -np.inf])
 @pytest.mark.parametrize("incumbent", [False, True])
-def test_marked_valid_bound_must_exist_and_be_finite(bound, incumbent, exact_public_evaluator):
+def test_marked_valid_bound_must_exist_and_be_finite(bound, incumbent):
     original = _endpoint_model()
     plan = aliases.prepare(original)
     result = _result(
@@ -643,14 +645,14 @@ def test_marked_valid_bound_must_exist_and_be_finite(bound, incumbent, exact_pub
         ({"x": 0, "y": 0}, 0),
     ],
 )
-def test_infeasible_exit_cannot_also_claim_an_incumbent(point, objective, exact_public_evaluator):
+def test_infeasible_exit_cannot_also_claim_an_incumbent(point, objective):
     original = _endpoint_model()
     plan = aliases.prepare(original)
     result = _result(point, status="infeasible", objective=objective, bound=None)
     assert _verdict(plan, original, result) is not None
 
 
-def test_exact_binary_point_must_satisfy_original_side_rows(exact_public_evaluator):
+def test_exact_binary_point_must_satisfy_original_side_rows():
     original = _endpoint_model()
     original.subject_to(original._variables[0] <= 0)
     plan = aliases.prepare(original)
@@ -658,7 +660,7 @@ def test_exact_binary_point_must_satisfy_original_side_rows(exact_public_evaluat
     assert _verdict(plan, original, _result({"x": 1, "y": 1})) is not None
 
 
-def test_strict_point_must_satisfy_the_certified_relations(exact_public_evaluator):
+def test_strict_point_must_satisfy_the_certified_relations():
     original = _strict_model()
     plan = aliases.prepare(original)
     point = {"a": 0, "b": 1, "c": 1, "d": 0}
@@ -667,7 +669,7 @@ def test_strict_point_must_satisfy_the_certified_relations(exact_public_evaluato
     assert _verdict(plan, original, result) is not None
 
 
-def test_exact_binary_point_must_report_its_original_objective(exact_public_evaluator):
+def test_exact_binary_point_must_report_its_original_objective():
     original = _endpoint_model()
     original.minimize(original._variables[0] * original._variables[1] + 2)
     plan = aliases.prepare(original)
@@ -676,7 +678,7 @@ def test_exact_binary_point_must_report_its_original_objective(exact_public_eval
     assert _verdict(plan, original, result) is not None
 
 
-def test_exact_binary_point_must_respect_declared_fixed_domains(exact_public_evaluator):
+def test_exact_binary_point_must_respect_declared_fixed_domains():
     original = _endpoint_model()
     fixed = original.binary("fixed")
     fixed.lb = fixed.ub = 0
@@ -823,7 +825,7 @@ def test_explicit_route_or_callback_keeps_ordinary_solve_without_preparation(mon
     monkeypatch.setattr(aliases, "_prepare", preparation)
     entry = _entry(_endpoint_model(), **option)
     unchanged = dict(entry)
-    assert aliases.solve_with_binary_aliases(entry, _no_solve) is None
+    assert _attempt(entry, _no_solve) is None
     assert entry == unchanged
 
 
@@ -852,9 +854,7 @@ def test_only_the_outermost_untuned_solve_prepares(monkeypatch):
     assert prepared == [model]
 
 
-def test_transformed_and_fallback_solves_reenter_with_the_callers_options(
-    exact_public_evaluator,
-):
+def test_transformed_and_fallback_solves_reenter_with_the_callers_options():
     original = _endpoint_model()
     entry = _entry(original, deterministic=True, threads=1, gap_tolerance=1e-6)
     calls = []
@@ -865,7 +865,7 @@ def test_transformed_and_fallback_solves_reenter_with_the_callers_options(
             return _result({"x": 0, "y": 1}, nodes=3)
         return _result({"x": 0, "y": 0}, nodes=2)
 
-    result = aliases.solve_with_binary_aliases(entry, solve)
+    result = _attempt(entry, solve)
     assert result.objective == 0 and result.node_count == 5
     transformed, fallback = calls
     options = {name: value for name, value in entry.items() if name != "kwargs"}
@@ -880,9 +880,7 @@ def test_transformed_and_fallback_solves_reenter_with_the_callers_options(
     assert result.solver_stats["binary_aliases/fallback"] == 1
 
 
-def test_rejected_transformed_result_gets_one_original_fallback_with_remaining_budgets(
-    exact_public_evaluator,
-):
+def test_rejected_transformed_result_gets_one_original_fallback_with_remaining_budgets():
     original = _endpoint_model()
     calls = []
 
@@ -892,7 +890,7 @@ def test_rejected_transformed_result_gets_one_original_fallback_with_remaining_b
             return _result({"x": 0, "y": 1}, nodes=3)
         return _result({"x": 0, "y": 0}, nodes=2)
 
-    result = aliases.solve_with_binary_aliases(_entry(original), solve)
+    result = _attempt(_entry(original), solve)
     assert len(calls) == 2
     assert calls[0][0] is not original and calls[1][0] is original
     assert 0 < calls[1][1] <= calls[0][1] < 30
@@ -901,9 +899,7 @@ def test_rejected_transformed_result_gets_one_original_fallback_with_remaining_b
     assert _truth_table(original) == {(0, 0): 0, (1, 1): 0}
 
 
-def test_accepted_quotient_clears_auxiliary_state_with_changed_model_authority(
-    exact_public_evaluator,
-):
+def test_accepted_quotient_clears_auxiliary_state_with_changed_model_authority():
     original = _endpoint_model()
 
     def solve(model, **options):
@@ -917,7 +913,7 @@ def test_accepted_quotient_clears_auxiliary_state_with_changed_model_authority(
         result.kkt = object()
         return result
 
-    result = aliases.solve_with_binary_aliases(_entry(original), solve)
+    result = _attempt(_entry(original), solve)
     assert result.status == "optimal" and result.objective == 0
     assert result.pounce_qp_iterate is None
     assert result.infeasibility_certificate is None
@@ -928,31 +924,54 @@ def test_accepted_quotient_clears_auxiliary_state_with_changed_model_authority(
 
 
 @pytest.mark.parametrize("nodes", [None, -1, 10])
-def test_unknown_or_exhausted_node_accounting_cannot_buy_a_fresh_fallback(
-    nodes, exact_public_evaluator
-):
+def test_a_callers_node_cap_is_one_budget(nodes):
     original = _endpoint_model()
     calls = []
 
-    def solve(model, **options):
-        calls.append(model)
-        result = _result({"x": 0, "y": 1}, bound=-1.0)
-        result.node_count = nodes
-        return result
+    def solve(model, max_nodes, **options):
+        calls.append((model, max_nodes))
+        if model is not original:
+            result = _result({"x": 0, "y": 1}, bound=-1.0)
+            result.node_count = nodes
+            return result
+        return _result({"x": 0, "y": 0}, nodes=2)
 
-    result = aliases.solve_with_binary_aliases(_entry(original), solve)
-    assert len(calls) == 1
-    assert result.status == "node_limit"
-    # The point misses the original row, but the transformed bound still holds.
-    assert result.objective is None and result.x is None
-    assert result.bound == -1.0 and result.bound_valid and not result.gap_certified
-    if nodes is None or nodes < 0:
-        assert result.node_count is None
+    result = _attempt(_entry(original, max_nodes=10), solve)
+    if nodes == 10:
+        # The cap is spent: no fallback, and the point misses the original row.
+        assert len(calls) == 1
+        assert result.status == "node_limit" and result.node_count == 10
+        assert result.objective is None and result.x is None
+        # A rejected solve misbehaved, so its bound is not kept.
+        assert result.bound is None and not result.bound_valid and not result.gap_certified
     else:
-        assert result.node_count == nodes
+        # An unknown count cannot spend the cap, so the fallback gets all of it.
+        assert calls[1] == (original, 10)
+        assert result.objective == 0
 
 
-def test_two_phase_accounting_covers_both_solves(monkeypatch, exact_public_evaluator):
+@pytest.mark.parametrize("nodes", [7, 100_000, None])
+def test_the_default_node_limit_is_passed_on_unchanged(nodes):
+    import discopt.solver as solver
+
+    original = _endpoint_model()
+    calls = []
+
+    def solve(model, max_nodes, **options):
+        calls.append((model, max_nodes))
+        if model is not original:
+            result = _result(status="iteration_limit", objective=None, bound=None)
+            result.node_count = nodes
+            return result
+        return _result({"x": 0, "y": 0}, nodes=2)
+
+    result = _attempt(_entry(original, max_nodes=solver._DEFAULT_MAX_NODES), solve)
+    assert calls[0][1] == calls[1][1] == solver._DEFAULT_MAX_NODES
+    assert calls[1][0] is original
+    assert result.status == "optimal" and result.objective == 0
+
+
+def test_two_phase_accounting_covers_both_solves(monkeypatch):
     original = _endpoint_model()
     clock = [0.0]
     monkeypatch.setattr(aliases.time, "perf_counter", lambda: clock[0])
@@ -964,13 +983,13 @@ def test_two_phase_accounting_covers_both_solves(monkeypatch, exact_public_evalu
         result.mip_count = 2 if transformed else 3
         return result
 
-    result = aliases.solve_with_binary_aliases(_entry(original), solve)
+    result = _attempt(_entry(original), solve)
     assert result.wall_time == pytest.approx(0.5)
     assert result.node_count == 2
     assert result.mip_count == 5
 
 
-def test_root_time_includes_preparation_and_rejected_attempt(monkeypatch, exact_public_evaluator):
+def test_root_time_includes_preparation_and_rejected_attempt(monkeypatch):
     original = _endpoint_model()
     clock, phases = [0.0], []
     monkeypatch.setattr(aliases.time, "perf_counter", lambda: clock[0])
@@ -990,7 +1009,7 @@ def test_root_time_includes_preparation_and_rejected_attempt(monkeypatch, exact_
         clock[0] += 0.5
         return result
 
-    result = aliases.solve_with_binary_aliases(_entry(original), solve)
+    result = _attempt(_entry(original), solve)
     assert len(phases) == 2
     assert phases[0].root_time == pytest.approx(0.45)
     assert result.root_time == pytest.approx(0.95)
@@ -998,9 +1017,7 @@ def test_root_time_includes_preparation_and_rejected_attempt(monkeypatch, exact_
 
 
 @pytest.mark.parametrize("route", ["fallback", "admitted"])
-def test_original_fingerprint_is_recomputed_only_for_an_accepted_private_result(
-    monkeypatch, route, exact_public_evaluator
-):
+def test_original_fingerprint_is_recomputed_only_for_an_accepted_private_result(monkeypatch, route):
     from discopt import _evaluator_cache
 
     original = _endpoint_model()
@@ -1030,7 +1047,7 @@ def test_original_fingerprint_is_recomputed_only_for_an_accepted_private_result(
             private_fingerprints.append(result._problem_fingerprint)
         return result
 
-    result = aliases.solve_with_binary_aliases(_entry(original), solve)
+    result = _attempt(_entry(original), solve)
     assert result._problem_fingerprint is original_fingerprint
     assert result._model is original
     if route == "admitted":
@@ -1042,7 +1059,7 @@ def test_original_fingerprint_is_recomputed_only_for_an_accepted_private_result(
         assert fingerprint_calls == []
 
 
-def test_expired_wall_budget_cannot_start_an_original_fallback(monkeypatch, exact_public_evaluator):
+def test_expired_wall_budget_cannot_start_an_original_fallback(monkeypatch):
     original = _endpoint_model()
     clock, calls = [0.0], []
     monkeypatch.setattr(aliases.time, "perf_counter", lambda: clock[0])
@@ -1052,7 +1069,7 @@ def test_expired_wall_budget_cannot_start_an_original_fallback(monkeypatch, exac
         clock[0] = 2.0
         return _result({"x": 0, "y": 1}, nodes=1, bound=None)
 
-    result = aliases.solve_with_binary_aliases(_entry(original, time_limit=1), solve)
+    result = _attempt(_entry(original, time_limit=1), solve)
     assert len(calls) == 1
     assert result.status == "time_limit"
     assert result.objective is None and result.x is None and result.bound is None
@@ -1076,25 +1093,24 @@ def _decimal_model():
 _DECIMAL_OPTIMUM = {"x": 1, "y": 1, "z": 1, "w": 1}
 
 
-def test_objective_within_the_margin_refuses_and_beyond_it_rejects(exact_public_evaluator):
+def test_objective_within_rounding_refuses_and_beyond_it_rejects():
     original = _decimal_model()
     plan = aliases.prepare(original)
     exact = -(Fraction(0.1) + Fraction(0.2))
     assert float(exact) == -0.1 - 0.2 and Fraction(-0.1 - 0.2) != exact
+    assert 0 < plan.objective_margin < Fraction(1, 10**14)
     rounded = _result(_DECIMAL_OPTIMUM, objective=-0.1 - 0.2, bound=-0.5)
     judgement = aliases._judge(plan, original, rounded)
-    assert (judgement.outcome, judgement.reason) == ("refuse", "reported objective")
-    assert judgement.bits == [1, 1, 1, 1] and judgement.objective == float(exact)
-    wrong = _result(_DECIMAL_OPTIMUM, objective=-0.31, bound=-0.5)
+    assert (judgement.outcome, judgement.reason) == ("refuse", "objective rounding")
+    assert judgement.objective == pytest.approx(-0.3, abs=1e-15)
+    wrong = _result(_DECIMAL_OPTIMUM, objective=-0.30001, bound=-0.5)
     judgement = aliases._judge(plan, original, wrong)
     assert (judgement.outcome, judgement.reason) == ("reject", "reported objective")
     # The point is still feasible for the original, with its original objective.
-    assert judgement.objective == float(exact)
+    assert judgement.objective == pytest.approx(-0.3, abs=1e-15)
 
 
-def test_refused_result_without_time_left_keeps_its_incumbent_and_bound(
-    monkeypatch, exact_public_evaluator
-):
+def test_refused_result_without_time_left_keeps_its_incumbent_and_bound(monkeypatch):
     # The sonet22v5 defect: a refusal with no time left returned an empty result.
     original = _decimal_model()
     clock, calls = [0.0], []
@@ -1105,18 +1121,34 @@ def test_refused_result_without_time_left_keeps_its_incumbent_and_bound(
         clock[0] = 2.0
         return _result(_DECIMAL_OPTIMUM, status="feasible", objective=-0.1 - 0.2, bound=-0.5)
 
-    result = aliases.solve_with_binary_aliases(_entry(original, time_limit=1), solve)
+    result = _attempt(_entry(original, time_limit=1), solve)
     assert len(calls) == 1
-    assert result.solver_stats["binary_aliases/refused"] == "reported objective"
+    assert result.solver_stats["binary_aliases/refused"] == "objective rounding"
     assert result.status == "feasible"
-    assert result.objective == float(-(Fraction(0.1) + Fraction(0.2)))
+    assert result.objective == pytest.approx(-0.3, abs=1e-15)
     assert {name: float(value) for name, value in result.x.items()} == _DECIMAL_OPTIMUM
     assert result.bound == -0.5 and result.bound_valid and not result.gap_certified
     assert result.gap == pytest.approx((0.5 - 0.3) / 0.5)
     assert result._model is original
 
 
-def test_refused_result_with_time_left_is_merged_with_the_fallback(exact_public_evaluator):
+def test_refused_result_that_certifies_is_published_without_a_fallback():
+    original = _decimal_model()
+    calls = []
+
+    def solve(model, **options):
+        calls.append(model)
+        return _result(_DECIMAL_OPTIMUM, objective=-0.1 - 0.2, bound=-0.1 - 0.2)
+
+    result = _attempt(_entry(original), solve)
+    assert len(calls) == 1
+    assert result.solver_stats["binary_aliases/refused"] == "objective rounding"
+    assert "binary_aliases/fallback" not in result.solver_stats
+    assert result.status == "optimal" and result.gap_certified
+    assert result.objective == pytest.approx(-0.3, abs=1e-15)
+
+
+def test_refused_result_with_time_left_is_merged_with_the_fallback():
     original = _decimal_model()
     calls = []
 
@@ -1129,7 +1161,7 @@ def test_refused_result_with_time_left_is_merged_with_the_fallback(exact_public_
             {"x": 0, "y": 0, "z": 0, "w": 1}, status="feasible", objective=-0.2, bound=-1.0
         )
 
-    result = aliases.solve_with_binary_aliases(_entry(original), solve)
+    result = _attempt(_entry(original), solve)
     assert len(calls) == 2 and calls[1] is original
     assert result.solver_stats["binary_aliases/fallback"] == 1
     assert result.objective == float(-(Fraction(0.1) + Fraction(0.2)))
@@ -1147,38 +1179,99 @@ def test_a_point_infeasible_for_the_original_is_never_kept(monkeypatch, point):
         clock[0] = 2.0
         return _result(values, status="feasible", objective=-0.3, bound=-0.5)
 
-    result = aliases.solve_with_binary_aliases(_entry(original, time_limit=1), solve)
+    result = _attempt(_entry(original, time_limit=1), solve)
     assert result.objective is None and result.x is None
-    assert result.bound == -0.5 and result.bound_valid
+    if point == "off the row":
+        # Missing x == y by 1 is the transformed solve's error: its bound goes too.
+        assert result.solver_stats["binary_aliases/rejected"] == "original row"
+        assert result.bound is None and not result.bound_valid
+    else:
+        assert result.solver_stats["binary_aliases/refused"] == "nonbinary point"
+        assert result.bound == -0.5 and result.bound_valid
 
 
-def test_bound_past_the_kept_incumbent_is_dropped(monkeypatch, exact_public_evaluator):
+def test_a_row_missed_inside_the_margin_is_judged_by_the_original_verifier(monkeypatch):
+    # The review's reproducer: z <= 0.99985 at z = 1 misses by 1.5e-4, inside the
+    # exclusion margin but beyond what the verifier accepts. The original optimum
+    # is then -0.2, not the -0.3 the transformed point claims.
+    original = _decimal_model()
+    original.subject_to(original._variables[2] <= 0.99985)
+    plan = aliases.prepare(original)
+    assert plan is not None
+    clock = [0.0]
+    monkeypatch.setattr(aliases.time, "perf_counter", lambda: clock[0])
+
+    def solve(model, **options):
+        clock[0] += 2.0
+        return _result(_DECIMAL_OPTIMUM, status="feasible", objective=-0.1 - 0.2, bound=-0.5)
+
+    judgement = aliases._judge(plan, original, solve(plan.model))
+    assert (judgement.outcome, judgement.reason) == ("refuse", "original feasibility")
+    result = _attempt(_entry(original, time_limit=1), solve)
+    assert result.objective is None and result.x is None
+    assert result.status == "time_limit" and result.bound == -0.5
+
+
+@pytest.mark.parametrize("past", [0.2, 1e-15])
+def test_bound_past_the_kept_incumbent_is_dropped(monkeypatch, past):
     original = _decimal_model()
     clock = [0.0]
     monkeypatch.setattr(aliases.time, "perf_counter", lambda: clock[0])
 
     def solve(model, **options):
         clock[0] = 2.0
-        return _result(_DECIMAL_OPTIMUM, status="feasible", objective=-0.1 - 0.2, bound=-0.1)
+        return _result(_DECIMAL_OPTIMUM, status="feasible", objective=-0.1 - 0.2, bound=-0.3 + past)
 
-    result = aliases.solve_with_binary_aliases(_entry(original, time_limit=1), solve)
-    assert result.objective == float(-(Fraction(0.1) + Fraction(0.2)))
+    result = _attempt(_entry(original, time_limit=1), solve)
+    assert result.objective == pytest.approx(-0.3, abs=1e-15)
     assert result.bound is None and not result.bound_valid
 
 
-def test_rounded_objective_falls_back_to_the_original_solve(monkeypatch):
+def test_rounded_objective_is_published_with_the_original_objective(monkeypatch):
     import discopt.solver as solver
 
     monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "1")
     monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS", "0")
     model = _decimal_model()
     result = solver.solve_model(model, time_limit=30, threads=1, max_nodes=100)
-    assert result.solver_stats["binary_aliases/refused"] == "reported objective"
-    assert result.solver_stats["binary_aliases/fallback"] == 1
+    assert result.solver_stats["binary_aliases/refused"] == "objective rounding"
+    assert "binary_aliases/fallback" not in result.solver_stats
     assert result.status == "optimal" and result.gap_certified
     assert result.objective == pytest.approx(-0.3, abs=1e-12)
     point = {name: float(np.asarray(value)) for name, value in result.x.items()}
     assert point["z"] == point["w"] == 1 and point["x"] == point["y"]
+
+
+def _straddling_model():
+    model = dm.Model()
+    x, y, z, w = [model.binary(name) for name in "xyzw"]
+    model.subject_to(x == y)
+    model.subject_to(z + w >= 1)
+    model.minimize(-((x - y) ** 2) + 1.4 * z + 101.7 * w)
+    return model
+
+
+def test_merged_result_passes_the_published_certificate_check(monkeypatch):
+    # The review's reproducer: the fallback certifies 101.7 against a bound of -1 at
+    # a relative gap of 1.1; the kept 1.4 is better, but its gap is 2.4 / 1.4.
+    import discopt.solver as solver
+
+    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "1")
+    rounded = float(np.nextafter(1.4, 2.0))
+
+    def call(solve, entry, started, **changes):
+        if "model" in changes:
+            point = {"x": 0, "y": 0, "z": 1, "w": 0}
+            return _result(point, status="feasible", objective=rounded, bound=-1.0)
+        return _result({"x": 0, "y": 0, "z": 0, "w": 1}, objective=101.7, bound=-1.0)
+
+    monkeypatch.setattr(aliases, "_call", call)
+    result = solver.solve_model(
+        _straddling_model(), time_limit=30, max_nodes=100, gap_tolerance=1.1, abs_gap_tolerance=0
+    )
+    assert result.solver_stats["binary_aliases/fallback"] == 1
+    assert result.objective == pytest.approx(1.4) and result.bound == -1.0
+    assert result.status == "feasible" and not result.gap_certified
 
 
 @pytest.mark.parametrize("entry", ["direct", "public"])
@@ -1219,3 +1312,52 @@ def test_environment_switch_uses_native_consumer_and_original_public_objective(
     assert all(actual is expected_row for actual, expected_row in zip(model._constraints, rows))
     if getattr(result, "_problem_fingerprint", None) is not None:
         assert result._problem_fingerprint == solution_state_fingerprint(model)
+
+
+def test_unexpected_preparation_error_leaves_the_ordinary_solve(monkeypatch, caplog):
+    import discopt.solver as solver
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("unexpected")
+
+    monkeypatch.setattr(aliases, "_prepare", broken)
+    entry = _entry(_endpoint_model())
+    with caplog.at_level(logging.DEBUG, logger=aliases.__name__):
+        assert _attempt(entry, _no_solve) is None
+    assert "preparation failed" in caplog.text
+    assert 0 < entry["time_limit"] <= 30
+    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "1")
+    monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS", "0")
+    result = solver.solve_model(_endpoint_model(), time_limit=30, threads=1, max_nodes=100)
+    assert result.status == "optimal" and result.objective == 0
+
+
+def test_a_nested_solve_moved_to_the_deep_recursion_worker_stays_nested(monkeypatch):
+    import threading
+
+    import discopt.solver as solver
+    from discopt import debug
+
+    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "1")
+    monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS", "0")
+    # Every model counts as deep, so each outer solve moves to the worker thread.
+    monkeypatch.setattr(solver, "_DEEP_SOLVE_DEPTH_GATE", -1)
+    assert sys.getrecursionlimit() < 4000
+    requested, seen = solver._binary_aliases_requested, []
+
+    def spy():
+        answer = requested()
+        seen.append((threading.current_thread().name, answer))
+        return answer
+
+    monkeypatch.setattr(solver, "_binary_aliases_requested", spy)
+    options = {"time_limit": 30, "threads": 1, "max_nodes": 100}
+    nested = debug.outermost_solve(lambda: solver.solve_model(_endpoint_model(), **options))
+    assert nested().objective == 0
+    assert seen == [("convexity-classify", False)]
+    seen.clear()
+    # The outermost solve still tries on the worker; its transformed solve is nested.
+    result = solver.solve_model(_endpoint_model(), **options)
+    assert result.objective == 0 and result.solver_stats["binary_aliases/activated"] == 1
+    assert seen[0] == ("convexity-classify", True)
+    assert seen[1:] and not any(answer for _, answer in seen[1:])

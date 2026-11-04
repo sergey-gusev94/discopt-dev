@@ -61,6 +61,7 @@ from discopt.constants import DEFAULT_VARIABLE_BOUND
 from discopt.constants import INFEASIBILITY_SENTINEL as _INFEASIBILITY_SENTINEL
 from discopt.constants import SENTINEL_THRESHOLD as _SENTINEL_THRESHOLD
 from discopt.constants import clip_start_box as _clip_start_box
+from discopt.debug import carry_solve_depth as _debug_carry_solve_depth
 from discopt.debug import instruments_this_solve as _debug_instruments_this_solve
 from discopt.debug import outermost_solve as _debug_outermost_solve
 from discopt.debug import solve_depth as _debug_solve_depth
@@ -13181,13 +13182,16 @@ def _scoped_deep_recursion(fn: _F) -> _F:
         # back. Without this a deep model's B&B marked enforcement on the worker and
         # the caller refused a correctly screened result (lazy TSP, n=24), and a
         # callback failure on the worker was invisible to the #1436 refusal.
-        worker_state: dict[str, Any] = {}
+        # The solve depth is thread-local too: a solve nested in another stays nested
+        # on the worker, so only the outermost solve tries optional reformulations.
+        worker_state: dict[str, Any] = {"solve_depth": _debug_solve_depth()}
         caller_thread = threading.get_ident()
 
         def _run_and_capture():
             if threading.get_ident() == caller_thread:  # ran inline: nothing to carry
                 return fn(model, *args, **kwargs)
             worker_state["ran_on_worker"] = True
+            _debug_carry_solve_depth(worker_state["solve_depth"])
             _CALLBACK_ENFORCEMENT.enforced = False
             _CALLBACK_FAILURES.failures = []
             try:
@@ -13972,11 +13976,11 @@ def _binary_aliases_requested() -> bool:
     return _debug_solve_depth() == 1 and not _EXPLICIT_TUNING.get()
 
 
-def _solve_with_binary_aliases(entry_args: dict) -> Optional[SolveResult]:
+def _solve_with_binary_aliases(entry_args: dict, abs_gap_tol: float) -> Optional[SolveResult]:
     """Run :func:`discopt.solvers.binary_aliases.solve_with_binary_aliases` on this call."""
     from discopt.solvers.binary_aliases import solve_with_binary_aliases
 
-    return solve_with_binary_aliases(entry_args, solve_model)
+    return solve_with_binary_aliases(entry_args, solve_model, abs_gap_tol)
 
 
 @_solve_leaves_model_unchanged
@@ -14536,16 +14540,6 @@ def solve_model(
     # The lift race re-enters ``solve_model`` with these, so each of its arms is
     # the same solve the caller asked for, differing only in its time limit.
     _ipx_entry_args = dict(locals())
-    # Optional binary aliases. The check sits in this body, not in a wrapper, and binds
-    # no new local, so a solve the feature leaves alone runs at the ordinary call depth
-    # and frame sizes: the timing of native callbacks into Python depends on both.
-    if _binary_aliases_requested():
-        result = _solve_with_binary_aliases(_ipx_entry_args)
-        if result is not None:
-            return result
-        # The gate's time counts against this solve's budgets.
-        time_limit = _ipx_entry_args["time_limit"]
-        incumbent_time_extension = _ipx_entry_args["incumbent_time_extension"]
     # #1959: set where this call adopts the lift as a race's opening lift SLICE;
     # read at the MILP engine's deferral below.
     _ipx_race_lift_slice = False
@@ -14677,6 +14671,19 @@ def solve_model(
         raise ValueError(f"root_cut_rounds must be >= 0, got {_root_cut_rounds}")
     if _root_cut_max < 1:
         raise ValueError(f"root_cut_max must be >= 1, got {_root_cut_max}")
+
+    # Optional binary aliases, after validation and with this solve's gap tolerances
+    # recorded, so the published result passes the same certificate checks. The check
+    # sits in this body, not in a wrapper, and binds no new local, so a solve the
+    # feature leaves alone runs at the ordinary call depth and frame sizes: the timing
+    # of native callbacks into Python depends on both.
+    if _binary_aliases_requested():
+        result = _solve_with_binary_aliases(_ipx_entry_args, abs_gap_tol)
+        if result is not None:
+            return result
+        # The gate's time counts against this solve's budgets.
+        time_limit = _ipx_entry_args["time_limit"]
+        incumbent_time_extension = _ipx_entry_args["incumbent_time_extension"]
 
     # Anchor the whole-solve clock HERE, before any reformulation / presolve /
     # relaxation-build work — not at the B&B loop entry below. Preprocessing
