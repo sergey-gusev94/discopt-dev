@@ -59,6 +59,9 @@ from discopt.modeling.core import (
 _ACTIVE = contextvars.ContextVar("discopt_binary_aliases_active", default=False)
 _PREFIX = "binary_aliases/"
 logger = logging.getLogger(__name__)
+#: Statuses a transformed result with a point is published under as it is. Any
+#: other leaves the original to the fallback, with the point and bound kept.
+_PUBLISHED_STATUSES = ("optimal", "feasible", "time_limit", "node_limit")
 Poly = dict[tuple[int, ...], Fraction]
 Relation = tuple[int, int | None, int]
 
@@ -177,19 +180,21 @@ def _polynomial(
     ``raw`` gets the source's scale before ``x*x == x`` and cancellation: the sum
     over expanded products of ``|coefficient| * max(1, degree)``. At any point of
     the [0, 1] cube it bounds the terms' total magnitude and ``|J x|``. ``size``
-    gets the number of expanded products and the sum of their ``|coefficient|``,
-    in binary64.
+    gets the number of nodes the expansion visits, which is at least the number of
+    summed products and the operations along any path of the source, and the sum of
+    the products' ``|coefficient|``, in binary64.
     """
     # Distribute using an explicit work stack, rather than copying a growing
     # polynomial for every prefix of the long sums reconstructed from .nl.
     out: Poly = {}
     scale = Fraction(0)
-    count, magnitude = 0, 0.0
+    visits, magnitude = 0, 0.0
     pending = [(Fraction(1), (), (root,), 0)]
     while pending:
         coefficient, indices, factors, degree = pending.pop()
         while factors:
             budget.tick()
+            visits += 1
             node, factors = factors[-1], factors[:-1]
             if type(node) is Constant:
                 coefficient = budget.number(coefficient * _scalar(node.value))
@@ -222,7 +227,7 @@ def _polynomial(
                 factors += (node.left,) * int(_scalar(node.right.value))
         _add(out, indices, coefficient, budget)
         if size is not None:
-            count, magnitude = count + 1, magnitude + abs(float(coefficient))
+            magnitude += abs(float(coefficient))
         if raw is not None:
             if degree > 64:
                 raise _Refusal("source degree")
@@ -230,7 +235,7 @@ def _polynomial(
     if raw is not None:
         raw.append(scale)
     if size is not None:
-        size.append((count, magnitude))
+        size.append((visits, magnitude))
     return out
 
 
@@ -335,17 +340,25 @@ def _margin(scale: Fraction, budget: _Budget) -> Fraction:
     return budget.number(_MARGIN_FACTOR * (tolerance + 2 * _INTEGRALITY_TOLERANCE * scale))
 
 
-def _objective_margin(size: tuple[int, float], quotient: Poly) -> Fraction:
-    """How far a binary64 evaluation of the objective at a binary point can stray.
+def _objective_bands(size: tuple[int, float], objective: Poly, quotient: Poly) -> tuple:
+    """Two bands for a binary64 objective value at a binary point, exact as Fractions.
 
-    At a point of exact 0s and 1s each term is its coefficient, so summing ``n``
-    terms in binary64 errs by at most about ``n * 2**-52 * sum(|c|)``. This covers
-    the source as written, which the original's evaluator sums, and the quotient,
-    which the transformed solve sums.
+    Rounding: evaluating an expression of at most ``n`` operations along any path,
+    with inputs of exact 0s and 1s, errs by at most ``n * 2**-52`` times its value
+    with every constant made positive, which at a binary point is at most the sum
+    of the expanded products' ``|coefficient|``. ``n`` is what the expansion of the
+    source visits, or three operations per quotient term for the transformed solve.
+
+    Tolerance: the row margin for the objective's scale, beyond which no tolerance
+    of the solver explains a reported value.
     """
-    count = max(size[0], len(quotient))
+    operations = max(size[0], 3 * len(quotient) + 1)
     magnitude = max(size[1], math.fsum(abs(float(value)) for value in quotient.values()))
-    return Fraction(count * 2.0**-52 * magnitude)
+    rounding = Fraction(operations * 2.0**-52 * magnitude)
+    scale = math.fsum(abs(float(value)) * max(1, len(key)) for key, value in objective.items())
+    tolerance = float(_ABSOLUTE_TOLERANCE) + float(_RELATIVE_TOLERANCE) * (1 + scale)
+    margin = Fraction(_MARGIN_FACTOR * (tolerance + 2 * float(_INTEGRALITY_TOLERANCE) * scale))
+    return rounding, max(margin, rounding)
 
 
 def _endpoint_relations(rows, scales, fixed, budget) -> list[Relation]:
@@ -560,6 +573,8 @@ class Plan:
     #: Per row, the violation above which the solver rejects a binary point.
     margins: list[Fraction]
     #: The largest rounding error of a binary64 objective value at a binary point.
+    objective_rounding: Fraction
+    #: The objective error above which no solver tolerance explains a reported value.
     objective_margin: Fraction
 
 
@@ -710,7 +725,7 @@ def _prepare(
         rows,
         fixed,
         margins,
-        _objective_margin(objective_size[0], quotient),
+        *_objective_bands(objective_size[0], objective, quotient),
     )
 
 
@@ -851,18 +866,23 @@ def _verdict(plan: Plan, original: Model, result: SolveResult) -> _Judgement:
     if exact != _evaluate(plan.quotient, bits):
         return _Judgement("reject", "exact quotient objective")
     objective = _verified_objective(original, result)
-    reported = Fraction(float(result.objective))
-    if abs(reported - exact) > plan.objective_margin:
+    error = abs(Fraction(float(result.objective)) - exact)
+    if error > plan.objective_margin:
         return _Judgement("reject", "reported objective", objective)
     if objective is None:
         return _Judgement("refuse", "original feasibility")
-    if abs(Fraction(objective) - exact) > plan.objective_margin:
+    if abs(Fraction(objective) - exact) > plan.objective_rounding:
         return _Judgement("refuse", "original objective")
-    if reported != exact or Fraction(objective) != exact:
+    if error > plan.objective_rounding:
+        # An unrounded point or an epigraph column, within the solver's tolerance.
+        return _Judgement("refuse", "reported objective", objective)
+    if error or Fraction(objective) != exact:
         # Within binary64 rounding: published with the original's own objective.
         return _Judgement("refuse", "objective rounding", objective)
     if result.bound_valid and _past(result.bound, objective, _is_maximize(original)):
         return _Judgement("reject", "bound past incumbent", objective)
+    if status not in _PUBLISHED_STATUSES:
+        return _Judgement("refuse", f"status {status}", objective)
     return _Judgement("accept", objective=objective)
 
 
@@ -917,22 +937,40 @@ def _restate(
         result._set_bound(None, valid=False)
     result.gap = reported_gap(result.objective, bound)
     result.gap_certified = False
-    if result.objective is not None:
-        result.status = "feasible"
-        if bound is not None:
-            low, high = sorted((float(result.objective), float(bound)))
-            if _gap_criterion(high, low, *tolerances) is not None:
-                result.status, result.gap_certified = "optimal", True
+    # Uncertified, it takes the status of how the attempt ends (``_finish``).
+    result.status = "feasible" if result.objective is not None else "unknown"
+    if result.objective is not None and bound is not None:
+        low, high = sorted((float(result.objective), float(bound)))
+        if _gap_criterion(high, low, *tolerances) is not None:
+            result.status, result.gap_certified = "optimal", True
     return result
 
 
 def _merge(kept: SolveResult, fallback, original: Model):
-    """The fallback, improved by the kept incumbent and bound where they are better."""
+    """The fallback, improved by the kept incumbent and bound where they are better.
+
+    The route merge tolerates a bound a little past the incumbent; the merged pair
+    may not be past it at all, as for the kept pair.
+    """
     if not isinstance(fallback, SolveResult) or (kept.objective is None and kept.bound is None):
         return fallback
     from discopt.solver import _merge_route_and_fallback
 
-    return _merge_route_and_fallback(kept, fallback, _is_maximize(original))
+    fallback_status = fallback.status
+    merged = _merge_route_and_fallback(kept, fallback, _is_maximize(original))
+    if (
+        merged.objective is not None
+        and merged.bound is not None
+        and _past(merged.bound, merged.objective, _is_maximize(original))
+    ):
+        merged._set_bound(None, valid=False)
+        merged.gap, merged.gap_certified = None, False
+    if merged.objective is not None and not merged.gap_certified:
+        # The attempt ended where the fallback ended, but holds an incumbent.
+        merged.status = (
+            "feasible" if fallback_status in ("optimal", "infeasible") else fallback_status
+        )
+    return merged
 
 
 def _compatible(values: dict) -> bool:
@@ -990,9 +1028,20 @@ def _call(solve, entry: dict, started: float, **changes):
     return result
 
 
+def _counters(result) -> tuple:
+    """A phase's work counters, read before any merge adds one phase's to another's."""
+    lp = (result.solver_stats or {}).get("lp/iters")
+    return result.node_count, result.mip_count, lp
+
+
 def _finish(result, started, phases, stats, original, *, changed=False):
-    # The layer buckets (rust, pounce, python, jax) are stamped afterwards by the
-    # enclosing solve's ``_stamp_layer_timing``, over the whole attempt.
+    """Publish ``result`` as the whole attempt: its model, clock and work counters.
+
+    ``phases`` holds each solve's :func:`_counters`, so the counters are summed
+    here and only here. The layer buckets (rust, pounce, python, jax) are stamped
+    afterwards by the enclosing solve's ``_stamp_layer_timing``, over the whole
+    attempt.
+    """
     if not isinstance(result, SolveResult):
         return result
     result._model = original
@@ -1001,12 +1050,16 @@ def _finish(result, started, phases, stats, original, *, changed=False):
 
         result._problem_fingerprint = solution_state_fingerprint(original)
     result.wall_time = time.perf_counter() - started
-    if all(type(r.node_count) is int and r.node_count >= 0 for r in phases):
-        result.node_count = sum(r.node_count for r in phases)
+    nodes = [phase[0] for phase in phases]
+    if all(type(n) is int and n >= 0 for n in nodes):
+        result.node_count = sum(nodes)
     elif phases:
         result.node_count = None
-    result.mip_count = sum((r.mip_count or 0) for r in phases)
+    result.mip_count = sum(phase[1] or 0 for phase in phases)
     result.solver_stats = {**(result.solver_stats or {}), **stats}
+    lp = [phase[2] for phase in phases if phase[2] is not None]
+    if lp:
+        result.solver_stats["lp/iters"] = sum(lp)
     return result
 
 
@@ -1060,12 +1113,13 @@ def solve_with_binary_aliases(entry: dict, solve, abs_gap_tolerance: float) -> S
         if judgement.outcome == "accept":
             gate_seconds += time.perf_counter() - judging
             _clear_private_state(transformed)
-            return _finish(transformed, started, [transformed], stats, original, changed=True)
+            phases = [_counters(transformed)]
+            return _finish(transformed, started, phases, stats, original, changed=True)
         stats[_PREFIX + ("rejected" if judgement.outcome == "reject" else "refused")] = (
             judgement.reason
         )
         if isinstance(transformed, SolveResult):
-            phases = [transformed]
+            phases = [_counters(transformed)]
             kept = _restate(transformed, original, judgement, tolerances)
         else:
             phases, kept = [], SolveResult("unknown", gap_certified=False)
@@ -1073,15 +1127,16 @@ def solve_with_binary_aliases(entry: dict, solve, abs_gap_tolerance: float) -> S
         if kept.gap_certified:
             return _finish(kept, started, phases, stats, original, changed=True)
         # As in the lift race, ``max_nodes`` is one budget only when the caller set
-        # it; the default is passed on unchanged.
+        # it, and the default is passed on unchanged. A phase that did not count its
+        # nodes is taken to have used the caller's budget.
         max_nodes = entry["max_nodes"]
         capped = max_nodes != _DEFAULT_MAX_NODES
         nodes = getattr(transformed, "node_count", None)
-        counted = type(nodes) is int and nodes >= 0
+        if not (type(nodes) is int and nodes >= 0):
+            nodes = max_nodes
         remaining = limit - (time.perf_counter() - started)
-        if remaining <= 0 or (capped and counted and nodes >= max_nodes):
-            if kept.objective is None:
-                kept.status = "time_limit" if remaining <= 0 else "node_limit"
+        if remaining <= 0 or (capped and nodes >= max_nodes):
+            kept.status = "time_limit" if remaining <= 0 else "node_limit"
             return _finish(kept, started, phases, stats, original, changed=True)
         stats[_PREFIX + "fallback"] = 1
         fallback = _call(
@@ -1089,10 +1144,10 @@ def solve_with_binary_aliases(entry: dict, solve, abs_gap_tolerance: float) -> S
             entry,
             started,
             time_limit=remaining,
-            max_nodes=max_nodes - nodes if capped and counted else max_nodes,
+            max_nodes=max_nodes - nodes if capped else max_nodes,
         )
         if isinstance(fallback, SolveResult):
-            phases.append(fallback)
+            phases.append(_counters(fallback))
         result = _merge(kept, fallback, original)
         return _finish(result, started, phases, stats, original, changed=result is not fallback)
     finally:

@@ -13182,16 +13182,18 @@ def _scoped_deep_recursion(fn: _F) -> _F:
         # back. Without this a deep model's B&B marked enforcement on the worker and
         # the caller refused a correctly screened result (lazy TSP, n=24), and a
         # callback failure on the worker was invisible to the #1436 refusal.
-        # The solve depth is thread-local too: a solve nested in another stays nested
-        # on the worker, so only the outermost solve tries optional reformulations.
-        worker_state: dict[str, Any] = {"solve_depth": _debug_solve_depth()}
+        # The solve depth is thread-local too. With binary aliases on, a solve nested
+        # in another stays nested on the worker, so only the outermost one tries them;
+        # otherwise the worker starts at depth 0, as any fresh thread does.
+        worker_state: dict[str, Any] = {"solve_depth": _binary_aliases_worker_depth()}
         caller_thread = threading.get_ident()
 
         def _run_and_capture():
             if threading.get_ident() == caller_thread:  # ran inline: nothing to carry
                 return fn(model, *args, **kwargs)
             worker_state["ran_on_worker"] = True
-            _debug_carry_solve_depth(worker_state["solve_depth"])
+            if worker_state["solve_depth"]:
+                _debug_carry_solve_depth(worker_state["solve_depth"])
             _CALLBACK_ENFORCEMENT.enforced = False
             _CALLBACK_FAILURES.failures = []
             try:
@@ -13963,17 +13965,31 @@ def _validate_gdp_options(gdp_method: str, gdp_options: object) -> dict[str, Any
     return dict(gdp_options)
 
 
+def _binary_aliases_switch() -> bool:
+    """``DISCOPT_BINARY_ALIASES``, default off."""
+    flag = os.environ.get("DISCOPT_BINARY_ALIASES", "0").strip().lower()
+    return flag not in ("", "0", "false", "off", "no")
+
+
 def _binary_aliases_requested() -> bool:
-    """Whether this solve tries binary aliases (``DISCOPT_BINARY_ALIASES``, default off).
+    """Whether this solve tries binary aliases.
 
     Only the outermost solve on a thread tries them: the feature's own transformed and
     fallback solves, and every heuristic sub-solve, re-enter ``solve_model`` nested. An
     explicit ``tuning`` keeps the ordinary route.
     """
-    flag = os.environ.get("DISCOPT_BINARY_ALIASES", "0").strip().lower()
-    if flag in ("", "0", "false", "off", "no"):
+    if not _binary_aliases_switch():
         return False
     return _debug_solve_depth() == 1 and not _EXPLICIT_TUNING.get()
+
+
+def _binary_aliases_worker_depth() -> int:
+    """The solve depth a deep-recursion worker thread starts at.
+
+    With binary aliases on, the depth of the solve moving there, so a nested solve
+    stays nested. Otherwise 0, as on any fresh thread.
+    """
+    return _debug_solve_depth() if _binary_aliases_switch() else 0
 
 
 def _solve_with_binary_aliases(entry_args: dict, abs_gap_tol: float) -> Optional[SolveResult]:
