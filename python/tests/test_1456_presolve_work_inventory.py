@@ -429,7 +429,21 @@ INVENTORY: tuple[tuple[str, str, str, str], ...] = (
     ("discopt._relax.presolve_pipeline", "run_reverse_ad_tightening", "wall", "reverse-AD"),
     ("discopt._relax.presolve_pipeline", "run_root_presolve", "wall", "OBBT"),
     ("discopt.solvers._root_presolve", "tighten_root_bounds_with_fbbt", "wall", "root FBBT"),
+    # Optional exact proofs. A short clock in test_912's KNOWN ends each one; it then
+    # refuses and the ordinary solve goes on, keeping nothing half-built.
+    ("discopt._relax.diagonal_attainment", "prove_diagonal_attainment", "wall", "0.1 s"),
+    ("discopt._relax.integer_quadratic", "try_solve", "wall", "0.5 s"),
+    ("discopt.solvers.boolean_exact", "try_solve_boolean", "wall", "at most 0.5 s"),
+    ("discopt.solvers.finite_fibers", "_solve_finite_fibers", "wall", "2 s"),
+    ("discopt.solvers.grid_counts", "solve_grid_counts", "wall", "1 s"),
+    ("discopt.solvers.reflection_rescue", "try_reflection_rescue", "wall", "8 s"),
     # --- trivial: linear in model size by construction ------------------------
+    (
+        "discopt._relax.integer_quadratic",
+        "default_route",
+        "trivial",
+        "one pass over the solve arguments",
+    ),
     (
         "discopt._relax.binary_multilinear_reform",
         "extend_initial_point",
