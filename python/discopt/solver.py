@@ -15371,6 +15371,43 @@ def solve_model(
             if _finite_result is not None:
                 return _finite_result
 
+    # Optional proved upper bound on the terminal eigenvalue of nuclear reload
+    # models. The disabled path reads only its switch. On a match the solve goes
+    # on with a copy of the model whose objective variable has the bound, so the
+    # caller's model keeps its declared box. Options that hold objects of the
+    # caller's model keep the model itself.
+    _caller_model = model
+    if os.environ.get("DISCOPT_NUCLEAR_ROOT_BOUNDS", "1") == "1":
+        _nuclear_started = time.perf_counter()
+        _nuclear_match = None
+        _nuclear_acted = False
+        if (
+            not _feasibility_callbacks
+            and node_callback is None
+            and cut_callback is None
+            and kwargs.get("iteration_callback") is None
+            and warm_start is None
+            and decomposition_structure is None
+        ):
+            from discopt._relax.nuclear_root_bounds import eigenvalue_bound
+
+            _nuclear_match = eigenvalue_bound(model, deadline=model._solve_deadline)
+        if _nuclear_match is not None:
+            _nuclear_index, _nuclear_upper = _nuclear_match
+            _nuclear_var = model._variables[_nuclear_index]
+            if float(_nuclear_var.lb) <= _nuclear_upper < float(_nuclear_var.ub):
+                _nuclear_model = model.clone()
+                _carry_solve_clocks(model, _nuclear_model)
+                _nuclear_model._variables[_nuclear_index].ub = _nuclear_upper
+                model = _nuclear_model
+                _nuclear_acted = True
+        feature_marker(
+            "nuclear-root-bounds",
+            applicable=_nuclear_match is not None,
+            acted=_nuclear_acted,
+            seconds=time.perf_counter() - _nuclear_started,
+        )
+
     # --- #1059: check the declared box BEFORE dispatching to a solver family ---
     # This block used to sit ~1700 lines below, past the point where six of the
     # eight families return. Measured on a convex MINLP with an unbounded ``x``:
@@ -15502,7 +15539,9 @@ def solve_model(
     from discopt._relax.soc_rewrite import record_squared_soc_rows, rewrite_squared_soc_rows
 
     _presolve_deadline = PresolveDeadline(_deadline_exhausted)
-    _soc_caller_model = model
+    # Row records go to the caller's model; a copy made above keeps its rows
+    # and variable order.
+    _soc_caller_model = _caller_model
     _soc_rows: list = []
     if _presolve_deadline.afford("squared_soc"):
         model, _soc_rows = rewrite_squared_soc_rows(
