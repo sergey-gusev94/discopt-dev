@@ -1332,7 +1332,7 @@ def test_unexpected_preparation_error_leaves_the_ordinary_solve(monkeypatch, cap
     assert result.status == "optimal" and result.objective == 0
 
 
-def test_a_nested_solve_moved_to_the_deep_recursion_worker_stays_nested(monkeypatch):
+def test_a_nested_solve_moved_to_the_deep_recursion_worker_stays_nested(monkeypatch, request):
     import threading
 
     import discopt.solver as solver
@@ -1342,7 +1342,10 @@ def test_a_nested_solve_moved_to_the_deep_recursion_worker_stays_nested(monkeypa
     monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS", "0")
     # Every model counts as deep, so each outer solve moves to the worker thread.
     monkeypatch.setattr(solver, "_DEEP_SOLVE_DEPTH_GATE", -1)
-    assert sys.getrecursionlimit() < 4000
+    # Below the 4000 frames a deep solve asks for, whatever earlier tests set.
+    limit = sys.getrecursionlimit()
+    request.addfinalizer(lambda: sys.setrecursionlimit(limit))
+    sys.setrecursionlimit(2000)
     requested, seen = solver._binary_aliases_requested, []
 
     def spy():
