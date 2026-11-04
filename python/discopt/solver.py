@@ -15377,7 +15377,7 @@ def solve_model(
     # caller's model keeps its declared box. Options that hold objects of the
     # caller's model keep the model itself.
     _caller_model = model
-    if os.environ.get("DISCOPT_NUCLEAR_ROOT_BOUNDS", "0") == "1":
+    if os.environ.get("DISCOPT_NUCLEAR_ROOT_BOUNDS", "1") == "1":
         _nuclear_started = time.perf_counter()
         _nuclear_match = None
         _nuclear_acted = False

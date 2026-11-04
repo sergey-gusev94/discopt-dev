@@ -171,6 +171,15 @@ def test_with_the_switch_off_nothing_is_reported(monkeypatch, capfd):
     monkeypatch.setattr(feature, "eigenvalue_bound", never)
     model, _ = _reload_model()
     monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
-    monkeypatch.delenv("DISCOPT_NUCLEAR_ROOT_BOUNDS", raising=False)
+    monkeypatch.setenv("DISCOPT_NUCLEAR_ROOT_BOUNDS", "0")
     model.solve(time_limit=1, max_nodes=1)
     assert "nuclear-root-bounds" not in capfd.readouterr().out
+
+
+@pytest.mark.integration
+def test_the_bound_is_on_by_default(monkeypatch, capfd):
+    model, _ = _reload_model()
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    monkeypatch.delenv("DISCOPT_NUCLEAR_ROOT_BOUNDS", raising=False)
+    model.solve(time_limit=5, max_nodes=1)
+    assert "[feature] name=nuclear-root-bounds applicable=1 acted=1 " in capfd.readouterr().out
