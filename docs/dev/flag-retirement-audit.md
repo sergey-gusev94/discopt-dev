@@ -185,7 +185,7 @@ in the audit.
 
 <!-- live-solver-math-gates: 49 -->
 
-_50 -> 49 (2026-11-05): `DISCOPT_BINARY_ALIASES` graduated default-ON after the MINLP benchmark's decision run (row below). It was added default-OFF on its own branch and arrives on `main` with this graduation._
+_49 -> 49 (2026-11-05): `DISCOPT_BINARY_ALIASES` added default-OFF and graduated default-ON on its own branch after the MINLP benchmark's decision run, so it never counted on `main`; the count is unchanged (row below)._
 
 _50 -> 49 (2026-11-04): `DISCOPT_NUCLEAR_ROOT_BOUNDS` graduated default-ON after the MINLP benchmark's decision run (row below)._
 
