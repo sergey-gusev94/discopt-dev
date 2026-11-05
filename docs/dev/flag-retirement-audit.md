@@ -183,7 +183,9 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 50 -->
+<!-- live-solver-math-gates: 49 -->
+
+_50 -> 49 (2026-11-05): `DISCOPT_BINARY_ALIASES` graduated default-ON after the MINLP benchmark's decision run (row below). It was added default-OFF on its own branch and arrives on `main` with this graduation._
 
 _50 -> 49 (2026-11-04): `DISCOPT_NUCLEAR_ROOT_BOUNDS` graduated default-ON after the MINLP benchmark's decision run (row below)._
 
@@ -623,4 +625,4 @@ Two things are worth carrying forward:
 
 | Flag | Mechanism | Evidence and disposition |
 | --- | --- | --- |
-| `DISCOPT_BINARY_ALIASES` | Exact binary aliases and fixings from endpoint rows or strict spin dominance, solved on a private model and checked on the original. | Default OFF. **Panel owed**: the MINLP benchmark campaign measures it on its 60 s `full` run and decides it there. |
+| `DISCOPT_BINARY_ALIASES` | Exact binary aliases and fixings from endpoint rows or strict spin dominance, solved on a private model and checked on the original. | **ON by default** after the MINLP benchmark's decision run (minlp-bench topic `binary-aliases`): `on`. On the 13 declared all-binary models, `ising2_5-300_5555` goes from the 60 s limit to 11 s and `toroidal2g20_5555` from 47 s to 34 s, with no lost finish and no slowdown outside them (ratio 0.999). Opt out with `=0`. |

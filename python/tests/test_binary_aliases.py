@@ -324,6 +324,14 @@ def test_no_marker_line_with_the_switch_off(monkeypatch, capfd):
     assert "name=binary-aliases" not in capfd.readouterr().out
 
 
+def test_aliases_are_on_by_default(monkeypatch, capfd):
+    monkeypatch.delenv("DISCOPT_BINARY_ALIASES", raising=False)
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS", "0")
+    _endpoint_model().solve(time_limit=30, threads=1)
+    assert "[feature] name=binary-aliases applicable=1 acted=1 " in capfd.readouterr().out
+
+
 @pytest.mark.parametrize("hidden", ["zero_log", "power_zero", "zero_division", "foreign", "cycle"])
 def test_raw_source_is_validated_before_zero_or_cancellation(hidden):
     model = _endpoint_model()

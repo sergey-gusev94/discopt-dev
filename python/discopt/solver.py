@@ -13967,8 +13967,8 @@ def _validate_gdp_options(gdp_method: str, gdp_options: object) -> dict[str, Any
 
 
 def _binary_aliases_switch() -> bool:
-    """``DISCOPT_BINARY_ALIASES``, default off."""
-    flag = os.environ.get("DISCOPT_BINARY_ALIASES", "0").strip().lower()
+    """``DISCOPT_BINARY_ALIASES``, default on."""
+    flag = os.environ.get("DISCOPT_BINARY_ALIASES", "1").strip().lower()
     return flag not in ("", "0", "false", "off", "no")
 
 
