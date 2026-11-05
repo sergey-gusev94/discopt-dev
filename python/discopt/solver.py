@@ -43,6 +43,7 @@ import numpy as np
 # does not pull in JAX. The JAX-dependent helpers (NLPEvaluator, alphaBB,
 # nonlinear bound tightening) are imported lazily at their nonlinear-path call
 # sites, so a pure LP/MILP/MIQP solve never pays JAX/XLA cold-start.
+from discopt._feature_markers import feature_marker
 from discopt import _timing
 from discopt._relax import _fallback
 from discopt._relax._numeric import roundoff_slack
@@ -14712,6 +14713,21 @@ def solve_model(
     # clamp its own internal budget to the time actually left.
     _solve_t0 = time.perf_counter()
 
+    # Optional complete exact search before reformulation or nonlinear work.
+    # Explicit backend choices and callback solves retain their owning route.
+    if os.environ.get("DISCOPT_INTEGER_QUADRATIC", "1") == "1":
+        from discopt._relax.integer_quadratic import default_route, try_solve
+
+        if not _EXPLICIT_TUNING.get() and default_route(_ipx_entry_args, solve_model):
+            _integer_quadratic = try_solve(
+                model, time_limit=float(time_limit) - (time.perf_counter() - _solve_t0),
+                gap_tolerance=float(gap_tolerance), abs_gap_tolerance=abs_gap_tol,
+            )
+            if _integer_quadratic is not None:
+                _integer_quadratic.wall_time = time.perf_counter() - _solve_t0
+                _integer_quadratic.python_time = _integer_quadratic.wall_time
+                return _integer_quadratic
+
     def _remaining_budget() -> float:
         return max(0.0, float(time_limit) - (time.perf_counter() - _solve_t0))
 
@@ -15229,6 +15245,223 @@ def solve_model(
             "that GDP decomposition route has no hook that screens candidate incumbents.",
         )
 
+    # Optional exact assignment-clique presolve. The off path reads only its
+    # switch; imports and model recognition occur only in the enabled arm.
+    if os.environ.get("DISCOPT_GRID_COUNTS", "1") == "1":
+        if (
+            _solver in (None, "bb")
+            and presolve
+            and decomposition is None
+            and lazy_constraints is None
+            and incumbent_callback is None
+            and node_callback is None
+            and cut_callback is None
+            and nlp_bb is not True
+            and nlp_solver == "pounce"
+            and milp_backend is None
+            and gdp_method in ("big-m", "auto")
+            and gdp_options is None
+            and not kwargs
+            and highs_options is None
+            and ipopt_options is None
+        ):
+            from discopt.solvers.grid_counts import solve_grid_counts
+
+            _grid_result = solve_grid_counts(
+                model,
+                started=_solve_t0,
+                deadline=min(_solve_t0 + float(time_limit), time.perf_counter() + 1.0),
+            )
+            if _grid_result is not None:
+                return _grid_result
+
+    # Complete optional finite proof. The disabled path reads only its switch.
+    if os.environ.get("DISCOPT_REFLECTION_RESCUE", "1") == "1":
+        if (
+            _solver in (None, "bb")
+            and presolve
+            and decomposition is None
+            and not _feasibility_callbacks
+            and node_callback is None
+            and cut_callback is None
+            and initial_point is None
+            and warm_start is None
+            and decomposition_structure is None
+            and not record_decomposition
+            and batch_size == 16
+            and strategy == "best_first"
+            and sparse is None
+            and not cutting_planes
+            and not psd_cuts
+            and not rlt_cuts
+            and rlt == "auto"
+            and cuts == "auto"
+            and partitions == 0
+            and not use_learned_relaxations
+            and mccormick_bounds == "auto"
+            and not lagrangian_bound
+            and lagrangian_frequency == 1
+            and lagrangian_method == "subgradient"
+            and not skip_convex_check
+            and not presolve_polynomial
+            and not presolve_reverse_ad
+            and in_tree_presolve_stride == 1
+            and not eigenvalue_root_bound
+            and relaxation_arithmetic == "mccormick"
+            and subnlp_enabled
+            and subnlp_backend == "auto"
+            and subnlp_frequency == 20
+            and subnlp_max_calls == 200
+            and subnlp_options is None
+            and structure_cuts is None
+            and root_cut_rounds is None
+            and root_cut_max is None
+            and _lns_enabled
+            and rens
+            and nlp_bb is None
+            and nlp_solver == "pounce"
+            and milp_backend is None
+            and milp_cuts is None
+            and branching_rule is None
+            and gdp_method in ("big-m", "auto")
+            and gdp_options is None
+            and not kwargs
+            and highs_options is None
+            and ipopt_options is None
+            and pounce_options is None
+            and pounce_scaling is None
+            and not _EXPLICIT_TUNING.get()
+        ):
+            from discopt.solvers.reflection_rescue import try_reflection_rescue
+
+            _reflection_deadline = _role2_deadline(time.perf_counter() + 8.0)
+            _reflection_result = try_reflection_rescue(
+                model, started=_solve_t0,
+                deadline=min(
+                    _solve_t0 + float(time_limit),
+                    _reflection_deadline if _reflection_deadline is not None else math.inf,
+                ),
+            )
+            if _reflection_result is not None:
+                return _reflection_result
+
+    # The structural reduction has no callback or explicit-backend contract.
+    # With the switch off, even its recognizer and decimal evaluator stay lazy.
+    if _tuning().diagonal_attainment:
+        if (
+            solver is None
+            and not kwargs
+            and decomposition is None
+            and presolve
+            and lazy_constraints is None
+            and incumbent_callback is None
+            and node_callback is None
+            and cut_callback is None
+            and nlp_solver == "pounce"
+            and milp_backend is None
+            and nlp_bb is None
+            and milp_cuts is None
+            and branching_rule is None
+            and highs_options is None
+            and pounce_scaling is None
+            and ipopt_options is None
+        ):
+            from discopt._relax.diagonal_attainment import prove_diagonal_attainment
+
+            _diagonal_started = time.perf_counter()
+            _diagonal_admitted: list[bool] = []
+            _diagonal = prove_diagonal_attainment(
+                model,
+                deadline=min(model._solve_deadline, _role2_deadline(time.perf_counter() + 0.1)),
+                admitted=_diagonal_admitted,
+            )
+            _diagonal_acted = _diagonal is not None and _gap_values_converged(
+                _diagonal.upper, _diagonal.lower, gap_tolerance, abs_gap_tol
+            )
+            feature_marker(
+                "diagonal-attainment",
+                applicable=_diagonal_admitted,
+                acted=_diagonal_acted,
+                seconds=time.perf_counter() - _diagonal_started,
+            )
+            if _diagonal_acted:
+                return SolveResult(
+                    status="optimal",
+                    objective=_diagonal.upper,
+                    bound=_diagonal.lower,
+                    gap_certified=True,
+                    bound_source="exact_search",
+                    gap=_gap_mod.reported_gap(
+                        _diagonal.upper, _diagonal.lower, abs_tol=abs_gap_tol
+                    ),
+                    x={v.name: np.asarray(float(_diagonal.value)) for v in model._variables},
+                    wall_time=time.perf_counter() - _solve_t0,
+                    node_count=0,
+                    termination="exhausted",
+                    algorithm_route="diagonal_attainment",
+                    solver_stats={
+                        "diagonal_attainment/variables": len(model._variables),
+                        "diagonal_attainment/domain_size": _diagonal.domain_size,
+                        "diagonal_attainment/value": _diagonal.value,
+                    },
+                )
+
+    # Complete finite proofs inspect the original model, before reformulations
+    # or presolve. Explicit engines and callbacks retain their owning route.
+    # With the switch off no feature module is imported or source inspected.
+    if os.environ.get("DISCOPT_FINITE_FIBERS", "1") == "1":
+        if (
+            _solver in (None, "bb") and not _feasibility_callbacks
+            and node_callback is None and cut_callback is None
+            and decomposition is None and nlp_bb is not True
+            and milp_backend is None and not _tree_opts and not kwargs
+        ):
+            from discopt.solvers.finite_fibers import solve as _solve_finite_fibers
+
+            _finite_result = _solve_finite_fibers(
+                model, solve_started=_solve_t0, time_limit=time_limit,
+                gap_tolerance=gap_tolerance, abs_gap_tolerance=abs_gap_tol,
+            )
+            if _finite_result is not None:
+                return _finite_result
+
+    # Optional proved upper bound on the terminal eigenvalue of nuclear reload
+    # models. The disabled path reads only its switch. On a match the solve goes
+    # on with a copy of the model whose objective variable has the bound, so the
+    # caller's model keeps its declared box. Options that hold objects of the
+    # caller's model keep the model itself.
+    _caller_model = model
+    if os.environ.get("DISCOPT_NUCLEAR_ROOT_BOUNDS", "1") == "1":
+        _nuclear_started = time.perf_counter()
+        _nuclear_match = None
+        _nuclear_acted = False
+        if (
+            not _feasibility_callbacks
+            and node_callback is None
+            and cut_callback is None
+            and kwargs.get("iteration_callback") is None
+            and warm_start is None
+            and decomposition_structure is None
+        ):
+            from discopt._relax.nuclear_root_bounds import eigenvalue_bound
+
+            _nuclear_match = eigenvalue_bound(model, deadline=model._solve_deadline)
+        if _nuclear_match is not None:
+            _nuclear_index, _nuclear_upper = _nuclear_match
+            _nuclear_var = model._variables[_nuclear_index]
+            if float(_nuclear_var.lb) <= _nuclear_upper < float(_nuclear_var.ub):
+                _nuclear_model = model.clone()
+                _carry_solve_clocks(model, _nuclear_model)
+                _nuclear_model._variables[_nuclear_index].ub = _nuclear_upper
+                model = _nuclear_model
+                _nuclear_acted = True
+        feature_marker(
+            "nuclear-root-bounds",
+            applicable=_nuclear_match is not None,
+            acted=_nuclear_acted,
+            seconds=time.perf_counter() - _nuclear_started,
+        )
+
     # --- #1059: check the declared box BEFORE dispatching to a solver family ---
     # This block used to sit ~1700 lines below, past the point where six of the
     # eight families return. Measured on a convex MINLP with an unbounded ``x``:
@@ -15360,7 +15593,9 @@ def solve_model(
     from discopt._relax.soc_rewrite import record_squared_soc_rows, rewrite_squared_soc_rows
 
     _presolve_deadline = PresolveDeadline(_deadline_exhausted)
-    _soc_caller_model = model
+    # Row records go to the caller's model; a copy made above keeps its rows
+    # and variable order.
+    _soc_caller_model = _caller_model
     _soc_rows: list = []
     if _presolve_deadline.afford("squared_soc"):
         model, _soc_rows = rewrite_squared_soc_rows(
@@ -16205,6 +16440,37 @@ def solve_model(
         or node_callback is not None
         or kwargs.get("iteration_callback") is not None
     )
+    # Optional complete Boolean optimization. The disabled path reads only its
+    # switch; source recognition and imports are charged to this solve's clock.
+    if os.environ.get("DISCOPT_BOOLEAN_EXACT", "1").strip().lower() in ("1", "true", "yes", "on"):
+        if (
+            _solver is None
+            and milp_backend is None
+            and decomposition is None
+            and nlp_bb is None
+            and nlp_solver == "pounce"
+            and subnlp_backend == "auto"
+            and branching_rule is None
+            and milp_cuts is None
+            and not _has_bb_callbacks
+            and not _feasibility_callbacks
+            and cut_callback is None
+            and not kwargs
+            and gdp_method == "big-m"
+        ):
+            from discopt.solvers.boolean_exact import try_solve_boolean
+
+            _boolean_result = try_solve_boolean(
+                model,
+                deadline=min(
+                    _solve_t0 + float(time_limit),
+                    time.perf_counter() + min(0.5, 0.05 * float(time_limit)),
+                ),
+            )
+            if _boolean_result is not None:
+                _boolean_result.wall_time = time.perf_counter() - _solve_t0
+                return _boolean_result
+
     # #1500: ``_has_bb_callbacks`` covers incumbent_callback but not
     # lazy_constraints, which the GP path would drop just the same.
     if (
