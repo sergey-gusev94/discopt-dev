@@ -322,6 +322,8 @@ def test_marker_line_reports_the_gate_once_per_solve(monkeypatch, capfd):
         "REFLECTION_RESCUE",
         "DIAGONAL_ATTAINMENT",
         "FINITE_FIBERS",
+        "NUCLEAR_ROOT_BOUNDS",
+        "BINARY_ALIASES",
     ):
         monkeypatch.setenv(f"DISCOPT_{other}", "0")
     result = _marker_model().solve(time_limit=10)

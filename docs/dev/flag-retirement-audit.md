@@ -185,6 +185,8 @@ in the audit.
 
 <!-- live-solver-math-gates: 49 -->
 
+_49 -> 49 (2026-11-05): `DISCOPT_BINARY_ALIASES` added default-OFF and graduated default-ON on its own branch after the MINLP benchmark's decision run, so it never counted on `main`; the count is unchanged (row below)._
+
 _50 -> 49 (2026-11-04): `DISCOPT_NUCLEAR_ROOT_BOUNDS` graduated default-ON after the MINLP benchmark's decision run (row below)._
 
 _49 -> 50 (2026-11-03): `DISCOPT_NUCLEAR_ROOT_BOUNDS` added default-OFF; the MINLP benchmark's decision run decides it (row below)._
@@ -618,3 +620,9 @@ Two things are worth carrying forward:
    the caller "falls back to JAX"; it falls through to the tape. A docstring that
    describes a mechanism the tree does not ship is worse than a missing one — this
    audit's own `HEUR_ENTRY_SHARE` row was wrong *because* it trusted that docstring.
+
+## MINLP benchmark campaign: DISCOPT_BINARY_ALIASES
+
+| Flag | Mechanism | Evidence and disposition |
+| --- | --- | --- |
+| `DISCOPT_BINARY_ALIASES` | Exact binary aliases and fixings from endpoint rows or strict spin dominance, solved on a private model and checked on the original. | **ON by default** after the MINLP benchmark's decision run (minlp-bench topic `binary-aliases`): `on`. On the 13 declared all-binary models, `ising2_5-300_5555` goes from the 60 s limit to 11 s and `toroidal2g20_5555` from 47 s to 34 s, with no lost finish and no slowdown outside them (ratio 0.999). Opt out with `=0`. |

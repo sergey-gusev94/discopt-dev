@@ -354,6 +354,12 @@ def _scan() -> dict[tuple[str, str], int]:
 #             real one.
 KNOWN: tuple[tuple[str, str, int, str], ...] = (
     (
+        "solvers/binary_aliases.py",
+        "self.deadline = started + min(3.0, 0.05 * time_limit)",
+        1,
+        "derived",  # an absolute deadline; the preparation ceilings at 3 s
+    ),
+    (
         "_relax/integer_quadratic.py",
         "radius_squared = remaining / diagonal[i]",
         1,

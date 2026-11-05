@@ -172,6 +172,8 @@ def test_wide_sum_refuses_before_scheduling_its_children(monkeypatch):
 
 def test_public_solve_uses_checked_original_result(monkeypatch):
     monkeypatch.setenv("DISCOPT_GRID_COUNTS", "1")
+    # Binary aliases would transform this all-binary grid before the route under test.
+    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "0")
     model, _ = assignment_grid()
     result = model.solve(time_limit=100, deterministic=True, max_nodes=1)
     assert result.algorithm_route == "grid-counts: exact assignment clique proof"
@@ -239,6 +241,7 @@ def test_marker_line_reports_the_gate_once_per_solve(monkeypatch, capfd):
     monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     # This hook runs first and would print its own refusal line.
     monkeypatch.setenv("DISCOPT_INTEGER_QUADRATIC", "0")
+    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "0")
     monkeypatch.setenv("DISCOPT_GRID_COUNTS", "1")
     model, _ = assignment_grid()
     model.solve(time_limit=100)

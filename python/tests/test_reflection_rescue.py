@@ -323,6 +323,7 @@ def test_marker_line_reports_the_gate_once_per_solve(monkeypatch, capfd):
     # These hooks run first and would print their own refusal lines.
     monkeypatch.setenv("DISCOPT_INTEGER_QUADRATIC", "0")
     monkeypatch.setenv("DISCOPT_GRID_COUNTS", "0")
+    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "0")
     monkeypatch.setenv("DISCOPT_REFLECTION_RESCUE", "1")
     model, _ = _chain()
     assert model.solve(time_limit=60).bound_source == "exact_search"
