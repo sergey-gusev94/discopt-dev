@@ -61,10 +61,10 @@ def test_final_merged_coefficients_weaken_exact_cut():
     group=(Mode(0,1,2,Q(7,3),Q(11,5)),Mode(0,1,3,Q(2,7),Q(4,3)))
     for anchors in ([128,128],[-2.5,0],[1.25,3.125]):
         row=coefficients(group,anchors)
-        exact_a=sum(p.c/p.alpha*Q(float(k))**2 for p,k in zip(group,anchors))
+        exact_a=sum(p.c/p.alpha*Q(float(k))**2/2 for p,k in zip(group,anchors))
         assert Q(row[1])<=exact_a
-        for p,k in zip(group,anchors):assert Q(row[p.indicator])<=-p.c*(Q(float(k))-1)**2
-        assert row[0]==-1
+        for p,k in zip(group,anchors):assert Q(row[p.indicator])<=-p.c*(Q(float(k))-1)**2/2
+        assert row[0]==-0.5
 
 
 def test_exact_cancellation_is_not_float_cancellation():
@@ -234,3 +234,24 @@ def test_wrong_capacity_does_not_parse_affine_premises(monkeypatch):
         return original(self,expr,*args)
     monkeypatch.setattr(ss.Parser,'expression',checked)
     assert not discover(m)[0]
+
+
+def test_off_links_bound_declared_unbounded_loads():
+    m,s,t,y=model()
+    for v in t:v.ub=math.inf
+    assert prepare(m,rounds=1)
+
+
+def test_unbounded_service_does_not_overflow_added_rows():
+    from discopt.validation.feasibility import verify_point
+    m=Model();s=m.continuous('s',lb=0,ub=math.inf)
+    t=[m.continuous(f't{i}',lb=0,ub=math.inf) for i in range(2)]
+    y=[m.binary(f'y{i}') for i in range(2)]
+    for i in range(2):
+        m.subject_to(t[i]<=y[i]);m.subject_to(t[i]<=s/(1+s))
+    m.subject_to(sum(y)<=1);m.minimize(s)
+    x=np.asarray([np.finfo(float).max,0.,0.,0.,0.])
+    assert verify_point(m,x).ok
+    rows=prepare(m,rounds=1);assert rows
+    m._constraints.extend(rows)
+    assert verify_point(m,x).ok

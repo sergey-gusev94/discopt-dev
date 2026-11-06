@@ -230,12 +230,12 @@ def reference(t, y, alpha):
 
 
 def coefficients(group, anchors):
-    """Round the final merged row outward; service stays exactly -1."""
+    """Round the final merged row outward; service stays exactly -1/2."""
     exact = {}
     for m, anchor in zip(group, anchors):
         k = Q(float(anchor))
-        a = m.c / m.alpha * k * k
-        b = m.c * (k - 1) ** 2
+        a = m.c / m.alpha * k * k / 2
+        b = m.c * (k - 1) ** 2 / 2
         exact[m.load] = exact.get(m.load, Q(0)) + a
         exact[m.indicator] = exact.get(m.indicator, Q(0)) - b
     if group[0].service in exact:
@@ -248,7 +248,7 @@ def coefficients(group, anchors):
         if Q(value) > a:
             value = math.nextafter(value, -math.inf)
         out[j] = value
-    out[group[0].service] = -1.0
+    out[group[0].service] = -0.5
     return out
 
 
@@ -266,11 +266,11 @@ def prepare(model, rounds=MAX_ROUNDS):
     def certified(group, anchors):
         row=coefficients(group,anchors)
         errors,ds,dy=qualified[group]
-        side=ds
+        side=ds/2
         exact={}
         for m,k in zip(group,anchors):
-            a=m.c/m.alpha*Q(float(k))**2;b=m.c*(Q(float(k))-1)**2
-            off,active,dt=errors[m]
+            a=m.c/m.alpha*Q(float(k))**2/2;b=m.c*(Q(float(k))-1)**2/2
+            off,active,dt,_=errors[m]
             side+=a*(off+active)+b*dy
             exact[m.load]=exact.get(m.load,Q(0))+a
             exact[m.indicator]=exact.get(m.indicator,Q(0))-b
@@ -280,11 +280,10 @@ def prepare(model, rounds=MAX_ROUNDS):
         # On the only box where the row can be positive, also pay for its
         # own dot-product evaluation. Beyond twice that radius its negative
         # service term dominates the binary64 forward-error bound.
-        radius=sum(Q(row[m.load])*(Q(float(model._variables[m.load].ub))+Q(1e-6)+Q(1e-4)*abs(Q(float(model._variables[m.load].ub))))+abs(Q(row[m.indicator]))*dy for m in group)+ds
+        radius=2*sum(Q(row[m.load])*errors[m][3]+abs(Q(row[m.indicator]))*dy for m in group)+ds
         magnitude=2*max(Q(0),radius)+1+side
         for m in group:
-            hi=Q(float(model._variables[m.load].ub))+Q(1e-6)+Q(1e-4)*abs(Q(float(model._variables[m.load].ub)))
-            magnitude+=abs(Q(row[m.load]))*max(hi,errors[m][2])+abs(Q(row[m.indicator]))*(1+dy)
+            magnitude+=abs(Q(row[m.load]))*max(errors[m][3],errors[m][2])+abs(Q(row[m.indicator]))*(1+dy)
         n=2*len(row)+4;gamma=Q(n)*Q(2)**-52/(1-Q(n)*Q(2)**-52)
         side+=2*gamma*magnitude+2*Q(n)*Q(2)**-1074
         value=float(side)

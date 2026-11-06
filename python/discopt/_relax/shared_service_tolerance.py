@@ -12,6 +12,7 @@ from discopt.validation.feasibility import ABS_TOL, INT_TOL, BOUND_REL_TOL
 
 U = Q(2)**-52  # a full ulp, also covers the pinned evaluator's square operation
 TINY = Q(2)**-1074
+CHECK_EPS=Q(ABS_TOL)*(1+U)**3
 
 class Refuse(Exception):
     pass
@@ -101,7 +102,7 @@ def tolerance(jet,box):
     # The distance cap only reduces this allowance. Derivative intervals include
     # floating AD operations; using the larger scale is conservative.
     scale=max([Q(1)]+[v.mag()*box[j].mag() for j,v in jet.grad.items()])
-    return Q(ABS_TOL)*scale+jet.error
+    return CHECK_EPS*scale+jet.error+3*TINY
 
 
 def polynomial(p,box):
@@ -125,6 +126,31 @@ def projection_error(p,box,deltas):
     return error
 
 
+def affine_magnitude(expr,columns,load,indicator,count=None):
+    """Uncancelled absolute contributions for an unbounded-load off link."""
+    if count is None:count=[0]
+    count[0]+=1
+    if count[0]>256:raise Refuse()
+    if type(expr) is Variable:
+        j=columns[id(expr)]
+        if j not in (load,indicator):raise Refuse()
+        return (Q(j==load),Q(j==indicator),Q(0))
+    if type(expr) is Constant:
+        return (Q(0),Q(0),abs(Q(float(expr.value))))
+    if type(expr) is UnaryOp and expr.op=='neg':return affine_magnitude(expr.operand,columns,load,indicator,count)
+    if type(expr) is SumOverExpression:
+        parts=[affine_magnitude(e,columns,load,indicator,count) for e in expr.terms]
+        return tuple(sum(p[i] for p in parts) for i in range(3))
+    if type(expr) is not BinaryOp:raise Refuse()
+    a=affine_magnitude(expr.left,columns,load,indicator,count)
+    b=affine_magnitude(expr.right,columns,load,indicator,count)
+    if expr.op in ('+','-'):return tuple(x+y for x,y in zip(a,b))
+    if expr.op=='*':
+        if a[0]==a[1]==0:return tuple(a[2]*v for v in b)
+        if b[0]==b[1]==0:return tuple(b[2]*v for v in a)
+    raise Refuse()
+
+
 def qualify(model,group,capacities,links,packing,work=None):
     """Return (off-load error, active support error) for each mode, or refuse."""
     if work is None:work=[0]
@@ -138,12 +164,24 @@ def qualify(model,group,capacities,links,packing,work=None):
     for j,v in enumerate(vs):
         lo=float(v.lb);hi=float(v.ub)
         if math.isfinite(lo) and math.isfinite(hi):
-            box[j]=Interval(Q(lo)-Q(ABS_TOL)-Q(BOUND_REL_TOL)*abs(Q(lo)),Q(hi)+Q(ABS_TOL)+Q(BOUND_REL_TOL)*abs(Q(hi)))
+            lower=Q(ABS_TOL)+Q(BOUND_REL_TOL)*abs(Q(lo));upper=Q(ABS_TOL)+Q(BOUND_REL_TOL)*abs(Q(hi))
+            box[j]=Interval(Q(lo)-lower-8*U*(abs(Q(lo))+lower)-8*TINY,Q(hi)+upper+8*U*(abs(Q(hi))+upper)+8*TINY)
     dy=Q(INT_TOL);s=group[0].service
-    slo=Q(float(vs[s].lb))-Q(ABS_TOL)-Q(BOUND_REL_TOL)*abs(Q(float(vs[s].lb)))
+    lb=Q(float(vs[s].lb));margin=Q(ABS_TOL)+Q(BOUND_REL_TOL)*abs(lb)
+    slo=lb-margin-8*U*(abs(lb)+margin)-8*TINY
     ds=max(Q(0),-slo)
     for m in group:
-        if m.load not in box:raise Refuse()
+        link,con,_=links[(m.load,m.indicator)]
+        count=[0];at,ay,constant=affine_magnitude(con.body,columns,m.load,m.indicator,count)
+        n=2*count[0]+4;gamma=n*U/(1-n*U)
+        rho=CHECK_EPS*(1+gamma)+gamma
+        a=link[(m.load,)];b=abs(link[(m.indicator,)])
+        if a<=rho*at:raise Refuse()
+        hi=(b*(1+dy)+abs(link.get((),0))+CHECK_EPS+(2*n+8)*TINY+rho*(ay*(1+dy)+constant))/(a-rho*at)
+        lb=Q(float(vs[m.load].lb));margin=Q(ABS_TOL)+Q(BOUND_REL_TOL)*abs(lb)
+        lo=lb-margin-8*U*(abs(lb)+margin)-8*TINY
+        if m.load in box:hi=min(hi,box[m.load].hi)
+        box[m.load]=Interval(lo,hi)
         box[m.indicator]=Interval(-dy,1+dy)
     # Packing must exclude two rounded selectors even at its most permissive
     # source tolerance and after all bound/integrality errors.
@@ -180,5 +218,5 @@ def qualify(model,group,capacities,links,packing,work=None):
             if right>=radius:break
             left=right;right=min(2*right,radius)
         else:raise Refuse()
-        result[m]=(loaderror,active,max(Q(0),-box[m.load].lo))
+        result[m]=(loaderror,active,max(Q(0),-box[m.load].lo),box[m.load].hi)
     return result,ds,dy
