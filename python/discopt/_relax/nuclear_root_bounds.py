@@ -154,6 +154,8 @@ def _capture(expression, index, cache, work, depth=0):
     p, a, count, amp = answer
     if len(p) > _MAX_TERMS or len(a) > _MAX_TERMS or amp > _MAX_BOUND:
         raise Refuse
+    if any(0 < c < Q(1,2**500) for c in a.values()):
+        raise Refuse  # scalar AD products must stay normal before coordinates
     if not any(k for k in p):
         value = p.get((), Q(0))
         if not math.isfinite(float(value)) or Q(float(value)) != value or (value and abs(value) < Q(1,2**500)):
