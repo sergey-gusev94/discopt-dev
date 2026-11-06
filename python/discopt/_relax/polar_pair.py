@@ -205,7 +205,7 @@ def scoped(fn):
                 if len(sc)==3 and sum(i in binary for i in sc)==1 and os.environ.get("DISCOPT_POLAR_PAIR_PERSPECTIVE")=="1":admitted=True
             if os.environ.get("DISCOPT_POLAR_ANGLE_BOUNDS")=="1" and a[0] in bandkeys:admitted=True
         if not admitted:return declined()
-        state=State(model,tuple(zip(map(float,lb),map(float,ub))),seconds=time.perf_counter()-start)
+        state=State(model,tuple(zip(map(float,lb),map(float,ub))),seconds=time.perf_counter()-gate_start)
         # Do not reuse bounds or curvature cached by an earlier unsafe/off solve.
         from discopt._relax.uniform_relax import clear_analysis_cache
         clear_analysis_cache(model)
