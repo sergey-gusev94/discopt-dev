@@ -118,85 +118,106 @@ class Parser:
         raise Decline()
 
 
-def discover(model):
-    """Return groups and exactly decoded affine rows; never approximate a premise."""
-    vs = model._variables
-    if model._parameters or any(v.shape != () for v in vs):
-        return [], []
-    binary = {j for j, v in enumerate(vs) if v.var_type in (VarType.BINARY, VarType.INTEGER)
-              and 0 <= float(v.lb) <= float(v.ub) <= 1}
-    if len(binary) < 2:
-        return [], []
-    nonneg = {j for j, v in enumerate(vs) if float(v.lb) >= 0}
-    parser = Parser(model)
-    affine, nonlinear = [], []
+def _nonlinear_shape(expr, budget):
+    """Node types only: look for scalar column interactions before rationals."""
+    stack=[expr]; nonlinear=False;columns=set()
+    while stack:
+        e=stack.pop();budget[0]+=1
+        if budget[0]>100000:raise Budget()
+        if type(e) is Variable:columns.add(id(e))
+        if nonlinear and len(columns)>3:return None
+        if type(e) is BinaryOp:
+            if e.op in ('*','/'):
+                # Constant scaling does not make an affine row a candidate.
+                if type(e.left) is not Constant and type(e.right) is not Constant:
+                    nonlinear=True
+            elif e.op=='**' and type(e.right) is Constant and float(e.right.value)!=1:
+                nonlinear=True
+            stack.extend((e.left,e.right))
+        elif type(e) is UnaryOp:stack.append(e.operand)
+        elif type(e) is SumOverExpression:stack.extend(e.terms)
+    return (True if 2<=len(columns)<=3 else None) if nonlinear else False
+
+
+def _discover(model):
+    vs=model._variables
+    if model._parameters or any(v.shape!=() for v in vs):return [],[],None
+    binary={j for j,v in enumerate(vs) if v.var_type in (VarType.BINARY,VarType.INTEGER)
+            and 0<=float(v.lb)<=float(v.ub)<=1}
+    if len(binary)<2:return [],[],None
+    nonneg={j for j,v in enumerate(vs) if float(v.lb)>=0}
+    parser=Parser(model);candidates=[];linear=[];affine=[];potential=[]
     try:
+        budget=[0]
         for con in model._constraints:
+            if type(con) is not Constraint or con.rhs!=0:continue
+            shape=_nonlinear_shape(con.body,budget)
+            if shape is not None:(candidates if shape else linear).append(con)
+        for con in candidates:
+            try:p,d=parser.expression(con.body)
+            except Budget:raise
+            except Decline:continue
+            sense=getattr(con.sense,'value',con.sense)
+            for sign in ((1,-1) if sense=='==' else (1,) if sense=='<=' else (-1,) if sense=='>=' else ()):
+                row={k:sign*a for k,a in p.items() if a}
+                for pair,q in row.items():
+                    if len(pair)!=2 or pair[0]==pair[1] or q<=0:continue
+                    for service,load in (pair,pair[::-1]):
+                        if service not in nonneg or service in binary or load not in nonneg or load in binary:continue
+                        ys={j for mon in row for j in mon if j in binary}
+                        for y in sorted(ys) if ys else [None]:
+                            active={}
+                            for mon,a in row.items():
+                                key=tuple(j for j in mon if j!=y);active[key]=active.get(key,Q(0))+a
+                            active={k:a for k,a in active.items() if a}
+                            c=active.get((load,),0);al=-active.get((service,),0)
+                            if c>0 and al>0 and active=={tuple(sorted(pair)):q,(load,):c,(service,):-al}:
+                                potential.append((service,load,y,c/q,al/q,(row,d,con,sign,q)))
+        if not potential:return [],[],None
+        # Only capacity candidates pay for exact affine-premise decoding.
+        links={};packing=[]
+        for con in linear:
             parser.charge()
-            if type(con) is not Constraint or con.rhs != 0:
-                continue
-            try:
-                p, d = parser.expression(con.body)
-            except Budget:
-                raise
-            except Decline:
-                continue
-            sense = getattr(con.sense, 'value', con.sense)
-            for sign in ((1, -1) if sense == '==' else (1,) if sense == '<=' else (-1,) if sense == '>=' else ()):
-                row = {k: sign * a for k, a in p.items() if a}
-                # Affine premises must have a constant denominator.
-                if all(len(k) <= 1 for k in row) and d == {(): Q(1)}:
-                    affine.append((row, sense == '=='))
-                elif any(len(k) == 2 for k in row):
-                    nonlinear.append(row)
-        gates = {}
-        packing = []
-        for row, _ in affine:
-            terms = {k[0]: a for k, a in row.items() if k}
-            if len(terms) == 2 and row.get((), 0) >= 0:
-                for t, a in terms.items():
-                    y = next(j for j in terms if j != t)
-                    if t in nonneg and t not in binary and a > 0 and y in binary and terms[y] < 0:
-                        gates.setdefault(t, set()).add(y)
-            if terms and all(j in nonneg and a > 0 for j, a in terms.items()):
-                packing.append((terms, -row.get((), Q(0))))
-        modes = []
-        for p in nonlinear:
-            for pair, q in p.items():
-                if len(pair) != 2 or pair[0] == pair[1] or q <= 0:
-                    continue
-                for s, t in (pair, pair[::-1]):
-                    if s not in nonneg or s in binary or t not in gates:
-                        continue
-                    for y in sorted(gates[t]):
-                        parser.charge(len(p))
-                        active = {}
-                        for mon, a in p.items():
-                            key = tuple(j for j in mon if j != y)
-                            active[key] = active.get(key, Q(0)) + a
-                        active = {k: a for k, a in active.items() if a}
-                        c, al = active.get((t,), 0), -active.get((s,), 0)
-                        if c > 0 and al > 0 and active == {tuple(sorted((s, t))): q, (t,): c, (s,): -al}:
-                            modes.append(Mode(s, t, y, c / q, al / q))
-                            if len(modes) > 4096:
-                                raise Budget()
-        groups = []
-        seen = set()
-        for s in sorted({m.service for m in modes}):
-            for terms, side in packing:
+            try:p,d=parser.expression(con.body)
+            except Budget:raise
+            except Decline:continue
+            if d!={():Q(1)} or any(len(k)>1 for k in p):continue
+            sense=getattr(con.sense,'value',con.sense)
+            for sign in ((1,-1) if sense=='==' else (1,) if sense=='<=' else (-1,) if sense=='>=' else ()):
+                row={k:sign*a for k,a in p.items() if a};affine.append((row,sense=='=='))
+                terms={k[0]:a for k,a in row.items() if k}
+                if len(terms)==2 and row.get((),0)>=0:
+                    for t,a in terms.items():
+                        y=next(j for j in terms if j!=t)
+                        if t in nonneg and t not in binary and a>0 and y in binary and terms[y]<0:
+                            links.setdefault((t,y),(row,con,sign))
+                if terms and all(j in nonneg and a>0 for j,a in terms.items()):packing.append((row,con,sign))
+        modes=[];capacities={}
+        for service,load,y,c,alpha,source in potential:
+            for t,z in links:
+                parser.charge()
+                if load==t and (y is None or y==z):
+                    m=Mode(service,load,z,c,alpha)
+                    if m not in capacities:modes.append(m);capacities[m]=source
+                    if len(modes)>4096:raise Budget()
+        groups=[];seen=set();packs={}
+        for service in sorted({m.service for m in modes}):
+            for source in packing:
+                row,_,_=source;terms={k[0]:a for k,a in row.items() if k};side=-row.get((),Q(0))
                 parser.charge(len(modes))
-                eligible = [m for m in modes if m.service == s and m.indicator in terms
-                            and terms[m.indicator] >= side]
-                # Conservative equal-coefficient packing premise; a subset is safe.
+                eligible=[m for m in modes if m.service==service and m.indicator in terms and terms[m.indicator]>=side]
                 for a in sorted({terms[m.indicator] for m in eligible}):
-                    group = tuple(dict.fromkeys(m for m in eligible if terms[m.indicator] == a))
-                    ys = [m.indicator for m in group]
-                    if len(group) >= 2 and len(set(ys)) == len(ys) and group not in seen:
-                        seen.add(group)
-                        groups.append(group)
-        return groups, affine
-    except Budget:
-        return [], []
+                    group=tuple(m for m in eligible if terms[m.indicator]==a)
+                    roles={m.load for m in group}|{m.indicator for m in group}
+                    if len(group)>=2 and len(roles)==2*len(group) and service not in roles and group not in seen:
+                        seen.add(group);groups.append(group);packs[group]=source
+        return groups,affine,(capacities,links,packs)
+    except Budget:return [],[],None
+
+
+def discover(model):
+    groups,affine,_=_discover(model)
+    return groups,affine
 
 
 def reference(t, y, alpha):
@@ -231,22 +252,57 @@ def coefficients(group, anchors):
     return out
 
 
-def prepare(model, seconds=5.0):
+def prepare(model, rounds=MAX_ROUNDS):
     """Compute <=128 cuts privately, then return source constraints for this solve."""
     start = time.perf_counter()
-    groups, affine = discover(model)
+    groups, affine, proof = _discover(model)
+    from discopt._relax.shared_service_tolerance import qualify, Refuse
+    qualified={}
+    for group in groups[:MAX_ROWS//len(SEEDS)]:
+        try:qualified[group]=qualify(model,group,proof[0],proof[1],proof[2][group])
+        except (Refuse, OverflowError, ValueError, KeyError):continue
+    groups=list(qualified)
     cuts, seen = [], set()
-    def store(row):
-        key = tuple(sorted(row.items()))
+    def certified(group, anchors):
+        row=coefficients(group,anchors)
+        errors,ds,dy=qualified[group]
+        side=ds
+        exact={}
+        for m,k in zip(group,anchors):
+            a=m.c/m.alpha*Q(float(k))**2;b=m.c*(Q(float(k))-1)**2
+            off,active,dt=errors[m]
+            side+=a*(off+active)+b*dy
+            exact[m.load]=exact.get(m.load,Q(0))+a
+            exact[m.indicator]=exact.get(m.indicator,Q(0))-b
+        for j,a in exact.items():
+            margin=dy if any(m.indicator==j for m in group) else max(e[2] for m,e in errors.items() if m.load==j)
+            side+=(a-Q(row[j]))*margin
+        # On the only box where the row can be positive, also pay for its
+        # own dot-product evaluation. Beyond twice that radius its negative
+        # service term dominates the binary64 forward-error bound.
+        radius=sum(Q(row[m.load])*(Q(float(model._variables[m.load].ub))+Q(1e-6)+Q(1e-4)*abs(Q(float(model._variables[m.load].ub))))+abs(Q(row[m.indicator]))*dy for m in group)+ds
+        magnitude=2*max(Q(0),radius)+1+side
+        for m in group:
+            hi=Q(float(model._variables[m.load].ub))+Q(1e-6)+Q(1e-4)*abs(Q(float(model._variables[m.load].ub)))
+            magnitude+=abs(Q(row[m.load]))*max(hi,errors[m][2])+abs(Q(row[m.indicator]))*(1+dy)
+        n=2*len(row)+4;gamma=Q(n)*Q(2)**-52/(1-Q(n)*Q(2)**-52)
+        side+=2*gamma*magnitude+2*Q(n)*Q(2)**-1074
+        value=float(side)
+        if not math.isfinite(value) or value>1e12:raise Decline()
+        if Q(value)<side:value=math.nextafter(value,math.inf)
+        return row,value
+    def store(item):
+        row,side=item
+        key = (tuple(sorted(row.items())),side)
         if key in seen or len(cuts) >= MAX_ROWS:
             return False
         seen.add(key)
-        cuts.append(row)
+        cuts.append((row,side))
         return True
     for k in SEEDS:
         for group in groups:
             try:
-                store(coefficients(group, [k] * len(group)))
+                store(certified(group, [k] * len(group)))
             except (Decline, OverflowError):
                 continue
     # The LP is a reference generator only. Unsupported objectives retain seeds.
@@ -270,11 +326,10 @@ def prepare(model, seconds=5.0):
             bounds = [(float(v.lb), float(v.ub)) for v in model._variables]
             # Seed is round 1; <=15 independent batches, with a final resolve unnecessary
             # here because no LP objective or solution is returned to the solver.
-            for _ in range(MAX_ROUNDS - 1):
-                remaining = seconds - (time.perf_counter() - start)
-                if remaining <= 0 or len(cuts) >= MAX_ROWS:
+            for _ in range(max(0,min(rounds,MAX_ROUNDS)-1)):
+                if len(cuts) >= MAX_ROWS:
                     break
-                rows = base + [(r, 0.0) for r in cuts]
+                rows = base + list(cuts)
                 ii, jj, aa = [], [], []
                 for i, (r, _) in enumerate(rows):
                     for j, a in r.items():
@@ -283,13 +338,13 @@ def prepare(model, seconds=5.0):
                 with warnings.catch_warnings():
                     warnings.filterwarnings('ignore', message='Unrecognized options detected', category=OptimizeWarning)
                     res = linprog(c, A_ub=A, b_ub=[b for _, b in rows], bounds=bounds,
-                                  method='highs-ds', options={'time_limit': min(5.0, remaining), 'parallel': False})
+                                  method='highs-ds', options={'maxiter': 1000, 'parallel': False})
                 if not res.success or res.x is None or not np.all(np.isfinite(res.x)):
                     break
                 added = False
                 for group in groups:
                     try:
-                        row = coefficients(group, [reference(res.x[m.load], res.x[m.indicator], float(m.alpha)) for m in group])
+                        row,side = certified(group, [reference(res.x[m.load], res.x[m.indicator], float(m.alpha)) for m in group])
                     except (Decline, OverflowError):
                         continue
                     products = [Q(a) * Q(float(res.x[j])) for j, a in row.items()]
@@ -297,13 +352,13 @@ def prepare(model, seconds=5.0):
                     # A conservative enclosure of Discopt's relative row tolerance;
                     # exact residuals leave a positive but tolerance-sized miss alone.
                     tol = Q(2e-4) * max(Q(1), sum(map(abs, products), Q(0)))
-                    if activity > tol:
-                        added |= store(row)
+                    if activity > Q(side)+tol:
+                        added |= store((row,side))
                 if not added:
                     break
     result = []
-    for row in cuts:
+    for row,side in cuts:
         body = sum(a * model._variables[j] for j, a in row.items() if a)
-        result.append(Constraint(body, '<=', 0.0))
+        result.append(Constraint(body-side, '<=', 0.0))
     print(f'[feature] name=shared-service-perspective applicable={int(bool(groups))} acted={int(bool(result))} seconds={time.perf_counter()-start:.6f}', file=sys.stderr)
     return result

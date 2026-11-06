@@ -6216,13 +6216,16 @@ def _solve_leaves_model_unchanged(fn):
                 from discopt._relax.shared_service import prepare
 
                 bound = inspect.signature(fn).bind(model, *args, **kwargs)
-                limit = float(bound.arguments.get("time_limit", 3600.0))
-                if limit > 0:
+                bound.apply_defaults()
+                allowance = bound.arguments.get("time_limit")
+                limit = float(allowance) if allowance is not None else None
+                if limit is None or limit > 0:
                     started = _time.perf_counter()
-                    rows = prepare(model, seconds=min(5.0, limit * 0.1))
+                    rows = prepare(model)
                     if rows:
                         model._constraints.extend(rows)
-                        bound.arguments["time_limit"] = limit - (_time.perf_counter() - started)
+                        if limit is not None:
+                            bound.arguments["time_limit"] = limit - (_time.perf_counter() - started)
                 result = fn(*bound.args, **bound.kwargs)
             else:
                 result = fn(model, *args, **kwargs)

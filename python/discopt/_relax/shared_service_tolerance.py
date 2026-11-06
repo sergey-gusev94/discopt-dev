@@ -1,0 +1,174 @@
+"""Outward certificates for the source verifier's tolerance-relaxed block.
+
+Intervals and floating evaluation errors use exact binary64 rationals. Only
++, -, *, reciprocal and square are admitted. No sampled residual is a proof.
+"""
+from fractions import Fraction as Q
+from dataclasses import dataclass
+import math
+from discopt.modeling.core import Variable, Constant, UnaryOp, BinaryOp, SumOverExpression
+from discopt.validation.feasibility import ABS_TOL, INT_TOL, BOUND_REL_TOL
+
+U = Q(2)**-52  # a full ulp, also covers the pinned evaluator's square operation
+TINY = Q(2)**-1074
+
+class Refuse(Exception):
+    pass
+
+@dataclass
+class Interval:
+    lo: Q
+    hi: Q
+    def __add__(a,b): return Interval(a.lo+b.lo,a.hi+b.hi)
+    def __neg__(a): return Interval(-a.hi,-a.lo)
+    def __sub__(a,b): return a+-b
+    def __mul__(a,b):
+        p=[a.lo*b.lo,a.lo*b.hi,a.hi*b.lo,a.hi*b.hi]
+        return Interval(min(p),max(p))
+    def mag(a): return max(abs(a.lo),abs(a.hi))
+    def inv(a):
+        if a.lo<=0<=a.hi: raise Refuse()
+        return Interval(1/a.hi,1/a.lo)
+    def rounded(a):
+        e=U*a.mag()+TINY
+        return Interval(a.lo-e,a.hi+e)
+
+ZERO=Interval(Q(0),Q(0))
+ONE=Interval(Q(1),Q(1))
+
+@dataclass
+class Jet:
+    value: Interval
+    error: Q
+    grad: dict
+    def __add__(a,b):
+        v=a.value+b.value
+        e=a.error+b.error+U*(a.value.mag()+b.value.mag()+a.error+b.error)+TINY
+        g={j:(a.grad.get(j,ZERO)+b.grad.get(j,ZERO)).rounded() for j in a.grad.keys()|b.grad.keys()}
+        return Jet(v,e,g)
+    def __neg__(a): return Jet(-a.value,a.error,{j:-v for j,v in a.grad.items()})
+    def __sub__(a,b): return a+-b
+    def floating(a): return Interval(a.value.lo-a.error,a.value.hi+a.error)
+    def __mul__(a,b):
+        ma,mb=a.value.mag(),b.value.mag()
+        e=ma*b.error+mb*a.error+a.error*b.error+U*(ma+a.error)*(mb+b.error)+TINY
+        g={j:((a.grad.get(j,ZERO)*b.floating()).rounded()+(b.grad.get(j,ZERO)*a.floating()).rounded()).rounded() for j in a.grad.keys()|b.grad.keys()}
+        return Jet(a.value*b.value,e,g)
+    def inv(a):
+        v=a.value.inv(); f=a.floating().inv()
+        low=min(abs(a.value.lo),abs(a.value.hi))
+        if low<=a.error: raise Refuse()
+        e=a.error/(low*(low-a.error))+U*f.mag()+TINY
+        factor=-(f*f).rounded()
+        return Jet(v,e,{j:(v*factor).rounded() for j,v in a.grad.items()})
+
+
+def expression(expr, columns, box, count=None):
+    if count is None: count=[0]
+    count[0]+=1
+    if count[0]>256: raise Refuse()
+    if type(expr) is Variable and id(expr) in columns:
+        j=columns[id(expr)]
+        return Jet(box[j],Q(0),{j:ONE})
+    if type(expr) is Constant and expr.value.shape==():
+        v=Q(float(expr.value));return Jet(Interval(v,v),Q(0),{})
+    if type(expr) is UnaryOp and expr.op=='neg': return -expression(expr.operand,columns,box,count)
+    if type(expr) is SumOverExpression:
+        v=Jet(ZERO,Q(0),{})
+        for child in expr.terms:v=v+expression(child,columns,box,count)
+        return v
+    if type(expr) is not BinaryOp: raise Refuse()
+    a=expression(expr.left,columns,box,count)
+    if expr.op=='**':
+        if type(expr.right) is not Constant: raise Refuse()
+        exponent=float(expr.right.value)
+        if exponent==2:return a*a
+        if exponent==-1:return a.inv()
+        raise Refuse()
+    b=expression(expr.right,columns,box,count)
+    if expr.op=='+':return a+b
+    if expr.op=='-':return a-b
+    if expr.op=='*':return a*b
+    if expr.op=='/':return a*b.inv()
+    raise Refuse()
+
+
+def tolerance(jet,box):
+    # The distance cap only reduces this allowance. Derivative intervals include
+    # floating AD operations; using the larger scale is conservative.
+    scale=max([Q(1)]+[v.mag()*box[j].mag() for j,v in jet.grad.items()])
+    return Q(ABS_TOL)*scale+jet.error
+
+
+def polynomial(p,box):
+    v=ZERO
+    for mon,a in p.items():
+        term=Interval(a,a)
+        for j in mon:term=term*box[j]
+        v=v+term
+    return v
+
+
+def projection_error(p,box,deltas):
+    error=Q(0)
+    for j,delta in deltas.items():
+        derivative={}
+        for mon,a in p.items():
+            for i,k in enumerate(mon):
+                if k==j:
+                    key=mon[:i]+mon[i+1:];derivative[key]=derivative.get(key,Q(0))+a
+        error+=polynomial(derivative,box).mag()*delta
+    return error
+
+
+def qualify(model,group,capacities,links,packing):
+    """Return (off-load error, active support error) for each mode, or refuse."""
+    vs=model._variables;columns={id(v):j for j,v in enumerate(vs)}
+    box={}
+    for j,v in enumerate(vs):
+        lo=float(v.lb);hi=float(v.ub)
+        if math.isfinite(lo) and math.isfinite(hi):
+            box[j]=Interval(Q(lo)-Q(ABS_TOL)-Q(BOUND_REL_TOL)*abs(Q(lo)),Q(hi)+Q(ABS_TOL)+Q(BOUND_REL_TOL)*abs(Q(hi)))
+    dy=Q(INT_TOL);s=group[0].service
+    slo=Q(float(vs[s].lb))-Q(ABS_TOL)-Q(BOUND_REL_TOL)*abs(Q(float(vs[s].lb)))
+    ds=max(Q(0),-slo)
+    for m in group:
+        if m.load not in box:raise Refuse()
+        box[m.indicator]=Interval(-dy,1+dy)
+    # Packing must exclude two rounded selectors even at its most permissive
+    # source tolerance and after all bound/integrality errors.
+    p,con,sign=packing
+    if any(k[0] not in box for k in p if k):raise Refuse()
+    jet=expression(con.body,columns,box)
+    allowance=tolerance(jet,box)
+    a=p.get((group[0].indicator,),Q(0))
+    lower=p.get((),Q(0))+2*a
+    ys={m.indicator for m in group}
+    for mon,v in p.items():
+        if mon:lower+=v*(-dy if mon[0] in ys else box[mon[0]].lo)
+    if lower<=allowance:raise Refuse()
+    radius=sum(Q(16384)*m.c/m.alpha*box[m.load].hi+Q(16129)*m.c*dy for m in group)+ds
+    result={}
+    for m in group:
+        p,den,con,sign,q=capacities[m]
+        if any(j not in (s,m.load,m.indicator) for mon in p for j in mon):raise Refuse()
+        off,offcon,offsign=links[(m.load,m.indicator)]
+        obox=dict(box);obox[s]=Interval(-ds,max(Q(0),radius));obox[m.indicator]=Interval(-dy,dy)
+        oj=expression(offcon.body,columns,obox)
+        oe=tolerance(oj,obox)
+        loaderror=max(Q(0),(oe-off.get((),0)+abs(off[(m.indicator,)])*dy)/off[(m.load,)])
+        active=Q(0);left=Q(0);right=min(m.c,max(Q(0),radius))
+        for _ in range(128):
+            b=dict(box);b[s]=Interval(min(-ds,left),right) if left==0 else Interval(left,right)
+            b[m.indicator]=Interval(1-dy,1+dy)
+            b[m.load]=Interval(min(Q(0),b[m.load].lo),b[m.load].hi)
+            j=expression(con.body,columns,b)
+            d=polynomial(den,b)
+            if d.lo<=0:raise Refuse()
+            e=d.hi*tolerance(j,b)+projection_error(p,b,{s:ds,m.load:max(Q(0),-box[m.load].lo),m.indicator:dy})
+            active=max(active,e/(q*(m.c+left)))
+            if right>=radius:break
+            left=right;right=min(2*right,radius)
+        else:raise Refuse()
+        result[m]=(loaderror,active,max(Q(0),-box[m.load].lo))
+    return result,ds,dy

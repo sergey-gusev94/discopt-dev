@@ -31,7 +31,7 @@ def test_forms_and_heterogeneous_parameters(form):
     groups,_=discover(m)
     assert len(groups)==1
     assert [(p.c,p.alpha) for p in groups[0]]==[(Q(2),Q(3))]*2
-    rows=prepare(m,seconds=2)
+    rows=prepare(m,rounds=16)
     assert 8<=len(rows)<=128
 
 
@@ -108,7 +108,7 @@ def test_refinement_accepts_long_affine_objective():
     # Another LP may already have initialized HiGHS's global worker pool.
     from scipy.optimize import linprog
     assert linprog([1.0],bounds=[(0,1)],method='highs').success
-    assert len(prepare(m,seconds=2))>8
+    assert len(prepare(m,rounds=16))>8
 
 
 @pytest.mark.parametrize('form',[1,4])
@@ -140,7 +140,7 @@ def test_nonfinite_reference_point_keeps_only_valid_seeds(monkeypatch):
     import scipy.optimize
     m,*_=model()
     monkeypatch.setattr(scipy.optimize,'linprog',lambda *a,**kw: SimpleNamespace(success=True,x=np.full(len(m._variables),np.nan)))
-    assert len(prepare(m,seconds=2))==8
+    assert len(prepare(m,rounds=16))==8
 
 
 
@@ -160,3 +160,77 @@ def test_nonmatching_owner_forwards_budget_exactly(monkeypatch):
     @_solve_leaves_model_unchanged
     def capture(m,time_limit=10):return time_limit
     assert capture(Model(),time_limit=12.0)==12.0
+
+
+@pytest.mark.parametrize('case',['off','packing','capacity','scaled-capacity'])
+def test_source_tolerance_points_survive_actual_verifier(case):
+    from discopt.validation.feasibility import verify_point
+    m=Model();s=m.continuous('service',lb=0)
+    t=[m.continuous(f't{i}',lb=0,ub=1) for i in range(2)]
+    y=[m.binary(f'y{i}') for i in range(2)]
+    for i in range(2):
+        m.subject_to(t[i]<=y[i])
+        scale=0.001 if case=='scaled-capacity' else 1.0
+        m.subject_to(scale*(s*t[i]+t[i]*y[i]-s*y[i])<=0)
+    scale=1e-13 if case=='packing' else 1.0
+    m.subject_to(scale*sum(y)<=scale);m.minimize(s)
+    point={'off':[0,1e-7,0,0,0],'packing':[1,.5,.5,1,1],
+           'capacity':[127-0.0001,127/128,0,1,0],
+           'scaled-capacity':[127-0.0001,127/128,0,1,0]}[case]
+    point=np.asarray(point,dtype=float)
+    assert verify_point(m,point).ok
+    rows=prepare(m,rounds=1)
+    if case=='packing':assert not rows
+    else:assert rows
+    m._constraints.extend(rows)
+    assert verify_point(m,point).ok
+
+
+def test_refuses_two_selection_packing_and_negative_bounds():
+    m,s,t,y=model();m._constraints[-2]=sum(y)<=2
+    assert not discover(m)[0]
+    for column in ('service','load0'):
+        m,s,t,y=model();(s if column=='service' else t[0]).lb=-1
+        assert not discover(m)[0]
+
+
+def test_none_budget_and_signature_default(monkeypatch):
+    from discopt.modeling.core import _solve_leaves_model_unchanged
+    monkeypatch.setenv('DISCOPT_SHARED_SERVICE_PERSPECTIVE','1')
+    @_solve_leaves_model_unchanged
+    def capture(m,time_limit=7):return time_limit
+    assert capture(Model(),time_limit=None) is None
+    assert capture(Model())==7
+
+
+def test_reference_work_is_deterministic(monkeypatch):
+    import discopt._relax.shared_service as ss
+    m,*_=model();first=prepare(m)
+    monkeypatch.setattr(ss.time,'perf_counter',lambda:1e9)
+    second=prepare(m)
+    parser=ss.Parser(m)
+    assert [parser.expression(c.body) for c in first]==[parser.expression(c.body) for c in second]
+
+
+@pytest.mark.parametrize('kind',['affine','unsupported-nonlinear'])
+def test_cheap_shape_gate_avoids_exact_parsing(kind,monkeypatch):
+    import discopt._relax.shared_service as ss
+    m=Model();y=[m.binary(f'y{i}') for i in range(2)]
+    x=[m.continuous(f'x{i}',lb=0,ub=1) for i in range(5)]
+    m.subject_to(sum(y)<=1)
+    m.subject_to(sum(x)<=1 if kind=='affine' else x[0]*x[1]+sum(x[2:])<=1)
+    monkeypatch.setattr(ss.Parser,'expression',lambda *a,**kw:pytest.fail('unnecessary exact parsing'))
+    assert not discover(m)[0]
+
+
+def test_wrong_capacity_does_not_parse_affine_premises(monkeypatch):
+    import discopt._relax.shared_service as ss
+    m=Model();y=[m.binary(f'y{i}') for i in range(2)]
+    x=m.continuous('x',lb=0,ub=1);t=m.continuous('t',lb=0,ub=1)
+    linear=sum(y)<=1;m.subject_to(linear);m.subject_to(x*x+t<=1)
+    original=ss.Parser.expression
+    def checked(self,expr,*args):
+        assert expr is not linear.body
+        return original(self,expr,*args)
+    monkeypatch.setattr(ss.Parser,'expression',checked)
+    assert not discover(m)[0]
