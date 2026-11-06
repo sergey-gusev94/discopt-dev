@@ -265,3 +265,14 @@ def test_native_polynomial_routes_receive_the_identical_model():
     y = m.continuous("y", lb=0, ub=2)
     m.minimize((x - 1.5) ** 2 + x * y)
     assert strengthen(m, emit=False) is m
+
+
+def test_large_table_rows_have_shallow_expression_trees():
+    from discopt._relax.canonical_expr import canonicalize
+
+    m = Model()
+    x = m.integer("x", lb=1, ub=1500)
+    m.minimize(sqrt(x))
+    n = strengthen(m, emit=False)
+    assert n is not m
+    canonicalize(n)  # A left-associated 1501-term value link raised RecursionError.

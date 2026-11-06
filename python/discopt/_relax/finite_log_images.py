@@ -796,9 +796,14 @@ class _Plan:
             added_names.append(name)
             (dst.binary(name) if binary else dst.continuous(name, lb=lo, ub=hi))
         for r in self.rows:
-            expr = Constant(0.0)
-            for j, a in r.terms.items():
-                expr = expr + float(a) * dst._variables[j]
+            # A long left-associated sum can exceed the downstream compiler's
+            # recursion limit even though the bounded source DAG is shallow.
+            terms = [float(a) * dst._variables[j] for j, a in r.terms.items()]
+            while len(terms) > 1:
+                terms = [terms[k] + terms[k + 1] for k in range(0, len(terms) - 1, 2)] + (
+                    terms[-1:] if len(terms) % 2 else []
+                )
+            expr = terms[0] if terms else Constant(0.0)
             if r.lower is not None:
                 dst.subject_to(expr >= _down(r.lower))
             if r.upper is not None:
