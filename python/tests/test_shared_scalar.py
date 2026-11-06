@@ -212,6 +212,13 @@ def test_switch_on_identity_without_pairs_on_cold_python_tree(monkeypatch):
     monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL","0")
     monkeypatch.setenv("DISCOPT_INCREMENTAL_MC","0")
     monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS","0")
+    from discopt._relax.mccormick_lp import MccormickLPRelaxer
+    original=MccormickLPRelaxer.solve_at_node
+    captures=[]
+    def spy(self,*args,**kwargs):
+        if kwargs.get("out_cuts") is not None: captures.append(True)
+        return original(self,*args,**kwargs)
+    monkeypatch.setattr(MccormickLPRelaxer,"solve_at_node",spy)
     def solve(flag):
         monkeypatch.setenv(ss.FLAG,flag)
         m=dm.Model();x=m.continuous("x",lb=-2,ub=2);y=m.continuous("y",lb=-2,ub=2)
@@ -219,6 +226,7 @@ def test_switch_on_identity_without_pairs_on_cold_python_tree(monkeypatch):
         r=m.solve(time_limit=30,threads=1,deterministic=True,max_nodes=20)
         return r.status,r.objective,r.bound,r.node_count
     assert solve("0")==solve("1")
+    assert not captures
 
 
 @pytest.mark.parametrize("a,b",[(2.,0.),(2.,1.)])
