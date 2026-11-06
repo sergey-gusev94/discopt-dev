@@ -14671,7 +14671,10 @@ def solve_model(
             and decomposition is None and decomposition_structure is None
             and kwargs.get("iteration_callback") is None
         )
-        model = _finite_images(model, allowed=_finite_allowed)
+        model = _finite_images(
+            model, allowed=_finite_allowed,
+            emit=os.environ.get("DISCOPT_FEATURE_MARKERS", "0") == "1",
+        )
 
     def _remaining_budget() -> float:
         return max(0.0, float(time_limit) - (time.perf_counter() - _solve_t0))

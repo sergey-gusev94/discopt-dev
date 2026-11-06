@@ -6,11 +6,10 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-
-from discopt.modeling import Model, from_nl, sqrt, log
+from discopt._relax.finite_log_images import _Plan, _scale, strengthen
+from discopt.modeling import Model, from_nl, log, sqrt
 from discopt.modeling.core import BinaryOp, Constant, FunctionCall, UnaryOp, Variable
-from discopt.validation.feasibility import verify_point, ABS_TOL, INT_TOL
-from discopt._relax.finite_log_images import strengthen, _Plan, _scale
+from discopt.validation.feasibility import ABS_TOL, INT_TOL, verify_point
 
 
 def _value(e, point):
@@ -56,6 +55,7 @@ def _lift_exists(model, point):
     assert verify_point(model, point).ok
     p = _plan(model)
     assert p.blocks > 0
+    highspy.Highs.resetGlobalScheduler(True)
     h = highspy.Highs()
     h.setOptionValue("output_flag", False)
     h.setOptionValue("threads", 1)
@@ -203,8 +203,8 @@ def test_nonlinear_defining_row_is_not_a_finite_image():
 
 
 def test_root_product_graph_has_the_source_canonical_owner():
-    from discopt._relax.uniform_relax import _Builder, _get_analysis_cache
     from discopt._relax.model_utils import flat_variable_bounds
+    from discopt._relax.uniform_relax import _Builder, _get_analysis_cache
 
     m = Model()
     a = m.binary("a")
@@ -247,3 +247,21 @@ def test_tls4_root_bound_shares_the_new_and_source_graphs():
     cand = build_uniform_relaxation(n).model.solve(time_limit=10, backend="highs")
     assert base.status == "optimal" and cand.status == "optimal"
     assert cand.bound > base.bound + 1 and cand.bound < 8.3
+
+
+def test_deep_expression_refuses_before_native_recursion_limit():
+    m = Model()
+    x = m.integer("x", lb=1, ub=4)
+    e = x
+    for _ in range(300):
+        e = BinaryOp("+", e, Constant(1.0))
+    m.minimize(sqrt(e))
+    assert strengthen(m, emit=False) is m
+
+
+def test_native_polynomial_routes_receive_the_identical_model():
+    m = Model()
+    x = m.integer("x", lb=-4, ub=4)
+    y = m.continuous("y", lb=0, ub=2)
+    m.minimize((x - 1.5) ** 2 + x * y)
+    assert strengthen(m, emit=False) is m

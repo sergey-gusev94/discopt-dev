@@ -7,11 +7,11 @@ All generated rows are planned before a new Model is created.
 
 from __future__ import annotations
 
+import math
+import time
 from dataclasses import dataclass
 from decimal import Decimal, localcontext
 from fractions import Fraction as Q
-import math
-import time
 
 from discopt.modeling.core import (
     BinaryOp,
@@ -27,7 +27,7 @@ from discopt.modeling.core import (
     carry_validation_guards,
 )
 from discopt.mpec import carry_complementarities
-from discopt.validation.feasibility import ABS_TOL, INT_TOL, BOUND_REL_TOL
+from discopt.validation.feasibility import ABS_TOL, BOUND_REL_TOL, INT_TOL
 
 _WORK = 1 << 18
 _ENTRIES = 4096
@@ -117,10 +117,10 @@ def _function(kind: str, lo: Q, hi: Q, exponent: int = 1) -> tuple[Q, Q]:
             b = Decimal(hi.numerator) / Decimal(hi.denominator)
             a, b = a.next_minus(), b.next_plus()
             f = (lambda x: x.ln()) if kind == "log" else (lambda x: x.exp())
-            l, u = f(a).next_minus(), f(b).next_plus()
-            if not l.is_finite() or not u.is_finite():
+            lo_value, u = f(a).next_minus(), f(b).next_plus()
+            if not lo_value.is_finite() or not u.is_finite():
                 raise _Decline
-            return Q(l), Q(u)
+            return Q(lo_value), Q(u)
     if kind == "power" and -16 <= exponent <= 16:
         if exponent < 0 and lo <= 0 <= hi:
             raise _Decline
@@ -154,6 +154,9 @@ class _Plan:
         self.ids = {id(v): i for i, v in enumerate(self.vars)}
         self.work = 0
         self.memory = 0
+        self.depth = 0
+        self.charge(512 * len(self.vars))
+        self.tick(len(self.vars))
         self.linked_images: set[int] = set()
         self.affines: dict[int, _Affine | None] = {}
         self.rows: list[_Row] = []
@@ -190,6 +193,15 @@ class _Plan:
         return a
 
     def affine(self, e: Expression) -> _Affine | None:
+        self.depth += 1
+        try:
+            if self.depth > 128:
+                raise _Decline
+            return self._affine(e)
+        finally:
+            self.depth -= 1
+
+    def _affine(self, e: Expression) -> _Affine | None:
         self.tick()
         if id(e) in self.affines:
             return self.affines[id(e)]
@@ -343,16 +355,16 @@ class _Plan:
                 try:
                     for j, c in sorted(a.terms.items()):
                         lo, hi = self.bounds(j)
-                        l = math.ceil(lo - Q(INT_TOL))
+                        lo_value = math.ceil(lo - Q(INT_TOL))
                         u = math.floor(hi + Q(INT_TOL))
                         if (
-                            u < l
-                            or u - l >= _ENTRIES
-                            or len(values) * (u - l + 1) > _WORK - self.work
+                            u < lo_value
+                            or u - lo_value >= _ENTRIES
+                            or len(values) * (u - lo_value + 1) > _WORK - self.work
                         ):
                             raise _Decline
-                        self.tick(len(values) * (u - l + 1))
-                        values = {v + c * k for v in values for k in range(l, u + 1)}
+                        self.tick(len(values) * (u - lo_value + 1))
+                        values = {v + c * k for v in values for k in range(lo_value, u + 1)}
                         if len(values) > _ENTRIES:
                             raise _Decline
                         delta += abs(c) * Q(INT_TOL)
@@ -485,7 +497,10 @@ class _Plan:
             bands = [_function(kind, v - im.radius, v + im.radius, exponent) for v in im.values]
         except _Decline:
             return False
-        bands = [(min(factor * l, factor * u), max(factor * l, factor * u)) for l, u in bands]
+        bands = [
+            (min(factor * lo_value, factor * u), max(factor * lo_value, factor * u))
+            for lo_value, u in bands
+        ]
         lo = min(v[0] for v in bands)
         hi = max(v[1] for v in bands)
         # A deterministic nontriviality test: some conditional interval is
@@ -499,8 +514,8 @@ class _Plan:
         h = self.graph(e, lo, hi, scale)
         lower = {h: Q(1)}
         upper = {h: Q(1)}
-        for p, (l, u) in zip(ps, bands):
-            lower[p] = -l / scale
+        for p, (lo_value, u) in zip(ps, bands):
+            lower[p] = -lo_value / scale
             upper[p] = -u / scale
         self.row(lower, Q(0))
         self.row(upper, hi=Q(0))
@@ -538,8 +553,8 @@ class _Plan:
                     return False
                 r = Q(a, b)
                 rs.append(r)
-                l, u = _function("sqrt", v - im.radius, v + im.radius)
-                err = max(err, r - l, u - r)
+                lo_value, u = _function("sqrt", v - im.radius, v + im.radius)
+                err = max(err, r - lo_value, u - r)
             roots.append(rs)
             errors.append(err)
         # Minimize the number of products, deterministically.
@@ -580,25 +595,25 @@ class _Plan:
             c = _q(e.value)
             return c, c
         if type(e) is UnaryOp and e.op == "neg":
-            l, u = self.interval(e.operand, accepted)
-            return -u, -l
+            lo_value, u = self.interval(e.operand, accepted)
+            return -u, -lo_value
         if type(e) is BinaryOp and e.op in ("+", "-", "*", "/"):
-            l, u = self.interval(e.left, accepted)
+            lo_value, u = self.interval(e.left, accepted)
             a, b = self.interval(e.right, accepted)
             if e.op == "+":
-                return l + a, u + b
+                return lo_value + a, u + b
             if e.op == "-":
-                return l - b, u - a
+                return lo_value - b, u - a
             if e.op == "/":
                 if a <= 0 <= b:
                     raise _Decline
-                vals = [l / a, l / b, u / a, u / b]
+                vals = [lo_value / a, lo_value / b, u / a, u / b]
             else:
-                vals = [l * a, l * b, u * a, u * b]
+                vals = [lo_value * a, lo_value * b, u * a, u * b]
             return min(vals), max(vals)
         if type(e) is FunctionCall and len(e.args) == 1 and e.func_name in ("sqrt", "log", "exp"):
-            l, u = self.interval(e.args[0], accepted)
-            return _function(e.func_name, l, u)
+            lo_value, u = self.interval(e.args[0], accepted)
+            return _function(e.func_name, lo_value, u)
         raise _Decline
 
     def quotient(self, e: Expression) -> bool:
@@ -609,10 +624,10 @@ class _Plan:
             nl, nu = self.interval(e.left)
             endpoints = []
             for v in im.values:
-                l, u = v - im.radius, v + im.radius
-                if l <= 0 <= u:
+                lo_value, u = v - im.radius, v + im.radius
+                if lo_value <= 0 <= u:
                     return False
-                endpoints.extend([nl / l, nl / u, nu / l, nu / u])
+                endpoints.extend([nl / lo_value, nl / u, nu / lo_value, nu / u])
         except _Decline:
             return False
         lo, hi = min(endpoints), max(endpoints)
@@ -653,6 +668,10 @@ class _Plan:
             im = self.image(arg)
             if im is None or len(im.values) < 2:
                 continue
+            # Native polynomial handlers already cover ordinary integer boxes.
+            # This product path requires an explicit binary choice encoding.
+            if kind == "identity" and im.bits is None:
+                continue
             try:
                 bands = [
                     (v - im.radius, v + im.radius)
@@ -660,31 +679,31 @@ class _Plan:
                     else _function(kind, v - im.radius, v + im.radius)
                     for v in im.values
                 ]
-                l, u = self.interval(other)
+                lo_value, u = self.interval(other)
                 nl, nu = self.interval(other, False)
             except _Decline:
                 continue
             sign = 1
             if nu <= 0:
                 sign = -1
-                l, u = -u, -l
+                lo_value, u = -u, -lo_value
                 nl, nu = -nu, -nl
             if nl < 0:
                 continue
-            candidates.append((len(im.values), im, other, bands, l, u, sign))
+            candidates.append((len(im.values), im, other, bands, lo_value, u, sign))
         if not candidates:
             return False
-        _, im, other, bands, l, u, sign = min(candidates, key=lambda c: c[0])
+        _, im, other, bands, lo_value, u, sign = min(candidates, key=lambda c: c[0])
         fl, fu = min(a for a, b in bands), max(b for a, b in bands)
         A = _scale(max(abs(fl), abs(fu)))
-        T = _scale(max(abs(l), abs(u)), True)
-        vals = [fl * l, fl * u, fu * l, fu * u]
+        T = _scale(max(abs(lo_value), abs(u)), True)
+        vals = [fl * lo_value, fl * u, fu * lo_value, fu * u]
         hlo, hhi = min(vals), max(vals)
         ps = self.choices(im)
         if sign == -1:
             other = -other
-        t = self.graph(other, l, u, T)
-        zs = self.partition(ps, t, l / T, u / T)
+        t = self.graph(other, lo_value, u, T)
+        zs = self.partition(ps, t, lo_value / T, u / T)
         h = self.graph(e, min(sign * hlo, sign * hhi), max(sign * hlo, sign * hhi), A * T)
         lower = {h: Q(sign)}
         upper = {h: Q(sign)}
@@ -693,7 +712,7 @@ class _Plan:
             upper[z] = -b / A
         # Accepted excursions below a nominal zero lower bound need only the
         # interval-width times the negative excursion, not refusal of all zeros.
-        beta = max(Q(0), -l)
+        beta = max(Q(0), -lo_value)
         error = max(b - a for a, b in bands) * beta / (A * T)
         self.row(lower, -error)
         self.row(upper, hi=error)
@@ -701,6 +720,15 @@ class _Plan:
         return True
 
     def visit(self, e: Expression):
+        self.depth += 1
+        try:
+            if self.depth > 128:
+                raise _Decline
+            self._visit(e)
+        finally:
+            self.depth -= 1
+
+    def _visit(self, e: Expression):
         self.tick()
         if id(e) in self.seen:
             return
@@ -728,7 +756,7 @@ class _Plan:
             if power == 0.5:
                 if self.root_product(e, e.left) or self.univariate(e, e.left, "sqrt"):
                     return
-            elif power != 0 and power != 1 and power.is_integer() and abs(power) <= 16:
+            elif power < 0 and power.is_integer() and abs(power) <= 16:
                 if self.univariate(e, e.left, "power", int(power)):
                     return
         elif type(e) is BinaryOp and e.op == "*":
@@ -828,6 +856,7 @@ def strengthen(model: Model, *, emit: bool = True, allowed: bool = True) -> Mode
         result = model
     if emit:
         print(
-            f"[feature] name=finite-log-images applicable={int(applicable)} acted={int(acted)} seconds={time.perf_counter() - start:.6f}"
+            f"[feature] name=finite-log-images applicable={int(applicable)} "
+            f"acted={int(acted)} seconds={time.perf_counter() - start:.6f}"
         )
     return result

@@ -309,6 +309,7 @@ _BUDGET_HOME = {
     # each iteration and the deadline bounds the loop — the distinction
     # ``truck`` forced (81.5 s across 10.9 M correctly-budgeted iterations).
     "PresolveDeadline": "discopt._relax.presolve_deadline",
+    "_WORK": "discopt._relax.finite_log_images",
     "_SOC_SCAN_WORK_BUDGET": "discopt._relax.soc_rewrite",
 }
 
@@ -317,6 +318,12 @@ _CATEGORIES = ("terminal", "bounded", "wall", "trivial", "residual")
 # (module, callee, category, note). ``note`` names the budget for ``bounded``
 # rows and carries the justification otherwise.
 INVENTORY: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "discopt._relax.finite_log_images",
+        "_finite_images",
+        "bounded",
+        "_WORK",
+    ),
     # --- terminal: IS the solve, receives time_limit (role 1) ----------------
     ("discopt._relax.convexity.signomial_global", "solve_signomial_global", "terminal", ""),
     ("discopt._relax.lp_spatial_bb", "solve_lp_spatial_bb", "terminal", ""),
