@@ -282,7 +282,8 @@ def publication(data, profile, work):
                 raise Refuse
             distance = sum(data.distance[y] for y in data.selectors[i])
             negative = sum(data.negative[y] for y in data.selectors[i])
-            mass = min(1+distance, upper((1+en+tn+2*negative)/(1-tn)))
+            alias_difference = 2*sum(max(Q(0),data.distance[y]-profile.integral) for y in data.selectors[i])
+            mass = min(1+distance, upper((1+en+tn+2*negative)/(1-tn)+alias_difference))
             gg = max(gg, upper((1+tr)*mass/(1-tr)))
             hh = max(hh, upper(er/(1-tr)))
         condition = upper(gg*q2)
