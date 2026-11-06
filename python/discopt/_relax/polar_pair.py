@@ -289,7 +289,9 @@ def radius_margin(lb,ub):
     if not sign:return None
     bound=lb if sign>0 else -ub
     if not math.isfinite(bound):return None
-    q=2*(F(float(ABS_TOL))+F(float(BOUND_REL_TOL))*F(float(abs(bound))))
+    # Factor two beyond the mathematical 2*delta also encloses the bound
+    # checker's rounded multiply/add/subtract. All terms are nonnegative.
+    q=4*(F(float(ABS_TOL))+F(float(BOUND_REL_TOL))*F(float(abs(bound))))
     v=float(q)
     if F(v)<q:v=math.nextafter(v,math.inf)
     return sign,F(v)
