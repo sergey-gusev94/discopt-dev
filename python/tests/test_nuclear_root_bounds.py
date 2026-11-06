@@ -268,3 +268,21 @@ def test_fixed_vector_solve_has_no_arbitrary_start_dependence():
     assert cert.vector_bound([1.,1.])==2
     with pytest.raises(Refuse): cert.vector_bound([0.,0.])
     assert spacing([Fraction(3,5),Fraction(9,20),Fraction(1)])==Fraction(1,20)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize('unbounded', [False, True])
+def test_switch_on_preserves_non_nuclear_results_including_missing_bounds(monkeypatch, unbounded):
+    """The feature neither enables another pass nor assumes a finite answer."""
+    answers = []
+    for enabled in ('0', '1', '0'):
+        monkeypatch.setenv('DISCOPT_NUCLEAR_ROOT_BOUNDS', enabled)
+        model = dm.Model()
+        x = model.continuous('x', lb=0, ub=math.inf if unbounded else 1)
+        model.minimize(-x)
+        result = model.solve(time_limit=10, threads=1, deterministic=True, max_nodes=3)
+        answers.append((result.status, result.objective, result.bound,
+                        getattr(result, 'node_count', None), result.gap_certified))
+    assert answers[0] == answers[1] == answers[2]
+    if unbounded:
+        assert answers[1][1] is None and answers[1][2] is None
