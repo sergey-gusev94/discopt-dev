@@ -24,6 +24,7 @@ import bisect
 import itertools
 import logging
 import math
+import os
 import time
 from dataclasses import dataclass
 from fractions import Fraction
@@ -1034,6 +1035,7 @@ class MilpRelaxationModel:
         # #1520: no except. ``solve_lp_warm_std`` declines by return value (``None``
         # below); it raises only on invalid input (a NaN bound, a negative time
         # limit), which is a defect, not "defer to the generic path".
+        _ss_work = {} if os.environ.get("DISCOPT_SHARED_SCALAR_CUBIC_CUTS", "0") == "1" else None
         result, out_basis, cert = solve_lp_warm_std(
             self._c,
             self._A_ub,
@@ -1042,7 +1044,10 @@ class MilpRelaxationModel:
             in_basis=in_basis,
             return_cert=True,
             time_limit=time_limit,
+            **({"work": _ss_work} if _ss_work is not None else {}),
         )
+        if _ss_work is not None:
+            self._shared_scalar_lp_iterations = getattr(self, "_shared_scalar_lp_iterations", 0) + _ss_work.get("iterations", 0)
         if result is None:
             # iter_limit / numerical: let the generic path (with its HiGHS option)
             # handle it; drop the stale basis so the next round cold-starts.
@@ -2565,6 +2570,7 @@ def _uniform_relaxation_delegate(
     # Affine squares ``(c·x_j+d)**2`` (#640 Bucket 3): ``(var, aux) -> (coeff, const)``
     # for the incremental McCormick patch's closed-form envelope regeneration.
     vm["affine_square"] = dict(rel.affine_square_map)
+    vm["affine_power"] = list(rel.affine_power_atom_specs)
     # Ratio-of-products lifts (issue #309): the quotient aux column each exact
     # ``(Π x_i)/(Π y_j)`` of bare originals was lifted to, for the integer-ratio
     # partition bound.

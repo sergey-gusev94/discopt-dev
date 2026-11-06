@@ -107,7 +107,6 @@ def discover(monomials, affine_powers, bounds, binary=()) -> list[Block]:
         blocks.append(Block(base, columns[2], columns[3], a, b, l, u, lo, hi))
     state = _scope.get()
     if state is not None:
-        state["applicable"] |= int(bool(blocks))
         state["seconds"] += time.perf_counter()-started
     return blocks
 
@@ -237,12 +236,6 @@ def strengthen(milp, blocks, *, initial=None, deadline=None):
     stats = dict(blocks=len(blocks), batches=0, rows=0, retained=0, lpwork=0, work=0, stop="no_cuts")
     if not blocks:
         return initial, [], stats
-    state = _scope.get()
-    if state is not None:
-        if state["separation_started"]:
-            stats["stop"] = "already_separated"
-            return initial, [], stats
-        state["separation_started"] = True
     t0 = time.perf_counter()
 
     def record():
@@ -250,27 +243,48 @@ def strengthen(milp, blocks, *, initial=None, deadline=None):
         state = _scope.get()
         if state is not None:
             state["applicable"] = 1
-            state["acted"] |= int(stats["batches"] > 0)
+            state["acted"] |= int(stats["rows"] > 0)
             state["seconds"] += stats["seconds"]
+        print("[sharedscalar] "+" ".join(f"{k}={v}" for k,v in stats.items()),file=sys.stderr)
 
-    limit = min(deadline, t0+5.) if deadline is not None else t0+5.
+    if (not getattr(milp, "_objective_bound_valid", True)
+        or (initial is not None and initial.status == "optimal" and initial.objective is None)):
+        stats["stop"] = "objective_bound_invalid"
+        record()
+        return initial, [], stats
+    state = _scope.get()
+    if state is not None:
+        if state["separation_started"]:
+            stats["stop"] = "already_separated"
+            record()
+            return initial, [], stats
+        state["separation_started"] = True
+
+    limit = deadline  # only the enclosing solver deadline; work caps are deterministic
     A0 = sp.csr_matrix(milp._A_ub) if milp._A_ub is not None else sp.csr_matrix((0, len(milp._c)))
     b0 = np.asarray(milp._b_ub) if milp._b_ub is not None else np.zeros(0)
     rows = []
     seen = set()
     basis = None
+    if (getattr(milp, "_warm_struct_n", None) == len(milp._c)
+        and getattr(milp, "_warm_rows", None) is not None
+        and milp._warm_rows <= A0.shape[0]):
+        basis = milp._warm_basis
+    initial_iterations = getattr(milp, "_shared_scalar_lp_iterations", 0)
     work = {}
     # Existing root result can be reused only if it is a pure LP.
     current = initial if milp._integrality is None else None
 
     def solve(iterlimit):
         nonlocal basis
+        if not getattr(milp, "_objective_bound_valid", True):
+            return None
         result, new_basis, cert = solve_lp_warm_std(
             milp._c, milp._A_ub, milp._b_ub, milp._bounds, in_basis=basis,
-            return_cert=True, time_limit=max(0., limit-time.perf_counter()),
+            return_cert=True, time_limit=None if limit is None else max(0., limit-time.perf_counter()),
             max_iter=iterlimit, work=work,
         )
-        if result is None or result.status != SolveStatus.OPTIMAL or result.x is None:
+        if result is None or result.status != SolveStatus.OPTIMAL or result.x is None or result.objective is None or result.bound is None:
             return None
         basis = new_basis
         offset = milp._obj_offset
@@ -285,10 +299,10 @@ def strengthen(milp, blocks, *, initial=None, deadline=None):
             stats["stop"] = "initial_lp"
             record()
             return initial, [], stats
-    allowance = max(1000, work.get("iterations", 0))
+    allowance = max(1000, initial_iterations + work.get("iterations", 0))
     stagnant = 0
     for _ in range(MAX_ROUNDS):
-        if time.perf_counter() >= limit:
+        if limit is not None and time.perf_counter() >= limit:
             stats["stop"] = "deadline"; break
         if stats["lpwork"] >= allowance:
             stats["stop"] = "lpwork"; break
@@ -311,6 +325,7 @@ def strengthen(milp, blocks, *, initial=None, deadline=None):
         milp._A_ub = sp.vstack([A0, R], format="csr")
         milp._b_ub = np.concatenate([b0, r])
         before = current.objective
+        stats["rows"] += len(new)
         next_result = solve(max(1, allowance-stats["lpwork"]))
         stats["lpwork"] += work.get("iterations", 0)
         if next_result is None:
@@ -320,7 +335,7 @@ def strengthen(milp, blocks, *, initial=None, deadline=None):
         if current.safe_bound is not None:
             next_result.safe_bound = max(current.safe_bound, next_result.safe_bound) if next_result.safe_bound is not None else current.safe_bound
         current = next_result
-        stats["batches"] += 1; stats["rows"] += len(new)
+        stats["batches"] += 1
         stagnant = stagnant+1 if current.objective-before <= FEASTOL*max(1., abs(before)) else 0
         aged = []
         for c, rhs, age in rows:
@@ -340,20 +355,10 @@ def strengthen(milp, blocks, *, initial=None, deadline=None):
         stats["stop"] = "rounds"
     stats["retained"] = len(rows)
     record()
-    print("[sharedscalar] "+" ".join(f"{k}={v}" for k, v in stats.items()), file=sys.stderr)
     return current if current is not None else initial, [(c, rhs) for c, rhs, _ in rows], stats
 
 
-def attach_native(spec, bundle, *, deadline=None):
-    """Attach only real-root rows to the exact spec that produced their layout."""
-    bound_spec, milp = bundle
-    if bound_spec is not spec or spec["n_cols"] != len(milp._c):
-        raise ValueError("shared scalar native layout does not match its producer")
-    _, cuts, stats = strengthen(
-        milp, getattr(milp, "_shared_scalar_blocks", []), deadline=deadline,
-    )
-    if not cuts:
-        return stats
+def _append_native(spec, cuts):
     ptr = list(spec["fixed_row_ptr"])
     cols = list(spec["fixed_cols"])
     values = list(spec["fixed_coeffs"])
@@ -367,4 +372,33 @@ def attach_native(spec, bundle, *, deadline=None):
     spec["fixed_cols"] = np.asarray(cols,dtype=np.int64)
     spec["fixed_coeffs"] = np.asarray(values,dtype=np.float64)
     spec["fixed_rhs"] = np.asarray(rhs,dtype=np.float64)
+
+
+def attach_native(spec, bundle, *, deadline=None, out_rows=None):
+    """Separate the first accepted real root, before primal seed and cutoff OBBT."""
+    bound_spec, milp, identities = bundle
+    if bound_spec is not spec or spec["n_cols"] != len(milp._c):
+        raise ValueError("shared scalar native layout does not match its producer")
+    _, cuts, stats = strengthen(
+        milp, getattr(milp, "_shared_scalar_blocks", []), deadline=deadline,
+    )
+    _append_native(spec, cuts)
+    if out_rows is not None and cuts:
+        out_rows.append((cuts, identities, tuple(milp._bounds[:spec["n_orig"]])))
     return stats
+
+
+def inherit_native(spec, bundle, source):
+    """Replay only feature rows from a containing real-root box by semantics."""
+    from discopt._relax.mccormick_lp import _remap_pool_rows
+    bound_spec, milp, identities = bundle
+    if bound_spec is not spec or spec["n_cols"] != len(milp._c):
+        raise ValueError("shared scalar native layout does not match its producer")
+    cuts, old_ids, old_box = source
+    if any(lo < old_lo or hi > old_hi for (lo, hi), (old_lo, old_hi)
+           in zip(milp._bounds[:spec["n_orig"]], old_box)):
+        return
+    R, rhs = _matrix([(c,r,0) for c,r in cuts], len(old_ids))
+    A, b, _, _ = _remap_pool_rows(R.toarray(), rhs, old_ids, identities, spec["n_cols"])
+    if A is not None:
+        _append_native(spec, [(dict(enumerate(-row)), -side) for row,side in zip(A,b)])

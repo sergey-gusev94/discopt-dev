@@ -156,7 +156,7 @@ def test_no_structure_solve_marker(monkeypatch,capsys):
     assert "applicable=0 acted=0" in out
 
 
-def test_returned_point_passes_original_amplified_row(monkeypatch):
+def test_returned_point_passes_original_amplified_row(monkeypatch,capsys):
     from discopt.validation.feasibility import verify_point
     monkeypatch.setenv(ss.FLAG,"1")
     m=dm.Model()
@@ -165,9 +165,11 @@ def test_returned_point_passes_original_amplified_row(monkeypatch):
     w=m.continuous("w",lb=-1e5,ub=0)
     m.subject_to(v==x**2)
     m.subject_to(1e5*x**3+w==0)
-    m.minimize(w)
+    m.minimize(-v-1e-5*w)
     result=m.solve(time_limit=5,threads=1,deterministic=True,max_nodes=8)
+    assert "acted=1" in capsys.readouterr().err
     assert result.x is not None
+    assert result.bound is None or result.bound<=-4/27+1e-6
     point=np.array([result.x["x"],result.x["v"],result.x["w"]])
     # Checked source bodies are unchanged; an auxiliary residual cannot replace
     # the original amplified row. Use the original evaluator's own row contract.
@@ -184,3 +186,115 @@ def test_extreme_affine_argument_refuses_unrepresentable_row():
     assert ss.support(groups[0],True,1.,0.) is None
     # Both argument endpoints overflow: refuse recognition, not an exception.
     assert not ss.discover({},[(1,0,1e308,0.,2),(2,0,1e308,0.,3)],[(1e308,1.1e308)])
+
+
+def test_invalid_objective_declines_before_lp(monkeypatch):
+    import discopt.solvers.milp_simplex as simplex
+    g=ss.Block(0,1,2,1.,0.,0.,1.,0.,1.)
+    m=MilpRelaxationModel(np.zeros(3),None,None,[(0.,1.)]*3,objective_bound_valid=False)
+    initial=MilpRelaxationResult(status="optimal",x=np.array([.5,.25,.25]))
+    monkeypatch.setattr(simplex,"solve_lp_warm_std",lambda *a,**k: pytest.fail("invalid objective must not be solved"))
+    for seed in [None, initial]:
+        r,rows,stats=ss.strengthen(m,[g],initial=seed)
+        assert r is seed and not rows and stats["stop"]=="objective_bound_invalid"
+
+
+def test_wide_objective_solve_does_not_crash(monkeypatch):
+    monkeypatch.setenv(ss.FLAG,"1")
+    m=dm.Model();x=m.continuous("x",lb=0,ub=1e4);y=m.continuous("y",lb=-1e13,ub=1e13)
+    m.subject_to(y>=x**3-1e4*x**2);m.minimize(y)
+    r=m.solve(time_limit=10,threads=1,deterministic=True,max_nodes=1)
+    assert r.status!="error"
+    if r.bound is not None: assert r.bound<=-4e12/27+1e-3
+
+
+def test_switch_on_identity_without_pairs_on_cold_python_tree(monkeypatch):
+    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL","0")
+    monkeypatch.setenv("DISCOPT_INCREMENTAL_MC","0")
+    monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS","0")
+    def solve(flag):
+        monkeypatch.setenv(ss.FLAG,flag)
+        m=dm.Model();x=m.continuous("x",lb=-2,ub=2);y=m.continuous("y",lb=-2,ub=2)
+        m.subject_to(x+y>=1);m.minimize(x*y)
+        r=m.solve(time_limit=30,threads=1,deterministic=True,max_nodes=20)
+        return r.status,r.objective,r.bound,r.node_count
+    assert solve("0")==solve("1")
+
+
+@pytest.mark.parametrize("a,b",[(2.,0.),(2.,1.)])
+@pytest.mark.parametrize("capture",[False,True])
+def test_affine_python_feature_pool_replays_only_its_rows(monkeypatch,a,b,capture):
+    from discopt._relax.mccormick_lp import MccormickLPRelaxer,column_identities,_remap_pool_rows
+    monkeypatch.setenv(ss.FLAG,"1");monkeypatch.setenv("DISCOPT_INCREMENTAL_MC","0")
+    m=dm.Model();x=m.continuous("x",lb=0,ub=1);v=m.continuous("v",lb=0,ub=9);t=m.continuous("t",lb=-8,ub=27)
+    m.subject_to(v==(a*x+b)**2);m.subject_to(t==(a*x+b)**3);m.minimize(t-v)
+    relaxer=MccormickLPRelaxer(m);relaxer.set_shared_scalar_root([0,0,-8],[1,9,27])
+    chunks=[] if capture else None
+    relaxer.solve_at_node([0,0,-8],[1,9,27],time_limit=20,out_cuts=chunks)
+    assert relaxer._shared_scalar_pool is not None
+    A,rhs,ids=relaxer._shared_scalar_pool
+    r=build_uniform_relaxation(m)
+    vm={"monomial":r.monomial_map,"affine_power":r.affine_power_atom_specs}
+    newids=column_identities(vm,len(r.model._c),3,affine_powers=True)
+    replay,sides,kept,skipped=_remap_pool_rows(A.toarray(),rhs,ids,newids,len(newids))
+    assert kept==A.shape[0]>0 and skipped==0
+    absent=tuple(("orig",k) if k<3 else ("opaque",k) for k in range(len(newids)))
+    assert _remap_pool_rows(A.toarray(),rhs,ids,absent,len(absent))[2]==0
+    # Fresh compatible node LPs inherit only the feature's private chunk.
+    child=relaxer.solve_at_node([.25,0,-8],[.75,9,27],time_limit=20,inherited_cuts=chunks[0] if chunks else None)
+    assert child.status!="error"
+
+
+def test_negative_scale_and_binary_exclusion():
+    groups=ss.discover({},[(1,0,-2.,1.,2),(2,0,-2.,1.,3)],[(0.,1.)])
+    assert len(groups)==1 and groups[0].lower==-1 and groups[0].upper==1
+    assert not ss.discover({(0,2):1,(0,3):2},[],[(0.,1.)],binary=[0])
+    g=groups[0]
+    for upper in [False,True]:
+        c,rhs=ss.support(g,upper,.375,-.625)
+        for k in range(17):
+            x=F(k,16);s=1-2*x
+            vals={0:x,1:s*s,2:s**3}
+            assert sum(F(v)*vals[j] for j,v in c.items())>=F(rhs)
+
+
+def test_probe_discovery_does_not_report_applicability(monkeypatch):
+    monkeypatch.setenv(ss.FLAG,"1")
+    with ss.scope():
+        build_uniform_relaxation(model())
+        assert ss._scope.get()["applicable"]==0
+
+
+def test_reoptimization_reuses_basis_and_observed_lp_iterations(monkeypatch):
+    import discopt.solvers.milp_simplex as simplex
+    r=build_uniform_relaxation(model());m=r.model
+    initial=m.solve(backend="simplex")
+    assert m._warm_basis is not None
+    m._shared_scalar_lp_iterations=2345
+    seen=[]
+    def solve(*args,**kw):
+        seen.append(kw)
+        kw["work"]["iterations"]=2345
+        return None,None,None
+    monkeypatch.setattr(simplex,"solve_lp_warm_std",solve)
+    ss.strengthen(m,ss.discover(r.monomial_map,[],m._bounds),initial=initial)
+    assert seen and seen[0]["in_basis"] is m._warm_basis
+    assert seen[0]["max_iter"]==2345
+
+
+def test_native_replay_into_tighter_real_root(monkeypatch):
+    from discopt._relax.spatial_producer import build_spatial_kernel_spec
+    monkeypatch.setenv(ss.FLAG,"1")
+    first=[];root=build_spatial_kernel_spec(model(),out_shared_scalar=first)
+    rows=[];ss.attach_native(root,first[-1],out_rows=rows)
+    assert rows
+    second=[];target=build_spatial_kernel_spec(model(),bounds=(np.array([.25,0,0]),np.array([.75,1,1])),out_shared_scalar=second)
+    n=len(target["fixed_rhs"])
+    ss.inherit_native(target,second[-1],rows[0])
+    assert len(target["fixed_rhs"])>n
+    for x in [F(1,4),F(1,2),F(3,4)]:
+        vals=[F(0)]*target["n_cols"];vals[:3]=[x,x*x,x**3]
+        for i,w,p in zip(target["term_i"],target["term_out"],target["term_p"]): vals[w]=vals[i]**int(p)
+        for j in range(n,len(target["fixed_rhs"])):
+            lo,hi=target["fixed_row_ptr"][j:j+2]
+            assert sum(F(float(a))*vals[int(k)] for a,k in zip(target["fixed_coeffs"][lo:hi],target["fixed_cols"][lo:hi]))<=F(float(target["fixed_rhs"][j]))

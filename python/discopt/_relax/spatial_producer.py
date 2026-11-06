@@ -590,7 +590,11 @@ def build_spatial_kernel_spec(
         meta_obj_offset=float(getattr(rel, "obj_offset", 0.0)),
     )
     if out_shared_scalar is not None:
-        out_shared_scalar.append((spec, rel_real.model))
+        from discopt._relax.mccormick_lp import column_identities
+        identities = column_identities(
+            {"monomial": rel_real.monomial_map, "affine_power": rel_real.affine_power_atom_specs},
+            spec["n_cols"], n_orig, affine_powers=True)
+        out_shared_scalar.append((spec, rel_real.model, identities))
     return spec
 
 

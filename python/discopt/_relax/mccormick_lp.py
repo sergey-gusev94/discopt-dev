@@ -99,7 +99,7 @@ def _pool_has_rows(inherited_cuts: Optional[tuple]) -> bool:
 # INAPPLICABLE and is skipped (skipping an optional cut is always sound).
 
 
-def column_identities(varmap: dict, n_total: int, n_orig: int) -> tuple:
+def column_identities(varmap: dict, n_total: int, n_orig: int, *, affine_powers=False) -> tuple:
     """Stable per-column identity keys for a lifted McCormick column layout.
 
     Returns a tuple of length ``n_total``. Position ``k`` carries a hashable
@@ -129,6 +129,9 @@ def column_identities(varmap: dict, n_total: int, n_orig: int) -> tuple:
         for key, col in m.items():
             if isinstance(col, (int, np.integer)) and 0 <= int(col) < n_total:
                 ident[int(col)] = (mapname, key)
+    for col, base, coefficient, constant, p in (varmap.get("affine_power", []) if affine_powers else []):
+        if 0 <= base < n_orig and 0 <= col < n_total:
+            ident[col] = ("affine_power", (ident[base], float(coefficient), float(constant), int(p)))
     # Univariate square: key ``(base_col, 2)``; resolve the base to its identity
     # (which may itself be a lifted aux) so the square is stably identified.
     usq = varmap.get("univariate_square") or {}
@@ -620,6 +623,8 @@ class MccormickLPRelaxer:
         self._model = model
         self._shared_scalar_enabled = __import__("os").environ.get("DISCOPT_SHARED_SCALAR_CUBIC_CUTS", "0") == "1"
         self._shared_scalar_done = False
+        self._shared_scalar_root_box = None
+        self._shared_scalar_pool = None
         self._terms: NonlinearTerms = classify_nonlinear_terms(model)
         # #1978: the MODEL's own bilinear pairs / monomials (flat original
         # columns) for the Python tree's spatial branching score. Not the
@@ -1380,6 +1385,11 @@ class MccormickLPRelaxer:
         out[:, : self._n_orig] = A
         return out, b
 
+    def set_shared_scalar_root(self, lb, ub):
+        """Admit only this global box; do not enable the general cut pool."""
+        if self._shared_scalar_enabled:
+            self._shared_scalar_root_box = (tuple(lb), tuple(ub))
+
     def solve_at_node(
         self,
         node_lb: np.ndarray,
@@ -1785,7 +1795,7 @@ class MccormickLPRelaxer:
             and not inherited_cuts
             and self._model_has_composite_lift()
         )
-        if out_cuts is None and not self._rlt_strip_active:
+        if out_cuts is None and not self._rlt_strip_active and self._shared_scalar_pool is None:
             # #1009: the fast path needs its OWN anchor. The node-wide ``_deadline``
             # below is taken deliberately AFTER the cold build (see its comment), so
             # it does not exist yet here — which is exactly why this path used to run
@@ -2076,6 +2086,14 @@ class MccormickLPRelaxer:
                     _pool_rows_appended = _sparse_rows(_ia)
                     self._pool_stats["inherited_nodes"] += 1
                     self._pool_stats["inherited_rows"] += _pool_rows_appended
+        if self._shared_scalar_pool is not None:
+            A, b, ids = self._shared_scalar_pool
+            remapped, sides, kept, _ = _remap_pool_rows(
+                A.toarray(), b, ids, column_identities(varmap, n_total, self._n_orig, affine_powers=True), n_total)
+            if remapped is not None:
+                _append_relax_rows(milp, remapped, sides)
+                _pool_rows_appended += kept
+
         _n_base_rows = 0 if milp._A_ub is None else _sparse_rows(milp._A_ub)
 
         res = milp.solve(
@@ -2286,13 +2304,23 @@ class MccormickLPRelaxer:
             res = self._separate_rlt(milp, varmap, res, _deadline)
             _st["rlt"] += time.perf_counter() - _t
 
-        if self._shared_scalar_enabled and not self._shared_scalar_done and out_cuts is not None:
+        if (self._shared_scalar_enabled and not self._shared_scalar_done
+            and (out_cuts is not None or self._shared_scalar_root_box == (tuple(node_lb), tuple(node_ub)))):
             self._shared_scalar_done = True
-            from discopt._relax.shared_scalar import strengthen
-            res, _, _ = strengthen(
+            from discopt._relax.shared_scalar import strengthen, _matrix
+            res, feature_rows, _ = strengthen(
                 milp, getattr(milp, "_shared_scalar_blocks", []),
                 initial=res, deadline=_deadline,
             )
+            ordinary_ids = column_identities(varmap, n_total, self._n_orig)
+            # The ordinary pool already carries bare-power rows when requested.
+            # Keep only feature rows it cannot map, or all feature rows when the
+            # ordinary pool is disabled. Never enable capture of other families.
+            private_rows = [(c,r) for c,r in feature_rows if out_cuts is None
+                            or any(ordinary_ids[k][0] == "opaque" for k,a in c.items() if a)]
+            if private_rows:
+                A, b = _matrix([(c,r,0) for c,r in private_rows], n_total)
+                self._shared_scalar_pool = (A, b, column_identities(varmap, n_total, self._n_orig, affine_powers=True))
 
         # Capture the rows the separation chain just appended, for the root cut
         # pool. Stated over this node's lifted column space (``n_total`` columns).

@@ -423,6 +423,7 @@ class UniformRelaxation:
     # Bucket 3), consumed by the incremental McCormick patch to regenerate their
     # box-dependent envelope rows in closed form.
     affine_square_map: dict = dataclasses.field(default_factory=dict)
+    affine_power_atom_specs: list = dataclasses.field(default_factory=list)
     # Ratio-of-products lifts ``((num_cols...), (den_cols...)) -> aux`` over bare
     # originals with integer exponents (issue #309); consumed by the integer-ratio
     # partition bound to address the quotient column of its piece LPs.
@@ -5346,6 +5347,7 @@ def build_uniform_relaxation(
         composite_multivar_specs=list(ctx.composite_multivar_specs),
         singular_tangent_specs=list(ctx.singular_tangent_specs),
         affine_square_map=dict(ctx.affine_square_map),
+        affine_power_atom_specs=list(ctx.affine_power_atom_specs) if hasattr(milp,"_shared_scalar_blocks") else [],
         ratio_map=dict(ctx.ratio_map),
         finite_domain_trig_square_tables=list(ctx.finite_domain_trig_square_tables),
         integrality=list(ctx.integrality),

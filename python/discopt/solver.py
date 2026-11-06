@@ -2482,6 +2482,13 @@ def _try_native_spatial_kernel(
     _native_jax_s += time.perf_counter() - _t_phase
     if spec is None:
         return None  # model outside the covered subset -> Python path
+    _ss_source_spec = spec
+    _ss_rows = []
+    if _ss_roots:
+        from discopt._relax.shared_scalar import attach_native
+        _t_shared = time.perf_counter()
+        attach_native(spec, _ss_roots[-1], deadline=outer_deadline, out_rows=_ss_rows)
+        _native_jax_s += time.perf_counter() - _t_shared
     meta = {k: spec.pop(k) for k in list(spec) if k.startswith("meta_")}
     sign = float(meta["meta_obj_sense_sign"])
     off = float(meta["meta_obj_offset"])
@@ -2552,15 +2559,17 @@ def _try_native_spatial_kernel(
             spec = _spec_cut
             KERNEL_CUTOFF_OBBT_STATS["adopted"] += 1
 
-    # Only the final accepted real-root spec is strengthened. Coverage probes
-    # and rejected cutoff boxes never consume the feature's LP budget.
-    if _ss_roots:
-        from discopt._relax.shared_scalar import attach_native
+        _native_jax_s += time.perf_counter() - _t_phase
+
+    # A tighter accepted cutoff box inherits only the early real-root feature rows.
+    if spec is not _ss_source_spec and _ss_rows:
+        from discopt._relax.shared_scalar import inherit_native
+        _t_shared = time.perf_counter()
         for _ss_bundle in reversed(_ss_roots):
             if _ss_bundle[0] is spec:
-                attach_native(spec, _ss_bundle, deadline=outer_deadline)
+                inherit_native(spec, _ss_bundle, _ss_rows[0])
                 break
-        _native_jax_s += time.perf_counter() - _t_phase
+        _native_jax_s += time.perf_counter() - _t_shared
 
     remaining = None if outer_deadline is None else max(0.0, outer_deadline - time.perf_counter())
     # #933: withhold the caller's root-fallback reserve from the kernel's
@@ -19561,6 +19570,8 @@ def solve_model(
                     if _root_lp_probe_tight_enabled():
                         _probe_lb = np.asarray(lb, dtype=np.float64)
                         _probe_ub = np.asarray(ub, dtype=np.float64)
+                    if getattr(_mc_lp_relaxer, "_shared_scalar_enabled", False):
+                        _mc_lp_relaxer.set_shared_scalar_root(_probe_lb, _probe_ub)
                     # Bound the probe's MILP relaxation solve to a SMALL slice
                     # of the budget. Without any limit it inherited
                     # solve_at_node's default time_limit=None -> the Rust MILP
@@ -19750,7 +19761,6 @@ def solve_model(
                     elif (
                         getattr(_mc_lp_relaxer, "_inc", None) is not None
                         or _cut_inherit_enabled
-                        or getattr(_mc_lp_relaxer, "_shared_scalar_enabled", False)
                     ):
                         # Root cut pool for the GENERAL spatial path (cert:T1.3).
                         # When the incremental engine is active but PSD cuts are
