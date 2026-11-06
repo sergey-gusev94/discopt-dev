@@ -350,7 +350,7 @@ def chords(ctx,sc,key,p,bs):
     return out
 
 
-def expose_factored_sums(ctx,dag):
+def expose_factored_sums(ctx,dag,eligible):
     """Expose r*(bounded linear combination) without replacing its envelopes."""
     if os.environ.get("DISCOPT_POLAR_PAIR_CONES")!="1" and os.environ.get("DISCOPT_POLAR_SHARING")!="1":return
     from discopt._relax.canonical_expr import reconstruct
@@ -360,7 +360,8 @@ def expose_factored_sums(ctx,dag):
         if z.kind=="sum":z,sm=sm,z
         if sm.kind!="sum" or len(sm.children)>8:continue
         from discopt._relax.canonical_expr import CNode
-        if not any(product(CNode("prod",("polar_expose",z.key,ch.key),(z,ch),((1.0,1.0),))) is not None for ch in sm.children):continue
+        hits=[product(CNode("prod",("polar_expose",z.key,ch.key),(z,ch),((1.0,1.0),))) for ch in sm.children]
+        if not any(hit is not None and (hit[0],hit[1]) in eligible for hit in hits):continue
         lt=ctx.rep(node);co={j:F(float(v)) for j,v in lt.coeffs.items()};const=F(float(lt.const))
         weights,offset=sm.payload
         for ch,weight in zip(sm.children,weights):
@@ -381,8 +382,11 @@ def build(ctx,dag):
         return
     from discopt._relax.uniform_relax import _relax_var_power, _emit_mccormick, LinForm
     state=STATE.get();start=time.perf_counter();groups={};count=0
+    kinds={}
+    for hit in recognitions(dag):kinds.setdefault((hit[0],hit[1]),set()).add(hit[2])
+    eligible={key for key,ts in kinds.items() if ts=={"sin","cos"}}
     first_extra_row=len(ctx.rows)
-    expose_factored_sums(ctx,dag)
+    expose_factored_sums(ctx,dag,eligible)
     bs=bands(ctx.model,dag) if os.environ.get("DISCOPT_POLAR_ANGLE_BOUNDS")=="1" else {}
     for node in nodes(dag):
         hit=product(node)
@@ -391,7 +395,9 @@ def build(ctx,dag):
         count+=1
         if count>MAX_TERMS:
             return
-        sc,a,t,sg,c,trig=hit;col=unit_col(ctx,dag,node,sc,c,trig)
+        sc,a,t,sg,c,trig=hit
+        if (sc,a) not in eligible:continue
+        col=unit_col(ctx,dag,node,sc,c,trig)
         if col is not None:
             groups.setdefault((sc,a),[]).append((t,sg if t=="sin" else 1,col))
     specs=[];links=[];squares={};switched={};counts={"base":0,"perspective":0,"sharing":0}
