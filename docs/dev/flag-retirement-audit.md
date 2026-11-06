@@ -606,3 +606,11 @@ Two things are worth carrying forward:
    the caller "falls back to JAX"; it falls through to the tape. A docstring that
    describes a mechanism the tree does not ship is worse than a missing one — this
    audit's own `HEUR_ENTRY_SHARE` row was wrong *because* it trusted that docstring.
+
+## Composite expression certificates
+
+`DISCOPT_COMPOSITE_ENVELOPES=1` enables budgeted scalar interval covers and
+literal radial objective Taylor covers. It is default off while it undergoes
+code review and side-by-side evaluation against the frozen solver baseline.
+The gate is expression structure, exact coefficient identities and finite boxes.
+Original rows and objective evaluators are retained. No trig certificate is used.

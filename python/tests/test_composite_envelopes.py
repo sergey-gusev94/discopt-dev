@@ -1,0 +1,212 @@
+"""Observable bounds, exact structure refusals, and independent numerical oracles."""
+
+import math
+from decimal import Context, Decimal
+from fractions import Fraction as F
+
+import discopt.modeling as dm
+import numpy as np
+import pytest
+from discopt import Model
+from discopt._relax import composite_envelopes as ce
+from discopt._relax.uniform_relax import _get_analysis_cache, build_uniform_relaxation
+
+
+def test_elementary_enclosures_against_high_precision():
+    oracle = Context(prec=100)
+    for x in [-700.0, -9.75, -0.01, 0.0, 0.3, 3.0, 700.0]:
+        interval = ce.iv(x).exp()
+        expected = oracle.exp(Decimal.from_float(x))
+        assert interval.lo <= expected <= interval.hi
+    for x in [math.nextafter(0.0, 1.0), 1e-120, 0.2, 1.0, 3.0, 1e120]:
+        interval = ce.iv(x).log()
+        expected = oracle.ln(Decimal.from_float(x))
+        assert interval.lo <= expected <= interval.hi
+    assert ce.IV(Decimal(-2), Decimal(3)).power(2).floats() == (0.0, 9.0)
+    assert ce.IV(Decimal(-2), Decimal(3)).power(3).floats() == (-8.0, 27.0)
+
+
+def _profile_model():
+    m = Model()
+    x = m.continuous("x", lb=0, ub=8)
+    m.minimize(x * dm.exp(-x))
+    return m
+
+
+def test_scalar_range_and_backtracking():
+    m = _profile_model()
+    analysis = _get_analysis_cache(m)
+    node = analysis.dag.objective
+    first = ce.scalar_range(node, [0.0], [8.0], analysis)
+    assert first[0] <= 0 and 1 / math.e <= first[1] < 0.369
+    child = ce.scalar_range(node, [2.0], [4.0], analysis)
+    assert child[0] <= 4 * math.exp(-4) and child[1] >= 2 * math.exp(-2)
+    assert child[1] < first[1]
+    assert ce.scalar_range(node, [0.0], [8.0], analysis) == first
+    analysis.composite.scalar_work = 10_000_000
+    assert ce.scalar_range(node, [0.0], [8.0], analysis) == first
+
+
+def test_real_column_and_linear_link(monkeypatch):
+    m = _profile_model()
+    expr = m._objective.expression
+    y = m.continuous("y", lb=-10, ub=10)
+    m.subject_to(y == expr)
+    m.maximize(y)
+    monkeypatch.setenv("DISCOPT_COMPOSITE_ENVELOPES", "1")
+    relaxation = build_uniform_relaxation(m)
+    result = relaxation.model.solve(backend="simplex")
+    assert result.status == "optimal"
+    # This solves for the USER column through its retained row, rather than
+    # reading a range off an unrelated private auxiliary.
+    assert 1 / math.e - 1e-6 <= -result.bound < 0.369
+    assert any(u < 0.369 and u >= 1 / math.e for lower, u in relaxation.model._bounds[2:])
+
+
+@pytest.mark.parametrize(
+    "expr", [lambda x: dm.sin(x) ** 2, lambda x: x * dm.log(x), lambda x: dm.sqrt(x - 1) * x]
+)
+def test_unsupported_or_unestablished_domain_refuses(expr):
+    m = Model()
+    x = m.continuous("x", lb=-2, ub=2)
+    m.minimize(expr(x))
+    a = _get_analysis_cache(m)
+    assert ce.scalar_range(a.dag.objective, [-2], [2], a) is None
+
+
+def test_exact_ridge_direction_and_refusal():
+    def model(perturb):
+        m = Model()
+        x = m.continuous("x", lb=1, ub=2)
+        y = m.continuous("y", lb=1, ub=2)
+        m.minimize((x + 2 * y) * dm.log(2 * x + perturb * y))
+        return m
+
+    m = model(4.0)
+    a = _get_analysis_cache(m)
+    r = ce.scalar_range(a.dag.objective, [1, 1], [2, 2], a)
+    assert r is not None
+    m = model(math.nextafter(4.0, math.inf))
+    a = _get_analysis_cache(m)
+    assert ce.scalar_range(a.dag.objective, [1, 1], [2, 2], a) is None
+
+
+@pytest.mark.parametrize(
+    "g,H,expected",
+    [
+        ([F(0), F(0)], [[F(2), F(0)], [F(0), F(0)]], F(0)),
+        ([F(0), F(0)], [[F(0), F(1)], [F(1), F(0)]], F(-1)),
+        ([F(1), F(-2)], [[F(0), F(0)], [F(0), F(0)]], F(-3)),
+    ],
+)
+def test_exact_quadratic_faces(g, H, expected):
+    assert ce.quadratic_minimum(F(0), g, H, [F(1), F(1)], ce.Budget()) == expected
+
+
+def _radial_model(a=2.0, b=0.75, profile_a=None):
+    m = Model()
+    x = m.continuous("x", lb=-2, ub=2)
+    y = m.continuous("y", lb=-2, ub=2)
+    q = (x - 0.25) ** 2 + 2 * (y + 0.5) ** 2
+    r = dm.sqrt(q)
+    profile_a = a if profile_a is None else profile_a
+    kernel = (1 + profile_a * r + b * q) * dm.exp(-a * r)
+    m.minimize(
+        kernel
+        - 0.3
+        * (
+            (1 + a * dm.sqrt(q + (x + 1) ** 2) + b * (q + (x + 1) ** 2))
+            * dm.exp(-a * dm.sqrt(q + (x + 1) ** 2))
+        )
+    )
+    return m
+
+
+def test_literal_capture_nonideal_profile_and_exact_centre():
+    m = _radial_model()
+    state = ce.Budget()
+    radial = ce.capture_radial(m, state)
+    assert len(radial.atoms) == 2
+    # a^2 != 3b is allowed. Exercise a centre of one atom with the other off-centre.
+    data, lam = ce._radial_data(radial, state)
+    v, g, H = ce._coefficients(radial, data, (F(1, 4), F(-1, 2)), state)
+    assert all(x.lo.is_finite() and x.hi.is_finite() for x in [v, *g, *H[0], *H[1]])
+    assert lam.lo >= 0
+
+
+def test_almost_matching_profile_is_refused():
+    with pytest.raises(ce.Refuse, match="cancellation"):
+        ce.capture_radial(_radial_model(profile_a=math.nextafter(2.0, math.inf)), ce.Budget())
+
+
+def test_root_cover_contains_subset_and_survives_budget():
+    m = _radial_model()
+    with ce.solve_scope():
+        ce.prepare_radial(m)
+        state = ce._STATE.get()
+        state.limit = 0.25
+        certificate = ce.root_certificate(m, [-1, -1], [1, 1])
+        assert certificate is not None and certificate.contains([-1, -1], [1, 1])
+        assert not certificate.contains([-3, -1], [1, 1])
+        assert certificate.leaves >= 1
+        # This compares with high-precision actual values at independent points.
+        ctx = Context(prec=80)
+        for x, y in [(-1.0, -0.2), (0.0, 0.0), (0.25, -0.5), (1.0, 1.0)]:
+            xx, yy = Decimal.from_float(x), Decimal.from_float(y)
+            q = ctx.add(
+                ctx.power(ctx.subtract(xx, Decimal(".25")), 2),
+                ctx.multiply(2, ctx.power(ctx.add(yy, Decimal(".5")), 2)),
+            )
+            q2 = ctx.add(q, ctx.power(ctx.add(xx, Decimal(1)), 2))
+
+            def kernel(q):
+                r = ctx.sqrt(q)
+                return ctx.multiply(
+                    ctx.add(ctx.add(1, ctx.multiply(2, r)), ctx.multiply(Decimal(".75"), q)),
+                    ctx.exp(ctx.multiply(-2, r)),
+                )
+
+            true = ctx.subtract(kernel(q), ctx.multiply(Decimal.from_float(0.3), kernel(q2)))
+            assert Decimal.from_float(certificate.lower) <= true
+        # The cached proof remains usable with zero remaining exact/atom work.
+        state.atoms = 2_000_000
+        state.exact = 1_000_000
+        assert ce.root_certificate(m, [-1, -1], [1, 1]) is certificate
+
+
+def test_switch_does_not_reuse_other_mode_bounds(monkeypatch):
+    m = _profile_model()
+    monkeypatch.setenv("DISCOPT_COMPOSITE_ENVELOPES", "0")
+    native = _get_analysis_cache(m)
+    monkeypatch.setenv("DISCOPT_COMPOSITE_ENVELOPES", "1")
+    assert _get_analysis_cache(m) is not native
+
+
+def test_only_completed_certificate_can_preserve_literal_model():
+    m = _radial_model()
+    with ce.solve_scope():
+        ce.prepare_radial(m)
+        assert not ce.keep_literal_objective(m)
+        ce._STATE.get().limit = 0.1
+        certificate = ce.root_certificate(m, [-2, -2], [2, 2])
+        assert certificate is not None
+        assert ce.keep_literal_objective(m)
+        m.maximize(m._objective.expression)
+        assert not ce.keep_literal_objective(m)
+        assert ce.root_certificate(m, [-2, -2], [2, 2]) is None
+
+
+def test_root_floor_gap_and_child_inheritance():
+    from discopt._rust import PyTreeManager
+
+    tree = PyTreeManager(1, [-1.0], [1.0], [], [], "best_first")
+    tree.initialize()
+    lower = 1.0
+    tree.seed_root_bound(lower)
+    incumbent = math.nextafter(lower, -math.inf)
+    tree.inject_incumbent(np.array([0.0]), incumbent)
+    assert tree.gap() == 0.0
+    assert tree.stats()["global_lower_bound"] <= lower
+    # A seed cannot be weakened by another root source.
+    tree.seed_root_bound(-5.0)
+    assert tree.stats()["global_lower_bound"] >= incumbent
