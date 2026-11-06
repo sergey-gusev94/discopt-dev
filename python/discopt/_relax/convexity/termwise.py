@@ -437,11 +437,22 @@ def prepare(model, deadline=None) -> State | None:
     ) or any(not isinstance(row, Constraint) for row in model._constraints):
         return None
     indices = {id(v): j for j, v in enumerate(model._variables)}
+    from discopt.validation.feasibility import ABS_TOL, BOUND_REL_TOL
+
+    def accepted_bound(value, direction):
+        if not math.isfinite(float(value)):
+            return None
+        value = Q(float(value))
+        allowance = Q(ABS_TOL) + Q(BOUND_REL_TOL) * abs(value)
+        margin = (1 + abs(value) + allowance) * Q(1, 2**45)
+        widened = value + direction * (allowance + margin)
+        try:
+            return Q(_float_down(widened) if direction < 0 else _float_up(widened))
+        except (Refuse, OverflowError):
+            return None
+
     box = {
-        j: (
-            None if not math.isfinite(float(v.lb)) else Q(float(v.lb)),
-            None if not math.isfinite(float(v.ub)) else Q(float(v.ub)),
-        )
+        j: (accepted_bound(v.lb, -1), accepted_bound(v.ub, 1))
         for j, v in enumerate(model._variables)
     }
     state = State(indices, box)
@@ -449,8 +460,23 @@ def prepare(model, deadline=None) -> State | None:
     applicable = False
     try:
         for row in model._constraints:
+            # Only a literal singleton subtraction has an audited evaluation
+            # and tolerance envelope here. Flattened scaled/cancelling rows
+            # must not silently supply exact premises for a numerical row.
+            if _finite(row.rhs) != 0:
+                continue
+            node = row.body
+            if not (
+                isinstance(node, BinaryOp)
+                and node.op in {"+", "-"}
+                and (
+                    (isinstance(node.left, Variable) and isinstance(node.right, Constant))
+                    or (isinstance(node.left, Constant) and isinstance(node.right, Variable))
+                )
+            ):
+                continue
             try:
-                affine = _affine_row(row.body, indices, work)
+                affine = _affine_row(node, indices, work)
             except Refuse:
                 if work.operations > 2_000_000 or time.perf_counter() >= work.deadline:
                     raise
@@ -461,12 +487,8 @@ def prepare(model, deadline=None) -> State | None:
             key = keys[0]
             j, coefficient = key[0], affine[key]
             constant = affine.get((), Q(0)) - _finite(row.rhs)
-            # Only subtraction of a stored singleton is given a numerical row
-            # allowance here. General scaled rows use exact model implication.
-            # Neither path tightens the actual variable or accepts a point.
-            allowance = Q(0)
-            if abs(coefficient) == 1:
-                allowance = Q(float(1e-4))
+            if abs(coefficient) != 1:
+                continue
             directions = (
                 (1,)
                 if row.sense == "<="
@@ -478,14 +500,21 @@ def prepare(model, deadline=None) -> State | None:
             )
             for sign in directions:
                 slope = coefficient * sign
-                cut = (allowance - constant * sign) / slope
-                # Conservative bound for binary64 multiply/add on a scalar row.
-                margin = (1 + abs(cut) + abs(constant / coefficient)) * Q(1, 2**45)
+                cut = -constant / coefficient
+                # Every native scaled row check is capped by distance*|a|
+                # plus a cancellation floor. For this literal row |a|=1;
+                # solve the possible 1e-9*|x| term outward, and cover rounding.
+                noise = Q(1e-9) + Q(1, 2**45)
+                allowance = (Q(1e-4) + Q(1e-12) + noise * (1 + abs(cut) + abs(constant))) / (
+                    1 - noise
+                )
                 lo, hi = box[j]
                 if slope > 0:
-                    hi = cut + margin if hi is None else min(hi, cut + margin)
+                    widened = Q(_float_up(cut + allowance))
+                    hi = widened if hi is None else min(hi, widened)
                 else:
-                    lo = cut - margin if lo is None else max(lo, cut - margin)
+                    widened = Q(_float_down(cut - allowance))
+                    lo = widened if lo is None else max(lo, widened)
                 box[j] = lo, hi
         roots = [model._objective.expression] if model._objective is not None else []
         roots.extend(row.body for row in model._constraints)
@@ -594,7 +623,11 @@ class Enclosure:
         return Enclosure(_down(1 / self.hi), _up(1 / self.lo))
 
 
+_LOG_TWO = None
+
+
 def _log_point(value, work):
+    global _LOG_TWO
     if value <= 0:
         raise Refuse("log point domain")
     k = value.numerator.bit_length() - value.denominator.bit_length()
@@ -622,8 +655,9 @@ def _log_point(value, work):
         return Enclosure(total.lo, _up(total.hi + tail))
 
     reduced = series((u - 1) / (u + 1))
-    logtwo = series(Q(1, 3))
-    return reduced + logtwo * Enclosure.point(Q(k))
+    if _LOG_TWO is None:
+        _LOG_TWO = series(Q(1, 3))
+    return reduced + _LOG_TWO * Enclosure.point(Q(k))
 
 
 def _log_enclosure(value, work):
@@ -769,16 +803,8 @@ def certificate_for(expr, model, lower=None, upper=None):
     work = Budget(time.perf_counter() + 0.05)
     box = state.box.copy()
     try:
-        if lower is not None:
-            for j, (lo, hi) in box.items():
-                a, b = float(lower[j]), float(upper[j])
-                if math.isfinite(a):
-                    lo = Q(a) if lo is None else max(lo, Q(a))
-                if math.isfinite(b):
-                    hi = Q(b) if hi is None else min(hi, Q(b))
-                if lo is not None and hi is not None and lo > hi:
-                    return None
-                box[j] = lo, hi
+        # Node/FBBT bounds can themselves rely on premise rows. Keep the
+        # complete tolerance-expanded source context for every new plane.
         if isinstance(expr, FunctionCall) and expr.func_name == "log":
             collector = Collector(state.indices, work)
             n, d = collector.rational(expr.args[0])
@@ -824,3 +850,237 @@ def support_function(proof, state):
         return verified_support(proof, state, anchor)
 
     return support
+
+
+def _affine_envelope(expr, indices, work):
+    """Exact affine row and absolute leaf magnitudes before cancellation."""
+    row, magnitude = {}, {}
+    stack = [(expr, Q(1))]
+    count = 0
+    while stack:
+        node, weight = stack.pop()
+        work.charge()
+        count += 1
+        if isinstance(node, Variable):
+            key = (indices[id(node)],)
+            value = weight
+        elif isinstance(node, Constant) and node.value.ndim == 0:
+            key = ()
+            value = weight * _finite(node.value)
+        elif isinstance(node, UnaryOp) and node.op == "neg":
+            stack.append((node.operand, -weight))
+            continue
+        elif isinstance(node, BinaryOp) and node.op in {"+", "-"}:
+            stack.extend(((node.left, weight), (node.right, weight if node.op == "+" else -weight)))
+            continue
+        elif isinstance(node, BinaryOp) and node.op == "*":
+            if isinstance(node.left, Constant):
+                stack.append((node.right, work.number(weight * _finite(node.left.value))))
+            elif isinstance(node.right, Constant):
+                stack.append((node.left, work.number(weight * _finite(node.right.value))))
+            else:
+                raise Refuse("nonaffine premise")
+            continue
+        else:
+            raise Refuse("nonaffine premise")
+        row[key] = work.number(row.get(key, Q(0)) + value)
+        magnitude[key] = work.number(magnitude.get(key, Q(0)) + abs(value))
+    if count > 250_000 or any(v > Q(10) ** 100 for v in magnitude.values()):
+        raise Refuse("premise evaluation envelope")
+    return row, magnitude, count
+
+
+def _objective_support(model, state, point, work):
+    sign = -1 if model._objective.sense.value == "maximize" else 1
+    stack = [(model._objective.expression, Q(sign))]
+    slopes, intercept = {}, Q(0)
+    while stack:
+        expr, weight = stack.pop()
+        work.charge()
+        proof = state.proofs.get(id(expr))
+        if proof is not None and weight:
+            if (weight > 0) != (proof.curvature == Curvature.CONVEX):
+                raise Refuse("objective proof direction")
+            plane = verified_support(proof, state, point)
+            if plane is None:
+                raise Refuse("objective support")
+            row, constant = plane
+            intercept = work.number(intercept + weight * Q(constant))
+            for j, value in row.items():
+                slopes[j] = work.number(slopes.get(j, Q(0)) + weight * Q(value))
+        elif isinstance(expr, BinaryOp) and expr.op in {"+", "-"}:
+            stack.extend(((expr.left, weight), (expr.right, weight if expr.op == "+" else -weight)))
+        elif isinstance(expr, UnaryOp) and expr.op == "neg":
+            stack.append((expr.operand, -weight))
+        elif isinstance(expr, BinaryOp) and expr.op == "*" and isinstance(expr.left, Constant):
+            stack.append((expr.right, work.number(weight * _finite(expr.left.value))))
+        elif isinstance(expr, BinaryOp) and expr.op == "*" and isinstance(expr.right, Constant):
+            stack.append((expr.left, work.number(weight * _finite(expr.right.value))))
+        else:
+            affine = _affine_row(expr, state.indices, work)
+            intercept = work.number(intercept + weight * affine.get((), Q(0)))
+            for key, value in affine.items():
+                if key:
+                    j = key[0]
+                    slopes[j] = work.number(slopes.get(j, Q(0)) + weight * value)
+    return slopes, intercept
+
+
+def _accepted_linear_rows(model, state, work):
+    """Outer rows for native accepted residuals, with evaluation error included."""
+    from discopt.validation.feasibility import (
+        CANCELLATION_RTOL,
+        FEASIBLE_DISTANCE_TOL,
+        SMALL_ROW_ABS_FLOOR,
+    )
+
+    rows = []
+    for source in model._constraints:
+        if abs(_finite(source.rhs)) >= Q(10) ** 19:
+            raise Refuse("native row-bound sentinel")
+        poly, magnitude, count = _affine_envelope(source.body, state.indices, work)
+        # Binary64 roundoff in any evaluation of this affine syntax is bounded
+        # by gamma times its absolute leaf sum. The larger unit also covers
+        # the comparisons and finite Jacobian evaluations in native verifiers.
+        unit = Q(1, 2**50)
+        gamma = (count + 4) * unit / (1 - (count + 4) * unit)
+        norm = max((abs(v) for k, v in poly.items() if k), default=Q(0))
+        norm += gamma * max((v for k, v in magnitude.items() if k), default=Q(0))
+        allowance = Q(FEASIBLE_DISTANCE_TOL) * norm + Q(SMALL_ROW_ABS_FLOOR)
+        allowance += gamma * (1 + magnitude.get((), Q(0)) + abs(_finite(source.rhs)))
+        errors = {}
+        for key in set(poly) | set(magnitude):
+            if key:
+                errors[key[0]] = Q(CANCELLATION_RTOL) * (
+                    abs(poly.get(key, Q(0))) + gamma * magnitude.get(key, Q(0))
+                ) + gamma * magnitude.get(key, Q(0))
+        signs = (1,) if source.sense == "<=" else (-1,) if source.sense == ">=" else (1, -1)
+        for sign in signs:
+            coefficients = {k[0]: sign * v for k, v in poly.items() if k and v}
+            rhs = sign * (_finite(source.rhs) - poly.get((), Q(0))) + allowance
+            for j, error in errors.items():
+                lo, hi = state.box[j]
+                if lo is not None and hi is not None:
+                    rhs += error * max(abs(lo), abs(hi))
+                elif lo is not None:
+                    coefficients[j] = coefficients.get(j, Q(0)) - error
+                    rhs += error * 2 * max(Q(0), -lo)
+                elif hi is not None:
+                    coefficients[j] = coefficients.get(j, Q(0)) + error
+                    rhs += error * 2 * max(Q(0), hi)
+                elif error:
+                    raise Refuse("free premise axis")
+            rows.append(
+                ({j: work.number(v) for j, v in coefficients.items() if v}, work.number(rhs))
+            )
+    return rows
+
+
+def _outer_box(rows, source, work):
+    box = source.copy()
+    for _ in range(4):
+        changed = False
+        for row, rhs in rows:
+            minima = {}
+            missing = []
+            total = Q(0)
+            for j, a in row.items():
+                bound = box[j][0 if a > 0 else 1]
+                if bound is None:
+                    missing.append(j)
+                else:
+                    minima[j] = a * bound
+                    total += minima[j]
+            for j, a in row.items():
+                work.charge()
+                if len(missing) > 1 or (missing and missing[0] != j):
+                    continue
+                candidate = work.number((rhs - total + minima.get(j, Q(0))) / a)
+                lo, hi = box[j]
+                if a > 0 and (hi is None or candidate < hi):
+                    hi = candidate
+                    changed = True
+                if a < 0 and (lo is None or candidate > lo):
+                    lo = candidate
+                    changed = True
+                if lo is not None and hi is not None and lo > hi:
+                    raise Refuse("empty outer box")
+                box[j] = lo, hi
+        if not changed:
+            break
+    return box
+
+
+def verified_bound(model, point, deadline):
+    """Internal minimization bound over a tolerance-safe linear outer set.
+
+    LP duals are proposals only. Exact Lagrangian minimization over a proved
+    outer box verifies the result, including all coefficient conversions.
+    Unsupported objectives, nonlinear physical rows, or budget exhaustion
+    withdraw this bound; they never license the native KKT objective as one.
+    """
+    state = getattr(model, "_termwise_proofs", None)
+    if state is None or not state.acted:
+        return None
+    try:
+        import numpy as np
+        from scipy.optimize import linprog, OptimizeWarning
+        import warnings
+        from scipy.sparse import csr_matrix
+
+        if not valid_context(model, point):
+            return None
+        work = Budget(min(time.perf_counter() + 30, deadline))
+        slopes, constant = _objective_support(model, state, point, work)
+        rows = _accepted_linear_rows(model, state, work)
+        box = _outer_box(rows, state.box, work)
+        work.charge()
+        n = len(state.indices)
+        coefficients, columns, offsets = [], [], [0]
+        for row, rhs in rows:
+            for j, value in row.items():
+                columns.append(j)
+                coefficients.append(float(value))
+            offsets.append(len(columns))
+        matrix = csr_matrix((coefficients, columns, offsets), shape=(len(rows), n))
+        bounds = [
+            (_float_down(lo) if lo is not None else None, _float_up(hi) if hi is not None else None)
+            for lo, hi in box.values()
+        ]
+        # SciPy forwards this supported HiGHS option but warns because it is
+        # absent from SciPy's smaller option list. Keep the native solver at one thread.
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore", message="Unrecognized options detected.*", category=OptimizeWarning
+            )
+            proposal = linprog(
+                np.array([float(slopes.get(j, Q(0))) for j in range(n)]),
+                A_ub=matrix if rows else None,
+                b_ub=[float(rhs) for _, rhs in rows] if rows else None,
+                bounds=bounds,
+                method="highs",
+                options={
+                    "time_limit": max(0.001, work.deadline - time.perf_counter()),
+                    "threads": 1,
+                },
+            )
+        work.charge()
+        multipliers = [Q(0)] * len(rows)
+        if proposal.success and rows:
+            multipliers = [max(Q(0), _finite(-v)) for v in proposal.ineqlin.marginals]
+        reduced = slopes.copy()
+        bound = constant
+        for weight, (row, rhs) in zip(multipliers, rows):
+            bound = work.number(bound - weight * rhs)
+            for j, value in row.items():
+                reduced[j] = work.number(reduced.get(j, Q(0)) + weight * value)
+        for j, value in reduced.items():
+            if not value:
+                continue
+            endpoint = box[j][0 if value > 0 else 1]
+            if endpoint is None:
+                raise Refuse("unbounded verified linear support")
+            bound = work.number(bound + value * endpoint)
+        return _float_down(bound)
+    except (Refuse, OverflowError, ValueError):
+        return None

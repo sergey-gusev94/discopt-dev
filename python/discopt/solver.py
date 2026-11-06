@@ -27180,18 +27180,33 @@ def _solve_continuous(
     # a bool, and ``__post_init__`` still raises it from a surviving certified gap.
     # A context-restricted exact proof is not an unrestricted boolean. Do not
     # publish the native KKT-based bound from a point outside its recorded box.
-    if os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "0").lower() in {"1", "true", "yes", "on"} and certify_convex and nlp_result.x is not None:
-        from discopt._relax.convexity.termwise import valid_context
+    _termwise_bound_valid = False
+    if os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "0").lower() in {"1", "true", "yes", "on"} and certify_convex:
+        _tw_state = getattr(model, "_termwise_proofs", None)
+        if _tw_state is not None and _tw_state.acted:
+            from discopt._relax.convexity.termwise import verified_bound
 
-        if not valid_context(model, nlp_result.x):
-            _c_bound = _c_gap = None
-            _gap_certified = False
-            if status == "optimal":
-                status = "feasible" if x_dict is not None else "unknown"
+            _tw_bound = (verified_bound(model, nlp_result.x, t_start+time_limit)
+                         if nlp_result.x is not None else None)
+            if _tw_bound is None:
+                _c_bound = _c_gap = None
+                _gap_certified = False
+                if status == "optimal":
+                    status = "feasible" if x_dict is not None else "unknown"
+            else:
+                _tw_sign = -1 if model._objective.sense == ObjectiveSense.MAXIMIZE else 1
+                _c_bound = _tw_sign*_tw_bound
+                _termwise_bound_valid = True
+                _c_gap = (_relative_gap_from_objective_bound(obj_val, _c_bound)
+                          if obj_val is not None else None)
+                _gap_certified = (obj_val is not None and
+                                  _gap_values_converged(_tw_sign*obj_val, _tw_bound, gap_tolerance))
+                if status == "optimal" and not _gap_certified:
+                    status = "feasible"
 
-    _c_bound_valid: bool = False
-    _c_bound_source: Optional[str] = None
-    if certify_convex and status == "optimal" and _c_bound is not None:
+    _c_bound_valid: bool = _termwise_bound_valid
+    _c_bound_source: Optional[str] = "convex_proof" if _termwise_bound_valid else None
+    if certify_convex and status == "optimal" and _c_bound is not None and not _termwise_bound_valid:
         _c_bound_valid = True
         _c_bound_source = "convex_proof"
 

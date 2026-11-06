@@ -167,3 +167,41 @@ def test_switch_off_does_not_prepare_context(monkeypatch):
     m.minimize(x * x)
     assert rules.classify_model_parts(m)[0]
     assert getattr(m, "_termwise_proofs", None) is None
+
+
+def test_accepted_bound_and_singleton_row_slack_are_in_every_support_box():
+    from discopt.validation.feasibility import check_variable_bounds, verify_point
+    from discopt._relax.convexity.termwise import certificate_for
+    import numpy as np
+
+    m = dm.Model()
+    t = m.continuous("t", lb=1, ub=2)
+    x = m.continuous("x", lb=1, ub=2)
+    atom = dm.log(1 + t * x)
+    m.minimize(-atom)
+    point = np.array([1 - 0.5e-6, 1.0])
+    assert check_variable_bounds(m, point)
+    state = prepare(m)
+    assert id(atom) not in state.proofs  # concavity fails on accepted slack
+
+    m = dm.Model()
+    t = m.continuous("t", lb=0.5)
+    x = m.continuous("x", lb=1, ub=2)
+    m.subject_to(t <= 1)
+    atom = dm.log(t * x)
+    m.minimize(-1e8 * atom)
+    state = prepare(m)
+    point = np.array([1 + 0.5e-6, 1 - 0.5e-6])
+    assert verify_point(m, point)
+    proof = certificate_for(atom, m, [0.5, 1.0], [1.0, 2.0])
+    assert proof is not None and proof.contains(point)
+    slopes, intercept = verified_support(proof, state, point)
+    # The row must remain valid at accepted points outside the exact premise.
+    value = _log_point(Q(float(point[0])) * Q(float(point[1])), Budget(time.perf_counter() + 5)).hi
+    plane = sum(Q(a) * Q(float(point[j])) for j, a in slopes.items()) + Q(intercept)
+    assert plane >= value
+    from discopt._relax.convexity.termwise import verified_bound
+
+    bound = verified_bound(m, point, time.perf_counter() + 5)
+    assert bound is not None
+    assert Q(bound) <= -Q(100_000_000) * value
