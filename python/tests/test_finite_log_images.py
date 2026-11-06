@@ -289,3 +289,25 @@ def test_native_convex_occurrences_receive_the_identical_model():
     assert strengthen(m, emit=False) is m
     m.maximize(log(x))
     assert strengthen(m, emit=False) is m
+
+
+def test_choice_quadratic_is_left_on_the_native_route():
+    m = Model()
+    b = m.binary("b")
+    u = m.continuous("u", lb=1, ub=4)
+    t = m.continuous("t", lb=0, ub=3)
+    m.subject_to(u == 1 + 3 * b)
+    m.minimize(u * t)
+    assert strengthen(m, emit=False) is m
+
+
+def test_cancelling_bounded_factor_encloses_native_evaluation():
+    m = Model()
+    b = m.binary("b")
+    u = m.continuous("u", lb=1, ub=4)
+    t = m.continuous("t", lb=0, ub=1)
+    m.subject_to(u == 1 + 3 * b)
+    factor = ((t + 1e16) + 1) - 1e16
+    m.minimize(sqrt(u) * factor)
+    p = _lift_exists(m, [1e-7, 1 + 3e-7, 0])
+    assert all(a.denominator == 1 and abs(a) >= 1 for r in p.rows for a in r.terms.values())

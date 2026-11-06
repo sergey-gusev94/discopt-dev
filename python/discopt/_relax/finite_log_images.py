@@ -255,6 +255,53 @@ class _Plan:
         self.affines[id(e)] = a
         return a
 
+    def quadratic(self, e: Expression, cache: dict[int, int | None]) -> int | None:
+        self.depth += 1
+        try:
+            if self.depth > 128:
+                raise _Decline
+            self.tick()
+            if id(e) in cache:
+                return cache[id(e)]
+            degree = None
+            if type(e) is Constant:
+                degree = 0
+            elif type(e) is Variable:
+                degree = 1
+            elif type(e) is UnaryOp and e.op == "neg":
+                degree = self.quadratic(e.operand, cache)
+            elif type(e) is BinaryOp:
+                a, b = self.quadratic(e.left, cache), self.quadratic(e.right, cache)
+                if a is not None and b is not None:
+                    if e.op in ("+", "-"):
+                        degree = max(a, b)
+                    elif e.op == "*":
+                        degree = min(3, a + b)
+                    elif e.op == "/" and type(e.right) is Constant and _q(e.right.value):
+                        degree = a
+                    elif e.op == "**" and type(e.right) is Constant:
+                        power = float(e.right.value)
+                        if power >= 0 and power.is_integer():
+                            degree = min(3, a * int(power))
+            self.charge(128)
+            cache[id(e)] = degree
+            return degree
+        finally:
+            self.depth -= 1
+
+    def native_quadratic(self) -> bool:
+        cache: dict[int, int | None] = {}
+        self.tick(len(self.source._constraints) + 1)
+        self.charge(128 * len(self.source._constraints))
+        if any(type(c) is not Constraint for c in self.source._constraints):
+            raise _Decline
+        expressions = [c.body for c in self.source._constraints]
+        if self.source._objective is not None:
+            expressions.append(self.source._objective.expression)
+        return bool(expressions) and all(
+            (d := self.quadratic(e, cache)) is not None and d <= 2 for e in expressions
+        )
+
     def bounds(self, j: int) -> tuple[Q, Q]:
         v = self.vars[j]
         lo, hi = _q(v.lb), _q(v.ub)
@@ -430,17 +477,41 @@ class _Plan:
         self.tick(len(terms) + 1)
         if len(self.rows) >= 65536:
             raise _Decline
-        mag = sum(abs(a) * self.magnitude(j) for j, a in terms.items())
-        if mag > 2**100:
-            raise _Decline
-        # Bound float coefficient conversion, summation and auxiliary rounding.
-        # No native checker tolerance is added: a lift satisfies the widened row.
-        error = Q(128 * (len(terms) + 2)) * _EPS * max(Q(1), mag)
+        scale = _scale(max((abs(a) for a in terms.values()), default=Q(1)))
+        grid = 1 << 40
+        prepared = {}
+        movement = Q(0)
         for j, a in terms.items():
-            error += abs(Q(float(a)) - a) * self.magnitude(j)
-        self.charge(1024 * (len(terms) + 1))
+            normalized = a / scale
+            stored = Q(0)
+            if abs(normalized) < Q(32, 10**9):
+                if j < len(self.vars) and not (
+                    math.isfinite(float(self.vars[j].lb)) and math.isfinite(float(self.vars[j].ub))
+                ):
+                    raise _Decline
+            else:
+                positive = abs(normalized) * grid
+                rounded = (2 * positive.numerator + positive.denominator) // (
+                    2 * positive.denominator
+                )
+                stored = Q(rounded if normalized > 0 else -rounded, grid)
+            movement += abs(stored - normalized) * self.magnitude(j)
+            if stored:
+                prepared[j] = stored * grid
+        divisor = math.gcd(*(abs(a.numerator) for a in prepared.values())) or 1
+        factor = Q(grid, divisor)
+        prepared = {j: a / divisor for j, a in prepared.items()}
+        mag = sum(abs(a) * self.magnitude(j) for j, a in prepared.items())
+        if mag > 2**60:
+            raise _Decline
+        error = movement * factor + Q(128 * (len(prepared) + 2)) * _EPS * max(Q(1), mag)
+        self.charge(1024 * (len(prepared) + 1))
         self.rows.append(
-            _Row(terms, None if lo is None else lo - error, None if hi is None else hi + error)
+            _Row(
+                prepared,
+                None if lo is None else lo / scale * factor - error,
+                None if hi is None else hi / scale * factor + error,
+            )
         )
 
     def choices(self, im: _Image) -> list[int]:
@@ -479,12 +550,21 @@ class _Plan:
         return ps
 
     def graph(self, e: Expression, lo: Q, hi: Q, scale: Q) -> int:
-        if lo > hi:
+        if lo > hi or 1 / scale < Q(32, 10**9):
             raise _Decline
         pad = Q(256) * _EPS * max(Q(1), abs(lo / scale), abs(hi / scale))
         h = self.newvar(lo / scale - pad, hi / scale + pad)
-        self.graphs.append((h, e, scale, pad))
-        self.source_atoms.append(e)
+        a = self.affine(e)
+        if a is not None:
+            envelope = a.magnitude + sum(v * self.magnitude(j) for j, v in a.magnitudes.items())
+            n = 2 * a.operations + len(a.terms) + 2
+            error = n * _EPS / (1 - n * _EPS) * envelope
+            terms = {j: -v for j, v in a.terms.items()}
+            terms[h] = scale
+            self.row(terms, a.constant - scale * pad - error, a.constant + scale * pad + error)
+        else:
+            self.graphs.append((h, e, scale, pad))
+            self.source_atoms.append(e)
         return h
 
     def univariate(
@@ -598,6 +678,34 @@ class _Plan:
         return True
 
     def interval(self, e: Expression, accepted: bool = True) -> tuple[Q, Q]:
+        self.depth += 1
+        try:
+            if self.depth > 128:
+                raise _Decline
+            lo, hi = self._interval(e, accepted)
+            if accepted and type(e) not in (Variable, Constant, UnaryOp):
+                if type(e) is FunctionCall:
+                    pad = Q(256) * _EPS * max(Q(1), abs(lo), abs(hi))
+                    lo, hi = lo - pad, hi + pad
+                # Outward conversion plus one adjacent binary64 bounds a rounded
+                # native arithmetic operation, including intermediate cancellation.
+                lo = Q(math.nextafter(_down(lo), -math.inf))
+                hi = Q(math.nextafter(_up(hi), math.inf))
+            if (
+                max(
+                    lo.numerator.bit_length(),
+                    lo.denominator.bit_length(),
+                    hi.numerator.bit_length(),
+                    hi.denominator.bit_length(),
+                )
+                > _BITS
+            ):
+                raise _Decline
+            return lo, hi
+        finally:
+            self.depth -= 1
+
+    def _interval(self, e: Expression, accepted: bool) -> tuple[Q, Q]:
         self.tick()
         if type(e) is Variable and id(e) in self.ids:
             j = self.ids[id(e)]
@@ -847,9 +955,9 @@ class _Plan:
             if r.upper is not None:
                 dst.subject_to(expr <= _up(r.upper))
         for j, e, scale, pad in self.graphs:
-            expr = dst._variables[j] - float(1 / scale) * e
-            dst.subject_to(expr >= -_up(pad))
-            dst.subject_to(expr <= _up(pad))
+            expr = float(scale) * dst._variables[j] - e
+            dst.subject_to(expr >= -_up(scale * pad))
+            dst.subject_to(expr <= _up(scale * pad))
             self.links.append(expr)
         carry_validation_guards(self.source, dst)
         carry_complementarities(self.source, dst, pass_name="finite images")
@@ -884,6 +992,8 @@ def strengthen(model: Model, *, emit: bool = True, allowed: bool = True) -> Mode
         if not allowed or getattr(model, "_builder", None) is not None:
             raise _Decline
         p = _Plan(model)
+        if p.native_quadratic():
+            raise _Decline
         p.index_rows()
         if model._objective is not None:
             p.visit(
