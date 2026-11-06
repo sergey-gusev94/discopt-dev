@@ -1,0 +1,343 @@
+"""The common-denominator certificate and its actual imported-model consumers."""
+
+import math
+import time
+from fractions import Fraction as Q
+
+import discopt.modeling as dm
+import numpy as np
+import pytest
+import scipy.sparse as sp
+from discopt._relax import fractional_homogenization as fh
+from discopt.export.nl import to_nl
+
+
+def packet(model):
+    return fh.recognize(model, fh.Work(time.perf_counter() + 20))
+
+
+def ratio_model(sense="min", carrier=False, reverse=False, scale=1.0):
+    m = dm.Model("fractional")
+    x = m.continuous("x", lb=1, ub=3)
+    f = (2 * x + 1) / (x + 1)
+    if carrier:
+        z = m.continuous("z", lb=-math.inf, ub=math.inf)
+        body = scale * (f - z)
+        less = (sense == "min") != reverse
+        m.subject_to(body <= 0 if less else body >= 0)
+        objective = 7 + 3 * z
+    else:
+        objective = 7 + 3 * f
+    (m.minimize if sense == "min" else m.maximize)(objective)
+    return m
+
+
+@pytest.mark.parametrize("sense", ["min", "max"])
+@pytest.mark.parametrize("scale", [0.125, 1.0, 16.0])
+def test_actual_one_sided_carrier_direction_and_scale(sense, scale):
+    p = packet(ratio_model(sense, True, scale=scale))
+    assert p.carrier_kind == "quotient" and p.carrier_scale == Q(scale)
+    with pytest.raises(fh.Refuse, match="opposite carrier"):
+        packet(ratio_model(sense, True, reverse=True, scale=scale))
+
+
+@pytest.mark.parametrize("sense", ["min", "max"])
+def test_nl_import_and_original_offset(sense, tmp_path, monkeypatch):
+    # Exercise the reader and real solve route, rather than a second formula
+    # that restates the carrier lemma.
+    path = tmp_path / "ratio.nl"
+    path.write_text(to_nl(ratio_model(sense)))
+    model = dm.from_nl(str(path))
+    monkeypatch.setenv("DISCOPT_FRACTIONAL_HOMOGENIZATION", "1")
+    result = model.solve(time_limit=10)
+    assert result.status == "optimal" and result.gap_certified and result.bound_valid
+    optimum = 11.5 if sense == "min" else 12.25
+    assert result.objective == pytest.approx(optimum, abs=1e-8)
+    if sense == "min":
+        assert result.bound <= optimum
+    else:
+        assert result.bound >= optimum
+    assert result.solver_stats["fractional/closed_by"] == "root_gap"
+
+
+def test_exact_binary_search_returns_checked_original_solution(monkeypatch):
+    m = dm.Model("integer-ratio")
+    x = m.binary("x")
+    y = m.continuous("y", lb=1, ub=3)
+    m.subject_to(y <= 1 + 2 * x)
+    m.maximize((1 + 3 * x + y) / (1 + y))
+    monkeypatch.setenv("DISCOPT_FRACTIONAL_HOMOGENIZATION", "1")
+    result = m.solve(time_limit=10)
+    assert result.status == "optimal" and result.bound >= 2.5
+    assert result.objective == pytest.approx(2.5, abs=1e-7)
+    assert float(result.x["x"]) == 1 and float(result.x["y"]) >= 1
+
+
+def test_dual_certificate_pays_every_residual_and_both_sides():
+    rng = np.random.default_rng(731)
+    for _ in range(30):
+        A = rng.normal(size=(4, 5))
+        lo = -rng.uniform(0, 3, 5)
+        up = rng.uniform(0, 3, 5)
+        lower = -rng.uniform(1, 4, 4)
+        u = rng.uniform(1, 4, 4)
+        c = rng.normal(size=5)
+        pi = rng.normal(size=4)
+        got = fh.verify_dual(sp.csr_matrix(A), lower, u, c, c, c, pi, lo, up, 3.0)
+        exact = Q(3) + sum(
+            Q(float(pi[i])) * Q(float(lower[i] if pi[i] >= 0 else u[i])) for i in range(4)
+        )
+        for j in range(5):
+            residual = Q(float(c[j])) - sum(Q(float(pi[i])) * Q(float(A[i, j])) for i in range(4))
+            exact += residual * Q(float(lo[j] if residual >= 0 else up[j]))
+        assert Q(got) <= exact
+        assert float(exact) - got < 1e-10
+
+
+def test_dual_drops_multiplier_with_missing_selected_side():
+    A = sp.csr_matrix([[2.0]])
+    got = fh.verify_dual(
+        A,
+        np.array([-math.inf]),
+        np.array([2.0]),
+        np.array([1.0]),
+        np.array([1.0]),
+        np.array([1.0]),
+        np.array([9.0]),
+        np.array([0.0]),
+        np.array([2.0]),
+    )
+    assert got <= 0 and got > -1e-12
+
+
+def test_nonfinite_dual_refuses():
+    with pytest.raises(fh.Refuse):
+        fh.verify_dual(
+            sp.eye(1),
+            np.array([0.0]),
+            np.array([1.0]),
+            [1.0],
+            [1.0],
+            [1.0],
+            [math.nan],
+            [0.0],
+            [1.0],
+        )
+
+
+def test_denominator_crossing_zero_refuses():
+    m = dm.Model()
+    x = m.continuous("x", lb=-1, ub=1)
+    m.minimize(1 / x)
+    with pytest.raises(fh.Refuse, match="denominator sign"):
+        packet(m)
+
+
+def test_accepted_integer_neighborhood_keeps_integer_just_outside_nominal_bound():
+    m = dm.Model()
+    x = m.integer("x", lb=1e-7, ub=2)
+    m.minimize(x / (x + 1))
+    p = packet(m)
+    assert p.lo[0] < 0
+
+
+def test_extra_nonlinear_row_blocks_exact_consumer():
+    m = ratio_model()
+    x = m._variables[0]
+    m.subject_to(x * x <= 9)
+    a = fh.attempt(m, 10)
+    assert a.applicable and a.bound is not None
+    assert a.point is None and a.closed_by == "none"
+
+
+def test_whole_production_term_matching():
+    m = dm.Model()
+    t = m.continuous("t", lb=0, ub=3)
+    n = m.continuous("n", lb=1, ub=2)
+    m.minimize(-n * (1 - dm.exp(-t / n)) / (1 + t))
+    assert len(packet(m).rewards) == 1
+    bad = dm.Model()
+    t = bad.continuous("t", lb=0, ub=3)
+    n = bad.continuous("n", lb=1, ub=2)
+    bad.minimize(-n * (1 - dm.exp(-t / n) + t * t) / (1 + t))
+    with pytest.raises(fh.Refuse):
+        packet(bad)
+
+
+def test_recovered_quotient_carrier_rounds_toward_feasibility():
+    for sense in ["min", "max"]:
+        m = ratio_model(sense, True)
+        p = packet(m)
+        p.model = m
+        r = fh.build_relaxation(p)
+        _, x = r.solve()
+        candidate = fh._candidate(p, r, x)
+        assert candidate is not None
+        values, obj = candidate
+        qv = [Q(float(v)) for v in values]
+        j = p.carrier
+        ratio = (2 * qv[0] + 1) / (qv[0] + 1)
+        assert qv[j] >= ratio if sense == "min" else qv[j] <= ratio
+        assert obj >= p.sign * (7 + 3 * float(qv[j])) - 1e-14
+
+
+def test_positive_original_bound_violation_is_rejected(monkeypatch):
+    m = ratio_model()
+    p = packet(m)
+    p.model = m
+    r = fh.build_relaxation(p)
+    _, x = r.solve()
+    from types import SimpleNamespace
+
+    from discopt.solvers import lp_backend
+
+    monkeypatch.setattr(
+        lp_backend,
+        "get_lp_solver",
+        lambda: (
+            lambda *a, **k: SimpleNamespace(
+                x=np.array([math.nextafter(1.0, -math.inf)]), iterations=0
+            )
+        ),
+    )
+    assert fh._candidate(p, r, x) is None
+
+
+def test_failed_child_keeps_parent_cover(monkeypatch):
+    m = dm.Model()
+    x = m.binary("x")
+    m.minimize(x / (x + 1))
+    original = fh.Relaxation.solve
+    calls = 0
+
+    def oracle(self, branches=()):
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            return None, None
+        b, point = original(self, branches)
+        point[self.mp[0]] = 0.5 * point[self.s]
+        return b, point
+
+    monkeypatch.setattr(fh.Relaxation, "solve", oracle)
+    monkeypatch.setattr(fh, "_candidate", lambda *args: None)
+    a = fh.attempt(m, 10, gap_tolerance=0, abs_gap_tolerance=0)
+    assert a.bound == a.root_bound and a.closed_by == "none"
+
+
+def test_deterministic_limit_refuses_without_partial_certificate(monkeypatch):
+    monkeypatch.setattr(fh, "_VISITS", 3)
+    a = fh.attempt(ratio_model(), 10)
+    assert a.bound is None and a.point is None
+
+
+def test_switch_off_does_not_enter_feature(monkeypatch):
+    monkeypatch.setenv("DISCOPT_FRACTIONAL_HOMOGENIZATION", "0")
+    monkeypatch.setattr(fh, "solve_with_fractional", lambda *args: pytest.fail("off path entered"))
+    m = dm.Model()
+    x = m.continuous("x", lb=0, ub=1)
+    m.minimize(x)
+    assert m.solve(time_limit=5).status == "optimal"
+
+
+def test_large_objective_does_not_amplify_an_exact_premise_test():
+    # x>=1 accepts this point. An exact use of that premise would publish
+    # 5e8, overestimating this accepted objective by about 125.
+    from discopt.validation.feasibility import verify_point
+
+    m = dm.Model()
+    x = m.continuous("x", lb=0, ub=2)
+    m.subject_to(x >= 1)
+    m.minimize(1e9 * x / (x + 1))
+    accepted = np.array([1.0 - 0.5e-6])
+    assert verify_point(m, accepted).ok
+    a = fh.attempt(m, 10)
+    actual = Q(10**9) * Q(float(accepted[0])) / (Q(float(accepted[0])) + 1)
+    assert a.bound is not None and Q(a.bound) <= actual
+    assert float(actual) < 5e8 - 100
+
+
+def test_observed_or_integer_carrier_has_only_a_bound_consumer():
+    for kind in ["finite", "integer"]:
+        m = dm.Model()
+        x = m.continuous("x", lb=1, ub=3)
+        z = m.integer("z") if kind == "integer" else m.continuous("z", ub=2)
+        m.subject_to(x / (x + 1) - z <= 0)
+        m.minimize(z)
+        p = packet(m)
+        assert not p.complete_affine
+        a = fh.attempt(m, 10)
+        assert a.bound is not None and a.point is None
+
+
+@pytest.mark.parametrize("kind", ["linear", "quadratic", "integer"])
+def test_switch_on_is_identical_without_structure(monkeypatch, kind):
+    fields = (
+        "status",
+        "objective",
+        "bound",
+        "node_count",
+        "algorithm_route",
+        "gap_certified",
+        "bound_valid",
+    )
+    results = []
+    for enabled in ["0", "1"]:
+        monkeypatch.setenv("DISCOPT_FRACTIONAL_HOMOGENIZATION", enabled)
+        m = dm.Model()
+        x = m.binary("x") if kind == "integer" else m.continuous("x", lb=1, ub=3)
+        m.minimize((x - 2) ** 2 if kind == "quadratic" else x)
+        r = m.solve(time_limit=10, threads=1, deterministic=True, max_nodes=5)
+        results.append(tuple(getattr(r, k) for k in fields))
+    assert results[0] == results[1]
+
+
+@pytest.mark.parametrize("old_bound", [None, math.nan, -math.inf, 1e20])
+def test_invalid_native_bound_and_none_objective_keep_certificate(monkeypatch, old_bound):
+    from discopt.modeling.core import SolveResult
+
+    def native(
+        model,
+        time_limit=10,
+        gap_tolerance=1e-4,
+        abs_gap_tolerance=None,
+        threads=1,
+        deterministic=True,
+        max_nodes=5,
+    ):
+        return SolveResult(
+            status="time_limit",
+            bound=old_bound,
+            objective=None,
+            x=None,
+            gap_certified=False,
+            bound_valid=False,
+        )
+
+    monkeypatch.setattr(
+        fh, "attempt", lambda *args: fh.Attempt(applicable=True, bound=-3.0, root_bound=-3.0)
+    )
+    out = fh.solve_with_fractional(native, ratio_model(), (), {})
+    assert out.bound == -3 and out.bound_valid and out.objective is None
+    assert not out.gap_certified
+
+
+def test_unrecognized_model_preserves_exact_call_options(monkeypatch):
+    received = []
+
+    def native(
+        model,
+        time_limit=10,
+        gap_tolerance=1e-4,
+        abs_gap_tolerance=None,
+        threads=1,
+        deterministic=True,
+        max_nodes=5,
+        **kwargs,
+    ):
+        received.append(kwargs)
+        return "unchanged"
+
+    monkeypatch.setattr(fh, "attempt", lambda *args: fh.Attempt())
+    assert fh.solve_with_fractional(native, ratio_model(), (), {}) == "unchanged"
+    assert received == [{}]

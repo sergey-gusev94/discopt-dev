@@ -13958,7 +13958,18 @@ def _validate_gdp_options(gdp_method: str, gdp_options: object) -> dict[str, Any
     return dict(gdp_options)
 
 
+def _fractional_homogenization(solve):
+    @functools.wraps(solve)
+    def wrapped(model, *args, **kwargs):
+        if os.environ.get("DISCOPT_FRACTIONAL_HOMOGENIZATION", "0") != "1":
+            return solve(model, *args, **kwargs)
+        from discopt._relax.fractional_homogenization import solve_with_fractional
+        return solve_with_fractional(solve, model, args, kwargs)
+    return wrapped
+
+
 @_solve_leaves_model_unchanged
+@_fractional_homogenization
 @_refusing_on_callback_failure
 @_scoped_fallback_warnings
 @_stamp_layer_timing
