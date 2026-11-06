@@ -44,6 +44,7 @@ import numpy as np
 # nonlinear bound tightening) are imported lazily at their nonlinear-path call
 # sites, so a pure LP/MILP/MIQP solve never pays JAX/XLA cold-start.
 from discopt import _timing
+from discopt._feature_markers import feature_marker
 from discopt._relax import _fallback
 from discopt._relax._numeric import roundoff_slack
 from discopt._relax.model_utils import flat_variable_bounds
