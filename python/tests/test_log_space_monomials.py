@@ -163,3 +163,72 @@ def test_allowances_follow_accepted_premises_with_large_coefficients():
         assert v.name.startswith("_logspace_u_")
         point[i] = math.log(physical[int(v.name.removeprefix("_logspace_u_"))])
     assert verify_point(a, point).ok
+
+
+def test_builder_rows_are_retained_and_unattached_logic_refuses():
+    m = dm.Model()
+    x = m.continuous("x", shape=(2,), lb=1, ub=5)
+    m.subject_to(x[0] * x[1] >= 3.5)
+    m.add_linear_constraints(np.array([[1.0, 1.0]]), x, "<=", np.array([7.0]))
+    m.minimize(x[0] + x[1])
+    old = len(m._constraints)
+    a = augment(m)
+    assert a is not m and len(m._constraints) == old
+    assert len(a._constraints) >= old + 1
+    m.disjunction([[x[0] >= 4], [x[1] >= 4]])
+    assert augment(m) is m
+
+
+def test_switch_on_identity_on_a_signed_bilinear_model(monkeypatch):
+    from discopt.solver import solve_model
+
+    def solve(flag):
+        monkeypatch.setenv("DISCOPT_LOG_SPACE_MONOMIALS", flag)
+        m = dm.Model()
+        x = m.continuous("x", lb=-1, ub=1)
+        y = m.continuous("y", lb=-1, ub=1)
+        m.minimize(x * y)
+        r = solve_model(m, time_limit=30, max_nodes=10, threads=1, deterministic=True)
+        return r.status, r.objective, r.bound, r.node_count
+
+    assert solve("0") == solve("1")
+
+
+def test_no_incumbent_or_invalid_bound_is_preserved(monkeypatch):
+    from types import SimpleNamespace
+    from discopt.gp.logspace import solve_augmented
+    import discopt.solver as solver
+
+    m = dm.Model()
+    x = m.integer("x", lb=1, ub=5)
+    y = m.integer("y", lb=1, ub=5)
+    m.subject_to(x * y >= 3.5)
+    m.minimize(3 * x + 2 * y)
+    for point in (None, {"x": 2.0, "y": 2.0}):
+        r = SimpleNamespace(
+            x=point,
+            objective=10.0 if point else None,
+            bound=None,
+            bound_valid=False,
+            gap=None,
+            status="feasible" if point else "time_limit",
+            wall_time=0.0,
+        )
+
+        def ordinary(augmented, **options):
+            assert options.get("initial_point") is not None
+            assert "solve_augmented" not in options
+            return r
+
+        monkeypatch.setattr(solver, "solve_model", ordinary)
+        out = solve_augmented(m, {"model": m, "time_limit": 1.0, "kwargs": {}})
+        assert out.bound is None and not out.bound_valid and out.objective == r.objective
+
+
+def test_unrepresentable_positivity_inference_refuses_cleanly():
+    m = dm.Model()
+    x = m.continuous("x", lb=1, ub=2)
+    y = m.continuous("y", lb=0, ub=2)
+    m.subject_to(x**0.1 * y**1e-308 >= 2)
+    m.minimize(x + y)
+    assert augment(m) is m

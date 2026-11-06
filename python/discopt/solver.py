@@ -14513,10 +14513,13 @@ def solve_model(
     """
     # Optional additive log-space rows. Off reads only the switch.
     if os.environ.get("DISCOPT_LOG_SPACE_MONOMIALS", "0") == "1" and not getattr(model, "_logspace_augmented", False):
+        _logspace_arguments = locals()
         from discopt.gp.logspace import solve_augmented
-        _logspace_result = solve_augmented(model, locals())
+        _logspace_result = solve_augmented(model, _logspace_arguments)
+        del solve_augmented, _logspace_arguments
         if _logspace_result is not None:
             return _logspace_result
+        del _logspace_result
 
     # #1940: the arguments exactly as received, before anything below rebinds one.
     # The lift race re-enters ``solve_model`` with these, so each of its arms is

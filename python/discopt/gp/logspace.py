@@ -9,7 +9,7 @@ from __future__ import annotations
 import itertools
 import math
 import time
-from decimal import Decimal, localcontext
+from decimal import Decimal, DecimalException, localcontext
 from fractions import Fraction as Q
 
 import numpy as np
@@ -300,7 +300,6 @@ class _Plan:
                     if (
                         not math.isfinite(self.high[j])
                         or self.high[j] > 2**53 - 1
-                        or self.low[j] < 1
                         or self.high[j] - self.low[j] > 255
                     ):
                         raise Refusal()
@@ -634,11 +633,24 @@ class _Plan:
 
 def augment(model):
     """Return an independent augmented model, or the identical object on refusal."""
-    if model._objective is None:
+    if type(model) is not Model or model._objective is None:
+        return model
+    if any(
+        getattr(model, name, None)
+        for name in (
+            "_complementarities",
+            "_gdp_factory_disjunctions",
+            "_gdp_factory_disjuncts",
+            "_if_else_auxes",
+            "_decomp_stages",
+            "_decomp_blocks",
+            "_coupling_keys",
+        )
+    ):
         return model
     try:
         return _Plan(model).build()
-    except (Refusal, OverflowError, ValueError, ZeroDivisionError):
+    except (Refusal, ArithmeticError, DecimalException, ValueError):
         return model
 
 
