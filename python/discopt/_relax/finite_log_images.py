@@ -991,6 +991,17 @@ def strengthen(model: Model, *, emit: bool = True, allowed: bool = True) -> Mode
     try:
         if not allowed or getattr(model, "_builder", None) is not None:
             raise _Decline
+        if any(
+            getattr(model, a, None)
+            for a in (
+                "_decomp_stages",
+                "_decomp_blocks",
+                "_coupling_keys",
+                "_block_labels_var",
+                "_block_labels_con",
+            )
+        ):
+            raise _Decline
         p = _Plan(model)
         if p.native_quadratic():
             raise _Decline
