@@ -1,0 +1,688 @@
+"""Bounded additive log-space strengthening. Original rows and objective are retained.
+
+No isolated optimization or manual bound transfer. Every added row has the identity
+lift u=log(x); nonmonotone integer counts use finite interpretation/log tubes.
+"""
+
+from __future__ import annotations
+
+import itertools
+import math
+import time
+from decimal import Decimal, localcontext
+from fractions import Fraction as Q
+
+import numpy as np
+import discopt.modeling as dm
+from discopt.modeling.core import (
+    BinaryOp,
+    Constant,
+    Constraint,
+    IndexExpression,
+    Model,
+    ObjectiveSense,
+    UnaryOp,
+    Variable,
+    VarType,
+    carry_builder_objective,
+)
+
+
+class Refusal(Exception):
+    """Unsupported structure or exhausted deterministic work allowance."""
+
+
+def _direct(q, upper=False):
+    q = Q(q)
+    x = float(q)
+    if not math.isfinite(x):
+        raise Refusal()
+    if Q(x) < q if upper else Q(x) > q:
+        x = math.nextafter(x, math.inf if upper else -math.inf)
+    return x
+
+
+def _log(q, upper=False):
+    """Enclose log of a rational using correctly rounded Decimal.ln.
+
+    Both rational division and the logarithm get an outward decimal ulp before
+    the final rational-to-binary64 enclosure. No libm accuracy assumption.
+    """
+    q = Q(q)
+    if q <= 0:
+        raise Refusal()
+    with localcontext() as c:
+        c.prec = 80
+        v = Decimal(q.numerator) / Decimal(q.denominator)
+        v = v.next_plus() if upper else v.next_minus()
+        y = v.ln()
+        y = y.next_plus() if upper else y.next_minus()
+        return _direct(Q(y), upper)
+
+
+def _nonlinear(k):
+    return len(k) > 1 or bool(k and k[0][1] != 1)
+
+
+class _Plan:
+    def __init__(self, model):
+        if sum(v.size for v in model._variables) > 4096 or model.num_constraints > 8192:
+            raise Refusal()
+        self.model = model
+        self.ops = 0
+        self.visits = 0
+        self.intermediates = []
+        self.scalar = []
+        self.types = []
+        self.low = []
+        self.high = []
+        self.offset = {}
+        for v in model._variables:
+            self.offset[id(v)] = len(self.scalar)
+            for j in range(v.size):
+                if len(v.shape) > 1:
+                    raise Refusal()
+                self.scalar.append(v if v.size == 1 and v.shape == () else v[j])
+                self.types.append(v.var_type)
+                lo = float(np.broadcast_to(v.lb, v.shape or ()).reshape(-1)[j])
+                hi = float(np.broadcast_to(v.ub, v.shape or ()).reshape(-1)[j])
+                self.low.append(lo)
+                self.high.append(hi)
+        self.rows = []
+        allrows = list(model._constraints) + model._builder_linear_constraints()
+        if any(not isinstance(c, Constraint) for c in allrows):
+            raise Refusal()
+        for c in allrows:
+            p = self.parse(c.body)
+            if c.rhs != 0:
+                raise Refusal()
+            if c.sense == ">=":
+                p = {k: -v for k, v in p.items()}
+            elif c.sense not in ("<=", "=="):
+                raise Refusal()
+            self.rows.append((p, c.sense == "=="))
+        self.objective = self.parse(model._objective_expression())
+        if model._objective.sense != ObjectiveSense.MINIMIZE:
+            raise Refusal()
+        self.logged = {
+            j
+            for p in [self.objective] + [r for r, e in self.rows]
+            for k in p
+            if _nonlinear(k)
+            for j, a in k
+        }
+        if not self.logged or not any(
+            len(k) > 1 for p in [self.objective] + [r for r, e in self.rows] for k in p
+        ):
+            raise Refusal()
+        # Match the ordinary source checker, including its Jacobian row scale.
+        from discopt.validation.feasibility import ABS_TOL, INT_TOL, BOUND_REL_TOL
+
+        self.tau = Q(ABS_TOL)
+        self.inttau = Q(INT_TOL)
+        self.boundtau = Q(BOUND_REL_TOL)
+        self.eps = Q(self.visits + 8 * len(self.scalar) + 8 * len(self.rows) + 1) * Q(2) ** -40
+        if self.eps > Q(1, 1000):
+            raise Refusal()
+        for j, (a, b) in enumerate(zip(self.low, self.high)):
+            self.low[j] = (
+                _direct(Q(a) - self.boundtau * max(1, abs(Q(a))) / (1 - self.boundtau))
+                if math.isfinite(a)
+                else -math.inf
+            )
+            self.high[j] = (
+                _direct(Q(b) + self.boundtau * max(1, abs(Q(b))) / (1 - self.boundtau), True)
+                if math.isfinite(b)
+                else math.inf
+            )
+        # Accepted-set two-term affine implications, including zero-declared floors.
+        for _ in range(8):
+            for p, eq in self.rows:
+                if len(p) != 2 or () in p or any(_nonlinear(k) for k in p):
+                    continue
+                for sign in (1, -1) if eq else (1,):
+                    pos = [(k, c * sign) for k, c in p.items() if c * sign > 0]
+                    neg = [(k, -c * sign) for k, c in p.items() if c * sign < 0]
+                    if len(pos) != 1 or len(neg) != 1:
+                        continue
+                    (a, ca), (b, cb) = pos[0], neg[0]
+                    i = a[0][0]
+                    j = b[0][0]
+                    if self.low[i] > 0:
+                        self.low[j] = max(
+                            self.low[j],
+                            _direct(
+                                ((1 - self.eps - self.tau) * ca * Q(self.low[i]) - self.tau)
+                                / ((1 + self.eps + self.tau) * cb)
+                            ),
+                        )
+        occ = {j: 0 for j in range(len(self.scalar))}
+        for p, eq in self.rows:
+            for j in {j for k in p for j, a in k}:
+                occ[j] += 1
+        inobj = {j for k in self.objective for j, a in k}
+        self.codes = []
+        self.decoder_rows = set()
+        for i, (p, eq) in enumerate(self.rows):
+            if not eq or any(_nonlinear(k) for k in p):
+                continue
+            vv = {j for k in p for j, a in k}
+            targets = vv & self.logged
+            bits = vv - self.logged
+            if len(targets) != 1 or not bits or len(bits) > 12:
+                continue
+            if any(self.types[b] != VarType.BINARY or occ[b] != 1 or b in inobj for b in bits):
+                continue
+            target = next(iter(targets))
+            cj = p[((target, Q(1)),)]
+            bits = sorted(bits)
+            offset = -p.get((), Q(0)) / cj
+            weights = [-p[((b, Q(1)),)] / cj for b in bits]
+            radius = self.tau / (1 - self.tau) * max(
+                Q(1),
+                abs(p.get((), Q(0))),
+                abs(cj) * Q(self.high[target]),
+                *(abs(p[((b, Q(1)),)]) * (1 + self.inttau) for b in bits),
+            ) / abs(cj) + self.inttau * sum(abs(w) for w in weights)
+            values = []
+            for code in itertools.product((0, 1), repeat=len(bits)):
+                self.tick(len(bits))
+                v = offset + sum(a * b for a, b in zip(weights, code))
+                if v + radius < self.low[target] or (
+                    math.isfinite(self.high[target]) and v - radius > self.high[target]
+                ):
+                    continue
+                if v - radius <= 0:
+                    raise Refusal()
+                values.append((v, code))
+            if not values or len(values) > 256:
+                raise Refusal()
+            self.codes.append((target, bits, values, radius))
+            self.decoder_rows.add(i)
+        for _ in range(len(self.scalar)):
+            changed = False
+            for i, (p, eq) in enumerate(self.rows):
+                self.tick()
+                if i in self.decoder_rows:
+                    continue
+                involved = {j for k in p for j, a in k}
+                if not involved & self.logged:
+                    continue
+                negatives = [k for k, c in p.items() if c < 0]
+                if len(negatives) != 1 or (eq and len(p) != 2):
+                    continue
+                inside = {k: c for k, c in p.items() if all(j in self.logged for j, a in k)}
+                if all(c > 0 for k, c in inside.items() if k):
+                    continue  # hybrid carrier
+                new = {j for j in involved - self.logged if self.low[j] > 0}
+                if new:
+                    self.logged |= new
+                    changed = True
+            if not changed:
+                break
+        # A positive monomial lower bound can establish positivity even when a
+        # small declared positive floor's accepted interval crosses zero.
+        for p, eq in self.rows:
+            pos = [(k, c) for k, c in p.items() if c > 0]
+            neg = [(k, -c) for k, c in p.items() if c < 0]
+            if len(pos) != 1 or len(neg) != 1 or pos[0][0] or not neg[0][0]:
+                continue
+            (kk, cc) = neg[0]
+            alpha = max(Q(1), *(abs(a) for j, a in kk))
+            beta = self.eps + self.tau * alpha
+            rhs = ((1 - beta) * pos[0][1] - self.tau) / (1 + beta)
+            if rhs <= 0 or any(a <= 0 or not math.isfinite(self.high[j]) for j, a in kk):
+                continue
+            for j, a in kk:
+                if self.low[j] > 0:
+                    continue
+                # Negative bases are outside the stored noninteger power's domain.
+                if a.denominator == 1:
+                    continue
+                v = Q(_log(rhs)) - Q(_log(cc, True))
+                for h, b in kk:
+                    if h != j:
+                        v -= b * Q(_log(Q(self.high[h]), True))
+                v /= a
+                with localcontext() as ctx:
+                    ctx.prec = 80
+                    z = (
+                        (Decimal(v.numerator) / Decimal(v.denominator))
+                        .next_minus()
+                        .exp()
+                        .next_minus()
+                    )
+                    lo = _direct(Q(z))
+                if lo > 0:
+                    self.low[j] = lo
+        if any(self.low[j] <= 0 for j in self.logged):
+            raise Refusal()
+        self.ul = {j: _log(Q(self.low[j])) for j in self.logged}
+        self.uh = {
+            j: _log(Q(self.high[j]), True) if math.isfinite(self.high[j]) else math.inf
+            for j in self.logged
+        }
+        for poly in self.intermediates:
+            for k, c in poly.items():
+                if not c or any(j not in self.logged for j, a in k):
+                    continue
+                lower = Q(_log(abs(c)))
+                for j, a in k:
+                    if a > 0:
+                        lb = Q(_log(Q(self.low[j])))
+                    elif math.isfinite(self.high[j]):
+                        lb = Q(_log(Q(self.high[j]), True))
+                    else:
+                        lb = Q(1024) * Q(_log(Q(2), True))
+                    lower += a * lb
+                if lower < -714:
+                    raise Refusal()
+        self.monotone = not self.codes
+        for p in [self.objective] + [
+            r for i, (r, e) in enumerate(self.rows) if i not in self.decoder_rows
+        ]:
+            pos = [k for k, c in p.items() if c > 0]
+            neg = [k for k, c in p.items() if c < 0 and all(j in self.logged for j, a in k)]
+            if len(pos) == len(neg) == 1:
+                d = dict(pos[0])
+                for j, a in neg[0]:
+                    d[j] = d.get(j, Q(0)) - a
+                if any(a > 0 for a in d.values()):
+                    self.monotone = False
+            elif any(a > 0 for k, c in p.items() if c > 0 and _nonlinear(k) for j, a in k):
+                self.monotone = False
+        if not self.monotone:
+            total = sum(len(v) for t, b, v, r in self.codes)
+            for j in self.logged:
+                if self.types[j] == VarType.INTEGER:
+                    if not math.isfinite(self.high[j]) or self.high[j] - self.low[j] > 255:
+                        raise Refusal()
+                    total += (
+                        math.floor(self.high[j] + float(self.tau))
+                        - math.ceil(self.low[j] - float(self.tau))
+                        + 1
+                    )
+            if total > 4096:
+                raise Refusal()
+
+    def tick(self, n=1):
+        self.ops += n
+        if self.ops > 2000000:
+            raise Refusal()
+
+    def guard(self, q):
+        self.tick()
+        if max(abs(q.numerator).bit_length(), q.denominator.bit_length()) > 4096:
+            raise Refusal()
+        return q
+
+    def add(self, p, q, scale=Q(1)):
+        p = dict(p)
+        for k, c in q.items():
+            if p.get(k, Q(0)) * scale * c < 0:
+                raise Refusal()
+            p[k] = self.guard(p.get(k, Q(0)) + scale * c)
+            if p[k] == 0:
+                del p[k]
+        if len(p) > 512:
+            raise Refusal()
+        return p
+
+    def mul(self, p, q):
+        if len(p) != 1 or len(q) != 1:
+            raise Refusal()
+        r = {}
+        for k, c in p.items():
+            for l, d in q.items():
+                t = dict(k)
+                for j, a in l:
+                    t[j] = self.guard(t.get(j, Q(0)) + a)
+                key = tuple(sorted((j, a) for j, a in t.items() if a))
+                r = self.add(r, {key: self.guard(c * d)})
+        self.intermediates.append(r)
+        return r
+
+    def parse(self, e, depth=0):
+        self.tick()
+        self.visits += 1
+        if depth > 128 or self.visits > 200000:
+            raise Refusal()
+        if type(e) is Constant:
+            if np.asarray(e.value).size != 1:
+                raise Refusal()
+            c = Q(float(np.asarray(e.value).item()))
+            return {(): c} if c else {}
+        if isinstance(e, Variable):
+            if e.size != 1:
+                raise Refusal()
+            return {((self.offset[id(e)], Q(1)),): Q(1)}
+        if (
+            isinstance(e, IndexExpression)
+            and isinstance(e.base, Variable)
+            and isinstance(e.index, (int, np.integer))
+        ):
+            if not 0 <= e.index < e.base.size:
+                raise Refusal()
+            return {((self.offset[id(e.base)] + int(e.index), Q(1)),): Q(1)}
+        if isinstance(e, UnaryOp) and e.op == "neg":
+            return {k: -v for k, v in self.parse(e.operand, depth + 1).items()}
+        if not isinstance(e, BinaryOp):
+            raise Refusal()
+        a = self.parse(e.left, depth + 1)
+        b = self.parse(e.right, depth + 1)
+        if e.op in ("+", "-"):
+            return self.add(a, b, Q(1) if e.op == "+" else Q(-1))
+        if e.op == "*":
+            return self.mul(a, b)
+        if e.op == "/":
+            if len(b) != 1:
+                raise Refusal()
+            ((k, c),) = b.items()
+            if not c:
+                raise Refusal()
+            return self.mul(a, {tuple((j, -v) for j, v in k): 1 / c})
+        if e.op == "**":
+            if not isinstance(e.left, (Variable, IndexExpression, Constant)):
+                raise Refusal()
+            if len(b) != 1 or () not in b or len(a) != 1:
+                raise Refusal()
+            exponent = b[()]
+            ((k, c),) = a.items()
+            if c != 1:
+                if exponent.denominator != 1 or abs(exponent) > 8 or c <= 0:
+                    raise Refusal()
+                c = self.guard(c ** int(exponent))
+            result = {tuple((j, self.guard(v * exponent)) for j, v in k if v * exponent): c}
+            self.intermediates.append(result)
+            return result
+        raise Refusal()
+
+    def aff(self, k, c, u, lower=True):
+        constant = Q(_log(c, not lower))
+        error = Q(0)
+        terms = []
+        for j, a in k:
+            v = float(a)
+            da = abs(Q(v) - a)
+            if da:
+                if not math.isfinite(self.uh[j]):
+                    raise Refusal()
+                error += da * max(abs(Q(self.ul[j])), abs(Q(self.uh[j])))
+            terms.append(v * u[j])
+        return sum(terms, _direct(constant - error if lower else constant + error, not lower))
+
+    def minimum(self, k, c):
+        v = Q(_log(c))
+        try:
+            for j, a in k:
+                bound = self.low[j] if a > 0 else self.high[j]
+                if not math.isfinite(bound):
+                    return Q(0)
+                v += a * Q(_log(Q(bound), a < 0))
+            # Decimal.exp is correctly rounded. A lower decimal ulp contains it.
+            with localcontext() as ctx:
+                ctx.prec = 80
+                z = (Decimal(v.numerator) / Decimal(v.denominator)).next_minus().exp().next_minus()
+                return Q(_direct(Q(z)))
+        except (OverflowError, ValueError):
+            return Q(0)
+
+    def build(self):
+        m = Model(self.model.name)
+        m._variables = list(self.model._variables)
+        m._parameters = list(self.model._parameters)
+        m._rebuild_name_index()
+        m._constraints = list(self.model._constraints) + self.model._builder_linear_constraints()
+        m._objective = self.model._objective
+        u = {
+            j: m.continuous("_logspace_u_" + str(j), lb=self.ul[j], ub=self.uh[j])
+            for j in self.logged
+        }
+        tables = []
+        for j in self.logged:
+            m.subject_to(dm.exp(u[j]) <= self.scalar[j])
+        added = 0
+        for i, (p, eq) in enumerate(self.rows):
+            if i in self.decoder_rows:
+                continue
+            directions = [p]
+            if eq:
+                directions.append({k: -c for k, c in p.items()})
+            for q in directions:
+                pos = []
+                neg = []
+                physical = []
+                for k, c in q.items():
+                    if all(j in self.logged for j, a in k):
+                        (pos if c > 0 else neg).append((k, abs(c)))
+                    elif not _nonlinear(k):
+                        physical.append((k[0][0], c))
+                    else:
+                        raise Refusal()
+                if not neg and physical:
+                    if sum(c < 0 for j, c in physical) != 1:
+                        raise Refusal()
+                    lower = sum((self.minimum(k, c) for k, c in pos), Q(0))
+                    alpha = max(Q(1), *(abs(a) for k, c in pos for j, a in k))
+                    beta = self.eps + self.tau * alpha
+                    if beta >= Q(1, 2):
+                        raise Refusal()
+                    terms = []
+                    for k, c in pos:
+                        if k and not _nonlinear(k):
+                            physical.append((k[0][0], c))
+                        else:
+                            terms.append(dm.exp(self.aff(k, c * (1 - beta), u)))
+                    for j, c in physical:
+                        if self.low[j] < 0 and (c >= 0 or lower <= self.tau):
+                            raise Refusal()
+                        terms.append(
+                            _direct(c * (1 - beta if c > 0 else 1 + beta)) * self.scalar[j]
+                        )
+                    m.subject_to(sum(terms) <= float(self.tau))
+                    added += 1
+                    continue
+                if physical or len(neg) != 1 or not pos:
+                    if eq or not pos:
+                        continue
+                    raise Refusal()
+                nk, nc = neg[0]
+                mb = self.minimum(nk, nc)
+                pb = sum((self.minimum(k, c) for k, c in pos), Q(0))
+                alpha = max(Q(1), *(abs(a) for k, c in pos + neg for j, a in k))
+                beta = self.eps + self.tau * alpha
+                if beta >= Q(1, 2):
+                    raise Refusal()
+                d = max(mb, ((1 - beta) * pb - self.tau) / (1 + beta))
+                if d <= 0:
+                    continue
+                eta = _log((1 + beta) / (1 - beta) + self.tau / ((1 - beta) * d), True)
+                terms = []
+                for k, c in pos:
+                    diff = dict(k)
+                    for j, a in nk:
+                        diff[j] = diff.get(j, Q(0)) - a
+                    diff = tuple(sorted((j, a) for j, a in diff.items() if a))
+                    if eq and self.monotone and any(a for j, a in diff):
+                        continue
+                    a = self.aff(diff, Q(1), u) + _direct(Q(_log(c)) - Q(_log(nc, True)))
+                    terms.append(a)
+                if not terms:
+                    continue
+                if len(terms) == 1:
+                    m.subject_to(terms[0] <= eta)
+                else:
+                    m.subject_to(
+                        sum(dm.exp(a) for a in terms) <= _direct(Q(1) + Q(eta) * Q(2), True)
+                    )  # exp(eta)<=1+2eta for eta<=1/2
+                if eta > 0.5:
+                    raise Refusal()
+                added += 1
+        if not self.monotone:
+            for target, bits, values, radius in self.codes:
+                theta = m.continuous(
+                    "_logspace_weights_" + str(target), shape=(len(values),), lb=0, ub=1
+                )
+                m.subject_to(sum(theta[h] for h in range(len(values))) == 1)
+                bitvars = []
+                for b in bits:
+                    k = m.binary("_logspace_bit_" + str(b))
+                    bitvars.append(k)
+                    m.subject_to(self.scalar[b] - k <= float(self.inttau))
+                    m.subject_to(k - self.scalar[b] <= float(self.inttau))
+                    j = bits.index(b)
+                    m.subject_to(sum(code[j] * theta[h] for h, (v, code) in enumerate(values)) == k)
+                m.subject_to(
+                    sum(_log(v - radius) * theta[h] for h, (v, code) in enumerate(values))
+                    <= u[target]
+                )
+                m.subject_to(
+                    u[target]
+                    <= sum(_log(v + radius, True) * theta[h] for h, (v, code) in enumerate(values))
+                )
+                tables.append((target, bits, values, theta, bitvars))
+            for j in self.logged:
+                if self.types[j] != VarType.INTEGER:
+                    continue
+                values = range(
+                    math.ceil(self.low[j] - float(self.inttau)),
+                    math.floor(self.high[j] + float(self.inttau)) + 1,
+                )
+                values = list(values)
+                lam = m.binary("_logspace_integer_" + str(j), shape=(len(values),))
+                m.subject_to(sum(lam[h] for h in range(len(values))) == 1)
+                decoded = sum(v * lam[h] for h, v in enumerate(values))
+                m.subject_to(self.scalar[j] - decoded <= float(self.inttau))
+                m.subject_to(decoded - self.scalar[j] <= float(self.inttau))
+                m.subject_to(
+                    sum(_log(Q(v) - self.inttau) * lam[h] for h, v in enumerate(values)) <= u[j]
+                )
+                m.subject_to(
+                    u[j]
+                    <= sum(_log(Q(v) + self.inttau, True) * lam[h] for h, v in enumerate(values))
+                )
+                tables.append((j, [], [(Q(v), ()) for v in values], lam, []))
+        # Share the ORIGINAL objective expression in this redundant comparison.
+        # The ordinary factorable builder reuses its objective DAG representation;
+        # minimizing the source expression remains unchanged.
+        if any(_nonlinear(k) for k in self.objective):
+            terms = []
+            for k, c in self.objective.items():
+                if not k:
+                    terms.append(_direct(c))
+                elif not _nonlinear(k):
+                    j = k[0][0]
+                    cc = _direct(c)
+                    if self.low[j] < 0 and Q(cc) != c:
+                        raise Refusal()
+                    terms.append(cc * self.scalar[j])
+                elif c > 0:
+                    terms.append(dm.exp(self.aff(k, c * (1 - self.eps), u)))
+                else:
+                    raise Refusal()
+            m.subject_to(sum(terms) <= self.model._objective_expression() + float(self.tau))
+            added += 1
+        if not added:
+            raise Refusal()
+        carry_builder_objective(self.model, m)
+        m._logspace_augmented = True
+        # Complete the auxiliary part of an ordinary physical midpoint start.
+        # Otherwise the huge containing log box can give an unusable NLP start.
+        from discopt.solver import _generate_starting_points
+        from discopt._relax.model_utils import flat_variable_bounds
+
+        a, b = flat_variable_bounds(self.model)
+        physical = _generate_starting_points(a, b, n_random=0)[0]
+        for j, t in enumerate(self.types):
+            if t != VarType.CONTINUOUS:
+                physical[j] = np.clip(np.rint(physical[j]), a[j], b[j])
+        offsets = {}
+        size = 0
+        for v in m._variables:
+            offsets[id(v)] = size
+            size += v.size
+        point = np.zeros(size)
+        point[: len(physical)] = physical
+        for target, bits, values, weights, bitvars in tables:
+            h = min(range(len(values)), key=lambda h: abs(float(values[h][0]) - physical[target]))
+            value, code = values[h]
+            physical[target] = float(value)
+            point[offsets[id(weights)] + h] = 1
+            for bit, k, valuebit in zip(bits, bitvars, code):
+                physical[bit] = valuebit
+                point[offsets[id(k)]] = valuebit
+        point[: len(physical)] = physical
+        for j, v in u.items():
+            point[offsets[id(v)]] = np.clip(math.log(physical[j]), self.ul[j], self.uh[j])
+        m._logspace_initial = point
+        return m
+
+
+def augment(model):
+    """Return an independent augmented model, or the identical object on refusal."""
+    if model._objective is None:
+        return model
+    try:
+        return _Plan(model).build()
+    except (Refusal, OverflowError, ValueError, ZeroDivisionError):
+        return model
+
+
+def solve_augmented(model, namespace):
+    """Run the ordinary solver on the augmentation, preserving all caller options."""
+    if any(
+        namespace.get(k) is not None
+        for k in (
+            "warm_start",
+            "initial_point",
+            "lazy_constraints",
+            "incumbent_callback",
+            "node_callback",
+            "cut_callback",
+            "decomposition",
+            "decomposition_structure",
+        )
+    ):
+        return None
+    if namespace.get("solver") not in (None, "bb"):
+        return None
+    if getattr(model, "_complementarities", None):
+        return None
+    start = time.perf_counter()
+    copy = augment(model)
+    elapsed = time.perf_counter() - start
+    print(
+        f"[feature] name=logspace applicable={int(copy is not model)} acted={int(copy is not model)} seconds={elapsed:.9f}"
+    )
+    if copy is model:
+        return None
+    options = dict(namespace)
+    options.pop("model", None)
+    options.update(options.pop("kwargs", {}))
+    options["time_limit"] = max(0.0, float(options["time_limit"]) - elapsed)
+    options["initial_point"] = copy._logspace_initial
+    if options.get("nlp_bb") is None:
+        options["nlp_bb"] = (
+            False  # retain the ordinary LP spatial path; dense source rows remain checked
+        )
+    from discopt.solver import solve_model, _native_kernel_verify_point
+
+    result = solve_model(copy, **options)
+    if result.x is not None:
+        result.x = {v.name: result.x[v.name] for v in model._variables}
+        flat = np.concatenate([np.asarray(result.x[v.name]).reshape(-1) for v in model._variables])
+        ok, obj = _native_kernel_verify_point(model, flat)
+        if not ok:
+            # Do not publish an incumbent or an optimal verdict that failed the source.
+            from dataclasses import replace
+
+            result = replace(
+                result,
+                status="no_feasible_point",
+                x=None,
+                objective=None,
+                gap=None,
+                gap_certified=False,
+            )
+    result.wall_time += elapsed
+    return result

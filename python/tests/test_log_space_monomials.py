@@ -1,0 +1,140 @@
+"""Observable contracts of the optional additive log relaxation."""
+
+import math
+from fractions import Fraction
+
+import numpy as np
+import pytest
+import discopt.modeling as dm
+from discopt.gp.logspace import _log, _Plan, augment, Refusal
+
+
+def test_directed_logs_and_repeated_factors():
+    from decimal import Decimal, localcontext
+
+    for q in [Fraction(1, 3), Fraction(2), Fraction(1000001, 1000000)]:
+        with localcontext() as c:
+            c.prec = 70
+            true = (Decimal(q.numerator) / Decimal(q.denominator)).ln()
+            assert Decimal(_log(q)) <= true <= Decimal(_log(q, True))
+    m = dm.Model()
+    x = m.continuous("x", lb=1, ub=10)
+    y = m.continuous("y", lb=1, ub=10)
+    m.minimize(x**-0.075 * x**-0.36 / y + x + y)
+    p = _Plan(m)
+    assert any(a == Fraction(-0.075) + Fraction(-0.36) for k in p.objective for j, a in k)
+
+
+def test_original_rows_objective_and_caller_unchanged():
+    m = dm.Model()
+    x = m.integer("x", lb=1, ub=5)
+    y = m.integer("y", lb=1, ub=5)
+    m.subject_to(x * y >= 3.5)
+    m.minimize(3 * x + 2 * y)
+    oldvars = list(m._variables)
+    oldrows = list(m._constraints)
+    obj = m._objective
+    a = augment(m)
+    assert a is not m and a._objective is obj
+    assert a._constraints[: len(oldrows)] == oldrows
+    assert m._variables == oldvars and m._constraints == oldrows and m._objective is obj
+    assert len(a._variables) > len(m._variables)
+
+
+def test_nonpositive_code_refuses_without_dropping_zero():
+    m = dm.Model()
+    n = m.continuous("n", lb=0, ub=3)
+    v = m.continuous("v", lb=1, ub=2)
+    b = m.binary("b", shape=(2,))
+    m.subject_to(n == b[0] + 2 * b[1])
+    m.minimize(n * v**0.6)
+    assert augment(m) is m
+
+
+def test_equality_can_remain_original_while_only_valid_additions_are_made():
+    m = dm.Model()
+    n = m.integer("n", lb=1, ub=2)
+    y = m.continuous("y", lb=1, ub=2)
+    m.subject_to(n * y == 1)
+    m.minimize(n + y)
+    a = augment(m)
+    assert a is not m
+    assert a._constraints[0] is m._constraints[0]
+    # The identity lift of the physical point is valid. No replacement claims
+    # that the false physical point n=2,y=1 satisfies the original equality.
+    assert len(a._constraints) >= len(m._constraints)
+
+
+def test_unsupported_and_cancelled_sources_refuse_transactionally():
+    m = dm.Model()
+    x = m.continuous("x", lb=1, ub=2)
+    y = m.continuous("y", lb=1, ub=2)
+    m.minimize((x - y + 2) * x)
+    assert augment(m) is m
+    m.minimize(dm.sin(x) + x * y)
+    assert augment(m) is m
+
+
+def test_small_complete_solve_filters_auxiliaries(monkeypatch):
+    monkeypatch.setenv("DISCOPT_LOG_SPACE_MONOMIALS", "1")
+    m = dm.Model()
+    x = m.integer("x", lb=1, ub=5)
+    y = m.integer("y", lb=1, ub=5)
+    m.subject_to(x * y >= 3.5)
+    m.minimize(3 * x + 2 * y)
+    r = m.solve(time_limit=15, threads=1, deterministic=True)
+    assert r.status == "optimal" and r.objective == pytest.approx(10)
+    assert set(r.x) == {"x", "y"}
+    assert len(m._variables) == 2
+
+
+def test_off_does_not_import_detector(monkeypatch):
+    import sys
+
+    monkeypatch.setenv("DISCOPT_LOG_SPACE_MONOMIALS", "0")
+    # A poisoned module is harmless when the switch is off.
+    monkeypatch.setitem(sys.modules, "discopt.gp.logspace", None)
+    m = dm.Model()
+    x = m.continuous("x", lb=1, ub=2)
+    m.minimize(x)
+    assert m.solve(time_limit=5).objective == pytest.approx(1)
+
+
+def test_identity_lift_contains_near_integral_physical_values():
+    from discopt.validation.feasibility import verify_point
+
+    m = dm.Model()
+    x = m.integer("x", lb=1, ub=3)
+    y = m.continuous("y", lb=0.5, ub=3)
+    m.subject_to(x * y == 1)
+    m.minimize(x + y)
+    a = augment(m)
+    assert a is not m
+    for delta in [-5e-6, 5e-6]:
+        physical = [1 + delta, 1 / (1 + delta)]
+        point = np.zeros(sum(v.size for v in a._variables))
+        point[:2] = physical
+        offset = 2
+        for v in a._variables[2:]:
+            if v.name.startswith("_logspace_u_"):
+                j = int(v.name.removeprefix("_logspace_u_"))
+                point[offset] = math.log(physical[j])
+            elif v.name.startswith("_logspace_integer_"):
+                point[offset] = 1  # interpretation k=1
+            else:
+                pytest.fail(v.name)
+            offset += v.size
+        assert verify_point(m, np.array(physical)).ok
+        assert verify_point(a, point).ok
+
+
+def test_unbounded_negative_powers_and_callback_refusal():
+    from discopt.gp.logspace import solve_augmented
+
+    m = dm.Model()
+    x = m.continuous("x", lb=1)
+    y = m.continuous("y", lb=1)
+    m.subject_to(x**-0.1 * y**-0.2 <= 1)
+    m.minimize(x + y)
+    assert augment(m) is not m
+    assert solve_augmented(m, {"incumbent_callback": lambda: None}) is None
