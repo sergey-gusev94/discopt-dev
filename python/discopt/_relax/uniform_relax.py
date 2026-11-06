@@ -5105,10 +5105,6 @@ def build_uniform_relaxation(
         abort_deadline=abort_deadline,
     )
 
-    if os.environ.get("DISCOPT_POLAR_ANGLE_BOUNDS") == "1":
-        from discopt._relax.polar_pair import prepare as prepare_polar
-        prepare_polar(ctx, dag)
-
     # Objective -> c, obj_offset (minimize convention; maximize is negated so the
     # reported LP bound is a valid lower bound on the minimize-equivalent, matching
     # build_milp_relaxation).

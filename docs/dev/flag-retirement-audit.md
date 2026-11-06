@@ -610,11 +610,11 @@ Two things are worth carrying forward:
 ## Polar pair LP supports
 
 `DISCOPT_POLAR_SHARING`, `DISCOPT_POLAR_PAIR_CONES`,
-`DISCOPT_POLAR_PAIR_PERSPECTIVE`, and `DISCOPT_POLAR_ANGLE_BOUNDS` are default-off
+and `DISCOPT_POLAR_PAIR_PERSPECTIVE` are default-off
 code-panel candidates owned by the minlp-bench polar-pair-cones topic. The entry
-experiment exposes nine native pairs on powerflow0009p; with safe range policy,
-singleton scale boxes and symmetric chord rows, LP cone separation raises its
-bound from 4020.04 to 4578.87. This is bound evidence, not a timing claim. The
+experiment exposes nine native pairs on powerflow0009p and cone separation
+moves its root bound. Matched angle-row transfer and chord supports remain
+deferred until their source-row acceptance allowances can be certified. This is bound evidence, not a timing claim. The
 feature-on suite, native affected census, off-checks and side-by-side campaign
 will decide whether to enable or remove the implementation. Original nonlinear
 rows remain checked. The known argument-reduction issue #2190 is avoided with a

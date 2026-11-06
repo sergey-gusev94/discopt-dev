@@ -81,27 +81,11 @@ def test_disabled_build_does_not_run_polar_gate(monkeypatch):
     import discopt.modeling as dm
     from discopt import Model
     from discopt._relax.uniform_relax import build_uniform_relaxation
-    for k in ('DISCOPT_POLAR_PAIR_CONES','DISCOPT_POLAR_SHARING','DISCOPT_POLAR_ANGLE_BOUNDS'):
+    for k in ('DISCOPT_POLAR_PAIR_CONES','DISCOPT_POLAR_SHARING'):
         monkeypatch.delenv(k,raising=False)
     monkeypatch.setattr(pp,'prefilter',lambda m: (_ for _ in ()).throw(AssertionError('off scanned')))
     m=Model();x=m.continuous('x',lb=0,ub=1);m.minimize(x*x)
     assert build_uniform_relaxation(m).n_orig==1
-
-
-def test_symmetric_angle_chord_and_source_rows_preserved(monkeypatch):
-    from discopt import Model
-    import discopt.modeling as dm
-    from discopt._relax.uniform_relax import build_uniform_relaxation
-    m=Model();x=m.continuous('x',lb=.9,ub=1.1);y=m.continuous('y',lb=.9,ub=1.1)
-    a=m.continuous('a',lb=-2,ub=2);b=m.continuous('b',lb=-2,ub=2)
-    m.subject_to(a-b<=.26);m.subject_to(a-b>=-.26)
-    m.subject_to(x*y*dm.sin(a-b)>=-.1);m.minimize(x*y*dm.cos(a-b))
-    original=(tuple(m._variables),tuple(m._constraints),m._objective)
-    monkeypatch.setenv('DISCOPT_POLAR_PAIR_CONES','1');monkeypatch.setenv('DISCOPT_POLAR_ANGLE_BOUNDS','1')
-    rel=build_uniform_relaxation(m)
-    assert original==(tuple(m._variables),tuple(m._constraints),m._objective)
-    res=rel.model.solve(backend='simplex',time_limit=5)
-    assert res.bound is not None and .75<float(res.bound)<.9*.9*math.cos(.26)+1e-5
 
 
 def test_sign_crossing_one_scale_refuses(monkeypatch):
@@ -176,21 +160,39 @@ def test_canonicalization_budget_refuses_before_preprocessing(monkeypatch):
     assert solve_model(m) is False
 
 
-def test_angle_transfer_never_widens_an_existing_argument_box(monkeypatch):
+def test_near_tolerance_bound_point_keeps_its_one_scale_lift(monkeypatch):
+    from discopt import Model
+    from discopt.validation.feasibility import check_variable_bounds, ABS_TOL
+    from discopt._relax.polar_pair import radius_margin
+    m=Model();m.continuous("r",lb=0,ub=1)
+    r=-.75*ABS_TOL
+    assert check_variable_bounds(m,np.array([r])).ok
+    sign,margin=radius_margin(0.,1.)
+    point=np.array([-r,0.,r])  # phi=pi, exact sine is zero
+    old=certified_row({0:F(1),2:F(-1)})
+    assert sum(v*point[i] for i,v in old[0].items())>ABS_TOL
+    rows=supports([(0,1,1,2,sign,None,margin)],np.array([3.,4.,0.]))
+    assert rows
+    assert all(sum(v*point[i] for i,v in row.items())<=rhs for row,rhs in rows)
+
+
+def test_angle_model_row_is_not_a_new_exact_premise(monkeypatch):
     from discopt import Model
     import discopt.modeling as dm
-    from discopt._relax.model_utils import flat_variable_bounds
+    from discopt._relax.polar_pair import ACTIVE,STATE,State,build
     from discopt._relax.uniform_relax import _Builder
-    from discopt._relax.polar_pair import prepare,ACTIVE
-    m=Model();r=m.continuous('r',lb=1,ub=2);a=m.continuous('a',lb=-.1,ub=.1)
-    m.minimize(r*dm.cos(a));m.subject_to(r*dm.sin(a)>=-.2)
-    m.subject_to(a>=-.26);m.subject_to(a<=.26)
+    from discopt._relax.model_utils import flat_variable_bounds
+    from discopt.validation.feasibility import verify_point,ABS_TOL
+    m=Model();r=m.continuous("r",lb=1,ub=2);a=m.continuous("a",lb=-2,ub=2)
+    m.subject_to(a<=.26);m.minimize(r*dm.cos(a));m.subject_to(r*dm.sin(a)>=0)
+    # The source row accepts this angle; no feature transfer or chord excludes it.
+    point=np.array([1.,.26+.75*ABS_TOL])
+    assert verify_point(m,point).ok
     lb,ub=flat_variable_bounds(m);ctx=_Builder(m,lb,ub)
-    dag=ctx._analysis.dag
-    arg=next(n.children[0] for n in dag.nodes if n.kind=='call' and n.payload=='cos')
-    old=ctx.bounds(arg)
-    monkeypatch.setenv('DISCOPT_POLAR_ANGLE_BOUNDS','1')
-    token=ACTIVE.set(True)
-    try:prepare(ctx,dag)
-    finally:ACTIVE.reset(token)
-    assert ctx.bounds(arg)==old
+    arg=next(n.children[0] for n in ctx._analysis.dag.nodes if n.kind=='call' and n.payload=='cos')
+    before=ctx.bounds(arg)
+    monkeypatch.setenv('DISCOPT_POLAR_PAIR_CONES','1')
+    token=ACTIVE.set(True);state=STATE.set(State(m,tuple(zip(lb,ub))))
+    try:build(ctx,ctx._analysis.dag)
+    finally:STATE.reset(state);ACTIVE.reset(token)
+    assert ctx.bounds(arg)==before

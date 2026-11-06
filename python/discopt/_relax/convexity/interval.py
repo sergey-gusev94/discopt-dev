@@ -578,7 +578,7 @@ def _sinusoid(x: Interval, *, offset: float) -> Interval:
     # The polar feature must not consume issue #2190's unverified reduction.
     # Scoped before presolve; the frozen/default path is unchanged.
     import os
-    if any(os.environ.get(k) == "1" for k in ("DISCOPT_POLAR_PAIR_CONES", "DISCOPT_POLAR_SHARING", "DISCOPT_POLAR_ANGLE_BOUNDS")):
+    if any(os.environ.get(k) == "1" for k in ("DISCOPT_POLAR_PAIR_CONES", "DISCOPT_POLAR_SHARING")):
         from discopt._relax.polar_pair import ACTIVE
         if ACTIVE.get():
             shape = np.broadcast_shapes(np.shape(x.lo), np.shape(x.hi))

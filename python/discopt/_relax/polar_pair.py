@@ -28,7 +28,7 @@ BLOCKED = contextvars.ContextVar("discopt_polar_declined_solve", default=False)
 
 def enabled():
     return any(os.environ.get(k) == "1" for k in (
-        "DISCOPT_POLAR_SHARING", "DISCOPT_POLAR_PAIR_CONES", "DISCOPT_POLAR_ANGLE_BOUNDS"))
+        "DISCOPT_POLAR_SHARING", "DISCOPT_POLAR_PAIR_CONES"))
 
 
 def affine(node):
@@ -196,14 +196,12 @@ def scoped(fn):
                 orientations.setdefault((sc,a,t),set()).add(sg)
         lb,ub=flat_variable_bounds(model)
         admitted=False;binary=binary_indices(model)
-        bandkeys=set(bands(model,dag)) if os.environ.get("DISCOPT_POLAR_ANGLE_BOUNDS")=="1" else set()
         for (sc,a),ts in seen.items():
             if ts!={"sin","cos"}:continue
             if os.environ.get("DISCOPT_POLAR_SHARING")=="1" and any(len(orientations.get((sc,a,t),()))==2 for t in ts):admitted=True
             if os.environ.get("DISCOPT_POLAR_PAIR_CONES")=="1":
                 if len(sc)==2 or (len(sc)==1 and (lb[sc[0]]>=0 or ub[sc[0]]<=0)):admitted=True
                 if len(sc)==3 and sum(i in binary for i in sc)==1 and os.environ.get("DISCOPT_POLAR_PAIR_PERSPECTIVE")=="1":admitted=True
-            if os.environ.get("DISCOPT_POLAR_ANGLE_BOUNDS")=="1" and a[0] in bandkeys:admitted=True
         if not admitted:return declined()
         state=State(model,tuple(zip(map(float,lb),map(float,ub))),seconds=time.perf_counter()-gate_start)
         # Do not reuse bounds or curvature cached by an earlier unsafe/off solve.
@@ -279,92 +277,22 @@ def unit_col(ctx,dag,node,sc,scalar,trig):
     return col
 
 
-def bands(model,dag):
-    out={}
-    for src,node in zip(dag.constraint_index,dag.constraints):
-        a=affine(node)
-        if a is None or not a[0]:continue
-        coefs=tuple(sorted(a[0].items()));sg=1 if coefs[0][1]>0 else -1
-        key=tuple((i,sg*v) for i,v in coefs)
-        con=model._constraints[src]
-        if not math.isfinite(float(con.rhs)):continue
-        side=sg*(F(float(con.rhs))-a[1])
-        lo,hi=out.get(key,(None,None))
-        lower=con.sense==">=" if sg>0 else con.sense=="<="
-        upper=con.sense=="<=" if sg>0 else con.sense==">="
-        if lower or con.sense=="==":lo=side if lo is None else max(lo,side)
-        if upper or con.sense=="==":hi=side if hi is None else min(hi,side)
-        out[key]=(lo,hi)
-    return out
+def radius_margin(lb,ub):
+    """Bound-check allowance from validation.feasibility, on DECLARED bounds.
 
-
-def outward(q,up):
-    if q is None:return math.inf if up else -math.inf
+    For sign s, |r|-s*r <= 2 delta, with delta the allowed violation of
+    that declared sign bound. Fractions include the stored tolerance constants.
+    Inherited/FBBT signs are never premises of a generated support.
+    """
+    from discopt.validation.feasibility import ABS_TOL, BOUND_REL_TOL
+    sign=1 if lb>=0 else (-1 if ub<=0 else 0)
+    if not sign:return None
+    bound=lb if sign>0 else -ub
+    if not math.isfinite(bound):return None
+    q=2*(F(float(ABS_TOL))+F(float(BOUND_REL_TOL))*F(float(abs(bound))))
     v=float(q)
-    if (up and F(v)<q) or (not up and F(v)>q):
-        v=math.nextafter(v,math.inf if up else -math.inf)
-    return v
-
-
-def prepare(ctx,dag):
-    if os.environ.get("DISCOPT_POLAR_ANGLE_BOUNDS")!="1" or not ACTIVE.get():return
-    bs=bands(ctx.model,dag)
-    # Stage box changes: an inconsistent node is left to the ordinary row check.
-    lower=list(ctx.col_lb);upper=list(ctx.col_ub)
-    # Safe singleton rows also supply finite scale boxes on imported NL models.
-    for key,(lo,hi) in bs.items():
-        if len(key)!=1:continue
-        i,coef=key[0]
-        if coef<=0:continue
-        if lo is not None:lower[i]=max(lower[i],outward(lo/coef,False))
-        if hi is not None:upper[i]=min(upper[i],outward(hi/coef,True))
-    if any(l>u for l,u in zip(lower,upper)):return
-    state=STATE.get()
-    if state and (lower!=ctx.col_lb or upper!=ctx.col_ub):state.acted=True
-    ctx.col_lb[:]=lower;ctx.col_ub[:]=upper
-    from discopt._relax.uniform_relax import _interval_box
-    ctx._flat_lb=np.asarray(ctx.col_lb[:ctx.n_orig]);ctx._flat_ub=np.asarray(ctx.col_ub[:ctx.n_orig])
-    ctx._ivbox=_interval_box(ctx.model,ctx._flat_lb,ctx._flat_ub)
-    for node in nodes(dag):
-        if node.kind!="call" or node.payload not in ("sin","cos"):continue
-        arg=node.children[0];key=angle(arg)
-        if key is None or key[0][0] not in bs:continue
-        (coefs,const),sg=key;lo,hi=bs[coefs]
-        lo=None if lo is None else lo+const;hi=None if hi is None else hi+const
-        if sg<0:lo,hi=(None if hi is None else -hi),(None if lo is None else -lo)
-        oldlo,oldhi=ctx.bounds(arg)
-        newlo=max(oldlo,outward(lo,False));newhi=min(oldhi,outward(hi,True))
-        if newlo<=newhi:
-            ctx._bounds[id(arg)]=(newlo,newhi)
-            if state and (newlo>oldlo or newhi<oldhi):state.acted=True
-
-
-def chords(ctx,sc,key,p,bs):
-    if key[0] not in bs:return []
-    lo,hi=bs[key[0]]
-    if lo is None or hi is None:return []
-    h=max(abs(lo+key[1]),abs(hi+key[1]))
-    ih=(h*1024).__ceil__()
-    if ih>=1024:return []
-    k=F((2*1024**2-ih*ih)//(2*1024),1024)
-    out=[]
-    if len(sc)==1:
-        i=sc[0];sg=1 if ctx.col_lb[i]>=0 else (-1 if ctx.col_ub[i]<=0 else 0)
-        row=certified_row({p:F(-sg),i:sg*k}) if sg else None
-        if row:out.append(row)
-    elif len(sc)==2:
-        sg=[];bb=[]
-        for i in sc:
-            lb,ub=ctx.col_lb[i],ctx.col_ub[i]
-            sign=1 if lb>=0 else (-1 if ub<=0 else 0)
-            if not sign or not all(map(math.isfinite,(lb,ub))) or max(abs(lb),abs(ub))>16:return []
-            low,high=(lb,ub) if sign>0 else (-ub,-lb)
-            sg.append(sign);bb.append((F(math.floor(low*1024),1024),F(math.ceil(high*1024),1024)))
-        for j in (0,1):
-            l,r=bb[0][j],bb[1][j]
-            row=certified_row({p:F(-sg[0]*sg[1]),sc[0]:k*r*sg[0],sc[1]:k*l*sg[1]},k*l*r)
-            if row:out.append(row)
-    return out
+    if F(v)<q:v=math.nextafter(v,math.inf)
+    return sign,F(v)
 
 
 def expose_factored_sums(ctx,dag,eligible):
@@ -404,7 +332,6 @@ def build(ctx,dag):
     eligible={key for key,ts in kinds.items() if ts=={"sin","cos"}}
     first_extra_row=len(ctx.rows)
     expose_factored_sums(ctx,dag,eligible)
-    bs=bands(ctx.model,dag) if os.environ.get("DISCOPT_POLAR_ANGLE_BOUNDS")=="1" else {}
     for node in nodes(dag):
         hit=product(node)
         if hit is None:
@@ -415,7 +342,7 @@ def build(ctx,dag):
         sc,a,t,sg,c,trig=hit
         if (sc,a) not in eligible:continue
         col=unit_col(ctx,dag,node,sc,c,trig)
-        if col is not None:
+        if col is not None and col>=ctx.n_orig:
             groups.setdefault((sc,a),[]).append((t,sg if t=="sin" else 1,col))
     specs=[];links=[];squares={};switched={};counts={"base":0,"perspective":0,"sharing":0}
     binary=binary_indices(ctx.model)
@@ -438,12 +365,8 @@ def build(ctx,dag):
             if term.const or len(term.coeffs)!=1:return None
             w,c=next(iter(term.coeffs.items()))
             if c!=1:return None
-            L=F(float(max(0.0,ctx.col_lb[u])));H=F(float(ctx.col_ub[u]))
-            rows=[certified_row({w:F(-1),z:L}),certified_row({w:F(1),z:-H}),
-                  certified_row({u:F(-1),w:F(1),z:-L},-L),
-                  certified_row({u:F(1),w:F(-1),z:H},H)]
-            if any(row is None for row in rows):return None
-            for row in rows:ctx.add_row(*row)
+            # Keep the native factorable envelopes. Do not add box-hull rows
+            # whose validity would require a new model-bound tolerance proof.
             switched[z,i]=w
         return switched[z,i]
     for (sc,a),ts in groups.items():
@@ -451,7 +374,6 @@ def build(ctx,dag):
         if not ps or not qs:
             continue
         p,q=ps[0],qs[0];state.applicable=True
-        if bs:links.extend(chords(ctx,sc,a,p[2],bs))
         if os.environ.get("DISCOPT_POLAR_SHARING")=="1":
             if any(t[2]!=(q if t[0]=="sin" else p)[2] for t in ts):counts["sharing"]+=1
             for t in ts:
@@ -465,10 +387,11 @@ def build(ctx,dag):
         if len(sc)==1:
             i=sc[0]
             # Only declared signs, not an inherited trig-dependent tightening.
-            lb,ub=state.declared[i] if ctx.model is state.model and i<len(state.declared) else (ctx.col_lb[i],ctx.col_ub[i])
-            sign=1 if lb>=0 else (-1 if ub<=0 else 0)
-            if sign:
-                specs.append((p[2],q[2],q[1],i,sign,None));counts["base"]+=1
+            if ctx.model is not state.model or i>=len(state.declared):continue
+            margin=radius_margin(*state.declared[i])
+            if margin:
+                sign,rhs=margin
+                specs.append((p[2],q[2],q[1],i,sign,None,rhs));counts["base"]+=1
         else:
             zs=[i for i in sc if i in binary] if len(sc)==3 else []
             if len(sc)==3 and (len(zs)!=1 or os.environ.get("DISCOPT_POLAR_PAIR_PERSPECTIVE")!="1"):
@@ -477,8 +400,8 @@ def build(ctx,dag):
             if len(fs)!=2:
                 continue
             u,v=diag(z,fs[0]),diag(z,fs[1])
-            if u is not None and v is not None:
-                specs.append((p[2],q[2],q[1],u,None,v));counts["perspective" if z is not None else "base"]+=1
+            if u is not None and v is not None and u>=ctx.n_orig and v>=ctx.n_orig:
+                specs.append((p[2],q[2],q[1],u,None,v,F(0)));counts["perspective" if z is not None else "base"]+=1
     for row,rhs in links:
         before=len(ctx.rows);ctx.add_row(row,rhs)
         if len(ctx.rows)>before and ctx.rows[-1]==(row,rhs):state.acted=True
@@ -491,7 +414,9 @@ def build(ctx,dag):
 
 def supports(specs,x):
     out=[]
-    for p,q,sg,u,sign,v in specs:
+    for spec in specs:
+        p,q,sg,u,sign,v=spec[:6]
+        allowance=spec[6] if len(spec)>6 else F(0)
         if v is None:
             d=direction((x[p],sg*x[q]))
             if d is None:continue
@@ -500,7 +425,7 @@ def supports(specs,x):
             d=direction((2*x[p],2*sg*x[q],x[u]-x[v]))
             if d is None:continue
             coefs={p:2*d[0],q:2*sg*d[1],u:d[2]-1,v:-d[2]-1}
-        row=certified_row(coefs)
+        row=certified_row(coefs,allowance)
         if row and sum(a*x[j] for j,a in row[0].items())>row[1]+1e-7:
             out.append(row)
         if len(out)>=512:break
