@@ -178,7 +178,7 @@ def test_the_bound_is_off_by_default(monkeypatch, capfd):
     assert "nuclear-root-bounds" not in capfd.readouterr().out
 
 
-def _donor_model(kind=2, duplicate=False, scale=1., late_loss=False):
+def _donor_model(kind=2, duplicate=False, scale=1., late_loss=False, rate=.1):
     m=dm.Model()
     n,nt=2,3
     k=[[m.continuous(f'fuel{i}_{t}',lb=.12) for t in range(nt)] for i in range(n)]
@@ -186,7 +186,7 @@ def _donor_model(kind=2, duplicate=False, scale=1., late_loss=False):
     lam=[m.continuous(f'eigen{t}',lb=0) for t in range(nt)]
     m.minimize(-lam[-1])
     for i in range(n):
-        for t in range(nt-1): m.subject_to(k[i][t+1]==k[i][t]-.1*k[i][t]*phi[i][t])
+        for t in range(nt-1): m.subject_to(k[i][t+1]==k[i][t]-rate*k[i][t]*phi[i][t])
     for t in range(nt):
         for i in range(n):
             m.subject_to(lam[t]*phi[i][t]==sum(.5*k[j][t]*phi[j][t] for j in range(n)))
@@ -286,3 +286,28 @@ def test_switch_on_preserves_non_nuclear_results_including_missing_bounds(monkey
     assert answers[0] == answers[1] == answers[2]
     if unbounded:
         assert answers[1][1] is None and answers[1][2] is None
+
+
+@pytest.mark.unit
+def test_native_accepted_reload_error_is_inside_the_published_bound():
+    import numpy as np
+    from discopt.validation.feasibility import verify_point
+    rate = 2.**-30
+    model = _donor_model(3, rate=rate)
+    fuel = [1.2+5e-7-t*rate*.5 for t in range(3)]
+    point = []
+    for variable in model._variables:
+        name = variable.name
+        if name.startswith('fuel'):
+            value = fuel[int(name.rsplit('_', 1)[1])]
+        elif name.startswith('flux'):
+            value = .5/fuel[int(name.rsplit('_', 1)[1])]
+        elif name.startswith('eigen'):
+            value = fuel[int(name[-1])]
+        else:
+            value = 1. if name.startswith('fresh') else 0.
+        point.append(value)
+    verdict = verify_point(model, np.asarray(point))
+    assert verdict.ok, verdict.reason
+    assert fuel[-1] > 1.2
+    assert _bound(model)[1] >= fuel[-1]
