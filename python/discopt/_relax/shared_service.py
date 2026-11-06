@@ -131,6 +131,7 @@ def discover(model):
     affine, nonlinear = [], []
     try:
         for con in model._constraints:
+            parser.charge()
             if type(con) is not Constraint or con.rhs != 0:
                 continue
             try:
@@ -167,6 +168,7 @@ def discover(model):
                     if s not in nonneg or s in binary or t not in gates:
                         continue
                     for y in sorted(gates[t]):
+                        parser.charge(len(p))
                         active = {}
                         for mon, a in p.items():
                             key = tuple(j for j in mon if j != y)
@@ -181,6 +183,7 @@ def discover(model):
         seen = set()
         for s in sorted({m.service for m in modes}):
             for terms, side in packing:
+                parser.charge(len(modes))
                 eligible = [m for m in modes if m.service == s and m.indicator in terms
                             and terms[m.indicator] >= side]
                 # Conservative equal-coefficient packing premise; a subset is safe.

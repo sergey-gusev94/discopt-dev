@@ -138,3 +138,13 @@ def test_nonfinite_reference_point_keeps_only_valid_seeds(monkeypatch):
     m,*_=model()
     monkeypatch.setattr(scipy.optimize,'linprog',lambda *a,**kw: SimpleNamespace(success=True,x=np.full(len(m._variables),np.nan)))
     assert len(prepare(m,seconds=2))==8
+
+
+
+def test_discovery_budget_discards_the_whole_plan():
+    m,*_=model()
+    # Reused source expressions still cost visits: no partial certified group
+    # may survive after later rows exhaust the fixed discovery budget.
+    con=m._constraints[0]
+    m._constraints.extend([con]*30000)
+    assert not discover(m)[0]
