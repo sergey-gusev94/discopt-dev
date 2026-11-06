@@ -205,3 +205,19 @@ def test_accepted_bound_and_singleton_row_slack_are_in_every_support_box():
     bound = verified_bound(m, point, time.perf_counter() + 5)
     assert bound is not None
     assert Q(bound) <= -Q(100_000_000) * value
+
+
+def test_verified_bound_refuses_missing_objective_and_unsupported_residual():
+    from discopt._relax.convexity.termwise import verified_bound
+
+    m = dm.Model()
+    t = m.continuous("t", lb=1, ub=2)
+    x = m.continuous("x", lb=1, ub=2)
+    m.subject_to(dm.log(t * x) >= 0)
+    prepare(m)
+    assert verified_bound(m, [1.5, 1.5], time.perf_counter() + 1) is None
+    m.minimize(-dm.log(t * x) + dm.exp(x))
+    prepare(m)
+    assert verified_bound(m, [1.5, 1.5], time.perf_counter() + 1) is None
+    assert verified_bound(m, None, time.perf_counter() + 1) is None
+    assert verified_bound(m, [1.5, 1.5], time.perf_counter() - 1) is None

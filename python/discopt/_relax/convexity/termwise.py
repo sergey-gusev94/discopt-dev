@@ -1020,7 +1020,7 @@ def verified_bound(model, point, deadline):
     withdraw this bound; they never license the native KKT objective as one.
     """
     state = getattr(model, "_termwise_proofs", None)
-    if state is None or not state.acted:
+    if state is None or not state.acted or model._objective is None or point is None:
         return None
     try:
         import numpy as np

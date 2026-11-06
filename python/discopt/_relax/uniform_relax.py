@@ -1853,7 +1853,9 @@ class _Builder:
         # across sub-boxes, cached; abstains -> None).
         termwise_proof = None
         termwise_support = None
-        if os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "0").lower() in {"1", "true", "yes", "on"}:
+        if (os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "0").lower() in {"1", "true", "yes", "on"}
+                and getattr(self.model, "_termwise_proofs", None) is not None
+                and self.model._termwise_proofs.acted):
             from discopt._relax.convexity.termwise import certificate_for, support_function
 
             termwise_proof = certificate_for(self._expr(node), self.model, flat_lb, flat_ub)
