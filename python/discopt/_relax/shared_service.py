@@ -288,9 +288,11 @@ def prepare(model, seconds=5.0):
                         row = coefficients(group, [reference(res.x[m.load], res.x[m.indicator], float(m.alpha)) for m in group])
                     except (Decline, OverflowError):
                         continue
-                    activity = math.fsum(a * res.x[j] for j, a in row.items())
-                    # Follow Discopt's relative row tolerance, with an extra rounding margin.
-                    tol = 1e-4 * max(1.0, math.fsum(abs(a * res.x[j]) for j, a in row.items()))
+                    products = [Q(a) * Q(float(res.x[j])) for j, a in row.items()]
+                    activity = sum(products, Q(0))
+                    # A conservative enclosure of Discopt's relative row tolerance;
+                    # exact residuals leave a positive but tolerance-sized miss alone.
+                    tol = Q(2e-4) * max(Q(1), sum(map(abs, products), Q(0)))
                     if activity > tol:
                         added |= store(row)
                 if not added:
