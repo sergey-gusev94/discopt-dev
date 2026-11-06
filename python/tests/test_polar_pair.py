@@ -216,3 +216,18 @@ def test_square_secant_preserves_a_near_tolerance_bound_point():
     lifted=np.array([point,point*point])
     assert ctx.col_lb[col]<=lifted[col]<=ctx.col_ub[col]
     assert all(sum(v*lifted[j] for j,v in row.items())<=rhs for row,rhs in ctx.rows)
+
+
+def test_separation_preserves_none_and_invalid_objective_results():
+    from types import SimpleNamespace as S
+    from discopt._relax.polar_pair import separate
+    invalid=S(status='optimal',x=np.array([2.,3.,1.,1.]),objective=None,bound=None)
+    milp=S(_polar_specs=[(0,1,1,2,None,3)],_c=np.zeros(4),_A_ub=None,_b_ub=None,
+           solve=lambda **kw:invalid)
+    assert separate(milp,None,'simplex',None) is None
+    no_point=S(status='optimal',x=None,objective=None,bound=None)
+    assert separate(milp,no_point,'simplex',None) is no_point
+    # A re-solve with no valid objective cannot replace the earlier result.
+    old=S(status='optimal',x=np.array([2.,3.,1.,1.]),objective=1.,bound=.9)
+    assert separate(milp,old,'simplex',None) is old
+    assert separate(milp,invalid,'simplex',None) is invalid
