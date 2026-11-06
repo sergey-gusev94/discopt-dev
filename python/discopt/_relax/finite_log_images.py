@@ -10,7 +10,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass
-from decimal import Decimal, localcontext
+from decimal import Decimal, DecimalException, localcontext
 from fractions import Fraction as Q
 
 from discopt.modeling.core import (
@@ -272,7 +272,7 @@ class _Plan:
             if id(e) in cache:
                 return cache[id(e)]
             degree = None
-            if type(e) is Constant:
+            if type(e) is Constant and e.value.shape == ():
                 degree = 0
             elif type(e) is Variable:
                 degree = 1
@@ -814,7 +814,12 @@ class _Plan:
                 kind = finite.func_name
                 arg = finite.args[0]
             # Ordinary native binary products already use their exact hull.
-            if kind == "identity" and type(arg) is Variable and self.binary(self.ids[id(arg)]):
+            if (
+                kind == "identity"
+                and type(arg) is Variable
+                and id(arg) in self.ids
+                and self.binary(self.ids[id(arg)])
+            ):
                 continue
             im = self.image(arg)
             if im is None or len(im.values) < 2:
@@ -1043,7 +1048,7 @@ def strengthen(model: Model, *, emit: bool = True, allowed: bool = True) -> Mode
             acted = True
         else:
             result = model
-    except (_Decline, OverflowError, ZeroDivisionError):
+    except (_Decline, DecimalException, OverflowError, ZeroDivisionError):
         result = model
     if emit:
         print(

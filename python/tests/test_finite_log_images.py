@@ -311,3 +311,15 @@ def test_cancelling_bounded_factor_encloses_native_evaluation():
     m.minimize(sqrt(u) * factor)
     p = _lift_exists(m, [1e-7, 1 + 3e-7, 0])
     assert all(a.denominator == 1 and abs(a) >= 1 for r in p.rows for a in r.terms.values())
+
+
+def test_unsupported_exponential_range_refuses_without_decimal_exception():
+    from discopt.modeling import exp
+
+    m = Model()
+    b = m.binary("b")
+    h = m.continuous("h", lb=0, ub=2)
+    m.subject_to(h == exp(1e9 - 1e9 * b))
+    m.minimize(h)
+    assert verify_point(m, [1, 1]).ok
+    assert strengthen(m, emit=False) is m
