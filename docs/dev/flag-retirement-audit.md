@@ -606,3 +606,16 @@ Two things are worth carrying forward:
    the caller "falls back to JAX"; it falls through to the tape. A docstring that
    describes a mechanism the tree does not ship is worse than a missing one — this
    audit's own `HEUR_ENTRY_SHARE` row was wrong *because* it trusted that docstring.
+
+## Polar pair LP supports
+
+`DISCOPT_POLAR_SHARING`, `DISCOPT_POLAR_PAIR_CONES`,
+`DISCOPT_POLAR_PAIR_PERSPECTIVE`, and `DISCOPT_POLAR_ANGLE_BOUNDS` are default-off
+code-panel candidates owned by the minlp-bench polar-pair-cones topic. The entry
+experiment exposes nine native pairs on powerflow0009p; with safe range policy,
+singleton scale boxes and symmetric chord rows, LP cone separation raises its
+bound from 4020.04 to 4578.87. This is bound evidence, not a timing claim. The
+feature-on suite, native affected census, off-checks and side-by-side campaign
+will decide whether to enable or remove the implementation. Original nonlinear
+rows remain checked. The known argument-reduction issue #2190 is avoided with a
+scoped [-1,1] policy before preprocessing. The frozen baseline is unchanged.

@@ -1275,6 +1275,9 @@ def _native_kernel_bypass_reasons(
     ``tuning`` (e.g. ``SolverTuning(root_fixpoint=False)``) did (#1983).
     """
     reasons: list[str] = []
+    from discopt._relax.polar_pair import ACTIVE as _polar_active
+    if _polar_active.get():
+        reasons.append("polar_pair_cones")
     if incumbent_callback is not None:
         reasons.append("incumbent_callback")
     if node_callback is not None:
@@ -13958,7 +13961,11 @@ def _validate_gdp_options(gdp_method: str, gdp_options: object) -> dict[str, Any
     return dict(gdp_options)
 
 
+from discopt._relax.polar_pair import scoped as _polar_scoped
+
+
 @_solve_leaves_model_unchanged
+@_polar_scoped
 @_refusing_on_callback_failure
 @_scoped_fallback_warnings
 @_stamp_layer_timing

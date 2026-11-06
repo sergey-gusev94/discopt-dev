@@ -1783,7 +1783,8 @@ class MccormickLPRelaxer:
             and not inherited_cuts
             and self._model_has_composite_lift()
         )
-        if out_cuts is None and not self._rlt_strip_active:
+        from discopt._relax.polar_pair import ACTIVE as _polar_active
+        if out_cuts is None and not self._rlt_strip_active and not _polar_active.get():
             # #1009: the fast path needs its OWN anchor. The node-wide ``_deadline``
             # below is taken deliberately AFTER the cold build (see its comment), so
             # it does not exist yet here — which is exactly why this path used to run
@@ -2207,6 +2208,10 @@ class MccormickLPRelaxer:
             if self._lazy_skip_ctr % _LAZY_RESEP_STRIDE == 0:
                 skip_pool_separators = False
                 self._pool_stats["lazy_reseparations"] += 1
+
+        if os.environ.get("DISCOPT_POLAR_PAIR_CONES") == "1":
+            from discopt._relax.polar_pair import separate as separate_polar
+            res = separate_polar(milp, res, self._backend, _deadline)
 
         # Snapshot the pre-separation solve. Every separated cut is a valid
         # inequality, so the pre-separation LP optimum is a valid lower bound on the

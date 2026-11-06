@@ -4996,6 +4996,10 @@ def _apply_partition_refinement(ctx: "_Builder", disc_state: object) -> None:
         _add_piecewise_univariate(ctx, w, v, coeff, const, _fpow_a, _fppow_a, curv_a, pts)
 
 
+from discopt._relax.polar_pair import scoped as _polar_scoped
+
+
+@_polar_scoped
 def build_uniform_relaxation(
     model: Model,
     box: Optional[tuple[np.ndarray, np.ndarray]] = None,
@@ -5100,6 +5104,10 @@ def build_uniform_relaxation(
         skip_convex_lift=skip_convex_lift,
         abort_deadline=abort_deadline,
     )
+
+    if os.environ.get("DISCOPT_POLAR_ANGLE_BOUNDS") == "1":
+        from discopt._relax.polar_pair import prepare as prepare_polar
+        prepare_polar(ctx, dag)
 
     # Objective -> c, obj_offset (minimize convention; maximize is negated so the
     # reported LP bound is a valid lower bound on the minimize-equivalent, matching
@@ -5270,6 +5278,10 @@ def build_uniform_relaxation(
     # empty (every non-AMP caller and the root), so the base build is unchanged.
     _apply_partition_refinement(ctx, disc_state)
 
+    if os.environ.get("DISCOPT_POLAR_PAIR_CONES") == "1" or os.environ.get("DISCOPT_POLAR_SHARING") == "1":
+        from discopt._relax.polar_pair import build as build_polar
+        build_polar(ctx, dag)
+
     # Assemble the LP.
     n_cols = len(ctx.col_lb)
     c = np.zeros(n_cols, dtype=np.float64)
@@ -5309,6 +5321,7 @@ def build_uniform_relaxation(
         integrality=None,
         objective_bound_valid=obj_bound_valid,
     )
+    milp._polar_specs = getattr(ctx, "polar_specs", ())
     # Rigorous box-interval objective floor (issue #640 Bucket 2, nvs22). A valid
     # global lower bound on the (minimize-equivalent) objective, computed from the
     # cost-column bounds alone — independent of the constraint rows and of the

@@ -1,0 +1,478 @@
+"""Additive polar-pair cone supports (default off, minlp-bench code-panel candidate).
+
+Entry evidence: native SCIP supports move the powerflow0009p root bound and retain
+an unseeded lnts50 incumbent. The in-house LP path is tested separately. The owner
+is the minlp-bench polar-pair-cones topic; a feature-on suite and paired decision
+run decide whether these switches graduate or are removed. No source row changes.
+"""
+from __future__ import annotations
+
+import contextvars
+import functools
+import math
+import os
+import time
+from dataclasses import dataclass, field
+from fractions import Fraction as F
+
+import numpy as np
+
+GRID = 65536
+MAX_VISITS = 2000000
+MAX_TERMS = 32768
+ACTIVE = contextvars.ContextVar("discopt_polar_safe_trig", default=False)
+STATE = contextvars.ContextVar("discopt_polar_state", default=None)
+
+
+def enabled():
+    return any(os.environ.get(k) == "1" for k in (
+        "DISCOPT_POLAR_SHARING", "DISCOPT_POLAR_PAIR_CONES", "DISCOPT_POLAR_ANGLE_BOUNDS"))
+
+
+def affine(node):
+    """Exact coefficients of the stored canonical affine node; no rounded sums."""
+    if node.kind == "var":
+        return {int(node.payload): F(1)}, F(0)
+    if node.kind == "const":
+        if not math.isfinite(float(node.payload)):
+            return None
+        return {}, F(float(node.payload))
+    if node.kind == "sum" and len(node.children) <= 8:
+        coefs, const = node.payload
+        out = {}; c = F(float(const))
+        for child, weight in zip(node.children, coefs):
+            a = affine(child)
+            if a is None or not math.isfinite(float(weight)):
+                return None
+            w = F(float(weight)); c += w*a[1]
+            for i, v in a[0].items():
+                out[i] = out.get(i, F(0)) + w*v
+        return {i:v for i,v in out.items() if v}, c
+    return None
+
+
+def angle(node):
+    a = affine(node)
+    if a is None or not a[0]:
+        return None
+    coefs = tuple(sorted(a[0].items()))
+    sign = 1 if coefs[0][1] > 0 else -1
+    return (tuple((i, sign*v) for i,v in coefs), sign*a[1]), sign
+
+
+def product(node):
+    """Bare scalar factors and one affine sin/cos, including stored scalar weights."""
+    if node.kind != "prod":
+        return None
+    scale=[]; trig=None; scalar=F(1); stack=[(node,1)]
+    while stack:
+        child,exp=stack.pop()
+        if exp!=1:return None
+        if child.kind=="prod":
+            stack.extend(zip(child.children,child.payload[0]));continue
+        if child.kind=="sum" and len(child.children)==1 and child.payload[1]==0:
+            scalar*=F(float(child.payload[0][0]));stack.append((child.children[0],1));continue
+        if child.kind == "call" and child.payload in ("sin", "cos") and trig is None:
+            trig=child
+        else:
+            a=affine(child)
+            if a is None:return None
+            if not a[0]:scalar*=a[1]
+            elif len(a[0])==1 and a[1]==0:
+                i,c=next(iter(a[0].items()));scale.append(i);scalar*=c
+            else:return None
+    if trig is None or not scalar or len(scale) not in (1,2,3) or len(set(scale)) != len(scale):
+        return None
+    key=angle(trig.children[0])
+    if key is None:return None
+    return tuple(sorted(scale)), key[0], trig.payload, key[1], scalar, trig
+
+
+def nodes(dag):
+    # DAG.nodes() is iterative and deduplicated. Count before exposing anything.
+    ns=dag.nodes
+    if len(ns)>MAX_VISITS:
+        return ()
+    return ns
+
+
+def prefilter(model):
+    """Bounded raw DAG scan avoids canonicalization on unrelated models."""
+    if sum(int(v.size) for v in model._variables)>MAX_VISITS:return False
+    stack=[c.body for c in model._constraints if hasattr(c,"body")]
+    if model._objective is not None:stack.append(model._objective.expression)
+    seen=set();found=set()
+    while stack:
+        n=stack.pop()
+        if id(n) in seen:continue
+        seen.add(id(n))
+        if len(seen)>200000:return False
+        name=getattr(n,"func_name",None)
+        if name in ("sin","cos"):found.add(name)
+        if hasattr(n,"left") and hasattr(n,"right"):stack.extend((n.left,n.right))
+        if hasattr(n,"operand"):stack.append(n.operand)
+        if hasattr(n,"args"):stack.extend(n.args)
+        if hasattr(n,"terms"):stack.extend(n.terms)
+    return found=={"sin","cos"}
+
+
+@dataclass
+class State:
+    model: object
+    declared: tuple
+    acted: bool=False
+    applicable: bool=False
+    seconds: float=0.0
+    builds: int=0
+    separation_calls: int=0
+
+
+def scoped(fn):
+    """Scope the safe interval policy to matched models, before preprocessing.
+
+    Both the original solve and direct LP builds use this decorator. Off only
+    reads the switches. Nested calls inherit the safe policy; no global monkeypatch.
+    """
+    @functools.wraps(fn)
+    def wrap(model, *args, **kwargs):
+        if not enabled():
+            return fn(model,*args,**kwargs)
+        previous=STATE.get()
+        if previous is not None:
+            return fn(model,*args,**kwargs)
+        if not prefilter(model):
+            return fn(model,*args,**kwargs)
+        from discopt._relax.canonical_expr import canonicalize
+        from discopt._relax.model_utils import flat_variable_bounds
+        start=time.perf_counter(); dag=canonicalize(model)
+        matches=[product(n) for n in nodes(dag) if n.kind=="prod"]
+        seen={}
+        for hit in matches:
+            if hit:
+                sc,a,t,sg,c,trig=hit;seen.setdefault((sc,a),set()).add(t)
+        if not any(v=={"sin","cos"} for v in seen.values()):
+            return fn(model,*args,**kwargs)
+        lb,ub=flat_variable_bounds(model)
+        state=State(model,tuple(zip(map(float,lb),map(float,ub))),seconds=time.perf_counter()-start)
+        # Do not reuse bounds or curvature cached by an earlier unsafe/off solve.
+        from discopt._relax.uniform_relax import clear_analysis_cache
+        clear_analysis_cache(model)
+        token=STATE.set(state); safe=ACTIVE.set(True)
+        try:
+            return fn(model,*args,**kwargs)
+        finally:
+            ACTIVE.reset(safe);STATE.reset(token);clear_analysis_cache(model)
+            print(f"[feature] name=polarpair applicable={int(state.applicable)} acted={int(state.acted)} seconds={state.seconds:.6f}",flush=True)
+    return wrap
+
+
+def direction(values):
+    """Integer norm check certifies the actual dyadic direction, not its proposal."""
+    vals=list(map(float,values))
+    if not all(map(math.isfinite,vals)):
+        return None
+    m=max(map(abs,vals),default=0)
+    if not m:
+        return None
+    norm=math.hypot(*(v/m for v in vals))
+    k=tuple(math.trunc((v/m)/norm*GRID) for v in vals)
+    if sum(v*v for v in k)>GRID*GRID:
+        return None
+    return tuple(F(v,GRID) for v in k)
+
+
+def certified_row(coeffs, rhs=F(0)):
+    """Accept only exactly representable final coefficients and side.
+
+    No small nonzero term is silently dropped, including on unbounded columns.
+    The coarse grid survives the LP sanitizer's thresholds. Sparse assembly is
+    subsequently checked against this exact row before it becomes solver input.
+    """
+    out={}
+    for i,c in coeffs.items():
+        if not c:
+            continue
+        try:a=float(c)
+        except OverflowError:return None
+        if not math.isfinite(a) or F(a)!=c or abs(a)<1e-5 or abs(a)>1e6:
+            return None
+        out[int(i)]=a
+    try:b=float(rhs)
+    except OverflowError:return None
+    if not math.isfinite(b) or F(b)!=rhs or abs(b)>1e6:
+        return None
+    return out,b
+
+
+def unit_col(ctx,dag,node,sc,scalar,trig):
+    from discopt._relax.canonical_expr import reconstruct, _flat_var_expr
+    lt=ctx.rep(node)
+    if not lt.const and len(lt.coeffs)==1:
+        i,c=next(iter(lt.coeffs.items()))
+        if F(float(c))==scalar:return i
+    # A scaled nonlinear monomial can be kept as one factor by canonicalization.
+    # Expose its monic product additively, retaining every original envelope.
+    flat=_flat_var_expr(ctx.model);expr=reconstruct(trig,ctx.model)
+    for i in sc:expr=flat[i]*expr
+    pure=dag.cnode_of(expr);carrier=ctx.rep(pure)
+    if carrier.const or len(carrier.coeffs)!=1:return None
+    col,weight=next(iter(carrier.coeffs.items()))
+    if weight!=1:return None
+    coeffs={j:F(float(v)) for j,v in lt.coeffs.items()}
+    coeffs[col]=coeffs.get(col,F(0))-scalar
+    rows=[certified_row(coeffs,F(-float(lt.const))),certified_row({j:-v for j,v in coeffs.items()},F(float(lt.const)))]
+    if any(r is None for r in rows):return None
+    for row,rhs in rows:
+        if row:ctx.add_row(row,rhs)
+    return col
+
+
+def bands(model,dag):
+    out={}
+    for src,node in zip(dag.constraint_index,dag.constraints):
+        a=affine(node)
+        if a is None or not a[0]:continue
+        coefs=tuple(sorted(a[0].items()));sg=1 if coefs[0][1]>0 else -1
+        key=tuple((i,sg*v) for i,v in coefs)
+        con=model._constraints[src]
+        side=sg*(F(float(con.rhs))-a[1])
+        lo,hi=out.get(key,(None,None))
+        lower=con.sense==">=" if sg>0 else con.sense=="<="
+        upper=con.sense=="<=" if sg>0 else con.sense==">="
+        if lower or con.sense=="==":lo=side if lo is None else max(lo,side)
+        if upper or con.sense=="==":hi=side if hi is None else min(hi,side)
+        out[key]=(lo,hi)
+    return out
+
+
+def outward(q,up):
+    if q is None:return math.inf if up else -math.inf
+    v=float(q)
+    if (up and F(v)<q) or (not up and F(v)>q):
+        v=math.nextafter(v,math.inf if up else -math.inf)
+    return v
+
+
+def prepare(ctx,dag):
+    if os.environ.get("DISCOPT_POLAR_ANGLE_BOUNDS")!="1" or not ACTIVE.get():return
+    bs=bands(ctx.model,dag)
+    # Stage box changes: an inconsistent node is left to the ordinary row check.
+    lower=list(ctx.col_lb);upper=list(ctx.col_ub)
+    # Safe singleton rows also supply finite scale boxes on imported NL models.
+    for key,(lo,hi) in bs.items():
+        if len(key)!=1:continue
+        i,coef=key[0]
+        if coef<=0:continue
+        if lo is not None:lower[i]=max(lower[i],outward(lo/coef,False))
+        if hi is not None:upper[i]=min(upper[i],outward(hi/coef,True))
+    if any(l>u for l,u in zip(lower,upper)):return
+    ctx.col_lb[:]=lower;ctx.col_ub[:]=upper
+    from discopt._relax.uniform_relax import _interval_box
+    ctx._flat_lb=np.asarray(ctx.col_lb[:ctx.n_orig]);ctx._flat_ub=np.asarray(ctx.col_ub[:ctx.n_orig])
+    ctx._ivbox=_interval_box(ctx.model,ctx._flat_lb,ctx._flat_ub)
+    for node in nodes(dag):
+        if node.kind!="call" or node.payload not in ("sin","cos"):continue
+        arg=node.children[0];key=angle(arg)
+        if key is None or key[0][0] not in bs:continue
+        (coefs,const),sg=key;lo,hi=bs[coefs]
+        lo=None if lo is None else lo+const;hi=None if hi is None else hi+const
+        if sg<0:lo,hi=(None if hi is None else -hi),(None if lo is None else -lo)
+        ctx._bounds[id(arg)]=(outward(lo,False),outward(hi,True))
+
+
+def chords(ctx,sc,key,p,bs):
+    if key[0] not in bs:return []
+    lo,hi=bs[key[0]]
+    if lo is None or hi is None:return []
+    h=max(abs(lo+key[1]),abs(hi+key[1]))
+    ih=(h*1024).__ceil__()
+    if ih>=1024:return []
+    k=F((2*1024**2-ih*ih)//(2*1024),1024)
+    out=[]
+    if len(sc)==1:
+        i=sc[0];sg=1 if ctx.col_lb[i]>=0 else (-1 if ctx.col_ub[i]<=0 else 0)
+        row=certified_row({p:F(-sg),i:sg*k}) if sg else None
+        if row:out.append(row)
+    elif len(sc)==2:
+        sg=[];bb=[]
+        for i in sc:
+            lb,ub=ctx.col_lb[i],ctx.col_ub[i]
+            sign=1 if lb>=0 else (-1 if ub<=0 else 0)
+            if not sign or not all(map(math.isfinite,(lb,ub))) or max(abs(lb),abs(ub))>16:return []
+            low,high=(lb,ub) if sign>0 else (-ub,-lb)
+            sg.append(sign);bb.append((F(math.floor(low*1024),1024),F(math.ceil(high*1024),1024)))
+        for j in (0,1):
+            l,r=bb[0][j],bb[1][j]
+            row=certified_row({p:F(-sg[0]*sg[1]),sc[0]:k*r*sg[0],sc[1]:k*l*sg[1]},k*l*r)
+            if row:out.append(row)
+    return out
+
+
+def expose_switched_sums(ctx,dag):
+    """Expose z*(bounded linear combination) without replacing its envelopes."""
+    if os.environ.get("DISCOPT_POLAR_PAIR_PERSPECTIVE")!="1":return
+    from discopt._relax.canonical_expr import reconstruct
+    for node in nodes(dag):
+        if node.kind!="prod" or len(node.children)!=2 or tuple(node.payload[0])!=(1.0,1.0):continue
+        z,sm=node.children
+        if z.kind=="sum":z,sm=sm,z
+        if z.kind!="var" or sm.kind!="sum" or len(sm.children)>8:continue
+        # Any certified [0,1] multiplier is valid; the hull interpretation needs binary.
+        i=int(z.payload)
+        if ctx.col_lb[i]<0 or ctx.col_ub[i]>1:continue
+        lt=ctx.rep(node);co={j:F(float(v)) for j,v in lt.coeffs.items()};const=F(float(lt.const))
+        weights,offset=sm.payload
+        for ch,weight in zip(sm.children,weights):
+            expr=reconstruct(z,ctx.model)*reconstruct(ch,ctx.model)
+            term=ctx.rep(dag.cnode_of(expr));w=F(float(weight))
+            const-=w*F(float(term.const))
+            for j,v in term.coeffs.items():co[j]=co.get(j,F(0))-w*F(float(v))
+        co[i]=co.get(i,F(0))-F(float(offset))
+        for sg in (1,-1):
+            row=certified_row({j:sg*v for j,v in co.items()},-sg*const)
+            if row and row[0]:ctx.add_row(*row)
+
+
+def build(ctx,dag):
+    """Register existing product carriers and add LP-only sharing links/squares."""
+    if not enabled() or not ACTIVE.get():
+        return
+    from discopt._relax.uniform_relax import _relax_var_power, _emit_mccormick, LinForm
+    state=STATE.get();start=time.perf_counter();groups={};count=0
+    first_extra_row=len(ctx.rows)
+    expose_switched_sums(ctx,dag)
+    bs=bands(ctx.model,dag) if os.environ.get("DISCOPT_POLAR_ANGLE_BOUNDS")=="1" else {}
+    for node in nodes(dag):
+        hit=product(node)
+        if hit is None:
+            continue
+        count+=1
+        if count>MAX_TERMS:
+            return
+        sc,a,t,sg,c,trig=hit;col=unit_col(ctx,dag,node,sc,c,trig)
+        if col is not None:
+            groups.setdefault((sc,a),[]).append((t,sg if t=="sin" else 1,col))
+    specs=[];links=[];squares={};switched={}
+    binary=set();off=0
+    for v in ctx.model._variables:
+        if str(v.var_type.name)=="BINARY":
+            binary.update(range(off,off+int(v.size)))
+        off+=int(v.size)
+    def square(i):
+        if i not in squares:
+            old=ctx.monomial_map.get((i,2))
+            lt,bb=_relax_var_power(ctx,i,2) if old is None else (LinForm.col(old),(ctx.col_lb[old],ctx.col_ub[old]))
+            squares[i]=next(iter(lt.coeffs))
+        return squares[i]
+    def diag(z,i):
+        u=square(i)
+        if z is None:
+            return u
+        if (z,i) not in switched:
+            # Exact LP lift of z*u. No model equality and no NLP row is created.
+            if not (ctx.col_lb[z]>=0 and ctx.col_ub[z]<=1 and math.isfinite(ctx.col_ub[u])):
+                return None
+            from discopt._relax.canonical_expr import _flat_var_expr
+            flat=_flat_var_expr(ctx.model);term=ctx.rep(dag.cnode_of(flat[z]*(flat[i]**2)))
+            if term.const or len(term.coeffs)!=1:return None
+            w,c=next(iter(term.coeffs.items()))
+            if c!=1:return None
+            L=F(float(max(0.0,ctx.col_lb[u])));H=F(float(ctx.col_ub[u]))
+            rows=[certified_row({w:F(-1),z:L}),certified_row({w:F(1),z:-H}),
+                  certified_row({u:F(-1),w:F(1),z:-L},-L),
+                  certified_row({u:F(1),w:F(-1),z:H},H)]
+            if any(row is None for row in rows):return None
+            for row in rows:ctx.add_row(*row)
+            switched[z,i]=w
+        return switched[z,i]
+    for (sc,a),ts in groups.items():
+        ps=[t for t in ts if t[0]=="cos"];qs=[t for t in ts if t[0]=="sin"]
+        if not ps or not qs:
+            continue
+        p,q=ps[0],qs[0];state.applicable=True
+        if bs:links.extend(chords(ctx,sc,a,p[2],bs))
+        if os.environ.get("DISCOPT_POLAR_SHARING")=="1":
+            for t in ts:
+                r=q if t[0]=="sin" else p
+                if t[2]!=r[2]:
+                    for sign in (1,-1):
+                        row=certified_row({t[2]:F(sign),r[2]:F(-sign*t[1]*r[1])})
+                        if row:links.append(row)
+        if os.environ.get("DISCOPT_POLAR_PAIR_CONES")!="1":
+            continue
+        if len(sc)==1:
+            i=sc[0]
+            # Only declared signs, not an inherited trig-dependent tightening.
+            lb,ub=state.declared[i] if ctx.model is state.model and i<len(state.declared) else (ctx.col_lb[i],ctx.col_ub[i])
+            sign=1 if lb>=0 else (-1 if ub<=0 else 0)
+            if sign:specs.append((p[2],q[2],q[1],i,sign,None))
+        else:
+            zs=[i for i in sc if i in binary] if len(sc)==3 else []
+            if len(sc)==3 and (len(zs)!=1 or os.environ.get("DISCOPT_POLAR_PAIR_PERSPECTIVE")!="1"):
+                continue
+            z=zs[0] if zs else None;fs=[i for i in sc if i!=z]
+            if len(fs)!=2:
+                continue
+            u,v=diag(z,fs[0]),diag(z,fs[1])
+            if u is not None and v is not None:
+                specs.append((p[2],q[2],q[1],u,None,v))
+    for row,rhs in links:
+        before=len(ctx.rows);ctx.add_row(row,rhs)
+        if len(ctx.rows)>before and ctx.rows[-1]==(row,rhs):state.acted=True
+    # These additions may consume this build box. Never inherit them onto a larger box.
+    ctx.root_box_rows.extend(range(first_extra_row,len(ctx.rows)))
+    ctx.polar_specs=specs[:8192]
+    state.seconds+=time.perf_counter()-start;state.builds+=1
+
+
+def supports(specs,x):
+    out=[]
+    for p,q,sg,u,sign,v in specs:
+        if v is None:
+            d=direction((x[p],sg*x[q]))
+            if d is None:continue
+            coefs={p:d[0],q:sg*d[1],u:F(-sign)}
+        else:
+            d=direction((2*x[p],2*sg*x[q],x[u]-x[v]))
+            if d is None:continue
+            coefs={p:2*d[0],q:2*sg*d[1],u:d[2]-1,v:-d[2]-1}
+        row=certified_row(coefs)
+        if row and sum(a*x[j] for j,a in row[0].items())>row[1]+1e-7:
+            out.append(row)
+        if len(out)>=512:break
+    return out
+
+
+def separate(milp,res,backend,deadline):
+    """Append and verify actual CSR rows, then use the ordinary certified LP path."""
+    specs=getattr(milp,"_polar_specs",())
+    if not specs or res is None or res.status!="optimal" or res.x is None:
+        return res
+    import scipy.sparse as sp
+    state=STATE.get();start=time.perf_counter()
+    if state and state.separation_calls:
+        return res
+    if state:state.separation_calls+=1
+    for _ in range(8):
+        if deadline is not None and time.perf_counter()>=deadline:break
+        cuts=supports(specs,res.x)
+        if not cuts:break
+        rr=[];cc=[];vv=[];rhs=[]
+        for k,(a,b) in enumerate(cuts):
+            rhs.append(b)
+            for j,c in a.items():rr.append(k);cc.append(j);vv.append(c)
+        rows=sp.csr_matrix((vv,(rr,cc)),shape=(len(cuts),len(milp._c)))
+        # Certify the final assembled sparse rows, including no coefficient loss.
+        for k,(a,b) in enumerate(cuts):
+            stored=rows.getrow(k)
+            if dict(zip(map(int,stored.indices),map(float,stored.data)))!=a:
+                raise RuntimeError("polar support changed during sparse row assembly")
+        milp._A_ub=rows if milp._A_ub is None else sp.vstack((milp._A_ub,rows),format="csr")
+        milp._b_ub=np.asarray(rhs) if milp._b_ub is None else np.concatenate((milp._b_ub,rhs))
+        if state:state.acted=True
+        tl=None if deadline is None else max(.001,deadline-time.perf_counter())
+        new=milp.solve(time_limit=tl,backend=backend)
+        if new.status!="optimal" or new.objective is None:break
+        res=new
+    if state:state.seconds+=time.perf_counter()-start
+    return res
