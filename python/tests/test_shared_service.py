@@ -117,3 +117,15 @@ def test_enabled_solve_returns_correct_answer(form,monkeypatch):
     assert result.objective==pytest.approx(0.4,abs=1e-4)
     assert result.bound is None or result.bound<=0.4001
     assert m._constraints==before
+
+
+@pytest.mark.parametrize('limit',[0,-1,math.nan])
+def test_empty_or_invalid_time_budget_is_not_replaced(limit,monkeypatch):
+    from discopt.modeling.core import _solve_leaves_model_unchanged
+    import discopt._relax.shared_service as ss
+    monkeypatch.setenv('DISCOPT_SHARED_SERVICE_PERSPECTIVE','1')
+    monkeypatch.setattr(ss,'prepare',lambda *a,**kw: pytest.fail('no positive budget'))
+    @_solve_leaves_model_unchanged
+    def capture(m,time_limit=10):return time_limit
+    result=capture(Model(),time_limit=limit)
+    assert math.isnan(result) if math.isnan(limit) else result==limit

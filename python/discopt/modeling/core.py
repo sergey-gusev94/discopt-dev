@@ -6217,10 +6217,11 @@ def _solve_leaves_model_unchanged(fn):
 
                 bound = inspect.signature(fn).bind(model, *args, **kwargs)
                 limit = float(bound.arguments.get("time_limit", 3600.0))
-                started = _time.perf_counter()
-                rows = prepare(model, seconds=min(5.0, max(0.0, limit * 0.1)))
-                model._constraints.extend(rows)
-                bound.arguments["time_limit"] = max(0.001, limit - (_time.perf_counter() - started))
+                if limit > 0:
+                    started = _time.perf_counter()
+                    rows = prepare(model, seconds=min(5.0, limit * 0.1))
+                    model._constraints.extend(rows)
+                    bound.arguments["time_limit"] = limit - (_time.perf_counter() - started)
                 result = fn(*bound.args, **bound.kwargs)
             else:
                 result = fn(model, *args, **kwargs)
