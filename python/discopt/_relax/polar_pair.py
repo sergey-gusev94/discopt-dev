@@ -39,6 +39,7 @@ def affine(node):
         return {}, F(float(node.payload))
     if node.kind == "sum" and len(node.children) <= 8:
         coefs, const = node.payload
+        if not math.isfinite(float(const)):return None
         out = {}; c = F(float(const))
         for child, weight in zip(node.children, coefs):
             a = affine(child)
@@ -71,6 +72,7 @@ def product(node):
         if child.kind=="prod":
             stack.extend(zip(child.children,child.payload[0]));continue
         if child.kind=="sum" and len(child.children)==1 and child.payload[1]==0:
+            if not math.isfinite(float(child.payload[0][0])):return None
             scalar*=F(float(child.payload[0][0]));stack.append((child.children[0],1));continue
         if child.kind == "call" and child.payload in ("sin", "cos") and trig is None:
             trig=child
@@ -153,13 +155,14 @@ def scoped(fn):
                 orientations.setdefault((sc,a,t),set()).add(sg)
         lb,ub=flat_variable_bounds(model)
         admitted=False
+        bandkeys=set(bands(model,dag)) if os.environ.get("DISCOPT_POLAR_ANGLE_BOUNDS")=="1" else set()
         for (sc,a),ts in seen.items():
             if ts!={"sin","cos"}:continue
             if os.environ.get("DISCOPT_POLAR_SHARING")=="1" and any(len(orientations.get((sc,a,t),()))==2 for t in ts):admitted=True
             if os.environ.get("DISCOPT_POLAR_PAIR_CONES")=="1":
                 if len(sc)==2 or (len(sc)==1 and (lb[sc[0]]>=0 or ub[sc[0]]<=0)):admitted=True
                 if len(sc)==3 and os.environ.get("DISCOPT_POLAR_PAIR_PERSPECTIVE")=="1":admitted=True
-            if os.environ.get("DISCOPT_POLAR_ANGLE_BOUNDS")=="1" and a[0] in bands(model,dag):admitted=True
+            if os.environ.get("DISCOPT_POLAR_ANGLE_BOUNDS")=="1" and a[0] in bandkeys:admitted=True
         if not admitted:return fn(model,*args,**kwargs)
         state=State(model,tuple(zip(map(float,lb),map(float,ub))),seconds=time.perf_counter()-start)
         # Do not reuse bounds or curvature cached by an earlier unsafe/off solve.
@@ -243,6 +246,7 @@ def bands(model,dag):
         coefs=tuple(sorted(a[0].items()));sg=1 if coefs[0][1]>0 else -1
         key=tuple((i,sg*v) for i,v in coefs)
         con=model._constraints[src]
+        if not math.isfinite(float(con.rhs)):continue
         side=sg*(F(float(con.rhs))-a[1])
         lo,hi=out.get(key,(None,None))
         lower=con.sense==">=" if sg>0 else con.sense=="<="
