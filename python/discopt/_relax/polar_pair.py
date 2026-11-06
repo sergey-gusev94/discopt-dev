@@ -254,9 +254,28 @@ def certified_row(coeffs, rhs=F(0)):
     return out,b
 
 
+def relaxation_rep(ctx,dag,node):
+    """Reuse the ordinary lift, or add a free LP-only graph coordinate.
+
+    Do not call a bound-dependent native envelope builder for a new feature
+    carrier: its box may have come from tolerance-accepted model rows. The
+    aggregate identities and cones supply our additional coupling instead.
+    """
+    from discopt._relax.uniform_relax import LinForm
+    old=ctx._rep.get(id(node))
+    if old is not None:return old
+    if node.kind in ("var","const"):return ctx.rep(node)
+    col=ctx.new_aux(-math.inf,math.inf)
+    out=LinForm.col(col);ctx._rep[id(node)]=out
+    if ctx.track_aux_exprs:
+        from discopt._relax.canonical_expr import reconstruct
+        ctx.aux_expr[col]=reconstruct(node,ctx.model)
+    return out
+
+
 def unit_col(ctx,dag,node,sc,scalar,trig):
     from discopt._relax.canonical_expr import reconstruct, _flat_var_expr
-    lt=ctx.rep(node)
+    lt=relaxation_rep(ctx,dag,node)
     if not lt.const and len(lt.coeffs)==1:
         i,c=next(iter(lt.coeffs.items()))
         if F(float(c))==scalar:return i
@@ -264,7 +283,7 @@ def unit_col(ctx,dag,node,sc,scalar,trig):
     # Expose its monic product additively, retaining every original envelope.
     flat=_flat_var_expr(ctx.model);expr=reconstruct(trig,ctx.model)
     for i in sc:expr=flat[i]*expr
-    pure=dag.cnode_of(expr);carrier=ctx.rep(pure)
+    pure=dag.cnode_of(expr);carrier=relaxation_rep(ctx,dag,pure)
     if carrier.const or len(carrier.coeffs)!=1:return None
     col,weight=next(iter(carrier.coeffs.items()))
     if weight!=1:return None
@@ -297,6 +316,37 @@ def radius_margin(lb,ub):
     return sign,F(v)
 
 
+def declared_box(state,ctx,i):
+    """Enclose every value accepted by the original variable-bound check."""
+    if ctx.model is not state.model or i>=len(state.declared):return None
+    from discopt.validation.feasibility import ABS_TOL,BOUND_REL_TOL
+    lb,ub=state.declared[i]
+    if not all(map(math.isfinite,(lb,ub))):return None
+    # Double the exact bound allowance to enclose its rounded evaluation too.
+    lo=F(lb)-2*(F(ABS_TOL)+F(BOUND_REL_TOL)*abs(F(lb)))
+    hi=F(ub)+2*(F(ABS_TOL)+F(BOUND_REL_TOL)*abs(F(ub)))
+    # A fixed binary grid keeps all following coefficient arithmetic exact.
+    lo=F((lo*GRID).__floor__(),GRID);hi=F((hi*GRID).__ceil__(),GRID)
+    if max(abs(lo),abs(hi))>F(1e6):return None
+    return lo,hi
+
+
+def new_square(ctx,state,i):
+    """Square secant over an acceptance-expanded DECLARED box, or refusal."""
+    bb=declared_box(state,ctx,i)
+    if bb is None:return None
+    lo,hi=bb;col=len(ctx.col_lb)
+    proposal=certified_row({col:F(1),i:-(lo+hi)},-lo*hi)
+    if proposal is None:return None
+    upper=max(lo*lo,hi*hi);value=float(upper)
+    if F(value)<upper:value=math.nextafter(value,math.inf)
+    col=ctx.new_aux(0.,value)
+    ctx.add_row(*proposal)
+    # This row's only premise is the original declared bound checker. It never
+    # uses a sign/box inferred from an approximate model equality or inequality.
+    return col
+
+
 def expose_factored_sums(ctx,dag,eligible):
     """Expose r*(bounded linear combination) without replacing its envelopes."""
     if os.environ.get("DISCOPT_POLAR_PAIR_CONES")!="1" and os.environ.get("DISCOPT_POLAR_SHARING")!="1":return
@@ -309,11 +359,13 @@ def expose_factored_sums(ctx,dag,eligible):
         from discopt._relax.canonical_expr import CNode
         hits=[product(CNode("prod",("polar_expose",z.key,ch.key),(z,ch),((1.0,1.0),))) for ch in sm.children]
         if not any(hit is not None and (hit[0],hit[1]) in eligible for hit in hits):continue
-        lt=ctx.rep(node);co={j:F(float(v)) for j,v in lt.coeffs.items()};const=F(float(lt.const))
+        lt=ctx._rep.get(id(node))
+        if lt is None:continue
+        co={j:F(float(v)) for j,v in lt.coeffs.items()};const=F(float(lt.const))
         weights,offset=sm.payload
         for ch,weight in zip(sm.children,weights):
             expr=reconstruct(z,ctx.model)*reconstruct(ch,ctx.model)
-            term=ctx.rep(dag.cnode_of(expr));w=F(float(weight))
+            term=relaxation_rep(ctx,dag,dag.cnode_of(expr));w=F(float(weight))
             const-=w*F(float(term.const))
             for j,v in term.coeffs.items():co[j]=co.get(j,F(0))-w*F(float(v))
         zlt=ctx.rep(z);const-=F(float(offset))*F(float(zlt.const))
@@ -327,7 +379,6 @@ def build(ctx,dag):
     """Register existing product carriers and add LP-only sharing links/squares."""
     if not enabled() or not ACTIVE.get():
         return
-    from discopt._relax.uniform_relax import _relax_var_power, _emit_mccormick, LinForm
     state=STATE.get();start=time.perf_counter();groups={};count=0
     kinds={}
     for hit in recognitions(dag):kinds.setdefault((hit[0],hit[1]),set()).add(hit[2])
@@ -346,29 +397,30 @@ def build(ctx,dag):
         col=unit_col(ctx,dag,node,sc,c,trig)
         if col is not None and col>=ctx.n_orig:
             groups.setdefault((sc,a),[]).append((t,sg if t=="sin" else 1,col))
-    specs=[];links=[];squares={};switched={};counts={"base":0,"perspective":0,"sharing":0}
+    specs=[];links=[];switched={};squares={};counts={"base":0,"perspective":0,"sharing":0}
     binary=binary_indices(ctx.model)
     def square(i):
+        # Native source-expression envelopes already exist at this hook. Never
+        # infer a square definition from a tolerance-accepted model equality.
         if i not in squares:
             old=ctx.monomial_map.get((i,2))
-            lt,bb=_relax_var_power(ctx,i,2) if old is None else (LinForm.col(old),(ctx.col_lb[old],ctx.col_ub[old]))
-            squares[i]=next(iter(lt.coeffs))
+            squares[i]=old if old is not None and old>=ctx.n_orig else new_square(ctx,state,i)
         return squares[i]
     def diag(z,i):
         u=square(i)
-        if z is None:
-            return u
+        if u is None or z is None:return u
         if (z,i) not in switched:
-            # Exact LP lift of z*u. No model equality and no NLP row is created.
-            if not (ctx.col_lb[z]>=0 and ctx.col_ub[z]<=1 and math.isfinite(ctx.col_ub[u])):
-                return None
             from discopt._relax.canonical_expr import _flat_var_expr
-            flat=_flat_var_expr(ctx.model);term=ctx.rep(dag.cnode_of(flat[z]*(flat[i]**2)))
+            flat=_flat_var_expr(ctx.model)
+            term=relaxation_rep(ctx,dag,dag.cnode_of(flat[z]*(flat[i]**2)))
             if term.const or len(term.coeffs)!=1:return None
             w,c=next(iter(term.coeffs.items()))
-            if c!=1:return None
-            # Keep the native factorable envelopes. Do not add box-hull rows
-            # whose validity would require a new model-bound tolerance proof.
+            if c!=1 or w<ctx.n_orig:return None
+            # Nonnegativity concerns only a relaxation-only coordinate. No new
+            # source-box secants or on/off hull rows are emitted by this feature.
+            ctx.col_lb[w]=max(0.,ctx.col_lb[w])
+            row=certified_row({w:F(1),u:F(-1)})
+            if row:ctx.add_row(*row)  # only relaxation-only coordinates
             switched[z,i]=w
         return switched[z,i]
     for (sc,a),ts in groups.items():

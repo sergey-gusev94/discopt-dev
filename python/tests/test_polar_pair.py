@@ -196,3 +196,23 @@ def test_angle_model_row_is_not_a_new_exact_premise(monkeypatch):
     try:build(ctx,ctx._analysis.dag)
     finally:STATE.reset(state);ACTIVE.reset(token)
     assert ctx.bounds(arg)==before
+
+
+def test_square_secant_preserves_a_near_tolerance_bound_point():
+    from discopt import Model
+    from discopt._relax.polar_pair import State,new_square
+    from discopt._relax.uniform_relax import _Builder
+    from discopt._relax.model_utils import flat_variable_bounds
+    from discopt.validation.feasibility import check_variable_bounds,ABS_TOL
+    m=Model();x=m.continuous("x",lb=-16,ub=0);m.minimize(x)
+    lb,ub=flat_variable_bounds(m);ctx=_Builder(m,lb,ub)
+    state=State(m,tuple(zip(lb,ub)))
+    point=.75*ABS_TOL
+    assert check_variable_bounds(m,np.array([point])).ok
+    # The exact-box secant amplifies the accepted upper-bound violation 16-fold.
+    assert point*point+16*point>10*ABS_TOL
+    col=new_square(ctx,state,0)
+    assert col is not None
+    lifted=np.array([point,point*point])
+    assert ctx.col_lb[col]<=lifted[col]<=ctx.col_ub[col]
+    assert all(sum(v*lifted[j] for j,v in row.items())<=rhs for row,rhs in ctx.rows)
