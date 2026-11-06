@@ -14658,6 +14658,21 @@ def solve_model(
     # clamp its own internal budget to the time actually left.
     _solve_t0 = time.perf_counter()
 
+    # Additive finite-image graphs retain all source constraints and objective.
+    # With the switch off, do not import the module or walk the model.
+    if os.environ.get("DISCOPT_FINITE_LOG_IMAGES", "0") == "1":
+        from discopt._relax.finite_log_images import strengthen as _finite_images
+
+        _finite_allowed = (
+            solver in (None, "bb") and threads == 1
+            and initial_point is None and warm_start is None
+            and lazy_constraints is None and incumbent_callback is None
+            and node_callback is None and cut_callback is None
+            and decomposition is None and decomposition_structure is None
+            and kwargs.get("iteration_callback") is None
+        )
+        model = _finite_images(model, allowed=_finite_allowed)
+
     def _remaining_budget() -> float:
         return max(0.0, float(time_limit) - (time.perf_counter() - _solve_t0))
 

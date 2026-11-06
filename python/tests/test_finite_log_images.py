@@ -1,0 +1,249 @@
+"""Observable finite-image contracts: source preservation, tolerance lifts and CSE."""
+
+import math
+from fractions import Fraction as Q
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from discopt.modeling import Model, from_nl, sqrt, log
+from discopt.modeling.core import BinaryOp, Constant, FunctionCall, UnaryOp, Variable
+from discopt.validation.feasibility import verify_point, ABS_TOL, INT_TOL
+from discopt._relax.finite_log_images import strengthen, _Plan, _scale
+
+
+def _value(e, point):
+    if type(e) is Constant:
+        return float(e.value)
+    if type(e) is Variable:
+        return point[e._index]
+    if type(e) is UnaryOp:
+        return -_value(e.operand, point)
+    if type(e) is BinaryOp:
+        a, b = _value(e.left, point), _value(e.right, point)
+        return {
+            "+": lambda: a + b,
+            "-": lambda: a - b,
+            "*": lambda: a * b,
+            "/": lambda: a / b,
+            "**": lambda: a**b,
+        }[e.op]()
+    if type(e) is FunctionCall:
+        return {"sqrt": math.sqrt, "log": math.log, "exp": math.exp}[e.func_name](
+            _value(e.args[0], point)
+        )
+    raise AssertionError(type(e))
+
+
+def _plan(model):
+    p = _Plan(model)
+    p.index_rows()
+    if model._objective is not None:
+        p.visit(model._objective.expression)
+    for c in model._constraints:
+        p.visit(c.body)
+    return p
+
+
+def _lift_exists(model, point):
+    """Keep the raw source point fixed and find a lift through the generated rows.
+
+    The source's own native checker is separate from the small auxiliary MIP;
+    near-integral source coordinates must not be rounded or made MIP columns.
+    """
+    highspy = pytest.importorskip("highspy")
+    assert verify_point(model, point).ok
+    p = _plan(model)
+    assert p.blocks > 0
+    h = highspy.Highs()
+    h.setOptionValue("output_flag", False)
+    h.setOptionValue("threads", 1)
+    h.setOptionValue("time_limit", 5.0)
+    for v in point:
+        h.addVar(float(v), float(v))
+    for j, (lo, hi, integer) in enumerate(p.specs, len(point)):
+        h.addVar(lo, hi)
+        if integer:
+            h.changeColIntegrality(j, highspy.HighsVarType.kInteger)
+    for row in p.rows:
+        ids = np.array(list(row.terms), np.int32)
+        coefs = np.array([float(v) for v in row.terms.values()])
+        h.addRow(
+            -highspy.kHighsInf if row.lower is None else float(row.lower),
+            highspy.kHighsInf if row.upper is None else float(row.upper),
+            len(ids),
+            ids,
+            coefs,
+        )
+    for j, e, scale, pad in p.graphs:
+        v = _value(e, point) / float(scale)
+        lo, hi, _ = p.specs[j - len(point)]
+        assert lo <= v <= hi
+        h.changeColBounds(j, v, v)
+    h.run()
+    assert h.getModelStatus() == highspy.HighsModelStatus.kOptimal
+    dst = p.install()
+    assert dst._objective is model._objective
+    assert all(a is b for a, b in zip(dst._constraints, model._constraints))
+    assert all(a is b for a, b in zip(dst._variables, model._variables))
+    return p
+
+
+def test_no_action_and_budget_refusal_leave_input_untouched(monkeypatch):
+    import discopt._relax.finite_log_images as f
+
+    m = Model()
+    x = m.integer("x", lb=1, ub=4)
+    m.minimize(sqrt(x))
+    variables = list(m._variables)
+    rows = list(m._constraints)
+    obj = m._objective
+    monkeypatch.setattr(f, "_WORK", 1)
+    assert strengthen(m, emit=False) is m
+    assert m._variables == variables and m._constraints == rows and m._objective is obj
+    assert strengthen(m, emit=False, allowed=False) is m
+
+
+@pytest.mark.parametrize("exactly", [False, True])
+def test_scaled_packing_is_not_normalized_into_a_partition(exactly):
+    m = Model()
+    a = m.binary("a")
+    b = m.binary("b")
+    s = m.continuous("s", lb=1, ub=12)
+    m.subject_to((2**-24) * (a + b) == 2**-24 if exactly else (2**-24) * (a + b) <= 2**-24)
+    m.subject_to(s == 1 + 3 * a + 8 * b)
+    m.minimize(sqrt(s))
+    assert strengthen(m, emit=False) is m
+
+
+@pytest.mark.parametrize("base,coefficient", [(0, 1), (1, 99999999)])
+def test_square_root_domain_neighborhood_refuses_instead_of_cutting_point(base, coefficient):
+    m = Model()
+    b = m.binary("b")
+    m.minimize(sqrt(base + coefficient * b))
+    assert strengthen(m, emit=False) is m
+
+
+def test_direct_cancelling_coefficients_lift_raw_near_integer_point():
+    m = Model()
+    a = m.binary("a")
+    b = m.binary("b")
+    m.minimize(sqrt(1e9 + 1e8 * a - 1e8 * b))
+    _lift_exists(m, [1 - 1e-7, 1 + 1e-7])
+
+
+def test_float_evaluation_cancellation_is_in_the_argument_radius():
+    m = Model()
+    b = m.binary("b")
+    m.minimize(sqrt(((b + 1e16) + 1) - 1e16))
+    # The large intermediate cancellation cannot become a narrow root table.
+    assert strengthen(m, emit=False) is m
+
+
+def test_zero_lower_bound_product_keeps_small_negative_bound_excursion():
+    m = Model()
+    b = m.binary("b")
+    s = m.continuous("s", lb=1, ub=4)
+    t = m.continuous("t", lb=0, ub=3)
+    m.subject_to(s == 1 + 3 * b)
+    m.minimize(s * t)
+    _lift_exists(m, [1e-7, 1 + 3e-7, -5e-7])
+
+
+def test_genuinely_signed_product_is_declined():
+    m = Model()
+    b = m.binary("b")
+    s = m.continuous("s", lb=1, ub=4)
+    t = m.continuous("t", lb=-1, ub=1)
+    m.subject_to(s == 1 + 3 * b)
+    m.minimize(s * t)
+    assert strengthen(m, emit=False) is m
+
+
+def test_quotient_uses_a_nonzero_physical_error_and_default_scaling_passes():
+    m = Model()
+    b = m.binary("b")
+    n = m.continuous("n", lb=1, ub=3)
+    m.minimize(n / (0.001 + 0.999 * b))
+    p = _lift_exists(m, [1e-7, 2.0])
+    assert p.blocks == 1
+    factor = _scale(Q(3000), True)
+    assert Q(3000) / factor * Q(INT_TOL) <= Q(ABS_TOL)
+    assert any(r.lower is not None and r.upper is not None and r.lower < r.upper for r in p.rows)
+
+
+def test_negative_denominator_and_numerator_lift():
+    m = Model()
+    b = m.binary("b")
+    n = m.continuous("n", lb=-3, ub=-1)
+    m.minimize(n / (-2 + 5 * b))
+    _lift_exists(m, [1 - 1e-7, -2.0])
+
+
+def test_logarithm_and_exactly_one_base_handling():
+    m = Model()
+    a = m.binary("a")
+    b = m.binary("b")
+    s = m.continuous("s", lb=1, ub=4)
+    m.subject_to(a + b == 1)
+    m.subject_to(s == a + 4 * b)
+    m.minimize(log(s))
+    _lift_exists(m, [1 - 1e-7, 1e-7, 1 + 3e-7])
+
+
+def test_nonlinear_defining_row_is_not_a_finite_image():
+    m = Model()
+    b = m.binary("b")
+    t = m.continuous("t", lb=1, ub=2)
+    s = m.continuous("s", lb=1, ub=4)
+    m.subject_to(s == 1 + 3 * b + t * b)
+    m.minimize(sqrt(s))
+    assert strengthen(m, emit=False) is m
+
+
+def test_root_product_graph_has_the_source_canonical_owner():
+    from discopt._relax.uniform_relax import _Builder, _get_analysis_cache
+    from discopt._relax.model_utils import flat_variable_bounds
+
+    m = Model()
+    a = m.binary("a")
+    b = m.binary("b")
+    u = m.continuous("u", lb=1, ub=4)
+    v = m.continuous("v", lb=4, ub=9)
+    m.subject_to(u == 1 + 3 * a)
+    m.subject_to(v == 4 + 5 * b)
+    atom = sqrt(u * v)
+    m.minimize(atom)
+    p = _lift_exists(m, [1e-7, 1 - 1e-7, 1 + 3e-7, 9 - 5e-7])
+    n = p.install()
+    analysis = _get_analysis_cache(n)
+    dag = analysis.dag
+    source_node = dag.cnode_of(atom)
+    assert sum(node is source_node for node in dag.nodes) == 1
+    # The actual default builder must memoize one relaxation representation for
+    # the source atom and every graph link, not merely equal expression strings.
+    lb, ub = flat_variable_bounds(n)
+    builder = _Builder(n, lb, ub, analysis)
+    for node in dag.constraints:
+        builder.rep(node)
+    before = builder.rep(source_node)
+    assert before is builder.rep(dag.cnode_of(p.source_atoms[0]))
+    assert len(before.coeffs) == 1
+
+
+@pytest.mark.skipif(
+    not Path("/home/sgusev/minlp-bench-data/minlplib/nl/tls4.nl").exists(),
+    reason="local MINLPLib integration fixture",
+)
+def test_tls4_root_bound_shares_the_new_and_source_graphs():
+    pytest.importorskip("highspy")
+    from discopt._relax.uniform_relax import build_uniform_relaxation
+
+    m = from_nl("/home/sgusev/minlp-bench-data/minlplib/nl/tls4.nl")
+    n = strengthen(m, emit=False)
+    assert n is not m and n._finite_image_stats["blocks"] == 16
+    base = build_uniform_relaxation(m).model.solve(time_limit=10, backend="highs")
+    cand = build_uniform_relaxation(n).model.solve(time_limit=10, backend="highs")
+    assert base.status == "optimal" and cand.status == "optimal"
+    assert cand.bound > base.bound + 1 and cand.bound < 8.3
