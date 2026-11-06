@@ -1,0 +1,169 @@
+"""Exact block decisions, scoped proofs, and independently enclosed planes."""
+
+from fractions import Fraction as Q
+import math
+import time
+
+import discopt.modeling as dm
+import pytest
+from discopt._relax.convexity import rules
+from discopt._relax.convexity.lattice import Curvature
+from discopt._relax.convexity.termwise import (
+    Budget,
+    Collector,
+    Refuse,
+    ONE,
+    _log_curvature,
+    _log_point,
+    affine_range,
+    prepare,
+    quadratic_minimum,
+    valid_context,
+    verified_support,
+    support_function,
+)
+
+
+def cert(expr, model):
+    state = prepare(model, time.perf_counter() + 5)
+    assert state is not None
+    return state, state.proofs.get(id(expr))
+
+
+def test_canonical_collector_and_constant_denominator():
+    m = dm.Model()
+    t = m.continuous(name="t", lb=1, ub=2)
+    x = m.continuous(name="x", lb=1, ub=2)
+    indices = {id(t): 0, id(x): 1}
+    box = {0: (Q(1), Q(2)), 1: (Q(1), Q(2))}
+    a = 1 - t + (10 + 0.5 * t) * x / (1 + x)
+    b = 1 - t + 10 * x * (1 + x) ** -1 + 0.5 * t * x * (1 + x) ** -1
+    for e in (a, b, t * x):
+        work = Budget(time.perf_counter() + 5)
+        n, d = Collector(indices, work).rational(e)
+        assert _log_curvature(n, d, box, work)[0] == Curvature.CONCAVE
+    work = Budget(time.perf_counter() + 5)
+    with pytest.raises(Refuse):
+        Collector(indices, work).rational(x ** (1 - 2**-20))
+
+
+def test_zero_slopes_and_half_infinite_quadratics():
+    box = {0: (Q(1), None)}
+    assert affine_range({(): Q(3), (0,): Q(0)}, box) == (3, 3)
+    assert quadratic_minimum(Q(0), Q(0), Q(2), Q(1), None) == 2
+    assert quadratic_minimum(Q(0), Q(-1), Q(0), Q(1), None) is None
+    assert quadratic_minimum(Q(1), Q(-2), Q(1), Q(0), Q(2)) == 0
+    assert quadratic_minimum(Q(-1), Q(0), Q(0), Q(0), None) is None
+
+
+def test_context_bound_does_not_mutate_model_or_use_sign_lps(monkeypatch):
+    monkeypatch.setenv("DISCOPT_TERMWISE_CONVEXITY", "1")
+    m = dm.Model()
+    t = m.continuous(name="t", lb=0)
+    x = m.continuous(name="x", lb=0.1, ub=2)
+    m.subject_to(t <= 1)
+    atom = dm.log(1 - t + 0.5 * (10 + t) * x / (0.2 + x))
+    m.minimize(-atom - dm.log(3 - t))
+    declared = float(t.ub)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("sign LP or interval certificate reached")
+
+    import discopt.solvers.lp_pounce as lp
+    import discopt._relax.convexity.certificate as certificate
+
+    monkeypatch.setattr(lp, "solve_lp", forbidden)
+    monkeypatch.setattr(certificate, "certify_convex", forbidden)
+    objective, mask = rules.classify_model_parts(
+        m, use_certificate=True, deadline=time.perf_counter() + 5
+    )
+    assert objective and all(mask)
+    assert float(t.ub) == declared
+    assert m._termwise_proofs.box[0][1] > 1
+    assert valid_context(m, [0.5, 0.2])
+    assert not valid_context(m, [2, 0.2])
+    assert not valid_context(m, [math.nan, 0.2])
+
+
+def test_entropy_unbounded_axes_and_verified_plane():
+    m = dm.Model()
+    x = m.continuous(name="x", lb=0.1)
+    y = m.continuous(name="y", lb=0.1)
+    expr = x * (2 + dm.log(3 * x / y))
+    m.minimize(expr)
+    state, proof = cert(expr, m)
+    assert proof is not None and proof.curvature == Curvature.CONVEX
+    row = verified_support(proof, state, [2.0, 1.0])
+    assert row is not None
+    slopes, intercept = row
+    # At a rational ratio the reference value is an independently enclosed log.
+    for xx, yy in [(2.0, 1.0), (1e12, 5e11), (0.1, 0.1), (5.0, 2.0)]:
+        point = [xx, yy]
+        true_lower = Q(xx) * (2 + _log_point(3 * Q(xx) / Q(yy), Budget(time.perf_counter() + 5)).lo)
+        lhs = sum(Q(v) * Q(point[j]) for j, v in slopes.items()) + Q(intercept)
+        assert lhs <= true_lower
+    x.lb = 3
+    # Recorded boxes do not silently enlarge; changed expression constants
+    # invalidate the row even when object identity remains the same.
+    original = proof.expression
+    proof.expression = 2 * original
+    assert verified_support(proof, state, [2.0, 1.0]) is None
+
+
+def test_log_enclosure_contains_independent_rational_series():
+    # log(2) bracket from an exact rational series, independent of fixed-point.
+    z = Q(1, 3)
+    reference = 2 * sum((z ** (2 * j + 1) / Q(2 * j + 1) for j in range(100)), Q(0))
+    enclosed = _log_point(Q(2), Budget(time.perf_counter() + 5))
+    assert enclosed.lo < reference < enclosed.hi
+    for q in [Q(1), Q(1, 2**1000), Q(2**1000), Q(17, 3)]:
+        result = _log_point(q, Budget(time.perf_counter() + 5))
+        assert result.lo <= result.hi
+
+
+def test_domain_rejection_and_budget_atomicity():
+    m = dm.Model()
+    x = m.continuous(name="x", lb=-1, ub=1)
+    m.minimize(x * dm.log(x))
+    state = prepare(m)
+    assert state is not None and not state.seeds
+    state = prepare(m, time.perf_counter() - 1)
+    assert state is not None and not state.seeds and not state.proofs
+
+
+def test_partial_consumer_keeps_residual_and_projects_only_anchor(monkeypatch):
+    from discopt._relax.uniform_relax import build_uniform_relaxation
+
+    monkeypatch.setenv("DISCOPT_TERMWISE_CONVEXITY", "1")
+    m = dm.Model()
+    t = m.continuous("t", lb=1, ub=2)
+    x = m.continuous("x", lb=1, ub=2)
+    atom = dm.log(10 - t + (100 + 0.5 * t) * x / (0.2 + x))
+    m.minimize(-atom + dm.sin(x))
+    state = prepare(m)
+    proof = state.proofs[id(atom)]
+    assert verified_support(proof, state, [3.0, 1.5]) is None
+    point = [3.0, 1.5]
+    assert support_function(proof, state)(point) is not None
+    assert point == [3.0, 1.5]
+    rel = build_uniform_relaxation(m)
+    assert any(spec.support_fn is not None for spec in rel.composite_multivar_specs)
+    assert rel.coverage is not None
+    objective, _ = rules.classify_model_parts(m)
+    assert not objective  # the sine residual prevents complete convexity
+
+
+def test_switch_off_does_not_prepare_context(monkeypatch):
+    import discopt._relax.convexity.termwise as tw
+
+    monkeypatch.setenv("DISCOPT_TERMWISE_CONVEXITY", "0")
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("default-off path reached the provider")
+
+    monkeypatch.setattr(tw, "prepare", forbidden)
+    m = dm.Model()
+    x = m.continuous("x", lb=1, ub=2)
+    m.minimize(x * x)
+    assert rules.classify_model_parts(m)[0]
+    assert getattr(m, "_termwise_proofs", None) is None

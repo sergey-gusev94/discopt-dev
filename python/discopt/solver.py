@@ -27178,6 +27178,17 @@ def _solve_continuous(
     # both the bound and the ``optimal`` status.
     # ``False`` (the field's declared default), never ``None``: ``bound_valid`` is
     # a bool, and ``__post_init__`` still raises it from a surviving certified gap.
+    # A context-restricted exact proof is not an unrestricted boolean. Do not
+    # publish the native KKT-based bound from a point outside its recorded box.
+    if os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "0").lower() in {"1", "true", "yes", "on"} and certify_convex and nlp_result.x is not None:
+        from discopt._relax.convexity.termwise import valid_context
+
+        if not valid_context(model, nlp_result.x):
+            _c_bound = _c_gap = None
+            _gap_certified = False
+            if status == "optimal":
+                status = "feasible" if x_dict is not None else "unknown"
+
     _c_bound_valid: bool = False
     _c_bound_source: Optional[str] = None
     if certify_convex and status == "optimal" and _c_bound is not None:

@@ -2029,6 +2029,12 @@ def _classify_model_inner(
     import time as _time
 
     cache: dict = {}
+    if os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "0").lower() in {"1", "true", "yes", "on"}:
+        from .termwise import prepare
+
+        state = prepare(model, deadline)
+        if state is not None:
+            cache.update(state.seeds)
     ctx = build_linear_context(model)
     if ctx is not None:
         cache[_LINEAR_CONTEXT_KEY] = ctx
