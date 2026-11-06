@@ -5322,6 +5322,7 @@ def build_uniform_relaxation(
         objective_bound_valid=obj_bound_valid,
     )
     milp._polar_specs = getattr(ctx, "polar_specs", ())
+    milp._polar_counts = getattr(ctx, "polar_counts", {})
     # Rigorous box-interval objective floor (issue #640 Bucket 2, nvs22). A valid
     # global lower bound on the (minimize-equivalent) objective, computed from the
     # cost-column bounds alone — independent of the constraint rows and of the

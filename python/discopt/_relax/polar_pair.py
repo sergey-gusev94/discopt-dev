@@ -146,13 +146,21 @@ def scoped(fn):
         from discopt._relax.model_utils import flat_variable_bounds
         start=time.perf_counter(); dag=canonicalize(model)
         matches=[product(n) for n in nodes(dag) if n.kind=="prod"]
-        seen={}
+        seen={};orientations={}
         for hit in matches:
             if hit:
                 sc,a,t,sg,c,trig=hit;seen.setdefault((sc,a),set()).add(t)
-        if not any(v=={"sin","cos"} for v in seen.values()):
-            return fn(model,*args,**kwargs)
+                orientations.setdefault((sc,a,t),set()).add(sg)
         lb,ub=flat_variable_bounds(model)
+        admitted=False
+        for (sc,a),ts in seen.items():
+            if ts!={"sin","cos"}:continue
+            if os.environ.get("DISCOPT_POLAR_SHARING")=="1" and any(len(orientations.get((sc,a,t),()))==2 for t in ts):admitted=True
+            if os.environ.get("DISCOPT_POLAR_PAIR_CONES")=="1":
+                if len(sc)==2 or (len(sc)==1 and (lb[sc[0]]>=0 or ub[sc[0]]<=0)):admitted=True
+                if len(sc)==3 and os.environ.get("DISCOPT_POLAR_PAIR_PERSPECTIVE")=="1":admitted=True
+            if os.environ.get("DISCOPT_POLAR_ANGLE_BOUNDS")=="1" and a[0] in bands(model,dag):admitted=True
+        if not admitted:return fn(model,*args,**kwargs)
         state=State(model,tuple(zip(map(float,lb),map(float,ub))),seconds=time.perf_counter()-start)
         # Do not reuse bounds or curvature cached by an earlier unsafe/off solve.
         from discopt._relax.uniform_relax import clear_analysis_cache
@@ -352,7 +360,7 @@ def build(ctx,dag):
         sc,a,t,sg,c,trig=hit;col=unit_col(ctx,dag,node,sc,c,trig)
         if col is not None:
             groups.setdefault((sc,a),[]).append((t,sg if t=="sin" else 1,col))
-    specs=[];links=[];squares={};switched={}
+    specs=[];links=[];squares={};switched={};counts={"base":0,"perspective":0,"sharing":0}
     binary=set();off=0
     for v in ctx.model._variables:
         if str(v.var_type.name)=="BINARY":
@@ -392,6 +400,7 @@ def build(ctx,dag):
         p,q=ps[0],qs[0];state.applicable=True
         if bs:links.extend(chords(ctx,sc,a,p[2],bs))
         if os.environ.get("DISCOPT_POLAR_SHARING")=="1":
+            if any(t[2]!=(q if t[0]=="sin" else p)[2] for t in ts):counts["sharing"]+=1
             for t in ts:
                 r=q if t[0]=="sin" else p
                 if t[2]!=r[2]:
@@ -405,7 +414,8 @@ def build(ctx,dag):
             # Only declared signs, not an inherited trig-dependent tightening.
             lb,ub=state.declared[i] if ctx.model is state.model and i<len(state.declared) else (ctx.col_lb[i],ctx.col_ub[i])
             sign=1 if lb>=0 else (-1 if ub<=0 else 0)
-            if sign:specs.append((p[2],q[2],q[1],i,sign,None))
+            if sign:
+                specs.append((p[2],q[2],q[1],i,sign,None));counts["base"]+=1
         else:
             zs=[i for i in sc if i in binary] if len(sc)==3 else []
             if len(sc)==3 and (len(zs)!=1 or os.environ.get("DISCOPT_POLAR_PAIR_PERSPECTIVE")!="1"):
@@ -415,13 +425,14 @@ def build(ctx,dag):
                 continue
             u,v=diag(z,fs[0]),diag(z,fs[1])
             if u is not None and v is not None:
-                specs.append((p[2],q[2],q[1],u,None,v))
+                specs.append((p[2],q[2],q[1],u,None,v));counts["perspective" if z is not None else "base"]+=1
     for row,rhs in links:
         before=len(ctx.rows);ctx.add_row(row,rhs)
         if len(ctx.rows)>before and ctx.rows[-1]==(row,rhs):state.acted=True
     # These additions may consume this build box. Never inherit them onto a larger box.
     ctx.root_box_rows.extend(range(first_extra_row,len(ctx.rows)))
     ctx.polar_specs=specs[:8192]
+    ctx.polar_counts=counts
     state.seconds+=time.perf_counter()-start;state.builds+=1
 
 
