@@ -13965,11 +13965,11 @@ from discopt._relax.polar_pair import scoped as _polar_scoped
 
 
 @_solve_leaves_model_unchanged
-@_polar_scoped
 @_refusing_on_callback_failure
 @_scoped_fallback_warnings
 @_stamp_layer_timing
 @_scoped_deep_recursion
+@_polar_scoped
 @_scoped_tuning
 @_scoped_determinism
 @_scoped_role1_deadline
