@@ -11,6 +11,7 @@ import contextvars
 import functools
 import math
 import os
+import sys
 import time
 from dataclasses import dataclass, field
 from fractions import Fraction as F
@@ -165,11 +166,15 @@ def scoped(fn):
     """
     @functools.wraps(fn)
     def wrap(model, *args, **kwargs):
+        gate_start=time.perf_counter() if enabled() else 0.0
         def declined():
             if fn.__name__!="solve_model":return fn(model,*args,**kwargs)
+            elapsed=time.perf_counter()-gate_start
             token=BLOCKED.set(True)
             try:return fn(model,*args,**kwargs)
-            finally:BLOCKED.reset(token)
+            finally:
+                BLOCKED.reset(token)
+                print(f"[feature] name=polarpair applicable=0 acted=0 seconds={elapsed:.6f}",file=sys.stderr,flush=True)
         if not enabled() or BLOCKED.get():
             return fn(model,*args,**kwargs)
         previous=STATE.get()
@@ -179,7 +184,10 @@ def scoped(fn):
             return declined()
         from discopt._relax.canonical_expr import canonicalize
         from discopt._relax.model_utils import flat_variable_bounds
-        start=time.perf_counter(); dag=canonicalize(model)
+        from discopt._relax.canonical_expr import RelaxationBuildAborted
+        start=time.perf_counter()
+        try:dag=canonicalize(model,abort_deadline=start+2.0)
+        except RelaxationBuildAborted:return declined()
         matches=list(recognitions(dag))
         seen={};orientations={}
         for hit in matches:
@@ -206,7 +214,7 @@ def scoped(fn):
             return fn(model,*args,**kwargs)
         finally:
             ACTIVE.reset(safe);STATE.reset(token);clear_analysis_cache(model)
-            print(f"[feature] name=polarpair applicable={int(state.applicable)} acted={int(state.acted)} seconds={state.seconds:.6f}",flush=True)
+            print(f"[feature] name=polarpair applicable={int(state.applicable)} acted={int(state.acted)} seconds={state.seconds:.6f}",file=sys.stderr,flush=True)
     return wrap
 
 

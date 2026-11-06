@@ -159,3 +159,18 @@ def test_refused_outer_solve_cannot_activate_on_inherited_bounds(monkeypatch):
     def solve_model(model):
         return build_uniform_relaxation(inner)
     assert not solve_model(outer).model._polar_specs
+
+
+def test_canonicalization_budget_refuses_before_preprocessing(monkeypatch):
+    from discopt import Model
+    import discopt.modeling as dm
+    from discopt._relax import canonical_expr as ce
+    from discopt._relax.polar_pair import scoped,ACTIVE
+    m=Model();x=m.continuous('x',lb=0,ub=1);a=m.continuous('a',lb=0,ub=1)
+    m.minimize(x*dm.cos(a));m.subject_to(x*dm.sin(a)>=0)
+    monkeypatch.setenv('DISCOPT_POLAR_PAIR_CONES','1')
+    def exhausted(*args,**kwargs):raise ce.RelaxationBuildAborted('budget')
+    monkeypatch.setattr(ce,'canonicalize',exhausted)
+    @scoped
+    def solve_model(model):return ACTIVE.get()
+    assert solve_model(m) is False
