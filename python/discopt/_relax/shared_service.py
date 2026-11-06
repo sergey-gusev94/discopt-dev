@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from fractions import Fraction as Q
 import math
+import sys
 import time
 import warnings
 
@@ -282,7 +283,7 @@ def prepare(model, seconds=5.0):
                 with warnings.catch_warnings():
                     warnings.filterwarnings('ignore', message='Unrecognized options detected', category=OptimizeWarning)
                     res = linprog(c, A_ub=A, b_ub=[b for _, b in rows], bounds=bounds,
-                                  method='highs', options={'time_limit': min(5.0, remaining), 'threads': 1})
+                                  method='highs-ds', options={'time_limit': min(5.0, remaining), 'parallel': False})
                 if not res.success or res.x is None or not np.all(np.isfinite(res.x)):
                     break
                 added = False
@@ -304,5 +305,5 @@ def prepare(model, seconds=5.0):
     for row in cuts:
         body = sum(a * model._variables[j] for j, a in row.items() if a)
         result.append(Constraint(body, '<=', 0.0))
-    print(f'[feature] name=shared-service-perspective applicable={int(bool(groups))} acted={int(bool(result))} seconds={time.perf_counter()-start:.6f}')
+    print(f'[feature] name=shared-service-perspective applicable={int(bool(groups))} acted={int(bool(result))} seconds={time.perf_counter()-start:.6f}', file=sys.stderr)
     return result

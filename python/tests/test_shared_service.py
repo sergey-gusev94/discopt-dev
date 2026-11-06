@@ -105,6 +105,9 @@ def test_refinement_accepts_long_affine_objective():
     m,s,*_=model()
     extra=[m.binary(f'irrelevant{i}') for i in range(140)]
     m.minimize(s+sum(0.1*v for v in extra))
+    # Another LP may already have initialized HiGHS's global worker pool.
+    from scipy.optimize import linprog
+    assert linprog([1.0],bounds=[(0,1)],method='highs').success
     assert len(prepare(m,seconds=2))>8
 
 
@@ -148,3 +151,12 @@ def test_discovery_budget_discards_the_whole_plan():
     con=m._constraints[0]
     m._constraints.extend([con]*30000)
     assert not discover(m)[0]
+
+
+
+def test_nonmatching_owner_forwards_budget_exactly(monkeypatch):
+    from discopt.modeling.core import _solve_leaves_model_unchanged
+    monkeypatch.setenv('DISCOPT_SHARED_SERVICE_PERSPECTIVE','1')
+    @_solve_leaves_model_unchanged
+    def capture(m,time_limit=10):return time_limit
+    assert capture(Model(),time_limit=12.0)==12.0

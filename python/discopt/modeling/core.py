@@ -6220,8 +6220,9 @@ def _solve_leaves_model_unchanged(fn):
                 if limit > 0:
                     started = _time.perf_counter()
                     rows = prepare(model, seconds=min(5.0, limit * 0.1))
-                    model._constraints.extend(rows)
-                    bound.arguments["time_limit"] = limit - (_time.perf_counter() - started)
+                    if rows:
+                        model._constraints.extend(rows)
+                        bound.arguments["time_limit"] = limit - (_time.perf_counter() - started)
                 result = fn(*bound.args, **bound.kwargs)
             else:
                 result = fn(model, *args, **kwargs)
