@@ -22,6 +22,7 @@ MAX_VISITS = 2000000
 MAX_TERMS = 32768
 ACTIVE = contextvars.ContextVar("discopt_polar_safe_trig", default=False)
 STATE = contextvars.ContextVar("discopt_polar_state", default=None)
+BLOCKED = contextvars.ContextVar("discopt_polar_declined_solve", default=False)
 
 
 def enabled():
@@ -98,6 +99,22 @@ def nodes(dag):
     return ns
 
 
+def recognitions(dag):
+    """Native products plus bounded, exact distributive views of factored sums."""
+    from discopt._relax.canonical_expr import CNode
+    for n in nodes(dag):
+        hit=product(n)
+        if hit is not None:yield hit
+        if n.kind!="prod" or len(n.children)!=2 or tuple(n.payload[0])!=(1.0,1.0):continue
+        r,sm=n.children
+        if r.kind=="sum":r,sm=sm,r
+        if sm.kind!="sum" or not 1<len(sm.children)<=8:continue
+        for ch in sm.children:
+            virtual=CNode("prod",("polar_gate",r.key,ch.key),(r,ch),((1.0,1.0),))
+            hit=product(virtual)
+            if hit is not None:yield hit
+
+
 def prefilter(model):
     """Bounded raw DAG scan avoids canonicalization on unrelated models."""
     if sum(int(v.size) for v in model._variables)>MAX_VISITS:return False
@@ -137,17 +154,22 @@ def scoped(fn):
     """
     @functools.wraps(fn)
     def wrap(model, *args, **kwargs):
-        if not enabled():
+        def declined():
+            if fn.__name__!="solve_model":return fn(model,*args,**kwargs)
+            token=BLOCKED.set(True)
+            try:return fn(model,*args,**kwargs)
+            finally:BLOCKED.reset(token)
+        if not enabled() or BLOCKED.get():
             return fn(model,*args,**kwargs)
         previous=STATE.get()
         if previous is not None:
             return fn(model,*args,**kwargs)
         if not prefilter(model):
-            return fn(model,*args,**kwargs)
+            return declined()
         from discopt._relax.canonical_expr import canonicalize
         from discopt._relax.model_utils import flat_variable_bounds
         start=time.perf_counter(); dag=canonicalize(model)
-        matches=[product(n) for n in nodes(dag) if n.kind=="prod"]
+        matches=list(recognitions(dag))
         seen={};orientations={}
         for hit in matches:
             if hit:
@@ -163,7 +185,7 @@ def scoped(fn):
                 if len(sc)==2 or (len(sc)==1 and (lb[sc[0]]>=0 or ub[sc[0]]<=0)):admitted=True
                 if len(sc)==3 and os.environ.get("DISCOPT_POLAR_PAIR_PERSPECTIVE")=="1":admitted=True
             if os.environ.get("DISCOPT_POLAR_ANGLE_BOUNDS")=="1" and a[0] in bandkeys:admitted=True
-        if not admitted:return fn(model,*args,**kwargs)
+        if not admitted:return declined()
         state=State(model,tuple(zip(map(float,lb),map(float,ub))),seconds=time.perf_counter()-start)
         # Do not reuse bounds or curvature cached by an earlier unsafe/off solve.
         from discopt._relax.uniform_relax import clear_analysis_cache
@@ -320,18 +342,17 @@ def chords(ctx,sc,key,p,bs):
     return out
 
 
-def expose_switched_sums(ctx,dag):
-    """Expose z*(bounded linear combination) without replacing its envelopes."""
-    if os.environ.get("DISCOPT_POLAR_PAIR_PERSPECTIVE")!="1":return
+def expose_factored_sums(ctx,dag):
+    """Expose r*(bounded linear combination) without replacing its envelopes."""
+    if os.environ.get("DISCOPT_POLAR_PAIR_CONES")!="1" and os.environ.get("DISCOPT_POLAR_SHARING")!="1":return
     from discopt._relax.canonical_expr import reconstruct
     for node in nodes(dag):
         if node.kind!="prod" or len(node.children)!=2 or tuple(node.payload[0])!=(1.0,1.0):continue
         z,sm=node.children
         if z.kind=="sum":z,sm=sm,z
-        if z.kind!="var" or sm.kind!="sum" or len(sm.children)>8:continue
-        # Any certified [0,1] multiplier is valid; the hull interpretation needs binary.
-        i=int(z.payload)
-        if ctx.col_lb[i]<0 or ctx.col_ub[i]>1:continue
+        if sm.kind!="sum" or len(sm.children)>8:continue
+        from discopt._relax.canonical_expr import CNode
+        if not any(product(CNode("prod",("polar_expose",z.key,ch.key),(z,ch),((1.0,1.0),))) is not None for ch in sm.children):continue
         lt=ctx.rep(node);co={j:F(float(v)) for j,v in lt.coeffs.items()};const=F(float(lt.const))
         weights,offset=sm.payload
         for ch,weight in zip(sm.children,weights):
@@ -339,7 +360,8 @@ def expose_switched_sums(ctx,dag):
             term=ctx.rep(dag.cnode_of(expr));w=F(float(weight))
             const-=w*F(float(term.const))
             for j,v in term.coeffs.items():co[j]=co.get(j,F(0))-w*F(float(v))
-        co[i]=co.get(i,F(0))-F(float(offset))
+        zlt=ctx.rep(z);const-=F(float(offset))*F(float(zlt.const))
+        for i,v in zlt.coeffs.items():co[i]=co.get(i,F(0))-F(float(offset))*F(float(v))
         for sg in (1,-1):
             row=certified_row({j:sg*v for j,v in co.items()},-sg*const)
             if row and row[0]:ctx.add_row(*row)
@@ -352,7 +374,7 @@ def build(ctx,dag):
     from discopt._relax.uniform_relax import _relax_var_power, _emit_mccormick, LinForm
     state=STATE.get();start=time.perf_counter();groups={};count=0
     first_extra_row=len(ctx.rows)
-    expose_switched_sums(ctx,dag)
+    expose_factored_sums(ctx,dag)
     bs=bands(ctx.model,dag) if os.environ.get("DISCOPT_POLAR_ANGLE_BOUNDS")=="1" else {}
     for node in nodes(dag):
         hit=product(node)

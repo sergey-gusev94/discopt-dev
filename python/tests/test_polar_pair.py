@@ -128,3 +128,17 @@ def test_factored_switch_exposure_has_both_native_pair_classes(monkeypatch):
     specs=rel.model._polar_specs
     assert len(specs)>=2
     assert len(m._variables)==4 and len(m._constraints)==1
+
+
+def test_factored_one_scale_is_recognized_before_preprocessing(monkeypatch):
+    from discopt import Model
+    import discopt.modeling as dm
+    from discopt._relax.uniform_relax import build_uniform_relaxation
+    m=Model();r=m.continuous('r',lb=.1,ub=2)
+    a=m.continuous('a',lb=-.2,ub=.2);b=m.continuous('b',lb=-.2,ub=.2)
+    # The mixed nontrigonometric term must remain in the additive identity.
+    m.minimize(r*(dm.cos(a)+dm.cos(b)))
+    m.subject_to(r*(dm.sin(a)+dm.sin(b)+a)>=-.1)
+    monkeypatch.setenv('DISCOPT_POLAR_PAIR_CONES','1')
+    rel=build_uniform_relaxation(m)
+    assert rel.model._polar_counts['base']==2
