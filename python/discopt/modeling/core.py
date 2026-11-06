@@ -35,6 +35,7 @@ import functools as _functools
 import gc
 import itertools as _itertools
 import math
+import os as _os
 import re
 import threading as _threading
 import time as _time
@@ -6210,7 +6211,19 @@ def _solve_leaves_model_unchanged(fn):
     @_functools.wraps(fn)
     def wrapper(model, *args, **kwargs):
         with _solve_owns_model(model) as owner:
-            result = fn(model, *args, **kwargs)
+            if owner and _os.environ.get("DISCOPT_SHARED_SERVICE_PERSPECTIVE", "0") == "1":
+                import inspect
+                from discopt._relax.shared_service import prepare
+
+                bound = inspect.signature(fn).bind(model, *args, **kwargs)
+                limit = float(bound.arguments.get("time_limit", 3600.0))
+                started = _time.perf_counter()
+                rows = prepare(model, seconds=min(5.0, max(0.0, limit * 0.1)))
+                model._constraints.extend(rows)
+                bound.arguments["time_limit"] = max(0.001, limit - (_time.perf_counter() - started))
+                result = fn(*bound.args, **bound.kwargs)
+            else:
+                result = fn(model, *args, **kwargs)
         if owner and getattr(result, "_problem_fingerprint", None) is not None:
             from discopt._evaluator_cache import solution_state_fingerprint
 
