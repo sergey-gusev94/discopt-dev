@@ -27965,9 +27965,10 @@ def _solve_nlp_bb(
         int_sizes,
         strategy,
     )
-    _cone_source = getattr(model, "_rotated_cone_source", None)
-    if _cone_source is not None:
-        tree = _cone_source.wrap(tree, model)
+    if os.environ.get("DISCOPT_ROTATED_CONE_ORACLE", "").lower() in {"1", "true", "yes", "on"}:
+        _cone_source = getattr(model, "_rotated_cone_source", None)
+        if _cone_source is not None:
+            tree = _cone_source.wrap(tree, model)
     tree.initialize()
     rust_time += time.perf_counter() - t_rust_start
 
