@@ -176,7 +176,7 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 49 -->
+<!-- live-solver-math-gates: 50 -->
 
 _48 -> 49 (2026-11-01, #1917): `DISCOPT_OBBT_NS_STRICT` added default-OFF; §5 corpus panel run, kept OFF as a documented opt-out (row below)._
 
@@ -614,3 +614,7 @@ literal radial objective Taylor covers. It is default off while it undergoes
 code review and side-by-side evaluation against the frozen solver baseline.
 The gate is expression structure, exact coefficient identities and finite boxes.
 Original rows and objective evaluators are retained. No trig certificate is used.
+
+| Flag | Method | Verdict |
+| --- | --- | --- |
+| `DISCOPT_COMPOSITE_ENVELOPES` | Whole scalar ranges and literal radial root bounds under deterministic work caps. | Panel owed; default off for the solver-fork code panel and side-by-side evaluation. |

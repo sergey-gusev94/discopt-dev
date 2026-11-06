@@ -144,7 +144,7 @@ def test_root_cover_contains_subset_and_survives_budget():
     with ce.solve_scope():
         ce.prepare_radial(m)
         state = ce._STATE.get()
-        state.limit = 0.25
+        state.exact = 980_000
         certificate = ce.root_certificate(m, [-1, -1], [1, 1])
         assert certificate is not None and certificate.contains([-1, -1], [1, 1])
         assert not certificate.contains([-3, -1], [1, 1])
@@ -187,7 +187,7 @@ def test_only_completed_certificate_can_preserve_literal_model():
     with ce.solve_scope():
         ce.prepare_radial(m)
         assert not ce.keep_literal_objective(m)
-        ce._STATE.get().limit = 0.1
+        ce._STATE.get().exact = 980_000
         certificate = ce.root_certificate(m, [-2, -2], [2, 2])
         assert certificate is not None
         assert ce.keep_literal_objective(m)
@@ -210,3 +210,38 @@ def test_root_floor_gap_and_child_inheritance():
     # A seed cannot be weakened by another root source.
     tree.seed_root_bound(-5.0)
     assert tree.stats()["global_lower_bound"] >= incumbent
+
+
+def test_inherited_scalar_range_survives_deadline_and_work_cap():
+    m = _profile_model()
+    analysis = _get_analysis_cache(m)
+    node = analysis.dag.objective
+    root = ce.scalar_range(node, [0.0], [8.0], analysis)
+    analysis.composite.scalar_work = 10_000_000
+    assert ce.scalar_range(node, [1.0], [2.0], analysis, deadline=0.0) == root
+
+
+@pytest.mark.parametrize("entropy", ["0", "1"])
+def test_composite_and_native_entropy_are_sound_together(monkeypatch, entropy):
+    monkeypatch.setenv("DISCOPT_COMPOSITE_ENVELOPES", "1")
+    monkeypatch.setenv("DISCOPT_ENTROPY_ATOM", entropy)
+    m = Model()
+    x = m.continuous("x", lb=0.1, ub=1.0)
+    m.minimize(x * dm.log(x))
+    rel = build_uniform_relaxation(m)
+    result = rel.model.solve(backend="simplex")
+    assert result.bound <= -1 / math.e + 1e-8
+    assert result.bound > -0.370
+
+
+def test_switch_on_is_identical_without_composite_structure(monkeypatch):
+    records = []
+    for enabled in ["0", "1"]:
+        monkeypatch.setenv("DISCOPT_COMPOSITE_ENVELOPES", enabled)
+        m = Model()
+        x = m.continuous("x", lb=-1, ub=2)
+        y = m.continuous("y", lb=-2, ub=1)
+        m.minimize(x * y)
+        result = m.solve(threads=1, deterministic=True, time_limit=30, max_nodes=5)
+        records.append((result.status, result.objective, result.bound, result.node_count))
+    assert records[0] == records[1]

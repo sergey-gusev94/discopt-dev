@@ -10,9 +10,11 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import dataclasses
+import functools
 import heapq
 import itertools
 import math
+import os
 import time
 from decimal import ROUND_CEILING, ROUND_FLOOR, Context, Decimal, DecimalException
 from fractions import Fraction
@@ -24,7 +26,9 @@ import numpy as np
 _DN = Context(prec=40, rounding=ROUND_FLOOR)
 _UP = Context(prec=40, rounding=ROUND_CEILING)
 _NEAR = Context(prec=40)
-_INF = Decimal("Infinity")
+_RECOGNITION_BUDGET = 200_000
+_EXACT_BUDGET = 1_000_000
+_ATOM_BUDGET = 2_000_000
 
 
 class Refuse(Exception):
@@ -160,27 +164,24 @@ class Budget:
     seconds: float = 0.0
     applicable: bool = False
     acted: bool = False
-    # A hard cost ceiling as well as the operation caps. The solve deadline is
-    # checked at every cell. Small applicable models cannot consume the solve.
-    limit: float = 10.0
     scalar_cache: dict = dataclasses.field(default_factory=dict)
     range_cache: dict = dataclasses.field(default_factory=dict)
     radial_cache: dict = dataclasses.field(default_factory=dict)
     template_cache: dict = dataclasses.field(default_factory=dict)
 
     def check(self, deadline=None):
-        if self.seconds >= self.limit or (deadline is not None and time.perf_counter() >= deadline):
+        if deadline is not None and time.perf_counter() >= deadline:
             raise Refuse("certificate deadline")
 
     def visit(self, n=1):
         self.visits += n
-        if self.visits > 200_000:
+        if self.visits > _RECOGNITION_BUDGET:
             raise Refuse("recognition cap")
 
     def rational(self, x):
         self.exact += 1
         if (
-            self.exact > 1_000_000
+            self.exact > _EXACT_BUDGET
             or max(x.numerator.bit_length(), x.denominator.bit_length()) > 16384
         ):
             raise Refuse("exact arithmetic cap")
@@ -200,10 +201,11 @@ def solve_scope():
     try:
         yield
     finally:
-        print(
-            f"[feature] name=composite applicable={int(state.applicable)} "
-            f"acted={int(state.acted)} seconds={state.seconds:.9f}"
-        )
+        if os.environ.get("DISCOPT_FEATURE_MARKERS", "0") == "1":
+            print(
+                f"[feature] name=composite applicable={int(state.applicable)} "
+                f"acted={int(state.acted)} seconds={state.seconds:.9f}"
+            )
         _STATE.reset(token)
 
 
@@ -334,6 +336,8 @@ def _compile(node, base, tape, counter, state):
 def scalar_pattern(node, state):
     if node in state.scalar_cache:
         return state.scalar_cache[node]
+    if state.visits >= _RECOGNITION_BUDGET:
+        return None
     result = None
     try:
         base = _carrier(node, state)
@@ -382,8 +386,10 @@ def scalar_range(node, lb, ub, analysis, deadline=None):
     """A complete cover bound, or None. A failed child never removes its parent."""
     state = state_for(analysis)
     start = time.perf_counter()
+    inherited = None
     try:
-        state.check(deadline)
+        if node not in state.scalar_cache:
+            state.check(deadline)
         pattern = scalar_pattern(node, state)
         if pattern is None:
             return None
@@ -400,8 +406,17 @@ def scalar_range(node, lb, ub, analysis, deadline=None):
         template = (tuple(tape), lo, hi)
         if template in state.template_cache:
             result = state.template_cache[template]
-            state.range_cache[key] = result
+            if len(state.range_cache) < 4096:
+                state.range_cache[key] = result
             return result
+        for (old_node, lower, upper), old_range in state.range_cache.items():
+            if old_node is node and lower <= lo <= hi <= upper:
+                inherited = (
+                    old_range
+                    if inherited is None
+                    else (max(inherited[0], old_range[0]), min(inherited[1], old_range[1]))
+                )
+        state.check(deadline)
         local = [100_000 if not any(k[0] is node for k in state.range_cache) else 16_384]
         # The first enclosure may refuse a domain crossing. Subdivision of a
         # partially undefined function is deliberately excluded in discopt.
@@ -415,10 +430,10 @@ def scalar_range(node, lb, ub, analysis, deadline=None):
             except (Refuse, DecimalException, OverflowError):
                 break
         while len(cover) < 512 and local[0] >= 3 * len(tape):
-            # Charge elapsed time inside the loop, including failed proposals.
-            if state.seconds + time.perf_counter() - start >= state.limit:
+            try:
+                state.check(deadline)
+            except Refuse:
                 break
-            state.check(deadline)
             scores = [max(minimum - r[2][0], r[2][1] - maximum) for r in cover]
             j = max(range(len(cover)), key=scores.__getitem__)
             if scores[j] <= 0.001 * max(0.001, abs(minimum), abs(maximum)):
@@ -446,7 +461,7 @@ def scalar_range(node, lb, ub, analysis, deadline=None):
             state.template_cache[template] = result
         return result
     except (Refuse, DecimalException, OverflowError):
-        return None
+        return inherited
     finally:
         state.seconds += time.perf_counter() - start
 
@@ -764,7 +779,7 @@ def _radial_data(radial, state):
 
 def _coefficients(radial, data, midpoint, state):
     n = len(midpoint)
-    if state.atoms + len(data) > 2_000_000:
+    if state.atoms + len(data) > _ATOM_BUDGET:
         raise Refuse("radial atom cap")
     state.atoms += len(data)
     m = tuple(iv(x) for x in midpoint)
@@ -907,6 +922,20 @@ def prepare_radial(model):
         # variables. No traversal of a large high-dimensional objective.
         if not 1 <= int(np.count_nonzero(lb != ub)) <= 2:
             return
+        old = state.radial_cache.get(id(model._objective.expression))
+        if old is not None:
+            _, _, captured, _ = old
+            layout = tuple((id(v), v._index, v.size, tuple(v.shape)) for v in model._variables)
+            if (
+                captured.sense is model._objective.sense
+                and captured.layout == layout
+                and all(
+                    lower <= math.nextafter(float(lb[j]) - 1e-6, -math.inf)
+                    and math.nextafter(float(ub[j]) + 1e-6, math.inf) <= upper
+                    for j, (lower, upper) in zip(captured.columns, captured.box)
+                )
+            ):
+                return
         state.check()
         radial = capture_radial(model, state)
         # Cover the native incumbent bound allowance as well as the declared box.
@@ -927,6 +956,21 @@ def prepare_radial(model):
         state.seconds += time.perf_counter() - start
 
 
+def _timed(function):
+    @functools.wraps(function)
+    def wrapped(*args, **kwargs):
+        state = _STATE.get()
+        start = time.perf_counter()
+        try:
+            return function(*args, **kwargs)
+        finally:
+            if state is not None:
+                state.seconds += time.perf_counter() - start
+
+    return wrapped
+
+
+@_timed
 def root_certificate(model, lb, ub, deadline=None):
     state = _STATE.get()
     if state is None or model._objective is None:
@@ -947,7 +991,6 @@ def root_certificate(model, lb, ub, deadline=None):
         return None
     if cached is not None:
         return cached if cached.contains(lb, ub) else None
-    start = time.perf_counter()
     completed = None
     try:
         state.check(deadline)
@@ -958,8 +1001,6 @@ def root_certificate(model, lb, ub, deadline=None):
         while len(heap) < 4096:
             completed = RootCertificate(heap[0][0], radial.columns, radial.box, len(heap))
             if best - heap[0][0] <= 1e-4 * max(1.0, abs(best)):
-                break
-            if state.seconds + time.perf_counter() - start >= state.limit:
                 break
             state.check(deadline)
             old, _, lower, u = heap[0]
@@ -982,14 +1023,13 @@ def root_certificate(model, lb, ub, deadline=None):
         completed = RootCertificate(heap[0][0], radial.columns, radial.box, len(heap))
     except (Refuse, DecimalException, OverflowError):
         pass
-    finally:
-        state.seconds += time.perf_counter() - start
     if completed is not None and completed.contains(lb, ub):
         state.radial_cache[id(expr)] = expr, variables, radial, completed
         return completed
     return None
 
 
+@_timed
 def keep_literal_objective(model):
     """Preserve a certified source model; no transfer through rounded lifts."""
     state = _STATE.get()

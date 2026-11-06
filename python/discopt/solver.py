@@ -14672,7 +14672,6 @@ def solve_model(
     _solve_t0 = time.perf_counter()
     if os.environ.get("DISCOPT_COMPOSITE_ENVELOPES", "0") == "1":
         from discopt._relax.composite_envelopes import prepare_radial, root_certificate
-        from discopt._relax.model_utils import flat_variable_bounds
 
         prepare_radial(model)
         _ce_lb, _ce_ub = flat_variable_bounds(model)
