@@ -146,6 +146,14 @@ class State:
     separation_calls: int=0
 
 
+def binary_indices(model):
+    out=set();off=0
+    for v in model._variables:
+        if v.var_type.name=="BINARY":out.update(range(off,off+int(v.size)))
+        off+=int(v.size)
+    return out
+
+
 def scoped(fn):
     """Scope the safe interval policy to matched models, before preprocessing.
 
@@ -176,14 +184,14 @@ def scoped(fn):
                 sc,a,t,sg,c,trig=hit;seen.setdefault((sc,a),set()).add(t)
                 orientations.setdefault((sc,a,t),set()).add(sg)
         lb,ub=flat_variable_bounds(model)
-        admitted=False
+        admitted=False;binary=binary_indices(model)
         bandkeys=set(bands(model,dag)) if os.environ.get("DISCOPT_POLAR_ANGLE_BOUNDS")=="1" else set()
         for (sc,a),ts in seen.items():
             if ts!={"sin","cos"}:continue
             if os.environ.get("DISCOPT_POLAR_SHARING")=="1" and any(len(orientations.get((sc,a,t),()))==2 for t in ts):admitted=True
             if os.environ.get("DISCOPT_POLAR_PAIR_CONES")=="1":
                 if len(sc)==2 or (len(sc)==1 and (lb[sc[0]]>=0 or ub[sc[0]]<=0)):admitted=True
-                if len(sc)==3 and os.environ.get("DISCOPT_POLAR_PAIR_PERSPECTIVE")=="1":admitted=True
+                if len(sc)==3 and sum(i in binary for i in sc)==1 and os.environ.get("DISCOPT_POLAR_PAIR_PERSPECTIVE")=="1":admitted=True
             if os.environ.get("DISCOPT_POLAR_ANGLE_BOUNDS")=="1" and a[0] in bandkeys:admitted=True
         if not admitted:return declined()
         state=State(model,tuple(zip(map(float,lb),map(float,ub))),seconds=time.perf_counter()-start)
@@ -387,11 +395,7 @@ def build(ctx,dag):
         if col is not None:
             groups.setdefault((sc,a),[]).append((t,sg if t=="sin" else 1,col))
     specs=[];links=[];squares={};switched={};counts={"base":0,"perspective":0,"sharing":0}
-    binary=set();off=0
-    for v in ctx.model._variables:
-        if str(v.var_type.name)=="BINARY":
-            binary.update(range(off,off+int(v.size)))
-        off+=int(v.size)
+    binary=binary_indices(ctx.model)
     def square(i):
         if i not in squares:
             old=ctx.monomial_map.get((i,2))

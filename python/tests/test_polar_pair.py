@@ -142,3 +142,18 @@ def test_factored_one_scale_is_recognized_before_preprocessing(monkeypatch):
     monkeypatch.setenv('DISCOPT_POLAR_PAIR_CONES','1')
     rel=build_uniform_relaxation(m)
     assert rel.model._polar_counts['base']==2
+
+
+def test_refused_outer_solve_cannot_activate_on_inherited_bounds(monkeypatch):
+    from discopt import Model
+    import discopt.modeling as dm
+    from discopt._relax.uniform_relax import build_uniform_relaxation
+    from discopt._relax.polar_pair import scoped
+    monkeypatch.setenv('DISCOPT_POLAR_PAIR_CONES','1')
+    outer=Model();x=outer.continuous('x',lb=0,ub=1);outer.minimize(x)
+    inner=Model();r=inner.continuous('r',lb=0,ub=1);a=inner.continuous('a',lb=-1,ub=1)
+    inner.minimize(r*dm.cos(a));inner.subject_to(r*dm.sin(a)>=0)
+    @scoped
+    def solve_model(model):
+        return build_uniform_relaxation(inner)
+    assert not solve_model(outer).model._polar_specs
