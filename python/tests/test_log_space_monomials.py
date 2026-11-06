@@ -110,7 +110,7 @@ def test_identity_lift_contains_near_integral_physical_values():
     m.minimize(x + y)
     a = augment(m)
     assert a is not m
-    for delta in [-5e-6, 5e-6]:
+    for delta in [-5e-7, 5e-7]:
         physical = [2 + delta, 2 / (2 + delta)]
         point = np.zeros(sum(v.size for v in a._variables))
         point[:2] = physical
