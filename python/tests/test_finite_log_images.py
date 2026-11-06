@@ -276,3 +276,16 @@ def test_large_table_rows_have_shallow_expression_trees():
     n = strengthen(m, emit=False)
     assert n is not m
     canonicalize(n)  # A left-associated 1501-term value link raised RecursionError.
+
+
+def test_native_convex_occurrences_receive_the_identical_model():
+    from discopt.modeling import exp
+
+    m = Model()
+    x = m.integer("x", lb=1, ub=10)
+    y = m.continuous("y", lb=-10, ub=100000)
+    m.subject_to(-0.015 * log(x) <= y)
+    m.minimize(exp(x) - sqrt(x) + 1 / x)
+    assert strengthen(m, emit=False) is m
+    m.maximize(log(x))
+    assert strengthen(m, emit=False) is m

@@ -173,7 +173,7 @@ class _Plan:
         self.source_atoms: list[Expression] = []
         self.links: list[Expression] = []
         self.entries = 0
-        self.seen: set[int] = set()
+        self.seen: set[tuple[int, int]] = set()
 
     def tick(self, amount: int = 1):
         self.work += amount
@@ -488,10 +488,29 @@ class _Plan:
         return h
 
     def univariate(
-        self, e: Expression, arg: Expression, kind: str, exponent: int = 1, factor: Q = Q(1)
+        self,
+        e: Expression,
+        arg: Expression,
+        kind: str,
+        exponent: int = 1,
+        factor: Q = Q(1),
+        direction: int = 0,
     ) -> bool:
         im = self.image(arg)
         if im is None or len(im.values) < 2:
+            return False
+        # Preserve native convex occurrences: an added graph equality would
+        # hide their specialized proof route without a missing envelope to fix.
+        curvature = -1 if kind in ("sqrt", "log") else 1 if kind == "exp" else 0
+        if kind in ("reciprocal", "power"):
+            p = -1 if kind == "reciprocal" else exponent
+            if min(im.values) - im.radius > 0:
+                curvature = 1
+            elif max(im.values) + im.radius < 0:
+                curvature = 1 if p % 2 == 0 else -1
+        if factor < 0:
+            curvature = -curvature
+        if direction and direction == curvature:
             return False
         try:
             bands = [_function(kind, v - im.radius, v + im.radius, exponent) for v in im.values]
@@ -719,28 +738,45 @@ class _Plan:
         self.blocks += 1
         return True
 
-    def visit(self, e: Expression):
+    def visit(self, e: Expression, direction: int = 0):
         self.depth += 1
         try:
             if self.depth > 128:
                 raise _Decline
-            self._visit(e)
+            self._visit(e, direction)
         finally:
             self.depth -= 1
 
-    def _visit(self, e: Expression):
+    def _visit(self, e: Expression, direction: int):
         self.tick()
-        if id(e) in self.seen:
+        key = (id(e), direction)
+        if key in self.seen:
             return
-        self.seen.add(id(e))
+        self.seen.add(key)
         if self.affine(e) is not None:
             return
+        # Carry the convex/concave requirement through affine outer operations.
+        # Unknown products/compositions and nonlinear equalities use direction 0.
+        if type(e) is UnaryOp and e.op == "neg":
+            self.visit(e.operand, -direction)
+            return
+        if type(e) is BinaryOp and e.op in ("+", "-"):
+            self.visit(e.left, direction)
+            self.visit(e.right, direction if e.op == "+" else -direction)
+            return
+        if type(e) is BinaryOp and e.op == "*":
+            for c, other in ((e.left, e.right), (e.right, e.left)):
+                a = self.affine(c)
+                if a is not None and not a.terms:
+                    if a.constant:
+                        self.visit(other, direction if a.constant > 0 else -direction)
+                    return
         if type(e) is FunctionCall and len(e.args) == 1 and e.func_name in ("sqrt", "log", "exp"):
             arg = e.args[0]
             try:
                 if e.func_name == "sqrt" and self.root_product(e, arg):
                     return
-                if self.univariate(e, arg, e.func_name):
+                if self.univariate(e, arg, e.func_name, direction=direction):
                     return
             except _Decline:
                 # Unsupported groups must not leave a partial plan. A failed
@@ -754,22 +790,24 @@ class _Plan:
         ):
             power = float(e.right.value)
             if power == 0.5:
-                if self.root_product(e, e.left) or self.univariate(e, e.left, "sqrt"):
+                if self.root_product(e, e.left) or self.univariate(
+                    e, e.left, "sqrt", direction=direction
+                ):
                     return
             elif power < 0 and power.is_integer() and abs(power) <= 16:
-                if self.univariate(e, e.left, "power", int(power)):
+                if self.univariate(e, e.left, "power", int(power), direction=direction):
                     return
         elif type(e) is BinaryOp and e.op == "*":
             if self.product(e):
                 return
         elif type(e) is BinaryOp and e.op == "/":
+            if type(e.left) is Constant and e.left.value.shape == ():
+                factor = _q(e.left.value)
+                if factor:
+                    self.univariate(e, e.right, "reciprocal", factor=factor, direction=direction)
+                return
             if self.quotient(e):
                 return
-            # Constant numerator keeps the reciprocal graph as the same source
-            # atom; nonconstant numerators need the separately proved quotient band.
-            if type(e.left) is Constant and e.left.value.shape == () and _q(e.left.value) != 0:
-                if self.univariate(e, e.right, "reciprocal", factor=_q(e.left.value)):
-                    return
         if type(e) is BinaryOp:
             self.visit(e.left)
             self.visit(e.right)
@@ -848,9 +886,11 @@ def strengthen(model: Model, *, emit: bool = True, allowed: bool = True) -> Mode
         p = _Plan(model)
         p.index_rows()
         if model._objective is not None:
-            p.visit(model._objective.expression)
+            p.visit(
+                model._objective.expression, 1 if model._objective.sense.value == "minimize" else -1
+            )
         for c in model._constraints:
-            p.visit(c.body)
+            p.visit(c.body, 1 if c.sense == "<=" else -1 if c.sense == ">=" else 0)
         applicable = p.blocks > 0
         if applicable:
             result = p.install()
