@@ -129,3 +129,12 @@ def test_empty_or_invalid_time_budget_is_not_replaced(limit,monkeypatch):
     def capture(m,time_limit=10):return time_limit
     result=capture(Model(),time_limit=limit)
     assert math.isnan(result) if math.isnan(limit) else result==limit
+
+
+
+def test_nonfinite_reference_point_keeps_only_valid_seeds(monkeypatch):
+    from types import SimpleNamespace
+    import scipy.optimize
+    m,*_=model()
+    monkeypatch.setattr(scipy.optimize,'linprog',lambda *a,**kw: SimpleNamespace(success=True,x=np.full(len(m._variables),np.nan)))
+    assert len(prepare(m,seconds=2))==8

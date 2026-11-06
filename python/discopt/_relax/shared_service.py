@@ -280,7 +280,7 @@ def prepare(model, seconds=5.0):
                     warnings.filterwarnings('ignore', message='Unrecognized options detected', category=OptimizeWarning)
                     res = linprog(c, A_ub=A, b_ub=[b for _, b in rows], bounds=bounds,
                                   method='highs', options={'time_limit': min(5.0, remaining), 'threads': 1})
-                if not res.success:
+                if not res.success or res.x is None or not np.all(np.isfinite(res.x)):
                     break
                 added = False
                 for group in groups:
