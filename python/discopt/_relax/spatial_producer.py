@@ -31,6 +31,7 @@ differential fixtures), so the native relaxation is bound-neutral with the build
 from __future__ import annotations
 
 from typing import Optional
+import os
 
 import numpy as np
 import scipy.sparse as sp
@@ -140,7 +141,7 @@ _LP_INF = 1e20
 
 
 def build_spatial_kernel_spec(
-    model, bounds: Optional[tuple] = None, deadline: Optional[float] = None
+    model, bounds: Optional[tuple] = None, deadline: Optional[float] = None, out_shared_scalar: Optional[list] = None
 ) -> Optional[dict]:
     """Return the flat-array ``SpatialKernelSpec`` kwargs for
     ``discopt._rust.solve_spatial_tree_py``, or ``None`` if the model uses a lifted
@@ -555,7 +556,7 @@ def build_spatial_kernel_spec(
     if c.shape[0] != ncol:
         return None
 
-    return dict(
+    spec = dict(
         n_cols=ncol,
         n_orig=n_orig,
         c=c,
@@ -588,17 +589,24 @@ def build_spatial_kernel_spec(
         meta_obj_sense_sign=float(getattr(rel, "obj_sense_sign", 1.0)),
         meta_obj_offset=float(getattr(rel, "obj_offset", 0.0)),
     )
+    if out_shared_scalar is not None:
+        out_shared_scalar.append((spec, rel_real.model))
+    return spec
 
 
 def solve_with_native_kernel(model, bounds: Optional[tuple] = None, **config):
     """Convenience: produce the spec and run the native kernel. Returns the result
     dict from ``solve_spatial_tree_py`` (with ``meta_*`` echoed back), or ``None`` if
     the model is unsupported."""
-    spec = build_spatial_kernel_spec(model, bounds=bounds)
+    shared = [] if os.environ.get("DISCOPT_SHARED_SCALAR_CUBIC_CUTS", "0") == "1" else None
+    spec = build_spatial_kernel_spec(model, bounds=bounds, out_shared_scalar=shared)
     if spec is None:
         return None
     from discopt import _rust
 
+    if shared:
+        from discopt._relax.shared_scalar import attach_native
+        attach_native(spec, shared[-1])
     meta = {k: spec.pop(k) for k in list(spec) if k.startswith("meta_")}
     from discopt import _timing
 

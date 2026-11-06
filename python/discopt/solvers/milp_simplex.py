@@ -1727,6 +1727,8 @@ def solve_lp_warm_std(
     *,
     return_cert: bool = False,
     time_limit: Optional[float] = None,
+    max_iter: int = 100000,
+    work: Optional[dict] = None,
 ):
     """Warm-startable **pure-LP** solve of ``min c^T x s.t. A_ub x <= b_ub, bounds``.
 
@@ -1830,7 +1832,10 @@ def solve_lp_warm_std(
         cs0,
         bv0,
         time_limit_s=time_limit,
+        **({"max_iter": max_iter} if max_iter != 100000 else {}),
     )
+    if work is not None:
+        work["iterations"] = int(_iters)
 
     def _result_basis_cert():
         x_struct = np.asarray(x_full, dtype=np.float64)[:n]

@@ -5325,6 +5325,12 @@ def build_uniform_relaxation(
     milp._build_truncated = build_truncated
     milp._build_constraints_done = constraints_done
     milp._build_constraints_total = n_constraints
+    if os.environ.get("DISCOPT_SHARED_SCALAR_CUBIC_CUTS", "0") == "1":
+        from discopt._relax.shared_scalar import discover
+        milp._shared_scalar_blocks = discover(
+            ctx.monomial_map, ctx.affine_power_atom_specs, bounds,
+            binary=[i for i in range(ctx.n_orig) if bounds[i] == (0.0, 1.0) and ctx.integrality[i]],
+        )
     return UniformRelaxation(
         model=milp,
         n_orig=ctx.n_orig,

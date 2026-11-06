@@ -176,7 +176,7 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 49 -->
+<!-- live-solver-math-gates: 50 -->
 
 _48 -> 49 (2026-11-01, #1917): `DISCOPT_OBBT_NS_STRICT` added default-OFF; §5 corpus panel run, kept OFF as a documented opt-out (row below)._
 
@@ -606,3 +606,19 @@ Two things are worth carrying forward:
    the caller "falls back to JAX"; it falls through to the tape. A docstring that
    describes a mechanism the tree does not ship is worse than a missing one — this
    audit's own `HEUR_ENTRY_SHARE` row was wrong *because* it trusted that docstring.
+
+
+## Shared scalar cubic moment supports
+
+DISCOPT_SHARED_SCALAR_CUBIC_CUTS is a default-off development experiment
+owned by the minlp-bench shared-scalar-graphs topic. Its entry evidence is
+root-bound movement on shared square/cube graphs. The code panel, feature-on
+suite and frozen-baseline side-by-side decision run determine its disposition;
+a sound but neutral or harmful result does not enable it by default.
+The switch guards root-only supports, bounded LP work, stagnation and row
+retention. It does not change source expressions or bypass native routing.
+
+
+| Flag | Structure and evidence | Measurement | Disposition |
+| --- | --- | --- | --- |
+| `DISCOPT_SHARED_SCALAR_CUBIC_CUTS` | Shared square/cube graph; root moment supports, no source rewrite | Entry experiment improves the cubic root relaxation; feature-on suite and campaign run required | Panel owed, owned by minlp-bench shared-scalar-graphs; default off pending its decision run. |

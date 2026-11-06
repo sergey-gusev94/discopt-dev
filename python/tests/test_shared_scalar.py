@@ -1,0 +1,186 @@
+"""Observable validity, graph ownership and bounded root work contracts."""
+from fractions import Fraction as F
+import math
+from types import SimpleNamespace
+import numpy as np
+import pytest
+import scipy.sparse as sp
+import discopt.modeling as dm
+from discopt._relax import shared_scalar as ss
+from discopt._relax.milp_relaxation import MilpRelaxationModel, MilpRelaxationResult
+from discopt._relax.uniform_relax import build_uniform_relaxation
+
+
+def model(coefficient=1.):
+    m = dm.Model()
+    x = m.continuous("x", lb=0, ub=1)
+    v = m.continuous("v", lb=0, ub=1)
+    t = m.continuous("t", lb=0, ub=1)
+    m.subject_to(v == (coefficient*x)**2)
+    m.subject_to(t == (coefficient*x)**3)
+    m.minimize(t-v)
+    return m
+
+
+@pytest.mark.parametrize("l,u", [(0,1),(-3,-1),(-2,3),(1,1+2**-20),(-1e6,2e6),(2,math.inf),(-math.inf,-1)])
+def test_export_preserves_graph(l,u):
+    g = ss.Block(0,1,2,1.,0.,l,u,l,u)
+    for upper in [False,True]:
+        if not math.isfinite(u if upper else l):
+            continue
+        for a,b in [(0.,1.),(.375,-.625),(1.,0.)]:
+            row = ss.support(g,upper,a,b)
+            if row is None:  # numerical-range refusal is permitted
+                continue
+            c,rhs = row
+            for k in range(33):
+                x = F(l)+k if not math.isfinite(u) else F(u)-k if not math.isfinite(l) else F(l)+(F(u)-F(l))*F(k,32)
+                assert sum(F(v)*x**(j+1) for j,v in c.items()) >= F(rhs)
+
+
+def test_singular_inconsistent_third_moment():
+    # Every consistent single atom has PSD localizers; either perturbation
+    # violates at least one of them, including s=0 and negative s.
+    for l,u in [(-3,-1),(-2,3),(0,1)]:
+        for s in [F(l), F(l+u,2), F(u)]:
+            for error in [F(0),F(1,16),F(-1,16)]:
+                x,v,t=s,s*s,s**3+error
+                determinants=[(x-l)*(t-l*v)-(v-l*x)**2,
+                              (u-x)*(u*v-t)-(u*x-v)**2]
+                diagonals=[x-l,t-l*v,u-x,u*v-t]
+                if not error:
+                    assert min(determinants+diagonals)>=0
+                else:
+                    assert min(determinants+diagonals)<0
+
+
+def test_scaled_argument_has_its_own_coordinates(monkeypatch):
+    monkeypatch.setenv(ss.FLAG,"1")
+    r=build_uniform_relaxation(model(2.))
+    groups=r.model._shared_scalar_blocks
+    assert groups
+    assert groups[0].coefficient==2.
+    assert groups[0].upper==2.
+    g=groups[0]
+    row=ss.support(g,True,.375,-.625)
+    assert row is not None
+    c,rhs=row
+    for x in [F(k,16) for k in range(17)]:
+        vals={g.base:x,g.square:(2*x)**2,g.cube:(2*x)**3}
+        assert sum(F(v)*vals[k] for k,v in c.items())>=F(rhs)
+
+
+def test_bound_improves_and_stays_below_true_optimum(monkeypatch):
+    monkeypatch.setenv(ss.FLAG,"1")
+    r=build_uniform_relaxation(model())
+    before=r.model.solve(backend="simplex")
+    after,rows,stats=ss.strengthen(r.model,r.model._shared_scalar_blocks,initial=before)
+    assert rows and stats["batches"]>0
+    assert after.bound>before.bound+1e-3
+    assert after.bound<=-4/27+1e-10
+    assert stats["retained"]<=ss.MAX_ROWS
+    assert stats["lpwork"]<=max(1000,0)
+
+
+def test_stagnation_stops_without_objective_progress(monkeypatch):
+    import discopt.solvers.milp_simplex as simplex
+    from discopt.solvers import SolveStatus
+    g=ss.Block(0,1,2,1.,0.,0.,1.,0.,1.)
+    milp=MilpRelaxationModel(np.zeros(3),None,None,[(0.,1.)]*3,integrality=None)
+    initial=MilpRelaxationResult(status="optimal",objective=0.,bound=0.,safe_bound=0.,x=np.array([.5,.25,.25]))
+    calls=[]
+    def solve(*args,**kw):
+        calls.append(kw["max_iter"])
+        kw["work"]["iterations"]=1
+        x=np.array([.5+.02*len(calls),.25,.25])
+        result=SimpleNamespace(status=SolveStatus.OPTIMAL,x=x,objective=0.,bound=0.)
+        return result,None,SimpleNamespace(safe_bound=0.)
+    monkeypatch.setattr(simplex,"solve_lp_warm_std",solve)
+    _,_,stats=ss.strengthen(milp,[g],initial=initial)
+    assert len(calls)==3
+    assert stats["stop"]=="stagnation"
+    assert stats["batches"]==3
+
+
+def test_inconclusive_reoptimization_restores_rows(monkeypatch):
+    import discopt.solvers.milp_simplex as simplex
+    g=ss.Block(0,1,2,1.,0.,0.,1.,0.,1.)
+    A=sp.csr_matrix([[1.,0.,0.]])
+    milp=MilpRelaxationModel(np.zeros(3),A,np.array([1.]),[(0.,1.)]*3,integrality=None)
+    initial=MilpRelaxationResult(status="optimal",objective=0.,bound=-1.,x=np.array([.5,.25,.25]))
+    def solve(*args,**kw):
+        kw["work"]["iterations"]=1000
+        return None,None,None
+    monkeypatch.setattr(simplex,"solve_lp_warm_std",solve)
+    result,rows,stats=ss.strengthen(milp,[g],initial=initial)
+    assert result is initial and not rows
+    assert (milp._A_ub!=A).nnz==0
+    assert stats["stop"]=="inconclusive_lp"
+
+
+def test_native_transfer_uses_real_root_rows(monkeypatch):
+    from discopt._relax.spatial_producer import build_spatial_kernel_spec
+    monkeypatch.setenv(ss.FLAG,"0")
+    base=build_spatial_kernel_spec(model())
+    monkeypatch.setenv(ss.FLAG,"1")
+    shared=[]
+    cand=build_spatial_kernel_spec(model(),out_shared_scalar=shared)
+    ss.attach_native(cand,shared[-1])
+    assert base is not None and cand is not None
+    nbase=len(base["fixed_rhs"])
+    assert len(cand["fixed_rhs"])>nbase
+    for k in range(17):
+        x=F(k,16)
+        vals=[F(0)]*cand["n_cols"]
+        vals[0],vals[1],vals[2]=x,x*x,x**3
+        for kind,i,j,w,p in zip(cand["term_kind"],cand["term_i"],cand["term_j"],cand["term_out"],cand["term_p"]):
+            assert kind==1
+            vals[w]=vals[i]**int(p)
+        for r in range(nbase,len(cand["fixed_rhs"])):
+            lo,hi=cand["fixed_row_ptr"][r:r+2]
+            lhs=sum(F(float(a))*vals[int(j)] for a,j in zip(cand["fixed_coeffs"][lo:hi],cand["fixed_cols"][lo:hi]))
+            assert lhs<=F(float(cand["fixed_rhs"][r]))
+
+
+def test_disabled_build_has_no_feature_metadata(monkeypatch):
+    monkeypatch.setenv(ss.FLAG,"0")
+    assert not hasattr(build_uniform_relaxation(model()).model,"_shared_scalar_blocks")
+
+
+def test_no_structure_solve_marker(monkeypatch,capsys):
+    monkeypatch.setenv(ss.FLAG,"1")
+    m=dm.Model();x=m.continuous("x",lb=0,ub=1);m.minimize(x)
+    m.solve(time_limit=2,threads=1)
+    out=capsys.readouterr().err
+    assert out.count("[feature] name=sharedscalar")==1
+    assert "applicable=0 acted=0" in out
+
+
+def test_returned_point_passes_original_amplified_row(monkeypatch):
+    from discopt.validation.feasibility import verify_point
+    monkeypatch.setenv(ss.FLAG,"1")
+    m=dm.Model()
+    x=m.continuous("x",lb=0,ub=1)
+    v=m.continuous("v",lb=0,ub=1)
+    w=m.continuous("w",lb=-1e5,ub=0)
+    m.subject_to(v==x**2)
+    m.subject_to(1e5*x**3+w==0)
+    m.minimize(w)
+    result=m.solve(time_limit=5,threads=1,deterministic=True,max_nodes=8)
+    assert result.x is not None
+    point=np.array([result.x["x"],result.x["v"],result.x["w"]])
+    # Checked source bodies are unchanged; an auxiliary residual cannot replace
+    # the original amplified row. Use the original evaluator's own row contract.
+    assert len(m._constraints)==2
+    assert verify_point(m,point).ok
+    assert abs(point[1]-point[0]**2) <= 1e-6
+    assert abs(point[2]+1e5*point[0]**3) <= 1e-6
+    assert not verify_point(m,np.array([0.,0.,-0.01])).ok
+
+
+def test_extreme_affine_argument_refuses_unrepresentable_row():
+    groups=ss.discover({},[(1,0,1e-308,1e308,2),(2,0,1e-308,1e308,3)],[(0.,1.)])
+    assert len(groups)==1
+    assert ss.support(groups[0],True,1.,0.) is None
+    # Both argument endpoints overflow: refuse recognition, not an exception.
+    assert not ss.discover({},[(1,0,1e308,0.,2),(2,0,1e308,0.,3)],[(1e308,1.1e308)])

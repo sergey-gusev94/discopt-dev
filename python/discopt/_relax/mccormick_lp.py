@@ -618,6 +618,8 @@ class MccormickLPRelaxer:
         build_incremental: bool = True,
     ) -> None:
         self._model = model
+        self._shared_scalar_enabled = __import__("os").environ.get("DISCOPT_SHARED_SCALAR_CUBIC_CUTS", "0") == "1"
+        self._shared_scalar_done = False
         self._terms: NonlinearTerms = classify_nonlinear_terms(model)
         # #1978: the MODEL's own bilinear pairs / monomials (flat original
         # columns) for the Python tree's spatial branching score. Not the
@@ -2283,6 +2285,14 @@ class MccormickLPRelaxer:
             _t = time.perf_counter()
             res = self._separate_rlt(milp, varmap, res, _deadline)
             _st["rlt"] += time.perf_counter() - _t
+
+        if self._shared_scalar_enabled and not self._shared_scalar_done and out_cuts is not None:
+            self._shared_scalar_done = True
+            from discopt._relax.shared_scalar import strengthen
+            res, _, _ = strengthen(
+                milp, getattr(milp, "_shared_scalar_blocks", []),
+                initial=res, deadline=_deadline,
+            )
 
         # Capture the rows the separation chain just appended, for the root cut
         # pool. Stated over this node's lifted column space (``n_total`` columns).

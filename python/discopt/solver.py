@@ -2469,6 +2469,7 @@ def _try_native_spatial_kernel(
     _outer_budget = float(time_limit)
     outer_deadline = t_start + _outer_budget if math.isfinite(_outer_budget) else None
     _t_phase = time.perf_counter()
+    _ss_roots = [] if os.environ.get("DISCOPT_SHARED_SCALAR_CUBIC_CUTS", "0") == "1" else None
     spec = build_spatial_kernel_spec(
         model,
         bounds=(
@@ -2476,6 +2477,7 @@ def _try_native_spatial_kernel(
             np.asarray(ub, dtype=np.float64)[:n_vars],
         ),
         deadline=outer_deadline,
+        **({"out_shared_scalar": _ss_roots} if _ss_roots is not None else {}),
     )
     _native_jax_s += time.perf_counter() - _t_phase
     if spec is None:
@@ -2516,7 +2518,10 @@ def _try_native_spatial_kernel(
             )
             if _box is None:
                 return None
-            _s = build_spatial_kernel_spec(model, bounds=_box, deadline=outer_deadline)
+            _s = build_spatial_kernel_spec(
+                model, bounds=_box, deadline=outer_deadline,
+                **({"out_shared_scalar": _ss_roots} if _ss_roots is not None else {}),
+            )
             if _s is not None:
                 for _k in [k for k in _s if k.startswith("meta_")]:
                     _s.pop(_k)
@@ -2546,6 +2551,15 @@ def _try_native_spatial_kernel(
         if _spec_cut is not None:
             spec = _spec_cut
             KERNEL_CUTOFF_OBBT_STATS["adopted"] += 1
+
+    # Only the final accepted real-root spec is strengthened. Coverage probes
+    # and rejected cutoff boxes never consume the feature's LP budget.
+    if _ss_roots:
+        from discopt._relax.shared_scalar import attach_native
+        for _ss_bundle in reversed(_ss_roots):
+            if _ss_bundle[0] is spec:
+                attach_native(spec, _ss_bundle, deadline=outer_deadline)
+                break
         _native_jax_s += time.perf_counter() - _t_phase
 
     remaining = None if outer_deadline is None else max(0.0, outer_deadline - time.perf_counter())
@@ -19733,7 +19747,11 @@ def solve_model(
                                 if _pool_res is not None and _pool_res.lower_bound is not None
                                 else "n/a",
                             )
-                    elif getattr(_mc_lp_relaxer, "_inc", None) is not None or _cut_inherit_enabled:
+                    elif (
+                        getattr(_mc_lp_relaxer, "_inc", None) is not None
+                        or _cut_inherit_enabled
+                        or getattr(_mc_lp_relaxer, "_shared_scalar_enabled", False)
+                    ):
                         # Root cut pool for the GENERAL spatial path (cert:T1.3).
                         # When the incremental engine is active but PSD cuts are
                         # off, the fast path (which skips per-node separation) would

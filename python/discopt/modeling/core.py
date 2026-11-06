@@ -6553,6 +6553,21 @@ def _recover_if_else_auxes(model: "Model") -> int:
     return found
 
 
+def _shared_scalar_scope(method):
+    """Default-off feature: no discovery or module import on the off path."""
+    from functools import wraps
+
+    @wraps(method)
+    def wrapped(*args, **kwargs):
+        import os
+        if os.environ.get("DISCOPT_SHARED_SCALAR_CUBIC_CUTS", "0") != "1":
+            return method(*args, **kwargs)
+        from discopt._relax.shared_scalar import scope
+        with scope():
+            return method(*args, **kwargs)
+    return wrapped
+
+
 class Model:
     """
     A Mixed-Integer Nonlinear Program.
@@ -9678,6 +9693,7 @@ class Model:
 
     # ── Solve ──
 
+    @_shared_scalar_scope
     @_counts_solve_depth
     @_solve_leaves_model_unchanged
     def solve(
