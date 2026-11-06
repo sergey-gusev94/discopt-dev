@@ -3927,7 +3927,12 @@ def _make_evaluator(model: Model):
     """
     from discopt._tape_nlp_evaluator import build_evaluator, jax_fallback_evaluator
 
-    return build_evaluator(model, lambda: jax_fallback_evaluator(model))
+    evaluator = build_evaluator(model, lambda: jax_fallback_evaluator(model))
+    if os.environ.get("DISCOPT_ROTATED_CONE_ORACLE", "").lower() in {"1", "true", "yes", "on"}:
+        source = getattr(model, "_rotated_cone_source", None)
+        if source is not None:
+            evaluator._rotated_cone_source = source
+    return evaluator
 
 
 def _alphabb_node_box(model, node_lb, node_ub):
@@ -4646,6 +4651,10 @@ def _check_constraint_feasibility(evaluator, x, cl_list, cu_list, tol=1e-4):
         True if all constraints are satisfied within *tol* AND within the
         feasible-distance cap.
     """
+    if os.environ.get("DISCOPT_ROTATED_CONE_ORACLE", "").lower() in {"1", "true", "yes", "on"}:
+        source = getattr(evaluator, "_rotated_cone_source", None)
+        if source is not None and not source.check(x):
+            return False
     if evaluator.n_constraints == 0:
         return True
     x = np.asarray(x, dtype=np.float64)
@@ -15316,6 +15325,30 @@ def solve_model(
         record_squared_soc_rows(_soc_caller_model, _soc_rows)
         _carry_solve_clocks(_soc_caller_model, model)
         logger.debug("rewrote %d squared-form cone row(s) to norm form", len(_soc_rows))
+
+    # Rotated-cone convex oracle: opt-in, original-source checks before every
+    # tree entry. It uses NLP-BB's existing KKT/abstention and safe-bound contract.
+    if os.environ.get("DISCOPT_ROTATED_CONE_ORACLE", "").lower() in {"1", "true", "yes", "on"}:
+        from discopt._relax.rotated_cone import prepare as _prepare_rotated_cones
+        if (_solver is None and nlp_bb is None and lazy_constraints is None
+                and incumbent_callback is None and cut_callback is None
+                and node_callback is None and nlp_solver == "pounce"
+                and os.environ.get("DISCOPT_NLP_EVAL", "tape") == "tape"
+                and _convex_stall_abstain_enabled() and _convex_node_safe_bound_enabled()):
+            _cone_model = _prepare_rotated_cones(model, deadline=_deadline_exhausted)
+            if _cone_model is not model:
+                _carry_solve_clocks(model, _cone_model)
+                _declare_route("nlp-bb: discopt nonlinear branch and bound (rotated-cone convex oracle)")
+                return _solve_nlp_bb(
+                    _cone_model, time_limit, gap_tolerance, batch_size, strategy,
+                    max_nodes, _solve_t0, nlp_solver,
+                    initial_point=initial_point,
+                    in_tree_presolve_stride=in_tree_presolve_stride,
+                    rens_enabled=rens, _lns_enabled=_lns_enabled,
+                    precomputed_is_convex=True,
+                    incumbent_time_extension=incumbent_time_extension,
+                    abs_gap_tol=abs_gap_tol,
+                )
 
     # --- #1059: auto-route a convexity-certified MINLP to the MIP-NLP family ---
     # Only when the caller expressed no preference -- neither an explicit
@@ -27932,6 +27965,9 @@ def _solve_nlp_bb(
         int_sizes,
         strategy,
     )
+    _cone_source = getattr(model, "_rotated_cone_source", None)
+    if _cone_source is not None:
+        tree = _cone_source.wrap(tree, model)
     tree.initialize()
     rust_time += time.perf_counter() - t_rust_start
 
