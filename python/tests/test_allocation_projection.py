@@ -138,3 +138,50 @@ def test_small_cone_routes_and_checks_source(monkeypatch):
     point = np.array([float(np.asarray(r.x[v.name])) for v in [x, t, z]])
     assert point[0] ** 2 - point[1] * point[2] <= 1e-4
     assert r.bound is None or r.bound <= 1.25 + 1e-5
+
+
+def test_large_valid_bound_still_checks_the_source():
+    m, *_ = model()
+    n = prepare(m)
+    tree = Mock()
+    wrapped = n._rotated_cone_source.wrap(tree, n)
+    point = np.array([1e6, 1e12 - 1, 1.0])
+    wrapped.import_results(np.array([0]), np.array([1e25]), point[None, :], np.array([True]))
+    assert np.isneginf(tree.import_results.call_args.args[1][0])
+
+
+def test_coefficient_overflow_and_symbolic_side_refuse():
+    m, x, t, z = model()
+    m._constraints[0].body = 1e308 * (1e308 * x * x) - t * z
+    assert prepare(m) is m
+    m, x, t, z = model()
+    m._constraints[0].rhs = x
+    assert prepare(m) is m
+
+
+def test_nonfinite_source_rows_are_refused(monkeypatch):
+    m, *_ = model()
+    n = prepare(m)
+    monkeypatch.setattr(
+        n._rotated_cone_source.evaluator, "evaluate_constraints", lambda x: np.array([np.nan])
+    )
+    assert not n._rotated_cone_source.check(np.array([0.0, 0.0, 0.0]))
+
+
+def test_huge_coefficient_product_stays_inside_bit_budget():
+    m, x, t, z = model()
+    expr = x
+    for _ in range(100):
+        expr = expr * 1e308
+    m._constraints[0].body = expr * x - t * z
+    assert prepare(m) is m
+
+
+def test_recomputed_sentinel_objective_cannot_be_an_incumbent():
+    m, x, t, z = model()
+    m.minimize(1e30 * t + z)
+    n = prepare(m)
+    tree = Mock()
+    wrapped = n._rotated_cone_source.wrap(tree, n)
+    assert wrapped.inject_incumbent(np.array([0.0, 1.0, 1.0]), 0.0) is False
+    tree.inject_incumbent.assert_not_called()

@@ -17,6 +17,7 @@ from fractions import Fraction
 
 import numpy as np
 
+from discopt.constants import SENTINEL_THRESHOLD
 from discopt.modeling.core import (
     BinaryOp,
     Constant,
@@ -108,6 +109,10 @@ def _poly(expr, positions, work):
                     number = _number(factor)
                     if number is not None:
                         scale *= number
+                        bits = max(scale.numerator.bit_length(), scale.denominator.bit_length())
+                        work.spend(1 + bits // 64)
+                        if bits > _MAX_BITS:
+                            raise _Decline
                     elif id(factor) in positions:
                         variables.append(positions[id(factor)])
                     elif isinstance(factor, BinaryOp) and factor.op == "*":
@@ -122,6 +127,10 @@ def _poly(expr, positions, work):
         else:
             raise _Decline
         terms[key] = terms.get(key, Fraction(0)) + scale
+        bits = max(terms[key].numerator.bit_length(), terms[key].denominator.bit_length())
+        work.spend(1 + bits // 64)
+        if bits > _MAX_BITS:
+            raise _Decline
     return {k: v for k, v in terms.items() if v}
 
 
@@ -152,7 +161,13 @@ def prepare(model, *, deadline=None):
         for row_index, c in enumerate(rows):
             if deadline is not None and deadline():
                 raise _Decline
-            if not isinstance(c, Constraint) or c.rhs != 0:
+            if (
+                not isinstance(c, Constraint)
+                or not isinstance(c.rhs, (int, float, np.number))
+                or c.rhs != 0
+            ):
+                raise _Decline
+            if c.sense not in {"<=", ">=", "=="}:
                 raise _Decline
             poly = _poly(c.body, positions, work)
             if all(len(k) < 2 for k in poly):
@@ -169,8 +184,11 @@ def prepare(model, *, deadline=None):
                 raise _Decline
             ix, aa = diagonal[0]
             (it, iz), hh = products[0]
-            a = float(aa)
-            h = float(hh)
+            try:
+                a = float(aa)
+                h = float(hh)
+            except OverflowError:
+                raise _Decline from None
             # Rounding an exact accumulated coefficient would change the set.
             if (
                 not math.isfinite(a + h + 4 * a)
@@ -235,6 +253,7 @@ class SourceGuard:
             x.ndim == 1
             and len(x) == len(self.layout)
             and np.all(np.isfinite(x))
+            and np.all(np.isfinite(self.evaluator.evaluate_constraints(x)))
             and _point_within_variable_box(self.evaluator, x)
             and (not integer or all(abs(x[i] - round(x[i])) <= 1e-5 for i in self.integer))
             and _check_constraint_feasibility(self.evaluator, x, self.cl, self.cu)
@@ -267,7 +286,7 @@ class _CheckedTree:
         if not self._source.check(x, integer=True):
             return False
         objective = float(self._source.evaluator.evaluate_objective(np.asarray(x, dtype=float)))
-        if not math.isfinite(objective):
+        if not math.isfinite(objective) or objective >= SENTINEL_THRESHOLD:
             return False
         return self._tree.inject_incumbent(x, objective)
 
@@ -286,14 +305,14 @@ class _CheckedTree:
         points = np.full(len(bounds), np.nan)
         for i, x in enumerate(solutions):
             # Failed/empty nodes cannot supply an incumbent in the native tree.
-            if not math.isfinite(bounds[i]) or bounds[i] >= 1e20:
+            if not math.isfinite(bounds[i]) or bounds[i] >= SENTINEL_THRESHOLD:
                 continue
             if not self._source.check(x):
                 bounds[i] = -np.inf
                 feasible[i] = False
             else:
                 points[i] = self._source.evaluator.evaluate_objective(np.asarray(x, dtype=float))
-                if not math.isfinite(points[i]):
+                if not math.isfinite(points[i]) or points[i] >= SENTINEL_THRESHOLD:
                     bounds[i] = -np.inf
                     feasible[i] = False
                     points[i] = np.nan
