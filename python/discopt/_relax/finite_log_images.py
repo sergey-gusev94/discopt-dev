@@ -486,7 +486,9 @@ class _Plan:
         if len(self.rows) >= 65536:
             raise _Decline
         scale = _scale(max((abs(a) for a in terms.values()), default=Q(1)))
-        grid = 1 << 40
+        # Keep generated-column coefficient ratios below the native scale warning.
+        # The full grid movement is paid in the row sides.
+        grid = 1 << 24
         prepared = {}
         movement = Q(0)
         for j, a in terms.items():
