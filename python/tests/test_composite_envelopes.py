@@ -245,3 +245,26 @@ def test_switch_on_is_identical_without_composite_structure(monkeypatch):
         result = m.solve(threads=1, deterministic=True, time_limit=30, max_nodes=5)
         records.append((result.status, result.objective, result.bound, result.node_count))
     assert records[0] == records[1]
+
+
+def test_missing_objective_and_unusable_bounds_refuse():
+    empty = Model()
+    with ce.solve_scope():
+        ce.prepare_radial(empty)
+        assert ce.root_certificate(empty, [], []) is None
+        assert not ce.keep_literal_objective(empty)
+    m = _profile_model()
+    analysis = _get_analysis_cache(m)
+    assert ce.scalar_range(analysis.dag.objective, [-math.inf], [math.inf], analysis) is None
+
+
+@pytest.mark.parametrize("native_atom", ["0", "1"])
+def test_composite_and_native_xexp_are_sound_together(monkeypatch, native_atom):
+    monkeypatch.setenv("DISCOPT_COMPOSITE_ENVELOPES", "1")
+    monkeypatch.setenv("DISCOPT_XEXP_ATOM", native_atom)
+    m = Model()
+    x = m.continuous("x", lb=-1.5, ub=0.2)
+    m.minimize((2 * x + 0.5) * dm.exp(2 * x + 0.5))
+    result = build_uniform_relaxation(m).model.solve(backend="simplex")
+    assert result.bound <= -1 / math.e + 1e-8
+    assert result.bound > -0.372
