@@ -147,9 +147,12 @@ class State:
 
 
 def binary_indices(model):
+    from discopt._relax.model_utils import flat_variable_bounds
+    lb,ub=flat_variable_bounds(model)
     out=set();off=0
     for v in model._variables:
-        if v.var_type.name=="BINARY":out.update(range(off,off+int(v.size)))
+        for i in range(off,off+int(v.size)):
+            if v.var_type.name=="BINARY" or (v.var_type.name=="INTEGER" and lb[i]>=0 and ub[i]<=1):out.add(i)
         off+=int(v.size)
     return out
 

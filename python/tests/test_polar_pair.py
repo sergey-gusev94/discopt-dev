@@ -114,19 +114,21 @@ def test_sign_crossing_one_scale_refuses(monkeypatch):
     assert not build_uniform_relaxation(m).model._polar_specs
 
 
-def test_factored_switch_exposure_has_both_native_pair_classes(monkeypatch):
+@pytest.mark.parametrize("binary_kind",["binary","integer"])
+def test_factored_switch_exposure_has_both_native_pair_classes(monkeypatch,binary_kind):
     from discopt import Model
     import discopt.modeling as dm
     from discopt._relax.uniform_relax import build_uniform_relaxation
     m=Model();x=m.continuous('x',lb=.9,ub=1.1);y=m.continuous('y',lb=.9,ub=1.1)
-    z=m.binary('z');a=m.continuous('a',lb=-.26,ub=.26)
+    z=m.binary('z') if binary_kind=='binary' else m.integer('z',lb=0,ub=1)
+    a=m.continuous('a',lb=-.26,ub=.26)
     m.minimize(z*(x*x-x*y*dm.cos(a)))
     m.subject_to(z*(y*y+x*y*dm.sin(a))>=-.1)
     monkeypatch.setenv('DISCOPT_POLAR_PAIR_CONES','1')
     monkeypatch.setenv('DISCOPT_POLAR_PAIR_PERSPECTIVE','1')
     rel=build_uniform_relaxation(m)
     specs=rel.model._polar_specs
-    assert len(specs)>=2
+    assert len(specs)>=2 and rel.model._polar_counts["perspective"]>0
     assert len(m._variables)==4 and len(m._constraints)==1
 
 
