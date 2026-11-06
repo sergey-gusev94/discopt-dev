@@ -99,7 +99,7 @@ def _sqrt(q: Q, upper: bool) -> Q:
     raise _Decline
 
 
-def _function(kind: str, lo: Q, hi: Q, exponent: int = 1) -> tuple[Q, Q]:
+def _function_exact(kind: str, lo: Q, hi: Q, exponent: int = 1) -> tuple[Q, Q]:
     if kind == "sqrt":
         return _sqrt(lo, False), _sqrt(hi, True)
     if kind == "reciprocal":
@@ -129,6 +129,13 @@ def _function(kind: str, lo: Q, hi: Q, exponent: int = 1) -> tuple[Q, Q]:
             vals.append(Q(0))
         return min(vals), max(vals)
     raise _Decline
+
+
+def _function(kind: str, lo: Q, hi: Q, exponent: int = 1) -> tuple[Q, Q]:
+    lower, upper = _function_exact(kind, lo, hi, exponent)
+    # Export the interval outward now: shared dyadic endpoints also prevent
+    # least-common-denominator growth when assembling many table entries.
+    return Q(_down(lower)), Q(_up(upper))
 
 
 def _scale(magnitude: Q, product: bool = False) -> Q:
@@ -170,6 +177,7 @@ class _Plan:
         self.definitions: dict[int, list[_Affine]] = {}
         self.bound: dict[int, Q] = {}
         self.blocks = 0
+        self.acted_nodes: set[int] = set()
         self.source_atoms: list[Expression] = []
         self.links: list[Expression] = []
         self.entries = 0
@@ -496,23 +504,34 @@ class _Plan:
                 )
                 stored = Q(rounded if normalized > 0 else -rounded, grid)
             movement += abs(stored - normalized) * self.magnitude(j)
+            if max(movement.numerator.bit_length(), movement.denominator.bit_length()) > _BITS:
+                raise _Decline
             if stored:
                 prepared[j] = stored * grid
         divisor = math.gcd(*(abs(a.numerator) for a in prepared.values())) or 1
         factor = Q(grid, divisor)
         prepared = {j: a / divisor for j, a in prepared.items()}
-        mag = sum(abs(a) * self.magnitude(j) for j, a in prepared.items())
+        mag = Q(0)
+        for j, a in prepared.items():
+            mag += abs(a) * self.magnitude(j)
+            if max(mag.numerator.bit_length(), mag.denominator.bit_length()) > _BITS:
+                raise _Decline
         if mag > 2**60:
             raise _Decline
         error = movement * factor + Q(128 * (len(prepared) + 2)) * _EPS * max(Q(1), mag)
-        self.charge(1024 * (len(prepared) + 1))
-        self.rows.append(
-            _Row(
-                prepared,
-                None if lo is None else lo / scale * factor - error,
-                None if hi is None else hi / scale * factor + error,
-            )
+        self.charge(2048 * (len(prepared) + 1))
+        row = _Row(
+            prepared,
+            None if lo is None else lo / scale * factor - error,
+            None if hi is None else hi / scale * factor + error,
         )
+        for value in (error, row.lower, row.upper):
+            if (
+                value is not None
+                and max(value.numerator.bit_length(), value.denominator.bit_length()) > _BITS
+            ):
+                raise _Decline
+        self.rows.append(row)
 
     def choices(self, im: _Image) -> list[int]:
         key = (im.bits, im.base) if im.bits is not None else ("image", id(im.argument))
@@ -618,6 +637,7 @@ class _Plan:
             upper[p] = -u / scale
         self.row(lower, Q(0))
         self.row(upper, hi=Q(0))
+        self.acted_nodes.add(id(e))
         self.blocks += 1
         return True
 
@@ -674,6 +694,7 @@ class _Plan:
         hhi = _sqrt((max(ia.values) + ia.radius) * (max(ib.values) + ib.radius), True)
         h = self.graph(e, hlo, hhi, A * B)
         self.row({h: Q(1), **{z: -r / A for z, r in zip(zs, ra)}}, -error, error)
+        self.acted_nodes.add(id(e))
         self.blocks += 1
         return True
 
@@ -772,6 +793,7 @@ class _Plan:
             rhs = Q(0)
         error = im.radius * max(abs(lo), abs(hi)) / (W * S)
         self.row(row, rhs - error, rhs + error)
+        self.acted_nodes.add(id(e))
         self.blocks += 1
         return True
 
@@ -843,6 +865,7 @@ class _Plan:
         error = max(b - a for a, b in bands) * beta / (A * T)
         self.row(lower, -error)
         self.row(upper, hi=error)
+        self.acted_nodes.add(id(e))
         self.blocks += 1
         return True
 
@@ -858,7 +881,7 @@ class _Plan:
     def _visit(self, e: Expression, direction: int):
         self.tick()
         key = (id(e), direction)
-        if key in self.seen:
+        if id(e) in self.acted_nodes or key in self.seen:
             return
         self.seen.add(key)
         if self.affine(e) is not None:
