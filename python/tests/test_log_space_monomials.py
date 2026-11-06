@@ -138,3 +138,28 @@ def test_unbounded_negative_powers_and_callback_refusal():
     m.minimize(x + y)
     assert augment(m) is not m
     assert solve_augmented(m, {"incumbent_callback": lambda: None}) is None
+
+
+def test_allowances_follow_accepted_premises_with_large_coefficients():
+    from discopt.validation.feasibility import verify_point
+
+    m = dm.Model()
+    x = m.continuous("x", lb=0, ub=3e-6)
+    y = m.continuous("y", lb=0, ub=3e-6)
+    z = m.continuous("z", lb=1, ub=2)
+    m.subject_to(z <= 1e6 * x)
+    m.subject_to(z <= 1e6 * y)
+    m.subject_to(y <= x)  # accepted physical residual 5e-7
+    m.subject_to(x * y >= 1e-13)
+    m.minimize(x + y + z)
+    physical = np.array([1.5e-6, 2e-6, 1.0])
+    assert verify_point(m, physical).ok
+    assert math.log(physical[1] / physical[0]) > 0.28  # no exact-premise log cut
+    a = augment(m)
+    assert a is not m
+    point = np.zeros(sum(v.size for v in a._variables))
+    point[:3] = physical
+    for i, v in enumerate(a._variables[3:], 3):
+        assert v.name.startswith("_logspace_u_")
+        point[i] = math.log(physical[int(v.name.removeprefix("_logspace_u_"))])
+    assert verify_point(a, point).ok

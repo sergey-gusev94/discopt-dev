@@ -178,12 +178,14 @@ class _Plan:
             bits = sorted(bits)
             offset = -p.get((), Q(0)) / cj
             weights = [-p[((b, Q(1)),)] / cj for b in bits]
-            radius = self.tau / (1 - self.tau) * max(
-                Q(1),
-                abs(p.get((), Q(0))),
-                abs(cj) * Q(self.high[target]),
-                *(abs(p[((b, Q(1)),)]) * (1 + self.inttau) for b in bits),
-            ) / abs(cj) + self.inttau * sum(abs(w) for w in weights)
+            # Source decoder residual, Jacobian scale and evaluation error.
+            # S bounds |offset|+sum |w*b|; solve the |n| term in the
+            # accepted-row error instead of treating the decoder as exact.
+            scale = abs(offset) + (1 + self.inttau) * sum(abs(w) for w in weights)
+            beta = self.eps + self.tau
+            radius = (self.tau * max(Q(1), abs(p.get((), Q(0)))) / abs(cj) + 2 * beta * scale) / (
+                1 - beta
+            ) + self.inttau * sum(abs(w) for w in weights)
             values = []
             for code in itertools.product((0, 1), repeat=len(bits)):
                 self.tick(len(bits))
@@ -295,7 +297,12 @@ class _Plan:
             total = sum(len(v) for t, b, v, r in self.codes)
             for j in self.logged:
                 if self.types[j] == VarType.INTEGER:
-                    if not math.isfinite(self.high[j]) or self.high[j] - self.low[j] > 255:
+                    if (
+                        not math.isfinite(self.high[j])
+                        or self.high[j] > 2**53 - 1
+                        or self.low[j] < 1
+                        or self.high[j] - self.low[j] > 255
+                    ):
                         raise Refusal()
                     total += (
                         math.floor(self.high[j] + float(self.tau))
@@ -401,8 +408,15 @@ class _Plan:
         constant = Q(_log(c, not lower))
         error = Q(0)
         terms = []
+        gamma = Q(32 + 4 * len(k)) * Q(np.finfo(float).eps)
         for j, a in k:
             v = float(a)
+            width = max(
+                Q(1),
+                abs(Q(self.ul[j])),
+                abs(Q(self.uh[j])) if math.isfinite(self.uh[j]) else Q(745),
+            )
+            error += gamma * abs(Q(v)) * width
             da = abs(Q(v) - a)
             if da:
                 if not math.isfinite(self.uh[j]):
@@ -440,7 +454,8 @@ class _Plan:
         }
         tables = []
         for j in self.logged:
-            m.subject_to(dm.exp(u[j]) <= self.scalar[j])
+            # Covers log/exp evaluation at the binary64 identity lift.
+            m.subject_to(dm.exp(u[j]) <= (1 + 32768 * np.finfo(float).eps) * self.scalar[j])
         added = 0
         for i, (p, eq) in enumerate(self.rows):
             if i in self.decoder_rows:
@@ -512,11 +527,10 @@ class _Plan:
                 if len(terms) == 1:
                     m.subject_to(terms[0] <= eta)
                 else:
-                    m.subject_to(
-                        sum(dm.exp(a) for a in terms) <= _direct(Q(1) + Q(eta) * Q(2), True)
-                    )  # exp(eta)<=1+2eta for eta<=1/2
-                if eta > 0.5:
-                    raise Refusal()
+                    with localcontext() as ctx:
+                        ctx.prec = 80
+                        rhs = _direct(Q(Decimal(eta).exp().next_plus()), True)
+                    m.subject_to(sum(dm.exp(a) for a in terms) <= rhs)
                 added += 1
         if not self.monotone:
             for target, bits, values, radius in self.codes:
