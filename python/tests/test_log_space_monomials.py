@@ -106,12 +106,12 @@ def test_identity_lift_contains_near_integral_physical_values():
     m = dm.Model()
     x = m.integer("x", lb=1, ub=3)
     y = m.continuous("y", lb=0.5, ub=3)
-    m.subject_to(x * y == 1)
+    m.subject_to(x * y == 2)
     m.minimize(x + y)
     a = augment(m)
     assert a is not m
     for delta in [-5e-6, 5e-6]:
-        physical = [1 + delta, 1 / (1 + delta)]
+        physical = [2 + delta, 2 / (2 + delta)]
         point = np.zeros(sum(v.size for v in a._variables))
         point[:2] = physical
         offset = 2
@@ -120,7 +120,7 @@ def test_identity_lift_contains_near_integral_physical_values():
                 j = int(v.name.removeprefix("_logspace_u_"))
                 point[offset] = math.log(physical[j])
             elif v.name.startswith("_logspace_integer_"):
-                point[offset] = 1  # interpretation k=1
+                point[offset + 1] = 1  # interpretation k=2
             else:
                 pytest.fail(v.name)
             offset += v.size
