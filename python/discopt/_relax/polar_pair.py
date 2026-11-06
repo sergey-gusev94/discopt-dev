@@ -319,6 +319,8 @@ def prepare(ctx,dag):
         if lo is not None:lower[i]=max(lower[i],outward(lo/coef,False))
         if hi is not None:upper[i]=min(upper[i],outward(hi/coef,True))
     if any(l>u for l,u in zip(lower,upper)):return
+    state=STATE.get()
+    if state and (lower!=ctx.col_lb or upper!=ctx.col_ub):state.acted=True
     ctx.col_lb[:]=lower;ctx.col_ub[:]=upper
     from discopt._relax.uniform_relax import _interval_box
     ctx._flat_lb=np.asarray(ctx.col_lb[:ctx.n_orig]);ctx._flat_ub=np.asarray(ctx.col_ub[:ctx.n_orig])
@@ -330,7 +332,11 @@ def prepare(ctx,dag):
         (coefs,const),sg=key;lo,hi=bs[coefs]
         lo=None if lo is None else lo+const;hi=None if hi is None else hi+const
         if sg<0:lo,hi=(None if hi is None else -hi),(None if lo is None else -lo)
-        ctx._bounds[id(arg)]=(outward(lo,False),outward(hi,True))
+        oldlo,oldhi=ctx.bounds(arg)
+        newlo=max(oldlo,outward(lo,False));newhi=min(oldhi,outward(hi,True))
+        if newlo<=newhi:
+            ctx._bounds[id(arg)]=(newlo,newhi)
+            if state and (newlo>oldlo or newhi<oldhi):state.acted=True
 
 
 def chords(ctx,sc,key,p,bs):

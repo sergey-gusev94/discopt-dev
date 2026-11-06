@@ -174,3 +174,23 @@ def test_canonicalization_budget_refuses_before_preprocessing(monkeypatch):
     @scoped
     def solve_model(model):return ACTIVE.get()
     assert solve_model(m) is False
+
+
+def test_angle_transfer_never_widens_an_existing_argument_box(monkeypatch):
+    from discopt import Model
+    import discopt.modeling as dm
+    from discopt._relax.model_utils import flat_variable_bounds
+    from discopt._relax.uniform_relax import _Builder
+    from discopt._relax.polar_pair import prepare,ACTIVE
+    m=Model();r=m.continuous('r',lb=1,ub=2);a=m.continuous('a',lb=-.1,ub=.1)
+    m.minimize(r*dm.cos(a));m.subject_to(r*dm.sin(a)>=-.2)
+    m.subject_to(a>=-.26);m.subject_to(a<=.26)
+    lb,ub=flat_variable_bounds(m);ctx=_Builder(m,lb,ub)
+    dag=ctx._analysis.dag
+    arg=next(n.children[0] for n in dag.nodes if n.kind=='call' and n.payload=='cos')
+    old=ctx.bounds(arg)
+    monkeypatch.setenv('DISCOPT_POLAR_ANGLE_BOUNDS','1')
+    token=ACTIVE.set(True)
+    try:prepare(ctx,dag)
+    finally:ACTIVE.reset(token)
+    assert ctx.bounds(arg)==old
