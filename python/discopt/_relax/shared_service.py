@@ -257,9 +257,9 @@ def prepare(model, rounds=MAX_ROUNDS):
     start = time.perf_counter()
     groups, affine, proof = _discover(model)
     from discopt._relax.shared_service_tolerance import qualify, Refuse
-    qualified={}
+    qualified={};certificate_work=[0]
     for group in groups[:MAX_ROWS//len(SEEDS)]:
-        try:qualified[group]=qualify(model,group,proof[0],proof[1],proof[2][group])
+        try:qualified[group]=qualify(model,group,proof[0],proof[1],proof[2][group],certificate_work)
         except (Refuse, OverflowError, ValueError, KeyError):continue
     groups=list(qualified)
     cuts, seen = [], set()

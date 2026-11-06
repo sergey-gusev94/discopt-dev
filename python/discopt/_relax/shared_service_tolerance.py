@@ -6,6 +6,7 @@ Intervals and floating evaluation errors use exact binary64 rationals. Only
 from fractions import Fraction as Q
 from dataclasses import dataclass
 import math
+import sys
 from discopt.modeling.core import Variable, Constant, UnaryOp, BinaryOp, SumOverExpression
 from discopt.validation.feasibility import ABS_TOL, INT_TOL, BOUND_REL_TOL
 
@@ -31,6 +32,7 @@ class Interval:
         return Interval(1/a.hi,1/a.lo)
     def rounded(a):
         e=U*a.mag()+TINY
+        if a.mag()+e>Q(sys.float_info.max):raise Refuse()
         return Interval(a.lo-e,a.hi+e)
 
 ZERO=Interval(Q(0),Q(0))
@@ -41,6 +43,8 @@ class Jet:
     value: Interval
     error: Q
     grad: dict
+    def __post_init__(a):
+        if a.value.mag()+a.error>Q(sys.float_info.max):raise Refuse()
     def __add__(a,b):
         v=a.value+b.value
         e=a.error+b.error+U*(a.value.mag()+b.value.mag()+a.error+b.error)+TINY
@@ -121,8 +125,14 @@ def projection_error(p,box,deltas):
     return error
 
 
-def qualify(model,group,capacities,links,packing):
+def qualify(model,group,capacities,links,packing,work=None):
     """Return (off-load error, active support error) for each mode, or refuse."""
+    if work is None:work=[0]
+    def evaluate(expr,columns,box):
+        count=[0];jet=expression(expr,columns,box,count)
+        work[0]+=count[0]
+        if work[0]>20000:raise Refuse()
+        return jet
     vs=model._variables;columns={id(v):j for j,v in enumerate(vs)}
     box={}
     for j,v in enumerate(vs):
@@ -139,7 +149,7 @@ def qualify(model,group,capacities,links,packing):
     # source tolerance and after all bound/integrality errors.
     p,con,sign=packing
     if any(k[0] not in box for k in p if k):raise Refuse()
-    jet=expression(con.body,columns,box)
+    jet=evaluate(con.body,columns,box)
     allowance=tolerance(jet,box)
     a=p.get((group[0].indicator,),Q(0))
     lower=p.get((),Q(0))+2*a
@@ -154,7 +164,7 @@ def qualify(model,group,capacities,links,packing):
         if any(j not in (s,m.load,m.indicator) for mon in p for j in mon):raise Refuse()
         off,offcon,offsign=links[(m.load,m.indicator)]
         obox=dict(box);obox[s]=Interval(-ds,max(Q(0),radius));obox[m.indicator]=Interval(-dy,dy)
-        oj=expression(offcon.body,columns,obox)
+        oj=evaluate(offcon.body,columns,obox)
         oe=tolerance(oj,obox)
         loaderror=max(Q(0),(oe-off.get((),0)+abs(off[(m.indicator,)])*dy)/off[(m.load,)])
         active=Q(0);left=Q(0);right=min(m.c,max(Q(0),radius))
@@ -162,7 +172,7 @@ def qualify(model,group,capacities,links,packing):
             b=dict(box);b[s]=Interval(min(-ds,left),right) if left==0 else Interval(left,right)
             b[m.indicator]=Interval(1-dy,1+dy)
             b[m.load]=Interval(min(Q(0),b[m.load].lo),b[m.load].hi)
-            j=expression(con.body,columns,b)
+            j=evaluate(con.body,columns,b)
             d=polynomial(den,b)
             if d.lo<=0:raise Refuse()
             e=d.hi*tolerance(j,b)+projection_error(p,b,{s:ds,m.load:max(Q(0),-box[m.load].lo),m.indicator:dy})
