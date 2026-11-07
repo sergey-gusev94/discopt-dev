@@ -27226,7 +27226,8 @@ def _solve_continuous(
                 if status == "optimal" and not _gap_certified:
                     status = "feasible"
 
-    wall_time = time.perf_counter() - t_start
+            wall_time = time.perf_counter() - t_start
+            python_time = max(0.0, wall_time - jax_time)
 
     _c_bound_valid: bool = _termwise_bound_valid
     _c_bound_source: Optional[str] = "convex_proof" if _termwise_bound_valid else None
