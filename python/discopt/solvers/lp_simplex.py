@@ -172,9 +172,10 @@ def solve_lp(
     without waiting for the 100 000-pivot default.
 
     ``verify_failures=False`` returns non-optimal proposals immediately, without
-    auxiliary infeasibility LPs or ray verification. Strictly budgeted callers
-    that need only primal/dual proposals can use it; ordinary callers retain
-    the existing failure-verification path by default.
+    auxiliary infeasibility LPs or ray verification. It also selects one cold
+    Rust attempt with a shared pivot counter across both phases and cleanup,
+    and no retries: executed and returned pivots never exceed ``max_iter``
+    (zero overrun). Ordinary callers retain their existing recovery by default.
 
     The variable box comes **only** from ``bounds``. An unrecognized keyword
     raises :class:`TypeError` rather than being swallowed by ``**_kwargs`` — see
@@ -232,6 +233,8 @@ def solve_lp(
     ub_std = np.concatenate([ub, np.full(m_ub, _LP_INF), np.zeros(m_eq)])
 
     _warm_kw: dict[str, Any] = {}
+    if not verify_failures:
+        _warm_kw["strict_pivot_budget"] = True
     if max_iter is not None:
         _warm_kw["max_iter"] = int(max_iter)
     # #1925: the budget reaches the simplex (``SimplexOptions::deadline``, polled

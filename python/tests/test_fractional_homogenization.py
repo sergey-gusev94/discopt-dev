@@ -631,41 +631,80 @@ def test_feature_gap_closure_records_its_own_tolerance_authority(monkeypatch):
     assert out._judged_gap_tolerances == (0.2, 1e-6)
 
 
-def test_numerical_proposal_does_not_start_an_uncapped_feasibility_lp(monkeypatch):
-    import discopt._rust as rust
-    from discopt.solvers import lp_milp_highs as hm
+@pytest.mark.parametrize("grant", [1, 7, 11, 13, 100_000])
+def test_proposal_grant_covers_real_rust_phases_and_never_runs_auxiliary_lps(grant):
+    import json
+    import os
+    import subprocess
+    import sys
+    import textwrap
 
-    calls, engines = [], []
-    original_rust, original_highs = rust.solve_lp_warm_csc_py, hm._new_highs
+    # Fresh process: profiling and LP policy switches are initialized once. Wrap
+    # real calls without replacing statuses, points, or any backend result.
+    code = textwrap.dedent("""
+        import json
+        import sys
+        import discopt.modeling as dm
+        import discopt._rust as rust
+        from discopt._relax import fractional_homogenization as fh
+        from discopt.solvers import lp_milp_highs as hm
 
-    def counted(*args, **kwargs):
-        out = original_rust(*args, **kwargs)
-        calls.append((kwargs.get("max_iter"), out[0], out[3]))
-        return out
-
-    def captured(module, options):
-        h = original_highs(module, options)
-        engines.append(h)
-        return h
-
-    monkeypatch.setattr(rust, "solve_lp_warm_csc_py", counted)
-    monkeypatch.setattr(hm, "_new_highs", captured)
-    monkeypatch.setattr(fh, "_PIVOTS", 13)
-    m = dm.Model()
-    x = [m.continuous("x" + str(j), lb=0, ub=4) for j in range(3)]
-    m.minimize(sum((j + 1) * v for j, v in enumerate(x)) / (1 + x[0]))
-    rows = [
-        ([0.0, 0.0, 2e-9], 2e11),
-        ([-0.02, -1e-6, 3e8], -0.02),
-        ([1e-12, 0.0, -3e6], 20.0),
-        ([2e7, -1e-9, 0.0], -0.30000000000000004),
-        ([0.03, -3e10, -1e-7], 0.0),
-    ]
-    for coefficients, rhs in rows:
-        m.subject_to(sum(c * v for c, v in zip(coefficients, x)) <= rhs)
-    a = fh.attempt(m, 10)
-    assert calls == [(13, "numerical", 12)]
-    assert not engines and a.bound is None
+        calls, engines = [], []
+        original_rust, original_highs = rust.solve_lp_warm_csc_py, hm._new_highs
+        def counted(*args, **kwargs):
+            before = rust.profile_counters_py()
+            out = original_rust(*args, **kwargs)
+            after = rust.profile_counters_py()
+            delta = {k: after[k] - before[k] for k in after}
+            actual = sum(delta[k] for k in ('Phase1Pivots', 'Phase2Pivots', 'DriveOutPivots'))
+            calls.append(dict(grant=kwargs['max_iter'], strict=kwargs['strict_pivot_budget'],
+                              status=out[0], reported=out[3], actual=actual, counters=delta))
+            return out
+        def captured(module, options):
+            h = original_highs(module, options)
+            engines.append(h)
+            return h
+        rust.solve_lp_warm_csc_py = counted
+        hm._new_highs = captured
+        rust.profile_reset_py()
+        fh._PIVOTS = int(sys.argv[1])
+        m = dm.Model()
+        x = [m.continuous('x' + str(j), lb=0, ub=4) for j in range(3)]
+        m.minimize(sum((j + 1) * v for j, v in enumerate(x)) / (1 + x[0]))
+        rows = [
+            ([0.0, 0.0, 2e-9], 2e11),
+            ([-0.02, -1e-6, 3e8], -0.02),
+            ([1e-12, 0.0, -3e6], 20.0),
+            ([2e7, -1e-9, 0.0], -0.30000000000000004),
+            ([0.03, -3e10, -1e-7], 0.0),
+        ]
+        for coefficients, rhs in rows:
+            m.subject_to(sum(c * v for c, v in zip(coefficients, x)) <= rhs)
+        a = fh.attempt(m, 10)
+        print(json.dumps(dict(calls=calls, auxiliary=len(engines), bound=a.bound)))
+    """)
+    env = dict(os.environ, DISCOPT_PROFILE="1", OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1",
+               MKL_NUM_THREADS="1", RAYON_NUM_THREADS="1")
+    completed = subprocess.run([sys.executable, "-c", code, str(grant)], env=env,
+                               capture_output=True, text=True, check=True, timeout=30)
+    record = json.loads(completed.stdout.splitlines()[-1])
+    assert record["auxiliary"] == 0 and record["bound"] is None
+    assert len(record["calls"]) == 1
+    call = record["calls"][0]
+    assert call["strict"] and call["grant"] == grant
+    assert 0 < call["actual"] == call["reported"] <= grant
+    assert call["counters"]["LpDenseRetries"] == 0
+    assert call["counters"]["EntryCols"] == 1
+    if grant == 11:
+        assert call["actual"] == grant
+        assert call["status"] == "iter_limit"
+        assert call["counters"]["Phase1Pivots"] > 0
+        assert call["counters"]["Phase2Pivots"] > 0
+    if grant >= 13:
+        # The original-space audit rejects the first scaled result. Native
+        # retries hid another 22 pivots here; strict proposals refuse instead.
+        assert call["counters"]["ScaledOptimalOriginalAuditFail"] > 0
+        assert call["status"] == "numerical"
 
 
 @pytest.mark.parametrize("sense", ["min", "max"])
