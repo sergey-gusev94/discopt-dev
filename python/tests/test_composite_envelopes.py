@@ -421,7 +421,13 @@ def test_many_component_walk_is_charged_before_native_search(monkeypatch):
         state = ce._STATE.get()
         assert state.applicable
         ce.root_certificate(m, [-1, -1], [1, 1])
-        assert 401 <= state.components <= 1000
-        assert state.atoms == 0  # even the first full coefficient walk cannot fit
+        assert state.components == 0 and not state.radial_cache
+    state = ce.Budget(component_limit=1000, component_stop=1000)
+    radial = ce.capture_radial(m, state)
+    data, _ = ce._radial_data(radial, state)
+    assert state.components == 401
+    with pytest.raises(ce.Refuse, match="component cap"):
+        ce._coefficients(radial, data, (F(0), F(0)), state)
+    assert state.atoms == 0  # reserve the entire component walk before starting
     result = m.solve(time_limit=10, threads=1, deterministic=True, max_nodes=1)
     assert result.bound is not None and result.node_count >= 1

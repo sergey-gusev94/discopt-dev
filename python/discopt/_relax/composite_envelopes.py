@@ -36,8 +36,8 @@ _RADIAL_FIRST = 8_000
 _RADIAL_STEP = 32_000
 _RADIAL_COMPONENT_FIRST = 32_000
 _RADIAL_COMPONENT_SHORT = 400_000
-_RADIAL_SHORT_ATOMS = 100_000
-_RADIAL_SHORT_LEAVES = 512
+_RADIAL_SHORT_ATOMS = 160_000
+_RADIAL_SHORT_LEAVES = 1024
 _RADIAL_NATIVE_RESERVE = 60
 _RADIAL_ATOMS_PER_SECOND = 2_000
 
@@ -1031,6 +1031,12 @@ def prepare_radial(model, deadline=None, *, solve_seconds=None):
         state.atom_limit = int(min(_ATOM_BUDGET, max(_RADIAL_FIRST, short) +
             _RADIAL_ATOMS_PER_SECOND * max(0, seconds - _RADIAL_NATIVE_RESERVE)))
         state.component_limit = max(_RADIAL_COMPONENT_FIRST, 4 * state.atom_limit)
+        # A useful first pass must afford preprocessing and a parent with both
+        # children. Otherwise retain the ordinary model and native relaxation.
+        state.applicable = True
+        component_count = sum(len(atom[3]) for atom in radial.atoms)
+        if 3 * len(radial.atoms) > _RADIAL_FIRST or 7 * component_count > _RADIAL_COMPONENT_FIRST:
+            return
         # Cover the native incumbent bound allowance as well as the declared box.
         radial.box = tuple(
             (math.nextafter(lower - 1e-6, -math.inf), math.nextafter(u + 1e-6, math.inf))
