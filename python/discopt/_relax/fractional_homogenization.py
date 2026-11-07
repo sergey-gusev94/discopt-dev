@@ -36,13 +36,18 @@ _VISITS = 8_000_000
 _NONZEROS = 2_000_000
 _PIVOTS = 100_000
 _ANCHORS = 8
-_COEFF_LOW = Q(2) ** -128
-_COEFF_HIGH = Q(2) ** 128
+_COEFF_EXP = 128
+_COEFF_LOW = Q(2) ** -_COEFF_EXP
+_COEFF_HIGH = Q(2) ** _COEFF_EXP
 _MAG_HIGH = Q(2) ** 256
 
 
 class Refuse(Exception):
     """An explicit structural, arithmetic or work-limit refusal."""
+
+
+class BackendUnavailable(Refuse):
+    """Recognition cannot act without a compatible proposal backend."""
 
 
 class Budget(Refuse):
@@ -63,13 +68,24 @@ class Work:
             raise Budget("solve deadline")
 
 
+def _check_coefficient(c):
+    # Exact dyadic-range comparisons on integers avoid repeated Fraction
+    # rich-comparison machinery in every algebra-walker visit.
+    numerator, denominator = abs(c.numerator), c.denominator
+    if numerator and (
+        numerator << _COEFF_EXP < denominator or numerator > denominator << _COEFF_EXP
+    ):
+        raise Refuse("coefficient exponent")
+    if numerator.bit_length() + denominator.bit_length() > 4096:
+        raise Refuse("coefficient bits")
+
+
 @lru_cache(maxsize=4096)
 def _q(x):
     if not math.isfinite(float(x)):
         raise Refuse("nonfinite coefficient")
     out = Q(float(x))
-    if out and not _COEFF_LOW <= abs(out) <= _COEFF_HIGH:
-        raise Refuse("coefficient exponent")
+    _check_coefficient(out)
     return out
 
 
@@ -147,10 +163,7 @@ def _sumterms(e, work, scale=Q(1)):
     while stack:
         t, c = stack.pop()
         work.tick()
-        if c and not _COEFF_LOW <= abs(c) <= _COEFF_HIGH:
-            raise Refuse("coefficient exponent")
-        if c.numerator.bit_length() + c.denominator.bit_length() > 4096:
-            raise Refuse("coefficient bits")
+        _check_coefficient(c)
         if t[0] == "+":
             stack.extend([(t[2], c), (t[1], c)])
         elif t[0] == "-":
@@ -953,7 +966,7 @@ class Relaxation:
         chi = np.array([_up(q) for q in self.cost])
         solver = get_exact_lp_solver()
         if solver is None:
-            raise Refuse("pivot-capped LP backend unavailable")
+            raise BackendUnavailable("pivot-capped LP backend unavailable")
         grant = _PIVOTS - p.work.pivots
         if grant <= 0:
             raise Budget("simplex pivot limit")
@@ -967,6 +980,7 @@ class Relaxation:
             bounds=self.bounds,
             time_limit=max(0.0, p.work.deadline - time.perf_counter()),
             max_iter=grant,
+            verify_failures=False,
         )
         from discopt.solvers.lp_pounce import SolveStatus
 
@@ -1168,6 +1182,9 @@ def attempt(model, time_limit=60.0):
             result.bound = best
             result.root_bound = best
             x = xx
+    except BackendUnavailable as exc:
+        result.applicable = False
+        result.reason = str(exc)
     except Refuse as exc:
         result.reason = str(exc)
     finally:
@@ -1195,6 +1212,7 @@ def _solve_with_fractional(solve, model, args, kwargs):
     from dataclasses import replace
 
     from discopt.solvers._gap import reported_gap
+    from discopt.solver import _bound_crosses_objective
 
     started = time.perf_counter()
 
@@ -1279,6 +1297,20 @@ def _solve_with_fractional(solve, model, args, kwargs):
     call["time_limit"] = max(0.0, limit - (time.perf_counter() - started))
     res = solve(model, **call)
     acted = False
+    if (
+        out.bound is not None
+        and res.x is not None
+        and _bound_crosses_objective(sign * out.bound, res.objective, sign < 0)
+    ):
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "fractional bound refused: original-unit bound %.17g crosses native incumbent %.17g",
+            sign * out.bound,
+            res.objective,
+        )
+        out.reason = "feature bound crosses native incumbent"
+        out.bound = None
     if out.bound is not None and res.status not in (
         "error",
         "infeasible",

@@ -490,7 +490,7 @@ def test_pounce_fallback_refuses_without_a_pivot_capped_backend(monkeypatch):
 
     monkeypatch.setattr(lp_backend, "_lp_simplex", lambda: None)
     a = fh.attempt(ratio_model(), 10)
-    assert a.bound is None and "pivot-capped" in a.reason
+    assert not a.applicable and a.bound is None and "pivot-capped" in a.reason
 
     def native(
         model,
@@ -629,3 +629,105 @@ def test_feature_gap_closure_records_its_own_tolerance_authority(monkeypatch):
     out = fh.solve_with_fractional(native, ratio_model(), (), {"gap_tolerance": 0.2})
     assert out.status == "optimal" and out.gap_certified
     assert out._judged_gap_tolerances == (0.2, 1e-6)
+
+
+def test_numerical_proposal_does_not_start_an_uncapped_feasibility_lp(monkeypatch):
+    import discopt._rust as rust
+    from discopt.solvers import lp_milp_highs as hm
+
+    calls, engines = [], []
+    original_rust, original_highs = rust.solve_lp_warm_csc_py, hm._new_highs
+
+    def counted(*args, **kwargs):
+        out = original_rust(*args, **kwargs)
+        calls.append((kwargs.get("max_iter"), out[0], out[3]))
+        return out
+
+    def captured(module, options):
+        h = original_highs(module, options)
+        engines.append(h)
+        return h
+
+    monkeypatch.setattr(rust, "solve_lp_warm_csc_py", counted)
+    monkeypatch.setattr(hm, "_new_highs", captured)
+    monkeypatch.setattr(fh, "_PIVOTS", 13)
+    m = dm.Model()
+    x = [m.continuous("x" + str(j), lb=0, ub=4) for j in range(3)]
+    m.minimize(sum((j + 1) * v for j, v in enumerate(x)) / (1 + x[0]))
+    rows = [
+        ([0.0, 0.0, 2e-9], 2e11),
+        ([-0.02, -1e-6, 3e8], -0.02),
+        ([1e-12, 0.0, -3e6], 20.0),
+        ([2e7, -1e-9, 0.0], -0.30000000000000004),
+        ([0.03, -3e10, -1e-7], 0.0),
+    ]
+    for coefficients, rhs in rows:
+        m.subject_to(sum(c * v for c, v in zip(coefficients, x)) <= rhs)
+    a = fh.attempt(m, 10)
+    assert calls == [(13, "numerical", 12)]
+    assert not engines and a.bound is None
+
+
+@pytest.mark.parametrize("sense", ["min", "max"])
+def test_crossing_feature_bound_is_refused_without_changing_native_result(
+    monkeypatch, caplog, sense
+):
+    from discopt.modeling.core import SolveResult
+
+    sign = 1 if sense == "min" else -1
+    result = SolveResult(
+        status="feasible",
+        objective=sign * 1.0,
+        bound=sign * 0.0,
+        bound_valid=True,
+        gap_certified=False,
+        x={"x": np.array(1.0)},
+    )
+
+    def native(
+        model,
+        time_limit=10,
+        gap_tolerance=1e-4,
+        abs_gap_tolerance=None,
+        threads=1,
+        deterministic=True,
+        max_nodes=1,
+    ):
+        return result
+
+    monkeypatch.setattr(fh, "attempt", lambda *args: fh.Attempt(applicable=True, bound=2.0))
+    out = fh.solve_with_fractional(native, ratio_model(sense), (), {})
+    assert out is result and out.bound == sign * 0.0 and out.status == "feasible"
+    assert not out.gap_certified
+    assert out.solver_stats["fractional/refusal"] == "feature bound crosses native incumbent"
+    assert "crosses native incumbent" in caplog.text
+
+
+def test_integer_coefficient_range_check_matches_the_fraction_contract():
+    rng = np.random.default_rng(71)
+    values = [
+        Q(0),
+        Q(1),
+        -Q(1),
+        Q(2) ** 128,
+        -(Q(2) ** 128),
+        Q(2) ** -128,
+        -(Q(2) ** -128),
+        Q(2) ** 129,
+        Q(2) ** -129,
+    ]
+    for _ in range(200):
+        values.append(
+            Q(int(rng.integers(-(10**9), 10**9)), int(rng.integers(1, 10**9)))
+            * Q(2) ** int(rng.integers(-200, 200))
+        )
+    for value in values:
+        allowed = not value or fh._COEFF_LOW <= abs(value) <= fh._COEFF_HIGH
+        if allowed:
+            fh._check_coefficient(value)
+        else:
+            with pytest.raises(fh.Refuse, match="coefficient exponent"):
+                fh._check_coefficient(value)
+    # A ratio near one can still exceed the separate exact-arithmetic size cap.
+    with pytest.raises(fh.Refuse, match="coefficient bits"):
+        fh._check_coefficient(Q((1 << 2100) + 1, (1 << 2100) - 1))
