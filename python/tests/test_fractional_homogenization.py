@@ -341,3 +341,46 @@ def test_unrecognized_model_preserves_exact_call_options(monkeypatch):
     monkeypatch.setattr(fh, "attempt", lambda *args: fh.Attempt())
     assert fh.solve_with_fractional(native, ratio_model(), (), {}) == "unchanged"
     assert received == [{}]
+
+
+def test_construction_budget_stops_before_lp_acquisition(monkeypatch):
+    m = ratio_model()
+    for _ in range(60):
+        m.subject_to(m._variables[0] <= 3)
+    p = packet(m)
+    p.work.visits = 0
+    monkeypatch.setattr(fh, "_VISITS", 50)
+    with pytest.raises(fh.Refuse, match="work limit"):
+        fh.build_relaxation(p)
+
+
+def test_emitted_storage_cap_stops_before_lp_acquisition(monkeypatch):
+    m = ratio_model()
+    for _ in range(12):
+        m.subject_to(m._variables[0] <= 3)
+    monkeypatch.setattr(fh, "_NONZEROS", 12)
+    from discopt.solvers import lp_backend
+
+    monkeypatch.setattr(
+        lp_backend, "get_lp_solver", lambda: pytest.fail("packet limit reached too late")
+    )
+    a = fh.attempt(m, 10)
+    assert a.applicable and a.bound is None
+
+
+def test_negative_general_integer_labels_are_checked(monkeypatch):
+    m = dm.Model()
+    x = m.integer("x", lb=-3, ub=2)
+    m.minimize(x / (x + 5))
+    monkeypatch.setenv("DISCOPT_FRACTIONAL_HOMOGENIZATION", "1")
+    r = m.solve(time_limit=10)
+    assert r.status == "optimal" and r.gap_certified
+    assert float(r.x["x"]) == -3 and r.objective == -1.5 and r.bound <= -1.5
+
+
+@pytest.mark.parametrize("coefficient", [-1.0, 0.0])
+def test_nonpositive_carrier_objective_coefficient_refuses(coefficient):
+    m = ratio_model(carrier=True)
+    m.minimize(coefficient * m._variables[1])
+    a = fh.attempt(m, 10)
+    assert not a.applicable and a.bound is None

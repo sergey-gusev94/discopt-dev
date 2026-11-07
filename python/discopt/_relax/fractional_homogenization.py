@@ -12,6 +12,7 @@ import math
 import time
 from dataclasses import dataclass, field
 from fractions import Fraction as Q
+from functools import lru_cache
 
 import numpy as np
 import scipy.sparse as sp
@@ -34,6 +35,9 @@ _NONZEROS = 2_000_000
 _PIVOTS = 100_000
 _NODES = 128
 _ANCHORS = 8
+_COEFF_LOW = Q(2) ** -128
+_COEFF_HIGH = Q(2) ** 128
+_MAG_HIGH = Q(2) ** 256
 
 
 class Refuse(Exception):
@@ -54,11 +58,12 @@ class Work:
             raise Refuse("solve deadline")
 
 
+@lru_cache(maxsize=4096)
 def _q(x):
     if not math.isfinite(float(x)):
         raise Refuse("nonfinite coefficient")
     out = Q(float(x))
-    if out and not Q(2) ** -128 <= abs(out) <= Q(2) ** 128:
+    if out and not _COEFF_LOW <= abs(out) <= _COEFF_HIGH:
         raise Refuse("coefficient exponent")
     return out
 
@@ -129,7 +134,7 @@ def _sumterms(e, scale=Q(1)):
     stack = [(e, scale)]
     while stack:
         t, c = stack.pop()
-        if c and not Q(2) ** -128 <= abs(c) <= Q(2) ** 128:
+        if c and not _COEFF_LOW <= abs(c) <= _COEFF_HIGH:
             raise Refuse("coefficient exponent")
         if c.numerator.bit_length() + c.denominator.bit_length() > 4096:
             raise Refuse("coefficient bits")
@@ -332,6 +337,9 @@ def _mentions(root, target, work):
 
 def recognize(model, work):
     vs = model._variables
+    if len(vs) > _NONZEROS // 4:
+        raise Refuse("scaled box storage")
+    work.tick(len(vs))
     if not vs or any(v.size != 1 for v in vs) or model._objective is None:
         raise Refuse("scalar model required")
     if getattr(model, "_builder_linear_blocks", []) or getattr(model, "_parameters", []):
@@ -590,9 +598,9 @@ def recognize(model, work):
         dmin, dmax = -dmax, -dmin
     if dmin <= 0:
         raise Refuse("denominator sign")
-    if dmin < Q(2) ** -128 or dmax > Q(2) ** 256:
+    if dmin < _COEFF_LOW or dmax > _MAG_HIGH:
         raise Refuse("denominator exponent")
-    if any(max(abs(lo[j]), abs(up[j])) > Q(2) ** 128 for j in used):
+    if any(max(abs(lo[j]), abs(up[j])) > _COEFF_HIGH for j in used):
         raise Refuse("box exponent")
     pack.dl = dmin
     pack.du = dmax
@@ -727,6 +735,7 @@ class Relaxation:
     cost: list = field(default_factory=list)
     mp: dict = field(default_factory=dict)
     rewards: list = field(default_factory=list)
+    nonzeros: int = 0
 
     def var(self, lo, up, c=Q(0)):
         self.bounds.append((_down(lo), _up(up)))
@@ -734,6 +743,10 @@ class Relaxation:
         return len(self.bounds) - 1
 
     def row(self, a, lo=None, up=None):
+        self.p.work.tick(len(a) + 1)
+        self.nonzeros += len(a)
+        if self.nonzeros > _NONZEROS:
+            raise Refuse("emitted LP storage")
         a = {j: (c if isinstance(c, Q) else Q(c)) for j, c in a.items() if c}
         err = Q(0)
         out = {}
@@ -781,9 +794,12 @@ class Relaxation:
         ix = []
         ptr = [0]
         for row in rows:
+            p.work.tick(len(row))
             data.extend(row.values())
             ix.extend(row)
             ptr.append(len(data))
+        if len(data) > _NONZEROS:
+            raise Refuse("node LP storage")
         A = sp.csr_matrix((data, ix, ptr), shape=(len(rows), len(self.cost)))
         row_lower = np.array([a for a, b in sides])
         u = np.array([b for a, b in sides])
@@ -809,6 +825,7 @@ class Relaxation:
         dual = np.zeros(len(rows))
         np.add.at(dual, upper, out.dual_values[: len(upper)])
         np.add.at(dual, lower, -out.dual_values[len(upper) :])
+        p.work.tick(A.nnz + A.shape[1])
         b = verify_dual(
             A,
             row_lower,
@@ -897,7 +914,7 @@ def _carrier_correct(p, b):
     count = 8 * p.expr_ops + 64
     unit = Q(_EPS)
     gamma = count * unit / (1 - count * unit)
-    if max(magnitude, dmag) > Q(2) ** 256:
+    if max(magnitude, dmag) > _MAG_HIGH:
         raise Refuse("evaluation exponent")
     magnitude += 1  # covers all underflow errors in the admitted exponent range
     derr = gamma * dmag
