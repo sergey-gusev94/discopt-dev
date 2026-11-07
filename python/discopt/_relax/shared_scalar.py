@@ -359,6 +359,8 @@ def strengthen(milp, blocks, *, initial=None, deadline=None):
 
 
 def _append_native(spec, cuts):
+    if not cuts:
+        return
     ptr = list(spec["fixed_row_ptr"])
     cols = list(spec["fixed_cols"])
     values = list(spec["fixed_coeffs"])
@@ -376,7 +378,7 @@ def _append_native(spec, cuts):
 
 def attach_native(spec, bundle, *, deadline=None, out_rows=None):
     """Separate the first accepted real root, before primal seed and cutoff OBBT."""
-    bound_spec, milp, identities = bundle
+    bound_spec, milp, varmap = bundle
     if bound_spec is not spec or spec["n_cols"] != len(milp._c):
         raise ValueError("shared scalar native layout does not match its producer")
     _, cuts, stats = strengthen(
@@ -384,14 +386,16 @@ def attach_native(spec, bundle, *, deadline=None, out_rows=None):
     )
     _append_native(spec, cuts)
     if out_rows is not None and cuts:
+        from discopt._relax.mccormick_lp import column_identities
+        identities = column_identities(varmap, spec["n_cols"], spec["n_orig"], affine_powers=True)
         out_rows.append((cuts, identities, tuple(milp._bounds[:spec["n_orig"]])))
     return stats
 
 
 def inherit_native(spec, bundle, source):
     """Replay only feature rows from a containing real-root box by semantics."""
-    from discopt._relax.mccormick_lp import _remap_pool_rows
-    bound_spec, milp, identities = bundle
+    from discopt._relax.mccormick_lp import _remap_pool_rows, column_identities
+    bound_spec, milp, varmap = bundle
     if bound_spec is not spec or spec["n_cols"] != len(milp._c):
         raise ValueError("shared scalar native layout does not match its producer")
     cuts, old_ids, old_box = source
@@ -399,6 +403,7 @@ def inherit_native(spec, bundle, source):
            in zip(milp._bounds[:spec["n_orig"]], old_box)):
         return
     R, rhs = _matrix([(c,r,0) for c,r in cuts], len(old_ids))
+    identities = column_identities(varmap, spec["n_cols"], spec["n_orig"], affine_powers=True)
     A, b, _, _ = _remap_pool_rows(R.toarray(), rhs, old_ids, identities, spec["n_cols"])
     if A is not None:
         _append_native(spec, [(dict(enumerate(-row)), -side) for row,side in zip(A,b)])

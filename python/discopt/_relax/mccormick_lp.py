@@ -2312,15 +2312,16 @@ class MccormickLPRelaxer:
                 milp, getattr(milp, "_shared_scalar_blocks", []),
                 initial=res, deadline=_deadline,
             )
-            ordinary_ids = column_identities(varmap, n_total, self._n_orig)
-            # The ordinary pool already carries bare-power rows when requested.
-            # Keep only feature rows it cannot map, or all feature rows when the
-            # ordinary pool is disabled. Never enable capture of other families.
-            private_rows = [(c,r) for c,r in feature_rows if out_cuts is None
-                            or any(ordinary_ids[k][0] == "opaque" for k,a in c.items() if a)]
-            if private_rows:
-                A, b = _matrix([(c,r,0) for c,r in private_rows], n_total)
-                self._shared_scalar_pool = (A, b, column_identities(varmap, n_total, self._n_orig, affine_powers=True))
+            if feature_rows:
+                ordinary_ids = column_identities(varmap, n_total, self._n_orig)
+                # The ordinary pool already carries bare-power rows when requested.
+                # Keep only feature rows it cannot map, or all feature rows when the
+                # ordinary pool is disabled. Never enable capture of other families.
+                private_rows = [(c,r) for c,r in feature_rows if out_cuts is None
+                                or any(ordinary_ids[k][0] == "opaque" for k,a in c.items() if a)]
+                if private_rows:
+                    A, b = _matrix([(c,r,0) for c,r in private_rows], n_total)
+                    self._shared_scalar_pool = (A, b, column_identities(varmap, n_total, self._n_orig, affine_powers=True))
 
         # Capture the rows the separation chain just appended, for the root cut
         # pool. Stated over this node's lifted column space (``n_total`` columns).

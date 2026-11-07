@@ -2482,12 +2482,13 @@ def _try_native_spatial_kernel(
     _native_jax_s += time.perf_counter() - _t_phase
     if spec is None:
         return None  # model outside the covered subset -> Python path
-    _ss_source_spec = spec
+    _ss_source_id = id(spec) if _ss_roots else None
     _ss_rows = []
     if _ss_roots:
         from discopt._relax.shared_scalar import attach_native
         _t_shared = time.perf_counter()
         attach_native(spec, _ss_roots[-1], deadline=outer_deadline, out_rows=_ss_rows)
+        _ss_roots.clear()
         _native_jax_s += time.perf_counter() - _t_shared
     meta = {k: spec.pop(k) for k in list(spec) if k.startswith("meta_")}
     sign = float(meta["meta_obj_sense_sign"])
@@ -2527,7 +2528,7 @@ def _try_native_spatial_kernel(
                 return None
             _s = build_spatial_kernel_spec(
                 model, bounds=_box, deadline=outer_deadline,
-                **({"out_shared_scalar": _ss_roots} if _ss_roots is not None else {}),
+                **({"out_shared_scalar": _ss_roots} if _ss_rows else {}),
             )
             if _s is not None:
                 for _k in [k for k in _s if k.startswith("meta_")]:
@@ -2562,13 +2563,15 @@ def _try_native_spatial_kernel(
         _native_jax_s += time.perf_counter() - _t_phase
 
     # A tighter accepted cutoff box inherits only the early real-root feature rows.
-    if spec is not _ss_source_spec and _ss_rows:
+    if _ss_rows and id(spec) != _ss_source_id:
         from discopt._relax.shared_scalar import inherit_native
         _t_shared = time.perf_counter()
         for _ss_bundle in reversed(_ss_roots):
             if _ss_bundle[0] is spec:
                 inherit_native(spec, _ss_bundle, _ss_rows[0])
                 break
+        _ss_roots.clear()
+        _ss_bundle = None
         _native_jax_s += time.perf_counter() - _t_shared
 
     remaining = None if outer_deadline is None else max(0.0, outer_deadline - time.perf_counter())

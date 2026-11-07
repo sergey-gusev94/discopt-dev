@@ -2570,7 +2570,7 @@ def _uniform_relaxation_delegate(
     # Affine squares ``(c·x_j+d)**2`` (#640 Bucket 3): ``(var, aux) -> (coeff, const)``
     # for the incremental McCormick patch's closed-form envelope regeneration.
     vm["affine_square"] = dict(rel.affine_square_map)
-    vm["affine_power"] = list(rel.affine_power_atom_specs)
+    vm["affine_power"] = rel.affine_power_atom_specs
     # Ratio-of-products lifts (issue #309): the quotient aux column each exact
     # ``(Π x_i)/(Π y_j)`` of bare originals was lifted to, for the integer-ratio
     # partition bound.

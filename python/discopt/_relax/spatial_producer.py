@@ -589,12 +589,9 @@ def build_spatial_kernel_spec(
         meta_obj_sense_sign=float(getattr(rel, "obj_sense_sign", 1.0)),
         meta_obj_offset=float(getattr(rel, "obj_offset", 0.0)),
     )
-    if out_shared_scalar is not None:
-        from discopt._relax.mccormick_lp import column_identities
-        identities = column_identities(
-            {"monomial": rel_real.monomial_map, "affine_power": rel_real.affine_power_atom_specs},
-            spec["n_cols"], n_orig, affine_powers=True)
-        out_shared_scalar.append((spec, rel_real.model, identities))
+    if out_shared_scalar is not None and getattr(rel_real.model,"_shared_scalar_blocks",[]):
+        out_shared_scalar.append((spec, rel_real.model,
+            {"monomial": rel_real.monomial_map, "affine_power": rel_real.affine_power_atom_specs}))
     return spec
 
 

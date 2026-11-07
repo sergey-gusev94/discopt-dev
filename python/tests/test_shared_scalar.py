@@ -219,6 +219,8 @@ def test_switch_on_identity_without_pairs_on_cold_python_tree(monkeypatch):
         if kwargs.get("out_cuts") is not None: captures.append(True)
         return original(self,*args,**kwargs)
     monkeypatch.setattr(MccormickLPRelaxer,"solve_at_node",spy)
+    import discopt._relax.mccormick_lp as mc
+    monkeypatch.setattr(mc,"column_identities",lambda *a,**k: pytest.fail("pair-free solve must not build pool identities"))
     def solve(flag):
         monkeypatch.setenv(ss.FLAG,flag)
         m=dm.Model();x=m.continuous("x",lb=-2,ub=2);y=m.continuous("y",lb=-2,ub=2)
@@ -306,3 +308,21 @@ def test_native_replay_into_tighter_real_root(monkeypatch):
         for j in range(n,len(target["fixed_rhs"])):
             lo,hi=target["fixed_row_ptr"][j:j+2]
             assert sum(F(float(a))*vals[int(k)] for a,k in zip(target["fixed_coeffs"][lo:hi],target["fixed_cols"][lo:hi]))<=F(float(target["fixed_rhs"][j]))
+
+
+def test_native_without_cuts_keeps_fixed_arrays_and_skips_identities(monkeypatch):
+    import discopt._relax.mccormick_lp as mc
+    from discopt._relax.spatial_producer import build_spatial_kernel_spec
+    monkeypatch.setenv(ss.FLAG,"1")
+    monkeypatch.setattr(mc,"column_identities",lambda *a,**k: pytest.fail("no-cut native gate must not build identities"))
+    m=dm.Model();x=m.continuous("x",lb=0,ub=1);y=m.continuous("y",lb=0,ub=1)
+    m.minimize(x*y)
+    bundles=[];spec=build_spatial_kernel_spec(m,out_shared_scalar=bundles)
+    assert not bundles  # no retained LP model when the structural gate fails
+    bundles=[];spec=build_spatial_kernel_spec(model(),out_shared_scalar=bundles)
+    bundles[-1][1]._objective_bound_valid=False
+    fields=["fixed_row_ptr","fixed_cols","fixed_coeffs","fixed_rhs"]
+    arrays=[spec[k] for k in fields]
+    stats=ss.attach_native(spec,bundles[-1])
+    assert stats["rows"]==0
+    assert all(spec[k] is a for k,a in zip(fields,arrays))
