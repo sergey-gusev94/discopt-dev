@@ -15349,7 +15349,15 @@ def solve_model(
         from discopt._relax.rotated_cone import prepare as _prepare_rotated_cones
         if (_solver is None and nlp_bb is None and decomposition is None
                 and decomposition_structure is None and not record_decomposition
-                and not lagrangian_bound and lazy_constraints is None
+                and not lagrangian_bound and warm_start is None
+                and not cutting_planes and not psd_cuts and not rlt_cuts
+                and rlt == "auto" and cuts == "auto" and mccormick_bounds == "auto"
+                and presolve and not presolve_polynomial and not presolve_reverse_ad
+                and not eigenvalue_root_bound and subnlp_enabled
+                and subnlp_backend == "auto" and subnlp_frequency == 20
+                and subnlp_max_calls == 200 and subnlp_options is None
+                and root_cut_rounds is None and root_cut_max is None
+                and lazy_constraints is None
                 and incumbent_callback is None and cut_callback is None
                 and node_callback is None and nlp_solver == "pounce"
                 and os.environ.get("DISCOPT_NLP_EVAL", "tape") == "tape"

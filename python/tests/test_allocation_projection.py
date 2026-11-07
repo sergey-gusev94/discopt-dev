@@ -384,3 +384,16 @@ def test_cone_retry_and_polish_use_absolute_deadline(monkeypatch):
         ev, np.zeros(3), np.zeros(3), np.ones(3), [(0, 0)], {"max_wall_time": 30.0}, convex=True
     )
     assert calls == [1.0]
+
+
+@pytest.mark.parametrize("options", [{"presolve": False}, {"subnlp_frequency": 1}])
+def test_spatial_options_decline_cone_route(monkeypatch, options):
+    import discopt._relax.rotated_cone as cone
+
+    m, x, t, z = model()
+
+    def refused(*args, **kwargs):
+        pytest.fail("cone route bypassed an explicit spatial option")
+
+    monkeypatch.setattr(cone, "prepare", refused)
+    m.solve(time_limit=0.1, max_nodes=1, **options)
