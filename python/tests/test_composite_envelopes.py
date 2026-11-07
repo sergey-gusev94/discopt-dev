@@ -41,7 +41,7 @@ def test_scalar_range_and_backtracking():
     assert first[0] <= 0 and 1 / math.e <= first[1] < 0.369
     child = ce.scalar_range(node, [2.0], [4.0], analysis)
     assert child[0] <= 4 * math.exp(-4) and child[1] >= 2 * math.exp(-2)
-    assert child[1] < first[1]
+    assert child == first
     assert ce.scalar_range(node, [0.0], [8.0], analysis) == first
     analysis.composite.scalar_work = 10_000_000
     assert ce.scalar_range(node, [0.0], [8.0], analysis) == first
@@ -281,3 +281,52 @@ def test_literal_identity_does_not_expand_shared_dag():
     literal = ce._literal(dm.sqrt(q) + dm.sqrt(q), state)
     assert ce._key(literal.children[0]) == ce._key(literal.children[1])
     assert state.visits < 1000
+
+
+def test_scalar_covers_native_bound_allowance():
+    from types import SimpleNamespace
+    from discopt.solver import _point_within_variable_box
+
+    m = Model()
+    x = m.continuous("x", lb=1.0002, ub=1.0003)
+    m.minimize((1000 * (x - 1)) * dm.exp(-10000 * (x - 1)))
+    a = _get_analysis_cache(m)
+    p = 1.0003009
+    assert _point_within_variable_box(SimpleNamespace(variable_bounds=([1.0002], [1.0003])), [p])
+    lower, upper = ce.scalar_range(a.dag.objective, [1.0002], [1.0003], a)
+    actual = 1000 * (p - 1) * math.exp(-10000 * (p - 1))
+    assert lower <= actual <= upper
+
+
+@pytest.mark.parametrize("shared", [True, False])
+def test_complete_literal_recognition_is_bounded(shared):
+    m = Model()
+    x = m.continuous("x", lb=.1, ub=.9)
+    value = x
+    for _ in range(28 if shared else 1500):
+        value = value * (value if shared else .99)
+    m.minimize(value)
+    with ce.solve_scope():
+        ce.prepare_radial(m)
+        state = ce._STATE.get()
+        assert state.visits <= ce._RECOGNITION_BUDGET + 1
+        assert not state.radial_cache
+
+
+def test_partial_radial_budget_leaves_native_solve_time(monkeypatch):
+    monkeypatch.setenv("DISCOPT_COMPOSITE_ENVELOPES", "1")
+    monkeypatch.setattr(ce, "_RADIAL_FIRST", 8)
+    monkeypatch.setattr(ce, "_RADIAL_STEP", 8)
+    m = _radial_model()
+    r = m.solve(time_limit=10, threads=1, deterministic=True, max_nodes=1)
+    assert r.bound is not None
+    assert r.objective is not None
+
+
+def test_explicit_zero_in_radial_radius():
+    m = Model()
+    x = m.continuous("x", lb=-1, ub=1)
+    q = sum([x**2])
+    r = dm.sqrt(q)
+    m.minimize((1 + 2*r + q) * dm.exp(-2*r))
+    assert ce.capture_radial(m, ce.Budget()).atoms

@@ -29,6 +29,10 @@ _NEAR = Context(prec=40)
 _RECOGNITION_BUDGET = 200_000
 _EXACT_BUDGET = 1_000_000
 _ATOM_BUDGET = 2_000_000
+_SCALAR_BUDGET = 100_000
+_SCALAR_CALL = 2_048
+_RADIAL_FIRST = 8_000
+_RADIAL_STEP = 32_000
 
 
 class Refuse(Exception):
@@ -157,6 +161,11 @@ def iv(x):
 
 @dataclasses.dataclass
 class Budget:
+    deadline: object = None
+    walk_depth: int = 0
+    atom_stop: int = _RADIAL_FIRST
+    radial_progress: dict = dataclasses.field(default_factory=dict)
+    root_ranges: dict = dataclasses.field(default_factory=dict)
     visits: int = 0
     scalar_work: int = 0
     atoms: int = 0
@@ -174,6 +183,7 @@ class Budget:
             raise Refuse("certificate deadline")
 
     def visit(self, n=1):
+        self.check(self.deadline)
         self.visits += n
         if self.visits > _RECOGNITION_BUDGET:
             raise Refuse("recognition cap")
@@ -275,13 +285,15 @@ def _affine(node):
     return None
 
 
-def _carrier(node, state):
+def _carrier(node, state, depth=0):
     state.visit()
+    if depth >= 128:
+        raise Refuse("carrier depth")
     a = _affine(node)
     if a is not None:
         return a
     for child in node.children:
-        found = _carrier(child, state)
+        found = _carrier(child, state, depth + 1)
         if found is not None:
             return found
     return None
@@ -355,7 +367,7 @@ def scalar_pattern(node, state):
 
 def _eval(tape, x, state, local):
     n = len(tape)
-    if state.scalar_work + n > 10_000_000 or local[0] < n:
+    if state.scalar_work + n > _SCALAR_BUDGET or local[0] < n:
         raise Refuse("scalar opcode cap")
     state.scalar_work += n
     local[0] -= n
@@ -390,6 +402,8 @@ def scalar_range(node, lb, ub, analysis, deadline=None):
     try:
         if node not in state.scalar_cache:
             state.check(deadline)
+        if state.scalar_work >= _SCALAR_BUDGET and node not in state.root_ranges:
+            return None
         pattern = scalar_pattern(node, state)
         if pattern is None:
             return None
@@ -398,8 +412,17 @@ def scalar_range(node, lb, ub, analysis, deadline=None):
         for j, w in a:
             if not (math.isfinite(lb[j]) and math.isfinite(ub[j]) and lb[j] <= ub[j]):
                 return None
-            box = box + iv(w) * IV(dec(lb[j]), dec(ub[j]))
+            box = box + iv(w) * IV(
+                _DN.subtract(dec(lb[j]), dec(1e-6)),
+                _UP.add(dec(ub[j]), dec(1e-6)))
         lo, hi = box.floats()
+        old = state.root_ranges.get(node)
+        if old is not None:
+            lower, upper, result = old
+            if lower <= lo <= hi <= upper:
+                return result
+        if state.scalar_work >= _SCALAR_BUDGET:
+            return None
         key = (node, lo, hi)
         if key in state.range_cache:
             return state.range_cache[key]
@@ -409,15 +432,8 @@ def scalar_range(node, lb, ub, analysis, deadline=None):
             if len(state.range_cache) < 4096:
                 state.range_cache[key] = result
             return result
-        for (old_node, lower, upper), old_range in state.range_cache.items():
-            if old_node is node and lower <= lo <= hi <= upper:
-                inherited = (
-                    old_range
-                    if inherited is None
-                    else (max(inherited[0], old_range[0]), min(inherited[1], old_range[1]))
-                )
         state.check(deadline)
-        local = [100_000 if not any(k[0] is node for k in state.range_cache) else 16_384]
+        local = [_SCALAR_CALL]
         # The first enclosure may refuse a domain crossing. Subdivision of a
         # partially undefined function is deliberately excluded in discopt.
         first = _eval(tape, IV(dec(lo), dec(hi)), state, local).floats()
@@ -427,7 +443,7 @@ def scalar_range(node, lb, ub, analysis, deadline=None):
             try:
                 lower, u = _eval(tape, iv(x), state, local).floats()
                 minimum, maximum = min(minimum, u), max(maximum, lower)
-            except (Refuse, DecimalException, OverflowError):
+            except (Refuse, DecimalException, OverflowError, RecursionError):
                 break
         while len(cover) < 512 and local[0] >= 3 * len(tape):
             try:
@@ -446,21 +462,18 @@ def scalar_range(node, lb, ub, analysis, deadline=None):
                 v = _eval(tape, iv(m), state, local).floats()
                 left = _eval(tape, IV(dec(lower), dec(m)), state, local).floats()
                 right = _eval(tape, IV(dec(m), dec(u)), state, local).floats()
-            except (Refuse, DecimalException, OverflowError):
+            except (Refuse, DecimalException, OverflowError, RecursionError):
                 break
             minimum, maximum = min(minimum, v[1]), max(maximum, v[0])
             cover[j] = (lower, m, left)
             cover.append((m, u, right))
         result = min(c[2][0] for c in cover), max(c[2][1] for c in cover)
-        # Larger-box proofs remain available after branching and backtracking.
-        for (old_node, lower, u), r in state.range_cache.items():
-            if old_node is node and lower <= lo <= hi <= u:
-                result = max(result[0], r[0]), min(result[1], r[1])
+        state.root_ranges[node] = (lo, hi, result)
         if len(state.range_cache) < 4096:
             state.range_cache[key] = result
             state.template_cache[template] = result
         return result
-    except (Refuse, DecimalException, OverflowError):
+    except (Refuse, DecimalException, OverflowError, RecursionError):
         return inherited
     finally:
         state.seconds += time.perf_counter() - start
@@ -521,6 +534,22 @@ def _literal(expr, state):
     return memo[id(expr)]
 
 
+def _metered(function):
+    @functools.wraps(function)
+    def wrapped(x, *args):
+        state = args[-1]
+        state.visit()
+        if state.walk_depth >= 64:
+            raise Refuse("literal algebra depth")
+        state.walk_depth += 1
+        try:
+            return function(x, *args)
+        finally:
+            state.walk_depth -= 1
+    return wrapped
+
+
+@_metered
 def _constant(x, state):
     if x.kind == "const":
         return x.value
@@ -532,18 +561,28 @@ def _constant(x, state):
     raise Refuse("not a literal constant")
 
 
-def _factors(x):
-    if x.kind == "neg":
-        return (Literal("const", Fraction(-1)),) + _factors(x.children[0])
-    if x.kind == "*":
-        return tuple(y for c in x.children for y in _factors(c))
-    return (x,)
+def _factors(x, state):
+    result, stack = [], [x]
+    while stack:
+        state.visit()
+        n = stack.pop()
+        if n.kind == "neg":
+            result.append(Literal("const", Fraction(-1)))
+            stack.append(n.children[0])
+        elif n.kind == "*":
+            stack.extend(reversed(n.children))
+        else:
+            result.append(n)
+        if len(result) + len(stack) > 512:
+            raise Refuse("literal factor count")
+    return tuple(result)
 
 
 def _terms(x, state, weight=Fraction(1)):
     # Iterative for the long left-associated sums produced by some .nl readers.
     stack = [(x, weight)]
     while stack:
+        state.visit()
         n, w = stack.pop()
         if n.kind == "+":
             stack.extend((c, w) for c in reversed(n.children))
@@ -570,6 +609,7 @@ def _terms(x, state, weight=Fraction(1)):
             yield w, n
 
 
+@_metered
 def _linear(x, state):
     if x.kind == "var":
         return {x.value: Fraction(1)}, Fraction(0)
@@ -611,6 +651,7 @@ def _sqrt_base(x):
     raise Refuse("not a literal square root")
 
 
+@_metered
 def _poly(x, radius, state):
     if _key(x) == _key(radius):
         return {2: Fraction(1)}
@@ -675,12 +716,12 @@ def capture_radial(model, state):
             continue
         except Refuse:
             pass
-        factors = _factors(term)
+        factors = _factors(term, state)
         exps = [c for c in factors if c.kind == "exp"]
         if len(exps) != 1:
             raise Refuse("radial exponential factor")
         expnode = exps[0]
-        arg = _factors(expnode.children[0])
+        arg = _factors(expnode.children[0], state)
         roots, coefficient = [], Fraction(1)
         for c in arg:
             try:
@@ -702,7 +743,12 @@ def capture_radial(model, state):
             raise Refuse("negative profile quadratic")
         components = []
         for d, component in _terms(radius, state):
-            fs = _factors(component)
+            try:
+                if _constant(component, state) == 0:
+                    continue
+            except Refuse:
+                pass
+            fs = _factors(component, state)
             squares = []
             for c in fs:
                 if c.kind == "**" and c.children[1].kind == "const" and c.children[1].value == 2:
@@ -788,7 +834,7 @@ def _radial_data(radial, state):
 
 def _coefficients(radial, data, midpoint, state):
     n = len(midpoint)
-    if state.atoms + len(data) > _ATOM_BUDGET:
+    if state.atoms + len(data) > min(_ATOM_BUDGET, state.atom_stop):
         raise Refuse("radial atom cap")
     state.atoms += len(data)
     m = tuple(iv(x) for x in midpoint)
@@ -917,12 +963,13 @@ class RootCertificate:
         return all(lower <= lb[j] <= ub[j] <= u for j, (lower, u) in zip(self.columns, self.box))
 
 
-def prepare_radial(model):
+def prepare_radial(model, deadline=None):
     """Read-only capture before any native canonicalization, under shared caps."""
     state = _STATE.get()
     if state is None or model._objective is None:
         return
     start = time.perf_counter()
+    state.deadline = deadline
     try:
         from discopt._relax.model_utils import flat_variable_bounds
 
@@ -959,7 +1006,7 @@ def prepare_radial(model):
             None,
         )
         state.applicable = True
-    except (Refuse, DecimalException, OverflowError):
+    except (Refuse, DecimalException, OverflowError, RecursionError):
         pass
     finally:
         state.seconds += time.perf_counter() - start
@@ -980,7 +1027,7 @@ def _timed(function):
 
 
 @_timed
-def root_certificate(model, lb, ub, deadline=None):
+def root_certificate(model, lb, ub, deadline=None, *, refine=False):
     state = _STATE.get()
     if state is None or model._objective is None:
         return None
@@ -998,15 +1045,20 @@ def root_certificate(model, lb, ub, deadline=None):
         or any(a is not b for a, b in zip(variables, model._variables))
     ):
         return None
-    if cached is not None:
+    if cached is not None and not refine:
         return cached if cached.contains(lb, ub) else None
-    completed = None
+    state.atom_stop = min(_ATOM_BUDGET, state.atoms + (_RADIAL_STEP if refine else _RADIAL_FIRST))
+    completed = cached
+    progress = state.radial_progress.get(id(expr))
     try:
         state.check(deadline)
-        data, lam = _radial_data(radial, state)
-        lo, hi = tuple(lower for lower, _ in radial.box), tuple(u for _, u in radial.box)
-        bound, best = _cell(radial, data, lam, lo, hi, state)
-        heap, serial = [(bound, 0, lo, hi)], 0
+        if progress is None:
+            data, lam = _radial_data(radial, state)
+            lo, hi = tuple(lower for lower, _ in radial.box), tuple(u for _, u in radial.box)
+            bound, best = _cell(radial, data, lam, lo, hi, state)
+            heap, serial = [(bound, 0, lo, hi)], 0
+        else:
+            data, lam, lo, hi, heap, serial, best = progress
         while len(heap) < 4096:
             completed = RootCertificate(heap[0][0], radial.columns, radial.box, len(heap))
             if best - heap[0][0] <= 1e-4 * max(1.0, abs(best)):
@@ -1030,8 +1082,11 @@ def root_certificate(model, lb, ub, deadline=None):
             heapq.heappush(heap, (max(old, b2), serial, tuple(l2), u))
             best = min(best, v1, v2)
         completed = RootCertificate(heap[0][0], radial.columns, radial.box, len(heap))
-    except (Refuse, DecimalException, OverflowError):
+    except (Refuse, DecimalException, OverflowError, RecursionError):
         pass
+    if "heap" in locals():
+        state.radial_progress[id(expr)] = data, lam, lo, hi, heap, serial, best
+        completed = RootCertificate(heap[0][0], radial.columns, radial.box, len(heap))
     if completed is not None and completed.contains(lb, ub):
         state.radial_cache[id(expr)] = expr, variables, radial, completed
         return completed

@@ -14673,7 +14673,7 @@ def solve_model(
     if os.environ.get("DISCOPT_COMPOSITE_ENVELOPES", "0") == "1":
         from discopt._relax.composite_envelopes import prepare_radial, root_certificate
 
-        prepare_radial(model)
+        prepare_radial(model, _solve_t0 + float(time_limit))
         _ce_lb, _ce_ub = flat_variable_bounds(model)
         root_certificate(model, _ce_lb, _ce_ub, _solve_t0 + float(time_limit))
 
@@ -23499,6 +23499,14 @@ def solve_model(
             )
         tree.process_evaluated()
         rust_time += time.perf_counter() - t_rust_start
+        if os.environ.get("DISCOPT_COMPOSITE_ENVELOPES", "0") == "1":
+            from discopt._relax.composite_envelopes import root_certificate, _STATE
+
+            certificate = root_certificate(model, lb, ub, _deadline, refine=True)
+            if certificate is not None and certificate.contains(lb, ub):
+                tree.seed_root_bound(certificate.lower)
+                _STATE.get().acted = True
+
 
         # #1510: the tree keeps every node it fathomed as a TIGHT box (no
         # branchable dimension left) as a permanent floor of its global dual
