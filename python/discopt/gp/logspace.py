@@ -527,7 +527,7 @@ class _Plan:
                         else:
                             terms.append(dm.exp(self.aff(k, c * (1 - beta), u)))
                     for j, c in physical:
-                        if self.low[j] < 0 and (c >= 0 or lower <= self.tau):
+                        if self.low[j] < 0 and (c >= 0 or (1 - beta) * lower <= self.tau):
                             raise Refusal()
                         terms.append(
                             _direct(c * (1 - beta if c > 0 else 1 + beta)) * self.scalar[j]

@@ -244,3 +244,14 @@ def test_overflow_recovery_in_a_divisor_refuses():
     with np.errstate(over="ignore"):
         assert 1e308 / (np.float64(1000) ** 103 * np.float64(1)) == 0
     assert augment(m) is m
+
+
+def test_free_carrier_needs_an_accepted_set_positivity_proof():
+    m = dm.Model()
+    x = m.continuous("x", lb=1, ub=1.001)
+    y = m.continuous("y", lb=1, ub=1.001)
+    t = m.continuous("t", lb=-math.inf)
+    c = 1e-6 * (1 + 5e-7) / (1 - 1e-4 / (1 - 1e-4))
+    m.subject_to(c * x**0.5 * y**0.5 <= t)
+    m.minimize(t)
+    assert augment(m) is m
