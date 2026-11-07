@@ -60,7 +60,7 @@ class Jet:
         g={j:((a.grad.get(j,ZERO)*b.floating()).rounded()+(b.grad.get(j,ZERO)*a.floating()).rounded()).rounded() for j in a.grad.keys()|b.grad.keys()}
         return Jet(a.value*b.value,e,g)
     def inv(a):
-        v=a.value.inv(); f=a.floating().inv()
+        v=a.value.inv(); f=a.floating().inv().rounded()
         low=min(abs(a.value.lo),abs(a.value.hi))
         if low<=a.error: raise Refuse()
         e=a.error/(low*(low-a.error))+U*f.mag()+TINY
