@@ -10,8 +10,6 @@ from __future__ import annotations
 
 import contextvars
 import functools
-import inspect
-import numbers
 import math
 import os
 import sys
@@ -27,6 +25,7 @@ MAX_TERMS = 32768
 ACTIVE = contextvars.ContextVar("discopt_polar_safe_trig", default=False)
 STATE = contextvars.ContextVar("discopt_polar_state", default=None)
 BLOCKED = contextvars.ContextVar("discopt_polar_declined_solve", default=False)
+ENTRY_CLOCK = contextvars.ContextVar("discopt_polar_entry_clock", default=None)
 
 
 def enabled():
@@ -269,6 +268,20 @@ def clear_range_caches(model):
     model.__dict__.pop("_convexity_classification_cache", None)
 
 
+def solve_clock_start(model, entry):
+    """Start the owner's solve clock before the outer gate, exactly once.
+
+    Keep the requested limit intact: the owner records prework and forwards its
+    remaining budget itself. Nested solver calls start their own clocks against
+    that remainder, as they do with the feature off.
+    """
+    pending = ENTRY_CLOCK.get()
+    if pending is not None and pending[0] is model and pending[1] == entry:
+        ENTRY_CLOCK.set(None)
+        return pending[2]
+    return time.perf_counter()
+
+
 def scoped(fn):
     """Scope the safe interval policy to matched models, before preprocessing.
 
@@ -276,45 +289,18 @@ def scoped(fn):
     reads the switches. Nested calls inherit the safe policy; no global monkeypatch.
     """
 
-    signature = (
-        inspect.signature(fn) if fn.__name__ in ("solve", "solve_model") else None
-    )
-    time_parameter = signature.parameters.get("time_limit") if signature else None
-
     @functools.wraps(fn)
     def wrap(model, *args, **kwargs):
         gate_start = time.perf_counter() if enabled() else 0.0
 
-        def call_remaining():
-            # Charge this outer gate once. Nested calls inherit STATE/BLOCKED
-            # and their owner's already reduced budget. Admission itself stays
-            # deterministic, independent of the wall-clock solve deadline.
-            if time_parameter is None:
+        def call_with_clock():
+            if fn.__name__ not in ("solve", "solve_model"):
                 return fn(model, *args, **kwargs)
-            bound = signature.bind_partial(model, *args, **kwargs)
-            limit = bound.arguments.get("time_limit", time_parameter.default)
-            if isinstance(limit, numbers.Real) and math.isfinite(limit) and limit >= 0:
-                remaining = max(0.0, limit - (time.perf_counter() - gate_start))
-                # Preserve positional/keyword spelling for the owner's wrappers.
-                forwarded = dict(kwargs)
-                positional = list(args)
-                names = [
-                    p.name
-                    for p in signature.parameters.values()
-                    if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
-                ]
-                index = names.index("time_limit") - 1 if "time_limit" in names else None
-                if (
-                    "time_limit" not in kwargs
-                    and index is not None
-                    and len(args) > index
-                ):
-                    positional[index] = remaining
-                else:
-                    forwarded["time_limit"] = remaining
-                return fn(model, *positional, **forwarded)
-            # Preserve the original budget validator's handling of invalid input.
-            return fn(model, *args, **kwargs)
+            token = ENTRY_CLOCK.set((model, fn.__name__, gate_start))
+            try:
+                return fn(model, *args, **kwargs)
+            finally:
+                ENTRY_CLOCK.reset(token)
 
         def declined():
             if fn.__name__ not in ("solve_model", "solve"):
@@ -322,7 +308,7 @@ def scoped(fn):
             elapsed = time.perf_counter() - gate_start
             token = BLOCKED.set(True)
             try:
-                return call_remaining()
+                return call_with_clock()
             finally:
                 BLOCKED.reset(token)
                 print(
@@ -405,7 +391,7 @@ def scoped(fn):
         token = STATE.set(state)
         safe = ACTIVE.set(True)
         try:
-            return call_remaining()
+            return call_with_clock()
         finally:
             ACTIVE.reset(safe)
             STATE.reset(token)

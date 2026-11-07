@@ -13961,7 +13961,10 @@ def _validate_gdp_options(gdp_method: str, gdp_options: object) -> dict[str, Any
     return dict(gdp_options)
 
 
-from discopt._relax.polar_pair import scoped as _polar_scoped
+from discopt._relax.polar_pair import (
+    scoped as _polar_scoped,
+    solve_clock_start as _polar_solve_clock_start,
+)
 
 
 @_solve_leaves_model_unchanged
@@ -14663,7 +14666,7 @@ def solve_model(
     # (``now - t_start > time_limit``) and the reported wall time include the
     # preprocessing, and ``_remaining_budget()`` lets each preprocessing phase
     # clamp its own internal budget to the time actually left.
-    _solve_t0 = time.perf_counter()
+    _solve_t0 = _polar_solve_clock_start(model, "solve_model")
 
     def _remaining_budget() -> float:
         return max(0.0, float(time_limit) - (time.perf_counter() - _solve_t0))

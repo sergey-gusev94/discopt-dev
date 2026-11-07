@@ -671,7 +671,8 @@ def test_term_refusal_charges_work_and_pins_the_dag(monkeypatch):
 
 @pytest.mark.parametrize("admitted", [True, False])
 @pytest.mark.parametrize("call", ["keyword", "positional", "default", "spent"])
-def test_gate_time_counts_once_against_the_solve_budget(monkeypatch, admitted, call):
+@pytest.mark.parametrize("entry", ["public", "direct"])
+def test_gate_time_counts_once_against_the_solve_budget(monkeypatch, admitted, call, entry):
     from discopt._relax import polar_pair as pp
 
     model = _matched_model()
@@ -688,23 +689,30 @@ def test_gate_time_counts_once_against_the_solve_budget(monkeypatch, admitted, c
 
     @pp.scoped
     def solve_model(model, time_limit=60.0):
-        return time_limit
+        start = pp.solve_clock_start(model, "solve_model")
+        return max(0.0, time_limit - (clock[0] - start))
 
     @pp.scoped
     def solve(model, time_limit=60.0):
-        # Both STATE and BLOCKED inheritance avoid a second debit/gate.
-        return solve_model(model, time_limit=time_limit)
+        start = pp.solve_clock_start(model, "solve")
+        assert time_limit == (2.0 if call == "spent" else 60.0)
+        # The owner's clock includes the gate. STATE/BLOCKED inheritance avoids
+        # a second gate; the nested owner receives the remaining budget once.
+        remaining = max(0.0, time_limit - (clock[0] - start))
+        return solve_model(model, time_limit=remaining)
 
+    invoke = solve if entry == "public" else solve_model
     if call == "keyword":
-        result = solve(model, time_limit=60.0)
+        result = invoke(model, time_limit=60.0)
     elif call == "positional":
-        result = solve(model, 60.0)
+        result = invoke(model, 60.0)
     elif call == "spent":
-        result = solve(model, time_limit=2.0)
+        result = invoke(model, time_limit=2.0)
     else:
-        result = solve(model)
+        result = invoke(model)
     assert result == (0.0 if call == "spent" else 55.0)
     assert clock[0] == 15.0
+    assert pp.ENTRY_CLOCK.get() is None
 
 
 def test_feature_marker_matches_protocol(monkeypatch, capsys):

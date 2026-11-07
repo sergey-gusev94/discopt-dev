@@ -6553,7 +6553,10 @@ def _recover_if_else_auxes(model: "Model") -> int:
     return found
 
 
-from discopt._relax.polar_pair import scoped as _polar_scoped
+from discopt._relax.polar_pair import (
+    scoped as _polar_scoped,
+    solve_clock_start as _polar_solve_clock_start,
+)
 
 
 class Model:
@@ -10158,9 +10161,9 @@ class Model:
         TypeError
             If *initial_solution* contains non-Variable keys.
         """
-        # Entry clock: the #844 fallback below caps its budget at what is left of
-        # ``time_limit`` measured from HERE, not from the primary's start.
-        _t_solve0 = _time.perf_counter()
+        # Entry clock: includes an enabled polar gate before this body. The #844
+        # fallback caps its budget at what is left of the requested time_limit.
+        _t_solve0 = _polar_solve_clock_start(self, "solve")
         # #1873: refuse the retired McCormick-"nlp" route's options before any
         # route (native kernel, convex kernel, HiGHS, ...) can take the model and
         # silently ignore them.
