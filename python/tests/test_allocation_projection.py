@@ -9,6 +9,11 @@ from discopt._relax.rotated_cone import prepare
 from discopt.solver import _check_constraint_feasibility, _infer_constraint_bounds, _make_evaluator
 
 
+@pytest.fixture(autouse=True)
+def feature_on(monkeypatch):
+    monkeypatch.setenv("DISCOPT_ROTATED_CONE_ORACLE", "1")
+
+
 def model(scale=1, direction=1):
     m = dm.Model()
     x = m.continuous("x", lb=0, ub=1e6)
@@ -30,7 +35,7 @@ def test_exact_cone_and_caller_unchanged(scale, direction):
     row = m._constraints[0]
     n = prepare(m)
     assert n is not m and m._constraints[0] is row
-    assert n._variables is m._variables and n._objective is m._objective
+    assert [v.name for v in n._variables] == [v.name for v in m._variables]
     from discopt._relax.convexity import classify_model
 
     assert classify_model(n)[0]
@@ -185,3 +190,86 @@ def test_recomputed_sentinel_objective_cannot_be_an_incumbent():
     wrapped = n._rotated_cone_source.wrap(tree, n)
     assert wrapped.inject_incumbent(np.array([0.0, 1.0, 1.0]), 0.0) is False
     tree.inject_incumbent.assert_not_called()
+
+
+@pytest.mark.parametrize("h", [1.0, 1e8])
+def test_published_bound_support_covers_native_accepted_premises(h):
+    m = dm.Model()
+    x = m.continuous("x", lb=0, ub=1)
+    t = m.continuous("t", lb=0)
+    z = m.binary("z")
+    m.subject_to(x * x - h * t * z <= 0)
+    m.minimize(t + z)
+    n = prepare(m)
+    ev = _make_evaluator(n)
+    oracle = ev._rotated_cone_bound_evaluator
+    reference = np.array([0.5, 0.25 / h, 1.0])
+    oracle.evaluate_constraints(reference)
+    source = n._rotated_cone_source
+    for point in [np.array([0.5, (0.25 - 0.9e-4) / h, 1.0]), np.array([0.0, -0.9e-6, 0.0])]:
+        assert source.check(point, integer=True)
+        cols, coefs, constant = next(iter(oracle._rows.values()))
+        from fractions import Fraction as F
+
+        stored = F(constant) + sum((F(c) * F(float(point[i])) for i, c in zip(cols, coefs)), F(0))
+        assert stored <= 0
+    # A raw exact-norm support at the second point magnifies the bound allowance.
+    assert ev.evaluate_constraints(np.array([0.0, -0.9e-6, 0.0]))[0] > 1e-6
+
+
+def test_unbounded_flow_uses_tolerance_certified_affine_link():
+    m = dm.Model()
+    x = m.continuous("x", lb=0, ub=float("inf"))
+    t = m.continuous("t", lb=0)
+    z = m.binary("z")
+    m.subject_to(x <= 2 * z)
+    m.subject_to(x * x <= t * z)
+    m.minimize(t + z)
+    n = prepare(m)
+    assert n is not m
+    point = np.array([2 * 0.9e-6 + 0.9e-4, 0.0, 0.9e-6])
+    assert n._rotated_cone_source.check(point, integer=True)
+    ev = _make_evaluator(n)
+    oracle = ev._rotated_cone_bound_evaluator
+    values = oracle.evaluate_constraints(point)
+    assert np.all(values <= 0)
+
+
+def test_invalid_bound_import_and_none_result_abstain():
+    m, *_ = model()
+    n = prepare(m)
+    tree = Mock()
+    wrapped = n._rotated_cone_source.wrap(tree, n)
+    wrapped.import_results(
+        np.array([0, 1]), np.array([np.nan, np.inf]), np.zeros((2, 3)), np.ones(2, bool)
+    )
+    assert np.all(np.isneginf(tree.import_results.call_args.args[1]))
+    from discopt.modeling.core import SolveResult
+
+    r = SolveResult(status="unknown", objective=None, bound=None, x=None)
+    assert n._rotated_cone_source.finalize(r, 1e-4, 1e-6).bound is None
+
+
+def test_owned_safe_bound_does_not_require_kkt_or_finite_search_value(monkeypatch):
+    from discopt.solver import _apply_convex_node_safe_bounds
+    from discopt.solvers.convex_node_bound import SafeBoundBudget
+
+    m, x, t, z = model()
+    n = prepare(m)
+    evaluator = _make_evaluator(n)
+    cl, cu = _infer_constraint_bounds(n, evaluator)
+    raw = np.array([-np.inf])
+    points, proved, abstained, _ = _apply_convex_node_safe_bounds(
+        evaluator,
+        [np.array([0.0, 0.0, 0.0])],
+        [np.array([1e6, np.inf, 1.0])],
+        raw,
+        np.array([[0.5, 0.25, 1.0]]),
+        cl,
+        cu,
+        deadline=None,
+        budget=SafeBoundBudget(),
+    )
+    assert proved == 1 and abstained == 0 and np.isfinite(raw[0])
+    assert raw[0] <= 1.25
+    assert np.isnan(points[0])

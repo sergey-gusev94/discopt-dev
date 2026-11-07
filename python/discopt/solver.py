@@ -723,6 +723,9 @@ def _apply_convex_node_safe_bounds(
     """
     from discopt.solvers.convex_node_bound import convex_node_safe_bound
 
+    bound_evaluator = evaluator
+    if os.environ.get("DISCOPT_ROTATED_CONE_ORACLE", "").lower() in {"1", "true", "yes", "on"}:
+        bound_evaluator = getattr(evaluator, "_rotated_cone_bound_evaluator", evaluator)
     n_batch = len(result_lbs)
     points = np.full(n_batch, np.nan)
     m = 0 if cl is None else len(cl)
@@ -731,10 +734,13 @@ def _apply_convex_node_safe_bounds(
     proved = abstained = raised = 0
     for i in range(n_batch):
         raw = float(result_lbs[i])
-        if not np.isfinite(raw) or raw >= _SENTINEL_THRESHOLD:
+        cone_owned = bound_evaluator is not evaluator
+        if not cone_owned and (not np.isfinite(raw) or raw >= _SENTINEL_THRESHOLD):
             continue
+        # An owned cone support is valid at any finite point, including a
+        # stalled search iterate. The source guard still controls tree entry.
         safe, why = convex_node_safe_bound(
-            evaluator,
+            bound_evaluator,
             result_sols[i],
             np.asarray(batch_lb[i], dtype=np.float64),
             np.asarray(batch_ub[i], dtype=np.float64),
@@ -749,11 +755,12 @@ def _apply_convex_node_safe_bounds(
             abstained += 1
             continue
         proved += 1
-        if safe >= raw:
+        if safe >= raw and not cone_owned:
             raised += 1
             continue
         result_lbs[i] = safe
-        points[i] = raw
+        if np.isfinite(raw) and raw < _SENTINEL_THRESHOLD:
+            points[i] = raw
     return points, proved, abstained, raised
 
 
@@ -3927,11 +3934,17 @@ def _make_evaluator(model: Model):
     """
     from discopt._tape_nlp_evaluator import build_evaluator, jax_fallback_evaluator
 
-    evaluator = build_evaluator(model, lambda: jax_fallback_evaluator(model))
+    target = model
+    if os.environ.get("DISCOPT_ROTATED_CONE_ORACLE", "").lower() in {"1", "true", "yes", "on"}:
+        target = getattr(model, "_rotated_cone_nlp_model", model)
+    evaluator = build_evaluator(target, lambda: jax_fallback_evaluator(target))
     if os.environ.get("DISCOPT_ROTATED_CONE_ORACLE", "").lower() in {"1", "true", "yes", "on"}:
         source = getattr(model, "_rotated_cone_source", None)
         if source is not None:
             evaluator._rotated_cone_source = source
+            bound = getattr(model, "_rotated_cone_bound_evaluator", None)
+            if bound is not None:
+                evaluator._rotated_cone_bound_evaluator = bound
     return evaluator
 
 
@@ -15339,16 +15352,20 @@ def solve_model(
             if _cone_model is not model:
                 _carry_solve_clocks(model, _cone_model)
                 _declare_route("nlp-bb: discopt nonlinear branch and bound (rotated-cone convex oracle)")
-                return _solve_nlp_bb(
+                _cone_result = _solve_nlp_bb(
                     _cone_model, time_limit, gap_tolerance, batch_size, strategy,
                     max_nodes, _solve_t0, nlp_solver,
                     initial_point=initial_point,
                     in_tree_presolve_stride=in_tree_presolve_stride,
-                    rens_enabled=rens, _lns_enabled=_lns_enabled,
+                    rens_enabled=False, _lns_enabled=False,
                     precomputed_is_convex=True,
                     incumbent_time_extension=incumbent_time_extension,
                     abs_gap_tol=abs_gap_tol,
                 )
+                return _cone_model._rotated_cone_source.finalize(
+                    _cone_result, gap_tolerance, abs_gap_tol
+                )
+
 
     # --- #1059: auto-route a convexity-certified MINLP to the MIP-NLP family ---
     # Only when the caller expressed no preference -- neither an explicit
@@ -27965,6 +27982,7 @@ def _solve_nlp_bb(
         int_sizes,
         strategy,
     )
+    _cone_source = None
     if os.environ.get("DISCOPT_ROTATED_CONE_ORACLE", "").lower() in {"1", "true", "yes", "on"}:
         _cone_source = getattr(model, "_rotated_cone_source", None)
         if _cone_source is not None:
@@ -28374,14 +28392,15 @@ def _solve_nlp_bb(
                     batch_lb[i] = list(delta["lb"])
                     batch_ub[i] = list(delta["ub"])
 
+        _cone_outer_empty = node_infeasible_mask.copy() if _cone_source is not None else None
         # Solve NLP at each node (no relaxation, no multistart for convex)
         t_jax_start = time.perf_counter()
 
         if _use_pounce_batch and n_batch > 1:
             result_ids, result_lbs, result_sols, result_feas, _batch_trusted = _solve_batch_pounce(
                 evaluator,
-                batch_lb,
-                batch_ub,
+                batch_lb if _cone_source is None else np.maximum(batch_lb, evaluator.variable_bounds[0]),
+                batch_ub if _cone_source is None else np.minimum(batch_ub, evaluator.variable_bounds[1]),
                 batch_ids,
                 n_vars,
                 constraint_bounds,
@@ -28463,6 +28482,13 @@ def _solve_nlp_bb(
             for i in range(n_batch):
                 node_lb = np.array(batch_lb[i])
                 node_ub = np.array(batch_ub[i])
+                if _cone_source is not None:
+                    # Exact-cone search is only a primal heuristic. Keep it in
+                    # its own nonnegative domain; bounding uses the wider outer
+                    # node box below and never trusts search infeasibility.
+                    _search_lb, _search_ub = evaluator.variable_bounds
+                    node_lb = np.maximum(node_lb, np.asarray(_search_lb))
+                    node_ub = np.minimum(node_ub, np.asarray(_search_ub))
 
                 if iteration == 0:
                     nlp_result = _solve_root_node_multistart(
@@ -28931,7 +28957,7 @@ def _solve_nlp_bb(
             result_lbs,
             result_sols,
             result_feas,
-            node_infeasible_mask,
+            node_infeasible_mask if _cone_outer_empty is None else _cone_outer_empty,
             result_excl,
             **({} if _safe_points is None else {"point_values": _safe_points}),
         )

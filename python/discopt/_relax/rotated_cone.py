@@ -61,12 +61,14 @@ def _number(node):
     return Fraction(float(a))
 
 
-def _poly(expr, positions, work):
+def _poly(expr, positions, work, *, counts=None, strict=False):
     """Sparse stored-dyadic polynomial. No parameter evaluation or distribution."""
     terms = {}
-    stack = [(expr, Fraction(1))]
+    stack = [(expr, Fraction(1), 0)]
     while stack:
-        node, scale = stack.pop()
+        node, scale, coefficients = stack.pop()
+        if strict and coefficients > 1:
+            raise _Decline
         work.spend(1 + (scale.numerator.bit_length() + scale.denominator.bit_length()) // 64)
         if max(scale.numerator.bit_length(), scale.denominator.bit_length()) > _MAX_BITS:
             raise _Decline
@@ -76,27 +78,32 @@ def _poly(expr, positions, work):
             key = ()
             scale *= _number(node)
         elif isinstance(node, UnaryOp) and node.op == "neg":
-            stack.append((node.operand, -scale))
+            stack.append((node.operand, -scale, coefficients))
             continue
         elif isinstance(node, SumOverExpression):
             work.spend(len(node.terms))
-            stack.extend((v, scale) for v in node.terms)
+            stack.extend((v, scale, coefficients) for v in node.terms)
             continue
         elif isinstance(node, BinaryOp):
             if node.op in {"+", "-"}:
                 stack.extend(
-                    [(node.left, scale), (node.right, scale if node.op == "+" else -scale)]
+                    [
+                        (node.left, scale, coefficients),
+                        (node.right, scale if node.op == "+" else -scale, coefficients),
+                    ]
                 )
                 continue
             left = _number(node.left)
             right = _number(node.right)
             if node.op == "*" and (left is not None or right is not None):
                 stack.append(
-                    (node.right, scale * left) if left is not None else (node.left, scale * right)
+                    (node.right, scale * left, coefficients + int(left not in [-1, 0, 1]))
+                    if left is not None
+                    else (node.left, scale * right, coefficients + int(right not in [-1, 0, 1]))
                 )
                 continue
             if node.op == "/" and right is not None and right != 0:
-                stack.append((node.left, scale / right))
+                stack.append((node.left, scale / right, coefficients + int(right not in [-1, 1])))
                 continue
             if node.op == "**" and right == 2 and id(node.left) in positions:
                 key = (positions[id(node.left)],) * 2
@@ -109,6 +116,9 @@ def _poly(expr, positions, work):
                     number = _number(factor)
                     if number is not None:
                         scale *= number
+                        coefficients += int(number not in [-1, 0, 1])
+                        if strict and coefficients > 1:
+                            raise _Decline
                         bits = max(scale.numerator.bit_length(), scale.denominator.bit_length())
                         work.spend(1 + bits // 64)
                         if bits > _MAX_BITS:
@@ -126,6 +136,8 @@ def _poly(expr, positions, work):
                 raise _Decline
         else:
             raise _Decline
+        if counts is not None and scale:
+            counts[key] = counts.get(key, 0) + 1
         terms[key] = terms.get(key, Fraction(0)) + scale
         bits = max(terms[key].numerator.bit_length(), terms[key].denominator.bit_length())
         work.spend(1 + bits // 64)
@@ -135,95 +147,279 @@ def _poly(expr, positions, work):
 
 
 def prepare(model, *, deadline=None):
-    """Return a convex-oracle copy or the identical input on a documented refusal.
+    """Build search and accepted-point bound oracles for on/off cost cones.
 
-    Initial grammar: scalar variables, a minimizing affine objective, affine
-    rows and zero-sided scalar rotated cones, and at least one discrete variable.
-    Original bounds, constraint objects, objective and variable order are saved.
+    Initial grammar is scalar affine minimization, affine rows and canonical
+    a*x^2<=h*t*z costs: x,t continuous, z binary, t>=0 and positively priced,
+    and t has no affine row uses. Unsupported source tolerances or bounds refuse.
     """
+    from discopt.modeling.core import Model
+    from discopt.solver import _check_constraint_feasibility, _point_within_variable_box
+
+    from .rotated_cone_bound import BoundOracle, Cone, down, source_margin, up
+
     start = time.perf_counter()
     changed = 0
+    new = model
     try:
-        if deadline is not None and deadline():
-            raise _Decline
         work = _Work()
         work.spend(len(model._variables) + len(model._constraints))
+        if deadline is not None and deadline():
+            raise _Decline
         if model._objective is None or model._objective.sense != ObjectiveSense.MINIMIZE:
             raise _Decline
-        if not any(v.var_type != VarType.CONTINUOUS for v in model._variables):
+        if model._has_builder_only_rows() or any(v.size != 1 for v in model._variables):
             raise _Decline
-        if any(v.size != 1 for v in model._variables):
+        binary = set()
+        for i, v in enumerate(model._variables):
+            if v.var_type != VarType.CONTINUOUS:
+                if float(np.asarray(v.lb)) not in {0.0, 1.0} or float(np.asarray(v.ub)) not in {
+                    0.0,
+                    1.0,
+                }:
+                    raise _Decline
+                binary.add(i)
+        if not binary:
             raise _Decline
         positions = {id(v): i for i, v in enumerate(model._variables)}
-        if any(len(k) > 1 for k in _poly(model._objective_expression(), positions, work)):
+        counts = {}
+        obj = _poly(model._objective_expression(), positions, work, counts=counts, strict=True)
+        if (
+            any(len(k) > 1 for k in obj)
+            or set(obj) != set(counts)
+            or any(n != 1 for n in counts.values())
+        ):
             raise _Decline
-        rows = list(model._constraints)
-        for row_index, c in enumerate(rows):
+
+        def stored(value):
+            try:
+                v = float(value)
+            except OverflowError:
+                raise _Decline from None
+            if not math.isfinite(v) or Fraction(v) != value:
+                raise _Decline
+            return v
+
+        for value in obj.values():
+            stored(value)
+        rowtol = _check_constraint_feasibility.__defaults__[-1]
+        boxtol = _point_within_variable_box.__defaults__[-1]
+        inttol = 1e-5  # native NLP-BB incumbent integrality test
+        if not all(
+            isinstance(v, (int, float)) and math.isfinite(v) and v >= 0 for v in [rowtol, boxtol]
+        ):
+            raise _Decline
+        lower = []
+        upper = []
+        for v in model._variables:
+            lo = float(np.asarray(v.lb))
+            hi = float(np.asarray(v.ub))
+            lower.append(down(Fraction(lo) - Fraction(boxtol)) if math.isfinite(lo) else lo)
+            upper.append(up(Fraction(hi) + Fraction(boxtol)) if math.isfinite(hi) else hi)
+        parsed = []
+        for c in model._constraints:
             if deadline is not None and deadline():
                 raise _Decline
             if (
                 not isinstance(c, Constraint)
                 or not isinstance(c.rhs, (int, float, np.number))
                 or c.rhs != 0
+                or c.sense not in {"<=", ">=", "=="}
             ):
                 raise _Decline
-            if c.sense not in {"<=", ">=", "=="}:
+            counts = {}
+            before = work.left
+            p = _poly(c.body, positions, work, counts=counts, strict=True)
+            if set(p) != set(counts) or any(n != 1 for n in counts.values()):
                 raise _Decline
-            poly = _poly(c.body, positions, work)
-            if all(len(k) < 2 for k in poly):
+            for value in p.values():
+                stored(value)
+            parsed.append((p, before - work.left))
+        # Certified finite flow bounds from source two-term links. The row test
+        # is absolute; arithmetic is bounded relative to the two term magnitudes.
+        for c, (p, ops) in zip(model._constraints, parsed):
+            if c.sense not in {"<=", ">="} or len(p) != 2 or any(len(k) != 1 for k in p):
+                continue
+            sign = 1 if c.sense == "<=" else -1
+            pos = [(k[0], sign * v) for k, v in p.items() if sign * v > 0]
+            neg = [(k[0], -sign * v) for k, v in p.items() if sign * v < 0]
+            if len(pos) != 1 or len(neg) != 1:
+                continue
+            ix, alpha = pos[0]
+            iz, beta = neg[0]
+            if not math.isfinite(lower[iz]) or not math.isfinite(upper[iz]):
+                continue
+            gamma = 16 * (ops + 1) * Fraction(float(np.finfo(float).eps))
+            if gamma >= Fraction(1, 2):
+                raise _Decline
+            Z = Fraction(max(abs(lower[iz]), abs(upper[iz])))
+            bound = up((beta * Z * (1 + gamma) + Fraction(rowtol) + gamma) / (alpha * (1 - gamma)))
+            if bound is not None:
+                upper[ix] = min(upper[ix], bound)
+        definitions = {}
+        carriers = set()
+        for i, (c, (p, ops)) in enumerate(zip(model._constraints, parsed)):
+            if all(len(k) < 2 for k in p):
                 continue
             if c.sense not in {"<=", ">="}:
                 raise _Decline
             sign = 1 if c.sense == "<=" else -1
-            poly = {k: sign * v for k, v in poly.items()}
-            diagonal = [
-                (k[0], v) for k, v in poly.items() if len(k) == 2 and k[0] == k[1] and v > 0
-            ]
-            products = [(k, -v) for k, v in poly.items() if len(k) == 2 and k[0] != k[1] and v < 0]
-            if len(poly) != 2 or len(diagonal) != 1 or len(products) != 1:
+            p = {k: sign * v for k, v in p.items()}
+            sq = [(k[0], v) for k, v in p.items() if len(k) == 2 and k[0] == k[1] and v > 0]
+            cross = [(k, -v) for k, v in p.items() if len(k) == 2 and k[0] != k[1] and v < 0]
+            if len(p) != 2 or len(sq) != 1 or len(cross) != 1:
                 raise _Decline
-            ix, aa = diagonal[0]
-            (it, iz), hh = products[0]
-            try:
-                a = float(aa)
-                h = float(hh)
-            except OverflowError:
-                raise _Decline from None
-            # Rounding an exact accumulated coefficient would change the set.
+            ix, aa = sq[0]
+            pair, hh = cross[0]
+            selectors = [j for j in pair if j in binary]
+            if len(selectors) != 1:
+                raise _Decline
+            iz = selectors[0]
+            it = pair[0] if pair[1] == iz else pair[1]
+            if len({ix, it, iz}) != 3 or ix in binary or it in binary:
+                raise _Decline
+            a = stored(aa)
+            h = stored(hh)
             if (
-                not math.isfinite(a + h + 4 * a)
-                or Fraction(a) != aa
-                or Fraction(h) != hh
-                or a <= 0
-                or h <= 0
+                not math.isfinite(4 * a + h)
+                or float(model._variables[it].lb) < 0
+                or obj.get((it,), 0) <= 0
             ):
                 raise _Decline
-            x, t, z = [model._variables[k] for k in [ix, it, iz]]
-            if not (float(np.asarray(t.lb)) >= 0 and float(np.asarray(z.lb)) >= 0):
+            if not math.isfinite(lower[ix]) or not math.isfinite(upper[ix]):
                 raise _Decline
-            # The tape recognizes a nonnegative weighted sum of squares, using
-            # the valid zero norm subgradient at every closed-arc apex.
-            norm = FunctionCall("sqrt", 4 * a * x**2 + (h * t - z) ** 2)
-            rows[row_index] = Constraint(norm - (h * t + z), "<=", 0.0, c.name)
-            work.spend(64)
-            changed += 1
-        if not changed:
+            margin = source_margin(
+                a,
+                h,
+                max(abs(lower[ix]), abs(upper[ix])),
+                float(model._variables[it].lb),
+                float(model._variables[iz].lb),
+                rowtol,
+                boxtol,
+                ops,
+            )
+            if margin is None:
+                raise _Decline
+            nt, nz, delta = margin
+            nz = up(Fraction(nz) + Fraction(inttol))  # proof variable is the binary label
+            definitions[i] = (ix, it, iz, a, h, nt, nz, delta)
+            carriers.add(it)
+        if not definitions:
             raise _Decline
-        new = copy.copy(model)
-        new._constraints = rows
-        new._convexity_classification_cache = None
+        # No unbounded affine-row coefficients: a finite error budget is required.
+        affine_margin = {}
+        for i, (p, ops) in enumerate(parsed):
+            if i in definitions:
+                continue
+            M = abs(p.get((), 0))
+            loss = Fraction(0)
+            for k, value in p.items():
+                if not k:
+                    continue
+                j = k[0]
+                if j in carriers or not math.isfinite(lower[j]) or not math.isfinite(upper[j]):
+                    raise _Decline
+                M += abs(value) * Fraction(max(abs(lower[j]), abs(upper[j])))
+                if j in binary:
+                    loss += abs(value) * Fraction(inttol)
+            gamma = 16 * (ops + 1) * Fraction(float(np.finfo(float).eps))
+            margin = up(Fraction(rowtol) + 4 * gamma * (1 + M) + loss)
+            if margin is None:
+                raise _Decline
+            affine_margin[i] = margin
+        objective_loss = up(
+            sum((abs(obj.get((j,), 0)) * Fraction(inttol) for j in binary), Fraction(0))
+        )
+        if objective_loss is None:
+            raise _Decline
+        exact = Model(model.name + "_cone_search")
+        new = Model(model.name + "_cone_bound")
+        exactvars = []
+        boundvars = []
+        for i, v in enumerate(model._variables):
+            for owner, output, widen in [(exact, exactvars, False), (new, boundvars, True)]:
+                if i in binary:
+                    fresh = owner.binary(v.name)
+                    fresh.lb = float(v.lb)
+                    fresh.ub = float(v.ub)
+                else:
+                    lo = lower[i] if widen else float(v.lb)
+                    hi = upper[i] if widen else float(v.ub)
+                    fresh = owner.continuous(v.name, lb=lo, ub=hi)
+                output.append(fresh)
+
+        def affine(poly, variables, sign=1):
+            value = stored(sign * poly.get((), Fraction(0)))
+            for k, coef in poly.items():
+                if k:
+                    value = value + stored(sign * coef) * variables[k[0]]
+            return value
+
+        exact.minimize(affine(obj, exactvars))
+        new.minimize(affine(obj, boundvars) - objective_loss)
+        cones = []
+        margins = []
+        for i, c in enumerate(model._constraints):
+            if i in definitions:
+                ix, it, iz, a, h, nt, nz, delta = definitions[i]
+                row = len(exact._constraints)
+                x, t, z = [exactvars[j] for j in [ix, it, iz]]
+                exact._constraints.append(
+                    Constraint(
+                        FunctionCall("sqrt", 4 * a * x**2 + (h * t - z) ** 2) - (h * t + z),
+                        "<=",
+                        0.0,
+                        c.name,
+                    )
+                )
+                x, t, z = [boundvars[j] for j in [ix, it, iz]]
+                T = t + nt
+                Z = z + nz
+                new._constraints.append(
+                    Constraint(
+                        FunctionCall("sqrt", 4 * a * x**2 + (h * T - Z) ** 2) - (h * T + Z) - delta,
+                        "<=",
+                        0.0,
+                        c.name,
+                    )
+                )
+                cones.append(Cone(row, ix, it, iz, a, h, nt, nz, delta))
+                margins.append(0.0)
+            else:
+                signs = [1, -1] if c.sense == "==" else [1 if c.sense == "<=" else -1]
+                for sign in signs:
+                    exact._constraints.append(
+                        Constraint(affine(parsed[i][0], exactvars, sign), "<=", 0.0, c.name)
+                    )
+                    new._constraints.append(
+                        Constraint(
+                            affine(parsed[i][0], boundvars, sign) - affine_margin[i],
+                            "<=",
+                            0.0,
+                            c.name,
+                        )
+                    )
+                    margins.append(affine_margin[i])
+            work.spend(64)
         from discopt._tape_nlp_evaluator import cached_tape_evaluator
 
-        if cached_tape_evaluator(new) is None:
+        exact_eval = cached_tape_evaluator(exact)
+        if exact_eval is None:
             raise _Decline
         source = copy.copy(model)
         source._constraints = list(model._constraints)
-        new._rotated_cone_source = SourceGuard(source)
+        guard = SourceGuard(source)
+        new._rotated_cone_source = guard
+        exact._rotated_cone_source = guard
+        new._rotated_cone_nlp_model = exact
+        new._rotated_cone_bound_evaluator = BoundOracle(exact_eval, cones, margins, objective_loss)
+        changed = len(cones)
     except _Decline:
         new = model
         changed = 0
     print(
-        f"[feature] name=allocationprojection applicable={int(changed > 0)} acted={int(changed > 0)} seconds={time.perf_counter() - start:.9f}",
+        f"[feature] name=allocationprojection applicable={int(changed > 0)} "
+        f"acted={int(changed > 0)} seconds={time.perf_counter() - start:.9f}",
         flush=True,
     )
     return new
@@ -243,6 +439,8 @@ class SourceGuard:
         ]
         self.checked = 0
         self.refused = 0
+        self.best_x = None
+        self.best_objective = math.inf
 
     def check(self, x, *, integer=False):
         from discopt.solver import _check_constraint_feasibility, _point_within_variable_box
@@ -261,6 +459,64 @@ class SourceGuard:
         if not ok:
             self.refused += 1
         return ok
+
+    def remember(self, x, objective):
+        if (
+            math.isfinite(objective)
+            and objective < SENTINEL_THRESHOLD
+            and all(abs(x[i] - round(x[i])) <= 1e-5 for i in self.integer)
+            and objective < self.best_objective
+        ):
+            self.best_x = np.asarray(x, dtype=float).copy()
+            self.best_objective = float(objective)
+
+    def finalize(self, result, relative, absolute):
+        # Postsolve polishing is not a cutoff, but it still cannot replace a
+        # verified incumbent by a source-invalid point or a shadow objective.
+        if result.x:
+            try:
+                point = np.array([float(np.asarray(result.x[name])) for name, size in self.layout])
+            except (KeyError, TypeError, ValueError):
+                point = None
+            if point is not None and self.check(point, integer=True):
+                value = float(self.evaluator.evaluate_objective(point))
+                self.remember(point, value)
+        if self.best_x is not None:
+            result.x = {name: float(value) for (name, size), value in zip(self.layout, self.best_x)}
+            result.objective = self.best_objective
+            bound = result.bound
+            if bound is None or not math.isfinite(bound):
+                result.bound = None
+                result.bound_valid = False
+                result.gap = None
+                if result.status == "optimal":
+                    result.status = "feasible"
+                result.gap_certified = False
+            else:
+                allowance = max(absolute, relative * max(1.0, abs(self.best_objective)))
+                if bound > self.best_objective + allowance:
+                    result.bound = None
+                    result.bound_valid = False
+                    result.gap = None
+                    result.status = "feasible"
+                    result.gap_certified = False
+                    result.termination = "source_bound_conflict"
+                else:
+                    result.gap = max(
+                        0.0, (self.best_objective - bound) / max(1.0, abs(self.best_objective))
+                    )
+                    if self.best_objective - bound > allowance and result.status == "optimal":
+                        result.status = "feasible"
+                        result.gap_certified = False
+                        result.termination = "relaxation_gap"
+        elif result.x or result.objective is not None or result.status == "optimal":
+            result.x = None
+            result.objective = None
+            result.gap = None
+            result.gap_certified = False
+            result.status = "unknown"
+        result.constraint_duals = None  # oracle/split-row multipliers are not source multipliers
+        return result
 
     def wrap(self, tree, model):
         if self.layout != tuple((v.name, v.size) for v in model._variables):
@@ -288,6 +544,7 @@ class _CheckedTree:
         objective = float(self._source.evaluator.evaluate_objective(np.asarray(x, dtype=float)))
         if not math.isfinite(objective) or objective >= SENTINEL_THRESHOLD:
             return False
+        self._source.remember(x, objective)
         return self._tree.inject_incumbent(x, objective)
 
     def import_results(
@@ -304,14 +561,19 @@ class _CheckedTree:
         feasible = np.asarray(feasible, dtype=bool).copy()
         points = np.full(len(bounds), np.nan)
         for i, x in enumerate(solutions):
-            # Failed/empty nodes cannot supply an incumbent in the native tree.
+            # A search failure never proves the outer accepted-point region empty.
             if not math.isfinite(bounds[i]) or bounds[i] >= SENTINEL_THRESHOLD:
+                proven = certified_infeasible is not None and bool(certified_infeasible[i])
+                if not proven:
+                    bounds[i] = -np.inf
+                    feasible[i] = False
                 continue
             if not self._source.check(x):
                 bounds[i] = -np.inf
                 feasible[i] = False
             else:
                 points[i] = self._source.evaluator.evaluate_objective(np.asarray(x, dtype=float))
+                self._source.remember(x, points[i])
                 if not math.isfinite(points[i]) or points[i] >= SENTINEL_THRESHOLD:
                     bounds[i] = -np.inf
                     feasible[i] = False
