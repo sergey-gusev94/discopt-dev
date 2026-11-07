@@ -451,3 +451,16 @@ def test_declared_capture_refuses_oversized_metadata_before_iteration():
 
     source = oh._snapshot(SimpleNamespace(_variables=CountOnly(), _constraints=[]))
     assert not source.rows and not source.binary
+
+
+def test_prepared_multiplier_requires_declared_binary_domain(monkeypatch):
+    m = dm.Model()
+    x = [m.binary(f"x{i}") for i in range(3)]
+    j = m.integer("j", lb=0, ub=2)
+    m.subject_to(sum(x) <= 1)
+    m.minimize(x[0] * j + x[1] * j - j)
+    declared = oh._snapshot(m)
+    j.ub = np.asarray(1.0)
+    m._onehot_rlt_uncertified = True
+    m._onehot_rlt_source = declared
+    assert not build(m, monkeypatch).nonenvelope_rows

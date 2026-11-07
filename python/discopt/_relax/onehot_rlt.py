@@ -441,6 +441,14 @@ def _plan(ctx, model):
             base = declared.offsets[v]
             mapping.update((base + k, offset + k) for k in range(v.size))
         offset += v.size
+    # The multiplier needs the declared [0,1] integer-domain guarantee too;
+    # preparation tightening a wider integer is not a declared acceptance proof.
+    declared_binary = {mapping[k] for k in declared.binary if k in mapping}
+    products = frozenset(
+        (a, b) for a, b in products if a in declared_binary and b in declared_binary
+    )
+    if not products:
+        return None
     certified = set()
     for body, sense, rhs in declared.rows:
         if sense not in ("<=", ">=", "=="):
