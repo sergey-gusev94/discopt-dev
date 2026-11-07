@@ -145,6 +145,8 @@ def _zero_witness(ctx, model, groups, owned, binary, budget):
         if len(key) != 2 or a < 0 or key[0] == key[1]:
             return False
         x, y = key
+        if x not in location or y not in location:
+            return False  # a nonlinear carrier is outside the pure-label model
         gx, gy = location[x], location[y]
         if gx == gy:
             continue

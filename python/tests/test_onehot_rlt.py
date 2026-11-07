@@ -248,3 +248,19 @@ def test_original_evaluation_cannot_be_hidden_by_canonicalization(monkeypatch, u
     on = build(m, monkeypatch)
     assert fixed(on) == fixed(off)
     assert m._onehot_rlt_plan[1] is None
+
+
+def test_nonlinear_carrier_refuses_zero_certificate_without_refusing_rows(monkeypatch):
+    m = dm.Model()
+    x = [m.binary(f"x{i}") for i in range(4)]
+    carrier = m.continuous("carrier", lb=0, ub=10)
+    m.subject_to(x[0] + x[1] == 1)
+    m.subject_to(x[2] + x[3] == 1)
+    cost = sum(x[i] * x[j] for i in range(2) for j in range(2, 4))
+    m.subject_to(carrier >= cost + carrier * x[0])
+    m.minimize(carrier)
+    rel = build(m, monkeypatch, rlt_lineq=False, rlt_ineq=False)
+    assert m._onehot_rlt_plan[1] is not None
+    assert fixed(rel)
+    z = point(rel, [0, 1, 1, 0, 1])
+    assert max(rel.model._A_ub @ z - rel.model._b_ub) < 1e-7
