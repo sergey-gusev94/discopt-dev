@@ -390,3 +390,24 @@ def test_legacy_evaluator_refuses_without_enabling_native_tape(monkeypatch):
     monkeypatch.setenv("DISCOPT_NLP_EVAL", "jax")
     a = fh.attempt(ratio_model(), 10)
     assert not a.applicable and a.bound is None
+
+
+def test_unrecognized_gate_cost_has_an_activity_marker(monkeypatch, capsys):
+    def native(
+        model,
+        time_limit=10,
+        gap_tolerance=1e-4,
+        abs_gap_tolerance=None,
+        threads=1,
+        deterministic=True,
+        max_nodes=5,
+    ):
+        return "unchanged"
+
+    monkeypatch.setattr(fh, "attempt", lambda *args: fh.Attempt())
+    assert fh.solve_with_fractional(native, ratio_model(), (), {}) == "unchanged"
+    marker = capsys.readouterr().out.strip()
+    assert marker.startswith(
+        "[feature] name=fractional-homogenization applicable=0 acted=0 seconds="
+    )
+    assert float(marker.rsplit("=", 1)[1]) >= 0

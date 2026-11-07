@@ -1206,6 +1206,14 @@ def solve_with_fractional(solve, model, args, kwargs):
     from discopt.solvers._gap import reported_gap
 
     started = time.perf_counter()
+
+    def unchanged():
+        elapsed = time.perf_counter() - started
+        print(
+            f"[feature] name=fractional-homogenization applicable=0 acted=0 seconds={elapsed:.6f}"
+        )
+        return solve(model, *args, **kwargs)
+
     # Nondefault engines and callbacks keep their existing option semantics.
     allowed = {
         "time_limit",
@@ -1217,7 +1225,7 @@ def solve_with_fractional(solve, model, args, kwargs):
     }
     signature = inspect.signature(solve)
     if len(args) > 6:
-        return solve(model, *args, **kwargs)
+        return unchanged()
     for key, value in kwargs.items():
         if key in allowed or key == "tuning" and value is None:
             continue
@@ -1226,14 +1234,14 @@ def solve_with_fractional(solve, model, args, kwargs):
             value is not parameter.default
             and (parameter.default is None or not np.isscalar(value) or value != parameter.default)
         ):
-            return solve(model, *args, **kwargs)
+            return unchanged()
     bound = signature.bind(model, *args, **kwargs)
     bound.apply_defaults()
     options = bound.arguments
     if args:
-        return solve(model, *args, **kwargs)
+        return unchanged()
     if not isinstance(options["deterministic"], bool):
-        return solve(model, *args, **kwargs)
+        return unchanged()
     limit = float(options["time_limit"])
     gap = float(options["gap_tolerance"])
     absolute = options["abs_gap_tolerance"]
@@ -1246,19 +1254,19 @@ def solve_with_fractional(solve, model, args, kwargs):
         or not math.isfinite(absolute)
         or absolute < 0
     ):
-        return solve(model, *args, **kwargs)
+        return unchanged()
     if (
         not isinstance(options["threads"], int)
         or options["threads"] <= 0
         or not isinstance(options["max_nodes"], int)
         or options["max_nodes"] < 0
     ):
-        return solve(model, *args, **kwargs)
+        return unchanged()
     out = attempt(model, limit, gap, absolute, options["max_nodes"])
     if not out.applicable:
         # A refused recognizer must not change option presence, budgets, route
         # selection, or any general solver switch on an unrelated model.
-        return solve(model, *args, **kwargs)
+        return unchanged()
     sign = 1 if model._objective is None or model._objective.sense.value == "minimize" else -1
     if out.point is not None and out.closed_by != "none":
         x = {
