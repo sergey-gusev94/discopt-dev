@@ -234,3 +234,13 @@ def test_unrepresentable_positivity_inference_refuses_cleanly():
     m.subject_to(x**0.1 * y**1e-308 >= 2)
     m.minimize(x + y)
     assert augment(m) is m
+
+
+def test_overflow_recovery_in_a_divisor_refuses():
+    m = dm.Model()
+    x = m.integer("x", lb=1000, ub=1001)
+    y = m.continuous("y", lb=1, ub=1.01)
+    m.minimize(1e308 / (x**103 * y))
+    with np.errstate(over="ignore"):
+        assert 1e308 / (np.float64(1000) ** 103 * np.float64(1)) == 0
+    assert augment(m) is m

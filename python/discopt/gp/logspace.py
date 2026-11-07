@@ -73,6 +73,7 @@ class _Plan:
         self.ops = 0
         self.visits = 0
         self.intermediates = []
+        self.finite_required = {}
         self.scalar = []
         self.types = []
         self.low = []
@@ -278,13 +279,34 @@ class _Plan:
                 lower = Q(_log(abs(c)))
                 for j, a in k:
                     if a > 0:
-                        lb = Q(_log(Q(self.low[j])))
+                        lb = Q(self.ul[j])
                     elif math.isfinite(self.high[j]):
-                        lb = Q(_log(Q(self.high[j]), True))
+                        lb = Q(self.uh[j])
                     else:
                         lb = Q(1024) * Q(_log(Q(2), True))
                     lower += a * lb
                 if lower < -714:
+                    raise Refusal()
+        safe_log_max = Q(_log(Q(np.finfo(float).max) / (1 + self.eps)))
+        for poly in self.finite_required.values():
+            for k, c in poly.items():
+                self.tick(1 + len(k))
+                if not c:
+                    continue
+                upper = Q(_log(abs(c), True))
+                for j, a in k:
+                    if j not in self.ul:
+                        raise Refusal()
+                    if a > 0:
+                        bound = (
+                            Q(self.uh[j])
+                            if math.isfinite(self.uh[j])
+                            else Q(_log(Q(np.finfo(float).max), True))
+                        )
+                    else:
+                        bound = Q(self.ul[j])
+                    upper += a * bound
+                if upper > safe_log_max:
                     raise Refusal()
         self.monotone = not self.codes
         for p in [self.objective] + [
@@ -347,6 +369,7 @@ class _Plan:
         r = {}
         for k, c in p.items():
             for l, d in q.items():
+                self.tick(len(k) + len(l))
                 t = dict(k)
                 for j, a in l:
                     t[j] = self.guard(t.get(j, Q(0)) + a)
@@ -382,7 +405,16 @@ class _Plan:
         if not isinstance(e, BinaryOp):
             raise Refusal()
         a = self.parse(e.left, depth + 1)
+        before_denominator = len(self.intermediates)
         b = self.parse(e.right, depth + 1)
+        if e.op == "/":
+            # A denominator can turn an overflowed infinity into a finite zero.
+            # Enclose every arithmetic intermediate in that source subtree.
+            self.tick(len(self.intermediates) - before_denominator + 1)
+            for poly in self.intermediates[before_denominator:]:
+                self.finite_required[id(poly)] = poly
+            if not isinstance(e.right, (Variable, IndexExpression, Constant)):
+                self.finite_required[id(b)] = b
         if e.op in ("+", "-"):
             return self.add(a, b, Q(1) if e.op == "+" else Q(-1))
         if e.op == "*":
