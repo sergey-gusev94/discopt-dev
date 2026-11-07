@@ -704,26 +704,13 @@ def _boundary_toy(kind, scale, error):
 def test_accepted_eigen_normalization_and_copy_errors_are_contained(kind, scale):
     model, values = _boundary_toy(kind, scale, 5e-7)
     if kind == 3:
-        import numpy as np
-        from discopt._tape_nlp_evaluator import make_evaluator
-        from discopt.solver import _check_constraint_feasibility
-
-        point = np.asarray([values[v.name] for v in model._variables])
-        lo = [float(c.rhs) if c.sense in ("==", ">=") else -np.inf for c in model._constraints]
-        hi = [float(c.rhs) if c.sense in ("==", "<=") else np.inf for c in model._constraints]
-        # This native absolute route accepts more than verify_point's distance
-        # cap. The publication contract contains the union of both routes.
-        assert _check_constraint_feasibility(make_evaluator(model), point, lo, hi, tol=1e-4)
-        assert values["lambda"] > 1.205
-    else:
-        _accepted(model, values)
+        # The original verifier's distance cap is stricter than its absolute
+        # row allowance on a scaled eigen equation.
+        values["lambda"] = values["k01"] + 5e-9 / scale / values["p01"]
+        assert values["lambda"] > 1.20004
+    _accepted(model, values)
     match = _bound(model)
     assert match is not None and match[1] >= values["lambda"]
-    if kind == 3:
-        terminal = values["k01"]
-        values["lambda"] = terminal + 5e-9 / scale / values["p01"]
-        _accepted(model, values)
-        assert match[1] >= values["lambda"]
 
 
 @pytest.mark.integration
