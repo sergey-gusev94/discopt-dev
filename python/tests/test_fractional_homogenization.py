@@ -506,7 +506,8 @@ def test_denominator_cancellation_refuses_before_losing_source_paths(carrier, ca
     if carrier == "direct":
         m.maximize(1 / d)
         native = make_evaluator(m).evaluate_objective(np.array([1.005]))
-        assert native > 1 / 1.005 + 1e-3
+        # The tape exposes the normalized minimizing objective.
+        assert native < -1 / 1.005 - 1e-3
     else:
         z = m.continuous("z", lb=-math.inf, ub=math.inf)
         if carrier == "quotient":
