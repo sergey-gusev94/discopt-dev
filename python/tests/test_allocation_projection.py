@@ -295,3 +295,14 @@ def test_link_hull_support_pays_accepted_link_and_cone_errors():
             point[2] = b
             lhs = F(constant) + sum(F(a) * F(float(point[i])) for i, a in zip(cols, coefs))
             assert lhs <= 0
+
+
+def test_length_one_vectors_refuse_without_changing_layout():
+    m = dm.Model()
+    x = m.continuous("x", shape=(1,), lb=0, ub=1e6)
+    t = m.continuous("t", lb=0)
+    z = m.binary("z")
+    m.subject_to(x * x <= t * z)
+    m.minimize(t + z)
+    assert prepare(m) is m
+    assert x.shape == (1,)

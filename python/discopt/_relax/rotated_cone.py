@@ -168,7 +168,7 @@ def prepare(model, *, deadline=None):
             raise _Decline
         if model._objective is None or model._objective.sense != ObjectiveSense.MINIMIZE:
             raise _Decline
-        if model._has_builder_only_rows() or any(v.size != 1 for v in model._variables):
+        if model._has_builder_only_rows() or any(v.shape != () for v in model._variables):
             raise _Decline
         binary = set()
         for i, v in enumerate(model._variables):
