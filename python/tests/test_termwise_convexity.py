@@ -191,7 +191,7 @@ def test_accepted_bound_and_singleton_row_slack_are_in_every_support_box():
     atom = dm.log(t * x)
     m.minimize(-1e8 * atom)
     state = prepare(m)
-    point = np.array([1 + 0.5e-6, 1 - 0.5e-6])
+    point = np.array([1 + 0.5e-6, 2 + 1e-6 + 1e-4 * 2])
     assert verify_point(m, point)
     proof = certificate_for(atom, m, [0.5, 1.0], [1.0, 2.0])
     assert proof is not None and proof.contains(point)
@@ -205,6 +205,12 @@ def test_accepted_bound_and_singleton_row_slack_are_in_every_support_box():
     bound = verified_bound(m, point, time.perf_counter() + 5)
     assert bound is not None
     assert Q(bound) <= -Q(100_000_000) * value
+    # Keeping the t<=1 premise exact would overstate the bound by about 50
+    # at this accepted point, even after widening x's declared upper bound.
+    work = Budget(time.perf_counter() + 5)
+    exact_premise_lower = -Q(100_000_000) * _log_point(state.box[1][1], work).hi
+    accepted_upper = -Q(100_000_000) * _log_point(Q(float(point[0])) * Q(float(point[1])), work).lo
+    assert exact_premise_lower > accepted_upper + 1
 
 
 def test_verified_bound_refuses_missing_objective_and_unsupported_residual():
