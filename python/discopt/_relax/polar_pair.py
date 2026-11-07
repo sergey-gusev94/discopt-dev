@@ -130,19 +130,23 @@ def product(node, work=None):
     return tuple(sorted(scale)), key[0], trig.payload, key[1], scalar, trig
 
 
-def nodes(dag):
-    # DAG.nodes() is iterative and deduplicated. Count before exposing anything.
-    ns = dag.nodes
-    if len(ns) > MAX_VISITS:
-        return ()
-    return ns
+def nodes(dag, work=None):
+    # Account for materializing the snapshot before copying the intern table.
+    # A nearly exhausted budget must not pay for a large unvisited suffix.
+    count = len(dag._intern)
+    charge(work, count)
+    if count > MAX_VISITS:
+        from discopt._relax.canonical_expr import RelaxationBuildAborted
+
+        raise RelaxationBuildAborted("polar node budget exhausted")
+    return dag.nodes
 
 
 def recognitions(dag, work=None):
     """Native products plus bounded, exact distributive views of factored sums."""
     from discopt._relax.canonical_expr import CNode
 
-    for n in nodes(dag):
+    for n in nodes(dag, work):
         charge(work, 1 + len(n.children))
         hit = product(n, work)
         if hit is not None:
@@ -507,6 +511,7 @@ def prepare(dag, state):
         raise RelaxationBuildAborted("polar solve work budget exhausted")
     work = [available]
     try:
+        charge(work)  # uncached plan setup, even for an empty DAG
         hits = list(recognitions(dag, work))
         if len(hits) > MAX_TERMS:
             raise RelaxationBuildAborted("polar term budget exhausted")
@@ -519,7 +524,7 @@ def prepare(dag, state):
         products = []
         factored = []
         # Snapshot: new monomials are interned below and must not extend this scan.
-        for node in nodes(dag):
+        for node in nodes(dag, work):
             hit = product(node, work)
             if hit is not None and (hit[0], hit[1]) in eligible:
                 products.append((node, hit))

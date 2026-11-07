@@ -762,3 +762,27 @@ def test_feature_marker_with_benchmark_parser(monkeypatch, capsys):
     refused = bench.parse_features(capsys.readouterr().err)["polarpair"]
     assert refused["applicable"] == refused["acted"] == 0
     assert refused["seconds"] >= 0
+
+
+def test_snapshot_reservation_refuses_before_copying_nodes():
+    from discopt._relax import polar_pair as pp
+    from discopt._relax.canonical_expr import RelaxationBuildAborted
+
+    class Dag:
+        _intern = {0: None, 1: None, 2: None}
+
+        @property
+        def nodes(self):
+            pytest.fail("copied an unaffordable intern snapshot")
+
+    model = _matched_model()
+    state = pp.State(
+        model, ((0.0, 2.0), (-1.0, 1.0)), recognition_work=pp.MAX_VISITS - 2
+    )
+    dag = Dag()
+    with pytest.raises(RelaxationBuildAborted):
+        pp.prepare(dag, state)
+    assert state.recognition_work == pp.MAX_VISITS
+    assert state.plans[id(dag)].dag is dag
+    with pytest.raises(RelaxationBuildAborted):
+        pp.prepare(dag, state)
