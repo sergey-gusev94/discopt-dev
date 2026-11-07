@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import heapq
 import math
+import os
 import time
 from dataclasses import dataclass, field
 from fractions import Fraction as Q
@@ -105,7 +106,7 @@ def _ast(root, indices, work):
         elif isinstance(e, Constant):
             if np.size(e.value) != 1:
                 raise Refuse("nonscalar constant")
-            memo[id(e)] = ("c", _q(float(e.value)))
+            memo[id(e)] = ("c", _q(float(np.asarray(e.value).item())))
         elif isinstance(e, BinaryOp) and e.op in ("+", "-", "*", "/", "**"):
             if done:
                 memo[id(e)] = (e.op, memo[id(e.left)], memo[id(e.right)])
@@ -1255,9 +1256,10 @@ def solve_with_fractional(solve, model, args, kwargs):
 
     def unchanged():
         elapsed = time.perf_counter() - started
-        print(
-            f"[feature] name=fractional-homogenization applicable=0 acted=0 seconds={elapsed:.6f}"
-        )
+        if os.environ.get("DISCOPT_FEATURE_MARKERS") == "1":
+            print(
+                f"[feature] name=fractional-homogenization applicable=0 acted=0 seconds={elapsed:.6f}"
+            )
         return solve(model, *args, **kwargs)
 
     # Nondefault engines and callbacks keep their existing option semantics.
@@ -1372,8 +1374,9 @@ def solve_with_fractional(solve, model, args, kwargs):
     stats = dict(res.solver_stats or {})
     stats.update({"fractional/visits": out.visits, "fractional/closed_by": out.closed_by})
     res = replace(res, solver_stats=stats)
-    print(
-        f"[feature] name=fractional-homogenization applicable={int(out.applicable)} "
-        f"acted={int(acted)} seconds={out.seconds:.6f}"
-    )
+    if os.environ.get("DISCOPT_FEATURE_MARKERS") == "1":
+        print(
+            f"[feature] name=fractional-homogenization applicable={int(out.applicable)} "
+            f"acted={int(acted)} seconds={out.seconds:.6f}"
+        )
     return res

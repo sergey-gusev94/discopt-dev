@@ -392,7 +392,10 @@ def test_legacy_evaluator_refuses_without_enabling_native_tape(monkeypatch):
     assert not a.applicable and a.bound is None
 
 
-def test_unrecognized_gate_cost_has_an_activity_marker(monkeypatch, capsys):
+@pytest.mark.parametrize("markers", [False, True])
+def test_unrecognized_gate_cost_has_an_activity_marker(monkeypatch, capsys, markers):
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1" if markers else "0")
+
     def native(
         model,
         time_limit=10,
@@ -407,6 +410,9 @@ def test_unrecognized_gate_cost_has_an_activity_marker(monkeypatch, capsys):
     monkeypatch.setattr(fh, "attempt", lambda *args: fh.Attempt())
     assert fh.solve_with_fractional(native, ratio_model(), (), {}) == "unchanged"
     marker = capsys.readouterr().out.strip()
+    if not markers:
+        assert marker == ""
+        return
     assert marker.startswith(
         "[feature] name=fractional-homogenization applicable=0 acted=0 seconds="
     )
