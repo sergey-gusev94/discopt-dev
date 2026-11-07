@@ -500,6 +500,7 @@ def _prepare(model, work):
     # One cheap DAG scan avoids attempting rational/entropy collection at every
     # product in models with no log. Only ancestors of logs can be candidates.
     haslog, candidates = {}, []
+    work.charge(len(roots))
     stack = [(root, False) for root in roots]
     while stack:
         node, done = stack.pop()
@@ -519,7 +520,7 @@ def _prepare(model, work):
             candidates.append(node)
     if not candidates:
         return None
-    indices = {id(v): j for j, v in enumerate(model._variables)}
+    indices = {}
     from discopt.validation.feasibility import ABS_TOL, BOUND_REL_TOL
 
     def accepted_bound(value, direction):
@@ -535,16 +536,19 @@ def _prepare(model, work):
         except (Refuse, OverflowError):
             return None
 
-    box = {
-        j: (accepted_bound(v.lb, -1), accepted_bound(v.ub, 1))
-        for j, v in enumerate(model._variables)
-    }
+    box, source_bounds = {}, {}
+    for j, v in enumerate(model._variables):
+        work.visit()
+        indices[id(v)] = j
+        source_bounds[j] = float(v.lb), float(v.ub)
+        box[j] = accepted_bound(v.lb, -1), accepted_bound(v.ub, 1)
+    work.charge(len(model._variables))
     state = State(
         indices,
         box,
         model=model,
         variables=tuple(model._variables),
-        source_bounds={j: (float(v.lb), float(v.ub)) for j, v in enumerate(model._variables)},
+        source_bounds=source_bounds,
         constraint_count=len(model._constraints),
     )
     model._termwise_proofs = state
@@ -903,7 +907,7 @@ def certificate_for(expr, model, lower=None, upper=None):
     ):
         return None
     work = Budget(time.perf_counter() + 0.05)
-    box = state.box.copy()
+    box = state.box
     try:
         # Node/FBBT bounds can themselves rely on premise rows. Keep the
         # complete tolerance-expanded source context for every new plane.
