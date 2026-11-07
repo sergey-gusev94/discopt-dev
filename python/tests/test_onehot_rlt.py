@@ -228,17 +228,21 @@ def test_runtime_plan_does_not_travel_through_serialization(monkeypatch):
     assert not hasattr(restored, "_onehot_rlt_stats")
 
 
-@pytest.mark.parametrize("unsafe", ["repeated", "constant_cancellation"])
+@pytest.mark.parametrize("unsafe", ["repeated", "constant_cancellation", "underflow_scaling"])
 def test_original_evaluation_cannot_be_hidden_by_canonicalization(monkeypatch, unsafe):
     m = dm.Model()
     x = [m.binary(f"x{i}") for i in range(4)]
+    rhs = 1
     if unsafe == "repeated":
         body = (2**60 * x[0] + x[0] - 2**60 * x[0]) + x[1] + x[2]
+    elif unsafe == "underflow_scaling":
+        body = 2.0**1023 * (2.0**-1042 * (x[0] + x[1]))
+        rhs = 2.0**-19
     else:
         # These separated constants can disappear during canonicalization while
         # the original evaluation loses the unit-scale variable sum.
         body = (2**60 + x[0] + x[1] + x[2]) - 2**60
-    m.subject_to(body <= 1)
+    m.subject_to(body <= rhs)
     m.minimize(sum(x[k] * x[3] for k in range(3)) - x[3])
     off = build(m, monkeypatch, False)
     on = build(m, monkeypatch)

@@ -251,6 +251,7 @@ def _source_affine(body, model, budget):
     )
 
     terms, constant, magnitude = {}, Fraction(0), Fraction(0)
+    scale_sum = Fraction(0)
     stack = [(body, Fraction(1))]
     steps = 0
     while stack:
@@ -261,6 +262,7 @@ def _source_affine(body, model, budget):
             raise ValueError("work budget")
         if not math.isfinite(float(scale)) or abs(scale) < sys.float_info.min:
             return None
+        scale_sum += abs(scale)
         if isinstance(node, Constant):
             if node.value.size != 1:
                 return None
@@ -299,7 +301,10 @@ def _source_affine(body, model, budget):
             return None
     gamma = (2 * steps + 8) * sys.float_info.epsilon
     gamma /= 1 - gamma
-    error = math.nextafter(2 * gamma * float(magnitude) + steps * sys.float_info.min, math.inf)
+    # Each operation's underflow can be amplified by its remaining outer
+    # scale; multiplying only by the visit count would miss that amplification.
+    underflow = float(scale_sum * Fraction(sys.float_info.min))
+    error = math.nextafter(2 * gamma * float(magnitude) + 2 * underflow, math.inf)
     if not math.isfinite(error):
         return None
     return (terms, constant), error
