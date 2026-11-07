@@ -255,3 +255,22 @@ def test_free_carrier_needs_an_accepted_set_positivity_proof():
     m.subject_to(c * x**0.5 * y**0.5 <= t)
     m.minimize(t)
     assert augment(m) is m
+
+
+def test_containing_log_bounds_include_absolute_plus_relative_bound_slack():
+    from discopt.validation.feasibility import verify_point
+
+    m = dm.Model()
+    x = m.continuous("x", lb=1, ub=1)
+    y = m.integer("y", lb=1, ub=3)
+    m.subject_to(x**0.5 * y**0.5 >= 1)
+    m.minimize(x + y)
+    a = augment(m)
+    assert a is not m
+    plan = _Plan(m)
+    # Both are accepted by the actual abs_tol + rel_tol * |bound| rule.
+    # A rel_tol * max(1, |bound|) expansion is too narrow here.
+    for value in [1 - 0.0001005, 1 + 0.0001005]:
+        assert verify_point(m, np.array([value, 2.0])).ok
+        assert plan.low[0] <= value <= plan.high[0]
+        assert plan.ul[0] <= math.log(value) <= plan.uh[0]

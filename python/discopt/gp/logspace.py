@@ -134,12 +134,12 @@ class _Plan:
             raise Refusal()
         for j, (a, b) in enumerate(zip(self.low, self.high)):
             self.low[j] = (
-                _direct(Q(a) - self.boundtau * max(1, abs(Q(a))) / (1 - self.boundtau))
+                _direct(Q(a) - (self.tau + self.boundtau * abs(Q(a))) / (1 - self.boundtau))
                 if math.isfinite(a)
                 else -math.inf
             )
             self.high[j] = (
-                _direct(Q(b) + self.boundtau * max(1, abs(Q(b))) / (1 - self.boundtau), True)
+                _direct(Q(b) + (self.tau + self.boundtau * abs(Q(b))) / (1 - self.boundtau), True)
                 if math.isfinite(b)
                 else math.inf
             )
