@@ -9634,6 +9634,7 @@ def _classify_model_convexity(
     *,
     failure_label: str = "Convexity detection failed",
     log_nonconvex_continuous: bool = False,
+    _allow_termwise: bool = True,
 ) -> tuple[bool, bool, list[bool] | None]:
     """Run the sound model convexity classifier once for solver dispatch.
 
@@ -9659,7 +9660,7 @@ def _classify_model_convexity(
     conservative verdict that routes to spatial Branch and Bound.
     """
     cached = getattr(model, "_convexity_classification_cache", None)
-    if cached is not None:
+    if cached is not None and _allow_termwise:
         return cast("tuple[bool, bool, list[bool] | None]", cached)
 
     from discopt._relax.convexity.rules import ConvexityBudgetExceeded
@@ -9677,9 +9678,14 @@ def _classify_model_convexity(
 
         # use_certificate=True enables the sound interval-Hessian fallback
         # for constraints/objective the syntactic walker leaves unproven.
-        is_convex, constraint_mask = _classify_convexity(
-            model, use_certificate=True, deadline=deadline
-        )
+        if _allow_termwise:
+            is_convex, constraint_mask = _classify_convexity(
+                model, use_certificate=True, deadline=deadline
+            )
+        else:
+            is_convex, constraint_mask = _classify_convexity(
+                model, use_certificate=True, deadline=deadline, _termwise=False
+            )
         if log_nonconvex_continuous and not is_convex:
             logger.info("Nonconvex continuous model detected — using spatial Branch and Bound")
         result = (True, bool(is_convex), list(constraint_mask))
@@ -18556,7 +18562,21 @@ def solve_model(
                 )
             return True
 
-        if _model_contains_nonsmooth_node(model):
+        _tw_retry = (os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "1").lower() in {"1", "true", "yes", "on"}
+                     and getattr(getattr(model, "_termwise_proofs", None), "acted", False))
+        if _tw_retry:
+            if result.x is not None:
+                # Spatial entry completes and verifies this named point against
+                # its current model before using it as an incumbent.
+                from discopt.warm_start import primal_point_from_result
+
+                initial_point = primal_point_from_result(model, result)
+                if _remaining_budget() <= 0.0:
+                    return result
+            logger.info("Termwise convex NLP did not close its verified gap; retrying spatial B&B")
+            _pure_continuous_is_convex = _root_is_convex = False
+            _pure_continuous_force_spatial = True
+        elif _model_contains_nonsmooth_node(model):
             # (1) Non-smooth objective/constraints (abs/min/max): a smooth
             # gradient-based solver oscillates at the kink (e.g. min |x| over
             # [-1, 1] returns ~0.99 with iteration_limit). The spatial McCormick
@@ -18865,6 +18885,16 @@ def solve_model(
     # shrinks the envelope for the whole tree. ``obbt_tighten_root`` self-gates to
     # a no-op when there is no relaxable nonlinearity, so a pure-linear (MILP)
     # model pays nothing here.
+    # Scoped proofs feed the audited continuous-NLP and lifted-block paths.
+    # The generic spatial solver's masks and convex-node bound producers do
+    # not carry proof boxes, so they retain the baseline classification.
+    if os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "1").lower() in {"1", "true", "yes", "on"}:
+        _tw_spatial_state = getattr(model, "_termwise_proofs", None)
+        if _tw_spatial_state is not None and _tw_spatial_state.acted:
+            _root_convexity_known, _root_is_convex, _root_constraint_mask = _classify_model_convexity(
+                model, _allow_termwise=False
+            )
+
     _obbt_has_continuous = any(v.var_type == VarType.CONTINUOUS for v in model._variables)
     _obbt_has_nonlinear = False
     if not _obbt_has_continuous:
@@ -27498,9 +27528,38 @@ def _solve_continuous(
     # both the bound and the ``optimal`` status.
     # ``False`` (the field's declared default), never ``None``: ``bound_valid`` is
     # a bool, and ``__post_init__`` still raises it from a surviving certified gap.
-    _c_bound_valid: bool = False
-    _c_bound_source: Optional[str] = None
-    if certify_convex and status == "optimal" and _c_bound is not None:
+    # A context-restricted exact proof is not an unrestricted boolean. Do not
+    # publish the native KKT-based bound from a point outside its recorded box.
+    _termwise_bound_valid = False
+    if os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "1").lower() in {"1", "true", "yes", "on"} and certify_convex:
+        _tw_state = getattr(model, "_termwise_proofs", None)
+        if _tw_state is not None and _tw_state.acted:
+            from discopt._relax.convexity.termwise import verified_bound
+
+            _tw_bound = (verified_bound(model, nlp_result.x, t_start+time_limit)
+                         if nlp_result.x is not None else None)
+            if _tw_bound is None:
+                _c_bound = _c_gap = None
+                _gap_certified = False
+                if status == "optimal":
+                    status = "feasible" if x_dict is not None else "unknown"
+            else:
+                _tw_sign = -1 if model._objective.sense == ObjectiveSense.MAXIMIZE else 1
+                _c_bound = _tw_sign*_tw_bound
+                _termwise_bound_valid = True
+                _c_gap = (_relative_gap_from_objective_bound(obj_val, _c_bound)
+                          if obj_val is not None else None)
+                _gap_certified = (obj_val is not None and
+                                  _gap_values_converged(_tw_sign*obj_val, _tw_bound, gap_tolerance))
+                if status == "optimal" and not _gap_certified:
+                    status = "feasible"
+
+            wall_time = time.perf_counter() - t_start
+            python_time = max(0.0, wall_time - jax_time)
+
+    _c_bound_valid: bool = _termwise_bound_valid
+    _c_bound_source: Optional[str] = "convex_proof" if _termwise_bound_valid else None
+    if certify_convex and status == "optimal" and _c_bound is not None and not _termwise_bound_valid:
         _c_bound_valid = True
         _c_bound_source = "convex_proof"
 
@@ -28097,7 +28156,7 @@ def _solve_nlp_bb(
         try:
             from discopt._relax.convexity import classify_model as _classify_model
 
-            _model_is_convex, _ = _classify_model(model, use_certificate=True)
+            _model_is_convex, _ = _classify_model(model, use_certificate=True, _termwise=False)
         except Exception as exc:  # noqa: BLE001 - see below
             # #1520: kept as a sound fallback: "not convex" runs NLP-BB in its
             # heuristic (uncertified) mode.

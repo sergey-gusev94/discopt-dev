@@ -3197,6 +3197,21 @@ class MccormickLPRelaxer:
                 if aux >= x.size:
                     continue
                 d = float(x[aux])
+                if getattr(r, "support_fn", None) is not None:
+                    plane = r.support_fn(x[:n_orig])
+                    if plane is None:
+                        continue
+                    slopes, intercept = plane
+                    row = np.zeros(n_total)
+                    sign = 1.0 if r.curvature == "convex" else -1.0
+                    for j, value in slopes.items():
+                        row[j] = sign*value
+                    row[aux] = -sign
+                    bound = -sign*intercept
+                    if float(np.dot(row, x))-bound > tol:
+                        rows.append(row)
+                        rhs.append(bound)
+                    continue
                 try:
                     _raw = r.value_fn(xv)
                     gval = float(_raw if _jnp is None else _jnp.reshape(_raw, ()))
