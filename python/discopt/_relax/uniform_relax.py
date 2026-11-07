@@ -1882,7 +1882,8 @@ class _Builder:
                 return None
             col_lo, col_hi = certified_range
         if (
-            not (
+            termwise_proof is None
+            and not (
                 math.isfinite(col_lo)
                 and math.isfinite(col_hi)
                 and max(abs(col_lo), abs(col_hi)) <= _LIFT_MAX_CROSS_TERM_ARG_MAGNITUDE
