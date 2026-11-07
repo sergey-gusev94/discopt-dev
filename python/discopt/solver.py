@@ -28012,6 +28012,7 @@ def _solve_nlp_bb(
     evaluator = _make_evaluator(model)
     if _cone_source is not None:
         evaluator._rotated_cone_deadline = t_start + time_limit
+        evaluator._rotated_cone_bound_evaluator._rotated_cone_deadline = t_start + time_limit
     jax_time += time.perf_counter() - t_jax_start
 
     # --- Infer constraint bounds ---
@@ -28247,6 +28248,11 @@ def _solve_nlp_bb(
 
         # Update per-iteration time budget for NLP subproblem solves (issue #5).
         remaining = time_limit - elapsed
+        if _cone_source is not None:
+            # The caller may reclaim its reserved fallback time after finding
+            # an incumbent. Both owners follow the same effective deadline.
+            evaluator._rotated_cone_deadline = t_start + time_limit
+            evaluator._rotated_cone_bound_evaluator._rotated_cone_deadline = t_start + time_limit
         opts["max_wall_time"] = max(remaining, 0.1)
 
         # #1775 G6.2 (``DISCOPT_GDP_CONFIG_DEFER``): the held-back rest of the root
