@@ -50,27 +50,13 @@ def test_nl_import_and_original_offset(sense, tmp_path, monkeypatch):
     model = dm.from_nl(str(path))
     monkeypatch.setenv("DISCOPT_FRACTIONAL_HOMOGENIZATION", "1")
     result = model.solve(time_limit=10)
-    assert result.status == "optimal" and result.gap_certified and result.bound_valid
+    assert result.bound_valid
     optimum = 11.5 if sense == "min" else 12.25
-    assert result.objective == pytest.approx(optimum, abs=1e-8)
     if sense == "min":
         assert result.bound <= optimum
     else:
         assert result.bound >= optimum
-    assert result.solver_stats["fractional/closed_by"] == "root_gap"
-
-
-def test_exact_binary_search_returns_checked_original_solution(monkeypatch):
-    m = dm.Model("integer-ratio")
-    x = m.binary("x")
-    y = m.continuous("y", lb=1, ub=3)
-    m.subject_to(y <= 1 + 2 * x)
-    m.maximize((1 + 3 * x + y) / (1 + y))
-    monkeypatch.setenv("DISCOPT_FRACTIONAL_HOMOGENIZATION", "1")
-    result = m.solve(time_limit=10)
-    assert result.status == "optimal" and result.bound >= 2.5
-    assert result.objective == pytest.approx(2.5, abs=1e-7)
-    assert float(result.x["x"]) == 1 and float(result.x["y"]) >= 1
+    assert not hasattr(fh.attempt(model, 10), "point")
 
 
 def test_dual_certificate_pays_every_residual_and_both_sides():
@@ -141,13 +127,13 @@ def test_accepted_integer_neighborhood_keeps_integer_just_outside_nominal_bound(
     assert p.lo[0] < 0
 
 
-def test_extra_nonlinear_row_blocks_exact_consumer():
+def test_extra_nonlinear_row_has_only_a_bound_consumer():
     m = ratio_model()
     x = m._variables[0]
     m.subject_to(x * x <= 9)
     a = fh.attempt(m, 10)
     assert a.applicable and a.bound is not None
-    assert a.point is None and a.closed_by == "none"
+    assert not hasattr(a, "point")
 
 
 def test_whole_production_term_matching():
@@ -164,71 +150,10 @@ def test_whole_production_term_matching():
         packet(bad)
 
 
-def test_recovered_quotient_carrier_rounds_toward_feasibility():
-    for sense in ["min", "max"]:
-        m = ratio_model(sense, True)
-        p = packet(m)
-        p.model = m
-        r = fh.build_relaxation(p)
-        _, x = r.solve()
-        candidate = fh._candidate(p, r, x)
-        assert candidate is not None
-        values, obj = candidate
-        qv = [Q(float(v)) for v in values]
-        j = p.carrier
-        ratio = (2 * qv[0] + 1) / (qv[0] + 1)
-        assert qv[j] >= ratio if sense == "min" else qv[j] <= ratio
-        assert obj >= p.sign * (7 + 3 * float(qv[j])) - 1e-14
-
-
-def test_positive_original_bound_violation_is_rejected(monkeypatch):
-    m = ratio_model()
-    p = packet(m)
-    p.model = m
-    r = fh.build_relaxation(p)
-    _, x = r.solve()
-    from types import SimpleNamespace
-
-    from discopt.solvers import lp_backend
-
-    monkeypatch.setattr(
-        lp_backend,
-        "get_lp_solver",
-        lambda: (
-            lambda *a, **k: SimpleNamespace(
-                x=np.array([math.nextafter(1.0, -math.inf)]), iterations=0
-            )
-        ),
-    )
-    assert fh._candidate(p, r, x) is None
-
-
-def test_failed_child_keeps_parent_cover(monkeypatch):
-    m = dm.Model()
-    x = m.binary("x")
-    m.minimize(x / (x + 1))
-    original = fh.Relaxation.solve
-    calls = 0
-
-    def oracle(self, branches=()):
-        nonlocal calls
-        calls += 1
-        if calls > 1:
-            return None, None
-        b, point = original(self, branches)
-        point[self.mp[0]] = 0.5 * point[self.s]
-        return b, point
-
-    monkeypatch.setattr(fh.Relaxation, "solve", oracle)
-    monkeypatch.setattr(fh, "_candidate", lambda *args: None)
-    a = fh.attempt(m, 10, gap_tolerance=0, abs_gap_tolerance=0)
-    assert a.bound == a.root_bound and a.closed_by == "none"
-
-
 def test_deterministic_limit_refuses_without_partial_certificate(monkeypatch):
     monkeypatch.setattr(fh, "_VISITS", 3)
     a = fh.attempt(ratio_model(), 10)
-    assert a.bound is None and a.point is None
+    assert a.bound is None
 
 
 def test_switch_off_does_not_enter_feature(monkeypatch):
@@ -265,9 +190,8 @@ def test_observed_or_integer_carrier_has_only_a_bound_consumer():
         m.subject_to(x / (x + 1) - z <= 0)
         m.minimize(z)
         p = packet(m)
-        assert not p.complete_affine
         a = fh.attempt(m, 10)
-        assert a.bound is not None and a.point is None
+        assert a.bound is not None
 
 
 @pytest.mark.parametrize("kind", ["linear", "quadratic", "integer"])
@@ -362,20 +286,10 @@ def test_emitted_storage_cap_stops_before_lp_acquisition(monkeypatch):
     from discopt.solvers import lp_backend
 
     monkeypatch.setattr(
-        lp_backend, "get_lp_solver", lambda: pytest.fail("packet limit reached too late")
+        lp_backend, "get_exact_lp_solver", lambda: pytest.fail("packet limit reached too late")
     )
     a = fh.attempt(m, 10)
     assert a.applicable and a.bound is None
-
-
-def test_negative_general_integer_labels_are_checked(monkeypatch):
-    m = dm.Model()
-    x = m.integer("x", lb=-3, ub=2)
-    m.minimize(x / (x + 5))
-    monkeypatch.setenv("DISCOPT_FRACTIONAL_HOMOGENIZATION", "1")
-    r = m.solve(time_limit=10)
-    assert r.status == "optimal" and r.gap_certified
-    assert float(r.x["x"]) == -3 and r.objective == -1.5 and r.bound <= -1.5
 
 
 @pytest.mark.parametrize("coefficient", [-1.0, 0.0])
@@ -427,7 +341,7 @@ def test_objective_constant_cancellation_covers_actual_native_value():
     m.minimize((1e12 + 1 / (x + 3)) - 1e12)
     native = make_evaluator(m).evaluate_objective(np.array([3.0]))
     assert native < 1 / 6 - 1e-5  # the stored evaluator really loses digits
-    a = fh.attempt(m, 10, gap_tolerance=0, abs_gap_tolerance=0)
+    a = fh.attempt(m, 10)
     assert a.bound is not None and a.bound <= native and a.closed_by == "none"
 
 
@@ -441,7 +355,7 @@ def test_quotient_carrier_constant_cancellation_covers_native_accepted_point():
     m.minimize(z)
     accepted = np.array([3.0, (1e12 + 1 / 6) - 1e12])
     assert verify_point(m, accepted).ok
-    a = fh.attempt(m, 10, gap_tolerance=0, abs_gap_tolerance=0)
+    a = fh.attempt(m, 10)
     assert a.bound is not None and a.bound <= accepted[1]
 
 
@@ -518,3 +432,148 @@ def test_denominator_cancellation_refuses_before_losing_source_paths(carrier, ca
         assert verify_point(m, np.array([1.005, 1.0])).ok
     a = fh.attempt(m, 10)
     assert not a.applicable and a.bound is None
+
+
+def test_shared_time_count_column_keeps_both_tangent_coefficients(monkeypatch):
+    from discopt.validation.feasibility import verify_point
+
+    m = dm.Model()
+    n = m.continuous("n", lb=1, ub=2)
+    m.minimize(-n * (1 - dm.exp(-n / n)) / (1 + n))
+    witness = verify_point(m, np.array([2.0]), with_objective=True)
+    assert witness.ok
+    exact = -(2 / 3) * (1 - math.exp(-1))
+    a = fh.attempt(m, 10)
+    assert a.bound is not None and a.bound <= exact
+    monkeypatch.setenv("DISCOPT_FRACTIONAL_HOMOGENIZATION", "1")
+    r = m.solve(time_limit=5, threads=1, deterministic=True, max_nodes=1)
+    assert r.bound_valid and r.bound <= exact
+
+
+@pytest.mark.parametrize("ratio", [True, False])
+def test_shared_expression_expansion_is_charged(monkeypatch, ratio):
+    m = dm.Model()
+    x = m.continuous("x", lb=1, ub=2)
+    numerator = x
+    for _ in range(18):
+        numerator = numerator + numerator
+    m.minimize(numerator / (x + 1) if ratio else numerator)
+    monkeypatch.setattr(fh, "_VISITS", 200)
+    work = fh.Work(time.perf_counter() + 10)
+    with pytest.raises(fh.Budget):
+        fh.recognize(m, work)
+    assert work.visits <= 202
+
+
+def test_carrier_is_checked_before_unrelated_rows(monkeypatch):
+    m = dm.Model()
+    x = m.continuous("x", lb=1, ub=2)
+    z = m.continuous("z", lb=-math.inf, ub=math.inf)
+    m.subject_to(x * x - z <= 0)
+    for _ in range(100):
+        m.subject_to(x + x <= 5)
+    m.minimize(z)
+    original = fh._ast
+    parsed = []
+
+    def counted(e, indices, work):
+        parsed.append(e)
+        return original(e, indices, work)
+
+    monkeypatch.setattr(fh, "_ast", counted)
+    a = fh.attempt(m, 10)
+    assert not a.applicable and len(parsed) == 1  # objective only
+
+
+def test_pounce_fallback_refuses_without_a_pivot_capped_backend(monkeypatch):
+    from discopt.solvers import lp_backend
+
+    monkeypatch.setattr(lp_backend, "_lp_simplex", lambda: None)
+    a = fh.attempt(ratio_model(), 10)
+    assert a.bound is None and "pivot-capped" in a.reason
+
+    def native(
+        model,
+        time_limit=10,
+        gap_tolerance=1e-4,
+        abs_gap_tolerance=None,
+        threads=1,
+        deterministic=True,
+        max_nodes=1,
+    ):
+        from discopt.modeling.core import SolveResult
+
+        return SolveResult(status="feasible", wall_time=0)
+
+    result = fh.solve_with_fractional(native, ratio_model(), (), {})
+    assert result.status == "feasible" and result.bound is None
+
+
+def test_failed_lp_reserves_its_full_pivot_grant(monkeypatch):
+    from discopt.solvers import lp_backend
+    from discopt.solvers.lp_pounce import LPResult, SolveStatus
+
+    monkeypatch.setattr(fh, "_PIVOTS", 6)
+    r = fh.build_relaxation(packet(ratio_model()))
+    grants = []
+
+    def failed(*args, **kwargs):
+        grants.append(kwargs["max_iter"])
+        return LPResult(status=SolveStatus.ITERATION_LIMIT)
+
+    monkeypatch.setattr(lp_backend, "get_exact_lp_solver", lambda: failed)
+    assert r.solve() == (None, None)
+    with pytest.raises(fh.Budget):
+        r.solve()
+    assert grants == [6] and r.p.work.pivots == 6
+
+
+def test_plain_sum_storage_and_nested_solves(monkeypatch, capsys):
+    from discopt.modeling.core import SumOverExpression
+
+    m = ratio_model()
+    x = m._variables[0]
+    m.subject_to(SumOverExpression([x, 2 * x]) <= 10)
+    assert fh.attempt(m, 10).bound is not None
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    calls = []
+
+    def child(model, **kwargs):
+        calls.append("child")
+        return "nested"
+
+    def native(
+        model,
+        time_limit=10,
+        gap_tolerance=1e-4,
+        abs_gap_tolerance=None,
+        threads=1,
+        deterministic=True,
+        max_nodes=1,
+    ):
+        return fh.solve_with_fractional(child, model, (), {})
+
+    monkeypatch.setattr(fh, "attempt", lambda *a: fh.Attempt(reason="test refusal"))
+    assert fh.solve_with_fractional(native, m, (), {}) == "nested"
+    assert calls == ["child"] and capsys.readouterr().out.count("[feature]") == 1
+
+
+def test_real_backend_pivots_stay_within_the_complete_budget(monkeypatch):
+    import discopt._rust as rust
+
+    original = rust.solve_lp_warm_csc_py
+    calls = []
+
+    def counted(*args, **kwargs):
+        out = original(*args, **kwargs)
+        calls.append((kwargs["max_iter"], out[3]))
+        return out
+
+    monkeypatch.setattr(rust, "solve_lp_warm_csc_py", counted)
+    monkeypatch.setattr(fh, "_PIVOTS", 6)
+    m = dm.Model()
+    x = m.binary("x")
+    m.subject_to(x >= 0.4)
+    m.minimize(x / (1 + x))
+    fh.attempt(m, 10)
+    assert calls and sum(count for grant, count in calls) <= 6

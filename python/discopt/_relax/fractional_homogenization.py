@@ -1,16 +1,16 @@
-"""Certified common-denominator root bounds and affine fractional integer search.
+"""Certified common-denominator root bounds.
 
 LP engines propose points/duals only. Every bound pays the entire dual residual
-on an accepted-domain box; every new incumbent passes exact source row checks.
+on an accepted-domain box. No candidate generation or search runs here.
 Nothing in this module depends on a model name or a reference objective.
 """
 
 from __future__ import annotations
 
-import heapq
 import math
 import os
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from fractions import Fraction as Q
 from functools import lru_cache
@@ -23,6 +23,7 @@ from discopt.modeling.core import (
     Constant,
     Constraint,
     FunctionCall,
+    SumOverExpression,
     UnaryOp,
     Variable,
     VarType,
@@ -34,7 +35,6 @@ _TINY = float(np.nextafter(0.0, 1.0))
 _VISITS = 8_000_000
 _NONZEROS = 2_000_000
 _PIVOTS = 100_000
-_NODES = 128
 _ANCHORS = 8
 _COEFF_LOW = Q(2) ** -128
 _COEFF_HIGH = Q(2) ** 128
@@ -43,6 +43,10 @@ _MAG_HIGH = Q(2) ** 256
 
 class Refuse(Exception):
     """An explicit structural, arithmetic or work-limit refusal."""
+
+
+class Budget(Refuse):
+    """Work or deadline exhaustion must escape structural alternatives."""
 
 
 @dataclass
@@ -54,9 +58,9 @@ class Work:
     def tick(self, n=1):
         self.visits += n
         if self.visits > _VISITS or self.pivots >= _PIVOTS:
-            raise Refuse("deterministic work limit")
+            raise Budget("deterministic work limit")
         if self.visits % 1024 < n and time.perf_counter() >= self.deadline:
-            raise Refuse("solve deadline")
+            raise Budget("solve deadline")
 
 
 @lru_cache(maxsize=4096)
@@ -112,6 +116,12 @@ def _ast(root, indices, work):
                 memo[id(e)] = (e.op, memo[id(e.left)], memo[id(e.right)])
             else:
                 stack.extend([(e, True), (e.right, False), (e.left, False)])
+        elif isinstance(e, SumOverExpression):
+            if done:
+                memo[id(e)] = _add([(memo[id(a)], Q(1)) for a in e.terms], work)
+            else:
+                work.tick(len(e.terms))
+                stack.extend([(e, True)] + [(a, False) for a in e.terms])
         elif isinstance(e, FunctionCall):
             if done:
                 memo[id(e)] = (
@@ -131,10 +141,11 @@ def _ast(root, indices, work):
     return memo[id(root)]
 
 
-def _sumterms(e, scale=Q(1)):
+def _sumterms(e, work, scale=Q(1)):
     stack = [(e, scale)]
     while stack:
         t, c = stack.pop()
+        work.tick()
         if c and not _COEFF_LOW <= abs(c) <= _COEFF_HIGH:
             raise Refuse("coefficient exponent")
         if c.numerator.bit_length() + c.denominator.bit_length() > 4096:
@@ -153,14 +164,15 @@ def _sumterms(e, scale=Q(1)):
             yield t, c
 
 
-def _affine(e):
+def _affine(e, work):
     if e[0] == "aff":
+        work.tick(len(e[1]) + 1)
         return e[1:]
     a = {}
     weights = {}
     c = Q(0)
     ca = Q(0)
-    for t, k in _sumterms(e):
+    for t, k in _sumterms(e, work):
         if t[0] == "v":
             j = t[1]
             if j not in a:
@@ -179,10 +191,11 @@ def _affine(e):
     return a, c, weights, ca
 
 
-def _contains(e, j):
+def _contains(e, j, work):
     todo = [e]
     while todo:
         t = todo.pop()
+        work.tick()
         if t[0] == "aff":
             if j in t[3]:
                 return True
@@ -194,28 +207,27 @@ def _contains(e, j):
     return False
 
 
-def _add(parts):
+def _add(parts, work):
     e = ("c", Q(0))
     for t, c in parts:
+        work.tick()
         e = ("+", e, ("*", ("c", c), t))
     return e
 
 
-def _constant_mass(e, work=None):
+def _constant_mass(e, work):
     mass = Q(0)
-    for term, scale in _sumterms(e):
-        if work is not None:
-            work.tick()
+    for term, scale in _sumterms(e, work):
         if term[0] == "c":
             mass += abs(scale * term[1])
     return mass
 
 
-def _ratio(e):
+def _ratio(e, work):
     offset = Q(0)
     found = None
     scale = Q(0)
-    for t, c in _sumterms(e):
+    for t, c in _sumterms(e, work):
         if t[0] == "c":
             offset += c * t[1]
         elif t[0] == "/" and found is None:
@@ -228,11 +240,11 @@ def _ratio(e):
             raise Refuse("not one complete ratio")
     if found is None or scale == 0:
         raise Refuse("missing ratio")
-    return _add([(found[0], scale)]), found[1], offset
+    return _add([(found[0], scale)], work), found[1], offset
 
 
-def _varmultiple(e):
-    a, c, weights, ca = _affine(e)
+def _varmultiple(e, work):
+    a, c, weights, ca = _affine(e, work)
     a = {j: v for j, v in a.items() if v}
     if (
         c
@@ -245,20 +257,22 @@ def _varmultiple(e):
     return next(iter(a.items()))
 
 
-def _reward(e):
+def _reward(e, work):
     """Match the WHOLE n*(a + b*exp(-beta*t/n)) term, including every child."""
     if e[0] != "*":
         raise Refuse("not perspective product")
     for nside, inside in [(e[1], e[2]), (e[2], e[1])]:
         try:
-            n, nscale = _varmultiple(nside)
+            n, nscale = _varmultiple(nside, work)
+        except Budget:
+            raise
         except Refuse:
             continue
         c0 = Q(0)
         constant_mass = Q(0)
         expcoef = Q(0)
         argument = None
-        for t, c in _sumterms(inside):
+        for t, c in _sumterms(inside, work):
             if t[0] == "c":
                 c0 += c * t[1]
                 constant_mass += abs(c * t[1])
@@ -270,11 +284,11 @@ def _reward(e):
         if argument is None:
             raise Refuse("missing exponential")
         # Complete affine-over-one-variable exponent, including negation.
-        num, den, off = _ratio(argument)
-        if off or _constant_mass(argument):
+        num, den, off = _ratio(argument, work)
+        if off or _constant_mass(argument, work):
             raise Refuse("exponential offset")
-        tj, coef = _varmultiple(num)
-        nj, ncoef = _varmultiple(den)
+        tj, coef = _varmultiple(num, work)
+        nj, ncoef = _varmultiple(den, work)
         if nj != n or ncoef == 0:
             raise Refuse("different perspective coordinate")
         beta = -coef / ncoef
@@ -294,23 +308,13 @@ class Row:
     source: tuple
     side: str
 
-    def allowance(self, lo, up):
-        mags = {j: max(abs(lo[j]), abs(up[j])) for j in self.weights}
-        maximum = max([Q(1), self.anchor] + [w * mags[j] for j, w in self.weights.items()])
-        magnitude = self.anchor + sum(w * mags[j] for j, w in self.weights.items())
-        return Q(ABS_TOL) * maximum + (1 + Q(ABS_TOL)) * self.gamma * magnitude
-
 
 @dataclass
 class Packet:
     variables: list
     rows: list
-    original_rows: list
     lo: list
     up: list
-    declared_lo: list
-    declared_up: list
-    integers: list
     numerator: dict
     n0: Q
     denominator: dict
@@ -325,10 +329,93 @@ class Packet:
     carrier_offset: Q
     carrier_ast: tuple | None
     carrier_rhs: Q
-    complete_affine: bool
     work: Work
     dl: Q = Q(0)
     du: Q = Q(0)
+
+
+def _children(node):
+    if isinstance(node, BinaryOp):
+        return (node.left, node.right)
+    if isinstance(node, UnaryOp):
+        return (node.operand,)
+    if isinstance(node, FunctionCall):
+        return node.args
+    if isinstance(node, SumOverExpression):
+        return node.terms
+    if isinstance(node, (Variable, Constant)):
+        return ()
+    raise Refuse("unsupported stored expression")
+
+
+def _objective_screen(root, work):
+    """Only sums/scales of one ratio, or one affine carrier, can pass."""
+    todo = [root]
+    seen = set()
+    variables = set()
+    ratios = set()
+    while todo:
+        node = todo.pop()
+        work.tick()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, Constant):
+            continue
+        if isinstance(node, Variable):
+            variables.add(id(node))
+        elif isinstance(node, SumOverExpression):
+            work.tick(len(node.terms))
+            todo.extend(node.terms)
+        elif isinstance(node, UnaryOp) and node.op == "neg":
+            todo.append(node.operand)
+        elif isinstance(node, BinaryOp):
+            if node.op in ("+", "-"):
+                todo.extend((node.left, node.right))
+            elif node.op == "*" and isinstance(node.left, Constant):
+                todo.append(node.right)
+            elif node.op == "*" and isinstance(node.right, Constant):
+                todo.append(node.left)
+            elif node.op == "/" or (
+                node.op == "*"
+                and isinstance(node.right, BinaryOp)
+                and node.right.op == "**"
+                and isinstance(node.right.right, Constant)
+                and np.size(node.right.right.value) == 1
+                and float(np.asarray(node.right.right.value).item()) == -1
+            ):
+                ratios.add(id(node))
+            else:
+                raise Refuse("objective structure")
+        else:
+            raise Refuse("objective structure")
+        if len(variables) > 1 or len(ratios) > 1 or variables and ratios:
+            raise Refuse("objective structure")
+
+
+def _carrier_screen(root, target, work):
+    todo = [root]
+    seen = set()
+    while todo:
+        node = todo.pop()
+        work.tick()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, BinaryOp):
+            if node.op == "/" or node.op == "**":
+                return
+            if node.op == "*" and (
+                node.left is target
+                and not isinstance(node.right, Constant)
+                or node.right is target
+                and not isinstance(node.left, Constant)
+            ):
+                return
+        children = _children(node)
+        work.tick(len(children))
+        todo.extend(children)
+    raise Refuse("carrier has no fractional structure")
 
 
 def _mentions(root, target, work):
@@ -349,6 +436,9 @@ def _mentions(root, target, work):
             todo.append(node.operand)
         elif isinstance(node, FunctionCall):
             todo.extend(node.args)
+        elif isinstance(node, SumOverExpression):
+            work.tick(len(node.terms))
+            todo.extend(node.terms)
         elif not isinstance(node, (Variable, Constant)):
             raise Refuse("unsupported carrier observation")
     return False
@@ -363,49 +453,40 @@ def recognize(model, work):
         raise Refuse("scalar model required")
     if getattr(model, "_builder_linear_blocks", []) or getattr(model, "_parameters", []):
         raise Refuse("builder or parameters")
+    _objective_screen(model._objective.expression, work)
     indices = {id(v): j for j, v in enumerate(vs)}
     before = work.visits
     obj = _ast(model._objective.expression, indices, work)
     objops = work.visits - before
     sign = 1 if model._objective.sense.value == "minimize" else -1
     try:
-        _ratio(obj)
+        _ratio(obj, work)
         possible_carrier = None
+    except Budget:
+        raise
     except Refuse:
-        oa, _, _, _ = _affine(obj)
+        oa, _, _, _ = _affine(obj, work)
         oa = {j: c for j, c in oa.items() if c}
         if len(oa) != 1 or next(iter(oa.values())) <= 0:
             raise Refuse("objective form")
         possible_carrier = next(iter(oa))
+    owner = -1
+    carrierops = 0
     if possible_carrier is not None:
         target = vs[possible_carrier]
-        owners = 0
-        for con in model._constraints:
+        for i, con in enumerate(model._constraints):
+            work.tick()
             if type(con) is not Constraint:
                 raise Refuse("nonplain row")
-            owners += _mentions(con.body, target, work)
-            if owners > 1:
-                raise Refuse("nonprivate objective carrier")
-        if owners != 1:
+            if _mentions(con.body, target, work):
+                owner = i
+                _carrier_screen(con.body, target, work)
+                before = work.visits
+                owner_ast = _ast(con.body, indices, work)
+                carrierops = work.visits - before
+                break
+        if owner < 0:
             raise Refuse("no private carrier row")
-    raw = []
-    rowops = []
-    carrier_hits = 0
-    for con in model._constraints:
-        if type(con) is not Constraint or con.sense not in ("<=", ">=", "=="):
-            raise Refuse("nonplain row")
-        before = work.visits
-        e = _ast(con.body, indices, work)
-        rowops.append(work.visits - before)
-        try:
-            e = ("aff", *_affine(e))
-        except Refuse:
-            pass
-        raw.append((e, con.sense, _q(con.rhs)))
-        if possible_carrier is not None and _contains(e, possible_carrier):
-            carrier_hits += 1
-            if carrier_hits > 1:
-                raise Refuse("nonprivate objective carrier")
     offset_mass = _constant_mass(obj, work)
     carrier = None
     kind = "direct"
@@ -417,9 +498,11 @@ def recognize(model, work):
     carrier_rhs = Q(0)
     carrier_offset = Q(0)
     try:
-        N, D, offset = _ratio(obj)
+        N, D, offset = _ratio(obj, work)
+    except Budget:
+        raise
     except Refuse:
-        oa, offset, objective_weights, _ = _affine(obj)
+        oa, offset, objective_weights, _ = _affine(obj, work)
         oa = {j: c for j, c in oa.items() if c}
         if len(oa) != 1:
             raise Refuse("objective carrier")
@@ -430,17 +513,17 @@ def recognize(model, work):
             or objective_weights[carrier] != alpha
         ):
             raise Refuse("carrier objective direction or cancellation")
-        hits = [i for i, (e, _, _) in enumerate(raw) if _contains(e, carrier)]
-        if len(hits) != 1:
-            raise Refuse("carrier not private")
-        skip = hits[0]
-        e, side, rhs = raw[skip]
+        skip = owner
+        con = model._constraints[skip]
+        if con.sense not in ("<=", ">=", "=="):
+            raise Refuse("nonplain row")
+        e, side, rhs = owner_ast, con.sense, _q(con.rhs)
         parts = []
         da = {}
         dc = Q(0)
         carrier_terms = 0
-        for t, c in _sumterms(e):
-            if not _contains(t, carrier):
+        for t, c in _sumterms(e, work):
+            if not _contains(t, carrier, work):
                 parts.append((t, c))
                 continue
             carrier_terms += 1
@@ -457,7 +540,7 @@ def recognize(model, work):
                 other = t[1]
             else:
                 raise Refuse("nonlinear carrier use")
-            aa, cc, dw, dca = _affine(other)
+            aa, cc, dw, dca = _affine(other, work)
             if dca != abs(cc) or any(w != abs(aa.get(j, Q(0))) for j, w in dw.items()):
                 raise Refuse("denominator cancellation")
             if carrier in aa:
@@ -465,14 +548,14 @@ def recognize(model, work):
             for j, v in aa.items():
                 da[j] = da.get(j, Q(0)) + c * v
             dc += c * cc
-        rem = _add(parts + [(("c", -rhs), Q(1))])
+        rem = _add(parts + [(("c", -rhs), Q(1))], work)
         carrier_ast = e
         carrier_rhs = rhs
         if da:
             if side != "==":
                 raise Refuse("product carrier must be equality")
-            D = _add([(("v", j), v) for j, v in da.items()] + [(("c", dc), Q(1))])
-            N = _add([(rem, Q(-1))])
+            D = _add([(("v", j), v) for j, v in da.items()] + [(("c", dc), Q(1))], work)
+            N = _add([(rem, Q(-1))], work)
             kind = "product"
         else:
             if dc == 0:
@@ -480,20 +563,28 @@ def recognize(model, work):
             direction = 1 if side == "<=" else -1 if side == ">=" else 0
             if direction and direction * dc * sign >= 0:
                 raise Refuse("opposite carrier direction")
-            f = _add([(rem, -1 / dc)])
-            N, D, inneroff = _ratio(f)
+            f = _add([(rem, -1 / dc)], work)
+            N, D, inneroff = _ratio(f, work)
             offset += alpha * inneroff
             offset_mass += alpha * _constant_mass(f, work)
             carrier_offset = inneroff
             rho = abs(dc)
             kind = "quotient"
-    da, dc, dw, dca = _affine(D)
+    da, dc, dw, dca = _affine(D, work)
     # The quotient error cover uses the denominator's combined magnitude.
     # Do not erase large evaluation paths before applying that cover.
     if dca != abs(dc) or any(w != abs(da.get(j, Q(0))) for j, w in dw.items()):
         raise Refuse("denominator cancellation")
     if not any(da.values()):
         raise Refuse("constant denominator")
+    if carrier is not None:
+        target = vs[carrier]
+        for con in model._constraints[owner + 1 :]:
+            work.tick()
+            if type(con) is not Constraint:
+                raise Refuse("nonplain row")
+            if _mentions(con.body, target, work):
+                raise Refuse("nonprivate objective carrier")
     # A denominator known negative from the declared finite box may be flipped.
     dlo = []
     dup = []
@@ -541,23 +632,25 @@ def recognize(model, work):
     if nominal_upper is not None and nominal_upper <= 0:
         da = {j: -c for j, c in da.items()}
         dc = -dc
-        N = _add([(N, Q(-1))])
+        N = _add([(N, Q(-1))], work)
     numerator = {}
     n0 = Q(0)
     rewards = []
     noise_weights = {}
     noise_c = Q(0)
-    for t, c in _sumterms(N):
+    for t, c in _sumterms(N, work):
         try:
-            a, k, weights, ca = _affine(t)
+            a, k, weights, ca = _affine(t, work)
             noise_c += abs(alpha * c) * ca
             for j, w in weights.items():
                 noise_weights[j] = noise_weights.get(j, Q(0)) + abs(alpha * c) * w
             for j, v in a.items():
                 numerator[j] = numerator.get(j, Q(0)) + sign * alpha * c * v
             n0 += sign * alpha * c * k
+        except Budget:
+            raise
         except Refuse:
-            tj, n, beta, ec, k, constant_mass = _reward(t)
+            tj, n, beta, ec, k, constant_mass = _reward(t, work)
             p = sign * alpha * c * ec
             if p < 0:
                 raise Refuse("nonconvex reward orientation")
@@ -568,18 +661,25 @@ def recognize(model, work):
             )
             numerator[n] = numerator.get(n, Q(0)) + sign * alpha * c * (k + ec)
     rows = []
-    complete = True
-    for i, (e, side, rhs) in enumerate(raw):
+    for i, con in enumerate(model._constraints):
+        work.tick()
         if i == skip:
             continue
+        if type(con) is not Constraint or con.sense not in ("<=", ">=", "=="):
+            raise Refuse("nonplain row")
+        before = work.visits
+        e = _ast(con.body, indices, work)
+        rowops = work.visits - before
+        side, rhs = con.sense, _q(con.rhs)
         try:
-            a, c, w, ca = _affine(e)
+            a, c, w, ca = _affine(e, work)
+        except Budget:
+            raise
         except Refuse:
-            complete = False
             continue
         if carrier is not None and carrier in a:
             raise Refuse("carrier observation")
-        ops = max(1, rowops[i] * 8)
+        ops = max(1, rowops * 8)
         gamma = Q(ops) * Q(_EPS) / (1 - Q(ops) * Q(_EPS))
         anchor = Q(1) + abs(rhs) + ca
         for orientation in [1, -1] if side == "==" else [1] if side == "<=" else [-1]:
@@ -597,35 +697,26 @@ def recognize(model, work):
     work.tick(sum(len(r.a) for r in rows))
     if sum(len(r.a) for r in rows) > _NONZEROS:
         raise Refuse("packet storage")
-    if carrier is not None and (
-        carrier in ints or dlo[carrier] is not None or dup[carrier] is not None
-    ):
-        complete = False  # bound implication survives; exact elimination does not
     pack = Packet(
-        vs,
-        rows,
-        raw,
-        lo,
-        up,
-        dlo,
-        dup,
-        ints,
-        numerator,
-        n0,
-        da,
-        dc,
-        rewards,
-        sign * offset,
-        alpha,
-        sign,
-        carrier,
-        kind,
-        rho,
-        carrier_offset,
-        carrier_ast,
-        carrier_rhs,
-        complete,
-        work,
+        variables=vs,
+        rows=rows,
+        lo=lo,
+        up=up,
+        numerator=numerator,
+        n0=n0,
+        denominator=da,
+        d0=dc,
+        rewards=rewards,
+        offset=sign * offset,
+        alpha=alpha,
+        sign=sign,
+        carrier=carrier,
+        carrier_kind=kind,
+        carrier_scale=rho,
+        carrier_offset=carrier_offset,
+        carrier_ast=carrier_ast,
+        carrier_rhs=carrier_rhs,
+        work=work,
     )
     if any(lo[j] is None or up[j] is None for j in range(len(vs)) if j != carrier):
         _propagate(pack)
@@ -653,7 +744,7 @@ def recognize(model, work):
     pack.du = dmax
     pack.noise_weights = noise_weights
     pack.noise_c = noise_c
-    pack.expr_ops = 16 + 8 * (rowops[skip] + objops if skip >= 0 else objops) + len(da) * 8
+    pack.expr_ops = 16 + 8 * (carrierops + objops) + len(da) * 8
     pack.offset_mass = offset_mass
     for t, n, b, p in rewards:
         if dlo[n] is None or dlo[n] <= 0 or lo[n] <= 0:
@@ -817,27 +908,21 @@ class Relaxation:
         aa = 1 - (1 + a) * el
         bb = b * eu
         # Negative accepted times require the signed coefficient-rounding debt.
-        self.row({h: 1, n: -aa, t: -bb}, up=0)
+        coefficients = {h: Q(1)}
+        for column, value in [(n, -aa), (t, -bb)]:
+            coefficients[column] = coefficients.get(column, Q(0)) + value
+        self.row(coefficients, up=0)
         debt = (eu - el) * b * max(Q(0), -Q(self.bounds[t][0]))
         if debt:
             self.sides[-1] = (self.sides[-1][0], _up(Q(self.sides[-1][1]) + debt))
 
-    def solve(self, branches=()):
-        from discopt.solvers.lp_backend import get_lp_solver
+    def solve(self):
+        from discopt.solvers.lp_backend import get_exact_lp_solver
 
         p = self.p
         p.work.tick()
         rows = self.rows.copy()
         sides = self.sides.copy()
-        for j, lower, upper in branches:
-            # Branch over containing original-coordinate neighborhoods.
-            for edge, is_lower in [(lower, True), (upper, False)]:
-                if edge is None:
-                    continue
-                f = float(edge)
-                debt = abs(Q(f) - edge) * Q(self.bounds[self.s][1])
-                rows.append({self.mp[j]: 1, self.s: -f})
-                sides.append((_down(-debt), math.inf) if is_lower else (-math.inf, _up(debt)))
         data = []
         ix = []
         ptr = [0]
@@ -859,15 +944,30 @@ class Relaxation:
         c = np.array([float(q) for q in self.cost])
         clo = np.array([_down(q) for q in self.cost])
         chi = np.array([_up(q) for q in self.cost])
-        out = get_lp_solver()(
+        solver = get_exact_lp_solver()
+        if solver is None:
+            raise Refuse("pivot-capped LP backend unavailable")
+        grant = _PIVOTS - p.work.pivots
+        if grant <= 0:
+            raise Budget("simplex pivot limit")
+        # Reserve the entire grant before calling. Unsuccessful adapter exits
+        # can lose their iteration count; they never receive another grant.
+        p.work.pivots += grant
+        out = solver(
             c,
             A_ub=AA,
             b_ub=rhs,
             bounds=self.bounds,
             time_limit=max(0.0, p.work.deadline - time.perf_counter()),
-            max_iter=max(1, _PIVOTS - p.work.pivots),
+            max_iter=grant,
         )
-        p.work.pivots += int(out.iterations or 0)
+        from discopt.solvers.lp_pounce import SolveStatus
+
+        if out.status == SolveStatus.OPTIMAL and out.iterations is not None:
+            spent = int(out.iterations)
+            if not 0 <= spent <= grant:
+                raise Refuse("invalid simplex iteration count")
+            p.work.pivots -= grant - spent
         if out.dual_values is None or len(out.dual_values) != len(rhs):
             return None, None
         dual = np.zeros(len(rows))
@@ -1015,135 +1115,13 @@ class Attempt:
     applicable: bool = False
     bound: float | None = None
     root_bound: float | None = None
-    point: np.ndarray | None = None
-    objective: float | None = None
-    nodes: int = 0
     closed_by: str = "none"
+    reason: str = ""
     visits: int = 0
     seconds: float = 0.0
 
 
-def _candidate(p, r, x):
-    if not p.complete_affine or p.rewards or x is None:
-        return None
-    if not np.isfinite(x).all() or x[r.s] <= 0:
-        return None
-    vals = np.array(
-        [0.0 if j == p.carrier else x[r.mp[j]] / x[r.s] for j in range(len(p.variables))]
-    )
-    labels = {j: int(round(vals[j])) for j in p.integers}
-    # The label is a proposal; solve a new original-space affine LP, with a
-    # margin on inequalities. No scaled coordinate is clipped into feasibility.
-    from discopt.solvers.lp_backend import get_lp_solver
-
-    n = len(vals)
-    rows = []
-    rhs = []
-    eq = []
-    erhs = []
-    for ast, side, b in p.original_rows:
-        if p.carrier is not None and _contains(ast, p.carrier):
-            continue
-        a, c, _, _ = _affine(ast)
-        p.work.tick(len(a))
-        row = {j: float(v) for j, v in a.items()}
-        bound = float(b - c)
-        if side == "==":
-            eq.append(row)
-            erhs.append(bound)
-        else:
-            direction = 1 if side == "<=" else -1
-            rows.append({j: direction * v for j, v in row.items()})
-            rhs.append(direction * bound - 1e-8)
-
-    def matrix(rows):
-        rr = []
-        cc = []
-        dd = []
-        for i, a in enumerate(rows):
-            for j, c in a.items():
-                rr.append(i)
-                cc.append(j)
-                dd.append(c)
-        return sp.csr_matrix((dd, (rr, cc)), shape=(len(rows), n))
-
-    bounds = []
-    for j in range(n):
-        if j == p.carrier:
-            bounds.append((0.0, 0.0))
-        elif j in labels:
-            bounds.append((labels[j], labels[j]))
-        else:
-            bounds.append(
-                (
-                    _down(p.declared_lo[j] if p.declared_lo[j] is not None else p.lo[j]),
-                    _up(p.declared_up[j] if p.declared_up[j] is not None else p.up[j]),
-                )
-            )
-    lam = float(sum(c * Q(vals[j]) for j, c in p.numerator.items()) + p.n0) / float(
-        sum(c * Q(vals[j]) for j, c in p.denominator.items()) + p.d0
-    )
-    cost = np.zeros(n)
-    for j, c in p.numerator.items():
-        cost[j] = float(c)
-    for j, c in p.denominator.items():
-        cost[j] -= lam * float(c)
-    out = get_lp_solver()(
-        cost,
-        A_ub=matrix(rows),
-        b_ub=np.array(rhs),
-        A_eq=matrix(eq),
-        b_eq=np.array(erhs),
-        bounds=bounds,
-        time_limit=max(0.0, p.work.deadline - time.perf_counter()),
-        max_iter=max(1, _PIVOTS - p.work.pivots),
-    )
-    p.work.pivots += int(out.iterations or 0)
-    if out.x is None:
-        return None
-    vals = np.asarray(out.x, float)
-    qv = [Q(float(v)) for v in vals]
-    for j, v in enumerate(qv):
-        if j == p.carrier:
-            continue
-        if p.declared_lo[j] is not None and v < p.declared_lo[j]:
-            return None
-        if p.declared_up[j] is not None and v > p.declared_up[j]:
-            return None
-        if j in labels and v.denominator != 1:
-            return None
-    for ast, side, rhsq in p.original_rows:
-        if p.carrier is not None and _contains(ast, p.carrier):
-            continue
-        a, c, _, _ = _affine(ast)
-        p.work.tick(len(a))
-        res = c + sum(v * qv[j] for j, v in a.items()) - rhsq
-        if (side == "<=" and res > 0) or (side == ">=" and res < 0) or (side == "==" and res):
-            return None
-    denom = p.d0 + sum(c * qv[j] for j, c in p.denominator.items())
-    if denom <= 0:
-        return None
-    objective = p.offset + (p.n0 + sum(c * qv[j] for j, c in p.numerator.items())) / denom
-    if p.carrier is not None:
-        z = (objective - p.offset) / p.alpha * p.sign + p.carrier_offset
-        vals[p.carrier] = _up(z) if p.sign > 0 else _down(z)
-        # Product equalities cannot manufacture slack by rounding.
-        if p.carrier_kind == "product" and Q(float(vals[p.carrier])) != z:
-            return None
-        objective = p.offset + p.alpha * p.sign * (Q(float(vals[p.carrier])) - p.carrier_offset)
-    from discopt.validation.feasibility import verify_point
-
-    verdict = verify_point(
-        p.model, vals, with_objective=True, evaluator=getattr(p, "evaluator", None)
-    )
-    if not verdict.ok:
-        return None
-    if verdict.objective is None or not math.isfinite(verdict.objective):
-        return None
-    return vals, max(_up(objective), p.sign * float(verdict.objective))
-
-
-def attempt(model, time_limit=60.0, gap_tolerance=1e-4, abs_gap_tolerance=1e-6, max_nodes=100000):
+def attempt(model, time_limit=60.0):
     start = time.perf_counter()
     result = Attempt()
     work = Work(start + max(0.0, time_limit))
@@ -1183,90 +1161,48 @@ def attempt(model, time_limit=60.0, gap_tolerance=1e-4, abs_gap_tolerance=1e-6, 
             result.bound = best
             result.root_bound = best
             x = xx
-        if not p.complete_affine or p.rewards:
-            return result
-        # Search the exact affine reformulation. Children start with their parent
-        # proof and remain in the cover when an LP fails or the budget expires.
-        queue = [(best, 0, (), x)]
-        serial = 0
-        inc = None
-        incvalue = math.inf
-        processed = 0
-        while queue and processed < min(_NODES, max_nodes):
-            work.tick()
-            floor, node_serial, branches, x = heapq.heappop(queue)
-            processed += 1
-            if floor >= incvalue:
-                continue
-            proposal = _candidate(p, r, x)
-            if proposal is not None and proposal[1] < incvalue:
-                inc, incvalue = proposal
-                result.point = inc
-                result.objective = incvalue
-            live = min([floor] + [node[0] for node in queue])
-            global_bound = max(best, min(incvalue, live))
-            if inc is not None:
-                absolute = max(0.0, incvalue - global_bound)
-                relative = absolute / max(abs(incvalue), abs(global_bound), 1e-10)
-                if absolute <= abs_gap_tolerance or relative <= gap_tolerance:
-                    result.bound = global_bound
-                    result.closed_by = "root_gap" if best == global_bound else "cover_gap"
-                    break
-            if x is None:
-                heapq.heappush(queue, (floor, node_serial, branches, None))
-                break
-            fractions = [
-                (abs(x[r.mp[j]] / x[r.s] - round(x[r.mp[j]] / x[r.s])), j) for j in p.integers
-            ]
-            if not fractions:
-                break
-            frac, j = max(fractions)
-            if frac < 1e-8:
-                # An LP-integral leaf still needs its certified bound to meet the
-                # requested gap. It cannot disappear on a numerical optimum.
-                heapq.heappush(queue, (floor, node_serial, branches, None))
-                break
-            cut = math.floor(x[r.mp[j]] / x[r.s])
-            eta = Q(INT_TOL)
-            for child in [(j, None, cut + eta), (j, cut + 1 - eta, None)]:
-                serial += 1
-                new = branches + (child,)
-                heapq.heappush(queue, (floor, serial, new, None))
-                bb, xx = r.solve(new)
-                # Replace only this child's inherited proof, after verification.
-                queue = [node for node in queue if node[1] != serial]
-                heapq.heapify(queue)
-                childfloor = floor if bb is None else max(floor, _carrier_correct(p, bb))
-                if childfloor < incvalue:
-                    heapq.heappush(queue, (childfloor, serial, new, xx))
-            result.bound = max(best, min([incvalue] + [node[0] for node in queue]))
-            result.nodes = processed
-        result.nodes = processed
-    except Refuse:
-        pass
+    except Refuse as exc:
+        result.reason = str(exc)
     finally:
         result.visits = work.visits
         result.seconds = time.perf_counter() - start
     return result
 
 
+_active = ContextVar("fractional_homogenization_active", default=False)
+
+
 def solve_with_fractional(solve, model, args, kwargs):
+    if _active.get():
+        return solve(model, *args, **kwargs)
+    token = _active.set(True)
+    try:
+        return _solve_with_fractional(solve, model, args, kwargs)
+    finally:
+        _active.reset(token)
+
+
+def _solve_with_fractional(solve, model, args, kwargs):
     """One scoped entry/exit: all ordinary return routes keep the proved bound."""
     import inspect
     from dataclasses import replace
 
-    from discopt.modeling.core import SolveResult
     from discopt.solvers._gap import reported_gap
 
     started = time.perf_counter()
 
-    def unchanged():
+    def unchanged(reason):
         elapsed = time.perf_counter() - started
         if os.environ.get("DISCOPT_FEATURE_MARKERS") == "1":
             print(
                 f"[feature] name=fractional-homogenization applicable=0 acted=0 seconds={elapsed:.6f}"
             )
-        return solve(model, *args, **kwargs)
+        res = solve(model, *args, **kwargs)
+        if hasattr(res, "solver_stats"):
+            stats = dict(res.solver_stats or {})
+            stats["fractional/refusal"] = reason
+            res = replace(res, solver_stats=stats)
+        return res
 
     # Nondefault engines and callbacks keep their existing option semantics.
     allowed = {
@@ -1279,7 +1215,7 @@ def solve_with_fractional(solve, model, args, kwargs):
     }
     signature = inspect.signature(solve)
     if len(args) > 6:
-        return unchanged()
+        return unchanged("unsupported solve options")
     for key, value in kwargs.items():
         if key in allowed or key == "tuning" and value is None:
             continue
@@ -1288,14 +1224,14 @@ def solve_with_fractional(solve, model, args, kwargs):
             value is not parameter.default
             and (parameter.default is None or not np.isscalar(value) or value != parameter.default)
         ):
-            return unchanged()
+            return unchanged("unsupported solve options")
     bound = signature.bind(model, *args, **kwargs)
     bound.apply_defaults()
     options = bound.arguments
     if args:
-        return unchanged()
+        return unchanged("unsupported solve options")
     if not isinstance(options["deterministic"], bool):
-        return unchanged()
+        return unchanged("unsupported solve options")
     limit = float(options["time_limit"])
     gap = float(options["gap_tolerance"])
     absolute = options["abs_gap_tolerance"]
@@ -1308,77 +1244,62 @@ def solve_with_fractional(solve, model, args, kwargs):
         or not math.isfinite(absolute)
         or absolute < 0
     ):
-        return unchanged()
+        return unchanged("unsupported solve options")
     if (
         not isinstance(options["threads"], int)
         or options["threads"] <= 0
         or not isinstance(options["max_nodes"], int)
         or options["max_nodes"] < 0
     ):
-        return unchanged()
-    out = attempt(model, limit, gap, absolute, options["max_nodes"])
+        return unchanged("unsupported solve options")
+    out = attempt(model, limit)
     if not out.applicable:
         # A refused recognizer must not change option presence, budgets, route
         # selection, or any general solver switch on an unrelated model.
-        return unchanged()
+        return unchanged(out.reason or "structural refusal")
     sign = 1 if model._objective is None or model._objective.sense.value == "minimize" else -1
-    if out.point is not None and out.closed_by != "none":
-        x = {
-            v.name: np.asarray(out.point[j]).reshape(v.shape)
-            for j, v in enumerate(model._variables)
-        }
-        res = SolveResult(
-            status="optimal",
-            objective=sign * out.objective,
-            bound=sign * out.bound,
-            gap=reported_gap(out.objective, out.bound),
-            x=x,
-            wall_time=time.perf_counter() - started,
-            node_count=out.nodes,
-            root_bound=sign * out.root_bound,
-            gap_certified=True,
-            bound_valid=True,
-            bound_source="root_relaxation",
-            solver_stats={"fractional/nodes": out.nodes, "fractional/closed_by": out.closed_by},
+    call = dict(kwargs)
+    call["time_limit"] = max(0.0, limit - (time.perf_counter() - started))
+    res = solve(model, **call)
+    acted = False
+    if out.bound is not None and res.status not in (
+        "error",
+        "infeasible",
+        "unbounded",
+        "local_infeasible",
+    ):
+        old = (
+            sign * res.bound
+            if res.bound_valid and res.bound is not None and math.isfinite(res.bound)
+            else None
         )
-        acted = True
-    else:
-        call = dict(kwargs)
-        call["time_limit"] = max(0.0, limit - (time.perf_counter() - started))
-        res = solve(model, **call)
-        acted = False
-        if out.bound is not None and res.status not in (
-            "error",
-            "infeasible",
-            "unbounded",
-            "local_infeasible",
-        ):
-            old = (
-                sign * res.bound
-                if res.bound_valid and res.bound is not None and math.isfinite(res.bound)
-                else None
-            )
-            if old is None or (math.isfinite(old) and out.bound > old):
-                values = {
-                    "bound": sign * out.bound,
-                    "bound_valid": True,
-                    "bound_source": "root_relaxation",
-                }
-                if res.objective is not None and math.isfinite(res.objective):
-                    incumbent = sign * res.objective
-                    distance = max(0.0, incumbent - out.bound)
-                    values["gap"] = reported_gap(incumbent, out.bound)
-                    if res.x is not None and (
-                        distance <= absolute
-                        or distance <= gap * max(abs(incumbent), abs(out.bound), 1e-10)
-                    ):
-                        values.update(status="optimal", gap_certified=True)
-                        out.closed_by = "bound_native_incumbent"
-                res = replace(res, **values)
-                acted = True
-        res = replace(res, wall_time=res.wall_time + out.seconds)
+        if old is None or (math.isfinite(old) and out.bound > old):
+            values = {
+                "bound": sign * out.bound,
+                "bound_valid": True,
+                "bound_source": "root_relaxation",
+            }
+            if res.objective is not None and math.isfinite(res.objective):
+                incumbent = sign * res.objective
+                distance = max(0.0, incumbent - out.bound)
+                values["gap"] = reported_gap(incumbent, out.bound)
+                if res.x is not None and (
+                    distance <= absolute
+                    or distance <= gap * max(abs(incumbent), abs(out.bound), 1e-10)
+                ):
+                    values.update(status="optimal", gap_certified=True)
+                    out.closed_by = "bound_native_incumbent"
+            res = replace(res, **values)
+            acted = True
+    res = replace(res, wall_time=res.wall_time + out.seconds)
     stats = dict(res.solver_stats or {})
-    stats.update({"fractional/visits": out.visits, "fractional/closed_by": out.closed_by})
+    stats.update(
+        {
+            "fractional/visits": out.visits,
+            "fractional/closed_by": out.closed_by,
+            "fractional/refusal": out.reason,
+        }
+    )
     res = replace(res, solver_stats=stats)
     if os.environ.get("DISCOPT_FEATURE_MARKERS") == "1":
         print(
