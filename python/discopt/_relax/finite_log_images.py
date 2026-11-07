@@ -201,7 +201,7 @@ class _Plan:
         self.tick(200 if kind in ("log", "exp") else 1)
         return _function(kind, lo, hi, exponent)
 
-    def summands(self, root: Expression):
+    def summands(self, root: Expression, *, require_affine: bool = False):
         """Flatten +/- DAGs once, preserving signs, multiplicity and roundoff.
 
         Shared sums are visited once; expanded multiplicity is bounded before
@@ -215,6 +215,9 @@ class _Plan:
             elif id(e) not in seen:
                 self.tick()
                 seen.add(id(e))
+                if require_affine and not (type(e) is BinaryOp and e.op in ("+", "-")):
+                    if self.affine(e) is None:
+                        return None
                 self.charge(512)
                 pending.append((e, True))
                 if type(e) is BinaryOp and e.op in ("+", "-"):
@@ -280,21 +283,19 @@ class _Plan:
                     b.operations + 1,
                 )
         elif type(e) is BinaryOp and e.op in ("+", "-"):
-            leaves, operations = self.summands(e)
-            a = _Affine(Q(0), {}, Q(0), {}, operations)
-            for leaf, weight, count in leaves:
-                b = self.affine(leaf)
-                if b is None:
-                    a = None
-                    break
-                a.constant += weight * b.constant
-                a.magnitude += count * b.magnitude
-                a.operations += count * b.operations
-                for j, v in b.terms.items():
-                    a.terms[j] = a.terms.get(j, Q(0)) + weight * v
-                for j, v in b.magnitudes.items():
-                    a.magnitudes[j] = a.magnitudes.get(j, Q(0)) + count * v
-            if a is not None:
+            result = self.summands(e, require_affine=True)
+            if result is not None:
+                leaves, operations = result
+                a = _Affine(Q(0), {}, Q(0), {}, operations)
+                for leaf, weight, count in leaves:
+                    b = self.affines[id(leaf)]
+                    a.constant += weight * b.constant
+                    a.magnitude += count * b.magnitude
+                    a.operations += count * b.operations
+                    for j, v in b.terms.items():
+                        a.terms[j] = a.terms.get(j, Q(0)) + weight * v
+                    for j, v in b.magnitudes.items():
+                        a.magnitudes[j] = a.magnitudes.get(j, Q(0)) + count * v
                 a.terms = {j: v for j, v in a.terms.items() if v}
         elif type(e) is BinaryOp and e.op == "*":
             b, c = self.affine(e.left), self.affine(e.right)
@@ -330,10 +331,27 @@ class _Plan:
             elif type(e) is UnaryOp and e.op == "neg":
                 degree = self.quadratic(e.operand, cache)
             elif type(e) is BinaryOp and e.op in ("+", "-"):
-                leaves, _ = self.summands(e)
-                degrees = [self.quadratic(leaf, cache) for leaf, _, _ in leaves]
-                if all(d is not None for d in degrees):
-                    degree = max(degrees, default=0)
+                # Signs and expanded multiplicities cannot establish a quadratic
+                # degree. Traverse unique sum nodes without assembling weights,
+                # and stop as soon as the certificate is impossible.
+                degree, pending, seen = 0, [e], set()
+                while pending:
+                    node = pending.pop()
+                    if id(node) in seen:
+                        continue
+                    seen.add(id(node))
+                    self.tick()
+                    self.charge(128)
+                    if type(node) is BinaryOp and node.op in ("+", "-"):
+                        pending.extend((node.right, node.left))
+                    else:
+                        d = self.quadratic(node, cache)
+                        if d is None:
+                            degree = None
+                            break
+                        degree = max(degree, d)
+                        if degree > 2:
+                            break
             elif type(e) is BinaryOp:
                 a, b = self.quadratic(e.left, cache), self.quadratic(e.right, cache)
                 if a is not None and b is not None:

@@ -399,3 +399,17 @@ def test_scaled_single_bit_products_inside_polynomials_stay_native():
     b, c = m.binary("b"), m.binary("c")
     m.minimize(((64 * b) * c) ** 2)
     assert strengthen(m, emit=False) is m
+
+
+def test_nonlinear_sum_refusal_does_not_traverse_an_unneeded_affine_tail():
+    m = Model()
+    x = m.continuous("x", lb=1, ub=2)
+    tail = Constant(0)
+    for _ in range(2000):
+        tail = BinaryOp("+", tail, x)
+    e = BinaryOp("+", log(x), tail)
+    p = _Plan(m)
+    assert p.affine(e) is None
+    assert p.work < 10
+    assert p.quadratic(e, {}) is None
+    assert p.work < 20
