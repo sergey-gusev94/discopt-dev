@@ -388,3 +388,10 @@ def test_every_transcendental_evaluation_is_charged():
     p.work = _WORK - 199
     with pytest.raises(_Decline):
         p.function("log", Q(1), Q(2))
+
+
+def test_scaled_single_bit_products_inside_polynomials_stay_native():
+    m = Model()
+    b, c = m.binary("b"), m.binary("c")
+    m.minimize(((64 * b) * c) ** 2)
+    assert strengthen(m, emit=False) is m

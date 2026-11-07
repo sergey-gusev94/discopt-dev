@@ -911,14 +911,12 @@ class _Plan:
             ):
                 kind = finite.func_name
                 arg = finite.args[0]
-            # Ordinary native binary products already use their exact hull.
-            if (
-                kind == "identity"
-                and type(arg) is Variable
-                and id(arg) in self.ids
-                and self.binary(self.ids[id(arg)])
-            ):
-                continue
+            # Scaling or adding a constant does not remove the native
+            # single-binary product hull. Do not hide it in a graph equality.
+            if kind == "identity":
+                a = self.affine(arg)
+                if a is not None and len(a.terms) == 1 and self.binary(next(iter(a.terms))):
+                    continue
             im = self.image(arg)
             if im is None or len(im.values) < 2:
                 continue
