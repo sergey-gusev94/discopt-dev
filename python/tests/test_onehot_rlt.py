@@ -1,0 +1,172 @@
+"""Set-row RLT contracts: partial products, global boxes, zero witness, acceptance."""
+import itertools
+import os
+from types import SimpleNamespace
+
+import discopt.modeling as dm
+import numpy as np
+import pytest
+from scipy.optimize import linprog
+from discopt._relax.uniform_relax import build_uniform_relaxation
+from discopt._relax import onehot_rlt as oh
+from discopt.validation.feasibility import INT_TOL, verify_point
+
+pytestmark = [pytest.mark.relaxation, pytest.mark.correctness]
+
+
+def build(m, monkeypatch, on=True, **kwargs):
+    monkeypatch.setenv('DISCOPT_ONEHOT_RLT', '1' if on else '0')
+    return build_uniform_relaxation(m, **kwargs)
+
+
+def fixed(rel):
+    return [(tuple(rel.model._A_ub.toarray()[i]), rel.model._b_ub[i])
+            for i in rel.nonenvelope_rows]
+
+
+def point(rel, x):
+    z = np.zeros(len(rel.model._bounds)); z[:len(x)] = x
+    for (a, b), col in rel.bilinear_map.items(): z[col] = x[a] * x[b]
+    for (i, p), col in rel.monomial_map.items(): z[col] = x[i] ** p
+    return z
+
+
+@pytest.mark.parametrize('sense', ['packing', 'partition'])
+def test_partial_products_integer_valid_and_no_columns(monkeypatch, sense):
+    m = dm.Model(); x = [m.binary(f'x{i}') for i in range(4)]
+    m.subject_to(sum(x[:3]) == 1 if sense == 'partition' else sum(x[:3]) <= 1)
+    m.minimize(x[0]*x[3] + x[1]*x[3] - x[3])
+    off = build(m, monkeypatch, False); on = build(m, monkeypatch)
+    assert off.bilinear_map == on.bilinear_map
+    assert len(on.model._bounds) == len(off.model._bounds)
+    assert len(on.nonenvelope_rows) == 2
+    for x0 in itertools.product([0., 1.], repeat=4):
+        if sum(x0[:3]) > 1 or (sense == 'partition' and sum(x0[:3]) != 1): continue
+        z = point(on, x0)
+        assert max(on.model._A_ub @ z - on.model._b_ub) < 1e-7
+
+
+def test_shared_rows_zero_existing_column_and_equality(monkeypatch):
+    m = dm.Model(); x = [m.binary(f'x{i}') for i in range(4)]
+    m.subject_to(x[0] + x[1] == 1); m.subject_to(x[0] + x[2] <= 1)
+    m.minimize(x[0]*x[2] - 2*x[1]*x[2])
+    rel = build(m, monkeypatch)
+    col = rel.bilinear_map[0, 2]
+    rows = fixed(rel)
+    assert any(sum(a != 0 for a in row) == 1 and row[col] == 1 for row, rhs in rows)
+    for values in itertools.product([0., 1.], repeat=4):
+        if values[0]+values[1] != 1 or values[0]+values[2] > 1: continue
+        z = point(rel, values)
+        assert max(rel.model._A_ub @ z - rel.model._b_ub) < 1e-7
+
+
+def test_packing_legacy_ownership_and_feature_identity(monkeypatch):
+    m = dm.Model(); x = [m.binary(f'x{i}') for i in range(3)]
+    m.subject_to(x[0]+x[1] <= 1); m.minimize(x[0]*x[2]+x[1]*x[2]-x[2])
+    off = build(m, monkeypatch, False, rlt_ineq=True)
+    on = build(m, monkeypatch, rlt_ineq=True)
+    assert np.array_equal(on.model._A_ub.toarray(), off.model._A_ub.toarray())
+    assert np.array_equal(on.model._b_ub, off.model._b_ub)
+    assert len(on.root_box_rows) == len(off.root_box_rows)
+
+
+def test_fixed_rows_agree_in_artificial_probe_box(monkeypatch):
+    m = dm.Model(); x = [m.binary(f'x{i}') for i in range(4)]
+    m.subject_to(sum(x[:3]) == 1); m.minimize(x[0]*x[3]+x[1]*x[3]-x[3])
+    real = build(m, monkeypatch, box=(np.zeros(4), np.ones(4)))
+    probe = build(m, monkeypatch, box=(-np.ones(4), 2*np.ones(4)))
+    assert fixed(real) == fixed(probe)
+    assert not real.root_box_rows and not probe.root_box_rows
+
+
+def test_near_accepted_original_coordinates_keep_lifted_point(monkeypatch):
+    m = dm.Model(); x = [m.binary(f'x{i}') for i in range(4)]
+    m.subject_to(sum(x[:3]) == 1); m.minimize(x[0]*x[3]+x[1]*x[3]-x[3])
+    rel = build(m, monkeypatch)
+    vals = np.array([1-0.9*INT_TOL, 0.9*INT_TOL, 0.9*INT_TOL, 1-0.9*INT_TOL])
+    assert verify_point(m, vals).ok
+    z = point(rel, vals)
+    for row, rhs in fixed(rel): assert np.dot(row, z) <= rhs
+
+
+def test_tiny_scaled_set_row_refused(monkeypatch):
+    m = dm.Model(); x = [m.binary(f'x{i}') for i in range(4)]
+    m.subject_to(1e-12 * sum(x[:3]) <= 1e-12)
+    m.minimize(x[0]*x[3]+x[1]*x[3]-x[3])
+    rel = build(m, monkeypatch)
+    assert not rel.nonenvelope_rows
+
+
+def test_potts_zero_and_negative_cost_not_excluded(monkeypatch):
+    def model(weight):
+        m = dm.Model(); x = [m.binary(f'x{i}') for i in range(4)]
+        m.subject_to(x[0]+x[1] == 1); m.subject_to(x[2]+x[3] == 1)
+        m.minimize(weight*x[0]*x[2]+x[1]*x[3]); return m
+    pure = build(model(1), monkeypatch)
+    assert not pure.nonenvelope_rows
+    signed_model = model(-1)
+    build(signed_model, monkeypatch)
+    assert signed_model._onehot_rlt_plan[1] is not None
+
+
+def test_budget_refusal_is_transactional(monkeypatch):
+    m = dm.Model(); x = [m.binary(f'x{i}') for i in range(4)]
+    m.subject_to(sum(x[:3]) == 1); m.minimize(x[0]*x[3]+x[1]*x[3]-x[3])
+    monkeypatch.setattr(oh, 'MAX_VISITS', 1)
+    rel = build(m, monkeypatch)
+    assert not rel.nonenvelope_rows
+
+
+def test_assignment_root_strength_and_exact_integer_optimum(monkeypatch):
+    m = dm.Model(); x = [m.binary(f'x{i}') for i in range(9)]
+    for r in range(3): m.subject_to(sum(x[3*r+c] for c in range(3)) == 1)
+    for c in range(3): m.subject_to(sum(x[3*r+c] for r in range(3)) == 1)
+    pairs = [(3*r+c, 3*s+d) for r in range(3) for s in range(r+1,3)
+             for c in range(3) for d in range(3) if c != d]
+    m.minimize(sum(x[i]*x[j] for i,j in pairs))
+    def bound(rel):
+        lp = rel.model
+        result = linprog(lp._c, A_ub=lp._A_ub, b_ub=lp._b_ub,
+                         bounds=lp._bounds, method='highs')
+        assert result.success
+        return result.fun
+    off = build(m, monkeypatch, False, rlt_lineq=True, rlt_ineq=True)
+    on = build(m, monkeypatch, rlt_lineq=True, rlt_ineq=True)
+    assert bound(off) < 1e-7
+    assert 2.99 < bound(on) <= 3.
+    for permutation in itertools.permutations(range(3)):
+        values = np.zeros(9)
+        for r,c in enumerate(permutation): values[3*r+c] = 1
+        z = point(on, values)
+        assert max(on.model._A_ub @ z - on.model._b_ub) <= 1e-7
+
+
+def test_zero_transport_unequal_groups_and_fixed_label_refusal(monkeypatch):
+    def model(fixed_label):
+        m = dm.Model(); x = [m.binary(f'x{i}') for i in range(5)]
+        m.subject_to(x[0]+x[1] == 1); m.subject_to(sum(x[2:]) == 1)
+        if fixed_label: x[0].lb = np.array(1.)
+        m.minimize(x[0]*x[2]+x[1]*x[3]); return m
+    uniform = model(False); build(uniform, monkeypatch)
+    assert uniform._onehot_rlt_plan[1] is None
+    fixed_label = model(True); build(fixed_label, monkeypatch)
+    assert fixed_label._onehot_rlt_plan[1] is not None
+
+
+def test_cache_refuses_changed_source_side(monkeypatch):
+    m = dm.Model(); x = [m.binary(f'x{i}') for i in range(4)]
+    m.subject_to(sum(x[:3]) == 1); m.minimize(x[0]*x[3]+x[1]*x[3]-x[3])
+    assert build(m, monkeypatch).nonenvelope_rows
+    m._constraints[0].rhs += 1.
+    assert not build(m, monkeypatch).nonenvelope_rows
+
+
+def test_output_budget_does_not_disable_legacy_packing(monkeypatch):
+    m = dm.Model(); x = [m.binary(f'x{i}') for i in range(4)]
+    m.subject_to(x[0]+x[1] <= 1); m.subject_to(sum(x[:3]) == 1)
+    m.minimize(x[0]*x[3]+x[1]*x[3]-x[3])
+    monkeypatch.setattr(oh, 'MAX_ROWS', 0)
+    off = build(m, monkeypatch, False, rlt_ineq=True)
+    on = build(m, monkeypatch, rlt_ineq=True)
+    assert np.array_equal(on.model._A_ub.toarray(), off.model._A_ub.toarray())
+    assert np.array_equal(on.model._b_ub, off.model._b_ub)

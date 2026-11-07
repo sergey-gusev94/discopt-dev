@@ -1,0 +1,400 @@
+"""Bounded set-row RLT over existing binary products, with fixed global rows.
+
+The legacy passes own complete product rows; this pass owns their partial
+and known-zero extensions. It never lifts a missing pair or reads a node/probe box for recognition.
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass
+from fractions import Fraction
+import math
+import os
+import time
+import numpy as np
+
+from discopt.modeling.core import ObjectiveSense, VarType
+from discopt.validation.feasibility import ABS_TOL, INT_TOL
+
+MAX_PRODUCTS = 32768
+MAX_CANDIDATES = 32768
+MAX_VISITS = 1_000_000
+MAX_WORK = 2_000_000
+MAX_ROWS = 4096
+MAX_NNZ = 65536
+
+
+@dataclass(frozen=True)
+class Plan:
+    groups: tuple[tuple[tuple[int, ...], bool], ...]
+    candidates: tuple[tuple[int, int], ...]
+    members: dict[int, frozenset[int]]
+    owned: frozenset[int]
+    products: frozenset[tuple[int, int]]
+
+
+def enabled():
+    return os.environ.get('DISCOPT_ONEHOT_RLT', '0') == '1'
+
+
+def _polynomial(node, budget):
+    """Small degree-two recognizer on the already-built canonical DAG.
+
+    Unknown atoms refuse the whole zero-witness proof, not the set-row pass.
+    """
+    budget[0] -= 1
+    if budget[0] < 0:
+        raise ValueError('work budget')
+    if node.kind == 'var':
+        return {(int(node.payload),): Fraction(1)}
+    if node.kind == 'const':
+        return {(): Fraction(float(node.payload))}
+    if node.kind == 'sum':
+        coefs, const = node.payload
+        out = {(): Fraction(float(const))}
+        for a, child in zip(coefs, node.children):
+            for key, value in _polynomial(child, budget).items():
+                out[key] = out.get(key, 0) + Fraction(float(a)) * value
+        return {k: v for k, v in out.items() if v}
+    if node.kind == 'prod':
+        exponents = node.payload[0]
+        out = {(): Fraction(1)}
+        for child, exponent in zip(node.children, exponents):
+            if exponent not in (1, 2):
+                raise ValueError('nonquadratic')
+            part = _polynomial(child, budget)
+            for _ in range(int(exponent)):
+                new = defaultdict(Fraction)
+                for ka, a in out.items():
+                    for kb, b in part.items():
+                        budget[0] -= 1
+                        if budget[0] < 0 or len(ka) + len(kb) > 2:
+                            raise ValueError('distribution budget')
+                        new[tuple(sorted(ka + kb))] += a * b
+                out = new
+        return dict(out)
+    if node.kind == 'pow' and node.payload == 2:
+        part = _polynomial(node.children[0], budget)
+        if len(part) == 1:
+            key, a = next(iter(part.items()))
+            if len(key) == 1:
+                return {key + key: a * a}
+    raise ValueError('unsupported polynomial')
+
+
+def _zero_witness(ctx, model, groups, owned, binary, budget):
+    """Whole-model uniform zero-cost transport certificate (including unequal sets)."""
+    if not all(eq for g, eq in groups):
+        return False
+    if model._objective is None or model._objective.sense != ObjectiveSense.MINIMIZE:
+        return False
+    from discopt._relax.model_utils import flat_variable_bounds
+    lb, ub = flat_variable_bounds(model)
+    if any(lb[i] != 0 or ub[i] != 1 for i in binary):
+        return False
+    location = {}
+    for gi, (group, _) in enumerate(groups):
+        for v in group:
+            if v in location:
+                return False
+            location[v] = gi
+    if set(location) != binary:
+        return False
+    try:
+        poly = _polynomial(ctx._analysis.dag.objective, budget)
+        other = set(range(ctx.n_orig)) - binary
+        if other:
+            if len(other) != 1 or len(owned) + 1 != len(ctx._analysis.dag.constraints):
+                return False
+            carrier = next(iter(other))
+            if set(poly) != {(carrier,)} or poly[carrier,] <= 0 or not lb[carrier] <= 0 <= ub[carrier]:
+                return False
+            remaining = set(range(len(ctx._analysis.dag.constraints))) - owned
+            row_id = next(iter(remaining)); ci = ctx._analysis.dag.constraint_index[row_id]
+            con = model._constraints[ci]
+            nodes = [n for i,n in zip(ctx._analysis.dag.constraint_index, ctx._analysis.dag.constraints) if i == ci]
+            if len(nodes) != 1 or con.sense not in ('<=', '>=', '=='):
+                return False
+            poly = _polynomial(nodes[0], budget)
+            poly[()] = poly.get((), 0) - Fraction(float(con.rhs))
+            cc = poly.pop((carrier,), 0)
+            if not cc or (cc > 0 and con.sense == '<=') or (cc < 0 and con.sense == '>='):
+                return False
+            poly = {key: -a / cc for key, a in poly.items() if a}
+        elif len(owned) != len(ctx._analysis.dag.constraints):
+            return False
+    except (ValueError, RecursionError):
+        return False
+    blocks = defaultdict(set)
+    for key, a in poly.items():
+        if not a:
+            continue
+        if len(key) != 2 or a < 0 or key[0] == key[1]:
+            return False
+        x, y = key
+        gx, gy = location[x], location[y]
+        if gx == gy:
+            continue
+        if gx > gy:
+            x, y, gx, gy = y, x, gy, gx
+        blocks[gx, gy].add((x, y))
+    # A max-flow over zero entries; capacities give uniform marginals after
+    # dividing by |left|*|right|. No global integer labeling is asserted.
+    for (ga, gb), positive in blocks.items():
+        left, right = groups[ga][0], groups[gb][0]
+        nl, nr = len(left), len(right)
+        source, sink = nl + nr, nl + nr + 1
+        graph = [[] for _ in range(sink + 1)]
+        def edge(a, b, c):
+            graph[a].append([b, c, len(graph[b])])
+            graph[b].append([a, 0, len(graph[a]) - 1])
+        for i in range(nl):
+            edge(source, i, nr)
+        for j in range(nr):
+            edge(nl + j, sink, nl)
+        for i, x in enumerate(left):
+            for j, y in enumerate(right):
+                budget[0] -= 1
+                if budget[0] < 0:
+                    return False
+                if (x, y) not in positive:
+                    edge(i, nl + j, nl * nr)
+        total = 0
+        while total < nl * nr:
+            parent = {source: None}
+            queue = [source]
+            for a in queue:
+                for ei, (b, cap, _) in enumerate(graph[a]):
+                    budget[0] -= 1
+                    if budget[0] < 0:
+                        return False
+                    if cap and b not in parent:
+                        parent[b] = a, ei
+                        queue.append(b)
+                if sink in parent:
+                    break
+            if sink not in parent:
+                return False
+            v, amount = sink, nl * nr
+            while v != source:
+                a, ei = parent[v]
+                amount = min(amount, graph[a][ei][1]); v = a
+            v = sink
+            while v != source:
+                a, ei = parent[v]
+                b, _, reverse = graph[a][ei]
+                graph[a][ei][1] -= amount
+                graph[b][reverse][1] += amount
+                v = a
+            total += amount
+    return True
+
+
+def _affine(node, budget):
+    budget[0] -= 1
+    if budget[0] < 0:
+        raise ValueError('work budget')
+    if node.kind == 'var':
+        return {int(node.payload): Fraction(1)}, Fraction(0)
+    if node.kind == 'const':
+        return {}, Fraction(float(node.payload))
+    if node.kind != 'sum':
+        return None
+    coefs, constant = node.payload
+    terms, constant = {}, Fraction(float(constant))
+    for a, child in zip(coefs, node.children):
+        form = _affine(child, budget)
+        if form is None:
+            return None
+        subterms, subconst = form
+        a = Fraction(float(a)); constant += a * subconst
+        for i, value in subterms.items():
+            budget[0] -= 1
+            if budget[0] < 0:
+                raise ValueError('work budget')
+            terms[i] = terms.get(i, 0) + a * value
+    return {i: a for i, a in terms.items() if a}, constant
+
+
+def _plan(ctx, model):
+    from discopt._relax.milp_relaxation import _flat_variable_types
+    from discopt._relax.model_utils import flat_variable_bounds
+    if ctx.n_orig > MAX_WORK or len(model._constraints) > MAX_WORK:
+        return None
+    if len(ctx.bilinear_map) > MAX_PRODUCTS:
+        return None
+    budget = [MAX_WORK]
+    lb, ub = flat_variable_bounds(model)
+    types = _flat_variable_types(model)
+    binary = {i for i, typ in enumerate(types)
+              if typ in (VarType.BINARY, VarType.INTEGER) and 0 <= lb[i] <= ub[i] <= 1}
+    if not binary:
+        return None
+    groups, owned = [], set()
+    for row_id, (ci, node) in enumerate(zip(ctx._analysis.dag.constraint_index, ctx._analysis.dag.constraints)):
+        con = model._constraints[ci]
+        budget[0] -= 1
+        if budget[0] < 0:
+            return None
+        if con.sense not in ('<=', '>=', '=='):
+            continue
+        try:
+            form = _affine(node, budget)
+        except (ValueError, RecursionError):
+            return None
+        if form is None:
+            continue
+        terms, const = form
+        terms = {i: a for i, a in terms.items() if a}
+        budget[0] -= len(terms)
+        if budget[0] < 0:
+            return None
+        if not 2 <= len(terms) <= 512 or not set(terms) <= binary:
+            continue
+        values = set(terms.values())
+        if len(values) != 1:
+            continue
+        a = values.pop()
+        if not math.isfinite(float(con.rhs)) or not a:
+            continue
+        if (Fraction(float(con.rhs)) - const) != a:
+            continue
+        if con.sense != '==' and (a > 0) != (con.sense == '<='):
+            continue
+        # The verifier snaps integers, then accepts a row within ABS_TOL times
+        # max(1, |rhs|, max |J_i*x_i|). Wrong rounded counts must be rejected.
+        allowed = ABS_TOL * max(1., abs(float(con.rhs)), float(abs(a)) * (1 + INT_TOL))
+        if abs(a) * (1 - len(terms) * INT_TOL) <= allowed:
+            continue
+        groups.append((tuple(sorted(terms)), con.sense == '=='))
+        owned.add(row_id)
+    members = defaultdict(set)
+    for gi, (group, _) in enumerate(groups):
+        for i in group:
+            members[i].add(gi)
+    products = frozenset((min(a, b), max(a, b)) for a, b in ctx.bilinear_map
+                         if a != b and a in binary and b in binary)
+    candidates = set()
+    for a, b in sorted(products):
+        for i, j in ((a, b), (b, a)):
+            for gi in members[i] - members[j]:
+                budget[0] -= 1
+                candidates.add((gi, j))
+                if budget[0] < 0 or len(candidates) > MAX_CANDIDATES:
+                    return None
+    if not candidates or sum(len(groups[gi][0]) for gi, j in candidates) > MAX_VISITS:
+        return None
+    if _zero_witness(ctx, model, groups, owned, binary, budget):
+        return None
+    if budget[0] < 0:
+        return None
+    # Fix source ordering once. Complete partitions first, no objective ranking.
+    def complete(pair):
+        gi, j = pair
+        group, eq = groups[gi]
+        return eq and all((min(k, j), max(k, j)) in products or members[k] & members[j]
+                          for k in group)
+    return Plan(tuple(groups), tuple(sorted(candidates, key=lambda p: (not complete(p), p))),
+                {i: frozenset(g) for i, g in members.items()}, frozenset(owned), products)
+
+
+def _emit(ctx, model, *, rlt_lineq=False, rlt_ineq=False):
+    """Add global fixed rows; legacy passes retain all of their own candidates."""
+    # Analysis is pinned to the source DAG. A new analysis cannot reuse a plan.
+    domain_key = (tuple((v.var_type, np.asarray(v.lb).tobytes(), np.asarray(v.ub).tobytes()) for v in model._variables),
+                  tuple((id(c.body), c.sense, float(c.rhs)) for c in model._constraints))
+    cache = getattr(model, '_onehot_rlt_plan', None)
+    if cache is None or cache[0] is not ctx._analysis or cache[2] != domain_key:
+        plan = _plan(ctx, model)
+        model._onehot_rlt_plan = (ctx._analysis, plan, domain_key)
+    else:
+        plan = cache[1]
+    if plan is None:
+        return frozenset()
+    prod = {(min(a, b), max(a, b)): col for (a, b), col in ctx.bilinear_map.items()}
+    if not plan.products <= prod.keys():
+        return frozenset()  # changed decomposition: no partial output or stale columns
+    rows = []
+    seen = set()
+    nnz = 0
+    eta = INT_TOL
+    error = 2 * eta + eta * eta  # true products of accepted original coordinates
+    def add(row, rhs):
+        nonlocal nnz
+        row = {i: a for i, a in row.items() if a}
+        sig = (tuple(sorted(row.items())), rhs)
+        if not row or sig in seen:
+            return True
+        if len(rows) == MAX_ROWS or nnz + len(row) > MAX_NNZ:
+            return False
+        seen.add(sig); rows.append((row, math.nextafter(rhs, math.inf))); nnz += len(row)
+        return True
+    # Existing incompatible product columns retain their original graph/uses.
+    for (a, b), col in sorted(prod.items()):
+        if plan.members.get(a, frozenset()) & plan.members.get(b, frozenset()):
+            if not add({col: 1.}, error):
+                break
+    for gi, j in plan.candidates:
+        group, eq = plan.groups[gi]
+        known, zero, missing = [], [], []
+        for k in group:
+            if plan.members.get(k, frozenset()) & plan.members.get(j, frozenset()):
+                zero.append(k)
+            elif (min(k, j), max(k, j)) in plan.products:
+                known.append(k)
+            else:
+                missing.append(k)
+        if not known or len(known) + len(zero) <= 1:
+            continue
+        # The existing equality/inequality passes own complete product rows.
+        # This pass owns the missing/known-zero extension. Do not disable any
+        # legacy candidates when the new static budget is exhausted.
+        if not zero and not missing and (rlt_lineq if eq else rlt_ineq):
+            continue
+        upper = {j: -1.}
+        for k in known:
+            col = prod[min(k, j), max(k, j)]
+            upper[col] = upper.get(col, 0.) + 1.
+        margin = eta + len(known) * error
+        if not add(upper, margin):
+            break
+        lower = {i: -a for i, a in upper.items()}
+        if eq and not missing:
+            rhs = margin
+        else:
+            for k in known + zero:
+                lower[k] = lower.get(k, 0.) + 1.
+            rhs = 1. + margin + (len(known) + len(zero)) * eta
+        if not add(lower, rhs):
+            break
+    if not rows:
+        return frozenset()
+    for row, rhs in rows:
+        before = len(ctx.rows)
+        ctx.add_row(row, rhs)
+        if len(ctx.rows) > before:
+            ctx.nonenvelope_rows.append(before)
+    return plan.owned
+
+
+def begin(model):
+    """One solve's activity, including solves that never build a relaxation."""
+    model._onehot_rlt_plan = None
+    model._onehot_rlt_stats = [0., False, False]
+    print('[feature] name=onehot-rlt applicable=0 acted=0 seconds=0', flush=True)
+
+
+def emit(ctx, model, *, rlt_lineq=False, rlt_ineq=False):
+    started, before = time.perf_counter(), len(ctx.rows)
+    stats = getattr(model, '_onehot_rlt_stats', None)
+    if stats is None:
+        stats = model._onehot_rlt_stats = [0., False, False]
+    try:
+        return _emit(ctx, model, rlt_lineq=rlt_lineq, rlt_ineq=rlt_ineq)
+    finally:
+        stats[0] += time.perf_counter() - started
+        cache = getattr(model, '_onehot_rlt_plan', None)
+        stats[1] |= cache is not None and cache[1] is not None
+        stats[2] |= len(ctx.rows) > before
+        print(f'[feature] name=onehot-rlt applicable={int(stats[1])} '
+              f'acted={int(stats[2])} seconds={stats[0]:.9f}', flush=True)
