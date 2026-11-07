@@ -249,12 +249,12 @@ def test_tls4_root_bound_shares_the_new_and_source_graphs():
     assert cand.bound > base.bound + 1 and cand.bound < 8.3
 
 
-def test_deep_expression_refuses_before_native_recursion_limit():
+def test_deep_nonadditive_expression_refuses_before_native_recursion_limit():
     m = Model()
     x = m.integer("x", lb=1, ub=4)
     e = x
     for _ in range(300):
-        e = BinaryOp("+", e, Constant(1.0))
+        e = UnaryOp("neg", e)
     m.minimize(sqrt(e))
     assert strengthen(m, emit=False) is m
 
@@ -337,3 +337,54 @@ def test_default_bound_sentinel_is_not_a_finite_factor_certificate():
     # affine link may treat the default-unbounded factor as a bounded box.
     assert all(free._index not in r.terms for r in p.rows)
     assert all(e is not m._objective.expression for _, e, _, _ in p.graphs)
+
+
+def test_shared_doubling_dag_refuses_before_invalid_error_radius():
+    from discopt._relax.finite_log_images import _Decline, _gamma
+
+    m = Model()
+    b = m.binary("b")
+    e = b
+    for _ in range(52):
+        e = BinaryOp("+", e, e)
+    arg = BinaryOp("+", Constant(1), BinaryOp("*", Constant(2.0**-52), e))
+    m.maximize(BinaryOp("/", Constant(1), arg))
+    m._canonicalize_like_terms()
+    assert strengthen(m, emit=False) is m
+    with pytest.raises(_Decline):
+        _gamma(1 << 52)
+    with pytest.raises(_Decline):
+        _Plan(m).row({}, Q(1), Q(-1))
+
+
+def test_long_sum_does_not_consume_expression_depth_or_quadratic_memory():
+    m = Model()
+    b = m.binary("b")
+    u = m.continuous("u", lb=1, ub=4)
+    m.subject_to(u == 1 + 3 * b)
+    terms = [m.continuous(f"x{i}", lb=0, ub=1) for i in range(600)]
+    e = Constant(0)
+    for v in terms:
+        e = BinaryOp("+", e, v)
+    m.subject_to(e <= 300)
+    m.minimize(-sqrt(u))
+    # Equality below supplies a genuine nonconvex graph occurrence.
+    h = m.continuous("h", lb=0, ub=3)
+    m.subject_to(h == sqrt(u))
+    p = _plan(m)
+    assert p.blocks > 0
+    assert p.work < 20000
+    assert p.memory < 8 * 2**20
+    lo, hi = p.interval(e)
+    assert lo < 0 and hi > 600
+    assert strengthen(m, emit=False) is not m
+
+
+def test_every_transcendental_evaluation_is_charged():
+    from discopt._relax.finite_log_images import _Decline, _WORK
+
+    m = Model()
+    p = _Plan(m)
+    p.work = _WORK - 199
+    with pytest.raises(_Decline):
+        p.function("log", Q(1), Q(2))

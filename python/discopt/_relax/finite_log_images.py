@@ -139,6 +139,13 @@ def _function(kind: str, lo: Q, hi: Q, exponent: int = 1) -> tuple[Q, Q]:
     return Q(_down(lower)), Q(_up(upper))
 
 
+def _gamma(n: int) -> Q:
+    neps = n * _EPS
+    if n < 0 or neps >= 1:
+        raise _Decline
+    return neps / (1 - neps)
+
+
 def _scale(magnitude: Q, product: bool = False) -> Q:
     # Hygiene, not a validity premise. The extra power of two accounts for the
     # fact that INT_TOL exceeds ABS_TOL in Discopt's defaults.
@@ -183,11 +190,49 @@ class _Plan:
         self.links: list[Expression] = []
         self.entries = 0
         self.seen: set[tuple[int, int]] = set()
+        self.intervals: dict[tuple[int, bool], tuple[Q, Q]] = {}
 
     def tick(self, amount: int = 1):
         self.work += amount
         if self.work > _WORK:
             raise _Decline
+
+    def function(self, kind: str, lo: Q, hi: Q, exponent: int = 1):
+        self.tick(200 if kind in ("log", "exp") else 1)
+        return _function(kind, lo, hi, exponent)
+
+    def summands(self, root: Expression):
+        """Flatten +/- DAGs once, preserving signs, multiplicity and roundoff.
+
+        Shared sums are visited once; expanded multiplicity is bounded before
+        propagating it, so a small doubling DAG cannot overflow error counts.
+        """
+        order, seen, pending = [], set(), [(root, False)]
+        while pending:
+            e, done = pending.pop()
+            if done:
+                order.append(e)
+            elif id(e) not in seen:
+                self.tick()
+                seen.add(id(e))
+                pending.append((e, True))
+                if type(e) is BinaryOp and e.op in ("+", "-"):
+                    pending.extend(((e.right, False), (e.left, False)))
+        weights, counts = {id(root): 1}, {id(root): 1}
+        leaves, operations = [], 0
+        for e in reversed(order):
+            w, count = weights[id(e)], counts[id(e)]
+            if type(e) is BinaryOp and e.op in ("+", "-"):
+                operations += count
+                if operations > _WORK:
+                    raise _Decline
+                for child, sign in ((e.left, 1), (e.right, 1 if e.op == "+" else -1)):
+                    j = id(child)
+                    weights[j] = weights.get(j, 0) + sign * w
+                    counts[j] = counts.get(j, 0) + count
+            else:
+                leaves.append((e, w, count))
+        return leaves, operations
 
     def charge(self, amount: int):
         self.memory += amount
@@ -195,6 +240,8 @@ class _Plan:
             raise _Decline
 
     def guard(self, a: _Affine) -> _Affine:
+        if a.operations > _WORK or a.operations < 0:
+            raise _Decline
         self.tick(len(a.terms) + 1)
         for v in (a.constant, a.magnitude, *a.terms.values(), *a.magnitudes.values()):
             if max(v.numerator.bit_length(), v.denominator.bit_length()) > _BITS:
@@ -231,33 +278,35 @@ class _Plan:
                     dict(b.magnitudes),
                     b.operations + 1,
                 )
-        elif type(e) is BinaryOp and e.op in ("+", "-", "*"):
+        elif type(e) is BinaryOp and e.op in ("+", "-"):
+            leaves, operations = self.summands(e)
+            a = _Affine(Q(0), {}, Q(0), {}, operations)
+            for leaf, weight, count in leaves:
+                b = self.affine(leaf)
+                if b is None:
+                    a = None
+                    break
+                a.constant += weight * b.constant
+                a.magnitude += count * b.magnitude
+                a.operations += count * b.operations
+                for j, v in b.terms.items():
+                    a.terms[j] = a.terms.get(j, Q(0)) + weight * v
+                for j, v in b.magnitudes.items():
+                    a.magnitudes[j] = a.magnitudes.get(j, Q(0)) + count * v
+            if a is not None:
+                a.terms = {j: v for j, v in a.terms.items() if v}
+        elif type(e) is BinaryOp and e.op == "*":
             b, c = self.affine(e.left), self.affine(e.right)
-            if b is not None and c is not None:
-                if e.op in ("+", "-"):
-                    sign = 1 if e.op == "+" else -1
-                    terms, mag = dict(b.terms), dict(b.magnitudes)
-                    for j, v in c.terms.items():
-                        terms[j] = terms.get(j, Q(0)) + sign * v
-                    for j, v in c.magnitudes.items():
-                        mag[j] = mag.get(j, Q(0)) + v
-                    a = _Affine(
-                        b.constant + sign * c.constant,
-                        {j: v for j, v in terms.items() if v},
-                        b.magnitude + c.magnitude,
-                        mag,
-                        b.operations + c.operations + 1,
-                    )
-                elif not b.terms or not c.terms:
-                    if b.terms:
-                        b, c = c, b
-                    a = _Affine(
-                        b.constant * c.constant,
-                        {j: b.constant * v for j, v in c.terms.items()},
-                        b.magnitude * c.magnitude,
-                        {j: b.magnitude * v for j, v in c.magnitudes.items()},
-                        b.operations + c.operations + 1,
-                    )
+            if b is not None and c is not None and (not b.terms or not c.terms):
+                if b.terms:
+                    b, c = c, b
+                a = _Affine(
+                    b.constant * c.constant,
+                    {j: b.constant * v for j, v in c.terms.items()},
+                    b.magnitude * c.magnitude,
+                    {j: b.magnitude * v for j, v in c.magnitudes.items()},
+                    b.operations + c.operations + 1,
+                )
         if a is not None:
             a = self.guard(a)
         self.charge(256 + (2048 * (len(a.terms) + len(a.magnitudes)) if a is not None else 0))
@@ -279,6 +328,11 @@ class _Plan:
                 degree = 1
             elif type(e) is UnaryOp and e.op == "neg":
                 degree = self.quadratic(e.operand, cache)
+            elif type(e) is BinaryOp and e.op in ("+", "-"):
+                leaves, _ = self.summands(e)
+                degrees = [self.quadratic(leaf, cache) for leaf, _, _ in leaves]
+                if all(d is not None for d in degrees):
+                    degree = max(degrees, default=0)
             elif type(e) is BinaryOp:
                 a, b = self.quadratic(e.left, cache), self.quadratic(e.right, cache)
                 if a is not None and b is not None:
@@ -345,8 +399,8 @@ class _Plan:
     def coefficient(self, a: _Affine) -> Q:
         # The broad source checker licenses at most tol times the absolute
         # expression expansion. gamma covers all supported scalar arithmetic.
-        n = min(_WORK, 2 * a.operations + len(a.terms) + 2)
-        g = n * _EPS / (1 - n * _EPS)
+        n = 2 * a.operations + len(a.terms) + 2
+        g = _gamma(n)
         return 2 * Q(_ROW_TOL) + 4 * g
 
     def index_rows(self):
@@ -424,7 +478,13 @@ class _Plan:
                         ):
                             raise _Decline
                         self.tick(len(values) * (u - lo_value + 1))
-                        values = {v + c * k for v in values for k in range(lo_value, u + 1)}
+                        next_values = set()
+                        for v in values:
+                            for k in range(lo_value, u + 1):
+                                next_values.add(v + c * k)
+                                if len(next_values) > _ENTRIES:
+                                    raise _Decline
+                        values = next_values
                         if len(values) > _ENTRIES:
                             raise _Decline
                         delta += abs(c) * Q(INT_TOL)
@@ -466,8 +526,10 @@ class _Plan:
             if a is not None and a.operations:
                 envelope = a.magnitude + sum(c * self.magnitude(j) for j, c in a.magnitudes.items())
                 n = 2 * a.operations + len(a.terms) + 2
-                im.radius += n * _EPS / (1 - n * _EPS) * envelope
+                im.radius += _gamma(n) * envelope
             im.radius += Q(128) * _EPS * mag
+            if im.radius < 0:
+                raise _Decline
             if im.radius > mag:
                 im = None
         self.images[id(e)] = im
@@ -486,6 +548,8 @@ class _Plan:
         return j
 
     def row(self, terms: dict[int, Q], lo: Q | None = None, hi: Q | None = None):
+        if lo is not None and hi is not None and lo > hi:
+            raise _Decline
         terms = {j: Q(v) for j, v in terms.items() if v}
         self.tick(len(terms) + 1)
         if len(self.rows) >= 65536:
@@ -587,7 +651,7 @@ class _Plan:
         if a is not None:
             envelope = a.magnitude + sum(v * self.magnitude(j) for j, v in a.magnitudes.items())
             n = 2 * a.operations + len(a.terms) + 2
-            error = n * _EPS / (1 - n * _EPS) * envelope
+            error = _gamma(n) * envelope
             terms = {j: -v for j, v in a.terms.items()}
             terms[h] = scale
             self.row(terms, a.constant - scale * pad - error, a.constant + scale * pad + error)
@@ -622,7 +686,7 @@ class _Plan:
         if direction and direction == curvature:
             return False
         try:
-            bands = [_function(kind, v - im.radius, v + im.radius, exponent) for v in im.values]
+            bands = [self.function(kind, v - im.radius, v + im.radius, exponent) for v in im.values]
         except _Decline:
             return False
         bands = [
@@ -682,7 +746,7 @@ class _Plan:
                     return False
                 r = Q(a, b)
                 rs.append(r)
-                lo_value, u = _function("sqrt", v - im.radius, v + im.radius)
+                lo_value, u = self.function("sqrt", v - im.radius, v + im.radius)
                 err = max(err, r - lo_value, u - r)
             roots.append(rs)
             errors.append(err)
@@ -709,6 +773,32 @@ class _Plan:
         return True
 
     def interval(self, e: Expression, accepted: bool = True) -> tuple[Q, Q]:
+        key = (id(e), accepted)
+        if key in self.intervals:
+            return self.intervals[key]
+        if type(e) is BinaryOp and e.op in ("+", "-"):
+            pending = [(e, False)]
+            while pending:
+                node, done = pending.pop()
+                nodekey = (id(node), accepted)
+                if nodekey in self.intervals:
+                    continue
+                self.tick()
+                if type(node) is BinaryOp and node.op in ("+", "-"):
+                    if not done:
+                        pending.extend(((node, True), (node.right, False), (node.left, False)))
+                        continue
+                    a, b = self.intervals[(id(node.left), accepted)]
+                    c, d = self.intervals[(id(node.right), accepted)]
+                    lo, hi = (a + c, b + d) if node.op == "+" else (a - d, b - c)
+                    if accepted:
+                        lo = Q(math.nextafter(_down(lo), -math.inf))
+                        hi = Q(math.nextafter(_up(hi), math.inf))
+                    self.intervals[nodekey] = lo, hi
+                    self.charge(256)
+                else:
+                    self.intervals[nodekey] = self.interval(node, accepted)
+            return self.intervals[key]
         self.depth += 1
         try:
             if self.depth > 128:
@@ -771,7 +861,7 @@ class _Plan:
             return min(vals), max(vals)
         if type(e) is FunctionCall and len(e.args) == 1 and e.func_name in ("sqrt", "log", "exp"):
             lo_value, u = self.interval(e.args[0], accepted)
-            return _function(e.func_name, lo_value, u)
+            return self.function(e.func_name, lo_value, u)
         raise _Decline
 
     def quotient(self, e: Expression) -> bool:
@@ -840,7 +930,7 @@ class _Plan:
                 bands = [
                     (v - im.radius, v + im.radius)
                     if kind == "identity"
-                    else _function(kind, v - im.radius, v + im.radius)
+                    else self.function(kind, v - im.radius, v + im.radius)
                     for v in im.values
                 ]
                 lo_value, u = self.interval(other)
@@ -907,8 +997,10 @@ class _Plan:
             self.visit(e.operand, -direction)
             return
         if type(e) is BinaryOp and e.op in ("+", "-"):
-            self.visit(e.left, direction)
-            self.visit(e.right, direction if e.op == "+" else -direction)
+            leaves, _ = self.summands(e)
+            for leaf, weight, _ in leaves:
+                if weight:
+                    self.visit(leaf, direction if weight > 0 else -direction)
             return
         if type(e) is BinaryOp and e.op == "*":
             for c, other in ((e.left, e.right), (e.right, e.left)):
