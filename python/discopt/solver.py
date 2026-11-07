@@ -23502,10 +23502,19 @@ def solve_model(
         if os.environ.get("DISCOPT_COMPOSITE_ENVELOPES", "0") == "1":
             from discopt._relax.composite_envelopes import root_certificate, _STATE
 
-            certificate = root_certificate(model, lb, ub, _deadline, refine=True)
-            if certificate is not None and certificate.contains(lb, ub):
-                tree.seed_root_bound(certificate.lower)
-                _STATE.get().acted = True
+            # Native root processing has supplied its point/bound first. Finish
+            # the deterministic long-run tier now, publishing every complete
+            # partial cover. At short limits the initial atom allowance is
+            # already spent, so this loop immediately returns to native search.
+            _ce_state = _STATE.get()
+            while True:
+                _ce_before = _ce_state.atoms
+                certificate = root_certificate(model, lb, ub, _deadline, refine=True)
+                if certificate is not None and certificate.contains(lb, ub):
+                    tree.seed_root_bound(certificate.lower)
+                    _ce_state.acted = True
+                if _ce_state.atoms == _ce_before:
+                    break
 
 
         # #1510: the tree keeps every node it fathomed as a TIGHT box (no
