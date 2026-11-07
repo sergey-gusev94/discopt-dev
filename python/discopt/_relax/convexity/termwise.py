@@ -423,6 +423,33 @@ class State:
     proofs: dict[int, Proof] = field(default_factory=dict)
     seeds: dict[int, ExprInfo] = field(default_factory=dict)
     acted: bool = False
+    model: object = None
+    variables: tuple = ()
+    source_bounds: dict = field(default_factory=dict)
+    context_rows: dict = field(default_factory=dict)
+
+
+def _context_valid(state, columns=None):
+    model = state.model
+    if model is None or len(model._variables) != len(state.variables):
+        return False
+    columns = range(len(state.variables)) if columns is None else columns
+    for j in columns:
+        variable = model._variables[j]
+        if variable is not state.variables[j]:
+            return False
+        lo, hi = state.source_bounds[j]
+        if not (float(variable.lb) >= lo and float(variable.ub) <= hi):
+            return False
+        for row, key, sense, rhs in state.context_rows.get(j, ()):
+            if (
+                not any(current is row for current in model._constraints)
+                or row.sense != sense
+                or float(row.rhs) != rhs
+                or _key(row.body) != key
+            ):
+                return False
+    return True
 
 
 def prepare(model, deadline=None) -> State | None:
@@ -455,7 +482,13 @@ def prepare(model, deadline=None) -> State | None:
         j: (accepted_bound(v.lb, -1), accepted_bound(v.ub, 1))
         for j, v in enumerate(model._variables)
     }
-    state = State(indices, box)
+    state = State(
+        indices,
+        box,
+        model=model,
+        variables=tuple(model._variables),
+        source_bounds={j: (float(v.lb), float(v.ub)) for j, v in enumerate(model._variables)},
+    )
     model._termwise_proofs = state
     applicable = False
     try:
@@ -515,6 +548,10 @@ def prepare(model, deadline=None) -> State | None:
                 else:
                     widened = Q(_float_down(cut - allowance))
                     lo = widened if lo is None else max(lo, widened)
+                if box[j] != (lo, hi):
+                    state.context_rows.setdefault(j, []).append(
+                        (row, _key(row.body), row.sense, float(row.rhs))
+                    )
                 box[j] = lo, hi
         roots = [model._objective.expression] if model._objective is not None else []
         roots.extend(row.body for row in model._constraints)
@@ -744,7 +781,11 @@ def verified_support(proof: Proof, state: State, point):
     returned binary64 coefficients and intercept, rather than recomputing f-a*x.
     """
     try:
-        if _key(proof.expression) != proof.key or not proof.contains(point):
+        if (
+            not _context_valid(state, proof.box)
+            or _key(proof.expression) != proof.key
+            or not proof.contains(point)
+        ):
             return None
         work = Budget(time.perf_counter() + 0.2)
         value, gradient = _value_gradient(proof.expression, state.indices, point, work)
@@ -786,7 +827,9 @@ def valid_context(model, point) -> bool:
     if state.indices != {id(v): j for j, v in enumerate(model._variables)}:
         return False
     try:
-        return all(_key(p.expression) == p.key and p.contains(point) for p in state.proofs.values())
+        return _context_valid(state) and all(
+            _key(p.expression) == p.key and p.contains(point) for p in state.proofs.values()
+        )
     except Refuse:
         return False
 
@@ -814,6 +857,8 @@ def certificate_for(expr, model, lower=None, upper=None):
         else:
             curvature = _entropy(expr, state.indices, work, box)
         support = _support(expr, state.indices, work)
+        if not _context_valid(state, support):
+            return None
         return Proof(expr, curvature, {j: box[j] for j in support})
     except (Refuse, OverflowError):
         return None

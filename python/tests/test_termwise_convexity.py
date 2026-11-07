@@ -221,3 +221,26 @@ def test_verified_bound_refuses_missing_objective_and_unsupported_residual():
     assert verified_bound(m, [1.5, 1.5], time.perf_counter() + 1) is None
     assert verified_bound(m, None, time.perf_counter() + 1) is None
     assert verified_bound(m, [1.5, 1.5], time.perf_counter() - 1) is None
+
+
+def test_premise_mutations_withdraw_even_an_inside_anchor():
+    from discopt._relax.convexity.termwise import certificate_for
+
+    m = dm.Model()
+    t = m.continuous("t", lb=0.5)
+    x = m.continuous("x", lb=1, ub=2)
+    row = t <= 1
+    m.subject_to(row)
+    atom = dm.log(t * x)
+    m.minimize(-atom)
+    state, proof = cert(atom, m)
+    assert proof is not None
+    point = [0.75, 1.5]
+    assert verified_support(proof, state, point) is not None
+    x.ub = 3
+    assert verified_support(proof, state, point) is None
+    assert certificate_for(atom, m) is None
+    x.ub = 2
+    row.body = t - 2
+    assert verified_support(proof, state, point) is None
+    assert not valid_context(m, point)
