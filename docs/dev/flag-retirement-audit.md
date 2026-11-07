@@ -176,7 +176,7 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 49 -->
+<!-- live-solver-math-gates: 52 -->
 
 _48 -> 49 (2026-11-01, #1917): `DISCOPT_OBBT_NS_STRICT` added default-OFF; §5 corpus panel run, kept OFF as a documented opt-out (row below)._
 
@@ -619,3 +619,10 @@ feature-on suite, native affected census, off-checks and side-by-side campaign
 will decide whether to enable or remove the implementation. Original nonlinear
 rows remain checked. The known argument-reduction issue #2190 is avoided with a
 scoped [-1,1] policy before preprocessing. The frozen baseline is unchanged.
+
+
+| Flag | Structural action | Evidence | Verdict |
+| --- | --- | --- | --- |
+| `DISCOPT_POLAR_PAIR_CONES` | Joint norm supports for matched common-scale sine/cosine products | Local power-flow bound movement; exact direction and stored-row tests, with declared-bound acceptance allowances | Code panel owed; default off pending the minlp-bench decision run |
+| `DISCOPT_POLAR_SHARING` | Exact LP links between matched opposite-orientation product carriers | Source-preservation, affine-offset and switch-on/outside-gate identity checks | Code panel owed; default off pending the minlp-bench decision run |
+| `DISCOPT_POLAR_PAIR_PERSPECTIVE` | Switched cone on complete products and switched square carriers | Binary and integer-domain switched/factored tests; native switched-pair census | Code panel owed; default off and requires the cone switch |
