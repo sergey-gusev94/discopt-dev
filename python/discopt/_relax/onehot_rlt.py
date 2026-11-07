@@ -310,6 +310,22 @@ def _plan(ctx, model):
                     return None
     if not candidates or sum(len(groups[gi][0]) for gi, j in candidates) > MAX_VISITS:
         return None
+    useful = set()
+    for gi, j in candidates:
+        known = zero = 0
+        for k in groups[gi][0]:
+            budget[0] -= 4
+            if budget[0] < 0:
+                return None
+            if members[k] & members[j]:
+                zero += 1
+            elif (min(k, j), max(k, j)) in products:
+                known += 1
+        if known and known + zero > 1:
+            useful.add((gi, j))
+    candidates = useful
+    if not candidates:
+        return None
     if _zero_witness(ctx, model, groups, owned, binary, budget):
         return None
     if budget[0] < 0:

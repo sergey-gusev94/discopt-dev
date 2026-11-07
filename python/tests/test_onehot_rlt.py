@@ -112,20 +112,24 @@ def test_tiny_scaled_set_row_refused(monkeypatch):
     assert not rel.nonenvelope_rows
 
 
-def test_potts_zero_and_negative_cost_not_excluded(monkeypatch):
+def test_zero_matching_and_negative_cost_not_excluded(monkeypatch):
     def model(weight):
         m = dm.Model()
-        x = [m.binary(f"x{i}") for i in range(4)]
-        m.subject_to(x[0] + x[1] == 1)
-        m.subject_to(x[2] + x[3] == 1)
-        m.minimize(weight * x[0] * x[2] + x[1] * x[3])
+        x = [m.binary(f"x{i}") for i in range(6)]
+        m.subject_to(sum(x[:3]) == 1)
+        m.subject_to(sum(x[3:]) == 1)
+        m.minimize(
+            sum(
+                (weight if (a, b) == (0, 1) else 1) * x[a] * x[3 + b]
+                for a in range(3)
+                for b in range(3)
+                if a != b
+            )
+        )
         return m
 
-    pure = build(model(1), monkeypatch)
-    assert not pure.nonenvelope_rows
-    signed_model = model(-1)
-    build(signed_model, monkeypatch)
-    assert signed_model._onehot_rlt_plan[1] is not None
+    assert not build(model(1), monkeypatch).nonenvelope_rows
+    assert build(model(-1), monkeypatch).nonenvelope_rows
 
 
 def test_budget_refusal_is_transactional(monkeypatch):
@@ -176,20 +180,16 @@ def test_assignment_root_strength_and_exact_integer_optimum(monkeypatch):
 def test_zero_transport_unequal_groups_and_fixed_label_refusal(monkeypatch):
     def model(fixed_label):
         m = dm.Model()
-        x = [m.binary(f"x{i}") for i in range(5)]
+        x = [m.binary(f"x{i}") for i in range(6)]
         m.subject_to(x[0] + x[1] == 1)
         m.subject_to(sum(x[2:]) == 1)
         if fixed_label:
             x[0].lb = np.array(1.0)
-        m.minimize(x[0] * x[2] + x[1] * x[3])
+        m.minimize(x[0] * x[4] + x[0] * x[5] + x[1] * x[2] + x[1] * x[3])
         return m
 
-    uniform = model(False)
-    build(uniform, monkeypatch)
-    assert uniform._onehot_rlt_plan[1] is None
-    fixed_label = model(True)
-    build(fixed_label, monkeypatch)
-    assert fixed_label._onehot_rlt_plan[1] is not None
+    assert not build(model(False), monkeypatch).nonenvelope_rows
+    assert build(model(True), monkeypatch).nonenvelope_rows
 
 
 def test_cache_refuses_changed_source_side(monkeypatch):
