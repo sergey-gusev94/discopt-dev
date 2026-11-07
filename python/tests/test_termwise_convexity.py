@@ -426,6 +426,20 @@ def test_constant_weight_uses_its_proved_child(monkeypatch):
     assert state is not None and id(atom) in state.proofs
 
 
+def test_activity_marker_ends_after_seconds(monkeypatch, capsys):
+    import re
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    m = dm.Model()
+    t = m.continuous("t", lb=1, ub=2)
+    x = m.continuous("x", lb=1, ub=2)
+    m.minimize(-dm.log(t*x))
+    assert prepare(m).acted
+    assert re.fullmatch(
+        r"\[feature\] name=termwiseconvexity applicable=1 acted=1 seconds=\d+\.\d+\n",
+        capsys.readouterr().out,
+    )
+
+
 def test_outer_box_checks_size_during_scaled_row_accumulation():
     import random
     from discopt._relax.convexity.termwise import _accepted_linear_rows, _outer_box
