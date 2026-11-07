@@ -355,3 +355,22 @@ def test_nested_certificate_scopes_do_not_share_bounds(monkeypatch):
         return SolveResult(status='time_limit', gap_certified=False)
     assert outer().bound == -7.
     assert solver._NUCLEAR_BOUND.get() is None
+
+
+@pytest.mark.unit
+def test_proposal_allocation_failure_refuses_without_changing_the_model(monkeypatch):
+    import scipy.optimize
+    model, variable = _reload_model()
+    before = float(variable.ub)
+    def refuse(*args, **kwargs):
+        raise MemoryError('simulated LP workspace refusal')
+    monkeypatch.setattr(scipy.optimize, 'linprog', refuse)
+    assert _bound(model) is None
+    assert float(variable.ub) == before
+
+
+@pytest.mark.unit
+def test_unsupported_numeric_row_side_refuses():
+    model, _ = _reload_model()
+    model._constraints[0].rhs = None
+    assert _bound(model) is None

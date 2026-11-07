@@ -516,7 +516,7 @@ def eigenvalue_bound(model, deadline):
         target,(bound,detail)=_recognize(model,work)
         if bound<0 or bound>_MAX_BOUND: return None
         return target,float(upper(bound))
-    except (Refuse,ZeroDivisionError,OverflowError,ValueError,RecursionError):
+    except (Refuse,ZeroDivisionError,OverflowError,ValueError,TypeError,RecursionError,MemoryError):
         return None
 
 
