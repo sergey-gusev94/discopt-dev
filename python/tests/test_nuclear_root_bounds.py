@@ -542,14 +542,19 @@ def test_accepted_physical_alias_cannot_change_a_role_or_its_domain(role):
     model = dm.Model()
     fuel = [[1.2, 1.205, 1.205], [1.205, 1.190, 1.180]]
     power = [[-0.5, 0.0, 1.0], [1.5, 1.0, 0.0]]
+    if role == "fuel":
+        fuel = [[1.2, 1.195, 1.190], [1.190, 1.185, 1.180]]
+        power = [[0.5, 0.5, 1.0], [0.5, 0.5, 0.0]]
     values = {}
     k = {}
     phi = {}
     selectors = {}
     for i in range(2):
         for t in range(3):
-            k[i, t] = model.continuous(f"k{i}{t}", lb=0)
-            phi[i, t] = model.continuous(f"p{i}{t}", lb=-100 if t < 2 else 0)
+            k[i, t] = model.continuous(
+                f"k{i}{t}", lb=-100 if role == "fuel" and (i, t) == (0, 0) else 0
+            )
+            phi[i, t] = model.continuous(f"p{i}{t}", lb=-100 if role != "fuel" and t < 2 else 0)
             values[f"k{i}{t}"] = fuel[i][t]
             values[f"p{i}{t}"] = power[i][t] / fuel[i][t]
         for name in ["f", "h"]:
@@ -558,7 +563,7 @@ def test_accepted_physical_alias_cannot_change_a_role_or_its_domain(role):
     average = model.continuous("average", lb=-10, ub=10)
     lam = model.continuous("lambda", lb=0)
     model.minimize(-lam)
-    values.update(average=1.205, **{"lambda": 1.205})
+    values.update(average=fuel[0][-1], **{"lambda": fuel[0][-1]})
     for i in range(2):
         for t in range(2):
             model.subject_to(k[i, t + 1] == k[i, t] - 0.01 * phi[i, t] * k[i, t])
