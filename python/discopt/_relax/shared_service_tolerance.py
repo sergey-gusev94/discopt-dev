@@ -1,6 +1,7 @@
 """Outward certificates for the source verifier's tolerance-relaxed block.
 
-Intervals and floating evaluation errors use exact binary64 rationals. Only
+Interval endpoints and evaluation errors are outward binary64 enclosures.
+Source identities, projections and final sides use exact rationals. Only
 +, -, *, reciprocal and square are admitted. No sampled residual is a proof.
 """
 from fractions import Fraction as Q
@@ -10,62 +11,101 @@ import sys
 from discopt.modeling.core import Variable, Constant, UnaryOp, BinaryOp, SumOverExpression
 from discopt.validation.feasibility import ABS_TOL, INT_TOL, BOUND_REL_TOL
 
-U = Q(2)**-52  # a full ulp, also covers the pinned evaluator's square operation
+U = Q(2)**-52
 TINY = Q(2)**-1074
-CHECK_EPS=Q(ABS_TOL)*(1+U)**3
+CHECK_EPS = Q(ABS_TOL)*(1+U)**3
 
 class Refuse(Exception):
     pass
 
+
+def outward(value, upper):
+    """Convert an exact input to binary64 in the requested direction."""
+    try:result=float(value)
+    except (OverflowError,ValueError):raise Refuse()
+    if not math.isfinite(result):raise Refuse()
+    if not isinstance(value,float):
+        exact=Q(result)
+        if (upper and exact<value) or (not upper and exact>value):
+            result=math.nextafter(result,math.inf if upper else -math.inf)
+    if not math.isfinite(result):raise Refuse()
+    return result
+
+
+def directed(value, upper):
+    if not math.isfinite(value):raise Refuse()
+    result=math.nextafter(value,math.inf if upper else -math.inf)
+    if not math.isfinite(result):raise Refuse()
+    return result
+
+
+def add_up(*values):
+    result=0.0
+    for value in values:result=directed(result+value,True)
+    return result
+
+
+def mul_up(a,b):return directed(a*b,True)
+
+
 @dataclass
 class Interval:
-    lo: Q
-    hi: Q
-    def __add__(a,b): return Interval(a.lo+b.lo,a.hi+b.hi)
-    def __neg__(a): return Interval(-a.hi,-a.lo)
-    def __sub__(a,b): return a+-b
+    lo: float
+    hi: float
+    def __post_init__(a):
+        a.lo=outward(a.lo,False);a.hi=outward(a.hi,True)
+        if a.lo>a.hi:raise Refuse()
+    def __add__(a,b):
+        return Interval(directed(a.lo+b.lo,False),directed(a.hi+b.hi,True))
+    def __neg__(a):return Interval(-a.hi,-a.lo)
+    def __sub__(a,b):return a+-b
     def __mul__(a,b):
-        p=[a.lo*b.lo,a.lo*b.hi,a.hi*b.lo,a.hi*b.hi]
-        return Interval(min(p),max(p))
-    def mag(a): return max(abs(a.lo),abs(a.hi))
+        products=[a.lo*b.lo,a.lo*b.hi,a.hi*b.lo,a.hi*b.hi]
+        if not all(map(math.isfinite,products)):raise Refuse()
+        return Interval(directed(min(products),False),directed(max(products),True))
+    def mag(a):return max(abs(a.lo),abs(a.hi))
     def inv(a):
-        if a.lo<=0<=a.hi: raise Refuse()
-        return Interval(1/a.hi,1/a.lo)
+        if a.lo<=0<=a.hi:raise Refuse()
+        return Interval(directed(1.0/a.hi,False),directed(1.0/a.lo,True))
     def rounded(a):
-        e=U*a.mag()+TINY
-        if a.mag()+e>Q(sys.float_info.max):raise Refuse()
-        return Interval(a.lo-e,a.hi+e)
+        error=add_up(mul_up(float(U),a.mag()),float(TINY))
+        return Interval(directed(a.lo-error,False),directed(a.hi+error,True))
 
-ZERO=Interval(Q(0),Q(0))
-ONE=Interval(Q(1),Q(1))
+ZERO=Interval(0.0,0.0)
+ONE=Interval(1.0,1.0)
 
 @dataclass
 class Jet:
     value: Interval
-    error: Q
+    error: float
     grad: dict
     def __post_init__(a):
-        if a.value.mag()+a.error>Q(sys.float_info.max):raise Refuse()
+        a.error=outward(a.error,True)
+        if a.error<0:raise Refuse()
+        add_up(a.value.mag(),a.error)  # refuse any box permitting overflow
     def __add__(a,b):
-        v=a.value+b.value
-        e=a.error+b.error+U*(a.value.mag()+b.value.mag()+a.error+b.error)+TINY
+        e=add_up(a.error,b.error,mul_up(float(U),add_up(a.value.mag(),b.value.mag(),a.error,b.error)),float(TINY))
         g={j:(a.grad.get(j,ZERO)+b.grad.get(j,ZERO)).rounded() for j in a.grad.keys()|b.grad.keys()}
-        return Jet(v,e,g)
-    def __neg__(a): return Jet(-a.value,a.error,{j:-v for j,v in a.grad.items()})
-    def __sub__(a,b): return a+-b
-    def floating(a): return Interval(a.value.lo-a.error,a.value.hi+a.error)
+        return Jet(a.value+b.value,e,g)
+    def __neg__(a):return Jet(-a.value,a.error,{j:-v for j,v in a.grad.items()})
+    def __sub__(a,b):return a+-b
+    def floating(a):
+        return Interval(directed(a.value.lo-a.error,False),directed(a.value.hi+a.error,True))
     def __mul__(a,b):
         ma,mb=a.value.mag(),b.value.mag()
-        e=ma*b.error+mb*a.error+a.error*b.error+U*(ma+a.error)*(mb+b.error)+TINY
+        e=add_up(mul_up(ma,b.error),mul_up(mb,a.error),mul_up(a.error,b.error),
+                 mul_up(float(U),mul_up(add_up(ma,a.error),add_up(mb,b.error))),float(TINY))
         g={j:((a.grad.get(j,ZERO)*b.floating()).rounded()+(b.grad.get(j,ZERO)*a.floating()).rounded()).rounded() for j in a.grad.keys()|b.grad.keys()}
         return Jet(a.value*b.value,e,g)
     def inv(a):
-        v=a.value.inv(); f=a.floating().inv().rounded()
+        v=a.value.inv();f=a.floating().inv().rounded()
         low=min(abs(a.value.lo),abs(a.value.hi))
-        if low<=a.error: raise Refuse()
-        e=a.error/(low*(low-a.error))+U*f.mag()+TINY
+        gap=directed(low-a.error,False)
+        denominator=directed(low*gap,False)
+        if low<=a.error or gap<=0 or denominator<=0:raise Refuse()
+        e=add_up(directed(a.error/denominator,True),mul_up(float(U),f.mag()),float(TINY))
         factor=-(f*f).rounded()
-        return Jet(v,e,{j:(v*factor).rounded() for j,v in a.grad.items()})
+        return Jet(v,e,{j:(g*factor).rounded() for j,g in a.grad.items()})
 
 
 def expression(expr, columns, box, count=None):
@@ -101,8 +141,8 @@ def expression(expr, columns, box, count=None):
 def tolerance(jet,box):
     # The distance cap only reduces this allowance. Derivative intervals include
     # floating AD operations; using the larger scale is conservative.
-    scale=max([Q(1)]+[v.mag()*box[j].mag() for j,v in jet.grad.items()])
-    return CHECK_EPS*scale+jet.error+3*TINY
+    scale=max([1.0]+[mul_up(v.mag(),box[j].mag()) for j,v in jet.grad.items()])
+    return Q(add_up(mul_up(outward(CHECK_EPS,True),scale),jet.error,3*float(TINY)))
 
 
 def polynomial(p,box):
@@ -122,7 +162,7 @@ def projection_error(p,box,deltas):
             for i,k in enumerate(mon):
                 if k==j:
                     key=mon[:i]+mon[i+1:];derivative[key]=derivative.get(key,Q(0))+a
-        error+=polynomial(derivative,box).mag()*delta
+        error+=Q(polynomial(derivative,box).mag())*delta
     return error
 
 
@@ -180,7 +220,7 @@ def qualify(model,group,capacities,links,packing,work=None):
         hi=(b*(1+dy)+abs(link.get((),0))+CHECK_EPS+(2*n+8)*TINY+rho*(ay*(1+dy)+constant))/(a-rho*at)
         lb=Q(float(vs[m.load].lb));margin=Q(ABS_TOL)+Q(BOUND_REL_TOL)*abs(lb)
         lo=lb-margin-8*U*(abs(lb)+margin)-8*TINY
-        if m.load in box:hi=min(hi,box[m.load].hi)
+        if m.load in box:hi=min(hi,Q(box[m.load].hi))
         box[m.load]=Interval(lo,hi)
         box[m.indicator]=Interval(-dy,1+dy)
     # Packing must exclude two rounded selectors even at its most permissive
@@ -193,9 +233,9 @@ def qualify(model,group,capacities,links,packing,work=None):
     lower=p.get((),Q(0))+2*a
     ys={m.indicator for m in group}
     for mon,v in p.items():
-        if mon:lower+=v*(-dy if mon[0] in ys else box[mon[0]].lo)
+        if mon:lower+=v*(-dy if mon[0] in ys else Q(box[mon[0]].lo))
     if lower<=allowance:raise Refuse()
-    radius=sum(Q(16384)*m.c/m.alpha*box[m.load].hi+Q(16129)*m.c*dy for m in group)+ds
+    radius=sum(Q(16384)*m.c/m.alpha*Q(box[m.load].hi)+Q(16129)*m.c*dy for m in group)+ds
     result={}
     for m in group:
         p,den,con,sign,q=capacities[m]
@@ -213,10 +253,10 @@ def qualify(model,group,capacities,links,packing,work=None):
             j=evaluate(con.body,columns,b)
             d=polynomial(den,b)
             if d.lo<=0:raise Refuse()
-            e=d.hi*tolerance(j,b)+projection_error(p,b,{s:ds,m.load:max(Q(0),-box[m.load].lo),m.indicator:dy})
+            e=Q(d.hi)*tolerance(j,b)+projection_error(p,b,{s:ds,m.load:max(Q(0),-Q(box[m.load].lo)),m.indicator:dy})
             active=max(active,e/(q*(m.c+left)))
             if right>=radius:break
             left=right;right=min(2*right,radius)
         else:raise Refuse()
-        result[m]=(loaderror,active,max(Q(0),-box[m.load].lo),box[m.load].hi)
+        result[m]=(loaderror,active,max(Q(0),-Q(box[m.load].lo)),Q(box[m.load].hi))
     return result,ds,dy

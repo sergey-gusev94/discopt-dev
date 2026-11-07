@@ -261,3 +261,56 @@ def test_nonmatching_gate_does_not_import_certificate(monkeypatch):
     import sys
     monkeypatch.setitem(sys.modules,'discopt._relax.shared_service_tolerance',None)
     assert not prepare(Model())
+
+
+def test_interval_steps_remain_outward_short_dyadics():
+    from discopt._relax.shared_service_tolerance import Interval
+    exact=Q(1,3);box=Interval(exact,exact)
+    for _ in range(100):
+        box=(box+Interval(Q(1,7),Q(1,7)))*Interval(Q(1000,1001),Q(1000,1001))
+        exact=(exact+Q(1,7))*Q(1000,1001)
+        assert box.lo<=exact<=box.hi
+        for endpoint in (box.lo,box.hi):
+            assert endpoint==Q(float(endpoint))
+            assert Q(endpoint).numerator.bit_length()<128
+            assert Q(endpoint).denominator.bit_length()<128
+    reciprocal=box.inv()
+    assert reciprocal.lo<=1/exact<=reciprocal.hi
+
+
+def test_array_power_prefilter_refuses_without_exact_parsing(monkeypatch):
+    import discopt._relax.shared_service as ss
+    m=Model();m.binary('y0');m.binary('y1');x=m.continuous('x',lb=0,ub=1)
+    m.subject_to(x**np.array([2.,3.])<=np.array([1.,1.]))
+    monkeypatch.setattr(ss.Parser,'expression',lambda *a,**kw:pytest.fail('nonscalar row parsed'))
+    assert not discover(m)[0]
+
+
+def test_matching_refusal_charges_the_owner_budget(monkeypatch):
+    from discopt.modeling import core
+    from discopt._relax import shared_service as ss
+    monkeypatch.setenv('DISCOPT_SHARED_SERVICE_PERSPECTIVE','1')
+    monkeypatch.setattr(ss,'prepare',lambda m:ss.PreparedRows(matched=True))
+    ticks=iter([10.,12.]);monkeypatch.setattr(core._time,'perf_counter',lambda:next(ticks))
+    @core._solve_leaves_model_unchanged
+    def capture(m,time_limit=7):return time_limit
+    assert capture(Model())==5
+
+
+def test_actual_matching_refusal_reports_matched():
+    m,*_=model();m._constraints[-2]=1e-13*m._constraints[-2].body<=0
+    rows=prepare(m,rounds=1)
+    assert not rows and rows.matched
+
+
+def test_reference_lp_iterations_share_one_budget(monkeypatch):
+    from types import SimpleNamespace
+    import scipy.optimize
+    m,*_=model();calls=[]
+    def oracle(*args,**kwargs):
+        calls.append(kwargs['options']['maxiter'])
+        return SimpleNamespace(success=len(calls)==1,nit=650 if len(calls)==1 else 350,
+                               x=np.asarray([0.,.25,.25,.5,.5]))
+    monkeypatch.setattr(scipy.optimize,'linprog',oracle)
+    assert len(prepare(m))>8
+    assert calls==[1000,350]

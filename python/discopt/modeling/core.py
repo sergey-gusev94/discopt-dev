@@ -6224,8 +6224,8 @@ def _solve_leaves_model_unchanged(fn):
                     rows = prepare(model)
                     if rows:
                         model._constraints.extend(rows)
-                        if limit is not None:
-                            bound.arguments["time_limit"] = limit - (_time.perf_counter() - started)
+                    if getattr(rows, "matched", bool(rows)) and limit is not None:
+                        bound.arguments["time_limit"] = limit - (_time.perf_counter() - started)
                 result = fn(*bound.args, **bound.kwargs)
             else:
                 result = fn(model, *args, **kwargs)

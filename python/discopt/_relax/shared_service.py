@@ -20,6 +20,14 @@ from discopt.modeling.core import (
 SEEDS = (1, 2, 4, 8, 16, 32, 64, 128)
 MAX_ROWS = 128
 MAX_ROUNDS = 16
+MAX_REFERENCE_LPS = 8
+MAX_REFERENCE_ITERATIONS = 1000
+
+class PreparedRows(list):
+    """Rows and whether discovery matched, including qualification refusals."""
+    def __init__(self, rows=(), *, matched=False):
+        super().__init__(rows)
+        self.matched=matched
 
 
 class Decline(Exception):
@@ -131,8 +139,11 @@ def _nonlinear_shape(expr, budget):
                 # Constant scaling does not make an affine row a candidate.
                 if type(e.left) is not Constant and type(e.right) is not Constant:
                     nonlinear=True
-            elif e.op=='**' and type(e.right) is Constant and float(e.right.value)!=1:
-                nonlinear=True
+            elif e.op=='**':
+                if type(e.right) is not Constant or e.right.value.shape!=():return None
+                value=float(e.right.value)
+                if not math.isfinite(value):return None
+                if value!=1:nonlinear=True
             stack.extend((e.left,e.right))
         elif type(e) is UnaryOp:stack.append(e.operand)
         elif type(e) is SumOverExpression:stack.extend(e.terms)
@@ -258,7 +269,7 @@ def prepare(model, rounds=MAX_ROUNDS):
     groups, affine, proof = _discover(model)
     if not groups:
         print(f'[feature] name=shared-service-perspective applicable=0 acted=0 seconds={time.perf_counter()-start:.6f}', file=sys.stderr)
-        return []
+        return PreparedRows()
     from discopt._relax.shared_service_tolerance import qualify, Refuse
     qualified={};certificate_work=[0]
     for group in groups[:MAX_ROWS//len(SEEDS)]:
@@ -328,8 +339,9 @@ def prepare(model, rounds=MAX_ROUNDS):
             bounds = [(float(v.lb), float(v.ub)) for v in model._variables]
             # Seed is round 1; <=15 independent batches, with a final resolve unnecessary
             # here because no LP objective or solution is returned to the solver.
-            for _ in range(max(0,min(rounds,MAX_ROUNDS)-1)):
-                if len(cuts) >= MAX_ROWS:
+            iterations=MAX_REFERENCE_ITERATIONS
+            for _ in range(min(MAX_REFERENCE_LPS,max(0,min(rounds,MAX_ROUNDS)-1))):
+                if len(cuts) >= MAX_ROWS or iterations<=0:
                     break
                 rows = base + list(cuts)
                 ii, jj, aa = [], [], []
@@ -340,7 +352,8 @@ def prepare(model, rounds=MAX_ROUNDS):
                 with warnings.catch_warnings():
                     warnings.filterwarnings('ignore', message='Unrecognized options detected', category=OptimizeWarning)
                     res = linprog(c, A_ub=A, b_ub=[b for _, b in rows], bounds=bounds,
-                                  method='highs-ds', options={'maxiter': 1000, 'parallel': False})
+                                  method='highs-ds', options={'maxiter': iterations, 'parallel': False})
+                iterations-=min(iterations,max(1,int(getattr(res,"nit",iterations))))
                 if not res.success or res.x is None or not np.all(np.isfinite(res.x)):
                     break
                 added = False
@@ -363,4 +376,4 @@ def prepare(model, rounds=MAX_ROUNDS):
         body = sum(a * model._variables[j] for j, a in row.items() if a)
         result.append(Constraint(body-side, '<=', 0.0))
     print(f'[feature] name=shared-service-perspective applicable={int(bool(groups))} acted={int(bool(result))} seconds={time.perf_counter()-start:.6f}', file=sys.stderr)
-    return result
+    return PreparedRows(result,matched=True)
