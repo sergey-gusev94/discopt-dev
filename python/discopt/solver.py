@@ -13099,6 +13099,7 @@ _NUCLEAR_BOUND: contextvars.ContextVar[Optional[float]] = contextvars.ContextVar
 
 def _scoped_nuclear_bound(fn: _F) -> _F:
     """Retain only this solve's independent certificate across early exits."""
+
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
         if os.environ.get("DISCOPT_NUCLEAR_ROOT_BOUNDS", "0") != "1":
@@ -13111,9 +13112,11 @@ def _scoped_nuclear_bound(fn: _F) -> _F:
             _NUCLEAR_BOUND.reset(token)
         if bound is not None:
             from discopt._relax.nuclear_root_bounds import retain_bound
+
             if retain_bound(result, bound):
-                feature_marker("nuclear-root-bounds", applicable=True, acted=True, seconds=0.)
+                feature_marker("nuclear-root-bounds", applicable=True, acted=True, seconds=0.0)
         return result
+
     return cast(_F, wrapper)
 
 
@@ -15202,15 +15205,22 @@ def solve_model(
             "that GDP decomposition route has no hook that screens candidate incumbents.",
         )
 
+    _caller_model = model
     # Original-model nuclear bound. Disabled means no import or model traversal.
     if os.environ.get("DISCOPT_NUCLEAR_ROOT_BOUNDS", "0") == "1":
         _nuclear_t0 = time.perf_counter()
         _nuclear_match = None
         _nuclear_acted = False
-        if (not _feasibility_callbacks and node_callback is None and cut_callback is None
-                and kwargs.get("iteration_callback") is None and warm_start is None
-                and decomposition_structure is None):
+        if (
+            not _feasibility_callbacks
+            and node_callback is None
+            and cut_callback is None
+            and kwargs.get("iteration_callback") is None
+            and warm_start is None
+            and decomposition_structure is None
+        ):
             from discopt._relax.nuclear_root_bounds import eigenvalue_bound
+
             _nuclear_match = eigenvalue_bound(model, deadline=model._solve_deadline)
         if _nuclear_match is not None:
             _nuclear_idx, _nuclear_upper = _nuclear_match
@@ -15227,8 +15237,12 @@ def solve_model(
                     _nuclear_copy._variables[_nuclear_idx].ub = _nuclear_upper
                     model = _nuclear_copy
                     _nuclear_acted = True
-        feature_marker("nuclear-root-bounds", applicable=_nuclear_match is not None,
-                       acted=_nuclear_acted, seconds=time.perf_counter() - _nuclear_t0)
+        feature_marker(
+            "nuclear-root-bounds",
+            applicable=_nuclear_match is not None,
+            acted=_nuclear_acted,
+            seconds=time.perf_counter() - _nuclear_t0,
+        )
 
     # --- #1059: check the declared box BEFORE dispatching to a solver family ---
     # This block used to sit ~1700 lines below, past the point where six of the
@@ -15361,7 +15375,8 @@ def solve_model(
     from discopt._relax.soc_rewrite import record_squared_soc_rows, rewrite_squared_soc_rows
 
     _presolve_deadline = PresolveDeadline(_deadline_exhausted)
-    _soc_caller_model = model
+    # Record caller rows on its model even after a nuclear-bound clone.
+    _soc_caller_model = _caller_model
     _soc_rows: list = []
     if _presolve_deadline.afford("squared_soc"):
         model, _soc_rows = rewrite_squared_soc_rows(

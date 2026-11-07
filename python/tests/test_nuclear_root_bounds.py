@@ -78,7 +78,7 @@ def test_rows_written_in_another_order_or_scale_are_recognized():
         row.body = (-3 if row.sense == "==" else 2) * row.body
     assert _bound(model) is not None
     # Stored row scaling changes the native tolerance allowance.
-    assert abs(_bound(model)[1]-reference[1]) < 0.01
+    assert abs(_bound(model)[1] - reference[1]) < 0.01
 
 
 @pytest.mark.unit
@@ -178,140 +178,196 @@ def test_the_bound_is_off_by_default(monkeypatch, capfd):
     assert "nuclear-root-bounds" not in capfd.readouterr().out
 
 
-def _donor_model(kind=2, duplicate=False, scale=1., late_loss=False, rate=.1):
-    m=dm.Model()
-    n,nt=2,3
-    k=[[m.continuous(f'fuel{i}_{t}',lb=.12) for t in range(nt)] for i in range(n)]
-    phi=[[m.continuous(f'flux{i}_{t}',lb=(.01 if not late_loss or (i==0 and t==1) else 0.)) for t in range(nt)] for i in range(n)]
-    lam=[m.continuous(f'eigen{t}',lb=0) for t in range(nt)]
+def _donor_model(kind=2, duplicate=False, scale=1.0, late_loss=False, rate=0.1):
+    m = dm.Model()
+    n, nt = 2, 3
+    k = [[m.continuous(f"fuel{i}_{t}", lb=0.12) for t in range(nt)] for i in range(n)]
+    phi = [
+        [
+            m.continuous(f"flux{i}_{t}", lb=(0.01 if not late_loss or (i == 0 and t == 1) else 0.0))
+            for t in range(nt)
+        ]
+        for i in range(n)
+    ]
+    lam = [m.continuous(f"eigen{t}", lb=0) for t in range(nt)]
     m.minimize(-lam[-1])
     for i in range(n):
-        for t in range(nt-1): m.subject_to(k[i][t+1]==k[i][t]-rate*k[i][t]*phi[i][t])
+        for t in range(nt - 1):
+            m.subject_to(k[i][t + 1] == k[i][t] - rate * k[i][t] * phi[i][t])
     for t in range(nt):
         for i in range(n):
-            m.subject_to(lam[t]*phi[i][t]==sum(.5*k[j][t]*phi[j][t] for j in range(n)))
-            m.subject_to(k[i][t]*phi[i][t]<=.6)
-        m.subject_to(sum(k[i][t]*phi[i][t] for i in range(n))==1)
+            m.subject_to(lam[t] * phi[i][t] == sum(0.5 * k[j][t] * phi[j][t] for j in range(n)))
+            m.subject_to(k[i][t] * phi[i][t] <= 0.6)
+        m.subject_to(sum(k[i][t] * phi[i][t] for i in range(n)) == 1)
     for i in range(n):
-        f=m.binary(f'fresh{i}')
+        f = m.binary(f"fresh{i}")
         # Only node zero can donate in the late-loss fixture.
-        donor=range(1) if late_loss else range(n)
-        ys=[m.binary(f'donor{i}_{j}') for j in donor]
-        if kind==2:
-            amount=sum(y*k[j][-1] for j,y in zip(donor,ys))
+        donor = range(1) if late_loss else range(n)
+        ys = [m.binary(f"donor{i}_{j}") for j in donor]
+        if kind == 2:
+            amount = sum(y * k[j][-1] for j, y in zip(donor, ys))
         else:
-            zs=[m.continuous(f'amount{i}_{j}',lb=0) for j in donor]
-            for j,z in zip(donor,zs):
-                y=ys[0] if duplicate else ys[j]
-                m.subject_to(z<=1.2*y)
-                m.subject_to(z<=k[j][-1])
-            amount=sum(zs)
-        m.subject_to(scale*(k[i][0]-1.2*f-amount)==0)
-        m.subject_to(f+sum(ys)==1)
+            zs = [m.continuous(f"amount{i}_{j}", lb=0) for j in donor]
+            for j, z in zip(donor, zs):
+                y = ys[0] if duplicate else ys[j]
+                m.subject_to(z <= 1.2 * y)
+                m.subject_to(z <= k[j][-1])
+            amount = sum(zs)
+        m.subject_to(scale * (k[i][0] - 1.2 * f - amount) == 0)
+        m.subject_to(f + sum(ys) == 1)
     return m
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize('kind',[2,3])
+@pytest.mark.parametrize("kind", [2, 3])
 def test_both_donor_formulations_publish_containing_bounds(kind):
-    model=_donor_model(kind)
-    match=_bound(model)
+    model = _donor_model(kind)
+    match = _bound(model)
     assert match is not None and 1.2 <= match[1] < 1.3
 
 
 @pytest.mark.unit
 def test_reused_amount_selector_is_refused_before_indexing():
-    assert _bound(_donor_model(3,duplicate=True)) is None
+    assert _bound(_donor_model(3, duplicate=True)) is None
 
 
 @pytest.mark.unit
 def test_copy_contraction_uses_the_late_loss_of_potential_donors():
-    assert _bound(_donor_model(2,late_loss=True)) is not None
+    assert _bound(_donor_model(2, late_loss=True)) is not None
 
 
 @pytest.mark.unit
 def test_scaled_amount_reload_pays_its_original_residual_allowance():
     # The exact fuel cap is 1.2; this tiny row scale admits much larger
     # original-space fuel and must never preserve the unprotected cap.
-    value=_bound(_donor_model(3,scale=2.**-22))
-    assert value is None or value[1]>2.
+    value = _bound(_donor_model(3, scale=2.0**-22))
+    assert value is None or value[1] > 2.0
 
 
 @pytest.mark.unit
 def test_continuous_selector_copies_are_recognized_and_paid():
-    from discopt.modeling.core import BinaryOp,UnaryOp,Variable
-    model=_donor_model(2)
+    from discopt.modeling.core import BinaryOp, UnaryOp, Variable
+
+    model = _donor_model(2)
     # Replace the selectors in each reload expression by explicit free copies.
-    index={id(v):v for v in model._variables if v.var_type.name in ('INTEGER','BINARY')}
-    copies={key:model.continuous('copy_'+v.name,lb=-1e20,ub=1e20) for key,v in index.items()}
-    for key,v in index.items(): model.subject_to(copies[key]==v)
+    index = {id(v): v for v in model._variables if v.var_type.name in ("INTEGER", "BINARY")}
+    copies = {
+        key: model.continuous("copy_" + v.name, lb=-1e20, ub=1e20) for key, v in index.items()
+    }
+    for key, v in index.items():
+        model.subject_to(copies[key] == v)
+
     def replace(node):
-        if type(node) is Variable: return copies.get(id(node),node)
-        if type(node) is BinaryOp: return BinaryOp(node.op,replace(node.left),replace(node.right))
-        if type(node) is UnaryOp: return UnaryOp(node.op,replace(node.operand))
-        if type(node) is SumOverExpression: return SumOverExpression([replace(x) for x in node.terms])
+        if type(node) is Variable:
+            return copies.get(id(node), node)
+        if type(node) is BinaryOp:
+            return BinaryOp(node.op, replace(node.left), replace(node.right))
+        if type(node) is UnaryOp:
+            return UnaryOp(node.op, replace(node.operand))
+        if type(node) is SumOverExpression:
+            return SumOverExpression([replace(x) for x in node.terms])
         return node
+
     # Copy only rows involving initial fuel and a selector product, not aliases.
     for con in model._constraints[:]:
-        body=con.body
-        if type(body) is BinaryOp and 'fuel' in str(body) and 'donor' in str(body): con.body=replace(body)
+        body = con.body
+        if type(body) is BinaryOp and "fuel" in str(body) and "donor" in str(body):
+            con.body = replace(body)
     assert _bound(model) is not None
 
 
 @pytest.mark.unit
 def test_fixed_vector_solve_has_no_arbitrary_start_dependence():
-    from discopt._relax.nuclear_certificate import Certificate,Refuse,spacing
+    from discopt._relax.nuclear_certificate import Certificate, Refuse, spacing
     from discopt._relax.nuclear_root_bounds import _Work
-    cert=Certificate([Fraction(1)]*2,[{0:Fraction(2)},{1:Fraction(1)}],
-                     [Fraction(0)]*2,[Fraction(1)]*2,Fraction(1),Fraction(1),Fraction(1),
-                     [Fraction(0)]*2,[Fraction(0)]*2,Fraction(0),Fraction(0),_Work(time.perf_counter()+5))
-    assert cert.vector_bound([1.,1.])==2
-    with pytest.raises(Refuse): cert.vector_bound([0.,0.])
-    assert spacing([Fraction(3,5),Fraction(9,20),Fraction(1)])==Fraction(1,20)
+
+    cert = Certificate(
+        [Fraction(1)] * 2,
+        [{0: Fraction(2)}, {1: Fraction(1)}],
+        [Fraction(0)] * 2,
+        [Fraction(1)] * 2,
+        Fraction(1),
+        Fraction(1),
+        Fraction(1),
+        [Fraction(0)] * 2,
+        [Fraction(0)] * 2,
+        Fraction(0),
+        Fraction(0),
+        _Work(time.perf_counter() + 5),
+    )
+    assert cert.vector_bound([1.0, 1.0]) == 2
+    with pytest.raises(Refuse):
+        cert.vector_bound([0.0, 0.0])
+    assert spacing([Fraction(3, 5), Fraction(9, 20), Fraction(1)]) == Fraction(1, 20)
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize('deterministic, expected', [(False, 1.), (True, 40.)])
-def test_proposal_lp_respects_deterministic_mode_and_the_caller_wall(monkeypatch, deterministic, expected):
+@pytest.mark.parametrize("deterministic, expected", [(False, 1.0), (True, 40.0)])
+def test_proposal_lp_respects_deterministic_mode_and_the_caller_wall(
+    monkeypatch, deterministic, expected
+):
     import dataclasses
     from types import SimpleNamespace
+
     import scipy.optimize
     from discopt import solver
     from discopt._relax.nuclear_certificate import Certificate
     from discopt._relax.nuclear_root_bounds import _Work
 
     original = solver._tuning
-    monkeypatch.setattr(solver, '_tuning', lambda: dataclasses.replace(original(), deterministic=deterministic))
-    monkeypatch.setattr(time, 'perf_counter', lambda: 100.)
+    monkeypatch.setattr(
+        solver, "_tuning", lambda: dataclasses.replace(original(), deterministic=deterministic)
+    )
+    monkeypatch.setattr(time, "perf_counter", lambda: 100.0)
     seen = []
+
     def proposal(*args, **kwargs):
-        seen.append(kwargs['options']['time_limit'])
+        seen.append(kwargs["options"]["time_limit"])
         return SimpleNamespace(success=False)
-    monkeypatch.setattr(scipy.optimize, 'linprog', proposal)
-    cert = Certificate([Fraction(1)]*2, [{0:Fraction(2)}, {1:Fraction(1)}],
-                       [Fraction(0)]*2, [Fraction(1)]*2, Fraction(1), Fraction(1), Fraction(1),
-                       [Fraction(0)]*2, [Fraction(0)]*2, Fraction(0), Fraction(0), _Work(150.))
-    token = solver._ROLE1_DEADLINE.set(140.)
+
+    monkeypatch.setattr(scipy.optimize, "linprog", proposal)
+    cert = Certificate(
+        [Fraction(1)] * 2,
+        [{0: Fraction(2)}, {1: Fraction(1)}],
+        [Fraction(0)] * 2,
+        [Fraction(1)] * 2,
+        Fraction(1),
+        Fraction(1),
+        Fraction(1),
+        [Fraction(0)] * 2,
+        [Fraction(0)] * 2,
+        Fraction(0),
+        Fraction(0),
+        _Work(150.0),
+    )
+    token = solver._ROLE1_DEADLINE.set(140.0)
     try:
         assert cert._proposal_lp(Fraction(2)) == 2
     finally:
         solver._ROLE1_DEADLINE.reset(token)
-    assert seen == [expected]*32
+    assert seen == [expected] * 32
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize('unbounded', [False, True])
+@pytest.mark.parametrize("unbounded", [False, True])
 def test_switch_on_preserves_non_nuclear_results_including_missing_bounds(monkeypatch, unbounded):
     """The feature neither enables another pass nor assumes a finite answer."""
     answers = []
-    for enabled in ('0', '1', '0'):
-        monkeypatch.setenv('DISCOPT_NUCLEAR_ROOT_BOUNDS', enabled)
+    for enabled in ("0", "1", "0"):
+        monkeypatch.setenv("DISCOPT_NUCLEAR_ROOT_BOUNDS", enabled)
         model = dm.Model()
-        x = model.continuous('x', lb=0, ub=math.inf if unbounded else 1)
+        x = model.continuous("x", lb=0, ub=math.inf if unbounded else 1)
         model.minimize(-x)
         result = model.solve(time_limit=10, threads=1, deterministic=True, max_nodes=3)
-        answers.append((result.status, result.objective, result.bound,
-                        getattr(result, 'node_count', None), result.gap_certified))
+        answers.append(
+            (
+                result.status,
+                result.objective,
+                result.bound,
+                getattr(result, "node_count", None),
+                result.gap_certified,
+            )
+        )
     assert answers[0] == answers[1] == answers[2]
     if unbounded:
         assert answers[1][1] is None and answers[1][2] is None
@@ -321,20 +377,21 @@ def test_switch_on_preserves_non_nuclear_results_including_missing_bounds(monkey
 def test_native_accepted_reload_error_is_inside_the_published_bound():
     import numpy as np
     from discopt.validation.feasibility import verify_point
-    rate = 2.**-30
+
+    rate = 2.0**-30
     model = _donor_model(3, rate=rate)
-    fuel = [1.2+5e-7-t*rate*.5 for t in range(3)]
+    fuel = [1.2 + 5e-7 - t * rate * 0.5 for t in range(3)]
     point = []
     for variable in model._variables:
         name = variable.name
-        if name.startswith('fuel'):
-            value = fuel[int(name.rsplit('_', 1)[1])]
-        elif name.startswith('flux'):
-            value = .5/fuel[int(name.rsplit('_', 1)[1])]
-        elif name.startswith('eigen'):
+        if name.startswith("fuel"):
+            value = fuel[int(name.rsplit("_", 1)[1])]
+        elif name.startswith("flux"):
+            value = 0.5 / fuel[int(name.rsplit("_", 1)[1])]
+        elif name.startswith("eigen"):
             value = fuel[int(name[-1])]
         else:
-            value = 1. if name.startswith('fresh') else 0.
+            value = 1.0 if name.startswith("fresh") else 0.0
         point.append(value)
     verdict = verify_point(model, np.asarray(point))
     assert verdict.ok, verdict.reason
@@ -343,27 +400,36 @@ def test_native_accepted_reload_error_is_inside_the_published_bound():
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize('old,valid', [(None, False), (100., False), (-3., True)])
+@pytest.mark.parametrize("old,valid", [(None, False), (100.0, False), (-3.0, True)])
 def test_independent_bound_survives_none_or_invalid_solver_bound(old, valid):
-    from discopt.modeling.core import SolveResult
     from discopt._relax.nuclear_root_bounds import retain_bound
-    result = SolveResult(status='time_limit', objective=None, bound=old,
-                         bound_valid=valid, gap_certified=False)
+    from discopt.modeling.core import SolveResult
+
+    result = SolveResult(
+        status="time_limit", objective=None, bound=old, bound_valid=valid, gap_certified=False
+    )
     assert retain_bound(result, -1.25)
     assert result.bound == result.root_bound == -1.25
-    assert result.bound_valid and result.bound_source == 'root_relaxation'
+    assert result.bound_valid and result.bound_source == "root_relaxation"
     assert result.objective is None and result.gap is None and not result.gap_certified
 
 
 @pytest.mark.unit
 def test_independent_bound_preserves_a_stronger_valid_bound_and_infeasibility():
-    from discopt.modeling.core import SolveResult
     from discopt._relax.nuclear_root_bounds import retain_bound
-    result = SolveResult(status='time_limit', objective=None, bound=-1.,
-                         bound_valid=True, bound_source='bnb_tree', gap_certified=False)
+    from discopt.modeling.core import SolveResult
+
+    result = SolveResult(
+        status="time_limit",
+        objective=None,
+        bound=-1.0,
+        bound_valid=True,
+        bound_source="bnb_tree",
+        gap_certified=False,
+    )
     assert not retain_bound(result, -1.25)
-    assert result.bound == -1. and result.bound_source == 'bnb_tree'
-    result = SolveResult(status='infeasible', objective=None, bound=None)
+    assert result.bound == -1.0 and result.bound_source == "bnb_tree"
+    result = SolveResult(status="infeasible", objective=None, bound=None)
     assert not retain_bound(result, -1.25) and result.bound is None
 
 
@@ -371,30 +437,38 @@ def test_independent_bound_preserves_a_stronger_valid_bound_and_infeasibility():
 def test_nested_certificate_scopes_do_not_share_bounds(monkeypatch):
     import discopt.solver as solver
     from discopt.modeling.core import SolveResult
-    monkeypatch.setenv('DISCOPT_NUCLEAR_ROOT_BOUNDS', '1')
+
+    monkeypatch.setenv("DISCOPT_NUCLEAR_ROOT_BOUNDS", "1")
+
     @solver._scoped_nuclear_bound
     def inner():
-        solver._NUCLEAR_BOUND.set(-3.)
-        return SolveResult(status='time_limit', gap_certified=False)
+        solver._NUCLEAR_BOUND.set(-3.0)
+        return SolveResult(status="time_limit", gap_certified=False)
+
     @solver._scoped_nuclear_bound
     def outer():
-        solver._NUCLEAR_BOUND.set(-7.)
-        assert inner().bound == -3.
-        assert solver._NUCLEAR_BOUND.get() == -7.
-        return SolveResult(status='time_limit', gap_certified=False)
-    assert outer().bound == -7.
+        solver._NUCLEAR_BOUND.set(-7.0)
+        assert inner().bound == -3.0
+        assert solver._NUCLEAR_BOUND.get() == -7.0
+        return SolveResult(status="time_limit", gap_certified=False)
+
+    assert outer().bound == -7.0
     assert solver._NUCLEAR_BOUND.get() is None
 
 
 @pytest.mark.unit
-def test_proposal_allocation_failure_refuses_without_changing_the_model(monkeypatch):
+@pytest.mark.parametrize("failure", [MemoryError, ValueError])
+def test_proposal_failure_keeps_a_certified_bound_and_the_model(monkeypatch, failure):
     import scipy.optimize
+
     model, variable = _reload_model()
     before = float(variable.ub)
+
     def refuse(*args, **kwargs):
-        raise MemoryError('simulated LP workspace refusal')
-    monkeypatch.setattr(scipy.optimize, 'linprog', refuse)
-    assert _bound(model) is None
+        raise failure("simulated LP workspace refusal")
+
+    monkeypatch.setattr(scipy.optimize, "linprog", refuse)
+    assert _bound(model) is not None
     assert float(variable.ub) == before
 
 
@@ -410,36 +484,251 @@ def test_clone_allocation_refusal_keeps_only_the_independent_certificate(monkeyp
     model = _donor_model(3)
     original_clone = model.clone
     calls = []
+
     def fail_once():
         if not calls:
             calls.append(True)
-            raise MemoryError('simulated clone refusal')
+            raise MemoryError("simulated clone refusal")
         return original_clone()
-    monkeypatch.setattr(model, 'clone', fail_once)
-    monkeypatch.setenv('DISCOPT_NUCLEAR_ROOT_BOUNDS', '1')
+
+    monkeypatch.setattr(model, "clone", fail_once)
+    monkeypatch.setenv("DISCOPT_NUCLEAR_ROOT_BOUNDS", "1")
     result = model.solve(time_limit=1, max_nodes=0, threads=1, deterministic=True)
     assert calls
     assert result.bound is not None and result.bound_valid
     assert result.bound <= -1.2
-    assert all(float(v.ub) > 10 for v in model._variables if v.name.startswith('eigen'))
+    assert all(float(v.ub) > 10 for v in model._variables if v.name.startswith("eigen"))
 
 
 @pytest.mark.unit
 def test_objective_cancellation_cannot_authorize_an_eigenvalue_floor():
     import numpy as np
     from discopt._tape_nlp_evaluator import TapeNLPEvaluator
+
     model, eigenvalue = _reload_model()
-    model.minimize((1e20*eigenvalue+eigenvalue)-1e20*eigenvalue-2*eigenvalue)
+    model.minimize((1e20 * eigenvalue + eigenvalue) - 1e20 * eigenvalue - 2 * eigenvalue)
     point = np.zeros(len(model._variables))
-    point[next(i for i,v in enumerate(model._variables) if v is eigenvalue)] = 1.
-    assert TapeNLPEvaluator(model).evaluate_objective(point) == -2.
+    point[next(i for i, v in enumerate(model._variables) if v is eigenvalue)] = 1.0
+    assert TapeNLPEvaluator(model).evaluate_objective(point) == -2.0
     assert _bound(model) is None
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize('form', ['unit', 'zero', 'sum'])
+@pytest.mark.parametrize("form", ["unit", "zero", "sum"])
 def test_exact_unit_objective_programs_are_recognized(form):
     model, eigenvalue = _reload_model()
-    expression = -1.*eigenvalue if form=='unit' else 0.-eigenvalue if form=='zero' else SumOverExpression([Constant(0.),-eigenvalue])
+    expression = (
+        -1.0 * eigenvalue
+        if form == "unit"
+        else 0.0 - eigenvalue
+        if form == "zero"
+        else SumOverExpression([Constant(0.0), -eigenvalue])
+    )
     model.minimize(expression)
     assert _bound(model) is not None
+
+
+def _accepted(model, values):
+    import numpy as np
+    from discopt.validation.feasibility import verify_point
+
+    point = np.asarray([values[v.name] for v in model._variables])
+    assert verify_point(model, point).ok
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("role", ["flux", "fuel", "shared", "average"])
+def test_accepted_physical_alias_cannot_change_a_role_or_its_domain(role):
+    model = dm.Model()
+    fuel = [[1.2, 1.205, 1.205], [1.205, 1.190, 1.180]]
+    power = [[-0.5, 0.0, 1.0], [1.5, 1.0, 0.0]]
+    values = {}
+    k = {}
+    phi = {}
+    selectors = {}
+    for i in range(2):
+        for t in range(3):
+            k[i, t] = model.continuous(f"k{i}{t}", lb=0)
+            phi[i, t] = model.continuous(f"p{i}{t}", lb=-100 if t < 2 else 0)
+            values[f"k{i}{t}"] = fuel[i][t]
+            values[f"p{i}{t}"] = power[i][t] / fuel[i][t]
+        for name in ["f", "h"]:
+            selectors[i, name] = model.binary(f"{name}{i}")
+            values[f"{name}{i}"] = float((i == 0) == (name == "f"))
+    average = model.continuous("average", lb=-10, ub=10)
+    lam = model.continuous("lambda", lb=0)
+    model.minimize(-lam)
+    values.update(average=1.205, **{"lambda": 1.205})
+    for i in range(2):
+        for t in range(2):
+            model.subject_to(k[i, t + 1] == k[i, t] - 0.01 * phi[i, t] * k[i, t])
+        model.subject_to(lam * phi[i, 2] == phi[i, 2] * k[i, 2])
+        model.subject_to(k[i, 0] == 1.2 * selectors[i, "f"] + selectors[i, "h"] * average)
+        model.subject_to(selectors[i, "f"] + selectors[i, "h"] == 1)
+    for t in range(3):
+        for i in range(2):
+            model.subject_to(phi[i, t] * k[i, t] <= 2)
+        model.subject_to(sum(phi[i, t] * k[i, t] for i in range(2)) == 1)
+    for name in ["f", "h"]:
+        model.subject_to(sum(selectors[i, name] for i in range(2)) == 1)
+    model.subject_to(average == sum(selectors[i, "f"] * k[i, 2] for i in range(2)))
+    targets = (
+        [phi[i, t] for i in range(2) for t in range(2)]
+        if role == "flux"
+        else [k[0, 0]]
+        if role == "fuel"
+        else [average]
+        if role == "average"
+        else [phi[0, 0], phi[0, 1]]
+    )
+    root = model.binary("alias_root")
+    values[root.name] = 0.0
+    for j, target in enumerate(targets):
+        binary = root if role == "shared" or j == 0 else model.binary(f"alias_root{j}")
+        values[binary.name] = 0.0
+        model.subject_to(2.0**-50 * (target - binary) == 0)
+    _accepted(model, values)
+    assert _bound(model) is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("mixed", [False, True])
+def test_f3_fresh_only_node_must_have_one_fresh_selector(mixed):
+    model = dm.Model()
+    values = {}
+    rate = 2.0**-30
+    k = [[model.continuous(f"k{i}{t}", lb=0.12) for t in range(3)] for i in range(2)]
+    p = [[model.continuous(f"p{i}{t}", lb=0) for t in range(3)] for i in range(2)]
+    lam = model.continuous("lambda", lb=0)
+    model.minimize(-lam)
+    for i in range(2):
+        count = 1 if mixed and i == 1 else 200
+        roots = [model.binary(f"f{i}_{j}") for j in range(count)]
+        copies = [model.continuous(f"c{i}_{j}", lb=-10, ub=10) for j in range(count)]
+        for j, (root, copy) in enumerate(zip(roots, copies)):
+            model.subject_to(copy == root)
+            values[root.name] = float(j == 0)
+            values[copy.name] = float(j == 0) + 5e-7
+        rhs = SumOverExpression([1.2 * c for c in copies])
+        if mixed and i == 1:
+            y = model.binary("donor")
+            z = model.continuous("amount", lb=0)
+            model.subject_to(z <= 1.2 * y)
+            model.subject_to(z <= k[0][-1])
+            model.subject_to(roots[0] + y == 1)
+            rhs = rhs + z
+            values.update(donor=0.0, amount=0.0)
+        else:
+            model.subject_to(SumOverExpression(roots) == 1)
+        model.subject_to(k[i][0] == rhs)
+        for t in range(3):
+            fuel = 1.2 * (1 + count * 5e-7) - (t * rate if i == 0 else 0.0)
+            values[k[i][t].name] = fuel
+            values[p[i][t].name] = 1.0 / fuel if i == 0 else 0.0
+            model.subject_to(k[i][t] * p[i][t] <= 2.0)
+            if t < 2:
+                model.subject_to(k[i][t + 1] == k[i][t] - rate * k[i][t] * p[i][t])
+        model.subject_to(lam * p[i][-1] == k[i][-1] * p[i][-1])
+    for t in range(3):
+        model.subject_to(sum(k[i][t] * p[i][t] for i in range(2)) == 1)
+    values["lambda"] = values["k02"]
+    _accepted(model, values)
+    assert values["lambda"] > 1.2001
+    assert _bound(model) is None
+
+
+def _boundary_toy(kind, scale, error):
+    model = dm.Model()
+    values = {}
+    variables = {}
+    rate = 2.0**-20 if kind == 3 else 0.1
+
+    def var(name, lb=0, ub=100, binary=False):
+        v = model.binary(name) if binary else model.continuous(name, lb=lb, ub=ub)
+        variables[name] = v
+        return v
+
+    lam = var("lambda")
+    model.minimize(-lam)
+    for i in range(2):
+        for t in range(2):
+            var(f"k{i}{t}", 0.1, 10)
+            var(f"p{i}{t}", 0.5 if kind == 2 and t == 0 else 0)
+        f = var(f"f{i}", binary=True)
+        y = var(f"y{i}", binary=True)
+        model.subject_to(f + y == 1)
+        values[f.name] = 1.0
+        values[y.name] = 0.0
+        if kind == 3:
+            z = var(f"z{i}", ub=10)
+            model.subject_to(z <= 1.2 * y)
+            values[z.name] = 0.0
+        else:
+            x = var(f"x{i}", -1, 2)
+            model.subject_to(scale * (x - y) == 0)
+            values[x.name] = error / scale
+    for i in range(2):
+        k0 = variables[f"k{i}0"]
+        k1 = variables[f"k{i}1"]
+        p0 = variables[f"p{i}0"]
+        p1 = variables[f"p{i}1"]
+        amount = variables[f"z{i}"] if kind == 3 else variables[f"x{i}"] * variables[f"k{1 - i}1"]
+        model.subject_to(k0 == 1.2 * variables[f"f{i}"] + amount)
+        model.subject_to(k1 == k0 - rate * k0 * p0)
+        for t in range(2):
+            model.subject_to(variables[f"k{i}{t}"] * variables[f"p{i}{t}"] <= 1.5)
+        es = scale if kind == 3 else 1.0
+        model.subject_to(es * (lam * p1 - k1 * p1) == 0)
+        terminal = (1.2 + error - rate * (1 + error) + error) / (
+            1 - (error / scale if kind == 2 else 0)
+        )
+        initial = terminal + rate * (1 + error) - error
+        values.update(
+            {
+                k0.name: initial,
+                k1.name: terminal,
+                p0.name: (1 + error) / initial,
+                p1.name: (1 + error) / terminal,
+            }
+        )
+    for t in range(2):
+        model.subject_to(
+            0.5 * sum(variables[f"k{i}{t}"] * variables[f"p{i}{t}"] for i in range(2)) == 1
+        )
+    values["lambda"] = terminal + error / (scale if kind == 3 else 1.0) / values["p01"]
+    return model, values
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("kind,scale", [(3, 1e-4), (2, 1e-2)])
+def test_accepted_eigen_normalization_and_copy_errors_are_contained(kind, scale):
+    model, values = _boundary_toy(kind, scale, 5e-7)
+    _accepted(model, values)
+    match = _bound(model)
+    assert match is not None and match[1] >= values["lambda"]
+    if kind == 3:
+        assert values["lambda"] > 1.205
+
+
+@pytest.mark.integration
+def test_nuclear_clone_records_soc_rows_on_the_callers_model(monkeypatch):
+    import discopt._relax.nuclear_root_bounds as feature
+    import discopt._relax.soc_rewrite as soc
+
+    model, _ = _reload_model()
+    records = []
+    monkeypatch.setenv("DISCOPT_NUCLEAR_ROOT_BOUNDS", "1")
+    monkeypatch.setattr(soc, "rewrite_squared_soc_rows", lambda m, **kwargs: (m, ["test row"]))
+
+    def record(owner, rows):
+        records.append(owner)
+        raise RuntimeError("stop after SOC ownership observation")
+
+    monkeypatch.setattr(soc, "record_squared_soc_rows", record)
+    # Use the actual carrier index so that the hook makes its ordinary clone.
+    _, carrier = _reload_model()
+    index = next(i for i, v in enumerate(model._variables) if v.name == carrier.name)
+    monkeypatch.setattr(feature, "eigenvalue_bound", lambda m, **kwargs: (index, 1.3))
+    with pytest.raises(RuntimeError, match="SOC ownership observation"):
+        model.solve(time_limit=5, threads=1)
+    assert records == [model]
