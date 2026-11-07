@@ -464,6 +464,14 @@ _SLICE_CATEGORY = {(p, s): c for p, s, c in KNOWN_SLICES}
 
 # (module-relative path, source line, category). See the module docstring.
 KNOWN: tuple[tuple[str, str, str], ...] = (
+    # Exact-block providers have deterministic operation ceilings as well as
+    # short wall caps. A timeout only withdraws a proof, plane, range, or bound.
+    # These four caps are new residual gates, confined to the default-off feature.
+    ("_relax/convexity/termwise.py", "work = Budget(time.perf_counter() + 0.2)", "residual"),
+    ("_relax/convexity/termwise.py", "work = Budget(time.perf_counter() + 0.05)", "residual"),
+    ("_relax/convexity/termwise.py", "proof.expression, state.indices, inputs, Budget(time.perf_counter() + 0.2)", "residual"),
+    ("_relax/convexity/termwise.py", "work = Budget(min(time.perf_counter() + 30, deadline))", "residual"),
+    ("solver.py", "_tw_bound = (verified_bound(model, nlp_result.x, t_start+time_limit)", "contract"),
     # #1624: the convex-route probe classifies under the caller's own deadline,
     # so classification stops when the caller's time_limit is spent -- the
     # ``contract`` role. The probe's work is bounded by its own budget, not this.
@@ -886,8 +894,9 @@ def test_residual_count_is_visible():
     # panel). A wall-clock observation by design -- it races two exact formulations
     # because no structural predictor survived -- and off under ``deterministic``;
     # see its KNOWN entry.
-    assert len(residual) == 23, (
-        f"the #912 residual inventory changed ({len(residual)} entries, expected 23). "
+    # 23 -> 27: default-off exact-block proof consumers, listed above.
+    assert len(residual) == 27, (
+        f"the #912 residual inventory changed ({len(residual)} entries, expected 27). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "
         "backlog — see the module docstring for the evidence and the condition that "

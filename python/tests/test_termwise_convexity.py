@@ -305,3 +305,39 @@ def test_bare_boolean_consumers_can_keep_the_baseline_verdict(monkeypatch):
     assert not rules.classify_model_parts(m, _termwise=False)[0]
     assert m._termwise_proofs is state
     assert verified_support(state.proofs[id(atom)], state, [1.5, 1.5]) is not None
+
+
+def test_large_verified_range_does_not_use_native_gradient_enclosures(monkeypatch):
+    monkeypatch.setenv("DISCOPT_TERMWISE_CONVEXITY", "1")
+    from discopt._relax import uniform_relax as ur
+    from discopt._relax.canonical_expr import canonicalize
+    from discopt._relax.model_utils import flat_variable_bounds
+
+    m = dm.Model()
+    x = m.continuous("x", lb=1e14, ub=2e14)
+    y = m.continuous("y", lb=1e14, ub=2e14)
+    m.minimize(x * dm.log(x / y))
+    assert prepare(m).acted
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("verified range reached the native enclosure producer")
+
+    monkeypatch.setattr(ur, "_curvature_enclosure", forbidden)
+    monkeypatch.setattr(ur, "convex_lift_vertex_enclosure_enabled", lambda: True)
+    lo, hi = flat_variable_bounds(m)
+    builder = ur._Builder(m, lo, hi)
+    assert builder._try_convex_lift(canonicalize(m).objective) is None
+
+
+def test_serialization_rebuilds_proofs_in_the_new_model(monkeypatch):
+    monkeypatch.setenv("DISCOPT_TERMWISE_CONVEXITY", "1")
+    from discopt.serialize import dumps, loads
+
+    m = dm.Model()
+    t = m.continuous("t", lb=1, ub=2)
+    x = m.continuous("x", lb=1, ub=2)
+    m.minimize(-dm.log(t * x))
+    assert prepare(m).acted
+    restored = loads(dumps(m))
+    assert not hasattr(restored, "_termwise_proofs")
+    assert prepare(restored).acted
