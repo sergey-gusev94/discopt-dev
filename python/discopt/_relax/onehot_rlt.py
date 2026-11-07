@@ -233,6 +233,76 @@ def _affine(node, budget):
     return {i: a for i, a in terms.items() if a}, constant
 
 
+def _source_affine(body, model, budget):
+    """Certify the original evaluation, before canonical coefficient rounding.
+
+    Refuse repeated slots and unsupported array/nonlinear forms. Power-of-two
+    scalar products are exact except for negligible underflow; a gamma bound
+    encloses the original additions, including cancellation of constants.
+    """
+    from discopt._flat_index import resolve_scalar_slot
+    from discopt.modeling.core import (
+        BinaryOp,
+        Constant,
+        IndexExpression,
+        SumOverExpression,
+        UnaryOp,
+        Variable,
+    )
+
+    terms, constant, magnitude = {}, Fraction(0), Fraction(0)
+    stack = [(body, Fraction(1))]
+    steps = 0
+    while stack:
+        node, scale = stack.pop()
+        budget[0] -= 1
+        steps += 1
+        if budget[0] < 0:
+            raise ValueError("work budget")
+        if not math.isfinite(float(scale)) or abs(scale) < sys.float_info.min:
+            return None
+        if isinstance(node, Constant):
+            if node.value.size != 1:
+                return None
+            value = float(node.value.reshape(()))
+            if not math.isfinite(value):
+                return None
+            value = scale * Fraction(value)
+            constant += value
+            magnitude += abs(value)
+        elif isinstance(node, (Variable, IndexExpression)):
+            slot = resolve_scalar_slot(node, model)
+            if slot is None or slot in terms:
+                return None
+            terms[slot] = scale
+            magnitude += abs(scale) * Fraction(1 + INT_TOL)
+        elif isinstance(node, UnaryOp) and node.op == "neg":
+            stack.append((node.operand, -scale))
+        elif isinstance(node, SumOverExpression):
+            stack.extend((child, scale) for child in node.terms)
+        elif isinstance(node, BinaryOp) and node.op in ("+", "-"):
+            stack.append((node.left, scale))
+            stack.append((node.right, scale if node.op == "+" else -scale))
+        elif isinstance(node, BinaryOp) and node.op == "*":
+            scalar, child = node.left, node.right
+            if not isinstance(scalar, Constant):
+                scalar, child = child, scalar
+            if not isinstance(scalar, Constant) or scalar.value.size != 1:
+                return None
+            value = float(scalar.value.reshape(()))
+            if not math.isfinite(value) or value == 0 or math.frexp(abs(value))[0] != 0.5:
+                return None
+            stack.append((child, scale * Fraction(value)))
+        else:
+            return None
+    gamma = (2 * steps + 8) * sys.float_info.epsilon
+    gamma /= 1 - gamma
+    error = math.nextafter(2 * gamma * float(magnitude) + steps * sys.float_info.min, math.inf)
+    if not math.isfinite(error):
+        return None
+    return (terms, constant), error
+
+
 def _plan(ctx, model):
     from discopt._relax.milp_relaxation import _flat_variable_types
     from discopt._relax.model_utils import flat_variable_bounds
@@ -267,7 +337,13 @@ def _plan(ctx, model):
             return None
         if form is None:
             continue
-        terms, const = form
+        try:
+            source = _source_affine(con.body, model, budget)
+        except (ValueError, OverflowError, RecursionError):
+            return None
+        if source is None or source[0] != form:
+            continue
+        (terms, const), evaluation_error = source
         terms = {i: a for i, a in terms.items() if a}
         budget[0] -= len(terms)
         if budget[0] < 0:
@@ -287,7 +363,7 @@ def _plan(ctx, model):
         # The verifier snaps integers, then accepts a row within ABS_TOL times
         # max(1, |rhs|, max |J_i*x_i|). Wrong rounded counts must be rejected.
         allowed = ABS_TOL * max(1.0, abs(float(con.rhs)), float(abs(a)) * (1 + INT_TOL))
-        if abs(a) * (1 - len(terms) * INT_TOL) <= allowed:
+        if abs(a) * (1 - len(terms) * INT_TOL) <= allowed + evaluation_error:
             continue
         groups.append((tuple(sorted(terms)), con.sense == "=="))
         owned.add(row_id)

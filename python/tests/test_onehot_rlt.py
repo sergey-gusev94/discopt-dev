@@ -226,3 +226,21 @@ def test_runtime_plan_does_not_travel_through_serialization(monkeypatch):
     restored = serialize.loads(serialize.dumps(m))
     assert not hasattr(restored, "_onehot_rlt_plan")
     assert not hasattr(restored, "_onehot_rlt_stats")
+
+
+@pytest.mark.parametrize("unsafe", ["repeated", "constant_cancellation"])
+def test_original_evaluation_cannot_be_hidden_by_canonicalization(monkeypatch, unsafe):
+    m = dm.Model()
+    x = [m.binary(f"x{i}") for i in range(4)]
+    if unsafe == "repeated":
+        body = (2**60 * x[0] + x[0] - 2**60 * x[0]) + x[1] + x[2]
+    else:
+        # These separated constants can disappear during canonicalization while
+        # the original evaluation loses the unit-scale variable sum.
+        body = (2**60 + x[0] + x[1] + x[2]) - 2**60
+    m.subject_to(body <= 1)
+    m.minimize(x[0] * x[3] + x[1] * x[3] - x[3])
+    off = build(m, monkeypatch, False)
+    on = build(m, monkeypatch)
+    assert fixed(on) == fixed(off)
+    assert m._onehot_rlt_plan[1] is None
