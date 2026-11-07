@@ -90,6 +90,7 @@ only at the top level: the reader records which keys it read and refuses the res
 | `_free_by_construction` | 3 |
 | `_piecewise_domains` | 3 |
 | `_recentre_inner` | 4 |
+| `_onehot_rlt_uncertified` | 7 |
 | `_gams_initial_values` | 4 |
 | `nl_source` | 4 |
 | `_gdp_blocks` | 7 |
