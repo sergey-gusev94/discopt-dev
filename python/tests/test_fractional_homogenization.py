@@ -411,3 +411,61 @@ def test_unrecognized_gate_cost_has_an_activity_marker(monkeypatch, capsys):
         "[feature] name=fractional-homogenization applicable=0 acted=0 seconds="
     )
     assert float(marker.rsplit("=", 1)[1]) >= 0
+
+
+def test_objective_constant_cancellation_covers_actual_native_value():
+    from discopt._tape_nlp_evaluator import make_evaluator
+
+    m = dm.Model()
+    x = m.continuous("x", lb=1, ub=3)
+    m.minimize((1e12 + 1 / (x + 3)) - 1e12)
+    native = make_evaluator(m).evaluate_objective(np.array([3.0]))
+    assert native < 1 / 6 - 1e-5  # the stored evaluator really loses digits
+    a = fh.attempt(m, 10, gap_tolerance=0, abs_gap_tolerance=0)
+    assert a.bound is not None and a.bound <= native and a.closed_by == "none"
+
+
+def test_quotient_carrier_constant_cancellation_covers_native_accepted_point():
+    from discopt.validation.feasibility import verify_point
+
+    m = dm.Model()
+    x = m.continuous("x", lb=1, ub=3)
+    z = m.continuous("z", lb=-math.inf, ub=math.inf)
+    m.subject_to((1e12 + 1 / (x + 3)) - 1e12 - z <= 0)
+    m.minimize(z)
+    accepted = np.array([3.0, (1e12 + 1 / 6) - 1e12])
+    assert verify_point(m, accepted).ok
+    a = fh.attempt(m, 10, gap_tolerance=0, abs_gap_tolerance=0)
+    assert a.bound is not None and a.bound <= accepted[1]
+
+
+@pytest.mark.parametrize("where", ["objective", "row"])
+def test_unverified_carrier_cancellation_refuses(where):
+    m = dm.Model()
+    x = m.continuous("x", lb=1, ub=3)
+    z = m.continuous("z", lb=-math.inf, ub=math.inf)
+    if where == "row":
+        m.subject_to(1 / (x + 3) - z + 1e12 * z - 1e12 * z <= 0)
+        m.minimize(z)
+    else:
+        m.subject_to(1 / (x + 3) - z <= 0)
+        m.minimize(z + 1e12 * x - 1e12 * x)
+    a = fh.attempt(m, 10)
+    assert not a.applicable and a.bound is None
+
+
+@pytest.mark.parametrize("form", ["offset", "count", "time"])
+def test_unverified_exponent_cancellation_refuses(form):
+    m = dm.Model()
+    t = m.continuous("t", lb=0, ub=3)
+    n = m.continuous("n", lb=1, ub=2)
+    argument = (
+        -(t + 1e12 * n - 1e12 * n) / n
+        if form == "count"
+        else -(t + 1e12 * t - 1e12 * t) / n
+        if form == "time"
+        else -t / n + 1e12 - 1e12
+    )
+    m.minimize(-n * (1 - dm.exp(argument)) / (1 + t))
+    a = fh.attempt(m, 10)
+    assert not a.applicable and a.bound is None

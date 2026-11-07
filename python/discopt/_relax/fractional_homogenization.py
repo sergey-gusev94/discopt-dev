@@ -200,6 +200,16 @@ def _add(parts):
     return e
 
 
+def _constant_mass(e, work=None):
+    mass = Q(0)
+    for term, scale in _sumterms(e):
+        if work is not None:
+            work.tick()
+        if term[0] == "c":
+            mass += abs(scale * term[1])
+    return mass
+
+
 def _ratio(e):
     offset = Q(0)
     found = None
@@ -221,9 +231,15 @@ def _ratio(e):
 
 
 def _varmultiple(e):
-    a, c, _, _ = _affine(e)
+    a, c, weights, ca = _affine(e)
     a = {j: v for j, v in a.items() if v}
-    if c or len(a) != 1:
+    if (
+        c
+        or ca
+        or len(a) != 1
+        or {j for j, w in weights.items() if w} != set(a)
+        or any(weights[j] != abs(v) for j, v in a.items())
+    ):
         raise Refuse("not one variable")
     return next(iter(a.items()))
 
@@ -238,11 +254,13 @@ def _reward(e):
         except Refuse:
             continue
         c0 = Q(0)
+        constant_mass = Q(0)
         expcoef = Q(0)
         argument = None
         for t, c in _sumterms(inside):
             if t[0] == "c":
                 c0 += c * t[1]
+                constant_mass += abs(c * t[1])
             elif t[0] == "exp" and argument is None:
                 expcoef = c
                 argument = t[1]
@@ -252,7 +270,7 @@ def _reward(e):
             raise Refuse("missing exponential")
         # Complete affine-over-one-variable exponent, including negation.
         num, den, off = _ratio(argument)
-        if off:
+        if off or _constant_mass(argument):
             raise Refuse("exponential offset")
         tj, coef = _varmultiple(num)
         nj, ncoef = _varmultiple(den)
@@ -261,7 +279,7 @@ def _reward(e):
         beta = -coef / ncoef
         if beta <= 0:
             raise Refuse("exponential direction")
-        return tj, n, beta, nscale * expcoef, nscale * c0
+        return tj, n, beta, nscale * expcoef, nscale * c0, abs(nscale) * constant_mass
     raise Refuse("missing count factor")
 
 
@@ -387,6 +405,7 @@ def recognize(model, work):
             carrier_hits += 1
             if carrier_hits > 1:
                 raise Refuse("nonprivate objective carrier")
+    offset_mass = _constant_mass(obj, work)
     carrier = None
     kind = "direct"
     rho = Q(1)
@@ -399,13 +418,17 @@ def recognize(model, work):
     try:
         N, D, offset = _ratio(obj)
     except Refuse:
-        oa, offset, _, _ = _affine(obj)
+        oa, offset, objective_weights, _ = _affine(obj)
         oa = {j: c for j, c in oa.items() if c}
         if len(oa) != 1:
             raise Refuse("objective carrier")
         carrier, alpha = next(iter(oa.items()))
-        if alpha <= 0:
-            raise Refuse("carrier objective direction")
+        if (
+            alpha <= 0
+            or {j for j, w in objective_weights.items() if w} != {carrier}
+            or objective_weights[carrier] != alpha
+        ):
+            raise Refuse("carrier objective direction or cancellation")
         hits = [i for i, (e, _, _) in enumerate(raw) if _contains(e, carrier)]
         if len(hits) != 1:
             raise Refuse("carrier not private")
@@ -414,10 +437,14 @@ def recognize(model, work):
         parts = []
         da = {}
         dc = Q(0)
+        carrier_terms = 0
         for t, c in _sumterms(e):
             if not _contains(t, carrier):
                 parts.append((t, c))
                 continue
+            carrier_terms += 1
+            if carrier_terms > 1:
+                raise Refuse("multiple carrier terms")
             if t == ("v", carrier):
                 dc += c
                 continue
@@ -453,6 +480,7 @@ def recognize(model, work):
             f = _add([(rem, -1 / dc)])
             N, D, inneroff = _ratio(f)
             offset += alpha * inneroff
+            offset_mass += alpha * _constant_mass(f, work)
             carrier_offset = inneroff
             rho = abs(dc)
             kind = "quotient"
@@ -512,13 +540,15 @@ def recognize(model, work):
                 numerator[j] = numerator.get(j, Q(0)) + sign * alpha * c * v
             n0 += sign * alpha * c * k
         except Refuse:
-            tj, n, beta, ec, k = _reward(t)
+            tj, n, beta, ec, k, constant_mass = _reward(t)
             p = sign * alpha * c * ec
             if p < 0:
                 raise Refuse("nonconvex reward orientation")
             if p:
                 rewards.append((tj, n, beta, p))
-            noise_weights[n] = noise_weights.get(n, Q(0)) + abs(alpha * c * (k + ec))
+            noise_weights[n] = noise_weights.get(n, Q(0)) + abs(alpha * c) * (
+                abs(k + ec) + constant_mass
+            )
             numerator[n] = numerator.get(n, Q(0)) + sign * alpha * c * (k + ec)
     rows = []
     complete = True
@@ -606,7 +636,8 @@ def recognize(model, work):
     pack.du = dmax
     pack.noise_weights = noise_weights
     pack.noise_c = noise_c
-    pack.expr_ops = 16 + 8 * (rowops[skip] if skip >= 0 else objops) + len(da) * 8
+    pack.expr_ops = 16 + 8 * (rowops[skip] + objops if skip >= 0 else objops) + len(da) * 8
+    pack.offset_mass = offset_mass
     for t, n, b, p in rewards:
         if dlo[n] is None or dlo[n] <= 0 or lo[n] <= 0:
             raise Refuse("count positivity")
@@ -921,6 +952,7 @@ def _carrier_correct(p, b):
     if derr >= p.dl / 2:
         raise Refuse("denominator evaluator range")
     noise = gamma * (magnitude + magnitude * dmag / p.dl) / (p.dl - derr)
+    noise += gamma * getattr(p, "offset_mass", abs(p.offset))
     noise += unit * (magnitude * (1 + gamma)) / (p.dl - derr) + 8 * unit * (
         abs(p.offset) + magnitude / p.dl
     )
@@ -1084,10 +1116,14 @@ def _candidate(p, r, x):
         objective = p.offset + p.alpha * p.sign * (Q(float(vals[p.carrier])) - p.carrier_offset)
     from discopt.validation.feasibility import verify_point
 
-    verdict = verify_point(p.model, vals, evaluator=getattr(p, "evaluator", None))
+    verdict = verify_point(
+        p.model, vals, with_objective=True, evaluator=getattr(p, "evaluator", None)
+    )
     if not verdict.ok:
         return None
-    return vals, _up(objective)
+    if verdict.objective is None or not math.isfinite(verdict.objective):
+        return None
+    return vals, max(_up(objective), p.sign * float(verdict.objective))
 
 
 def attempt(model, time_limit=60.0, gap_tolerance=1e-4, abs_gap_tolerance=1e-6, max_nodes=100000):
