@@ -34,6 +34,10 @@ _SCALAR_CALL = 2_048
 _SCALAR_LOOKUPS = 4_096
 _RADIAL_FIRST = 8_000
 _RADIAL_STEP = 32_000
+_RADIAL_COMPONENT_FIRST = 32_000
+_RADIAL_COMPONENT_SHORT = 400_000
+_RADIAL_SHORT_ATOMS = 100_000
+_RADIAL_SHORT_LEAVES = 512
 _RADIAL_NATIVE_RESERVE = 60
 _RADIAL_ATOMS_PER_SECOND = 2_000
 
@@ -176,6 +180,9 @@ class Budget:
     scalar_work: int = 0
     scalar_lookups: int = 0
     atoms: int = 0
+    components: int = 0
+    component_limit: int = _RADIAL_COMPONENT_SHORT
+    component_stop: int = _RADIAL_COMPONENT_FIRST
     exact: int = 0
     seconds: float = 0.0
     applicable: bool = False
@@ -407,9 +414,11 @@ def scalar_range(node, lb, ub, analysis, deadline=None):
     start = time.perf_counter()
     inherited = None
     try:
-        if state.scalar_lookups >= _SCALAR_LOOKUPS:
+        allow_new = state.scalar_lookups < _SCALAR_LOOKUPS
+        if not allow_new and node not in state.root_ranges:
             return None
-        state.scalar_lookups += 1
+        if allow_new:
+            state.scalar_lookups += 1
         if node not in state.scalar_cache:
             state.check(deadline)
         if state.scalar_work >= _SCALAR_BUDGET and node not in state.root_ranges:
@@ -431,7 +440,7 @@ def scalar_range(node, lb, ub, analysis, deadline=None):
             lower, upper, result = old
             if lower <= lo <= hi <= upper:
                 return result
-        if state.scalar_work >= _SCALAR_BUDGET:
+        if not allow_new or state.scalar_work >= _SCALAR_BUDGET:
             return None
         key = (node, lo, hi)
         if key in state.range_cache:
@@ -800,11 +809,19 @@ def capture_radial(model, state):
     )
 
 
+def _charge_components(state, count):
+    # Reserve the entire walk before starting it, including centre verification.
+    if state.components + count > min(state.component_limit, state.component_stop):
+        raise Refuse("radial component cap")
+    state.components += count
+
+
 def _radial_data(radial, state):
     """Precompute exact radius matrices and an outward Hessian Lipschitz bound."""
     columns = radial.columns
     data, lam = [], iv(0)
     for w, a, b, components in radial.atoms:
+        _charge_components(state, len(components))
         matrix = [[Fraction(0) for _ in columns] for _ in columns]
         converted = []
         for d, row, offset in components:
@@ -846,6 +863,7 @@ def _coefficients(radial, data, midpoint, state):
     n = len(midpoint)
     if state.atoms + len(data) > min(_ATOM_BUDGET, state.atom_limit, state.atom_stop):
         raise Refuse("radial atom cap")
+    _charge_components(state, 2 * sum(len(atom[4]) for atom in data))
     state.atoms += len(data)
     m = tuple(iv(x) for x in midpoint)
     value = iv(radial.constant)
@@ -982,8 +1000,7 @@ def prepare_radial(model, deadline=None, *, solve_seconds=None):
     state.deadline = deadline
     if solve_seconds is not None and state.radial_seconds is None:
         state.radial_seconds = solve_seconds
-        state.atom_limit = int(min(_ATOM_BUDGET, _RADIAL_FIRST +
-            _RADIAL_ATOMS_PER_SECOND * max(0, solve_seconds - _RADIAL_NATIVE_RESERVE)))
+
     try:
         from discopt._relax.model_utils import flat_variable_bounds
 
@@ -1008,6 +1025,12 @@ def prepare_radial(model, deadline=None, *, solve_seconds=None):
                 return
         state.check()
         radial = capture_radial(model, state)
+        seconds = state.radial_seconds if state.radial_seconds is not None else 60
+        short = min(_RADIAL_SHORT_ATOMS, (2 * _RADIAL_SHORT_LEAVES - 1) * len(radial.atoms),
+                    max(_RADIAL_FIRST, int(_RADIAL_SHORT_ATOMS * seconds / 60)))
+        state.atom_limit = int(min(_ATOM_BUDGET, max(_RADIAL_FIRST, short) +
+            _RADIAL_ATOMS_PER_SECOND * max(0, seconds - _RADIAL_NATIVE_RESERVE)))
+        state.component_limit = max(_RADIAL_COMPONENT_FIRST, 4 * state.atom_limit)
         # Cover the native incumbent bound allowance as well as the declared box.
         radial.box = tuple(
             (math.nextafter(lower - 1e-6, -math.inf), math.nextafter(u + 1e-6, math.inf))
@@ -1066,6 +1089,8 @@ def root_certificate(model, lb, ub, deadline=None, *, refine=False):
     if cached is not None and state.atom_limit - state.atoms < 2 * len(radial.atoms):
         return cached if cached.contains(lb, ub) else None
     state.atom_stop = min(state.atom_limit, state.atoms + (_RADIAL_STEP if refine else _RADIAL_FIRST))
+    state.component_stop = min(state.component_limit, state.components +
+        (_RADIAL_COMPONENT_SHORT if refine else _RADIAL_COMPONENT_FIRST))
     completed = cached
     progress = state.radial_progress.get(id(expr))
     try:

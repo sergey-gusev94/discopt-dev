@@ -391,3 +391,37 @@ def test_radial_recapture_discards_previous_sense_cover():
         # Internally maximize certifies -F. At x=0 the exact value is -1;
         # reusing the former positive lower bound would be invalid.
         assert second is None or second.lower <= -1
+
+
+def test_cached_scalar_range_survives_lookup_exhaustion():
+    m = _profile_model()
+    a = _get_analysis_cache(m)
+    node = a.dag.objective
+    root = ce.scalar_range(node, [0.0], [8.0], a)
+    a.composite.scalar_lookups = ce._SCALAR_LOOKUPS
+    work = a.composite.scalar_work
+    for _ in range(10):
+        assert ce.scalar_range(node, [2.0], [3.0], a, deadline=0.0) == root
+    assert ce.scalar_range(node, [-1.0], [9.0], a) is None
+    assert a.composite.scalar_work == work
+
+
+def test_many_component_walk_is_charged_before_native_search(monkeypatch):
+    monkeypatch.setenv("DISCOPT_COMPOSITE_ENVELOPES", "1")
+    monkeypatch.setattr(ce, "_RADIAL_COMPONENT_FIRST", 1000)
+    monkeypatch.setattr(ce, "_RADIAL_COMPONENT_SHORT", 1000)
+    m = Model()
+    x = m.continuous("x", lb=-1, ub=1)
+    y = m.continuous("y", lb=-1, ub=1)
+    q = dm.sum((1/400) * (x - (i % 7 - 3)/10)**2 for i in range(400)) + y**2
+    r = dm.sqrt(q)
+    m.minimize((1 + 20*r + q) * dm.exp(-20*r))
+    with ce.solve_scope():
+        ce.prepare_radial(m, solve_seconds=10)
+        state = ce._STATE.get()
+        assert state.applicable
+        ce.root_certificate(m, [-1, -1], [1, 1])
+        assert 401 <= state.components <= 1000
+        assert state.atoms == 0  # even the first full coefficient walk cannot fit
+    result = m.solve(time_limit=10, threads=1, deterministic=True, max_nodes=1)
+    assert result.bound is not None and result.node_count >= 1
