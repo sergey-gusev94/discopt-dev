@@ -320,3 +320,12 @@ def test_matched_scope_discards_preexisting_and_new_range_certificates(monkeypat
         for name in attrs:setattr(model,name,object())
     solve(m)
     assert not any(hasattr(m,name) for name in attrs)
+
+
+def test_aliased_diagonal_columns_refuse_before_coefficient_collection():
+    # u_i and u_j represented by one column require exact coefficient merging.
+    # Overwriting -(c-1) with -(c+1) at c=0 would produce 2*p-u<=0, which cuts
+    # the exact graph point p=u=1, q=0. Refusal preserves that point.
+    point=np.array([1.,0.,1.])
+    assert 2*point[0]-point[2]>0
+    assert supports([(0,1,1,2,None,2)],point)==[]

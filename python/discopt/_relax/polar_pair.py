@@ -455,7 +455,7 @@ def build(ctx,dag):
             # Nonnegativity concerns only a relaxation-only coordinate. No new
             # source-box secants or on/off hull rows are emitted by this feature.
             ctx.col_lb[w]=max(0.,ctx.col_lb[w])
-            row=certified_row({w:F(1),u:F(-1)})
+            row=certified_row({w:F(1),u:F(-1)}) if w!=u else None
             if row:ctx.add_row(*row)  # only relaxation-only coordinates
             switched[z,i]=w
         return switched[z,i]
@@ -508,6 +508,9 @@ def supports(specs,x):
     for spec in specs:
         p,q,sg,u,sign,v=spec[:6]
         allowance=spec[6] if len(spec)>6 else F(0)
+        columns=(p,q,u) if v is None else (p,q,u,v)
+        # Never overwrite two certified coefficients through a dict-key alias.
+        if len(set(columns))!=len(columns):continue
         if v is None:
             d=direction((x[p],sg*x[q]))
             if d is None:continue
