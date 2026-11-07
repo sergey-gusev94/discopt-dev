@@ -721,12 +721,14 @@ def augment(model):
 
 def solve_augmented(model, namespace, *, time_limit=None, model_entry=False):
     """Run the ordinary solver on the augmentation, preserving all caller options."""
+    options = dict(namespace)
+    options.update(options.pop("kwargs", {}))
     if model_entry and any(
-        namespace.get(k) for k in ("stream", "llm", "sensitivity", "validate", "debug")
+        options.get(k) for k in ("stream", "llm", "sensitivity", "validate", "debug")
     ):
         return None
     if any(
-        namespace.get(k) is not None
+        options.get(k) is not None
         for k in (
             "warm_start",
             "initial_point",
@@ -740,7 +742,7 @@ def solve_augmented(model, namespace, *, time_limit=None, model_entry=False):
         )
     ):
         return None
-    if namespace.get("solver") not in (None, "bb"):
+    if options.get("solver") not in (None, "bb"):
         return None
     if getattr(model, "_complementarities", None):
         return None
@@ -756,13 +758,11 @@ def solve_augmented(model, namespace, *, time_limit=None, model_entry=False):
     from discopt.solver import _validate_solve_budgets
 
     _validate_solve_budgets(
-        namespace.get("gap_tolerance", 1e-4),
-        time_limit if time_limit is not None else namespace["time_limit"],
+        options.get("gap_tolerance", 1e-4),
+        time_limit if time_limit is not None else options["time_limit"],
     )
-    options = dict(namespace)
     options.pop("model", None)
     options.pop("self", None)
-    options.update(options.pop("kwargs", {}))
     options["time_limit"] = max(
         0.0, float(options["time_limit"] if time_limit is None else time_limit) - elapsed
     )

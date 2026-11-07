@@ -285,6 +285,12 @@ def test_public_entry_augments_before_large_offset_recentering(monkeypatch, caps
     m.subject_to(n == 1 + b[0] + 2 * b[1])
     m.minimize(n * v**0.6)
     objective = m._objective
+    from discopt.gp.logspace import solve_augmented
+
+    # Model.solve carries decomposition controls in kwargs, unlike solve_model.
+    assert solve_augmented(
+        m, {"time_limit": 1, "kwargs": {"decomposition": object()}}, model_entry=True
+    ) is None
     r = m.solve(time_limit=15, max_nodes=100, threads=1, deterministic=True)
     assert "name=logspace applicable=1 acted=1" in capsys.readouterr().err
     assert r.objective == pytest.approx(300**0.6, rel=1e-5)
