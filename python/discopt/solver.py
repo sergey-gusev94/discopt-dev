@@ -18245,6 +18245,14 @@ def solve_model(
         _tw_retry = (os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "0").lower() in {"1", "true", "yes", "on"}
                      and getattr(getattr(model, "_termwise_proofs", None), "acted", False))
         if _tw_retry:
+            if result.x is not None:
+                # Spatial entry completes and verifies this named point against
+                # its current model before using it as an incumbent.
+                from discopt.warm_start import primal_point_from_result
+
+                initial_point = primal_point_from_result(model, result)
+                if _remaining_budget() <= 0.0:
+                    return result
             logger.info("Termwise convex NLP did not close its verified gap; retrying spatial B&B")
             _pure_continuous_is_convex = _root_is_convex = False
             _pure_continuous_force_spatial = True

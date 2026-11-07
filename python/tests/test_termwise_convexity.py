@@ -388,7 +388,79 @@ def test_uncertified_termwise_nlp_falls_back_to_spatial_search(monkeypatch, nonl
     x = m.continuous("x", lb=0.5, ub=3)
     m.minimize(-dm.log(t*x))
     m.subject_to(t*t+x*x <= 4 if nonlinear else t+x <= 2*math.sqrt(2))
+    import discopt.warm_start as ws
+    original = ws.prepare_warm_start
+    observed = []
+
+    def capture(model, point, **kwargs):
+        if kwargs.get("route") == "Spatial B&B":
+            observed.append(point)
+        return original(model, point, **kwargs)
+
+    monkeypatch.setattr(ws, "prepare_warm_start", capture)
     result = m.solve(time_limit=30, threads=1, deterministic=True)
     assert result.status == "optimal"
     assert result.node_count > 0 and result.bound_valid
     assert result.bound <= -math.log(2)+1e-7
+    import numpy as np
+    assert observed and np.asarray(observed[0]).shape == (2,)
+    assert np.allclose(observed[0], math.sqrt(2), atol=1e-3)
+
+
+def test_constant_weight_uses_its_proved_child(monkeypatch):
+    import discopt._relax.convexity.termwise as tw
+    m = dm.Model()
+    t = m.continuous("t", lb=1, ub=2)
+    x = m.continuous("x", lb=1, ub=2)
+    atom = dm.log(t*x)
+    wrapper = -2*atom
+    m.minimize(wrapper)
+    original = tw._entropy
+
+    def check(expr, *args):
+        assert expr is not wrapper, "proved log was recollected as entropy"
+        return original(expr, *args)
+
+    monkeypatch.setattr(tw, "_entropy", check)
+    state = prepare(m)
+    assert state is not None and id(atom) in state.proofs
+
+
+def test_outer_box_checks_size_during_scaled_row_accumulation():
+    import random
+    from discopt._relax.convexity.termwise import _accepted_linear_rows, _outer_box
+    m = dm.Model()
+    t = m.continuous("t", lb=1, ub=2)
+    x = m.continuous("x", lb=1, ub=2)
+    m.minimize(-dm.log(t*x))
+    rng = random.Random(1701)
+    variables = [m.continuous(f"z{j}", lb=0) for j in range(256)]
+    for z in variables:
+        m.subject_to((rng.randrange(2**52, 2**53)/2**52)*z <= 1)
+    m.subject_to(-sum(variables) <= 0)
+    state = prepare(m)
+    assert state is not None and state.acted
+    rows = _accepted_linear_rows(m, state, Budget(time.perf_counter()+10))
+    work = Budget(time.perf_counter()+10)
+    with pytest.raises(Refuse, match="coefficient size"):
+        _outer_box(rows, state.box, work)
+    assert work.operations < 20*len(variables)
+
+
+def test_outer_box_charges_missing_entries_before_accumulating():
+    from discopt._relax.convexity.termwise import _outer_box
+    reads = []
+
+    class Source(dict):
+        def copy(self):
+            return self
+
+        def __getitem__(self, key):
+            reads.append(key)
+            return super().__getitem__(key)
+
+    work = Budget(time.perf_counter()+10, operations=1_999_960)
+    with pytest.raises(Refuse, match="proof budget"):
+        _outer_box([({j: Q(1) for j in range(20)}, Q(1))],
+                   Source({j: (None, None) for j in range(20)}), work)
+    assert 0 < len(reads) < 20

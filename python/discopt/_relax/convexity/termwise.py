@@ -616,7 +616,7 @@ def _prepare(model, work):
                         (position, row, _key(row.body, work), row.sense, float(row.rhs))
                     )
                 box[j] = lo, hi
-        stack = list(candidates)
+        stack = list(reversed(candidates))
         affine_logs = {}
         affine_proofs = {}
         while stack:
@@ -1104,25 +1104,32 @@ def _accepted_linear_rows(model, state, work):
 
 
 def _outer_box(rows, source, work):
+    work.charge()
+    work.charge(len(source))
     box = source.copy()
     for _ in range(4):
+        work.charge()
         changed = False
         for row, rhs in rows:
+            rhs = work.number(rhs)
             minima = {}
             missing = []
             total = Q(0)
             for j, a in row.items():
+                work.charge()
                 bound = box[j][0 if a > 0 else 1]
                 if bound is None:
                     missing.append(j)
                 else:
-                    minima[j] = a * bound
-                    total += minima[j]
+                    minima[j] = work.number(a * bound)
+                    total = work.number(total + minima[j])
             for j, a in row.items():
                 work.charge()
                 if len(missing) > 1 or (missing and missing[0] != j):
                     continue
-                candidate = work.number((rhs - total + minima.get(j, Q(0))) / a)
+                residual = work.number(rhs - total)
+                residual = work.number(residual + minima.get(j, Q(0)))
+                candidate = work.number(residual / a)
                 lo, hi = box[j]
                 if a > 0 and (hi is None or candidate < hi):
                     hi = candidate
@@ -1166,7 +1173,9 @@ def verified_bound(model, point, deadline):
         n = len(state.indices)
         coefficients, columns, offsets = [], [], [0]
         for row, rhs in rows:
+            work.charge()
             for j, value in row.items():
+                work.charge()
                 columns.append(j)
                 coefficients.append(float(value))
             offsets.append(len(columns))
