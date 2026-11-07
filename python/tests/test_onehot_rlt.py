@@ -437,3 +437,17 @@ def test_no_binary_product_precedes_fraction_row_scan(monkeypatch):
 
     monkeypatch.setattr(oh, "_source_affine", forbidden)
     assert not build(m, monkeypatch).nonenvelope_rows
+
+
+def test_declared_capture_refuses_oversized_metadata_before_iteration():
+    from types import SimpleNamespace
+
+    class CountOnly:
+        def __len__(self):
+            return oh.MAX_WORK + 1
+
+        def __iter__(self):
+            raise AssertionError("traversed oversized declared metadata")
+
+    source = oh._snapshot(SimpleNamespace(_variables=CountOnly(), _constraints=[]))
+    assert not source.rows and not source.binary

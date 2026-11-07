@@ -62,6 +62,7 @@ def _snapshot(model):
     if (
         getattr(model, "_onehot_rlt_uncertified", False)
         or len(model._constraints) > MAX_WORK
+        or len(model._variables) > MAX_WORK
         or sum(v.size for v in model._variables) > MAX_WORK
     ):
         return DeclaredSource((), (), frozenset(), {})
