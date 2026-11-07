@@ -255,3 +255,9 @@ def test_unbounded_service_does_not_overflow_added_rows():
     rows=prepare(m,rounds=1);assert rows
     m._constraints.extend(rows)
     assert verify_point(m,x).ok
+
+
+def test_nonmatching_gate_does_not_import_certificate(monkeypatch):
+    import sys
+    monkeypatch.setitem(sys.modules,'discopt._relax.shared_service_tolerance',None)
+    assert not prepare(Model())

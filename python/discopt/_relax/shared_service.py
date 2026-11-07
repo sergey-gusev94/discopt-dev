@@ -256,6 +256,9 @@ def prepare(model, rounds=MAX_ROUNDS):
     """Compute <=128 cuts privately, then return source constraints for this solve."""
     start = time.perf_counter()
     groups, affine, proof = _discover(model)
+    if not groups:
+        print(f'[feature] name=shared-service-perspective applicable=0 acted=0 seconds={time.perf_counter()-start:.6f}', file=sys.stderr)
+        return []
     from discopt._relax.shared_service_tolerance import qualify, Refuse
     qualified={};certificate_work=[0]
     for group in groups[:MAX_ROWS//len(SEEDS)]:
