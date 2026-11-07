@@ -459,7 +459,7 @@ class _Plan:
         bs = frozenset(a.terms)
         if not bs or not all(self.binary(j) for j in bs):
             return None
-        self.tick(len(self.groups))
+        self.tick(len(self.groups) * (len(bs) + 1))
         groups = [(g, eo) for g, eo in self.groups if bs <= g]
         if len(bs) == 1:
             groups.append((bs, False))
