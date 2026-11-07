@@ -577,3 +577,28 @@ def test_real_backend_pivots_stay_within_the_complete_budget(monkeypatch):
     m.minimize(x / (1 + x))
     fh.attempt(m, 10)
     assert calls and sum(count for grant, count in calls) <= 6
+
+
+@pytest.mark.parametrize("admitted", [False, True])
+def test_native_runtime_certificate_authority_survives_metadata_updates(monkeypatch, admitted):
+    from discopt.modeling.core import SolveResult
+
+    native_result = SolveResult(status="feasible", bound=-4, bound_valid=True)
+    native_result._judged_gap_tolerances = (0.5, 1e-6)
+
+    def native(
+        model,
+        time_limit=10,
+        gap_tolerance=1e-4,
+        abs_gap_tolerance=None,
+        threads=1,
+        deterministic=True,
+        max_nodes=1,
+    ):
+        return native_result
+
+    out = fh.Attempt(applicable=admitted, bound=-3 if admitted else None)
+    monkeypatch.setattr(fh, "attempt", lambda *args: out)
+    result = fh.solve_with_fractional(native, ratio_model(), (), {})
+    assert result._judged_gap_tolerances == (0.5, 1e-6)
+    assert result.bound == (-3 if admitted else -4)

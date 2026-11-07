@@ -1198,6 +1198,16 @@ def _solve_with_fractional(solve, model, args, kwargs):
 
     started = time.perf_counter()
 
+    def result_with(result, **values):
+        # Native routes attach certificate authority (including their judged
+        # gap tolerances) at runtime, outside the dataclass fields. Preserve it
+        # while retaining the constructor's field validation/normalization.
+        updated = replace(result, **values)
+        for key, value in vars(result).items():
+            if key not in vars(updated):
+                setattr(updated, key, value)
+        return updated
+
     def unchanged(reason):
         elapsed = time.perf_counter() - started
         if os.environ.get("DISCOPT_FEATURE_MARKERS") == "1":
@@ -1208,7 +1218,7 @@ def _solve_with_fractional(solve, model, args, kwargs):
         if hasattr(res, "solver_stats"):
             stats = dict(res.solver_stats or {})
             stats["fractional/refusal"] = reason
-            res = replace(res, solver_stats=stats)
+            res = result_with(res, solver_stats=stats)
         return res
 
     # Nondefault engines and callbacks keep their existing option semantics.
@@ -1296,9 +1306,9 @@ def _solve_with_fractional(solve, model, args, kwargs):
                 ):
                     values.update(status="optimal", gap_certified=True)
                     out.closed_by = "bound_native_incumbent"
-            res = replace(res, **values)
+            res = result_with(res, **values)
             acted = True
-    res = replace(res, wall_time=res.wall_time + out.seconds)
+    res = result_with(res, wall_time=res.wall_time + out.seconds)
     stats = dict(res.solver_stats or {})
     stats.update(
         {
@@ -1307,7 +1317,7 @@ def _solve_with_fractional(solve, model, args, kwargs):
             "fractional/refusal": out.reason,
         }
     )
-    res = replace(res, solver_stats=stats)
+    res = result_with(res, solver_stats=stats)
     if os.environ.get("DISCOPT_FEATURE_MARKERS") == "1":
         print(
             f"[feature] name=fractional-homogenization applicable={int(out.applicable)} "
