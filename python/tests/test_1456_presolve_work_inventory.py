@@ -323,6 +323,7 @@ INVENTORY: tuple[tuple[str, str, str, str], ...] = (
     ("discopt.decomposition.benders", "solve_benders", "terminal", ""),
     ("discopt.decomposition.lagrangian", "solve_lagrangian", "terminal", ""),
     ("discopt.gp", "solve_gp", "terminal", ""),
+    ("discopt.gp.logspace", "solve_augmented", "terminal", ""),
     ("discopt.gp", "solve_gp_minlp", "terminal", ""),
     ("discopt.solvers.amp", "solve_amp", "terminal", ""),
     ("discopt.solvers.direct", "solve_direct", "terminal", ""),

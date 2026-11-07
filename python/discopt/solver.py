@@ -14511,20 +14511,17 @@ def solve_model(
         Contains solution values, objective, gap, node count, and
         per-layer profiling times (Rust, JAX, Python).
     """
+    # #1940: snapshot caller arguments before optional passes or helper locals.
+    _ipx_entry_args = dict(locals())
     # Optional additive log-space rows. Off reads only the switch.
     if os.environ.get("DISCOPT_LOG_SPACE_MONOMIALS", "0") == "1" and not getattr(model, "_logspace_augmented", False):
-        _logspace_arguments = dict(locals())
         from discopt.gp.logspace import solve_augmented
-        _logspace_result = solve_augmented(model, _logspace_arguments)
-        del solve_augmented, _logspace_arguments
+        _logspace_result = solve_augmented(model, _ipx_entry_args, time_limit=time_limit)
+        del solve_augmented
         if _logspace_result is not None:
             return _logspace_result
         del _logspace_result
 
-    # #1940: the arguments exactly as received, before anything below rebinds one.
-    # The lift race re-enters ``solve_model`` with these, so each of its arms is
-    # the same solve the caller asked for, differing only in its time limit.
-    _ipx_entry_args = dict(locals())
     # #1959: set where this call adopts the lift as a race's opening lift SLICE;
     # read at the MILP engine's deferral below.
     _ipx_race_lift_slice = False

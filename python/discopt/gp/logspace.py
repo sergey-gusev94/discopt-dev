@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import itertools
 import math
+import sys
 import time
 from decimal import Decimal, DecimalException, localcontext
 from fractions import Fraction as Q
@@ -88,22 +89,28 @@ class _Plan:
                 hi = float(np.broadcast_to(v.ub, v.shape or ()).reshape(-1)[j])
                 self.low.append(lo)
                 self.high.append(hi)
+        self.original_low = tuple(self.low)
+        self.original_high = tuple(self.high)
         self.rows = []
-        allrows = list(model._constraints) + model._builder_linear_constraints()
-        if any(not isinstance(c, Constraint) for c in allrows):
-            raise Refusal()
-        for c in allrows:
-            p = self.parse(c.body)
-            if c.rhs != 0:
-                raise Refusal()
-            if c.sense == ">=":
-                p = {k: -v for k, v in p.items()}
-            elif c.sense not in ("<=", "=="):
-                raise Refusal()
-            self.rows.append((p, c.sense == "=="))
         self.objective = self.parse(model._objective_expression())
         if model._objective.sense != ObjectiveSense.MINIMIZE:
             raise Refusal()
+
+        def collect(constraints):
+            for c in constraints:
+                if not isinstance(c, Constraint) or c.rhs != 0:
+                    raise Refusal()
+                p = self.parse(c.body)
+                if c.sense == ">=":
+                    p = {k: -v for k, v in p.items()}
+                elif c.sense not in ("<=", "=="):
+                    raise Refusal()
+                self.rows.append((p, c.sense == "=="))
+
+        collect(model._constraints)
+        if not any(len(k) > 1 for p in [self.objective] + [r for r, e in self.rows] for k in p):
+            raise Refusal()  # do not materialize LP/MILP builder row bodies
+        collect(model._builder_linear_constraints())
         self.logged = {
             j
             for p in [self.objective] + [r for r, e in self.rows]
@@ -649,12 +656,38 @@ def augment(model):
     ):
         return model
     try:
-        return _Plan(model).build()
+        plan = _Plan(model)
+        if all(t == VarType.CONTINUOUS for t in plan.types):
+            from discopt.gp import classify_gp
+
+            if classify_gp(model) is not None:
+                return model
+        from discopt._relax.integer_product_reform import _MAX_BITS
+
+        nonlinear = [
+            k for p in [plan.objective] + [r for r, e in plan.rows] for k in p if _nonlinear(k)
+        ]
+        if nonlinear and all(
+            len(k) == 2
+            and all(a == 1 for j, a in k)
+            and any(
+                plan.types[j] == VarType.INTEGER
+                and math.isfinite(plan.original_low[j])
+                and math.isfinite(plan.original_high[j])
+                and math.ceil(plan.original_high[j]) - math.floor(plan.original_low[j])
+                <= (1 << _MAX_BITS) - 1
+                for j, a in k
+            )
+            and all(math.isfinite(plan.low[j]) and math.isfinite(plan.high[j]) for j, a in k)
+            for k in nonlinear
+        ):
+            return model  # the ordinary exact integer-bilinear MILP lift owns this class
+        return plan.build()
     except (Refusal, ArithmeticError, DecimalException, ValueError):
         return model
 
 
-def solve_augmented(model, namespace):
+def solve_augmented(model, namespace, *, time_limit=None):
     """Run the ordinary solver on the augmentation, preserving all caller options."""
     if any(
         namespace.get(k) is not None
@@ -678,14 +711,17 @@ def solve_augmented(model, namespace):
     copy = augment(model)
     elapsed = time.perf_counter() - start
     print(
-        f"[feature] name=logspace applicable={int(copy is not model)} acted={int(copy is not model)} seconds={elapsed:.9f}"
+        f"[feature] name=logspace applicable={int(copy is not model)} acted={int(copy is not model)} seconds={elapsed:.9f}",
+        file=sys.stderr,
     )
     if copy is model:
         return None
     options = dict(namespace)
     options.pop("model", None)
     options.update(options.pop("kwargs", {}))
-    options["time_limit"] = max(0.0, float(options["time_limit"]) - elapsed)
+    options["time_limit"] = max(
+        0.0, float(options["time_limit"] if time_limit is None else time_limit) - elapsed
+    )
     options["initial_point"] = copy._logspace_initial
     if options.get("nlp_bb") is None:
         options["nlp_bb"] = (

@@ -34,7 +34,7 @@ def test_original_rows_objective_and_caller_unchanged():
     oldvars = list(m._variables)
     oldrows = list(m._constraints)
     obj = m._objective
-    a = augment(m)
+    a = _Plan(m).build()
     assert a is not m and a._objective is obj
     assert a._constraints[: len(oldrows)] == oldrows
     assert m._variables == oldvars and m._constraints == oldrows and m._objective is obj
@@ -57,7 +57,7 @@ def test_equality_can_remain_original_while_only_valid_additions_are_made():
     y = m.continuous("y", lb=1, ub=2)
     m.subject_to(n * y == 1)
     m.minimize(n + y)
-    a = augment(m)
+    a = _Plan(m).build()
     assert a is not m
     assert a._constraints[0] is m._constraints[0]
     # The identity lift of the physical point is valid. No replacement claims
@@ -81,6 +81,7 @@ def test_small_complete_solve_filters_auxiliaries(monkeypatch):
     x = m.integer("x", lb=1, ub=5)
     y = m.integer("y", lb=1, ub=5)
     m.subject_to(x * y >= 3.5)
+    m.subject_to(x**0.5 * y**0.5 >= 1.8)
     m.minimize(3 * x + 2 * y)
     r = m.solve(time_limit=15, threads=1, deterministic=True)
     assert r.status == "optimal" and r.objective == pytest.approx(10)
@@ -108,7 +109,7 @@ def test_identity_lift_contains_near_integral_physical_values():
     y = m.continuous("y", lb=0.5, ub=3)
     m.subject_to(x * y == 2)
     m.minimize(x + y)
-    a = augment(m)
+    a = _Plan(m).build()
     assert a is not m
     for delta in [-5e-7, 5e-7]:
         physical = [2 + delta, 2 / (2 + delta)]
@@ -136,7 +137,7 @@ def test_unbounded_negative_powers_and_callback_refusal():
     y = m.continuous("y", lb=1)
     m.subject_to(x**-0.1 * y**-0.2 <= 1)
     m.minimize(x + y)
-    assert augment(m) is not m
+    assert augment(m) is m  # preserve the existing continuous GP route
     assert solve_augmented(m, {"incumbent_callback": lambda: None}) is None
 
 
@@ -155,7 +156,7 @@ def test_allowances_follow_accepted_premises_with_large_coefficients():
     physical = np.array([1.5e-6, 2e-6, 1.0])
     assert verify_point(m, physical).ok
     assert math.log(physical[1] / physical[0]) > 0.28  # no exact-premise log cut
-    a = augment(m)
+    a = _Plan(m).build()
     assert a is not m
     point = np.zeros(sum(v.size for v in a._variables))
     point[:3] = physical
@@ -172,7 +173,7 @@ def test_builder_rows_are_retained_and_unattached_logic_refuses():
     m.add_linear_constraints(np.array([[1.0, 1.0]]), x, "<=", np.array([7.0]))
     m.minimize(x[0] + x[1])
     old = len(m._constraints)
-    a = augment(m)
+    a = _Plan(m).build()
     assert a is not m and len(m._constraints) == old
     assert len(a._constraints) >= old + 1
     m.disjunction([[x[0] >= 4], [x[1] >= 4]])
@@ -203,6 +204,7 @@ def test_no_incumbent_or_invalid_bound_is_preserved(monkeypatch):
     x = m.integer("x", lb=1, ub=5)
     y = m.integer("y", lb=1, ub=5)
     m.subject_to(x * y >= 3.5)
+    m.subject_to(x**0.5 * y**0.5 >= 1.8)
     m.minimize(3 * x + 2 * y)
     for point in (None, {"x": 2.0, "y": 2.0}):
         r = SimpleNamespace(
