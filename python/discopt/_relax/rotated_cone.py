@@ -154,7 +154,7 @@ def prepare(model, *, deadline=None):
     and t has no affine row uses. Unsupported source tolerances or bounds refuse.
     """
     from discopt.modeling.core import Model
-    from discopt.solver import _check_constraint_feasibility, _point_within_variable_box
+    from discopt.solver import _SOURCE_BOX_TOL, _SOURCE_ROW_TOL, _TREE_INTEGRALITY_TOL
 
     from .rotated_cone_bound import BoundOracle, Cone, down, source_margin, up
 
@@ -204,9 +204,9 @@ def prepare(model, *, deadline=None):
 
         for value in obj.values():
             stored(value)
-        rowtol = _check_constraint_feasibility.__defaults__[-1]
-        boxtol = _point_within_variable_box.__defaults__[-1]
-        inttol = 1e-5  # native NLP-BB incumbent integrality test
+        rowtol = _SOURCE_ROW_TOL
+        boxtol = _SOURCE_BOX_TOL
+        inttol = _TREE_INTEGRALITY_TOL
         if not all(
             isinstance(v, (int, float)) and math.isfinite(v) and v >= 0 for v in [rowtol, boxtol]
         ):
@@ -506,7 +506,7 @@ class SourceGuard:
         self.best_objective = math.inf
 
     def check(self, x, *, integer=False):
-        from discopt.solver import _check_constraint_feasibility, _point_within_variable_box
+        from discopt.solver import _SOURCE_BOX_TOL, _SOURCE_ROW_TOL, _TREE_INTEGRALITY_TOL
 
         x = np.asarray(x, dtype=float)
         self.checked += 1

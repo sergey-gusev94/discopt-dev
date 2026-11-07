@@ -4604,7 +4604,11 @@ def _extract_variable_info(model: Model):
 _FEAS_SMALL_ROW_ABS_FLOOR = _validation_small_row_abs_floor
 
 
-def _point_within_variable_box(evaluator, x, tol: float = 1e-6) -> bool:
+_SOURCE_BOX_TOL = 1e-6
+_SOURCE_ROW_TOL = 1e-4
+
+
+def _point_within_variable_box(evaluator, x, tol: float = _SOURCE_BOX_TOL) -> bool:
     """Whether ``x`` lies inside the evaluator's own variable box.
 
     #1316: the incumbent-acceptance guards checked integrality and the general
@@ -4638,7 +4642,7 @@ def _point_within_variable_box(evaluator, x, tol: float = 1e-6) -> bool:
     return bool(np.all(xv >= lb - tol) and np.all(xv <= ub + tol))
 
 
-def _check_constraint_feasibility(evaluator, x, cl_list, cu_list, tol=1e-4):
+def _check_constraint_feasibility(evaluator, x, cl_list, cu_list, tol=_SOURCE_ROW_TOL):
     """Return True if x satisfies all constraints within tolerance.
 
     Parameters
@@ -15343,7 +15347,9 @@ def solve_model(
     # tree entry. It uses NLP-BB's existing KKT/abstention and safe-bound contract.
     if os.environ.get("DISCOPT_ROTATED_CONE_ORACLE", "").lower() in {"1", "true", "yes", "on"}:
         from discopt._relax.rotated_cone import prepare as _prepare_rotated_cones
-        if (_solver is None and nlp_bb is None and lazy_constraints is None
+        if (_solver is None and nlp_bb is None and decomposition is None
+                and decomposition_structure is None and not record_decomposition
+                and not lagrangian_bound and lazy_constraints is None
                 and incumbent_callback is None and cut_callback is None
                 and node_callback is None and nlp_solver == "pounce"
                 and os.environ.get("DISCOPT_NLP_EVAL", "tape") == "tape"
@@ -27993,6 +27999,8 @@ def _solve_nlp_bb(
     # --- Compile NLP evaluator ---
     t_jax_start = time.perf_counter()
     evaluator = _make_evaluator(model)
+    if _cone_source is not None:
+        evaluator._rotated_cone_deadline = t_start + time_limit
     jax_time += time.perf_counter() - t_jax_start
 
     # --- Infer constraint bounds ---
@@ -28320,7 +28328,10 @@ def _solve_nlp_bb(
         # that line for `_unconverged_fathom`; the flag carries it across the
         # Rust boundary so TreeManager can refuse to prune on the other kind.
         result_excl = np.zeros(n_batch, dtype=bool)
-        if cl_list:
+        # Exact-search FBBT must not narrow the accepted-point bound box.
+        # The root already propagates the widened outer model. Search clips
+        # only its private box below; no exact-search inference is a proof.
+        if cl_list and _cone_source is None:
             for i in range(n_batch):
                 node_lb_i = np.array(batch_lb[i])
                 node_ub_i = np.array(batch_ub[i])
@@ -30161,6 +30172,16 @@ def _solve_node_nlp_pounce(
     opts["max_wall_time"] = min(30.0, caller_limit)
 
     def _attempt(start: np.ndarray, attempt_opts: dict):
+        # Only the cone route owns this absolute clock. Each retry and polish
+        # gets the live remainder, not a fresh copy of the initial node grant.
+        cone_deadline = getattr(evaluator, "_rotated_cone_deadline", None)
+        if cone_deadline is not None:
+            remaining = cone_deadline - time.perf_counter()
+            if remaining <= 0:
+                return NLPResult(status=SolveStatus.TIME_LIMIT, x=start,
+                                 objective=_INFEASIBILITY_SENTINEL)
+            attempt_opts = dict(attempt_opts)
+            attempt_opts["max_wall_time"] = min(attempt_opts["max_wall_time"], remaining)
         try:
             return solve_nlp_pounce(
                 proxy,  # type: ignore[arg-type]

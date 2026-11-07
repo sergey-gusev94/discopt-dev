@@ -316,3 +316,57 @@ def test_markers_are_opt_in_and_do_not_pollute_default_cli_output(monkeypatch, c
     monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     assert prepare(m) is not m
     assert "[feature] name=allocationprojection applicable=1 acted=1" in capsys.readouterr().out
+
+@pytest.mark.parametrize("price", [1.0, 10000.0])
+def test_node_propagation_preserves_accepted_outer_point(monkeypatch, price):
+    import discopt.solver as solver
+    m, x, t, z = model()
+    m.subject_to(x <= z)
+    m.subject_to(x == .5)
+    m.minimize(price*t + z)
+    n = prepare(m)
+    accepted = np.array([.49991, .49991**2-.00009, 1.0])
+    assert n._rotated_cone_source.check(accepted, integer=True)
+    accepted_obj = n._rotated_cone_source.evaluator.evaluate_objective(accepted)
+    original = solver._apply_convex_node_safe_bounds
+    def bounds(ev, lo, hi, *args, **kwargs):
+        assert lo[0][0] <= accepted[0] <= hi[0][0]
+        return original(ev, lo, hi, *args, **kwargs)
+    monkeypatch.setattr(solver, '_apply_convex_node_safe_bounds', bounds)
+    r = m.solve(time_limit=10, max_nodes=1, batch_size=1, deterministic=True)
+    assert r.bound is None or r.bound <= accepted_obj
+
+
+@pytest.mark.parametrize("engine,module,entry", [
+    ('benders', 'discopt.decomposition.benders', 'solve_benders'),
+    ('lagrangian', 'discopt.decomposition.lagrangian', 'solve_lagrangian'),
+])
+def test_explicit_decomposition_dispatch(monkeypatch, engine, module, entry):
+    import importlib
+    m, x, t, z = model()
+    m.subject_to(x >= .5)
+    def reached(*args, **kwargs):
+        raise RuntimeError('SELECTED_DECOMPOSITION')
+    monkeypatch.setattr(importlib.import_module(module), entry, reached)
+    with pytest.raises(RuntimeError, match='SELECTED_DECOMPOSITION'):
+        m.solve(decomposition=engine, time_limit=10)
+
+
+def test_cone_retry_and_polish_use_absolute_deadline(monkeypatch):
+    import discopt.solver as solver
+    import discopt.solvers.nlp_pounce as pounce
+    from discopt.solvers import NLPResult, SolveStatus
+    m, *_ = model()
+    ev = _make_evaluator(prepare(m))
+    now = [10.0]
+    ev._rotated_cone_deadline = 11.0
+    monkeypatch.setattr(solver.time, 'perf_counter', lambda: now[0])
+    calls = []
+    def stalled(proxy, start, **kwargs):
+        calls.append(kwargs['options']['max_wall_time'])
+        now[0] = 11.1
+        return NLPResult(status=SolveStatus.ITERATION_LIMIT, x=start, objective=0.0)
+    monkeypatch.setattr(pounce, 'solve_nlp', stalled)
+    solver._solve_node_nlp_pounce(ev, np.zeros(3), np.zeros(3), np.ones(3),
+                                [(0, 0)], {'max_wall_time': 30.0}, convex=True)
+    assert calls == [1.0]
