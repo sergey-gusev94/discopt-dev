@@ -506,7 +506,11 @@ class SourceGuard:
         self.best_objective = math.inf
 
     def check(self, x, *, integer=False):
-        from discopt.solver import _SOURCE_BOX_TOL, _SOURCE_ROW_TOL, _TREE_INTEGRALITY_TOL
+        from discopt.solver import (
+            _TREE_INTEGRALITY_TOL,
+            _check_constraint_feasibility,
+            _point_within_variable_box,
+        )
 
         x = np.asarray(x, dtype=float)
         self.checked += 1
@@ -516,7 +520,10 @@ class SourceGuard:
             and np.all(np.isfinite(x))
             and np.all(np.isfinite(self.evaluator.evaluate_constraints(x)))
             and _point_within_variable_box(self.evaluator, x)
-            and (not integer or all(abs(x[i] - round(x[i])) <= 1e-5 for i in self.integer))
+            and (
+                not integer
+                or all(abs(x[i] - round(x[i])) <= _TREE_INTEGRALITY_TOL for i in self.integer)
+            )
             and _check_constraint_feasibility(self.evaluator, x, self.cl, self.cu)
         )
         if not ok:
@@ -527,7 +534,7 @@ class SourceGuard:
         if (
             math.isfinite(objective)
             and objective < SENTINEL_THRESHOLD
-            and all(abs(x[i] - round(x[i])) <= 1e-5 for i in self.integer)
+            and all(abs(x[i] - round(x[i])) <= _TREE_INTEGRALITY_TOL for i in self.integer)
             and objective < self.best_objective
         ):
             self.best_x = np.asarray(x, dtype=float).copy()

@@ -165,7 +165,7 @@ def _solve_row_equilibrated(highspy, new_highs, J, xl, xu, s_lo, s_hi, grad, dea
         return None, scale, "deadline"
     options = [("presolve", "off")]
     if deadline is not None:
-        options.append(("time_limit", max(1e-6, deadline-time.perf_counter())))
+        options.append(("time_limit", max(1e-6, deadline - time.perf_counter())))
     h = new_highs(highspy, options)
     if h.passModel(lp) == highspy.HighsStatus.kError:
         return h, scale, "refused by HiGHS passModel"
@@ -207,7 +207,7 @@ def _simplex_dual(J, xl, xu, s_lo, s_hi, grad, deadline=None):
         A_eq=Jr[ie] if ie.size else None,
         b_eq=s_lo[ie] if ie.size else None,
         bounds=list(zip(xl, xu)),
-        **({} if deadline is None else {"time_limit": max(0.0, deadline-time.perf_counter())}),
+        **({} if deadline is None else {"time_limit": max(0.0, deadline - time.perf_counter())}),
     )
     if res.status != SolveStatus.OPTIMAL or res.objective is None or res.dual_values is None:
         return None, f"Rust simplex {res.status.value}"
@@ -251,7 +251,7 @@ def _lp_dual(sf, J, xl, xu, s_lo, s_hi, grad, deadline=None):
             return None, None, "deadline"
         options = [("presolve", "off")]
         if deadline is not None:
-            options.append(("time_limit", max(1e-6, deadline-time.perf_counter())))
+            options.append(("time_limit", max(1e-6, deadline - time.perf_counter())))
         h = _new_highs(highspy, options)
         st, why = _pass_model(h, highspy, sf, integer=False)
         if st == highspy.HighsStatus.kError:
@@ -263,12 +263,24 @@ def _lp_dual(sf, J, xl, xu, s_lo, s_hi, grad, deadline=None):
                 y = np.asarray(h.getSolution().row_dual, dtype=np.float64)
                 return y, float(h.getInfo().objective_function_value), ""
             reasons.append(f"HiGHS {name}")
-        h, scale, name = _solve_row_equilibrated(highspy, _new_highs, J, xl, xu, s_lo, s_hi, grad, **({} if deadline is None else {"deadline": deadline}))
+        h, scale, name = _solve_row_equilibrated(
+            highspy,
+            _new_highs,
+            J,
+            xl,
+            xu,
+            s_lo,
+            s_hi,
+            grad,
+            **({} if deadline is None else {"deadline": deadline}),
+        )
         if name == "kOptimal":
             y = np.asarray(h.getSolution().row_dual, dtype=np.float64) / scale
             return y, float(h.getInfo().objective_function_value), ""
         reasons.append(f"row-equilibrated HiGHS {name}")
-    y, val = _simplex_dual(J, xl, xu, s_lo, s_hi, grad, **({} if deadline is None else {"deadline": deadline}))
+    y, val = _simplex_dual(
+        J, xl, xu, s_lo, s_hi, grad, **({} if deadline is None else {"deadline": deadline})
+    )
     if y is not None:
         return y, val, ""
     reasons.append(str(val))
@@ -371,7 +383,16 @@ def _safe_bound(evaluator, x, node_lb, node_ub, cl, cu, deadline, budget):
         np.r_[grad, np.zeros(m)], A, np.zeros(m), np.r_[xl, s_lo], np.r_[xu, s_hi], obj_const
     )
 
-    y, lp_val, why = _lp_dual(sf, J, xl, xu, s_lo, s_hi, grad, **({} if cone_deadline is None else {"deadline": cone_deadline}))
+    y, lp_val, why = _lp_dual(
+        sf,
+        J,
+        xl,
+        xu,
+        s_lo,
+        s_hi,
+        grad,
+        **({} if cone_deadline is None else {"deadline": cone_deadline}),
+    )
     if y is None:
         return None, why
     if y.shape != (sf.m,) or not np.all(np.isfinite(y)):
