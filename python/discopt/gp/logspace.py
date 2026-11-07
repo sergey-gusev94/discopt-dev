@@ -505,7 +505,7 @@ class _Plan:
         tables = []
         for j in self.logged:
             # Covers log/exp evaluation at the binary64 identity lift.
-            m.subject_to(dm.exp(u[j]) <= (1 + 32768 * np.finfo(float).eps) * self.scalar[j])
+            m.subject_to(dm.exp(u[j] - 32768 * np.finfo(float).eps) <= self.scalar[j])
         added = 0
         for i, (p, eq) in enumerate(self.rows):
             if i in self.decoder_rows:
@@ -532,19 +532,20 @@ class _Plan:
                     beta = self.eps + self.tau * alpha
                     if beta >= Q(1, 2):
                         raise Refusal()
+                    scale = (1 - 2 * beta) / (1 + beta)
                     terms = []
                     for k, c in pos:
                         if k and not _nonlinear(k):
                             physical.append((k[0][0], c))
                         else:
-                            terms.append(dm.exp(self.aff(k, c * (1 - beta), u)))
+                            terms.append(dm.exp(self.aff(k, c * (1 - beta) * scale, u)))
                     for j, c in physical:
                         if self.low[j] < 0 and (c >= 0 or (1 - beta) * lower <= self.tau):
                             raise Refusal()
                         terms.append(
-                            _direct(c * (1 - beta if c > 0 else 1 + beta)) * self.scalar[j]
+                            _direct(c * (1 - beta if c > 0 else 1 + beta) * scale) * self.scalar[j]
                         )
-                    m.subject_to(sum(terms) <= float(self.tau))
+                    m.subject_to(sum(terms) <= _direct(self.tau * scale, True))
                     added += 1
                     continue
                 if physical or len(neg) != 1 or not pos:
@@ -677,7 +678,7 @@ class _Plan:
                 point[offsets[id(k)]] = valuebit
         point[: len(physical)] = physical
         for j, v in u.items():
-            point[offsets[id(v)]] = np.clip(math.log(physical[j]), self.ul[j], self.uh[j])
+            point[offsets[id(v)]] = np.clip(_log(Q(physical[j])), self.ul[j], self.uh[j])
         m._logspace_initial = point
         return m
 

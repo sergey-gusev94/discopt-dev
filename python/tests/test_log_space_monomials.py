@@ -335,3 +335,39 @@ def test_cancelled_raw_factors_do_not_hide_underflow(
     # underflows before the final scale. An exact-premise log row cuts this
     # accepted point. Keep the raw factor's domain and refuse the action.
     assert augment(m) is m
+
+
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_lift_remains_finite_at_the_largest_binary64_value(hybrid):
+    from discopt.solver import _native_kernel_verify_point
+    from discopt.validation.feasibility import verify_point
+
+    m = dm.Model()
+    x = m.continuous("x", lb=1, ub=math.inf)
+    n = m.integer("n", lb=1, ub=2)
+    physical = [np.finfo(float).max, 1.0]
+    if hybrid:
+        t = m.continuous("t", lb=0, ub=math.inf)
+        m.subject_to(x * n**0.5 <= t)
+        m.minimize(t)
+        physical.append(np.finfo(float).max)
+    else:
+        m.subject_to(n**0.5 / x <= 1)
+        m.minimize(1e-308 * x + n)
+    physical = np.asarray(physical)
+    assert _native_kernel_verify_point(m, physical)[0]
+    a = augment(m)
+    assert a is not m
+    point = np.zeros(sum(v.size for v in a._variables))
+    point[: len(physical)] = physical
+    offset = len(physical)
+    for v in a._variables[len(m._variables):]:
+        if v.name.startswith("_logspace_u_"):
+            j = int(v.name.removeprefix("_logspace_u_"))
+            point[offset] = _log(Fraction(physical[j]))
+        elif v.name.startswith("_logspace_integer_"):
+            point[offset] = 1  # interpretation n=1
+        else:
+            pytest.fail(v.name)
+        offset += v.size
+    assert verify_point(a, point).ok
