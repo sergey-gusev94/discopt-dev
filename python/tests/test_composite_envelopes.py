@@ -283,7 +283,8 @@ def test_literal_identity_does_not_expand_shared_dag():
     assert state.visits < 1000
 
 
-def test_scalar_covers_native_bound_allowance():
+def test_scalar_covers_native_bound_allowance(monkeypatch):
+    monkeypatch.setenv("DISCOPT_COMPOSITE_ENVELOPES", "1")
     from types import SimpleNamespace
     from discopt.solver import _point_within_variable_box
 
@@ -296,6 +297,8 @@ def test_scalar_covers_native_bound_allowance():
     lower, upper = ce.scalar_range(a.dag.objective, [1.0002], [1.0003], a)
     actual = 1000 * (p - 1) * math.exp(-10000 * (p - 1))
     assert lower <= actual <= upper
+    relaxation = build_uniform_relaxation(m)
+    assert any(lo <= actual <= hi for lo, hi in relaxation.model._bounds[1:])
 
 
 @pytest.mark.parametrize("shared", [True, False])
