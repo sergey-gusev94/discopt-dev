@@ -42,6 +42,10 @@ class _Decline(Exception):
     pass
 
 
+class _Budget(_Decline):
+    pass
+
+
 @dataclass
 class _Affine:
     constant: Q
@@ -185,6 +189,7 @@ class _Plan:
         self.definitions: dict[int, list[_Affine]] = {}
         self.bound: dict[int, Q] = {}
         self.blocks = 0
+        self.root_edges = []
         self.acted_nodes: set[int] = set()
         self.source_atoms: list[Expression] = []
         self.links: list[Expression] = []
@@ -195,7 +200,7 @@ class _Plan:
     def tick(self, amount: int = 1):
         self.work += amount
         if self.work > _WORK:
-            raise _Decline
+            raise _Budget
 
     def function(self, kind: str, lo: Q, hi: Q, exponent: int = 1):
         self.tick(200 if kind in ("log", "exp") else 1)
@@ -241,7 +246,7 @@ class _Plan:
     def charge(self, amount: int):
         self.memory += amount
         if self.memory > 64 * (1 << 20):
-            raise _Decline
+            raise _Budget
 
     def guard(self, a: _Affine) -> _Affine:
         if a.operations > _WORK or a.operations < 0:
@@ -302,6 +307,10 @@ class _Plan:
             if b is not None and c is not None and (not b.terms or not c.terms):
                 if b.terms:
                     b, c = c, b
+                if b.magnitudes:
+                    # Algebraic cancellation does not make a floating scalar
+                    # independent of its source variables.
+                    raise _Decline
                 a = _Affine(
                     b.constant * c.constant,
                     {j: b.constant * v for j, v in c.terms.items()},
@@ -404,6 +413,8 @@ class _Plan:
             try:
                 lo, hi = self.bounds(j)
                 ok = math.ceil(lo - Q(INT_TOL)) == 0 and math.floor(hi + Q(INT_TOL)) == 1
+            except _Budget:
+                raise
             except _Decline:
                 pass
         self.binary_cache[j] = ok
@@ -510,6 +521,8 @@ class _Plan:
                             raise _Decline
                         delta += abs(c) * Q(INT_TOL)
                     candidates.append(_Image(e, tuple(sorted(values)), delta))
+                except _Budget:
+                    raise
                 except _Decline:
                     pass
         if type(e) is Variable and id(e) in self.ids:
@@ -708,6 +721,8 @@ class _Plan:
             return False
         try:
             bands = [self.function(kind, v - im.radius, v + im.radius, exponent) for v in im.values]
+        except _Budget:
+            raise
         except _Decline:
             return False
         bands = [
@@ -792,9 +807,27 @@ class _Plan:
         )
         h = self.graph(e, hlo, hhi, A * B)
         self.row({h: Q(1), **{z: -r / A for z, r in zip(zs, ra)}}, -error, error)
+        def key(im):
+            a = self.affine(im.argument)
+            return a.constant, tuple(sorted(a.terms.items()))
+        self.charge(256)
+        self.root_edges.append((key(ia), key(ib)))
         self.acted_nodes.add(id(e))
         self.blocks += 1
         return True
+
+    def sparse_root_plan(self):
+        # Paths and cycles have no branching carrier. Leave these root-only
+        # interaction components on the native route rather than adding a
+        # second selector/NLP representation of every edge.
+        if not self.root_edges or len(self.root_edges) != self.blocks:
+            return False
+        self.tick(3 * len(self.root_edges))
+        neighbors = {}
+        for a, b in self.root_edges:
+            neighbors.setdefault(a, set()).add(b)
+            neighbors.setdefault(b, set()).add(a)
+        return all(len(partners) <= 2 for partners in neighbors.values())
 
     def interval(self, e: Expression, accepted: bool = True) -> tuple[Q, Q]:
         key = (id(e), accepted)
@@ -857,6 +890,8 @@ class _Plan:
             if accepted:
                 try:
                     return self.bounds(j)
+                except _Budget:
+                    raise
                 except _Decline:
                     im = self.image(e)
                     if im is None:
@@ -900,6 +935,8 @@ class _Plan:
                 if lo_value <= 0 <= u:
                     return False
                 endpoints.extend([nl / lo_value, nl / u, nu / lo_value, nu / u])
+        except _Budget:
+            raise
         except _Decline:
             return False
         lo, hi = min(endpoints), max(endpoints)
@@ -957,6 +994,8 @@ class _Plan:
                 ]
                 lo_value, u = self.interval(other)
                 nl, nu = self.interval(other, False)
+            except _Budget:
+                raise
             except _Decline:
                 continue
             sign = 1
@@ -1028,6 +1067,8 @@ class _Plan:
             for c, other in ((e.left, e.right), (e.right, e.left)):
                 a = self.affine(c)
                 if a is not None and not a.terms:
+                    if a.magnitudes:
+                        raise _Decline
                     if a.constant:
                         self.visit(other, direction if a.constant > 0 else -direction)
                     return
@@ -1038,6 +1079,8 @@ class _Plan:
                     return
                 if self.univariate(e, arg, e.func_name, direction=direction):
                     return
+            except _Budget:
+                raise
             except _Decline:
                 # Unsupported groups must not leave a partial plan. A failed
                 # action abandons this whole bounded attempt, never a half block.
@@ -1174,6 +1217,8 @@ def strengthen(model: Model, *, emit: bool = True, allowed: bool = True) -> Mode
             p.visit(c.body, 1 if c.sense == "<=" else -1 if c.sense == ">=" else 0)
         applicable = p.blocks > 0
         if applicable:
+            if p.sparse_root_plan():
+                raise _Decline
             result = p.install()
             acted = True
         else:

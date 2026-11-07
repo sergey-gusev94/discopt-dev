@@ -438,3 +438,84 @@ def test_selector_group_search_consumes_the_work_budget():
     p.work = _WORK - 9
     with pytest.raises(_Decline):
         p.encoded(b, a)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_cancelled_scalar_refuses_images_graphs_and_real_hook(monkeypatch, reverse):
+    import discopt._relax.finite_log_images as f
+    from discopt._tape_nlp_evaluator import make_evaluator
+
+    m = Model()
+    b = m.binary("b")
+    x = m.continuous("x", lb=1, ub=1)
+    c = BinaryOp("*", Constant(2.0**54),
+                 BinaryOp("-", BinaryOp("+", x, Constant(2.0**-54)), x))
+    product = BinaryOp("*", b, c) if reverse else BinaryOp("*", c, b)
+    arg = BinaryOp("+", Constant(1), product)
+    atom = BinaryOp("/", Constant(1), arg)
+    m.subject_to(atom >= 0.9)
+    m.maximize(atom)
+    m._canonicalize_like_terms()
+    point = np.array([1., 1.])
+    assert verify_point(m, point).ok
+    assert make_evaluator(m).evaluate_objective(point) == -1
+    with pytest.raises(f._Decline):
+        _Plan(m).image(arg)
+    with pytest.raises(f._Decline):
+        _Plan(m).graph(arg, Q(1), Q(2), Q(1))
+    assert strengthen(m, emit=False) is m
+
+    class Stop(BaseException):
+        pass
+    monkeypatch.setenv("DISCOPT_FINITE_LOG_IMAGES", "1")
+    monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS", "0")
+    original = f.strengthen
+    def hook(model, **kwargs):
+        assert kwargs["allowed"]
+        assert original(model, **kwargs) is model
+        raise Stop
+    monkeypatch.setattr(f, "strengthen", hook)
+    with pytest.raises(Stop):
+        m.solve(time_limit=10, threads=1)
+
+
+def _root_graph(edges):
+    m = Model()
+    nodes = {}
+    for a, b in edges:
+        for name in (a, b):
+            if name not in nodes:
+                bit = m.binary("b" + str(name))
+                u = m.continuous("u" + str(name), lb=1, ub=4)
+                m.subject_to(u == 1 + 3 * bit)
+                nodes[name] = u
+    m.minimize(sum(sqrt(nodes[a] * nodes[b]) for a, b in edges))
+    return m
+
+
+@pytest.mark.parametrize("length", [3, 7])
+def test_root_product_paths_and_cycles_remain_native(length):
+    for edges in [[(i, i+1) for i in range(length)],
+                  [(i, (i+1) % length) for i in range(length)]]:
+        m = _root_graph(edges)
+        assert strengthen(m, emit=False) is m
+    m = _root_graph([(0, 1), (0, 2), (0, 3)])
+    assert strengthen(m, emit=False) is not m
+
+
+def test_last_local_kernel_budget_refuses_the_complete_plan(monkeypatch):
+    import discopt._relax.finite_log_images as f
+    m = Model()
+    x = m.integer("x", lb=1, ub=3)
+    y = m.integer("y", lb=1, ub=3)
+    h = m.continuous("h", lb=0, ub=2)
+    k = m.continuous("k", lb=0, ub=2)
+    m.subject_to(log(x) == h)
+    m.subject_to(log(y) == k)
+    function = f._Plan.function
+    def exhaust(p, *args):
+        if p.blocks:
+            p.work = f._WORK - 1
+        return function(p, *args)
+    monkeypatch.setattr(f._Plan, "function", exhaust)
+    assert strengthen(m, emit=False) is m
