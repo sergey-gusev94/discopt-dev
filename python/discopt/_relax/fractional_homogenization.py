@@ -457,7 +457,9 @@ def recognize(model, work):
                 other = t[1]
             else:
                 raise Refuse("nonlinear carrier use")
-            aa, cc, _, _ = _affine(other)
+            aa, cc, dw, dca = _affine(other)
+            if dca != abs(cc) or any(w != abs(aa.get(j, Q(0))) for j, w in dw.items()):
+                raise Refuse("denominator cancellation")
             if carrier in aa:
                 raise Refuse("carrier squared")
             for j, v in aa.items():
@@ -485,7 +487,11 @@ def recognize(model, work):
             carrier_offset = inneroff
             rho = abs(dc)
             kind = "quotient"
-    da, dc, _, _ = _affine(D)
+    da, dc, dw, dca = _affine(D)
+    # The quotient error cover uses the denominator's combined magnitude.
+    # Do not erase large evaluation paths before applying that cover.
+    if dca != abs(dc) or any(w != abs(da.get(j, Q(0))) for j, w in dw.items()):
+        raise Refuse("denominator cancellation")
     if not any(da.values()):
         raise Refuse("constant denominator")
     # A denominator known negative from the declared finite box may be flipped.

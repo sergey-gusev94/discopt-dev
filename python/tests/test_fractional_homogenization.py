@@ -492,3 +492,28 @@ def test_box_contains_the_actual_rounded_native_bound_threshold():
     assert verify_point(m, np.array([native])).ok
     p = packet(m)
     assert p.up[0] >= Q(native)
+
+
+@pytest.mark.parametrize("carrier", ["direct", "quotient", "product"])
+@pytest.mark.parametrize("cancellation", ["constant", "coefficient"])
+def test_denominator_cancellation_refuses_before_losing_source_paths(carrier, cancellation):
+    from discopt._tape_nlp_evaluator import make_evaluator
+    from discopt.validation.feasibility import verify_point
+
+    m = dm.Model()
+    x = m.continuous("x", lb=1.005, ub=1.006)
+    d = (1e14 + x) - 1e14 if cancellation == "constant" else (1e14 * x + x) - 1e14 * x
+    if carrier == "direct":
+        m.maximize(1 / d)
+        native = make_evaluator(m).evaluate_objective(np.array([1.005]))
+        assert native > 1 / 1.005 + 1e-3
+    else:
+        z = m.continuous("z", lb=-math.inf, ub=math.inf)
+        if carrier == "quotient":
+            m.subject_to(1 / d - z >= 0)
+        else:
+            m.subject_to(d * z == 1)
+        m.maximize(z)
+        assert verify_point(m, np.array([1.005, 1.0])).ok
+    a = fh.attempt(m, 10)
+    assert not a.applicable and a.bound is None
