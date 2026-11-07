@@ -280,3 +280,26 @@ def test_verified_range_policy_counts_as_feature_activity(monkeypatch):
     try:iv.sin(iv.Interval(np.asarray(0.),np.asarray(0.)))
     finally:ACTIVE.reset(active);STATE.reset(token)
     assert state.applicable and state.acted
+
+
+@pytest.mark.parametrize("matched",[False,True])
+def test_public_solve_scopes_only_matched_models_before_the_convex_probe(monkeypatch,matched):
+    from discopt import Model
+    import discopt.modeling as dm
+    from discopt.solvers import _convex_kernel as ck
+    from discopt._relax.convexity import interval as iv
+    m=Model();r=m.continuous("r",lb=1,ub=2);a=m.continuous("a",lb=-.1,ub=.1)
+    b=a if matched else m.continuous("b",lb=-.1,ub=.1)
+    m.minimize(r*dm.cos(a));m.subject_to(r*dm.sin(b)>=-.5)
+    seen=[]
+    def probe(*args,**kwargs):
+        seen.append(ACTIVE.get())
+        if matched:
+            val=iv.sin(iv.Interval(np.asarray(1e16),np.asarray(1e16)))
+            assert val.lo==-1 and val.hi==1
+        return None
+    monkeypatch.setenv('DISCOPT_POLAR_PAIR_CONES','1')
+    monkeypatch.setenv('DISCOPT_CONVEX_KERNEL','1')
+    monkeypatch.setattr(ck,'try_convex_solve',probe)
+    m.solve(time_limit=2,threads=1,max_nodes=1)
+    assert seen and all(v is matched for v in seen)

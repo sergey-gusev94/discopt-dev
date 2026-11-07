@@ -188,7 +188,7 @@ def scoped(fn):
     def wrap(model, *args, **kwargs):
         gate_start=time.perf_counter() if enabled() else 0.0
         def declined():
-            if fn.__name__!="solve_model":return fn(model,*args,**kwargs)
+            if fn.__name__ not in ("solve_model","solve"):return fn(model,*args,**kwargs)
             elapsed=time.perf_counter()-gate_start
             token=BLOCKED.set(True)
             try:return fn(model,*args,**kwargs)
@@ -206,7 +206,15 @@ def scoped(fn):
         from discopt._relax.model_utils import flat_variable_bounds
         from discopt._relax.canonical_expr import RelaxationBuildAborted
         start=time.perf_counter()
-        try:dag=canonicalize(model,abort_deadline=start+2.0)
+        def recognize(source):return canonicalize(source,abort_deadline=start+2.0)
+        try:
+            if fn.__name__=="solve":
+                # Public Model.solve probes convexity before solve_model. Use
+                # the owner's deep-stack helper for recognition only, leaving
+                # the ordinary solve/thread route unchanged on a refusal.
+                from discopt.solver import _scoped_deep_recursion
+                dag=_scoped_deep_recursion(recognize)(model)
+            else:dag=recognize(model)
         except RelaxationBuildAborted:return declined()
         matches=list(recognitions(dag))
         seen={};orientations={}

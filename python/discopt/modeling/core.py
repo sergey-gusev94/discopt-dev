@@ -6553,6 +6553,9 @@ def _recover_if_else_auxes(model: "Model") -> int:
     return found
 
 
+from discopt._relax.polar_pair import scoped as _polar_scoped
+
+
 class Model:
     """
     A Mixed-Integer Nonlinear Program.
@@ -9678,6 +9681,7 @@ class Model:
 
     # ── Solve ──
 
+    @_polar_scoped
     @_counts_solve_depth
     @_solve_leaves_model_unchanged
     def solve(
