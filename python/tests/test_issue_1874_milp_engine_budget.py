@@ -25,6 +25,12 @@ pytestmark = pytest.mark.unit
 FLAG = "DISCOPT_MILP_ENGINE_FULL_BUDGET"
 
 
+@pytest.fixture(autouse=True)
+def _no_finite_fibers(monkeypatch):
+    """finite-fibers would solve these small models before the route under test runs."""
+    monkeypatch.setenv("DISCOPT_FINITE_FIBERS", "0")
+
+
 def _milp_route_model() -> Model:
     """Integer-bilinear, small ranges: linearised and served by the native MILP engine."""
     m = Model("budget")

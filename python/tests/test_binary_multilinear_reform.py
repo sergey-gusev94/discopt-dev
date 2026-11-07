@@ -313,13 +313,16 @@ def test_deterministic_rebuild():
 # ---------------------------------------------------------------------------
 
 
-def test_autocorr_end_to_end_certifies_within_budget(caplog):
+def test_autocorr_end_to_end_certifies_within_budget(caplog, monkeypatch):
     """Issue #187 acceptance shape: an autocorr instance certifies quickly on
     a default solve. Before the pass this model burned the whole budget on the
     spatial/JAX path (n=8 dense: >60 s, no certificate); with it, the MILP
     route certifies the brute-force optimum in seconds."""
     import logging
 
+    # boolean-exact and finite-fibers would solve this model before the pass under test runs.
+    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT", "0")
+    monkeypatch.setenv("DISCOPT_FINITE_FIBERS", "0")
     n, K = 8, 7
     ref = brute_force_autocorr(n, K)
     m, _ = build_autocorr(n, K)
