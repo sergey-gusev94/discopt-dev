@@ -264,3 +264,41 @@ def test_nonlinear_carrier_refuses_zero_certificate_without_refusing_rows(monkey
     assert fixed(rel)
     z = point(rel, [0, 1, 1, 0, 1])
     assert max(rel.model._A_ub @ z - rel.model._b_ub) < 1e-7
+
+
+@pytest.mark.parametrize("refusal", ["products", "empty", "variables", "constraints"])
+def test_context_refusal_precedes_metadata_and_cached_plan(monkeypatch, refusal):
+    from types import SimpleNamespace
+
+    m = dm.Model()
+    x = [m.binary(f"x{i}") for i in range(4)]
+    m.subject_to(sum(x[:3]) == 1)
+    m.minimize(x[0] * x[3] + x[1] * x[3] - x[3])
+    build(m, monkeypatch)
+    assert m._onehot_rlt_plan[1] is not None
+
+    class MetadataMustNotBeRead:
+        def __iter__(self):
+            raise AssertionError("read metadata after a header refusal")
+
+    class CountOnly:
+        def __init__(self, count):
+            self.count = count
+
+        def __len__(self):
+            return self.count
+
+        def items(self):
+            raise AssertionError("iterated an oversized product map")
+
+    ctx = SimpleNamespace(n_orig=4, bilinear_map={(0, 3): 4}, _analysis=m._onehot_rlt_plan[0])
+    if refusal == "products":
+        ctx.bilinear_map = CountOnly(oh.MAX_PRODUCTS + 1)
+    elif refusal == "empty":
+        ctx.bilinear_map = {}
+    elif refusal == "variables":
+        ctx.n_orig = oh.MAX_WORK + 1
+    else:
+        m._constraints = CountOnly(oh.MAX_WORK + 1)
+    m._variables = MetadataMustNotBeRead()
+    assert oh._emit(ctx, m) == frozenset()

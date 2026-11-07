@@ -312,13 +312,19 @@ def _source_affine(body, model, budget):
     return (terms, constant), error
 
 
+def _context_fits(ctx, model):
+    return (
+        ctx.n_orig <= MAX_WORK
+        and len(model._constraints) <= MAX_WORK
+        and 0 < len(ctx.bilinear_map) <= MAX_PRODUCTS
+    )
+
+
 def _plan(ctx, model):
     from discopt._relax.milp_relaxation import _flat_variable_types
     from discopt._relax.model_utils import flat_variable_bounds
 
-    if ctx.n_orig > MAX_WORK or len(model._constraints) > MAX_WORK:
-        return None
-    if not ctx.bilinear_map or len(ctx.bilinear_map) > MAX_PRODUCTS:
+    if not _context_fits(ctx, model):
         return None
     budget = [MAX_WORK]
     lb, ub = flat_variable_bounds(model)
@@ -435,6 +441,10 @@ def _plan(ctx, model):
 
 def _emit(ctx, model, *, rlt_lineq=False, rlt_ineq=False):
     """Add global fixed rows; legacy passes retain all of their own candidates."""
+    # Recheck every context, including cache hits, before copying domain metadata
+    # or iterating a product map that may exceed the admission budget.
+    if not _context_fits(ctx, model):
+        return frozenset()
     # Analysis is pinned to the source DAG. A new analysis cannot reuse a plan.
     domain_key = (
         tuple(
