@@ -71,9 +71,40 @@ def _convex_monomial(k):
     return positive == 0 or (positive == 1 and sum(a for j, a in k) >= 1)
 
 
+def _has_variable_product(roots):
+    """Cheap necessary syntax test; exact support and signs are checked later."""
+    remaining = 200000
+
+    def walk(e, depth=0):
+        nonlocal remaining
+        remaining -= 1
+        if remaining < 0 or depth > 128:
+            raise Refusal()
+        if isinstance(e, Variable):
+            return True, False
+        if isinstance(e, IndexExpression):
+            return isinstance(e.base, Variable), False
+        if isinstance(e, UnaryOp) and e.op == "neg":
+            return walk(e.operand, depth + 1)
+        if not isinstance(e, BinaryOp):
+            return False, False
+        left, found = walk(e.left, depth + 1)
+        if found:
+            return True, True
+        right, found = walk(e.right, depth + 1)
+        return left or right, found or (e.op in ("*", "/") and left and right)
+
+    return any(walk(e)[1] for e in roots)
+
+
 class _Plan:
     def __init__(self, model):
         if sum(v.size for v in model._variables) > 4096 or model.num_constraints > 8192:
+            raise Refusal()
+        objective = model._objective_expression()
+        if not _has_variable_product(
+            itertools.chain((objective,), (c.body for c in model._constraints))
+        ):
             raise Refusal()
         self.model = model
         self.ops = 0
@@ -100,7 +131,7 @@ class _Plan:
         self.original_low = tuple(self.low)
         self.original_high = tuple(self.high)
         self.rows = []
-        self.objective = self.parse(model._objective_expression())
+        self.objective = self.parse(objective)
         if model._objective.sense != ObjectiveSense.MINIMIZE:
             raise Refusal()
 
@@ -118,7 +149,13 @@ class _Plan:
         collect(model._constraints)
         if not any(len(k) > 1 for p in [self.objective] + [r for r, e in self.rows] for k in p):
             raise Refusal()  # do not materialize LP/MILP builder row bodies
-        collect(model._builder_linear_constraints())
+        # The builder API eagerly decomposes every coefficient before returning
+        # its first row. Charge that entire conversion before materialization.
+        # Blocks are stored as CSR by Model.add_linear_constraints.
+        for matrix, variable, sense, rhs, name in model._builder_linear_blocks:
+            self.tick(8 * int(matrix.nnz) + 4 * int(matrix.shape[0]))
+        self.builder_rows = model._builder_linear_constraints()
+        collect(self.builder_rows)
         self.logged = {
             j
             for p in [self.objective] + [r for r, e in self.rows]
@@ -282,6 +319,7 @@ class _Plan:
                     self.low[j] = lo
         if any(self.low[j] <= 0 for j in self.logged):
             raise Refusal()
+        self.tick(512 * len(self.logged))
         self.ul = {j: _log(Q(self.low[j])) for j in self.logged}
         self.uh = {
             j: _log(Q(self.high[j]), True) if math.isfinite(self.high[j]) else math.inf
@@ -289,6 +327,9 @@ class _Plan:
         }
         for poly in self.intermediates:
             for k, c in poly.items():
+                # Decimal logarithms dominate this pass; bound them as well as
+                # the source parse, including each term's exponent work.
+                self.tick(256 * (1 + len(k)))
                 if not c or any(j not in self.logged for j, a in k):
                     continue
                 lower = Q(_log(abs(c)))
@@ -530,7 +571,7 @@ class _Plan:
         m._variables = list(self.model._variables)
         m._parameters = list(self.model._parameters)
         m._rebuild_name_index()
-        m._constraints = list(self.model._constraints) + self.model._builder_linear_constraints()
+        m._constraints = list(self.model._constraints) + self.builder_rows
         m._objective = self.model._objective
         u = {
             j: m.continuous("_logspace_u_" + str(j), lb=self.ul[j], ub=self.uh[j])
@@ -542,7 +583,9 @@ class _Plan:
             m.subject_to(dm.exp(u[j] - 32768 * np.finfo(float).eps) <= self.scalar[j])
         added = 0
         for i, (p, eq) in enumerate(self.rows):
-            if i in self.decoder_rows:
+            if i in self.decoder_rows or not any(
+                j in self.logged for k in p for j, a in k
+            ):
                 continue
             directions = [p]
             if eq:
@@ -562,7 +605,7 @@ class _Plan:
                     if sum(c < 0 for j, c in physical) != 1:
                         raise Refusal()
                     lower = sum((self.minimum(k, c) for k, c in pos), Q(0))
-                    alpha = max(Q(1), *(abs(a) for k, c in pos for j, a in k))
+                    alpha = max([Q(1), *(abs(a) for k, c in pos for j, a in k)])
                     beta = self.eps + self.tau * alpha
                     if beta >= Q(1, 2):
                         raise Refusal()
@@ -589,7 +632,7 @@ class _Plan:
                 nk, nc = neg[0]
                 mb = self.minimum(nk, nc)
                 pb = sum((self.minimum(k, c) for k, c in pos), Q(0))
-                alpha = max(Q(1), *(abs(a) for k, c in pos + neg for j, a in k))
+                alpha = max([Q(1), *(abs(a) for k, c in pos + neg for j, a in k)])
                 beta = self.eps + self.tau * alpha
                 if beta >= Q(1, 2):
                     raise Refusal()
@@ -767,7 +810,7 @@ def augment(model):
         ):
             return model  # the ordinary exact integer-bilinear MILP lift owns this class
         return plan.build()
-    except (Refusal, ArithmeticError, DecimalException, ValueError):
+    except (Refusal, ArithmeticError, DecimalException, ValueError, TypeError):
         return model
 
 

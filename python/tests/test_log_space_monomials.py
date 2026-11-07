@@ -426,3 +426,56 @@ def test_convex_monomial_objective_preserves_the_ordinary_route(monkeypatch):
         r = m.solve(time_limit=30, max_nodes=100, threads=1, deterministic=True)
         return r.status, r.objective, r.bound, r.node_count
     assert run("0") == run("1")
+
+
+@pytest.mark.parametrize("row", ["inequality", "equality", "upper", "lower"])
+def test_unrelated_affine_rows_keep_their_ordinary_checks(monkeypatch, row):
+    def build():
+        m = dm.Model()
+        n = m.integer("n", lb=1, ub=2)
+        y = m.continuous("y", lb=1, ub=2)
+        z = m.continuous("z", lb=0, ub=2)
+        w = m.continuous("w", lb=0, ub=2)
+        m.subject_to(n**0.5 * y**0.5 >= 1)
+        unrelated = {"inequality": z <= w, "equality": z == w,
+                     "upper": z <= 1, "lower": z >= 0}[row]
+        m.subject_to(unrelated)
+        m.minimize(n + y + z + w)
+        return m, unrelated
+    m, unrelated = build()
+    a = augment(m)
+    assert a is not m and a._constraints[1] is unrelated
+    results = []
+    for flag in ("0", "1"):
+        monkeypatch.setenv("DISCOPT_LOG_SPACE_MONOMIALS", flag)
+        m, _ = build()
+        r = m.solve(time_limit=30, max_nodes=100, threads=1, deterministic=True)
+        results.append(r)
+    off, on = results
+    assert off.status == on.status == "optimal"
+    assert off.objective == pytest.approx(on.objective, abs=1e-6)
+    assert off.bound == pytest.approx(on.bound, abs=1e-6)
+    assert off.node_count == on.node_count
+
+
+def test_builder_conversion_is_bounded_before_materialization(monkeypatch):
+    m = dm.Model()
+    x = m.continuous("x", shape=(512,), lb=1, ub=2)
+    n = m.integer("n", lb=1, ub=2)
+    m.subject_to(n**0.5 * x[0]**0.5 >= 1)
+    m.minimize(n + x[0])
+    m.add_linear_constraints(np.ones((1000, 512)), x, "<=", np.full(1000, 1024))
+    def forbidden(*args, **kwargs):
+        pytest.fail("oversized builder block was materialized")
+    monkeypatch.setattr(m, "_builder_linear_constraints", forbidden)
+    assert augment(m) is m
+
+
+def test_fast_nonproduct_refusal_precedes_exact_arithmetic(monkeypatch):
+    m = dm.Model()
+    x = m.continuous("x", shape=(40,), lb=-2, ub=2)
+    m.minimize(sum(x[j]**2 for j in range(40)))
+    def forbidden(*args, **kwargs):
+        pytest.fail("nonproduct model reached the exact parser")
+    monkeypatch.setattr(_Plan, "parse", forbidden)
+    assert augment(m) is m
