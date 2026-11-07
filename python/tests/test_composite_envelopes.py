@@ -330,3 +330,48 @@ def test_explicit_zero_in_radial_radius():
     r = dm.sqrt(q)
     m.minimize((1 + 2*r + q) * dm.exp(-2*r))
     assert ce.capture_radial(m, ce.Budget()).atoms
+
+
+@pytest.mark.parametrize("finished", [False, True])
+def test_continuation_stops_on_native_completion_or_stalled_cover(monkeypatch, finished):
+    m = _profile_model()
+    calls, published = [], []
+
+    class Tree:
+        def is_finished(self):
+            return finished
+        def seed_root_bound(self, lower):
+            published.append(lower)
+
+    certificate = ce.RootCertificate(-2.0, (0,), ((-1.0, 9.0),), 3)
+    def proposal(*args, **kwargs):
+        calls.append(kwargs.get("refine", False))
+        # Simulate a child that consumed work, but could not certify. The parent
+        # cover stays complete and unchanged. Retrying it cannot improve it.
+        ce._STATE.get().atoms += 1
+        return certificate
+
+    monkeypatch.setattr(ce, "root_certificate", proposal)
+    with ce.solve_scope():
+        ce.refine_after_root(m, [0.0], [8.0], Tree(), None)
+        ce.refine_after_root(m, [0.0], [8.0], Tree(), None)
+    assert calls == ([] if finished else [False, True])
+    assert published == ([] if finished else [-2.0])
+
+
+def test_radial_recapture_discards_previous_sense_cover():
+    m = Model()
+    x = m.continuous("x", lb=-.1, ub=.1)
+    q = x**2
+    r = dm.sqrt(q)
+    m.minimize((1 + 2*r + q) * dm.exp(-2*r))
+    with ce.solve_scope():
+        ce.prepare_radial(m)
+        first = ce.root_certificate(m, [-.1], [.1])
+        assert first is not None and first.lower > .9
+        m.maximize(m._objective.expression)
+        ce.prepare_radial(m)
+        second = ce.root_certificate(m, [-.1], [.1])
+        # Internally maximize certifies -F. At x=0 the exact value is -1;
+        # reusing the former positive lower bound would be invalid.
+        assert second is None or second.lower <= -1

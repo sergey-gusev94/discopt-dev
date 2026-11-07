@@ -170,6 +170,7 @@ class Budget:
     radial_seconds: object = None
     atom_stop: int = _RADIAL_FIRST
     radial_progress: dict = dataclasses.field(default_factory=dict)
+    radial_finished: set = dataclasses.field(default_factory=set)
     root_ranges: dict = dataclasses.field(default_factory=dict)
     visits: int = 0
     scalar_work: int = 0
@@ -1012,6 +1013,8 @@ def prepare_radial(model, deadline=None, *, solve_seconds=None):
             (math.nextafter(lower - 1e-6, -math.inf), math.nextafter(u + 1e-6, math.inf))
             for lower, u in radial.box
         )
+        state.radial_progress.pop(id(model._objective.expression), None)
+        state.radial_finished.discard(id(model._objective.expression))
         state.radial_cache[id(model._objective.expression)] = (
             model._objective.expression,
             tuple(model._variables),
@@ -1135,3 +1138,32 @@ def keep_literal_objective(model):
         return False
     state.acted = True
     return True
+
+
+def refine_after_root(model, lb, ub, tree, deadline):
+    """Continue a captured cover only while native search needs a bound.
+
+    A failed child may consume atom work without enlarging the complete cover.
+    Such an unchanged cover must stop the tier, rather than retrying the same
+    arithmetic refusal until the solve deadline.
+    """
+    state = _STATE.get()
+    if state is None or model._objective is None or tree.is_finished():
+        return
+    key = id(model._objective.expression)
+    if key in state.radial_finished:
+        return
+    previous = root_certificate(model, lb, ub, deadline)
+    if previous is None:
+        return
+    while not tree.is_finished():
+        certificate = root_certificate(model, lb, ub, deadline, refine=True)
+        if certificate is None:
+            state.radial_finished.add(key)
+            return
+        tree.seed_root_bound(certificate.lower)
+        state.acted = True
+        if certificate.leaves <= previous.leaves:
+            state.radial_finished.add(key)
+            return
+        previous = certificate
