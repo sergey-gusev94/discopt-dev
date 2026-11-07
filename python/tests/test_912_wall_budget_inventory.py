@@ -469,7 +469,7 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
     # 32 proposals and 10000 simplex iterations per proposal still cap the work.
     (
         "_relax/nuclear_certificate.py",
-        "stop = min(self.work.deadline, _role2_deadline_inf(time.perf_counter()+1.))",
+        "stop = min(self.work.deadline, _role2_deadline_inf(time.perf_counter() + 1.0))",
         "residual",
     ),
     # #1624: the convex-route probe classifies under the caller's own deadline,

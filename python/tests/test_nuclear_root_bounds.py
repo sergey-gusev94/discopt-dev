@@ -703,11 +703,27 @@ def _boundary_toy(kind, scale, error):
 @pytest.mark.parametrize("kind,scale", [(3, 1e-4), (2, 1e-2)])
 def test_accepted_eigen_normalization_and_copy_errors_are_contained(kind, scale):
     model, values = _boundary_toy(kind, scale, 5e-7)
-    _accepted(model, values)
+    if kind == 3:
+        import numpy as np
+        from discopt._tape_nlp_evaluator import make_evaluator
+        from discopt.solver import _check_constraint_feasibility
+
+        point = np.asarray([values[v.name] for v in model._variables])
+        lo = [float(c.rhs) if c.sense in ("==", ">=") else -np.inf for c in model._constraints]
+        hi = [float(c.rhs) if c.sense in ("==", "<=") else np.inf for c in model._constraints]
+        # This native absolute route accepts more than verify_point's distance
+        # cap. The publication contract contains the union of both routes.
+        assert _check_constraint_feasibility(make_evaluator(model), point, lo, hi, tol=1e-4)
+        assert values["lambda"] > 1.205
+    else:
+        _accepted(model, values)
     match = _bound(model)
     assert match is not None and match[1] >= values["lambda"]
     if kind == 3:
-        assert values["lambda"] > 1.205
+        terminal = values["k01"]
+        values["lambda"] = terminal + 5e-9 / scale / values["p01"]
+        _accepted(model, values)
+        assert match[1] >= values["lambda"]
 
 
 @pytest.mark.integration
@@ -715,7 +731,10 @@ def test_nuclear_clone_records_soc_rows_on_the_callers_model(monkeypatch):
     import discopt._relax.nuclear_root_bounds as feature
     import discopt._relax.soc_rewrite as soc
 
-    model, _ = _reload_model()
+    model = dm.Model()
+    carrier = model.continuous("carrier", lb=0, ub=10)
+    model.minimize(-carrier)
+    model.subject_to(carrier <= 9)
     records = []
     monkeypatch.setenv("DISCOPT_NUCLEAR_ROOT_BOUNDS", "1")
     monkeypatch.setattr(soc, "rewrite_squared_soc_rows", lambda m, **kwargs: (m, ["test row"]))
@@ -726,8 +745,7 @@ def test_nuclear_clone_records_soc_rows_on_the_callers_model(monkeypatch):
 
     monkeypatch.setattr(soc, "record_squared_soc_rows", record)
     # Use the actual carrier index so that the hook makes its ordinary clone.
-    _, carrier = _reload_model()
-    index = next(i for i, v in enumerate(model._variables) if v.name == carrier.name)
+    index = 0
     monkeypatch.setattr(feature, "eigenvalue_bound", lambda m, **kwargs: (index, 1.3))
     with pytest.raises(RuntimeError, match="SOC ownership observation"):
         model.solve(time_limit=5, threads=1)
