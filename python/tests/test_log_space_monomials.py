@@ -274,3 +274,32 @@ def test_containing_log_bounds_include_absolute_plus_relative_bound_slack():
         assert verify_point(m, np.array([value, 2.0])).ok
         assert plan.low[0] <= value <= plan.high[0]
         assert plan.ul[0] <= math.log(value) <= plan.uh[0]
+
+
+def test_public_entry_augments_before_large_offset_recentering(monkeypatch, capsys):
+    monkeypatch.setenv("DISCOPT_LOG_SPACE_MONOMIALS", "1")
+    m = dm.Model()
+    n = m.continuous("n", lb=1, ub=3)
+    v = m.continuous("v", lb=300, ub=301)
+    b = m.binary("b", shape=(2,))
+    m.subject_to(n == 1 + b[0] + 2 * b[1])
+    m.minimize(n * v**0.6)
+    objective = m._objective
+    r = m.solve(time_limit=15, max_nodes=100, threads=1, deterministic=True)
+    assert "name=logspace applicable=1 acted=1" in capsys.readouterr().err
+    assert r.objective == pytest.approx(300**0.6, rel=1e-5)
+    assert set(r.x) == {"n", "v", "b"}
+    assert m._objective is objective and float(v.lb) == 300
+    assert m._last_solve_result is r
+
+
+def test_refused_public_entry_preserves_large_offset_recentering(monkeypatch):
+    def run(flag):
+        monkeypatch.setenv("DISCOPT_LOG_SPACE_MONOMIALS", flag)
+        m = dm.Model()
+        x = m.continuous("x", lb=300, ub=301)
+        y = m.continuous("y", lb=-1, ub=1)
+        m.minimize(x * y)
+        r = m.solve(time_limit=30, max_nodes=10, threads=1, deterministic=True)
+        return r.status, r.objective, r.bound, r.node_count, r.solver_stats.get("recentre/moved")
+    assert run("0") == run("1")

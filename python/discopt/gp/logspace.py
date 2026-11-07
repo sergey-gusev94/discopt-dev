@@ -719,13 +719,18 @@ def augment(model):
         return model
 
 
-def solve_augmented(model, namespace, *, time_limit=None):
+def solve_augmented(model, namespace, *, time_limit=None, model_entry=False):
     """Run the ordinary solver on the augmentation, preserving all caller options."""
+    if model_entry and any(
+        namespace.get(k) for k in ("stream", "llm", "sensitivity", "validate", "debug")
+    ):
+        return None
     if any(
         namespace.get(k) is not None
         for k in (
             "warm_start",
             "initial_point",
+            "initial_solution",
             "lazy_constraints",
             "incumbent_callback",
             "node_callback",
@@ -748,20 +753,36 @@ def solve_augmented(model, namespace, *, time_limit=None):
     )
     if copy is model:
         return None
+    from discopt.solver import _validate_solve_budgets
+
+    _validate_solve_budgets(
+        namespace.get("gap_tolerance", 1e-4),
+        time_limit if time_limit is not None else namespace["time_limit"],
+    )
     options = dict(namespace)
     options.pop("model", None)
+    options.pop("self", None)
     options.update(options.pop("kwargs", {}))
     options["time_limit"] = max(
         0.0, float(options["time_limit"] if time_limit is None else time_limit) - elapsed
     )
-    options["initial_point"] = copy._logspace_initial
+    if model_entry:
+        initial = {}
+        offset = 0
+        for v in copy._variables:
+            values = copy._logspace_initial[offset : offset + v.size]
+            initial[v] = values.reshape(v.shape) if v.shape else float(values[0])
+            offset += v.size
+        options["initial_solution"] = initial
+    else:
+        options["initial_point"] = copy._logspace_initial
     if options.get("nlp_bb") is None:
         options["nlp_bb"] = (
             False  # retain the ordinary LP spatial path; dense source rows remain checked
         )
     from discopt.solver import solve_model, _native_kernel_verify_point
 
-    result = solve_model(copy, **options)
+    result = copy.solve(**options) if model_entry else solve_model(copy, **options)
     if result.x is not None:
         result.x = {v.name: result.x[v.name] for v in model._variables}
         flat = np.concatenate([np.asarray(result.x[v.name]).reshape(-1) for v in model._variables])
@@ -779,4 +800,6 @@ def solve_augmented(model, namespace, *, time_limit=None):
                 gap_certified=False,
             )
     result.wall_time += elapsed
+    if model_entry and result.x is not None:
+        model._last_solve_result = result
     return result

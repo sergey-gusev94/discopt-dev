@@ -14515,12 +14515,17 @@ def solve_model(
     _ipx_entry_args = dict(locals())
     # Optional additive log-space rows. Off reads only the switch.
     if os.environ.get("DISCOPT_LOG_SPACE_MONOMIALS", "0") == "1" and not getattr(model, "_logspace_augmented", False):
-        from discopt.gp.logspace import solve_augmented
-        _logspace_result = solve_augmented(model, _ipx_entry_args, time_limit=time_limit)
-        del solve_augmented
-        if _logspace_result is not None:
-            return _logspace_result
-        del _logspace_result
+        from discopt.modeling.core import _SOLVE_DEPTH
+        # Model.solve already tried its caller's coordinates before recentring.
+        # This entry is for direct low-level callers only.
+        if _SOLVE_DEPTH.get() == 0:
+            from discopt.gp.logspace import solve_augmented
+            _logspace_result = solve_augmented(model, _ipx_entry_args, time_limit=time_limit)
+            del solve_augmented
+            if _logspace_result is not None:
+                return _logspace_result
+            del _logspace_result
+        del _SOLVE_DEPTH
 
     # #1959: set where this call adopts the lift as a race's opening lift SLICE;
     # read at the MILP engine's deferral below.
