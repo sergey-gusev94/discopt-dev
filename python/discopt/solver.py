@@ -13963,7 +13963,7 @@ def _validate_gdp_options(gdp_method: str, gdp_options: object) -> dict[str, Any
 
 from discopt._relax.polar_pair import (
     scoped as _polar_scoped,
-    in_solve_scope as _polar_in_solve_scope,
+    current_deadline as _polar_current_deadline,
     remaining_time_limit as _polar_remaining_time_limit,
     owns_gate_clock as _polar_owns_gate_clock,
     solve_clock_start as _polar_solve_clock_start,
@@ -14670,10 +14670,11 @@ def solve_model(
     # preprocessing, and ``_remaining_budget()`` lets each preprocessing phase
     # clamp its own internal budget to the time actually left.
     _owns_polar_gate = _polar_owns_gate_clock(model, "solve_model")
-    _solve_t0 = _polar_solve_clock_start(model, "solve_model")
+    _solve_t0 = _polar_solve_clock_start(model, "solve_model", time_limit)
 
     def _remaining_budget() -> float:
-        return max(0.0, float(time_limit) - (time.perf_counter() - _solve_t0))
+        remaining = max(0.0, float(time_limit) - (time.perf_counter() - _solve_t0))
+        return _polar_remaining_time_limit(remaining, _polar_current_deadline())
 
     def _route_time_limit() -> float:
         # A direct solve owns its gate. Model.solve has already deducted its
@@ -27558,6 +27559,7 @@ def _solve_pounce_route(
                     relaxes_huge_bounds=True,
                     gap_tolerance=gap_tolerance,
                     abs_gap_tolerance=abs_gap_tolerance,
+                    deadline=_polar_current_deadline(),
                 )
             else:
                 outcome = _solve_qp_matrix(
@@ -27572,6 +27574,7 @@ def _solve_pounce_route(
                     x0=qp_x0,
                     iterate_start=qp_iterate_start,
                     sparse=True,
+                    deadline=_polar_current_deadline(),
                 )
         except _cvx.IndefiniteQPError as exc:
             # #1616 A-18: an objective that is structurally a positive-weighted sum
@@ -27604,6 +27607,7 @@ def _solve_pounce_route(
                     iterate_start=qp_iterate_start,
                     sos_lift=lift,
                     sparse=True,
+                    deadline=_polar_current_deadline(),
                 )
             else:
                 warnings.warn(
@@ -31868,11 +31872,12 @@ def _solve_lp_simplex(
     return _solve_lp_matrix(
         model,
         t_start,
-        _polar_remaining_time_limit(time_limit, t_start),
+        time_limit,
         _simplex_solve_lp,
         "simplex",
         gap_tolerance=gap_tolerance,
         abs_gap_tolerance=abs_gap_tolerance,
+        deadline=_polar_current_deadline(),
     )
 
 
@@ -31911,12 +31916,13 @@ def _solve_lp_pounce(
     result = _solve_lp_matrix(
         model,
         t_start,
-        _polar_remaining_time_limit(time_limit, t_start),
+        time_limit,
         solve_fn,
         "POUNCE",
         relaxes_huge_bounds=True,
         gap_tolerance=gap_tolerance,
         abs_gap_tolerance=abs_gap_tolerance,
+        deadline=_polar_current_deadline(),
     )
     _attach_solve_report(result, reports)
     return result
@@ -31940,7 +31946,7 @@ def _solve_lp_gurobi(
     result = _solve_lp_matrix(
         model,
         t_start,
-        _polar_remaining_time_limit(time_limit, t_start),
+        time_limit,
         solve_fn,
         "Gurobi",
         strict=True,
@@ -31951,6 +31957,7 @@ def _solve_lp_gurobi(
         relaxes_huge_bounds=False,
         gap_tolerance=gap_tolerance,
         abs_gap_tolerance=abs_gap_tolerance,
+        deadline=_polar_current_deadline(),
     )
     if result is None:  # pragma: no cover - strict mode raises before this
         raise RuntimeError("Gurobi LP solve failed without returning a result.")
@@ -31968,6 +31975,7 @@ def _solve_lp_matrix(
     relaxes_huge_bounds: bool = False,
     gap_tolerance: float | None = None,
     abs_gap_tolerance: float | None = None,
+    deadline: float | None = None,
 ) -> "SolveResult | _DeferredUnbounded | None":
     """Solve a pure LP through a matrix-form ``solve_lp`` backend.
 
@@ -31985,7 +31993,8 @@ def _solve_lp_matrix(
     finite — #1328) — discarding *its*
     verdict would throw away a certificate about the box actually declared.
     """
-    _matrix_started = time.perf_counter()
+    if deadline is None:
+        deadline = _polar_current_deadline()
 
     import scipy.sparse as _sp
 
@@ -32040,7 +32049,7 @@ def _solve_lp_matrix(
             A_eq=A_eq,
             b_eq=b_eq,
             bounds=bounds,
-            time_limit=_polar_remaining_time_limit(time_limit, _matrix_started),
+            time_limit=_polar_remaining_time_limit(time_limit, deadline),
         )
     except Exception as e:
         if strict:
@@ -32092,7 +32101,9 @@ def _solve_lp_matrix(
         # cost misjudged as noise ended a simplex at a vertex 0.25 above the optimum
         # with ``bound`` equal to it. Certify the point as the HiGHS route does: the
         # NS safe bound from the engine's own dual over the problem it solved.
-        _deadline = None if time_limit is None else t_start + float(time_limit)
+        _deadline = deadline
+        if _deadline is None and time_limit is not None:
+            _deadline = t_start + float(time_limit)
         _obj_min, _ns, _prov, _why = _native_lp_ns_certificate(
             np.asarray(lp_data.c[:n_orig], dtype=np.float64),
             A_ub,
@@ -32528,11 +32539,12 @@ def _solve_qp_pounce(
     result = _solve_qp_matrix(
         model,
         t_start,
-        _polar_remaining_time_limit(time_limit, t_start),
+        time_limit,
         solve_fn,
         "POUNCE",
         relaxes_huge_bounds=True,
         reject_reason=reject_reason,
+        deadline=_polar_current_deadline(),
     )
     _attach_solve_report(result, reports)
     return result
@@ -32559,11 +32571,12 @@ def _solve_qp_gurobi(
     result = _solve_qp_matrix(
         model,
         t_start,
-        _polar_remaining_time_limit(time_limit, t_start),
+        time_limit,
         solve_fn,
         "Gurobi",
         gap_tolerance=gap_tolerance,
         strict=True,
+        deadline=_polar_current_deadline(),
     )
     if result is None:  # pragma: no cover - strict mode raises before this
         raise RuntimeError("Gurobi QP/MIQP solve failed without returning a result.")
@@ -32686,7 +32699,7 @@ def _solve_qcp_gurobi(
         bounds=bounds,
         quadratic_constraints=qcp_data.quadratic_constraints,
         integrality=integrality,
-        time_limit=_polar_remaining_time_limit(time_limit, t_start),
+        time_limit=_polar_remaining_time_limit(time_limit, _polar_current_deadline()),
         gap_tolerance=gap_tolerance,
         threads=threads,
         options=options,
@@ -33908,6 +33921,7 @@ def _solve_qp_matrix(
     sos_lift: tuple | None = None,
     sparse: bool = False,
     iterate_start: dict | None = None,
+    deadline: float | None = None,
 ) -> SolveResult | None:
     """Solve a QP/MIQP through a matrix-form ``solve_qp`` backend.
 
@@ -33955,7 +33969,8 @@ def _solve_qp_matrix(
     ``solver="pounce"`` route); the chain QP of the issue (n = 4000, 4000
     nonzeros in ``Q``) peaked at 722.7 MB dense.
     """
-    _matrix_started = time.perf_counter()
+    if deadline is None:
+        deadline = _polar_current_deadline()
 
     import scipy.sparse as _sp
 
@@ -34084,7 +34099,7 @@ def _solve_qp_matrix(
             b_eq=b_eq_s,
             bounds=bounds_s,
             integrality=integrality,
-            time_limit=_polar_remaining_time_limit(time_limit, _matrix_started),
+            time_limit=_polar_remaining_time_limit(time_limit, deadline),
             gap_tolerance=gap_tolerance,
             **start_kw,
         )
@@ -34289,7 +34304,7 @@ def _solve_qp_matrix(
                 b_ub=b_ub,
                 A_eq=A_eq,
                 b_eq=b_eq,
-                time_limit=_polar_remaining_time_limit(time_limit, _matrix_started),
+                time_limit=_polar_remaining_time_limit(time_limit, deadline),
                 Q_orig=Q_orig,
             )
 
@@ -34483,7 +34498,7 @@ def _solve_milp_gurobi(
         b_eq=b_eq,
         bounds=bounds,
         integrality=int_arr,
-        time_limit=_polar_remaining_time_limit(time_limit, t_start),
+        time_limit=_polar_remaining_time_limit(time_limit, _polar_current_deadline()),
         gap_tolerance=gap_tolerance,
         threads=threads,
         options=options,
@@ -34517,7 +34532,7 @@ def _solve_milp_gurobi(
             b_ub=b_ub,
             A_eq=A_eq,
             b_eq=b_eq,
-            time_limit=_polar_remaining_time_limit(time_limit, t_start),
+            time_limit=_polar_remaining_time_limit(time_limit, _polar_current_deadline()),
         )
         return SolveResult(
             status="optimal",
@@ -38223,9 +38238,10 @@ def _solve_milp_simplex(
         if _tuning().deterministic
         else max(0.5, min(0.5 * _remaining, _SIMPLEX_MILP_BUDGET_CAP_S))
     )
-    if _polar_in_solve_scope():
+    _milp_deadline = _polar_current_deadline()
+    if _milp_deadline is not None:
         _milp_budget = min(
-            _milp_budget, _polar_remaining_time_limit(time_limit, t_start)
+            _milp_budget, _polar_remaining_time_limit(time_limit, _milp_deadline)
         )
     # Interactive debugger: install the Rust checkpoint hook only when a debugger
     # is attached now (bound-neutral otherwise). This is the pure-Rust MILP

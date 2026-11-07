@@ -26,6 +26,7 @@ ACTIVE = contextvars.ContextVar("discopt_polar_safe_trig", default=False)
 STATE = contextvars.ContextVar("discopt_polar_state", default=None)
 BLOCKED = contextvars.ContextVar("discopt_polar_declined_solve", default=False)
 ENTRY_CLOCK = contextvars.ContextVar("discopt_polar_entry_clock", default=None)
+DEADLINE = contextvars.ContextVar("discopt_polar_deadline", default=None)
 
 
 def enabled():
@@ -274,28 +275,37 @@ def owns_gate_clock(model, entry):
     return pending is not None and pending[0] is model and pending[1] == entry
 
 
-def in_solve_scope():
-    return STATE.get() is not None or BLOCKED.get()
+def current_deadline():
+    """The original absolute solve deadline, shared by routes and certificates."""
+    return DEADLINE.get()
 
 
-def remaining_time_limit(limit, started):
-    """Clamp route budgets to the owner's deadline within a gated solve only."""
-    if limit is None or not in_solve_scope():
-        return limit
-    return max(0.0, float(limit) - (time.perf_counter() - started))
+def remaining_time_limit(limit, deadline):
+    """Convert an absolute deadline at a legacy duration-only API boundary.
 
-
-def solve_clock_start(model, entry):
-    """Start the owner's solve clock before the outer gate, exactly once.
-
-    Keep the requested limit intact: the owner records prework and forwards its
-    remaining budget itself. Nested solver calls start their own clocks against
-    that remainder, as they do with the feature off.
+    A duration may cap an allocated slice, but never establishes a new deadline.
+    Repeated boundary checks therefore cannot deduct elapsed time twice.
     """
+    if deadline is None:
+        return limit
+    remaining = max(0.0, deadline - time.perf_counter())
+    return remaining if limit is None else min(max(0.0, float(limit)), remaining)
+
+
+def solve_clock_start(model, entry, time_limit=None):
+    """Keep the original reporting clock and establish its deadline once."""
     pending = ENTRY_CLOCK.get()
     if owns_gate_clock(model, entry):
         ENTRY_CLOCK.set(None)
-        return pending[2]
+        start = pending[2]
+        # Leave invalid-input diagnostics to the owner's existing validator.
+        try:
+            limit = float(time_limit)
+        except (TypeError, ValueError, OverflowError):
+            limit = math.nan
+        if limit >= 0 and DEADLINE.get() is None:
+            DEADLINE.set(start + limit)
+        return start
     return time.perf_counter()
 
 
@@ -314,10 +324,12 @@ def scoped(fn):
             if fn.__name__ not in ("solve", "solve_model"):
                 return fn(model, *args, **kwargs)
             token = ENTRY_CLOCK.set((model, fn.__name__, gate_start))
+            deadline_token = DEADLINE.set(DEADLINE.get())
             try:
                 return fn(model, *args, **kwargs)
             finally:
                 ENTRY_CLOCK.reset(token)
+                DEADLINE.reset(deadline_token)
 
         def declined():
             if fn.__name__ not in ("solve_model", "solve"):

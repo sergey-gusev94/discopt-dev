@@ -6555,6 +6555,7 @@ def _recover_if_else_auxes(model: "Model") -> int:
 
 from discopt._relax.polar_pair import (
     scoped as _polar_scoped,
+    current_deadline as _polar_current_deadline,
     remaining_time_limit as _polar_remaining_time_limit,
     solve_clock_start as _polar_solve_clock_start,
 )
@@ -10164,7 +10165,7 @@ class Model:
         """
         # Entry clock: includes an enabled polar gate before this body. The #844
         # fallback caps its budget at what is left of the requested time_limit.
-        _t_solve0 = _polar_solve_clock_start(self, "solve")
+        _t_solve0 = _polar_solve_clock_start(self, "solve", time_limit)
         # #1873: refuse the retired McCormick-"nlp" route's options before any
         # route (native kernel, convex kernel, HiGHS, ...) can take the model and
         # silently ignore them.
@@ -10458,7 +10459,7 @@ class Model:
                     "seam for a starting point or its duals. Solve without stream=True to use it."
                 )
             return self._solve_streaming(
-                time_limit=_polar_remaining_time_limit(time_limit, _t_solve0),
+                time_limit=_polar_remaining_time_limit(time_limit, _polar_current_deadline()),
                 gap_tolerance=gap_tolerance,
                 abs_gap_tolerance=abs_gap_tolerance,
                 **kwargs,
@@ -10882,7 +10883,7 @@ class Model:
                         "node_callback": node_callback,
                         "abs_gap_tolerance": abs_gap_tolerance,
                     },
-                    time_limit=_polar_remaining_time_limit(time_limit, _t_solve0),
+                    time_limit=_polar_remaining_time_limit(time_limit, _polar_current_deadline()),
                 )
 
             try:
@@ -10906,11 +10907,15 @@ class Model:
                     # See ``convex_kernel_reserve_seconds`` for the measured closure
                     # of every other candidate (predictor, free seed, pump seed, and
                     # the ORACLE-seed ceiling that kills the #764 port outright).
-                    _ck_available = _polar_remaining_time_limit(time_limit, _t_solve0)
+                    _ck_available = _polar_remaining_time_limit(time_limit, _polar_current_deadline())
                     _ck_reserve = convex_kernel_reserve_seconds(float(_ck_available))
                     _ck_res = try_convex_solve(
                         self,
                         time_limit=max(0.0, float(_ck_available) - _ck_reserve),
+                        deadline=(
+                            None if _polar_current_deadline() is None
+                            else _polar_current_deadline() - _ck_reserve
+                        ),
                         gap_tolerance=gap_tolerance,
                         defer_to=_route_preempts_convex_kernel,
                     )

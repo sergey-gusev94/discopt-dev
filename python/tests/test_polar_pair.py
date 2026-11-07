@@ -957,3 +957,63 @@ def test_explicit_routes_receive_remaining_gate_budget(
     assert calls == [max(0.0, requested - 3.0)]
     assert pp.ENTRY_CLOCK.get() is None and pp.STATE.get() is None
     assert not pp.BLOCKED.get()
+
+
+@pytest.mark.parametrize("public", [False, True])
+def test_lp_exact_certificate_keeps_the_owner_deadline(monkeypatch, public):
+    """A real LP and its exact dual correction share the original deadline."""
+    from discopt import Model
+    import discopt.solver as solver
+    from discopt._relax import polar_pair as pp
+    from discopt.solvers import lp_simplex
+
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    model = Model()
+    x = model.continuous("x", lb=-1e20, ub=1e20)
+    u = model.continuous("u", lb=-1e20, ub=1e20)
+    v = model.continuous("v", lb=-1e20, ub=1e20)
+    model.subject_to(x + u == 1)
+    model.subject_to(u + v == 2)
+    model.minimize(x + 2 * u + v)  # identically 3 on the feasible set
+    clock = [10.0]
+    monkeypatch.setattr(pp.time, "perf_counter", lambda: clock[0])
+    native_gate = pp.prefilter
+    native_lp = lp_simplex.solve_lp
+    native_certificate = solver._native_lp_ns_certificate
+    calls = {"backend": [], "certificate": []}
+
+    def gate(model):
+        clock[0] += 3.0
+        return native_gate(model)
+
+    def backend(**kwargs):
+        calls["backend"].append(kwargs["time_limit"])
+        assert pp.current_deadline() == 20.0
+        # A second boundary check uses the same deadline, without another debit.
+        assert pp.remaining_time_limit(kwargs["time_limit"], 20.0) == 7.0
+        result = native_lp(**kwargs)
+        assert np.allclose(result.dual_values, [1.0, 1.0])
+        # Exercise exact dual correction; primal point/objective stay native.
+        result.dual_values[0] += 1e-8
+        clock[0] += 4.5
+        return result
+
+    def certificate(*args):
+        calls["certificate"].append((clock[0], args[-1]))
+        assert args[-1] == 20.0
+        assert pp.remaining_time_limit(None, args[-1]) == 2.5
+        return native_certificate(*args)
+
+    monkeypatch.setattr(pp, "prefilter", gate)
+    monkeypatch.setattr(lp_simplex, "solve_lp", backend)
+    monkeypatch.setattr(solver, "_native_lp_ns_certificate", certificate)
+    options = dict(time_limit=10, threads=1, deterministic=True,
+                   milp_backend="native", skip_convex_check=True)
+    result = model.solve(**options) if public else solver.solve_model(model, **options)
+    assert calls == {"backend": [7.0], "certificate": [(17.5, 20.0)]}
+    assert result.status == "optimal" and result.gap_certified
+    assert result.objective == pytest.approx(3.0)
+    assert result.bound == pytest.approx(3.0)
+    assert pp.current_deadline() is None
+    assert pp.ENTRY_CLOCK.get() is None and pp.STATE.get() is None
+    assert not pp.BLOCKED.get()
