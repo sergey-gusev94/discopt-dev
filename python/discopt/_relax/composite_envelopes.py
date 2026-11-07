@@ -422,8 +422,8 @@ def scalar_range(node, lb, ub, analysis, deadline=None):
             if not (math.isfinite(lb[j]) and math.isfinite(ub[j]) and lb[j] <= ub[j]):
                 return None
             box = box + iv(w) * IV(
-                _DN.subtract(dec(lb[j]), dec(1e-6)),
-                _UP.add(dec(ub[j]), dec(1e-6)))
+                dec(math.nextafter(float(lb[j]) - 1e-6, -math.inf)),
+                dec(math.nextafter(float(ub[j]) + 1e-6, math.inf)))
         lo, hi = box.floats()
         old = state.root_ranges.get(node)
         if old is not None:
