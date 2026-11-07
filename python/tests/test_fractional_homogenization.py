@@ -384,3 +384,9 @@ def test_nonpositive_carrier_objective_coefficient_refuses(coefficient):
     m.minimize(coefficient * m._variables[1])
     a = fh.attempt(m, 10)
     assert not a.applicable and a.bound is None
+
+
+def test_legacy_evaluator_refuses_without_enabling_native_tape(monkeypatch):
+    monkeypatch.setenv("DISCOPT_NLP_EVAL", "jax")
+    a = fh.attempt(ratio_model(), 10)
+    assert not a.applicable and a.bound is None

@@ -1084,7 +1084,7 @@ def _candidate(p, r, x):
         objective = p.offset + p.alpha * p.sign * (Q(float(vals[p.carrier])) - p.carrier_offset)
     from discopt.validation.feasibility import verify_point
 
-    verdict = verify_point(p.model, vals)
+    verdict = verify_point(p.model, vals, evaluator=getattr(p, "evaluator", None))
     if not verdict.ok:
         return None
     return vals, _up(objective)
@@ -1097,6 +1097,16 @@ def attempt(model, time_limit=60.0, gap_tolerance=1e-4, abs_gap_tolerance=1e-6, 
     try:
         p = recognize(model, work)
         p.model = model
+        # Authenticate the actual source evaluator: the debt below covers the
+        # native binary64 tape, not a silently selected legacy/JAX evaluator.
+        from discopt._tape_nlp_evaluator import cached_tape_evaluator, tape_backend_requested
+
+        if not tape_backend_requested():
+            raise Refuse("source evaluator contract")
+        p.evaluator = cached_tape_evaluator(model)
+        if p.evaluator is None:
+            raise Refuse("source evaluator contract")
+        work.tick(sum(len(row.a) for row in p.rows))
         result.applicable = True
         r = build_relaxation(p)
         bound, x = r.solve()
