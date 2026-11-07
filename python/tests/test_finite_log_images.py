@@ -519,3 +519,18 @@ def test_last_local_kernel_budget_refuses_the_complete_plan(monkeypatch):
         return function(p, *args)
     monkeypatch.setattr(f._Plan, "function", exhaust)
     assert strengthen(m, emit=False) is m
+
+
+@pytest.mark.parametrize("slope, acts", [(1, True), (6, False)])
+def test_amplifying_quotient_link_is_left_native(slope, acts):
+    # The quotient link carries the numerator output with coefficient 1 and
+    # the selector products with the denominator values. Values {1, 7} give
+    # the output an amplification of 7, above the limit of 2; {1, 2} pass.
+    m = Model()
+    b = m.binary("b")
+    x = m.integer("x", lb=0, ub=3)
+    h = m.continuous("h", lb=-10, ub=10)
+    m.subject_to(h == x / (1 + slope * b))
+    m.minimize(h)
+    assert verify_point(m, [1, 3, 3 / (1 + slope)]).ok
+    assert (strengthen(m, emit=False) is not m) == acts

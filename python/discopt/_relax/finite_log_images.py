@@ -7,6 +7,7 @@ All generated rows are planned before a new Model is created.
 
 from __future__ import annotations
 
+import functools
 import math
 import time
 from dataclasses import dataclass
@@ -36,6 +37,9 @@ _BITS = 4096
 # The broad Python incumbent path uses 1e-4; the strict validator can only narrow it.
 _ROW_TOL = max(ABS_TOL, 1e-4)
 _EPS = Q(1, 1 << 52)
+# Largest admitted ratio of another stored coefficient to a graph output's
+# coefficient in one generated row (see _Plan.amplified).
+_AMPLIFICATION = 2
 
 
 class _Decline(Exception):
@@ -70,6 +74,21 @@ class _Row:
     terms: dict[int, Q]
     lower: Q | None
     upper: Q | None
+    block: int | None = None  # id of the root expression of the planning block
+
+
+def _owned(method):
+    # Tag every row planned inside a block with the block's root expression.
+    @functools.wraps(method)
+    def wrapper(self, e, *args, **kwargs):
+        previous = self.current
+        self.current = id(e)
+        try:
+            return method(self, e, *args, **kwargs)
+        finally:
+            self.current = previous
+
+    return wrapper
 
 
 def _q(x) -> Q:
@@ -165,8 +184,11 @@ def _scale(magnitude: Q, product: bool = False) -> Q:
 
 
 class _Plan:
-    def __init__(self, model: Model):
+    def __init__(self, model: Model, refused: frozenset[int] = frozenset()):
         self.source = model
+        self.refused = refused
+        self.current: int | None = None
+        self.outputs: set[int] = set()
         self.vars = list(model._variables)
         if any(v.size != 1 or v.shape != () for v in self.vars):
             raise _Decline
@@ -632,6 +654,7 @@ class _Plan:
             prepared,
             None if lo is None else lo / scale * factor - error,
             None if hi is None else hi / scale * factor + error,
+            self.current,
         )
         for value in (error, row.lower, row.upper):
             if (
@@ -681,6 +704,7 @@ class _Plan:
             raise _Decline
         pad = Q(256) * _EPS * max(Q(1), abs(lo / scale), abs(hi / scale))
         h = self.newvar(lo / scale - pad, hi / scale + pad)
+        self.outputs.add(h)
         a = self.affine(e)
         if a is not None:
             envelope = a.magnitude + sum(v * self.magnitude(j) for j, v in a.magnitudes.items())
@@ -694,6 +718,7 @@ class _Plan:
             self.source_atoms.append(e)
         return h
 
+    @_owned
     def univariate(
         self,
         e: Expression,
@@ -763,6 +788,7 @@ class _Plan:
         self.row({t: Q(-1), **{z: Q(1) for z in zs}}, Q(0), Q(0))
         return zs
 
+    @_owned
     def root_product(self, e: Expression, arg: Expression) -> bool:
         if not (type(arg) is BinaryOp and arg.op == "*"):
             return False
@@ -923,6 +949,7 @@ class _Plan:
             return self.function(e.func_name, lo_value, u)
         raise _Decline
 
+    @_owned
     def quotient(self, e: Expression) -> bool:
         im = self.image(e.right)
         if im is None or len(im.values) < 2:
@@ -958,6 +985,7 @@ class _Plan:
         self.blocks += 1
         return True
 
+    @_owned
     def product(self, e: Expression) -> bool:
         if not (type(e) is BinaryOp and e.op == "*"):
             return False
@@ -1072,7 +1100,9 @@ class _Plan:
                     if a.constant:
                         self.visit(other, direction if a.constant > 0 else -direction)
                     return
-        if type(e) is FunctionCall and len(e.args) == 1 and e.func_name in ("sqrt", "log", "exp"):
+        if id(e) in self.refused:
+            pass  # an amplifying block stays native; its children are still visited
+        elif type(e) is FunctionCall and len(e.args) == 1 and e.func_name in ("sqrt", "log", "exp"):
             arg = e.args[0]
             try:
                 if e.func_name == "sqrt" and self.root_product(e, arg):
@@ -1119,6 +1149,22 @@ class _Plan:
         elif type(e) is FunctionCall:
             for a in e.args:
                 self.visit(a)
+
+    def amplified(self) -> set[int | None]:
+        """Blocks whose rows carry a graph output with a small relative coefficient.
+
+        The ratio of the largest other coefficient to the output's coefficient
+        bounds how far a tolerance-sized row movement moves the output, while
+        the output's graph admits only a much smaller pad.
+        """
+        offending = set()
+        for r in self.rows:
+            self.tick(len(r.terms))
+            for h in self.outputs.intersection(r.terms):
+                other = max((abs(a) for j, a in r.terms.items() if j != h), default=Q(0))
+                if other > _AMPLIFICATION * abs(r.terms[h]):
+                    offending.add(r.block)
+        return offending
 
     def install(self) -> Model:
         dst = Model(self.source.name)
@@ -1204,17 +1250,32 @@ def strengthen(model: Model, *, emit: bool = True, allowed: bool = True) -> Mode
             v.var_type in (VarType.BINARY, VarType.INTEGER) for v in variables
         ):
             raise _Decline
-        p = _Plan(model)
-        p.tick(len(variables))  # Charge the necessary-condition scan too.
-        if p.native_quadratic():
+        # Plan, then refuse every block whose rows amplify a graph output by
+        # more than the limit and plan again without those blocks.
+        refused: frozenset[int] = frozenset()
+        for _round in range(8):
+            p = _Plan(model, refused)
+            p.tick(len(variables))  # Charge the necessary-condition scan too.
+            if p.native_quadratic():
+                raise _Decline
+            p.index_rows()
+            if model._objective is not None:
+                p.visit(
+                    model._objective.expression,
+                    1 if model._objective.sense.value == "minimize" else -1,
+                )
+            for c in model._constraints:
+                p.visit(c.body, 1 if c.sense == "<=" else -1 if c.sense == ">=" else 0)
+            offending = p.amplified()
+            if None in offending:
+                raise _Decline
+            if not offending:
+                break
+            if offending <= refused:
+                raise _Decline
+            refused = refused | offending
+        else:
             raise _Decline
-        p.index_rows()
-        if model._objective is not None:
-            p.visit(
-                model._objective.expression, 1 if model._objective.sense.value == "minimize" else -1
-            )
-        for c in model._constraints:
-            p.visit(c.body, 1 if c.sense == "<=" else -1 if c.sense == ">=" else 0)
         applicable = p.blocks > 0
         if applicable:
             if p.sparse_root_plan():
