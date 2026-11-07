@@ -602,13 +602,13 @@ def test_f3_fresh_only_node_must_have_one_fresh_selector(mixed):
     lam = model.continuous("lambda", lb=0)
     model.minimize(-lam)
     for i in range(2):
-        count = 1 if mixed and i == 1 else 200
+        count = 1 if mixed and i == 1 else 1000
         roots = [model.binary(f"f{i}_{j}") for j in range(count)]
         copies = [model.continuous(f"c{i}_{j}", lb=-10, ub=10) for j in range(count)]
         for j, (root, copy) in enumerate(zip(roots, copies)):
             model.subject_to(copy == root)
             values[root.name] = float(j == 0)
-            values[copy.name] = float(j == 0) + 5e-7
+            values[copy.name] = float(j == 0) + 9e-7
         rhs = SumOverExpression([1.2 * c for c in copies])
         if mixed and i == 1:
             y = model.binary("donor")
@@ -622,18 +622,20 @@ def test_f3_fresh_only_node_must_have_one_fresh_selector(mixed):
             model.subject_to(SumOverExpression(roots) == 1)
         model.subject_to(k[i][0] == rhs)
         for t in range(3):
-            fuel = 1.2 * (1 + count * 5e-7) - (t * rate if i == 0 else 0.0)
+            power = (1.0 if i == 0 else 0.0) if mixed else 0.5
+            fuel = 1.2 * (1 + count * 9e-7) - t * rate * power
             values[k[i][t].name] = fuel
-            values[p[i][t].name] = 1.0 / fuel if i == 0 else 0.0
-            model.subject_to(k[i][t] * p[i][t] <= 2.0)
+            values[p[i][t].name] = power / fuel
+            model.subject_to(k[i][t] * p[i][t] <= (2.0 if mixed else 0.6))
             if t < 2:
                 model.subject_to(k[i][t + 1] == k[i][t] - rate * k[i][t] * p[i][t])
-        model.subject_to(lam * p[i][-1] == k[i][-1] * p[i][-1])
+        rhs = k[i][-1] * p[i][-1] if mixed else sum(0.5 * k[j][-1] * p[j][-1] for j in range(2))
+        model.subject_to(lam * p[i][-1] == rhs)
     for t in range(3):
         model.subject_to(sum(k[i][t] * p[i][t] for i in range(2)) == 1)
     values["lambda"] = values["k02"]
     _accepted(model, values)
-    assert values["lambda"] > 1.2001
+    assert values["lambda"] > 1.201
     assert _bound(model) is None
 
 
