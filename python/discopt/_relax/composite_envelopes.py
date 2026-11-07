@@ -31,6 +31,7 @@ _EXACT_BUDGET = 1_000_000
 _ATOM_BUDGET = 2_000_000
 _SCALAR_BUDGET = 100_000
 _SCALAR_CALL = 2_048
+_SCALAR_LOOKUPS = 4_096
 _RADIAL_FIRST = 8_000
 _RADIAL_STEP = 32_000
 _RADIAL_NATIVE_RESERVE = 60
@@ -172,6 +173,7 @@ class Budget:
     root_ranges: dict = dataclasses.field(default_factory=dict)
     visits: int = 0
     scalar_work: int = 0
+    scalar_lookups: int = 0
     atoms: int = 0
     exact: int = 0
     seconds: float = 0.0
@@ -404,6 +406,9 @@ def scalar_range(node, lb, ub, analysis, deadline=None):
     start = time.perf_counter()
     inherited = None
     try:
+        if state.scalar_lookups >= _SCALAR_LOOKUPS:
+            return None
+        state.scalar_lookups += 1
         if node not in state.scalar_cache:
             state.check(deadline)
         if state.scalar_work >= _SCALAR_BUDGET and node not in state.root_ranges:
