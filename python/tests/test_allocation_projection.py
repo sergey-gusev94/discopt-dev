@@ -306,3 +306,13 @@ def test_length_one_vectors_refuse_without_changing_layout():
     m.minimize(t + z)
     assert prepare(m) is m
     assert x.shape == (1,)
+
+
+def test_markers_are_opt_in_and_do_not_pollute_default_cli_output(monkeypatch, capsys):
+    monkeypatch.delenv("DISCOPT_FEATURE_MARKERS", raising=False)
+    m, *_ = model()
+    assert prepare(m) is not m
+    assert capsys.readouterr().out == ""
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    assert prepare(m) is not m
+    assert "[feature] name=allocationprojection applicable=1 acted=1" in capsys.readouterr().out

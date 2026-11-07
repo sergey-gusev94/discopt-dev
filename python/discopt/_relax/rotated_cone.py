@@ -479,11 +479,12 @@ def prepare(model, *, deadline=None):
     except _Decline:
         new = model
         changed = 0
-    print(
-        f"[feature] name=allocationprojection applicable={int(changed > 0)} "
-        f"acted={int(changed > 0)} seconds={time.perf_counter() - start:.9f}",
-        flush=True,
-    )
+    if os.environ.get("DISCOPT_FEATURE_MARKERS", "").lower() in {"1", "true", "yes", "on"}:
+        print(
+            f"[feature] name=allocationprojection applicable={int(changed > 0)} "
+            f"acted={int(changed > 0)} seconds={time.perf_counter() - start:.9f}",
+            flush=True,
+        )
     return new
 
 

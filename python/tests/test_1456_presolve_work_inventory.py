@@ -310,6 +310,7 @@ _BUDGET_HOME = {
     # ``truck`` forced (81.5 s across 10.9 M correctly-budgeted iterations).
     "PresolveDeadline": "discopt._relax.presolve_deadline",
     "_SOC_SCAN_WORK_BUDGET": "discopt._relax.soc_rewrite",
+    "_MAX_WORK": "discopt._relax.rotated_cone",
 }
 
 _CATEGORIES = ("terminal", "bounded", "wall", "trivial", "residual")
@@ -419,6 +420,7 @@ INVENTORY: tuple[tuple[str, str, str, str], ...] = (
     ),
     # #1933: one pass over every row; stops (keeping the rows already rewritten,
     # each exact on its own) when the work allowance is spent.
+    ("discopt._relax.rotated_cone", "_prepare_rotated_cones", "bounded", "_MAX_WORK"),
     ("discopt._relax.soc_rewrite", "rewrite_squared_soc", "bounded", "_SOC_SCAN_WORK_BUDGET"),
     ("discopt._relax.soc_rewrite", "rewrite_squared_soc_rows", "bounded", "_SOC_SCAN_WORK_BUDGET"),
     # --- wall: role 2, recorded in the #912 inventory -------------------------
