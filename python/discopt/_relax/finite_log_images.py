@@ -184,7 +184,7 @@ def _scale(magnitude: Q, product: bool = False) -> Q:
 
 
 class _Plan:
-    def __init__(self, model: Model, refused: frozenset[int] = frozenset()):
+    def __init__(self, model: Model, refused: frozenset[int] = frozenset(), work: int = 0):
         self.source = model
         self.refused = refused
         self.current: int | None = None
@@ -193,7 +193,8 @@ class _Plan:
         if any(v.size != 1 or v.shape != () for v in self.vars):
             raise _Decline
         self.ids = {id(v): i for i, v in enumerate(self.vars)}
-        self.work = 0
+        # Work already charged by earlier rounds of the same attempt.
+        self.work = work
         self.memory = 0
         self.depth = 0
         self.charge(512 * len(self.vars))
@@ -1252,9 +1253,11 @@ def strengthen(model: Model, *, emit: bool = True, allowed: bool = True) -> Mode
             raise _Decline
         # Plan, then refuse every block whose rows amplify a graph output by
         # more than the limit and plan again without those blocks.
+        # One work budget covers every round, including discarded plans.
         refused: frozenset[int] = frozenset()
+        spent = 0
         for _round in range(8):
-            p = _Plan(model, refused)
+            p = _Plan(model, refused, spent)
             p.tick(len(variables))  # Charge the necessary-condition scan too.
             if p.native_quadratic():
                 raise _Decline
@@ -1267,6 +1270,7 @@ def strengthen(model: Model, *, emit: bool = True, allowed: bool = True) -> Mode
             for c in model._constraints:
                 p.visit(c.body, 1 if c.sense == "<=" else -1 if c.sense == ">=" else 0)
             offending = p.amplified()
+            spent = p.work
             if None in offending:
                 raise _Decline
             if not offending:

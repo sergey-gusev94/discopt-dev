@@ -534,3 +534,24 @@ def test_amplifying_quotient_link_is_left_native(slope, acts):
     m.minimize(h)
     assert verify_point(m, [1, 3, 3 / (1 + slope)]).ok
     assert (strengthen(m, emit=False) is not m) == acts
+
+
+@pytest.mark.parametrize("refusal", [False, True])
+def test_work_budget_spans_amplification_rebuilds(refusal):
+    # Repeated valid rows make one planning round cost over half the budget.
+    # Alone, the {1, 2} quotient fits in one round and is installed. With a
+    # refused {1, 7} quotient the rebuild must continue the same work count,
+    # so the attempt exceeds the budget and returns the identical model.
+    m = Model()
+    b = m.binary("b")
+    x = m.integer("x", lb=0, ub=3)
+    k = m.continuous("k", lb=-10, ub=10)
+    objective = k
+    m.subject_to(k == x / (1 + b))
+    if refusal:
+        h = m.continuous("h", lb=-10, ub=10)
+        m.subject_to(h == x / (1 + 6 * b))
+        objective = objective + h
+    m.minimize(objective)
+    m._constraints.extend([x <= 3] * 45000)
+    assert (strengthen(m, emit=False) is m) == refusal
