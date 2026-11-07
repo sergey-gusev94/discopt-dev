@@ -239,7 +239,7 @@ def test_original_evaluation_cannot_be_hidden_by_canonicalization(monkeypatch, u
         # the original evaluation loses the unit-scale variable sum.
         body = (2**60 + x[0] + x[1] + x[2]) - 2**60
     m.subject_to(body <= 1)
-    m.minimize(x[0] * x[3] + x[1] * x[3] - x[3])
+    m.minimize(sum(x[k] * x[3] for k in range(3)) - x[3])
     off = build(m, monkeypatch, False)
     on = build(m, monkeypatch)
     assert fixed(on) == fixed(off)
