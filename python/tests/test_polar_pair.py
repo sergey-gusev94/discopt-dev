@@ -570,3 +570,195 @@ def test_canonical_work_budget_is_deterministic():
         with pytest.raises(RelaxationBuildAborted):
             canonicalize(model, max_work=1)
         assert canonicalize(model, max_work=1000).objective is not None
+
+
+def _matched_model():
+    import discopt.modeling as dm
+    from discopt import Model
+
+    model = Model()
+    r = model.continuous("radius", lb=0, ub=2)
+    a = model.continuous("angle", lb=-1, ub=1)
+    model.minimize(r * dm.cos(a))
+    model.subject_to(r * dm.sin(a) >= -0.5)
+    return model
+
+
+def test_exhausted_native_plan_is_charged_and_not_retried(monkeypatch):
+    """Exercise the actual 16300-pair reservation boundary, not a fake limit."""
+    import discopt.modeling as dm
+    from discopt import Model
+    from discopt._relax import polar_pair as pp
+    from discopt._relax.canonical_expr import canonicalize, RelaxationBuildAborted
+    from discopt.solver import _scoped_deep_recursion
+
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    model = Model()
+    r = model.continuous("radius", lb=0, ub=2)
+    for k in range(16300):
+        a = model.continuous(f"angle{k}", lb=-1, ub=1)
+        model.subject_to(r * dm.cos(a) >= -0.5)
+        model.subject_to(r * dm.sin(a) >= -0.5)
+    model.minimize(r)
+
+    @pp.scoped
+    def solve(model):
+        state = pp.STATE.get()
+        assert state is not None
+        dag = _scoped_deep_recursion(canonicalize)(model)
+        before = state.recognition_work
+        with pytest.raises(RelaxationBuildAborted):
+            pp.prepare(dag, state)
+        assert before < state.recognition_work == pp.MAX_VISITS
+        assert state.plans[id(dag)].dag is dag
+        assert isinstance(state.plans[id(dag)], pp.RefusedPlan)
+        interned = len(dag._intern)
+        from discopt._relax.canonical_expr import _Canonicalizer
+
+        monkeypatch.setattr(
+            _Canonicalizer, "_mk", lambda *a: pytest.fail("retried interning")
+        )
+        monkeypatch.setattr(
+            pp, "recognitions", lambda *a: pytest.fail("retried recognition")
+        )
+        with pytest.raises(RelaxationBuildAborted):
+            pp.prepare(dag, state)
+        assert len(dag._intern) == interned
+        assert state.recognition_work == pp.MAX_VISITS
+        # A different DAG is declined before even accessing its nodes.
+        with pytest.raises(RelaxationBuildAborted):
+            pp.prepare(object(), state)
+
+    solve(model)
+
+
+def test_recognition_refusal_is_cached_before_final_reservation(monkeypatch):
+    from discopt._relax import polar_pair as pp
+    from discopt._relax.canonical_expr import canonicalize, RelaxationBuildAborted
+
+    model = _matched_model()
+    dag = canonicalize(model)
+    state = pp.State(
+        model, ((0.0, 2.0), (-1.0, 1.0)), recognition_work=pp.MAX_VISITS - 2
+    )
+    with pytest.raises(RelaxationBuildAborted):
+        pp.prepare(dag, state)
+    assert state.recognition_work == pp.MAX_VISITS
+    assert isinstance(state.plans[id(dag)], pp.RefusedPlan)
+    monkeypatch.setattr(pp, "recognitions", lambda *a: pytest.fail("retried scan"))
+    with pytest.raises(RelaxationBuildAborted):
+        pp.prepare(dag, state)
+
+
+def test_term_refusal_charges_work_and_pins_the_dag(monkeypatch):
+    from discopt._relax import polar_pair as pp
+    from discopt._relax.canonical_expr import canonicalize, RelaxationBuildAborted
+
+    model = _matched_model()
+    dag = canonicalize(model)
+    state = pp.State(model, ((0.0, 2.0), (-1.0, 1.0)))
+    monkeypatch.setattr(pp, "MAX_TERMS", 1)
+    with pytest.raises(RelaxationBuildAborted):
+        pp.prepare(dag, state)
+    used = state.recognition_work
+    assert 0 < used < pp.MAX_VISITS
+    assert state.plans[id(dag)].dag is dag
+    monkeypatch.setattr(pp, "recognitions", lambda *a: pytest.fail("retried scan"))
+    with pytest.raises(RelaxationBuildAborted):
+        pp.prepare(dag, state)
+    assert state.recognition_work == used
+
+
+@pytest.mark.parametrize("admitted", [True, False])
+@pytest.mark.parametrize("call", ["keyword", "positional", "default", "spent"])
+def test_gate_time_counts_once_against_the_solve_budget(monkeypatch, admitted, call):
+    from discopt._relax import polar_pair as pp
+
+    model = _matched_model()
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    clock = [10.0]
+    monkeypatch.setattr(pp.time, "perf_counter", lambda: clock[0])
+    original = pp.prefilter
+
+    def timed_gate(model):
+        clock[0] += 5.0
+        return original(model) if admitted else False
+
+    monkeypatch.setattr(pp, "prefilter", timed_gate)
+
+    @pp.scoped
+    def solve_model(model, time_limit=60.0):
+        return time_limit
+
+    @pp.scoped
+    def solve(model, time_limit=60.0):
+        # Both STATE and BLOCKED inheritance avoid a second debit/gate.
+        return solve_model(model, time_limit=time_limit)
+
+    if call == "keyword":
+        result = solve(model, time_limit=60.0)
+    elif call == "positional":
+        result = solve(model, 60.0)
+    elif call == "spent":
+        result = solve(model, time_limit=2.0)
+    else:
+        result = solve(model)
+    assert result == (0.0 if call == "spent" else 55.0)
+    assert clock[0] == 15.0
+
+
+def test_feature_marker_matches_protocol(monkeypatch, capsys):
+    import re
+    from discopt._relax import polar_pair as pp
+    from discopt._relax.convexity import interval as iv
+
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+
+    @pp.scoped
+    def solve_model(model):
+        iv.sin(iv.Interval(-1.0, 1.0))
+
+    solve_model(_matched_model())
+    lines = capsys.readouterr().err.splitlines()
+    feature = [s for s in lines if s.startswith("[feature]")]
+    assert len(feature) == 1
+    assert re.fullmatch(
+        r"\[feature\] name=polarpair applicable=1 acted=1 seconds=\d+\.\d+", feature[0]
+    )
+    assert any(s.startswith("[polarpair] build_rows=") for s in lines)
+
+
+def test_feature_marker_with_benchmark_parser(monkeypatch, capsys):
+    """Optional cross-repository contract; local campaign sets this explicit path."""
+    import importlib.util
+    import os
+    import sys
+    from pathlib import Path
+    from discopt._relax import polar_pair as pp
+    from discopt._relax.convexity import interval as iv
+
+    parser_path = os.environ.get("MINLP_BENCH_PARSER")
+    if not parser_path:
+        pytest.skip("set MINLP_BENCH_PARSER to minlp-bench/bench.py for integration")
+    monkeypatch.syspath_prepend(str(Path(parser_path).parent))
+    spec = importlib.util.spec_from_file_location("polar_bench_parser", parser_path)
+    bench = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, bench)
+    spec.loader.exec_module(bench)
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+
+    @pp.scoped
+    def solve_model(model):
+        iv.cos(iv.Interval(-1.0, 1.0))
+
+    solve_model(_matched_model())
+    output = capsys.readouterr().err
+    parsed = bench.parse_features(output)
+    assert parsed["polarpair"]["applicable"] == 1
+    assert parsed["polarpair"]["acted"] == 1
+    assert parsed["polarpair"]["seconds"] >= 0
+    monkeypatch.setattr(pp, "prefilter", lambda model: False)
+    solve_model(_matched_model())
+    refused = bench.parse_features(capsys.readouterr().err)["polarpair"]
+    assert refused["applicable"] == refused["acted"] == 0
+    assert refused["seconds"] >= 0

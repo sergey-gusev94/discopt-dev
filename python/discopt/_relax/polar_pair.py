@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import contextvars
 import functools
+import inspect
+import numbers
 import math
 import os
 import sys
@@ -270,9 +272,45 @@ def scoped(fn):
     reads the switches. Nested calls inherit the safe policy; no global monkeypatch.
     """
 
+    signature = (
+        inspect.signature(fn) if fn.__name__ in ("solve", "solve_model") else None
+    )
+    time_parameter = signature.parameters.get("time_limit") if signature else None
+
     @functools.wraps(fn)
     def wrap(model, *args, **kwargs):
         gate_start = time.perf_counter() if enabled() else 0.0
+
+        def call_remaining():
+            # Charge this outer gate once. Nested calls inherit STATE/BLOCKED
+            # and their owner's already reduced budget. Admission itself stays
+            # deterministic, independent of the wall-clock solve deadline.
+            if time_parameter is None:
+                return fn(model, *args, **kwargs)
+            bound = signature.bind_partial(model, *args, **kwargs)
+            limit = bound.arguments.get("time_limit", time_parameter.default)
+            if isinstance(limit, numbers.Real) and math.isfinite(limit) and limit >= 0:
+                remaining = max(0.0, limit - (time.perf_counter() - gate_start))
+                # Preserve positional/keyword spelling for the owner's wrappers.
+                forwarded = dict(kwargs)
+                positional = list(args)
+                names = [
+                    p.name
+                    for p in signature.parameters.values()
+                    if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+                ]
+                index = names.index("time_limit") - 1 if "time_limit" in names else None
+                if (
+                    "time_limit" not in kwargs
+                    and index is not None
+                    and len(args) > index
+                ):
+                    positional[index] = remaining
+                else:
+                    forwarded["time_limit"] = remaining
+                return fn(model, *positional, **forwarded)
+            # Preserve the original budget validator's handling of invalid input.
+            return fn(model, *args, **kwargs)
 
         def declined():
             if fn.__name__ not in ("solve_model", "solve"):
@@ -280,7 +318,7 @@ def scoped(fn):
             elapsed = time.perf_counter() - gate_start
             token = BLOCKED.set(True)
             try:
-                return fn(model, *args, **kwargs)
+                return call_remaining()
             finally:
                 BLOCKED.reset(token)
                 print(
@@ -363,13 +401,18 @@ def scoped(fn):
         token = STATE.set(state)
         safe = ACTIVE.set(True)
         try:
-            return fn(model, *args, **kwargs)
+            return call_remaining()
         finally:
             ACTIVE.reset(safe)
             STATE.reset(token)
             clear_range_caches(model)
             print(
-                f"[feature] name=polarpair applicable={int(state.applicable)} acted={int(state.acted)} seconds={state.seconds:.6f} build_rows={state.build_rows} support_rows={state.support_rows} range_calls={state.range_calls} recognition_work={state.recognition_work}",
+                f"[feature] name=polarpair applicable={int(state.applicable)} acted={int(state.acted)} seconds={state.seconds:.6f}",
+                file=sys.stderr,
+                flush=True,
+            )
+            print(
+                f"[polarpair] build_rows={state.build_rows} support_rows={state.support_rows} range_calls={state.range_calls} recognition_work={state.recognition_work}",
                 file=sys.stderr,
                 flush=True,
             )
@@ -440,61 +483,83 @@ class Plan:
         return self.monic[key]
 
 
+@dataclass
+class RefusedPlan:
+    """Pin a refused DAG so its identity cannot be recycled within this solve."""
+
+    dag: object
+    reason: str
+
+
 def prepare(dag, state):
-    """One bounded pass per DAG, reused across box-dependent LP builds."""
-    cached = state.plans.get(id(dag))
-    if cached is not None:
-        return cached
+    """Cache every outcome and charge failed work against the solve budget."""
     from discopt._relax.canonical_expr import _Canonicalizer, RelaxationBuildAborted
 
+    cached = state.plans.get(id(dag))
+    if isinstance(cached, RefusedPlan):
+        raise RelaxationBuildAborted(cached.reason)
+    if cached is not None:
+        return cached
     available = MAX_VISITS - state.recognition_work
+    if available <= 0:
+        # A global refusal is enough: do not retain arbitrarily many later DAGs.
+        # In particular, do not even materialize dag.nodes after exhaustion.
+        raise RelaxationBuildAborted("polar solve work budget exhausted")
     work = [available]
-    hits = list(recognitions(dag, work))
-    if len(hits) > MAX_TERMS:
-        raise RelaxationBuildAborted("polar term budget exhausted")
-    kinds = {}
-    for hit in hits:
-        kinds.setdefault((hit[0], hit[1]), set()).add(hit[2])
-    eligible = {key for key, ts in kinds.items() if ts == {"sin", "cos"}}
-    canon = _Canonicalizer(dag.model, work_budget=work)
-    canon._intern = dag._intern
-    products = []
-    factored = []
-    # Snapshot: new monomials are interned below and must not extend this scan.
-    for node in nodes(dag):
-        hit = product(node, work)
-        if hit is not None and (hit[0], hit[1]) in eligible:
-            products.append((node, hit))
-        if (
-            node.kind != "prod"
-            or len(node.children) != 2
-            or tuple(node.payload[0]) != (1.0, 1.0)
-        ):
-            continue
-        z, sm = node.children
-        if z.kind == "sum":
-            z, sm = sm, z
-        if sm.kind != "sum" or not 1 < len(sm.children) <= 8:
-            continue
-        terms = tuple(canon._prod([(z, 1.0), (ch, 1.0)]) for ch in sm.children)
-        matches = [product(t, work) for t in terms]
-        if any(h is not None and (h[0], h[1]) in eligible for h in matches):
-            factored.append((node, z, sm, terms))
-            products.extend(
-                (t, h)
-                for t, h in zip(terms, matches)
-                if h is not None and (h[0], h[1]) in eligible
-            )
-    if len(products) > MAX_TERMS:
-        raise RelaxationBuildAborted("polar exposed-term budget exhausted")
-    # New native monomials cost at most a fixed number of operations per term.
-    # Reserve those operations before adding any LP data.
-    charge(work, 32 * len(products) + 32 * len(factored))
-    canon._work_budget = None
-    plan = Plan(dag, tuple(products), tuple(factored), eligible, canon)
-    state.plans[id(dag)] = plan
-    state.recognition_work += available - work[0]
-    return plan
+    try:
+        hits = list(recognitions(dag, work))
+        if len(hits) > MAX_TERMS:
+            raise RelaxationBuildAborted("polar term budget exhausted")
+        kinds = {}
+        for hit in hits:
+            kinds.setdefault((hit[0], hit[1]), set()).add(hit[2])
+        eligible = {key for key, ts in kinds.items() if ts == {"sin", "cos"}}
+        canon = _Canonicalizer(dag.model, work_budget=work)
+        canon._intern = dag._intern
+        products = []
+        factored = []
+        # Snapshot: new monomials are interned below and must not extend this scan.
+        for node in nodes(dag):
+            hit = product(node, work)
+            if hit is not None and (hit[0], hit[1]) in eligible:
+                products.append((node, hit))
+            if (
+                node.kind != "prod"
+                or len(node.children) != 2
+                or tuple(node.payload[0]) != (1.0, 1.0)
+            ):
+                continue
+            z, sm = node.children
+            if z.kind == "sum":
+                z, sm = sm, z
+            if sm.kind != "sum" or not 1 < len(sm.children) <= 8:
+                continue
+            terms = tuple(canon._prod([(z, 1.0), (ch, 1.0)]) for ch in sm.children)
+            matches = [product(t, work) for t in terms]
+            if any(h is not None and (h[0], h[1]) in eligible for h in matches):
+                factored.append((node, z, sm, terms))
+                products.extend(
+                    (t, h)
+                    for t, h in zip(terms, matches)
+                    if h is not None and (h[0], h[1]) in eligible
+                )
+        if len(products) > MAX_TERMS:
+            raise RelaxationBuildAborted("polar exposed-term budget exhausted")
+        # New native monomials cost at most a fixed number of operations per term.
+        # Reserve those operations before adding any LP data.
+        charge(work, 32 * len(products) + 32 * len(factored))
+        canon._work_budget = None
+        plan = Plan(dag, tuple(products), tuple(factored), eligible, canon)
+    except RelaxationBuildAborted as error:
+        state.plans[id(dag)] = RefusedPlan(dag, str(error))
+        raise
+    else:
+        state.plans[id(dag)] = plan
+        return plan
+    finally:
+        # A failed reservation consumes the remaining quota conservatively.
+        # Actual scan/intern work is charged on every exit, not just success.
+        state.recognition_work += available - max(0, work[0])
 
 
 def relaxation_rep(ctx, plan, node):
