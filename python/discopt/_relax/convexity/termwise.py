@@ -962,6 +962,12 @@ def support_function(proof, state):
 
 def _affine_envelope(expr, indices, work):
     """Exact affine row and absolute leaf magnitudes before cancellation."""
+    def scalar(value):
+        result = _finite(value)
+        if result and not Q(1, 2**100) <= abs(result) <= 2**100:
+            raise Refuse("unsupported intermediate constant")
+        return result
+
     row, magnitude = {}, {}
     stack = [(expr, Q(1))]
     count = 0
@@ -972,9 +978,7 @@ def _affine_envelope(expr, indices, work):
         if weight and not Q(1, 2**100) <= abs(weight) <= 2**100:
             raise Refuse("unsupported intermediate scaling")
         if isinstance(node, Constant):
-            scalar = _finite(node.value)
-            if scalar and not Q(1, 2**100) <= abs(scalar) <= 2**100:
-                raise Refuse("unsupported intermediate constant")
+            scalar(node.value)
         if isinstance(node, Variable):
             key = (indices[id(node)],)
             value = weight
@@ -989,9 +993,9 @@ def _affine_envelope(expr, indices, work):
             continue
         elif isinstance(node, BinaryOp) and node.op == "*":
             if isinstance(node.left, Constant):
-                stack.append((node.right, work.number(weight * _finite(node.left.value))))
+                stack.append((node.right, work.number(weight * scalar(node.left.value))))
             elif isinstance(node.right, Constant):
-                stack.append((node.left, work.number(weight * _finite(node.right.value))))
+                stack.append((node.left, work.number(weight * scalar(node.right.value))))
             else:
                 raise Refuse("nonaffine premise")
             continue
