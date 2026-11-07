@@ -268,6 +268,23 @@ def clear_range_caches(model):
     model.__dict__.pop("_convexity_classification_cache", None)
 
 
+def owns_gate_clock(model, entry):
+    """Whether this owner, rather than its caller, must charge the outer gate."""
+    pending = ENTRY_CLOCK.get()
+    return pending is not None and pending[0] is model and pending[1] == entry
+
+
+def in_solve_scope():
+    return STATE.get() is not None or BLOCKED.get()
+
+
+def remaining_time_limit(limit, started):
+    """Clamp route budgets to the owner's deadline within a gated solve only."""
+    if limit is None or not in_solve_scope():
+        return limit
+    return max(0.0, float(limit) - (time.perf_counter() - started))
+
+
 def solve_clock_start(model, entry):
     """Start the owner's solve clock before the outer gate, exactly once.
 
@@ -276,7 +293,7 @@ def solve_clock_start(model, entry):
     that remainder, as they do with the feature off.
     """
     pending = ENTRY_CLOCK.get()
-    if pending is not None and pending[0] is model and pending[1] == entry:
+    if owns_gate_clock(model, entry):
         ENTRY_CLOCK.set(None)
         return pending[2]
     return time.perf_counter()

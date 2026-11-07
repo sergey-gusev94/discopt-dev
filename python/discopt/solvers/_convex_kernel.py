@@ -1446,7 +1446,10 @@ def _attempt_convex_solve(
 
     import numpy as np
 
+    from discopt._relax.polar_pair import remaining_time_limit
     from discopt.modeling.core import SolveResult
+
+    attempt_started = time.perf_counter()
 
     spec = build_convex_spec(model)
     if spec is None:
@@ -1459,7 +1462,12 @@ def _attempt_convex_solve(
             logger.info("convex kernel: deferring to the convex-MINLP route (%s)", reason)
             return None
 
-    budget = min(time_limit, float(os.environ.get("DISCOPT_CONVEX_KERNEL_BUDGET", "120")))
+    # The public owner has already charged its gate. Charge this attempt's
+    # spec construction and route probe before handing time to the native tree.
+    budget = min(
+        remaining_time_limit(time_limit, attempt_started),
+        float(os.environ.get("DISCOPT_CONVEX_KERNEL_BUDGET", "120")),
+    )
     t0 = time.perf_counter()
     try:
         r = solve_convex_tree(

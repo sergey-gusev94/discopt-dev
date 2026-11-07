@@ -6555,6 +6555,7 @@ def _recover_if_else_auxes(model: "Model") -> int:
 
 from discopt._relax.polar_pair import (
     scoped as _polar_scoped,
+    remaining_time_limit as _polar_remaining_time_limit,
     solve_clock_start as _polar_solve_clock_start,
 )
 
@@ -10457,7 +10458,7 @@ class Model:
                     "seam for a starting point or its duals. Solve without stream=True to use it."
                 )
             return self._solve_streaming(
-                time_limit=time_limit,
+                time_limit=_polar_remaining_time_limit(time_limit, _t_solve0),
                 gap_tolerance=gap_tolerance,
                 abs_gap_tolerance=abs_gap_tolerance,
                 **kwargs,
@@ -10881,7 +10882,7 @@ class Model:
                         "node_callback": node_callback,
                         "abs_gap_tolerance": abs_gap_tolerance,
                     },
-                    time_limit=time_limit,
+                    time_limit=_polar_remaining_time_limit(time_limit, _t_solve0),
                 )
 
             try:
@@ -10905,10 +10906,11 @@ class Model:
                     # See ``convex_kernel_reserve_seconds`` for the measured closure
                     # of every other candidate (predictor, free seed, pump seed, and
                     # the ORACLE-seed ceiling that kills the #764 port outright).
-                    _ck_reserve = convex_kernel_reserve_seconds(float(time_limit))
+                    _ck_available = _polar_remaining_time_limit(time_limit, _t_solve0)
+                    _ck_reserve = convex_kernel_reserve_seconds(float(_ck_available))
                     _ck_res = try_convex_solve(
                         self,
-                        time_limit=max(0.0, float(time_limit) - _ck_reserve),
+                        time_limit=max(0.0, float(_ck_available) - _ck_reserve),
                         gap_tolerance=gap_tolerance,
                         defer_to=_route_preempts_convex_kernel,
                     )

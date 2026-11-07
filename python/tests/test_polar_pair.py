@@ -794,3 +794,166 @@ def test_snapshot_reservation_refuses_before_copying_nodes():
     assert state.plans[id(dag)].dag is dag
     with pytest.raises(RelaxationBuildAborted):
         pp.prepare(dag, state)
+
+
+@pytest.mark.parametrize(
+    "enabled,gate_seconds,setup_seconds",
+    [(True, 0.5, 0.0), (True, 0.5, 0.25), (True, 5.0, 0.0),
+     (True, 5.0, 0.25), (False, 0.5, 0.25)],
+)
+def test_public_convex_kernel_uses_the_shared_deadline(
+    monkeypatch, enabled, gate_seconds, setup_seconds
+):
+    """Run the actual spec builder, route probe and native convex tree.
+
+    Only the clock and observers are controlled. The tree consumes its whole
+    granted virtual slice; the public route must not grant time twice.
+    """
+    import discopt.modeling as dm
+    import discopt.solver as solver
+    from discopt import Model
+    from discopt._relax import polar_pair as pp
+    from discopt.solvers import _convex_kernel as ck
+
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    monkeypatch.setenv("DISCOPT_CONVEX_KERNEL", "1")
+    monkeypatch.setenv("DISCOPT_CONVEX_KERNEL_RESERVE_FRAC", "0")
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", str(int(enabled)))
+    monkeypatch.setenv("DISCOPT_POLAR_SHARING", str(int(enabled)))
+    model = Model()
+    x = model.continuous("x", lb=0, ub=10)
+    k = model.integer("k", lb=0, ub=3)
+    model.subject_to(k <= x)
+    model.subject_to(dm.exp(x) <= 5)
+    model.maximize(x + k)
+    clock = [10.0]
+    requested = 2.0
+    deadline = clock[0] + requested
+    monkeypatch.setattr(pp.time, "perf_counter", lambda: clock[0])
+    native_gate = pp.prefilter
+    native_spec = ck.build_convex_spec
+    native_probe = solver._convex_route_preempts_kernel
+    native_tree = ck.solve_convex_tree
+    calls = {"gate": 0, "spec": 0, "probe": [], "tree": []}
+
+    def gate(model):
+        calls["gate"] += 1
+        clock[0] += gate_seconds
+        return native_gate(model)
+
+    def spec(model):
+        calls["spec"] += 1
+        result = native_spec(model)
+        assert result is not None
+        clock[0] += setup_seconds
+        return result
+
+    def probe(model, options, time_limit):
+        calls["probe"].append(time_limit)
+        assert time_limit == (max(0.0, deadline - clock[0]) if enabled else requested)
+        reason = native_probe(model, options, time_limit=time_limit)
+        assert reason is None
+        clock[0] += setup_seconds
+        return reason
+
+    def tree(spec, **kwargs):
+        budget = kwargs["time_limit_s"]
+        calls["tree"].append(budget)
+        assert budget == (max(0.0, deadline - clock[0]) if enabled else requested)
+        result = native_tree(spec, **kwargs)
+        clock[0] += budget
+        return result
+
+    monkeypatch.setattr(pp, "prefilter", gate)
+    monkeypatch.setattr(ck, "build_convex_spec", spec)
+    monkeypatch.setattr(solver, "_convex_route_preempts_kernel", probe)
+    monkeypatch.setattr(ck, "solve_convex_tree", tree)
+    result = model.solve(time_limit=requested, threads=1, deterministic=True)
+    assert calls["gate"] == int(enabled)
+    assert calls["spec"] == len(calls["probe"]) == len(calls["tree"]) == 1
+    if not enabled:
+        # Keep the frozen switch-off budget handoff, even after kernel setup.
+        assert calls["tree"] == [requested]
+        assert result.status == "optimal"
+    elif gate_seconds < requested:
+        assert calls["tree"][0] == requested - gate_seconds - 2 * setup_seconds
+        assert clock[0] == deadline
+        assert result.status == "optimal"
+    else:
+        assert calls["tree"] == [0.0]
+        assert result.status == "time_limit" and result.node_count == 0
+    assert pp.ENTRY_CLOCK.get() is None and pp.STATE.get() is None
+    assert not pp.BLOCKED.get()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_public_streaming_receives_remaining_gate_budget(monkeypatch, enabled):
+    from discopt import Model
+    from discopt._relax import polar_pair as pp
+
+    for name in ("DISCOPT_POLAR_PAIR_CONES", "DISCOPT_POLAR_SHARING"):
+        monkeypatch.setenv(name, str(int(enabled)))
+    clock = [10.0]
+    monkeypatch.setattr(pp.time, "perf_counter", lambda: clock[0])
+    native_gate = pp.prefilter
+    calls = []
+
+    def gate(model):
+        clock[0] += 3.0
+        return native_gate(model)
+
+    def stream(model, **kwargs):
+        calls.append(kwargs["time_limit"])
+        return iter(())
+
+    monkeypatch.setattr(pp, "prefilter", gate)
+    monkeypatch.setattr(Model, "_solve_streaming", stream)
+    model = Model()
+    x = model.continuous("x", lb=0, ub=1)
+    model.minimize(x)
+    assert list(model.solve(time_limit=10.0, stream=True)) == []
+    assert calls == [7.0 if enabled else 10.0]
+
+
+@pytest.mark.parametrize("public", [False, True])
+@pytest.mark.parametrize("route", ["direct", "gurobi"])
+@pytest.mark.parametrize("requested", [2.0, 10.0])
+def test_explicit_routes_receive_remaining_gate_budget(
+    monkeypatch, public, route, requested
+):
+    from discopt import Model
+    import discopt.solver as solver
+    from discopt.modeling.core import SolveResult
+    from discopt._relax import polar_pair as pp
+    from discopt.solvers import LPResult, SolveStatus, direct, gurobi
+
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    clock = [10.0]
+    monkeypatch.setattr(pp.time, "perf_counter", lambda: clock[0])
+    native_gate = pp.prefilter
+    calls = []
+
+    def gate(model):
+        clock[0] += 3.0
+        return native_gate(model)
+
+    def backend(*args, **kwargs):
+        calls.append(kwargs["time_limit"])
+        if route == "gurobi":
+            return LPResult(status=SolveStatus.TIME_LIMIT)
+        return SolveResult(status="time_limit")
+
+    monkeypatch.setattr(pp, "prefilter", gate)
+    monkeypatch.setattr(direct, "solve_direct", backend)
+    monkeypatch.setattr(gurobi, "solve_lp", backend)
+    model = Model()
+    x = model.continuous("x", lb=0, ub=1)
+    model.minimize(x)
+    if public:
+        result = model.solve(time_limit=requested, solver=route)
+    else:
+        result = solver.solve_model(model, time_limit=requested, solver=route)
+    assert result.status == "time_limit"
+    assert calls == [max(0.0, requested - 3.0)]
+    assert pp.ENTRY_CLOCK.get() is None and pp.STATE.get() is None
+    assert not pp.BLOCKED.get()
