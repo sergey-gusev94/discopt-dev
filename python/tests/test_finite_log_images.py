@@ -332,4 +332,8 @@ def test_default_bound_sentinel_is_not_a_finite_factor_certificate():
     free = m.continuous("free")
     m.subject_to(u == 1 + 3 * b)
     m.minimize(sqrt(u) * (1 + 1e-20 * free))
-    assert strengthen(m, emit=False) is m
+    p = _lift_exists(m, [0, 1, 0])
+    # The independent sqrt table remains valid. No product-output graph or
+    # affine link may treat the default-unbounded factor as a bounded box.
+    assert all(free._index not in r.terms for r in p.rows)
+    assert all(e is not m._objective.expression for _, e, _, _ in p.graphs)
