@@ -110,7 +110,9 @@ def test_factored_switch_exposure_has_both_native_pair_classes(monkeypatch,binar
     m.subject_to(z*(y*y+x*y*dm.sin(a))>=-.1)
     monkeypatch.setenv('DISCOPT_POLAR_PAIR_CONES','1')
     monkeypatch.setenv('DISCOPT_POLAR_PAIR_PERSPECTIVE','1')
+    original=(tuple(m._variables),tuple(m._constraints),m._objective)
     rel=build_uniform_relaxation(m)
+    assert original==(tuple(m._variables),tuple(m._constraints),m._objective)
     specs=rel.model._polar_specs
     assert len(specs)>=2 and rel.model._polar_counts["perspective"]>0
     assert len(m._variables)==4 and len(m._constraints)==1
@@ -231,3 +233,17 @@ def test_separation_preserves_none_and_invalid_objective_results():
     old=S(status='optimal',x=np.array([2.,3.,1.,1.]),objective=1.,bound=.9)
     assert separate(milp,old,'simplex',None) is old
     assert separate(milp,invalid,'simplex',None) is invalid
+
+
+def test_orientation_key_keeps_the_signed_affine_offset(monkeypatch):
+    from discopt import Model
+    import discopt.modeling as dm
+    from discopt._relax.uniform_relax import build_uniform_relaxation
+    m=Model();r=m.continuous("r",lb=0,ub=1);a=m.continuous("a",lb=-1,ub=1)
+    m.minimize(r*dm.cos(a+.2))
+    m.subject_to(r*dm.sin(-a-.2)>=-.5)
+    m.subject_to(r*dm.sin(-a+.2)>=-.5)  # a different complete angle
+    monkeypatch.setenv('DISCOPT_POLAR_PAIR_CONES','1')
+    rel=build_uniform_relaxation(m)
+    assert len(rel.model._polar_specs)==1
+    assert rel.model._polar_specs[0][2]==-1
