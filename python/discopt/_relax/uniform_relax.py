@@ -5168,12 +5168,12 @@ def build_uniform_relaxation(
         raise RelaxationBuildAborted("relaxation build passed its abort deadline before RLT")
     if rlt_quad and not build_truncated:
         _emit_quadratic_rlt(ctx, model, flat_lb, flat_ub)
-    # Linear-equality constraint-factor RLT, gated the same way and for the same
-    # reasons (adds rows only, so skipping a truncated build stays sound).
     if not build_truncated and os.environ.get("DISCOPT_ONEHOT_RLT", "0") == "1":
         from discopt._relax.onehot_rlt import emit as emit_onehot_rlt
 
         emit_onehot_rlt(ctx, model, rlt_lineq=rlt_lineq, rlt_ineq=rlt_ineq)
+    # Linear-equality constraint-factor RLT, gated the same way and for the same
+    # reasons (adds rows only, so skipping a truncated build stays sound).
     if rlt_lineq and not build_truncated:
         _emit_linear_equality_rlt(ctx, model)
     # Linear-inequality x bound-factor RLT over existing products (#1944). Adds rows

@@ -339,6 +339,7 @@ _STATE_KEYS: dict[str, int] = {
     "_free_by_construction": 3,
     "_piecewise_domains": 3,
     "_recentre_inner": 4,
+    "_onehot_rlt_uncertified": 7,
     "_gams_initial_values": 4,
     "nl_source": 4,
     "_gdp_blocks": 7,
@@ -2338,13 +2339,16 @@ _LAZY_NOT_CARRIED = frozenset(
         # Per-solve set-row detection and activity; rebuilt, never model semantics.
         "_onehot_rlt_plan",
         "_onehot_rlt_stats",
+        # JSON omits expression provenance; the persistent uncertified marker
+        # makes a prepared model refuse new set-row cuts after this omission.
+        "_onehot_rlt_source",
     }
 )
 
 #: Attached after ``__init__`` and carried in "state" as a plain value, only when
 #: present. ``_recentre_inner`` marks the inner model of a recentred solve, so
 #: solving it does not recentre a second time.
-_LAZY_PLAIN = ("_recentre_inner",)
+_LAZY_PLAIN = ("_recentre_inner", "_onehot_rlt_uncertified")
 
 #: ``from_nl``'s parse (a Rust ``PyModelRepr``) and the path of the file it came
 #: from. Neither travels as itself:

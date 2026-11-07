@@ -5826,7 +5826,9 @@ _MODEL_INIT_CACHES = frozenset({"_flat_var_offsets_cache"})
 #: per-model relaxation analysis (``discopt._relax.uniform_relax``): keyed by
 #: ``id()`` of the original's DAG nodes, holding locally defined compiled closures
 #: that cannot be pickled, and cleared at the start of every solve anyway.
-_MODEL_UNNAMED_CACHES = frozenset({"_uniform_relax_analysis"})
+_MODEL_UNNAMED_CACHES = frozenset(
+    {"_uniform_relax_analysis", "_onehot_rlt_plan", "_onehot_rlt_stats"}
+)
 
 
 class _PreworkClock(_threading.local):
@@ -5905,6 +5907,10 @@ def carry_validation_guards(src: "Model", dst: "Model") -> None:
     twice, or through any number of passes, is idempotent and
     :func:`missing_validation_guards` can check by identity.
     """
+    if _feature_os.environ.get("DISCOPT_ONEHOT_RLT", "0") == "1":
+        from discopt._relax.onehot_rlt import carry_source
+
+        carry_source(src, dst)
     for attr in VALIDATION_GUARD_ATTRS:
         records = getattr(src, attr, None) or []
         if not records:
@@ -6211,7 +6217,13 @@ def _solve_leaves_model_unchanged(fn):
     @_functools.wraps(fn)
     def wrapper(model, *args, **kwargs):
         with _solve_owns_model(model) as owner:
-            result = fn(model, *args, **kwargs)
+            if _feature_os.environ.get("DISCOPT_ONEHOT_RLT", "0") == "1":
+                from discopt._relax.onehot_rlt import declared_source
+
+                with declared_source(model):
+                    result = fn(model, *args, **kwargs)
+            else:
+                result = fn(model, *args, **kwargs)
         if owner and getattr(result, "_problem_fingerprint", None) is not None:
             from discopt._evaluator_cache import solution_state_fingerprint
 

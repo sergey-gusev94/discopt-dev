@@ -11,6 +11,8 @@ import os
 import sys
 import time
 from collections import defaultdict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from fractions import Fraction
 
@@ -34,6 +36,86 @@ class Plan:
     members: dict[int, frozenset[int]]
     owned: frozenset[int]
     products: frozenset[tuple[int, int]]
+    zeros: frozenset[tuple[int, int]]
+    remaining: int
+
+
+@dataclass
+class DeclaredSource:
+    variables: tuple
+    rows: tuple
+    binary: frozenset
+    offsets: dict
+
+    def _flat_var_offset(self, var):
+        return self.offsets[var]
+
+
+_DECLARED = ContextVar("onehot_rlt_declared", default=None)
+
+
+def _snapshot(model):
+    from discopt._relax.milp_relaxation import _flat_variable_types
+    from discopt._relax.model_utils import flat_variable_bounds
+
+    if (
+        getattr(model, "_onehot_rlt_uncertified", False)
+        or len(model._constraints) > MAX_WORK
+        or sum(v.size for v in model._variables) > MAX_WORK
+    ):
+        return DeclaredSource((), (), frozenset(), {})
+    lb, ub = flat_variable_bounds(model)
+    binary = frozenset(
+        i
+        for i, t in enumerate(_flat_variable_types(model))
+        if t in (VarType.BINARY, VarType.INTEGER) and 0 <= lb[i] <= ub[i] <= 1
+    )
+    rows = []
+    for c in model._constraints:
+        if not hasattr(c, "body") or not hasattr(c, "rhs"):
+            continue
+        try:
+            rhs = float(c.rhs)
+        except (TypeError, ValueError):
+            continue  # array and symbolic sides are outside the scalar subclass
+        rows.append((c.body, c.sense, rhs))
+    offsets, off = {}, 0
+    for v in model._variables:
+        offsets[v] = off
+        off += v.size
+    return DeclaredSource(tuple(model._variables), tuple(rows), binary, offsets)
+
+
+@contextmanager
+def declared_source(model):
+    # Retain the outer declared evaluation across nested solves and all preparation.
+    source = _DECLARED.get()
+    if source is None:
+        source = (
+            getattr(model, "_onehot_rlt_source", None)
+            if getattr(model, "_onehot_rlt_uncertified", False)
+            else None
+        ) or _snapshot(model)
+    model._onehot_rlt_source = source
+    token = _DECLARED.set(source)
+    try:
+        yield
+    finally:
+        _DECLARED.reset(token)
+
+
+def carry_source(src, dst):
+    # Also covers direct preparation followed by a builder call, and worker threads.
+    dst._onehot_rlt_uncertified = True
+    dst._onehot_rlt_source = (
+        _DECLARED.get()
+        or (
+            getattr(src, "_onehot_rlt_source", None)
+            if getattr(src, "_onehot_rlt_uncertified", False)
+            else None
+        )
+        or _snapshot(src)
+    )
 
 
 def enabled():
@@ -336,7 +418,36 @@ def _plan(ctx, model):
     }
     if not binary:
         return None
-    groups, owned = [], set()
+    products = frozenset(
+        (min(a, b), max(a, b))
+        for a, b in ctx.bilinear_map
+        if a != b and a in binary and b in binary
+    )
+    if not products:
+        return None
+    declared = _DECLARED.get() or getattr(model, "_onehot_rlt_source", None)
+    # A direct builder on a declared model needs no preparation provenance.
+    if declared is None:
+        declared = _snapshot(model)
+    # Remap only identical variable objects with identical scalar layouts.
+    mapping, offset = {}, 0
+    for v in model._variables:
+        if v in declared.offsets:
+            base = declared.offsets[v]
+            mapping.update((base + k, offset + k) for k in range(v.size))
+        offset += v.size
+    certified = set()
+    for body, sense, rhs in declared.rows:
+        if sense not in ("<=", ">=", "=="):
+            continue
+        try:
+            source = _source_affine(body, declared, budget)
+        except (ValueError, OverflowError, RecursionError):
+            return None
+        group = _certified_group(source, sense, rhs, declared.binary)
+        if group is not None and all(k in mapping for k in group[0]):
+            certified.add((tuple(sorted(mapping[k] for k in group[0])), group[1]))
+    groups, owned, group_ids = [], set(), {}
     for row_id, (ci, node) in enumerate(
         zip(ctx._analysis.dag.constraint_index, ctx._analysis.dag.constraints)
     ):
@@ -348,72 +459,76 @@ def _plan(ctx, model):
             continue
         try:
             form = _affine(node, budget)
-        except (ValueError, OverflowError, RecursionError):
-            return None
-        if form is None:
-            continue
-        try:
+            if form is None:
+                continue
             source = _source_affine(con.body, model, budget)
         except (ValueError, OverflowError, RecursionError):
             return None
         if source is None or source[0] != form:
             continue
-        (terms, const), evaluation_error = source
-        terms = {i: a for i, a in terms.items() if a}
-        budget[0] -= len(terms)
-        if budget[0] < 0:
-            return None
-        if not 2 <= len(terms) <= 512 or not set(terms) <= binary:
+        group = _certified_group(source, con.sense, float(con.rhs), binary)
+        if group is None or group not in certified:
             continue
-        values = set(terms.values())
-        if len(values) != 1:
-            continue
-        a = values.pop()
-        if not math.isfinite(float(con.rhs)) or not a:
-            continue
-        if (Fraction(float(con.rhs)) - const) != a:
-            continue
-        if con.sense != "==" and (a > 0) != (con.sense == "<="):
-            continue
-        # The verifier snaps integers, then accepts a row within ABS_TOL times
-        # max(1, |rhs|, max |J_i*x_i|). Wrong rounded counts must be rejected.
-        allowed = ABS_TOL * max(1.0, abs(float(con.rhs)), float(abs(a)) * (1 + INT_TOL))
-        if abs(a) * (1 - len(terms) * INT_TOL) <= allowed + evaluation_error:
-            continue
-        groups.append((tuple(sorted(terms)), con.sense == "=="))
+        if group not in group_ids:
+            group_ids[group] = len(groups)
+            groups.append(group)
         owned.add(row_id)
     members = defaultdict(set)
     for gi, (group, _) in enumerate(groups):
         for i in group:
             members[i].add(gi)
-    products = frozenset(
-        (min(a, b), max(a, b))
-        for a, b in ctx.bilinear_map
-        if a != b and a in binary and b in binary
-    )
-    candidates = set()
-    for a, b in sorted(products):
-        for i, j in ((a, b), (b, a)):
-            for gi in members[i] - members[j]:
+    zeros, nonzeros = set(), set()
+
+    def incompatible(a, b):
+        key = (min(a, b), max(a, b))
+        if key not in zeros and key not in nonzeros:
+            left, right = members[a], members[b]
+            if len(left) > len(right):
+                left, right = right, left
+            found = False
+            for gi in left:
                 budget[0] -= 1
-                candidates.add((gi, j))
-                if budget[0] < 0 or len(candidates) > MAX_CANDIDATES:
+                if budget[0] < 0:
+                    raise ValueError("incidence budget")
+                if gi in right:
+                    found = True
+                    break
+            (zeros if found else nonzeros).add(key)
+        return key in zeros
+
+    candidates, complete = set(), {}
+    try:
+        for a, b in sorted(products):
+            for i, j in ((a, b), (b, a)):
+                for gi in members[i]:
+                    budget[0] -= 1
+                    if budget[0] < 0:
+                        return None
+                    if gi not in members[j]:
+                        candidates.add((gi, j))
+                        if len(candidates) > MAX_CANDIDATES:
+                            return None
+        if sum(len(groups[gi][0]) for gi, j in candidates) > MAX_VISITS:
+            return None
+        useful = set()
+        for gi, j in sorted(candidates):
+            known = zero = 0
+            for k in groups[gi][0]:
+                budget[0] -= 4
+                if budget[0] < 0:
                     return None
-    if not candidates or sum(len(groups[gi][0]) for gi, j in candidates) > MAX_VISITS:
+                if incompatible(k, j):
+                    zero += 1
+                elif (min(k, j), max(k, j)) in products:
+                    known += 1
+            if known and known + zero > 1:
+                useful.add((gi, j))
+                complete[gi, j] = groups[gi][1] and known + zero == len(groups[gi][0])
+        # Zero rows for existing products use the same charged incidence proof.
+        for a, b in products:
+            incompatible(a, b)
+    except ValueError:
         return None
-    useful = set()
-    for gi, j in candidates:
-        known = zero = 0
-        for k in groups[gi][0]:
-            budget[0] -= 4
-            if budget[0] < 0:
-                return None
-            if members[k] & members[j]:
-                zero += 1
-            elif (min(k, j), max(k, j)) in products:
-                known += 1
-        if known and known + zero > 1:
-            useful.add((gi, j))
     candidates = useful
     if not candidates:
         return None
@@ -422,21 +537,36 @@ def _plan(ctx, model):
     if budget[0] < 0:
         return None
 
-    # Fix source ordering once. Complete partitions first, no objective ranking.
-    def complete(pair):
-        gi, j = pair
-        group, eq = groups[gi]
-        return eq and all(
-            (min(k, j), max(k, j)) in products or members[k] & members[j] for k in group
-        )
-
     return Plan(
         tuple(groups),
-        tuple(sorted(candidates, key=lambda p: (not complete(p), p))),
+        tuple(sorted(candidates, key=lambda p: (not complete[p], p))),
         {i: frozenset(g) for i, g in members.items()},
         frozenset(owned),
         products,
+        frozenset(zeros),
+        budget[0],
     )
+
+
+def _certified_group(source, sense, rhs, binary):
+    if source is None:
+        return None
+    (terms, const), evaluation_error = source
+    terms = {i: a for i, a in terms.items() if a}
+    if not 2 <= len(terms) <= 512 or not terms.keys() <= binary:
+        return None
+    values = set(terms.values())
+    if len(values) != 1:
+        return None
+    a = values.pop()
+    if not math.isfinite(rhs) or not a or Fraction(rhs) - const != a:
+        return None
+    if sense != "==" and (a > 0) != (sense == "<="):
+        return None
+    allowed = ABS_TOL * max(1.0, abs(rhs), float(abs(a)) * (1 + INT_TOL))
+    if abs(a) * (1 - len(terms) * INT_TOL) <= allowed + evaluation_error:
+        return None
+    return tuple(sorted(terms)), sense == "=="
 
 
 def _emit(ctx, model, *, rlt_lineq=False, rlt_ineq=False):
@@ -453,27 +583,48 @@ def _emit(ctx, model, *, rlt_lineq=False, rlt_ineq=False):
         ),
         tuple((id(c.body), c.sense, float(c.rhs)) for c in model._constraints),
     )
+    domain_key += (
+        rlt_lineq,
+        rlt_ineq,
+        id(_DECLARED.get() or getattr(model, "_onehot_rlt_source", None)),
+    )
     cache = getattr(model, "_onehot_rlt_plan", None)
     if cache is None or cache[0] is not ctx._analysis or cache[2] != domain_key:
         plan = _plan(ctx, model)
-        model._onehot_rlt_plan = (ctx._analysis, plan, domain_key)
+        templates = () if plan is None else _templates(plan, rlt_lineq, rlt_ineq)
+        model._onehot_rlt_plan = (ctx._analysis, plan, domain_key, templates)
     else:
-        plan = cache[1]
+        plan, templates = cache[1], cache[3]
     if plan is None:
         return frozenset()
     prod = {(min(a, b), max(a, b)): col for (a, b), col in ctx.bilinear_map.items()}
     if not plan.products <= prod.keys():
-        return frozenset()  # changed decomposition: no partial output or stale columns
+        return frozenset()
+    for terms, rhs in templates:
+        row = {prod[key] if isinstance(key, tuple) else key: a for key, a in terms}
+        before = len(ctx.rows)
+        ctx.add_row(row, rhs)
+        if len(ctx.rows) > before:
+            ctx.nonenvelope_rows.append(before)
+    return plan.owned if templates else frozenset()
+
+
+def _templates(plan, rlt_lineq, rlt_ineq):
+    """Select semantic rows once; cache hits do no incidence or candidate work."""
     rows = []
+    budget = plan.remaining
     seen = set()
     nnz = 0
     eta = INT_TOL
     error = 2 * eta + eta * eta  # true products of accepted original coordinates
 
     def add(row, rhs):
-        nonlocal nnz
+        nonlocal nnz, budget
+        budget -= len(row) + 1
+        if budget < 0:
+            return False
         row = {i: a for i, a in row.items() if a}
-        sig = (tuple(sorted(row.items())), rhs)
+        sig = (tuple(sorted(row.items(), key=lambda p: (isinstance(p[0], tuple), p[0]))), rhs)
         if not row or sig in seen:
             return True
         if len(rows) == MAX_ROWS or nnz + len(row) > MAX_NNZ:
@@ -484,15 +635,21 @@ def _emit(ctx, model, *, rlt_lineq=False, rlt_ineq=False):
         return True
 
     # Existing incompatible product columns retain their original graph/uses.
-    for (a, b), col in sorted(prod.items()):
-        if plan.members.get(a, frozenset()) & plan.members.get(b, frozenset()):
-            if not add({col: 1.0}, error):
+    for pair in sorted(plan.products):
+        budget -= 1
+        if budget < 0:
+            return ()
+        if pair in plan.zeros:
+            if not add({pair: 1.0}, error):
                 break
     for gi, j in plan.candidates:
         group, eq = plan.groups[gi]
         known, zero, missing = [], [], []
         for k in group:
-            if plan.members.get(k, frozenset()) & plan.members.get(j, frozenset()):
+            budget -= 1
+            if budget < 0:
+                return ()
+            if (min(k, j), max(k, j)) in plan.zeros:
                 zero.append(k)
             elif (min(k, j), max(k, j)) in plan.products:
                 known.append(k)
@@ -507,7 +664,7 @@ def _emit(ctx, model, *, rlt_lineq=False, rlt_ineq=False):
             continue
         upper = {j: -1.0}
         for k in known:
-            col = prod[min(k, j), max(k, j)]
+            col = (min(k, j), max(k, j))
             upper[col] = upper.get(col, 0.0) + 1.0
         margin = eta + len(known) * error
         if not add(upper, margin):
@@ -521,14 +678,7 @@ def _emit(ctx, model, *, rlt_lineq=False, rlt_ineq=False):
             rhs = 1.0 + margin + (len(known) + len(zero)) * eta
         if not add(lower, rhs):
             break
-    if not rows:
-        return frozenset()
-    for row, rhs in rows:
-        before = len(ctx.rows)
-        ctx.add_row(row, rhs)
-        if len(ctx.rows) > before:
-            ctx.nonenvelope_rows.append(before)
-    return plan.owned
+    return tuple((tuple(row.items()), rhs) for row, rhs in rows)
 
 
 def begin(model, initial_seconds):

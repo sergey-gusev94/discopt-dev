@@ -302,3 +302,120 @@ def test_context_refusal_precedes_metadata_and_cached_plan(monkeypatch, refusal)
         m._constraints = CountOnly(oh.MAX_WORK + 1)
     m._variables = MetadataMustNotBeRead()
     assert oh._emit(ctx, m) == frozenset()
+
+
+@pytest.mark.parametrize("unsafe", ["repeated", "constant_cancellation", "underflow_scaling"])
+def test_preparation_preserves_declared_acceptance_contract(monkeypatch, unsafe):
+    from discopt._relax.factorable_reform import factorable_reformulate
+
+    monkeypatch.setenv("DISCOPT_ONEHOT_RLT", "1")
+    m = dm.Model()
+    x = [m.binary(f"x{i}") for i in range(4)]
+    c = m.continuous("c", lb=0, ub=1)
+    rhs = 1
+    if unsafe == "repeated":
+        body = (2**60 * x[0] + x[0] - 2**60 * x[0]) + x[1] + x[2]
+    elif unsafe == "constant_cancellation":
+        body = (2**60 + x[0] + x[1] + x[2]) - 2**60
+    else:
+        body = 2.0**1023 * (2.0**-1042 * (x[0] + x[1]))
+        rhs = 2.0**-19
+    m.subject_to(body <= rhs)
+    m.minimize(x[0] * x[3] + x[1] * x[3] - x[3] + c * c * x[3])
+    accepted = np.array([1.0, 1.0, 0.0, 1.0, 0.0])
+    if unsafe == "repeated":
+        assert verify_point(m, accepted, with_objective=True).ok
+    prepared = factorable_reformulate(m)
+    assert prepared is not m
+    rel = build(prepared, monkeypatch, rlt_lineq=False, rlt_ineq=False)
+    assert prepared._onehot_rlt_plan[1] is None
+    assert not rel.nonenvelope_rows
+
+
+def test_actual_solve_refuses_rewritten_unsafe_premise(monkeypatch):
+    monkeypatch.setenv("DISCOPT_ONEHOT_RLT", "1")
+    m = dm.Model()
+    x = [m.binary(f"x{i}") for i in range(4)]
+    c = m.continuous("c", lb=0, ub=1)
+    m.subject_to((2**60 * x[0] + x[0] - 2**60 * x[0]) + x[1] + x[2] <= 1)
+    m.minimize(x[0] * x[3] + x[1] * x[3] - x[3] + c * c * x[3])
+    accepted = np.array([1.0, 1.0, 0.0, 1.0, 0.0])
+    assert verify_point(m, accepted, with_objective=True).ok
+
+    class Observed(BaseException):
+        pass
+
+    def inspect(ctx, prepared, **kwargs):
+        before = len(ctx.rows)
+        oh._emit(ctx, prepared, **kwargs)
+        assert len(ctx.rows) == before
+        assert prepared._onehot_rlt_plan[1] is None
+        raise Observed()
+
+    monkeypatch.setattr(oh, "emit", inspect)
+    with pytest.raises(Observed):
+        m.solve(time_limit=15, threads=1, max_nodes=1)
+
+
+def test_duplicate_groups_and_cached_templates_have_bounded_incidence(monkeypatch):
+    m = dm.Model()
+    x = [m.binary(f"x{i}") for i in range(3)]
+    for _ in range(12000):
+        m.subject_to(x[0] + x[1] <= 1)
+        m.subject_to(x[0] + x[2] <= 1)
+    m.minimize(-x[1] * x[2])
+    rel = build(m, monkeypatch, rlt_lineq=False, rlt_ineq=False)
+    plan = m._onehot_rlt_plan[1]
+    assert len(plan.groups) == 2
+    assert 0 <= plan.remaining <= oh.MAX_WORK
+    assert len(rel.nonenvelope_rows) == 3
+    from types import SimpleNamespace
+
+    class NoMembershipWork(dict):
+        def __getitem__(self, key):
+            raise AssertionError("cached emitter repeated incidence work")
+
+        def get(self, *args):
+            raise AssertionError("cached emitter repeated incidence work")
+
+    object.__setattr__(plan, "members", NoMembershipWork())
+    ctx = SimpleNamespace(
+        n_orig=3,
+        bilinear_map=dict(rel.bilinear_map),
+        _analysis=m._onehot_rlt_plan[0],
+        rows=[],
+        nonenvelope_rows=[],
+    )
+    ctx.add_row = lambda row, rhs: ctx.rows.append((row, rhs))
+    oh._emit(ctx, m)
+    assert len(ctx.rows) == 3
+
+
+def test_plan_cache_dropped_by_clone_and_prepared_json_refuses_without_provenance(monkeypatch):
+    from discopt import serialize
+    from discopt._relax.factorable_reform import factorable_reformulate
+
+    m = dm.Model()
+    x = [m.binary(f"x{i}") for i in range(4)]
+    c = m.continuous("c", lb=0, ub=1)
+    m.subject_to(sum(x[:3]) <= 1)
+    m.minimize(x[0] * x[3] + x[1] * x[3] - x[3] + c * c * x[3])
+    assert build(m, monkeypatch).nonenvelope_rows
+    assert not hasattr(m.clone(), "_onehot_rlt_plan")
+    prepared = factorable_reformulate(m)
+    restored = serialize.loads(serialize.dumps(prepared))
+    assert restored._onehot_rlt_uncertified
+    assert not build(restored, monkeypatch).nonenvelope_rows
+
+
+def test_no_binary_product_precedes_fraction_row_scan(monkeypatch):
+    m = dm.Model()
+    x = m.binary("x")
+    y = m.continuous("y", lb=0, ub=1)
+    m.minimize(x * y)
+
+    def forbidden(*args):
+        raise AssertionError("scanned source rows without a binary pair")
+
+    monkeypatch.setattr(oh, "_source_affine", forbidden)
+    assert not build(m, monkeypatch).nonenvelope_rows
