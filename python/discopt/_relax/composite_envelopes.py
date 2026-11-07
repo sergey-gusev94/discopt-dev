@@ -473,10 +473,18 @@ class Literal:
     kind: str
     value: object = None
     children: tuple = ()
+    identity: int = -1
 
 
 def _literal(expr, state):
-    memo = {}
+    memo, signatures = {}, {}
+
+    def node(kind, value=None, children=()):
+        # Shallow exact keys avoid recursively expanding a shared expression DAG.
+        signature = kind, value, tuple(c.identity for c in children)
+        identity = signatures.setdefault(signature, len(signatures))
+        return Literal(kind, value, children, identity)
+
     stack = [(expr, False)]
     while stack:
         x, ready = stack.pop()
@@ -489,10 +497,10 @@ def _literal(expr, state):
                 arr = np.asarray(x.value)
                 if arr.size != 1 or not math.isfinite(float(arr.reshape(()))):
                     raise Refuse("non-scalar literal constant")
-                memo[id(x)] = Literal("const", _q(float(arr.reshape(())), state))
+                memo[id(x)] = node("const", _q(float(arr.reshape(())), state))
                 continue
             if name == "Variable" and x.size == 1:
-                memo[id(x)] = Literal("var", int(x._index))
+                memo[id(x)] = node("var", int(x._index))
                 continue
             if name == "BinaryOp":
                 kind, children = x.op, (x.left, x.right)
@@ -504,11 +512,12 @@ def _literal(expr, state):
                 kind, children = "+", tuple(x.terms)
             else:
                 raise Refuse("unsupported literal objective")
+            state.visit(len(children))
             stack.append((x, (kind, children)))
             stack.extend((c, False) for c in reversed(children))
         else:
             kind, children = ready
-            memo[id(x)] = Literal(kind, children=tuple(memo[id(c)] for c in children))
+            memo[id(x)] = node(kind, children=tuple(memo[id(c)] for c in children))
     return memo[id(expr)]
 
 
@@ -591,7 +600,7 @@ def _linear(x, state):
 
 
 def _key(x):
-    return x.kind, x.value, tuple(_key(c) for c in x.children)
+    return x.identity
 
 
 def _sqrt_base(x):

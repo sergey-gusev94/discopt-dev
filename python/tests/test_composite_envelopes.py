@@ -268,3 +268,16 @@ def test_composite_and_native_xexp_are_sound_together(monkeypatch, native_atom):
     result = build_uniform_relaxation(m).model.solve(backend="simplex")
     assert result.bound <= -1 / math.e + 1e-8
     assert result.bound > -0.372
+
+
+def test_literal_identity_does_not_expand_shared_dag():
+    m = Model()
+    x = m.continuous("x", lb=-1, ub=1)
+    value = x
+    for _ in range(64):
+        value = (value + value) * 0.5
+    q = value**2
+    state = ce.Budget()
+    literal = ce._literal(dm.sqrt(q) + dm.sqrt(q), state)
+    assert ce._key(literal.children[0]) == ce._key(literal.children[1])
+    assert state.visits < 1000
