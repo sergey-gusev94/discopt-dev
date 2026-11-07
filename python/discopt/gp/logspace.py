@@ -99,7 +99,11 @@ def _has_variable_product(roots):
 
 class _Plan:
     def __init__(self, model):
-        if sum(v.size for v in model._variables) > 4096 or model.num_constraints > 8192:
+        if (
+            len(model._variables) > 4096 or len(model._builder_linear_blocks) > 8192
+            or sum(v.size for v in model._variables) > 4096 or model.num_constraints > 8192
+            or any(not isinstance(c, Constraint) for c in model._constraints)
+        ):
             raise Refusal()
         objective = model._objective_expression()
         if not _has_variable_product(
@@ -163,7 +167,7 @@ class _Plan:
         # its first row. Charge that entire conversion before materialization.
         # Blocks are stored as CSR by Model.add_linear_constraints.
         for matrix, variable, sense, rhs, name in model._builder_linear_blocks:
-            self.tick(8 * int(matrix.nnz) + 4 * int(matrix.shape[0]))
+            self.tick(1 + 8 * int(matrix.nnz) + 4 * int(matrix.shape[0]))
         self.builder_rows = model._builder_linear_constraints()
         collect(self.builder_rows)
         self.logged = {

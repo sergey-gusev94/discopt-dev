@@ -496,3 +496,42 @@ def test_unsupported_sign_pattern_refuses_before_loading_verifier(monkeypatch):
         return original(name, *args, **kwargs)
     monkeypatch.setattr(builtins, "__import__", checked)
     assert augment(m) is m
+
+
+
+@pytest.mark.parametrize("kind", ["either_or", "indicator"])
+def test_logical_rows_refuse_before_the_syntax_scan(monkeypatch, kind):
+    def build():
+        m = dm.Model()
+        x = m.continuous("x", lb=0, ub=10)
+        if kind == "either_or":
+            m.either_or([[x <= 1], [x >= 9]], name="mode")
+        else:
+            b = m.binary("b")
+            m.subject_to(x >= 2)
+            m.if_then(b, [x <= 1], name="only_if_b")
+        m.minimize(x)
+        return m
+    m = build()
+    assert augment(m) is m
+    results = []
+    for flag in ("0", "1"):
+        monkeypatch.setenv("DISCOPT_LOG_SPACE_MONOMIALS", flag)
+        r = build().solve(time_limit=30, threads=1, deterministic=True)
+        results.append((r.status, r.objective, r.bound, r.node_count))
+    assert results[0] == results[1]
+    assert results[0][0] == "optimal"
+
+
+def test_empty_builder_blocks_obey_the_metadata_cap(monkeypatch):
+    m = dm.Model()
+    x = m.continuous("x", shape=(1,), lb=1, ub=2)
+    n = m.integer("n", lb=1, ub=2)
+    m.subject_to(x[0]**0.5 * n**0.5 >= 1)
+    m.minimize(n + x[0])
+    m.add_linear_constraints(np.zeros((0, 1)), x, "<=", np.zeros(0))
+    m._builder_linear_blocks *= 8193
+    def forbidden(*args, **kwargs):
+        pytest.fail("oversized builder metadata reached materialization")
+    monkeypatch.setattr(m, "_builder_linear_constraints", forbidden)
+    assert augment(m) is m
