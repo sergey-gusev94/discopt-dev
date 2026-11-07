@@ -147,6 +147,16 @@ class _Plan:
                 self.rows.append((p, c.sense == "=="))
 
         collect(model._constraints)
+        # An upper nonlinear row with positive terms and multiple negative
+        # monomials has neither the GP nor supported hybrid sign pattern.
+        # Refuse before loading the verifier and its optional dependencies.
+        if any(
+            not eq and any(_nonlinear(k) for k in p)
+            and any(c > 0 for c in p.values())
+            and sum(c < 0 for c in p.values()) > 1
+            for p, eq in self.rows
+        ):
+            raise Refusal()
         if not any(len(k) > 1 for p in [self.objective] + [r for r, e in self.rows] for k in p):
             raise Refusal()  # do not materialize LP/MILP builder row bodies
         # The builder API eagerly decomposes every coefficient before returning

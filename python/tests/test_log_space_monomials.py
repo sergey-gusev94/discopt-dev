@@ -479,3 +479,20 @@ def test_fast_nonproduct_refusal_precedes_exact_arithmetic(monkeypatch):
         pytest.fail("nonproduct model reached the exact parser")
     monkeypatch.setattr(_Plan, "parse", forbidden)
     assert augment(m) is m
+
+
+
+def test_unsupported_sign_pattern_refuses_before_loading_verifier(monkeypatch):
+    import builtins
+    m = dm.Model()
+    x = m.continuous("x", lb=-100, ub=100)
+    y = m.continuous("y", lb=-100, ub=100)
+    m.subject_to(x*y + x**2 + y**2 - 2*x - 2*y <= 1)
+    m.minimize(x + y)
+    original = builtins.__import__
+    def checked(name, *args, **kwargs):
+        if name.startswith("discopt.validation"):
+            pytest.fail("unsupported sign pattern loaded the verifier")
+        return original(name, *args, **kwargs)
+    monkeypatch.setattr(builtins, "__import__", checked)
+    assert augment(m) is m
