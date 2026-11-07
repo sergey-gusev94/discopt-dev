@@ -425,3 +425,16 @@ def test_continuous_only_models_refuse_without_affine_discovery(monkeypatch):
 
     monkeypatch.setattr(_Plan, "affine", unexpected_discovery)
     assert strengthen(m, emit=False) is m
+
+
+def test_selector_group_search_consumes_the_work_budget():
+    from discopt._relax.finite_log_images import _Decline, _WORK
+
+    m = Model()
+    b = m.binary("b")
+    p = _Plan(m)
+    a = p.affine(b)
+    p.groups = [(frozenset({b._index}), False)] * 10
+    p.work = _WORK - 9
+    with pytest.raises(_Decline):
+        p.encoded(b, a)
