@@ -47,6 +47,52 @@ _logger = logging.getLogger(__name__)
 _WARNED_REJECTED_OPTIONS: set[str] = set()
 
 
+class _ConeDeadlineReached(TimeoutError):
+    """The owned cone search exhausted its absolute callback clock."""
+
+
+def _deadline_checked(method):
+    def checked(self, *args):
+        self._poll()
+        return method(self, *args)
+
+    return checked
+
+
+class _ConeDeadlineCallbacks(_IpoptCallbacks):
+    def __init__(self, evaluator, deadline):
+        super().__init__(evaluator)
+        self.deadline = deadline
+        self.expired = False
+        self.last_x = None
+
+    def _poll(self):
+        if time.perf_counter() >= self.deadline:
+            self.expired = True
+            raise _ConeDeadlineReached("cone search deadline")
+
+    def objective(self, x):
+        self._poll()
+        self.last_x = np.asarray(x, dtype=float).copy()
+        return super().objective(x)
+
+    gradient = _deadline_checked(_IpoptCallbacks.gradient)
+    constraints = _deadline_checked(_IpoptCallbacks.constraints)
+    jacobian = _deadline_checked(_IpoptCallbacks.jacobian)
+    hessian = _deadline_checked(_IpoptCallbacks.hessian)
+
+    def intermediate(self, **kwargs):
+        self.expired = time.perf_counter() >= self.deadline
+        return not self.expired
+
+
+def _make_pounce_callbacks(evaluator):
+    deadline = getattr(evaluator, "_rotated_cone_deadline", None)
+    if isinstance(deadline, (int, float)):
+        return _ConeDeadlineCallbacks(evaluator, deadline)
+    return _IpoptCallbacks(evaluator)
+
+
 def _run_solve(
     problem, x0: np.ndarray, warm_start: Optional[object], solve_report: bool = False
 ) -> tuple[np.ndarray, dict, Optional[dict]]:
@@ -483,7 +529,7 @@ def solve_nlp(
         cl = np.empty(0, dtype=np.float64)
         cu = np.empty(0, dtype=np.float64)
 
-    callbacks = _IpoptCallbacks(evaluator)
+    callbacks = _make_pounce_callbacks(evaluator)
 
     def _solve_with(obj_, m_, cl_, cu_, schur_, ordering_, blocks_, ws_):
         # One POUNCE solve of ``obj_`` (``m_`` rows). Factored out so the
@@ -611,7 +657,17 @@ def solve_nlp(
         t0 = time.perf_counter()
         try:
             x, info, report = _run_solve(problem, x0, ws_, solve_report)
-        except RuntimeError as exc:
+        except Exception as exc:
+            if isinstance(callbacks, _ConeDeadlineCallbacks) and callbacks.expired:
+                point = callbacks.last_x if callbacks.last_x is not None else x0
+                return (
+                    np.asarray(point).copy(),
+                    {"status": -5, "obj_val": float(evaluator.evaluate_objective(point))},
+                    None,
+                    time.perf_counter() - t0,
+                )
+            if not isinstance(exc, RuntimeError):
+                raise
             # #1247: pounce validates option NAMES at solve time, not at
             # ``add_option`` time, so a misspelled key reaches here as a raw Rust
             # ``OPTION_INVALID`` out of the middle of the solver. Name the option and
@@ -627,6 +683,8 @@ def solve_nlp(
                 ) from exc
             raise
         wall_time = time.perf_counter() - t0
+        if isinstance(callbacks, _ConeDeadlineCallbacks) and callbacks.expired:
+            info = dict(info, status=-5)
         return x, info, report, wall_time
 
     x, info, report, wall_time = _solve_with(

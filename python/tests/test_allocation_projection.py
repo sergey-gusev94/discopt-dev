@@ -399,3 +399,80 @@ def test_spatial_options_decline_cone_route(monkeypatch, options):
 
     monkeypatch.setattr(cone, "prepare", refused)
     m.solve(time_limit=0.1, max_nodes=1, **options)
+
+
+def test_owned_callbacks_poll_the_clock_inside_a_native_iteration(monkeypatch):
+    import discopt.solvers.nlp_pounce as backend
+
+    m, *_ = model()
+    ev = _make_evaluator(prepare(m))
+    now = [1.0]
+    ev._rotated_cone_deadline = 2.0
+    monkeypatch.setattr(backend.time, "perf_counter", lambda: now[0])
+    callbacks = backend._make_pounce_callbacks(ev)
+    assert callbacks.intermediate(iter_count=0)
+    assert np.isfinite(callbacks.objective(np.zeros(3)))
+    now[0] = 2.1
+    assert not callbacks.intermediate(iter_count=1)
+    for method, args in [
+        (callbacks.objective, (np.zeros(3),)),
+        (callbacks.constraints, (np.zeros(3),)),
+        (callbacks.hessian, (np.zeros(3), np.zeros(1), 1.0)),
+    ]:
+        with pytest.raises(TimeoutError, match="cone search deadline"):
+            method(*args)
+
+
+def test_owned_timeout_iterate_goes_to_bounding_without_another_start(monkeypatch):
+    import discopt.solver as solver
+    from discopt.solvers import NLPResult, SolveStatus
+
+    m, *_ = model()
+    ev = _make_evaluator(prepare(m))
+    ev._rotated_cone_deadline = solver.time.perf_counter() + 10
+    point = np.array([0.0, 0.0, 0.0])
+    solve = Mock(return_value=NLPResult(status=SolveStatus.TIME_LIMIT, x=point, objective=0.0))
+    monkeypatch.setattr(solver, "_solve_node_nlp", solve)
+    result = solver._solve_root_node_multistart(
+        ev,
+        np.zeros(3),
+        np.ones(3),
+        None,
+        {},
+        "pounce",
+        deadline=ev._rotated_cone_deadline,
+        convex=True,
+    )
+    assert result.status == SolveStatus.TIME_LIMIT
+    assert solve.call_count == 1
+
+
+def test_callback_deadline_returns_a_finite_timeout_iterate(monkeypatch):
+    import discopt.solvers.nlp_pounce as backend
+    from discopt.solvers import SolveStatus
+
+    m, *_ = model()
+    ev = _make_evaluator(prepare(m))
+    ev._rotated_cone_deadline = 2.0
+    now = [1.0]
+    monkeypatch.setattr(backend.time, "perf_counter", lambda: now[0])
+    captured = []
+    make = backend._make_pounce_callbacks
+
+    def capture(evaluator):
+        cb = make(evaluator)
+        captured.append(cb)
+        return cb
+
+    def ignored_native_clock(*args, **kwargs):
+        captured[0].objective(np.zeros(3))
+        now[0] = 2.1
+        captured[0].constraints(np.zeros(3))
+        pytest.fail("expired derivative callback ran")
+
+    monkeypatch.setattr(backend, "_make_pounce_callbacks", capture)
+    monkeypatch.setattr(backend, "_run_solve", ignored_native_clock)
+    result = backend.solve_nlp(ev, np.zeros(3), options={"max_wall_time": 1.0})
+    assert result.status == SolveStatus.TIME_LIMIT
+    assert np.isfinite(result.x).all()
+    assert result.objective == 0.0
