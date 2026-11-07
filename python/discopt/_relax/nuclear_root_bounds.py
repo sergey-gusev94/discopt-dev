@@ -518,3 +518,28 @@ def eigenvalue_bound(model, deadline):
         return target,float(upper(bound))
     except (Refuse,ZeroDivisionError,OverflowError,ValueError,RecursionError):
         return None
+
+
+
+def retain_bound(result, bound):
+    """Keep an independently proved root bound after a budgeted solve exit.
+
+    An invalid number from the solver is not compared as if it were a proof.
+    The certificate supplies neither an incumbent nor a closed gap.
+    """
+    if result.status not in ('time_limit', 'node_limit', 'feasible', 'unknown'):
+        return False
+    if not math.isfinite(bound):
+        return False
+    objective = result.objective
+    if objective is not None and (not math.isfinite(objective) or objective < bound):
+        return False
+    previous = result.bound
+    if result.bound_valid and previous is not None and math.isfinite(previous) and previous >= bound:
+        return False
+    from discopt.solvers._gap import reported_gap
+    result._set_bound(bound, valid=True, source='root_relaxation')
+    result.root_bound = bound
+    result.gap = result.root_gap = reported_gap(objective, bound)
+    result.gap_certified = False
+    return True

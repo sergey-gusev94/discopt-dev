@@ -13092,6 +13092,31 @@ def _scoped_role1_deadline(fn: _F) -> _F:
     return cast(_F, wrapper)
 
 
+_NUCLEAR_BOUND: contextvars.ContextVar[Optional[float]] = contextvars.ContextVar(
+    "discopt_nuclear_objective_bound", default=None
+)
+
+
+def _scoped_nuclear_bound(fn: _F) -> _F:
+    """Retain only this solve's independent certificate across early exits."""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        if os.environ.get("DISCOPT_NUCLEAR_ROOT_BOUNDS", "0") != "1":
+            return fn(*args, **kwargs)
+        token = _NUCLEAR_BOUND.set(None)
+        try:
+            result = fn(*args, **kwargs)
+            bound = _NUCLEAR_BOUND.get()
+        finally:
+            _NUCLEAR_BOUND.reset(token)
+        if bound is not None:
+            from discopt._relax.nuclear_root_bounds import retain_bound
+            if retain_bound(result, bound):
+                feature_marker("nuclear-root-bounds", applicable=True, acted=True, seconds=0.)
+        return result
+    return cast(_F, wrapper)
+
+
 # #1615 D-03: whether the active solve scope was given an explicit ``tuning=``.
 _EXPLICIT_TUNING: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "discopt_explicit_tuning", default=False
@@ -13967,6 +13992,7 @@ def _validate_gdp_options(gdp_method: str, gdp_options: object) -> dict[str, Any
 @_scoped_tuning
 @_scoped_determinism
 @_scoped_role1_deadline
+@_scoped_nuclear_bound
 @_scoped_highs_options
 @_scoped_strategy
 @_debug_outermost_solve
@@ -15189,6 +15215,8 @@ def solve_model(
         if _nuclear_match is not None:
             _nuclear_idx, _nuclear_upper = _nuclear_match
             _nuclear_v = model._variables[_nuclear_idx]
+            if float(_nuclear_v.lb) <= _nuclear_upper:
+                _NUCLEAR_BOUND.set(-_nuclear_upper)
             if float(_nuclear_v.lb) <= _nuclear_upper < float(_nuclear_v.ub):
                 _nuclear_copy = model.clone()
                 _carry_solve_clocks(model, _nuclear_copy)

@@ -311,3 +311,47 @@ def test_native_accepted_reload_error_is_inside_the_published_bound():
     assert verdict.ok, verdict.reason
     assert fuel[-1] > 1.2
     assert _bound(model)[1] >= fuel[-1]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('old,valid', [(None, False), (100., False), (-3., True)])
+def test_independent_bound_survives_none_or_invalid_solver_bound(old, valid):
+    from discopt.modeling.core import SolveResult
+    from discopt._relax.nuclear_root_bounds import retain_bound
+    result = SolveResult(status='time_limit', objective=None, bound=old,
+                         bound_valid=valid, gap_certified=False)
+    assert retain_bound(result, -1.25)
+    assert result.bound == result.root_bound == -1.25
+    assert result.bound_valid and result.bound_source == 'root_relaxation'
+    assert result.objective is None and result.gap is None and not result.gap_certified
+
+
+@pytest.mark.unit
+def test_independent_bound_preserves_a_stronger_valid_bound_and_infeasibility():
+    from discopt.modeling.core import SolveResult
+    from discopt._relax.nuclear_root_bounds import retain_bound
+    result = SolveResult(status='time_limit', objective=None, bound=-1.,
+                         bound_valid=True, bound_source='bnb_tree', gap_certified=False)
+    assert not retain_bound(result, -1.25)
+    assert result.bound == -1. and result.bound_source == 'bnb_tree'
+    result = SolveResult(status='infeasible', objective=None, bound=None)
+    assert not retain_bound(result, -1.25) and result.bound is None
+
+
+@pytest.mark.unit
+def test_nested_certificate_scopes_do_not_share_bounds(monkeypatch):
+    import discopt.solver as solver
+    from discopt.modeling.core import SolveResult
+    monkeypatch.setenv('DISCOPT_NUCLEAR_ROOT_BOUNDS', '1')
+    @solver._scoped_nuclear_bound
+    def inner():
+        solver._NUCLEAR_BOUND.set(-3.)
+        return SolveResult(status='time_limit', gap_certified=False)
+    @solver._scoped_nuclear_bound
+    def outer():
+        solver._NUCLEAR_BOUND.set(-7.)
+        assert inner().bound == -3.
+        assert solver._NUCLEAR_BOUND.get() == -7.
+        return SolveResult(status='time_limit', gap_certified=False)
+    assert outer().bound == -7.
+    assert solver._NUCLEAR_BOUND.get() is None
