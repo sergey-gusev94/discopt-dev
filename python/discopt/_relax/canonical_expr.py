@@ -198,10 +198,13 @@ def _fold_const_call(name: str, values: tuple[float, ...]) -> Optional[float]:
 class _Canonicalizer:
     """Builds interned CNodes for one model (one build's lifetime)."""
 
-    def __init__(self, model: Model, abort_deadline: Optional[float] = None):
+    def __init__(
+        self, model: Model, abort_deadline: Optional[float] = None, work_budget=None
+    ):
         self.model = model
         self.n_vars = sum(v.size for v in model._variables)
         self._abort_deadline = abort_deadline
+        self._work_budget = work_budget
         self._abort_polls = 0
         self._intern: dict[tuple, CNode] = {}
         # id(expr) -> (expr, CNode). Each entry PINS its source Expression, so an
@@ -225,8 +228,16 @@ class _Canonicalizer:
         # as ``frozenset({key_i, key_j})``; filled by :func:`canonicalize`.
         self._existing_pairs: frozenset = frozenset()
 
+    def _charge(self, amount=1):
+        """Deterministic optional work limit, shared by both canonical passes."""
+        if self._work_budget is not None:
+            self._work_budget[0] -= amount
+            if self._work_budget[0] < 0:
+                raise RelaxationBuildAborted("canonicalization work budget exhausted")
+
     # -- interning ---------------------------------------------------------- #
     def _mk(self, kind: str, key: tuple, children: tuple[CNode, ...], payload: Any) -> CNode:
+        self._charge(1 + len(children))
         existing = self._intern.get(key)
         if existing is not None:
             return existing
@@ -282,6 +293,7 @@ class _Canonicalizer:
         const_acc = float(const)
         stack = list(terms)
         while stack:
+            self._charge()
             coef, child = stack.pop()
             coef = float(coef)
             if coef == 0.0:
@@ -337,6 +349,7 @@ class _Canonicalizer:
         # which carry no ``call`` factor, so gate it off when one is present.
         _has_call_factor = any(getattr(b, "kind", None) == "call" for b, _ in factors)
         while stack:
+            self._charge()
             base, exp = stack.pop()
             exp = float(exp)
             if exp == 0.0:
@@ -484,6 +497,7 @@ class _Canonicalizer:
 
     # -- the recursive walk ------------------------------------------------- #
     def canon(self, expr: Expression) -> CNode:
+        self._charge()
         cached = self._memo.get(id(expr))
         if cached is not None:
             assert cached[0] is expr, "canonical memo id() collision (#1283)"
@@ -879,7 +893,9 @@ def _walk_model(
     return obj_node, con_nodes, con_index, con_exprs
 
 
-def canonicalize(model: Model, abort_deadline: Optional[float] = None) -> CanonicalDAG:
+def canonicalize(
+    model: Model, abort_deadline: Optional[float] = None, *, max_work: Optional[int] = None
+) -> CanonicalDAG:
     """Hash-cons ``model``'s objective + constraint bodies into a canonical DAG.
 
     Pure and box-independent. Unsupported nodes become ``opaque`` CNodes wrapping
@@ -894,16 +910,20 @@ def canonicalize(model: Model, abort_deadline: Optional[float] = None) -> Canoni
     objective floor. An element that cannot be scalarized statically keeps the
     whole constraint unexpanded, exactly as before.
 
+    ``max_work`` bounds expression visits, intern/child entries and sum/product
+    normalization steps deterministically, across both canonical passes.
+
     ``abort_deadline`` (absolute ``time.perf_counter()``): past it, raise
     :class:`RelaxationBuildAborted` instead of finishing. On a dense quadratic this
     walk alone is ~12 s (QPLIB_3709, 165,300 products) and runs before any of the
     relaxation builder's own polls.
     """
-    canon = _Canonicalizer(model, abort_deadline=abort_deadline)
+    budget = None if max_work is None else [max_work]
+    canon = _Canonicalizer(model, abort_deadline=abort_deadline, work_budget=budget)
     if canon._distribute_max:
         # #1944: distribution pays only where a pair lands on a product the model
         # already has, so first find those products with distribution off.
-        pre = _Canonicalizer(model, abort_deadline=abort_deadline)
+        pre = _Canonicalizer(model, abort_deadline=abort_deadline, work_budget=budget)
         pre._distribute_max = 0
         _walk_model(pre, model)
         canon._existing_pairs = frozenset(

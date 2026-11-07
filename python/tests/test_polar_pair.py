@@ -1,4 +1,5 @@
 """Polar pair validity and the exported-row numerical contract."""
+
 import math
 from fractions import Fraction as F
 import numpy as np
@@ -7,55 +8,63 @@ from discopt._relax.polar_pair import direction, certified_row, supports, ACTIVE
 
 
 def test_unbounded_square_cleanup_witness_is_refused():
-    a,b,c=F(1,2**21),F(0),1-F(1,2**40)
-    assert a*a+b*b+c*c<1
-    proposal={0:2*a,1:2*b,2:c-1,3:-c-1}
+    a, b, c = F(1, 2**21), F(0), 1 - F(1, 2**40)
+    assert a * a + b * b + c * c < 1
+    proposal = {0: 2 * a, 1: 2 * b, 2: c - 1, 3: -c - 1}
     assert certified_row(proposal) is None
-    point=[F(2**22),F(0),F(2**44),F(1)]
-    assert sum(proposal[i]*point[i] for i in proposal)<0
-    assert F(1,2**20)*point[0]-2*point[3]==2
+    point = [F(2**22), F(0), F(2**44), F(1)]
+    assert sum(proposal[i] * point[i] for i in proposal) < 0
+    assert F(1, 2**20) * point[0] - 2 * point[3] == 2
 
 
-@pytest.mark.parametrize('n',[2,3])
+@pytest.mark.parametrize("n", [2, 3])
 def test_directions_certify_stored_dyadics(n):
-    for values in [(1e300,-1e300,1e-300)[:n],(3,4,-5)[:n],(0,0,1)[:n]]:
-        d=direction(values)
+    for values in [(1e300, -1e300, 1e-300)[:n], (3, 4, -5)[:n], (0, 0, 1)[:n]]:
+        d = direction(values)
         if any(values):
-            assert d is not None and sum(v*v for v in d)<=1
-            assert all(F(float(v))==v for v in d)
+            assert d is not None and sum(v * v for v in d) <= 1
+            assert all(F(float(v)) == v for v in d)
         else:
             assert d is None
 
 
 def test_rotated_supports_allow_signed_and_zero_factors():
-    specs=[(0,1,1,2,None,3)]
-    cuts=supports(specs,np.array([2.,3.,1.,1.]))
+    specs = [(0, 1, 1, 2, None, 3)]
+    cuts = supports(specs, np.array([2.0, 3.0, 1.0, 1.0]))
     assert cuts
-    for xi,xj in [(-2,3),(2,-3),(-2,-3),(0,5),(1e6,1e-6)]:
-        for phi in [-3.,0.,.2,2.]:
-            p=xi*xj*math.cos(phi);q=xi*xj*math.sin(phi)
-            point=[p,q,xi*xi,xj*xj]
-            for row,rhs in cuts:
-                assert sum(v*point[i] for i,v in row.items())<=rhs+1e-9*max(1,xi*xi,xj*xj)
+    for xi, xj in [(-2, 3), (2, -3), (-2, -3), (0, 5), (1e6, 1e-6)]:
+        for phi in [-3.0, 0.0, 0.2, 2.0]:
+            p = xi * xj * math.cos(phi)
+            q = xi * xj * math.sin(phi)
+            point = [p, q, xi * xi, xj * xj]
+            for row, rhs in cuts:
+                assert sum(v * point[i] for i, v in row.items()) <= rhs + 1e-9 * max(
+                    1, xi * xi, xj * xj
+                )
 
 
-@pytest.mark.parametrize('sign',[-1,1])
+@pytest.mark.parametrize("sign", [-1, 1])
 def test_one_scale_support(sign):
-    cuts=supports([(0,1,1,2,sign,None)],np.array([3.,4.,sign*2.]))
+    cuts = supports([(0, 1, 1, 2, sign, None)], np.array([3.0, 4.0, sign * 2.0]))
     assert cuts
-    for phi in [-2.,0.,.7]:
-        x=sign*2;point=[x*math.cos(phi),x*math.sin(phi),x]
-        assert all(sum(v*point[i] for i,v in row.items())<=rhs+1e-12 for row,rhs in cuts)
+    for phi in [-2.0, 0.0, 0.7]:
+        x = sign * 2
+        point = [x * math.cos(phi), x * math.sin(phi), x]
+        assert all(
+            sum(v * point[i] for i, v in row.items()) <= rhs + 1e-12
+            for row, rhs in cuts
+        )
 
 
 def test_scoped_trig_uses_safe_range(monkeypatch):
     from discopt._relax.convexity import interval as iv
-    monkeypatch.setenv('DISCOPT_POLAR_PAIR_CONES','1')
-    token=ACTIVE.set(True)
+
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    token = ACTIVE.set(True)
     try:
-        for fn in (iv.sin,iv.cos):
-            out=fn(iv.Interval(np.array(1e16),np.array(1e16)))
-            assert out.lo==-1 and out.hi==1
+        for fn in (iv.sin, iv.cos):
+            out = fn(iv.Interval(np.array(1e16), np.array(1e16)))
+            assert out.lo == -1 and out.hi == 1
     finally:
         ACTIVE.reset(token)
 
@@ -64,15 +73,19 @@ def test_native_build_sharing_and_cones(monkeypatch):
     import discopt.modeling as dm
     from discopt import Model
     from discopt._relax.uniform_relax import build_uniform_relaxation
-    m=Model('polar')
-    x=m.continuous('x',lb=.9,ub=1.1);y=m.continuous('y',lb=.9,ub=1.1)
-    a=m.continuous('a',lb=-.26,ub=.26)
-    p=x*y*dm.cos(a);q=x*y*dm.sin(a)
-    m.subject_to(p+q>=0)
-    m.subject_to(x*y*dm.cos(-a)-x*y*dm.sin(-a)>=0)
-    m.minimize(p+q)
-    monkeypatch.setenv('DISCOPT_POLAR_PAIR_CONES','1');monkeypatch.setenv('DISCOPT_POLAR_SHARING','1')
-    rel=build_uniform_relaxation(m)
+
+    m = Model("polar")
+    x = m.continuous("x", lb=0.9, ub=1.1)
+    y = m.continuous("y", lb=0.9, ub=1.1)
+    a = m.continuous("a", lb=-0.26, ub=0.26)
+    p = x * y * dm.cos(a)
+    q = x * y * dm.sin(a)
+    m.subject_to(p + q >= 0)
+    m.subject_to(x * y * dm.cos(-a) - x * y * dm.sin(-a) >= 0)
+    m.minimize(p + q)
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    monkeypatch.setenv("DISCOPT_POLAR_SHARING", "1")
+    rel = build_uniform_relaxation(m)
     assert rel.model._polar_specs
 
 
@@ -81,57 +94,76 @@ def test_disabled_build_does_not_run_polar_gate(monkeypatch):
     import discopt.modeling as dm
     from discopt import Model
     from discopt._relax.uniform_relax import build_uniform_relaxation
-    for k in ('DISCOPT_POLAR_PAIR_CONES','DISCOPT_POLAR_SHARING'):
-        monkeypatch.delenv(k,raising=False)
-    monkeypatch.setattr(pp,'prefilter',lambda m: (_ for _ in ()).throw(AssertionError('off scanned')))
-    m=Model();x=m.continuous('x',lb=0,ub=1);m.minimize(x*x)
-    rel=build_uniform_relaxation(m)
-    assert rel.n_orig==1
-    assert not hasattr(rel.model,"_polar_specs") and not hasattr(rel.model,"_polar_counts")
+
+    for k in ("DISCOPT_POLAR_PAIR_CONES", "DISCOPT_POLAR_SHARING"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(
+        pp, "prefilter", lambda m: (_ for _ in ()).throw(AssertionError("off scanned"))
+    )
+    m = Model()
+    x = m.continuous("x", lb=0, ub=1)
+    m.minimize(x * x)
+    rel = build_uniform_relaxation(m)
+    assert rel.n_orig == 1
+    assert not hasattr(rel.model, "_polar_specs") and not hasattr(
+        rel.model, "_polar_counts"
+    )
 
 
 def test_sign_crossing_one_scale_refuses(monkeypatch):
     from discopt import Model
     import discopt.modeling as dm
     from discopt._relax.uniform_relax import build_uniform_relaxation
-    m=Model();x=m.continuous('x',lb=-1,ub=1);a=m.continuous('a',lb=-2,ub=2)
-    m.minimize(x*dm.cos(a));m.subject_to(x*dm.sin(a)>=-.5)
-    monkeypatch.setenv('DISCOPT_POLAR_PAIR_CONES','1')
-    assert not getattr(build_uniform_relaxation(m).model,"_polar_specs",())
+
+    m = Model()
+    x = m.continuous("x", lb=-1, ub=1)
+    a = m.continuous("a", lb=-2, ub=2)
+    m.minimize(x * dm.cos(a))
+    m.subject_to(x * dm.sin(a) >= -0.5)
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    assert not getattr(build_uniform_relaxation(m).model, "_polar_specs", ())
 
 
-@pytest.mark.parametrize("binary_kind",["binary","integer"])
-def test_factored_switch_exposure_has_both_native_pair_classes(monkeypatch,binary_kind):
+@pytest.mark.parametrize("binary_kind", ["binary", "integer"])
+def test_factored_switch_exposure_has_both_native_pair_classes(
+    monkeypatch, binary_kind
+):
     from discopt import Model
     import discopt.modeling as dm
     from discopt._relax.uniform_relax import build_uniform_relaxation
-    m=Model();x=m.continuous('x',lb=.9,ub=1.1);y=m.continuous('y',lb=.9,ub=1.1)
-    z=m.binary('z') if binary_kind=='binary' else m.integer('z',lb=0,ub=1)
-    a=m.continuous('a',lb=-.26,ub=.26)
-    m.minimize(z*(x*x-x*y*dm.cos(a)))
-    m.subject_to(z*(y*y+x*y*dm.sin(a))>=-.1)
-    monkeypatch.setenv('DISCOPT_POLAR_PAIR_CONES','1')
-    monkeypatch.setenv('DISCOPT_POLAR_PAIR_PERSPECTIVE','1')
-    original=(tuple(m._variables),tuple(m._constraints),m._objective)
-    rel=build_uniform_relaxation(m)
-    assert original==(tuple(m._variables),tuple(m._constraints),m._objective)
-    specs=rel.model._polar_specs
-    assert len(specs)>=2 and rel.model._polar_counts["perspective"]>0
-    assert len(m._variables)==4 and len(m._constraints)==1
+
+    m = Model()
+    x = m.continuous("x", lb=0.9, ub=1.1)
+    y = m.continuous("y", lb=0.9, ub=1.1)
+    z = m.binary("z") if binary_kind == "binary" else m.integer("z", lb=0, ub=1)
+    a = m.continuous("a", lb=-0.26, ub=0.26)
+    m.minimize(z * (x * x - x * y * dm.cos(a)))
+    m.subject_to(z * (y * y + x * y * dm.sin(a)) >= -0.1)
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_PERSPECTIVE", "1")
+    original = (tuple(m._variables), tuple(m._constraints), m._objective)
+    rel = build_uniform_relaxation(m)
+    assert original == (tuple(m._variables), tuple(m._constraints), m._objective)
+    specs = rel.model._polar_specs
+    assert len(specs) >= 2 and rel.model._polar_counts["perspective"] > 0
+    assert len(m._variables) == 4 and len(m._constraints) == 1
 
 
 def test_factored_one_scale_is_recognized_before_preprocessing(monkeypatch):
     from discopt import Model
     import discopt.modeling as dm
     from discopt._relax.uniform_relax import build_uniform_relaxation
-    m=Model();r=m.continuous('r',lb=.1,ub=2)
-    a=m.continuous('a',lb=-.2,ub=.2);b=m.continuous('b',lb=-.2,ub=.2)
+
+    m = Model()
+    r = m.continuous("r", lb=0.1, ub=2)
+    a = m.continuous("a", lb=-0.2, ub=0.2)
+    b = m.continuous("b", lb=-0.2, ub=0.2)
     # The mixed nontrigonometric term must remain in the additive identity.
-    m.minimize(r*(dm.cos(a)+dm.cos(b)))
-    m.subject_to(r*(dm.sin(a)+dm.sin(b)+a)>=-.1)
-    monkeypatch.setenv('DISCOPT_POLAR_PAIR_CONES','1')
-    rel=build_uniform_relaxation(m)
-    assert rel.model._polar_counts['base']==2
+    m.minimize(r * (dm.cos(a) + dm.cos(b)))
+    m.subject_to(r * (dm.sin(a) + dm.sin(b) + a) >= -0.1)
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    rel = build_uniform_relaxation(m)
+    assert rel.model._polar_counts["base"] == 2
 
 
 def test_refused_outer_solve_cannot_activate_on_inherited_bounds(monkeypatch):
@@ -139,28 +171,46 @@ def test_refused_outer_solve_cannot_activate_on_inherited_bounds(monkeypatch):
     import discopt.modeling as dm
     from discopt._relax.uniform_relax import build_uniform_relaxation
     from discopt._relax.polar_pair import scoped
-    monkeypatch.setenv('DISCOPT_POLAR_PAIR_CONES','1')
-    outer=Model();x=outer.continuous('x',lb=0,ub=1);outer.minimize(x)
-    inner=Model();r=inner.continuous('r',lb=0,ub=1);a=inner.continuous('a',lb=-1,ub=1)
-    inner.minimize(r*dm.cos(a));inner.subject_to(r*dm.sin(a)>=0)
+
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    outer = Model()
+    x = outer.continuous("x", lb=0, ub=1)
+    outer.minimize(x)
+    inner = Model()
+    r = inner.continuous("r", lb=0, ub=1)
+    a = inner.continuous("a", lb=-1, ub=1)
+    inner.minimize(r * dm.cos(a))
+    inner.subject_to(r * dm.sin(a) >= 0)
+
     @scoped
     def solve_model(model):
         return build_uniform_relaxation(inner)
-    assert not getattr(solve_model(outer).model,"_polar_specs",())
+
+    assert not getattr(solve_model(outer).model, "_polar_specs", ())
 
 
 def test_canonicalization_budget_refuses_before_preprocessing(monkeypatch):
     from discopt import Model
     import discopt.modeling as dm
     from discopt._relax import canonical_expr as ce
-    from discopt._relax.polar_pair import scoped,ACTIVE
-    m=Model();x=m.continuous('x',lb=0,ub=1);a=m.continuous('a',lb=0,ub=1)
-    m.minimize(x*dm.cos(a));m.subject_to(x*dm.sin(a)>=0)
-    monkeypatch.setenv('DISCOPT_POLAR_PAIR_CONES','1')
-    def exhausted(*args,**kwargs):raise ce.RelaxationBuildAborted('budget')
-    monkeypatch.setattr(ce,'canonicalize',exhausted)
+    from discopt._relax.polar_pair import scoped, ACTIVE
+
+    m = Model()
+    x = m.continuous("x", lb=0, ub=1)
+    a = m.continuous("a", lb=0, ub=1)
+    m.minimize(x * dm.cos(a))
+    m.subject_to(x * dm.sin(a) >= 0)
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+
+    def exhausted(*args, **kwargs):
+        raise ce.RelaxationBuildAborted("budget")
+
+    monkeypatch.setattr(ce, "canonicalize", exhausted)
+
     @scoped
-    def solve_model(model):return ACTIVE.get()
+    def solve_model(model):
+        return ACTIVE.get()
+
     assert solve_model(m) is False
 
 
@@ -168,94 +218,131 @@ def test_near_tolerance_bound_point_keeps_its_one_scale_lift(monkeypatch):
     from discopt import Model
     from discopt.validation.feasibility import check_variable_bounds, ABS_TOL
     from discopt._relax.polar_pair import radius_margin
-    m=Model();m.continuous("r",lb=0,ub=1)
-    r=-.75*ABS_TOL
-    assert check_variable_bounds(m,np.array([r])).ok
-    sign,margin=radius_margin(0.,1.)
-    point=np.array([-r,0.,r])  # phi=pi, exact sine is zero
-    old=certified_row({0:F(1),2:F(-1)})
-    assert sum(v*point[i] for i,v in old[0].items())>ABS_TOL
-    rows=supports([(0,1,1,2,sign,None,margin)],np.array([3.,4.,0.]))
+
+    m = Model()
+    m.continuous("r", lb=0, ub=1)
+    r = -0.75 * ABS_TOL
+    assert check_variable_bounds(m, np.array([r])).ok
+    sign, margin = radius_margin(0.0, 1.0)
+    point = np.array([-r, 0.0, r])  # phi=pi, exact sine is zero
+    old = certified_row({0: F(1), 2: F(-1)})
+    assert sum(v * point[i] for i, v in old[0].items()) > ABS_TOL
+    rows = supports([(0, 1, 1, 2, sign, None, margin)], np.array([3.0, 4.0, 0.0]))
     assert rows
-    assert all(sum(v*point[i] for i,v in row.items())<=rhs for row,rhs in rows)
+    assert all(sum(v * point[i] for i, v in row.items()) <= rhs for row, rhs in rows)
 
 
 def test_angle_model_row_is_not_a_new_exact_premise(monkeypatch):
     from discopt import Model
     import discopt.modeling as dm
-    from discopt._relax.polar_pair import ACTIVE,STATE,State,build
+    from discopt._relax.polar_pair import ACTIVE, STATE, State, build
     from discopt._relax.uniform_relax import _Builder
     from discopt._relax.model_utils import flat_variable_bounds
-    from discopt.validation.feasibility import verify_point,ABS_TOL
-    m=Model();r=m.continuous("r",lb=1,ub=2);a=m.continuous("a",lb=-2,ub=2)
-    m.subject_to(a<=.26);m.minimize(r*dm.cos(a));m.subject_to(r*dm.sin(a)>=0)
+    from discopt.validation.feasibility import verify_point, ABS_TOL
+
+    m = Model()
+    r = m.continuous("r", lb=1, ub=2)
+    a = m.continuous("a", lb=-2, ub=2)
+    m.subject_to(a <= 0.26)
+    m.minimize(r * dm.cos(a))
+    m.subject_to(r * dm.sin(a) >= 0)
     # The source row accepts this angle; no feature transfer or chord excludes it.
-    point=np.array([1.,.26+.75*ABS_TOL])
-    assert verify_point(m,point).ok
-    lb,ub=flat_variable_bounds(m);ctx=_Builder(m,lb,ub)
-    arg=next(n.children[0] for n in ctx._analysis.dag.nodes if n.kind=='call' and n.payload=='cos')
-    before=ctx.bounds(arg)
-    monkeypatch.setenv('DISCOPT_POLAR_PAIR_CONES','1')
-    token=ACTIVE.set(True);state=STATE.set(State(m,tuple(zip(lb,ub))))
-    try:build(ctx,ctx._analysis.dag)
-    finally:STATE.reset(state);ACTIVE.reset(token)
-    assert ctx.bounds(arg)==before
+    point = np.array([1.0, 0.26 + 0.75 * ABS_TOL])
+    assert verify_point(m, point).ok
+    lb, ub = flat_variable_bounds(m)
+    ctx = _Builder(m, lb, ub)
+    arg = next(
+        n.children[0]
+        for n in ctx._analysis.dag.nodes
+        if n.kind == "call" and n.payload == "cos"
+    )
+    before = ctx.bounds(arg)
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    token = ACTIVE.set(True)
+    state = STATE.set(State(m, tuple(zip(lb, ub))))
+    try:
+        build(ctx, ctx._analysis.dag)
+    finally:
+        STATE.reset(state)
+        ACTIVE.reset(token)
+    assert ctx.bounds(arg) == before
 
 
 def test_square_secant_preserves_a_near_tolerance_bound_point():
     from discopt import Model
-    from discopt._relax.polar_pair import State,new_square
+    from discopt._relax.polar_pair import State, new_square
     from discopt._relax.uniform_relax import _Builder
     from discopt._relax.model_utils import flat_variable_bounds
-    from discopt.validation.feasibility import check_variable_bounds,ABS_TOL
-    m=Model();x=m.continuous("x",lb=-16,ub=0);m.minimize(x)
-    lb,ub=flat_variable_bounds(m);ctx=_Builder(m,lb,ub)
-    state=State(m,tuple(zip(lb,ub)))
-    point=.75*ABS_TOL
-    assert check_variable_bounds(m,np.array([point])).ok
+    from discopt.validation.feasibility import check_variable_bounds, ABS_TOL
+
+    m = Model()
+    x = m.continuous("x", lb=-16, ub=0)
+    m.minimize(x)
+    lb, ub = flat_variable_bounds(m)
+    ctx = _Builder(m, lb, ub)
+    state = State(m, tuple(zip(lb, ub)))
+    point = 0.75 * ABS_TOL
+    assert check_variable_bounds(m, np.array([point])).ok
     # The exact-box secant amplifies the accepted upper-bound violation 16-fold.
-    assert point*point+16*point>10*ABS_TOL
-    col=new_square(ctx,state,0)
+    assert point * point + 16 * point > 10 * ABS_TOL
+    col = new_square(ctx, state, 0)
     assert col is not None
-    lifted=np.array([point,point*point])
-    assert ctx.col_lb[col]<=lifted[col]<=ctx.col_ub[col]
-    assert all(sum(v*lifted[j] for j,v in row.items())<=rhs for row,rhs in ctx.rows)
+    lifted = np.array([point, point * point])
+    assert ctx.col_lb[col] <= lifted[col] <= ctx.col_ub[col]
+    assert all(
+        sum(v * lifted[j] for j, v in row.items()) <= rhs for row, rhs in ctx.rows
+    )
 
 
 def test_separation_preserves_none_and_invalid_objective_results():
     from types import SimpleNamespace as S
     from discopt._relax.polar_pair import separate
-    invalid=S(status='optimal',x=np.array([2.,3.,1.,1.]),objective=None,bound=None)
-    milp=S(_polar_specs=[(0,1,1,2,None,3)],_c=np.zeros(4),_A_ub=None,_b_ub=None,
-           solve=lambda **kw:invalid)
-    assert separate(milp,None,'simplex',None) is None
-    no_point=S(status='optimal',x=None,objective=None,bound=None)
-    assert separate(milp,no_point,'simplex',None) is no_point
+
+    invalid = S(
+        status="optimal", x=np.array([2.0, 3.0, 1.0, 1.0]), objective=None, bound=None
+    )
+    milp = S(
+        _polar_specs=[(0, 1, 1, 2, None, 3)],
+        _c=np.zeros(4),
+        _A_ub=None,
+        _b_ub=None,
+        solve=lambda **kw: invalid,
+    )
+    assert separate(milp, None, "simplex", None) is None
+    no_point = S(status="optimal", x=None, objective=None, bound=None)
+    assert separate(milp, no_point, "simplex", None) is no_point
     # A re-solve with no valid objective cannot replace the earlier result.
-    old=S(status='optimal',x=np.array([2.,3.,1.,1.]),objective=1.,bound=.9)
-    assert separate(milp,old,'simplex',None) is old
-    assert separate(milp,invalid,'simplex',None) is invalid
-    for failed in (None,
-                   S(status='optimal',x=old.x,objective=2.,bound=None),
-                   S(status='optimal',x=None,objective=2.,bound=1.1),
-                   S(status='optimal',x=old.x,objective=2.,bound=.8),
-                   S(status='optimal',x=old.x,objective=2.,bound=float('nan'))):
-        milp.solve=lambda **kw:failed
-        assert separate(milp,old,'simplex',None) is old
+    old = S(
+        status="optimal", x=np.array([2.0, 3.0, 1.0, 1.0]), objective=1.0, bound=0.9
+    )
+    assert separate(milp, old, "simplex", None) is old
+    assert separate(milp, invalid, "simplex", None) is invalid
+    for failed in (
+        None,
+        S(status="optimal", x=old.x, objective=2.0, bound=None),
+        S(status="optimal", x=None, objective=2.0, bound=1.1),
+        S(status="optimal", x=old.x, objective=2.0, bound=0.8),
+        S(status="optimal", x=old.x, objective=2.0, bound=float("nan")),
+    ):
+        milp.solve = lambda **kw: failed
+        assert separate(milp, old, "simplex", None) is old
 
 
 def test_orientation_key_keeps_the_signed_affine_offset(monkeypatch):
     from discopt import Model
     import discopt.modeling as dm
     from discopt._relax.uniform_relax import build_uniform_relaxation
-    m=Model();r=m.continuous("r",lb=0,ub=1);a=m.continuous("a",lb=-1,ub=1)
-    m.minimize(r*dm.cos(a+.2))
-    m.subject_to(r*dm.sin(-a-.2)>=-.5)
-    m.subject_to(r*dm.sin(-a+.2)>=-.5)  # a different complete angle
-    monkeypatch.setenv('DISCOPT_POLAR_PAIR_CONES','1')
-    rel=build_uniform_relaxation(m)
-    assert len(rel.model._polar_specs)==1
-    assert rel.model._polar_specs[0][2]==-1
+
+    m = Model()
+    r = m.continuous("r", lb=0, ub=1)
+    a = m.continuous("a", lb=-1, ub=1)
+    m.minimize(r * dm.cos(a + 0.2))
+    m.subject_to(r * dm.sin(-a - 0.2) >= -0.5)
+    m.subject_to(r * dm.sin(-a + 0.2) >= -0.5)  # a different complete angle
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    rel = build_uniform_relaxation(m)
+    assert len(rel.model._polar_specs) == 1
+    assert rel.model._polar_specs[0][2] == -1
 
 
 def test_native_copy_uses_only_the_identical_original_variable_prefix(monkeypatch):
@@ -263,54 +350,81 @@ def test_native_copy_uses_only_the_identical_original_variable_prefix(monkeypatc
     import discopt.modeling as dm
     from discopt._relax.uniform_relax import build_uniform_relaxation
     from discopt._relax.model_utils import flat_variable_bounds
-    from discopt._relax.polar_pair import State,STATE,original_columns
+    from discopt._relax.polar_pair import State, STATE, original_columns
     from types import SimpleNamespace as S
-    m=Model();r=m.continuous("r",lb=0,ub=1);a=m.continuous("a",lb=-1,ub=1)
-    m.minimize(r*dm.cos(a));m.subject_to(r*dm.sin(a)>=0)
-    lb,ub=flat_variable_bounds(m);state=State(m,tuple(zip(lb,ub)))
-    copy=Model();copy._variables=list(m._variables);copy._rebuild_name_index()
-    copy._objective=m._objective;copy._constraints=list(m._constraints)
-    assert original_columns(state,S(model=copy))
-    assert not original_columns(state,S(model=S(_variables=list(reversed(copy._variables)))))
-    monkeypatch.setenv('DISCOPT_POLAR_PAIR_CONES','1')
-    token=STATE.set(state);active=ACTIVE.set(True)
-    try:rel=build_uniform_relaxation(copy)
-    finally:ACTIVE.reset(active);STATE.reset(token)
+
+    m = Model()
+    r = m.continuous("r", lb=0, ub=1)
+    a = m.continuous("a", lb=-1, ub=1)
+    m.minimize(r * dm.cos(a))
+    m.subject_to(r * dm.sin(a) >= 0)
+    lb, ub = flat_variable_bounds(m)
+    state = State(m, tuple(zip(lb, ub)))
+    copy = Model()
+    copy._variables = list(m._variables)
+    copy._rebuild_name_index()
+    copy._objective = m._objective
+    copy._constraints = list(m._constraints)
+    assert original_columns(state, S(model=copy))
+    assert not original_columns(
+        state, S(model=S(_variables=list(reversed(copy._variables))))
+    )
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    token = STATE.set(state)
+    active = ACTIVE.set(True)
+    try:
+        rel = build_uniform_relaxation(copy)
+    finally:
+        ACTIVE.reset(active)
+        STATE.reset(token)
     assert rel.model._polar_specs
 
 
 def test_verified_range_policy_counts_as_feature_activity(monkeypatch):
     from discopt import Model
-    from discopt._relax.polar_pair import State,STATE
+    from discopt._relax.polar_pair import State, STATE
     from discopt._relax.convexity import interval as iv
-    state=State(Model(),())
-    monkeypatch.setenv('DISCOPT_POLAR_PAIR_CONES','1')
-    token=STATE.set(state);active=ACTIVE.set(True)
-    try:iv.sin(iv.Interval(np.asarray(0.),np.asarray(0.)))
-    finally:ACTIVE.reset(active);STATE.reset(token)
+
+    state = State(Model(), ())
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    token = STATE.set(state)
+    active = ACTIVE.set(True)
+    try:
+        iv.sin(iv.Interval(np.asarray(0.0), np.asarray(0.0)))
+    finally:
+        ACTIVE.reset(active)
+        STATE.reset(token)
     assert state.applicable and state.acted
 
 
-@pytest.mark.parametrize("matched",[False,True])
-def test_public_solve_scopes_only_matched_models_before_the_convex_probe(monkeypatch,matched):
+@pytest.mark.parametrize("matched", [False, True])
+def test_public_solve_scopes_only_matched_models_before_the_convex_probe(
+    monkeypatch, matched
+):
     from discopt import Model
     import discopt.modeling as dm
     from discopt.solvers import _convex_kernel as ck
     from discopt._relax.convexity import interval as iv
-    m=Model();r=m.continuous("r",lb=1,ub=2);a=m.continuous("a",lb=-.1,ub=.1)
-    b=a if matched else m.continuous("b",lb=-.1,ub=.1)
-    m.minimize(r*dm.cos(a));m.subject_to(r*dm.sin(b)>=-.5)
-    seen=[]
-    def probe(*args,**kwargs):
+
+    m = Model()
+    r = m.continuous("r", lb=1, ub=2)
+    a = m.continuous("a", lb=-0.1, ub=0.1)
+    b = a if matched else m.continuous("b", lb=-0.1, ub=0.1)
+    m.minimize(r * dm.cos(a))
+    m.subject_to(r * dm.sin(b) >= -0.5)
+    seen = []
+
+    def probe(*args, **kwargs):
         seen.append(ACTIVE.get())
         if matched:
-            val=iv.sin(iv.Interval(np.asarray(1e16),np.asarray(1e16)))
-            assert val.lo==-1 and val.hi==1
+            val = iv.sin(iv.Interval(np.asarray(1e16), np.asarray(1e16)))
+            assert val.lo == -1 and val.hi == 1
         return None
-    monkeypatch.setenv('DISCOPT_POLAR_PAIR_CONES','1')
-    monkeypatch.setenv('DISCOPT_CONVEX_KERNEL','1')
-    monkeypatch.setattr(ck,'try_convex_solve',probe)
-    m.solve(time_limit=2,threads=1,max_nodes=1)
+
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    monkeypatch.setenv("DISCOPT_CONVEX_KERNEL", "1")
+    monkeypatch.setattr(ck, "try_convex_solve", probe)
+    m.solve(time_limit=2, threads=1, max_nodes=1)
     assert seen and all(v is matched for v in seen)
 
 
@@ -318,23 +432,141 @@ def test_matched_scope_discards_preexisting_and_new_range_certificates(monkeypat
     from discopt import Model
     import discopt.modeling as dm
     from discopt._relax.polar_pair import scoped
-    m=Model();r=m.continuous("r",lb=1,ub=2);a=m.continuous("a",lb=-1,ub=1)
-    m.minimize(r*dm.cos(a));m.subject_to(r*dm.sin(a)>=0)
-    attrs=("_uniform_relax_analysis","_patterns_declared_box_cache","_convexity_classification_cache")
-    for name in attrs:setattr(m,name,object())
-    monkeypatch.setenv('DISCOPT_POLAR_PAIR_CONES','1')
+
+    m = Model()
+    r = m.continuous("r", lb=1, ub=2)
+    a = m.continuous("a", lb=-1, ub=1)
+    m.minimize(r * dm.cos(a))
+    m.subject_to(r * dm.sin(a) >= 0)
+    attrs = (
+        "_uniform_relax_analysis",
+        "_patterns_declared_box_cache",
+        "_convexity_classification_cache",
+    )
+    for name in attrs:
+        setattr(m, name, object())
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+
     @scoped
     def solve(model):
-        assert not any(hasattr(model,name) for name in attrs)
-        for name in attrs:setattr(model,name,object())
+        assert not any(hasattr(model, name) for name in attrs)
+        for name in attrs:
+            setattr(model, name, object())
+
     solve(m)
-    assert not any(hasattr(m,name) for name in attrs)
+    assert not any(hasattr(m, name) for name in attrs)
 
 
 def test_aliased_diagonal_columns_refuse_before_coefficient_collection():
     # u_i and u_j represented by one column require exact coefficient merging.
     # Overwriting c-1 with -(c+1) at c=0 would produce 2*p-u<=0, which cuts
     # the exact graph point p=u=1, q=0. Refusal preserves that point.
-    point=np.array([1.,0.,1.])
-    assert 2*point[0]-point[2]>0
-    assert supports([(0,1,1,2,None,2)],point)==[]
+    point = np.array([1.0, 0.0, 1.0])
+    assert 2 * point[0] - point[2] > 0
+    assert supports([(0, 1, 1, 2, None, 2)], point) == []
+
+
+@pytest.mark.parametrize("replacement_safe", [0.1, None])
+def test_node_retains_the_strongest_safe_certificate(monkeypatch, replacement_safe):
+    """A better vertex is insufficient when the native safe bound deteriorates."""
+    import discopt.modeling as dm
+    from discopt import Model
+    from discopt._relax.polar_pair import scoped
+    from discopt._relax.mccormick_lp import MccormickLPRelaxer
+    from discopt._relax.milp_relaxation import MilpRelaxationModel, MilpRelaxationResult
+
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    model = Model()
+    x = model.continuous("x", lb=0.9, ub=1.1)
+    y = model.continuous("y", lb=0.9, ub=1.1)
+    angle = model.continuous("angle", lb=-0.26, ub=0.26)
+    model.minimize(x * y * dm.cos(angle))
+    model.subject_to(x * y * dm.sin(angle) >= -0.5)
+    calls = []
+
+    def numerical_result(lp, **kwargs):
+        point = np.zeros(len(lp._c))
+        point[:3] = [1.0, 1.0, 0.0]
+        for p, q, sg, u, sign, v, *tail in lp._polar_specs:
+            point[p], point[q], point[u], point[v] = 2.0, 3.0, 1.0, 1.0
+        initial = not calls
+        calls.append(True)
+        return MilpRelaxationResult(
+            status="optimal",
+            objective=1.0 if initial else 2.0,
+            bound=1.0 if initial else 2.0,
+            x=point,
+            safe_bound=0.9 if initial else replacement_safe,
+        )
+
+    monkeypatch.setattr(MilpRelaxationModel, "solve", numerical_result)
+    monkeypatch.setattr(
+        "discopt._relax.mccormick_lp._verified_free_column_bound",
+        lambda *args: (None, None),
+    )
+
+    @scoped
+    def solve_model(model):
+        relaxer = MccormickLPRelaxer(model, build_incremental=False)
+        result = relaxer.solve_at_node(
+            np.array([0.9, 0.9, -0.26]),
+            np.array([1.1, 1.1, 0.26]),
+            time_limit=2,
+            separate=False,
+            rigorous_only=True,
+        )
+        assert result.status == "optimal" and result.lower_bound >= 0.9
+        assert np.array_equal(result.x, [1.0, 1.0, 0.0])
+
+    solve_model(model)
+    assert len(calls) >= 2
+
+
+def test_build_reuses_recognition_without_expression_roundtrips(monkeypatch):
+    import discopt.modeling as dm
+    from discopt import Model
+    from discopt._relax import polar_pair as pp
+    from discopt._relax.canonical_expr import CanonicalDAG
+    from discopt._relax.uniform_relax import build_uniform_relaxation
+
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    model = Model()
+    x = model.continuous("x", lb=0.9, ub=1.1)
+    y = model.continuous("y", lb=0.9, ub=1.1)
+    a = model.continuous("a", lb=-0.2, ub=0.2)
+    model.minimize(x * (2 * dm.cos(a) + 3 * dm.sin(a)))
+    original_build = pp.build
+    plans = []
+
+    def build(ctx, dag):
+        # Only the new feature is forbidden from using the quadratic roundtrip.
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                CanonicalDAG, "cnode_of", lambda *args: pytest.fail("DAG rescan")
+            )
+            original_build(ctx, dag)
+        state = pp.STATE.get()
+        plans.append((id(state.plans[id(dag)]), state.recognition_work))
+
+    monkeypatch.setattr(pp, "build", build)
+
+    @pp.scoped
+    def solve_model(model):
+        build_uniform_relaxation(model)
+        build_uniform_relaxation(model)
+
+    solve_model(model)
+    assert plans[0] == plans[1]
+
+
+def test_canonical_work_budget_is_deterministic():
+    from discopt import Model
+    from discopt._relax.canonical_expr import canonicalize, RelaxationBuildAborted
+
+    model = Model()
+    x = model.continuous("x", lb=0, ub=1)
+    model.minimize((x + 1) * (x + 2))
+    for _ in range(2):
+        with pytest.raises(RelaxationBuildAborted):
+            canonicalize(model, max_work=1)
+        assert canonicalize(model, max_work=1000).objective is not None

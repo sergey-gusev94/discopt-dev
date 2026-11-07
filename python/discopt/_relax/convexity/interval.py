@@ -582,7 +582,9 @@ def _sinusoid(x: Interval, *, offset: float) -> Interval:
         from discopt._relax.polar_pair import ACTIVE, STATE
         if ACTIVE.get():
             state=STATE.get()
-            if state is not None:state.applicable=state.acted=True
+            if state is not None:
+                state.applicable=state.acted=True
+                state.range_calls += 1
             shape = np.broadcast_shapes(np.shape(x.lo), np.shape(x.hi))
             return Interval(np.full(shape, -1.0), np.full(shape, 1.0))
     two_pi = 2.0 * np.pi

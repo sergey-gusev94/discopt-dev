@@ -2209,10 +2209,6 @@ class MccormickLPRelaxer:
                 skip_pool_separators = False
                 self._pool_stats["lazy_reseparations"] += 1
 
-        if os.environ.get("DISCOPT_POLAR_PAIR_CONES") == "1":
-            from discopt._relax.polar_pair import separate as separate_polar
-            res = separate_polar(milp, res, self._backend, _deadline)
-
         # Snapshot the pre-separation solve. Every separated cut is a valid
         # inequality, so the pre-separation LP optimum is a valid lower bound on the
         # separated (tighter) system too. On a wide/ill-conditioned box a valid cut
@@ -2222,6 +2218,7 @@ class MccormickLPRelaxer:
         # this snapshot as a floor so separation can never make a node less
         # certifiable than it was before (sound: the floor is a valid lower bound).
         _presep_res = res
+        from discopt._relax.polar_pair import ACTIVE as _polar_active
         if separate:
             _st = self._sep_timers  # cert:T0.3 per-family separation timers
             # On-demand separation of the exact multilinear hull for products with
@@ -2524,13 +2521,21 @@ class MccormickLPRelaxer:
 
         bound = _certify(res)
         x_source = res
-        if bound is None and _presep_res is not res:
+        if _presep_res is not res and (bound is None or _polar_active.get()):
             # Separation left the node uncertifiable (a valid cut flipped the warm
             # simplex on a wide box); fall back to the pre-separation certified bound
             # — still a valid lower bound on the separated system, so sound.
             presep_bound = _certify(_presep_res)
-            if presep_bound is not None:
+            if presep_bound is not None and (bound is None or presep_bound > bound):
                 bound, x_source = presep_bound, _presep_res
+
+        # Polar re-solves use this consumer's certification rules, not the raw
+        # vertex/bound field. Keep the selected point and its marginals together.
+        if _polar_active.get() and os.environ.get("DISCOPT_POLAR_PAIR_CONES") == "1":
+            from discopt._relax.polar_pair import separate as separate_polar
+            res = separate_polar(milp, x_source, self._backend, _deadline, certify=_certify)
+            bound = _certify(res)
+            x_source = res
 
         # #1229: an ``optimal`` node whose certified bound lost most of its value
         # against the vertex objective (hda root: vertex −64675.25, NS bound −5.71e6
