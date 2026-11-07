@@ -405,7 +405,12 @@ def _carrier_screen(root, target, work):
             continue
         seen.add(id(node))
         if isinstance(node, BinaryOp):
-            if node.op == "/" or node.op == "**":
+            if node.op == "/" or (
+                node.op == "**"
+                and isinstance(node.right, Constant)
+                and np.size(node.right.value) == 1
+                and float(np.asarray(node.right.value).item()) == -1
+            ):
                 return
             if node.op == "*" and (
                 node.left is target
