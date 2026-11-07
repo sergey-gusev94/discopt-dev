@@ -270,6 +270,35 @@ def test_fixed_vector_solve_has_no_arbitrary_start_dependence():
     assert spacing([Fraction(3,5),Fraction(9,20),Fraction(1)])==Fraction(1,20)
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize('deterministic, expected', [(False, 1.), (True, 40.)])
+def test_proposal_lp_respects_deterministic_mode_and_the_caller_wall(monkeypatch, deterministic, expected):
+    import dataclasses
+    from types import SimpleNamespace
+    import scipy.optimize
+    from discopt import solver
+    from discopt._relax.nuclear_certificate import Certificate
+    from discopt._relax.nuclear_root_bounds import _Work
+
+    original = solver._tuning
+    monkeypatch.setattr(solver, '_tuning', lambda: dataclasses.replace(original(), deterministic=deterministic))
+    monkeypatch.setattr(time, 'perf_counter', lambda: 100.)
+    seen = []
+    def proposal(*args, **kwargs):
+        seen.append(kwargs['options']['time_limit'])
+        return SimpleNamespace(success=False)
+    monkeypatch.setattr(scipy.optimize, 'linprog', proposal)
+    cert = Certificate([Fraction(1)]*2, [{0:Fraction(2)}, {1:Fraction(1)}],
+                       [Fraction(0)]*2, [Fraction(1)]*2, Fraction(1), Fraction(1), Fraction(1),
+                       [Fraction(0)]*2, [Fraction(0)]*2, Fraction(0), Fraction(0), _Work(150.))
+    token = solver._ROLE1_DEADLINE.set(140.)
+    try:
+        assert cert._proposal_lp(Fraction(2)) == 2
+    finally:
+        solver._ROLE1_DEADLINE.reset(token)
+    assert seen == [expected]*32
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize('unbounded', [False, True])
 def test_switch_on_preserves_non_nuclear_results_including_missing_bounds(monkeypatch, unbounded):

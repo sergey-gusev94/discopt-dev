@@ -126,6 +126,7 @@ class Certificate:
         """LP feasibility proposes y only. An exact certificate is mandatory."""
         import numpy as np
         from scipy.optimize import linprog
+        from discopt.solver import _role2_deadline_inf
         import time
         n = len(self.v)
         # The support dual includes both mass endpoints, and signed lower bounds.
@@ -142,7 +143,7 @@ class Certificate:
         eq = np.r_[np.ones(n), 0., np.zeros(n+1)][None, :]
         bounds = [(1e-9, None)]*n+[(None, None)]+[(0, None)]*n+[(None, None)]
         left, right = 0., float(incumbent)
-        stop = min(self.work.deadline, time.perf_counter()+1.)
+        stop = min(self.work.deadline, _role2_deadline_inf(time.perf_counter()+1.))
         for _ in range(32):
             if time.perf_counter() >= stop:
                 break
