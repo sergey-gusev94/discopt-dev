@@ -279,6 +279,8 @@ def _source_affine(body, model, budget):
         elif isinstance(node, UnaryOp) and node.op == "neg":
             stack.append((node.operand, -scale))
         elif isinstance(node, SumOverExpression):
+            if len(node.terms) > budget[0]:
+                raise ValueError("work budget")
             stack.extend((child, scale) for child in node.terms)
         elif isinstance(node, BinaryOp) and node.op in ("+", "-"):
             stack.append((node.left, scale))
