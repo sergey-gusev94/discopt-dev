@@ -501,10 +501,20 @@ def recognize(model, work):
         dlo.append(None if not math.isfinite(lower) else Q(lower))
         dup.append(None if not math.isfinite(u) else Q(u))
         lo.append(
-            None if dlo[-1] is None else dlo[-1] - Q(ABS_TOL) - Q(BOUND_REL_TOL) * abs(dlo[-1])
+            None
+            if dlo[-1] is None
+            else dlo[-1]
+            - Q(ABS_TOL)
+            - Q(BOUND_REL_TOL) * abs(dlo[-1])
+            - 16 * Q(_EPS) * (1 + abs(dlo[-1]))
         )
         up.append(
-            None if dup[-1] is None else dup[-1] + Q(ABS_TOL) + Q(BOUND_REL_TOL) * abs(dup[-1])
+            None
+            if dup[-1] is None
+            else dup[-1]
+            + Q(ABS_TOL)
+            + Q(BOUND_REL_TOL) * abs(dup[-1])
+            + 16 * Q(_EPS) * (1 + abs(dup[-1]))
         )
         if v.var_type in (VarType.INTEGER, VarType.BINARY):
             ints.append(j)

@@ -469,3 +469,20 @@ def test_unverified_exponent_cancellation_refuses(form):
     m.minimize(-n * (1 - dm.exp(argument)) / (1 + t))
     a = fh.attempt(m, 10)
     assert not a.applicable and a.bound is None
+
+
+def test_box_contains_the_actual_rounded_native_bound_threshold():
+    # Native bound tolerances are evaluated in binary64 too; their rounded
+    # threshold can exceed the exact-arithmetic tolerance sum.
+    from discopt.validation.feasibility import ABS_TOL, BOUND_REL_TOL, verify_point
+
+    upper = 12.998689131086891
+    native = upper + (ABS_TOL + BOUND_REL_TOL * abs(upper))
+    exact = Q(upper) + Q(ABS_TOL) + Q(BOUND_REL_TOL) * Q(upper)
+    assert Q(native) > exact
+    m = dm.Model()
+    x = m.continuous("x", lb=1, ub=upper)
+    m.minimize(1 / (x + 3))
+    assert verify_point(m, np.array([native])).ok
+    p = packet(m)
+    assert p.up[0] >= Q(native)
