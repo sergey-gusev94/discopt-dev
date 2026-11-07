@@ -711,6 +711,11 @@ def test_accepted_eigen_normalization_and_copy_errors_are_contained(kind, scale)
     _accepted(model, values)
     match = _bound(model)
     assert match is not None and match[1] >= values["lambda"]
+    if kind == 2:
+        from discopt._relax.nuclear_root_bounds import _recognize, _Work
+
+        _, (_, detail) = _recognize(model, _Work(time.perf_counter() + 60))
+        assert detail["fuel_upper"] >= max(values["k00"], values["k10"])
 
 
 @pytest.mark.integration
