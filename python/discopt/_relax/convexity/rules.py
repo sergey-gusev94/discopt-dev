@@ -1911,7 +1911,7 @@ def _run_with_deep_recursion(fn: Callable[[], _T], *, depth_need: int) -> _T:
 
 
 def classify_model(
-    model: Model, *, use_certificate: bool = False, deadline: float | None = None
+    model: Model, *, use_certificate: bool = False, deadline: float | None = None, _termwise: bool = True
 ) -> tuple[bool, list[bool]]:
     """Classify a model's convexity.
 
@@ -1938,13 +1938,13 @@ def classify_model(
     of demoting to convexity-unknown (issue #266).
     """
     obj_convex, mask = classify_model_parts(
-        model, use_certificate=use_certificate, deadline=deadline
+        model, use_certificate=use_certificate, deadline=deadline, _termwise=_termwise
     )
     return obj_convex and all(mask), mask
 
 
 def classify_model_parts(
-    model: Model, *, use_certificate: bool = False, deadline: float | None = None
+    model: Model, *, use_certificate: bool = False, deadline: float | None = None, _termwise: bool = True
 ) -> tuple[bool, list[bool]]:
     """:func:`classify_model`, returning ``(objective_convex, constraint_mask)``.
 
@@ -1953,7 +1953,7 @@ def classify_model_parts(
     verdicts the solver dispatches on instead of re-deriving them.
     """
     return _run_with_deep_recursion(
-        lambda: _classify_model_inner(model, use_certificate=use_certificate, deadline=deadline),
+        lambda: _classify_model_inner(model, use_certificate=use_certificate, deadline=deadline, _termwise=_termwise),
         depth_need=_recursion_headroom_need(model),
     )
 
@@ -2024,12 +2024,12 @@ def _objective_is_convex(
 
 
 def _classify_model_inner(
-    model: Model, *, use_certificate: bool = False, deadline: float | None = None
+    model: Model, *, use_certificate: bool = False, deadline: float | None = None, _termwise: bool = True
 ) -> tuple[bool, list[bool]]:
     import time as _time
 
     cache: dict = {}
-    if os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "0").lower() in {"1", "true", "yes", "on"}:
+    if _termwise and os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "0").lower() in {"1", "true", "yes", "on"}:
         from .termwise import prepare
 
         state = prepare(model, deadline)

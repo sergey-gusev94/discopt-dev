@@ -291,3 +291,17 @@ def test_vector_premise_refuses_the_scalar_bound_without_crashing():
     m.subject_to(Constant(np.array([1.0, 2.0])) * t <= 5)
     prepare(m)
     assert verified_bound(m, [1.5, 1.5], time.perf_counter() + 1) is None
+
+
+def test_bare_boolean_consumers_can_keep_the_baseline_verdict(monkeypatch):
+    monkeypatch.setenv("DISCOPT_TERMWISE_CONVEXITY", "1")
+    m = dm.Model()
+    t = m.continuous("t", lb=1, ub=2)
+    x = m.continuous("x", lb=1, ub=2)
+    atom = dm.log(10 - t + (100 + 0.5 * t) * x / (0.2 + x))
+    m.minimize(-atom)
+    assert rules.classify_model_parts(m)[0]
+    state = m._termwise_proofs
+    assert not rules.classify_model_parts(m, _termwise=False)[0]
+    assert m._termwise_proofs is state
+    assert verified_support(state.proofs[id(atom)], state, [1.5, 1.5]) is not None

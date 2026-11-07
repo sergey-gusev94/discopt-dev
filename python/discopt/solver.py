@@ -9631,6 +9631,7 @@ def _classify_model_convexity(
     *,
     failure_label: str = "Convexity detection failed",
     log_nonconvex_continuous: bool = False,
+    _allow_termwise: bool = True,
 ) -> tuple[bool, bool, list[bool] | None]:
     """Run the sound model convexity classifier once for solver dispatch.
 
@@ -9656,7 +9657,7 @@ def _classify_model_convexity(
     conservative verdict that routes to spatial Branch and Bound.
     """
     cached = getattr(model, "_convexity_classification_cache", None)
-    if cached is not None:
+    if cached is not None and _allow_termwise:
         return cast("tuple[bool, bool, list[bool] | None]", cached)
 
     from discopt._relax.convexity.rules import ConvexityBudgetExceeded
@@ -9674,9 +9675,14 @@ def _classify_model_convexity(
 
         # use_certificate=True enables the sound interval-Hessian fallback
         # for constraints/objective the syntactic walker leaves unproven.
-        is_convex, constraint_mask = _classify_convexity(
-            model, use_certificate=True, deadline=deadline
-        )
+        if _allow_termwise:
+            is_convex, constraint_mask = _classify_convexity(
+                model, use_certificate=True, deadline=deadline
+            )
+        else:
+            is_convex, constraint_mask = _classify_convexity(
+                model, use_certificate=True, deadline=deadline, _termwise=False
+            )
         if log_nonconvex_continuous and not is_convex:
             logger.info("Nonconvex continuous model detected — using spatial Branch and Bound")
         result = (True, bool(is_convex), list(constraint_mask))
@@ -18545,6 +18551,16 @@ def solve_model(
     # shrinks the envelope for the whole tree. ``obbt_tighten_root`` self-gates to
     # a no-op when there is no relaxable nonlinearity, so a pure-linear (MILP)
     # model pays nothing here.
+    # Scoped proofs feed the audited continuous-NLP and lifted-block paths.
+    # The generic spatial solver's masks and convex-node bound producers do
+    # not carry proof boxes, so they retain the baseline classification.
+    if os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "0").lower() in {"1", "true", "yes", "on"}:
+        _tw_spatial_state = getattr(model, "_termwise_proofs", None)
+        if _tw_spatial_state is not None and _tw_spatial_state.acted:
+            _root_convexity_known, _root_is_convex, _root_constraint_mask = _classify_model_convexity(
+                model, _allow_termwise=False
+            )
+
     _obbt_has_continuous = any(v.var_type == VarType.CONTINUOUS for v in model._variables)
     _obbt_has_nonlinear = False
     if not _obbt_has_continuous:
