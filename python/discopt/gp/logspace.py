@@ -73,6 +73,7 @@ class _Plan:
         self.ops = 0
         self.visits = 0
         self.intermediates = []
+        self.rawcurved = set()
         self.finite_required = {}
         self.scalar = []
         self.types = []
@@ -119,6 +120,14 @@ class _Plan:
             if _nonlinear(k)
             for j, a in k
         }
+        # Keep source domains and underflow guards even when normalization
+        # cancels factors or makes a formerly nonlinear term affine.
+        self.logged.update(self.rawcurved)
+        for poly in self.intermediates:
+            for k in poly:
+                self.tick(1 + len(k))
+                if _nonlinear(k):
+                    self.logged.update(j for j, a in k)
         if not self.logged or not any(
             len(k) > 1 for p in [self.objective] + [r for r, e in self.rows] for k in p
         ):
@@ -372,7 +381,10 @@ class _Plan:
                 self.tick(len(k) + len(l))
                 t = dict(k)
                 for j, a in l:
-                    t[j] = self.guard(t.get(j, Q(0)) + a)
+                    old = t.get(j, Q(0))
+                    if (old > 0 and a < 0) or (old < 0 and a > 0):
+                        self.rawcurved.add(j)
+                    t[j] = self.guard(old + a)
                 key = tuple(sorted((j, a) for j, a in t.items() if a))
                 r = self.add(r, {key: self.guard(c * d)})
         self.intermediates.append(r)
@@ -782,7 +794,9 @@ def solve_augmented(model, namespace, *, time_limit=None, model_entry=False):
         )
     from discopt.solver import solve_model, _native_kernel_verify_point
 
+    solve_start = time.perf_counter()
     result = copy.solve(**options) if model_entry else solve_model(copy, **options)
+    solve_duration = time.perf_counter() - solve_start
     if result.x is not None:
         result.x = {v.name: result.x[v.name] for v in model._variables}
         flat = np.concatenate([np.asarray(result.x[v.name]).reshape(-1) for v in model._variables])
@@ -799,7 +813,9 @@ def solve_augmented(model, namespace, *, time_limit=None, model_entry=False):
                 gap=None,
                 gap_certified=False,
             )
-    result.wall_time += elapsed
+    overhead = max(0.0, time.perf_counter() - start - solve_duration)
+    result.wall_time += overhead
+    result.python_time += overhead
     if model_entry and result.x is not None:
         model._last_solve_result = result
     return result

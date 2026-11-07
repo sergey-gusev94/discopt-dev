@@ -215,6 +215,7 @@ def test_no_incumbent_or_invalid_bound_is_preserved(monkeypatch):
             gap=None,
             status="feasible" if point else "time_limit",
             wall_time=0.0,
+            python_time=0.0,
         )
 
         def ordinary(augmented, **options):
@@ -309,3 +310,28 @@ def test_refused_public_entry_preserves_large_offset_recentering(monkeypatch):
         r = m.solve(time_limit=30, max_nodes=10, threads=1, deterministic=True)
         return r.status, r.objective, r.bound, r.node_count, r.solver_stats.get("recentre/moved")
     assert run("0") == run("1")
+
+
+@pytest.mark.parametrize("exponent, lower, upper, value, physical_y", [
+    (2, 1e-20, 1.0, 1e-20, 0.5),
+    (4, 2e-6, 3e-6, 2e-6, 0.95),
+])
+def test_cancelled_raw_factors_do_not_hide_underflow(
+    exponent, lower, upper, value, physical_y
+):
+    from discopt.validation.feasibility import verify_point
+
+    m = dm.Model()
+    n = m.integer("n", lb=1, ub=2)
+    y = m.continuous("y", lb=0.5, ub=1.5)
+    x = m.continuous("x", lb=lower, ub=upper)
+    p = ((1e-300 * x**exponent) * x**-exponent) * 1e300
+    m.subject_to(p <= n * y)
+    m.subject_to(n**0.5 * y**0.5 >= 0.5)
+    m.minimize(n + y)
+    physical = np.array([1.0, physical_y, value])
+    assert verify_point(m, physical).ok
+    # The normalized left side is approximately 1, but its stored source
+    # underflows before the final scale. An exact-premise log row cuts this
+    # accepted point. Keep the raw factor's domain and refuse the action.
+    assert augment(m) is m
