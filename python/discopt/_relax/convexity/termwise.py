@@ -651,6 +651,12 @@ def _prepare(model, work):
                             expr, curvature, {j: box[j] for j in support}
                         )
                 elif isinstance(expr, BinaryOp) and expr.op == "*":
+                    # Candidates are in child-first order. Native composition
+                    # already scales a proved child; collecting its log argument
+                    # again as a possible entropy wrapper adds no information.
+                    if ((isinstance(expr.left, Constant) and id(expr.right) in state.proofs)
+                            or (isinstance(expr.right, Constant) and id(expr.left) in state.proofs)):
+                        continue
                     curvature = _entropy(expr, indices, work, box)
                     support = _support(expr, indices, work)
                     state.proofs[id(expr)] = Proof(expr, curvature, {j: box[j] for j in support})
