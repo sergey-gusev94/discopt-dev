@@ -130,6 +130,7 @@ def _ast(root, indices, work):
                     else ("opaque", *(memo[id(a)] for a in e.args))
                 )
             else:
+                work.tick(len(e.args))
                 stack.extend([(e, True)] + [(a, False) for a in e.args])
         elif isinstance(e, UnaryOp) and e.op in ("neg", "exp"):
             if done:
@@ -424,10 +425,10 @@ def _mentions(root, target, work):
     seen = set()
     while todo:
         node = todo.pop()
+        work.tick()
         if id(node) in seen:
             continue
         seen.add(id(node))
-        work.tick()
         if node is target:
             return True
         if isinstance(node, BinaryOp):
@@ -1224,7 +1225,7 @@ def _solve_with_fractional(solve, model, args, kwargs):
             value is not parameter.default
             and (parameter.default is None or not np.isscalar(value) or value != parameter.default)
         ):
-            return unchanged("unsupported solve options")
+            return unchanged(f"unsupported solve option: {key}")
     bound = signature.bind(model, *args, **kwargs)
     bound.apply_defaults()
     options = bound.arguments
