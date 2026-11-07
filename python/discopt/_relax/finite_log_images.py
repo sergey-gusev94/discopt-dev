@@ -1152,7 +1152,15 @@ def strengthen(model: Model, *, emit: bool = True, allowed: bool = True) -> Mode
             )
         ):
             raise _Decline
+        # Every nonconstant image certificate needs an explicit source
+        # integer or binary variable, including carrier/packing certificates.
+        variables = model._variables
+        if len(variables) > _WORK or not any(
+            v.var_type in (VarType.BINARY, VarType.INTEGER) for v in variables
+        ):
+            raise _Decline
         p = _Plan(model)
+        p.tick(len(variables))  # Charge the necessary-condition scan too.
         if p.native_quadratic():
             raise _Decline
         p.index_rows()

@@ -413,3 +413,15 @@ def test_nonlinear_sum_refusal_does_not_traverse_an_unneeded_affine_tail():
     assert p.work < 10
     assert p.quadratic(e, {}) is None
     assert p.work < 20
+
+
+def test_continuous_only_models_refuse_without_affine_discovery(monkeypatch):
+    m = Model()
+    x = m.continuous("x", lb=1, ub=2)
+    m.maximize(log(x))
+
+    def unexpected_discovery(*args):
+        raise AssertionError("no nonconstant finite image can be certified")
+
+    monkeypatch.setattr(_Plan, "affine", unexpected_discovery)
+    assert strengthen(m, emit=False) is m
