@@ -6165,7 +6165,8 @@ def _solve_root_node_multistart(
         usable_timeout = (cone_owned and nlp_result.status == SolveStatus.TIME_LIMIT
                           and nlp_result.objective is not None and np.isfinite(nlp_result.objective)
                           and nlp_result.x is not None and np.all(np.isfinite(nlp_result.x)))
-        if nlp_result.status not in (SolveStatus.OPTIMAL, SolveStatus.ITERATION_LIMIT) and not usable_timeout:
+        if (nlp_result.status not in (SolveStatus.OPTIMAL, SolveStatus.ITERATION_LIMIT)
+                and not usable_timeout):
             continue
         feasible = cl is None or _check_constraint_feasibility(evaluator, nlp_result.x, cl, cu)
         obj = nlp_result.objective
@@ -15376,7 +15377,9 @@ def solve_model(
             _cone_model = _prepare_rotated_cones(model, deadline=_deadline_exhausted)
             if _cone_model is not model:
                 _carry_solve_clocks(model, _cone_model)
-                _declare_route("nlp-bb: discopt nonlinear branch and bound (rotated-cone convex oracle)")
+                _declare_route(
+                    "nlp-bb: discopt nonlinear branch and bound (rotated-cone convex oracle)"
+                )
                 _cone_result = _solve_nlp_bb(
                     _cone_model, time_limit, gap_tolerance, batch_size, strategy,
                     max_nodes, _solve_t0, nlp_solver,
@@ -28435,8 +28438,10 @@ def _solve_nlp_bb(
         if _use_pounce_batch and n_batch > 1:
             result_ids, result_lbs, result_sols, result_feas, _batch_trusted = _solve_batch_pounce(
                 evaluator,
-                batch_lb if _cone_source is None else np.maximum(batch_lb, evaluator.variable_bounds[0]),
-                batch_ub if _cone_source is None else np.minimum(batch_ub, evaluator.variable_bounds[1]),
+                (batch_lb if _cone_source is None
+                 else np.maximum(batch_lb, evaluator.variable_bounds[0])),
+                (batch_ub if _cone_source is None
+                 else np.minimum(batch_ub, evaluator.variable_bounds[1])),
                 batch_ids,
                 n_vars,
                 constraint_bounds,
@@ -28563,7 +28568,8 @@ def _solve_nlp_bb(
                                   and np.isfinite(nlp_result.objective)
                                   and nlp_result.x is not None
                                   and np.all(np.isfinite(nlp_result.x)))
-                if nlp_result.status in (SolveStatus.OPTIMAL, SolveStatus.ITERATION_LIMIT) or usable_timeout:
+                if (nlp_result.status in (SolveStatus.OPTIMAL, SolveStatus.ITERATION_LIMIT)
+                        or usable_timeout):
                     nlp_lb = nlp_result.objective
                     # Convex node bound is only valid if the relaxation reached
                     # KKT. ITERATION_LIMIT here means non-KKT and unpolished
@@ -30375,13 +30381,12 @@ def _solve_batch_pounce(
     """
     import pounce
 
-    from discopt.solvers.nlp_pounce import _make_pounce_callbacks
-
     from discopt.solvers.nlp_ipopt import (
         _IPOPT_STATUS_MAP,
         IPOPT_LOCALLY_INFEASIBLE,
         _infer_constraint_bounds,
     )
+    from discopt.solvers.nlp_pounce import _make_pounce_callbacks
 
     n_batch = len(batch_ids)
     m = evaluator.n_constraints
