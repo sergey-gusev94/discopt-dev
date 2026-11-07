@@ -393,3 +393,24 @@ def test_clone_allocation_refusal_keeps_only_the_independent_certificate(monkeyp
     assert result.bound is not None and result.bound_valid
     assert result.bound <= -1.2
     assert all(float(v.ub) > 10 for v in model._variables if v.name.startswith('eigen'))
+
+
+@pytest.mark.unit
+def test_objective_cancellation_cannot_authorize_an_eigenvalue_floor():
+    import numpy as np
+    from discopt._tape_nlp_evaluator import TapeNLPEvaluator
+    model, eigenvalue = _reload_model()
+    model.minimize((1e20*eigenvalue+eigenvalue)-1e20*eigenvalue-2*eigenvalue)
+    point = np.zeros(len(model._variables))
+    point[next(i for i,v in enumerate(model._variables) if v is eigenvalue)] = 1.
+    assert TapeNLPEvaluator(model).evaluate_objective(point) == -2.
+    assert _bound(model) is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('form', ['unit', 'zero', 'sum'])
+def test_exact_unit_objective_programs_are_recognized(form):
+    model, eigenvalue = _reload_model()
+    expression = -1.*eigenvalue if form=='unit' else 0.-eigenvalue if form=='zero' else SumOverExpression([Constant(0.),-eigenvalue])
+    model.minimize(expression)
+    assert _bound(model) is not None

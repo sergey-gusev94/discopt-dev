@@ -47,6 +47,48 @@ def _number(x):
     return Q(x)
 
 
+def _objective_carrier(expression, index, work):
+    """Only sign flips, unit factors and zero additions may surround the carrier.
+
+    Polynomial cancellation does not certify the numerical objective evaluator:
+    (1e20*x+x)-1e20*x-2*x evaluates as -2*x rather than -x.
+    """
+    from discopt.modeling.core import BinaryOp, Constant, SumOverExpression, UnaryOp, Variable
+    def literal(node, values):
+        return type(node) is Constant and _number(node.value) in values
+    sign = 1
+    for _ in range(513):
+        work.charge()
+        if type(expression) is Variable:
+            if sign != -1 or id(expression) not in index:
+                raise Refuse
+            return index[id(expression)]
+        if type(expression) is UnaryOp and expression.op == 'neg':
+            sign = -sign
+            expression = expression.operand
+        elif type(expression) is SumOverExpression:
+            if len(expression.terms) > _MAX_TERMS:
+                raise Refuse
+            work.charge(len(expression.terms))
+            expression = _unique([x for x in expression.terms if not literal(x, (Q(0),))])
+        elif type(expression) is BinaryOp:
+            left, right, op = expression.left, expression.right, expression.op
+            if op in ('+', '-') and literal(right, (Q(0),)):
+                expression = left
+            elif op in ('+', '-') and literal(left, (Q(0),)):
+                expression = right
+                if op == '-': sign = -sign
+            elif op == '*' and literal(left, (Q(-1), Q(1))):
+                sign *= int(_number(left.value)); expression = right
+            elif op in ('*', '/') and literal(right, (Q(-1), Q(1))):
+                sign *= int(_number(right.value)); expression = left
+            else:
+                raise Refuse
+        else:
+            raise Refuse
+    raise Refuse
+
+
 def _unique(values):
     if len(values) != 1:
         raise Refuse
@@ -262,11 +304,7 @@ class _Structure:
         if len(index) != len(variables) or any(v.shape != () for v in variables):
             raise Refuse
         cache = {}
-        target = _capture(model._objective.expression, index, cache, work)[0]
-        key, value = _unique(list(target.items()))
-        if len(key) != 1 or value != -1:
-            raise Refuse
-        self.target = key[0]
+        self.target = _objective_carrier(model._objective.expression, index, work)
         self.lower = [float(v.lb) for v in variables]
         self.binary = [v.var_type in (VarType.INTEGER,VarType.BINARY) and float(v.lb)==0 and float(v.ub)==1 for v in variables]
         captured = []
