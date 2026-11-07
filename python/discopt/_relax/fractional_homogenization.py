@@ -187,6 +187,7 @@ def _affine(e, work):
             ca += abs(k * t[1])
         else:
             raise Refuse("not affine")
+    work.tick(len(a) + 1)
     if any(q.numerator.bit_length() + q.denominator.bit_length() > 4096 for q in (*a.values(), c)):
         raise Refuse("coefficient bits")
     return a, c, weights, ca
