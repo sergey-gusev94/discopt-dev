@@ -12,6 +12,19 @@ from discopt._relax import composite_envelopes as ce
 from discopt._relax.uniform_relax import _get_analysis_cache, build_uniform_relaxation
 
 
+def test_emitted_marker_ends_after_seconds(monkeypatch, capsys):
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    with ce.solve_scope():
+        state = ce._STATE.get()
+        state.applicable = state.acted = True
+        state.seconds = .125
+    output = capsys.readouterr().out
+    prefix = "[feature] name=composite applicable=1 acted=1 seconds="
+    assert output.startswith(prefix) and output.endswith("\n")
+    seconds = output[len(prefix):-1]
+    assert seconds == seconds.strip() and float(seconds) == .125
+
+
 def test_elementary_enclosures_against_high_precision():
     oracle = Context(prec=100)
     for x in [-700.0, -9.75, -0.01, 0.0, 0.3, 3.0, 700.0]:
