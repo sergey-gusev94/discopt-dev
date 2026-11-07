@@ -27819,7 +27819,7 @@ def _solve_nlp_bb(
         try:
             from discopt._relax.convexity import classify_model as _classify_model
 
-            _model_is_convex, _ = _classify_model(model, use_certificate=True)
+            _model_is_convex, _ = _classify_model(model, use_certificate=True, _termwise=False)
         except Exception as exc:  # noqa: BLE001 - see below
             # #1520: kept as a sound fallback: "not convex" runs NLP-BB in its
             # heuristic (uncertified) mode.
