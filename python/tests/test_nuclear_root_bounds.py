@@ -157,13 +157,59 @@ def test_carrier_screen_has_an_independent_work_budget(monkeypatch):
     import discopt._relax.nuclear_root_bounds as feature
 
     model, _ = _reload_model()
-    monkeypatch.setattr(feature, "_MAX_SCREEN_WORK", 3)
+    work = feature._Work(time.perf_counter() + 30)
+    work.used = 123
+    feature._screen_bilinear_equality(model._constraints, work)
+    assert (work.used, work.visits, work.expansion_work) == (123, 0, 0)
+
+
+@pytest.mark.unit
+def test_default_screen_budget_preserves_repeated_child_padding(monkeypatch):
+    import discopt._relax.nuclear_root_bounds as feature
+
+    model, _ = _reload_model()
+    base = list(model._constraints)
+    z = model.continuous("unrelated", lb=0)
+    for _ in range(100):
+        model.subject_to(SumOverExpression([z] * 1024) == 0)
+    model._constraints[:] = model._constraints[len(base) :] + base
+    with monkeypatch.context() as full_only:
+        full_only.setattr(feature, "_screen_bilinear_equality", lambda *args: None)
+        reference = _bound(model)
+    assert reference is not None
+    assert _bound(model) == reference
+
+
+@pytest.mark.unit
+def test_affine_padding_with_expensive_epigraph_never_reaches_expansion(monkeypatch):
+    import discopt._relax.nuclear_root_bounds as feature
+
+    model = dm.Model()
+    z = model.continuous("unrelated", lb=0)
+    carrier = model.continuous("carrier")
+    model.minimize(-carrier)
+    for _ in range(100):
+        model.subject_to(SumOverExpression([z] * 1024) == 0)
+    x = [model.binary(f"x{i}") for i in range(100)]
+    model.subject_to(sum(x[i] * x[j] for i in range(100) for j in range(100)) <= carrier)
 
     def never(*args, **kwargs):
-        raise AssertionError("exhausted screen reached rational capture")
+        raise AssertionError("affine padding and epigraph reached rational capture")
 
     monkeypatch.setattr(feature, "_capture", never)
     assert _bound(model) is None
+
+
+@pytest.mark.unit
+def test_expansion_budget_charges_copies_and_generated_terms(monkeypatch):
+    import discopt._relax.nuclear_root_bounds as feature
+
+    work = feature._Work(time.perf_counter() + 30)
+    monkeypatch.setattr(feature, "_MAX_EXPANSION_WORK", 3)
+    p = {(0,): Fraction(1), (1,): Fraction(1)}
+    with pytest.raises(feature.Refuse):
+        feature._merge(p, p, Fraction(1), work)
+    assert work.expansion_work == 4  # two copied entries, then two generated entries
 
 
 @pytest.mark.unit

@@ -22,12 +22,22 @@ _MAX_WORK = 200_000_000
 _MAX_VISITS = 1_000_000
 _MAX_BITS = 4096
 _MAX_BOUND = 1e20
-_MAX_SCREEN_WORK = 65536
+_MAX_SCREEN_WORK = _MAX_VISITS + _MAX_ROWS
+_MAX_EXPANSION_WORK = 32_000_000
+_MIN_COEFFICIENT = Q(1, 2**500)
+_ZERO, _ONE = Q(0), Q(1)
 
 
 class _Work:
     def __init__(self, deadline):
         self.deadline, self.used, self.visits = deadline, 0, 0
+        self.expansion_work = 0
+
+    def expansion(self, amount):
+        self.expansion_work += amount
+        if self.expansion_work > _MAX_EXPANSION_WORK:
+            raise Refuse
+        self.charge(amount)
 
     def charge(self, amount=1):
         self.used += amount
@@ -108,32 +118,47 @@ def _screen_bilinear_equality(constraints, work):
 
     Every supported formulation has a bilinear equality. In particular, a model
     with only affine equalities and quadratic epigraph inequalities cannot match.
-    Walk only expression pointers, with a separate small work
-    limit; do not alter the visit count used for the acceptance allowances.
+    Count distinct nodes, as the cached full capture does. The independent
+    allowance covers its entire visit limit plus all rows; repeated references
+    neither consume visits nor fill the queue. Do not debit full-capture work.
     """
     from discopt.modeling.core import BinaryOp, Constant, Constraint, SumOverExpression, UnaryOp
 
     remaining = _MAX_SCREEN_WORK
     seen = set()
     pending = deque()
+    references = 0
+
+    def push(node):
+        nonlocal references
+        references += 1
+        # Each reference would require a full capture call, even on a cache hit.
+        if references > _MAX_EXPANSION_WORK:
+            raise Refuse
+        if references % 1024 == 0 and time.perf_counter() >= work.deadline:
+            raise Refuse
+        key = id(node)
+        if key not in seen:
+            seen.add(key)
+            if len(seen) > _MAX_VISITS:
+                raise Refuse
+            pending.append(node)
+
     for con in constraints:
         remaining -= 1
-        work.charge()
         if remaining < 0 or type(con) is not Constraint:
             raise Refuse
         if con.sense == "==":
-            pending.append(con.body)
+            push(con.body)
     # Search all rows breadth first so a large unrelated equality cannot hide
     # a shallow burn/eigen row later in the model.
     while pending:
         remaining -= 1
-        work.charge()
         if remaining < 0:
             raise Refuse
+        if remaining % 1024 == 0 and time.perf_counter() >= work.deadline:
+            raise Refuse
         node = pending.popleft()
-        if id(node) in seen:
-            continue
-        seen.add(id(node))
         if type(node) is BinaryOp:
             if (
                 node.op == "*"
@@ -141,15 +166,15 @@ def _screen_bilinear_equality(constraints, work):
                 and type(node.right) is not Constant
             ):
                 return
-            pending.extend((node.left, node.right))
+            push(node.left)
+            push(node.right)
         elif type(node) is UnaryOp:
-            pending.append(node.operand)
+            push(node.operand)
         elif type(node) is SumOverExpression:
             if len(node.terms) > _MAX_TERMS:
                 raise Refuse
-            pending.extend(node.terms)
-        if len(pending) > _MAX_SCREEN_WORK:
-            raise Refuse
+            for child in node.terms:
+                push(child)
     raise Refuse
 
 
@@ -164,10 +189,13 @@ def _product(i, j):
 
 
 def _merge(a, b, scale, work):
+    work.expansion(len(a))  # the dictionary copy also visits every stored term
     out = dict(a)
     for k, c in b.items():
+        work.expansion(1)
         work.charge()
-        x = work.exact(out.get(k, Q(0)) + scale * c)
+        value = c if scale == 1 else -c if scale == -1 else scale * c
+        x = work.exact(out.get(k, _ZERO) + value)
         if x:
             out[k] = x
         else:
@@ -181,11 +209,12 @@ def _times(a, b, work):
     out = {}
     for i, x in a.items():
         for j, y in b.items():
+            work.expansion(1)
             work.charge()
             k = tuple(sorted(i + j))
             if len(k) > 2:
                 raise Refuse
-            v = work.exact(out.get(k, Q(0)) + x * y)
+            v = work.exact(out.get(k, _ZERO) + x * y)
             if v:
                 out[k] = v
             else:
@@ -206,6 +235,7 @@ def _capture(expression, index, cache, work, depth=0):
     from discopt.modeling.core import BinaryOp, Constant, SumOverExpression, UnaryOp, Variable
 
     work.charge()
+    work.expansion(1)
     if id(expression) in cache:
         return cache[id(expression)]
     work.visits += 1
@@ -222,6 +252,7 @@ def _capture(expression, index, cache, work, depth=0):
         answer = ({(): v} if v else {}), ({(): abs(v)} if v else {}), 1, max(Q(1), abs(v))
     elif kind is UnaryOp and expression.op == "neg":
         p, a, count, amp = _capture(expression.operand, index, cache, work, depth + 1)
+        work.expansion(len(p))
         answer = {k: -c for k, c in p.items()}, a, count + 1, amp
     elif kind is SumOverExpression:
         if len(expression.terms) > _MAX_TERMS:
@@ -239,6 +270,7 @@ def _capture(expression, index, cache, work, depth=0):
         p, a, count, amp = left
         q, b, other_count, other_amp = right
         op = expression.op
+        work.expansion(len(p) + len(q))
         if op in ("+", "-"):
             answer = (
                 _merge(p, q, Q(1 if op == "+" else -1), work),
@@ -257,6 +289,7 @@ def _capture(expression, index, cache, work, depth=0):
             )
         elif op == "/" and set(q) == {()} and q[()]:
             v = q[()]
+            work.expansion(len(p) + len(a))
             answer = (
                 {k: work.exact(c / v) for k, c in p.items()},
                 {k: work.exact(c / abs(v)) for k, c in a.items()},
@@ -268,16 +301,18 @@ def _capture(expression, index, cache, work, depth=0):
     else:
         raise Refuse
     p, a, count, amp = answer
+    # Charge validation scans before doing their rational comparisons.
+    work.expansion(2 * len(p) + len(a))
     if len(p) > _MAX_TERMS or len(a) > _MAX_TERMS or amp > _MAX_BOUND:
         raise Refuse
-    if any(0 < c < Q(1, 2**500) for c in a.values()):
+    if any(0 < c < _MIN_COEFFICIENT for c in a.values()):
         raise Refuse  # scalar AD products must stay normal before coordinates
     if not any(k for k in p):
         value = p.get((), Q(0))
         if (
             not math.isfinite(float(value))
             or Q(float(value)) != value
-            or (value and abs(value) < Q(1, 2**500))
+            or (value and abs(value) < _MIN_COEFFICIENT)
         ):
             raise Refuse
     cache[id(expression)] = answer
@@ -349,6 +384,7 @@ class _Row:
     def __init__(self, terms, rhs, equality, majorant, side, amp, count, profile, work):
         self.terms, self.rhs, self.equality = terms, rhs, equality
         ratios = []
+        work.expansion(len(majorant))
         for k, a in majorant.items():
             if k:
                 if k not in terms or not terms[k]:
@@ -401,6 +437,7 @@ class _Structure:
             if type(con) is not Constraint or con.sense not in ("==", "<=", ">="):
                 raise Refuse
             p, a, count, amp = _capture(con.body, index, cache, work)
+            work.expansion(len(p) + len(a))
             p, a = dict(p), dict(a)
             side = _number(con.rhs)
             a[()] = a.get((), Q(0)) + abs(side)
