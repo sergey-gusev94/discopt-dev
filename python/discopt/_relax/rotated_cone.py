@@ -183,7 +183,9 @@ def prepare(model, *, deadline=None):
             raise _Decline
         positions = {id(v): i for i, v in enumerate(model._variables)}
         counts = {}
+        obj_before = work.left
         obj = _poly(model._objective_expression(), positions, work, counts=counts, strict=True)
+        obj_operations = obj_before - work.left
         if (
             any(len(k) > 1 for k in obj)
             or set(obj) != set(counts)
@@ -339,9 +341,31 @@ def prepare(model, *, deadline=None):
             if margin is None:
                 raise _Decline
             affine_margin[i] = margin
-        objective_loss = up(
-            sum((abs(obj.get((j,), 0)) * Fraction(inttol) for j in binary), Fraction(0))
-        )
+        # Lower the source floating objective too. Positive unbounded carrier
+        # costs pay evaluation error by a smaller slope, never by an upper cap.
+        gamma_obj = 16 * (obj_operations + len(obj) + 1) * Fraction(float(np.finfo(float).eps))
+        if gamma_obj >= Fraction(1, 2):
+            raise _Decline
+        bound_obj = dict(obj)
+        loss = gamma_obj * (1 + abs(obj.get((), 0)))
+        loss += sum((abs(obj.get((j,), 0)) * Fraction(inttol) for j in binary), Fraction(0))
+        for k, coef in obj.items():
+            if not k:
+                continue
+            j = k[0]
+            if j in carriers:
+                exact = (1 - gamma_obj) * coef
+                reduced = down(exact)
+                if not math.isfinite(reduced):
+                    raise _Decline
+                nt = max(Fraction(0), -Fraction(lower[j]))
+                loss += (2 * gamma_obj * coef + abs(Fraction(reduced) - exact)) * nt
+                bound_obj[k] = Fraction(reduced)
+            else:
+                if not math.isfinite(lower[j]) or not math.isfinite(upper[j]):
+                    raise _Decline
+                loss += gamma_obj * abs(coef) * Fraction(max(abs(lower[j]), abs(upper[j])))
+        objective_loss = up(loss)
         if objective_loss is None:
             raise _Decline
         exact = Model(model.name + "_cone_search")
@@ -368,7 +392,7 @@ def prepare(model, *, deadline=None):
             return value
 
         exact.minimize(affine(obj, exactvars))
-        new.minimize(affine(obj, boundvars) - objective_loss)
+        new.minimize(affine(bound_obj, boundvars) - objective_loss)
         cones = []
         margins = []
         for i, c in enumerate(model._constraints):
@@ -440,7 +464,13 @@ def prepare(model, *, deadline=None):
         new._rotated_cone_source = guard
         exact._rotated_cone_source = guard
         new._rotated_cone_nlp_model = exact
-        new._rotated_cone_bound_evaluator = BoundOracle(exact_eval, cones, margins, objective_loss)
+        new._rotated_cone_bound_evaluator = BoundOracle(
+            exact_eval,
+            cones,
+            margins,
+            objective_loss,
+            {k: stored(v) for k, v in bound_obj.items()},
+        )
         changed = len(cones)
     except _Decline:
         new = model

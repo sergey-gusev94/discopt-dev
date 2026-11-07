@@ -85,11 +85,12 @@ class BoundOracle:
     artificial upper bound.
     """
 
-    def __init__(self, evaluator, cones, margins, objective_loss):
+    def __init__(self, evaluator, cones, margins, objective_loss, objective=None):
         self.evaluator = evaluator
         self.cones = cones
         self.margins = margins
         self.objective_loss = objective_loss
+        self.objective = objective
         self._last = None
         self._rows = {}
         self.certified = 0
@@ -163,8 +164,17 @@ class BoundOracle:
             self.zero_directions += int(p == 0 and s == 0)
 
     def evaluate_objective(self, x):
-        value = float(self.evaluator.evaluate_objective(x))
-        return down(F(value) - F(self.objective_loss)) if math.isfinite(value) else -math.inf
+        if self.objective is None:
+            value = float(self.evaluator.evaluate_objective(x))
+            return down(F(value) - F(self.objective_loss)) if math.isfinite(value) else -math.inf
+        value = F(self.objective.get((), 0)) - F(self.objective_loss)
+        value += sum((F(a) * F(float(x[k[0]])) for k, a in self.objective.items() if k), F(0))
+        return down(value)
+
+    def evaluate_gradient(self, x):
+        if self.objective is None:
+            return self.evaluator.evaluate_gradient(x)
+        return np.array([self.objective.get((i,), 0.0) for i in range(len(x))])
 
     def evaluate_constraints(self, x):
         self._supports(x)
