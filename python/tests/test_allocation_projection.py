@@ -505,3 +505,19 @@ def test_intermediate_deadline_recovers_the_point_value(monkeypatch):
     result = backend.solve_nlp(ev, np.zeros(3))
     assert result.status == SolveStatus.TIME_LIMIT
     assert result.objective == 0.0
+
+
+def test_cone_search_keeps_generic_primal_owners_out(monkeypatch):
+    from discopt._relax import primal_heuristics as primal
+
+    pump = Mock()
+    dive = Mock()
+    monkeypatch.setattr(primal, "feasibility_pump", pump)
+    monkeypatch.setattr(primal, "fractional_diving", dive)
+    m, x, t, z = model()
+    m.subject_to(x <= z)
+    m.subject_to(x == 0.5)
+    r = m.solve(time_limit=2, max_nodes=1, batch_size=1)
+    assert "rotated-cone" in r.algorithm_route
+    pump.assert_not_called()
+    dive.assert_not_called()

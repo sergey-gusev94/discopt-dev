@@ -28680,7 +28680,10 @@ def _solve_nlp_bb(
                 result_feas[i] = False
 
         # --- Feasibility pump after root node ---
-        if iteration == 0 and not _fp_ran:
+        # Generic pump/diving helpers pin variables on their model. This
+        # route's primal evaluator belongs to a separate exact-search model;
+        # its tree node solves own the clipped primal boxes and the deadline.
+        if iteration == 0 and not _fp_ran and _cone_source is None:
             _fp_ran = True
             best_root_idx = None
             best_root_obj = np.inf

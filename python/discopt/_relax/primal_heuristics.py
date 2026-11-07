@@ -731,7 +731,7 @@ def _repair_to_feasible(
     try:
         import pounce
 
-        from discopt.solvers.nlp_pounce import _infer_constraint_bounds, _make_pounce_callbacks
+        from discopt.solvers.nlp_pounce import _infer_constraint_bounds, _IpoptCallbacks
     except ImportError as exc:
         logger.debug("feasibility repair unavailable (pounce absent): %s", exc)
         return None
@@ -744,7 +744,7 @@ def _repair_to_feasible(
         cu = np.empty(0, dtype=float)
     try:
         x_rep, report = pounce.project_to_feasible(
-            _make_pounce_callbacks(evaluator),
+            _IpoptCallbacks(evaluator),
             np.asarray(x0, dtype=float),
             lb=np.asarray(lb, dtype=float),
             ub=np.asarray(ub, dtype=float),
