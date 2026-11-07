@@ -464,6 +464,15 @@ _SLICE_CATEGORY = {(p, s): c for p, s, c in KNOWN_SLICES}
 
 # (module-relative path, source line, category). See the module docstring.
 KNOWN: tuple[tuple[str, str, str], ...] = (
+    # Enforce the cone NLP attempt's existing max_wall_time contract inside
+    # native callbacks, bounded by the caller's absolute solve deadline. This
+    # allocates no new slice: solver_tuning.SolverTuning.deterministic already
+    # records the POUNCE min(30.0, caller_limit) stall backstop as role 1.
+    (
+        "solver.py",
+        'cone_deadline, time.perf_counter()+attempt_opts["max_wall_time"]',
+        "contract",
+    ),
     # #1624: the convex-route probe classifies under the caller's own deadline,
     # so classification stops when the caller's time_limit is spent -- the
     # ``contract`` role. The probe's work is bounded by its own budget, not this.
