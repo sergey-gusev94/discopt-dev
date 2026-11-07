@@ -215,6 +215,7 @@ class _Plan:
             elif id(e) not in seen:
                 self.tick()
                 seen.add(id(e))
+                self.charge(512)
                 pending.append((e, True))
                 if type(e) is BinaryOp and e.op in ("+", "-"):
                     pending.extend(((e.right, False), (e.left, False)))
@@ -764,8 +765,11 @@ class _Plan:
         self.row({t: Q(1), **{p: -r / B for p, r in zip(pb, rb)}}, Q(0), Q(0))
         zs = self.partition(pa, t, min(rb) / B, max(rb) / B)
         error = (max(ra) * eb + max(rb) * ea + ea * eb) / (A * B)
-        hlo = _sqrt((min(ia.values) - ia.radius) * (min(ib.values) - ib.radius), False)
-        hhi = _sqrt((max(ia.values) + ia.radius) * (max(ib.values) + ib.radius), True)
+        hlo, hhi = self.function(
+            "sqrt",
+            (min(ia.values) - ia.radius) * (min(ib.values) - ib.radius),
+            (max(ia.values) + ia.radius) * (max(ib.values) + ib.radius),
+        )
         h = self.graph(e, hlo, hhi, A * B)
         self.row({h: Q(1), **{z: -r / A for z, r in zip(zs, ra)}}, -error, error)
         self.acted_nodes.add(id(e))

@@ -352,6 +352,10 @@ def test_shared_doubling_dag_refuses_before_invalid_error_radius():
     m._canonicalize_like_terms()
     assert strengthen(m, emit=False) is m
     with pytest.raises(_Decline):
+        _Plan(m).image(arg)
+    with pytest.raises(_Decline):
+        _Plan(m).graph(arg, Q(1), Q(2), Q(1))
+    with pytest.raises(_Decline):
         _gamma(1 << 52)
     with pytest.raises(_Decline):
         _Plan(m).row({}, Q(1), Q(-1))
