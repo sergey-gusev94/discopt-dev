@@ -475,7 +475,7 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
     ("_relax/convexity/termwise.py", "work = work or Budget(time.perf_counter() + 0.2)", "residual"),
     # Exact-block providers have deterministic operation ceilings as well as
     # short wall caps. A timeout only withdraws a proof, plane, range, or bound.
-    # These four caps are new residual gates, confined to the default-off feature.
+    # These four caps withdraw only termwise proofs when their budgets expire.
     ("_relax/convexity/termwise.py", "work = Budget(time.perf_counter() + 0.2)", "residual"),
     ("_relax/convexity/termwise.py", "work = Budget(time.perf_counter() + 0.05)", "residual"),
     ("_relax/convexity/termwise.py", "proof.expression, state.indices, inputs, Budget(time.perf_counter() + 0.2)", "residual"),

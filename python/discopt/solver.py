@@ -18562,7 +18562,7 @@ def solve_model(
                 )
             return True
 
-        _tw_retry = (os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "0").lower() in {"1", "true", "yes", "on"}
+        _tw_retry = (os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "1").lower() in {"1", "true", "yes", "on"}
                      and getattr(getattr(model, "_termwise_proofs", None), "acted", False))
         if _tw_retry:
             if result.x is not None:
@@ -18888,7 +18888,7 @@ def solve_model(
     # Scoped proofs feed the audited continuous-NLP and lifted-block paths.
     # The generic spatial solver's masks and convex-node bound producers do
     # not carry proof boxes, so they retain the baseline classification.
-    if os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "0").lower() in {"1", "true", "yes", "on"}:
+    if os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "1").lower() in {"1", "true", "yes", "on"}:
         _tw_spatial_state = getattr(model, "_termwise_proofs", None)
         if _tw_spatial_state is not None and _tw_spatial_state.acted:
             _root_convexity_known, _root_is_convex, _root_constraint_mask = _classify_model_convexity(
@@ -27531,7 +27531,7 @@ def _solve_continuous(
     # A context-restricted exact proof is not an unrestricted boolean. Do not
     # publish the native KKT-based bound from a point outside its recorded box.
     _termwise_bound_valid = False
-    if os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "0").lower() in {"1", "true", "yes", "on"} and certify_convex:
+    if os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "1").lower() in {"1", "true", "yes", "on"} and certify_convex:
         _tw_state = getattr(model, "_termwise_proofs", None)
         if _tw_state is not None and _tw_state.acted:
             from discopt._relax.convexity.termwise import verified_bound
