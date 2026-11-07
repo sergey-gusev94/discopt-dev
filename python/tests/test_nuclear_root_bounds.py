@@ -374,3 +374,22 @@ def test_unsupported_numeric_row_side_refuses():
     model, _ = _reload_model()
     model._constraints[0].rhs = None
     assert _bound(model) is None
+
+
+@pytest.mark.integration
+def test_clone_allocation_refusal_keeps_only_the_independent_certificate(monkeypatch):
+    model = _donor_model(3)
+    original_clone = model.clone
+    calls = []
+    def fail_once():
+        if not calls:
+            calls.append(True)
+            raise MemoryError('simulated clone refusal')
+        return original_clone()
+    monkeypatch.setattr(model, 'clone', fail_once)
+    monkeypatch.setenv('DISCOPT_NUCLEAR_ROOT_BOUNDS', '1')
+    result = model.solve(time_limit=1, max_nodes=0, threads=1, deterministic=True)
+    assert calls
+    assert result.bound is not None and result.bound_valid
+    assert result.bound <= -1.2
+    assert all(float(v.ub) > 10 for v in model._variables if v.name.startswith('eigen'))

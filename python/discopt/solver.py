@@ -15218,11 +15218,15 @@ def solve_model(
             if float(_nuclear_v.lb) <= _nuclear_upper:
                 _NUCLEAR_BOUND.set(-_nuclear_upper)
             if float(_nuclear_v.lb) <= _nuclear_upper < float(_nuclear_v.ub):
-                _nuclear_copy = model.clone()
-                _carry_solve_clocks(model, _nuclear_copy)
-                _nuclear_copy._variables[_nuclear_idx].ub = _nuclear_upper
-                model = _nuclear_copy
-                _nuclear_acted = True
+                try:
+                    _nuclear_copy = model.clone()
+                except MemoryError:
+                    _nuclear_copy = None
+                if _nuclear_copy is not None:
+                    _carry_solve_clocks(model, _nuclear_copy)
+                    _nuclear_copy._variables[_nuclear_idx].ub = _nuclear_upper
+                    model = _nuclear_copy
+                    _nuclear_acted = True
         feature_marker("nuclear-root-bounds", applicable=_nuclear_match is not None,
                        acted=_nuclear_acted, seconds=time.perf_counter() - _nuclear_t0)
 
