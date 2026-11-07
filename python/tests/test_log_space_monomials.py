@@ -371,3 +371,58 @@ def test_lift_remains_finite_at_the_largest_binary64_value(hybrid):
             pytest.fail(v.name)
         offset += v.size
     assert verify_point(a, point).ok
+
+
+@pytest.mark.parametrize("affine, constant, weight, accepted", [
+    (1e20, False, 1e4, True),
+    (-1e20, False, 1e4, True),
+    (np.finfo(float).max, False, 1e-300, True),
+    (-np.finfo(float).max, False, 1e-300, False),
+    (-1e20, True, 1e4, True),
+])
+def test_objective_comparison_contains_widely_scaled_source_points(
+    affine, constant, weight, accepted
+):
+    from discopt.solver import _native_kernel_verify_point
+    from discopt.validation.feasibility import verify_point
+
+    m = dm.Model()
+    n = m.integer("n", lb=1, ub=2)
+    y = m.continuous("y", lb=1, ub=2)
+    z = m.continuous("z", lb=1, ub=2)
+    w = m.continuous("w", lb=1, ub=2)
+    # The source groups its small terms before adding the large affine part.
+    # Flattening the new row changes binary64 addition order.
+    cost = weight * y * z**0.5 + weight * y * w**0.5
+    m.minimize((affine + n if constant else affine * n) + cost)
+    physical = np.ones(4)
+    assert _native_kernel_verify_point(m, physical)[0]
+    assert verify_point(m, physical).ok
+    a = augment(m)
+    if not accepted:
+        assert a is m  # no safe finite-range envelope for the negative part
+        return
+    assert a is not m
+    point = np.zeros(sum(v.size for v in a._variables))
+    point[:4] = physical
+    offset = 4
+    for v in a._variables[4:]:
+        assert v.name.startswith("_logspace_u_")
+        j = int(v.name.removeprefix("_logspace_u_"))
+        point[offset] = _log(Fraction(physical[j]))
+        offset += v.size
+    assert verify_point(a, point).ok
+
+
+def test_convex_monomial_objective_preserves_the_ordinary_route(monkeypatch):
+    def run(flag):
+        monkeypatch.setenv("DISCOPT_LOG_SPACE_MONOMIALS", flag)
+        m = dm.Model()
+        n = m.integer("n", lb=1, ub=3)
+        x = m.continuous("x", lb=1, ub=3)
+        m.subject_to(n + x >= 3)
+        m.minimize(n + 100 / (n * x**0.5))
+        assert augment(m) is m
+        r = m.solve(time_limit=30, max_nodes=100, threads=1, deterministic=True)
+        return r.status, r.objective, r.bound, r.node_count
+    assert run("0") == run("1")

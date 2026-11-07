@@ -65,6 +65,12 @@ def _nonlinear(k):
     return len(k) > 1 or bool(k and k[0][1] != 1)
 
 
+def _convex_monomial(k):
+    """Hessian aa' - diag(a) is positive semidefinite on positive inputs."""
+    positive = sum(a > 0 for j, a in k)
+    return positive == 0 or (positive == 1 and sum(a for j, a in k) >= 1)
+
+
 class _Plan:
     def __init__(self, model):
         if sum(v.size for v in model._variables) > 4096 or model.num_constraints > 8192:
@@ -492,6 +498,34 @@ class _Plan:
             return Q(0)
 
     def build(self):
+        nonlinear_objective = [(k, c) for k, c in self.objective.items() if _nonlinear(k)]
+        objective_margin = Q(128) * self.eps
+        if nonlinear_objective:
+            if any(c < 0 for k, c in nonlinear_objective):
+                raise Refusal()
+            # Preserve the ordinary solver's convex-objective treatment. A
+            # redundant comparison against f(x) makes the front-end constraint
+            # nonconvex, even though its factorable lift shares objective nodes.
+            if all(_convex_monomial(k) for k, c in nonlinear_objective) and all(
+                not any(_nonlinear(k) for k in p) for p, eq in self.rows
+            ):
+                raise Refusal()
+            if objective_margin >= Q(1, 2):
+                raise Refusal()
+            negative_bound = Q(0)
+            for k, c in self.objective.items():
+                if k and not _nonlinear(k):
+                    j = k[0][0]
+                    if self.low[j] < 0:
+                        raise Refusal()
+                    if c < 0:
+                        if not math.isfinite(self.high[j]):
+                            raise Refusal()
+                        negative_bound = self.guard(negative_bound - c * Q(self.high[j]))
+                elif not k and c < 0:
+                    negative_bound = self.guard(negative_bound - c)
+            if negative_bound > Q(np.finfo(float).max) / 16:
+                raise Refusal()
         m = Model(self.model.name)
         m._variables = list(self.model._variables)
         m._parameters = list(self.model._parameters)
@@ -630,22 +664,27 @@ class _Plan:
         # Share the ORIGINAL objective expression in this redundant comparison.
         # The ordinary factorable builder reuses its objective DAG representation;
         # minimizing the source expression remains unchanged.
-        if any(_nonlinear(k) for k in self.objective):
-            terms = []
+        if nonlinear_objective:
+            negative, positive = [], []
             for k, c in self.objective.items():
+                # Charge evaluation of BOTH sides, including the affine cost.
+                # Scaling inside each term also keeps the new positive sums
+                # finite when the original objective contains cancellation.
+                lower = c * (1 + objective_margin if c < 0 else 1 - objective_margin) / 4
+                terms = negative if c < 0 else positive
                 if not k:
-                    terms.append(_direct(c))
+                    terms.append(_direct(lower))
                 elif not _nonlinear(k):
                     j = k[0][0]
-                    cc = _direct(c)
-                    if self.low[j] < 0 and Q(cc) != c:
-                        raise Refusal()
-                    terms.append(cc * self.scalar[j])
+                    terms.append(_direct(lower) * self.scalar[j])
                 elif c > 0:
-                    terms.append(dm.exp(self.aff(k, c * (1 - self.eps), u)))
+                    terms.append(dm.exp(self.aff(k, lower, u)))
                 else:
                     raise Refusal()
-            m.subject_to(sum(terms) <= self.model._objective_expression() + float(self.tau))
+            m.subject_to(
+                sum(negative + positive)
+                <= 0.25 * self.model._objective_expression() + float(self.tau / 4)
+            )
             added += 1
         if not added:
             raise Refusal()
