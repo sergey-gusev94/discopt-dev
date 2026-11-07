@@ -358,6 +358,20 @@ def test_actual_solve_refuses_rewritten_unsafe_premise(monkeypatch):
 
 
 def test_duplicate_groups_and_cached_templates_have_bounded_incidence(monkeypatch):
+    visits = [0]
+
+    class CountedSet(set):
+        def __iter__(self):
+            for item in super().__iter__():
+                visits[0] += 1
+                yield item
+
+    original_defaultdict = oh.defaultdict
+    monkeypatch.setattr(
+        oh,
+        "defaultdict",
+        lambda factory: original_defaultdict(CountedSet if factory is set else factory),
+    )
     m = dm.Model()
     x = [m.binary(f"x{i}") for i in range(3)]
     for _ in range(12000):
@@ -367,6 +381,9 @@ def test_duplicate_groups_and_cached_templates_have_bounded_incidence(monkeypatc
     rel = build(m, monkeypatch, rlt_lineq=False, rlt_ineq=False)
     plan = m._onehot_rlt_plan[1]
     assert len(plan.groups) == 2
+    assert len(plan.owned) == 24000
+    assert 0 < visits[0] < 32
+    visits[0] = 0
     assert 0 <= plan.remaining <= oh.MAX_WORK
     assert len(rel.nonenvelope_rows) == 3
     from types import SimpleNamespace
@@ -389,6 +406,7 @@ def test_duplicate_groups_and_cached_templates_have_bounded_incidence(monkeypatc
     ctx.add_row = lambda row, rhs: ctx.rows.append((row, rhs))
     oh._emit(ctx, m)
     assert len(ctx.rows) == 3
+    assert visits[0] == 0
 
 
 def test_plan_cache_dropped_by_clone_and_prepared_json_refuses_without_provenance(monkeypatch):
