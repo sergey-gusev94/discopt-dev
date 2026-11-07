@@ -2035,6 +2035,11 @@ def _classify_model_inner(
         state = prepare(model, deadline)
         if state is not None:
             cache.update(state.seeds)
+            if state.acted:
+                # A new exact block must not promote an unsupported residual
+                # through the baseline interval-AD producer. Keep structural
+                # composition, and leave numerical residuals unproved.
+                use_certificate = False
     ctx = build_linear_context(model)
     if ctx is not None:
         cache[_LINEAR_CONTEXT_KEY] = ctx

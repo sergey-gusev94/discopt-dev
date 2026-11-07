@@ -256,3 +256,18 @@ def test_retained_zero_dependency_is_in_the_proof_box():
     state, proof = cert(atom, m)
     assert proof is not None and set(proof.box) == {0, 1, 2}
     assert verified_support(proof, state, [1.5, 1.5, 1.5]) is not None
+
+
+def test_new_blocks_do_not_promote_residuals_via_interval_ad(monkeypatch):
+    monkeypatch.setenv("DISCOPT_TERMWISE_CONVEXITY", "1")
+    import discopt._relax.convexity.certificate as certificate
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("new exact blocks reached the excluded interval producer")
+
+    monkeypatch.setattr(certificate, "certify_convex", forbidden)
+    m = dm.Model()
+    t = m.continuous("t", lb=1, ub=2)
+    x = m.continuous("x", lb=1, ub=2)
+    m.minimize(-dm.log(t * x) + dm.sin(x))
+    assert not rules.classify_model_parts(m, use_certificate=True)[0]
