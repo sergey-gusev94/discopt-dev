@@ -15524,18 +15524,19 @@ def solve_model(
         # 50% wall would have (``portfol_classical050_1`` at 30.5 s). When the
         # guard declines -- flag off, non-OA method, caller's own hook -- the
         # fixed split stands exactly as before.
-        _route_budget = _route_time_limit()
+        _remaining_tl = _route_time_limit()
+        _route_budget = _remaining_tl
         _route_guard: Optional[_RouteProgressGuard] = None
         if _auto_route_reason is not None:
             mip_nlp_options, _route_guard = _route_progress_guard_options(
                 mip_nlp_options,
                 method_key=mip_nlp_method_key,
-                time_limit=_route_budget,
+                time_limit=_remaining_tl,
             )
             if _route_guard is None:
                 _route_budget = max(
-                    _route_budget * _CONVEX_ROUTE_BUDGET_FRACTION,
-                    min(_route_budget, _CONVEX_ROUTE_FALLBACK_FLOOR_S),
+                    _remaining_tl * _CONVEX_ROUTE_BUDGET_FRACTION,
+                    min(_remaining_tl, _CONVEX_ROUTE_FALLBACK_FLOOR_S),
                 )
         _route_t0 = time.perf_counter()
         _route_raised: Optional[BaseException] = None
