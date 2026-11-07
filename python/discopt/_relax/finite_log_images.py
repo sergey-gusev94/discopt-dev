@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from decimal import Decimal, DecimalException, localcontext
 from fractions import Fraction as Q
 
+from discopt.constants import DEFAULT_VARIABLE_BOUND
 from discopt.modeling.core import (
     BinaryOp,
     Constant,
@@ -312,6 +313,10 @@ class _Plan:
 
     def bounds(self, j: int) -> tuple[Q, Q]:
         v = self.vars[j]
+        # The native default-bound sentinel denotes an unbounded side, even
+        # though its storage is finite. It cannot certify a product range.
+        if max(abs(float(v.lb)), abs(float(v.ub))) >= DEFAULT_VARIABLE_BOUND:
+            raise _Decline
         lo, hi = _q(v.lb), _q(v.ub)
         # Include the broad native variable-bound acceptance rule.
         margin = Q(ABS_TOL) + Q(BOUND_REL_TOL) * max(Q(1), abs(lo), abs(hi))
@@ -496,7 +501,10 @@ class _Plan:
             stored = Q(0)
             if abs(normalized) < Q(32, 10**9):
                 if j < len(self.vars) and not (
-                    math.isfinite(float(self.vars[j].lb)) and math.isfinite(float(self.vars[j].ub))
+                    math.isfinite(float(self.vars[j].lb))
+                    and math.isfinite(float(self.vars[j].ub))
+                    and max(abs(float(self.vars[j].lb)), abs(float(self.vars[j].ub)))
+                    < DEFAULT_VARIABLE_BOUND
                 ):
                     raise _Decline
             else:

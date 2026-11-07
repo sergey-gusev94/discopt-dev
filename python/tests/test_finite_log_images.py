@@ -323,3 +323,13 @@ def test_unsupported_exponential_range_refuses_without_decimal_exception():
     m.minimize(h)
     assert verify_point(m, [1, 1]).ok
     assert strengthen(m, emit=False) is m
+
+
+def test_default_bound_sentinel_is_not_a_finite_factor_certificate():
+    m = Model()
+    b = m.binary("b")
+    u = m.continuous("u", lb=1, ub=4)
+    free = m.continuous("free")
+    m.subject_to(u == 1 + 3 * b)
+    m.minimize(sqrt(u) * (1 + 1e-20 * free))
+    assert strengthen(m, emit=False) is m
