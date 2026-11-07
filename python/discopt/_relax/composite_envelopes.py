@@ -33,6 +33,8 @@ _SCALAR_BUDGET = 100_000
 _SCALAR_CALL = 2_048
 _RADIAL_FIRST = 8_000
 _RADIAL_STEP = 32_000
+_RADIAL_NATIVE_RESERVE = 60
+_RADIAL_ATOMS_PER_SECOND = 2_000
 
 
 class Refuse(Exception):
@@ -163,6 +165,8 @@ def iv(x):
 class Budget:
     deadline: object = None
     walk_depth: int = 0
+    atom_limit: int = _RADIAL_FIRST
+    radial_seconds: object = None
     atom_stop: int = _RADIAL_FIRST
     radial_progress: dict = dataclasses.field(default_factory=dict)
     root_ranges: dict = dataclasses.field(default_factory=dict)
@@ -834,7 +838,7 @@ def _radial_data(radial, state):
 
 def _coefficients(radial, data, midpoint, state):
     n = len(midpoint)
-    if state.atoms + len(data) > min(_ATOM_BUDGET, state.atom_stop):
+    if state.atoms + len(data) > min(_ATOM_BUDGET, state.atom_limit, state.atom_stop):
         raise Refuse("radial atom cap")
     state.atoms += len(data)
     m = tuple(iv(x) for x in midpoint)
@@ -963,13 +967,17 @@ class RootCertificate:
         return all(lower <= lb[j] <= ub[j] <= u for j, (lower, u) in zip(self.columns, self.box))
 
 
-def prepare_radial(model, deadline=None):
+def prepare_radial(model, deadline=None, *, solve_seconds=None):
     """Read-only capture before any native canonicalization, under shared caps."""
     state = _STATE.get()
     if state is None or model._objective is None:
         return
     start = time.perf_counter()
     state.deadline = deadline
+    if solve_seconds is not None and state.radial_seconds is None:
+        state.radial_seconds = solve_seconds
+        state.atom_limit = int(min(_ATOM_BUDGET, _RADIAL_FIRST +
+            _RADIAL_ATOMS_PER_SECOND * max(0, solve_seconds - _RADIAL_NATIVE_RESERVE)))
     try:
         from discopt._relax.model_utils import flat_variable_bounds
 
@@ -1047,7 +1055,9 @@ def root_certificate(model, lb, ub, deadline=None, *, refine=False):
         return None
     if cached is not None and not refine:
         return cached if cached.contains(lb, ub) else None
-    state.atom_stop = min(_ATOM_BUDGET, state.atoms + (_RADIAL_STEP if refine else _RADIAL_FIRST))
+    if cached is not None and state.atom_limit - state.atoms < 2 * len(radial.atoms):
+        return cached if cached.contains(lb, ub) else None
+    state.atom_stop = min(state.atom_limit, state.atoms + (_RADIAL_STEP if refine else _RADIAL_FIRST))
     completed = cached
     progress = state.radial_progress.get(id(expr))
     try:
