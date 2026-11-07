@@ -30186,6 +30186,8 @@ def _solve_node_nlp_pounce(
         # Only the cone route owns this absolute clock. Each retry and polish
         # gets the live remainder, not a fresh copy of the initial node grant.
         cone_deadline = getattr(evaluator, "_rotated_cone_deadline", None)
+        if not isinstance(cone_deadline, (int, float)):
+            cone_deadline = None
         if cone_deadline is not None:
             remaining = cone_deadline - time.perf_counter()
             if remaining <= 0:

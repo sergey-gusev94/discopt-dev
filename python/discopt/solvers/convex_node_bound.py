@@ -323,6 +323,8 @@ def _safe_bound(evaluator, x, node_lb, node_ub, cl, cu, deadline, budget):
     # The owned cone route supplies an absolute clock for every LP source.
     # Other routes retain their existing call/options unchanged.
     cone_deadline = getattr(evaluator, "_rotated_cone_deadline", None)
+    if not isinstance(cone_deadline, (int, float)):
+        cone_deadline = None
     if cone_deadline is not None and time.perf_counter() >= cone_deadline:
         return None, "deadline"
     lo = np.asarray(node_lb, dtype=np.float64).ravel()
