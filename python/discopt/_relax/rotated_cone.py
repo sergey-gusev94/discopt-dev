@@ -17,7 +17,7 @@ from fractions import Fraction
 
 import numpy as np
 
-from discopt.constants import SENTINEL_THRESHOLD
+from discopt.constants import DEFAULT_VARIABLE_BOUND, SENTINEL_THRESHOLD
 from discopt.modeling.core import (
     BinaryOp,
     Constant,
@@ -216,6 +216,10 @@ def prepare(model, *, deadline=None):
         for v in model._variables:
             lo = float(np.asarray(v.lb))
             hi = float(np.asarray(v.ub))
+            if lo <= -DEFAULT_VARIABLE_BOUND:
+                lo = -math.inf
+            if hi >= DEFAULT_VARIABLE_BOUND:
+                hi = math.inf
             lower.append(down(Fraction(lo) - Fraction(boxtol)) if math.isfinite(lo) else lo)
             upper.append(up(Fraction(hi) + Fraction(boxtol)) if math.isfinite(hi) else hi)
         parsed = []
