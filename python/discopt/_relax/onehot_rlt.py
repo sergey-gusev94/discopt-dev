@@ -52,6 +52,7 @@ class DeclaredSource:
 
 
 _DECLARED = ContextVar("onehot_rlt_declared", default=None)
+_ENTRY = ContextVar("onehot_rlt_entry", default=None)
 
 
 def _snapshot(model):
@@ -87,8 +88,9 @@ def _snapshot(model):
 
 
 @contextmanager
-def declared_source(model):
+def declared_source(model, started=None):
     # Retain the outer declared evaluation across nested solves and all preparation.
+    started = time.perf_counter() if started is None else started
     source = _DECLARED.get()
     if source is None:
         source = (
@@ -97,11 +99,13 @@ def declared_source(model):
             else None
         ) or _snapshot(model)
     model._onehot_rlt_source = source
+    entry = _ENTRY.set(started)
     token = _DECLARED.set(source)
     try:
         yield
     finally:
         _DECLARED.reset(token)
+        _ENTRY.reset(entry)
 
 
 def carry_source(src, dst):
@@ -683,6 +687,10 @@ def _templates(plan, rlt_lineq, rlt_ineq):
 
 def begin(model, initial_seconds):
     """One solve's activity, including solves that never build a relaxation."""
+    started = _ENTRY.get()
+    if started is None:
+        started = time.perf_counter() - initial_seconds
+    initial_seconds = time.perf_counter() - started
     model._onehot_rlt_plan = None
     model._onehot_rlt_stats = [0.0, False, False]
     print(
@@ -690,6 +698,8 @@ def begin(model, initial_seconds):
         file=sys.stderr,
         flush=True,
     )
+
+    return started
 
 
 def emit(ctx, model, *, rlt_lineq=False, rlt_ineq=False):

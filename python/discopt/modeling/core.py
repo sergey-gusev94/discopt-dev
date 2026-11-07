@@ -6218,9 +6218,10 @@ def _solve_leaves_model_unchanged(fn):
     def wrapper(model, *args, **kwargs):
         with _solve_owns_model(model) as owner:
             if _feature_os.environ.get("DISCOPT_ONEHOT_RLT", "0") == "1":
+                started = _time.perf_counter()
                 from discopt._relax.onehot_rlt import declared_source
 
-                with declared_source(model):
+                with declared_source(model, started):
                     result = fn(model, *args, **kwargs)
             else:
                 result = fn(model, *args, **kwargs)
@@ -10173,7 +10174,7 @@ class Model:
         if _feature_os.environ.get("DISCOPT_ONEHOT_RLT", "0") == "1":
             from discopt._relax.onehot_rlt import begin as _begin_onehot_rlt
 
-            _begin_onehot_rlt(self, _time.perf_counter() - _t_solve0)
+            _t_solve0 = _begin_onehot_rlt(self, _time.perf_counter() - _t_solve0)
         # #1873: refuse the retired McCormick-"nlp" route's options before any
         # route (native kernel, convex kernel, HiGHS, ...) can take the model and
         # silently ignore them.
