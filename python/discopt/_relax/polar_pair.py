@@ -555,7 +555,14 @@ def separate(milp,res,backend,deadline):
         if state:state.acted=True
         tl=None if deadline is None else max(.001,deadline-time.perf_counter())
         new=milp.solve(time_limit=tl,backend=backend)
-        if new.status!="optimal" or new.objective is None:break
+        if (new is None or new.status!="optimal" or new.objective is None
+            or new.bound is None or new.x is None
+            or not math.isfinite(new.objective) or not math.isfinite(new.bound)):
+            break
+        # A valid row can make a numerical re-solve certify a weaker bound.
+        # The old certificate remains valid after adding valid constraints.
+        if res.bound is not None and math.isfinite(res.bound) and new.bound<res.bound:
+            break
         res=new
     if state:state.seconds+=time.perf_counter()-start
     return res

@@ -235,6 +235,13 @@ def test_separation_preserves_none_and_invalid_objective_results():
     old=S(status='optimal',x=np.array([2.,3.,1.,1.]),objective=1.,bound=.9)
     assert separate(milp,old,'simplex',None) is old
     assert separate(milp,invalid,'simplex',None) is invalid
+    for failed in (None,
+                   S(status='optimal',x=old.x,objective=2.,bound=None),
+                   S(status='optimal',x=None,objective=2.,bound=1.1),
+                   S(status='optimal',x=old.x,objective=2.,bound=.8),
+                   S(status='optimal',x=old.x,objective=2.,bound=float('nan'))):
+        milp.solve=lambda **kw:failed
+        assert separate(milp,old,'simplex',None) is old
 
 
 def test_orientation_key_keeps_the_signed_affine_offset(monkeypatch):
