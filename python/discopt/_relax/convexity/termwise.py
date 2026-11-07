@@ -579,8 +579,10 @@ def prepare(model, deadline=None) -> State | None:
                     if any(not _nonzero(q, box) for q in collector.domains):
                         raise Refuse("operand domain")
                     curvature, sign, novel = _log_curvature(n, d, box, work)
+                    support = _support(expr, indices, work)
+                    if len(support) > 3:
+                        raise Refuse("retained block support")
                     if novel:
-                        support = {j for k in n for j in k} | {j for k in d for j in k}
                         state.proofs[id(expr)] = Proof(
                             expr, curvature, {j: box[j] for j in support}
                         )
@@ -588,7 +590,6 @@ def prepare(model, deadline=None) -> State | None:
                         applicable = True
                     else:
                         affine_logs[id(expr)] = ExprInfo(curvature, sign)
-                        support = {j for k in n for j in k}
                         affine_proofs[id(expr)] = Proof(
                             expr, curvature, {j: box[j] for j in support}
                         )

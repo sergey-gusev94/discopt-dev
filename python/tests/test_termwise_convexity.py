@@ -244,3 +244,15 @@ def test_premise_mutations_withdraw_even_an_inside_anchor():
     row.body = t - 2
     assert verified_support(proof, state, point) is None
     assert not valid_context(m, point)
+
+
+def test_retained_zero_dependency_is_in_the_proof_box():
+    m = dm.Model()
+    t = m.continuous("t", lb=1, ub=2)
+    x = m.continuous("x", lb=1, ub=2)
+    y = m.continuous("y", lb=1, ub=2)
+    atom = dm.log(t * x + 0 * y)
+    m.minimize(-atom)
+    state, proof = cert(atom, m)
+    assert proof is not None and set(proof.box) == {0, 1, 2}
+    assert verified_support(proof, state, [1.5, 1.5, 1.5]) is not None
