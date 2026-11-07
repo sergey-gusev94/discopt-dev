@@ -135,6 +135,38 @@ def test_a_wide_sum_is_refused_within_the_budget():
 
 
 @pytest.mark.unit
+def test_epigraph_refuses_before_rational_row_capture(monkeypatch):
+    import discopt._relax.nuclear_root_bounds as feature
+
+    model = dm.Model()
+    carrier = model.continuous("objective_carrier")
+    x = [model.binary(f"x{i}") for i in range(12)]
+    model.minimize(-carrier)
+    model.subject_to(sum(x) == 1)
+    model.subject_to(sum(x[i] * x[j] for i in range(12) for j in range(12)) <= carrier)
+
+    def never(*args, **kwargs):
+        raise AssertionError("epigraph rows reached rational capture")
+
+    monkeypatch.setattr(feature, "_capture", never)
+    assert _bound(model) is None
+
+
+@pytest.mark.unit
+def test_carrier_screen_has_an_independent_work_budget(monkeypatch):
+    import discopt._relax.nuclear_root_bounds as feature
+
+    model, _ = _reload_model()
+    monkeypatch.setattr(feature, "_MAX_SCREEN_WORK", 3)
+
+    def never(*args, **kwargs):
+        raise AssertionError("exhausted screen reached rational capture")
+
+    monkeypatch.setattr(feature, "_capture", never)
+    assert _bound(model) is None
+
+
+@pytest.mark.unit
 def test_an_expired_deadline_is_refused():
     model, _ = _reload_model()
     assert eigenvalue_bound(model, deadline=time.perf_counter() - 1) is None

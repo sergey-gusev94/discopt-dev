@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 import time
+from collections import deque
 from fractions import Fraction as Q
 from types import SimpleNamespace
 
@@ -21,6 +22,7 @@ _MAX_WORK = 200_000_000
 _MAX_VISITS = 1_000_000
 _MAX_BITS = 4096
 _MAX_BOUND = 1e20
+_MAX_SCREEN_WORK = 65536
 
 
 class _Work:
@@ -99,6 +101,56 @@ def _unique(values):
     if len(values) != 1:
         raise Refuse
     return values[0]
+
+
+def _screen_bilinear_equality(constraints, work):
+    """Require a possible burn/eigen row before any rational row capture.
+
+    Every supported formulation has a bilinear equality. In particular, a model
+    with only affine equalities and quadratic epigraph inequalities cannot match.
+    Walk only expression pointers, with a separate small work
+    limit; do not alter the visit count used for the acceptance allowances.
+    """
+    from discopt.modeling.core import BinaryOp, Constant, Constraint, SumOverExpression, UnaryOp
+
+    remaining = _MAX_SCREEN_WORK
+    seen = set()
+    pending = deque()
+    for con in constraints:
+        remaining -= 1
+        work.charge()
+        if remaining < 0 or type(con) is not Constraint:
+            raise Refuse
+        if con.sense == "==":
+            pending.append(con.body)
+    # Search all rows breadth first so a large unrelated equality cannot hide
+    # a shallow burn/eigen row later in the model.
+    while pending:
+        remaining -= 1
+        work.charge()
+        if remaining < 0:
+            raise Refuse
+        node = pending.popleft()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if type(node) is BinaryOp:
+            if (
+                node.op == "*"
+                and type(node.left) is not Constant
+                and type(node.right) is not Constant
+            ):
+                return
+            pending.extend((node.left, node.right))
+        elif type(node) is UnaryOp:
+            pending.append(node.operand)
+        elif type(node) is SumOverExpression:
+            if len(node.terms) > _MAX_TERMS:
+                raise Refuse
+            pending.extend(node.terms)
+        if len(pending) > _MAX_SCREEN_WORK:
+            raise Refuse
+    raise Refuse
 
 
 def _dyadic(x):
@@ -336,6 +388,7 @@ class _Structure:
             raise Refuse
         cache = {}
         self.target = _objective_carrier(model._objective.expression, index, work)
+        _screen_bilinear_equality(constraints, work)
         self.lower = [float(v.lb) for v in variables]
         self.binary = [
             v.var_type in (VarType.INTEGER, VarType.BINARY)
