@@ -531,6 +531,8 @@ class SourceGuard:
         return ok
 
     def remember(self, x, objective):
+        from discopt.solver import _TREE_INTEGRALITY_TOL
+
         if (
             math.isfinite(objective)
             and objective < SENTINEL_THRESHOLD
