@@ -15350,6 +15350,9 @@ def solve_model(
         if (_solver is None and nlp_bb is None and decomposition is None
                 and decomposition_structure is None and not record_decomposition
                 and not lagrangian_bound and warm_start is None
+                and ipopt_options is None and pounce_options is None and sparse is None
+                and pounce_scaling is None and highs_options is None
+                and in_tree_presolve_stride == 1
                 and not cutting_planes and not psd_cuts and not rlt_cuts
                 and rlt == "auto" and cuts == "auto" and mccormick_bounds == "auto"
                 and presolve and not presolve_polynomial and not presolve_reverse_ad

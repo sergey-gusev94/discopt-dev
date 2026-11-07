@@ -386,7 +386,9 @@ def test_cone_retry_and_polish_use_absolute_deadline(monkeypatch):
     assert calls == [1.0]
 
 
-@pytest.mark.parametrize("options", [{"presolve": False}, {"subnlp_frequency": 1}])
+@pytest.mark.parametrize(
+    "options", [{"presolve": False}, {"subnlp_frequency": 1}, {"pounce_options": {"max_iter": 1}}]
+)
 def test_spatial_options_decline_cone_route(monkeypatch, options):
     import discopt._relax.rotated_cone as cone
 
