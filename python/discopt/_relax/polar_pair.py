@@ -140,11 +140,31 @@ def prefilter(model):
 class State:
     model: object
     declared: tuple
+    variables: tuple=field(init=False)
     acted: bool=False
     applicable: bool=False
     seconds: float=0.0
     builds: int=0
     separation_calls: int=0
+
+    def __post_init__(self):
+        self.variables=tuple((v,int(v.size)) for v in self.model._variables)
+
+
+def original_columns(state,ctx):
+    """Certify the original flat prefix by variable object identity AND size.
+
+    Native factorable reform appends variables and preserves these objects.
+    Names, coincident bounds and approximate defining rows are not mappings.
+    """
+    known=getattr(ctx,"_polar_original_prefix",None)
+    if known is not None:return known
+    current=ctx.model._variables
+    ok=(state is not None and len(current)>=len(state.variables) and
+        all(v is current[k] and size==int(current[k].size)
+            for k,(v,size) in enumerate(state.variables)))
+    ctx._polar_original_prefix=ok
+    return ok
 
 
 def binary_indices(model):
@@ -318,7 +338,7 @@ def radius_margin(lb,ub):
 
 def declared_box(state,ctx,i):
     """Enclose every value accepted by the original variable-bound check."""
-    if ctx.model is not state.model or i>=len(state.declared):return None
+    if not original_columns(state,ctx) or i>=len(state.declared):return None
     from discopt.validation.feasibility import ABS_TOL,BOUND_REL_TOL
     lb,ub=state.declared[i]
     if not all(map(math.isfinite,(lb,ub))):return None
@@ -441,7 +461,7 @@ def build(ctx,dag):
         if len(sc)==1:
             i=sc[0]
             # Only declared signs, not an inherited trig-dependent tightening.
-            if ctx.model is not state.model or i>=len(state.declared):continue
+            if not original_columns(state,ctx) or i>=len(state.declared):continue
             margin=radius_margin(*state.declared[i])
             if margin:
                 sign,rhs=margin
@@ -460,6 +480,7 @@ def build(ctx,dag):
         before=len(ctx.rows);ctx.add_row(row,rhs)
         if len(ctx.rows)>before and ctx.rows[-1]==(row,rhs):state.acted=True
     # These additions may consume this build box. Never inherit them onto a larger box.
+    if len(ctx.rows)>first_extra_row:state.acted=True
     ctx.root_box_rows.extend(range(first_extra_row,len(ctx.rows)))
     ctx.polar_specs=specs[:8192]
     ctx.polar_counts=counts

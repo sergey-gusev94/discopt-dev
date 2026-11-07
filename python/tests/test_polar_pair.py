@@ -247,3 +247,36 @@ def test_orientation_key_keeps_the_signed_affine_offset(monkeypatch):
     rel=build_uniform_relaxation(m)
     assert len(rel.model._polar_specs)==1
     assert rel.model._polar_specs[0][2]==-1
+
+
+def test_native_copy_uses_only_the_identical_original_variable_prefix(monkeypatch):
+    from discopt import Model
+    import discopt.modeling as dm
+    from discopt._relax.uniform_relax import build_uniform_relaxation
+    from discopt._relax.model_utils import flat_variable_bounds
+    from discopt._relax.polar_pair import State,STATE,original_columns
+    from types import SimpleNamespace as S
+    m=Model();r=m.continuous("r",lb=0,ub=1);a=m.continuous("a",lb=-1,ub=1)
+    m.minimize(r*dm.cos(a));m.subject_to(r*dm.sin(a)>=0)
+    lb,ub=flat_variable_bounds(m);state=State(m,tuple(zip(lb,ub)))
+    copy=Model();copy._variables=list(m._variables);copy._rebuild_name_index()
+    copy._objective=m._objective;copy._constraints=list(m._constraints)
+    assert original_columns(state,S(model=copy))
+    assert not original_columns(state,S(model=S(_variables=list(reversed(copy._variables)))))
+    monkeypatch.setenv('DISCOPT_POLAR_PAIR_CONES','1')
+    token=STATE.set(state);active=ACTIVE.set(True)
+    try:rel=build_uniform_relaxation(copy)
+    finally:ACTIVE.reset(active);STATE.reset(token)
+    assert rel.model._polar_specs
+
+
+def test_verified_range_policy_counts_as_feature_activity(monkeypatch):
+    from discopt import Model
+    from discopt._relax.polar_pair import State,STATE
+    from discopt._relax.convexity import interval as iv
+    state=State(Model(),())
+    monkeypatch.setenv('DISCOPT_POLAR_PAIR_CONES','1')
+    token=STATE.set(state);active=ACTIVE.set(True)
+    try:iv.sin(iv.Interval(np.asarray(0.),np.asarray(0.)))
+    finally:ACTIVE.reset(active);STATE.reset(token)
+    assert state.applicable and state.acted
