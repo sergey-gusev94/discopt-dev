@@ -602,6 +602,8 @@ def test_native_runtime_certificate_authority_survives_metadata_updates(monkeypa
     result = fh.solve_with_fractional(native, ratio_model(), (), {})
     assert result._judged_gap_tolerances == (0.5, 1e-6)
     assert result.bound == (-3 if admitted else -4)
+    if not admitted:
+        assert result is native_result
 
 
 def test_feature_gap_closure_records_its_own_tolerance_authority(monkeypatch):

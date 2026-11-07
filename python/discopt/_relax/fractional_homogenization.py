@@ -1218,7 +1218,7 @@ def _solve_with_fractional(solve, model, args, kwargs):
         if hasattr(res, "solver_stats"):
             stats = dict(res.solver_stats or {})
             stats["fractional/refusal"] = reason
-            res = result_with(res, solver_stats=stats)
+            res.solver_stats = stats
         return res
 
     # Nondefault engines and callbacks keep their existing option semantics.
@@ -1310,7 +1310,7 @@ def _solve_with_fractional(solve, model, args, kwargs):
             if out.closed_by == "bound_native_incumbent":
                 res._judged_gap_tolerances = (gap, absolute)
             acted = True
-    res = result_with(res, wall_time=res.wall_time + out.seconds)
+    res.wall_time += out.seconds
     stats = dict(res.solver_stats or {})
     stats.update(
         {
@@ -1319,7 +1319,7 @@ def _solve_with_fractional(solve, model, args, kwargs):
             "fractional/refusal": out.reason,
         }
     )
-    res = result_with(res, solver_stats=stats)
+    res.solver_stats = stats
     if os.environ.get("DISCOPT_FEATURE_MARKERS") == "1":
         print(
             f"[feature] name=fractional-homogenization applicable={int(out.applicable)} "
