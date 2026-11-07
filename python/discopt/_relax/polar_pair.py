@@ -178,6 +178,15 @@ def binary_indices(model):
     return out
 
 
+def clear_range_caches(model):
+    """Discard all persistent Python bounds/convexity that may predate the scope."""
+    from discopt._relax.uniform_relax import clear_analysis_cache
+    from discopt._relax.convexity.patterns import clear_declared_box_cache
+    clear_analysis_cache(model)
+    clear_declared_box_cache(model)
+    model.__dict__.pop("_convexity_classification_cache",None)
+
+
 def scoped(fn):
     """Scope the safe interval policy to matched models, before preprocessing.
 
@@ -233,13 +242,12 @@ def scoped(fn):
         if not admitted:return declined()
         state=State(model,tuple(zip(map(float,lb),map(float,ub))),seconds=time.perf_counter()-gate_start)
         # Do not reuse bounds or curvature cached by an earlier unsafe/off solve.
-        from discopt._relax.uniform_relax import clear_analysis_cache
-        clear_analysis_cache(model)
+        clear_range_caches(model)
         token=STATE.set(state); safe=ACTIVE.set(True)
         try:
             return fn(model,*args,**kwargs)
         finally:
-            ACTIVE.reset(safe);STATE.reset(token);clear_analysis_cache(model)
+            ACTIVE.reset(safe);STATE.reset(token);clear_range_caches(model)
             print(f"[feature] name=polarpair applicable={int(state.applicable)} acted={int(state.acted)} seconds={state.seconds:.6f}",file=sys.stderr,flush=True)
     return wrap
 

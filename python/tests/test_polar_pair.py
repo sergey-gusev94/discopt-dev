@@ -303,3 +303,20 @@ def test_public_solve_scopes_only_matched_models_before_the_convex_probe(monkeyp
     monkeypatch.setattr(ck,'try_convex_solve',probe)
     m.solve(time_limit=2,threads=1,max_nodes=1)
     assert seen and all(v is matched for v in seen)
+
+
+def test_matched_scope_discards_preexisting_and_new_range_certificates(monkeypatch):
+    from discopt import Model
+    import discopt.modeling as dm
+    from discopt._relax.polar_pair import scoped
+    m=Model();r=m.continuous("r",lb=1,ub=2);a=m.continuous("a",lb=-1,ub=1)
+    m.minimize(r*dm.cos(a));m.subject_to(r*dm.sin(a)>=0)
+    attrs=("_uniform_relax_analysis","_patterns_declared_box_cache","_convexity_classification_cache")
+    for name in attrs:setattr(m,name,object())
+    monkeypatch.setenv('DISCOPT_POLAR_PAIR_CONES','1')
+    @scoped
+    def solve(model):
+        assert not any(hasattr(model,name) for name in attrs)
+        for name in attrs:setattr(model,name,object())
+    solve(m)
+    assert not any(hasattr(m,name) for name in attrs)
