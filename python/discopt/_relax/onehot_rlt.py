@@ -420,11 +420,15 @@ def _emit(ctx, model, *, rlt_lineq=False, rlt_ineq=False):
     return plan.owned
 
 
-def begin(model):
+def begin(model, initial_seconds):
     """One solve's activity, including solves that never build a relaxation."""
     model._onehot_rlt_plan = None
     model._onehot_rlt_stats = [0.0, False, False]
-    print("[feature] name=onehot-rlt applicable=0 acted=0 seconds=0", file=sys.stderr, flush=True)
+    print(
+        f"[feature] name=onehot-rlt applicable=0 acted=0 seconds={initial_seconds:.9f}",
+        file=sys.stderr,
+        flush=True,
+    )
 
 
 def emit(ctx, model, *, rlt_lineq=False, rlt_ineq=False):

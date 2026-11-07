@@ -10157,11 +10157,11 @@ class Model:
         """
         # Entry clock: the #844 fallback below caps its budget at what is left of
         # ``time_limit`` measured from HERE, not from the primary's start.
+        _t_solve0 = _time.perf_counter()
         if _feature_os.environ.get("DISCOPT_ONEHOT_RLT", "0") == "1":
             from discopt._relax.onehot_rlt import begin as _begin_onehot_rlt
 
-            _begin_onehot_rlt(self)
-        _t_solve0 = _time.perf_counter()
+            _begin_onehot_rlt(self, _time.perf_counter() - _t_solve0)
         # #1873: refuse the retired McCormick-"nlp" route's options before any
         # route (native kernel, convex kernel, HiGHS, ...) can take the model and
         # silently ignore them.
