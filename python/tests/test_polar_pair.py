@@ -85,7 +85,9 @@ def test_disabled_build_does_not_run_polar_gate(monkeypatch):
         monkeypatch.delenv(k,raising=False)
     monkeypatch.setattr(pp,'prefilter',lambda m: (_ for _ in ()).throw(AssertionError('off scanned')))
     m=Model();x=m.continuous('x',lb=0,ub=1);m.minimize(x*x)
-    assert build_uniform_relaxation(m).n_orig==1
+    rel=build_uniform_relaxation(m)
+    assert rel.n_orig==1
+    assert not hasattr(rel.model,"_polar_specs") and not hasattr(rel.model,"_polar_counts")
 
 
 def test_sign_crossing_one_scale_refuses(monkeypatch):
@@ -95,7 +97,7 @@ def test_sign_crossing_one_scale_refuses(monkeypatch):
     m=Model();x=m.continuous('x',lb=-1,ub=1);a=m.continuous('a',lb=-2,ub=2)
     m.minimize(x*dm.cos(a));m.subject_to(x*dm.sin(a)>=-.5)
     monkeypatch.setenv('DISCOPT_POLAR_PAIR_CONES','1')
-    assert not build_uniform_relaxation(m).model._polar_specs
+    assert not getattr(build_uniform_relaxation(m).model,"_polar_specs",())
 
 
 @pytest.mark.parametrize("binary_kind",["binary","integer"])
@@ -144,7 +146,7 @@ def test_refused_outer_solve_cannot_activate_on_inherited_bounds(monkeypatch):
     @scoped
     def solve_model(model):
         return build_uniform_relaxation(inner)
-    assert not solve_model(outer).model._polar_specs
+    assert not getattr(solve_model(outer).model,"_polar_specs",())
 
 
 def test_canonicalization_budget_refuses_before_preprocessing(monkeypatch):
@@ -324,7 +326,7 @@ def test_matched_scope_discards_preexisting_and_new_range_certificates(monkeypat
 
 def test_aliased_diagonal_columns_refuse_before_coefficient_collection():
     # u_i and u_j represented by one column require exact coefficient merging.
-    # Overwriting -(c-1) with -(c+1) at c=0 would produce 2*p-u<=0, which cuts
+    # Overwriting c-1 with -(c+1) at c=0 would produce 2*p-u<=0, which cuts
     # the exact graph point p=u=1, q=0. Refusal preserves that point.
     point=np.array([1.,0.,1.])
     assert 2*point[0]-point[2]>0
