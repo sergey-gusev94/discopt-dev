@@ -213,3 +213,16 @@ def test_output_budget_does_not_disable_legacy_packing(monkeypatch):
     on = build(m, monkeypatch, rlt_ineq=True)
     assert np.array_equal(on.model._A_ub.toarray(), off.model._A_ub.toarray())
     assert np.array_equal(on.model._b_ub, off.model._b_ub)
+
+
+def test_runtime_plan_does_not_travel_through_serialization(monkeypatch):
+    from discopt import serialize
+
+    m = dm.Model()
+    x = [m.binary(f"x{i}") for i in range(4)]
+    m.subject_to(sum(x[:3]) == 1)
+    m.minimize(x[0] * x[3] + x[1] * x[3] - x[3])
+    assert build(m, monkeypatch).nonenvelope_rows
+    restored = serialize.loads(serialize.dumps(m))
+    assert not hasattr(restored, "_onehot_rlt_plan")
+    assert not hasattr(restored, "_onehot_rlt_stats")

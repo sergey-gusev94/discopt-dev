@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import os
+import sys
 import time
 from collections import defaultdict
 from dataclasses import dataclass
@@ -423,7 +424,7 @@ def begin(model):
     """One solve's activity, including solves that never build a relaxation."""
     model._onehot_rlt_plan = None
     model._onehot_rlt_stats = [0.0, False, False]
-    print("[feature] name=onehot-rlt applicable=0 acted=0 seconds=0", flush=True)
+    print("[feature] name=onehot-rlt applicable=0 acted=0 seconds=0", file=sys.stderr, flush=True)
 
 
 def emit(ctx, model, *, rlt_lineq=False, rlt_ineq=False):
@@ -434,12 +435,14 @@ def emit(ctx, model, *, rlt_lineq=False, rlt_ineq=False):
     try:
         return _emit(ctx, model, rlt_lineq=rlt_lineq, rlt_ineq=rlt_ineq)
     finally:
-        stats[0] += time.perf_counter() - started
+        elapsed = time.perf_counter() - started
+        stats[0] += elapsed
         cache = getattr(model, "_onehot_rlt_plan", None)
         stats[1] |= cache is not None and cache[1] is not None
         stats[2] |= len(ctx.rows) > before
         print(
             f"[feature] name=onehot-rlt applicable={int(stats[1])} "
-            f"acted={int(stats[2])} seconds={stats[0]:.9f}",
+            f"acted={int(stats[2])} seconds={elapsed:.9f}",
+            file=sys.stderr,
             flush=True,
         )

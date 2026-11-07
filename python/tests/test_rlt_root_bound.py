@@ -32,6 +32,13 @@ from discopt._relax.rlt import (
 from discopt._relax.term_classifier import classify_nonlinear_terms
 
 
+@pytest.fixture(autouse=True)
+def _mccormick_reference_has_no_other_set_row_tightener(monkeypatch):
+    # This module compares exhaustive RLT with a deliberately weak reference.
+    # Keep the independently enabled set-row pass out of that reference.
+    monkeypatch.setenv("DISCOPT_ONEHOT_RLT", "0")
+
+
 def _synthetic_qap(n: int, seed: int):
     """Build a small Koopmans-Beckmann QAP discopt model + its brute-force optimum.
 

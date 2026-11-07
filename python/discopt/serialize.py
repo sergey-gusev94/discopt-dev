@@ -2335,6 +2335,9 @@ _LAZY_NOT_CARRIED = frozenset(
         # #1979: ``function_domains.affine_domain_rows``'s cache, derived from the
         # model's own expressions and keyed by them -- recomputed on first use.
         "_function_domain_rows",
+        # Per-solve set-row detection and activity; rebuilt, never model semantics.
+        "_onehot_rlt_plan",
+        "_onehot_rlt_stats",
     }
 )
 
