@@ -1307,6 +1307,8 @@ def _solve_with_fractional(solve, model, args, kwargs):
                     values.update(status="optimal", gap_certified=True)
                     out.closed_by = "bound_native_incumbent"
             res = result_with(res, **values)
+            if out.closed_by == "bound_native_incumbent":
+                res._judged_gap_tolerances = (gap, absolute)
             acted = True
     res = result_with(res, wall_time=res.wall_time + out.seconds)
     stats = dict(res.solver_stats or {})

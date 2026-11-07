@@ -602,3 +602,28 @@ def test_native_runtime_certificate_authority_survives_metadata_updates(monkeypa
     result = fh.solve_with_fractional(native, ratio_model(), (), {})
     assert result._judged_gap_tolerances == (0.5, 1e-6)
     assert result.bound == (-3 if admitted else -4)
+
+
+def test_feature_gap_closure_records_its_own_tolerance_authority(monkeypatch):
+    from discopt.modeling.core import SolveResult
+
+    result = SolveResult(
+        status="feasible", objective=1.0, bound=-4, bound_valid=True, x={"x": np.array(1.0)}
+    )
+    result._judged_gap_tolerances = (1e-4, 1e-6)
+
+    def native(
+        model,
+        time_limit=10,
+        gap_tolerance=1e-4,
+        abs_gap_tolerance=None,
+        threads=1,
+        deterministic=True,
+        max_nodes=1,
+    ):
+        return result
+
+    monkeypatch.setattr(fh, "attempt", lambda *args: fh.Attempt(applicable=True, bound=0.9))
+    out = fh.solve_with_fractional(native, ratio_model(), (), {"gap_tolerance": 0.2})
+    assert out.status == "optimal" and out.gap_certified
+    assert out._judged_gap_tolerances == (0.2, 1e-6)
