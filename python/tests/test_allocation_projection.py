@@ -476,3 +476,32 @@ def test_callback_deadline_returns_a_finite_timeout_iterate(monkeypatch):
     assert result.status == SolveStatus.TIME_LIMIT
     assert np.isfinite(result.x).all()
     assert result.objective == 0.0
+
+
+def test_intermediate_deadline_recovers_the_point_value(monkeypatch):
+    import discopt.solvers.nlp_pounce as backend
+    from discopt.solvers import SolveStatus
+
+    m, *_ = model()
+    ev = _make_evaluator(prepare(m))
+    ev._rotated_cone_deadline = 2.0
+    now = [1.0]
+    monkeypatch.setattr(backend.time, "perf_counter", lambda: now[0])
+    captured = []
+    make = backend._make_pounce_callbacks
+
+    def capture(evaluator):
+        cb = make(evaluator)
+        captured.append(cb)
+        return cb
+
+    def stopped(*args, **kwargs):
+        now[0] = 2.1
+        assert not captured[0].intermediate(iter_count=1)
+        return np.zeros(3), {"status": 5, "obj_val": None}, None
+
+    monkeypatch.setattr(backend, "_make_pounce_callbacks", capture)
+    monkeypatch.setattr(backend, "_run_solve", stopped)
+    result = backend.solve_nlp(ev, np.zeros(3))
+    assert result.status == SolveStatus.TIME_LIMIT
+    assert result.objective == 0.0

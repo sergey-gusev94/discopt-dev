@@ -684,7 +684,7 @@ def solve_nlp(
             raise
         wall_time = time.perf_counter() - t0
         if isinstance(callbacks, _ConeDeadlineCallbacks) and callbacks.expired:
-            info = dict(info, status=-5)
+            info = dict(info, status=-5, obj_val=float(evaluator.evaluate_objective(x)))
         return x, info, report, wall_time
 
     x, info, report, wall_time = _solve_with(
