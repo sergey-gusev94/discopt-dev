@@ -271,3 +271,17 @@ def test_new_blocks_do_not_promote_residuals_via_interval_ad(monkeypatch):
     x = m.continuous("x", lb=1, ub=2)
     m.minimize(-dm.log(t * x) + dm.sin(x))
     assert not rules.classify_model_parts(m, use_certificate=True)[0]
+
+
+def test_vector_premise_refuses_the_scalar_bound_without_crashing():
+    from discopt._relax.convexity.termwise import verified_bound
+    from discopt.modeling.core import Constant
+    import numpy as np
+
+    m = dm.Model()
+    t = m.continuous("t", lb=1, ub=2)
+    x = m.continuous("x", lb=1, ub=2)
+    m.minimize(-dm.log(t * x))
+    m.subject_to(Constant(np.array([1.0, 2.0])) * t <= 5)
+    prepare(m)
+    assert verified_bound(m, [1.5, 1.5], time.perf_counter() + 1) is None

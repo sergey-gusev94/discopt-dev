@@ -90,7 +90,10 @@ def _sum_fraction(a, b, work):
 
 
 def _finite(value) -> Q:
-    value = float(value)
+    try:
+        value = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise Refuse("nonscalar or unrepresentable input") from None
     if not math.isfinite(value):
         raise Refuse("nonfinite input")
     return Q(value)
