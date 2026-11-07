@@ -235,6 +235,7 @@ def prepare(model, *, deadline=None):
             for value in p.values():
                 stored(value)
             parsed.append((p, before - work.left))
+        source_links = {}
         # Certified finite flow bounds from source two-term links. The row test
         # is absolute; arithmetic is bounded relative to the two term magnitudes.
         for c, (p, ops) in zip(model._constraints, parsed):
@@ -256,6 +257,14 @@ def prepare(model, *, deadline=None):
             bound = up((beta * Z * (1 + gamma) + Fraction(rowtol) + gamma) / (alpha * (1 - gamma)))
             if bound is not None:
                 upper[ix] = min(upper[ix], bound)
+                if iz in binary:
+                    # Actual selector may be inttol from its closed label.
+                    off = up(
+                        (beta * Fraction(inttol) * (1 + gamma) + Fraction(rowtol) + gamma)
+                        / (alpha * (1 - gamma))
+                    )
+                    if off is not None:
+                        source_links[(ix, iz)] = max(off, abs(min(0.0, lower[ix])))
         definitions = {}
         carriers = set()
         for i, (c, (p, ops)) in enumerate(zip(model._constraints, parsed)):
@@ -300,9 +309,12 @@ def prepare(model, *, deadline=None):
             )
             if margin is None:
                 raise _Decline
-            nt, nz, delta = margin
+            nt, nz, delta, g = margin
+            direction_scale = up(Fraction(h) * (1 + Fraction(inttol)))
+            if direction_scale is None:
+                raise _Decline
             nz = up(Fraction(nz) + Fraction(inttol))  # proof variable is the binary label
-            definitions[i] = (ix, it, iz, a, h, nt, nz, delta)
+            definitions[i] = (ix, it, iz, a, h, nt, nz, delta, g, direction_scale)
             carriers.add(it)
         if not definitions:
             raise _Decline
@@ -361,7 +373,7 @@ def prepare(model, *, deadline=None):
         margins = []
         for i, c in enumerate(model._constraints):
             if i in definitions:
-                ix, it, iz, a, h, nt, nz, delta = definitions[i]
+                ix, it, iz, a, h, nt, nz, delta, g, direction_scale = definitions[i]
                 row = len(exact._constraints)
                 x, t, z = [exactvars[j] for j in [ix, it, iz]]
                 exact._constraints.append(
@@ -383,7 +395,23 @@ def prepare(model, *, deadline=None):
                         c.name,
                     )
                 )
-                cones.append(Cone(row, ix, it, iz, a, h, nt, nz, delta))
+                cones.append(
+                    Cone(
+                        row,
+                        ix,
+                        it,
+                        iz,
+                        a,
+                        h,
+                        nt,
+                        nz,
+                        delta,
+                        source_links.get((ix, iz)),
+                        max(abs(lower[ix]), abs(upper[ix])),
+                        g,
+                        direction_scale,
+                    )
+                )
                 margins.append(0.0)
             else:
                 signs = [1, -1] if c.sense == "==" else [1 if c.sense == "<=" else -1]

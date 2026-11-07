@@ -273,3 +273,25 @@ def test_owned_safe_bound_does_not_require_kkt_or_finite_search_value(monkeypatc
     assert proved == 1 and abstained == 0 and np.isfinite(raw[0])
     assert raw[0] <= 1.25
     assert np.isnan(points[0])
+
+
+def test_link_hull_support_pays_accepted_link_and_cone_errors():
+    from fractions import Fraction as F
+
+    m, x, t, z = model()
+    m.subject_to(x <= 1024 * z)
+    n = prepare(m)
+    oracle = n._rotated_cone_bound_evaluator
+    assert oracle.cones[0].off is not None
+    for anchor in [np.array([0.0, 0.0, 0.0]), np.array([128.0, 32768.0, 0.5])]:
+        oracle.evaluate_constraints(anchor)
+        cols, coefs, constant = oracle._rows[0]
+        for b in [0, 1]:
+            zz = b + (0.9e-5 if b == 0 else -0.9e-5)
+            xx = 1024 * zz + 0.9e-4 if b == 0 else 0.5
+            tt = (xx**2 - (0.9e-4 if b else 0.0)) / zz
+            point = np.array([xx, tt, zz])
+            assert n._rotated_cone_source.check(point, integer=True)
+            point[2] = b
+            lhs = F(constant) + sum(F(a) * F(float(point[i])) for i, a in zip(cols, coefs))
+            assert lhs <= 0

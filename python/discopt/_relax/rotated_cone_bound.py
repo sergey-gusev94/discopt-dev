@@ -24,6 +24,11 @@ class Cone:
     nt: float
     nz: float
     delta: float
+    # Optional source-link hull certificate (binary label in the bound model).
+    off: float | None = None
+    xmax: float | None = None
+    g: float | None = None
+    direction_scale: float | None = None
 
 
 def up(value):
@@ -68,7 +73,7 @@ def source_margin(a, h, xmax, tlb, zlb, rowtol, boxtol, operations):
     if G is None:
         return None
     delta = 2 * math.nextafter(math.sqrt(G), math.inf)
-    return (nt, nz, delta) if math.isfinite(delta) else None
+    return (nt, nz, delta, up(g + F(h) * F(nt) * F(nz))) if math.isfinite(delta) else None
 
 
 class BoundOracle:
@@ -100,6 +105,32 @@ class BoundOracle:
         self._last = x.copy()
         self._rows = {}
         for c in self.cones:
+            if c.off is not None:
+                # Convex hull support of the protected open/closed labels.
+                # At the open label d*T >= a*x^2-G; at the closed label
+                # |x|<=L and T>=0. No exact link premise is assumed.
+                r = float(x[c.x] / x[c.z]) if x[c.z] > 0 else 0.0
+                r = min(c.xmax, max(-c.xmax, r))
+                if not math.isfinite(r):
+                    r = 0.0
+                aa, rr, L = F(c.a), F(r), F(c.off)
+                exact_x = 2 * aa * rr
+                off_loss = 2 * aa * abs(rr) * L
+                exact_z = -aa * rr**2 - F(c.g) + off_loss
+                cx = up(exact_x)
+                cz = up(exact_z)
+                ct = down(-F(c.direction_scale))
+                if (
+                    cx is not None
+                    and cz is not None
+                    and all(math.isfinite(v) for v in [cx, cz, ct])
+                ):
+                    rounding = abs(F(cx) - exact_x) * F(c.xmax) + abs(F(cz) - exact_z)
+                    constant = down(F(ct) * F(c.nt) - off_loss - rounding)
+                    if math.isfinite(constant):
+                        self._rows[c.row] = ((c.x, c.t, c.z), (cx, ct, cz), constant)
+                        self.certified += 1
+                        continue
             T = x[c.t] + c.nt
             Z = x[c.z] + c.nz
             d = c.h * T - Z
