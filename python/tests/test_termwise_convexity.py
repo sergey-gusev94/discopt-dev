@@ -128,7 +128,7 @@ def test_domain_rejection_and_budget_atomicity():
     state = prepare(m)
     assert state is not None and not state.seeds
     state = prepare(m, time.perf_counter() - 1)
-    assert state is not None and not state.seeds and not state.proofs
+    assert state is None
 
 
 def test_partial_consumer_keeps_residual_and_projects_only_anchor(monkeypatch):
@@ -341,3 +341,54 @@ def test_serialization_rebuilds_proofs_in_the_new_model(monkeypatch):
     restored = loads(dumps(m))
     assert not hasattr(restored, "_termwise_proofs")
     assert prepare(restored).acted
+
+
+def test_expired_context_does_not_inspect_rows_and_all_visits_are_charged():
+    class Untouchable:
+        def __iter__(self):
+            raise AssertionError("expired gate inspected rows")
+
+    m = dm.Model()
+    x = m.continuous("x", lb=1, ub=2)
+    m.minimize(x*x)
+    m._constraints = Untouchable()
+    assert prepare(m, time.perf_counter()-1) is None
+    from discopt._relax.convexity.termwise import _prepare
+    m._constraints = [x+x <= 4]*20
+    work = Budget(time.perf_counter()+5, visits=249_998)
+    with pytest.raises(Refuse):
+        _prepare(m, work)
+    assert work.visits == 250_001
+
+
+def test_affine_underflow_refuses_bound_and_full_solve_does_not_publish_it(monkeypatch):
+    import numpy as np
+    from discopt.validation.feasibility import verify_point
+    from discopt._relax.convexity.termwise import verified_bound
+    monkeypatch.setenv("DISCOPT_TERMWISE_CONVEXITY", "1")
+    monkeypatch.setenv("DISCOPT_NLP_EVAL", "jax")
+    m = dm.Model()
+    t = m.continuous("t", lb=0.5, ub=2)
+    x = m.continuous("x", lb=1, ub=2)
+    m.subject_to(1e300*(1e300*(1e-300*(1e-310*t))) <= 1e-10)
+    m.minimize(-1e8*dm.log(t*x))
+    witness = np.array([2., 2.])
+    assert verify_point(m, witness)
+    assert prepare(m).acted
+    assert verified_bound(m, [1.5,1.5], time.perf_counter()+5) is None
+    result = m.solve(time_limit=15, threads=1, deterministic=True, max_nodes=1)
+    assert not result.bound_valid or result.bound <= -1e8*math.log(4)
+
+
+@pytest.mark.parametrize("nonlinear", [False, True])
+def test_uncertified_termwise_nlp_falls_back_to_spatial_search(monkeypatch, nonlinear):
+    monkeypatch.setenv("DISCOPT_TERMWISE_CONVEXITY", "1")
+    m = dm.Model()
+    t = m.continuous("t", lb=0.5, ub=3)
+    x = m.continuous("x", lb=0.5, ub=3)
+    m.minimize(-dm.log(t*x))
+    m.subject_to(t*t+x*x <= 4 if nonlinear else t+x <= 2*math.sqrt(2))
+    result = m.solve(time_limit=30, threads=1, deterministic=True)
+    assert result.status == "optimal"
+    assert result.node_count > 0 and result.bound_valid
+    assert result.bound <= -math.log(2)+1e-7

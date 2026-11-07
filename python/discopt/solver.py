@@ -18242,7 +18242,13 @@ def solve_model(
                 )
             return True
 
-        if _model_contains_nonsmooth_node(model):
+        _tw_retry = (os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "0").lower() in {"1", "true", "yes", "on"}
+                     and getattr(getattr(model, "_termwise_proofs", None), "acted", False))
+        if _tw_retry:
+            logger.info("Termwise convex NLP did not close its verified gap; retrying spatial B&B")
+            _pure_continuous_is_convex = _root_is_convex = False
+            _pure_continuous_force_spatial = True
+        elif _model_contains_nonsmooth_node(model):
             # (1) Non-smooth objective/constraints (abs/min/max): a smooth
             # gradient-based solver oscillates at the kink (e.g. min |x| over
             # [-1, 1] returns ~0.99 with iteration_limit). The spatial McCormick
@@ -27219,6 +27225,8 @@ def _solve_continuous(
                                   _gap_values_converged(_tw_sign*obj_val, _tw_bound, gap_tolerance))
                 if status == "optimal" and not _gap_certified:
                     status = "feasible"
+
+    wall_time = time.perf_counter() - t_start
 
     _c_bound_valid: bool = _termwise_bound_valid
     _c_bound_source: Optional[str] = "convex_proof" if _termwise_bound_valid else None

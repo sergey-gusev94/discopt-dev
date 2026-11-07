@@ -35,6 +35,12 @@ class Budget:
         if self.operations > 2_000_000 or time.perf_counter() >= self.deadline:
             raise Refuse("proof budget")
 
+    def visit(self):
+        self.visits += 1
+        self.charge()
+        if self.visits > 250_000:
+            raise Refuse("context visits")
+
     def number(self, value: Q) -> Q:
         self.charge()
         if value.numerator.bit_length() > 4096 or value.denominator.bit_length() > 4096:
@@ -430,46 +436,94 @@ class State:
     variables: tuple = ()
     source_bounds: dict = field(default_factory=dict)
     context_rows: dict = field(default_factory=dict)
+    constraint_count: int = 0
 
 
-def _context_valid(state, columns=None):
+def _context_valid(state, columns=None, work=None):
+    work = work or Budget(time.perf_counter() + 0.2)
+    work.charge()
     model = state.model
     if model is None or len(model._variables) != len(state.variables):
         return False
+    if len(model._constraints) != state.constraint_count:
+        return False
     columns = range(len(state.variables)) if columns is None else columns
     for j in columns:
+        work.visit()
         variable = model._variables[j]
         if variable is not state.variables[j]:
             return False
         lo, hi = state.source_bounds[j]
         if not (float(variable.lb) >= lo and float(variable.ub) <= hi):
             return False
-        for row, key, sense, rhs in state.context_rows.get(j, ()):
+        for position, row, key, sense, rhs in state.context_rows.get(j, ()):
+            work.visit()
             if (
-                not any(current is row for current in model._constraints)
+                model._constraints[position] is not row
                 or row.sense != sense
                 or float(row.rhs) != rhs
-                or _key(row.body) != key
+                or _key(row.body, work) != key
             ):
                 return False
     return True
 
 
 def prepare(model, deadline=None) -> State | None:
-    """Build a private proof context; never modify source bounds or rows."""
+    """Build a bounded private context from bounds current at classification."""
     start = time.perf_counter()
     work = Budget(min(start + 5.0, deadline if deadline is not None else math.inf))
-    model._termwise_proofs = None
-    # The current consumer scope is continuous scalar models.
-    if any(
-        v.shape != () or v.size != 1 or str(v.var_type.value) != "continuous"
-        for v in model._variables
-    ) or any(not isinstance(row, Constraint) for row in model._constraints):
+    state = None
+    try:
+        work.charge()  # An expired caller must not even inspect the row list.
+        model._termwise_proofs = None
+        state = _prepare(model, work)
+    except Refuse:
+        model._termwise_proofs = None
+    if os.environ.get("DISCOPT_FEATURE_MARKERS") == "1":
+        # acted reports published classifier seeds; it does not count LP rows.
+        acted = state is not None and state.acted
+        print(f"[feature] name=termwiseconvexity applicable={int(acted)} acted={int(acted)} seconds={time.perf_counter()-start:.6f}", flush=True)
+    return state
+
+
+def _prepare(model, work):
+    for v in model._variables:
+        work.visit()
+        if v.shape != () or v.size != 1 or str(v.var_type.value) != "continuous":
+            return None
+    roots = [model._objective.expression] if model._objective is not None else []
+    for row in model._constraints:
+        work.visit()
+        if not isinstance(row, Constraint):
+            return None
+        roots.append(row.body)
+    # One cheap DAG scan avoids attempting rational/entropy collection at every
+    # product in models with no log. Only ancestors of logs can be candidates.
+    haslog, candidates = {}, []
+    stack = [(root, False) for root in roots]
+    while stack:
+        node, done = stack.pop()
+        work.charge()
+        if id(node) in haslog:
+            continue
+        if not done:
+            work.visit()
+        children = _children(node)
+        if not done and children:
+            stack.append((node, True))
+            stack.extend((child, False) for child in children)
+            continue
+        found = (isinstance(node, FunctionCall) and node.func_name == "log") or any(haslog[id(c)] for c in children)
+        haslog[id(node)] = found
+        if found:
+            candidates.append(node)
+    if not candidates:
         return None
     indices = {id(v): j for j, v in enumerate(model._variables)}
     from discopt.validation.feasibility import ABS_TOL, BOUND_REL_TOL
 
     def accepted_bound(value, direction):
+        work.charge()
         if not math.isfinite(float(value)):
             return None
         value = Q(float(value))
@@ -491,11 +545,13 @@ def prepare(model, deadline=None) -> State | None:
         model=model,
         variables=tuple(model._variables),
         source_bounds={j: (float(v.lb), float(v.ub)) for j, v in enumerate(model._variables)},
+        constraint_count=len(model._constraints),
     )
     model._termwise_proofs = state
     applicable = False
     try:
-        for row in model._constraints:
+        for position, row in enumerate(model._constraints):
+            work.visit()
             # Only a literal singleton subtraction has an audited evaluation
             # and tolerance envelope here. Flattened scaled/cancelling rows
             # must not silently supply exact premises for a numerical row.
@@ -553,20 +609,14 @@ def prepare(model, deadline=None) -> State | None:
                     lo = widened if lo is None else max(lo, widened)
                 if box[j] != (lo, hi):
                     state.context_rows.setdefault(j, []).append(
-                        (row, _key(row.body), row.sense, float(row.rhs))
+                        (position, row, _key(row.body, work), row.sense, float(row.rhs))
                     )
                 box[j] = lo, hi
-        roots = [model._objective.expression] if model._objective is not None else []
-        roots.extend(row.body for row in model._constraints)
-        seen = set()
-        stack = list(roots)
+        stack = list(candidates)
         affine_logs = {}
         affine_proofs = {}
         while stack:
             expr = stack.pop()
-            if id(expr) in seen:
-                continue
-            seen.add(id(expr))
             work.visits += 1
             work.charge()
             if work.visits > 250_000:
@@ -605,7 +655,6 @@ def prepare(model, deadline=None) -> State | None:
             except Refuse:
                 if work.operations > 2_000_000 or time.perf_counter() >= work.deadline:
                     raise
-            stack.extend(_children(expr))
         if applicable:
             state.seeds.update(affine_logs)
             state.proofs.update(affine_proofs)
@@ -615,11 +664,6 @@ def prepare(model, deadline=None) -> State | None:
         state.proofs.clear()
         state.seeds.clear()
         state.acted = False
-    if os.environ.get("DISCOPT_FEATURE_MARKERS") == "1":
-        print(
-            f"[feature] name=termwiseconvexity applicable={int(applicable)} acted={int(state.acted)} seconds={time.perf_counter() - start:.6f}",
-            flush=True,
-        )
     return state
 
 
@@ -707,20 +751,29 @@ def _log_enclosure(value, work):
     return Enclosure(lower.lo, upper.hi)
 
 
-def _key(expr, remaining=128):
-    if remaining <= 0:
-        raise Refuse("expression depth")
-    if isinstance(expr, Constant) and expr.value.ndim == 0:
-        return ("constant", _finite(expr.value))
-    if isinstance(expr, Variable):
-        return ("variable", id(expr))
-    if isinstance(expr, BinaryOp):
-        return (expr.op, _key(expr.left, remaining - 1), _key(expr.right, remaining - 1))
-    if isinstance(expr, UnaryOp):
-        return (expr.op, _key(expr.operand, remaining - 1))
-    if isinstance(expr, FunctionCall):
-        return (expr.func_name, *(_key(a, remaining - 1) for a in expr.args))
-    raise Refuse("mutable or unsupported expression")
+def _key(expr, work=None):
+    count = 0
+
+    def visit(node):
+        nonlocal count
+        count += 1
+        if work is not None:
+            work.charge()
+        if count > 128:
+            raise Refuse("expression snapshot size")
+        if isinstance(node, Constant) and node.value.ndim == 0:
+            return ("constant", _finite(node.value))
+        if isinstance(node, Variable):
+            return ("variable", id(node))
+        if isinstance(node, BinaryOp):
+            return (node.op, visit(node.left), visit(node.right))
+        if isinstance(node, UnaryOp):
+            return (node.op, visit(node.operand))
+        if isinstance(node, FunctionCall):
+            return (node.func_name, *(visit(a) for a in node.args))
+        raise Refuse("mutable or unsupported expression")
+
+    return visit(expr)
 
 
 def _value_gradient(expr, indices, point, work):
@@ -785,13 +838,13 @@ def verified_support(proof: Proof, state: State, point):
     returned binary64 coefficients and intercept, rather than recomputing f-a*x.
     """
     try:
+        work = Budget(time.perf_counter() + 0.2)
         if (
-            not _context_valid(state, proof.box)
-            or _key(proof.expression) != proof.key
+            not _context_valid(state, proof.box, work)
+            or _key(proof.expression, work) != proof.key
             or not proof.contains(point)
         ):
             return None
-        work = Budget(time.perf_counter() + 0.2)
         value, gradient = _value_gradient(proof.expression, state.indices, point, work)
         orientation = 1 if proof.curvature == Curvature.CONVEX else -1
         if orientation < 0:
@@ -824,16 +877,19 @@ def verified_support(proof: Proof, state: State, point):
         return None
 
 
-def valid_context(model, point) -> bool:
+def valid_context(model, point, work=None) -> bool:
+    work = work or Budget(time.perf_counter() + 0.2)
     state = getattr(model, "_termwise_proofs", None)
     if state is None or not state.acted:
         return True
-    if state.indices != {id(v): j for j, v in enumerate(model._variables)}:
-        return False
     try:
-        return _context_valid(state) and all(
-            _key(p.expression) == p.key and p.contains(point) for p in state.proofs.values()
-        )
+        if not _context_valid(state, work=work):
+            return False
+        for proof in state.proofs.values():
+            work.visit()
+            if _key(proof.expression, work) != proof.key or not proof.contains(point):
+                return False
+        return True
     except Refuse:
         return False
 
@@ -844,7 +900,6 @@ def certificate_for(expr, model, lower=None, upper=None):
     if (
         state is None
         or not state.acted
-        or state.indices != {id(v): j for j, v in enumerate(model._variables)}
     ):
         return None
     work = Budget(time.perf_counter() + 0.05)
@@ -861,7 +916,7 @@ def certificate_for(expr, model, lower=None, upper=None):
         else:
             curvature = _entropy(expr, state.indices, work, box)
         support = _support(expr, state.indices, work)
-        if not _context_valid(state, support):
+        if not _context_valid(state, support, work):
             return None
         return Proof(expr, curvature, {j: box[j] for j in support})
     except (Refuse, OverflowError):
@@ -910,6 +965,12 @@ def _affine_envelope(expr, indices, work):
         node, weight = stack.pop()
         work.charge()
         count += 1
+        if weight and not Q(1, 2**100) <= abs(weight) <= 2**100:
+            raise Refuse("unsupported intermediate scaling")
+        if isinstance(node, Constant):
+            scalar = _finite(node.value)
+            if scalar and not Q(1, 2**100) <= abs(scalar) <= 2**100:
+                raise Refuse("unsupported intermediate constant")
         if isinstance(node, Variable):
             key = (indices[id(node)],)
             value = weight
@@ -996,6 +1057,9 @@ def _accepted_linear_rows(model, state, work):
         norm = max((abs(v) for k, v in poly.items() if k), default=Q(0))
         norm += gamma * max((v for k, v in magnitude.items() if k), default=Q(0))
         allowance = Q(FEASIBLE_DISTANCE_TOL) * norm + Q(SMALL_ROW_ABS_FLOOR)
+        # Each underflow/FTZ error is <= 2^-1022, and any later
+        # amplification is <= 2^200 under the scalar-path checks above.
+        allowance += count * Q(1, 2**800)
         allowance += gamma * (1 + magnitude.get((), Q(0)) + abs(_finite(source.rhs)))
         errors = {}
         for key in set(poly) | set(magnitude):
@@ -1077,9 +1141,10 @@ def verified_bound(model, point, deadline):
         import warnings
         from scipy.sparse import csr_matrix
 
-        if not valid_context(model, point):
-            return None
         work = Budget(min(time.perf_counter() + 30, deadline))
+        work.charge()
+        if not valid_context(model, point, work):
+            return None
         slopes, constant = _objective_support(model, state, point, work)
         rows = _accepted_linear_rows(model, state, work)
         box = _outer_box(rows, state.box, work)

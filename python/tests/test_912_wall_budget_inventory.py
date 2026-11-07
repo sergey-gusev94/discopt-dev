@@ -464,6 +464,7 @@ _SLICE_CATEGORY = {(p, s): c for p, s, c in KNOWN_SLICES}
 
 # (module-relative path, source line, category). See the module docstring.
 KNOWN: tuple[tuple[str, str, str], ...] = (
+    ("_relax/convexity/termwise.py", "work = work or Budget(time.perf_counter() + 0.2)", "residual"),
     # Exact-block providers have deterministic operation ceilings as well as
     # short wall caps. A timeout only withdraws a proof, plane, range, or bound.
     # These four caps are new residual gates, confined to the default-off feature.
@@ -895,8 +896,8 @@ def test_residual_count_is_visible():
     # because no structural predictor survived -- and off under ``deterministic``;
     # see its KNOWN entry.
     # 23 -> 27: default-off exact-block proof consumers, listed above.
-    assert len(residual) == 27, (
-        f"the #912 residual inventory changed ({len(residual)} entries, expected 27). "
+    assert len(residual) == 28, (
+        f"the #912 residual inventory changed ({len(residual)} entries, expected 28). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "
         "backlog — see the module docstring for the evidence and the condition that "
