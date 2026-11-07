@@ -333,8 +333,8 @@ class _Plan:
                     ):
                         raise Refusal()
                     total += (
-                        math.floor(self.high[j] + float(self.tau))
-                        - math.ceil(self.low[j] - float(self.tau))
+                        math.floor(self.high[j] + float(self.inttau))
+                        - math.ceil(self.low[j] - float(self.inttau))
                         + 1
                     )
             if total > 4096:
