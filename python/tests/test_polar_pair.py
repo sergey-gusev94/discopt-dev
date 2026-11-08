@@ -672,7 +672,7 @@ def test_term_refusal_charges_work_and_pins_the_dag(monkeypatch):
 @pytest.mark.parametrize("admitted", [True, False])
 @pytest.mark.parametrize("call", ["keyword", "positional", "default", "spent"])
 @pytest.mark.parametrize("entry", ["public", "direct"])
-def test_gate_time_counts_once_against_the_solve_budget(monkeypatch, admitted, call, entry):
+def test_only_admitted_gate_changes_the_solve_budget(monkeypatch, admitted, call, entry):
     from discopt._relax import polar_pair as pp
 
     model = _matched_model()
@@ -710,7 +710,8 @@ def test_gate_time_counts_once_against_the_solve_budget(monkeypatch, admitted, c
         result = invoke(model, time_limit=2.0)
     else:
         result = invoke(model)
-    assert result == (0.0 if call == "spent" else 55.0)
+    assert result == ((0.0 if call == "spent" else 55.0) if admitted
+                      else (2.0 if call == "spent" else 60.0))
     assert clock[0] == 15.0
     assert pp.ENTRY_CLOCK.get() is None
 
@@ -801,13 +802,13 @@ def test_snapshot_reservation_refuses_before_copying_nodes():
     [(True, 0.5, 0.0), (True, 0.5, 0.25), (True, 5.0, 0.0),
      (True, 5.0, 0.25), (False, 0.5, 0.25)],
 )
-def test_public_convex_kernel_uses_the_shared_deadline(
+def test_refused_gate_keeps_switch_off_convex_kernel_budgets(
     monkeypatch, enabled, gate_seconds, setup_seconds
 ):
     """Run the actual spec builder, route probe and native convex tree.
 
-    Only the clock and observers are controlled. The tree consumes its whole
-    granted virtual slice; the public route must not grant time twice.
+    The model has no polar pair. Simulate a slow gate and kernel setup to
+    expose any deadline that would change its ordinary native-tree budget.
     """
     import discopt.modeling as dm
     import discopt.solver as solver
@@ -828,7 +829,6 @@ def test_public_convex_kernel_uses_the_shared_deadline(
     model.maximize(x + k)
     clock = [10.0]
     requested = 2.0
-    deadline = clock[0] + requested
     monkeypatch.setattr(pp.time, "perf_counter", lambda: clock[0])
     native_gate = pp.prefilter
     native_spec = ck.build_convex_spec
@@ -850,7 +850,8 @@ def test_public_convex_kernel_uses_the_shared_deadline(
 
     def probe(model, options, time_limit):
         calls["probe"].append(time_limit)
-        assert time_limit == (max(0.0, deadline - clock[0]) if enabled else requested)
+        assert time_limit == requested
+        assert pp.current_deadline() is None and not pp.ACTIVE.get()
         reason = native_probe(model, options, time_limit=time_limit)
         assert reason is None
         clock[0] += setup_seconds
@@ -859,7 +860,8 @@ def test_public_convex_kernel_uses_the_shared_deadline(
     def tree(spec, **kwargs):
         budget = kwargs["time_limit_s"]
         calls["tree"].append(budget)
-        assert budget == (max(0.0, deadline - clock[0]) if enabled else requested)
+        assert budget == requested
+        assert pp.current_deadline() is None and not pp.ACTIVE.get()
         result = native_tree(spec, **kwargs)
         clock[0] += budget
         return result
@@ -871,23 +873,15 @@ def test_public_convex_kernel_uses_the_shared_deadline(
     result = model.solve(time_limit=requested, threads=1, deterministic=True)
     assert calls["gate"] == int(enabled)
     assert calls["spec"] == len(calls["probe"]) == len(calls["tree"]) == 1
-    if not enabled:
-        # Keep the frozen switch-off budget handoff, even after kernel setup.
-        assert calls["tree"] == [requested]
-        assert result.status == "optimal"
-    elif gate_seconds < requested:
-        assert calls["tree"][0] == requested - gate_seconds - 2 * setup_seconds
-        assert clock[0] == deadline
-        assert result.status == "optimal"
-    else:
-        assert calls["tree"] == [0.0]
-        assert result.status == "time_limit" and result.node_count == 0
+    assert calls["tree"] == [requested]
+    assert result.status == "optimal"
+    assert clock[0] == 10.0 + (gate_seconds if enabled else 0) + 2 * setup_seconds + requested
     assert pp.ENTRY_CLOCK.get() is None and pp.STATE.get() is None
     assert not pp.BLOCKED.get()
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-def test_public_streaming_receives_remaining_gate_budget(monkeypatch, enabled):
+def test_refused_streaming_keeps_switch_off_budget(monkeypatch, enabled):
     from discopt import Model
     from discopt._relax import polar_pair as pp
 
@@ -912,13 +906,13 @@ def test_public_streaming_receives_remaining_gate_budget(monkeypatch, enabled):
     x = model.continuous("x", lb=0, ub=1)
     model.minimize(x)
     assert list(model.solve(time_limit=10.0, stream=True)) == []
-    assert calls == [7.0 if enabled else 10.0]
+    assert calls == [10.0]
 
 
 @pytest.mark.parametrize("public", [False, True])
 @pytest.mark.parametrize("route", ["direct", "gurobi"])
 @pytest.mark.parametrize("requested", [2.0, 10.0])
-def test_explicit_routes_receive_remaining_gate_budget(
+def test_refused_explicit_routes_keep_switch_off_budget(
     monkeypatch, public, route, requested
 ):
     from discopt import Model
@@ -954,14 +948,14 @@ def test_explicit_routes_receive_remaining_gate_budget(
     else:
         result = solver.solve_model(model, time_limit=requested, solver=route)
     assert result.status == "time_limit"
-    assert calls == [max(0.0, requested - 3.0)]
+    assert calls == [requested]
     assert pp.ENTRY_CLOCK.get() is None and pp.STATE.get() is None
     assert not pp.BLOCKED.get()
 
 
 @pytest.mark.parametrize("public", [False, True])
-def test_lp_exact_certificate_keeps_the_owner_deadline(monkeypatch, public):
-    """A real LP and its exact dual correction share the original deadline."""
+def test_refused_lp_keeps_switch_off_certificate_deadline(monkeypatch, public):
+    """A refused LP keeps the ordinary backend and exact-certificate budgets."""
     from discopt import Model
     import discopt.solver as solver
     from discopt._relax import polar_pair as pp
@@ -988,9 +982,8 @@ def test_lp_exact_certificate_keeps_the_owner_deadline(monkeypatch, public):
 
     def backend(**kwargs):
         calls["backend"].append(kwargs["time_limit"])
-        assert pp.current_deadline() == 20.0
-        # A second boundary check uses the same deadline, without another debit.
-        assert pp.remaining_time_limit(kwargs["time_limit"], 20.0) == 7.0
+        assert pp.current_deadline() is None
+        assert kwargs["time_limit"] == 10.0
         result = native_lp(**kwargs)
         assert np.allclose(result.dual_values, [1.0, 1.0])
         # Exercise exact dual correction; primal point/objective stay native.
@@ -1000,8 +993,8 @@ def test_lp_exact_certificate_keeps_the_owner_deadline(monkeypatch, public):
 
     def certificate(*args):
         calls["certificate"].append((clock[0], args[-1]))
-        assert args[-1] == 20.0
-        assert pp.remaining_time_limit(None, args[-1]) == 2.5
+        assert args[-1] == 23.0
+        assert pp.remaining_time_limit(None, args[-1]) == 5.5
         return native_certificate(*args)
 
     monkeypatch.setattr(pp, "prefilter", gate)
@@ -1010,7 +1003,7 @@ def test_lp_exact_certificate_keeps_the_owner_deadline(monkeypatch, public):
     options = dict(time_limit=10, threads=1, deterministic=True,
                    milp_backend="native", skip_convex_check=True)
     result = model.solve(**options) if public else solver.solve_model(model, **options)
-    assert calls == {"backend": [7.0], "certificate": [(17.5, 20.0)]}
+    assert calls == {"backend": [10.0], "certificate": [(17.5, 23.0)]}
     assert result.status == "optimal" and result.gap_certified
     assert result.objective == pytest.approx(3.0)
     assert result.bound == pytest.approx(3.0)

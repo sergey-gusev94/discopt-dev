@@ -337,7 +337,12 @@ def scoped(fn):
             elapsed = time.perf_counter() - gate_start
             token = BLOCKED.set(True)
             try:
-                return call_with_clock()
+                # A refusal must retain the ordinary route budgets, including
+                # their existing setup allowances. Installing the polar clock
+                # here also installs its absolute deadline, which charges
+                # unrelated solver setup and can change a refused solve. The
+                # marker below counts the bounded gate cost separately.
+                return fn(model, *args, **kwargs)
             finally:
                 BLOCKED.reset(token)
                 print(
