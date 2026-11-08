@@ -76,10 +76,15 @@ def _may_have_group(rows, source):
     for body, sense, rhs in rows:
         if sense not in ("<=", ">=", "=="):
             continue
-        stack = [(body, 1, 0)]
+        stack = [(iter((body,)), 1, 0)]
         terms, common, constant = set(), None, False
         while stack:
-            node, sign, exponent = stack.pop()
+            children, sign, exponent = stack[-1]
+            try:
+                node = next(children)
+            except StopIteration:
+                stack.pop()
+                continue
             remaining -= 1
             if remaining < 0:
                 return False
@@ -105,14 +110,15 @@ def _may_have_group(rows, source):
                     break
                 constant |= value != 0
             elif isinstance(node, UnaryOp) and node.op == "neg":
-                stack.append((node.operand, -sign, exponent))
+                stack.append((iter((node.operand,)), -sign, exponent))
             elif isinstance(node, SumOverExpression):
                 if len(node.terms) > remaining:
                     return False
-                stack.extend((child, sign, exponent) for child in node.terms)
+                # Visit the last child first, without materializing pending siblings.
+                stack.append((reversed(node.terms), sign, exponent))
             elif isinstance(node, BinaryOp) and node.op in ("+", "-"):
-                stack.append((node.left, sign, exponent))
-                stack.append((node.right, sign if node.op == "+" else -sign, exponent))
+                stack.append((iter((node.left,)), sign, exponent))
+                stack.append((iter((node.right,)), sign if node.op == "+" else -sign, exponent))
             elif isinstance(node, BinaryOp) and node.op == "*":
                 scalar, child = node.left, node.right
                 if not isinstance(scalar, Constant):
@@ -123,7 +129,7 @@ def _may_have_group(rows, source):
                 mantissa, power = math.frexp(abs(value))
                 if not math.isfinite(value) or mantissa != 0.5:
                     break
-                stack.append((child, sign if value > 0 else -sign, exponent + power - 1))
+                stack.append((iter((child,)), sign if value > 0 else -sign, exponent + power - 1))
             else:
                 break
         else:
@@ -431,6 +437,7 @@ def _source_affine(body, model, budget):
     Refuse repeated slots and unsupported array/nonlinear forms. Power-of-two
     scalar products are exact except for negligible underflow; a gamma bound
     encloses the original additions, including cancellation of constants.
+    _may_have_group must accept a superset of the forms recognized here.
     """
     from discopt._flat_index import resolve_scalar_slot
     from discopt.modeling.core import (
@@ -445,10 +452,15 @@ def _source_affine(body, model, budget):
 
     terms, constant, magnitude = {}, Fraction(0), Fraction(0)
     scale_sum = Fraction(0)
-    stack = [(body, Fraction(1))]
+    stack = [(iter((body,)), Fraction(1))]
     steps = 0
     while stack:
-        node, scale = stack.pop()
+        children, scale = stack[-1]
+        try:
+            node = next(children)
+        except StopIteration:
+            stack.pop()
+            continue
         budget[0] -= 1
         steps += 1
         if budget[0] < 0:
@@ -472,14 +484,14 @@ def _source_affine(body, model, budget):
             terms[slot] = scale
             magnitude += abs(scale) * Fraction(1 + INT_TOL)
         elif isinstance(node, UnaryOp) and node.op == "neg":
-            stack.append((node.operand, -scale))
+            stack.append((iter((node.operand,)), -scale))
         elif isinstance(node, SumOverExpression):
             if len(node.terms) > budget[0]:
                 raise ValueError("work budget")
-            stack.extend((child, scale) for child in node.terms)
+            stack.append((reversed(node.terms), scale))
         elif isinstance(node, BinaryOp) and node.op in ("+", "-"):
-            stack.append((node.left, scale))
-            stack.append((node.right, scale if node.op == "+" else -scale))
+            stack.append((iter((node.left,)), scale))
+            stack.append((iter((node.right,)), scale if node.op == "+" else -scale))
         elif isinstance(node, BinaryOp) and node.op == "*":
             scalar, child = node.left, node.right
             if not isinstance(scalar, Constant):
@@ -489,7 +501,7 @@ def _source_affine(body, model, budget):
             value = float(scalar.value.reshape(()))
             if not math.isfinite(value) or value == 0 or math.frexp(abs(value))[0] != 0.5:
                 return None
-            stack.append((child, scale * Fraction(value)))
+            stack.append((iter((child,)), scale * Fraction(value)))
         else:
             return None
     gamma = (2 * steps + 8) * sys.float_info.epsilon

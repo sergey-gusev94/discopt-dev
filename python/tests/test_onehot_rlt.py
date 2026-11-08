@@ -235,6 +235,9 @@ def test_original_evaluation_cannot_be_hidden_by_canonicalization(monkeypatch, u
     rhs = 1
     if unsafe == "repeated":
         body = (2**60 * x[0] + x[0] - 2**60 * x[0]) + x[1] + x[2]
+        # Keep the prefilter open so the exact gate sees the repeated coordinate.
+        fresh = [m.binary(f"fresh{i}") for i in range(2)]
+        m.subject_to(fresh[0] + fresh[1] <= 1)
     elif unsafe == "underflow_scaling":
         body = 2.0**1023 * (2.0**-1042 * (x[0] + x[1]))
         rhs = 2.0**-19
@@ -245,6 +248,7 @@ def test_original_evaluation_cannot_be_hidden_by_canonicalization(monkeypatch, u
     m.subject_to(body <= rhs)
     m.minimize(sum(x[k] * x[3] for k in range(3)) - x[3])
     off = build(m, monkeypatch, False)
+    assert oh._snapshot(m).rows
     on = build(m, monkeypatch)
     assert fixed(on) == fixed(off)
     assert m._onehot_rlt_plan[1] is None
@@ -579,4 +583,69 @@ def test_prefilter_budget_matches_exact_underflow_refusal(monkeypatch):
     assert (
         oh._certified_group(certified, source.rows[1][1], source.rows[1][2], source.binary)
         is not None
+    )
+
+
+@pytest.mark.parametrize("early_refusal", [False, True])
+def test_nested_wide_sums_retrieve_only_visited_children(monkeypatch, early_refusal):
+    from discopt.modeling.core import Constant, SumOverExpression
+
+    retrieved = []
+
+    class CountedTerms(list):
+        def __iter__(self):
+            for child in super().__iter__():
+                retrieved.append(child)
+                yield child
+
+        def __reversed__(self):
+            for child in super().__reversed__():
+                retrieved.append(child)
+                yield child
+
+    m = dm.Model()
+    x = m.binary("x", shape=(2,))
+    zero = Constant(0.0)
+    # The last child is reached before any zero siblings. A nonlinear leaf
+    # refuses this row immediately, leaving the later valid row affordable.
+    body = x[0] * x[1] if early_refusal else zero
+    depth, width, limit = 32, 64, 128
+    for _ in range(depth):
+        body = SumOverExpression(CountedTerms([zero] * (width - 1) + [body]))
+    rows = [(body, "<=", 1.0), (x[0] + x[1], "<=", 1.0)]
+    source = oh.DeclaredSource((x,), tuple(rows), frozenset({0, 1}), {x: 0})
+    monkeypatch.setattr(oh, "MAX_WORK", limit)
+
+    assert oh._may_have_group(rows, source) is early_refusal
+    assert len(retrieved) == (depth if early_refusal else limit)
+    retrieved.clear()
+    budget = [limit]
+    if early_refusal:
+        assert oh._source_affine(body, source, budget) is None
+        assert budget[0] == limit - depth - 1
+        certified = oh._source_affine(rows[1][0], source, budget)
+        assert oh._certified_group(certified, "<=", 1.0, source.binary) is not None
+    else:
+        with pytest.raises(ValueError, match="work budget"):
+            oh._source_affine(body, source, budget)
+        assert budget[0] == -1
+    assert len(retrieved) == (depth if early_refusal else limit)
+
+
+def test_preparation_forwarding_marker_and_source(monkeypatch, capsys):
+    from discopt.modeling.core import carry_validation_guards
+
+    src, dst = dm.Model(), dm.Model()
+    x = src.binary("x", shape=(2,))
+    src.subject_to(x[0] + x[1] <= 1)
+    ticks = iter((10.0, 10.25))
+    monkeypatch.setenv("DISCOPT_ONEHOT_RLT", "1")
+    monkeypatch.setattr(oh.time, "perf_counter", lambda: next(ticks))
+    carry_validation_guards(src, dst)
+    assert dst._onehot_rlt_uncertified
+    assert len(dst._onehot_rlt_source.rows) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == (
+        "[feature] name=onehot-rlt applicable=0 acted=0 seconds=0.250000000\n"
     )
