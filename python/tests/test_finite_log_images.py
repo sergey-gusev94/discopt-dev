@@ -212,6 +212,39 @@ def test_three_identity_values_or_a_kernel_over_two_values_still_act(case):
     assert _lift_exists(m, point).blocks == 1
 
 
+def test_refused_two_value_orientation_builds_the_other_partition():
+    # s has two distinct values (480, 360 on an exactly-one pair), t has four
+    # (1, 2, 4, 8 on a packing row with a base). The s orientation has fewer
+    # entries but is refused, so the partition is built on t: a base copy and
+    # three bit copies, not the two copies an s-oriented block would add.
+    m = Model()
+    bs = [m.binary(f"b{k}") for k in range(5)]
+    w = m.continuous("w", lb=0, ub=1)
+    m.subject_to(bs[0] + bs[1] == 1)
+    m.subject_to(bs[2] + bs[3] + bs[4] <= 1)
+    two = 480 * bs[0] + 360 * bs[1]
+    four = 1 + bs[2] + 3 * bs[3] + 7 * bs[4]
+    m.minimize(two * four + exp(w))
+    p = _lift_exists(m, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+    assert p.blocks == 1
+    assert sum(integer for _, _, integer in p.specs) == 4
+
+
+@pytest.mark.parametrize("last, acts", [(1, False), (2, True)])
+def test_quotient_over_one_distinct_denominator_value_is_left_native(last, acts):
+    # Denominator entries 1, 1, 1 form a singleton image; 1, 1, 2 still act.
+    # Values above 2 would be refused by the amplification screen instead.
+    m = Model()
+    bs = [m.binary(f"b{k}") for k in range(3)]
+    x = m.continuous("x", lb=0, ub=3)
+    m.subject_to(bs[0] + bs[1] + bs[2] == 1)
+    m.minimize(x / (bs[0] + bs[1] + last * bs[2]))
+    assert (_plan(m).blocks > 0) == acts
+    assert (strengthen(m, emit=False) is not m) == acts
+    if acts:
+        _lift_exists(m, [1.0, 0.0, 0.0, 2.0])
+
+
 def test_quotient_uses_a_nonzero_physical_error_and_default_scaling_passes():
     m = Model()
     b = m.binary("b")
