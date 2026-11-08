@@ -10177,7 +10177,7 @@ class Model:
         # Only the caller's model is augmented; nested solve-time models retain
         # their ordinary pipeline. Off reads only the switch.
         if (
-            _os.environ.get("DISCOPT_LOG_SPACE_MONOMIALS", "0") == "1"
+            _os.environ.get("DISCOPT_LOG_SPACE_MONOMIALS", "1") == "1"
             and _SOLVE_DEPTH.get() == 1
             and not getattr(self, "_logspace_augmented", False)
         ):

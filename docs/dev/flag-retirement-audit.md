@@ -183,7 +183,7 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 50 -->
+<!-- live-solver-math-gates: 49 -->
 
 _50 -> 49 (2026-11-08): `DISCOPT_FRACTIONAL_HOMOGENIZATION` graduated default-ON after its paired measurement and fairness repeat; both runs were disturbed, so the decision retains a reconsider note (row below)._
 
@@ -627,7 +627,7 @@ Two things are worth carrying forward:
    describes a mechanism the tree does not ship is worse than a missing one — this
    audit's own `HEUR_ENTRY_SHARE` row was wrong *because* it trusted that docstring.
 
-| `DISCOPT_LOG_SPACE_MONOMIALS` | Additive positive-monomial log rows and finite count/code tubes; original rows and objective remain checked. Bounded exact recognition; preserves existing continuous-GP and exact integer-bilinear routes. | Local contract and activation tests; benchmark decision pending. | **Panel owed.** Default OFF while the fork review and MINLPLib decision run are pending. |
+| `DISCOPT_LOG_SPACE_MONOMIALS` | Additive positive-monomial log rows and finite count/code tubes; original rows and objective remain checked. Bounded exact recognition; preserves existing continuous-GP and exact integer-bilinear routes. | MINLPLib: clear gains on prob07 at 60 s and batch0812_nc at 600 s; batch_nc finishes in 84 s instead of 143 s. No clear losses; ex7_2_4 has a worse bound at 600 s. | **ON by default** after the class C decision. Outside time ratio 1.001 and small detection cost. Opt out with `=0`. |
 
 ## MINLP benchmark campaign: DISCOPT_BINARY_ALIASES
 

@@ -14573,7 +14573,7 @@ def solve_model(
     # #1940: snapshot caller arguments before optional passes or helper locals.
     _ipx_entry_args = dict(locals())
     # Optional additive log-space rows. Off reads only the switch.
-    if os.environ.get("DISCOPT_LOG_SPACE_MONOMIALS", "0") == "1" and not getattr(model, "_logspace_augmented", False):
+    if os.environ.get("DISCOPT_LOG_SPACE_MONOMIALS", "1") == "1" and not getattr(model, "_logspace_augmented", False):
         from discopt.modeling.core import _SOLVE_DEPTH
         # Model.solve already tried its caller's coordinates before recentring.
         # This entry is for direct low-level callers only.
