@@ -216,6 +216,7 @@ class State:
     support_rows: int = 0
     range_calls: int = 0
     recognition_work: int = 0
+    copy_work: int = 0
 
     def __post_init__(self):
         self.variables = tuple((v, int(v.size)) for v in self.model._variables)
@@ -309,6 +310,69 @@ def solve_clock_start(model, entry, time_limit=None):
     return time.perf_counter()
 
 
+def recognition_copy_work(model):
+    """Reserve scan/copy work within its own MAX_VISITS phase budget.
+
+    Builder replay is not expression work, so builder-backed models refuse in
+    constant time. For the remaining models, bound the entire copied graph,
+    including array storage and metadata, not just its expression nodes. Only
+    plain containers and the core's ordinary copy types are accepted: an unknown
+    object's copy protocol could do unbounded work. No solve cache is consulted.
+    """
+    from discopt.modeling import core
+
+    objects = (core.Model, core.Constraint, core.Objective, core.Constant,
+               core.Variable, core.Parameter, core.IndexExpression, core.BinaryOp,
+               core.UnaryOp, core.FunctionCall, core.MatMulExpression,
+               core.SumExpression, core.SumOverExpression)
+    atoms = (type(None), bool, float, complex, core.VarType,
+             core.ConstraintSense, core.ObjectiveSense, type(Ellipsis))
+    work = [MAX_VISITS]
+    stack = [model]
+    seen = set()
+    while stack:
+        value = stack.pop()
+        charge(work)  # one bounded inspection/copy unit per reference
+        kind = type(value)
+        if id(value) in seen and kind is not tuple:
+            continue
+        seen.add(id(value))
+        # deepcopy does not memoize tuples whose elements all copy by identity.
+        # Charge every occurrence so repeated immutable tuples cannot hide work.
+        if kind in atoms:
+            continue
+        if kind is int:
+            charge(work, value.bit_length() // 64 + 1)
+        elif kind in (str, bytes):
+            pass  # immutable: deepcopy reuses the original string/bytes
+        elif kind is np.ndarray and not value.dtype.hasobject:
+            charge(work, value.nbytes // 8 + value.size + 1)
+        elif kind.__module__ == "numpy" and isinstance(value, np.generic) and not value.dtype.hasobject:
+            charge(work, value.nbytes // 8 + 1)
+        elif kind in (list, tuple, set, frozenset):
+            charge(work, len(value))  # reserve before iterating/allocating
+            stack.extend(value)
+        elif kind is slice:
+            stack.extend((value.start, value.stop, value.step))
+        elif kind is dict:
+            charge(work, 2 * len(value))
+            for key, item in value.items():
+                stack.extend((key, item))
+        elif kind in objects:
+            if kind is core.Model and value._builder is not None:
+                charge(work, MAX_VISITS + 1)
+            charge(work, 2 * len(value.__dict__))
+            for key, item in value.__dict__.items():
+                # These are exactly the attributes Model.__deepcopy__ skips
+                # or shares; expression-local memos are copied and counted.
+                if kind is core.Model and (core._is_model_cache(key) or key == "_nl_repr"):
+                    continue
+                stack.extend((key, item))
+        else:
+            charge(work, MAX_VISITS + 1)
+    return MAX_VISITS - work[0]
+
+
 def admission(model, *, public, gate_start):
     """Return scope state, releasing recognition data before the solver runs."""
     if not prefilter(model):
@@ -325,6 +389,7 @@ def admission(model, *, public, gate_start):
     # Canonicalization also fills model-local offset/shape/index memos. Keep
     # those writes private rather than changing later ordinary solves. The
     # canonical DAG is only an admission probe; no clone data enters State.
+    copy_work = recognition_copy_work(model)
     source = model.clone()
 
     def recognize(source):
@@ -378,6 +443,7 @@ def admission(model, *, public, gate_start):
         seconds=time.perf_counter() - gate_start,
     )
     state.recognition_work = MAX_VISITS - work[0]
+    state.copy_work = copy_work
     return state
 
 
@@ -453,7 +519,7 @@ def scoped(fn):
                 flush=True,
             )
             print(
-                f"[polarpair] build_rows={state.build_rows} support_rows={state.support_rows} range_calls={state.range_calls} recognition_work={state.recognition_work}",
+                f"[polarpair] build_rows={state.build_rows} support_rows={state.support_rows} range_calls={state.range_calls} recognition_work={state.recognition_work} copy_work={state.copy_work}",
                 file=sys.stderr,
                 flush=True,
             )

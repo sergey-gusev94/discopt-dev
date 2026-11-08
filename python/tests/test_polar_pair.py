@@ -601,11 +601,15 @@ def test_exhausted_native_plan_is_charged_and_not_retried(monkeypatch):
         model.subject_to(r * dm.sin(a) >= -0.5)
     model.minimize(r)
 
-    @pp.scoped
     def solve(model):
-        state = pp.STATE.get()
-        assert state is not None
+        # Exercise plan reservation directly: this deliberately large synthetic
+        # model now exceeds the earlier admission copy budget.
         dag = _scoped_deep_recursion(canonicalize)(model)
+        work = [pp.MAX_VISITS]
+        list(pp.recognitions(dag, work))
+        from discopt._relax.model_utils import flat_variable_bounds
+        lb, ub = flat_variable_bounds(model)
+        state = pp.State(model, tuple(zip(lb, ub)), recognition_work=pp.MAX_VISITS - work[0])
         before = state.recognition_work
         with pytest.raises(RelaxationBuildAborted):
             pp.prepare(dag, state)
@@ -1236,3 +1240,91 @@ def test_recognition_leaves_model_local_caches_unchanged(monkeypatch, vector):
     canonicalize(m)
     before = snapshot()
     solve(m)
+
+
+@pytest.mark.parametrize("rows", [1000, 3000000])
+def test_builder_rows_refuse_without_copy_or_replay(monkeypatch, rows):
+    """Bulk rows do not count as DAG nodes, but must never escape the gate cap."""
+    import scipy.sparse as sp
+    import discopt.modeling as dm
+    from discopt import Model
+    from discopt._relax import polar_pair as pp
+
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    m = Model()
+    r = m.continuous("r", shape=(1,), lb=-1, ub=1)
+    a = m.continuous("a", lb=-1, ub=1)
+    m.minimize(r[0] * dm.cos(a))
+    m.subject_to(r[0] * dm.sin(a) >= -2)
+    m.add_linear_constraints(sp.csr_matrix(np.ones((rows, 1))), r, "<=", 1)
+    assert len(m._expressions_children_first()) == 9 and pp.prefilter(m)
+    copied = []
+    replayed = []
+    native_clone, native_replay = Model.clone, Model._replay_builder
+
+    def clone(model):
+        copied.append(sum(A.shape[0] for A, *_ in model._builder_linear_blocks))
+        return native_clone(model)
+
+    def replay(model):
+        replayed.append(sum(A.shape[0] for A, *_ in model._builder_linear_blocks))
+        return native_replay(model)
+
+    monkeypatch.setattr(Model, "clone", clone)
+    monkeypatch.setattr(Model, "_replay_builder", replay)
+
+    @pp.scoped
+    def solve(model):
+        assert pp.BLOCKED.get() and not pp.ACTIVE.get()
+        return "ordinary"
+
+    assert solve(m) == "ordinary"
+    assert copied == replayed == []
+
+
+@pytest.mark.parametrize("payload", ["array", "container", "tuple_dag", "custom"])
+def test_recognition_bounds_other_clone_data_before_copy(monkeypatch, payload):
+    from discopt import Model
+    from discopt._relax import polar_pair as pp
+
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    m = _matched_model()
+
+    class Custom:
+        def __deepcopy__(self, memo):
+            pytest.fail("unknown copy protocol ran")
+
+    m.extra = (np.zeros(pp.MAX_VISITS, dtype=np.uint8) if payload == "array" else
+               [None] * pp.MAX_VISITS if payload == "container" else Custom())
+    if payload == "tuple_dag":
+        m.extra = (None, None)
+        for _ in range(21):
+            m.extra = (m.extra, m.extra)
+    copies = []
+    monkeypatch.setattr(Model, "clone", lambda model: copies.append(model))
+
+    @pp.scoped
+    def solve(model):
+        assert pp.BLOCKED.get() and not pp.ACTIVE.get()
+
+    solve(m)
+    assert copies == []
+
+
+def test_recognition_copy_reservation_is_counted(monkeypatch):
+    from discopt._relax import polar_pair as pp, canonical_expr as ce
+
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    m = _matched_model()
+    work = pp.recognition_copy_work(m)
+    budgets = []
+    native = ce.canonicalize
+
+    def canonicalize(model, **kwargs):
+        budgets.append(kwargs["max_work"])
+        return native(model, **kwargs)
+
+    monkeypatch.setattr(ce, "canonicalize", canonicalize)
+    state = pp.admission(m, public=False, gate_start=pp.time.perf_counter())
+    assert state is not None and state.copy_work == work > 0
+    assert budgets == [pp.MAX_VISITS]
