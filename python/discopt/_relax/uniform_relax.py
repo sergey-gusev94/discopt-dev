@@ -5169,9 +5169,12 @@ def build_uniform_relaxation(
     if rlt_quad and not build_truncated:
         _emit_quadratic_rlt(ctx, model, flat_lb, flat_ub)
     if not build_truncated and os.environ.get("DISCOPT_ONEHOT_RLT", "0") == "1":
+        started_onehot_rlt = time.perf_counter()
         from discopt._relax.onehot_rlt import emit as emit_onehot_rlt
 
-        emit_onehot_rlt(ctx, model, rlt_lineq=rlt_lineq, rlt_ineq=rlt_ineq)
+        emit_onehot_rlt(
+            ctx, model, rlt_lineq=rlt_lineq, rlt_ineq=rlt_ineq, started=started_onehot_rlt
+        )
     # Linear-equality constraint-factor RLT, gated the same way and for the same
     # reasons (adds rows only, so skipping a truncated build stays sound).
     if rlt_lineq and not build_truncated:

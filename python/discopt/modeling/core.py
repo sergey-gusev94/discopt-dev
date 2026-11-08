@@ -5908,9 +5908,10 @@ def carry_validation_guards(src: "Model", dst: "Model") -> None:
     :func:`missing_validation_guards` can check by identity.
     """
     if _feature_os.environ.get("DISCOPT_ONEHOT_RLT", "0") == "1":
+        started = _time.perf_counter()
         from discopt._relax.onehot_rlt import carry_source
 
-        carry_source(src, dst)
+        carry_source(src, dst, started)
     for attr in VALIDATION_GUARD_ATTRS:
         records = getattr(src, attr, None) or []
         if not records:

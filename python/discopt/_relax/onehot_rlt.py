@@ -19,7 +19,6 @@ from fractions import Fraction
 import numpy as np
 
 from discopt.modeling.core import ObjectiveSense, VarType
-from discopt.validation.feasibility import ABS_TOL, INT_TOL
 
 MAX_PRODUCTS = 32768
 MAX_CANDIDATES = 32768
@@ -55,23 +54,116 @@ _DECLARED = ContextVar("onehot_rlt_declared", default=None)
 _ENTRY = ContextVar("onehot_rlt_entry", default=None)
 
 
-def _snapshot(model):
-    from discopt._relax.milp_relaxation import _flat_variable_types
-    from discopt._relax.model_utils import flat_variable_bounds
+def _may_have_group(rows, source):
+    """Cheap necessary conditions of _source_affine and _certified_group.
 
+    Track only signs and integer powers of two, without Fraction arithmetic or
+    evaluation-error certification. Nonzero constants keep the side test open.
+    Every visited expression also costs at least one unit in the existing gate;
+    exhausting its budget before finding a possible group therefore refuses.
+    """
+    from discopt._flat_index import resolve_scalar_slot
+    from discopt.modeling.core import (
+        BinaryOp,
+        Constant,
+        IndexExpression,
+        SumOverExpression,
+        UnaryOp,
+        Variable,
+    )
+
+    remaining = MAX_WORK
+    for body, sense, rhs in rows:
+        if sense not in ("<=", ">=", "=="):
+            continue
+        stack = [(body, 1, 0)]
+        terms, common, constant = set(), None, False
+        while stack:
+            node, sign, exponent = stack.pop()
+            remaining -= 1
+            if remaining < 0:
+                return False
+            if isinstance(node, (Variable, IndexExpression)):
+                slot = resolve_scalar_slot(node, source)
+                if slot not in source.binary or slot in terms:
+                    break
+                terms.add(slot)
+                scale = sign, exponent
+                if len(terms) > 512 or (common is not None and scale != common):
+                    break
+                common = scale
+            elif isinstance(node, Constant):
+                if node.value.size != 1:
+                    break
+                value = float(node.value.reshape(()))
+                if not math.isfinite(value):
+                    break
+                constant |= value != 0
+            elif isinstance(node, UnaryOp) and node.op == "neg":
+                stack.append((node.operand, -sign, exponent))
+            elif isinstance(node, SumOverExpression):
+                if len(node.terms) > remaining:
+                    return False
+                stack.extend((child, sign, exponent) for child in node.terms)
+            elif isinstance(node, BinaryOp) and node.op in ("+", "-"):
+                stack.append((node.left, sign, exponent))
+                stack.append((node.right, sign if node.op == "+" else -sign, exponent))
+            elif isinstance(node, BinaryOp) and node.op == "*":
+                scalar, child = node.left, node.right
+                if not isinstance(scalar, Constant):
+                    scalar, child = child, scalar
+                if not isinstance(scalar, Constant) or scalar.value.size != 1:
+                    break
+                value = float(scalar.value.reshape(()))
+                mantissa, power = math.frexp(abs(value))
+                if not math.isfinite(value) or mantissa != 0.5:
+                    break
+                stack.append((child, sign if value > 0 else -sign, exponent + power - 1))
+            else:
+                break
+        else:
+            if len(terms) < 2 or not math.isfinite(rhs):
+                continue
+            sign, exponent = common
+            if sense != "==" and (sign > 0) != (sense == "<="):
+                continue
+            # The exact gate requires rhs - constant == the common coefficient.
+            # Avoid accumulating constants here: cancellation needs its proof.
+            if constant:
+                return True
+            try:
+                if rhs == math.ldexp(float(sign), exponent):
+                    return True
+            except OverflowError:
+                pass
+    return False
+
+
+def _snapshot(model):
     if (
         getattr(model, "_onehot_rlt_uncertified", False)
         or len(model._constraints) > MAX_WORK
         or len(model._variables) > MAX_WORK
-        or sum(v.size for v in model._variables) > MAX_WORK
     ):
         return DeclaredSource((), (), frozenset(), {})
-    lb, ub = flat_variable_bounds(model)
-    binary = frozenset(
-        i
-        for i, t in enumerate(_flat_variable_types(model))
-        if t in (VarType.BINARY, VarType.INTEGER) and 0 <= lb[i] <= ub[i] <= 1
-    )
+    continuous = VarType.CONTINUOUS
+    if all(v.var_type is continuous for v in model._variables):
+        return DeclaredSource((), (), frozenset(), {})
+    if sum(v.size for v in model._variables) > MAX_WORK:
+        return DeclaredSource((), (), frozenset(), {})
+    # Do not import a relaxation builder or flatten continuous domains just to
+    # discover that the declared model cannot supply a binary set row.
+    offsets, binary, off = {}, set(), 0
+    for v in model._variables:
+        offsets[v] = off
+        if v.var_type in (VarType.BINARY, VarType.INTEGER):
+            lb, ub = np.asarray(v.lb).ravel(), np.asarray(v.ub).ravel()
+            binary.update(
+                off + k for k, (lower, upper) in enumerate(zip(lb, ub)) if 0 <= lower <= upper <= 1
+            )
+        off += v.size
+    if len(binary) < 2:
+        return DeclaredSource((), (), frozenset(), {})
     rows = []
     for c in model._constraints:
         if not hasattr(c, "body") or not hasattr(c, "rhs"):
@@ -81,11 +173,10 @@ def _snapshot(model):
         except (TypeError, ValueError):
             continue  # array and symbolic sides are outside the scalar subclass
         rows.append((c.body, c.sense, rhs))
-    offsets, off = {}, 0
-    for v in model._variables:
-        offsets[v] = off
-        off += v.size
-    return DeclaredSource(tuple(model._variables), tuple(rows), binary, offsets)
+    source = DeclaredSource(tuple(model._variables), tuple(rows), frozenset(binary), offsets)
+    if not _may_have_group(rows, source):
+        return DeclaredSource((), (), frozenset(), {})
+    return source
 
 
 @contextmanager
@@ -109,8 +200,9 @@ def declared_source(model, started=None):
         _ENTRY.reset(entry)
 
 
-def carry_source(src, dst):
+def carry_source(src, dst, started=None):
     # Also covers direct preparation followed by a builder call, and worker threads.
+    started = time.perf_counter() if started is None else started
     dst._onehot_rlt_uncertified = True
     dst._onehot_rlt_source = (
         _DECLARED.get()
@@ -120,6 +212,12 @@ def carry_source(src, dst):
             else None
         )
         or _snapshot(src)
+    )
+    print(
+        f"[feature] name=onehot-rlt applicable=0 acted=0 "
+        f"seconds={time.perf_counter() - started:.9f}",
+        file=sys.stderr,
+        flush=True,
     )
 
 
@@ -338,6 +436,7 @@ def _source_affine(body, model, budget):
         UnaryOp,
         Variable,
     )
+    from discopt.validation.feasibility import INT_TOL
 
     terms, constant, magnitude = {}, Fraction(0), Fraction(0)
     scale_sum = Fraction(0)
@@ -562,6 +661,8 @@ def _plan(ctx, model):
 
 
 def _certified_group(source, sense, rhs, binary):
+    from discopt.validation.feasibility import ABS_TOL, INT_TOL
+
     if source is None:
         return None
     (terms, const), evaluation_error = source
@@ -587,6 +688,10 @@ def _emit(ctx, model, *, rlt_lineq=False, rlt_ineq=False):
     # Recheck every context, including cache hits, before copying domain metadata
     # or iterating a product map that may exceed the admission budget.
     if not _context_fits(ctx, model):
+        return frozenset()
+    declared = _DECLARED.get() or getattr(model, "_onehot_rlt_source", None)
+    if declared is not None and not declared.rows:
+        model._onehot_rlt_plan = (ctx._analysis, None, None, ())
         return frozenset()
     # Analysis is pinned to the source DAG. A new analysis cannot reuse a plan.
     domain_key = (
@@ -624,6 +729,8 @@ def _emit(ctx, model, *, rlt_lineq=False, rlt_ineq=False):
 
 def _templates(plan, rlt_lineq, rlt_ineq):
     """Select semantic rows once; cache hits do no incidence or candidate work."""
+    from discopt.validation.feasibility import INT_TOL
+
     rows = []
     budget = plan.remaining
     seen = set()
@@ -711,8 +818,9 @@ def begin(model, initial_seconds):
     return started
 
 
-def emit(ctx, model, *, rlt_lineq=False, rlt_ineq=False):
-    started, before = time.perf_counter(), len(ctx.rows)
+def emit(ctx, model, *, rlt_lineq=False, rlt_ineq=False, started=None):
+    started = time.perf_counter() if started is None else started
+    before = len(ctx.rows)
     stats = getattr(model, "_onehot_rlt_stats", None)
     if stats is None:
         stats = model._onehot_rlt_stats = [0.0, False, False]

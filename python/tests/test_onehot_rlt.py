@@ -347,6 +347,7 @@ def test_actual_solve_refuses_rewritten_unsafe_premise(monkeypatch):
 
     def inspect(ctx, prepared, **kwargs):
         before = len(ctx.rows)
+        kwargs.pop("started", None)
         oh._emit(ctx, prepared, **kwargs)
         assert len(ctx.rows) == before
         assert prepared._onehot_rlt_plan[1] is None
@@ -464,3 +465,84 @@ def test_prepared_multiplier_requires_declared_binary_domain(monkeypatch):
     m._onehot_rlt_uncertified = True
     m._onehot_rlt_source = declared
     assert not build(m, monkeypatch).nonenvelope_rows
+
+
+@pytest.mark.parametrize("form", ["sum", "negated", "dyadic", "constants", "indexed"])
+def test_prefilter_keeps_every_supported_set_row_form(monkeypatch, form):
+    m = dm.Model()
+    x = m.integer("x", shape=(4,), lb=0, ub=1)
+    body, sense, rhs = x[0] + x[1] + x[2], "<=", 1
+    if form == "sum":
+        body = dm.sum([x[0], x[1], x[2]])
+    elif form == "negated":
+        body, sense, rhs = -body, ">=", -1
+    elif form == "dyadic":
+        body, rhs = 4 * (0.5 * body), 2
+    elif form == "constants":
+        body, rhs = body + 3 - 2, 2
+    m.subject_to(body <= rhs if sense == "<=" else body >= rhs)
+    m.minimize(x[0] * x[3] + x[1] * x[3] - x[3])
+    assert oh._snapshot(m).rows
+    assert build(m, monkeypatch).nonenvelope_rows
+
+
+@pytest.mark.parametrize("reason", ["continuous", "mixed_signs", "wrong_side", "no_products"])
+def test_structure_absent_is_identical_with_switch_on(monkeypatch, reason):
+    m = dm.Model()
+    make = m.continuous if reason == "continuous" else m.integer
+    x = [make(f"x{i}", lb=0, ub=1) for i in range(4)]
+    if reason == "mixed_signs":
+        m.subject_to(x[0] + x[1] - x[2] <= 1)
+    elif reason == "wrong_side":
+        m.subject_to(x[0] + x[1] + x[2] >= 2)
+    else:
+        m.subject_to(x[0] + x[1] + x[2] <= 1)
+    m.minimize(x[0] + x[1] if reason == "no_products" else x[0] * x[3] + x[1] * x[3])
+    off, on = build(m, monkeypatch, False), build(m, monkeypatch)
+    assert off.bilinear_map == on.bilinear_map
+    assert np.array_equal(off.model._A_ub.toarray(), on.model._A_ub.toarray())
+    assert np.array_equal(off.model._b_ub, on.model._b_ub)
+    assert np.array_equal(off.model._c, on.model._c)
+    assert off.model._bounds == on.model._bounds
+    if reason != "no_products":
+        assert not oh._snapshot(m).rows
+
+
+def test_structure_refusal_precedes_prepared_metadata(monkeypatch):
+    from types import SimpleNamespace
+
+    m = dm.Model()
+    x = [m.binary(f"x{i}") for i in range(3)]
+    m.subject_to(x[0] - x[1] + x[2] <= 1)
+    source = oh._snapshot(m)
+    assert not source.rows
+    m._onehot_rlt_source = source
+
+    class Unreadable:
+        def __iter__(self):
+            raise AssertionError("read prepared domains after declared structure refusal")
+
+    m._variables = Unreadable()
+    ctx = SimpleNamespace(n_orig=3, bilinear_map={(0, 1): 3}, _analysis=object())
+    assert not oh._emit(ctx, m)
+
+
+def test_cold_structure_refusal_imports_no_validation_or_relaxation_builder():
+    import subprocess
+    import sys
+
+    # A fresh interpreter exposes eager imports hidden by this test module.
+    script = """
+from discopt.modeling import Model
+from discopt._relax.onehot_rlt import _snapshot
+import sys
+m = Model()
+x = m.binary('x')
+y = m.binary('y')
+m.subject_to(x - y <= 1)
+assert not _snapshot(m).rows
+assert 'discopt.validation.feasibility' not in sys.modules
+assert 'scipy.optimize' not in sys.modules
+assert 'discopt._relax.milp_relaxation' not in sys.modules
+"""
+    subprocess.run([sys.executable, "-c", script], check=True)
