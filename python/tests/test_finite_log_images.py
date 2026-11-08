@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from discopt._relax.finite_log_images import _Plan, _scale, strengthen
-from discopt.modeling import Model, from_nl, log, sqrt
+from discopt.modeling import Model, exp, from_nl, log, sqrt
 from discopt.modeling.core import BinaryOp, Constant, FunctionCall, UnaryOp, Variable
 from discopt.validation.feasibility import ABS_TOL, INT_TOL, verify_point
 
@@ -143,22 +143,73 @@ def test_float_evaluation_cancellation_is_in_the_argument_radius():
 
 def test_zero_lower_bound_product_keeps_small_negative_bound_excursion():
     m = Model()
-    b = m.binary("b")
+    a, b = m.binary("a"), m.binary("b")
     s = m.continuous("s", lb=1, ub=4)
     t = m.continuous("t", lb=0, ub=3)
-    m.subject_to(s == 1 + 3 * b)
+    m.subject_to(a + b <= 1)
+    m.subject_to(s == 1 + a + 3 * b)
     m.minimize(s * t)
-    _lift_exists(m, [1e-7, 1 + 3e-7, -5e-7])
+    _lift_exists(m, [1e-7, 0.0, 1 + 1e-7, -5e-7])
 
 
 def test_genuinely_signed_product_is_declined():
     m = Model()
-    b = m.binary("b")
+    a, b = m.binary("a"), m.binary("b")
     s = m.continuous("s", lb=1, ub=4)
     t = m.continuous("t", lb=-1, ub=1)
-    m.subject_to(s == 1 + 3 * b)
+    m.subject_to(a + b <= 1)
+    m.subject_to(s == 1 + a + 3 * b)
     m.minimize(s * t)
+    assert _plan(m).blocks == 0
     assert strengthen(m, emit=False) is m
+
+
+def _product_model(case):
+    """A product f(s) * t with a finite argument s; returns the model and a point."""
+    m = Model()
+    bs = [m.binary(f"b{k}") for k in range(3)]
+    t = m.continuous("t", lb=0, ub=3)
+    w = m.continuous("w", lb=0, ub=1)
+    point = [0.0, 0.0, 0.0, 2.0, 0.0]
+    if case == "carrier":  # one bit through a carrier equality: values 1, 4
+        u = m.continuous("u", lb=1, ub=4)
+        m.subject_to(u == 1 + 3 * bs[0])
+        factor = u
+        point.append(1.0)
+    elif case == "group":  # two bits, exactly one: values 480, 360
+        m.subject_to(bs[0] + bs[1] == 1)
+        factor = 480 * bs[0] + 360 * bs[1]
+        point[0] = 1.0
+    elif case == "repeated":  # packing with a base: entries 1, 1.5, 1.5, 1.5
+        m.subject_to(bs[0] + bs[1] + bs[2] <= 1)
+        factor = 1 + 0.5 * bs[0] + 0.5 * bs[1] + 0.5 * bs[2]
+    elif case == "three":  # packing with a base: values 1, 2, 4
+        m.subject_to(bs[0] + bs[1] <= 1)
+        factor = 1 + bs[0] + 3 * bs[1]
+        point[1] = 1.0
+    else:  # exactly one under a kernel: entries 3, 3, 4, or 3, 3, 3 for "singleton"
+        m.subject_to(bs[0] + bs[1] + bs[2] == 1)
+        kernel = {"sqrt": sqrt, "log": log, "exp": exp, "singleton": log}[case]
+        factor = kernel(1 + 2 * bs[0] + 2 * bs[1] + (2 if case == "singleton" else 3) * bs[2])
+        point[0] = 1.0
+    # A non-quadratic term keeps the whole-model quadratic refusal out of the way.
+    m.minimize(factor * t + exp(w))
+    return m, point
+
+
+@pytest.mark.parametrize("case", ["carrier", "group", "repeated", "singleton"])
+def test_products_over_at_most_two_distinct_identity_values_stay_native(case):
+    # An identity product over two values is the McCormick envelope on the
+    # image hull; repeated entries of one value form a singleton image.
+    m, _ = _product_model(case)
+    assert _plan(m).blocks == 0
+    assert strengthen(m, emit=False) is m
+
+
+@pytest.mark.parametrize("case", ["three", "sqrt", "log", "exp"])
+def test_three_identity_values_or_a_kernel_over_two_values_still_act(case):
+    m, point = _product_model(case)
+    assert _lift_exists(m, point).blocks == 1
 
 
 def test_quotient_uses_a_nonzero_physical_error_and_default_scaling_passes():
@@ -293,11 +344,13 @@ def test_native_convex_occurrences_receive_the_identical_model():
 
 def test_choice_quadratic_is_left_on_the_native_route():
     m = Model()
-    b = m.binary("b")
+    a, b = m.binary("a"), m.binary("b")
     u = m.continuous("u", lb=1, ub=4)
     t = m.continuous("t", lb=0, ub=3)
-    m.subject_to(u == 1 + 3 * b)
+    m.subject_to(a + b <= 1)
+    m.subject_to(u == 1 + a + 3 * b)
     m.minimize(u * t)
+    assert _plan(m).blocks > 0
     assert strengthen(m, emit=False) is m
 
 

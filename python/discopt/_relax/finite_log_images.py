@@ -67,6 +67,9 @@ class _Image:
     radius: Q
     bits: tuple[int, ...] | None = None
     base: bool = False
+    # Number of distinct values. An encoded image lists one entry per
+    # selector, so bits with equal coefficients repeat a value.
+    distinct: int = 0
 
 
 @dataclass
@@ -589,6 +592,9 @@ class _Plan:
                 raise _Decline
             if im.radius > mag:
                 im = None
+        if im is not None:
+            self.tick(len(im.values))
+            im.distinct = len(set(im.values))
         self.images[id(e)] = im
         return im
 
@@ -730,7 +736,7 @@ class _Plan:
         direction: int = 0,
     ) -> bool:
         im = self.image(arg)
-        if im is None or len(im.values) < 2:
+        if im is None or im.distinct < 2:
             return False
         # Preserve native convex occurrences: an added graph equality would
         # hide their specialized proof route without a missing envelope to fix.
@@ -953,7 +959,7 @@ class _Plan:
     @_owned
     def quotient(self, e: Expression) -> bool:
         im = self.image(e.right)
-        if im is None or len(im.values) < 2:
+        if im is None or im.distinct < 2:
             return False
         try:
             nl, nu = self.interval(e.left)
@@ -1002,17 +1008,21 @@ class _Plan:
                 kind = finite.func_name
                 arg = finite.args[0]
             # Scaling or adding a constant does not remove the native
-            # single-binary product hull. Do not hide it in a graph equality.
+            # single-binary product hull. Do not hide it in a graph equality
+            # (a fast path of the two-value rule below).
             if kind == "identity":
                 a = self.affine(arg)
                 if a is not None and len(a.terms) == 1 and self.binary(next(iter(a.terms))):
                     continue
             im = self.image(arg)
-            if im is None or len(im.values) < 2:
+            if im is None or im.distinct < 2:
                 continue
             # Native polynomial handlers already cover ordinary integer boxes.
             # This product path requires an explicit binary choice encoding.
-            if kind == "identity" and im.bits is None:
+            # An identity product over at most two distinct values is the
+            # McCormick envelope of the product on the image hull, which the
+            # native relaxation already has; the block would add size only.
+            if kind == "identity" and (im.bits is None or im.distinct <= 2):
                 continue
             try:
                 bands = [
