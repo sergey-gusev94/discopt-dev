@@ -1851,7 +1851,17 @@ class _Builder:
         # Certify curvature: global DCP first (box-independent, cached), else the
         # sound box-restricted interval-Hessian PSD/NSD certificate (monotone-inherited
         # across sub-boxes, cached; abstains -> None).
-        curv = self._dcp(node)
+        termwise_proof = None
+        termwise_support = None
+        if (os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "1").lower() in {"1", "true", "yes", "on"}
+                and getattr(self.model, "_termwise_proofs", None) is not None
+                and self.model._termwise_proofs.acted):
+            from discopt._relax.convexity.termwise import certificate_for, support_function
+
+            termwise_proof = certificate_for(self._expr(node), self.model, flat_lb, flat_ub)
+            if termwise_proof is not None:
+                termwise_support = support_function(termwise_proof, self.model._termwise_proofs)
+        curv = termwise_proof.curvature if termwise_proof is not None else self._dcp(node)
         if curv == Curvature.CONVEX:
             curvature = "convex"
         elif curv == Curvature.CONCAVE:
@@ -1864,8 +1874,16 @@ class _Builder:
 
         # Sound interval enclosure of g over the box -> finite aux column bounds.
         col_lo, col_hi = self.bounds(node)
+        if termwise_proof is not None:
+            from discopt._relax.convexity.termwise import box_value
+
+            certified_range = box_value(termwise_proof, self.model._termwise_proofs)
+            if certified_range is None:
+                return None
+            col_lo, col_hi = certified_range
         if (
-            not (
+            termwise_proof is None
+            and not (
                 math.isfinite(col_lo)
                 and math.isfinite(col_hi)
                 and max(abs(col_lo), abs(col_hi)) <= _LIFT_MAX_CROSS_TERM_ARG_MAGNITUDE
@@ -1945,6 +1963,7 @@ class _Builder:
                 idxs=tuple(idxs),
                 value_fn=f,
                 grad_fn=grad_f,
+                support_fn=termwise_support,
             )
         )
         self.coverage[id(node)] = ("composite_convex", True)

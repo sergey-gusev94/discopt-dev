@@ -37,6 +37,12 @@ from discopt.modeling.core import from_nl
 CORPUS = sorted((pathlib.Path(__file__).parent / "data" / "minlplib_nl").glob("*.nl"))
 
 
+@pytest.fixture(autouse=True)
+def _no_finite_fibers(monkeypatch):
+    """finite-fibers would solve these small models before the route under test runs."""
+    monkeypatch.setenv("DISCOPT_FINITE_FIBERS", "0")
+
+
 def _gdp_model():
     # The #1430 probe: optimum 5.0; dropping the disjunction gives 0.0.
     m = dm.Model("gdp")
