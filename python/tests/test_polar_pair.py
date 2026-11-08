@@ -1069,6 +1069,7 @@ def test_refused_public_recognition_preserves_count_cache_and_budget(monkeypatch
     warm = model()
     fr._max_expr_node_count(warm)
     prior = fr._ROOT_COUNT_CACHE
+    gate_counts.clear()
     for enabled in (False, True):
         for name in ("DISCOPT_POLAR_PAIR_CONES", "DISCOPT_POLAR_SHARING", "DISCOPT_POLAR_PAIR_PERSPECTIVE"):
             monkeypatch.setenv(name, str(int(enabled)))
