@@ -13149,14 +13149,16 @@ def _scoped_tuning(fn: _F) -> _F:
 _DEEP_SOLVE_DEPTH_GATE = 700
 
 
-def _scoped_deep_recursion(fn: _F) -> _F:
+def _scoped_deep_recursion(fn: _F, *, cache_node_counts: bool = True) -> _F:
     """Run ``fn(model, ...)`` with size-scaled recursion headroom so a model with
     a very deep expression graph cannot crash the solve with ``RecursionError``.
 
     The headroom is gated on the deepest single expression in the model, so the
     common shallow case keeps the default limit and runs inline with no worker
     thread (zero behavioural change). Deep models run on a large-stack worker
-    thread with a raised limit, the proven mechanism from issue #266.
+    thread with a raised limit, the proven mechanism from issue #266. Optional
+    recognition uses ``cache_node_counts=False`` so it cannot warm or evict the
+    ordinary solve's expression-count cache.
     """
 
     @functools.wraps(fn)
@@ -13170,7 +13172,8 @@ def _scoped_deep_recursion(fn: _F) -> _F:
         # ``Model.solve`` sizes the model first and charges that walk to the
         # caller's budget; the count is memoised by body identity, so this call is
         # then a cache hit (``telecomsp_nor_sun``: ~9 s -> ~16 ms).
-        depth = _max_expr_node_count(model)
+        depth = (_max_expr_node_count(model) if cache_node_counts
+                 else _max_expr_node_count(model, cache=False))
         if depth <= _DEEP_SOLVE_DEPTH_GATE:
             return fn(model, *args, **kwargs)
         # A handful of Python frames are entered per node along the deepest path

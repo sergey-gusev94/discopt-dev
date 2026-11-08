@@ -361,14 +361,15 @@ def _iter_constraint_bodies(items) -> Iterator[Expression]:
 _ROOT_COUNT_CACHE: tuple[tuple[Expression, ...], dict[int, int]] = ((), {})
 
 
-def _root_node_counts(roots: list[Expression]) -> list[int]:
+def _root_node_counts(roots: list[Expression], *, cache: bool = True) -> list[int]:
     """:func:`_expr_node_count` of each of *roots*, reusing the previous call's
     counts for roots it already sized (by identity) and one shared memo for the
-    rest."""
+    rest. With ``cache=False``, use only a local memo and leave the shared cache
+    untouched, including on an exceptional exit."""
     global _ROOT_COUNT_CACHE
     # Bind the cached roots locally: while this call runs they stay alive even if
     # another thread replaces the cache, so an id in ``prev`` still names them.
-    prev_roots, prev = _ROOT_COUNT_CACHE
+    prev_roots, prev = _ROOT_COUNT_CACHE if cache else ((), {})
     sizes: dict[int, int] = {}
     held: list[Expression] = []
     counts: list[int] = []
@@ -377,12 +378,13 @@ def _root_node_counts(roots: list[Expression]) -> list[int]:
         if c is None:
             c = _expr_node_count(r, sizes, held)
         counts.append(c)
-    _ROOT_COUNT_CACHE = (tuple(roots), {id(r): c for r, c in zip(roots, counts)})
+    if cache:
+        _ROOT_COUNT_CACHE = (tuple(roots), {id(r): c for r, c in zip(roots, counts)})
     del prev_roots
     return counts
 
 
-def _max_expr_node_count(model: Model) -> int:
+def _max_expr_node_count(model: Model, *, cache: bool = True) -> int:
     """Largest single-expression node count across the objective and every
     constraint body the solve can walk — an upper bound on how deep the
     per-expression walk can recurse.
@@ -397,7 +399,7 @@ def _max_expr_node_count(model: Model) -> int:
     if obj is not None:
         roots.append(obj.expression)
     roots.extend(_iter_constraint_bodies(getattr(model, "_constraints", []) or []))
-    largest = max(_root_node_counts(roots), default=0)
+    largest = max(_root_node_counts(roots, cache=cache), default=0)
     # A ``m.logical`` row is a ``LogicalExpression``, not an ``Expression``; the GDP
     # lowering's ``_to_nnf`` recurses once per level of it inside the solve.
     for c in getattr(model, "_constraints", []) or []:

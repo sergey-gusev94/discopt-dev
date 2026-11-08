@@ -1010,3 +1010,228 @@ def test_refused_lp_keeps_switch_off_certificate_deadline(monkeypatch, public):
     assert pp.current_deadline() is None
     assert pp.ENTRY_CLOCK.get() is None and pp.STATE.get() is None
     assert not pp.BLOCKED.get()
+
+
+@pytest.mark.parametrize("reason", ["prefilter", "canonical_budget", "matching_budget", "term_cap", "mismatch"])
+def test_refused_public_recognition_preserves_count_cache_and_budget(monkeypatch, reason):
+    """Cold counts remain ordinary preprocessing, even after a refused public gate."""
+    import discopt.modeling as dm
+    import discopt.solver as solver
+    from discopt import Model
+    from discopt.modeling.core import SolveResult
+    from discopt._relax import polar_pair as pp, factorable_reform as fr, canonical_expr as ce
+
+    monkeypatch.setenv("DISCOPT_CONVEX_KERNEL", "0")
+    monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS", "0")
+    monkeypatch.setattr(fr, "_ROOT_COUNT_CACHE", ((), {}))
+    clock = [10.0]
+    monkeypatch.setattr(pp.time, "perf_counter", lambda: clock[0])
+    native_count, native_canon, native_rec = fr._expr_node_count, ce.canonicalize, pp.recognitions
+    grants, gate_counts = [], []
+
+    def count(*args, **kwargs):
+        clock[0] += 1.0
+        if not pp.BLOCKED.get() and pp.enabled():
+            gate_counts.append(1)
+        return native_count(*args, **kwargs)
+
+    def backend(model, **kwargs):
+        assert pp.ENTRY_CLOCK.get() is pp.DEADLINE.get() is pp.STATE.get() is None
+        assert not pp.ACTIVE.get()
+        grants.append(kwargs["time_limit"])
+        return SolveResult(status="time_limit")
+
+    def canon(model, **kwargs):
+        if reason == "canonical_budget" and not pp.BLOCKED.get():
+            kwargs["max_work"] = 1
+        return native_canon(model, **kwargs)
+
+    monkeypatch.setattr(fr, "_expr_node_count", count)
+    monkeypatch.setattr(solver, "solve_model", backend)
+    monkeypatch.setattr(ce, "canonicalize", canon)
+    monkeypatch.setattr(pp, "recognitions", lambda dag, work: native_rec(
+        dag, [1] if reason == "matching_budget" else work))
+    if reason == "prefilter":
+        monkeypatch.setattr(pp, "prefilter", lambda model: False)
+    if reason == "term_cap":
+        monkeypatch.setattr(pp, "MAX_TERMS", 1)
+
+    def model():
+        m = Model()
+        r = m.continuous("r", lb=-1, ub=1)
+        a = m.continuous("a", lb=-1, ub=1)
+        m.minimize(r * dm.cos(a))
+        m.subject_to(r * dm.sin(a) >= -2)
+        return m
+
+    # Keep an unrelated model's cache warm while recognition runs; it must
+    # neither evict that cache nor leave the refused model warm for later solves.
+    warm = model()
+    fr._max_expr_node_count(warm)
+    prior = fr._ROOT_COUNT_CACHE
+    for enabled in (False, True):
+        for name in ("DISCOPT_POLAR_PAIR_CONES", "DISCOPT_POLAR_SHARING", "DISCOPT_POLAR_PAIR_PERSPECTIVE"):
+            monkeypatch.setenv(name, str(int(enabled)))
+        m = model()
+        m.solve(time_limit=10, threads=1, deterministic=True)
+        assert grants[-1] == 8.0
+        # Recognition of another model cannot evict the counts that this solve
+        # needs again. The subsequent off solve must still get its warm grant.
+        before = fr._ROOT_COUNT_CACHE
+
+        @pp.scoped
+        def solve(model):
+            assert fr._ROOT_COUNT_CACHE is before
+            return not pp.ACTIVE.get()
+
+        solve(model())
+        assert fr._ROOT_COUNT_CACHE is before
+        monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "0")
+        monkeypatch.setenv("DISCOPT_POLAR_SHARING", "0")
+        monkeypatch.setenv("DISCOPT_POLAR_PAIR_PERSPECTIVE", "0")
+        m.solve(time_limit=10, threads=1, deterministic=True)
+    assert prior[0]  # the control began with a real populated cache
+    assert grants == [8.0, 10.0, 8.0, 10.0]
+    assert bool(gate_counts) == (reason != "prefilter")
+    assert not pp.BLOCKED.get()
+
+
+@pytest.mark.parametrize("kind", ["disjunction", "indicator", "logical"])
+def test_unsupported_original_constraint_refuses_before_canonicalization(monkeypatch, kind):
+    import discopt.modeling as dm
+    from discopt import Model
+    from discopt._relax import polar_pair as pp, canonical_expr as ce
+
+    monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS", "0")
+    native_canon = ce.canonicalize
+
+    def canon(*args, **kwargs):
+        if pp.enabled() and not pp.BLOCKED.get():
+            pytest.fail("unsupported original rows reached polar canonicalization")
+        return native_canon(*args, **kwargs)
+
+    monkeypatch.setattr(ce, "canonicalize", canon)
+    results = []
+    for enabled in (False, True):
+        for name in ("DISCOPT_POLAR_PAIR_CONES", "DISCOPT_POLAR_SHARING", "DISCOPT_POLAR_PAIR_PERSPECTIVE"):
+            monkeypatch.setenv(name, str(int(enabled)))
+        m = Model()
+        x = m.continuous("x", lb=0, ub=1)
+        m.minimize(x)
+        m.subject_to(dm.sin(x) >= -2)
+        m.subject_to(dm.cos(x) >= -2)
+        if kind == "disjunction":
+            m.either_or([[x >= 0], [x <= 1]])
+        elif kind == "indicator":
+            m.if_then(m.binary("z"), [x >= 0])
+        else:
+            b = m.boolean("b")
+            m.logical(b | ~b)
+        r = m.solve(time_limit=10, threads=1, deterministic=True, max_nodes=1)
+        results.append((r.status, r.objective, r.bound, r.node_count, r.root_bound,
+                        r.algorithm_route, r.gap_certified))
+    assert results[0][0] == "optimal"
+    assert results[0] == results[1]
+    assert not pp.BLOCKED.get()
+
+
+@pytest.mark.parametrize("phase", ["prefilter", "canonicalize", "recognitions", "flat_variable_bounds", "binary_indices"])
+def test_unexpected_gate_error_refuses_but_ordinary_error_propagates(monkeypatch, phase):
+    from discopt._relax import polar_pair as pp, canonical_expr as ce, model_utils
+
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    owner = ce if phase == "canonicalize" else model_utils if phase == "flat_variable_bounds" else pp
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("gate failure")
+
+    monkeypatch.setattr(owner, phase, broken)
+    calls = []
+
+    @pp.scoped
+    def solve(model):
+        calls.append(model)
+        assert pp.BLOCKED.get() and not pp.ACTIVE.get()
+        assert pp.ENTRY_CLOCK.get() is pp.DEADLINE.get() is pp.STATE.get() is None
+        return "ordinary"
+
+    m = _matched_model()
+    assert solve(m) == "ordinary"
+
+    @pp.scoped
+    def solve_model(model):
+        calls.append(model)
+        raise ValueError("ordinary failure")
+
+    with pytest.raises(ValueError, match="ordinary failure"):
+        solve_model(m)
+    assert calls == [m, m]
+    assert not pp.BLOCKED.get()
+
+
+def test_declined_solve_releases_recognition_dag(monkeypatch):
+    import gc
+    import weakref
+    import discopt.modeling as dm
+    from discopt import Model
+    from discopt._relax import polar_pair as pp, canonical_expr as ce
+
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    native = ce.canonicalize
+    dags = []
+
+    def canon(*args, **kwargs):
+        dag = native(*args, **kwargs)
+        dags.append(weakref.ref(dag))
+        return dag
+
+    monkeypatch.setattr(ce, "canonicalize", canon)
+    m = Model()
+    r = m.continuous("r", lb=-1, ub=1)
+    a = m.continuous("a", lb=-1, ub=1)
+    m.minimize(r * dm.cos(a))
+    m.subject_to(r * dm.sin(a) >= -2)
+
+    @pp.scoped
+    def solve(model):
+        gc.collect()
+        assert dags and all(ref() is None for ref in dags)
+        assert pp.BLOCKED.get() and not pp.ACTIVE.get()
+
+    solve(m)
+
+
+@pytest.mark.parametrize("vector", [False, True])
+def test_recognition_leaves_model_local_caches_unchanged(monkeypatch, vector):
+    import discopt.modeling as dm
+    from discopt import Model
+    from discopt._relax import polar_pair as pp
+
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    m = Model()
+    r = m.continuous("r", shape=(2,) if vector else (), lb=-1, ub=1)
+    a = m.continuous("a", shape=(2,) if vector else (), lb=-1, ub=1)
+    p, q = r * dm.cos(a), r * dm.sin(a)
+    m.minimize(dm.sum(p) if vector else p)
+    m.subject_to(q >= -2)
+    roots = m._expressions_children_first()
+    missing = object()
+
+    def snapshot():
+        return (getattr(m, "_flat_var_offsets_cache", missing),
+                tuple((id(n), getattr(n, "_scalarize_shape", missing)) for n in roots),
+                tuple(tuple((k, id(v)) for k, v in var._elem_cache.items()) for var in m._variables))
+
+    before = snapshot()
+
+    @pp.scoped
+    def solve(model):
+        assert not pp.ACTIVE.get() and pp.BLOCKED.get()
+        assert snapshot() == before
+
+    # Refusal must leave both cold memos and any later warm memos intact.
+    solve(m)
+    from discopt._relax.canonical_expr import canonicalize
+    canonicalize(m)
+    before = snapshot()
+    solve(m)

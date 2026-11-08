@@ -309,6 +309,78 @@ def solve_clock_start(model, entry, time_limit=None):
     return time.perf_counter()
 
 
+def admission(model, *, public, gate_start):
+    """Return scope state, releasing recognition data before the solver runs."""
+    if not prefilter(model):
+        return None
+    from discopt.modeling.core import Constraint
+
+    # The ordinary solver lowers GDP/logic rows later. The canonicalizer
+    # accepts only expression rows; leave every other kind to that solver.
+    if any(not isinstance(c, Constraint) for c in model._constraints):
+        return None
+    from discopt._relax.canonical_expr import canonicalize
+    from discopt._relax.model_utils import flat_variable_bounds
+
+    # Canonicalization also fills model-local offset/shape/index memos. Keep
+    # those writes private rather than changing later ordinary solves. The
+    # canonical DAG is only an admission probe; no clone data enters State.
+    source = model.clone()
+
+    def recognize(source):
+        return canonicalize(source, max_work=MAX_VISITS)
+
+    if public:
+        # Count with a local memo: recognition must neither warm nor evict
+        # the ordinary solve's cache, even when this gate later refuses.
+        from discopt.solver import _scoped_deep_recursion
+
+        dag = _scoped_deep_recursion(recognize, cache_node_counts=False)(source)
+    else:
+        dag = recognize(source)
+    work = [MAX_VISITS]
+    matches = list(recognitions(dag, work))
+    if len(matches) > MAX_TERMS:
+        return None
+    seen = {}
+    orientations = {}
+    for hit in matches:
+        if hit:
+            sc, a, t, sg, c, trig = hit
+            seen.setdefault((sc, a), set()).add(t)
+            orientations.setdefault((sc, a, t), set()).add(sg)
+    lb, ub = flat_variable_bounds(model)
+    admitted = False
+    binary = binary_indices(model)
+    for (sc, a), ts in seen.items():
+        if ts != {"sin", "cos"}:
+            continue
+        if os.environ.get("DISCOPT_POLAR_SHARING") == "1" and any(
+            len(orientations.get((sc, a, t), ())) == 2 for t in ts
+        ):
+            admitted = True
+        if os.environ.get("DISCOPT_POLAR_PAIR_CONES") == "1":
+            if len(sc) == 2 or (
+                len(sc) == 1 and (lb[sc[0]] >= 0 or ub[sc[0]] <= 0)
+            ):
+                admitted = True
+            if (
+                len(sc) == 3
+                and sum(i in binary for i in sc) == 1
+                and os.environ.get("DISCOPT_POLAR_PAIR_PERSPECTIVE") == "1"
+            ):
+                admitted = True
+    if not admitted:
+        return None
+    state = State(
+        model,
+        tuple(zip(map(float, lb), map(float, ub))),
+        seconds=time.perf_counter() - gate_start,
+    )
+    state.recognition_work = MAX_VISITS - work[0]
+    return state
+
+
 def scoped(fn):
     """Scope the safe interval policy to matched models, before preprocessing.
 
@@ -356,70 +428,15 @@ def scoped(fn):
         previous = STATE.get()
         if previous is not None:
             return fn(model, *args, **kwargs)
-        if not prefilter(model):
-            return declined()
-        from discopt._relax.canonical_expr import canonicalize
-        from discopt._relax.model_utils import flat_variable_bounds
-        from discopt._relax.canonical_expr import RelaxationBuildAborted
-
-        def recognize(source):
-            return canonicalize(source, max_work=MAX_VISITS)
-
         try:
-            if fn.__name__ == "solve":
-                # Public Model.solve probes convexity before solve_model. Use
-                # the owner's deep-stack helper for recognition only, leaving
-                # the ordinary solve/thread route unchanged on a refusal.
-                from discopt.solver import _scoped_deep_recursion
-
-                dag = _scoped_deep_recursion(recognize)(model)
-            else:
-                dag = recognize(model)
-        except RelaxationBuildAborted:
+            state = admission(model, public=fn.__name__ == "solve", gate_start=gate_start)
+        except Exception:
+            # This optional gate must fail closed on unsupported input or an
+            # unexpected recognition error. Keep the ordinary solve OUTSIDE
+            # this handler so its own diagnostics and exceptions propagate.
+            state = None
+        if state is None:
             return declined()
-        work = [MAX_VISITS]
-        try:
-            matches = list(recognitions(dag, work))
-        except RelaxationBuildAborted:
-            return declined()
-        if len(matches) > MAX_TERMS:
-            return declined()
-        seen = {}
-        orientations = {}
-        for hit in matches:
-            if hit:
-                sc, a, t, sg, c, trig = hit
-                seen.setdefault((sc, a), set()).add(t)
-                orientations.setdefault((sc, a, t), set()).add(sg)
-        lb, ub = flat_variable_bounds(model)
-        admitted = False
-        binary = binary_indices(model)
-        for (sc, a), ts in seen.items():
-            if ts != {"sin", "cos"}:
-                continue
-            if os.environ.get("DISCOPT_POLAR_SHARING") == "1" and any(
-                len(orientations.get((sc, a, t), ())) == 2 for t in ts
-            ):
-                admitted = True
-            if os.environ.get("DISCOPT_POLAR_PAIR_CONES") == "1":
-                if len(sc) == 2 or (
-                    len(sc) == 1 and (lb[sc[0]] >= 0 or ub[sc[0]] <= 0)
-                ):
-                    admitted = True
-                if (
-                    len(sc) == 3
-                    and sum(i in binary for i in sc) == 1
-                    and os.environ.get("DISCOPT_POLAR_PAIR_PERSPECTIVE") == "1"
-                ):
-                    admitted = True
-        if not admitted:
-            return declined()
-        state = State(
-            model,
-            tuple(zip(map(float, lb), map(float, ub))),
-            seconds=time.perf_counter() - gate_start,
-        )
-        state.recognition_work = MAX_VISITS - work[0]
         # Do not reuse bounds or curvature cached by an earlier unsafe/off solve.
         clear_range_caches(model)
         token = STATE.set(state)
