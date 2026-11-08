@@ -43,6 +43,7 @@ import numpy as np
 # does not pull in JAX. The JAX-dependent helpers (NLPEvaluator, alphaBB,
 # nonlinear bound tightening) are imported lazily at their nonlinear-path call
 # sites, so a pure LP/MILP/MIQP solve never pays JAX/XLA cold-start.
+from discopt._feature_markers import feature_marker
 from discopt import _timing
 from discopt._relax import _fallback
 from discopt._relax._numeric import roundoff_slack
@@ -61,8 +62,10 @@ from discopt.constants import DEFAULT_VARIABLE_BOUND
 from discopt.constants import INFEASIBILITY_SENTINEL as _INFEASIBILITY_SENTINEL
 from discopt.constants import SENTINEL_THRESHOLD as _SENTINEL_THRESHOLD
 from discopt.constants import clip_start_box as _clip_start_box
+from discopt.debug import carry_solve_depth as _debug_carry_solve_depth
 from discopt.debug import instruments_this_solve as _debug_instruments_this_solve
 from discopt.debug import outermost_solve as _debug_outermost_solve
+from discopt.debug import solve_depth as _debug_solve_depth
 from discopt.modeling.core import (
     Constant,
     Constraint,
@@ -3233,14 +3236,17 @@ def _presolve_bound_propagation_enabled() -> bool:
     Measured on the MINLPLib syn/rsyn class (#1061), root presolve terminating
     ``NoProgress`` with ``n_tightened=0``:
 
-    ============  =============  ==========  ===========================
+    ============  =============  ==========  ====================
+
     instance      inf ub before  inf ub kept  ``stats`` entries tighter
-    ============  =============  ==========  ===========================
+    ============  =============  ==========  ====================
+
     ``syn40m``    83             83           87 of 130
     ``rsyn0840m`` 169            169          -
     ``syn20m02m`` 122            122          -
     ``rsyn0805m`` 99             99           91 of 161
-    ============  =============  ==========  ===========================
+    ============  =============  ==========  ====================
+
 
     The FBBT kernel run directly on the *identical* repr drives every one of
     those to a finite bound (83/169/122/99 -> 0), and ``stats['fbbt']['ub']``
@@ -8581,13 +8587,16 @@ def _stamp_reported_gap(
     Measured on the six-hump camel (#1386), every row of which converged exactly
     as documented:
 
-    ===============  ============  ===============  ==========
+    ===============  ============  ===============  ===
+
     gap_tolerance    reported gap  criterion's gap  converged?
-    ===============  ============  ===============  ==========
+    ===============  ============  ===============  ===
+
     0.9                    8.5706           0.8955  yes
     0.99                  56.0947           0.9825  yes
     1.0                  258.3641           1.0000  yes
-    ===============  ============  ===============  ==========
+    ===============  ============  ===============  ===
+
 
     So a caller doing the natural ``assert r.gap <= gap_tolerance`` saw it
     violated on a correctly converged solve, by up to 258x. Below unit objective
@@ -9631,6 +9640,7 @@ def _classify_model_convexity(
     *,
     failure_label: str = "Convexity detection failed",
     log_nonconvex_continuous: bool = False,
+    _allow_termwise: bool = True,
 ) -> tuple[bool, bool, list[bool] | None]:
     """Run the sound model convexity classifier once for solver dispatch.
 
@@ -9656,7 +9666,7 @@ def _classify_model_convexity(
     conservative verdict that routes to spatial Branch and Bound.
     """
     cached = getattr(model, "_convexity_classification_cache", None)
-    if cached is not None:
+    if cached is not None and _allow_termwise:
         return cast("tuple[bool, bool, list[bool] | None]", cached)
 
     from discopt._relax.convexity.rules import ConvexityBudgetExceeded
@@ -9674,9 +9684,14 @@ def _classify_model_convexity(
 
         # use_certificate=True enables the sound interval-Hessian fallback
         # for constraints/objective the syntactic walker leaves unproven.
-        is_convex, constraint_mask = _classify_convexity(
-            model, use_certificate=True, deadline=deadline
-        )
+        if _allow_termwise:
+            is_convex, constraint_mask = _classify_convexity(
+                model, use_certificate=True, deadline=deadline
+            )
+        else:
+            is_convex, constraint_mask = _classify_convexity(
+                model, use_certificate=True, deadline=deadline, _termwise=False
+            )
         if log_nonconvex_continuous and not is_convex:
             logger.info("Nonconvex continuous model detected — using spatial Branch and Bound")
         result = (True, bool(is_convex), list(constraint_mask))
@@ -9862,9 +9877,11 @@ def _convex_minlp_route_enabled() -> bool:
     class the route exists for. Control arm = the shipping default; test arm =
     the shipping default plus the route:
 
-    ==========================  ==================
+    ==========================  ===========
+
     criterion                   result
-    ==========================  ==================
+    ==========================  ===========
+
     unsound bounds                               0
     certification regressions                    0
     dual bound tighter / looser              8 / 3
@@ -9872,7 +9889,8 @@ def _convex_minlp_route_enabled() -> bool:
     incumbent gained / lost                  2 / 0
     objective better / worse                 6 / 2
     total wall OFF / ON            1561.6 / 1469.6
-    ==========================  ==================
+    ==========================  ===========
+
 
     Cert-clean AND net-positive, so it graduates. The wins are not marginal:
     ``rsyn0805m`` 1206.21 -> 1296.1206 (the oracle optimum), ``syn15m03m``
@@ -9907,15 +9925,18 @@ def _convex_route_oa_master() -> str:
     HiGHS master on every panel measured (certified / total wall, plain
     ``solve(time_limit=30)``, arms interleaved):
 
-    ======================================  ===============  ===============
+    ======================================  ===============  ========
+
     panel                                   ``auto``         ``highs``
-    ======================================  ===============  ===============
+    ======================================  ===============  ========
+
     in-repo routed, unscaled (26)           26 / 58.9 s      26 / 66.0 s
     ...rows scaled 10^U(-3,3)               24 / 84.1 s      25 / 62.0 s
     ...rows scaled 10^U(-6,6)               20 / 248.8 s     22 / 142.1 s
     syn/rsyn (51), DISCOPT_CONVEX_KERNEL=0  22 / 893.6 s     31 / 632.0 s
     syn/rsyn (51), default kernel ON        20 / 1040.0 s    20 / 1040.3 s
-    ======================================  ===============  ===============
+    ======================================  ===============  ========
+
 
     Setting it to anything but ``highs`` now raises rather than being silently
     ignored (``auto`` would otherwise run a different engine than asked). A
@@ -10001,13 +10022,16 @@ def _convex_minlp_auto_route(model: Model) -> tuple[Optional[str], str, dict[str
     1833.9 against an optimum of 67.71 on ``syn40m``, 27x). Measured at 60 s per
     instance, only the algorithm changed:
 
-    ==============  ======================  ====================
+    ==============  ======================  =============
+
     instance        default spatial path    ``mip_nlp_method="oa"``
-    ==============  ======================  ====================
+    ==============  ======================  =============
+
     ``rsyn0805m``   feasible, 13.9% off     optimal, 9.8 s
     ``syn40m``      feasible, 51.0% off     optimal, 59.2 s
     ``syn20m02m``   feasible, 63.7% off     optimal, 23.5 s
-    ==============  ======================  ====================
+    ==============  ======================  =============
+
 
     The target used to be ``"oa"``, "because ``lp_nlp_bb`` hard-requires a Gurobi
     license — see #1060, which must land before that becomes selectable
@@ -10016,13 +10040,16 @@ def _convex_minlp_auto_route(model: Model) -> tuple[Optional[str], str, dict[str
     Measured 2026-08-29 at the default 60 s on the #1066 rows the ``"oa"`` target
     did not close, reference optimum in brackets:
 
-    ==========================  =====================  ========================
+    ==========================  =====================  =================
+
     instance                    ``"oa"``               ``lp_nlp_bb``
-    ==========================  =====================  ========================
+    ==========================  =====================  =================
+
     ``rsyn0830m`` [510.072]     feasible, 60.2 s       **optimal, 4.9 s**
     ``rsyn0840m`` [325.555]     feasible, 62.7 s       **optimal, 8.4 s**
     ``rsyn0820m02m`` [1092.09]  feasible 102% off      **optimal, 39.3 s**
-    ==========================  =====================  ========================
+    ==========================  =====================  =================
+
 
     **The target is back to ``"oa"`` (#1141, 2026-08-31).** Between 2026-08-29
     and 2026-08-31 this route pinned ``{"milp_solver": "highs"}``. That was wrong
@@ -10041,15 +10068,18 @@ def _convex_minlp_auto_route(model: Model) -> tuple[Optional[str], str, dict[str
     215 soundness checks / 0 violations (``scratchpad/1141/panel_route_default.py``;
     ``docs/dev/performance-plan.md`` §25.11):
 
-    =========================  ============  ==========  ==========
+    =========================  ============  ==========  ===
+
     arm                        certificates  incumbents  total wall
-    =========================  ============  ==========  ==========
+    =========================  ============  ==========  ===
+
     ``pre`` (route -> highs)   26            26          35.6 s
     ``lp_nlp_bb`` in-house     23            25          174.2 s
     ...same, guard off         24            25          162.3 s
     **``oa``**                 **24**        **26**      118.7 s
     ...in-house, no reserve    20            25          200.7 s
-    =========================  ============  ==========  ==========
+    =========================  ============  ==========  ===
+
 
     ``"oa"`` is the best target available without an optional dependency: it
     loses two certificates against the HiGHS route (``clay0303hfsg``, ``tls2``)
@@ -10382,15 +10412,18 @@ def _convex_route_decision_point_enabled() -> bool:
     tree under test and asserted at import): the 61-instance in-repo corpus at
     20 s, OFF/ON interleaved per instance (66 pairs), scored on both bars --
 
-    ==============================  ==================
+    ==============================  ===========
+
     criterion                       result
-    ==============================  ==================
+    ==============================  ===========
+
     certificates lost                                0
     certificates gained              1 (clay0303hfsg)
     objective vs oracle beyond tol                   0
     total wall OFF / ON               417.9 / 407.9 s
     materially faster / slower                   3 / 1
-    ==============================  ==================
+    ==============================  ===========
+
 
     Cert-clean AND net-positive. The in-repo corpus holds no ``syn``/``rsyn``
     instance -- the class the route exists for -- so it was supplemented, as the
@@ -10441,15 +10474,18 @@ def _convex_route_progress_guard_enabled() -> bool:
     ``minlplib.solu`` in each model's own sense
     (``scratchpad/issue1066/grad_panel_v2.json``):
 
-    ==========================  =========  =========
+    ==========================  =========  ==
+
     criterion                   OFF        ON
-    ==========================  =========  =========
+    ==========================  =========  ==
+
     certified                   55 / 79    **56 / 79**
     total wall                  1817.3 s   **1799.5 s**
     certificates lost           --         0
     incumbents worse            --         0
     dual bounds tighter/looser  --         6 / 3
-    ==========================  =========  =========
+    ==========================  =========  ==
+
 
     290 soundness checks executed, 0 violations: no incumbent beat its reference
     optimum, no dual bound crossed one, and no row lost a dual bound it had. The
@@ -10583,13 +10619,16 @@ class _RouteProgressGuard:
     exact, because up to the instant the guard fires the run it judges *is* the
     recorded full-budget run):
 
-    ======================  ==========  ==========
+    ======================  ==========  ===
+
     criterion               fixed 50%   guarded
-    ======================  ==========  ==========
+    ======================  ==========  ===
+
     certified               7 / 15      **8 / 15**
     total wall              1388.2 s    **1376.4 s**
     rows left with no dual bound     0  0
-    ======================  ==========  ==========
+    ======================  ==========  ===
+
 
     That replay scored certificates and wall only -- it never scored incumbent
     quality, which is exactly why it missed the ``rsyn0840m`` collapse above and
@@ -10941,14 +10980,17 @@ def _merge_route_and_fallback(route, fallback, is_maximize: bool):
     Measured on ``rsyn0840m`` at a 60 s limit (internal minimize sense; the
     model is a maximize):
 
-    ==========================  ===========
+    ==========================  ====
+
     arm                         reported obj
-    ==========================  ===========
+    ==========================  ====
+
     default path, 60 s          211.020
     default path, 30 s          70.351
     route + seeded fallback     **-11.413**
     route + unseeded fallback   70.351
-    ==========================  ===========
+    ==========================  ====
+
 
     The seeded run's log shows exactly the mechanism: the warm start pins the
     incumbent at internal 11.413, after which fractional diving and LNS RINS
@@ -11414,13 +11456,16 @@ def _ipx_cheap_first_enabled() -> bool:
     wall clock on the same 12 instances -- interleaved ON/OFF, 2 reps, 60 s limit,
     pooled sd <= 0.26 s -- the lift is **faster on 11 of 12**, and the totals are:
 
-    ====================  ========  =========
+    ====================  ========  ==
+
     metric                gate ON   gate OFF
-    ====================  ========  =========
+    ====================  ========  ==
+
     total wall            81.6 s    **7.4 s**
     total nodes           11474     12328
     certifications lost   0         0
-    ====================  ========  =========
+    ====================  ========  ==
+
 
     The gate is **11.1x slower** in wall clock for a 6.9 % node saving. Per
     instance the lift wins by 30.3x (``ex1264``), 33.0x (``prob03``), 24.2x
@@ -11628,12 +11673,15 @@ def _ipx_race_enabled() -> bool:
     the original model, every bound checked against the best certified objective:
     533 checks, 0 failures.
 
-    ===================  ==========  =========
+    ===================  ==========  ==
+
     rule                 total wall  certified
-    ===================  ==========  =========
+    ===================  ==========  ==
+
     always lift (OFF)     330.0 s     37 / 43
     race (ON)             261.0 s     39 / 43
-    ===================  ==========  =========
+    ===================  ==========  ==
+
 
     Faster beyond 2 sd and 1.2x: ``dense_n15_s0`` 24.5 -> 8.8 s, ``dense_n18_s0``
     23.6 -> 9.7 s, ``sparse_n40`` 20.1 -> 6.3 s, ``denselin_n15`` 23.3 -> 12.4 s,
@@ -13180,13 +13228,18 @@ def _scoped_deep_recursion(fn: _F) -> _F:
         # back. Without this a deep model's B&B marked enforcement on the worker and
         # the caller refused a correctly screened result (lazy TSP, n=24), and a
         # callback failure on the worker was invisible to the #1436 refusal.
-        worker_state: dict[str, Any] = {}
+        # The solve depth is thread-local too. With binary aliases on, a solve nested
+        # in another stays nested on the worker, so only the outermost one tries them;
+        # otherwise the worker starts at depth 0, as any fresh thread does.
+        worker_state: dict[str, Any] = {"solve_depth": _binary_aliases_worker_depth()}
         caller_thread = threading.get_ident()
 
         def _run_and_capture():
             if threading.get_ident() == caller_thread:  # ran inline: nothing to carry
                 return fn(model, *args, **kwargs)
             worker_state["ran_on_worker"] = True
+            if worker_state["solve_depth"]:
+                _debug_carry_solve_depth(worker_state["solve_depth"])
             _CALLBACK_ENFORCEMENT.enforced = False
             _CALLBACK_FAILURES.failures = []
             try:
@@ -13968,6 +14021,40 @@ def _fractional_homogenization(solve):
     return wrapped
 
 
+def _binary_aliases_switch() -> bool:
+    """``DISCOPT_BINARY_ALIASES``, default on."""
+    flag = os.environ.get("DISCOPT_BINARY_ALIASES", "1").strip().lower()
+    return flag not in ("", "0", "false", "off", "no")
+
+
+def _binary_aliases_requested() -> bool:
+    """Whether this solve tries binary aliases.
+
+    Only the outermost solve on a thread tries them: the feature's own transformed and
+    fallback solves, and every heuristic sub-solve, re-enter ``solve_model`` nested. An
+    explicit ``tuning`` keeps the ordinary route.
+    """
+    if not _binary_aliases_switch():
+        return False
+    return _debug_solve_depth() == 1 and not _EXPLICIT_TUNING.get()
+
+
+def _binary_aliases_worker_depth() -> int:
+    """The solve depth a deep-recursion worker thread starts at.
+
+    With binary aliases on, the depth of the solve moving there, so a nested solve
+    stays nested. Otherwise 0, as on any fresh thread.
+    """
+    return _debug_solve_depth() if _binary_aliases_switch() else 0
+
+
+def _solve_with_binary_aliases(entry_args: dict, abs_gap_tol: float) -> Optional[SolveResult]:
+    """Run :func:`discopt.solvers.binary_aliases.solve_with_binary_aliases` on this call."""
+    from discopt.solvers.binary_aliases import solve_with_binary_aliases
+
+    return solve_with_binary_aliases(entry_args, solve_model, abs_gap_tol)
+
+
 @_solve_leaves_model_unchanged
 @_fractional_homogenization
 @_refusing_on_callback_failure
@@ -14658,6 +14745,19 @@ def solve_model(
     if _root_cut_max < 1:
         raise ValueError(f"root_cut_max must be >= 1, got {_root_cut_max}")
 
+    # Optional binary aliases, after validation and with this solve's gap tolerances
+    # recorded, so the published result passes the same certificate checks. The check
+    # sits in this body, not in a wrapper, and binds no new local, so a solve the
+    # feature leaves alone runs at the ordinary call depth and frame sizes: the timing
+    # of native callbacks into Python depends on both.
+    if _binary_aliases_requested():
+        result = _solve_with_binary_aliases(_ipx_entry_args, abs_gap_tol)
+        if result is not None:
+            return result
+        # The gate's time counts against this solve's budgets.
+        time_limit = _ipx_entry_args["time_limit"]
+        incumbent_time_extension = _ipx_entry_args["incumbent_time_extension"]
+
     # Anchor the whole-solve clock HERE, before any reformulation / presolve /
     # relaxation-build work — not at the B&B loop entry below. Preprocessing
     # (root presolve, OBBT, relaxation build) can take tens of seconds on large
@@ -14668,6 +14768,21 @@ def solve_model(
     # preprocessing, and ``_remaining_budget()`` lets each preprocessing phase
     # clamp its own internal budget to the time actually left.
     _solve_t0 = time.perf_counter()
+
+    # Optional complete exact search before reformulation or nonlinear work.
+    # Explicit backend choices and callback solves retain their owning route.
+    if os.environ.get("DISCOPT_INTEGER_QUADRATIC", "1") == "1":
+        from discopt._relax.integer_quadratic import default_route, try_solve
+
+        if not _EXPLICIT_TUNING.get() and default_route(_ipx_entry_args, solve_model):
+            _integer_quadratic = try_solve(
+                model, time_limit=float(time_limit) - (time.perf_counter() - _solve_t0),
+                gap_tolerance=float(gap_tolerance), abs_gap_tolerance=abs_gap_tol,
+            )
+            if _integer_quadratic is not None:
+                _integer_quadratic.wall_time = time.perf_counter() - _solve_t0
+                _integer_quadratic.python_time = _integer_quadratic.wall_time
+                return _integer_quadratic
 
     def _remaining_budget() -> float:
         return max(0.0, float(time_limit) - (time.perf_counter() - _solve_t0))
@@ -15186,6 +15301,223 @@ def solve_model(
             "that GDP decomposition route has no hook that screens candidate incumbents.",
         )
 
+    # Optional exact assignment-clique presolve. The off path reads only its
+    # switch; imports and model recognition occur only in the enabled arm.
+    if os.environ.get("DISCOPT_GRID_COUNTS", "1") == "1":
+        if (
+            _solver in (None, "bb")
+            and presolve
+            and decomposition is None
+            and lazy_constraints is None
+            and incumbent_callback is None
+            and node_callback is None
+            and cut_callback is None
+            and nlp_bb is not True
+            and nlp_solver == "pounce"
+            and milp_backend is None
+            and gdp_method in ("big-m", "auto")
+            and gdp_options is None
+            and not kwargs
+            and highs_options is None
+            and ipopt_options is None
+        ):
+            from discopt.solvers.grid_counts import solve_grid_counts
+
+            _grid_result = solve_grid_counts(
+                model,
+                started=_solve_t0,
+                deadline=min(_solve_t0 + float(time_limit), time.perf_counter() + 1.0),
+            )
+            if _grid_result is not None:
+                return _grid_result
+
+    # Complete optional finite proof. The disabled path reads only its switch.
+    if os.environ.get("DISCOPT_REFLECTION_RESCUE", "1") == "1":
+        if (
+            _solver in (None, "bb")
+            and presolve
+            and decomposition is None
+            and not _feasibility_callbacks
+            and node_callback is None
+            and cut_callback is None
+            and initial_point is None
+            and warm_start is None
+            and decomposition_structure is None
+            and not record_decomposition
+            and batch_size == 16
+            and strategy == "best_first"
+            and sparse is None
+            and not cutting_planes
+            and not psd_cuts
+            and not rlt_cuts
+            and rlt == "auto"
+            and cuts == "auto"
+            and partitions == 0
+            and not use_learned_relaxations
+            and mccormick_bounds == "auto"
+            and not lagrangian_bound
+            and lagrangian_frequency == 1
+            and lagrangian_method == "subgradient"
+            and not skip_convex_check
+            and not presolve_polynomial
+            and not presolve_reverse_ad
+            and in_tree_presolve_stride == 1
+            and not eigenvalue_root_bound
+            and relaxation_arithmetic == "mccormick"
+            and subnlp_enabled
+            and subnlp_backend == "auto"
+            and subnlp_frequency == 20
+            and subnlp_max_calls == 200
+            and subnlp_options is None
+            and structure_cuts is None
+            and root_cut_rounds is None
+            and root_cut_max is None
+            and _lns_enabled
+            and rens
+            and nlp_bb is None
+            and nlp_solver == "pounce"
+            and milp_backend is None
+            and milp_cuts is None
+            and branching_rule is None
+            and gdp_method in ("big-m", "auto")
+            and gdp_options is None
+            and not kwargs
+            and highs_options is None
+            and ipopt_options is None
+            and pounce_options is None
+            and pounce_scaling is None
+            and not _EXPLICIT_TUNING.get()
+        ):
+            from discopt.solvers.reflection_rescue import try_reflection_rescue
+
+            _reflection_deadline = _role2_deadline(time.perf_counter() + 8.0)
+            _reflection_result = try_reflection_rescue(
+                model, started=_solve_t0,
+                deadline=min(
+                    _solve_t0 + float(time_limit),
+                    _reflection_deadline if _reflection_deadline is not None else math.inf,
+                ),
+            )
+            if _reflection_result is not None:
+                return _reflection_result
+
+    # The structural reduction has no callback or explicit-backend contract.
+    # With the switch off, even its recognizer and decimal evaluator stay lazy.
+    if _tuning().diagonal_attainment:
+        if (
+            solver is None
+            and not kwargs
+            and decomposition is None
+            and presolve
+            and lazy_constraints is None
+            and incumbent_callback is None
+            and node_callback is None
+            and cut_callback is None
+            and nlp_solver == "pounce"
+            and milp_backend is None
+            and nlp_bb is None
+            and milp_cuts is None
+            and branching_rule is None
+            and highs_options is None
+            and pounce_scaling is None
+            and ipopt_options is None
+        ):
+            from discopt._relax.diagonal_attainment import prove_diagonal_attainment
+
+            _diagonal_started = time.perf_counter()
+            _diagonal_admitted: list[bool] = []
+            _diagonal = prove_diagonal_attainment(
+                model,
+                deadline=min(model._solve_deadline, _role2_deadline(time.perf_counter() + 0.1)),
+                admitted=_diagonal_admitted,
+            )
+            _diagonal_acted = _diagonal is not None and _gap_values_converged(
+                _diagonal.upper, _diagonal.lower, gap_tolerance, abs_gap_tol
+            )
+            feature_marker(
+                "diagonal-attainment",
+                applicable=_diagonal_admitted,
+                acted=_diagonal_acted,
+                seconds=time.perf_counter() - _diagonal_started,
+            )
+            if _diagonal_acted:
+                return SolveResult(
+                    status="optimal",
+                    objective=_diagonal.upper,
+                    bound=_diagonal.lower,
+                    gap_certified=True,
+                    bound_source="exact_search",
+                    gap=_gap_mod.reported_gap(
+                        _diagonal.upper, _diagonal.lower, abs_tol=abs_gap_tol
+                    ),
+                    x={v.name: np.asarray(float(_diagonal.value)) for v in model._variables},
+                    wall_time=time.perf_counter() - _solve_t0,
+                    node_count=0,
+                    termination="exhausted",
+                    algorithm_route="diagonal_attainment",
+                    solver_stats={
+                        "diagonal_attainment/variables": len(model._variables),
+                        "diagonal_attainment/domain_size": _diagonal.domain_size,
+                        "diagonal_attainment/value": _diagonal.value,
+                    },
+                )
+
+    # Complete finite proofs inspect the original model, before reformulations
+    # or presolve. Explicit engines and callbacks retain their owning route.
+    # With the switch off no feature module is imported or source inspected.
+    if os.environ.get("DISCOPT_FINITE_FIBERS", "1") == "1":
+        if (
+            _solver in (None, "bb") and not _feasibility_callbacks
+            and node_callback is None and cut_callback is None
+            and decomposition is None and nlp_bb is not True
+            and milp_backend is None and not _tree_opts and not kwargs
+        ):
+            from discopt.solvers.finite_fibers import solve as _solve_finite_fibers
+
+            _finite_result = _solve_finite_fibers(
+                model, solve_started=_solve_t0, time_limit=time_limit,
+                gap_tolerance=gap_tolerance, abs_gap_tolerance=abs_gap_tol,
+            )
+            if _finite_result is not None:
+                return _finite_result
+
+    # Optional proved upper bound on the terminal eigenvalue of nuclear reload
+    # models. The disabled path reads only its switch. On a match the solve goes
+    # on with a copy of the model whose objective variable has the bound, so the
+    # caller's model keeps its declared box. Options that hold objects of the
+    # caller's model keep the model itself.
+    _caller_model = model
+    if os.environ.get("DISCOPT_NUCLEAR_ROOT_BOUNDS", "1") == "1":
+        _nuclear_started = time.perf_counter()
+        _nuclear_match = None
+        _nuclear_acted = False
+        if (
+            not _feasibility_callbacks
+            and node_callback is None
+            and cut_callback is None
+            and kwargs.get("iteration_callback") is None
+            and warm_start is None
+            and decomposition_structure is None
+        ):
+            from discopt._relax.nuclear_root_bounds import eigenvalue_bound
+
+            _nuclear_match = eigenvalue_bound(model, deadline=model._solve_deadline)
+        if _nuclear_match is not None:
+            _nuclear_index, _nuclear_upper = _nuclear_match
+            _nuclear_var = model._variables[_nuclear_index]
+            if float(_nuclear_var.lb) <= _nuclear_upper < float(_nuclear_var.ub):
+                _nuclear_model = model.clone()
+                _carry_solve_clocks(model, _nuclear_model)
+                _nuclear_model._variables[_nuclear_index].ub = _nuclear_upper
+                model = _nuclear_model
+                _nuclear_acted = True
+        feature_marker(
+            "nuclear-root-bounds",
+            applicable=_nuclear_match is not None,
+            acted=_nuclear_acted,
+            seconds=time.perf_counter() - _nuclear_started,
+        )
+
     # --- #1059: check the declared box BEFORE dispatching to a solver family ---
     # This block used to sit ~1700 lines below, past the point where six of the
     # eight families return. Measured on a convex MINLP with an unbounded ``x``:
@@ -15317,7 +15649,9 @@ def solve_model(
     from discopt._relax.soc_rewrite import record_squared_soc_rows, rewrite_squared_soc_rows
 
     _presolve_deadline = PresolveDeadline(_deadline_exhausted)
-    _soc_caller_model = model
+    # Row records go to the caller's model; a copy made above keeps its rows
+    # and variable order.
+    _soc_caller_model = _caller_model
     _soc_rows: list = []
     if _presolve_deadline.afford("squared_soc"):
         model, _soc_rows = rewrite_squared_soc_rows(
@@ -16162,6 +16496,37 @@ def solve_model(
         or node_callback is not None
         or kwargs.get("iteration_callback") is not None
     )
+    # Optional complete Boolean optimization. The disabled path reads only its
+    # switch; source recognition and imports are charged to this solve's clock.
+    if os.environ.get("DISCOPT_BOOLEAN_EXACT", "1").strip().lower() in ("1", "true", "yes", "on"):
+        if (
+            _solver is None
+            and milp_backend is None
+            and decomposition is None
+            and nlp_bb is None
+            and nlp_solver == "pounce"
+            and subnlp_backend == "auto"
+            and branching_rule is None
+            and milp_cuts is None
+            and not _has_bb_callbacks
+            and not _feasibility_callbacks
+            and cut_callback is None
+            and not kwargs
+            and gdp_method == "big-m"
+        ):
+            from discopt.solvers.boolean_exact import try_solve_boolean
+
+            _boolean_result = try_solve_boolean(
+                model,
+                deadline=min(
+                    _solve_t0 + float(time_limit),
+                    time.perf_counter() + min(0.5, 0.05 * float(time_limit)),
+                ),
+            )
+            if _boolean_result is not None:
+                _boolean_result.wall_time = time.perf_counter() - _solve_t0
+                return _boolean_result
+
     # #1500: ``_has_bb_callbacks`` covers incumbent_callback but not
     # lazy_constraints, which the GP path would drop just the same.
     if (
@@ -18247,7 +18612,21 @@ def solve_model(
                 )
             return True
 
-        if _model_contains_nonsmooth_node(model):
+        _tw_retry = (os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "1").lower() in {"1", "true", "yes", "on"}
+                     and getattr(getattr(model, "_termwise_proofs", None), "acted", False))
+        if _tw_retry:
+            if result.x is not None:
+                # Spatial entry completes and verifies this named point against
+                # its current model before using it as an incumbent.
+                from discopt.warm_start import primal_point_from_result
+
+                initial_point = primal_point_from_result(model, result)
+                if _remaining_budget() <= 0.0:
+                    return result
+            logger.info("Termwise convex NLP did not close its verified gap; retrying spatial B&B")
+            _pure_continuous_is_convex = _root_is_convex = False
+            _pure_continuous_force_spatial = True
+        elif _model_contains_nonsmooth_node(model):
             # (1) Non-smooth objective/constraints (abs/min/max): a smooth
             # gradient-based solver oscillates at the kink (e.g. min |x| over
             # [-1, 1] returns ~0.99 with iteration_limit). The spatial McCormick
@@ -18556,6 +18935,16 @@ def solve_model(
     # shrinks the envelope for the whole tree. ``obbt_tighten_root`` self-gates to
     # a no-op when there is no relaxable nonlinearity, so a pure-linear (MILP)
     # model pays nothing here.
+    # Scoped proofs feed the audited continuous-NLP and lifted-block paths.
+    # The generic spatial solver's masks and convex-node bound producers do
+    # not carry proof boxes, so they retain the baseline classification.
+    if os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "1").lower() in {"1", "true", "yes", "on"}:
+        _tw_spatial_state = getattr(model, "_termwise_proofs", None)
+        if _tw_spatial_state is not None and _tw_spatial_state.acted:
+            _root_convexity_known, _root_is_convex, _root_constraint_mask = _classify_model_convexity(
+                model, _allow_termwise=False
+            )
+
     _obbt_has_continuous = any(v.var_type == VarType.CONTINUOUS for v in model._variables)
     _obbt_has_nonlinear = False
     if not _obbt_has_continuous:
@@ -27189,9 +27578,38 @@ def _solve_continuous(
     # both the bound and the ``optimal`` status.
     # ``False`` (the field's declared default), never ``None``: ``bound_valid`` is
     # a bool, and ``__post_init__`` still raises it from a surviving certified gap.
-    _c_bound_valid: bool = False
-    _c_bound_source: Optional[str] = None
-    if certify_convex and status == "optimal" and _c_bound is not None:
+    # A context-restricted exact proof is not an unrestricted boolean. Do not
+    # publish the native KKT-based bound from a point outside its recorded box.
+    _termwise_bound_valid = False
+    if os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "1").lower() in {"1", "true", "yes", "on"} and certify_convex:
+        _tw_state = getattr(model, "_termwise_proofs", None)
+        if _tw_state is not None and _tw_state.acted:
+            from discopt._relax.convexity.termwise import verified_bound
+
+            _tw_bound = (verified_bound(model, nlp_result.x, t_start+time_limit)
+                         if nlp_result.x is not None else None)
+            if _tw_bound is None:
+                _c_bound = _c_gap = None
+                _gap_certified = False
+                if status == "optimal":
+                    status = "feasible" if x_dict is not None else "unknown"
+            else:
+                _tw_sign = -1 if model._objective.sense == ObjectiveSense.MAXIMIZE else 1
+                _c_bound = _tw_sign*_tw_bound
+                _termwise_bound_valid = True
+                _c_gap = (_relative_gap_from_objective_bound(obj_val, _c_bound)
+                          if obj_val is not None else None)
+                _gap_certified = (obj_val is not None and
+                                  _gap_values_converged(_tw_sign*obj_val, _tw_bound, gap_tolerance))
+                if status == "optimal" and not _gap_certified:
+                    status = "feasible"
+
+            wall_time = time.perf_counter() - t_start
+            python_time = max(0.0, wall_time - jax_time)
+
+    _c_bound_valid: bool = _termwise_bound_valid
+    _c_bound_source: Optional[str] = "convex_proof" if _termwise_bound_valid else None
+    if certify_convex and status == "optimal" and _c_bound is not None and not _termwise_bound_valid:
         _c_bound_valid = True
         _c_bound_source = "convex_proof"
 
@@ -27788,7 +28206,7 @@ def _solve_nlp_bb(
         try:
             from discopt._relax.convexity import classify_model as _classify_model
 
-            _model_is_convex, _ = _classify_model(model, use_certificate=True)
+            _model_is_convex, _ = _classify_model(model, use_certificate=True, _termwise=False)
         except Exception as exc:  # noqa: BLE001 - see below
             # #1520: kept as a sound fallback: "not convex" runs NLP-BB in its
             # heuristic (uncertified) mode.
@@ -37918,12 +38336,15 @@ def _milp_root_cut_budget(engine_budget: float) -> Optional[dict]:
     20 s each, both arms interleaved within every replicate, 2 replicates, run
     twice under different machine load:
 
-    ==========================  ==========  ==========  ==================
+    ==========================  ==========  ==========  ===========
+
     arm                         solved      nodes       gap on the 17 open
-    ==========================  ==========  ==========  ==================
+    ==========================  ==========  ==========  ===========
+
     off (``root_cuts=16``, 1)   18-19/38    9.41 M      mean 0.2028
     on (this budget)            **21/38**   **5.35 M**  **mean 0.1494**
-    ==========================  ==========  ==========  ==================
+    ==========================  ==========  ==========  ===========
+
 
     *Cert-clean*: 304 bound-vs-reference-optimum comparisons across the two runs,
     zero violations, and no certification regression -- ``fiber``, ``gt2`` and
