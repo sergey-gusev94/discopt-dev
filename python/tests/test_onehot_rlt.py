@@ -561,3 +561,22 @@ def test_prefilter_leaves_foreign_variable_error_to_model_validation(monkeypatch
             m.solve(time_limit=1, threads=1)
         errors.append(str(error.value))
     assert errors[0] == errors[1]
+
+
+def test_prefilter_budget_matches_exact_underflow_refusal(monkeypatch):
+    m = dm.Model()
+    x = [m.binary(f"x{i}") for i in range(4)]
+    # The exact scan refuses at the scale, before reading this oversized sum.
+    m.subject_to(2.0**-1023 * dm.sum([x[0]] * 128) <= 1)
+    m.subject_to(x[0] + x[1] + x[2] <= 1)
+    m.minimize(x[0] * x[3] + x[1] * x[3] - x[3])
+    monkeypatch.setattr(oh, "MAX_WORK", 64)
+    source = oh._snapshot(m)
+    assert len(source.rows) == 2
+    budget = [oh.MAX_WORK]
+    assert oh._source_affine(source.rows[0][0], source, budget) is None
+    certified = oh._source_affine(source.rows[1][0], source, budget)
+    assert (
+        oh._certified_group(certified, source.rows[1][1], source.rows[1][2], source.binary)
+        is not None
+    )

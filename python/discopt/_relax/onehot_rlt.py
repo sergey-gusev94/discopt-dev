@@ -83,6 +83,8 @@ def _may_have_group(rows, source):
             remaining -= 1
             if remaining < 0:
                 return False
+            if exponent < -1022 or exponent > 1023:
+                break  # _source_affine refuses this scale before visiting children.
             if isinstance(node, (Variable, IndexExpression)):
                 try:
                     slot = resolve_scalar_slot(node, source)
