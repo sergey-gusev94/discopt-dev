@@ -2158,6 +2158,7 @@ class CompositeMultivarRelaxation:
     idxs: tuple[int, ...] = ()
     value_fn: Optional[Callable] = None
     grad_fn: Optional[Callable] = None
+    support_fn: Optional[Callable] = None
 
 
 _COMPOSITE_CURV_TOL = 1e-9
