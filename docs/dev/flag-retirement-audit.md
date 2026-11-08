@@ -183,7 +183,7 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 50 -->
+<!-- live-solver-math-gates: 49 -->
 
 _49 -> 49 (2026-11-05): `DISCOPT_BINARY_ALIASES` added default-OFF and graduated default-ON on its own branch after the MINLP benchmark's decision run, so it never counted on `main`; the count is unchanged (row below)._
 
@@ -625,7 +625,7 @@ Two things are worth carrying forward:
 
 | Gate | Structural class and evidence | Panel | Verdict |
 | --- | --- | --- | --- |
-| `DISCOPT_SHARED_SERVICE_PERSPECTIVE` | Exclusive rational-capacity modes sharing one service column, with certified off links and packing. Independent perspective rows use geometric seeds and bounded ratio refinement. Local real-model root and off checks pass. | Paired full-corpus performance panel owed; not yet run. | **Panel owed.** Default OFF pending the solver campaign; no default-on performance claim. |
+| `DISCOPT_SHARED_SERVICE_PERSPECTIVE` | Exclusive rational-capacity modes sharing one service column, with certified off links and packing. Independent perspective rows use geometric seeds and bounded ratio refinement. Local real-model root and off checks pass. | Two full-corpus 60 s runs: two repeated clear gains, no losses, time ratio 0.403 on finished affected pairs and 17 materially better bounds; both runs disturbed. | **ON by default** after the MINLP benchmark decision; reconsider timing on an undisturbed run. Opt out with `=0`. |
 ## MINLP benchmark campaign: DISCOPT_BINARY_ALIASES
 
 | Flag | Mechanism | Evidence and disposition |

@@ -78,7 +78,7 @@ def test_exact_cancellation_is_not_float_cancellation():
 def test_solve_owner_restores_on_exception_and_rederives(monkeypatch):
     from discopt.modeling.core import _solve_leaves_model_unchanged
     m,*_=model(); before=list(m._constraints)
-    monkeypatch.setenv('DISCOPT_SHARED_SERVICE_PERSPECTIVE','1')
+    monkeypatch.delenv('DISCOPT_SHARED_SERVICE_PERSPECTIVE',raising=False)
     seen=[]
     @_solve_leaves_model_unchanged
     def attempt(model,time_limit=10):
@@ -94,7 +94,7 @@ def test_solve_owner_restores_on_exception_and_rederives(monkeypatch):
 def test_disabled_owner_does_not_discover(monkeypatch):
     from discopt.modeling.core import _solve_leaves_model_unchanged
     import discopt._relax.shared_service as ss
-    monkeypatch.delenv('DISCOPT_SHARED_SERVICE_PERSPECTIVE',raising=False)
+    monkeypatch.setenv('DISCOPT_SHARED_SERVICE_PERSPECTIVE','0')
     monkeypatch.setattr(ss,'prepare',lambda *a,**kw: pytest.fail('off path called prepare'))
     @_solve_leaves_model_unchanged
     def identity(m):return m

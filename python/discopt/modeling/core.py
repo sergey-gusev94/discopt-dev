@@ -6214,7 +6214,7 @@ def _solve_leaves_model_unchanged(fn):
     @_functools.wraps(fn)
     def wrapper(model, *args, **kwargs):
         with _solve_owns_model(model) as owner:
-            if owner and _os.environ.get("DISCOPT_SHARED_SERVICE_PERSPECTIVE", "0") == "1":
+            if owner and _os.environ.get("DISCOPT_SHARED_SERVICE_PERSPECTIVE", "1") == "1":
                 import inspect
                 from discopt._relax.shared_service import prepare
 
