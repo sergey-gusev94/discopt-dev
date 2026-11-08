@@ -3236,17 +3236,14 @@ def _presolve_bound_propagation_enabled() -> bool:
     Measured on the MINLPLib syn/rsyn class (#1061), root presolve terminating
     ``NoProgress`` with ``n_tightened=0``:
 
-    ============  =============  ==========  ====================
-
+    ============  =============  ==========  ===========================
     instance      inf ub before  inf ub kept  ``stats`` entries tighter
-    ============  =============  ==========  ====================
-
+    ============  =============  ==========  ===========================
     ``syn40m``    83             83           87 of 130
     ``rsyn0840m`` 169            169          -
     ``syn20m02m`` 122            122          -
     ``rsyn0805m`` 99             99           91 of 161
-    ============  =============  ==========  ====================
-
+    ============  =============  ==========  ===========================
 
     The FBBT kernel run directly on the *identical* repr drives every one of
     those to a finite bound (83/169/122/99 -> 0), and ``stats['fbbt']['ub']``
@@ -8587,16 +8584,13 @@ def _stamp_reported_gap(
     Measured on the six-hump camel (#1386), every row of which converged exactly
     as documented:
 
-    ===============  ============  ===============  ===
-
+    ===============  ============  ===============  ==========
     gap_tolerance    reported gap  criterion's gap  converged?
-    ===============  ============  ===============  ===
-
+    ===============  ============  ===============  ==========
     0.9                    8.5706           0.8955  yes
     0.99                  56.0947           0.9825  yes
     1.0                  258.3641           1.0000  yes
-    ===============  ============  ===============  ===
-
+    ===============  ============  ===============  ==========
 
     So a caller doing the natural ``assert r.gap <= gap_tolerance`` saw it
     violated on a correctly converged solve, by up to 258x. Below unit objective
@@ -9877,11 +9871,9 @@ def _convex_minlp_route_enabled() -> bool:
     class the route exists for. Control arm = the shipping default; test arm =
     the shipping default plus the route:
 
-    ==========================  ===========
-
+    ==========================  ==================
     criterion                   result
-    ==========================  ===========
-
+    ==========================  ==================
     unsound bounds                               0
     certification regressions                    0
     dual bound tighter / looser              8 / 3
@@ -9889,8 +9881,7 @@ def _convex_minlp_route_enabled() -> bool:
     incumbent gained / lost                  2 / 0
     objective better / worse                 6 / 2
     total wall OFF / ON            1561.6 / 1469.6
-    ==========================  ===========
-
+    ==========================  ==================
 
     Cert-clean AND net-positive, so it graduates. The wins are not marginal:
     ``rsyn0805m`` 1206.21 -> 1296.1206 (the oracle optimum), ``syn15m03m``
@@ -9925,18 +9916,15 @@ def _convex_route_oa_master() -> str:
     HiGHS master on every panel measured (certified / total wall, plain
     ``solve(time_limit=30)``, arms interleaved):
 
-    ======================================  ===============  ========
-
+    ======================================  ===============  ===============
     panel                                   ``auto``         ``highs``
-    ======================================  ===============  ========
-
+    ======================================  ===============  ===============
     in-repo routed, unscaled (26)           26 / 58.9 s      26 / 66.0 s
     ...rows scaled 10^U(-3,3)               24 / 84.1 s      25 / 62.0 s
     ...rows scaled 10^U(-6,6)               20 / 248.8 s     22 / 142.1 s
     syn/rsyn (51), DISCOPT_CONVEX_KERNEL=0  22 / 893.6 s     31 / 632.0 s
     syn/rsyn (51), default kernel ON        20 / 1040.0 s    20 / 1040.3 s
-    ======================================  ===============  ========
-
+    ======================================  ===============  ===============
 
     Setting it to anything but ``highs`` now raises rather than being silently
     ignored (``auto`` would otherwise run a different engine than asked). A
@@ -10022,16 +10010,13 @@ def _convex_minlp_auto_route(model: Model) -> tuple[Optional[str], str, dict[str
     1833.9 against an optimum of 67.71 on ``syn40m``, 27x). Measured at 60 s per
     instance, only the algorithm changed:
 
-    ==============  ======================  =============
-
+    ==============  ======================  ====================
     instance        default spatial path    ``mip_nlp_method="oa"``
-    ==============  ======================  =============
-
+    ==============  ======================  ====================
     ``rsyn0805m``   feasible, 13.9% off     optimal, 9.8 s
     ``syn40m``      feasible, 51.0% off     optimal, 59.2 s
     ``syn20m02m``   feasible, 63.7% off     optimal, 23.5 s
-    ==============  ======================  =============
-
+    ==============  ======================  ====================
 
     The target used to be ``"oa"``, "because ``lp_nlp_bb`` hard-requires a Gurobi
     license — see #1060, which must land before that becomes selectable
@@ -10040,16 +10025,13 @@ def _convex_minlp_auto_route(model: Model) -> tuple[Optional[str], str, dict[str
     Measured 2026-08-29 at the default 60 s on the #1066 rows the ``"oa"`` target
     did not close, reference optimum in brackets:
 
-    ==========================  =====================  =================
-
+    ==========================  =====================  ========================
     instance                    ``"oa"``               ``lp_nlp_bb``
-    ==========================  =====================  =================
-
+    ==========================  =====================  ========================
     ``rsyn0830m`` [510.072]     feasible, 60.2 s       **optimal, 4.9 s**
     ``rsyn0840m`` [325.555]     feasible, 62.7 s       **optimal, 8.4 s**
     ``rsyn0820m02m`` [1092.09]  feasible 102% off      **optimal, 39.3 s**
-    ==========================  =====================  =================
-
+    ==========================  =====================  ========================
 
     **The target is back to ``"oa"`` (#1141, 2026-08-31).** Between 2026-08-29
     and 2026-08-31 this route pinned ``{"milp_solver": "highs"}``. That was wrong
@@ -10068,18 +10050,15 @@ def _convex_minlp_auto_route(model: Model) -> tuple[Optional[str], str, dict[str
     215 soundness checks / 0 violations (``scratchpad/1141/panel_route_default.py``;
     ``docs/dev/performance-plan.md`` §25.11):
 
-    =========================  ============  ==========  ===
-
+    =========================  ============  ==========  ==========
     arm                        certificates  incumbents  total wall
-    =========================  ============  ==========  ===
-
+    =========================  ============  ==========  ==========
     ``pre`` (route -> highs)   26            26          35.6 s
     ``lp_nlp_bb`` in-house     23            25          174.2 s
     ...same, guard off         24            25          162.3 s
     **``oa``**                 **24**        **26**      118.7 s
     ...in-house, no reserve    20            25          200.7 s
-    =========================  ============  ==========  ===
-
+    =========================  ============  ==========  ==========
 
     ``"oa"`` is the best target available without an optional dependency: it
     loses two certificates against the HiGHS route (``clay0303hfsg``, ``tls2``)
@@ -10412,18 +10391,15 @@ def _convex_route_decision_point_enabled() -> bool:
     tree under test and asserted at import): the 61-instance in-repo corpus at
     20 s, OFF/ON interleaved per instance (66 pairs), scored on both bars --
 
-    ==============================  ===========
-
+    ==============================  ==================
     criterion                       result
-    ==============================  ===========
-
+    ==============================  ==================
     certificates lost                                0
     certificates gained              1 (clay0303hfsg)
     objective vs oracle beyond tol                   0
     total wall OFF / ON               417.9 / 407.9 s
     materially faster / slower                   3 / 1
-    ==============================  ===========
-
+    ==============================  ==================
 
     Cert-clean AND net-positive. The in-repo corpus holds no ``syn``/``rsyn``
     instance -- the class the route exists for -- so it was supplemented, as the
@@ -10474,18 +10450,15 @@ def _convex_route_progress_guard_enabled() -> bool:
     ``minlplib.solu`` in each model's own sense
     (``scratchpad/issue1066/grad_panel_v2.json``):
 
-    ==========================  =========  ==
-
+    ==========================  =========  =========
     criterion                   OFF        ON
-    ==========================  =========  ==
-
+    ==========================  =========  =========
     certified                   55 / 79    **56 / 79**
     total wall                  1817.3 s   **1799.5 s**
     certificates lost           --         0
     incumbents worse            --         0
     dual bounds tighter/looser  --         6 / 3
-    ==========================  =========  ==
-
+    ==========================  =========  =========
 
     290 soundness checks executed, 0 violations: no incumbent beat its reference
     optimum, no dual bound crossed one, and no row lost a dual bound it had. The
@@ -10619,16 +10592,13 @@ class _RouteProgressGuard:
     exact, because up to the instant the guard fires the run it judges *is* the
     recorded full-budget run):
 
-    ======================  ==========  ===
-
+    ======================  ==========  ==========
     criterion               fixed 50%   guarded
-    ======================  ==========  ===
-
+    ======================  ==========  ==========
     certified               7 / 15      **8 / 15**
     total wall              1388.2 s    **1376.4 s**
     rows left with no dual bound     0  0
-    ======================  ==========  ===
-
+    ======================  ==========  ==========
 
     That replay scored certificates and wall only -- it never scored incumbent
     quality, which is exactly why it missed the ``rsyn0840m`` collapse above and
@@ -10980,17 +10950,14 @@ def _merge_route_and_fallback(route, fallback, is_maximize: bool):
     Measured on ``rsyn0840m`` at a 60 s limit (internal minimize sense; the
     model is a maximize):
 
-    ==========================  ====
-
+    ==========================  ===========
     arm                         reported obj
-    ==========================  ====
-
+    ==========================  ===========
     default path, 60 s          211.020
     default path, 30 s          70.351
     route + seeded fallback     **-11.413**
     route + unseeded fallback   70.351
-    ==========================  ====
-
+    ==========================  ===========
 
     The seeded run's log shows exactly the mechanism: the warm start pins the
     incumbent at internal 11.413, after which fractional diving and LNS RINS
@@ -11456,16 +11423,13 @@ def _ipx_cheap_first_enabled() -> bool:
     wall clock on the same 12 instances -- interleaved ON/OFF, 2 reps, 60 s limit,
     pooled sd <= 0.26 s -- the lift is **faster on 11 of 12**, and the totals are:
 
-    ====================  ========  ==
-
+    ====================  ========  =========
     metric                gate ON   gate OFF
-    ====================  ========  ==
-
+    ====================  ========  =========
     total wall            81.6 s    **7.4 s**
     total nodes           11474     12328
     certifications lost   0         0
-    ====================  ========  ==
-
+    ====================  ========  =========
 
     The gate is **11.1x slower** in wall clock for a 6.9 % node saving. Per
     instance the lift wins by 30.3x (``ex1264``), 33.0x (``prob03``), 24.2x
@@ -11673,15 +11637,12 @@ def _ipx_race_enabled() -> bool:
     the original model, every bound checked against the best certified objective:
     533 checks, 0 failures.
 
-    ===================  ==========  ==
-
+    ===================  ==========  =========
     rule                 total wall  certified
-    ===================  ==========  ==
-
+    ===================  ==========  =========
     always lift (OFF)     330.0 s     37 / 43
     race (ON)             261.0 s     39 / 43
-    ===================  ==========  ==
-
+    ===================  ==========  =========
 
     Faster beyond 2 sd and 1.2x: ``dense_n15_s0`` 24.5 -> 8.8 s, ``dense_n18_s0``
     23.6 -> 9.7 s, ``sparse_n40`` 20.1 -> 6.3 s, ``denselin_n15`` 23.3 -> 12.4 s,
@@ -38336,15 +38297,12 @@ def _milp_root_cut_budget(engine_budget: float) -> Optional[dict]:
     20 s each, both arms interleaved within every replicate, 2 replicates, run
     twice under different machine load:
 
-    ==========================  ==========  ==========  ===========
-
+    ==========================  ==========  ==========  ==================
     arm                         solved      nodes       gap on the 17 open
-    ==========================  ==========  ==========  ===========
-
+    ==========================  ==========  ==========  ==================
     off (``root_cuts=16``, 1)   18-19/38    9.41 M      mean 0.2028
     on (this budget)            **21/38**   **5.35 M**  **mean 0.1494**
-    ==========================  ==========  ==========  ===========
-
+    ==========================  ==========  ==========  ==================
 
     *Cert-clean*: 304 bound-vs-reference-optimum comparisons across the two runs,
     zero violations, and no certification regression -- ``fiber``, ``gt2`` and
