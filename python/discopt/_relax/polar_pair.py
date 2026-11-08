@@ -20,6 +20,7 @@ from fractions import Fraction as F
 import numpy as np
 
 GRID = 65536
+MAX_PREFILTER_WORK = 200000
 MAX_VISITS = 2000000
 MAX_TERMS = 32768
 ACTIVE = contextvars.ContextVar("discopt_polar_safe_trig", default=False)
@@ -172,10 +173,32 @@ def recognitions(dag, work=None):
 
 
 def prefilter(model):
-    """Bounded raw DAG scan avoids canonicalization on unrelated models."""
-    if sum(int(v.size) for v in model._variables) > MAX_VISITS:
+    """Bound raw variable/root/child references, including duplicate edges.
+
+    Reserve each collection before reading it or extending the stack. Every
+    popped reference has already been charged, whether its node is new or not.
+    The same allowance covers row-type checks; no later raw row scan is needed.
+    """
+    from discopt.modeling.core import Constraint
+
+    work = MAX_PREFILTER_WORK - len(model._variables)
+    if work < 0:
         return False
-    stack = [c.body for c in model._constraints if hasattr(c, "body")]
+    size = 0
+    for v in model._variables:
+        size += int(v.size)
+        if size > MAX_VISITS:
+            return False
+    work -= len(model._constraints) + (model._objective is not None)
+    if work < 0:
+        return False
+    stack = []
+    for c in model._constraints:
+        # The ordinary solver lowers GDP/logic rows later. Leave unsupported
+        # rows to that solver without canonicalizing or copying them here.
+        if not isinstance(c, Constraint):
+            return False
+        stack.append(c.body)
     if model._objective is not None:
         stack.append(model._objective.expression)
     seen = set()
@@ -185,18 +208,28 @@ def prefilter(model):
         if id(n) in seen:
             continue
         seen.add(id(n))
-        if len(seen) > 200000:
-            return False
         name = getattr(n, "func_name", None)
         if name in ("sin", "cos"):
             found.add(name)
         if hasattr(n, "left") and hasattr(n, "right"):
+            work -= 2
+            if work < 0:
+                return False
             stack.extend((n.left, n.right))
         if hasattr(n, "operand"):
+            work -= 1
+            if work < 0:
+                return False
             stack.append(n.operand)
         if hasattr(n, "args"):
+            work -= len(n.args)
+            if work < 0:
+                return False
             stack.extend(n.args)
         if hasattr(n, "terms"):
+            work -= len(n.terms)
+            if work < 0:
+                return False
             stack.extend(n.terms)
     return found == {"sin", "cos"}
 
@@ -376,12 +409,6 @@ def recognition_copy_work(model):
 def admission(model, *, public, gate_start):
     """Return scope state, releasing recognition data before the solver runs."""
     if not prefilter(model):
-        return None
-    from discopt.modeling.core import Constraint
-
-    # The ordinary solver lowers GDP/logic rows later. The canonicalizer
-    # accepts only expression rows; leave every other kind to that solver.
-    if any(not isinstance(c, Constraint) for c in model._constraints):
         return None
     from discopt._relax.canonical_expr import canonicalize
     from discopt._relax.model_utils import flat_variable_bounds

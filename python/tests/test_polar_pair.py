@@ -1311,6 +1311,90 @@ def test_recognition_bounds_other_clone_data_before_copy(monkeypatch, payload):
     assert copies == []
 
 
+@pytest.mark.parametrize("rows", [1000, 200000, 3000000])
+def test_prefilter_reserves_duplicate_constraint_roots(monkeypatch, rows):
+    """Few nodes cannot hide an arbitrarily long expression-backed row list."""
+    import discopt.modeling as dm
+    from discopt import Model
+    from discopt._relax import polar_pair as pp
+
+    m = Model()
+    r = m.continuous("r", shape=(1,), lb=-1, ub=1)
+    a = m.continuous("a", lb=-1, ub=1)
+    m.minimize(r[0] * dm.cos(a))
+    m.subject_to(r[0] * dm.sin(a) >= -2)
+    m.subject_to([r[0] <= 1] * rows)
+    assert m._builder is None and len(m._expressions_children_first()) == 11
+    reads = []
+
+    class CountedRows(list):
+        def __iter__(self):
+            for row in super().__iter__():
+                reads.append(None)
+                yield row
+
+    m._constraints = CountedRows(m._constraints)
+    expected = rows == 1000
+    assert pp.prefilter(m) == expected
+    assert len(reads) == (rows + 1 if expected else 0)
+    if expected:
+        return
+    reads.clear()
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    monkeypatch.setattr(Model, "clone", lambda model: pytest.fail("clone ran"))
+
+    @pp.scoped
+    def solve(model):
+        assert pp.BLOCKED.get() and not pp.ACTIVE.get()
+        assert pp.ENTRY_CLOCK.get() is pp.DEADLINE.get() is None
+        return "ordinary"
+
+    assert solve(m) == "ordinary" and reads == []
+
+
+@pytest.mark.parametrize("collection", ["variables", "args", "terms"])
+def test_prefilter_reserves_other_raw_collections(monkeypatch, collection):
+    from discopt.modeling.core import FunctionCall, SumOverExpression
+    from discopt._relax import polar_pair as pp
+
+    m = _matched_model()
+    reads = []
+
+    class CountedReferences(list):
+        def __iter__(self):
+            for item in super().__iter__():
+                reads.append(None)
+                yield item
+
+    refs = CountedReferences([m._variables[0]] * (pp.MAX_PREFILTER_WORK + 1))
+    if collection == "variables":
+        m._variables = refs
+    elif collection == "args":
+        expr = FunctionCall("sin", m._variables[0])
+        expr.args = refs
+        m.minimize(expr)
+    else:
+        m.minimize(SumOverExpression(refs))
+    assert not pp.prefilter(m)
+    assert reads == []
+
+
+def test_prefilter_shares_allowance_across_roots_and_children(monkeypatch):
+    from discopt.modeling.core import SumOverExpression
+    from discopt._relax import polar_pair as pp
+
+    m = _matched_model()
+    native = pp.prefilter
+    # The model passes before adding repeated roots. Each collection alone is
+    # affordable, but the combined raw scan must refuse before reading terms.
+    assert native(m)
+    terms = [m._objective.expression] * 12
+    m.minimize(SumOverExpression(terms))
+    m._constraints *= 12
+    monkeypatch.setattr(pp, "MAX_PREFILTER_WORK", 25)
+    assert not native(m)
+
+
 def test_recognition_copy_reservation_is_counted(monkeypatch):
     from discopt._relax import polar_pair as pp, canonical_expr as ce
 
