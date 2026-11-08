@@ -546,3 +546,18 @@ assert 'scipy.optimize' not in sys.modules
 assert 'discopt._relax.milp_relaxation' not in sys.modules
 """
     subprocess.run([sys.executable, "-c", script], check=True)
+
+
+def test_prefilter_leaves_foreign_variable_error_to_model_validation(monkeypatch):
+    m, other = dm.Model(), dm.Model()
+    x, y = m.binary("x"), m.binary("y")
+    foreign = other.binary("foreign")
+    m.subject_to(x + y + foreign <= 1)
+    m.minimize(x * y)
+    errors = []
+    for flag in ("0", "1"):
+        monkeypatch.setenv("DISCOPT_ONEHOT_RLT", flag)
+        with pytest.raises(ValueError) as error:
+            m.solve(time_limit=1, threads=1)
+        errors.append(str(error.value))
+    assert errors[0] == errors[1]

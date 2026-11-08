@@ -84,7 +84,10 @@ def _may_have_group(rows, source):
             if remaining < 0:
                 return False
             if isinstance(node, (Variable, IndexExpression)):
-                slot = resolve_scalar_slot(node, source)
+                try:
+                    slot = resolve_scalar_slot(node, source)
+                except KeyError:
+                    break  # Let ordinary model validation report a foreign variable.
                 if slot not in source.binary or slot in terms:
                     break
                 terms.add(slot)
