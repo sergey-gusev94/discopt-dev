@@ -627,6 +627,9 @@ Two things are worth carrying forward:
    describes a mechanism the tree does not ship is worse than a missing one — this
    audit's own `HEUR_ENTRY_SHARE` row was wrong *because* it trusted that docstring.
 
+| Gate | Structural class and evidence | Panel | Verdict |
+| --- | --- | --- | --- |
+| `DISCOPT_SHARED_SERVICE_PERSPECTIVE` | Exclusive rational-capacity modes sharing one service column, with certified off links and packing. Independent perspective rows use geometric seeds and bounded ratio refinement. Local real-model root and off checks pass. | Two full-corpus 60 s runs: two repeated clear gains, no losses, time ratio 0.403 on finished affected pairs and 17 materially better bounds; both runs disturbed. | **ON by default** after the MINLP benchmark decision; reconsider timing on an undisturbed run. Opt out with `=0`. |
 | `DISCOPT_LOG_SPACE_MONOMIALS` | Additive positive-monomial log rows and finite count/code tubes; original rows and objective remain checked. Bounded exact recognition; preserves existing continuous-GP and exact integer-bilinear routes. | MINLPLib: clear gains on prob07 at 60 s and batch0812_nc at 600 s; batch_nc finishes in 84 s instead of 143 s. No clear losses; ex7_2_4 has a worse bound at 600 s. | **ON by default** after the class C decision. Outside time ratio 1.001 and small detection cost. Opt out with `=0`. |
 
 ## MINLP benchmark campaign: DISCOPT_BINARY_ALIASES

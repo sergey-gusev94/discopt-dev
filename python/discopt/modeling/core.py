@@ -6214,7 +6214,24 @@ def _solve_leaves_model_unchanged(fn):
     @_functools.wraps(fn)
     def wrapper(model, *args, **kwargs):
         with _solve_owns_model(model) as owner:
-            result = fn(model, *args, **kwargs)
+            if owner and _os.environ.get("DISCOPT_SHARED_SERVICE_PERSPECTIVE", "1") == "1":
+                import inspect
+                from discopt._relax.shared_service import prepare
+
+                bound = inspect.signature(fn).bind(model, *args, **kwargs)
+                bound.apply_defaults()
+                allowance = bound.arguments.get("time_limit")
+                limit = float(allowance) if allowance is not None else None
+                if limit is None or limit > 0:
+                    started = _time.perf_counter()
+                    rows = prepare(model)
+                    if rows:
+                        model._constraints.extend(rows)
+                    if getattr(rows, "matched", bool(rows)) and limit is not None:
+                        bound.arguments["time_limit"] = limit - (_time.perf_counter() - started)
+                result = fn(*bound.args, **bound.kwargs)
+            else:
+                result = fn(model, *args, **kwargs)
         if owner and getattr(result, "_problem_fingerprint", None) is not None:
             from discopt._evaluator_cache import solution_state_fingerprint
 
