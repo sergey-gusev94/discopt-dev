@@ -183,7 +183,9 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 50 -->
+<!-- live-solver-math-gates: 49 -->
+
+_50 -> 49 (2026-11-08): `DISCOPT_FRACTIONAL_HOMOGENIZATION` graduated default-ON after its paired measurement and fairness repeat; both runs were disturbed, so the decision retains a reconsider note (row below)._
 
 _49 -> 50 (2026-11-06): `DISCOPT_FRACTIONAL_HOMOGENIZATION` added default-OFF, panel owed. `DISCOPT_FEATURE_MARKERS` controls diagnostic output and is outside solver math._
 
