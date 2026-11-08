@@ -265,10 +265,12 @@ def coefficients(group, anchors):
 
 def prepare(model, rounds=MAX_ROUNDS):
     """Compute <=128 cuts privately, then return source constraints for this solve."""
+    from discopt._feature_markers import feature_marker
+
     start = time.perf_counter()
     groups, affine, proof = _discover(model)
     if not groups:
-        print(f'[feature] name=shared-service-perspective applicable=0 acted=0 seconds={time.perf_counter()-start:.6f}', file=sys.stderr)
+        feature_marker('shared-service-perspective', applicable=False, acted=False, seconds=time.perf_counter()-start)
         return PreparedRows()
     from discopt._relax.shared_service_tolerance import qualify, Refuse
     qualified={};certificate_work=[0]
@@ -375,5 +377,5 @@ def prepare(model, rounds=MAX_ROUNDS):
     for row,side in cuts:
         body = sum(a * model._variables[j] for j, a in row.items() if a)
         result.append(Constraint(body-side, '<=', 0.0))
-    print(f'[feature] name=shared-service-perspective applicable={int(bool(groups))} acted={int(bool(result))} seconds={time.perf_counter()-start:.6f}', file=sys.stderr)
+    feature_marker('shared-service-perspective', applicable=groups, acted=result, seconds=time.perf_counter()-start)
     return PreparedRows(result,matched=True)
