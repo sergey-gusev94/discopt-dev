@@ -219,12 +219,14 @@ class _Canonicalizer:
     """Builds interned CNodes for one model (one build's lifetime)."""
 
     def __init__(
-        self, model: Model, abort_deadline: Optional[float] = None, work_budget=None
+        self, model: Model, abort_deadline: Optional[float] = None, work_budget=None,
+        *, scalar_probe=False
     ):
         self.model = model
         self.n_vars = sum(v.size for v in model._variables)
         self._abort_deadline = abort_deadline
         self._work_budget = work_budget
+        self._scalar_probe = scalar_probe
         self._abort_polls = 0
         self._intern: dict[tuple, CNode] = {}
         # id(expr) -> (expr, CNode). Each entry PINS its source Expression, so an
@@ -258,7 +260,7 @@ class _Canonicalizer:
     # -- interning ---------------------------------------------------------- #
     def _mk(self, kind: str, key: tuple, children: tuple[CNode, ...], payload: Any) -> CNode:
         self._charge(1 + len(children))
-        if self._work_budget is not None:
+        if self._scalar_probe:
             key = _ProbeKey(key, self._work_budget, 1 + len(children))
         existing = self._intern.get(key)
         if existing is not None:
@@ -267,7 +269,7 @@ class _Canonicalizer:
         # Its DAG is private and discarded before ordinary row construction.
         # Leaf keys name scalar slots/constants; composite keys name intern ids.
         node_key = (_ProbeKey((kind, len(self._intern)), self._work_budget, 1)
-                    if self._work_budget is not None and children else key)
+                    if self._scalar_probe and children else key)
         node = CNode(kind=kind, key=node_key, children=children, payload=payload)
         self._intern[key] = node
         return node
@@ -701,7 +703,7 @@ class _Canonicalizer:
     def _canon_call(self, expr: FunctionCall) -> CNode:
         name = expr.func_name
         args = expr.args
-        if self._work_budget is None and name.startswith("norm") and len(args) == 1:
+        if not self._scalar_probe and name.startswith("norm") and len(args) == 1:
             # ``dm.norm`` of a VECTOR is a reduction over its elements, spelled out
             # here exactly as the POUNCE tape lowers it (``_nl_expr_compiler.
             # _lower_norm``): ``norm1 = sum|e_i|``, ``norminf = max|e_i|``,
@@ -730,7 +732,7 @@ class _Canonicalizer:
                             f"specnorm:{shape[0]}x{shape[1]}",
                             tuple(self.canon(e) for e in elems),
                         )
-        if self._work_budget is None and name == "prod" and len(args) == 1:
+        if not self._scalar_probe and name == "prod" and len(args) == 1:
             # ``prod`` of an array is the product of its ELEMENTS (``jnp.prod``;
             # the tape's ``*`` fold in ``_nl_expr_compiler``), so it is spelled
             # out exactly as the user's ``x[0] * x[1] * ...`` would be and relaxes
@@ -740,7 +742,7 @@ class _Canonicalizer:
             spelled = _prod_scalar_spelling(args[0])
             if spelled is not None:
                 return self.canon(spelled)
-        if self._work_budget is None and any(_array_valued(a) for a in args):
+        if not self._scalar_probe and any(_array_valued(a) for a in args):
             # A call over an array-valued argument has no scalar canonical form
             # (a 2-D ``norm`` is jnp's MATRIX norm, not a fold over elements).
             # Keep the WHOLE call opaque -- a scalar node with its interval
@@ -918,7 +920,7 @@ def _walk_model(
     con_index: list[int] = []
     con_exprs: list[Expression] = []
     for i, c in enumerate(model._constraints):
-        rows = ([c.body] if canon._work_budget is not None
+        rows = ([c.body] if canon._scalar_probe
                 else scalar_elements(c.body))
         if rows is None:
             rows = [c.body]  # not statically scalarizable — unchanged behaviour
@@ -1012,7 +1014,8 @@ def canonicalize(
     relaxation builder's own polls.
     """
     budget = None if max_work is None else [max_work]
-    canon = _Canonicalizer(model, abort_deadline=abort_deadline, work_budget=budget)
+    canon = _Canonicalizer(model, abort_deadline=abort_deadline, work_budget=budget,
+                           scalar_probe=budget is not None)
     if budget is not None:
         if canon._distribute_max:
             raise RelaxationBuildAborted("distribution unsupported in recognition probe")

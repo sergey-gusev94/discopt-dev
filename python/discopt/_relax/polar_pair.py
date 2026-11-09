@@ -103,9 +103,9 @@ def product(node, work=None, memo=None):
     scale = []
     trig = None
     scalar = F(1)
+    charge(work)
     stack = [(node, 1)]
     while stack:
-        charge(work)
         child, exp = stack.pop()
         if exp != 1:
             return None
@@ -117,6 +117,7 @@ def product(node, work=None, memo=None):
             if not math.isfinite(float(child.payload[0][0])):
                 return None
             scalar *= F(float(child.payload[0][0]))
+            charge(work)
             stack.append((child.children[0], 1))
             continue
         if child.kind == "call" and child.payload in ("sin", "cos") and trig is None:
@@ -570,10 +571,9 @@ def admission(model, *, public, gate_start):
     matches = list(recognitions(dag, work))
     if len(matches) > MAX_TERMS:
         return None
-    # Reserve a comparison sort instead of hashing adversarial angle data.
-    # MAX_TERMS <= 2**15: reserve 16 units per item, each covering <=4
-    # comparisons over <=8 affine coefficients and <=3 scalar slots.
-    charge(work, 16 * len(matches))
+    # Every match already spent a recognition visit. Reuse that reservation
+    # for a bounded comparison sort instead of hashing adversarial angle data:
+    # T <= MAX_TERMS <= 2**15, at most 64T comparisons of fixed-size signatures.
     matches.sort(key=lambda hit: (hit[0], hit[1], hit[2], hit[3]))
     lb, ub = flat_variable_bounds(model)
     admitted = False

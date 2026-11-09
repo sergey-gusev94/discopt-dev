@@ -1564,7 +1564,7 @@ def test_probe_hash_collisions_spend_the_canonical_budget(monkeypatch):
 
     monkeypatch.setattr(ce._ProbeKey, "__hash__", lambda self: 0)
     budget = [500]
-    canon = ce._Canonicalizer(_matched_model(), work_budget=budget)
+    canon = ce._Canonicalizer(_matched_model(), work_budget=budget, scalar_probe=True)
     with pytest.raises(ce.RelaxationBuildAborted):
         for i in range(500):
             canon._var(i)
@@ -1620,3 +1620,12 @@ def test_recognition_clone_copies_only_charged_records(monkeypatch):
     assert all(v is not old and v.model is copied for v, old in zip(copied._variables, m._variables))
     assert copied._objective.expression is not m._objective.expression
     assert pp.admission(m, public=True, gate_start=pp.time.perf_counter()) is not None
+
+
+def test_budgeted_plan_canonicalizer_keeps_ordinary_content_keys():
+    from discopt._relax import canonical_expr as ce
+
+    m = _matched_model()
+    ordinary = ce._Canonicalizer(m)
+    budgeted = ce._Canonicalizer(m, work_budget=[10000])
+    assert ordinary.canon(m._objective.expression).key == budgeted.canon(m._objective.expression).key
