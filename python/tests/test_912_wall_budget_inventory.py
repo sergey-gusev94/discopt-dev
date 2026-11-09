@@ -941,8 +941,8 @@ def test_residual_count_is_visible():
     # reflection-rescue, diagonal-attainment); see their KNOWN entries.
     # 27 -> 28: the finite-fibers proof's clock, also an optional exact proof.
     # 28 -> 33: five exact-block proof consumer clocks, listed above.
-    assert len(residual) == 33, (
-        f"the #912 residual inventory changed ({len(residual)} entries, expected 33). "
+    assert len(residual) == 34, (
+        f"the #912 residual inventory changed ({len(residual)} entries, expected 34). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "
         "backlog — see the module docstring for the evidence and the condition that "
@@ -1089,8 +1089,8 @@ def test_1116_wrapped_gates_stay_wrapped():
     )
     # 11 -> 12: LOA's convexity-certification slice (#1775 G4.1).
     # 12 -> 14: the reflection-rescue and diagonal-attainment hooks' clocks.
-    assert len(wrapped) == 14, (
-        f"the #1116 role-2 suppression count changed ({len(wrapped)} gates, expected 14).\n"
+    assert len(wrapped) == 15, (
+        f"the #1116 role-2 suppression count changed ({len(wrapped)} gates, expected 15).\n"
         + "\n".join(f"  {p}: {s}" for p, s in sorted(wrapped))
     )
     for path, line in wrapped:

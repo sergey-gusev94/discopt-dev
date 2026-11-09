@@ -519,13 +519,13 @@ def test_nested_certificate_scopes_do_not_share_bounds(monkeypatch):
     monkeypatch.setenv("DISCOPT_NUCLEAR_ROOT_BOUNDS", "1")
 
     with solver._nuclear_bound_scope():
-        solver._NUCLEAR_BOUND.set(-7.0)
+        solver._publish_nuclear_bound(-7.0)
         with solver._nuclear_bound_scope():
-            solver._NUCLEAR_BOUND.set(-3.0)
+            solver._publish_nuclear_bound(-3.0)
             result = SolveResult(status="time_limit", gap_certified=False)
             solver._retain_nuclear_result(result)
             assert result.bound == -3.0
-        assert solver._NUCLEAR_BOUND.get() == -7.0
+        assert solver._NUCLEAR_BOUND.get()[0] == -7.0
         result = SolveResult(status="time_limit", gap_certified=False)
         solver._retain_nuclear_result(result)
         assert result.bound == -7.0
@@ -825,3 +825,106 @@ def test_nuclear_clone_records_soc_rows_on_the_callers_model(monkeypatch):
     with pytest.raises(RuntimeError, match="SOC ownership observation"):
         model.solve(time_limit=5, threads=1)
     assert records == [model]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("route", ["logspace", "binary_aliases", "integer_quadratic", "pounce", "deadline"])
+def test_independent_bound_survives_main_early_routes(monkeypatch, route):
+    import discopt.solver as solver
+    import discopt._relax.nuclear_root_bounds as feature
+    from discopt.modeling.core import SolveResult
+
+    model = dm.Model()
+    x = model.continuous("carrier", lb=0, ub=10)
+    model.minimize(-x)
+    model.subject_to(x <= 9)
+    monkeypatch.setenv("DISCOPT_NUCLEAR_ROOT_BOUNDS", "1")
+    monkeypatch.setenv("DISCOPT_FRACTIONAL_HOMOGENIZATION", "0")
+    monkeypatch.setenv("DISCOPT_COMPOSITE_ENVELOPES", "0")
+    monkeypatch.setenv("DISCOPT_LOG_SPACE_MONOMIALS", "0")
+    monkeypatch.setattr(feature, "eigenvalue_bound", lambda *a, **k: (0, 1.3))
+    result = SolveResult(status="time_limit", objective=None, bound=None, bound_valid=False)
+    options = {}
+    if route == "logspace":
+        import discopt.gp.logspace as logspace
+        monkeypatch.setenv("DISCOPT_LOG_SPACE_MONOMIALS", "1")
+        monkeypatch.setattr(logspace, "solve_augmented", lambda *a, **k: result)
+    elif route == "binary_aliases":
+        monkeypatch.setattr(solver, "_binary_aliases_requested", lambda: True)
+        monkeypatch.setattr(solver, "_solve_with_binary_aliases", lambda *a, **k: result)
+    elif route == "integer_quadratic":
+        import discopt._relax.integer_quadratic as iq
+        monkeypatch.setattr(iq, "default_route", lambda *a, **k: True)
+        monkeypatch.setattr(iq, "try_solve", lambda *a, **k: result)
+    elif route == "pounce":
+        options["solver"] = "pounce"
+        monkeypatch.setattr(solver, "_solve_pounce_route", lambda *a, **k: result)
+    else:
+        monkeypatch.setenv("DISCOPT_INTEGER_QUADRATIC", "0")
+        monkeypatch.setenv("DISCOPT_GRID_COUNTS", "0")
+        monkeypatch.setenv("DISCOPT_REFLECTION_RESCUE", "0")
+        monkeypatch.setenv("DISCOPT_DIAGONAL_ATTAINMENT", "0")
+        monkeypatch.setenv("DISCOPT_FINITE_FIBERS", "0")
+        monkeypatch.setattr(solver, "_declared_box_tightening", lambda *a, **k: None)
+        monkeypatch.setattr(solver, "_check_finite_bounds", lambda *a, **k: None)
+        # Exhaust the role-1 budget after the certificate, at a mandatory phase.
+        monkeypatch.setattr(solver, "_check_model_scaling", lambda *a, **k: time.sleep(0.03))
+        options["time_limit"] = 0.02
+    answer = solver.solve_model(model, threads=1, **options)
+    assert answer.bound_valid and answer.bound >= -1.3
+    assert answer.objective is None and not answer.gap_certified
+    assert float(x.ub) == 10
+    assert solver._NUCLEAR_BOUND.get() is None
+
+
+@pytest.mark.unit
+def test_exception_restores_the_solve_certificate_scope(monkeypatch):
+    import discopt.solver as solver
+    import discopt._relax.nuclear_root_bounds as feature
+
+    model, _ = _reload_model()
+    monkeypatch.setenv("DISCOPT_NUCLEAR_ROOT_BOUNDS", "1")
+    def fail(*a, **k):
+        solver._publish_nuclear_bound(-5.0)
+        raise RuntimeError("capture failed")
+    monkeypatch.setattr(feature, "eigenvalue_bound", fail)
+    with pytest.raises(RuntimeError, match="capture failed"):
+        solver.solve_model(model)
+    assert solver._NUCLEAR_BOUND.get() is None
+
+
+@pytest.mark.unit
+def test_solve_entry_frame_sizes_stay_at_main_layout():
+    import inspect
+    import discopt.solver as solver
+    from discopt.modeling.core import Model
+
+    # CPython callback performance depends on these frame sizes. Compare the
+    # unchanged entry bodies and existing ownership wrapper, including stack slots.
+    def layout(fn):
+        c = fn.__code__
+        return c.co_nlocals, c.co_stacksize, len(c.co_cellvars), len(c.co_freevars)
+    assert layout(inspect.unwrap(solver.solve_model)) == (1036, 22, 58, 0)
+    assert layout(inspect.unwrap(Model.solve)) == (147, 12, 20, 0)
+    fn = solver.solve_model
+    while fn.__code__.co_filename != Model.solve.__wrapped__.__code__.co_filename:
+        fn = fn.__wrapped__
+    assert layout(fn) == (13, 8, 0, 1)
+
+
+@pytest.mark.unit
+def test_deep_recursion_worker_returns_its_independent_certificate():
+    import sys
+    import discopt.solver as solver
+    from discopt._relax.convexity.rules import _run_with_deep_recursion
+    from discopt.modeling.core import SolveResult
+
+    with solver._nuclear_bound_scope():
+        _run_with_deep_recursion(
+            lambda: solver._publish_nuclear_bound(-2.0),
+            depth_need=sys.getrecursionlimit()+100,
+        )
+        result = SolveResult(status="time_limit", bound=None, bound_valid=False)
+        solver._retain_nuclear_result(result)
+        assert result.bound == -2.0 and result.bound_valid
+    assert solver._NUCLEAR_BOUND.get() is None

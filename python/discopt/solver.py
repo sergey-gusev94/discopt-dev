@@ -13102,22 +13102,31 @@ def _scoped_role1_deadline(fn: _F) -> _F:
 
 # Scoped by the existing model-ownership wrapper, before fractional and other
 # routes can return. No decorator frame or solve-entry local is added.
-_NUCLEAR_BOUND: contextvars.ContextVar[Optional[float]] = contextvars.ContextVar(
+_NUCLEAR_BOUND: contextvars.ContextVar[Optional[list[Optional[float]]]] = contextvars.ContextVar(
     "discopt_nuclear_objective_bound", default=None
 )
 
 
 @contextlib.contextmanager
 def _nuclear_bound_scope():
-    token = _NUCLEAR_BOUND.set(None)
+    # The existing deep-recursion worker copies the context. Share this call's
+    # cell so its certificate returns to the caller; nested solves get new cells.
+    token = _NUCLEAR_BOUND.set([None])
     try:
         yield
     finally:
         _NUCLEAR_BOUND.reset(token)
 
 
+def _publish_nuclear_bound(bound):
+    state = _NUCLEAR_BOUND.get()
+    if state is not None:
+        state[0] = bound
+
+
 def _retain_nuclear_result(result):
-    bound = _NUCLEAR_BOUND.get()
+    state = _NUCLEAR_BOUND.get()
+    bound = state[0] if state is not None else None
     if bound is not None and isinstance(result, SolveResult):
         from discopt._relax.nuclear_root_bounds import retain_bound
 
@@ -14639,7 +14648,7 @@ def solve_model(
             _nuclear_index, _nuclear_upper = _nuclear_match
             _nuclear_var = model._variables[_nuclear_index]
             if float(_nuclear_var.lb) <= _nuclear_upper:
-                _NUCLEAR_BOUND.set(-_nuclear_upper)
+                _publish_nuclear_bound(-_nuclear_upper)
             if float(_nuclear_var.lb) <= _nuclear_upper < float(_nuclear_var.ub):
                 try:
                     _nuclear_model = model.clone()
