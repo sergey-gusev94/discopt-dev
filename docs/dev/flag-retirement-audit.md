@@ -641,11 +641,12 @@ Two things are worth carrying forward:
 ## Composite expression certificates
 
 `DISCOPT_COMPOSITE_ENVELOPES=1` enables budgeted scalar interval covers and
-literal radial objective Taylor covers. It is default off while it undergoes
-code review and side-by-side evaluation against the frozen solver baseline.
+literal radial objective Taylor covers. It is on by default after three clear
+completion gains repeated in the benchmark. Opt out with `=0`. Both runs were
+disturbed; timing should be reconsidered with a layout-robust comparison.
 The gate is expression structure, exact coefficient identities and finite boxes.
 Original rows and objective evaluators are retained. No trig certificate is used.
 
 | Flag | Method | Verdict |
 | --- | --- | --- |
-| `DISCOPT_COMPOSITE_ENVELOPES` | Whole scalar ranges and literal radial root bounds under deterministic work caps. | Panel owed; default off for the solver-fork code panel and side-by-side evaluation. |
+| `DISCOPT_COMPOSITE_ENVELOPES` | Whole scalar ranges and literal radial root bounds under deterministic work caps. | **ON by default** after the class C decision; three repeated radial gains, no clear losses. Reconsider timing because both full runs were disturbed and inactive NLP timings carry a Python frame-layout effect. Opt out with `=0`. |

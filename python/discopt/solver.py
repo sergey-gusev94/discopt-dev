@@ -13975,7 +13975,7 @@ def _validate_gdp_options(gdp_method: str, gdp_options: object) -> dict[str, Any
 def _scoped_composite_envelopes(fn):
     @functools.wraps(fn)
     def wrapped(model, *args, **kwargs):
-        if os.environ.get("DISCOPT_COMPOSITE_ENVELOPES", "0") != "1":
+        if os.environ.get("DISCOPT_COMPOSITE_ENVELOPES", "1") != "1":
             return fn(model, *args, **kwargs)
         from discopt._relax.composite_envelopes import solve_scope
 
@@ -14754,7 +14754,7 @@ def solve_model(
     # preprocessing, and ``_remaining_budget()`` lets each preprocessing phase
     # clamp its own internal budget to the time actually left.
     _solve_t0 = time.perf_counter()
-    if os.environ.get("DISCOPT_COMPOSITE_ENVELOPES", "0") == "1":
+    if os.environ.get("DISCOPT_COMPOSITE_ENVELOPES", "1") == "1":
         from discopt._relax.composite_envelopes import prepare_radial, root_certificate
 
         prepare_radial(model, _solve_t0 + float(time_limit), solve_seconds=float(time_limit))
@@ -17114,7 +17114,7 @@ def solve_model(
     _factorable_expired = _presolve_deadline.abandon_hook("factorable")
 
     _keep_composite_literal = False
-    if os.environ.get("DISCOPT_COMPOSITE_ENVELOPES", "0") == "1":
+    if os.environ.get("DISCOPT_COMPOSITE_ENVELOPES", "1") == "1":
         from discopt._relax.composite_envelopes import keep_literal_objective
 
         # A completed source certificate authorizes preserving this literal
@@ -19292,7 +19292,7 @@ def solve_model(
         strategy,
     )
     tree.initialize()
-    if os.environ.get("DISCOPT_COMPOSITE_ENVELOPES", "0") == "1":
+    if os.environ.get("DISCOPT_COMPOSITE_ENVELOPES", "1") == "1":
         from discopt._relax.composite_envelopes import root_certificate, _STATE
 
         certificate = root_certificate(model, lb, ub, t_start + time_limit)
@@ -23872,7 +23872,7 @@ def solve_model(
             )
         tree.process_evaluated()
         rust_time += time.perf_counter() - t_rust_start
-        if os.environ.get("DISCOPT_COMPOSITE_ENVELOPES", "0") == "1":
+        if os.environ.get("DISCOPT_COMPOSITE_ENVELOPES", "1") == "1":
             from discopt._relax.composite_envelopes import refine_after_root
 
             refine_after_root(model, lb, ub, tree, _deadline)
