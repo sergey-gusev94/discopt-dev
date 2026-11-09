@@ -637,3 +637,16 @@ Two things are worth carrying forward:
 | Flag | Mechanism | Evidence and disposition |
 | --- | --- | --- |
 | `DISCOPT_BINARY_ALIASES` | Exact binary aliases and fixings from endpoint rows or strict spin dominance, solved on a private model and checked on the original. | **ON by default** after the MINLP benchmark's decision run (minlp-bench topic `binary-aliases`): `on`. On the 13 declared all-binary models, `ising2_5-300_5555` goes from the 60 s limit to 11 s and `toroidal2g20_5555` from 47 s to 34 s, with no lost finish and no slowdown outside them (ratio 0.999). Opt out with `=0`. |
+
+## Composite expression certificates
+
+`DISCOPT_COMPOSITE_ENVELOPES=1` enables budgeted scalar interval covers and
+literal radial objective Taylor covers. It is on by default after three clear
+completion gains repeated in the benchmark. Opt out with `=0`. Both runs were
+disturbed; timing should be reconsidered with a layout-robust comparison.
+The gate is expression structure, exact coefficient identities and finite boxes.
+Original rows and objective evaluators are retained. No trig certificate is used.
+
+| Flag | Method | Verdict |
+| --- | --- | --- |
+| `DISCOPT_COMPOSITE_ENVELOPES` | Whole scalar ranges and literal radial root bounds under deterministic work caps. | **ON by default** after the class C decision; three repeated radial gains, no clear losses. Reconsider timing because both full runs were disturbed and inactive NLP timings carry a Python frame-layout effect. Opt out with `=0`. |

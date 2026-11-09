@@ -295,6 +295,9 @@ def _collect(fn: ast.FunctionDef, end: int) -> set[tuple[str, str]]:
 # Deterministic work budgets a ``bounded`` row may name. Keyed by the symbol as
 # written in the row; the value is the module that must still define it.
 _BUDGET_HOME = {
+    "_RECOGNITION_BUDGET": "discopt._relax.composite_envelopes",
+    "_EXACT_BUDGET": "discopt._relax.composite_envelopes",
+    "_ATOM_BUDGET": "discopt._relax.composite_envelopes",
     "_SCAN_WORK_BUDGET": "discopt._relax.dependent_vars",
     "_MAX_EXPAND_OPS": "discopt._relax.binary_multilinear_reform",
     "_MAX_MONOMIALS": "discopt._relax.binary_multilinear_reform",
@@ -318,6 +321,9 @@ _CATEGORIES = ("terminal", "bounded", "wall", "trivial", "residual")
 # (module, callee, category, note). ``note`` names the budget for ``bounded``
 # rows and carries the justification otherwise.
 INVENTORY: tuple[tuple[str, str, str, str], ...] = (
+    ("discopt._relax.composite_envelopes", "prepare_radial", "bounded", "_RECOGNITION_BUDGET"),
+    ("discopt._relax.composite_envelopes", "root_certificate", "bounded", "_EXACT_BUDGET, _ATOM_BUDGET"),
+    ("discopt._relax.composite_envelopes", "keep_literal_objective", "trivial", "One exact layout and scope check; no graph traversal."),
     # --- terminal: IS the solve, receives time_limit (role 1) ----------------
     ("discopt._relax.convexity.signomial_global", "solve_signomial_global", "terminal", ""),
     ("discopt._relax.lp_spatial_bb", "solve_lp_spatial_bb", "terminal", ""),

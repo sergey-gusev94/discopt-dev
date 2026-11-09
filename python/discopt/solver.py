@@ -13972,6 +13972,18 @@ def _validate_gdp_options(gdp_method: str, gdp_options: object) -> dict[str, Any
     return dict(gdp_options)
 
 
+def _scoped_composite_envelopes(fn):
+    @functools.wraps(fn)
+    def wrapped(model, *args, **kwargs):
+        if os.environ.get("DISCOPT_COMPOSITE_ENVELOPES", "1") != "1":
+            return fn(model, *args, **kwargs)
+        from discopt._relax.composite_envelopes import solve_scope
+
+        with solve_scope():
+            return fn(model, *args, **kwargs)
+    return wrapped
+
+
 def _fractional_homogenization(solve):
     @functools.wraps(solve)
     def wrapped(model, *args, **kwargs):
@@ -14016,6 +14028,7 @@ def _solve_with_binary_aliases(entry_args: dict, abs_gap_tol: float) -> Optional
     return solve_with_binary_aliases(entry_args, solve_model, abs_gap_tol)
 
 
+@_scoped_composite_envelopes
 @_solve_leaves_model_unchanged
 @_fractional_homogenization
 @_refusing_on_callback_failure
@@ -14741,6 +14754,12 @@ def solve_model(
     # preprocessing, and ``_remaining_budget()`` lets each preprocessing phase
     # clamp its own internal budget to the time actually left.
     _solve_t0 = time.perf_counter()
+    if os.environ.get("DISCOPT_COMPOSITE_ENVELOPES", "1") == "1":
+        from discopt._relax.composite_envelopes import prepare_radial, root_certificate
+
+        prepare_radial(model, _solve_t0 + float(time_limit), solve_seconds=float(time_limit))
+        _ce_lb, _ce_ub = flat_variable_bounds(model)
+        root_certificate(model, _ce_lb, _ce_ub, _solve_t0 + float(time_limit))
 
     # Optional complete exact search before reformulation or nonlinear work.
     # Explicit backend choices and callback solves retain their owning route.
@@ -17094,7 +17113,16 @@ def solve_model(
     # nothing.
     _factorable_expired = _presolve_deadline.abandon_hook("factorable")
 
-    if _presolve_deadline.afford("factorable") and has_factorable_work(
+    _keep_composite_literal = False
+    if os.environ.get("DISCOPT_COMPOSITE_ENVELOPES", "1") == "1":
+        from discopt._relax.composite_envelopes import keep_literal_objective
+
+        # A completed source certificate authorizes preserving this literal
+        # model. Rewriting it into a rounded lifted objective would lose the
+        # exact identity needed by the whole-sum bound. The LP still builds its
+        # ordinary factorable relaxation, and every original row is retained.
+        _keep_composite_literal = keep_literal_objective(model)
+    if not _keep_composite_literal and _presolve_deadline.afford("factorable") and has_factorable_work(
         model, deadline=_factorable_expired
     ):
         # Tighten variable bounds with FBBT *before* the reform so its interval
@@ -19264,6 +19292,13 @@ def solve_model(
         strategy,
     )
     tree.initialize()
+    if os.environ.get("DISCOPT_COMPOSITE_ENVELOPES", "1") == "1":
+        from discopt._relax.composite_envelopes import root_certificate, _STATE
+
+        certificate = root_certificate(model, lb, ub, t_start + time_limit)
+        if certificate is not None and certificate.contains(lb, ub):
+            tree.seed_root_bound(certificate.lower)
+            _STATE.get().acted = True
     rust_time += time.perf_counter() - t_rust_start
     # #1492: the box the Rust brancher measures relative widths against (its
     # ``global_lb``/``global_ub`` never change after construction), and the columns
@@ -23837,6 +23872,11 @@ def solve_model(
             )
         tree.process_evaluated()
         rust_time += time.perf_counter() - t_rust_start
+        if os.environ.get("DISCOPT_COMPOSITE_ENVELOPES", "1") == "1":
+            from discopt._relax.composite_envelopes import refine_after_root
+
+            refine_after_root(model, lb, ub, tree, _deadline)
+
 
         # #1510: the tree keeps every node it fathomed as a TIGHT box (no
         # branchable dimension left) as a permanent floor of its global dual

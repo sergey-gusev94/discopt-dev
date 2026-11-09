@@ -865,7 +865,8 @@ def _analysis_token(model: Model) -> tuple:
 
     _tun = _tuning()
     dist = int(_tun.distribute_affine_products_max) if _tun.distribute_affine_products else 0
-    return (len(model._variables), len(model._constraints), id(model._objective), dist)
+    return (len(model._variables), len(model._constraints), id(model._objective), dist,
+            os.environ.get("DISCOPT_COMPOSITE_ENVELOPES", "1") == "1")
 
 
 class _ModelAnalysisCache:
@@ -884,6 +885,7 @@ class _ModelAnalysisCache:
         "hessian_abstain",
         "linear_rows",
         "implied_by_box",
+        "composite",
     )
 
     def __init__(self, model: Model, dag: CanonicalDAG):
@@ -910,6 +912,7 @@ class _ModelAnalysisCache:
         self.hessian_abstain: dict[int, list[tuple[np.ndarray, np.ndarray]]] = {}
         # #2012: the model's linear rows (``poles._LinearRows``, built on first need)
         # and (id(cnode), lb.tobytes(), ub.tobytes()) -> proved implied range.
+        self.composite: Any = None
         self.linear_rows: Any = None
         self.implied_by_box: dict[tuple, tuple[float, float]] = {}
 
@@ -1671,6 +1674,17 @@ class _Builder:
         if not (math.isfinite(hi)):
             hi = math.inf
         result = (lo, hi)
+        if os.environ.get("DISCOPT_COMPOSITE_ENVELOPES", "1") == "1":
+            from discopt._relax.composite_envelopes import scalar_range, state_for
+
+            certified = scalar_range(node, self._flat_lb, self._flat_ub,
+                                     self._analysis, self._abort_deadline)
+            if certified is not None:
+                nlo, nhi = max(lo, certified[0]), min(hi, certified[1])
+                if nlo <= nhi:
+                    result = (nlo, nhi)
+                    if nlo > lo or nhi < hi:
+                        state_for(self._analysis).acted = True
         if len(box_cache) >= _BOUNDS_CACHE_CAP:
             box_cache.clear()
         box_cache[key] = result
