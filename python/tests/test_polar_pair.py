@@ -1655,3 +1655,110 @@ def test_scalar_probe_refuses_undeclared_variables_before_error_formatting(monke
         return "ordinary"
 
     assert solve(m) == "ordinary"
+
+
+def test_scaled_product_chain_refuses_before_oversized_rational_multiply(monkeypatch):
+    import discopt.modeling as dm
+    from discopt import Model
+    from discopt._relax import polar_pair as pp
+    from discopt._relax.canonical_expr import RelaxationBuildAborted
+
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    m = Model()
+    a = m.continuous("a", lb=-1, ub=1)
+    r = m.continuous("r", lb=-1, ub=1)
+    m.minimize(r * dm.cos(a))
+    m.subject_to(r * dm.sin(a) >= -2)
+    e, trig = r, dm.sin(a)
+    for _ in range(400):
+        e = trig * (1e-300 * e)
+    m.subject_to(e >= -1)
+    calls = []
+    native = F.__mul__
+
+    def multiply(a, b):
+        operands = (a.numerator, a.denominator, b.numerator, b.denominator)
+        assert max(v.bit_length() for v in operands) <= pp.MAX_RATIONAL_BITS
+        result = native(a, b)
+        assert max(result.numerator.bit_length(), result.denominator.bit_length()) <= pp.MAX_RATIONAL_BITS
+        calls.append(1)
+        return result
+
+    monkeypatch.setattr(F, "__mul__", multiply)
+    # Direct admission must report the intended refusal, not swallow an audit
+    # assertion as the public optional-gate wrapper would.
+    with pytest.raises(RelaxationBuildAborted, match="rational bit budget"):
+        pp.admission(m, public=True, gate_start=pp.time.perf_counter())
+    assert calls
+
+
+@pytest.mark.parametrize("operation,method", [
+    ("_rational_mul", "__mul__"),
+    ("_rational_add", "__add__"),
+])
+@pytest.mark.parametrize("denominator", [False, True])
+def test_rational_binary_operations_reserve_intermediate_bits(monkeypatch, operation, method, denominator):
+    from discopt._relax import polar_pair as pp
+    from discopt._relax.canonical_expr import RelaxationBuildAborted
+
+    half = pp.MAX_RATIONAL_BITS // 2
+    a = F(1, 2**half) if denominator else F(2**half)
+    b = F(1, 2**half)
+    if operation == "_rational_mul" and not denominator:
+        b = a
+    # Even cancellation or Fraction's gcd optimization must not be needed to
+    # establish the size bound: refuse before entering its arithmetic method.
+    monkeypatch.setattr(F, method, lambda *args: pytest.fail("unchecked arithmetic ran"))
+    with pytest.raises(RelaxationBuildAborted, match="rational bit budget"):
+        getattr(pp, operation)(a, b)
+
+
+def test_angle_negation_checks_operand_bits(monkeypatch):
+    from discopt._relax import polar_pair as pp
+    from discopt._relax.canonical_expr import RelaxationBuildAborted
+
+    a = F(-(2**pp.MAX_RATIONAL_BITS))
+    node = object()
+    monkeypatch.setattr(pp, "affine", lambda *args: ({0: a}, F(0)))
+    monkeypatch.setattr(F, "__neg__", lambda *args: pytest.fail("unchecked negation ran"))
+    with pytest.raises(RelaxationBuildAborted, match="rational bit budget"):
+        pp.angle(node)
+
+
+@pytest.mark.parametrize("constant", [False, True])
+def test_match_sort_reserves_fraction_cross_products(constant):
+    from discopt._relax import polar_pair as pp
+    from discopt._relax.canonical_expr import RelaxationBuildAborted
+
+    a, b = F(2**(pp.MAX_RATIONAL_BITS // 2)), F(1, 2**(pp.MAX_RATIONAL_BITS // 2))
+    angles = [(((0, F(1)),), v) if constant else (((0, v),), F(0)) for v in (a, b)]
+    hits = [((0,), angle, "sin", 1) for angle in angles]
+    with pytest.raises(RelaxationBuildAborted, match="rational bit budget"):
+        sorted(hits, key=pp._match_sort_key)
+
+
+def test_rational_gate_operations_preserve_exact_values_and_order():
+    from discopt._relax import polar_pair as pp
+
+    # Near the admitted bit boundary, both signs, equal fractions and all
+    # fields in the match key retain the ordinary tuple ordering.
+    a, b = F(2**8190 - 1, 2**8190), F(1, 2**8190)
+    assert pp._rational_mul(a, b) == a * b
+    assert pp._rational_add(a, b) == 1
+    assert pp._rational_neg(a) == -a
+    angles = [(((i, v),), c) for i in (0, 1) for v in (-a, b, a) for c in (-b, b)]
+    hits = [(sc, angle, kind, sign) for sc in ((0,), (1, 2)) for angle in angles
+            for kind in ("sin", "cos") for sign in (-1, 1)]
+    assert sorted(reversed(hits), key=pp._match_sort_key) == sorted(hits)
+
+
+@pytest.mark.parametrize("value", [float.fromhex("0x1.fffffffffffffp+1023"),
+                                   float.fromhex("0x0.0000000000001p-1022")])
+def test_gate_float_to_rational_has_fixed_binary64_size(value):
+    from discopt._relax import polar_pair as pp
+    from discopt._relax.canonical_expr import CNode
+
+    node = CNode("const", ("const", value), (), value)
+    coefficients, constant = pp.affine(node)
+    assert not coefficients and constant == F(value)
+    assert max(constant.numerator.bit_length(), constant.denominator.bit_length()) <= 1075

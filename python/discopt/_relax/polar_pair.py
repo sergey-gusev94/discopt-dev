@@ -24,6 +24,7 @@ GRID = 65536
 MAX_PREFILTER_WORK = 200000
 MAX_VISITS = 2000000
 MAX_TERMS = 32768
+MAX_RATIONAL_BITS = 16384
 ACTIVE = contextvars.ContextVar("discopt_polar_safe_trig", default=False)
 STATE = contextvars.ContextVar("discopt_polar_state", default=None)
 BLOCKED = contextvars.ContextVar("discopt_polar_declined_solve", default=False)
@@ -47,6 +48,61 @@ def charge(work, amount=1):
             raise RelaxationBuildAborted("polar recognition work budget exhausted")
 
 
+def _check_rational_bits(*sizes):
+    # Each size is reserved before arithmetic, including unreduced integer
+    # intermediates. The matching visit budget separately bounds call counts.
+    if max(sizes) > MAX_RATIONAL_BITS:
+        from discopt._relax.canonical_expr import RelaxationBuildAborted
+
+        raise RelaxationBuildAborted("polar rational bit budget exhausted")
+
+
+def _rational_sizes(value):
+    sizes = value.numerator.bit_length(), value.denominator.bit_length()
+    _check_rational_bits(*sizes)
+    return sizes
+
+
+def _rational_mul(a, b):
+    an, ad = _rational_sizes(a)
+    bn, bd = _rational_sizes(b)
+    # Bound unreduced integer products before Fraction can compute them.
+    _check_rational_bits(an + bn, ad + bd)
+    return a * b
+
+
+def _rational_add(a, b):
+    an, ad = _rational_sizes(a)
+    bn, bd = _rational_sizes(b)
+    # Fraction's gcd reductions can only decrease these intermediate sizes.
+    _check_rational_bits(max(an + bd, bn + ad) + 1, ad + bd)
+    return a + b
+
+
+def _rational_neg(value):
+    _rational_sizes(value)
+    return -value
+
+
+def _rational_compare(a, b):
+    an, ad = _rational_sizes(a)
+    bn, bd = _rational_sizes(b)
+    _check_rational_bits(an + bd, bn + ad)
+    left = a.numerator * b.denominator
+    right = b.numerator * a.denominator
+    return (left > right) - (left < right)
+
+
+_RationalSortKey = functools.cmp_to_key(_rational_compare)
+
+
+def _match_sort_key(hit):
+    coefs, const = hit[1]
+    angle_key = (tuple((i, _RationalSortKey(v)) for i, v in coefs),
+                 _RationalSortKey(const))
+    return hit[0], angle_key, hit[2], hit[3]
+
+
 def affine(node, work=None, memo=None):
     """Exact coefficients of a flat canonical affine node, memoized by identity."""
     charge(work)
@@ -59,6 +115,8 @@ def affine(node, work=None, memo=None):
 
 
 def _affine(node, work, memo):
+    # New rationals come only from finite binary64 values (at most 1075 bits)
+    # or 0/1. Growth thereafter goes through the checked operations above.
     if node.kind == "var":
         return {int(node.payload): F(1)}, F(0)
     if node.kind == "const":
@@ -80,9 +138,9 @@ def _affine(node, work, memo):
             if a is None or not math.isfinite(float(weight)):
                 return None
             w = F(float(weight))
-            c += w * a[1]
+            c = _rational_add(c, _rational_mul(w, a[1]))
             for i, v in a[0].items():
-                out[i] = out.get(i, F(0)) + w * v
+                out[i] = _rational_add(out.get(i, F(0)), _rational_mul(w, v))
         return {i: v for i, v in out.items() if v}, c
     return None
 
@@ -92,8 +150,11 @@ def angle(node, work=None, memo=None):
     if a is None or not a[0]:
         return None
     coefs = tuple(sorted(a[0].items()))
-    sign = 1 if coefs[0][1] > 0 else -1
-    return (tuple((i, sign * v) for i, v in coefs), sign * a[1]), sign
+    sign = 1 if coefs[0][1].numerator > 0 else -1
+    if sign < 0:
+        return (tuple((i, _rational_neg(v)) for i, v in coefs),
+                _rational_neg(a[1])), sign
+    return (coefs, a[1]), sign
 
 
 def product(node, work=None, memo=None):
@@ -122,7 +183,7 @@ def product(node, work=None, memo=None):
         if child.kind == "sum" and len(child.children) == 1 and child.payload[1] == 0:
             if not math.isfinite(float(child.payload[0][0])):
                 return None
-            scalar *= F(float(child.payload[0][0]))
+            scalar = _rational_mul(scalar, F(float(child.payload[0][0])))
             charge(work)
             stack.append((child.children[0], 1))
             continue
@@ -133,11 +194,11 @@ def product(node, work=None, memo=None):
             if a is None:
                 return None
             if not a[0]:
-                scalar *= a[1]
+                scalar = _rational_mul(scalar, a[1])
             elif len(a[0]) == 1 and a[1] == 0:
                 i, c = next(iter(a[0].items()))
                 scale.append(i)
-                scalar *= c
+                scalar = _rational_mul(scalar, c)
             else:
                 return None
     if (
@@ -580,7 +641,7 @@ def admission(model, *, public, gate_start):
     # Every match already spent a recognition visit. Reuse that reservation
     # for a bounded comparison sort instead of hashing adversarial angle data:
     # T <= MAX_TERMS <= 2**15, at most 64T comparisons of fixed-size signatures.
-    matches.sort(key=lambda hit: (hit[0], hit[1], hit[2], hit[3]))
+    matches.sort(key=_match_sort_key)
     lb, ub = flat_variable_bounds(model)
     admitted = False
     binary = binary_indices(model)
