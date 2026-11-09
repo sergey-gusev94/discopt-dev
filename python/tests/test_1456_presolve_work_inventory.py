@@ -313,7 +313,8 @@ _BUDGET_HOME = {
     # ``truck`` forced (81.5 s across 10.9 M correctly-budgeted iterations).
     "PresolveDeadline": "discopt._relax.presolve_deadline",
     "_SOC_SCAN_WORK_BUDGET": "discopt._relax.soc_rewrite",
-    "_MAX_WORK": "discopt._relax.nuclear_root_bounds",
+    # Both passes name their own module-level ``_MAX_WORK``; each home must define it.
+    "_MAX_WORK": ("discopt._relax.rotated_cone", "discopt._relax.nuclear_root_bounds"),
 }
 
 _CATEGORIES = ("terminal", "bounded", "wall", "trivial", "residual")
@@ -427,6 +428,7 @@ INVENTORY: tuple[tuple[str, str, str, str], ...] = (
     ),
     # #1933: one pass over every row; stops (keeping the rows already rewritten,
     # each exact on its own) when the work allowance is spent.
+    ("discopt._relax.rotated_cone", "_prepare_rotated_cones", "bounded", "_MAX_WORK"),
     ("discopt._relax.soc_rewrite", "rewrite_squared_soc", "bounded", "_SOC_SCAN_WORK_BUDGET"),
     ("discopt._relax.soc_rewrite", "rewrite_squared_soc_rows", "bounded", "_SOC_SCAN_WORK_BUDGET"),
     # Optional nuclear eigenvalue bound: refuses, changing nothing, past its work units.
@@ -724,14 +726,15 @@ def test_bounded_rows_name_a_live_budget():
         assert note, f"{mod}.{name} is `bounded` but names no budget symbol"
         for sym in note.split(","):
             sym = sym.strip()
-            home = _BUDGET_HOME.get(sym)
-            assert home, f"{mod}.{name}: budget {sym!r} is not in _BUDGET_HOME"
-            module = importlib.import_module(home)
-            assert hasattr(module, sym), (
-                f"{mod}.{name} is recorded `bounded` on {sym}, but {home} no "
-                f"longer defines it. The pass is now role 3 (nothing bounds it). "
-                f"Restore the budget or re-categorise the row `residual`."
-            )
+            homes = _BUDGET_HOME.get(sym)
+            assert homes, f"{mod}.{name}: budget {sym!r} is not in _BUDGET_HOME"
+            for home in (homes,) if isinstance(homes, str) else homes:
+                module = importlib.import_module(home)
+                assert hasattr(module, sym), (
+                    f"{mod}.{name} is recorded `bounded` on {sym}, but {home} no "
+                    f"longer defines it. The pass is now role 3 (nothing bounds it). "
+                    f"Restore the budget or re-categorise the row `residual`."
+                )
             checked += 1
     assert checked >= 7, f"only checked {checked} budget symbols"
 
