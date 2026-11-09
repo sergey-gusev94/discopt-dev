@@ -35,7 +35,7 @@ _MAX_BITS = 4096
 
 
 def enabled() -> bool:
-    return os.environ.get("DISCOPT_ROTATED_CONE_ORACLE", "").lower() in {"1", "true", "yes", "on"}
+    return os.environ.get("DISCOPT_ROTATED_CONE_ORACLE", "1").lower() in {"1", "true", "yes", "on"}
 
 
 class _Decline(Exception):

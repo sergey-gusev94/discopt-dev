@@ -727,7 +727,7 @@ def _apply_convex_node_safe_bounds(
     from discopt.solvers.convex_node_bound import convex_node_safe_bound
 
     bound_evaluator = evaluator
-    if os.environ.get("DISCOPT_ROTATED_CONE_ORACLE", "").lower() in {"1", "true", "yes", "on"}:
+    if os.environ.get("DISCOPT_ROTATED_CONE_ORACLE", "1").lower() in {"1", "true", "yes", "on"}:
         bound_evaluator = getattr(evaluator, "_rotated_cone_bound_evaluator", evaluator)
     n_batch = len(result_lbs)
     points = np.full(n_batch, np.nan)
@@ -3938,10 +3938,10 @@ def _make_evaluator(model: Model):
     from discopt._tape_nlp_evaluator import build_evaluator, jax_fallback_evaluator
 
     target = model
-    if os.environ.get("DISCOPT_ROTATED_CONE_ORACLE", "").lower() in {"1", "true", "yes", "on"}:
+    if os.environ.get("DISCOPT_ROTATED_CONE_ORACLE", "1").lower() in {"1", "true", "yes", "on"}:
         target = getattr(model, "_rotated_cone_nlp_model", model)
     evaluator = build_evaluator(target, lambda: jax_fallback_evaluator(target))
-    if os.environ.get("DISCOPT_ROTATED_CONE_ORACLE", "").lower() in {"1", "true", "yes", "on"}:
+    if os.environ.get("DISCOPT_ROTATED_CONE_ORACLE", "1").lower() in {"1", "true", "yes", "on"}:
         source = getattr(model, "_rotated_cone_source", None)
         if source is not None:
             evaluator._rotated_cone_source = source
@@ -4671,7 +4671,7 @@ def _check_constraint_feasibility(evaluator, x, cl_list, cu_list, tol=_SOURCE_RO
         True if all constraints are satisfied within *tol* AND within the
         feasible-distance cap.
     """
-    if os.environ.get("DISCOPT_ROTATED_CONE_ORACLE", "").lower() in {"1", "true", "yes", "on"}:
+    if os.environ.get("DISCOPT_ROTATED_CONE_ORACLE", "1").lower() in {"1", "true", "yes", "on"}:
         source = getattr(evaluator, "_rotated_cone_source", None)
         if source is not None and not source.check(x):
             return False
@@ -15690,7 +15690,7 @@ def solve_model(
 
     # Rotated-cone convex oracle: opt-in, original-source checks before every
     # tree entry. It uses NLP-BB's existing KKT/abstention and safe-bound contract.
-    if os.environ.get("DISCOPT_ROTATED_CONE_ORACLE", "").lower() in {"1", "true", "yes", "on"}:
+    if os.environ.get("DISCOPT_ROTATED_CONE_ORACLE", "1").lower() in {"1", "true", "yes", "on"}:
         from discopt._relax.rotated_cone import prepare as _prepare_rotated_cones
         if (_solver is None and nlp_bb is None and decomposition is None
                 and decomposition_structure is None and not record_decomposition
@@ -28453,7 +28453,7 @@ def _solve_nlp_bb(
         strategy,
     )
     _cone_source = None
-    if os.environ.get("DISCOPT_ROTATED_CONE_ORACLE", "").lower() in {"1", "true", "yes", "on"}:
+    if os.environ.get("DISCOPT_ROTATED_CONE_ORACLE", "1").lower() in {"1", "true", "yes", "on"}:
         _cone_source = getattr(model, "_rotated_cone_source", None)
         if _cone_source is not None:
             tree = _cone_source.wrap(tree, model)

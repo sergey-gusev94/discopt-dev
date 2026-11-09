@@ -183,7 +183,11 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 50 -->
+<!-- live-solver-math-gates: 49 -->
+
+_50 -> 49 (2026-11-09): `DISCOPT_ROTATED_CONE_ORACLE` graduated default-ON after the MINLP benchmark's decision run (row below)._
+
+_49 -> 50 (2026-11-06): `DISCOPT_ROTATED_CONE_ORACLE` added default-OFF; the MINLP benchmark's decision run decides it (row below)._
 
 _50 -> 49 (2026-11-08): `DISCOPT_FRACTIONAL_HOMOGENIZATION` graduated default-ON after its paired measurement and fairness repeat; both runs were disturbed, so the decision retains a reconsider note (row below)._
 
@@ -290,7 +294,7 @@ steady state.
 
 | flag | what its own text records | state | verdict |
 |---|---|---|---|
-| `DISCOPT_ROTATED_CONE_ORACLE` | Recognize scalar on/off rotated-cone costs and route to convex NLP-BB. Original rows/objective check incumbents; outward source-tolerance supports certify bounds. Recognition and exact direction checks have fixed work limits. | Local accepted-point regressions and activation on fourteen allocation-cone files; differential performance panel pending. | **Keep default OFF pending code review and the differential performance decision.** |
+| `DISCOPT_ROTATED_CONE_ORACLE` | Recognize scalar on/off rotated-cone costs and route to convex NLP-BB. Original rows/objective check incumbents; outward source-tolerance supports certify bounds. Recognition and exact direction checks have fixed work limits. | Class C full-set 60 s comparison: all fourteen affected allocation-cone models reach a materially better bound, no clear losses; outside time ratio 1.001. | **ON by default** after the minlp-bench decision; reconsider timing with a layout-robust comparison. Opt out with `=0`. |
 | `DISCOPT_TERMWISE_CONVEXITY` | Exact rational-log and entropy block proofs, scoped outward supports, and a verified convex-route bound | Class C full-set 60 s comparison: three clear gains on arki0019–arki0021, no losses; outside time ratio 1.000. | Default ON after the minlp-bench decision; `=0` restores the previous classifier and routes. Keep the original model and withdraw unsupported proofs. |
 | ~~`DISCOPT_LP_SPATIAL_MIXED`~~ | *"it ran its graduation panel and did NOT graduate, on **both**"*; *"Sound but harmful stays OFF, with the measurement recorded"* | panel ran, failed | **RETIRED (#1357).** Flag and both production call sites removed; the `mixed=` capability and its tests kept, with the killing measurement moved onto `_is_in_scope` so it survives the flag. |
 | ~~`DISCOPT_POUNCE_DECLARED_BOX`~~ | *"Default-OFF pending the §5 graduation gate"*; #1327's panel: gate 1 cert-clean **PASS**, gate 2 net-positive **INCONCLUSIVE** (only 2 of 66 instances are in the affected window) | panel ran, inconclusive by construction | **RETIRED (#1358).** Flag removed; the **scoped** `declared_box_honored()` override kept — it is what #1327's retry uses, and moving the threshold for one call is a different mechanism from moving it for the process. Panel result preserved on `finite_bound_threshold`. |
