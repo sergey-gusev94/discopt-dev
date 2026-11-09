@@ -1445,7 +1445,8 @@ def test_foreign_owners_refuse_before_any_clone_walk(monkeypatch):
         return native(node)
 
     monkeypatch.setattr(ser, "_children", children)
-    monkeypatch.setattr(Model, "clone", lambda m: pytest.fail("foreign clone ran"))
+    monkeypatch.setattr(Model, "clone", lambda m: pytest.fail("generic clone ran"))
+    monkeypatch.setattr(pp, "recognition_clone", lambda m: pytest.fail("foreign clone ran"))
 
     @pp.scoped
     def solve(model):
@@ -1605,3 +1606,17 @@ def test_recognition_depth_visits_shared_nodes_once(monkeypatch):
     monkeypatch.setattr(ser, "_children", children)
     assert pp.recognition_depth(m) == 402
     assert reads <= 2 * (3 * 200 + 15)
+
+
+def test_recognition_clone_copies_only_charged_records(monkeypatch):
+    from discopt import Model
+    from discopt._relax import polar_pair as pp
+
+    m = _matched_model()
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    monkeypatch.setattr(Model, "clone", lambda m: pytest.fail("generic clone ran"))
+    copied = pp.recognition_clone(m)
+    assert copied is not m
+    assert all(v is not old and v.model is copied for v, old in zip(copied._variables, m._variables))
+    assert copied._objective.expression is not m._objective.expression
+    assert pp.admission(m, public=True, gate_start=pp.time.perf_counter()) is not None

@@ -465,6 +465,52 @@ def recognition_copy_work(model):
     return MAX_VISITS - work[0]
 
 
+def recognition_clone(model):
+    """Copy only reserved expression records, never another model or metadata.
+
+    Canonicalization reads scalar leaf data and writes only private record/offset
+    caches. Leaf arrays and unrelated metadata are shared read-only; no generic
+    deepcopy protocol, builder, model-owner walk or user-key insertion runs here.
+    """
+    from discopt.modeling import core
+    from discopt.serialize import _children
+
+    source = core.Model()
+    nodes = {}
+    stack = list(model._variables) + [c.body for c in model._constraints]
+    if model._objective is not None:
+        stack.append(model._objective.expression)
+    while stack:
+        node = stack.pop()
+        if id(node) in nodes:
+            continue
+        nodes[id(node)] = node
+        stack.extend(_children(node))
+    copies = {key: object.__new__(type(node)) for key, node in nodes.items()}
+    for key, node in nodes.items():
+        copied = copies[key]
+        copied.__dict__ = node.__dict__.copy()
+        for attr in ("left", "right", "operand", "base"):
+            if hasattr(node, attr):
+                setattr(copied, attr, copies[id(getattr(node, attr))])
+        for attr in ("args", "terms"):
+            if hasattr(node, attr):
+                setattr(copied, attr, tuple(copies[id(n)] for n in getattr(node, attr)))
+        if isinstance(node, (core.Variable, core.Parameter)):
+            copied.model = source
+    source._variables = [copies[id(v)] for v in model._variables]
+    for row in model._constraints:
+        copied = object.__new__(core.Constraint)
+        copied.__dict__ = row.__dict__.copy()
+        copied.body = copies[id(row.body)]
+        source._constraints.append(copied)
+    if model._objective is not None:
+        source._objective = object.__new__(core.Objective)
+        source._objective.__dict__ = model._objective.__dict__.copy()
+        source._objective.expression = copies[id(model._objective.expression)]
+    return source
+
+
 def recognition_depth(model):
     """Longest path over the already reserved raw DAG, with one identity memo."""
     from discopt.serialize import _children
@@ -504,7 +550,7 @@ def admission(model, *, public, gate_start):
     # those writes private rather than changing later ordinary solves. The
     # canonical DAG is only an admission probe; no clone data enters State.
     copy_work = recognition_copy_work(model)
-    source = model.clone()
+    source = recognition_clone(model)
 
     def recognize(source):
         return canonicalize(source, max_work=MAX_VISITS)
