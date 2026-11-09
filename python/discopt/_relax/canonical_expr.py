@@ -214,6 +214,10 @@ class _ProbeKey(tuple):
             raise RelaxationBuildAborted("canonical key comparison budget exhausted")
         return tuple.__eq__(self, other)
 
+    def __ne__(self, other):
+        result = self.__eq__(other)
+        return NotImplemented if result is NotImplemented else not result
+
 
 class _Canonicalizer:
     """Builds interned CNodes for one model (one build's lifetime)."""
@@ -931,65 +935,9 @@ def _walk_model(
     return obj_node, con_nodes, con_index, con_exprs
 
 
-def _check_scalar_probe(canon, model):
-    """Refuse array expansion before calling any shape/scalarization helper.
-
-    Exact native scalar grammar; a vector is allowed only as the base of a
-    full integer variable index. Memoize by identity, including shared roots.
-    """
-    from discopt._flat_index import resolve_scalar_slot
-
-    canon._charge(len(model._constraints) + len(model._variables) + 1)
-    declared = {id(v) for v in model._variables}
-    stack = [c.body for c in model._constraints]
-    if model._objective is not None:
-        stack.append(model._objective.expression)
-    seen = set()
-    while stack:
-        canon._charge()
-        node = stack.pop()
-        if id(node) in seen:
-            continue
-        seen.add(id(node))
-        kind = type(node)
-        if getattr(node, "_discopt_atom", None) is not None:
-            raise RelaxationBuildAborted("registered lowering unsupported in recognition probe")
-        if kind in (Constant, Parameter):
-            if np.ndim(node.value) != 0:
-                raise RelaxationBuildAborted("array leaf in scalar recognition probe")
-            children = ()
-        elif kind is Variable:
-            if id(node) not in declared or node.shape != ():
-                raise RelaxationBuildAborted("undeclared or array variable in scalar recognition probe")
-            children = ()
-        elif kind is IndexExpression:
-            # Numpy ranks are <=32. Refuse exotic indices before resolver work.
-            index = node.index if type(node.index) is tuple else (node.index,)
-            if (type(node.base) is not Variable or id(node.base) not in declared
-                    or len(index) > 32
-                    or any(type(i) is not int or i.bit_length() > 64 for i in index)
-                    or resolve_scalar_slot(node, model) is None):
-                raise RelaxationBuildAborted("non-scalar variable index in recognition probe")
-            children = ()
-        elif kind is BinaryOp:
-            children = (node.left, node.right)
-        elif kind is UnaryOp:
-            children = (node.operand,)
-        elif kind is FunctionCall:
-            if type(node.func_name) is not str or len(node.func_name) > 64:
-                raise RelaxationBuildAborted("unsupported recognition function name")
-            children = node.args
-        elif kind is SumOverExpression:
-            children = node.terms
-        else:
-            # Includes reductions, contractions, sliced and composite indices.
-            raise RelaxationBuildAborted("array expansion unsupported in recognition probe")
-        canon._charge(len(children))
-        stack.extend(children)
-
-
 def canonicalize(
-    model: Model, abort_deadline: Optional[float] = None, *, max_work: Optional[int] = None
+    model: Model, abort_deadline: Optional[float] = None, *, max_work: Optional[int] = None,
+    scalar_probe: bool = False
 ) -> CanonicalDAG:
     """Hash-cons ``model``'s objective + constraint bodies into a canonical DAG.
 
@@ -1005,10 +953,10 @@ def canonicalize(
     objective floor. An element that cannot be scalarized statically keeps the
     whole constraint unexpanded, exactly as before.
 
-    ``max_work`` selects a private scalar-only recognition DAG with compact child
-    ids. It refuses array expansion before shape/scalarization helpers and bounds
-    visits, key entries and normalization across both canonical passes. Its keys
-    are local to this probe; ordinary row construction retains content keys.
+    ``max_work`` bounds visits, key entries and normalization. ``scalar_probe``
+    selects compact child ids for the polar gate, whose prefilter must already
+    have checked the scalar grammar. Probe keys remain private; ordinary row
+    construction retains content keys.
 
     ``abort_deadline`` (absolute ``time.perf_counter()``): past it, raise
     :class:`RelaxationBuildAborted` instead of finishing. On a dense quadratic this
@@ -1017,11 +965,12 @@ def canonicalize(
     """
     budget = None if max_work is None else [max_work]
     canon = _Canonicalizer(model, abort_deadline=abort_deadline, work_budget=budget,
-                           scalar_probe=budget is not None)
-    if budget is not None:
+                           scalar_probe=scalar_probe)
+    if scalar_probe:
+        if budget is None:
+            raise ValueError("scalar_probe requires max_work")
         if canon._distribute_max:
             raise RelaxationBuildAborted("distribution unsupported in recognition probe")
-        _check_scalar_probe(canon, model)
     if canon._distribute_max:
         # #1944: distribution pays only where a pair lands on a product the model
         # already has, so first find those products with distribution off.

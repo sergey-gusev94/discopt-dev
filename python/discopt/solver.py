@@ -13149,16 +13149,14 @@ def _scoped_tuning(fn: _F) -> _F:
 _DEEP_SOLVE_DEPTH_GATE = 700
 
 
-def _scoped_deep_recursion(fn: _F, *, cache_node_counts: bool = True) -> _F:
+def _scoped_deep_recursion(fn: _F) -> _F:
     """Run ``fn(model, ...)`` with size-scaled recursion headroom so a model with
     a very deep expression graph cannot crash the solve with ``RecursionError``.
 
     The headroom is gated on the deepest single expression in the model, so the
     common shallow case keeps the default limit and runs inline with no worker
     thread (zero behavioural change). Deep models run on a large-stack worker
-    thread with a raised limit, the proven mechanism from issue #266. Optional
-    recognition uses ``cache_node_counts=False`` so it cannot warm or evict the
-    ordinary solve's expression-count cache.
+    thread with a raised limit, the proven mechanism from issue #266.
     """
 
     @functools.wraps(fn)
@@ -13172,8 +13170,7 @@ def _scoped_deep_recursion(fn: _F, *, cache_node_counts: bool = True) -> _F:
         # ``Model.solve`` sizes the model first and charges that walk to the
         # caller's budget; the count is memoised by body identity, so this call is
         # then a cache hit (``telecomsp_nor_sun``: ~9 s -> ~16 ms).
-        depth = (_max_expr_node_count(model) if cache_node_counts
-                 else _max_expr_node_count(model, cache=False))
+        depth = _max_expr_node_count(model)
         if depth <= _DEEP_SOLVE_DEPTH_GATE:
             return fn(model, *args, **kwargs)
         # A handful of Python frames are entered per node along the deepest path
@@ -13968,7 +13965,7 @@ from discopt._relax.polar_pair import (
     scoped as _polar_scoped,
     current_deadline as _polar_current_deadline,
     remaining_time_limit as _polar_remaining_time_limit,
-    owns_gate_clock as _polar_owns_gate_clock,
+    route_time_limit as _polar_route_time_limit,
     solve_clock_start as _polar_solve_clock_start,
 )
 
@@ -14672,17 +14669,13 @@ def solve_model(
     # (``now - t_start > time_limit``) and the reported wall time include the
     # preprocessing, and ``_remaining_budget()`` lets each preprocessing phase
     # clamp its own internal budget to the time actually left.
-    _owns_polar_gate = _polar_owns_gate_clock(model, "solve_model")
     _solve_t0 = _polar_solve_clock_start(model, "solve_model", time_limit)
 
     def _remaining_budget() -> float:
-        remaining = max(0.0, float(time_limit) - (time.perf_counter() - _solve_t0))
-        return _polar_remaining_time_limit(remaining, _polar_current_deadline())
-
-    def _route_time_limit() -> float:
-        # A direct solve owns its gate. Model.solve has already deducted its
-        # own prework before calling us, so retain that ordinary handoff.
-        return _remaining_budget() if _owns_polar_gate else time_limit
+        return _polar_remaining_time_limit(
+            max(0.0, float(time_limit) - (time.perf_counter() - _solve_t0)),
+            _polar_current_deadline(),
+        )
 
     def _deadline_exhausted(floor: float = _DEADLINE_NODE_FLOOR_S) -> bool:
         """True once the whole-solve budget is spent past a small floor.
@@ -14939,7 +14932,7 @@ def solve_model(
         # exception is a defect in an engine the caller explicitly asked for.
         _lps = solve_lp_spatial_bb(
             model,
-            time_limit=_route_time_limit(),
+            time_limit=_polar_route_time_limit(model, time_limit, _solve_t0),
             gap_tolerance=gap_tolerance,
             max_nodes=max_nodes,
             root_cut_rounds=int(kwargs.get("lp_spatial_cut_rounds", 0)),
@@ -15528,19 +15521,18 @@ def solve_model(
         # 50% wall would have (``portfol_classical050_1`` at 30.5 s). When the
         # guard declines -- flag off, non-OA method, caller's own hook -- the
         # fixed split stands exactly as before.
-        _remaining_tl = _route_time_limit()
-        _route_budget = _remaining_tl
+        _route_budget = _polar_route_time_limit(model, time_limit, _solve_t0)
         _route_guard: Optional[_RouteProgressGuard] = None
         if _auto_route_reason is not None:
             mip_nlp_options, _route_guard = _route_progress_guard_options(
                 mip_nlp_options,
                 method_key=mip_nlp_method_key,
-                time_limit=_remaining_tl,
+                time_limit=_polar_route_time_limit(model, time_limit, _solve_t0),
             )
             if _route_guard is None:
                 _route_budget = max(
-                    _remaining_tl * _CONVEX_ROUTE_BUDGET_FRACTION,
-                    min(_remaining_tl, _CONVEX_ROUTE_FALLBACK_FLOOR_S),
+                    _polar_route_time_limit(model, time_limit, _solve_t0) * _CONVEX_ROUTE_BUDGET_FRACTION,
+                    min(_polar_route_time_limit(model, time_limit, _solve_t0), _CONVEX_ROUTE_FALLBACK_FLOOR_S),
                 )
         _route_t0 = time.perf_counter()
         _route_raised: Optional[BaseException] = None
@@ -15646,7 +15638,7 @@ def solve_model(
                 logger.debug("MIP-NLP dual recovery skipped: %s", _dual_exc)
 
         _route_remaining = (
-            _remaining_budget() if _owns_polar_gate else time_limit - _route_elapsed
+            _polar_route_time_limit(model, time_limit, _solve_t0, _route_elapsed)
         )
         if _route_raised is None and (
             _auto_route_reason is None
@@ -15790,7 +15782,7 @@ def solve_model(
 
         return solve_surrogate(
             model,
-            time_limit=_route_time_limit(),
+            time_limit=_polar_route_time_limit(model, time_limit, _solve_t0),
             nlp_solver=nlp_solver,
             initial_point=initial_point,
             **surrogate_kwargs,
@@ -15862,7 +15854,7 @@ def solve_model(
         try:
             return solve_direct(
                 model,
-                time_limit=_route_time_limit(),
+                time_limit=_polar_route_time_limit(model, time_limit, _solve_t0),
                 nlp_solver=nlp_solver,
                 initial_point=initial_point,
                 **direct_kwargs,
@@ -16011,7 +16003,7 @@ def solve_model(
         _declare_route("amp: adaptive multivariate partitioning (MILP relaxation + local NLP)")
         return solve_amp(
             model,
-            time_limit=_route_time_limit(),
+            time_limit=_polar_route_time_limit(model, time_limit, _solve_t0),
             nlp_solver=nlp_solver,
             skip_convex_check=skip_convex_check,
             **amp_kwargs,
@@ -16061,7 +16053,7 @@ def solve_model(
 
         result = solve_gp(
             model,
-            time_limit=_route_time_limit(),
+            time_limit=_polar_route_time_limit(model, time_limit, _solve_t0),
             gap_tolerance=gap_tolerance,
             nlp_solver=nlp_solver,
             ipopt_options=ipopt_options,
@@ -16099,7 +16091,7 @@ def solve_model(
         _warn_abs_gap_ignored("The signomial global engine", abs_gap_tolerance)
         sgo_result = solve_signomial_global(
             model,
-            time_limit=_route_time_limit(),
+            time_limit=_polar_route_time_limit(model, time_limit, _solve_t0),
             gap_tolerance=gap_tolerance,
             max_nodes=max_nodes if max_nodes else 100000,
         )
@@ -16153,7 +16145,7 @@ def solve_model(
 
         result = solve_gp_minlp(
             model,
-            time_limit=_route_time_limit(),
+            time_limit=_polar_route_time_limit(model, time_limit, _solve_t0),
             gap_tolerance=gap_tolerance,
             max_nodes=max_nodes,
             nlp_solver=nlp_solver,
@@ -16209,7 +16201,7 @@ def solve_model(
         ):
             gp_result = solve_gp(
                 model,
-                time_limit=_route_time_limit(),
+                time_limit=_polar_route_time_limit(model, time_limit, _solve_t0),
                 gap_tolerance=gap_tolerance,
                 nlp_solver=nlp_solver,
                 ipopt_options=ipopt_options,
@@ -16227,7 +16219,7 @@ def solve_model(
             return solve_benders(
                 model,
                 structure=decomposition_structure,
-                time_limit=_route_time_limit(),
+                time_limit=_polar_route_time_limit(model, time_limit, _solve_t0),
                 gap_tolerance=gap_tolerance,
                 max_iterations=max_nodes,
                 nlp_solver=nlp_solver,
@@ -16241,7 +16233,7 @@ def solve_model(
             return solve_lagrangian(
                 model,
                 structure=decomposition_structure,
-                time_limit=_route_time_limit(),
+                time_limit=_polar_route_time_limit(model, time_limit, _solve_t0),
                 gap_tolerance=gap_tolerance,
                 max_iterations=max_nodes,
                 nlp_solver=nlp_solver,
@@ -16266,7 +16258,7 @@ def solve_model(
             if expl.recommendation is not MethodKind.NONE:
                 decomposed = advisor.decompose()
                 result = decomposed.solve(
-                    time_limit=_route_time_limit(),
+                    time_limit=_polar_route_time_limit(model, time_limit, _solve_t0),
                     gap_tolerance=gap_tolerance,
                     max_iterations=max_nodes,
                     nlp_solver=nlp_solver,
@@ -16347,7 +16339,7 @@ def solve_model(
         return solve_mip_nlp(
             model,
             method="ecp" if mip_nlp_kwargs.get("ecp_mode", False) else "oa",
-            time_limit=_route_time_limit(),
+            time_limit=_polar_route_time_limit(model, time_limit, _solve_t0),
             gap_tolerance=gap_tolerance,
             max_iterations=max_nodes,
             nlp_solver=nlp_solver,

@@ -29,6 +29,7 @@ ACTIVE = contextvars.ContextVar("discopt_polar_safe_trig", default=False)
 STATE = contextvars.ContextVar("discopt_polar_state", default=None)
 BLOCKED = contextvars.ContextVar("discopt_polar_declined_solve", default=False)
 ENTRY_CLOCK = contextvars.ContextVar("discopt_polar_entry_clock", default=None)
+ROUTE_CLOCK = contextvars.ContextVar("discopt_polar_route_clock", default=None)
 DEADLINE = contextvars.ContextVar("discopt_polar_deadline", default=None)
 
 
@@ -101,6 +102,22 @@ def _match_sort_key(hit):
     angle_key = (tuple((i, _RationalSortKey(v)) for i, v in coefs),
                  _RationalSortKey(const))
     return hit[0], angle_key, hit[2], hit[3]
+
+
+def paired_groups(hits):
+    """Yield only scale/angle groups containing both sine and cosine.
+
+    Matches already reserve visits; MAX_TERMS <= 2**15 bounds this sort by
+    64T fixed-size comparisons. Rational comparisons reserve their bit sizes.
+    Sort a separate list so ordinary product and row construction keep order.
+    """
+    for key, group in itertools.groupby(sorted(hits, key=_match_sort_key),
+                                        key=lambda hit: (hit[0], hit[1])):
+        orientations = {"sin": set(), "cos": set()}
+        for hit in group:
+            orientations[hit[2]].add(hit[3])
+        if all(orientations.values()):
+            yield key, orientations
 
 
 def affine(node, work=None, memo=None):
@@ -256,83 +273,167 @@ def recognitions(dag, work=None):
                 yield hit
 
 
-def prefilter(model):
-    """Bound raw variable/root/child references, including duplicate edges.
+@dataclass
+class RawProbe:
+    # Children precede parents. Depth and copy reservations share this scan.
+    records: list = field(repr=False)
+    depth: int
+    raw_work: int
+    copy_work: int
 
-    Reserve each collection before reading it or extending the stack. Every
-    popped reference has already been charged, whether its node is new or not.
-    The same allowance covers row-type checks; no later raw row scan is needed.
+
+def prefilter(model):
+    """One charged scalar-grammar walk, without shape or array expansion.
+
+    Reserve variable/root/child collections, including duplicate references,
+    before reading them. Keep a children-first record list for the private copy
+    and compute depth on return from each node; shared DAGs are never expanded.
     """
-    from discopt.modeling.core import (
-        Constraint, Constant, Variable, Parameter, IndexExpression, BinaryOp,
-        UnaryOp, FunctionCall, MatMulExpression, SumExpression, SumOverExpression,
-    )
-    native = (Constant, Variable, Parameter, IndexExpression, BinaryOp, UnaryOp,
-              FunctionCall, MatMulExpression, SumExpression, SumOverExpression)
+    from discopt.modeling import core
+    from discopt._flat_index import flat_index_in_shape
 
     work = MAX_PREFILTER_WORK - len(model._variables)
-    if work < 0:
-        return False
+    if work < 0 or model._builder is not None:
+        return None
+    declared = {}
     size = 0
     for v in model._variables:
+        if type(v) is not core.Variable or v.model is not model:
+            return None
         size += int(v.size)
         if size > MAX_VISITS:
-            return False
+            return None
+        declared[id(v)] = v
     work -= len(model._constraints) + (model._objective is not None)
     if work < 0:
-        return False
+        return None
     stack = []
+    rows = []
     for c in model._constraints:
-        # The ordinary solver lowers GDP/logic rows later. Leave unsupported
-        # rows to that solver without canonicalizing or copying them here.
-        if not isinstance(c, Constraint):
-            return False
-        stack.append(c.body)
+        if type(c) is not core.Constraint:
+            return None
+        rows.append(c)
+        stack.append((c.body, False))
     if model._objective is not None:
-        stack.append(model._objective.expression)
-    seen = set()
-    found = set()
+        stack.append((model._objective.expression, False))
+    records, depths, active, found = [], {}, set(), set()
+    active_children = {}
     while stack:
-        n = stack.pop()
-        if id(n) in seen:
+        n, expanded = stack.pop()
+        key = id(n)
+        if key in depths:
             continue
-        seen.add(id(n))
-        if type(n) not in native:
-            return False
-        op = getattr(n, "op", None)
-        if op is not None and (type(op) is not str or len(op) > 8):
-            return False
-        name = getattr(n, "func_name", None)
-        if name is not None and (type(name) is not str or len(name) > 64):
-            return False
-        if name in ("sin", "cos"):
-            found.add(name)
-        if hasattr(n, "left") and hasattr(n, "right"):
-            work -= 2
-            if work < 0:
-                return False
-            stack.extend((n.left, n.right))
-        if isinstance(n, IndexExpression):
-            work -= 1
-            if work < 0:
-                return False
-            stack.append(n.base)
-        if hasattr(n, "operand"):
-            work -= 1
-            if work < 0:
-                return False
-            stack.append(n.operand)
-        if hasattr(n, "args"):
-            work -= len(n.args)
-            if work < 0:
-                return False
-            stack.extend(n.args)
-        if hasattr(n, "terms"):
-            work -= len(n.terms)
-            if work < 0:
-                return False
-            stack.extend(n.terms)
-    return found == {"sin", "cos"}
+        if expanded:
+            children = active_children.pop(key)
+            depths[key] = 1 + max((depths[id(ch)] for ch in children), default=0)
+            records.append(n)
+            active.remove(key)
+            continue
+        if key in active or getattr(n, "_discopt_atom", None) is not None:
+            return None
+        kind = type(n)
+        if kind in (core.Constant, core.Parameter):
+            if np.ndim(n.value) != 0 or (kind is core.Parameter and n.model is not model):
+                return None
+            children = ()
+        elif kind is core.Variable:
+            if key not in declared or n.shape != ():
+                return None
+            children = ()
+        elif kind is core.IndexExpression:
+            index = n.index if type(n.index) is tuple else (n.index,)
+            if (type(n.base) is not core.Variable or id(n.base) not in declared
+                    or len(index) > 32
+                    or any(type(i) is not int or i.bit_length() > 64 for i in index)
+                    or flat_index_in_shape(index, n.base.shape) is None):
+                return None
+            # The base is already reserved in the declared variable list. A
+            # shaped variable is valid here only, never as a scalar operand.
+            children = ()
+        elif kind is core.BinaryOp:
+            if type(n.op) is not str or len(n.op) > 8:
+                return None
+            children = (n.left, n.right)
+        elif kind is core.UnaryOp:
+            if type(n.op) is not str or len(n.op) > 8:
+                return None
+            children = (n.operand,)
+        elif kind is core.FunctionCall:
+            if type(n.func_name) is not str or len(n.func_name) > 64:
+                return None
+            if n.func_name in ("sin", "cos"):
+                found.add(n.func_name)
+            children = n.args
+        elif kind is core.SumOverExpression:
+            children = n.terms
+        else:
+            return None
+        work -= len(children) + (kind is core.IndexExpression)
+        if work < 0:
+            return None
+        active.add(key)
+        active_children[key] = children
+        stack.append((n, True))
+        stack.extend((ch, False) for ch in children)
+    if found != {"sin", "cos"}:
+        return None
+    # Declared array bases and unused columns also need private offset memos.
+    records.extend(v for key, v in declared.items() if key not in depths)
+    copy_work = [MAX_VISITS]
+    raw = {id(n) for n in records}
+    seen = set()
+    for record in itertools.chain(records, rows,
+                                   (model._objective,) if model._objective is not None else ()):
+        _check_record(record, model, raw, seen, copy_work)
+    return RawProbe(records, max(depths.values(), default=0),
+                    MAX_PREFILTER_WORK - work, MAX_VISITS - copy_work[0])
+
+
+def _check_record(record, model, raw, seen, work):
+    """Bound shallow record copies and inspect their shared data once.
+
+    Model metadata is never read or copied. Owner references must name this
+    model; embedded expressions must belong to the reserved raw graph.
+    """
+    from discopt.modeling import core
+
+    charge(work, 2 * len(record.__dict__))
+    stack = list(record.__dict__.values())
+    atoms = (type(None), bool, float, complex, core.VarType,
+             core.ConstraintSense, core.ObjectiveSense, type(Ellipsis), str, bytes)
+    while stack:
+        value = stack.pop()
+        charge(work)
+        kind = type(value)
+        if kind in atoms:
+            continue
+        if kind is int:
+            if value.bit_length() > 64:
+                charge(work, MAX_VISITS + 1)
+        elif kind is core.Model:
+            if value is not model:
+                charge(work, MAX_VISITS + 1)
+        elif isinstance(value, core.Expression):
+            if id(value) not in raw:
+                charge(work, MAX_VISITS + 1)
+        elif id(value) in seen:
+            continue
+        elif kind is np.ndarray and not value.dtype.hasobject:
+            charge(work, value.size + value.nbytes // 8 + 1)
+        elif kind.__module__ == "numpy" and isinstance(value, np.generic) and not value.dtype.hasobject:
+            charge(work, value.nbytes // 8 + 1)
+        elif kind in (list, tuple, set, frozenset):
+            charge(work, len(value))
+            stack.extend(value)
+        elif kind is dict:
+            charge(work, 2 * len(value))
+            for key, item in value.items():
+                stack.extend((key, item))
+        elif kind is slice:
+            stack.extend((value.start, value.stop, value.step))
+        else:
+            charge(work, MAX_VISITS + 1)
+        seen.add(id(value))
 
 
 @dataclass
@@ -427,11 +528,32 @@ def remaining_time_limit(limit, deadline):
     return remaining if limit is None else min(max(0.0, float(limit)), remaining)
 
 
+def available_time(limit):
+    return remaining_time_limit(limit, DEADLINE.get())
+
+
+def reserved_deadline(reserve):
+    deadline = DEADLINE.get()
+    return None if deadline is None else deadline - reserve
+
+
+def route_time_limit(model, limit, start, elapsed=0.0):
+    """Charge a direct solve's gate without adding locals to its hot frame."""
+    owner = ROUTE_CLOCK.get()
+    if owner is not None and owner[0] is model and owner[1] == start:
+        return remaining_time_limit(
+            max(0.0, float(limit) - (time.perf_counter() - start)), DEADLINE.get()
+        )
+    return limit - elapsed
+
+
 def solve_clock_start(model, entry, time_limit=None):
     """Keep the original reporting clock and establish its deadline once."""
     pending = ENTRY_CLOCK.get()
     if owns_gate_clock(model, entry):
         ENTRY_CLOCK.set(None)
+        if entry == "solve_model":
+            ROUTE_CLOCK.set((model, pending[2]))
         start = pending[2]
         # Leave invalid-input diagnostics to the owner's existing validator.
         try:
@@ -444,96 +566,7 @@ def solve_clock_start(model, entry, time_limit=None):
     return time.perf_counter()
 
 
-def recognition_copy_work(model):
-    """Reserve scan/copy work after a successful raw prefilter.
-
-    Builder replay is not expression work, so builder-backed models refuse in
-    constant time. For the remaining models, bound the entire copied graph,
-    including array storage and metadata, not just its expression nodes. Only
-    plain containers and the core's ordinary copy types are accepted: an unknown
-    object's copy protocol could do unbounded work. No solve cache is consulted.
-    """
-    from discopt.modeling import core
-
-    objects = (core.Model, core.Constraint, core.Objective, core.Constant,
-               core.Variable, core.Parameter, core.IndexExpression, core.BinaryOp,
-               core.UnaryOp, core.FunctionCall, core.MatMulExpression,
-               core.SumExpression, core.SumOverExpression)
-    atoms = (type(None), bool, float, complex, core.VarType,
-             core.ConstraintSense, core.ObjectiveSense, type(Ellipsis))
-    # Revisit only the raw roots already bounded by prefilter. In particular,
-    # do not use Model._expression_roots, which also reads unrelated row kinds.
-    from discopt.serialize import _children
-    raw = {id(v) for v in model._variables}
-    pending = [c.body for c in model._constraints]
-    if model._objective is not None:
-        pending.append(model._objective.expression)
-    expanded = set()
-    while pending:
-        node = pending.pop()
-        if id(node) in expanded:
-            continue
-        expanded.add(id(node))
-        raw.add(id(node))
-        pending.extend(_children(node))
-
-    work = [MAX_VISITS]
-    stack = [model]
-    seen = set()
-    while stack:
-        value = stack.pop()
-        charge(work)  # one bounded inspection/copy unit per reference
-        kind = type(value)
-        if id(value) in seen and kind is not tuple:
-            continue
-        if kind is tuple and id(value) in seen and value:
-            # deepcopy may rescan immutable tuples on every occurrence. A
-            # repeated shallow tuple is cheap; refuse nested shared tuples.
-            charge(work, len(value))
-            if any(type(item) not in atoms + (int, str, bytes) for item in value):
-                charge(work, MAX_VISITS + 1)
-        seen.add(id(value))
-        if isinstance(value, core.Expression) and id(value) not in raw:
-            charge(work, MAX_VISITS + 1)
-        # deepcopy does not memoize tuples whose elements all copy by identity.
-        # Charge every occurrence so repeated immutable tuples cannot hide work.
-        if kind in atoms:
-            continue
-        if kind is int:
-            if value.bit_length() > 64:
-                charge(work, MAX_VISITS + 1)
-            charge(work)
-        elif kind in (str, bytes):
-            pass  # immutable: deepcopy reuses the original string/bytes
-        elif kind is np.ndarray and not value.dtype.hasobject:
-            charge(work, value.nbytes // 8 + value.size + 1)
-        elif kind.__module__ == "numpy" and isinstance(value, np.generic) and not value.dtype.hasobject:
-            charge(work, value.nbytes // 8 + 1)
-        elif kind in (list, tuple, set, frozenset):
-            charge(work, len(value))  # reserve before iterating/allocating
-            stack.extend(value)
-        elif kind is slice:
-            stack.extend((value.start, value.stop, value.step))
-        elif kind is dict:
-            charge(work, 2 * len(value))
-            for key, item in value.items():
-                stack.extend((key, item))
-        elif kind in objects:
-            if kind is core.Model and (value is not model or value._builder is not None):
-                charge(work, MAX_VISITS + 1)
-            charge(work, 2 * len(value.__dict__))
-            for key, item in value.__dict__.items():
-                # These are exactly the attributes Model.__deepcopy__ skips
-                # or shares; expression-local memos are copied and counted.
-                if kind is core.Model and (core._is_model_cache(key) or key == "_nl_repr"):
-                    continue
-                stack.extend((key, item))
-        else:
-            charge(work, MAX_VISITS + 1)
-    return MAX_VISITS - work[0]
-
-
-def recognition_clone(model):
+def recognition_clone(model, probe):
     """Copy only reserved expression records, never another model or metadata.
 
     Canonicalization reads scalar leaf data and writes only private record/offset
@@ -541,19 +574,8 @@ def recognition_clone(model):
     deepcopy protocol, builder, model-owner walk or user-key insertion runs here.
     """
     from discopt.modeling import core
-    from discopt.serialize import _children
-
     source = core.Model()
-    nodes = {}
-    stack = list(model._variables) + [c.body for c in model._constraints]
-    if model._objective is not None:
-        stack.append(model._objective.expression)
-    while stack:
-        node = stack.pop()
-        if id(node) in nodes:
-            continue
-        nodes[id(node)] = node
-        stack.extend(_children(node))
+    nodes = {id(node): node for node in probe.records}
     copies = {key: object.__new__(type(node)) for key, node in nodes.items()}
     for key, node in nodes.items():
         copied = copies[key]
@@ -579,37 +601,10 @@ def recognition_clone(model):
     return source
 
 
-def recognition_depth(model):
-    """Longest path over the already reserved raw DAG, with one identity memo."""
-    from discopt.serialize import _children
-    from discopt._relax.canonical_expr import RelaxationBuildAborted
-
-    roots = [c.body for c in model._constraints]
-    if model._objective is not None:
-        roots.append(model._objective.expression)
-    depths, active = {}, set()
-    stack = [(node, False) for node in roots]
-    while stack:
-        node, expanded = stack.pop()
-        key = id(node)
-        if key in depths:
-            continue
-        children = _children(node)
-        if expanded:
-            depths[key] = 1 + max((depths[id(c)] for c in children), default=0)
-            active.remove(key)
-        else:
-            if key in active:
-                raise RelaxationBuildAborted("cyclic recognition expression")
-            active.add(key)
-            stack.append((node, True))
-            stack.extend((c, False) for c in children)
-    return max(depths.values(), default=0)
-
-
-def admission(model, *, public, gate_start):
+def admission(model, *, gate_start):
     """Return scope state, releasing recognition data before the solver runs."""
-    if not prefilter(model):
+    probe = prefilter(model)
+    if not probe:
         return None
     from discopt._relax.canonical_expr import canonicalize
     from discopt._relax.model_utils import flat_variable_bounds
@@ -617,40 +612,35 @@ def admission(model, *, public, gate_start):
     # Canonicalization also fills model-local offset/shape/index memos. Keep
     # those writes private rather than changing later ordinary solves. The
     # canonical DAG is only an admission probe; no clone data enters State.
-    copy_work = recognition_copy_work(model)
-    source = recognition_clone(model)
+    source = recognition_clone(model, probe)
 
     def recognize(source):
-        return canonicalize(source, max_work=MAX_VISITS)
+        return canonicalize(source, max_work=MAX_VISITS, scalar_probe=True)
 
     # Size the private recursion stack by DAG depth, not expanded tree size.
     # Tree counts grow exponentially; depth needs only bounded-size integers.
     from discopt._relax.convexity.rules import _run_with_deep_recursion
 
-    depth = recognition_depth(source)
-    if depth < 100:
+    depth = probe.depth
+    try:
+        # Account for a deep caller as well as this graph. The lookup is bounded
+        # by the caller's recursion limit and retains no caller frame.
+        sys._getframe(max(0, sys.getrecursionlimit() - 8 * depth - 64))
+    except ValueError:
         dag = recognize(source)
     else:
         dag = _run_with_deep_recursion(
-            lambda: recognize(source), depth_need=min(4000 + 8 * depth, 1000000)
+            lambda: recognize(source),
+            depth_need=max(sys.getrecursionlimit() + 1, min(4000 + 8 * depth, 1000000)),
         )
     work = [MAX_VISITS]
     matches = list(recognitions(dag, work))
     if len(matches) > MAX_TERMS:
         return None
-    # Every match already spent a recognition visit. Reuse that reservation
-    # for a bounded comparison sort instead of hashing adversarial angle data:
-    # T <= MAX_TERMS <= 2**15, at most 64T comparisons of fixed-size signatures.
-    matches.sort(key=_match_sort_key)
     lb, ub = flat_variable_bounds(model)
     admitted = False
     binary = binary_indices(model)
-    for (sc, a), group in itertools.groupby(matches, key=lambda hit: (hit[0], hit[1])):
-        orientations = {"sin": set(), "cos": set()}
-        for hit in group:
-            orientations[hit[2]].add(hit[3])
-        if not all(orientations.values()):
-            continue
+    for (sc, a), orientations in paired_groups(matches):
         if os.environ.get("DISCOPT_POLAR_SHARING") == "1" and any(
             len(signs) == 2 for signs in orientations.values()
         ):
@@ -674,16 +664,20 @@ def admission(model, *, public, gate_start):
         seconds=time.perf_counter() - gate_start,
     )
     state.recognition_work = MAX_VISITS - work[0]
-    state.copy_work = copy_work
+    state.copy_work = probe.copy_work
     return state
 
 
-def scoped(fn):
+def scoped(fn, *, force=False):
     """Scope the safe interval policy to matched models, before preprocessing.
 
-    Both the original solve and direct LP builds use this decorator. Off only
-    reads the switches. Nested calls inherit the safe policy; no global monkeypatch.
+    Disabled entry points keep their original frames. Switches must be set
+    before importing solver modules. Tests can explicitly request a wrapper
+    with ``force=True`` when changing switches within a process.
     """
+
+    if not force and not enabled():
+        return fn
 
     @functools.wraps(fn)
     def wrap(model, *args, **kwargs):
@@ -694,11 +688,13 @@ def scoped(fn):
                 return fn(model, *args, **kwargs)
             token = ENTRY_CLOCK.set((model, fn.__name__, gate_start))
             deadline_token = DEADLINE.set(DEADLINE.get())
+            route_token = ROUTE_CLOCK.set(ROUTE_CLOCK.get())
             try:
                 return fn(model, *args, **kwargs)
             finally:
                 ENTRY_CLOCK.reset(token)
                 DEADLINE.reset(deadline_token)
+                ROUTE_CLOCK.reset(route_token)
 
         def declined():
             if fn.__name__ not in ("solve_model", "solve"):
@@ -726,7 +722,7 @@ def scoped(fn):
         if previous is not None:
             return fn(model, *args, **kwargs)
         try:
-            state = admission(model, public=fn.__name__ == "solve", gate_start=gate_start)
+            state = admission(model, gate_start=gate_start)
         except Exception:
             # This optional gate must fail closed on unsupported input or an
             # unexpected recognition error. Keep the ordinary solve OUTSIDE
@@ -755,6 +751,7 @@ def scoped(fn):
                 flush=True,
             )
 
+    wrap._polar_scoped = True
     return wrap
 
 
@@ -849,10 +846,7 @@ def prepare(dag, state):
         hits = list(recognitions(dag, work))
         if len(hits) > MAX_TERMS:
             raise RelaxationBuildAborted("polar term budget exhausted")
-        kinds = {}
-        for hit in hits:
-            kinds.setdefault((hit[0], hit[1]), set()).add(hit[2])
-        eligible = {key for key, ts in kinds.items() if ts == {"sin", "cos"}}
+        eligible = {key for key, _ in paired_groups(hits)}
         canon = _Canonicalizer(dag.model, work_budget=work)
         canon._intern = dag._intern
         products = []

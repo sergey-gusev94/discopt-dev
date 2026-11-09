@@ -7,6 +7,32 @@ import pytest
 from discopt._relax.polar_pair import direction, certified_row, supports, ACTIVE
 
 
+@pytest.fixture(autouse=True)
+def dynamic_polar_entry_points(monkeypatch):
+    # Production decides at import time. These tests change switches in-process
+    # and explicitly install wrappers if the suite imported with switches off.
+    from discopt import Model
+    from discopt import solver
+    from discopt._relax import polar_pair as pp, uniform_relax
+
+    for owner, attr in ((Model, "solve"), (solver, "solve_model"),
+                        (uniform_relax, "build_uniform_relaxation")):
+        fn = getattr(owner, attr)
+        if not getattr(fn, "_polar_scoped", False):
+            monkeypatch.setattr(owner, attr, pp.scoped(fn, force=True))
+
+
+def test_disabled_decorator_keeps_original_function(monkeypatch):
+    from discopt._relax import polar_pair as pp
+
+    monkeypatch.delenv("DISCOPT_POLAR_PAIR_CONES", raising=False)
+    monkeypatch.delenv("DISCOPT_POLAR_SHARING", raising=False)
+    def solve(model):
+        return model
+    assert pp.scoped(solve) is solve
+    assert pp.scoped(solve, force=True).__wrapped__ is solve
+
+
 def test_unbounded_square_cleanup_witness_is_refused():
     a, b, c = F(1, 2**21), F(0), 1 - F(1, 2**40)
     assert a * a + b * b + c * c < 1
@@ -1257,7 +1283,7 @@ def test_builder_rows_refuse_without_copy_or_replay(monkeypatch, rows):
     m.minimize(r[0] * dm.cos(a))
     m.subject_to(r[0] * dm.sin(a) >= -2)
     m.add_linear_constraints(sp.csr_matrix(np.ones((rows, 1))), r, "<=", 1)
-    assert len(m._expressions_children_first()) == 9 and pp.prefilter(m)
+    assert len(m._expressions_children_first()) == 9 and not pp.prefilter(m)
     copied = []
     replayed = []
     native_clone, native_replay = Model.clone, Model._replay_builder
@@ -1283,7 +1309,7 @@ def test_builder_rows_refuse_without_copy_or_replay(monkeypatch, rows):
 
 
 @pytest.mark.parametrize("payload", ["array", "container", "tuple_dag", "custom"])
-def test_recognition_bounds_other_clone_data_before_copy(monkeypatch, payload):
+def test_recognition_ignores_unrelated_model_metadata(monkeypatch, payload):
     from discopt import Model
     from discopt._relax import polar_pair as pp
 
@@ -1303,11 +1329,8 @@ def test_recognition_bounds_other_clone_data_before_copy(monkeypatch, payload):
     copies = []
     monkeypatch.setattr(Model, "clone", lambda model: copies.append(model))
 
-    @pp.scoped
-    def solve(model):
-        assert pp.BLOCKED.get() and not pp.ACTIVE.get()
-
-    solve(m)
+    state = pp.admission(m, gate_start=pp.time.perf_counter())
+    assert state is not None
     assert copies == []
 
 
@@ -1335,7 +1358,7 @@ def test_prefilter_reserves_duplicate_constraint_roots(monkeypatch, rows):
 
     m._constraints = CountedRows(m._constraints)
     expected = rows == 1000
-    assert pp.prefilter(m) == expected
+    assert bool(pp.prefilter(m)) == expected
     assert len(reads) == (rows + 1 if expected else 0)
     if expected:
         return
@@ -1400,7 +1423,7 @@ def test_recognition_copy_reservation_is_counted(monkeypatch):
 
     monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
     m = _matched_model()
-    work = pp.recognition_copy_work(m)
+    work = pp.prefilter(m).copy_work
     budgets = []
     native = ce.canonicalize
 
@@ -1409,7 +1432,7 @@ def test_recognition_copy_reservation_is_counted(monkeypatch):
         return native(model, **kwargs)
 
     monkeypatch.setattr(ce, "canonicalize", canonicalize)
-    state = pp.admission(m, public=False, gate_start=pp.time.perf_counter())
+    state = pp.admission(m, gate_start=pp.time.perf_counter())
     assert state is not None and state.copy_work == work > 0
     assert budgets == [pp.MAX_VISITS]
 
@@ -1435,7 +1458,7 @@ def test_foreign_owners_refuse_before_any_clone_walk(monkeypatch):
     r = m.continuous("r", lb=-1, ub=1)
     m.minimize(r * dm.cos(xs[0]))
     m.subject_to(r * dm.sin(xs[0]) >= -2)
-    assert pp.prefilter(m)
+    assert not pp.prefilter(m)
     reads = 0
     native = ser._children
 
@@ -1455,8 +1478,7 @@ def test_foreign_owners_refuse_before_any_clone_walk(monkeypatch):
         return "ordinary"
 
     assert solve(m) == "ordinary"
-    # One copy-reservation root DAG walk, independent of the owner count.
-    assert 18000 < reads <= pp.MAX_PREFILTER_WORK
+    assert reads == 0  # refused in the single scalar prefilter
 
 
 @pytest.mark.parametrize("form", ["row", "sum", "norm", "slice", "contraction"])
@@ -1552,7 +1574,7 @@ def test_probe_keys_use_dag_ids_with_linear_work(monkeypatch, depth):
     monkeypatch.setattr(ce._Canonicalizer, "_mk", mk)
     # A matched positive model proves this exercises the full probe, rather
     # than relying on a swallowed audit exception to get a refusal.
-    assert pp.admission(m, public=True, gate_start=pp.time.perf_counter()) is not None
+    assert pp.admission(m, gate_start=pp.time.perf_counter()) is not None
     assert calls <= 4 * depth + 30
     assert chars <= 32 * calls
     assert units <= 100 * depth + 300
@@ -1572,17 +1594,15 @@ def test_probe_hash_collisions_spend_the_canonical_budget(monkeypatch):
     assert len(canon._intern) < 50 and budget[0] < 0
 
 
-def test_copy_refuses_expressions_outside_the_charged_raw_graph(monkeypatch):
+def test_prefilter_refuses_hidden_expression_record_metadata():
     import discopt.modeling as dm
-    from discopt import Model
     from discopt._relax import polar_pair as pp
     from discopt._relax.canonical_expr import RelaxationBuildAborted
 
     m = _matched_model()
-    m.extra = dm.sin(m._variables[0])
-    assert pp.prefilter(m)
+    m._objective.expression.extra = dm.sin(m._variables[0])
     with pytest.raises(RelaxationBuildAborted):
-        pp.recognition_copy_work(m)
+        pp.prefilter(m)
 
 
 def test_recognition_depth_visits_shared_nodes_once(monkeypatch):
@@ -1604,8 +1624,10 @@ def test_recognition_depth_visits_shared_nodes_once(monkeypatch):
         return native(node)
 
     monkeypatch.setattr(ser, "_children", children)
-    assert pp.recognition_depth(m) == 402
-    assert reads <= 2 * (3 * 200 + 15)
+    probe = pp.prefilter(m)
+    assert probe.depth == 402
+    assert len(probe.records) <= 3 * 200 + 15
+    assert reads == 0  # no separate depth or clone discovery walk
 
 
 def test_recognition_clone_copies_only_charged_records(monkeypatch):
@@ -1615,11 +1637,11 @@ def test_recognition_clone_copies_only_charged_records(monkeypatch):
     m = _matched_model()
     monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
     monkeypatch.setattr(Model, "clone", lambda m: pytest.fail("generic clone ran"))
-    copied = pp.recognition_clone(m)
+    copied = pp.recognition_clone(m, pp.prefilter(m))
     assert copied is not m
     assert all(v is not old and v.model is copied for v, old in zip(copied._variables, m._variables))
     assert copied._objective.expression is not m._objective.expression
-    assert pp.admission(m, public=True, gate_start=pp.time.perf_counter()) is not None
+    assert pp.admission(m, gate_start=pp.time.perf_counter()) is not None
 
 
 def test_budgeted_plan_canonicalizer_keeps_ordinary_content_keys():
@@ -1688,7 +1710,7 @@ def test_scaled_product_chain_refuses_before_oversized_rational_multiply(monkeyp
     # Direct admission must report the intended refusal, not swallow an audit
     # assertion as the public optional-gate wrapper would.
     with pytest.raises(RelaxationBuildAborted, match="rational bit budget"):
-        pp.admission(m, public=True, gate_start=pp.time.perf_counter())
+        pp.admission(m, gate_start=pp.time.perf_counter())
     assert calls
 
 
@@ -1762,3 +1784,38 @@ def test_gate_float_to_rational_has_fixed_binary64_size(value):
     coefficients, constant = pp.affine(node)
     assert not coefficients and constant == F(value)
     assert max(constant.numerator.bit_length(), constant.denominator.bit_length()) <= 1075
+
+
+def test_budgeted_canonicalize_uses_explicit_probe_keys():
+    from discopt._relax.canonical_expr import canonicalize
+
+    m = _matched_model()
+    ordinary = canonicalize(m)
+    budgeted = canonicalize(m, max_work=10000)
+    probe = canonicalize(m, max_work=10000, scalar_probe=True)
+    assert ordinary.objective.key == budgeted.objective.key
+    assert probe.objective.key != ordinary.objective.key
+
+
+def test_shallow_probe_accounts_for_deep_caller(monkeypatch):
+    import discopt.modeling as dm
+    from discopt._relax import polar_pair as pp
+    from discopt._relax.convexity import rules
+
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    m = _matched_model()
+    e = m._variables[0]
+    for _ in range(88):
+        e = dm.sin(e)
+    m.subject_to(e >= -2)
+    assert pp.prefilter(m).depth < 100
+    native = rules._run_with_deep_recursion
+    calls = []
+    def run(fn, *, depth_need):
+        calls.append(depth_need)
+        return native(fn, depth_need=depth_need)
+    monkeypatch.setattr(rules, "_run_with_deep_recursion", run)
+    def descend(n):
+        return descend(n - 1) if n else pp.admission(m, gate_start=pp.time.perf_counter())
+    assert descend(300) is not None
+    assert len(calls) == 1
