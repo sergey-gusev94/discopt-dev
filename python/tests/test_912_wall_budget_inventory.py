@@ -472,6 +472,11 @@ _SLICE_CATEGORY = {(p, s): c for p, s, c in KNOWN_SLICES}
 
 # (module-relative path, source line, category). See the module docstring.
 KNOWN: tuple[tuple[str, str, str], ...] = (
+    # Revised nuclear proposals use role 2; deterministic mode keeps only the
+    # caller deadline and counted LP/proposal limits.
+    ("_relax/nuclear_certificate.py",
+     "stop = min(self.work.deadline, _role2_deadline_inf(time.perf_counter() + 1.0))",
+     "residual"),
     ("_relax/convexity/termwise.py", "work = work or Budget(time.perf_counter() + 0.2)", "residual"),
     # Exact-block providers have deterministic operation ceilings as well as
     # short wall caps. A timeout only withdraws a proof, plane, range, or bound.

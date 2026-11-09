@@ -6202,6 +6202,31 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
             _SOLVE_OWNED_MODELS.reset(token)
 
 
+@_contextlib.contextmanager
+def _solve_entry_scope(fn, model):
+    """Keep the existing ownership frame and scope a solve's independent bound.
+
+    Context-manager generators are suspended while the solve runs. Keeping this
+    work out of the entry wrapper preserves its locals and callback stack layout.
+    Model.solve also uses this wrapper, but only solve_model owns the certificate.
+    """
+    with _solve_owns_model(model) as owner:
+        if fn.__name__ == "solve_model" and _os.environ.get("DISCOPT_NUCLEAR_ROOT_BOUNDS", "1") == "1":
+            from discopt.solver import _nuclear_bound_scope
+
+            with _nuclear_bound_scope():
+                yield owner
+        else:
+            yield owner
+
+
+def _retain_solve_entry_bound(fn, result):
+    if fn.__name__ == "solve_model" and _os.environ.get("DISCOPT_NUCLEAR_ROOT_BOUNDS", "1") == "1":
+        from discopt.solver import _retain_nuclear_result
+
+        _retain_nuclear_result(result)
+
+
 def _solve_leaves_model_unchanged(fn):
     """Run ``fn(model, ...)`` under :func:`_solve_owns_model` (#1610).
 
@@ -6213,7 +6238,7 @@ def _solve_leaves_model_unchanged(fn):
 
     @_functools.wraps(fn)
     def wrapper(model, *args, **kwargs):
-        with _solve_owns_model(model) as owner:
+        with _solve_entry_scope(fn, model) as owner:
             if owner and _os.environ.get("DISCOPT_SHARED_SERVICE_PERSPECTIVE", "1") == "1":
                 import inspect
                 from discopt._relax.shared_service import prepare
@@ -6232,6 +6257,7 @@ def _solve_leaves_model_unchanged(fn):
                 result = fn(*bound.args, **bound.kwargs)
             else:
                 result = fn(model, *args, **kwargs)
+            _retain_solve_entry_bound(fn, result)
         if owner and getattr(result, "_problem_fingerprint", None) is not None:
             from discopt._evaluator_cache import solution_state_fingerprint
 
