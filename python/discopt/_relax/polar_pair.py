@@ -571,8 +571,8 @@ def admission(model, *, public, gate_start):
     if len(matches) > MAX_TERMS:
         return None
     # Reserve a comparison sort instead of hashing adversarial angle data.
-    # MAX_TERMS <= 2**15, hence <=16 comparisons per item, each over <=8
-    # affine coefficients and <=3 scalar slots (fixed-size binary64 rationals).
+    # MAX_TERMS <= 2**15: reserve 16 units per item, each covering <=4
+    # comparisons over <=8 affine coefficients and <=3 scalar slots.
     charge(work, 16 * len(matches))
     matches.sort(key=lambda hit: (hit[0], hit[1], hit[2], hit[3]))
     lb, ub = flat_variable_bounds(model)

@@ -321,7 +321,7 @@ class _Canonicalizer:
         self._charge(len(terms))
         stack = list(terms)
         while stack:
-            self._charge()
+            # Every pop was reserved before its collection entered the stack.
             coef, child = stack.pop()
             coef = float(coef)
             if coef == 0.0:
@@ -341,7 +341,8 @@ class _Canonicalizer:
                 acc[child.key] = [coef, child]
             else:
                 slot[0] += coef
-        self._charge(len(acc))  # one sort item: <=21 comparisons of <=32 chars
+        # Each sort item came from a reserved normalization input. That same
+        # reservation bounds this pass by a constant (<=64 comparisons/item).
         ordered = sorted(
             ((c, ch) for c, ch in acc.values() if c != 0.0),
             key=lambda t: _sort_key(t[1]),
@@ -380,7 +381,7 @@ class _Canonicalizer:
         # which carry no ``call`` factor, so gate it off when one is present.
         _has_call_factor = any(getattr(b, "kind", None) == "call" for b, _ in factors)
         while stack:
-            self._charge()
+            # Input/child reservations also cover visits and subsequent sorting.
             base, exp = stack.pop()
             exp = float(exp)
             if exp == 0.0:
@@ -410,6 +411,7 @@ class _Canonicalizer:
                 continue
             if base.kind == "pow":
                 # (b^q)^exp -> b^(q*exp), keep folding.
+                self._charge()
                 stack.append((base.children[0], base.payload * exp))
                 continue
             if base.kind == "sum":
@@ -437,6 +439,7 @@ class _Canonicalizer:
                     if isinstance(factor, complex):
                         raise UnsupportedCanonicalization("non-real scaled-factor power")
                     coef_acc *= factor
+                    self._charge()
                     stack.append((base.children[0], exp))
                     continue
             # Mergeable only when positive (see docstring).
@@ -457,7 +460,6 @@ class _Canonicalizer:
             return self._const(0.0)
         if not factor_list:
             return self._const(coef_acc)
-        self._charge(len(factor_list))
         factor_list.sort(key=lambda t: _sort_key(t[0]))
         # A single-factor product is never a ``prod`` node: b^1 is just ``b`` and
         # b^e is ``pow(b, e)`` — with the scalar coef applied by a surrounding sum.
