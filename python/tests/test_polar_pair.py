@@ -1629,3 +1629,29 @@ def test_budgeted_plan_canonicalizer_keeps_ordinary_content_keys():
     ordinary = ce._Canonicalizer(m)
     budgeted = ce._Canonicalizer(m, work_budget=[10000])
     assert ordinary.canon(m._objective.expression).key == budgeted.canon(m._objective.expression).key
+
+
+def test_scalar_probe_refuses_undeclared_variables_before_error_formatting(monkeypatch):
+    from discopt import Model
+    from discopt._relax import polar_pair as pp
+
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    m = _matched_model()
+    orphan = m.continuous("orphan" + "x" * 1000000, lb=-1, ub=1)
+    m._variables.pop()
+    m.subject_to(orphan >= 0)
+    native = Model._flat_var_offset
+
+    def offset(model, var):
+        if var.name.startswith("orphan"):
+            pytest.fail("undeclared variable reached offset error formatting")
+        return native(model, var)
+
+    monkeypatch.setattr(Model, "_flat_var_offset", offset)
+
+    @pp.scoped
+    def solve(model):
+        assert pp.BLOCKED.get() and not pp.ACTIVE.get()
+        return "ordinary"
+
+    assert solve(m) == "ordinary"

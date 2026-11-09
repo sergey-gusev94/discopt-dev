@@ -940,6 +940,7 @@ def _check_scalar_probe(canon, model):
     from discopt._flat_index import resolve_scalar_slot
 
     canon._charge(len(model._constraints) + len(model._variables) + 1)
+    declared = {id(v) for v in model._variables}
     stack = [c.body for c in model._constraints]
     if model._objective is not None:
         stack.append(model._objective.expression)
@@ -958,13 +959,14 @@ def _check_scalar_probe(canon, model):
                 raise RelaxationBuildAborted("array leaf in scalar recognition probe")
             children = ()
         elif kind is Variable:
-            if node.shape != ():
-                raise RelaxationBuildAborted("array variable in scalar recognition probe")
+            if id(node) not in declared or node.shape != ():
+                raise RelaxationBuildAborted("undeclared or array variable in scalar recognition probe")
             children = ()
         elif kind is IndexExpression:
             # Numpy ranks are <=32. Refuse exotic indices before resolver work.
             index = node.index if type(node.index) is tuple else (node.index,)
-            if (type(node.base) is not Variable or len(index) > 32
+            if (type(node.base) is not Variable or id(node.base) not in declared
+                    or len(index) > 32
                     or any(type(i) is not int or i.bit_length() > 64 for i in index)
                     or resolve_scalar_slot(node, model) is None):
                 raise RelaxationBuildAborted("non-scalar variable index in recognition probe")
