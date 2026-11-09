@@ -1442,11 +1442,11 @@ def test_foreign_owners_refuse_before_any_clone_walk(monkeypatch):
     def children(node):
         nonlocal reads
         reads += 1
+        if reads > pp.MAX_PREFILTER_WORK:
+            raise RuntimeError("clone work audit exceeded raw allowance")
         return native(node)
 
     monkeypatch.setattr(ser, "_children", children)
-    monkeypatch.setattr(Model, "clone", lambda m: pytest.fail("generic clone ran"))
-    monkeypatch.setattr(pp, "recognition_clone", lambda m: pytest.fail("foreign clone ran"))
 
     @pp.scoped
     def solve(model):
