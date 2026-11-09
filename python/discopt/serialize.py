@@ -2335,6 +2335,9 @@ _LAZY_NOT_CARRIED = frozenset(
         # #1979: ``function_domains.affine_domain_rows``'s cache, derived from the
         # model's own expressions and keyed by them -- recomputed on first use.
         "_function_domain_rows",
+        # Exact block proofs hold expression identities and per-solve boxes.
+        # Rebuild them from the restored model rather than persisting a context.
+        "_termwise_proofs",
     }
 )
 

@@ -23,6 +23,8 @@ DATA = os.path.join(os.path.dirname(__file__), "data", "minlplib_nl")
 
 
 def _kernel_results(monkeypatch, name, **solve_kwargs):
+    # integer-quadratic would solve this model before the route under test runs.
+    monkeypatch.setenv("DISCOPT_INTEGER_QUADRATIC", "0")
     seen = []
     original = solver_mod._try_native_spatial_kernel
 
