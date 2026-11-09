@@ -305,7 +305,10 @@ def _capture(expression, index, cache, work, depth=0):
     work.expansion(2 * len(p) + len(a))
     if len(p) > _MAX_TERMS or len(a) > _MAX_TERMS or amp > _MAX_BOUND:
         raise Refuse
-    if any(0 < c < _MIN_COEFFICIENT for c in a.values()):
+    # The threshold has numerator one. Cross-multiply exactly instead of
+    # dispatching millions of Fraction rich comparisons during row capture.
+    # Those extra Python frames are especially costly inside solve_model.
+    if any(0 < c.numerator * _MIN_COEFFICIENT.denominator < c.denominator for c in a.values()):
         raise Refuse  # scalar AD products must stay normal before coordinates
     if not any(k for k in p):
         value = p.get((), Q(0))
@@ -351,6 +354,9 @@ class _Profile:
             raise Refuse
         self.gamma = upper(count * u / (1 - count * u))
         self.count = count
+        # The acceptance tolerances are fixed for this profile. All selectors
+        # use the same floor at zero, including their continuous aliases.
+        self._negative_binary = -self.floor(0)
 
     def floor(self, value):
         value = _number(value)
@@ -359,7 +365,7 @@ class _Profile:
         return -upper(-(value - slack))
 
     def negative_binary(self):
-        return -self.floor(0)
+        return self._negative_binary
 
     def allowance(self, side, amp, count):
         # A restricted scalar monomial contains at most two coordinates.
