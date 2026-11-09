@@ -105,8 +105,14 @@ def product(node, work=None, memo=None):
     scalar = F(1)
     charge(work)
     stack = [(node, 1)]
+    seen = set()
     while stack:
         child, exp = stack.pop()
+        if id(child) in seen:
+            # Repeated factors cannot be a supported distinct-scale/trig
+            # product. Refuse before revisiting any shared subgraph.
+            return None
+        seen.add(id(child))
         if exp != 1:
             return None
         if child.kind == "prod":
