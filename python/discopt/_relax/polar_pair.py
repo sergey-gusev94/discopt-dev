@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextvars
 import functools
+import itertools
 import math
 import os
 import sys
@@ -431,7 +432,9 @@ def recognition_copy_work(model):
         if kind in atoms:
             continue
         if kind is int:
-            charge(work, value.bit_length() // 64 + 1)
+            if value.bit_length() > 64:
+                charge(work, MAX_VISITS + 1)
+            charge(work)
         elif kind in (str, bytes):
             pass  # immutable: deepcopy reuses the original string/bytes
         elif kind is np.ndarray and not value.dtype.hasobject:
@@ -521,21 +524,22 @@ def admission(model, *, public, gate_start):
     matches = list(recognitions(dag, work))
     if len(matches) > MAX_TERMS:
         return None
-    seen = {}
-    orientations = {}
-    for hit in matches:
-        if hit:
-            sc, a, t, sg, c, trig = hit
-            seen.setdefault((sc, a), set()).add(t)
-            orientations.setdefault((sc, a, t), set()).add(sg)
+    # Reserve a comparison sort instead of hashing adversarial angle data.
+    # MAX_TERMS <= 2**15, hence <=16 comparisons per item, each over <=8
+    # affine coefficients and <=3 scalar slots (fixed-size binary64 rationals).
+    charge(work, 16 * len(matches))
+    matches.sort(key=lambda hit: (hit[0], hit[1], hit[2], hit[3]))
     lb, ub = flat_variable_bounds(model)
     admitted = False
     binary = binary_indices(model)
-    for (sc, a), ts in seen.items():
-        if ts != {"sin", "cos"}:
+    for (sc, a), group in itertools.groupby(matches, key=lambda hit: (hit[0], hit[1])):
+        orientations = {"sin": set(), "cos": set()}
+        for hit in group:
+            orientations[hit[2]].add(hit[3])
+        if not all(orientations.values()):
             continue
         if os.environ.get("DISCOPT_POLAR_SHARING") == "1" and any(
-            len(orientations.get((sc, a, t), ())) == 2 for t in ts
+            len(signs) == 2 for signs in orientations.values()
         ):
             admitted = True
         if os.environ.get("DISCOPT_POLAR_PAIR_CONES") == "1":
