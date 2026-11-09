@@ -1360,6 +1360,7 @@ def try_convex_solve(
     time_limit: float = 3600.0,
     gap_tolerance: float = 1e-4,
     defer_to: Optional[Callable[[Any], Optional[str]]] = None,
+    deadline: float | None = None,
 ) -> Optional[SolveResult]:
     """Route `model` to the native convex kernel, or return ``None`` to fall back.
 
@@ -1428,7 +1429,8 @@ def try_convex_solve(
     _attempt_t0 = time.perf_counter()
     try:
         return _attempt_convex_solve(
-            model, time_limit=time_limit, gap_tolerance=gap_tolerance, defer_to=defer_to
+            model, time_limit=time_limit, gap_tolerance=gap_tolerance,
+            defer_to=defer_to, deadline=deadline
         )
     finally:
         _ATTEMPT.seconds = time.perf_counter() - _attempt_t0
@@ -1440,12 +1442,14 @@ def _attempt_convex_solve(
     time_limit: float,
     gap_tolerance: float,
     defer_to: Optional[Callable[[Any], Optional[str]]] = None,
+    deadline: float | None = None,
 ) -> Optional[SolveResult]:
     """The attempt itself; :func:`try_convex_solve` wraps it to clock every exit."""
     import os
 
     import numpy as np
 
+    from discopt._relax.polar_pair import remaining_time_limit
     from discopt.modeling.core import SolveResult
 
     spec = build_convex_spec(model)
@@ -1459,7 +1463,12 @@ def _attempt_convex_solve(
             logger.info("convex kernel: deferring to the convex-MINLP route (%s)", reason)
             return None
 
-    budget = min(time_limit, float(os.environ.get("DISCOPT_CONVEX_KERNEL_BUDGET", "120")))
+    # The public owner has already charged its gate. Charge this attempt's
+    # spec construction and route probe before handing time to the native tree.
+    budget = min(
+        remaining_time_limit(time_limit, deadline),
+        float(os.environ.get("DISCOPT_CONVEX_KERNEL_BUDGET", "120")),
+    )
     t0 = time.perf_counter()
     try:
         r = solve_convex_tree(

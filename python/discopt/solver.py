@@ -1285,6 +1285,9 @@ def _native_kernel_bypass_reasons(
     ``tuning`` (e.g. ``SolverTuning(root_fixpoint=False)``) did (#1983).
     """
     reasons: list[str] = []
+    from discopt._relax.polar_pair import ACTIVE as _polar_active
+    if _polar_active.get():
+        reasons.append("polar_pair_cones")
     if incumbent_callback is not None:
         reasons.append("incumbent_callback")
     if node_callback is not None:
@@ -14006,6 +14009,15 @@ def _validate_gdp_options(gdp_method: str, gdp_options: object) -> dict[str, Any
     return dict(gdp_options)
 
 
+from discopt._relax.polar_pair import (
+    scoped as _polar_scoped,
+    current_deadline as _polar_current_deadline,
+    remaining_time_limit as _polar_remaining_time_limit,
+    route_time_limit as _polar_route_time_limit,
+    solve_clock_start as _polar_solve_clock_start,
+)
+
+
 def _scoped_composite_envelopes(fn):
     @functools.wraps(fn)
     def wrapped(model, *args, **kwargs):
@@ -14069,6 +14081,7 @@ def _solve_with_binary_aliases(entry_args: dict, abs_gap_tol: float) -> Optional
 @_scoped_fallback_warnings
 @_stamp_layer_timing
 @_scoped_deep_recursion
+@_polar_scoped
 @_scoped_tuning
 @_scoped_determinism
 @_scoped_role1_deadline
@@ -14787,7 +14800,7 @@ def solve_model(
     # (``now - t_start > time_limit``) and the reported wall time include the
     # preprocessing, and ``_remaining_budget()`` lets each preprocessing phase
     # clamp its own internal budget to the time actually left.
-    _solve_t0 = time.perf_counter()
+    _solve_t0 = _polar_solve_clock_start(model, "solve_model", time_limit)
     if os.environ.get("DISCOPT_COMPOSITE_ENVELOPES", "1") == "1":
         from discopt._relax.composite_envelopes import prepare_radial, root_certificate
 
@@ -14811,7 +14824,10 @@ def solve_model(
                 return _integer_quadratic
 
     def _remaining_budget() -> float:
-        return max(0.0, float(time_limit) - (time.perf_counter() - _solve_t0))
+        return _polar_remaining_time_limit(
+            max(0.0, float(time_limit) - (time.perf_counter() - _solve_t0)),
+            _polar_current_deadline(),
+        )
 
     def _deadline_exhausted(floor: float = _DEADLINE_NODE_FLOOR_S) -> bool:
         """True once the whole-solve budget is spent past a small floor.
@@ -15068,7 +15084,7 @@ def solve_model(
         # exception is a defect in an engine the caller explicitly asked for.
         _lps = solve_lp_spatial_bb(
             model,
-            time_limit=time_limit,
+            time_limit=_polar_route_time_limit(model, time_limit, _solve_t0),
             gap_tolerance=gap_tolerance,
             max_nodes=max_nodes,
             root_cut_rounds=int(kwargs.get("lp_spatial_cut_rounds", 0)),
@@ -15920,18 +15936,18 @@ def solve_model(
         # 50% wall would have (``portfol_classical050_1`` at 30.5 s). When the
         # guard declines -- flag off, non-OA method, caller's own hook -- the
         # fixed split stands exactly as before.
-        _route_budget = time_limit
+        _route_budget = _polar_route_time_limit(model, time_limit, _solve_t0)
         _route_guard: Optional[_RouteProgressGuard] = None
         if _auto_route_reason is not None:
             mip_nlp_options, _route_guard = _route_progress_guard_options(
                 mip_nlp_options,
                 method_key=mip_nlp_method_key,
-                time_limit=time_limit,
+                time_limit=_polar_route_time_limit(model, time_limit, _solve_t0),
             )
             if _route_guard is None:
                 _route_budget = max(
-                    time_limit * _CONVEX_ROUTE_BUDGET_FRACTION,
-                    min(time_limit, _CONVEX_ROUTE_FALLBACK_FLOOR_S),
+                    _polar_route_time_limit(model, time_limit, _solve_t0) * _CONVEX_ROUTE_BUDGET_FRACTION,
+                    min(_polar_route_time_limit(model, time_limit, _solve_t0), _CONVEX_ROUTE_FALLBACK_FLOOR_S),
                 )
         _route_t0 = time.perf_counter()
         _route_raised: Optional[BaseException] = None
@@ -16036,7 +16052,9 @@ def solve_model(
             except Exception as _dual_exc:  # pragma: no cover - reporting only
                 logger.debug("MIP-NLP dual recovery skipped: %s", _dual_exc)
 
-        _route_remaining = time_limit - _route_elapsed
+        _route_remaining = (
+            _polar_route_time_limit(model, time_limit, _solve_t0, _route_elapsed)
+        )
         if _route_raised is None and (
             _auto_route_reason is None
             or _route_result_is_certified(_mip_nlp_result, gap_tolerance)
@@ -16179,7 +16197,7 @@ def solve_model(
 
         return solve_surrogate(
             model,
-            time_limit=time_limit,
+            time_limit=_polar_route_time_limit(model, time_limit, _solve_t0),
             nlp_solver=nlp_solver,
             initial_point=initial_point,
             **surrogate_kwargs,
@@ -16251,7 +16269,7 @@ def solve_model(
         try:
             return solve_direct(
                 model,
-                time_limit=time_limit,
+                time_limit=_polar_route_time_limit(model, time_limit, _solve_t0),
                 nlp_solver=nlp_solver,
                 initial_point=initial_point,
                 **direct_kwargs,
@@ -16400,7 +16418,7 @@ def solve_model(
         _declare_route("amp: adaptive multivariate partitioning (MILP relaxation + local NLP)")
         return solve_amp(
             model,
-            time_limit=time_limit,
+            time_limit=_polar_route_time_limit(model, time_limit, _solve_t0),
             nlp_solver=nlp_solver,
             skip_convex_check=skip_convex_check,
             **amp_kwargs,
@@ -16450,7 +16468,7 @@ def solve_model(
 
         result = solve_gp(
             model,
-            time_limit=time_limit,
+            time_limit=_polar_route_time_limit(model, time_limit, _solve_t0),
             gap_tolerance=gap_tolerance,
             nlp_solver=nlp_solver,
             ipopt_options=ipopt_options,
@@ -16488,7 +16506,7 @@ def solve_model(
         _warn_abs_gap_ignored("The signomial global engine", abs_gap_tolerance)
         sgo_result = solve_signomial_global(
             model,
-            time_limit=time_limit,
+            time_limit=_polar_route_time_limit(model, time_limit, _solve_t0),
             gap_tolerance=gap_tolerance,
             max_nodes=max_nodes if max_nodes else 100000,
         )
@@ -16542,7 +16560,7 @@ def solve_model(
 
         result = solve_gp_minlp(
             model,
-            time_limit=time_limit,
+            time_limit=_polar_route_time_limit(model, time_limit, _solve_t0),
             gap_tolerance=gap_tolerance,
             max_nodes=max_nodes,
             nlp_solver=nlp_solver,
@@ -16629,7 +16647,7 @@ def solve_model(
         ):
             gp_result = solve_gp(
                 model,
-                time_limit=time_limit,
+                time_limit=_polar_route_time_limit(model, time_limit, _solve_t0),
                 gap_tolerance=gap_tolerance,
                 nlp_solver=nlp_solver,
                 ipopt_options=ipopt_options,
@@ -16647,7 +16665,7 @@ def solve_model(
             return solve_benders(
                 model,
                 structure=decomposition_structure,
-                time_limit=time_limit,
+                time_limit=_polar_route_time_limit(model, time_limit, _solve_t0),
                 gap_tolerance=gap_tolerance,
                 max_iterations=max_nodes,
                 nlp_solver=nlp_solver,
@@ -16661,7 +16679,7 @@ def solve_model(
             return solve_lagrangian(
                 model,
                 structure=decomposition_structure,
-                time_limit=time_limit,
+                time_limit=_polar_route_time_limit(model, time_limit, _solve_t0),
                 gap_tolerance=gap_tolerance,
                 max_iterations=max_nodes,
                 nlp_solver=nlp_solver,
@@ -16686,7 +16704,7 @@ def solve_model(
             if expl.recommendation is not MethodKind.NONE:
                 decomposed = advisor.decompose()
                 result = decomposed.solve(
-                    time_limit=time_limit,
+                    time_limit=_polar_route_time_limit(model, time_limit, _solve_t0),
                     gap_tolerance=gap_tolerance,
                     max_iterations=max_nodes,
                     nlp_solver=nlp_solver,
@@ -16767,7 +16785,7 @@ def solve_model(
         return solve_mip_nlp(
             model,
             method="ecp" if mip_nlp_kwargs.get("ecp_mode", False) else "oa",
-            time_limit=time_limit,
+            time_limit=_polar_route_time_limit(model, time_limit, _solve_t0),
             gap_tolerance=gap_tolerance,
             max_iterations=max_nodes,
             nlp_solver=nlp_solver,
@@ -28056,6 +28074,7 @@ def _solve_pounce_route(
                     relaxes_huge_bounds=True,
                     gap_tolerance=gap_tolerance,
                     abs_gap_tolerance=abs_gap_tolerance,
+                    deadline=_polar_current_deadline(),
                 )
             else:
                 outcome = _solve_qp_matrix(
@@ -28070,6 +28089,7 @@ def _solve_pounce_route(
                     x0=qp_x0,
                     iterate_start=qp_iterate_start,
                     sparse=True,
+                    deadline=_polar_current_deadline(),
                 )
         except _cvx.IndefiniteQPError as exc:
             # #1616 A-18: an objective that is structurally a positive-weighted sum
@@ -28102,6 +28122,7 @@ def _solve_pounce_route(
                     iterate_start=qp_iterate_start,
                     sos_lift=lift,
                     sparse=True,
+                    deadline=_polar_current_deadline(),
                 )
             else:
                 warnings.warn(
@@ -32426,6 +32447,7 @@ def _solve_lp_simplex(
         "simplex",
         gap_tolerance=gap_tolerance,
         abs_gap_tolerance=abs_gap_tolerance,
+        deadline=_polar_current_deadline(),
     )
 
 
@@ -32470,6 +32492,7 @@ def _solve_lp_pounce(
         relaxes_huge_bounds=True,
         gap_tolerance=gap_tolerance,
         abs_gap_tolerance=abs_gap_tolerance,
+        deadline=_polar_current_deadline(),
     )
     _attach_solve_report(result, reports)
     return result
@@ -32504,6 +32527,7 @@ def _solve_lp_gurobi(
         relaxes_huge_bounds=False,
         gap_tolerance=gap_tolerance,
         abs_gap_tolerance=abs_gap_tolerance,
+        deadline=_polar_current_deadline(),
     )
     if result is None:  # pragma: no cover - strict mode raises before this
         raise RuntimeError("Gurobi LP solve failed without returning a result.")
@@ -32521,6 +32545,7 @@ def _solve_lp_matrix(
     relaxes_huge_bounds: bool = False,
     gap_tolerance: float | None = None,
     abs_gap_tolerance: float | None = None,
+    deadline: float | None = None,
 ) -> "SolveResult | _DeferredUnbounded | None":
     """Solve a pure LP through a matrix-form ``solve_lp`` backend.
 
@@ -32538,6 +32563,9 @@ def _solve_lp_matrix(
     finite — #1328) — discarding *its*
     verdict would throw away a certificate about the box actually declared.
     """
+    if deadline is None:
+        deadline = _polar_current_deadline()
+
     import scipy.sparse as _sp
 
     from discopt._relax.problem_classifier import extract_lp_data, sparse_constraint_matrices
@@ -32591,7 +32619,7 @@ def _solve_lp_matrix(
             A_eq=A_eq,
             b_eq=b_eq,
             bounds=bounds,
-            time_limit=time_limit,
+            time_limit=_polar_remaining_time_limit(time_limit, deadline),
         )
     except Exception as e:
         if strict:
@@ -32643,7 +32671,9 @@ def _solve_lp_matrix(
         # cost misjudged as noise ended a simplex at a vertex 0.25 above the optimum
         # with ``bound`` equal to it. Certify the point as the HiGHS route does: the
         # NS safe bound from the engine's own dual over the problem it solved.
-        _deadline = None if time_limit is None else t_start + float(time_limit)
+        _deadline = deadline
+        if _deadline is None and time_limit is not None:
+            _deadline = t_start + float(time_limit)
         _obj_min, _ns, _prov, _why = _native_lp_ns_certificate(
             np.asarray(lp_data.c[:n_orig], dtype=np.float64),
             A_ub,
@@ -33084,6 +33114,7 @@ def _solve_qp_pounce(
         "POUNCE",
         relaxes_huge_bounds=True,
         reject_reason=reject_reason,
+        deadline=_polar_current_deadline(),
     )
     _attach_solve_report(result, reports)
     return result
@@ -33115,6 +33146,7 @@ def _solve_qp_gurobi(
         "Gurobi",
         gap_tolerance=gap_tolerance,
         strict=True,
+        deadline=_polar_current_deadline(),
     )
     if result is None:  # pragma: no cover - strict mode raises before this
         raise RuntimeError("Gurobi QP/MIQP solve failed without returning a result.")
@@ -33237,7 +33269,7 @@ def _solve_qcp_gurobi(
         bounds=bounds,
         quadratic_constraints=qcp_data.quadratic_constraints,
         integrality=integrality,
-        time_limit=time_limit,
+        time_limit=_polar_remaining_time_limit(time_limit, _polar_current_deadline()),
         gap_tolerance=gap_tolerance,
         threads=threads,
         options=options,
@@ -34459,6 +34491,7 @@ def _solve_qp_matrix(
     sos_lift: tuple | None = None,
     sparse: bool = False,
     iterate_start: dict | None = None,
+    deadline: float | None = None,
 ) -> SolveResult | None:
     """Solve a QP/MIQP through a matrix-form ``solve_qp`` backend.
 
@@ -34506,6 +34539,9 @@ def _solve_qp_matrix(
     ``solver="pounce"`` route); the chain QP of the issue (n = 4000, 4000
     nonzeros in ``Q``) peaked at 722.7 MB dense.
     """
+    if deadline is None:
+        deadline = _polar_current_deadline()
+
     import scipy.sparse as _sp
 
     from discopt._relax.problem_classifier import extract_qp_data, sparse_qp_matrices
@@ -34633,7 +34669,7 @@ def _solve_qp_matrix(
             b_eq=b_eq_s,
             bounds=bounds_s,
             integrality=integrality,
-            time_limit=time_limit,
+            time_limit=_polar_remaining_time_limit(time_limit, deadline),
             gap_tolerance=gap_tolerance,
             **start_kw,
         )
@@ -34838,7 +34874,7 @@ def _solve_qp_matrix(
                 b_ub=b_ub,
                 A_eq=A_eq,
                 b_eq=b_eq,
-                time_limit=time_limit,
+                time_limit=_polar_remaining_time_limit(time_limit, deadline),
                 Q_orig=Q_orig,
             )
 
@@ -35032,7 +35068,7 @@ def _solve_milp_gurobi(
         b_eq=b_eq,
         bounds=bounds,
         integrality=int_arr,
-        time_limit=time_limit,
+        time_limit=_polar_remaining_time_limit(time_limit, _polar_current_deadline()),
         gap_tolerance=gap_tolerance,
         threads=threads,
         options=options,
@@ -35066,7 +35102,7 @@ def _solve_milp_gurobi(
             b_ub=b_ub,
             A_eq=A_eq,
             b_eq=b_eq,
-            time_limit=time_limit,
+            time_limit=_polar_remaining_time_limit(time_limit, _polar_current_deadline()),
         )
         return SolveResult(
             status="optimal",
@@ -38772,6 +38808,11 @@ def _solve_milp_simplex(
         if _tuning().deterministic
         else max(0.5, min(0.5 * _remaining, _SIMPLEX_MILP_BUDGET_CAP_S))
     )
+    _milp_deadline = _polar_current_deadline()
+    if _milp_deadline is not None:
+        _milp_budget = min(
+            _milp_budget, _polar_remaining_time_limit(time_limit, _milp_deadline)
+        )
     # Interactive debugger: install the Rust checkpoint hook only when a debugger
     # is attached now (bound-neutral otherwise). This is the pure-Rust MILP
     # fast-path — the hook fires the same node-lifecycle checkpoints as the
