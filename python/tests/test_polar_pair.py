@@ -1097,7 +1097,7 @@ def test_refused_public_recognition_preserves_count_cache_and_budget(monkeypatch
         m.solve(time_limit=10, threads=1, deterministic=True)
     assert prior[0]  # the control began with a real populated cache
     assert grants == [8.0, 10.0, 8.0, 10.0]
-    assert bool(gate_counts) == (reason != "prefilter")
+    assert not gate_counts  # recognition never computes expanded tree counts
     assert not pp.BLOCKED.get()
 
 
@@ -1412,3 +1412,196 @@ def test_recognition_copy_reservation_is_counted(monkeypatch):
     state = pp.admission(m, public=False, gate_start=pp.time.perf_counter())
     assert state is not None and state.copy_work == work > 0
     assert budgets == [pp.MAX_VISITS]
+
+
+def test_foreign_owners_refuse_before_any_clone_walk(monkeypatch):
+    """Shared expressions cannot make cloning rescan foreign owner models."""
+    import discopt.modeling as dm
+    from discopt import Model
+    from discopt.modeling.core import SumOverExpression
+    from discopt._relax import polar_pair as pp
+    import discopt.serialize as ser
+
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    owners = [Model() for _ in range(160)]
+    xs = [m.continuous("x", lb=-1, ub=1) for m in owners]
+    e = xs[0]
+    for _ in range(18000):
+        e = -e
+    common = SumOverExpression([e, *xs[1:]])
+    for m in owners:
+        m.subject_to(common <= 1)
+    m = owners[0]
+    r = m.continuous("r", lb=-1, ub=1)
+    m.minimize(r * dm.cos(xs[0]))
+    m.subject_to(r * dm.sin(xs[0]) >= -2)
+    assert pp.prefilter(m)
+    reads = 0
+    native = ser._children
+
+    def children(node):
+        nonlocal reads
+        reads += 1
+        return native(node)
+
+    monkeypatch.setattr(ser, "_children", children)
+    monkeypatch.setattr(Model, "clone", lambda m: pytest.fail("foreign clone ran"))
+
+    @pp.scoped
+    def solve(model):
+        assert pp.BLOCKED.get() and not pp.ACTIVE.get()
+        assert pp.ENTRY_CLOCK.get() is pp.DEADLINE.get() is None
+        return "ordinary"
+
+    assert solve(m) == "ordinary"
+    # One copy-reservation root DAG walk, independent of the owner count.
+    assert 18000 < reads <= pp.MAX_PREFILTER_WORK
+
+
+@pytest.mark.parametrize("form", ["row", "sum", "norm", "slice", "contraction"])
+def test_array_probe_refuses_without_scalar_expansion(monkeypatch, form):
+    import discopt.modeling as dm
+    from discopt.modeling.core import SumExpression, FunctionCall
+    from discopt._relax import polar_pair as pp, canonical_expr as ce, scalarize as sz
+
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    m = _matched_model()
+    x = m.continuous("x", shape=(2,), lb=-1, ub=1)
+    e = x
+    for _ in range(21):
+        e = e + e
+    if form in ("row", "slice"):
+        m.subject_to((e[:] if form == "slice" else e) <= 1)
+    else:
+        m.minimize({"sum": lambda: SumExpression(e),
+                    "norm": lambda: FunctionCall("norm2", e),
+                    "contraction": lambda: e @ x}[form]())
+    # Keep the polar pair in the raw graph even when replacing the objective.
+    a, r = m._variables[:2]
+    m.subject_to(r * dm.cos(a) >= -2)
+    calls, units = 0, 0
+    native = ce._Canonicalizer._charge
+
+    def charged(self, amount=1):
+        nonlocal calls, units
+        calls += 1
+        units += amount
+        return native(self, amount)
+
+    monkeypatch.setattr(ce._Canonicalizer, "_charge", charged)
+    for owner, name in ((sz, "_elem"), (ce, "scalar_elements"),
+                        (ce, "scalar_matmul_contraction"), (ce, "static_shape")):
+        monkeypatch.setattr(owner, name, lambda *a: pytest.fail("array helper ran"))
+
+    @pp.scoped
+    def solve(model):
+        assert pp.BLOCKED.get() and not pp.ACTIVE.get()
+        assert pp.ENTRY_CLOCK.get() is pp.DEADLINE.get() is None
+        return "ordinary"
+
+    assert solve(m) == "ordinary"
+    assert calls < 100 and units < 200  # O(raw DAG), zero scalar elements
+
+
+@pytest.mark.parametrize("depth", [17, 200])
+def test_probe_keys_use_dag_ids_with_linear_work(monkeypatch, depth):
+    import discopt.modeling as dm
+    from discopt._relax import polar_pair as pp, canonical_expr as ce
+
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    m = _matched_model()
+    a, r = m._variables[:2]
+    e = a
+    for _ in range(depth):
+        e = dm.sin(e) + dm.cos(e)
+    m.subject_to(e >= -2)
+    calls, chars, units, entries = 0, 0, 0, 0
+    native_sort, native_charge, native_mk = ce._sort_key, ce._Canonicalizer._charge, ce._Canonicalizer._mk
+
+    def sort(node):
+        nonlocal calls, chars
+        key = native_sort(node)
+        assert len(key) <= 32
+        calls += 1
+        chars += len(key)
+        return key
+
+    def charge(self, amount=1):
+        nonlocal units
+        units += amount
+        return native_charge(self, amount)
+
+    def mk(self, kind, key, children, payload):
+        nonlocal entries
+        # Intern signatures have bounded depth. Child keys contain no keys.
+        pending = [(key, 0)]
+        while pending:
+            value, level = pending.pop()
+            entries += 1
+            assert level <= 4
+            if type(value) is tuple:
+                pending.extend((v, level + 1) for v in value)
+        node = native_mk(self, kind, key, children, payload)
+        assert len(node.key) == 2
+        assert all(type(k) in (str, int, float) for k in node.key)
+        return node
+
+    monkeypatch.setattr(ce, "_sort_key", sort)
+    monkeypatch.setattr(ce._Canonicalizer, "_charge", charge)
+    monkeypatch.setattr(ce._Canonicalizer, "_mk", mk)
+    # A matched positive model proves this exercises the full probe, rather
+    # than relying on a swallowed audit exception to get a refusal.
+    assert pp.admission(m, public=True, gate_start=pp.time.perf_counter()) is not None
+    assert calls <= 4 * depth + 30
+    assert chars <= 32 * calls
+    assert units <= 100 * depth + 300
+    assert entries <= 100 * depth + 300
+
+
+def test_probe_hash_collisions_spend_the_canonical_budget(monkeypatch):
+    from discopt._relax import canonical_expr as ce
+
+    monkeypatch.setattr(ce._ProbeKey, "__hash__", lambda self: 0)
+    budget = [500]
+    canon = ce._Canonicalizer(_matched_model(), work_budget=budget)
+    with pytest.raises(ce.RelaxationBuildAborted):
+        for i in range(500):
+            canon._var(i)
+    # A collision storm must stop inside the lookup, before building 500 nodes.
+    assert len(canon._intern) < 50 and budget[0] < 0
+
+
+def test_copy_refuses_expressions_outside_the_charged_raw_graph(monkeypatch):
+    import discopt.modeling as dm
+    from discopt import Model
+    from discopt._relax import polar_pair as pp
+    from discopt._relax.canonical_expr import RelaxationBuildAborted
+
+    m = _matched_model()
+    m.extra = dm.sin(m._variables[0])
+    assert pp.prefilter(m)
+    with pytest.raises(RelaxationBuildAborted):
+        pp.recognition_copy_work(m)
+
+
+def test_recognition_depth_visits_shared_nodes_once(monkeypatch):
+    import discopt.modeling as dm
+    from discopt._relax import polar_pair as pp
+    import discopt.serialize as ser
+
+    m = _matched_model()
+    e = m._variables[0]
+    for _ in range(200):
+        e = dm.sin(e) + dm.cos(e)
+    m.subject_to(e >= -2)
+    reads = 0
+    native = ser._children
+
+    def children(node):
+        nonlocal reads
+        reads += 1
+        return native(node)
+
+    monkeypatch.setattr(ser, "_children", children)
+    assert pp.recognition_depth(m) == 402
+    assert reads <= 2 * (3 * 200 + 15)

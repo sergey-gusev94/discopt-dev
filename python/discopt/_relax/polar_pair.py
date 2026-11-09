@@ -46,9 +46,18 @@ def charge(work, amount=1):
             raise RelaxationBuildAborted("polar recognition work budget exhausted")
 
 
-def affine(node, work=None):
-    """Exact coefficients of the stored canonical affine node; no rounded sums."""
+def affine(node, work=None, memo=None):
+    """Exact coefficients of a flat canonical affine node, memoized by identity."""
     charge(work)
+    if memo is None:
+        memo = {}
+    key = id(node)
+    if key not in memo:
+        memo[key] = _affine(node, work, memo)
+    return memo[key]
+
+
+def _affine(node, work, memo):
     if node.kind == "var":
         return {int(node.payload): F(1)}, F(0)
     if node.kind == "const":
@@ -62,7 +71,11 @@ def affine(node, work=None):
         out = {}
         c = F(float(const))
         for child, weight in zip(node.children, coefs):
-            a = affine(child, work)
+            # Canonical sums are flat. Do not recursively rediscover affine
+            # structure through a shared non-affine DAG.
+            if child.kind not in ("var", "const"):
+                return None
+            a = affine(child, work, memo)
             if a is None or not math.isfinite(float(weight)):
                 return None
             w = F(float(weight))
@@ -73,8 +86,8 @@ def affine(node, work=None):
     return None
 
 
-def angle(node, work=None):
-    a = affine(node, work)
+def angle(node, work=None, memo=None):
+    a = affine(node, work, memo)
     if a is None or not a[0]:
         return None
     coefs = tuple(sorted(a[0].items()))
@@ -82,9 +95,9 @@ def angle(node, work=None):
     return (tuple((i, sign * v) for i, v in coefs), sign * a[1]), sign
 
 
-def product(node, work=None):
+def product(node, work=None, memo=None):
     """Bare scalar factors and one affine sin/cos, including stored scalar weights."""
-    if node.kind != "prod":
+    if node.kind != "prod" or len(node.children) > 4:
         return None
     scale = []
     trig = None
@@ -96,6 +109,7 @@ def product(node, work=None):
         if exp != 1:
             return None
         if child.kind == "prod":
+            charge(work, len(child.children))
             stack.extend(zip(child.children, child.payload[0]))
             continue
         if child.kind == "sum" and len(child.children) == 1 and child.payload[1] == 0:
@@ -107,7 +121,7 @@ def product(node, work=None):
         if child.kind == "call" and child.payload in ("sin", "cos") and trig is None:
             trig = child
         else:
-            a = affine(child, work)
+            a = affine(child, work, memo)
             if a is None:
                 return None
             if not a[0]:
@@ -125,7 +139,7 @@ def product(node, work=None):
         or len(set(scale)) != len(scale)
     ):
         return None
-    key = angle(trig.children[0], work)
+    key = angle(trig.children[0], work, memo)
     if key is None:
         return None
     return tuple(sorted(scale)), key[0], trig.payload, key[1], scalar, trig
@@ -147,9 +161,10 @@ def recognitions(dag, work=None):
     """Native products plus bounded, exact distributive views of factored sums."""
     from discopt._relax.canonical_expr import CNode
 
+    memo = {}
     for n in nodes(dag, work):
         charge(work, 1 + len(n.children))
-        hit = product(n, work)
+        hit = product(n, work, memo)
         if hit is not None:
             yield hit
         if (
@@ -167,7 +182,7 @@ def recognitions(dag, work=None):
             virtual = CNode(
                 "prod", ("polar_gate", r.key, ch.key), (r, ch), ((1.0, 1.0),)
             )
-            hit = product(virtual, work)
+            hit = product(virtual, work, memo)
             if hit is not None:
                 yield hit
 
@@ -179,7 +194,12 @@ def prefilter(model):
     popped reference has already been charged, whether its node is new or not.
     The same allowance covers row-type checks; no later raw row scan is needed.
     """
-    from discopt.modeling.core import Constraint
+    from discopt.modeling.core import (
+        Constraint, Constant, Variable, Parameter, IndexExpression, BinaryOp,
+        UnaryOp, FunctionCall, MatMulExpression, SumExpression, SumOverExpression,
+    )
+    native = (Constant, Variable, Parameter, IndexExpression, BinaryOp, UnaryOp,
+              FunctionCall, MatMulExpression, SumExpression, SumOverExpression)
 
     work = MAX_PREFILTER_WORK - len(model._variables)
     if work < 0:
@@ -208,7 +228,14 @@ def prefilter(model):
         if id(n) in seen:
             continue
         seen.add(id(n))
+        if type(n) not in native:
+            return False
+        op = getattr(n, "op", None)
+        if op is not None and (type(op) is not str or len(op) > 8):
+            return False
         name = getattr(n, "func_name", None)
+        if name is not None and (type(name) is not str or len(name) > 64):
+            return False
         if name in ("sin", "cos"):
             found.add(name)
         if hasattr(n, "left") and hasattr(n, "right"):
@@ -216,6 +243,11 @@ def prefilter(model):
             if work < 0:
                 return False
             stack.extend((n.left, n.right))
+        if isinstance(n, IndexExpression):
+            work -= 1
+            if work < 0:
+                return False
+            stack.append(n.base)
         if hasattr(n, "operand"):
             work -= 1
             if work < 0:
@@ -344,7 +376,7 @@ def solve_clock_start(model, entry, time_limit=None):
 
 
 def recognition_copy_work(model):
-    """Reserve scan/copy work within its own MAX_VISITS phase budget.
+    """Reserve scan/copy work after a successful raw prefilter.
 
     Builder replay is not expression work, so builder-backed models refuse in
     constant time. For the remaining models, bound the entire copied graph,
@@ -360,6 +392,22 @@ def recognition_copy_work(model):
                core.SumExpression, core.SumOverExpression)
     atoms = (type(None), bool, float, complex, core.VarType,
              core.ConstraintSense, core.ObjectiveSense, type(Ellipsis))
+    # Revisit only the raw roots already bounded by prefilter. In particular,
+    # do not use Model._expression_roots, which also reads unrelated row kinds.
+    from discopt.serialize import _children
+    raw = {id(v) for v in model._variables}
+    pending = [c.body for c in model._constraints]
+    if model._objective is not None:
+        pending.append(model._objective.expression)
+    expanded = set()
+    while pending:
+        node = pending.pop()
+        if id(node) in expanded:
+            continue
+        expanded.add(id(node))
+        raw.add(id(node))
+        pending.extend(_children(node))
+
     work = [MAX_VISITS]
     stack = [model]
     seen = set()
@@ -369,7 +417,15 @@ def recognition_copy_work(model):
         kind = type(value)
         if id(value) in seen and kind is not tuple:
             continue
+        if kind is tuple and id(value) in seen and value:
+            # deepcopy may rescan immutable tuples on every occurrence. A
+            # repeated shallow tuple is cheap; refuse nested shared tuples.
+            charge(work, len(value))
+            if any(type(item) not in atoms + (int, str, bytes) for item in value):
+                charge(work, MAX_VISITS + 1)
         seen.add(id(value))
+        if isinstance(value, core.Expression) and id(value) not in raw:
+            charge(work, MAX_VISITS + 1)
         # deepcopy does not memoize tuples whose elements all copy by identity.
         # Charge every occurrence so repeated immutable tuples cannot hide work.
         if kind in atoms:
@@ -392,7 +448,7 @@ def recognition_copy_work(model):
             for key, item in value.items():
                 stack.extend((key, item))
         elif kind in objects:
-            if kind is core.Model and value._builder is not None:
+            if kind is core.Model and (value is not model or value._builder is not None):
                 charge(work, MAX_VISITS + 1)
             charge(work, 2 * len(value.__dict__))
             for key, item in value.__dict__.items():
@@ -404,6 +460,34 @@ def recognition_copy_work(model):
         else:
             charge(work, MAX_VISITS + 1)
     return MAX_VISITS - work[0]
+
+
+def recognition_depth(model):
+    """Longest path over the already reserved raw DAG, with one identity memo."""
+    from discopt.serialize import _children
+    from discopt._relax.canonical_expr import RelaxationBuildAborted
+
+    roots = [c.body for c in model._constraints]
+    if model._objective is not None:
+        roots.append(model._objective.expression)
+    depths, active = {}, set()
+    stack = [(node, False) for node in roots]
+    while stack:
+        node, expanded = stack.pop()
+        key = id(node)
+        if key in depths:
+            continue
+        children = _children(node)
+        if expanded:
+            depths[key] = 1 + max((depths[id(c)] for c in children), default=0)
+            active.remove(key)
+        else:
+            if key in active:
+                raise RelaxationBuildAborted("cyclic recognition expression")
+            active.add(key)
+            stack.append((node, True))
+            stack.extend((c, False) for c in children)
+    return max(depths.values(), default=0)
 
 
 def admission(model, *, public, gate_start):
@@ -422,14 +506,17 @@ def admission(model, *, public, gate_start):
     def recognize(source):
         return canonicalize(source, max_work=MAX_VISITS)
 
-    if public:
-        # Count with a local memo: recognition must neither warm nor evict
-        # the ordinary solve's cache, even when this gate later refuses.
-        from discopt.solver import _scoped_deep_recursion
+    # Size the private recursion stack by DAG depth, not expanded tree size.
+    # Tree counts grow exponentially; depth needs only bounded-size integers.
+    from discopt._relax.convexity.rules import _run_with_deep_recursion
 
-        dag = _scoped_deep_recursion(recognize, cache_node_counts=False)(source)
-    else:
+    depth = recognition_depth(source)
+    if depth < 100:
         dag = recognize(source)
+    else:
+        dag = _run_with_deep_recursion(
+            lambda: recognize(source), depth_need=min(4000 + 8 * depth, 1000000)
+        )
     work = [MAX_VISITS]
     matches = list(recognitions(dag, work))
     if len(matches) > MAX_TERMS:
