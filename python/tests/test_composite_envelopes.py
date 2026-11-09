@@ -1,0 +1,433 @@
+"""Observable bounds, exact structure refusals, and independent numerical oracles."""
+
+import math
+from decimal import Context, Decimal
+from fractions import Fraction as F
+
+import discopt.modeling as dm
+import numpy as np
+import pytest
+from discopt import Model
+from discopt._relax import composite_envelopes as ce
+from discopt._relax.uniform_relax import _get_analysis_cache, build_uniform_relaxation
+
+
+def test_emitted_marker_ends_after_seconds(monkeypatch, capsys):
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    with ce.solve_scope():
+        state = ce._STATE.get()
+        state.applicable = state.acted = True
+        state.seconds = .125
+    output = capsys.readouterr().out
+    prefix = "[feature] name=composite applicable=1 acted=1 seconds="
+    assert output.startswith(prefix) and output.endswith("\n")
+    seconds = output[len(prefix):-1]
+    assert seconds == seconds.strip() and float(seconds) == .125
+
+
+def test_elementary_enclosures_against_high_precision():
+    oracle = Context(prec=100)
+    for x in [-700.0, -9.75, -0.01, 0.0, 0.3, 3.0, 700.0]:
+        interval = ce.iv(x).exp()
+        expected = oracle.exp(Decimal.from_float(x))
+        assert interval.lo <= expected <= interval.hi
+    for x in [math.nextafter(0.0, 1.0), 1e-120, 0.2, 1.0, 3.0, 1e120]:
+        interval = ce.iv(x).log()
+        expected = oracle.ln(Decimal.from_float(x))
+        assert interval.lo <= expected <= interval.hi
+    assert ce.IV(Decimal(-2), Decimal(3)).power(2).floats() == (0.0, 9.0)
+    assert ce.IV(Decimal(-2), Decimal(3)).power(3).floats() == (-8.0, 27.0)
+
+
+def _profile_model():
+    m = Model()
+    x = m.continuous("x", lb=0, ub=8)
+    m.minimize(x * dm.exp(-x))
+    return m
+
+
+def test_scalar_range_and_backtracking():
+    m = _profile_model()
+    analysis = _get_analysis_cache(m)
+    node = analysis.dag.objective
+    first = ce.scalar_range(node, [0.0], [8.0], analysis)
+    assert first[0] <= 0 and 1 / math.e <= first[1] < 0.369
+    child = ce.scalar_range(node, [2.0], [4.0], analysis)
+    assert child[0] <= 4 * math.exp(-4) and child[1] >= 2 * math.exp(-2)
+    assert child == first
+    assert ce.scalar_range(node, [0.0], [8.0], analysis) == first
+    analysis.composite.scalar_work = 10_000_000
+    assert ce.scalar_range(node, [0.0], [8.0], analysis) == first
+
+
+def test_real_column_and_linear_link(monkeypatch):
+    m = _profile_model()
+    expr = m._objective.expression
+    y = m.continuous("y", lb=-10, ub=10)
+    m.subject_to(y == expr)
+    m.maximize(y)
+    monkeypatch.setenv("DISCOPT_COMPOSITE_ENVELOPES", "1")
+    relaxation = build_uniform_relaxation(m)
+    result = relaxation.model.solve(backend="simplex")
+    assert result.status == "optimal"
+    # This solves for the USER column through its retained row, rather than
+    # reading a range off an unrelated private auxiliary.
+    assert 1 / math.e - 1e-6 <= -result.bound < 0.369
+    assert any(u < 0.369 and u >= 1 / math.e for lower, u in relaxation.model._bounds[2:])
+
+
+@pytest.mark.parametrize(
+    "expr", [lambda x: dm.sin(x) ** 2, lambda x: x * dm.log(x), lambda x: dm.sqrt(x - 1) * x]
+)
+def test_unsupported_or_unestablished_domain_refuses(expr):
+    m = Model()
+    x = m.continuous("x", lb=-2, ub=2)
+    m.minimize(expr(x))
+    a = _get_analysis_cache(m)
+    assert ce.scalar_range(a.dag.objective, [-2], [2], a) is None
+
+
+def test_exact_ridge_direction_and_refusal():
+    def model(perturb):
+        m = Model()
+        x = m.continuous("x", lb=1, ub=2)
+        y = m.continuous("y", lb=1, ub=2)
+        m.minimize((x + 2 * y) * dm.log(2 * x + perturb * y))
+        return m
+
+    m = model(4.0)
+    a = _get_analysis_cache(m)
+    r = ce.scalar_range(a.dag.objective, [1, 1], [2, 2], a)
+    assert r is not None
+    m = model(math.nextafter(4.0, math.inf))
+    a = _get_analysis_cache(m)
+    assert ce.scalar_range(a.dag.objective, [1, 1], [2, 2], a) is None
+
+
+@pytest.mark.parametrize(
+    "g,H,expected",
+    [
+        ([F(0), F(0)], [[F(2), F(0)], [F(0), F(0)]], F(0)),
+        ([F(0), F(0)], [[F(0), F(1)], [F(1), F(0)]], F(-1)),
+        ([F(1), F(-2)], [[F(0), F(0)], [F(0), F(0)]], F(-3)),
+    ],
+)
+def test_exact_quadratic_faces(g, H, expected):
+    assert ce.quadratic_minimum(F(0), g, H, [F(1), F(1)], ce.Budget()) == expected
+
+
+def _radial_model(a=2.0, b=0.75, profile_a=None):
+    m = Model()
+    x = m.continuous("x", lb=-2, ub=2)
+    y = m.continuous("y", lb=-2, ub=2)
+    q = (x - 0.25) ** 2 + 2 * (y + 0.5) ** 2
+    r = dm.sqrt(q)
+    profile_a = a if profile_a is None else profile_a
+    kernel = (1 + profile_a * r + b * q) * dm.exp(-a * r)
+    m.minimize(
+        kernel
+        - 0.3
+        * (
+            (1 + a * dm.sqrt(q + (x + 1) ** 2) + b * (q + (x + 1) ** 2))
+            * dm.exp(-a * dm.sqrt(q + (x + 1) ** 2))
+        )
+    )
+    return m
+
+
+def test_literal_capture_nonideal_profile_and_exact_centre():
+    m = _radial_model()
+    state = ce.Budget()
+    radial = ce.capture_radial(m, state)
+    assert len(radial.atoms) == 2
+    # a^2 != 3b is allowed. Exercise a centre of one atom with the other off-centre.
+    data, lam = ce._radial_data(radial, state)
+    v, g, H = ce._coefficients(radial, data, (F(1, 4), F(-1, 2)), state)
+    assert all(x.lo.is_finite() and x.hi.is_finite() for x in [v, *g, *H[0], *H[1]])
+    assert lam.lo >= 0
+
+
+def test_almost_matching_profile_is_refused():
+    with pytest.raises(ce.Refuse, match="cancellation"):
+        ce.capture_radial(_radial_model(profile_a=math.nextafter(2.0, math.inf)), ce.Budget())
+
+
+def test_root_cover_contains_subset_and_survives_budget():
+    m = _radial_model()
+    with ce.solve_scope():
+        ce.prepare_radial(m)
+        state = ce._STATE.get()
+        state.exact = 980_000
+        certificate = ce.root_certificate(m, [-1, -1], [1, 1])
+        assert certificate is not None and certificate.contains([-1, -1], [1, 1])
+        assert not certificate.contains([-3, -1], [1, 1])
+        assert certificate.leaves >= 1
+        # This compares with high-precision actual values at independent points.
+        ctx = Context(prec=80)
+        for x, y in [(-1.0, -0.2), (0.0, 0.0), (0.25, -0.5), (1.0, 1.0)]:
+            xx, yy = Decimal.from_float(x), Decimal.from_float(y)
+            q = ctx.add(
+                ctx.power(ctx.subtract(xx, Decimal(".25")), 2),
+                ctx.multiply(2, ctx.power(ctx.add(yy, Decimal(".5")), 2)),
+            )
+            q2 = ctx.add(q, ctx.power(ctx.add(xx, Decimal(1)), 2))
+
+            def kernel(q):
+                r = ctx.sqrt(q)
+                return ctx.multiply(
+                    ctx.add(ctx.add(1, ctx.multiply(2, r)), ctx.multiply(Decimal(".75"), q)),
+                    ctx.exp(ctx.multiply(-2, r)),
+                )
+
+            true = ctx.subtract(kernel(q), ctx.multiply(Decimal.from_float(0.3), kernel(q2)))
+            assert Decimal.from_float(certificate.lower) <= true
+        # The cached proof remains usable with zero remaining exact/atom work.
+        state.atoms = 2_000_000
+        state.exact = 1_000_000
+        assert ce.root_certificate(m, [-1, -1], [1, 1]) is certificate
+
+
+def test_switch_does_not_reuse_other_mode_bounds(monkeypatch):
+    m = _profile_model()
+    monkeypatch.setenv("DISCOPT_COMPOSITE_ENVELOPES", "0")
+    native = _get_analysis_cache(m)
+    monkeypatch.setenv("DISCOPT_COMPOSITE_ENVELOPES", "1")
+    assert _get_analysis_cache(m) is not native
+
+
+def test_only_completed_certificate_can_preserve_literal_model():
+    m = _radial_model()
+    with ce.solve_scope():
+        ce.prepare_radial(m)
+        assert not ce.keep_literal_objective(m)
+        ce._STATE.get().exact = 980_000
+        certificate = ce.root_certificate(m, [-2, -2], [2, 2])
+        assert certificate is not None
+        assert ce.keep_literal_objective(m)
+        m.maximize(m._objective.expression)
+        assert not ce.keep_literal_objective(m)
+        assert ce.root_certificate(m, [-2, -2], [2, 2]) is None
+
+
+def test_root_floor_gap_and_child_inheritance():
+    from discopt._rust import PyTreeManager
+
+    tree = PyTreeManager(1, [-1.0], [1.0], [], [], "best_first")
+    tree.initialize()
+    lower = 1.0
+    tree.seed_root_bound(lower)
+    incumbent = math.nextafter(lower, -math.inf)
+    tree.inject_incumbent(np.array([0.0]), incumbent)
+    assert tree.gap() == 0.0
+    assert tree.stats()["global_lower_bound"] <= lower
+    # A seed cannot be weakened by another root source.
+    tree.seed_root_bound(-5.0)
+    assert tree.stats()["global_lower_bound"] >= incumbent
+
+
+def test_inherited_scalar_range_survives_deadline_and_work_cap():
+    m = _profile_model()
+    analysis = _get_analysis_cache(m)
+    node = analysis.dag.objective
+    root = ce.scalar_range(node, [0.0], [8.0], analysis)
+    analysis.composite.scalar_work = 10_000_000
+    assert ce.scalar_range(node, [1.0], [2.0], analysis, deadline=0.0) == root
+
+
+@pytest.mark.parametrize("entropy", ["0", "1"])
+def test_composite_and_native_entropy_are_sound_together(monkeypatch, entropy):
+    monkeypatch.setenv("DISCOPT_COMPOSITE_ENVELOPES", "1")
+    monkeypatch.setenv("DISCOPT_ENTROPY_ATOM", entropy)
+    m = Model()
+    x = m.continuous("x", lb=0.1, ub=1.0)
+    m.minimize(x * dm.log(x))
+    rel = build_uniform_relaxation(m)
+    result = rel.model.solve(backend="simplex")
+    assert result.bound <= -1 / math.e + 1e-8
+    assert result.bound > -0.370
+
+
+def test_switch_on_is_identical_without_composite_structure(monkeypatch):
+    records = []
+    for enabled in ["0", "1"]:
+        monkeypatch.setenv("DISCOPT_COMPOSITE_ENVELOPES", enabled)
+        m = Model()
+        x = m.continuous("x", lb=-1, ub=2)
+        y = m.continuous("y", lb=-2, ub=1)
+        m.minimize(x * y)
+        result = m.solve(threads=1, deterministic=True, time_limit=30, max_nodes=5)
+        records.append((result.status, result.objective, result.bound, result.node_count))
+    assert records[0] == records[1]
+
+
+def test_missing_objective_and_unusable_bounds_refuse():
+    empty = Model()
+    with ce.solve_scope():
+        ce.prepare_radial(empty)
+        assert ce.root_certificate(empty, [], []) is None
+        assert not ce.keep_literal_objective(empty)
+    m = _profile_model()
+    analysis = _get_analysis_cache(m)
+    assert ce.scalar_range(analysis.dag.objective, [-math.inf], [math.inf], analysis) is None
+
+
+@pytest.mark.parametrize("native_atom", ["0", "1"])
+def test_composite_and_native_xexp_are_sound_together(monkeypatch, native_atom):
+    monkeypatch.setenv("DISCOPT_COMPOSITE_ENVELOPES", "1")
+    monkeypatch.setenv("DISCOPT_XEXP_ATOM", native_atom)
+    m = Model()
+    x = m.continuous("x", lb=-1.5, ub=0.2)
+    m.minimize((2 * x + 0.5) * dm.exp(2 * x + 0.5))
+    result = build_uniform_relaxation(m).model.solve(backend="simplex")
+    assert result.bound <= -1 / math.e + 1e-8
+    assert result.bound > -0.372
+
+
+def test_literal_identity_does_not_expand_shared_dag():
+    m = Model()
+    x = m.continuous("x", lb=-1, ub=1)
+    value = x
+    for _ in range(64):
+        value = (value + value) * 0.5
+    q = value**2
+    state = ce.Budget()
+    literal = ce._literal(dm.sqrt(q) + dm.sqrt(q), state)
+    assert ce._key(literal.children[0]) == ce._key(literal.children[1])
+    assert state.visits < 1000
+
+
+def test_scalar_covers_native_bound_allowance(monkeypatch):
+    monkeypatch.setenv("DISCOPT_COMPOSITE_ENVELOPES", "1")
+    from types import SimpleNamespace
+    from discopt.solver import _point_within_variable_box
+
+    m = Model()
+    x = m.continuous("x", lb=1.0002, ub=1.0003)
+    m.minimize((1000 * (x - 1)) * dm.exp(-10000 * (x - 1)))
+    a = _get_analysis_cache(m)
+    p = 1.0003009
+    assert _point_within_variable_box(SimpleNamespace(variable_bounds=([1.0002], [1.0003])), [p])
+    lower, upper = ce.scalar_range(a.dag.objective, [1.0002], [1.0003], a)
+    actual = 1000 * (p - 1) * math.exp(-10000 * (p - 1))
+    assert lower <= actual <= upper
+    relaxation = build_uniform_relaxation(m)
+    assert any(lo <= actual <= hi for lo, hi in relaxation.model._bounds[1:])
+
+
+@pytest.mark.parametrize("shared", [True, False])
+def test_complete_literal_recognition_is_bounded(shared):
+    m = Model()
+    x = m.continuous("x", lb=.1, ub=.9)
+    value = x
+    for _ in range(28 if shared else 1500):
+        value = value * (value if shared else .99)
+    m.minimize(value)
+    with ce.solve_scope():
+        ce.prepare_radial(m)
+        state = ce._STATE.get()
+        assert state.visits <= ce._RECOGNITION_BUDGET + 1
+        assert not state.radial_cache
+
+
+def test_partial_radial_budget_leaves_native_solve_time(monkeypatch):
+    monkeypatch.setenv("DISCOPT_COMPOSITE_ENVELOPES", "1")
+    monkeypatch.setattr(ce, "_RADIAL_FIRST", 8)
+    monkeypatch.setattr(ce, "_RADIAL_STEP", 8)
+    m = _radial_model()
+    r = m.solve(time_limit=10, threads=1, deterministic=True, max_nodes=1)
+    assert r.bound is not None
+    assert r.objective is not None
+
+
+def test_explicit_zero_in_radial_radius():
+    m = Model()
+    x = m.continuous("x", lb=-1, ub=1)
+    q = sum([x**2])
+    r = dm.sqrt(q)
+    m.minimize((1 + 2*r + q) * dm.exp(-2*r))
+    assert ce.capture_radial(m, ce.Budget()).atoms
+
+
+@pytest.mark.parametrize("finished", [False, True])
+def test_continuation_stops_on_native_completion_or_stalled_cover(monkeypatch, finished):
+    m = _profile_model()
+    calls, published = [], []
+
+    class Tree:
+        def is_finished(self):
+            return finished
+        def seed_root_bound(self, lower):
+            published.append(lower)
+
+    certificate = ce.RootCertificate(-2.0, (0,), ((-1.0, 9.0),), 3)
+    def proposal(*args, **kwargs):
+        calls.append(kwargs.get("refine", False))
+        # Simulate a child that consumed work, but could not certify. The parent
+        # cover stays complete and unchanged. Retrying it cannot improve it.
+        ce._STATE.get().atoms += 1
+        return certificate
+
+    monkeypatch.setattr(ce, "root_certificate", proposal)
+    with ce.solve_scope():
+        ce.refine_after_root(m, [0.0], [8.0], Tree(), None)
+        ce.refine_after_root(m, [0.0], [8.0], Tree(), None)
+    assert calls == ([] if finished else [False, True])
+    assert published == ([] if finished else [-2.0])
+
+
+def test_radial_recapture_discards_previous_sense_cover():
+    m = Model()
+    x = m.continuous("x", lb=-.1, ub=.1)
+    q = x**2
+    r = dm.sqrt(q)
+    m.minimize((1 + 2*r + q) * dm.exp(-2*r))
+    with ce.solve_scope():
+        ce.prepare_radial(m)
+        first = ce.root_certificate(m, [-.1], [.1])
+        assert first is not None and first.lower > .9
+        m.maximize(m._objective.expression)
+        ce.prepare_radial(m)
+        second = ce.root_certificate(m, [-.1], [.1])
+        # Internally maximize certifies -F. At x=0 the exact value is -1;
+        # reusing the former positive lower bound would be invalid.
+        assert second is None or second.lower <= -1
+
+
+def test_cached_scalar_range_survives_lookup_exhaustion():
+    m = _profile_model()
+    a = _get_analysis_cache(m)
+    node = a.dag.objective
+    root = ce.scalar_range(node, [0.0], [8.0], a)
+    a.composite.scalar_lookups = ce._SCALAR_LOOKUPS
+    work = a.composite.scalar_work
+    for _ in range(10):
+        assert ce.scalar_range(node, [2.0], [3.0], a, deadline=0.0) == root
+    assert ce.scalar_range(node, [-1.0], [9.0], a) is None
+    assert a.composite.scalar_work == work
+
+
+def test_many_component_walk_is_charged_before_native_search(monkeypatch):
+    monkeypatch.setenv("DISCOPT_COMPOSITE_ENVELOPES", "1")
+    monkeypatch.setattr(ce, "_RADIAL_COMPONENT_FIRST", 1000)
+    monkeypatch.setattr(ce, "_RADIAL_COMPONENT_SHORT", 1000)
+    m = Model()
+    x = m.continuous("x", lb=-1, ub=1)
+    y = m.continuous("y", lb=-1, ub=1)
+    q = dm.sum((1/400) * (x - (i % 7 - 3)/10)**2 for i in range(400)) + y**2
+    r = dm.sqrt(q)
+    m.minimize((1 + 20*r + q) * dm.exp(-20*r))
+    with ce.solve_scope():
+        ce.prepare_radial(m, solve_seconds=10)
+        state = ce._STATE.get()
+        assert state.applicable
+        ce.root_certificate(m, [-1, -1], [1, 1])
+        assert state.components == 0 and not state.radial_cache
+    state = ce.Budget(component_limit=1000, component_stop=1000)
+    radial = ce.capture_radial(m, state)
+    data, _ = ce._radial_data(radial, state)
+    assert state.components == 401
+    with pytest.raises(ce.Refuse, match="component cap"):
+        ce._coefficients(radial, data, (F(0), F(0)), state)
+    assert state.atoms == 0  # reserve the entire component walk before starting
+    result = m.solve(time_limit=10, threads=1, deterministic=True, max_nodes=1)
+    assert result.bound is not None and result.node_count >= 1

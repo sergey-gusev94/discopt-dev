@@ -53,6 +53,7 @@ AUDIT = REPO / "docs" / "dev" / "flag-retirement-audit.md"
 #: compilation cache, a subprocess daemon. No §5 panel can apply to them, so they
 #: never owe a row. Classified by how the flag is CONSUMED, per §5's own wording.
 OUT_OF_SCOPE = {
+    "DISCOPT_FEATURE_MARKERS": "diagnostic output only; cannot change a bound",
     "DISCOPT_EAGER_IMPORTS": "import strategy; cannot change a bound",
     "DISCOPT_FEATURE_MARKERS": "diagnostic marker output; cannot change a solve",
     "DISCOPT_DISABLE_JAX_CACHE": "compilation cache; cannot change a bound",

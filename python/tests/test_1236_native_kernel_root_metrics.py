@@ -44,6 +44,8 @@ def _kernel_results(monkeypatch, name, **solve_kwargs):
     The second element is what makes the probe auditable: an empty list means the
     kernel never ran and every assertion below would be vacuous.
     """
+    # integer-quadratic would solve this model before the route under test runs.
+    monkeypatch.setenv("DISCOPT_INTEGER_QUADRATIC", "0")
     seen = []
     original = solver_mod._try_native_spatial_kernel
 
