@@ -593,6 +593,11 @@ class Structure:
                 supplier_cost = self.linear(x) if x is not None else Q(0)
                 if x is not None and not self.allowed(x, 1):
                     continue
+                if any(
+                    other is not None and other != x and not self.allowed(other, 0)
+                    for other in suppliers
+                ):
+                    continue
                 if not self.allowed(y, 1):
                     continue
                 T = lead[x]
