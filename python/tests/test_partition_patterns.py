@@ -117,3 +117,32 @@ def test_nonrepresentable_carrier_lift_refuses_before_result():
     from discopt.solvers.partition_patterns import attempt
     with pytest.raises(Refusal,match='nonrepresentable carrier'):
         attempt(triangle_model(carrier_coefficient=3,row_coefficient=3),10)
+
+
+def test_checked_native_arithmetic_refuses_overflow():
+    pool=PartitionPool(1,5)
+    with pytest.raises(ValueError,match='overflow'):
+        group(pool,1,objective=(2**127-1,[1],[[0]]))
+    pool=PartitionPool(1,5)
+    group(pool,1)
+    with pytest.raises(ValueError,match='overflow'):
+        pool.prove([[-2**127]])
+
+
+def test_relabelled_pair_certificates_including_small_line_graph_ambiguity():
+    rng=random.Random(712)
+    for n in (3,4,5,6):
+        edges=list(combinations(range(n),2))
+        labels=list(range(len(edges)));rng.shuffle(labels)
+        index=dict(zip(edges,labels))
+        rows=[]
+        for a,b,c in combinations(range(n),3):
+            triple=[index[a,b],index[a,c],index[b,c]]
+            for positive in triple:
+                rows.append({(v,):Q(1 if v==positive else -1) for v in triple})
+        rng.shuffle(rows)
+        assert pair_representation(len(edges),rows)[0]==n
+        # Complementing the separation encoding changes the triangle constant.
+        complemented=[{**{m:-c for m,c in p.items()},():Q(-1)} for p in rows]
+        with pytest.raises(Refusal):
+            pair_representation(len(edges),complemented)
