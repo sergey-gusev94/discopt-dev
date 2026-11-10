@@ -671,6 +671,10 @@ def capture(model, budget):
 
 def installable(variable, cap):
     """Keep a positive interval, including through the scalar fixed-column test."""
+    from discopt.modeling.core import VarType
+
+    if variable.var_type != VarType.CONTINUOUS:
+        return False
     lower = float(variable.lb)
     upper = upward(cap)
     # Narrow-interval handling in downstream scalar relaxations uses 1e-12.
@@ -732,6 +736,8 @@ def wrap_solve(function):
         elapsed = time.monotonic() - start
         print(f'[feature] name=mixfix applicable={int(applicable)} '
               f'acted={int(acted)} seconds={elapsed:.9f}', flush=True)
+        if not acted:
+            return function(model, *args, **kwargs)
         if proof is not None and proof.contradictions:
             from discopt.solver import _presolve_infeasible_fields
             certificate = proof.contradictions[0]
@@ -739,11 +745,17 @@ def wrap_solve(function):
                   f'lower={float(certificate["lower"]):.17g} '
                   f'records={certificate["records"]}', flush=True)
             return SolveResult(status='infeasible', gap_certified=True,
-                               wall_time=elapsed, **_presolve_infeasible_fields('mixfix'))
+                               wall_time=elapsed, python_time=elapsed, **_presolve_infeasible_fields('mixfix'))
         options['model'] = candidate
         options['time_limit'] = max(0.0, float(options['time_limit']) - elapsed)
-        result = function(*arguments.args, **arguments.kwargs)
+        # The existing scoping decorators read named options from kwargs.
+        # Keep them named when passing the modified model and solve budget.
+        call_options = dict(options)
+        call_options.pop('model')
+        call_options.update(call_options.pop('kwargs', {}))
+        result = function(candidate, **call_options)
         result.wall_time += elapsed
+        result.python_time += elapsed
         return result
 
     return solve

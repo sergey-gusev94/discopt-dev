@@ -165,7 +165,7 @@ def test_wrapper_clones_only_after_certificate_and_retains_original_rows(capsys)
 
     def ordinary(model, time_limit=60, **kwargs):
         calls.append(model)
-        return SimpleNamespace(wall_time=0)
+        return SimpleNamespace(wall_time=0, python_time=0)
 
     result = wrap_solve(ordinary)(model)
     assert len(calls) == 1
@@ -192,3 +192,16 @@ def test_wrapper_returns_certified_infeasible_without_search(capsys):
     assert result.objective is None and result.bound is None
     assert 'mixfix' in result.algorithm_route
     assert 'acted=1' in capsys.readouterr().out
+
+
+def test_refusal_passes_original_call_arguments_unchanged():
+    from discopt.solvers.mix_fix import wrap_solve
+    model = delivery_toy()
+    calls = []
+
+    def ordinary(model, time_limit=60, solver=None, **kwargs):
+        calls.append((model, time_limit, solver, kwargs))
+        return object()
+
+    wrap_solve(ordinary)(model, time_limit=12, solver='scip')
+    assert calls == [(model, 12, 'scip', {})]
