@@ -146,3 +146,12 @@ def test_relabelled_pair_certificates_including_small_line_graph_ambiguity():
         complemented=[{**{m:-c for m,c in p.items()},():Q(-1)} for p in rows]
         with pytest.raises(Refusal):
             pair_representation(len(edges),complemented)
+
+
+def test_strict_margin_on_coarse_row_grid_keeps_a_clear_unit_exclusion():
+    from discopt.solvers.partition_patterns import attempt
+    m=triangle_model()
+    m.subject_to(m._variables[0] >= 1)
+    r=attempt(m,10)
+    assert r.status=='optimal' and r.objective==r.bound==11
+    assert r.x['x0']==1

@@ -431,7 +431,9 @@ def attempt(model, seconds):
         for owner, p, (af, ap) in transformed:
             den = math.lcm(*(c.denominator for c in p.values())) if p else 1
             c, a, q = integers(p, len(vs), den)
-            native_rows.append((owner,c,a,q,math.ceil(af*den),math.ceil(ap*den)))
+            # The residual is integer in this row's scale. r > A is exactly
+            # r > floor(A), including the strict equality/ambiguity boundary.
+            native_rows.append((owner,c,a,q,math.floor(af*den),math.floor(ap*den)))
         pool.group(supports, fixed, extra, integers(cost, len(vs), denominator), native_rows, omit)
     summary = pool.summary()
     if not summary[3]:
