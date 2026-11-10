@@ -32,11 +32,17 @@ class Work:
     def charge(self, n=1):
         self.visits += n
         if self.visits > 20_000_000:
-            raise Refuse("pricing-visits")
+            raise Refuse("work-visits")
         if time.perf_counter() >= self.deadline:
             raise Refuse("safety-cap")
 
+    def walk(self, values):
+        for value in values:
+            self.charge()
+            yield value
+
     def exact(self, x):
+        self.charge()
         if max(x.numerator.bit_length(), x.denominator.bit_length()) > 4096:
             raise Refuse("arithmetic")
         return x
@@ -232,17 +238,23 @@ class Structure:
         self.data, self.work = data, work
         self.used = set()
         self.index = {}
-        self.incidence = [set() for _ in data.lower]
-        for i, r in enumerate(data.rows):
+        self.incidence = [set() for _ in self.work.walk(data.lower)]
+        for i, r in self.work.walk(enumerate(data.rows)):
             require(r not in self.index)
             self.index[r] = i
-            for v, _ in r.terms:
+            for v, _ in self.work.walk(r.terms):
                 self.incidence[v].add(i)
         self.cost = dict(data.linear)
         self.roles = set()
         self.blocks = []
+        self.option_entries = 0
         self.items = []
         self._recognize()
+
+    def coefficients(self, original_row):
+        # Charge complete row copies and scans, not just the containing loop.
+        self.work.charge(len(original_row.terms))
+        return original_row.a
 
     def take(self, a, sense, rhs):
         r = row(a, sense, rhs)
@@ -267,42 +279,42 @@ class Structure:
         d = self.data
         one = [
             i
-            for i, r in enumerate(d.rows)
+            for i, r in self.work.walk(enumerate(d.rows))
             if r.sense == "=="
             and r.rhs == 1
             and r.terms
-            and all(v in d.binary and c == 1 for v, c in r.terms)
+            and all(v in d.binary and c == 1 for v, c in self.work.walk(r.terms))
         ]
         require(one)
         self.used.update(one)
-        assignments = [dict(d.rows[i].terms) for i in one]
+        assignments = [dict(d.rows[i].terms) for i in self.work.walk(one)]
         zall = set().union(*assignments)
         require(sum(map(len, assignments)) == len(zall))
         links = {}
-        for z in zall:
+        for z in self.work.walk(zall):
             choices = []
-            for i in self.incidence[z]:
+            for i in self.work.walk(self.incidence[z]):
                 r = d.rows[i]
-                a = r.a
+                a = self.coefficients(r)
                 if r.sense == "<=" and r.rhs == 0 and len(a) == 2 and a[z] == 1:
-                    y = next(v for v in a if v != z)
+                    y = next(v for v in self.work.walk(a) if v != z)
                     if y in d.binary and y not in zall and a[y] == -1:
                         choices.append(y)
             require(len(choices) == 1)
             links[z] = choices[0]
             self.take({z: 1, choices[0]: -1}, "<=", 0)
         ys = sorted(set(links.values()))
-        for z in zall:
+        for z in self.work.walk(zall):
             self.role(z)
         self.K = len(one)
         # Identify service attribute rows independently of facility order.
         attributes = []
-        for assignment in assignments:
+        for assignment in self.work.walk(assignments):
             matches = []
-            for a in d.roots:
-                for i in self.incidence[a]:
+            for a in self.work.walk(d.roots):
+                for i in self.work.walk(self.incidence[a]):
                     r = d.rows[i]
-                    co = r.a
+                    co = self.coefficients(r)
                     if (
                         r.sense == "<="
                         and r.rhs == 0
@@ -314,75 +326,80 @@ class Structure:
                 require(len(matches) == 1)
                 attributes.append(matches[0])
         require(not attributes or len(attributes) == self.K)
-        self.items = [a for a, _ in attributes]
-        for a, i in attributes:
+        self.items = [a for a, _ in self.work.walk(attributes)]
+        for a, i in self.work.walk(attributes):
             self.role(a)
             require(d.roots[a][0] >= 0 and d.lower[a] >= -d.roots[a][1])
             require(self.linear(a) == 0)
             self.used.add(i)
-        for y in ys:
+        for y in self.work.walk(ys):
             self.role(y)
             z = {
-                k: next(v for v in a if links[v] == y)
-                for k, a in enumerate(assignments)
-                if any(links[v] == y for v in a)
+                k: next(v for v in self.work.walk(a) if links[v] == y)
+                for k, a in self.work.walk(enumerate(assignments))
+                if any(links[v] == y for v in self.work.walk(a))
             }
-            require(all(sum(links[v] == y for v in a) <= 1 for a in assignments))
+            require(
+                all(
+                    sum(links[v] == y for v in self.work.walk(a)) <= 1
+                    for a in self.work.walk(assignments)
+                )
+            )
             f = self.linear(y)
-            basecost = {k: self.linear(v) for k, v in z.items()}
+            basecost = {k: self.linear(v) for k, v in self.work.walk(z.items())}
             suppliers = []
-            for i in self.incidence[y]:
+            for i in self.work.walk(self.incidence[y]):
                 r = d.rows[i]
-                a = r.a
+                a = self.coefficients(r)
                 # Compare normalized equality, independent of leading sign.
                 if r.sense == "==" and r.rhs == 0 and y in a:
-                    aa = {v: -c / a[y] for v, c in a.items() if v != y}
+                    aa = {v: -c / a[y] for v, c in self.work.walk(a.items()) if v != y}
                     if aa and all(
                         v in d.binary and v not in zall and v not in ys and c == 1
-                        for v, c in aa.items()
+                        for v, c in self.work.walk(aa.items())
                     ):
                         require(not suppliers)
                         suppliers = sorted(aa)
                         self.used.add(i)
-            for x in suppliers:
+            for x in self.work.walk(suppliers):
                 self.role(x)
             if not suppliers:
                 suppliers = [None]
             product_list = []
             triplets = {}
-            for zz in z.values():
+            for zz in self.work.walk(z.values()):
                 pp = []
-                for ii in self.incidence[zz]:
+                for ii in self.work.walk(self.incidence[zz]):
                     rr = d.rows[ii]
-                    co = rr.a
+                    co = self.coefficients(rr)
                     if rr.sense != "<=" or rr.rhs or len(co) != 2 or co[zz] >= 0:
                         continue
-                    w = next(v for v in co if v != zz)
+                    w = next(v for v in self.work.walk(co) if v != zz)
                     if co[w] != 1 or w in d.binary:
                         continue
                     M = -co[zz]
-                    for ei in self.incidence[w]:
+                    for ei in self.work.walk(self.incidence[w]):
                         eq = d.rows[ei]
-                        e = eq.a
+                        e = self.coefficients(eq)
                         if eq.sense != "==" or eq.rhs or len(e) != 3:
                             continue
-                        for P in e:
+                        for P in self.work.walk(e):
                             if P == w or e[P] != -e[w]:
                                 continue
-                            wp = next(v for v in e if v not in (P, w))
+                            wp = next(v for v in self.work.walk(e) if v not in (P, w))
                             if e[wp] == e[w] and row({wp: 1, zz: M}, "<=", M) in self.index:
                                 pp.append((P, zz, w, wp, M))
                 triplets[zz] = pp
 
             def product(P, zz):
-                matches = [p for p in triplets[zz] if p[0] == P]
+                matches = [p for p in self.work.walk(triplets[zz]) if p[0] == P]
                 require(len(matches) == 1)
                 pp = matches[0]
                 _, _, w, wp, M = pp
                 self.take({w: 1, wp: 1, P: -1}, "==", 0)
                 self.take({w: 1, zz: -M}, "<=", 0)
                 self.take({wp: 1, zz: M}, "<=", M)
-                for v in (w, wp):
+                for v in self.work.walk((w, wp)):
                     self.role(v, 0)
                     require(self.linear(v) == 0)
                 product_list.append(pp)
@@ -393,11 +410,11 @@ class Structure:
             tw = {}
             travel = {}
             if attributes:
-                for k, zz in z.items():
-                    ar = d.rows[attributes[k][1]].a
+                for k, zz in self.work.walk(z.items()):
+                    ar = self.coefficients(d.rows[attributes[k][1]])
                     travel[k] = ar[zz]
                     require(travel[k] >= 0)
-                    matches = [p for p in triplets[zz] if ar.get(p[2]) == 1]
+                    matches = [p for p in self.work.walk(triplets[zz]) if ar.get(p[2]) == 1]
                     require(len(matches) == 1)
                     P = matches[0][0]
                     if ell is None:
@@ -408,34 +425,34 @@ class Structure:
                     require(P == ell)
                     tw[k] = product(ell, zz)
             aggregate_candidates = []
-            for s in d.roots:
+            for s in self.work.walk(d.roots):
                 if s in self.items:
                     continue
-                for ri in self.incidence[s]:
+                for ri in self.work.walk(self.incidence[s]):
                     r = d.rows[ri]
-                    a = r.a
+                    a = self.coefficients(r)
                     if r.sense != "==" or r.rhs:
                         continue
-                    a = {v: c / a[s] for v, c in a.items()}
+                    a = {v: c / a[s] for v, c in self.work.walk(a.items())}
                     if (
                         not attributes
-                        and all(a.get(v, 0) <= 0 for v in z.values())
+                        and all(a.get(v, 0) <= 0 for v in self.work.walk(z.values()))
                         and set(a) == {s} | set(z.values())
                     ):
                         aggregate_candidates.append((s, a, ri, "core"))
                     elif attributes and set(tw.values()) <= set(a):
                         aggregate_candidates.append((s, a, ri, "flow"))
                     elif attributes:
-                        for v in a:
+                        for v in self.work.walk(a):
                             if v == s:
                                 continue
                             if any(
                                 d.rows[q].sense == "<="
-                                and d.rows[q].a.get(zz, 0) < 0
-                                and d.rows[q].a.get(v) == 1
+                                and self.coefficients(d.rows[q]).get(zz, 0) < 0
+                                and self.coefficients(d.rows[q]).get(v) == 1
                                 and len(d.rows[q].terms) == 2
-                                for zz in z.values()
-                                for q in self.incidence[v]
+                                for zz in self.work.walk(z.values())
+                                for q in self.work.walk(self.incidence[v])
                             ):
                                 aggregate_candidates.append((s, a, ri, "product"))
                                 break
@@ -448,15 +465,15 @@ class Structure:
             flows, ands, lead, weights, transport = [], [], {}, {}, {}
             if kind == "core":
                 require(suppliers == [None])
-                weights = {k: -aggregate[v] for k, v in z.items()}
-                for k in z:
+                weights = {k: -aggregate[v] for k, v in self.work.walk(z.items())}
+                for k in self.work.walk(z):
                     transport[None, k] = Q(0)
                 lead[None] = Q(0)
             elif kind == "product":
                 possible = {
                     p[0]
-                    for pp in triplets.values()
-                    for p in pp
+                    for pp in self.work.walk(triplets.values())
+                    for p in self.work.walk(pp)
                     if p[2] in aggregate and p[0] != ell
                 }
                 require(len(possible) == 1)
@@ -464,14 +481,14 @@ class Structure:
                 self.role(net)
                 require(d.lower[net] >= 0 and self.linear(net) == 0)
                 expected = {s: Q(1)}
-                for k, zz in z.items():
+                for k, zz in self.work.walk(z.items()):
                     w = product(net, zz)
                     weights[k] = -aggregate.get(w, Q(0))
                     expected[w] = -weights[k]
                 require(aggregate == expected)
-                for ri in self.incidence[net]:
+                for ri in self.work.walk(self.incidence[net]):
                     r = d.rows[ri]
-                    a = r.a
+                    a = self.coefficients(r)
                     if (
                         r.sense == "<="
                         and r.rhs == 0
@@ -480,15 +497,15 @@ class Structure:
                         and set(a) == {net, ell} | set(suppliers)
                     ):
                         require(not lead)
-                        lead = {x: a[x] for x in suppliers}
+                        lead = {x: a[x] for x in self.work.walk(suppliers)}
                         self.used.add(ri)
-                require(lead and all(T >= 0 for T in lead.values()))
-                for x in suppliers:
-                    for k, zz in z.items():
+                require(lead and all(T >= 0 for T in self.work.walk(lead.values())))
+                for x in self.work.walk(suppliers):
+                    for k, zz in self.work.walk(z.items()):
                         candidates = []
-                        for ri in self.incidence[zz]:
+                        for ri in self.work.walk(self.incidence[zz]):
                             r = d.rows[ri]
-                            a = r.a
+                            a = self.coefficients(r)
                             if (
                                 r.sense == "<="
                                 and r.rhs == 1
@@ -496,7 +513,7 @@ class Structure:
                                 and a.get(x) == 1
                                 and a[zz] == 1
                             ):
-                                v = next(v for v in a if v not in (x, zz))
+                                v = next(v for v in self.work.walk(a) if v not in (x, zz))
                                 if a[v] == -1:
                                     candidates.append(v)
                         require(len(candidates) == 1)
@@ -508,35 +525,40 @@ class Structure:
                         transport[x, k] = self.linear(v)
                         ands.append((v, x, k))
             else:
-                weights = {k: aggregate[tw[k]] for k in z}
+                weights = {k: aggregate[tw[k]] for k in self.work.walk(z)}
                 systems = []
-                for ri in self.incidence[next(iter(z.values()))]:
+                for ri in self.work.walk(self.incidence[next(iter(z.values()))]):
                     r = d.rows[ri]
-                    a = r.a
+                    a = self.coefficients(r)
                     if r.sense != "==" or r.rhs or not set(z.values()) <= set(a):
                         continue
-                    if not all(a[v] * a[next(iter(z.values()))] > 0 for v in z.values()):
+                    if not all(
+                        a[v] * a[next(iter(z.values()))] > 0 for v in self.work.walk(z.values())
+                    ):
                         continue
                     aa = {
-                        v: -c / abs(next(c for v, c in a.items() if v in z.values()))
-                        for v, c in a.items()
+                        v: -c
+                        / abs(next(c for v, c in self.work.walk(a.items()) if v in z.values()))
+                        for v, c in self.work.walk(a.items())
                     }
                     # Normalize by the flow coefficient (all must be one).
-                    ff = [v for v in a if v not in z.values()]
+                    ff = [v for v in self.work.walk(a) if v not in z.values()]
                     if len(ff) != len(suppliers) + 1 or not ff:
                         continue
                     scale = a[ff[0]]
-                    aa = {v: c / scale for v, c in a.items()}
-                    if any(aa[v] != 1 for v in ff) or any(aa[v] > 0 for v in z.values()):
+                    aa = {v: c / scale for v, c in self.work.walk(a.items())}
+                    if any(aa[v] != 1 for v in self.work.walk(ff)) or any(
+                        aa[v] > 0 for v in self.work.walk(z.values())
+                    ):
                         continue
                     mapping = {}
                     slack = []
-                    for v in ff:
+                    for v in self.work.walk(ff):
                         matches = []
-                        for x in suppliers:
-                            for ii in self.incidence[v]:
+                        for x in self.work.walk(suppliers):
+                            for ii in self.work.walk(self.incidence[v]):
                                 rr = d.rows[ii]
-                                co = rr.a
+                                co = self.coefficients(rr)
                                 if (
                                     rr.sense == "<="
                                     and rr.rhs == 0
@@ -555,55 +577,61 @@ class Structure:
                     v = slack[0]
                     caps = [
                         ii
-                        for ii in self.incidence[v]
+                        for ii in self.work.walk(self.incidence[v])
                         if d.rows[ii].sense == "<="
                         and len(d.rows[ii].terms) == 2
-                        and d.rows[ii].a.get(v) == 1
-                        and d.rows[ii].a.get(y) == d.rows[ii].rhs
+                        and self.coefficients(d.rows[ii]).get(v) == 1
+                        and self.coefficients(d.rows[ii]).get(y) == d.rows[ii].rhs
                         and d.rows[ii].rhs >= 0
                     ]
                     require(len(caps) == 1)
                     self.used.add(caps[0])
                     self.used.add(ri)
-                    ww = {k: -aa[zz] for k, zz in z.items()}
+                    ww = {k: -aa[zz] for k, zz in self.work.walk(z.items())}
                     systems.append((mapping, ww))
-                    for v in ff:
+                    for v in self.work.walk(ff):
                         self.role(v, 0)
                         if v in slack:
                             require(self.linear(v) == 0)
-                    for x, v in mapping.items():
+                    for x, v in self.work.walk(mapping.items()):
                         c = self.linear(v)
                         flows.append((v, x, ww))
-                        for k in z:
+                        for k in self.work.walk(z):
                             transport[x, k] = transport.get((x, k), Q(0)) + c * ww[k]
                 require(len(systems) == 2)
-                variance = [(mm, ww) for mm, ww in systems if set(mm.values()) <= set(aggregate)]
+                variance = [
+                    (mm, ww)
+                    for mm, ww in self.work.walk(systems)
+                    if set(mm.values()) <= set(aggregate)
+                ]
                 require(len(variance) == 1 and variance[0][1] == weights)
                 mm, _ = variance[0]
-                lead = {x: -aggregate[v] for x, v in mm.items()}
-                require(all(T >= 0 for T in lead.values()))
+                lead = {x: -aggregate[v] for x, v in self.work.walk(mm.items())}
+                require(all(T >= 0 for T in self.work.walk(lead.values())))
                 expected = (
                     {s: Q(1)}
-                    | {tw[k]: weights[k] for k in z}
-                    | {mm[x]: -lead[x] for x in suppliers}
+                    | {tw[k]: weights[k] for k in self.work.walk(z)}
+                    | {mm[x]: -lead[x] for x in self.work.walk(suppliers)}
                 )
                 require(aggregate == expected)
-            require(all(w >= 0 for w in weights.values()))
+            require(all(w >= 0 for w in self.work.walk(weights.values())))
             # Product identities imply 0 <= P <= M even for an empty block.
-            for P in {p[0] for p in product_list}:
-                effective = min(d.upper[P], *(M for PP, zz, w, wp, M in product_list if PP == P))
+            for P in self.work.walk({p[0] for p in self.work.walk(product_list)}):
+                effective = min(
+                    d.upper[P], *(M for PP, zz, w, wp, M in self.work.walk(product_list) if PP == P)
+                )
                 require(d.lower[P] <= effective)
-                for PP, zz, w, wp, M in product_list:
+                for PP, zz, w, wp, M in self.work.walk(product_list):
                     if PP == P:
                         require(d.upper[w] >= effective and d.upper[wp] >= effective)
             options = []
-            for x in suppliers:
+            for x in self.work.walk(suppliers):
                 supplier_cost = self.linear(x) if x is not None else Q(0)
                 if x is not None and not self.allowed(x, 1):
                     continue
                 if any(
                     other is not None and other != x and not self.allowed(other, 0)
-                    for other in suppliers
+                    for other in self.work.walk(suppliers)
                 ):
                     continue
                 if not self.allowed(y, 1):
@@ -612,18 +640,38 @@ class Structure:
                 if ell is None:
                     ends = [(Q(0), Q(1))]
                 elif net is not None:
-                    netup = min(d.upper[net], *(M for P, zz, w, wp, M in product_list if P == net))
-                    ellup = min(d.upper[ell], *(M for P, zz, w, wp, M in product_list if P == ell))
+                    netup = min(
+                        d.upper[net],
+                        *(M for P, zz, w, wp, M in self.work.walk(product_list) if P == net),
+                    )
+                    ellup = min(
+                        d.upper[ell],
+                        *(M for P, zz, w, wp, M in self.work.walk(product_list) if P == ell),
+                    )
                     a = max(d.lower[ell], T - netup)
                     b = min(ellup, max(a, T - d.lower[net]))
-                    ends = [] if a > b else [(e, max(d.lower[net], T - e)) for e in sorted({a, b})]
+                    ends = (
+                        []
+                        if a > b
+                        else [(e, max(d.lower[net], T - e)) for e in self.work.walk(sorted({a, b}))]
+                    )
                 else:
-                    ellup = min(d.upper[ell], *(M for P, zz, w, wp, M in product_list if P == ell))
+                    ellup = min(
+                        d.upper[ell],
+                        *(M for P, zz, w, wp, M in self.work.walk(product_list) if P == ell),
+                    )
                     a, b = d.lower[ell], min(ellup, T)
-                    ends = [(a, Q(0))] if a > b else [(e, T - e) for e in sorted({a, b})]
-                for e, nu in ends:
+                    ends = (
+                        [(a, Q(0))]
+                        if a > b
+                        else [(e, T - e) for e in self.work.walk(sorted({a, b}))]
+                    )
+                for e, nu in self.work.walk(ends):
+                    self.option_entries += len(z)
+                    if self.option_entries > 1_000_000:
+                        raise Refuse("option-storage")
                     alpha, ww = {}, {}
-                    for k, zz in z.items():
+                    for k, zz in self.work.walk(z.items()):
                         if not self.allowed(zz, 1):
                             continue
                         if kind == "flow" and e > T and weights[k] > 0:
@@ -638,14 +686,14 @@ class Structure:
                             hi += cc * rr[1]
                         alpha[k] = (lo, hi)
                         ww[k] = nu * weights[k]
-                    forced = {k for k, zz in z.items() if not self.allowed(zz, 0)}
+                    forced = {k for k, zz in self.work.walk(z.items()) if not self.allowed(zz, 0)}
                     if not forced <= set(alpha):
                         continue
                     options.append(Option(x, e, nu, f + supplier_cost, alpha, ww))
             closed_ok = (
                 self.allowed(y, 0)
-                and all(self.allowed(v, 0) for v in z.values())
-                and all(x is None or self.allowed(x, 0) for x in suppliers)
+                and all(self.allowed(v, 0) for v in self.work.walk(z.values()))
+                and all(x is None or self.allowed(x, 0) for x in self.work.walk(suppliers))
             )
             if closed_ok:
                 closed = root_box(eps)
@@ -658,32 +706,41 @@ class Structure:
             block.suppliers = suppliers
             self.blocks.append(block)
         # Check the shared attribute rows including every facility's contribution.
-        for k, (a, ri) in enumerate(attributes):
+        for k, (a, ri) in self.work.walk(enumerate(attributes)):
             expected = {a: -Q(1)}
-            for b in self.blocks:
+            for b in self.work.walk(self.blocks):
                 if k in b.z:
                     expected[b.z[k]] = b.travel[k]
-                    pp = next(p for p in b.products if p[0] == b.ell and p[1] == b.z[k])
+                    pp = next(
+                        p for p in self.work.walk(b.products) if p[0] == b.ell and p[1] == b.z[k]
+                    )
                     expected[pp[2]] = Q(1)
             require(row(expected, "<=", 0) == d.rows[ri])
         # The implied at-least-one-open row is allowed but never needed.
-        r = row({y: -1 for y in ys}, "<=", -1)
+        r = row({y: -1 for y in self.work.walk(ys)}, "<=", -1)
         if r in self.index:
             self.used.add(self.index[r])
         require(len(self.used) == len(d.rows) and not any(self.cost.values()))
-        require(set(d.roots) == set(self.items) | {b.aggregate for b in self.blocks})
+        require(
+            set(d.roots) == set(self.items) | {b.aggregate for b in self.work.walk(self.blocks)}
+        )
         require(self.roles == set(range(len(d.lower))))
         require(
             d.binary
-            <= {b.y for b in self.blocks}
+            <= {b.y for b in self.work.walk(self.blocks)}
             | zall
-            | {x for b in self.blocks for x in b.suppliers if x is not None}
+            | {
+                x
+                for b in self.work.walk(self.blocks)
+                for x in self.work.walk(b.suppliers)
+                if x is not None
+            }
         )
 
     def price(self, b, o, prices):
         q, eps = self.data.roots[b.aggregate]
-        forced = {k for k, v in b.z.items() if not self.allowed(v, 0)}
-        aa = {k: o.alpha[k][0] - prices[k] for k in o.alpha}
+        forced = {k for k, v in self.work.walk(b.z.items()) if not self.allowed(v, 0)}
+        aa = {k: o.alpha[k][0] - prices[k] for k in self.work.walk(o.alpha)}
 
         def compare(k, other):
             bk, bl = o.weights[k], o.weights[other]
@@ -693,14 +750,15 @@ class Structure:
             return (cross > 0) - (cross < 0) or k - other
 
         order = sorted(
-            (k for k in aa if aa[k] < 0 and k not in forced), key=functools.cmp_to_key(compare)
+            (k for k in self.work.walk(aa) if aa[k] < 0 and k not in forced),
+            key=functools.cmp_to_key(compare),
         )
-        av = o.fixed + sum((aa[k] for k in forced), Q(0))
-        bv = sum((o.weights[k] for k in forced), Q(0))
+        av = o.fixed + sum((aa[k] for k in self.work.walk(forced)), Q(0))
+        bv = sum((o.weights[k] for k in self.work.walk(forced)), Q(0))
         best = av + q * root_box(eps + bv)[0]
         selected = tuple(sorted(forced))
         chosen = set(forced)
-        for k in order:
+        for k in self.work.walk(order):
             self.work.charge()
             av = self.work.exact(av + aa[k])
             bv = self.work.exact(bv + o.weights[k])
@@ -711,18 +769,18 @@ class Structure:
         return best, selected
 
     def certify(self, prices):
-        prices = [Q(float(v)) for v in prices]
+        prices = [Q(float(v)) for v in self.work.walk(prices)]
         total = self.data.constant + sum(prices)
-        for b in self.blocks:
+        for b in self.work.walk(self.blocks):
             choices = [] if b.closed is None else [b.closed[0]]
-            choices.extend(self.price(b, o, prices)[0] for o in b.options)
+            choices.extend(self.price(b, o, prices)[0] for o in self.work.walk(b.options))
             total = self.work.exact(total + min(choices))
         return total
 
     def witness(self, patterns):
         d = self.data
         point = [Q(0)] * len(d.lower)
-        for b, (option, selected) in zip(self.blocks, patterns):
+        for b, (option, selected) in self.work.walk(zip(self.blocks, patterns)):
             if option < 0:
                 if b.ell is not None:
                     point[b.ell] = d.lower[b.ell]
@@ -737,36 +795,38 @@ class Structure:
                     point[b.ell] = o.ell
                 if b.net is not None:
                     point[b.net] = o.nu
-                point[b.aggregate] = sum((o.weights[k] for k in selected), Q(0))
-                for k in selected:
+                point[b.aggregate] = sum((o.weights[k] for k in self.work.walk(selected)), Q(0))
+                for k in self.work.walk(selected):
                     point[b.z[k]] = Q(1)
                     if self.items:
                         point[self.items[k]] = o.ell + b.travel[k]
-                for v, x, ww in b.flows:
+                for v, x, ww in self.work.walk(b.flows):
                     if x == o.supplier:
-                        point[v] = sum((ww[k] for k in selected), Q(0))
-                for v, x, k in b.ands:
+                        point[v] = sum((ww[k] for k in self.work.walk(selected)), Q(0))
+                for v, x, k in self.work.walk(b.ands):
                     point[v] = Q(x == o.supplier and k in selected)
-            for P, z, w, wp, M in b.products:
+            for P, z, w, wp, M in self.work.walk(b.products):
                 point[w] = point[P] * point[z]
                 point[wp] = point[P] * (1 - point[z])
-        require(all(lo <= v <= hi for lo, v, hi in zip(d.lower, point, d.upper)))
-        require(all(point[k] in (0, 1) for k in d.binary))
-        for r in d.rows:
+        require(all(lo <= v <= hi for lo, v, hi in self.work.walk(zip(d.lower, point, d.upper))))
+        require(all(point[k] in (0, 1) for k in self.work.walk(d.binary)))
+        for r in self.work.walk(d.rows):
             self.work.charge(len(r.terms))
-            val = sum((c * point[k] for k, c in r.terms), Q(0))
+            val = sum((c * point[k] for k, c in self.work.walk(r.terms)), Q(0))
             require(val == r.rhs if r.sense == "==" else val <= r.rhs)
 
         def objective(p):
-            low = high = d.constant + sum((c * p[k] for k, c in d.linear.items()), Q(0))
-            for k, (q, eps) in d.roots.items():
+            low = high = d.constant + sum(
+                (c * p[k] for k, c in self.work.walk(d.linear.items())), Q(0)
+            )
+            for k, (q, eps) in self.work.walk(d.roots.items()):
                 rr = root_box(eps + p[k])
                 low += q * rr[0]
                 high += q * rr[1]
             return low, high
 
         exact = objective(point)
-        rounded = [Q(_real(v)) for v in point]
+        rounded = [Q(_real(v)) for v in self.work.walk(point)]
         # The original exact witness establishes feasibility; the host checks its
         # rounded representation separately using its ordinary acceptance rule.
         return point, exact, objective(rounded)
@@ -1217,6 +1277,9 @@ def enabled_solve(original):
                         stats["witness"] = "refused"
             except Refuse as exc:
                 stats["stop"] = str(exc)
+            except MemoryError:
+                structure = None
+                stats["stop"] = "memory"
             if master_started is not None:
                 master_seconds = time.perf_counter() - master_started
             elapsed = time.perf_counter() - start

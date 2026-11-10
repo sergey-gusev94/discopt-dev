@@ -332,3 +332,11 @@ def test_enabled_inapplicable_models_receive_the_original_bound_method():
     y = m.binary("y")
     m.minimize(dm.exp(x) + y)
     assert descriptor.__get__(m, type(m)).__func__ is original
+
+
+def test_recognition_charges_the_shared_work_budget():
+    st = core()
+    work = Work()
+    work.visits = 20_000_000
+    with pytest.raises(Refuse, match="work-visits"):
+        Structure(st.data, work)
