@@ -1028,11 +1028,16 @@ def enabled_solve(original):
         ):
             print("[feature] name=facility-lagrangian applicable=0 acted=0 seconds=0.0")
             return original(*args, **kwargs)
-        limit = float(call.arguments["time_limit"])
-        rel = float(call.arguments.get("gap_tolerance", 1e-4))
+        try:
+            limit = float(call.arguments["time_limit"])
+            rel = float(call.arguments.get("gap_tolerance", 1e-4))
+        except (TypeError, ValueError):
+            return original(*args, **kwargs)
         if not math.isfinite(limit) or limit < 0 or not math.isfinite(rel) or rel < 0:
             return original(*args, **kwargs)
-        from discopt.solver import solve_model_accepted_kwargs
+        from discopt.solver import _resolve_abs_gap_tolerance, solve_model_accepted_kwargs
+
+        absolute = _resolve_abs_gap_tolerance(extra.get("abs_gap_tolerance"))
 
         if set(extra) - set(solve_model_accepted_kwargs(None)):
             return original(*args, **kwargs)
@@ -1061,8 +1066,6 @@ def enabled_solve(original):
                         point, interval, submitted = structure.witness(patterns)
                         gap = max(interval[1], submitted[1]) - bound
                         rel = float(call.arguments.get("gap_tolerance", 1e-4))
-                        absolute = extra.get("abs_gap_tolerance", 1e-6)
-                        absolute = 1e-6 if absolute is None else float(absolute)
                         # Only a closing witness is eligible for native submission.
                         if gap <= absolute or gap <= Q(rel) * max(
                             abs(interval[1]), abs(bound), Q(1, 10**10)
