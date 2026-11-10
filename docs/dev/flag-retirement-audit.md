@@ -607,4 +607,6 @@ Two things are worth carrying forward:
    describes a mechanism the tree does not ship is worse than a missing one — this
    audit's own `HEUR_ENTRY_SHARE` row was wrong *because* it trusted that docstring.
 
+| Flag | Mathematical contract | Local evidence | Verdict |
+| --- | --- | --- | --- |
 | `DISCOPT_PEDIGREE_LIFTING` | Exact two-generation Gram/parity certificate, certified integer-square rows, exact final original-row checks and corrected cutoff bound; bounded capture and remaining-time fallback. | Local activation and exact original checks on eight models; no decision run yet. | **Default OFF, panel owed for graduation.** The code panel and side-by-side corpus decision are pending; no default change is claimed. |
