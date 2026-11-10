@@ -167,3 +167,20 @@ def test_root_extra_terms_and_nonunit_distance_refuse():
         except Refuse:
             pass
     assert recognize(m) == []
+
+
+def test_subset_path_minima_against_exhaustive_orders():
+    from discopt._relax.packing_floors import pair_chains
+    q=[[0,.2,.6,.1],[.2,0,.7,.3],[.6,.7,0,.8],[.1,.3,.8,0]]
+    lower=[.2,.3,.4,.5]
+    margins=[.2,.3,.4,.5]
+    exact_bound=-math.inf
+    for size in range(1,5):
+        for subset in itertools.combinations(range(4),size):
+            exact_bound=max(exact_bound,min(lower[p[0]]+sum(q[i][j] for i,j in zip(p,p[1:]))+margins[p[-1]]
+                                            for p in itertools.permutations(subset)))
+    actual=pair_chains(q,lower,margins,Budget(10000))
+    assert actual <= exact_bound+1e-15
+    assert actual >= exact_bound-1e-13
+    with pytest.raises(Refuse):
+        pair_chains(q,lower,margins,Budget(1))

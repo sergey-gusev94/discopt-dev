@@ -494,6 +494,7 @@ def window(s, e, t):
 
 
 def composition(n, s, e, budget):
+    budget.use(n-1)
     w = [0.] + [window(s, e, t) for t in range(1, n)]
     L = [0.]*n
     for k in range(1, n):
@@ -568,21 +569,31 @@ class Geometry:
         transitions = n*(n-1)*(1 << (n-2)) if n < 20 else budget.left+1
         states = n*(1 << (n-1)) if n < 20 else 1_000_001
         if transitions <= min(budget.left//4, 100_000) and states <= 100_000:
-            budget.use(transitions+states)
+            budget.use(n*(n-1)//2)
             q = [[0.]*n for _ in r]
             upper = [min(yb[i].hi, (as_interval(height)-r[i]).hi) for i in range(n)]
             for i in range(n):
                 for j in range(i):
                     e = max((as_interval(upper[i])-yb[j].lo).hi, (as_interval(upper[j])-yb[i].lo).hi)
                     q[i][j] = q[j][i] = window(s[i][j], e, 1)
-            table = {}
-            for mask in range(1, 1 << n):
-                subset = [j for j in range(n) if mask & (1 << j)]
-                for j in subset:
-                    rest = mask ^ (1 << j)
-                    table[mask, j] = xb[j].lo if not rest else min(down(table[rest, i]+q[i][j]) for i in subset if i != j)
-                lower = max(lower, min(down(table[mask, j]+r[j]) for j in subset))
+            lower = max(lower, pair_chains(q, [x.lo for x in xb], r, budget))
         return lower
+
+
+def pair_chains(q, lower, margins, budget):
+    """Complete minimum-path tables; charge their work before allocating."""
+    n = len(lower)
+    budget.use(n*(n-1)*(1 << (n-2)) + n*(1 << (n-1)))
+    table = {}
+    bound = -INF
+    for mask in range(1, 1 << n):
+        subset = [j for j in range(n) if mask & (1 << j)]
+        for j in subset:
+            rest = mask ^ (1 << j)
+            table[mask, j] = lower[j] if not rest else min(
+                down(table[rest, i]+q[i][j]) for i in subset if i != j)
+        bound = max(bound, min(down(table[mask, j]+margins[j]) for j in subset))
+    return bound
 
 
 def carrier_depth(tree, carrier):
