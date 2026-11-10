@@ -369,6 +369,10 @@ def final_check(p, raw, reported, bound, g):
     """
     if bound is None or not all(math.isfinite(x) for x in (reported, bound, g)):
         raise Refuse("missing bound or cutoff allowance")
+    if abs(bound) >= 1e19 or abs(reported) >= 1e15:
+        raise Refuse("backend infinity sentinel or objective range")
+    if bound > reported + 1e-6 * max(1.0, abs(reported)):
+        raise Refuse("backend bound above incumbent")
     if len(raw) != len(p.lower) + 1 or not np.isfinite(raw).all():
         raise Refuse("missing final incumbent")
     # The sole backend cost is 1 on the final, continuous objective column.
@@ -421,6 +425,8 @@ def attempt(model, p, options, deadline):
     rows = p.rows + [(objrow, const, "==")]
     lowz = const + sum(min(Q(0), v) for v in objective.values())
     highz = const + sum(max(Q(0), v) for v in objective.values())
+    if max(abs(lowz), abs(highz)) >= 10**15:
+        raise Refuse("objective readback range")
     rr, cc, dd, rl, ru = [], [], [], [], []
     for row, rhs, sense in rows:
         largest = max([abs(v) for v in row.values()] + [Q(1)])
@@ -466,6 +472,14 @@ def attempt(model, p, options, deadline):
         raise Refuse(why)
     if h.run() == highspy.HighsStatus.kError:
         raise Refuse("backend error")
+    if h.getModelStatus() not in (
+        highspy.HighsModelStatus.kOptimal,
+        highspy.HighsModelStatus.kTimeLimit,
+        highspy.HighsModelStatus.kIterationLimit,
+        highspy.HighsModelStatus.kSolutionLimit,
+        highspy.HighsModelStatus.kInterrupt,
+    ):
+        raise Refuse("backend did not produce an ordinary bounded search result")
     info, sol = h.getInfo(), h.getSolution()
     if info.primal_solution_status != highspy.SolutionStatus.kSolutionStatusFeasible:
         raise Refuse("no final feasible backend incumbent")

@@ -86,6 +86,10 @@ def test_missing_bound_wrong_incumbent_and_uncertain_original_refuse():
         final_check(p, raw, -1, None, 1e-6)
     with pytest.raises(Refuse, match="cutoff incumbent"):
         final_check(p, raw, -2, -3, 1e-6)
+    with pytest.raises(Refuse, match="sentinel"):
+        final_check(p, raw, -1, 1e20, 1e-6)
+    with pytest.raises(Refuse, match="above incumbent"):
+        final_check(p, raw, -1, 0, 1e-6)
     p.original_rows.append(({(0,): Q(1)}, Q(1) - Q(1, 10**12), "<="))
     with pytest.raises(Refuse, match="exactly"):
         final_check(p, raw, -1, -2, 1e-6)
