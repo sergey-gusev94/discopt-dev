@@ -921,6 +921,8 @@ def master(structure, work):
         n = int(np.argmin(vals))
         return vals[n], tuple(keys[i] for i in forced + order[:n])
 
+    checkpoint = list(prices)
+    checkpoint_score = _real(best)
     # Keep one second of the safety allowance for the independent final proof.
     # Deterministic iteration, column, pivot and item-visit caps still govern
     # normal completion; this reserve never changes the published arithmetic.
@@ -1006,14 +1008,25 @@ def master(structure, work):
         ):
             patterns = [(oi, S) for j, oi, S in sorted(positive)]
         previous = len(columns)
+        estimate = _real(structure.data.constant) + sum(lam)
         for j, b in enumerate(blocks):
+            block_estimate = _real(b.closed[0]) if b.closed is not None else math.inf
             for oi, o in enumerate(b.options):
                 val, S = propose(j, oi, lam)
+                block_estimate = min(block_estimate, _real(val))
                 if _real(val) < sol.row_dual[j] - 1e-7:
                     add(j, oi, S)
+            estimate += block_estimate
+        # This ranking remains untrusted. Only the selected vector's exact
+        # oracle certificate can be published after an incomplete master.
+        if math.isfinite(estimate) and estimate > checkpoint_score:
+            checkpoint = list(lam)
+            checkpoint_score = estimate
         if len(columns) == previous:
             reason = "converged"
             break
+    if reason != "converged":
+        prices = checkpoint
     checked = structure.certify(prices)
     if checked >= best:
         best = checked
