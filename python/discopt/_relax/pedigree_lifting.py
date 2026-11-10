@@ -459,9 +459,9 @@ def attempt(model, p, options, deadline):
     )
     zf, lf = float(z), -up(-L)
     gap = reported_gap(zf, lf)
-    done = z - L <= exact(options.get("abs_gap_tolerance") or 1e-6) or gap <= options.get(
-        "gap_tolerance", 1e-4
-    )
+    absolute = options.get("abs_gap_tolerance")
+    absolute = 1e-6 if absolute is None else absolute
+    done = z - L <= exact(absolute) or gap <= options.get("gap_tolerance", 1e-4)
     flip = -1 if p.maximize else 1
     return SolveResult(
         status="optimal" if done else "feasible",

@@ -137,3 +137,17 @@ def test_live_fresh_backend_checked_result():
     assert r.objective == -1
     assert r.bound <= -1
     assert r.status in ("optimal", "feasible")
+
+
+def test_zero_requested_gap_is_not_replaced_by_default():
+    import highspy
+    from discopt._relax.pedigree_lifting import attempt
+
+    if highspy.Highs().version() != "1.15.1":
+        pytest.skip("version-specific cutoff adapter")
+    m = family()
+    p = plan(m, time.perf_counter() + 10)
+    r = attempt(m, p, {"gap_tolerance": 0.0, "abs_gap_tolerance": 0.0}, time.perf_counter() + 10)
+    assert r.status == "feasible"
+    assert r.gap > 0
+    assert not r.gap_certified
