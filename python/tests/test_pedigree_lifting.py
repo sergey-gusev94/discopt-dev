@@ -1,7 +1,10 @@
 """Certificate, numerical boundary, result provenance and import-time off contract."""
 
 import inspect
+import json
 import os
+import subprocess
+import sys
 import time
 from fractions import Fraction as Q
 
@@ -128,33 +131,64 @@ def test_off_entry_point_code_and_frames_equal_baseline():
         assert "pedigree_lifting" not in solver.solve_model.__code__.co_filename
 
 
+def _fresh_attempt(options, conflict=False):
+    # HiGHS owns one process-wide thread scheduler. The adapter requests one
+    # thread and refuses an incompatible existing scheduler, without resetting
+    # other users' state. Test the fresh solve in its promised fresh context.
+    script = (
+        "import json,time,highspy\n"
+        "from discopt import Model\n"
+        "from discopt._relax.pedigree_lifting import plan,attempt,Refuse\n"
+        + inspect.getsource(family)
+        + "\nm=family();t=time.perf_counter();p=plan(m,t+10)\n"
+    )
+    if conflict:
+        script += (
+            "h=highspy.Highs();h.setOptionValue('output_flag',False);"
+            "h.setOptionValue('threads',2);h.addVar(0,1);h.run()\n"
+        )
+    script += (
+        "try:\n"
+        f" r=attempt(m,p,{options!r},t+10)\n"
+        " print(json.dumps(dict(status=r.status,objective=r.objective,bound=r.bound,"
+        "gap=r.gap,certified=r.gap_certified)))\n"
+        "except Refuse as exc:\n"
+        " print(json.dumps(dict(refused=str(exc))))\n"
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", script], text=True, capture_output=True, check=True, timeout=30
+    )
+    return json.loads(out.stdout.splitlines()[-1])
+
+
 def test_live_fresh_backend_checked_result():
     import highspy
-    from discopt._relax.pedigree_lifting import attempt
 
     if highspy.Highs().version() != "1.15.1":
         pytest.skip("version-specific cutoff adapter")
-    m = family()
-    t = time.perf_counter()
-    p = plan(m, t + 10)
-    r = attempt(m, p, {}, t + 10)
-    assert r.objective == -1
-    assert r.bound <= -1
-    assert r.status in ("optimal", "feasible")
+    r = _fresh_attempt({})
+    assert r["objective"] == -1
+    assert r["bound"] <= -1
+    assert r["status"] in ("optimal", "feasible")
 
 
 def test_zero_requested_gap_is_not_replaced_by_default():
     import highspy
-    from discopt._relax.pedigree_lifting import attempt
 
     if highspy.Highs().version() != "1.15.1":
         pytest.skip("version-specific cutoff adapter")
-    m = family()
-    p = plan(m, time.perf_counter() + 10)
-    r = attempt(m, p, {"gap_tolerance": 0.0, "abs_gap_tolerance": 0.0}, time.perf_counter() + 10)
-    assert r.status == "feasible"
-    assert r.gap > 0
-    assert not r.gap_certified
+    r = _fresh_attempt({"gap_tolerance": 0.0, "abs_gap_tolerance": 0.0})
+    assert r["status"] == "feasible"
+    assert r["gap"] > 0
+    assert not r["certified"]
+
+
+def test_incompatible_backend_scheduler_refuses_without_resetting_it():
+    import highspy
+
+    if highspy.Highs().version() != "1.15.1":
+        pytest.skip("version-specific cutoff adapter")
+    assert _fresh_attempt({}, conflict=True) == {"refused": "backend error"}
 
 
 def test_remaining_affine_rows_have_an_independent_rounding_contract():
