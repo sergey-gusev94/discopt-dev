@@ -13137,6 +13137,40 @@ def _scoped_role1_deadline(fn: _F) -> _F:
     return cast(_F, wrapper)
 
 
+# Scoped by the existing model-ownership wrapper, before fractional and other
+# routes can return. No decorator frame or solve-entry local is added.
+_NUCLEAR_BOUND: contextvars.ContextVar[Optional[list[Optional[float]]]] = contextvars.ContextVar(
+    "discopt_nuclear_objective_bound", default=None
+)
+
+
+@contextlib.contextmanager
+def _nuclear_bound_scope():
+    # The existing deep-recursion worker copies the context. Share this call's
+    # cell so its certificate returns to the caller; nested solves get new cells.
+    token = _NUCLEAR_BOUND.set([None])
+    try:
+        yield
+    finally:
+        _NUCLEAR_BOUND.reset(token)
+
+
+def _publish_nuclear_bound(bound):
+    state = _NUCLEAR_BOUND.get()
+    if state is not None:
+        state[0] = bound
+
+
+def _retain_nuclear_result(result):
+    state = _NUCLEAR_BOUND.get()
+    bound = state[0] if state is not None else None
+    if bound is not None and isinstance(result, SolveResult):
+        from discopt._relax.nuclear_root_bounds import retain_bound
+
+        if retain_bound(result, bound):
+            feature_marker("nuclear-root-bounds", applicable=True, acted=True, seconds=0.0)
+
+
 # #1615 D-03: whether the active solve scope was given an explicit ``tuning=``.
 _EXPLICIT_TUNING: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "discopt_explicit_tuning", default=False
@@ -14632,6 +14666,59 @@ def solve_model(
     """
     # #1940: snapshot caller arguments before optional passes or helper locals.
     _ipx_entry_args = dict(locals())
+    # Optional proved upper bound on the terminal eigenvalue of nuclear reload
+    # models. The disabled path reads only its switch. On a match the solve goes
+    # on with a copy of the model whose objective variable has the bound, so the
+    # caller's model keeps its declared box. Options that hold objects of the
+    # caller's model keep the model itself.
+    _caller_model = model
+    if os.environ.get("DISCOPT_NUCLEAR_ROOT_BOUNDS", "1") == "1":
+        _nuclear_started = time.perf_counter()
+        _nuclear_match = None
+        _nuclear_acted = False
+        if (
+            lazy_constraints is None
+            and incumbent_callback is None
+            and node_callback is None
+            and cut_callback is None
+            and kwargs.get("iteration_callback") is None
+            and warm_start is None
+            and decomposition_structure is None
+        ):
+            from discopt._relax.nuclear_root_bounds import eigenvalue_bound
+
+            _validate_solve_budgets(gap_tolerance, time_limit)
+            _nuclear_match = eigenvalue_bound(
+                model, deadline=_nuclear_started + float(time_limit)
+            )
+        if _nuclear_match is not None:
+            _nuclear_index, _nuclear_upper = _nuclear_match
+            _nuclear_var = model._variables[_nuclear_index]
+            if float(_nuclear_var.lb) <= _nuclear_upper:
+                _publish_nuclear_bound(-_nuclear_upper)
+            if float(_nuclear_var.lb) <= _nuclear_upper < float(_nuclear_var.ub):
+                try:
+                    _nuclear_model = model.clone()
+                except MemoryError:
+                    _nuclear_model = None
+                if _nuclear_model is not None:
+                    _carry_solve_clocks(model, _nuclear_model)
+                    _nuclear_model._variables[_nuclear_index].ub = _nuclear_upper
+                    model = _nuclear_model
+                    _nuclear_acted = True
+        feature_marker(
+            "nuclear-root-bounds",
+            applicable=_nuclear_match is not None,
+            acted=_nuclear_acted,
+            seconds=time.perf_counter() - _nuclear_started,
+        )
+
+        # The ordinary solve anchors its clock later. Charge this original-row
+        # pass now, including copies, so early routes receive the same remainder.
+        time_limit = max(0.0, float(time_limit) - (time.perf_counter() - _nuclear_started))
+        _ipx_entry_args["time_limit"] = time_limit
+        _ipx_entry_args["model"] = model
+
     # Optional additive log-space rows. Off reads only the switch.
     if os.environ.get("DISCOPT_LOG_SPACE_MONOMIALS", "1") == "1" and not getattr(model, "_logspace_augmented", False):
         from discopt.modeling.core import _SOLVE_DEPTH
@@ -15522,43 +15609,6 @@ def solve_model(
             )
             if _finite_result is not None:
                 return _finite_result
-
-    # Optional proved upper bound on the terminal eigenvalue of nuclear reload
-    # models. The disabled path reads only its switch. On a match the solve goes
-    # on with a copy of the model whose objective variable has the bound, so the
-    # caller's model keeps its declared box. Options that hold objects of the
-    # caller's model keep the model itself.
-    _caller_model = model
-    if os.environ.get("DISCOPT_NUCLEAR_ROOT_BOUNDS", "1") == "1":
-        _nuclear_started = time.perf_counter()
-        _nuclear_match = None
-        _nuclear_acted = False
-        if (
-            not _feasibility_callbacks
-            and node_callback is None
-            and cut_callback is None
-            and kwargs.get("iteration_callback") is None
-            and warm_start is None
-            and decomposition_structure is None
-        ):
-            from discopt._relax.nuclear_root_bounds import eigenvalue_bound
-
-            _nuclear_match = eigenvalue_bound(model, deadline=model._solve_deadline)
-        if _nuclear_match is not None:
-            _nuclear_index, _nuclear_upper = _nuclear_match
-            _nuclear_var = model._variables[_nuclear_index]
-            if float(_nuclear_var.lb) <= _nuclear_upper < float(_nuclear_var.ub):
-                _nuclear_model = model.clone()
-                _carry_solve_clocks(model, _nuclear_model)
-                _nuclear_model._variables[_nuclear_index].ub = _nuclear_upper
-                model = _nuclear_model
-                _nuclear_acted = True
-        feature_marker(
-            "nuclear-root-bounds",
-            applicable=_nuclear_match is not None,
-            acted=_nuclear_acted,
-            seconds=time.perf_counter() - _nuclear_started,
-        )
 
     # --- #1059: check the declared box BEFORE dispatching to a solver family ---
     # This block used to sit ~1700 lines below, past the point where six of the
