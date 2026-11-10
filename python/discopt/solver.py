@@ -41072,3 +41072,10 @@ def _add_cut_witness(witnesses: list, x) -> None:
     witnesses.append(arr.copy())
     if len(witnesses) > _CUT_WITNESS_CAP:
         del witnesses[0]
+
+
+# Import-time selection keeps the disabled solve entry and callback stack intact.
+if os.environ.get("DISCOPT_MIX_FIX", "0") == "1":
+    from discopt.solvers.mix_fix import wrap_solve as _mixfix_wrap_solve
+
+    solve_model = _mixfix_wrap_solve(solve_model)

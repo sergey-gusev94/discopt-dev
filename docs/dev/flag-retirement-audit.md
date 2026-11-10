@@ -606,3 +606,8 @@ Two things are worth carrying forward:
    the caller "falls back to JAX"; it falls through to the tape. A docstring that
    describes a mechanism the tree does not ship is worse than a missing one — this
    audit's own `HEUR_ENTRY_SHARE` row was wrong *because* it trusted that docstring.
+
+`DISCOPT_MIX_FIX` is default off and under development. It owns original-space
+mixing delivery caps and aggregate infeasibility certificates. The minlp-bench
+mixfix topic owns its local acceptance checks and subsequent decision panel.
+It has not passed the graduation gate and must remain off pending that evidence.
