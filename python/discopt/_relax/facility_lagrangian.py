@@ -1124,6 +1124,14 @@ def enabled_solve(original):
                                     submitted[0] - rounding <= native <= submitted[1] + rounding
                                 )
                                 upper = max(interval[1], submitted[1], native)
+                                native_distance = max(
+                                    interval[0] - native, submitted[0] - native, Q(0)
+                                )
+                                require(
+                                    native_distance <= absolute
+                                    or native_distance
+                                    <= Q(rel) * max(abs(upper), abs(bound), Q(1, 10**10))
+                                )
                                 require(
                                     upper - bound <= absolute
                                     or upper - bound
