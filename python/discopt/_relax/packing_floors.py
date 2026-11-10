@@ -706,8 +706,11 @@ def carrier_depth(tree, carrier):
         children = [t[1]] if t[0] in ("neg", "pow") else [t[1], t[2]]
         values = [walk(c) for c in children]
         count = sum(x[0] for x in values)
-        if count and (count != 1 or t[0] not in ("+", "-", "neg")):
-            raise Refuse("nonlinear or repeated carrier path")
+        if count:
+            unit_product = t[0] == "*" and any(c[0] == "c" and abs(c[1]) == 1 for c in children)
+            unit_power = t[0] == "pow" and t[2] == 1
+            if count != 1 or not (t[0] in ("+", "-", "neg") or unit_product or unit_power):
+                raise Refuse("nonlinear or repeated carrier path")
         return count, max(x[1] for x in values) + (1 if count else 0)
 
     count, depth = walk(tree)
