@@ -345,11 +345,12 @@ def test_recognition_charges_the_shared_work_budget():
 def test_capture_refuses_a_host_infinite_equality_side():
     import discopt.modeling as dm
     from discopt._relax.facility_lagrangian import capture
+    from discopt.constants import SENTINEL_THRESHOLD
 
     m = dm.Model()
-    x = m.continuous("x", lb=0, ub=1e21)
+    x = m.continuous("x", lb=0, ub=10 * SENTINEL_THRESHOLD)
     z = m.binary("z")
     m.minimize(dm.sqrt(x) + z)
-    m.subject_to(x == 1e20)
+    m.subject_to(x == SENTINEL_THRESHOLD)
     with pytest.raises(Refuse):
         capture(m, Work())
