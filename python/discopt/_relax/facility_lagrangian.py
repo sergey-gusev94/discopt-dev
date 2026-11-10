@@ -983,6 +983,8 @@ def enabled_solve(original):
         start = time.perf_counter()
         work = Work(start + min(10.0, 0.2 * max(0.0, limit)))
         applicable = False
+        master_seconds = 0.0
+        master_started = None
         bound = None
         prices = None
         stats = {"stop": "structure"}
@@ -993,7 +995,10 @@ def enabled_solve(original):
                 structure = Structure(capture(model, work), work)
                 applicable = True
                 bound = structure.certify([0.0] * structure.K)
+                master_started = time.perf_counter()
                 best, prices, patterns, stats = master(structure, work)
+                master_seconds = time.perf_counter() - master_started
+                master_started = None
                 bound = max(bound, best)
                 if patterns is not None:
                     try:
@@ -1073,6 +1078,8 @@ def enabled_solve(original):
                         stats["witness"] = "refused"
             except Refuse as exc:
                 stats["stop"] = str(exc)
+            if master_started is not None:
+                master_seconds = time.perf_counter() - master_started
             elapsed = time.perf_counter() - start
             if result is None:
                 call.arguments["time_limit"] = max(0.0, limit - elapsed)
@@ -1084,6 +1091,7 @@ def enabled_solve(original):
                 if result.solver_stats is None:
                     result.solver_stats = {}
                 result.solver_stats["facility-lagrangian/lower"] = down(bound)
+                print(f"[facility-lagrangian] master_seconds={master_seconds:.9f}")
                 # Prices are kept in diagnostic output for exact certificate replay.
                 print(
                     f"[facility-lagrangian] lower={down(bound)!r} prices={prices!r} stop={stats!r}"
