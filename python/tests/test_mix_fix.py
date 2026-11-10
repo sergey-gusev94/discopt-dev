@@ -230,6 +230,7 @@ def test_packed_gate_witness_preserves_multiple_gate_counterexample():
     model.subject_to(za + ya <= 1)
     model.subject_to(stock <= delivery)
     model.subject_to(x + 0.8 * delivery <= 1)
+    model.minimize(stock)
     import numpy as np
     from discopt.solver import (
         _make_evaluator, _infer_constraint_bounds, _check_constraint_feasibility,
