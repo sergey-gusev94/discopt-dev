@@ -9,6 +9,7 @@ from __future__ import annotations
 import functools
 import inspect
 import math
+import sys
 import time
 from dataclasses import dataclass
 from fractions import Fraction as Q
@@ -20,6 +21,7 @@ from discopt.modeling.core import (
     BinaryOp,
     Constant,
     IndexExpression,
+    Model,
     ObjectiveSense,
     SolveResult,
     SumExpression,
@@ -518,6 +520,33 @@ def attempt(model, p, options, deadline):
     )
 
 
+def _possible_domains(model):
+    """Cheap necessary screen, before opening an attempted-solve budget."""
+    if not isinstance(model, Model):
+        return False
+    total = 0
+    for v in model._variables:
+        if not isinstance(v, Variable):
+            return False
+        total += v.size
+        if total > 1_000_000:
+            return False
+        lb, ub = np.asarray(v.lb), np.asarray(v.ub)
+        binary = v.var_type in (VarType.BINARY, VarType.INTEGER)
+        if not np.all((lb == 0) & ((ub == 0) | (binary & (ub == 1)))):
+            return False
+    return True
+
+
+def _marker(applicable, acted, elapsed):
+    # Keep machine-readable JSON stdout clean; the harness captures both streams.
+    print(
+        f"[feature] name=pedigree-lifting applicable={int(applicable)} "
+        f"acted={int(acted)} seconds={elapsed:.9f}",
+        file=sys.stderr,
+    )
+
+
 def install(original):
     """Installed at module import only when the feature switch is on."""
     signature = inspect.signature(original)
@@ -543,9 +572,10 @@ def install(original):
             "highs_options",
             "decomposition",
         )
+        if any(opts.get(k) is not None for k in incompatible) or not _possible_domains(model):
+            _marker(False, False, time.perf_counter() - t0)
+            return original(model, *args, **kwargs)
         try:
-            if any(opts.get(k) is not None for k in incompatible):
-                raise Refuse("explicit routing or callbacks")
             p = plan(model, deadline)
             applicable = True
             result = attempt(model, p, opts, deadline)
@@ -554,15 +584,16 @@ def install(original):
             result = None
             reason = str(exc)
         elapsed = time.perf_counter() - t0
-        print(
-            f"[feature] name=pedigree-lifting applicable={int(applicable)} "
-            f"acted={int(acted)} seconds={elapsed:.9f}"
-        )
+        _marker(applicable, acted, elapsed)
         if result is not None:
             result.wall_time = elapsed
             return result
-        print(f"[pedigree-lifting] refused: {reason}")
-        bound.arguments["time_limit"] = max(0.0, limit - elapsed)
-        return original(*bound.args, **bound.kwargs)
+        print(f"[pedigree-lifting] refused: {reason}", file=sys.stderr)
+        remaining = max(0.0, limit - elapsed)
+        # Preserve the caller's argument layout: existing scope decorators peek
+        # at keyword options such as deterministic and highs_options.
+        if args:
+            return original(model, remaining, *args[1:], **kwargs)
+        return original(model, **{**kwargs, "time_limit": remaining})
 
     return solve

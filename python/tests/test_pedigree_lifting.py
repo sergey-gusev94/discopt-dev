@@ -1,8 +1,10 @@
 """Certificate, numerical boundary, result provenance and import-time off contract."""
 
+import functools
 import inspect
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -220,3 +222,46 @@ def test_variable_budget_refuses_before_building_capture_tables():
     finally:
         if not tracing:
             tracemalloc.stop()
+
+
+def test_attempt_fallback_preserves_keyword_scopes(monkeypatch):
+    import discopt._relax.pedigree_lifting as feature
+
+    seen = []
+
+    def body(model, time_limit=10.0, deterministic=False):
+        return "ordinary"
+
+    @functools.wraps(body)
+    def original(*args, **kwargs):
+        seen.append((args, kwargs))
+        return body(*args, **kwargs)
+
+    def fail(*args):
+        raise Refuse("final incumbent refused")
+
+    monkeypatch.setattr(feature, "attempt", fail)
+    m = family()
+    assert install(original)(m, time_limit=10.0, deterministic=True) == "ordinary"
+    args, kw = seen[0]
+    assert len(args) == 1 and args[0] is m
+    assert kw["deterministic"] is True
+    assert 0 < kw["time_limit"] < 10
+
+
+def test_fast_refusal_keeps_budget_and_json_stdout_clean(capsys):
+    seen = []
+
+    def original(model, time_limit=20.0, deterministic=False):
+        seen.append((time_limit, deterministic))
+        return "ordinary"
+
+    m = Model()
+    m.continuous("x", lb=0, ub=1)
+    assert install(original)(m, time_limit=20.0, deterministic=True) == "ordinary"
+    assert seen == [(20.0, True)]
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert re.fullmatch(
+        r"\[feature\] name=pedigree-lifting applicable=0 acted=0 seconds=[0-9.]+\n", output.err
+    )
