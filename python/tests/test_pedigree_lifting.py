@@ -151,3 +151,15 @@ def test_zero_requested_gap_is_not_replaced_by_default():
     assert r.status == "feasible"
     assert r.gap > 0
     assert not r.gap_certified
+
+
+def test_remaining_affine_rows_have_an_independent_rounding_contract():
+    m = family()
+    m.subject_to(0.1 * m._variables[0] <= 1)
+    with pytest.raises(Refuse, match="affine row grid"):
+        plan(m, time.perf_counter() + 10)
+    m = family()
+    x = m._variables[0]
+    m.subject_to(2**60 * x + x - 2**60 * x <= 0)
+    with pytest.raises(Refuse, match="repeated linear column"):
+        plan(m, time.perf_counter() + 10)

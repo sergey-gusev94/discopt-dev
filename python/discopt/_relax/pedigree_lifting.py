@@ -83,6 +83,7 @@ def capture(root, refs, budget):
     """
     result = {}
     budget.magnitude = Q(0)
+    budget.repeated_linear = False
     stack = [(root, Q(1))]
     while stack:
         budget.visits += 1
@@ -140,6 +141,8 @@ def capture(root, refs, budget):
         if coef:
             budget.magnitude += abs(coef)
             key = tuple(sorted(factors))
+            if len(key) == 1 and key in result:
+                budget.repeated_linear = True
             result[key] = bounded(result.get(key, Q(0)) + coef)
             budget.terms += len(key) == 2
             if budget.terms > 100_000:
@@ -302,7 +305,24 @@ def plan(model, deadline):
                 budget.magnitude,
             )
         else:
-            captured.append((p, exact(c.rhs), c.sense))
+            # No unchecked affine premise: certify rounding for integer rows.
+            # Native verification snaps selections first; fixed continuous zeros
+            # can still move by ABS_TOL. At the rounded point the row residual
+            # is integral, so a total allowance below one cannot cross its grid.
+            if budget.repeated_linear:
+                raise Refuse("repeated linear column")
+            side = exact(c.rhs)
+            if any(v.denominator != 1 for v in p.values()) or side.denominator != 1:
+                raise Refuse("uncertified affine row grid")
+            magnitude = budget.magnitude * (1 + exact(1e-6))
+            if magnitude > 2**50:
+                raise Refuse("affine evaluation range")
+            fixed = sum(abs(v) * exact(1e-6) for k, v in p.items() if k and not selected[k[0]])
+            slack = exact(1e-6) * max(1, abs(side), magnitude)
+            error = Q(16 * budget.visits, 2**52) * magnitude + Q(4 * budget.visits, 2**100)
+            if fixed + slack + error >= 1:
+                raise Refuse("affine rounding margin")
+            captured.append((p, side, c.sense))
     if quad is None:
         raise Refuse("no quadratic row")
     poly, rhs, raw_rhs, magnitude = quad
