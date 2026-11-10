@@ -281,7 +281,7 @@ def test_bound_only_exit_with_none_solver_stats(monkeypatch):
     def host(self, time_limit=60, gap_tolerance=1e-4, **kwargs):
         return SolveResult(status="time_limit", solver_stats=None)
 
-    result = facility.enabled_solve(host)(m)
+    result = facility.enabled_solve(host).__get__(m, type(m))()
     assert result.objective is None and result.bound_valid
     assert result.bound == 2.0 and result.solver_stats["facility-lagrangian/lower"] == 2.0
 
@@ -312,3 +312,23 @@ def test_sparse_phase_one_columns_never_become_witnesses():
     assert float(bound) == pytest.approx(3 + math.sqrt(2), abs=1e-12)
     assert patterns is not None
     assert float(st.witness(patterns)[1][1] - bound) < 1e-12
+
+
+def test_enabled_inapplicable_models_receive_the_original_bound_method():
+    import discopt.modeling as dm
+    from discopt._relax.facility_lagrangian import enabled_solve
+
+    m = dm.Model()
+    x = m.continuous("x", lb=0, ub=1)
+    m.minimize(x * x)
+
+    def original(self, time_limit=60, gap_tolerance=1e-4, **kwargs):
+        return 37
+
+    descriptor = enabled_solve(original)
+    bound = descriptor.__get__(m, type(m))
+    assert bound.__func__ is original and bound() == 37
+    # An integer model with unsupported nonlinear operators also bypasses it.
+    y = m.binary("y")
+    m.minimize(dm.exp(x) + y)
+    assert descriptor.__get__(m, type(m)).__func__ is original

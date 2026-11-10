@@ -1003,6 +1003,62 @@ def retain_bound(result, bound):
     return True
 
 
+def _potential(model):
+    """A bounded pointer-only screen; no solve frame survives a refusal."""
+    from discopt.modeling.core import (
+        BinaryOp,
+        Constant,
+        FunctionCall,
+        SumOverExpression,
+        UnaryOp,
+        Variable,
+        VarType,
+    )
+
+    objective = getattr(model, "_objective", None)
+    if objective is None:
+        return False
+    binary = False
+    for count, var in enumerate(model._variables):
+        if count >= 100_000:
+            return False
+        if var.var_type in (VarType.BINARY, VarType.INTEGER):
+            binary = True
+            break
+    if not binary:
+        return False
+    pending = [objective.expression]
+    visits = 0
+    found = False
+    while pending:
+        visits += 1
+        if visits > 100_000:
+            return False
+        node = pending.pop()
+        kind = type(node)
+        if kind in (Variable, Constant):
+            continue
+        if kind is BinaryOp and node.op in ("+", "-"):
+            pending.extend((node.left, node.right))
+        elif (
+            kind is BinaryOp
+            and node.op == "*"
+            and (type(node.left) is Constant or type(node.right) is Constant)
+        ):
+            pending.append(node.right if type(node.left) is Constant else node.left)
+        elif kind is UnaryOp and node.op == "neg":
+            pending.append(node.operand)
+        elif kind is SumOverExpression:
+            if len(node.terms) + len(pending) + visits > 100_000:
+                return False
+            pending.extend(node.terms)
+        elif kind is FunctionCall and node.func_name == "sqrt" and len(node.args) == 1:
+            found = True
+        else:
+            return False
+    return found
+
+
 def enabled_solve(original):
     """Constructed only at import time when enabled; the off callable is untouched."""
     import contextvars
@@ -1187,4 +1243,17 @@ def enabled_solve(original):
         finally:
             active.reset(token)
 
-    return solve
+    class EnabledSolve:
+        # Lookup work ends before the ordinary solve starts. Refused models
+        # receive the exact original bound method, so their NLP callbacks keep
+        # the baseline call stack rather than a pass-through wrapper frame.
+        def __get__(self, instance, owner=None):
+            if instance is None:
+                return solve
+            started = time.perf_counter()
+            potential = _potential(instance)
+            elapsed = time.perf_counter() - started
+            print(f"[feature] name=facility-lagrangian applicable=0 acted=0 seconds={elapsed:.9f}")
+            return (solve if potential else original).__get__(instance, owner)
+
+    return EnabledSolve()
