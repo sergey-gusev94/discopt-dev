@@ -52,9 +52,17 @@ def root_box(x):
     return low, low if low * low == x else Q(m + 1, scale)
 
 
+def _real(x):
+    try:
+        value = float(x)
+    except OverflowError as exc:
+        raise Refuse("overflow") from exc
+    require(math.isfinite(value))
+    return value
+
+
 def down(x):
-    y = float(x)
-    require(math.isfinite(y))
+    y = _real(x)
     return math.nextafter(y, -math.inf) if Q(y) > x else y
 
 
@@ -758,7 +766,7 @@ class Structure:
             return low, high
 
         exact = objective(point)
-        rounded = [Q(float(v)) for v in point]
+        rounded = [Q(_real(v)) for v in point]
         # The original exact witness establishes feasibility; the host checks its
         # rounded representation separately using its ordinary acceptance rule.
         return point, exact, objective(rounded)
@@ -801,12 +809,12 @@ def master(structure, work):
         seen.add(key)
         b = blocks[j]
         if oi < 0:
-            cost = float(b.closed[0])
+            cost = _real(b.closed[0])
         else:
             o = b.options[oi]
             q, eps = structure.data.roots[b.aggregate]
-            cost = float(o.fixed + sum((o.alpha[k][0] for k in S), Q(0))) + float(q) * math.sqrt(
-                float(eps + sum((o.weights[k] for k in S), Q(0)))
+            cost = _real(o.fixed + sum((o.alpha[k][0] for k in S), Q(0))) + _real(q) * math.sqrt(
+                _real(eps + sum((o.weights[k] for k in S), Q(0)))
             )
         columns.append((key, cost))
 
@@ -826,8 +834,8 @@ def master(structure, work):
     proposal = [
         [
             (
-                np.array([float(o.alpha[k][0]) for k in o.alpha]),
-                np.array([float(o.weights[k]) for k in o.alpha]),
+                np.array([_real(o.alpha[k][0]) for k in o.alpha]),
+                np.array([_real(o.weights[k]) for k in o.alpha]),
                 list(o.alpha),
             )
             for o in b.options
@@ -849,7 +857,7 @@ def master(structure, work):
         av = np.r_[0, np.cumsum(aa[order])] + sum(aa[i] for i in forced)
         bv = np.r_[0, np.cumsum(weights[order])] + sum(weights[i] for i in forced)
         q, eps = structure.data.roots[b.aggregate]
-        vals = float(o.fixed) + av + float(q) * np.sqrt(float(eps) + bv)
+        vals = _real(o.fixed) + av + _real(q) * np.sqrt(_real(eps) + bv)
         n = int(np.argmin(vals))
         return vals[n], tuple(keys[i] for i in forced + order[:n])
 
@@ -941,12 +949,16 @@ def master(structure, work):
         for j, b in enumerate(blocks):
             for oi, o in enumerate(b.options):
                 val, S = propose(j, oi, lam)
-                if float(val) < sol.row_dual[j] - 1e-7:
+                if _real(val) < sol.row_dual[j] - 1e-7:
                     add(j, oi, S)
         if len(columns) == previous:
             reason = "converged"
             break
-    best = max(best, structure.certify(prices))
+    checked = structure.certify(prices)
+    if checked >= best:
+        best = checked
+    else:
+        prices = [0.0] * K
     return (
         best,
         prices,
@@ -1055,11 +1067,15 @@ def enabled_solve(original):
             try:
                 structure = Structure(capture(model, work), work)
                 applicable = True
-                bound = structure.certify([0.0] * structure.K)
+                prices = [0.0] * structure.K
+                initial = structure.certify(prices)
+                _real(initial)
+                bound = initial
                 master_started = time.perf_counter()
                 best, prices, patterns, stats = master(structure, work)
                 master_seconds = time.perf_counter() - master_started
                 master_started = None
+                _real(best)
                 bound = max(bound, best)
                 if patterns is not None:
                     try:
