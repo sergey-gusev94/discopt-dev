@@ -145,25 +145,40 @@ class Row:
 
 class Reader:
     def __init__(self, model):
-        from discopt.modeling.core import Variable, Constant, BinaryOp, UnaryOp, FunctionCall
+        from discopt.modeling.core import (
+            Variable,
+            Constant,
+            BinaryOp,
+            UnaryOp,
+            FunctionCall,
+            Constraint,
+            Model,
+        )
 
+        if not isinstance(model, Model):
+            raise Refuse("unsupported model type")
         if len(model._variables) > 100_000 or len(model._constraints) > 100_000:
             raise Refuse("stored model cap")
         self.types = Variable, Constant, BinaryOp, UnaryOp, FunctionCall
+        self.constraint_type = Constraint
         self.index = {id(v): i for i, v in enumerate(model._variables)}
         self.budget = Budget(100_000)
 
     def tree(self, e):
         self.budget.use()
         Variable, Constant, BinaryOp, UnaryOp, FunctionCall = self.types
-        if isinstance(e, Variable) and id(e) in self.index and e.size == 1:
+        if isinstance(e, Variable) and id(e) in self.index and e.shape == ():
             return ("v", self.index[id(e)])
         if isinstance(e, Constant):
+            if getattr(e.value, "shape", ()) != ():
+                raise Refuse("array constant")
             return ("c", float(e.value))
         if isinstance(e, BinaryOp):
             if e.op in ("+", "-", "*"):
                 return (e.op, self.tree(e.left), self.tree(e.right))
             if e.op == "**" and isinstance(e.right, Constant):
+                if getattr(e.right.value, "shape", ()) != ():
+                    raise Refuse("array exponent")
                 return ("pow", self.tree(e.left), float(e.right.value))
         if isinstance(e, UnaryOp) and e.op == "neg":
             return ("neg", self.tree(e.operand))
@@ -201,6 +216,11 @@ class Reader:
         return add_poly(p, q, self.budget)
 
     def row(self, constraint):
+        self.budget.use()
+        if not isinstance(constraint, self.constraint_type):
+            raise Refuse("unsupported constraint type")
+        if getattr(constraint.rhs, "shape", ()) != ():
+            raise Refuse("array side")
         tree = self.tree(constraint.body)
         roots = []
         p = self.poly(tree, roots)
@@ -513,6 +533,9 @@ def allowance(row, boxes):
 def widened_boxes(model):
     result = []
     for v in model._variables:
+        if v.shape != ():
+            result.append(Interval(-INF, INF))
+            continue
         lo, hi = float(v.lb), float(v.ub)
         result.append(
             Interval(
@@ -877,10 +900,11 @@ def enabled_solve(original):
         start = time.perf_counter()
         prepared = prepare(model)
         elapsed = time.perf_counter() - start
-        if args:
-            args = (max(0.0, args[0] - elapsed),) + args[1:]
-        else:
-            kwargs["time_limit"] = max(0.0, kwargs.get("time_limit", 3600.0) - elapsed)
+        if prepared is not model:
+            if args:
+                args = (max(0.0, args[0] - elapsed),) + args[1:]
+            else:
+                kwargs["time_limit"] = max(0.0, kwargs.get("time_limit", 3600.0) - elapsed)
         return original(prepared, *args, **kwargs)
 
     return solve

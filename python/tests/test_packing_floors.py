@@ -251,3 +251,51 @@ def test_objective_grammar_and_signed_dispersion_carriers():
         assert 1 <= cap < math.sqrt(2) + 0.01
         caps.append(cap)
     assert caps[0] == pytest.approx(caps[1], abs=1e-12)
+
+
+def test_sos_and_array_rows_refuse_without_hiding_an_independent_block():
+    m = dm.Model()
+    a = m.continuous("a", lb=0, ub=1)
+    b = m.continuous("b", lb=0, ub=1)
+    m.sos1([a, b])
+    m.minimize(a + b)
+    assert recognize(m) == []
+    assert prepare(m) is m
+    m = packing()
+    m.sos1(m._variables[:2])
+    assert len(recognize(m)) == 1
+    import numpy as np
+
+    m = dm.Model()
+    x = m.continuous("x", shape=(2,), lb=0, ub=1)
+    m.subject_to(x <= np.ones(2))
+    m.minimize(dm.sum(x))
+    assert recognize(m) == []
+
+
+def test_refusal_forwards_the_original_call_and_missing_bound():
+    from discopt._relax.packing_floors import enabled_solve
+
+    m = dm.Model()
+    x = m.continuous("x", lb=0, ub=1)
+    m.minimize(x)
+    calls = []
+    missing = object()
+
+    def original(model, *args, **kwargs):
+        calls.append((model, args, kwargs))
+        return missing
+
+    assert enabled_solve(original)(m, time_limit=60) is missing
+    assert calls == [(m, (), {"time_limit": 60})]
+
+
+def test_independent_array_variables_do_not_enter_the_certificate():
+    import numpy as np
+
+    m = packing(square=True)
+    other = m.continuous("other", shape=(2,), lb=0, ub=1)
+    m.subject_to(other <= np.ones(2))
+    (block,) = recognize(m)
+    _, floor, _ = certificate(m, block)
+    assert 0.7 < floor < 4 - math.pi
