@@ -201,3 +201,10 @@ def test_remaining_affine_rows_have_an_independent_rounding_contract():
     m.subject_to(2**60 * x + x - 2**60 * x <= 0)
     with pytest.raises(Refuse, match="repeated linear column"):
         plan(m, time.perf_counter() + 10)
+
+
+def test_variable_budget_refuses_before_building_capture_tables():
+    m = Model()
+    m.binary("many", shape=(1_000_001,))
+    with pytest.raises(Refuse, match="variable budget"):
+        plan(m, time.perf_counter() + 10)

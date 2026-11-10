@@ -273,9 +273,17 @@ def plan(model, deadline):
 
     if _model_carries_unsupported_state(model) or getattr(model, "_complementarities", ()):
         raise Refuse("unsupported model state")
+    budget = Budget(deadline)
+    total = 0
+    for v in model._variables:
+        budget.charge()
+        total += v.size
+        if total > 1_000_000:
+            raise Refuse("variable budget")
     refs, lower, upper, selected = {}, [], [], []
     for v in model._variables:
         for j in range(v.size):
+            budget.charge()
             lb, u = float(np.asarray(v.lb).flat[j]), float(np.asarray(v.ub).flat[j])
             binary = v.var_type in (VarType.INTEGER, VarType.BINARY) and lb == 0 and u == 1
             if not binary and not lb == u == 0:
@@ -284,9 +292,6 @@ def plan(model, deadline):
             lower.append(lb)
             upper.append(u)
             selected.append(binary)
-    if len(lower) > 1_000_000:
-        raise Refuse("variable budget")
-    budget = Budget(deadline)
     if model._objective is None:
         raise Refuse("objective required")
     obj = capture(model._objective.expression, refs, budget)
