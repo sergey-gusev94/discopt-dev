@@ -41072,3 +41072,9 @@ def _add_cut_witness(witnesses: list, x) -> None:
     witnesses.append(arr.copy())
     if len(witnesses) > _CUT_WITNESS_CAP:
         del witnesses[0]
+
+# No entry-point wrapper or extra hot-frame locals when disabled.
+if os.environ.get("DISCOPT_PEDIGREE_LIFTING", "0") == "1":
+    from discopt._relax.pedigree_lifting import install as _install_pedigree_lifting
+
+    solve_model = _install_pedigree_lifting(solve_model)
