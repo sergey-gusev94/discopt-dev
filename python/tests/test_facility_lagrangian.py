@@ -354,3 +354,19 @@ def test_capture_refuses_a_host_infinite_equality_side():
     m.subject_to(x == SENTINEL_THRESHOLD)
     with pytest.raises(Refuse):
         capture(m, Work())
+
+
+def test_private_master_borrows_an_existing_scheduler_without_resetting_it():
+    import subprocess
+    import sys
+
+    code = f"""import highspy,runpy,math
+h=highspy.Highs();h.setOptionValue('output_flag',False);h.setOptionValue('threads',2)
+h.addVar(0,1);h.run()
+ns=runpy.run_path({__file__!r})
+s=ns['core']();bound,prices,patterns,stats=ns['master'](s,s.work)
+assert abs(float(bound)-(1+math.sqrt(3)))<1e-12,stats
+assert patterns is not None
+assert h.run()==highspy.HighsStatus.kOk
+"""
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=30)

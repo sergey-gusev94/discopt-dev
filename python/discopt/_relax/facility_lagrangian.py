@@ -9,6 +9,7 @@ from __future__ import annotations
 import functools
 import inspect
 import math
+import sys
 import time
 from dataclasses import dataclass
 from fractions import Fraction as Q
@@ -59,6 +60,7 @@ def root_box(x):
 
 
 def _real(x):
+    require(getattr(x, "shape", ()) == ())
     try:
         value = float(x)
     except OverflowError as exc:
@@ -146,7 +148,7 @@ def capture(model, work):
                 require(k is not None and k not in linear)
                 linear[k] = factor
             elif kind is Constant:
-                v = float(node.value)
+                v = _real(node.value)
                 require(math.isfinite(v))
                 constant = work.exact(constant + factor * Q(v))
             elif kind is UnaryOp and node.op == "neg":
@@ -166,7 +168,7 @@ def capture(model, work):
                     if type(node.left) is Constant
                     else (node.right, node.left)
                 )
-                v = float(num.value)
+                v = _real(num.value)
                 require(math.isfinite(v))
                 pending.append((child, work.exact(factor * Q(v))))
             elif (
@@ -841,6 +843,9 @@ def master(structure, work):
     h = highspy.Highs()
     h.setOptionValue("output_flag", False)
     h.setOptionValue("threads", 1)
+    h.setOptionValue("parallel", "off")
+    h.setOptionValue("simplex_strategy", 1)
+    h.setOptionValue("simplex_max_concurrency", 1)
     h.setOptionValue("solver", "simplex")
     h.setOptionValue("dual_feasibility_tolerance", 1e-8)
     h.setOptionValue("primal_feasibility_tolerance", 1e-8)
@@ -950,7 +955,15 @@ def master(structure, work):
         )
         loaded = len(columns)
         h.setOptionValue("time_limit", max(0.001, work.deadline - time.perf_counter() - 1.0))
-        h.run()
+        status = h.run()
+        if (
+            status == highspy.HighsStatus.kError
+            and h.getModelStatus() == highspy.HighsModelStatus.kNotset
+        ):
+            # A different caller may already own HiGHS's global scheduler.
+            # Borrow it for serial simplex without resetting or resizing it.
+            h.setOptionValue("threads", 0)
+            h.run()
         if h.getModelStatus() != highspy.HighsModelStatus.kOptimal:
             if iteration == 0 and h.getModelStatus() == highspy.HighsModelStatus.kInfeasible:
                 artificial_ids = np.arange(h.getNumCol(), h.getNumCol() + J + K, dtype=np.int32)
@@ -1164,10 +1177,14 @@ def enabled_solve(original):
             any(call.arguments.get(k) is not None or extra.get(k) is not None for k in unsupported)
             or call.arguments.get("solver") is not None
             or extra.get("solver") is not None
+            or call.arguments.get("threads", 1) != 1
             or call.arguments.get("stream", False)
             or model._num_builder_constraint_rows()
         ):
-            print("[feature] name=facility-lagrangian applicable=0 acted=0 seconds=0.0")
+            print(
+                "[feature] name=facility-lagrangian applicable=0 acted=0 seconds=0.0",
+                file=sys.stderr,
+            )
             return original(*args, **kwargs)
         try:
             limit = float(call.arguments["time_limit"])
@@ -1306,14 +1323,16 @@ def enabled_solve(original):
                 if result.solver_stats is None:
                     result.solver_stats = {}
                 result.solver_stats["facility-lagrangian/lower"] = down(bound)
-                print(f"[facility-lagrangian] master_seconds={master_seconds:.9f}")
+                print(f"[facility-lagrangian] master_seconds={master_seconds:.9f}", file=sys.stderr)
                 # Prices are kept in diagnostic output for exact certificate replay.
                 print(
-                    f"[facility-lagrangian] lower={down(bound)!r} prices={prices!r} stop={stats!r}"
+                    f"[facility-lagrangian] lower={down(bound)!r} prices={prices!r} stop={stats!r}",
+                    file=sys.stderr,
                 )
             print(
                 f"[feature] name=facility-lagrangian applicable={int(applicable)} "
-                f"acted={int(bound is not None)} seconds={elapsed:.9f}"
+                f"acted={int(bound is not None)} seconds={elapsed:.9f}",
+                file=sys.stderr,
             )
             return result
         finally:
@@ -1329,7 +1348,10 @@ def enabled_solve(original):
             started = time.perf_counter()
             potential = _potential(instance)
             elapsed = time.perf_counter() - started
-            print(f"[feature] name=facility-lagrangian applicable=0 acted=0 seconds={elapsed:.9f}")
+            print(
+                f"[feature] name=facility-lagrangian applicable=0 acted=0 seconds={elapsed:.9f}",
+                file=sys.stderr,
+            )
             return (solve if potential else original).__get__(instance, owner)
 
     return EnabledSolve()
