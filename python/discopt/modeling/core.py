@@ -4556,8 +4556,10 @@ _NON_GAP_CERTIFICATE_STATUSES = frozenset({"infeasible"})
 #:   ``bound_valid=True``: SCIP's presolve was measured certifying a bound past
 #:   the true optimum of MINLPLib ``ex1252a`` on a faithfully translated model,
 #:   so the number is information, not a certificate.
+#: ``"exact_search"`` is a completed exact finite-domain proof whose attainer
+#: passes the original model verifier.
 BOUND_SOURCES = frozenset(
-    {"bnb_tree", "convex_proof", "root_relaxation", "lp_dual", "external_solver"}
+    {"bnb_tree", "convex_proof", "root_relaxation", "lp_dual", "external_solver", "exact_search"}
 )
 
 #: Statuses that make no claim about the GLOBAL problem (#1148). Imported from

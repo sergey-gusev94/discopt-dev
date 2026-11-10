@@ -1,0 +1,119 @@
+"""Exhaustive contracts of the private exact pool and cover proof."""
+from fractions import Fraction as Q
+from itertools import combinations
+import random
+
+import pytest
+from discopt._rust import PartitionPool
+from discopt.solvers.partition_patterns import pair_representation, Refusal
+
+
+def group(pool, n, *, objective=None, rows=(), fixed=0):
+    objective = objective or (0,[0]*n,[[0]*n for _ in range(n)])
+    pool.group([1<<i for i in range(n)],fixed,0,objective,list(rows),True)
+
+
+def test_conditioned_fixed_one_keeps_both_row_sides():
+    # x=1 conditions 10y-9xy to y. In particular y=1 is feasible.
+    pool=PartitionPool(2,5)
+    q=[[0,-9],[-9,0]]
+    group(pool,2,fixed=1,rows=[(0,-5,[0,10],q,0,0),(0,0,[0,-10],[[0,9],[9,0]],0,0)])
+    assert {m for _,m,_ in pool.winners(list(range(pool.summary()[0])))} == {1,3}
+
+
+def test_ambiguous_final_row_refuses_entire_proof():
+    pool=PartitionPool(1,5)
+    group(pool,1,rows=[(0,0,[1],[[0]],1,3)])
+    assert not pool.summary()[3]
+    with pytest.raises(ValueError,match='ambiguous final'):
+        pool.prove([])
+
+
+def test_publication_only_ambiguity_does_not_remove_exact_finish():
+    pool=PartitionPool(1,5)
+    # Add a feasible zero-cost singleton, and exclude a separate pattern group.
+    group(pool,1)
+    group(pool,1,rows=[(0,0,[2],[[0]],1,3)])
+    assert pool.summary()[3:5] == (True,False)
+    complete,bound,winner,_=pool.prove([])
+    assert complete and bound==0 and len(winner)==1
+
+
+def test_another_row_certifies_exclusion():
+    pool=PartitionPool(1,5)
+    group(pool,1,rows=[(0,0,[1],[[0]],2,2),(0,0,[4],[[0]],1,1)])
+    assert pool.summary()[3:5] == (True,True)
+
+
+def test_random_pools_equal_exhaustive_subsets():
+    rng=random.Random(21041)
+    for _ in range(35):
+        n=5
+        a=[rng.randrange(-7,8) for _ in range(n)]
+        q=[[0]*n for _ in range(n)]
+        for i,j in combinations(range(n),2):
+            q[i][j]=q[j][i]=rng.randrange(-4,5)
+        constant=rng.randrange(-5,2)
+        pool=PartitionPool(n,5)
+        group(pool,n,rows=[(0,constant,a,q,0,0)])
+        expected={mask for mask in range(1,1<<n) if constant+sum(a[i] for i in range(n) if mask>>i&1)+sum(q[i][j] for i,j in combinations(range(n),2) if mask>>i&1 and mask>>j&1)<=0}
+        actual={mask for _,mask,_ in pool.winners(list(range(pool.summary()[0])))}
+        assert actual==expected
+
+
+def test_proof_and_arbitrary_multiplier_correction_equal_exhaustive_covers():
+    pool=PartitionPool(4,5)
+    objective=(0,[-4,2,-3,1],[[0,1,2,-1],[1,0,-3,2],[2,-3,0,4],[-1,2,4,0]])
+    group(pool,4,objective=objective)
+    columns=pool.winners(list(range(pool.summary()[0])))
+    def optimum(mask):
+        if not mask:return 0
+        e=(mask&-mask).bit_length()-1
+        return min(c+optimum(mask^cover) for cover,_,c in columns if cover>>e&1 and cover&mask==cover)
+    oracle=optimum(15)
+    for pi in ([0]*4,[11,-6,3,-9],[-1,-1,-1,-1]):
+        complete,bound,winner,_=pool.prove([pi])
+        assert complete and bound==oracle*65536
+        assert sum(columns[i][2] for i in winner)==oracle
+
+
+def test_triangle_certificate_and_missing_orientation():
+    n=5
+    edges=list(combinations(range(n),2)); index={e:i for i,e in enumerate(edges)}
+    rows=[]
+    for a,b,c in combinations(range(n),3):
+        triple=[index[a,b],index[a,c],index[b,c]]
+        for positive in triple:
+            rows.append({(v,):Q(1 if v==positive else -1) for v in triple})
+    recognized=pair_representation(len(edges),rows)
+    assert recognized[0]==5
+    assert len(recognized[3])==len(rows)
+    with pytest.raises(Refusal):
+        pair_representation(len(edges),rows[:-1])
+    with pytest.raises(Refusal):
+        pair_representation(len(edges),[{m:2*c for m,c in p.items()} for p in rows])
+
+
+def triangle_model(*, carrier_coefficient=4, row_coefficient=1):
+    import discopt.modeling as dm
+    m=dm.Model()
+    x=[m.binary('x'+str(i)) for i in range(3)]
+    t=m.continuous('t',lb=-float('inf'),ub=float('inf'))
+    for i in range(3):
+        m.subject_to(x[i] <= sum(x[j] for j in range(3) if j!=i))
+    m.subject_to(row_coefficient*t >= 1+x[0])
+    m.minimize(carrier_coefficient*t+3*x[0])
+    return m
+
+
+def test_nonunit_epigraph_coefficient_and_full_objective():
+    from discopt.solvers.partition_patterns import attempt
+    r=attempt(triangle_model(carrier_coefficient=4,row_coefficient=2),10)
+    assert r.status=='optimal' and r.objective==r.bound==2
+    assert r.x['t']==.5
+
+
+def test_nonrepresentable_carrier_lift_refuses_before_result():
+    from discopt.solvers.partition_patterns import attempt
+    with pytest.raises(Refusal,match='nonrepresentable carrier'):
+        attempt(triangle_model(carrier_coefficient=3,row_coefficient=3),10)
