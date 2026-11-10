@@ -17,6 +17,7 @@ pub mod parallel;
 pub mod presolve;
 pub mod profile;
 pub mod term_classifier;
+pub mod trim_loss_cells;
 
 /// Returns the version string.
 pub fn version() -> &'static str {
