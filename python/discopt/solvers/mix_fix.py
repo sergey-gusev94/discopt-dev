@@ -633,9 +633,37 @@ def capture(model, budget):
     if len(constraints) > 32768:
         raise Refusal("row limit")
     if model._objective is not None:
-        objective_terms, *_ = expand(model._objective.expression)
-        if any(len(term) > 1 for term in objective_terms):
-            raise Refusal("nonaffine objective route")
+        # The objective is a route screen, never a premise row. Determine its
+        # degree without copying a growing polynomial at each addition.
+        degrees = {}
+        pending = [(model._objective.expression, False)]
+        while pending:
+            node, ready = pending.pop()
+            budget.charge()
+            key = id(node)
+            if key in degrees:
+                continue
+            if type(node) is Variable and key in ids:
+                degrees[key] = 1
+            elif type(node) is Constant and np.asarray(node.value).shape == ():
+                if not math.isfinite(float(node.value)):
+                    raise Refusal("nonfinite objective constant")
+                degrees[key] = 0
+            elif type(node) is UnaryOp and node.op == 'neg':
+                if not ready:
+                    pending.extend(((node, True), (node.operand, False)))
+                    continue
+                degrees[key] = degrees[id(node.operand)]
+            elif type(node) is BinaryOp and node.op in ('+', '-', '*'):
+                if not ready:
+                    pending.extend(((node, True), (node.right, False), (node.left, False)))
+                    continue
+                a, b = degrees[id(node.left)], degrees[id(node.right)]
+                degrees[key] = a + b if node.op == '*' else max(a, b)
+            else:
+                raise Refusal("unsupported objective route")
+            if degrees[key] > 1:
+                raise Refusal("nonaffine objective route")
     if getattr(model, '_builder_quadratic_objective', None) is not None:
         raise Refusal("quadratic builder objective route")
     rows = []

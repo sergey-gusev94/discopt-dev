@@ -205,3 +205,10 @@ def test_refusal_passes_original_call_arguments_unchanged():
 
     wrap_solve(ordinary)(model, time_limit=12, solver='scip')
     assert calls == [(model, 12, 'scip', {})]
+
+
+def test_large_affine_objective_uses_a_degree_screen():
+    model = delivery_toy()
+    model.minimize(sum([model._variables[1]] * 3000))
+    _, result = certify(model)
+    assert 1 in result.caps
