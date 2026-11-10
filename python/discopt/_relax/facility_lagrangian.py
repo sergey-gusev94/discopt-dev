@@ -424,6 +424,15 @@ class Structure:
                         require(self.linear(ell) == 0)
                     require(P == ell)
                     tw[k] = product(ell, zz)
+            # Product identities were already indexed by their assignment.
+            # Reuse that index instead of scanning every item's incidence for
+            # every candidate aggregate of every facility.
+            net_products = {
+                p[2]
+                for entries in self.work.walk(triplets.values())
+                for p in self.work.walk(entries)
+                if p[0] != ell
+            }
             aggregate_candidates = []
             for s in self.work.walk(d.roots):
                 if s in self.items:
@@ -442,20 +451,8 @@ class Structure:
                         aggregate_candidates.append((s, a, ri, "core"))
                     elif attributes and set(tw.values()) <= set(a):
                         aggregate_candidates.append((s, a, ri, "flow"))
-                    elif attributes:
-                        for v in self.work.walk(a):
-                            if v == s:
-                                continue
-                            if any(
-                                d.rows[q].sense == "<="
-                                and self.coefficients(d.rows[q]).get(zz, 0) < 0
-                                and self.coefficients(d.rows[q]).get(v) == 1
-                                and len(d.rows[q].terms) == 2
-                                for zz in self.work.walk(z.values())
-                                for q in self.work.walk(self.incidence[v])
-                            ):
-                                aggregate_candidates.append((s, a, ri, "product"))
-                                break
+                    elif attributes and net_products.intersection(a):
+                        aggregate_candidates.append((s, a, ri, "product"))
             require(len(aggregate_candidates) == 1)
             s, aggregate, ri, kind = aggregate_candidates[0]
             self.used.add(ri)
