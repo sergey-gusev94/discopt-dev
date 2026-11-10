@@ -109,6 +109,7 @@ class Input:
 
 
 def capture(model, work):
+    from discopt.constants import SENTINEL_THRESHOLD
     from discopt.modeling.core import (
         BinaryOp,
         Constant,
@@ -192,7 +193,9 @@ def capture(model, work):
         require(not rr and con.sense in ("==", "<=", ">="))
         rhs = float(con.rhs)
         require(math.isfinite(rhs))
-        rows.append(row(a, con.sense, Q(rhs) - offset))
+        side = Q(rhs) - offset
+        require(abs(side) < Q(float(SENTINEL_THRESHOLD)))
+        rows.append(row(a, con.sense, side))
         entries += len(a)
         require(entries <= 1_000_000)
     lower, upper, binary = [], [], set()

@@ -340,3 +340,16 @@ def test_recognition_charges_the_shared_work_budget():
     work.visits = 20_000_000
     with pytest.raises(Refuse, match="work-visits"):
         Structure(st.data, work)
+
+
+def test_capture_refuses_a_host_infinite_equality_side():
+    import discopt.modeling as dm
+    from discopt._relax.facility_lagrangian import capture
+
+    m = dm.Model()
+    x = m.continuous("x", lb=0, ub=1e21)
+    z = m.binary("z")
+    m.minimize(dm.sqrt(x) + z)
+    m.subject_to(x == 1e20)
+    with pytest.raises(Refuse):
+        capture(m, Work())
