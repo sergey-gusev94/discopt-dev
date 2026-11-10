@@ -41072,3 +41072,9 @@ def _add_cut_witness(witnesses: list, x) -> None:
     witnesses.append(arr.copy())
     if len(witnesses) > _CUT_WITNESS_CAP:
         del witnesses[0]
+
+# Resolve this switch at import time. With it off, solve_model's code object,
+# local layout and call frames are exactly those of the baseline.
+if os.environ.get("DISCOPT_PACKING_FLOORS") == "1":
+    from discopt._relax.packing_floors import enabled_solve as _packing_enabled_solve
+    solve_model = _packing_enabled_solve(solve_model)
