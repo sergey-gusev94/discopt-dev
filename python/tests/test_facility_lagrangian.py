@@ -1,0 +1,286 @@
+"""Independent small-instance checks of the facility certificate contract."""
+
+import itertools
+import math
+import random
+import time
+from fractions import Fraction as Q
+
+import pytest
+from discopt._relax.facility_lagrangian import (
+    Block,
+    Input,
+    Option,
+    Refuse,
+    Structure,
+    Work,
+    down,
+    master,
+    retain_bound,
+    root_box,
+    row,
+)
+
+
+def core(weights=((1, 2), (2, 1)), *, fixed=None, cap=math.inf):
+    J, K = len(weights), len(weights[0])
+    y = list(range(J))
+    z = [[J + j * K + k for k in range(K)] for j in range(J)]
+    s = [J + J * K + j for j in range(J)]
+    n = J + J * K + J
+    lower = [Q(0)] * n
+    upper = [Q(1)] * (J + J * K) + [cap] * J
+    if fixed is not None:
+        j, k, value = fixed
+        lower[z[j][k]] = upper[z[j][k]] = Q(value)
+    rows = [row({z[j][k]: 1 for j in range(J)}, "==", 1) for k in range(K)]
+    for j in range(J):
+        rows.extend(row({z[j][k]: 1, y[j]: -1}, "<=", 0) for k in range(K))
+        rows.append(row({s[j]: 1, **{z[j][k]: -w for k, w in enumerate(weights[j])}}, "==", 0))
+    data = Input(
+        lower,
+        upper,
+        set(y + sum(z, [])),
+        rows,
+        {j: Q(1) for j in y},
+        {ss: (Q(1), Q(0)) for ss in s},
+    )
+    return Structure(data, Work(time.perf_counter() + 30))
+
+
+def test_pricing_matches_exhaustive_with_forced_items_and_extreme_ratios():
+    rng = random.Random(731)
+    for _ in range(100):
+        n = 5
+        weights = {k: Q(rng.randrange(5)) for k in range(n)}
+        alpha = {k: Q(rng.randrange(-8, 7)) for k in range(n)}
+        alpha[0] = Q(-1, 2**1074)
+        weights[0] = Q(1, 2**1074)
+        o = Option(None, Q(0), Q(1), Q(-2), {k: (v, v) for k, v in alpha.items()}, weights)
+        s = object.__new__(Structure)
+        s.data = Input(
+            [Q(1)] + [Q(0)] * (n - 1), [Q(1)] * n, set(range(n)), [], {}, {n: (Q(3), Q(0))}
+        )
+        s.work = Work()
+        b = Block(-1, {k: k for k in range(n)}, n, None, None, [o], [], [], [], None)
+        best, _ = s.price(b, o, [Q(0)] * n)
+        exhaustive = min(
+            o.fixed
+            + sum((alpha[k] for k in S), Q(0))
+            + 3 * root_box(sum((weights[k] for k in S), Q(0)))[0]
+            for mask in range(1 << n)
+            if mask & 1
+            for S in [[k for k in range(n) if mask >> k & 1]]
+        )
+        assert best == exhaustive
+
+
+def test_core_master_bound_vs_enumerated_assignments():
+    s = core()
+    bound, prices, patterns, stats = master(s, s.work)
+    exhaustive = min(
+        sum(
+            1
+            + math.sqrt(
+                sum(s.blocks[j].options[0].weights[k] for k in range(s.K) if assignment[k] == j)
+            )
+            for j in range(2)
+            if j in assignment
+        )
+        for assignment in itertools.product(range(2), repeat=s.K)
+    )
+    assert down(bound) <= exhaustive
+    assert exhaustive - float(bound) < 1e-12
+    assert patterns is not None
+    assert float(s.witness(patterns)[1][1] - bound) < 1e-12
+    assert stats["stop"] == "converged"
+    assert s.certify(prices) == bound
+
+
+def test_input_fixing_and_host_cutoff_fixing_are_distinct():
+    original = core()
+    prices = [4.0, -2.0]
+    before = original.certify(prices)
+    # A host fixing made after capture cannot alter this independent snapshot.
+    host_upper = [float(v) for v in original.data.upper]
+    host_upper[2] = 0.0
+    assert original.certify(prices) == before
+    declared = core(fixed=(0, 0, 0))
+    assert all(0 not in o.alpha for o in declared.blocks[0].options)
+
+
+def test_empty_open_pattern_negative_fixed_cost():
+    s = core()
+    b = s.blocks[0]
+    o = b.options[0]
+    o.fixed = Q(-7)
+    o.alpha = {k: (Q(100), Q(100)) for k in o.alpha}
+    value, selected = s.price(b, o, [Q(0)] * s.K)
+    assert selected == () and value == -7
+
+
+def test_one_ulp_capacity_failure_discards_witness_but_preserves_bound():
+    s = core(weights=((1, 1), (1, 1)), cap=Q(math.nextafter(2.0, 0.0)))
+    bound = s.certify([2.0, 2.0])
+    with pytest.raises(Refuse):
+        s.witness([(0, (0, 1)), (-1, ())])
+    assert s.certify([2.0, 2.0]) == bound
+
+
+def test_duplicate_and_unrecognized_rows_refuse():
+    s = core()
+    d = s.data
+    d.rows.append(d.rows[0])
+    with pytest.raises(Refuse):
+        Structure(d, Work())
+    d.rows.pop()
+    d.rows.append(row({0: 1}, "<=", 0))
+    with pytest.raises(Refuse):
+        Structure(d, Work())
+
+
+def test_square_root_enclosure_and_cancellation():
+    for x in (Q(0), Q(4), Q(2), Q(1, 2**1074), Q(2**2000)):
+        low, high = root_box(x)
+        assert low * low <= x <= high * high
+    assert down(Q(2**60) - 1 - Q(2**60)) == -1
+
+
+def test_refusal_on_arithmetic_or_deadline():
+    with pytest.raises(Refuse):
+        Work().exact(Q(1, 2**5000))
+    with pytest.raises(Refuse):
+        Work(time.perf_counter() - 1).charge()
+
+
+@pytest.mark.parametrize("previous,valid", [(None, False), (999.0, False), (1.0, True)])
+def test_no_incumbent_invalid_bound_retention(previous, valid):
+    from discopt.modeling.core import SolveResult
+
+    result = SolveResult(status="time_limit", bound=previous, bound_valid=valid)
+    assert retain_bound(result, 2.0)
+    assert result.bound == result.root_bound == 2.0
+    assert result.bound_valid and result.bound_source == "root_relaxation"
+    assert result.objective is None and not result.gap_certified
+
+
+def test_conflicting_native_incumbent_is_preserved():
+    from discopt.modeling.core import SolveResult
+
+    result = SolveResult(status="feasible", objective=1.0, bound=0.0, bound_valid=True)
+    assert not retain_bound(result, 2.0)
+    assert result.objective == 1.0 and result.bound == 0.0
+
+
+def service(
+    *,
+    ell_lower=0,
+    ell_upper=10,
+    net_lower=0,
+    net_upper=10,
+    attribute_lower=0,
+    attribute_upper=20,
+    lead=6,
+):
+    # One facility, supplier and item. Every product has its full triplet.
+    lo = list(map(Q, [0, 0, 0, ell_lower, net_lower, attribute_lower, 0, 0, 0, 0, 0, 0]))
+    hi = list(map(Q, [1, 1, 1, ell_upper, net_upper, attribute_upper, 1000, 10, 10, 10, 10, 1]))
+    rows = [
+        row({2: 1}, "==", 1),
+        row({2: 1, 0: -1}, "<=", 0),
+        row({1: 1, 0: -1}, "==", 0),
+        row({5: -1, 7: 1, 2: 1}, "<=", 0),
+        row({6: 1, 9: -1}, "==", 0),
+        row({3: -1, 4: -1, 1: lead}, "<=", 0),
+        row({11: 1, 1: -1}, "<=", 0),
+        row({11: 1, 2: -1}, "<=", 0),
+        row({1: 1, 2: 1, 11: -1}, "<=", 1),
+    ]
+    for parent, w, complement in [(3, 7, 8), (4, 9, 10)]:
+        rows += [
+            row({w: 1, complement: 1, parent: -1}, "==", 0),
+            row({w: 1, 2: -10}, "<=", 0),
+            row({complement: 1, 2: 10}, "<=", 10),
+        ]
+    return Structure(
+        Input(lo, hi, {0, 1, 2}, rows, {0: Q(1)}, {5: (Q(1), Q(0)), 6: (Q(1), Q(0))}), Work()
+    )
+
+
+@pytest.mark.parametrize(
+    "args,expected",
+    [
+        ({}, [(0, 6), (6, 0)]),
+        ({"ell_lower": 8}, [(8, 0)]),
+        ({"net_lower": 2}, [(0, 6), (4, 2)]),
+        ({"net_upper": 3}, [(3, 3), (6, 0)]),
+        ({"ell_upper": 2}, [(0, 6), (2, 4)]),
+    ],
+)
+def test_endpoint_clamps_and_net_lower_bound(args, expected):
+    s = service(**args)
+    b = s.blocks[0]
+    assert [(o.ell, o.nu) for o in b.options] == expected
+    endpoint = min(
+        float(o.fixed + o.alpha[0][0]) + math.sqrt(float(o.weights[0])) for o in b.options
+    )
+    for i in range(1001):
+        ell = (
+            float(s.data.lower[b.ell])
+            + (float(s.data.upper[b.ell]) - float(s.data.lower[b.ell])) * i / 1000
+        )
+        net = max(float(s.data.lower[b.net]), 6 - ell)
+        if net > float(s.data.upper[b.net]):
+            continue
+        assert endpoint <= 1 + math.sqrt(ell + 1) + math.sqrt(net) + 1e-12
+
+
+def test_endpoint_cap_equality_and_one_ulp_failure():
+    service(attribute_upper=7)
+    with pytest.raises(Refuse):
+        service(attribute_upper=math.nextafter(7.0, 0.0))
+    with pytest.raises(Refuse):
+        service(attribute_lower=2)
+
+
+def test_declared_expression_capture_refuses_repeated_columns_and_nonconcave_cost():
+    import discopt.modeling as dm
+    from discopt._relax.facility_lagrangian import capture
+
+    m = dm.Model()
+    x = m.continuous("x", lb=0, ub=10)
+    m.minimize(dm.sqrt(x))
+    m.subject_to(x + x <= 5)
+    with pytest.raises(Refuse):
+        capture(m, Work())
+    m = dm.Model()
+    x = m.continuous("x", lb=0, ub=10)
+    m.minimize(x**2)
+    with pytest.raises(Refuse):
+        capture(m, Work())
+
+
+def test_bound_only_exit_with_none_solver_stats(monkeypatch):
+    import discopt._relax.facility_lagrangian as facility
+    import discopt.modeling as dm
+    from discopt.modeling.core import SolveResult
+
+    m = dm.Model()
+    y = [m.binary(f"y{j}") for j in range(2)]
+    z = [m.binary(f"z{j}") for j in range(2)]
+    s = [m.continuous(f"s{j}", lb=0, ub=10) for j in range(2)]
+    m.subject_to(z[0] + z[1] == 1)
+    for j in range(2):
+        m.subject_to(z[j] <= y[j])
+        m.subject_to(s[j] == z[j])
+    m.minimize(sum(y) + dm.sqrt(s[0]) + dm.sqrt(s[1]))
+    monkeypatch.setattr(
+        facility, "master", lambda st, work: (st.certify([2.0]), [2.0], None, {"stop": "test"})
+    )
+
+    def host(self, time_limit=60, gap_tolerance=1e-4, **kwargs):
+        return SolveResult(status="time_limit", solver_stats=None)
+
+    result = facility.enabled_solve(host)(m)
+    assert result.objective is None and result.bound_valid
+    assert result.bound == 2.0 and result.solver_stats["facility-lagrangian/lower"] == 2.0
