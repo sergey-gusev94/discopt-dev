@@ -183,7 +183,9 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 49 -->
+<!-- live-solver-math-gates: 52 -->
+
+_49 -> 52 (2026-11-09): `DISCOPT_POLAR_PAIR_CONES`, `DISCOPT_POLAR_SHARING` and `DISCOPT_POLAR_PAIR_PERSPECTIVE` merged default-OFF after the MINLP benchmark's decision run (off, available; rows below)._
 
 _50 -> 49 (2026-11-09): `DISCOPT_ROTATED_CONE_ORACLE` graduated default-ON after the MINLP benchmark's decision run (row below)._
 
@@ -656,3 +658,23 @@ Original rows and objective evaluators are retained. No trig certificate is used
 | Flag | Method | Verdict |
 | --- | --- | --- |
 | `DISCOPT_COMPOSITE_ENVELOPES` | Whole scalar ranges and literal radial root bounds under deterministic work caps. | **ON by default** after the class C decision; three repeated radial gains, no clear losses. Reconsider timing because both full runs were disturbed and inactive NLP timings carry a Python frame-layout effect. Opt out with `=0`. |
+
+## Polar pair LP supports
+
+`DISCOPT_POLAR_SHARING`, `DISCOPT_POLAR_PAIR_CONES`,
+and `DISCOPT_POLAR_PAIR_PERSPECTIVE` are default-off
+code-panel candidates owned by the minlp-bench polar-pair-cones topic. The entry
+experiment exposes nine native pairs on powerflow0009p and cone separation
+moves its root bound. Matched angle-row transfer and chord supports remain
+deferred until their source-row acceptance allowances can be certified. This is bound evidence, not a timing claim. The
+feature-on suite, native affected census, off-checks and side-by-side campaign
+decided off, available: switch it on for small and medium AC power-flow models in polar form. Original nonlinear
+rows remain checked. The known argument-reduction issue #2190 is avoided with a
+scoped [-1,1] policy before preprocessing. The frozen baseline is unchanged.
+
+
+| Flag | Structural action | Evidence | Verdict |
+| --- | --- | --- | --- |
+| `DISCOPT_POLAR_PAIR_CONES` | Joint norm supports for matched common-scale sine/cosine products | Local power-flow bound movement; exact direction and stored-row tests, with declared-bound acceptance allowances | Default off after the minlp-bench decision (off, available): better root bounds on small power-flow models, no dual bound within 60 s on some larger ones |
+| `DISCOPT_POLAR_SHARING` | Exact LP links between matched opposite-orientation product carriers | Source-preservation, affine-offset and switch-on/outside-gate identity checks | Default off after the minlp-bench decision (off, available): better root bounds on small power-flow models, no dual bound within 60 s on some larger ones |
+| `DISCOPT_POLAR_PAIR_PERSPECTIVE` | Switched cone on complete products and switched square carriers | Binary and integer-domain switched/factored tests; native switched-pair census | Default off after the minlp-bench decision (off, available); requires the cone switch |

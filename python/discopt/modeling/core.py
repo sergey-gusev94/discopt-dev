@@ -6600,6 +6600,16 @@ def _recover_if_else_auxes(model: "Model") -> int:
     return found
 
 
+from discopt._relax.polar_pair import (
+    scoped as _polar_scoped,
+    current_deadline as _polar_current_deadline,
+    remaining_time_limit as _polar_remaining_time_limit,
+    available_time as _polar_available_time,
+    reserved_deadline as _polar_reserved_deadline,
+    solve_clock_start as _polar_solve_clock_start,
+)
+
+
 class Model:
     """
     A Mixed-Integer Nonlinear Program.
@@ -9725,6 +9735,7 @@ class Model:
 
     # ── Solve ──
 
+    @_polar_scoped
     @_counts_solve_depth
     @_solve_leaves_model_unchanged
     def solve(
@@ -10201,9 +10212,9 @@ class Model:
         TypeError
             If *initial_solution* contains non-Variable keys.
         """
-        # Entry clock: the #844 fallback below caps its budget at what is left of
-        # ``time_limit`` measured from HERE, not from the primary's start.
-        _t_solve0 = _time.perf_counter()
+        # Entry clock: includes an enabled polar gate before this body. The #844
+        # fallback caps its budget at what is left of the requested time_limit.
+        _t_solve0 = _polar_solve_clock_start(self, "solve", time_limit)
         # #1873: refuse the retired McCormick-"nlp" route's options before any
         # route (native kernel, convex kernel, HiGHS, ...) can take the model and
         # silently ignore them.
@@ -10518,7 +10529,7 @@ class Model:
                     "seam for a starting point or its duals. Solve without stream=True to use it."
                 )
             return self._solve_streaming(
-                time_limit=time_limit,
+                time_limit=_polar_available_time(time_limit),
                 gap_tolerance=gap_tolerance,
                 abs_gap_tolerance=abs_gap_tolerance,
                 **kwargs,
@@ -10942,7 +10953,7 @@ class Model:
                         "node_callback": node_callback,
                         "abs_gap_tolerance": abs_gap_tolerance,
                     },
-                    time_limit=time_limit,
+                    time_limit=_polar_available_time(time_limit),
                 )
 
             try:
@@ -10966,10 +10977,11 @@ class Model:
                     # See ``convex_kernel_reserve_seconds`` for the measured closure
                     # of every other candidate (predictor, free seed, pump seed, and
                     # the ORACLE-seed ceiling that kills the #764 port outright).
-                    _ck_reserve = convex_kernel_reserve_seconds(float(time_limit))
+                    _ck_reserve = convex_kernel_reserve_seconds(float(_polar_available_time(time_limit)))
                     _ck_res = try_convex_solve(
                         self,
-                        time_limit=max(0.0, float(time_limit) - _ck_reserve),
+                        time_limit=max(0.0, float(_polar_available_time(time_limit)) - _ck_reserve),
+                        deadline=_polar_reserved_deadline(_ck_reserve),
                         gap_tolerance=gap_tolerance,
                         defer_to=_route_preempts_convex_kernel,
                     )
