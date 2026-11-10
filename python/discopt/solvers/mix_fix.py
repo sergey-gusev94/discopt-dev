@@ -738,7 +738,8 @@ def wrap_solve(function):
                     raise Refusal('unsupported callback or decomposition')
             if options.get('solver') not in (None, 'bb'):
                 raise Refusal('external or separately routed backend')
-            if options.get('presolve_polynomial') or options.get('skip_convex_check'):
+            if (options.get('presolve_polynomial') or options.get('presolve_reverse_ad')
+                    or options.get('skip_convex_check') or options.get('nlp_bb') is True):
                 raise Refusal('unsupported rewrite or forced route')
             budget = Budget(deadline=start + max(0.0, float(options['time_limit'])))
             problem = capture(model, budget)

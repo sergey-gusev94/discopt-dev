@@ -212,3 +212,70 @@ def test_large_affine_objective_uses_a_degree_screen():
     model.minimize(sum([model._variables[1]] * 3000))
     _, result = certify(model)
     assert 1 in result.caps
+
+
+def test_packed_gate_witness_preserves_multiple_gate_counterexample():
+    model = dm.Model()
+    x, stock, old, outflow, inflow = [
+        model.continuous(name, lb=0, ub=1)
+        for name in ('x', 'stock', 'old', 'outflow', 'inflow')
+    ]
+    za, ya, zb, yb, delivery = [model.binary(name) for name in ('za', 'ya', 'zb', 'yb', 'delivery')]
+    model.subject_to(stock - old + outflow - inflow == 0)
+    model.subject_to(x * stock - 0.9 * old + 0.9 * outflow - 0.3 * inflow == 0)
+    model.subject_to(outflow <= 20000 * za)
+    model.subject_to(inflow <= 20000 * ya)
+    model.subject_to(outflow <= zb)
+    model.subject_to(inflow <= yb)
+    model.subject_to(za + ya <= 1)
+    model.subject_to(stock <= delivery)
+    model.subject_to(x + 0.8 * delivery <= 1)
+    import numpy as np
+    from discopt.solver import (
+        _make_evaluator, _infer_constraint_bounds, _check_constraint_feasibility,
+        _is_integer_feasible_solution,
+    )
+    point = np.array([0.2, 0.06, 0, 0.01, 0.07, 0.999995, 0.000005, 1, 1, 1])
+    evaluator = _make_evaluator(model)
+    cl, cu = _infer_constraint_bounds(model, evaluator)
+    assert _check_constraint_feasibility(evaluator, point, cl, cu)
+    assert _is_integer_feasible_solution(point, [5], [5])
+    _, result = certify(model)
+    assert result.records == 1
+    assert result.caps.get(1, Q(1)) >= Q('0.06')
+
+
+@pytest.mark.parametrize('name,records,deliveries,margin', [
+    ('gabriel05', 32, 28, 0.25), ('gabriel07', 80, 76, 6.9),
+])
+def test_imported_network_certificates(name, records, deliveries, margin):
+    import os
+    from pathlib import Path
+    from discopt.modeling import from_nl
+    directory = os.environ.get('MINLPLIB_NL_DIR')
+    if directory is None:
+        pytest.skip('set MINLPLIB_NL_DIR to replay the public MINLPLib certificates')
+    path = Path(directory) / (name + '.nl')
+    model = from_nl(str(path))
+    _, result = certify(model)
+    assert len(result.contradictions) == 1
+    proof = result.contradictions[0]
+    assert proof['records'] == records
+    assert len(proof['deliveries']) == deliveries
+    assert float(proof['margin']) > margin
+
+
+@pytest.mark.parametrize('option', ['nlp_bb', 'presolve_reverse_ad', 'presolve_polynomial'])
+def test_uncovered_solve_modes_refuse_before_action(option):
+    from discopt.solvers.mix_fix import wrap_solve
+    model = delivery_toy()
+    calls = []
+
+    def ordinary(model, time_limit=60, nlp_bb=None, presolve_reverse_ad=False,
+                 presolve_polynomial=False, **kwargs):
+        calls.append(model)
+        return object()
+
+    wrap_solve(ordinary)(model, **{option: True})
+    assert calls == [model]
+    assert float(model._variables[1].ub) == 1
