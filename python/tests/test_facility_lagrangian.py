@@ -284,3 +284,31 @@ def test_bound_only_exit_with_none_solver_stats(monkeypatch):
     result = facility.enabled_solve(host)(m)
     assert result.objective is None and result.bound_valid
     assert result.bound == 2.0 and result.solver_stats["facility-lagrangian/lower"] == 2.0
+
+
+def test_sparse_phase_one_columns_never_become_witnesses():
+    # All-item/empty seeds cover the shared item twice, so Phase I is necessary.
+    data = Input(
+        [Q(0)] * 8,
+        [Q(1)] * 6 + [Q(10)] * 2,
+        set(range(6)),
+        [
+            row({2: 1}, "==", 1),
+            row({3: 1, 4: 1}, "==", 1),
+            row({5: 1}, "==", 1),
+            row({2: 1, 0: -1}, "<=", 0),
+            row({3: 1, 0: -1}, "<=", 0),
+            row({4: 1, 1: -1}, "<=", 0),
+            row({5: 1, 1: -1}, "<=", 0),
+            row({6: 1, 2: -1, 3: -1}, "==", 0),
+            row({7: 1, 4: -1, 5: -1}, "==", 0),
+        ],
+        {0: Q(1), 1: Q(1)},
+        {6: (Q(1), Q(0)), 7: (Q(1), Q(0))},
+    )
+    st = Structure(data, Work())
+    bound, prices, patterns, stats = master(st, st.work)
+    assert stats["phase_one"] and stats["stop"] == "converged"
+    assert float(bound) == pytest.approx(3 + math.sqrt(2), abs=1e-12)
+    assert patterns is not None
+    assert float(st.witness(patterns)[1][1] - bound) < 1e-12

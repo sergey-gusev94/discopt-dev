@@ -784,6 +784,9 @@ def master(structure, work):
     columns = []
     seen = set()
     loaded = 0
+    real_ids = []
+    artificial_ids = None
+    phase_one = False
 
     def add(j, oi, S):
         key = j, oi, tuple(sorted(S))
@@ -859,9 +862,10 @@ def master(structure, work):
         for (j, oi, S), c in pending:
             indices.extend([j] + [J + k for k in S])
             starts.append(len(indices))
+        real_ids.extend(range(h.getNumCol(), h.getNumCol() + len(pending)))
         h.addCols(
             len(pending),
-            np.array([c for _, c in pending]),
+            np.zeros(len(pending)) if phase_one else np.array([c for _, c in pending]),
             np.zeros(len(pending)),
             np.full(len(pending), highspy.kHighsInf),
             len(indices),
@@ -873,16 +877,58 @@ def master(structure, work):
         h.setOptionValue("time_limit", max(0.001, work.deadline - time.perf_counter() - 1.0))
         h.run()
         if h.getModelStatus() != highspy.HighsModelStatus.kOptimal:
+            if iteration == 0 and h.getModelStatus() == highspy.HighsModelStatus.kInfeasible:
+                artificial_ids = np.arange(h.getNumCol(), h.getNumCol() + J + K, dtype=np.int32)
+                h.changeColsCost(
+                    len(real_ids), np.array(real_ids, dtype=np.int32), np.zeros(len(real_ids))
+                )
+                h.addCols(
+                    J + K,
+                    np.ones(J + K),
+                    np.zeros(J + K),
+                    np.full(J + K, highspy.kHighsInf),
+                    J + K,
+                    np.arange(J + K + 1, dtype=np.int32),
+                    np.arange(J + K, dtype=np.int32),
+                    np.ones(J + K),
+                )
+                phase_one = True
+                continue
             reason = "master-status"
             break
         sol = h.getSolution()
+        if phase_one and sum(sol.col_value[i] for i in artificial_ids) <= 1e-7:
+            h.changeColsBounds(J + K, artificial_ids, np.zeros(J + K), np.zeros(J + K))
+            h.changeColsCost(
+                len(real_ids), np.array(real_ids, dtype=np.int32), np.array([c for _, c in columns])
+            )
+            phase_one = False
+            continue
+        if phase_one:
+            previous = len(columns)
+            for j, b in enumerate(blocks):
+                for oi, o in enumerate(b.options):
+                    selected = tuple(
+                        k
+                        for k in o.alpha
+                        if sol.row_dual[J + k] > 0 or not structure.allowed(b.z[k], 0)
+                    )
+                    value = -sum(sol.row_dual[J + k] for k in selected)
+                    work.charge(len(o.alpha))
+                    if value < sol.row_dual[j] - 1e-7:
+                        add(j, oi, selected)
+            if len(columns) == previous:
+                reason = "phase-one-refusal"
+                break
+            continue
         lam = sol.row_dual[J:]
         require(all(math.isfinite(v) for v in lam))
         prices = list(lam)
-        positive = [columns[i][0] for i, v in enumerate(sol.col_value) if v > 1e-7]
+        real_values = [sol.col_value[i] for i in real_ids]
+        positive = [columns[i][0] for i, v in enumerate(real_values) if v > 1e-7]
         if (
             len(positive) == J
-            and all(abs(v - 1) < 1e-7 for v in sol.col_value if v > 1e-7)
+            and all(abs(v - 1) < 1e-7 for v in real_values if v > 1e-7)
             and len({j for j, oi, S in positive}) == J
         ):
             patterns = [(oi, S) for j, oi, S in sorted(positive)]
@@ -900,7 +946,12 @@ def master(structure, work):
         best,
         prices,
         patterns,
-        {"stop": reason, "iterations": iteration + 1, "columns": len(columns)},
+        {
+            "stop": reason,
+            "iterations": iteration + 1,
+            "columns": len(columns),
+            "phase_one": artificial_ids is not None,
+        },
     )
 
 
