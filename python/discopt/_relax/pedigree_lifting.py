@@ -82,6 +82,7 @@ def capture(root, refs, budget):
     reduction or floating coefficient accumulation takes place here.
     """
     result = {}
+    budget.magnitude = Q(0)
     stack = [(root, Q(1))]
     while stack:
         budget.visits += 1
@@ -108,6 +109,9 @@ def capture(root, refs, budget):
                 continue
         todo, factors = [node], []
         while todo:
+            budget.visits += 1
+            if budget.visits > 1_000_000:
+                raise Refuse("capture visits")
             budget.charge()
             a = todo.pop()
             if isinstance(a, Constant):
@@ -134,6 +138,7 @@ def capture(root, refs, budget):
             if len(factors) > 2 or len(todo) > 8:
                 raise Refuse("degree or product budget")
         if coef:
+            budget.magnitude += abs(coef)
             key = tuple(sorted(factors))
             result[key] = bounded(result.get(key, Q(0)) + coef)
             budget.terms += len(key) == 2
@@ -290,24 +295,29 @@ def plan(model, deadline):
         if any(len(k) == 2 for k in p):
             if quad is not None or c.sense != "<=":
                 raise Refuse("single upper quadratic row required")
-            quad = ({k: v for k, v in p.items() if k}, exact(c.rhs) - p.get((), Q(0)))
+            quad = (
+                {k: v for k, v in p.items() if k},
+                exact(c.rhs) - p.get((), Q(0)),
+                exact(c.rhs),
+                budget.magnitude,
+            )
         else:
             captured.append((p, exact(c.rhs), c.sense))
     if quad is None:
         raise Refuse("no quadratic row")
-    poly, rhs = quad
+    poly, rhs, raw_rhs, magnitude = quad
     # verify_point snaps selections before evaluating original rows (#1380).
     # Thus its 1e-5 integrality window is not a quadratic perturbation.
     # Continuous fixed-zero coordinates retain the 1e-6 box allowance.
     # Use e=1e-6 uniformly (conservative for snapped selections). The row
     # allowance is ABS_TOL * max(1, |rhs|, max_j |J_j| |x_j|), not a sum.
     e = exact(1e-6)
-    mag = sum(abs(v) for v in poly.values()) * (1 + e) ** 2
+    mag = magnitude * (1 + e) ** 2
     gradients = {}
     for (i, j), c in poly.items():
         gradients[i] = gradients.get(i, Q(0)) + abs(c)
         gradients[j] = gradients.get(j, Q(0)) + abs(c)
-    tau = exact(1e-6) * max(1, abs(rhs), max(gradients.values()) * (1 + e) ** 2)
+    tau = exact(1e-6) * max(1, abs(raw_rhs), abs(rhs), max(gradients.values()) * (1 + e) ** 2)
     beta = Q(16 * budget.visits, 2**52) * mag + Q(4 * budget.visits, 2**100)
     rows, lo, hi, delta = certificate(poly, selected, rhs, e, tau, beta, budget)
     rows.extend(
