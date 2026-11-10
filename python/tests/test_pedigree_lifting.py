@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import time
+import tracemalloc
 from fractions import Fraction as Q
 
 import numpy as np
@@ -206,5 +207,16 @@ def test_remaining_affine_rows_have_an_independent_rounding_contract():
 def test_variable_budget_refuses_before_building_capture_tables():
     m = Model()
     m.binary("many", shape=(1_000_001,))
-    with pytest.raises(Refuse, match="variable budget"):
-        plan(m, time.perf_counter() + 10)
+    tracing = tracemalloc.is_tracing()
+    if not tracing:
+        tracemalloc.start()
+    initial, _ = tracemalloc.get_traced_memory()
+    tracemalloc.reset_peak()
+    try:
+        with pytest.raises(Refuse, match="variable budget"):
+            plan(m, time.perf_counter() + 10)
+        _, peak = tracemalloc.get_traced_memory()
+        assert peak - initial < 1_000_000
+    finally:
+        if not tracing:
+            tracemalloc.stop()
