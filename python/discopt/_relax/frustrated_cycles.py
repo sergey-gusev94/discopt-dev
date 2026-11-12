@@ -1004,7 +1004,7 @@ def adopt(source, model, remaining):
         native,eta=native_allowance(data,model,product=deviations)
         raw,_=native_allowance(data,source,raw=True)
         floor=min(acceptance_endpoint(data,data.bound,native),acceptance_endpoint(data,data.bound,raw))
-        if floor<=float(data.half)+1e-6:
+        if F(floor)-data.half<F(1,200)*max(F(1),abs(data.half)):
             raise Refusal("acceptance allowance erases predicted improvement")
         # All premises are now verified. This global row is safe for the actual
         # adopted price, and feeds opaque MILP backends without new callbacks.
@@ -1134,6 +1134,8 @@ def finish(model,result,raw=False):
     try:
         allowance,_=native_allowance(data,model,raw=True)
         floor=acceptance_endpoint(data,data.bound,allowance)
+        if F(floor)-data.half<F(1,200)*max(F(1),abs(data.half)):
+            raise Refusal("acceptance allowance erases the publication margin")
         source_price=_source_point(data,result,allowance)
         sign=-1 if data.sense==ObjectiveSense.MAXIMIZE else 1
         if source_price is not None:
