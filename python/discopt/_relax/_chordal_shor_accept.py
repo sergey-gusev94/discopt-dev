@@ -302,12 +302,10 @@ def accepted_domain(model, problem, budget):
                 zero_bounds[a] = (Q(0), Q(0))
             constant_error = Q(0)
             for rid in uppers:
-                _, error, _ = majorants(bodies[rid], index, zero_bounds, budget)
+                _, error = _allowance(bodies[rid], index, zero_bounds, budget, Q(0))
                 coef = next(v for k, v in problem.source_rows[rid][0].items() if len(k) == 2)
-                constant_error = max(constant_error, error[1] / abs(coef))
-            hp = (hi + _ATOL * max(Q(1), abs(hi)) + constant_error + Q(8_000_000) * _TINY) / (
-                1 - gamma
-            )
+                constant_error = max(constant_error, error / abs(coef))
+            hp = (hi + constant_error + Q(8_000_000) * _TINY) / (1 - gamma)
             f = math.sqrt(float(hp))
             q = Q(f)
             while q * q < hp:

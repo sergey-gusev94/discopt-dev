@@ -38,7 +38,12 @@ def network(gap=0.0, polar=False, offset=0.0):
         a = v * v
         b = w * w
         pair = v * w * dm.cos(t - s)
-        point = {"y": 1.0, "v": 1.0, "w": 1.0, "t": 0.0, "s": 0.0}
+        z = m.continuous("z", lb=0.5, ub=2)
+        q = m.continuous("q", lb=-1, ub=1)
+        flow = m.continuous("flow", lb=-4, ub=4)
+        m.subject_to(flow == w * z * dm.cos(s - q))
+        m.subject_to(z * z <= 4)
+        point = {"y": 1.0, "v": 1.0, "w": 1.0, "t": 0.0, "s": 0.0, "z": 1.0, "q": 0.0, "flow": 1.0}
     else:
         e = m.continuous("e", lb=-2, ub=2)
         f = m.continuous("f", lb=-2, ub=2)
