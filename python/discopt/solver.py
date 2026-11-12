@@ -14660,7 +14660,7 @@ def solve_model(
     # preprocessing, and ``_remaining_budget()`` lets each preprocessing phase
     # clamp its own internal budget to the time actually left.
     if _frustrated_cycles.ENABLED:
-        time_limit = _frustrated_cycles.prepare(model, time_limit)
+        time_limit = _frustrated_cycles.prepare(model, time_limit, False, gap_tolerance, abs_gap_tolerance)
     _solve_t0 = time.perf_counter()
 
     def _remaining_budget() -> float:

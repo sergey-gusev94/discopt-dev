@@ -10,17 +10,19 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 import contextvars
 import math
+import struct
+import sys
 import time
 import weakref
 
 import numpy as np
 
 from discopt.modeling.core import (
-    BinaryOp, Constant, IndexExpression, Model, ObjectiveSense, Parameter,
+    BinaryOp, Constant, Constraint, IndexExpression, Model, ObjectiveSense, Parameter,
     SumExpression, SumOverExpression, UnaryOp, Variable, VarType,
 )
 
-from discopt._relax.frustrated_cycles_entry import ENABLED
+from discopt._relax.frustrated_cycles_entry import ENABLED, ORIGINAL_PERF_COUNTER
 F = Fraction
 ZERO = F(0)
 HALF = F(1, 2)
@@ -44,8 +46,40 @@ class Budget:
             raise Refusal("normalization deadline")
 
 
+def _platform():
+    """Check the primitive-arithmetic premise on the actual worker platform.
+
+    No libm error bound is assumed. Fraction owns certification; native affine
+    evaluation uses binary64 primitive operations, including gradual underflow.
+    """
+    f=sys.float_info
+    if (f.radix,f.mant_dig,f.max_exp)!=(2,53,1024) or struct.pack(">d",1.)!=bytes.fromhex("3ff0000000000000"):
+        raise Refusal("unsupported binary64 arithmetic")
+    tiny=f.min*.5
+    if tiny==0 or tiny+tiny!=f.min or math.ulp(0.)!=float.fromhex("0x0.0000000000001p-1022"):
+        raise Refusal("gradual underflow is unavailable")
+
+
+def _down(value):
+    """Convert exactly, then verify outwardness rather than trusting libm."""
+    try:
+        rounded=float(value)
+    except OverflowError:
+        raise Refusal("outward conversion overflow") from None
+    if not math.isfinite(rounded):
+        raise Refusal("nonfinite outward conversion")
+    if F(rounded)>value:
+        rounded=math.nextafter(rounded,-math.inf)
+    if not math.isfinite(rounded) or F(rounded)>value:
+        raise Refusal("outward conversion failed")
+    return rounded
+
+
 def _number(value):
-    v = float(value)
+    try:
+        v = float(value)
+    except (TypeError,ValueError,OverflowError):
+        raise Refusal("nonscalar numeric data") from None
     if not math.isfinite(v):
         raise Refusal("nonfinite coefficient")
     return F(v)
@@ -72,6 +106,17 @@ class Quadratic:
     original_polynomial: dict = field(default_factory=dict)
     objective_polynomial: dict = field(default_factory=dict)
     support: list = field(default_factory=list)
+    short_support: list = field(default_factory=list)
+    variables: tuple = ()
+    layout: tuple = ()
+    objective_expression: object = None
+    carrier_expression: object = None
+    carrier_sense: str | None = None
+    sense: object = None
+    prepare_seconds: float = 0.
+    gap_tolerance: float = 1e-4
+    abs_gap_tolerance: float | None = None
+    finalized: bool = False
     bound: F | None = None
     acceptance_bound: float | None = None
     seconds: float = 0.
@@ -81,7 +126,7 @@ class Quadratic:
 
 
 class _Reader:
-    def __init__(self, model, budget):
+    def __init__(self, model, budget, snapshot=None):
         self.budget = budget
         self.boxes = []
         self.binary = []
@@ -90,14 +135,19 @@ class _Reader:
         self.unbounded_products = set()
         for var in model._variables:
             self.offsets[id(var)] = len(self.boxes)
-            lb = np.broadcast_to(np.asarray(var.lb), var.shape or ()).reshape(-1)
-            ub = np.broadcast_to(np.asarray(var.ub), var.shape or ()).reshape(-1)
+            if snapshot is None:
+                try:
+                    lb = np.broadcast_to(np.asarray(var.lb,dtype=float), var.shape or ()).reshape(-1)
+                    ub = np.broadcast_to(np.asarray(var.ub,dtype=float), var.shape or ()).reshape(-1)
+                except (TypeError,ValueError):
+                    raise Refusal("unsupported variable bounds before lowering") from None
             for elem in range(var.size):
-                lo, hi = float(lb[elem]), float(ub[elem])
+                i=len(self.boxes)
+                lo,hi = (float(lb[elem]),float(ub[elem])) if snapshot is None else snapshot.boxes[i]
                 if math.isnan(lo) or math.isnan(hi) or lo > hi:
                     raise Refusal("invalid variable box")
                 self.boxes.append((lo, hi))
-                self.binary.append(var.var_type in (VarType.INTEGER, VarType.BINARY) and lo >= 0 and hi <= 1)
+                self.binary.append(var.var_type in (VarType.INTEGER, VarType.BINARY) and lo >= 0 and hi <= 1 if snapshot is None else snapshot.binary[i])
                 index = np.unravel_index(elem, var.shape) if var.shape else None
                 self.references.append(var if index is None else var[index[0] if len(index) == 1 else index])
 
@@ -105,18 +155,28 @@ class _Reader:
         if isinstance(node, Variable):
             if node.size != 1:
                 raise Refusal("array leaf outside a scalar contraction")
+            if id(node) not in self.offsets:
+                raise Refusal("foreign variable before lowering")
             return self.offsets[id(node)]
         if isinstance(node, IndexExpression) and isinstance(node.base, Variable):
             var = node.base
             index = node.index
             if isinstance(index, (int, np.integer)) and len(var.shape) == 1:
                 elem = int(index)
+                if elem<0: elem+=var.size
             elif isinstance(index, tuple) and all(isinstance(i, (int, np.integer)) for i in index):
+                if len(index)!=len(var.shape):
+                    raise Refusal("nonscalar variable slice")
+                index=tuple(int(i)+dim if int(i)<0 else int(i) for i,dim in zip(index,var.shape))
+                if any(i<0 or i>=dim for i,dim in zip(index,var.shape)):
+                    raise Refusal("variable index before lowering")
                 elem = int(np.ravel_multi_index(index, var.shape))
             else:
                 raise Refusal("unsupported variable index")
             if elem < 0 or elem >= var.size:
                 raise Refusal("invalid variable index")
+            if id(var) not in self.offsets:
+                raise Refusal("foreign variable before lowering")
             return self.offsets[id(var)] + elem
         return None
 
@@ -135,7 +195,7 @@ class _Reader:
                 todo.append((node.operand, -scale))
             elif isinstance(node, SumOverExpression):
                 todo.extend((term, scale) for term in reversed(node.terms))
-            elif isinstance(node, SumExpression) and getattr(node.operand, "shape", None) == ():
+            elif isinstance(node, SumExpression):
                 todo.append((node.operand, scale))
             else:
                 terms.append((node, scale))
@@ -233,7 +293,7 @@ def _evaluate(poly, point, products=None):
             value = F(1)
             for i in mono:
                 value *= point[i]
-        result += coef*value
+        result = _checked(result+coef*value)
     return result
 
 
@@ -250,7 +310,9 @@ def capture(model, *, deadline=math.inf):
     objective = {m: sign*c for m, c in objective.items()}
     rows = []
     for row in model._constraints:
-        if float(row.rhs) != 0 or row.sense not in ("<=", ">=", "=="):
+        if not isinstance(row,Constraint):
+            raise Refusal("nonalgebraic constraint before lowering")
+        if _number(row.rhs) != 0 or row.sense not in ("<=", ">=", "=="):
             raise Refusal("unsupported row semantics")
         rows.append((reader.expand(row.body), row.sense))
     nonlinear = [i for i, (p, _) in enumerate(rows) if any(len(m) == 2 for m in p)]
@@ -366,10 +428,18 @@ def capture(model, *, deadline=math.inf):
                     colours[v] = wanted; todo.append(v)
     if not frustrated:
         raise Refusal("balanced graph")
-    return Quadratic(polynomial, reader.boxes, reader.binary, reader.references,
+    data = Quadratic(polynomial, reader.boxes, reader.binary, reader.references,
                      atoms, constant, half, carrier, multiplier, model,
                      original_polynomial=original_polynomial,
                      objective_polynomial=objective)
+    data.sense=model._objective.sense
+    data.variables=tuple(model._variables)
+    data.layout=tuple((id(v),v.shape,v.size) for v in data.variables)
+    data.objective_expression=model._objective.expression
+    if carrier:
+        data.carrier_expression=model._constraints[carrier[0]].body
+        data.carrier_sense=model._constraints[carrier[0]].sense
+    return data
 
 
 def certify(data, proposed):
@@ -450,7 +520,9 @@ def pack(data):
         capacities.append((compact[u],compact[v],rounded,odd))
     short, long, data.wedges, data.scans, _ = frustrated_cycle_pack(
         len(vertices), capacities, 100_000_000, 50_000_000, 1_000_000)
-    candidates = [certify(data, short), certify(data, long)]
+    short_checked=certify(data,short)
+    data.short_support=short_checked[1]
+    candidates = [short_checked, certify(data, long)]
     data.bound, data.support = max(candidates, key=lambda item: item[0])
     return data.bound
 
@@ -524,9 +596,7 @@ def acceptance_endpoint(data, bound, allowance):
     rounded = float(endpoint)
     if not math.isfinite(rounded) or abs(rounded) >= 1e19:
         raise Refusal("native objective infinity")
-    if F(rounded) > endpoint:
-        rounded = math.nextafter(rounded,-math.inf)
-    return rounded
+    return _down(endpoint)
 
 
 # A weak pending owner avoids retaining a solved Model. An outer Model.solve
@@ -535,39 +605,78 @@ def acceptance_endpoint(data, bound, allowance):
 _PENDING_OWNER = contextvars.ContextVar("frustrated_cycles_pending_owner", default=None)
 
 
-def prepare(model, time_limit, outer=False):
-    """Complete bounded preparation, then return the ordinary solve's budget.
-
-    Both solve entry points retain their original local-variable table. No
-    preparation frame remains active during classification, B&B or NLP callbacks.
-    """
+def _active_owners(model):
     import sys
-    pending = _PENDING_OWNER.get()
+    frame=sys._getframe(1)
+    count=0
+    try:
+        while frame is not None:
+            if frame.f_code.co_qualname=="Model.solve" and frame.f_globals.get("__name__")==Model.__module__ and frame.f_locals.get("self") is model:
+                count+=1
+            frame=frame.f_back
+    finally:
+        del frame
+    return count
+
+
+def prepare(model,time_limit,outer=False,gap_tolerance=1e-4,abs_gap_tolerance=None):
+    """Return before ordinary solving; retain no preparation frame in callbacks."""
+    try:
+        _platform()
+    except Refusal:
+        return time_limit
+    if time.perf_counter is not ORIGINAL_PERF_COUNTER:
+        return time_limit  # An injected solve clock cannot price real preparation work.
+    if model._objective is None or any(not isinstance(row,Constraint) for row in model._constraints):
+        return time_limit
+    units=0
+    for variable in model._variables:
+        try:
+            lo=np.broadcast_to(np.asarray(variable.lb,dtype=float),variable.shape or ())
+            hi=np.broadcast_to(np.asarray(variable.ub,dtype=float),variable.shape or ())
+        except (TypeError,ValueError):
+            return time_limit
+        units+=int(np.count_nonzero((lo==0)&(hi==1)))
+        if units>=2: break
+    if units<2:
+        return time_limit
+    try:
+        limit=float(time_limit)
+    except (TypeError,ValueError):
+        return time_limit  # The ordinary API owns invalid-argument errors.
+    if math.isnan(limit) or limit<=0:
+        return time_limit
+    existing=getattr(model,"_frustrated_cycles",None)
+    owners=_active_owners(model)
+    if existing is not None and not existing.finalized and getattr(existing,"outer",False) and owners>=(2 if outer else 1):
+        return time_limit
+    pending=_PENDING_OWNER.get()
     if not outer and pending is not None and pending() is model:
         _PENDING_OWNER.set(None)
-        frame = sys._getframe(1)
-        try:
-            while frame is not None:
-                if frame.f_code is Model.solve.__code__ and frame.f_locals.get("self") is model:
-                    return time_limit
-                frame = frame.f_back
-        finally:
-            del frame
-    started = time.perf_counter()
+        if owners:
+            return time_limit
+    started=time.perf_counter()
     if outer:
         _PENDING_OWNER.set(weakref.ref(model))
-    # A repeated solve must never inherit a certificate from an earlier model.
-    if hasattr(model, "_frustrated_cycles"):
+    if hasattr(model,"_frustrated_cycles"):
         del model._frustrated_cycles
     try:
-        data = capture(model, deadline=started + min(1.0, max(0.0, float(time_limit))*.02))
-        pack(data)
-        data.seconds = time.perf_counter()-started
-        data.outer = outer
-        model._frustrated_cycles = data
+        data=capture(model,deadline=started+limit)
+        if time.perf_counter()<started+limit:
+            pack(data)
+        else:
+            data.bound,data.support=certify(data,[])
+        data.seconds=time.perf_counter()-started
+        data.prepare_seconds=data.seconds
+        data.outer=outer
+        data.gap_tolerance=gap_tolerance
+        data.abs_gap_tolerance=abs_gap_tolerance
+        model._frustrated_cycles=data
     except Refusal:
         pass
-    return max(0.0, float(time_limit)-(time.perf_counter()-started))
+    # A valid positive user budget can be spent in preparation. Passing zero
+    # would turn an honest timeout into the API's invalid-argument exception.
+    return max(math.ulp(0.),limit-(time.perf_counter()-started))
 
 
 def _gamma(operations):
@@ -585,6 +694,8 @@ def _magnitudes(reader, expression, eta, carrier=None):
     free carrier must remain affine even in intermediate nodes.
     """
     cache = {}
+    underflow = {}
+    delta=F(math.ulp(0.))
     stack = [(expression, False)]
     operations = 0
     while stack:
@@ -596,6 +707,7 @@ def _magnitudes(reader, expression, eta, carrier=None):
         reader.budget.charge()
         leaf = reader.leaf(node)
         if leaf is not None:
+            underflow[key]=(ZERO,ZERO)
             if leaf == carrier:
                 cache[key] = (ZERO, F(1))
             else:
@@ -607,6 +719,7 @@ def _magnitudes(reader, expression, eta, carrier=None):
                 cache[key] = (max(abs(F(lo)), abs(F(hi)))+eta[leaf], ZERO)
             continue
         if isinstance(node, (Constant, Parameter)):
+            underflow[key]=(ZERO,ZERO)
             cache[key] = (abs(_number(np.asarray(node.value).reshape(()))), ZERO)
             continue
         if isinstance(node, UnaryOp) and node.op == "neg":
@@ -615,7 +728,7 @@ def _magnitudes(reader, expression, eta, carrier=None):
         elif isinstance(node, SumOverExpression):
             children = list(node.terms)
             op = "sum"
-        elif isinstance(node, SumExpression) and getattr(node.operand, "shape", None) == ():
+        elif isinstance(node, SumExpression):
             children = [node.operand]
             op = "sum"
         elif isinstance(node, BinaryOp) and node.op in ("+", "-", "*", "/", "**"):
@@ -628,29 +741,100 @@ def _magnitudes(reader, expression, eta, carrier=None):
             stack.extend((child, False) for child in reversed(children))
             continue
         values = [cache[id(child)] for child in children]
+        augmented=[tuple(a+b for a,b in zip(cache[id(child)],underflow[id(child)])) for child in children]
         operations += len(children)
         if op == "sum":
             value = (sum((v[0] for v in values), ZERO), sum((v[1] for v in values), ZERO))
+            aug=(sum((v[0] for v in augmented),ZERO)+delta*max(1,len(children)),sum((v[1] for v in augmented),ZERO))
         elif op == "*":
             (a,b),(c,d) = values
             if b*d:
                 raise Refusal("nonlinear carrier intermediate")
             value = (a*c,a*d+b*c)
+            (aa,bb),(cc,dd)=augmented
+            aug=(aa*cc+delta,aa*dd+bb*cc)
         elif op == "/":
+            if not isinstance(children[1],(Constant,Parameter)):
+                raise Refusal("computed denominator lacks an evaluation witness")
             denominator = reader.expand(children[1])
             if set(denominator) != {()} or not denominator[()]:
                 raise Refusal("nonconstant evaluation denominator")
             value = tuple(v/abs(denominator[()]) for v in values[0])
+            aug=tuple(v/abs(denominator[()]) for v in augmented[0])
+            aug=(aug[0]+delta,aug[1])
         else:
-            exponent = reader.expand(children[1])
-            if set(exponent) != {()} or exponent[()] not in (0,1,2):
-                raise Refusal("unsupported evaluation exponent")
-            a,b = values[0]
-            if exponent[()] == 2 and b:
-                raise Refusal("squared carrier intermediate")
-            value = (F(1),ZERO) if exponent[()] == 0 else values[0] if exponent[()] == 1 else (a*a,ZERO)
+            # Python/Rust power evaluation may use platform libm. The native
+            # affine route has no power nodes; source publication refuses them
+            # until an explicit primitive-evaluation witness is available.
+            raise Refusal("power evaluation lacks a primitive arithmetic witness")
         cache[key] = tuple(_checked(v) for v in value)
-    return (*cache[id(expression)], operations)
+        underflow[key]=tuple(_checked(a-b) for a,b in zip(aug,value))
+    a,b=cache[id(expression)]
+    da,db=underflow[id(expression)]
+    error=_gamma(2*operations+8)
+    return a,b,operations,(1+error)*da,(1+error)*db
+
+
+
+def _affine_magnitudes(reader,expression,eta,carrier):
+    poly=reader.expand(expression)
+    a=b=ZERO
+    for mono,c in poly.items():
+        if not mono: a+=abs(c)
+        elif len(mono)!=1: raise Refusal("nonaffine native pricing")
+        elif mono[0]==carrier: b+=abs(c)
+        else:
+            i=mono[0]; lo,hi=reader.boxes[i]
+            if not math.isfinite(lo) or not math.isfinite(hi):
+                raise Refusal("unbounded native affine term")
+            a+=abs(c)*(max(abs(F(lo)),abs(F(hi)))+eta[i])
+    n=2*len(poly)+8
+    return a,b,n,F(math.ulp(0.))*n,ZERO
+
+
+def _standard_form(data,model,reader,rows,objective):
+    """Match exact collected rows to the actual matrix and logical columns."""
+    from discopt.solver import _highs_std_form
+    _,n,sf=_highs_std_form(model)
+    if n!=len(reader.boxes) or sf.m!=len(rows):
+        raise Refusal("native standard-form layout changed")
+    price={():_number(sf.obj_const)} if sf.obj_const else {}
+    price.update({(i,):_number(c) for i,c in enumerate(sf.c[:n]) if c})
+    if price!=objective or np.any(sf.c[n:]):
+        raise Refusal("native matrix price differs from exact affine price")
+    integer=set(map(int,sf.int_idx))
+    for i,is_binary in enumerate(reader.binary):
+        if is_binary and i not in integer: raise Refusal("native binary flag was lost")
+    # A coefficient silently dropped by HiGHS cannot remain a proof premise.
+    if any(0<abs(v)<=1e-12 for v in sf.A.data):
+        raise Refusal("native matrix has a droppable coefficient")
+    from collections import Counter
+    expected=Counter()
+    for row,p in zip(model._constraints,rows):
+        sign=-1 if row.sense==">=" else 1
+        expected[(row.sense=="==",tuple(sorted((m,sign*c) for m,c in p.items() if c)))]+=1
+    actual=Counter(); matrix=sf.A.tocsr(); logicals=set()
+    for r in range(sf.m):
+        p={():-_number(sf.b[r])} if sf.b[r] else {}
+        logical=[]
+        for col,v in zip(matrix.indices[matrix.indptr[r]:matrix.indptr[r+1]],matrix.data[matrix.indptr[r]:matrix.indptr[r+1]]):
+            if col<n: p[(int(col),)]=_number(v)
+            else: logical.append((int(col),_number(v)))
+        equality=not logical
+        if logical:
+            if len(logical)!=1: raise Refusal("unsupported native logical row")
+            col,c=logical[0]
+            if col in logicals or abs(c)!=1 or sf.xl[col]!=0 or sf.xu[col]<0:
+                raise Refusal("unsupported native logical bounds")
+            logicals.add(col)
+            equality=sf.xu[col]==0
+            if not equality and sf.xu[col]<1e19:
+                raise Refusal("bounded native logical column")
+            if c<0: p={m:-v for m,v in p.items()}
+        actual[(equality,tuple(sorted(p.items())))]+=1
+    if actual!=expected:
+        raise Refusal("native matrix rows differ from exact affine premises")
+    return sf
 
 
 def native_allowance(data, model, *, product=None, raw=False):
@@ -662,7 +846,14 @@ def native_allowance(data, model, *, product=None, raw=False):
     Integer snapping only tightens these bounds. No backend value is a premise.
     """
     from discopt.validation import feasibility as f
-    reader = _Reader(model, Budget())
+    _platform()
+    if raw:
+        from types import SimpleNamespace
+        if tuple((id(v),v.shape,v.size) for v in data.variables)!=data.layout:
+            raise Refusal("changed declared variable layout")
+        reader=_Reader(SimpleNamespace(_variables=data.variables),Budget(),data)
+    else:
+        reader = _Reader(model, Budget())
     relative = max(_number(f.BOUND_REL_TOL), F(1,10**6))
     absolute = max(_number(f.ABS_TOL), F(1,10**6))
     eta = []
@@ -674,14 +865,16 @@ def native_allowance(data, model, *, product=None, raw=False):
     original_eta = eta[:len(data.boxes)]
     allowance = Acceptance(original_eta, product=product or {}, original_pricing=raw)
     # Price the stored objective AST, including large cancelling constants.
-    a,b,n = _magnitudes(reader,model._objective.expression,eta,carrier)
-    allowance.objective_absolute = _gamma(2*n+4)*a
+    objective_expression=data.objective_expression if raw else model._objective.expression
+    a,b,n,da,db = _magnitudes(reader,objective_expression,eta,carrier) if raw else _affine_magnitudes(reader,objective_expression,eta,carrier)
+    allowance.objective_absolute = _gamma(2*n+4)*a+da
     if carrier is not None:
-        objective_coefficient = abs(data.objective_polynomial[(carrier,)])
-        allowance.objective_relative = _gamma(2*n+4)*b/objective_coefficient
-        row = model._constraints[data.carrier[0]]
-        a,b,n = _magnitudes(reader,row.body,eta,carrier)
-        poly = reader.expand(row.body)
+        objective_poly=data.objective_polynomial if raw else reader.expand(objective_expression)
+        objective_coefficient = abs(objective_poly[(carrier,)])
+        allowance.objective_relative = (_gamma(2*n+4)*b+db)/objective_coefficient
+        expression=data.carrier_expression if raw else model._constraints[data.carrier[0]].body
+        a,b,n,da,db = _magnitudes(reader,expression,eta,carrier) if raw else _affine_magnitudes(reader,expression,eta,carrier)
+        poly = reader.expand(expression)
         # Every supported row is degree <=2, and z occurs only linearly.
         gradient = ZERO
         for mono,coefficient in poly.items():
@@ -693,10 +886,10 @@ def native_allowance(data, model, *, product=None, raw=False):
                     raise Refusal("nonlinear native carrier")
                 gradient += abs(coefficient)*(2+eta[i]+eta[j])
         noise = F(1,10**6)+_gamma(2*n+8)
-        allowance.carrier_absolute = absolute+_number(f.FEASIBLE_DISTANCE_TOL)*gradient+noise*a
-        allowance.carrier_relative = noise*b/abs(data.carrier[2])
+        allowance.carrier_absolute = 3*absolute/(1-relative)+_number(f.FEASIBLE_DISTANCE_TOL)*gradient+noise*a+da
+        allowance.carrier_relative = (noise*b+db)/abs(poly[(carrier,)])
     else:
-        allowance.objective_absolute = _gamma(2*n+4)*a
+        allowance.objective_absolute = _gamma(2*n+4)*a+da
     return allowance, eta
 
 
@@ -707,6 +900,12 @@ def _fortet(data, model):
     if n0 != len(data.boxes) or spec is None or any(s[0]!="z" or len(s[1])!=2 for s in spec):
         raise Refusal("unsupported Fortet provenance")
     reader = _Reader(model,Budget())
+    if tuple((id(v),v.shape,v.size) for v in model._variables[:len(data.variables)])!=data.layout:
+        raise Refusal("changed Fortet variable layout")
+    for i in range(n0):
+        if data.carrier and i==data.carrier[1]: continue
+        if reader.boxes[i][0]<data.boxes[i][0] or reader.boxes[i][1]>data.boxes[i][1]:
+            raise Refusal("widened Fortet source box")
     if any(reader.references[i] is not data.references[i] for i in range(n0) if not isinstance(data.references[i],IndexExpression)):
         raise Refusal("changed original variable layout")
     product = {tuple(sorted(s[1])): n0+i for i,s in enumerate(spec)}
@@ -726,7 +925,7 @@ def _fortet(data, model):
     from discopt.validation.feasibility import FEASIBLE_DISTANCE_TOL, ABS_TOL
     # Each Fortet row has at most three unit terms. This covers its gradient
     # distance cap, both native relative tests, and stored floating evaluation.
-    e = _number(ABS_TOL)+3*_number(FEASIBLE_DISTANCE_TOL)+(F(1,10**6)+_gamma(16))*3*(1+max((eta[i] for mono,k in product.items() for i in (*mono,k)),default=ZERO))
+    e = 3*_number(ABS_TOL)+3*_number(FEASIBLE_DISTANCE_TOL)+(F(1,10**6)+_gamma(16))*3*(1+max((eta[i] for mono,k in product.items() for i in (*mono,k)),default=ZERO))
     row_deviation={}
     for mono,k in product.items():
         i,j=mono
@@ -753,6 +952,7 @@ def _fortet(data, model):
         row=substitute(rows[data.carrier[0]])
         for mono,c in row.items():
             reader.add(semantic,mono,-data.multiplier*c)
+    _standard_form(data,model,reader,rows,objective)
     if semantic != data.polynomial:
         raise Refusal("native objective does not match captured polynomial")
     return product,row_deviation,deviations
@@ -790,9 +990,7 @@ def _row(data, mask, product, row_deviation, eta):
     # An exact power-of-two scale and downward-rounded side retain the proof.
     scale=F(2)**max(0,max(abs(c) for c in coefficients.values()).bit_length()-1)
     side=(rhs-allowance)/scale
-    rounded=float(side)
-    if F(rounded)>side: rounded=math.nextafter(rounded,-math.inf)
-    return {i:float(F(c)/scale) for i,c in coefficients.items()},rounded
+    return {i:float(F(c)/scale) for i,c in coefficients.items()},_down(side)
 
 
 def adopt(source, model, remaining):
@@ -811,24 +1009,42 @@ def adopt(source, model, remaining):
         # All premises are now verified. This global row is safe for the actual
         # adopted price, and feeds opaque MILP backends without new callbacks.
         sign=-1 if model._objective.sense==ObjectiveSense.MAXIMIZE else 1
-        model.subject_to(sign*model._objective.expression >= floor)
+        reader=_Reader(model,Budget())
+        objective=reader.expand(model._objective.expression)
+        coefficient={m:sign*c for m,c in objective.items() if m}
+        maximum=max((abs(c) for c in coefficient.values()),default=ZERO)
+        if not maximum: raise Refusal("empty native objective floor")
+        scale=F(2)**(maximum.numerator.bit_length()-maximum.denominator.bit_length())
+        if any(F(float(c/scale))!=c/scale or abs(float(c/scale))<=1e-12 for c in coefficient.values()):
+            raise Refusal("objective-floor scaling is not exactly representable")
+        expression=sum(float(c/scale)*reader.references[m[0]] for m,c in coefficient.items())
+        side=_down((F(floor)-sign*objective.get((),ZERO))/scale)
+        model.subject_to(expression >= side)
         data.acceptance_bound=floor
         data.native_certified=True
         model._frustrated_cycles=data
-        _root_rows(data,model,product,row_deviation,eta,float(remaining)*.1)
+        model._frustrated_cycles_native=data
+        left=max(0.,float(remaining)-(time.perf_counter()-started))
+        _root_rows(data,model,product,row_deviation,eta,left*.1,left)
     except Refusal as error:
         data.refusal=str(error)
     finally:
         data.seconds+=time.perf_counter()-started
 
 
-def _root_rows(data,model,product,row_deviation,eta,budget):
+def _root_rows(data,model,product,row_deviation,eta,budget,remaining):
     from discopt._rust import frustrated_cycle_separate
     from discopt.solver import _highs_std_form
     from discopt.solvers.lp_milp_highs import solve_lp_std
     from discopt.modeling.core import Constraint
     refs=_Reader(model,Budget()).references
-    seen=set(); total=0; scans=0; deadline=time.perf_counter()+budget
+    from discopt.solver import _role2_deadline
+    seen=set(); total=0; scans=0
+    whole_deadline=time.perf_counter()+remaining
+    # The caller deadline remains active in deterministic mode. Only the
+    # component slice below is neutralized; the fixed row/arc caps still apply.
+
+    deadline=_role2_deadline(time.perf_counter()+budget)
     def add(mask):
         nonlocal total
         signature=tuple(sorted(mask))
@@ -838,14 +1054,14 @@ def _root_rows(data,model,product,row_deviation,eta,budget):
         model._constraints.append(Constraint(expression,">=",side))
         seen.add(signature); total+=1
         return True
-    for edges in data.support[:1000]:
+    for edges in data.short_support[:1000]:
         if len(edges)<=4:
             add([(edge,data.atoms[edge][3]) for edge in edges])
     vertices=sorted({i for u,v,_,_ in data.atoms for i in (u,v)})
     compact={i:j for j,i in enumerate(vertices)}
     edges=[(compact[u],compact[v],float(c),odd) for u,v,c,odd in data.atoms]
     for _ in range(100):
-        left=deadline-time.perf_counter()
+        left=min(deadline,whole_deadline)-time.perf_counter()
         if left<=.01 or total>=10000 or scans>=200_000_000: break
         _,_,sf=_highs_std_form(model)
         out=solve_lp_std(sf.relaxed(),time_limit=left)
@@ -871,37 +1087,85 @@ def _root_rows(data,model,product,row_deviation,eta,budget):
 
 def seed(tree,model):
     data=getattr(model,"_frustrated_cycles",None)
-    if data is not None and getattr(data,"native_certified",False):
+    if data is not None and getattr(model,"_frustrated_cycles_native",None) is data:
         # The exception is limited to the checked full-box certificate, with
         # allowances for native Fortet and raw original pricing. General LP
         # cut-pool reuse and other engines' root bounds remain unchanged.
         tree.seed_root_bound(data.acceptance_bound)
 
 
+def _source_point(data,result,allowance):
+    if result.x is None or result.objective is None:
+        return None
+    point=[]
+    for variable in data.variables:
+        if variable.name not in result.x:
+            raise Refusal("result does not carry the declared source point")
+        values=np.asarray(result.x[variable.name],dtype=float).reshape(-1)
+        if values.size!=variable.size or not np.isfinite(values).all():
+            raise Refusal("invalid declared source point")
+        point.extend(_number(v) for v in values)
+    for i,(lo,hi) in enumerate(data.boxes):
+        rho=allowance.coordinate[i]
+        if math.isfinite(lo) and point[i]<F(lo)-rho or math.isfinite(hi) and point[i]>F(hi)+rho:
+            raise Refusal("returned point exceeds source coordinate allowance")
+        if data.binary[i] and abs(point[i]-round(point[i]))>rho:
+            raise Refusal("returned point exceeds source integrality allowance")
+    if data.carrier:
+        activity=_evaluate(data.carrier[3],point)
+        error=allowance.carrier_absolute+allowance.carrier_relative*abs(data.carrier[2]*point[data.carrier[1]])
+        if data.multiplier>0 and activity<-error or data.multiplier<0 and activity>error:
+            raise Refusal("returned point exceeds source carrier allowance")
+    value=float(_evaluate(data.objective_polynomial,point))
+    if not math.isfinite(value):
+        raise Refusal("nonfinite source price")
+    return value
+
+
 def finish(model,result,raw=False):
     data=getattr(model,"_frustrated_cycles",None)
-    if data is None: return result
+    if data is None or data.finalized:
+        return result
+    # The outer Model owns its declared-model presentation. Its existing
+    # guards run before this final step; direct solve_model owns the same step.
+    if getattr(data,"outer",False) and (not raw or _active_owners(model)>1):
+        return result
+    started=time.perf_counter()
     try:
-        floor=data.acceptance_bound
-        if raw:
-            allowance,_=native_allowance(data,model,raw=True)
-            original=acceptance_endpoint(data,data.bound,allowance)
-            floor=original if floor is None else min(floor,original)
-        if floor is None: return result
-        sign=-1 if model._objective.sense==ObjectiveSense.MAXIMIZE else 1
-        if result.objective is not None and sign*result.objective<floor:
-            raise AssertionError("frustrated-cycle certificate exceeds accepted incumbent")
+        allowance,_=native_allowance(data,model,raw=True)
+        floor=acceptance_endpoint(data,data.bound,allowance)
+        source_price=_source_point(data,result,allowance)
+        sign=-1 if data.sense==ObjectiveSense.MAXIMIZE else 1
+        if source_price is not None:
+            if source_price<floor:
+                raise AssertionError("frustrated-cycle certificate exceeds its source-priced incumbent")
+            new_objective=sign*source_price
+            if new_objective!=result.objective:
+                from discopt.solver import _withhold_stale_certificate
+                result.objective=new_objective
+                status,gap,certified,bound=_withhold_stale_certificate(
+                    result.status,result.objective,result.bound,result.gap,bool(result.gap_certified),sign<0,
+                    data.gap_tolerance,1e-6 if data.abs_gap_tolerance is None else data.abs_gap_tolerance,
+                    "frustrated-cycle source pricing")
+                result.status,result.gap,result.gap_certified=status,gap,certified
+                result._set_bound(bound,valid=bound is not None,source=result.bound_source if bound is not None else None)
         current=sign*result.bound if result.bound is not None and result.bound_valid else -math.inf
         if floor>current:
             result._set_bound(sign*floor,valid=True,source="frustrated_cycles")
             if result.objective is not None:
                 from discopt.solvers._gap import reported_gap
                 result.gap=reported_gap(result.objective,result.bound)
-        if raw or not getattr(data,"outer",False):
-            print(f"[feature] name=frustrated-cycles applicable=1 acted=1 seconds={data.seconds:.9f}")
-            print(f"frustratedcycles counters: atoms={len(data.atoms)} bound={floor:.17g} rows={data.rows} arcs={data.scans} wedges={data.wedges}")
-    except Refusal:
-        pass
+        data.seconds+=time.perf_counter()-started
+        result.wall_time+=data.prepare_seconds+time.perf_counter()-started
+        data.finalized=True
+        print(f"[feature] name=frustrated-cycles applicable=1 acted=1 seconds={data.seconds:.9f}")
+        print(f"frustratedcycles counters: atoms={len(data.atoms)} bound={floor:.17g} rows={data.rows} arcs={data.scans} wedges={data.wedges}")
+    except Refusal as error:
+        data.seconds+=time.perf_counter()-started
+        result.wall_time+=data.prepare_seconds+time.perf_counter()-started
+        data.finalized=True
+        print(f"[feature] name=frustrated-cycles applicable=1 acted={int(getattr(data,'native_certified',False) or data.rows>0)} seconds={data.seconds:.9f}")
+        print(f"frustratedcycles publication refusal: {error}")
     return result
 
 
@@ -913,14 +1177,15 @@ def uniform_rows(ctx,model):
     """
     data=getattr(model,"_frustrated_cycles",None)
     if data is None or ctx.n_orig != len(data.boxes): return
+    if tuple((id(v),v.shape,v.size) for v in model._variables)!=data.layout: return
     started=time.perf_counter()
     try:
         _,eta=native_allowance(data,model,raw=True)
-        product={tuple(sorted(m)):int(k) for m,k in ctx.bilinear_map.items()}
+        product={tuple(sorted(m)):int(k) for m,k in ctx.bilinear_map.items() if int(k)>=ctx.n_orig}
         # Auxiliaries here are relaxation-only: they can be completed with the
         # true product at an accepted original point. Pay only clipping motion.
         deviations={m:eta[m[0]]+eta[m[1]]+2*(eta[m[0]]+eta[m[1]]+eta[m[0]]*eta[m[1]]) for m in product}
-        for edges in data.support[:1000]:
+        for edges in data.short_support[:1000]:
             if len(edges)>4: continue
             try:
                 coefficients,side=_row(data,[(e,data.atoms[e][3]) for e in edges],product,deviations,eta)

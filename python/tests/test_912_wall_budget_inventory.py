@@ -464,6 +464,11 @@ _SLICE_CATEGORY = {(p, s): c for p, s, c in KNOWN_SLICES}
 
 # (module-relative path, source line, category). See the module docstring.
 KNOWN: tuple[tuple[str, str, str], ...] = (
+    # Frustrated-cycle preparation spends the caller's remaining solve budget.
+    ("_relax/frustrated_cycles.py", "whole_deadline=time.perf_counter()+remaining", "contract"),
+    # The optional adopted-root LP loop spends at most 10% in timed mode;
+    # deterministic mode neutralizes this slice and retains fixed work caps.
+    ("_relax/frustrated_cycles.py", "deadline=_role2_deadline(time.perf_counter()+budget)", "residual"),
     # #1624: the convex-route probe classifies under the caller's own deadline,
     # so classification stops when the caller's time_limit is spent -- the
     # ``contract`` role. The probe's work is bounded by its own budget, not this.
@@ -886,8 +891,11 @@ def test_residual_count_is_visible():
     # panel). A wall-clock observation by design -- it races two exact formulations
     # because no structural predictor survived -- and off under ``deterministic``;
     # see its KNOWN entry.
-    assert len(residual) == 23, (
-        f"the #912 residual inventory changed ({len(residual)} entries, expected 23). "
+    # 23 -> 24: default-OFF frustrated-cycle root separation, limited to 10%
+    # of remaining time and suppressed in deterministic mode. The code panel
+    # and corpus decision must assess this new bound-changing component.
+    assert len(residual) == 24, (
+        f"the #912 residual inventory changed ({len(residual)} entries, expected 24). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "
         "backlog — see the module docstring for the evidence and the condition that "
@@ -1032,8 +1040,9 @@ def test_1116_wrapped_gates_stay_wrapped():
         "— this probe has stopped measuring (rule 6)"
     )
     # 11 -> 12: LOA's convexity-certification slice (#1775 G4.1).
-    assert len(wrapped) == 12, (
-        f"the #1116 role-2 suppression count changed ({len(wrapped)} gates, expected 12).\n"
+    # 12 -> 13: frustrated-cycle separation is wrapped from introduction.
+    assert len(wrapped) == 13, (
+        f"the #1116 role-2 suppression count changed ({len(wrapped)} gates, expected 13).\n"
         + "\n".join(f"  {p}: {s}" for p, s in sorted(wrapped))
     )
     for path, line in wrapped:

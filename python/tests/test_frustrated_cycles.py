@@ -236,3 +236,75 @@ def test_fixed_substitution_does_not_publish_without_native_witness():
     # tolerance permits a small excursion, amplified by the original cost.
     with pytest.raises(Refusal,match='substitution acceptance witness'):
         native_allowance(data,m,raw=True)
+
+
+def test_platform_and_outward_conversion_contract():
+    from discopt._relax.frustrated_cycles import _platform, _down
+    _platform()
+    for exact in [F(1,3),-F(1,3),F(1,2**1075),-F(1,2**1075),F(2**60)+1]:
+        assert F(_down(exact))<=exact
+
+
+def test_scaled_intermediate_underflow_is_paid():
+    from discopt._relax.frustrated_cycles import native_allowance
+    m=triangle()
+    x=m._variables[0]
+    m.minimize(m._objective.expression+((float.fromhex('0x0.0000000000001p-1022')*x)*.5)*2.**1000)
+    data=capture(m)
+    allowance,_=native_allowance(data,m,raw=True)
+    assert allowance.objective_absolute>=F(1,2**75)
+
+
+def test_source_power_refuses_without_a_platform_libm_assumption():
+    from discopt._relax.frustrated_cycles import native_allowance
+    m=triangle()
+    m.minimize(m._objective.expression-m._variables[0]**2)
+    with pytest.raises(Refusal,match='primitive arithmetic witness'):
+        native_allowance(capture(m),m,raw=True)
+
+
+def test_native_standard_form_is_a_proof_premise(monkeypatch):
+    import discopt.solver as solver
+    from discopt._relax.binary_multilinear_reform import reformulate_binary_multilinear
+    from discopt._relax.frustrated_cycles import _fortet
+    m=triangle(); data=capture(m); linear=reformulate_binary_multilinear(m)
+    ordinary=solver._highs_std_form
+    def changed(model):
+        lp,n,sf=ordinary(model)
+        sf.c[0]+=1
+        return lp,n,sf
+    monkeypatch.setattr(solver,'_highs_std_form',changed)
+    with pytest.raises(Refusal,match='matrix price'):
+        _fortet(data,linear)
+
+
+def test_prepare_refuses_unlowered_foreign_variables_and_clock_injection(monkeypatch):
+    from discopt._relax.frustrated_cycles import prepare
+    import time
+    m=triangle(); other=dm.Model(); y=other.binary('foreign')
+    m.minimize(m._objective.expression+y)
+    assert prepare(m,10)<=10
+    assert not hasattr(m,'_frustrated_cycles')
+    m=triangle()
+    monkeypatch.setattr(time,'perf_counter',lambda: 123.)
+    assert prepare(m,10)==10
+    assert not hasattr(m,'_frustrated_cycles')
+
+
+def test_fallback_tree_never_uses_an_adopted_models_seed():
+    from discopt._relax.frustrated_cycles import seed
+    m=triangle(); data=capture(m); data.acceptance_bound=-1.; data.native_certified=True
+    m._frustrated_cycles=data
+    class Tree:
+        def seed_root_bound(self,value):
+            pytest.fail('unverified fallback tree was seeded')
+    seed(Tree(),m)
+
+
+def test_source_snapshot_survives_bounds_tightening():
+    from discopt._relax.frustrated_cycles import native_allowance
+    m=triangle(); data=capture(m)
+    before,_=native_allowance(data,m,raw=True)
+    m._variables[0].lb=1
+    after,_=native_allowance(data,m,raw=True)
+    assert before==after

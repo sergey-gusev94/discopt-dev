@@ -10155,8 +10155,8 @@ class Model:
         TypeError
             If *initial_solution* contains non-Variable keys.
         """
-        if _frustrated_cycles.ENABLED:
-            time_limit = _frustrated_cycles.prepare(self, time_limit, True)
+        if _frustrated_cycles.ENABLED and not stream:
+            time_limit = _frustrated_cycles.prepare(self, time_limit, True, gap_tolerance, abs_gap_tolerance)
 
         # Entry clock: the #844 fallback below caps its budget at what is left of
         # ``time_limit`` measured from HERE, not from the primary's start.
@@ -10259,6 +10259,8 @@ class Model:
                     if _unrecentred.solver_stats is None:
                         _unrecentred.solver_stats = {}
                     _unrecentred.solver_stats["recentre/skipped"] = str(exc)
+                if _frustrated_cycles.ENABLED and isinstance(_unrecentred, SolveResult):
+                    _unrecentred = _frustrated_cycles.finish(self, _unrecentred, True)
                 return _unrecentred
             if _rc is not None:
                 _solve_args["time_limit"] = _left_of_limit()
@@ -10304,6 +10306,8 @@ class Model:
                             _val_exc,
                         )
                         result.validation_report = None
+                if _frustrated_cycles.ENABLED:
+                    result = _frustrated_cycles.finish(self, result, True)
                 return result
 
         # Reject misspelled / unknown solve() keyword arguments loudly (M6).
@@ -10932,6 +10936,8 @@ class Model:
                 self._withhold_default_box_certificate(_ck_res)
                 self._withhold_user_big_m_certificate(_ck_res, _ubm_snapshot)
                 self._withhold_conservative_ro_certificate(_ck_res)
+                if _frustrated_cycles.ENABLED:
+                    _ck_res = _frustrated_cycles.finish(self, _ck_res, True)
                 return _ck_res
 
         from discopt._relax.deadline import deadline_scope
