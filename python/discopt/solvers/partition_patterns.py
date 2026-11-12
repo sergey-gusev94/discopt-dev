@@ -171,7 +171,7 @@ def evaluate(poly, ones):
     return sum(c for m, c in poly.items() if all(v in ones for v in m))
 
 
-def source(model, budget):
+def source(model, budget, stats=None):
     if type(model) is not Model:
         raise Refusal('model type')
     for attr in ('_parameters', '_builder_linear_blocks', '_builder_linear_objective',
@@ -198,6 +198,7 @@ def source(model, budget):
             if carrier is not None or v.var_type != VarType.CONTINUOUS or not (np.isneginf(v.lb).all() and np.isposinf(v.ub).all()):
                 raise Refusal('domain')
             carrier = i
+    if stats is not None:stats['domain_passed']=True
     owned = {id(v): i for i, v in enumerate(variables)}
     obj, objraw = polynomial(model._objective.expression, owned, budget, carrier)
     sign = 1 if model._objective.sense == ObjectiveSense.MINIMIZE else -1
@@ -405,7 +406,7 @@ def attempt(model, seconds, *, stats=None, scan_only=False, search_limit=200_000
         stats = {}
     from discopt._rust import PartitionPool
     budget = Budget(seconds)
-    variables, obj, rows, margins, original, source_obj, sign, carrier, lift = source(model, budget)
+    variables, obj, rows, margins, original, source_obj, sign, carrier, lift = source(model, budget, stats)
     binaries = [i for i in range(len(variables)) if i != carrier]
     # Source extraction uses original indices. Compact them for recognition.
     compact = {v: i for i, v in enumerate(binaries)}
@@ -750,6 +751,10 @@ def enter(entry):
     finally:
         state['seconds']=time.perf_counter()-started
         entry['_partition_remaining_time']=max(0.,float(entry['time_limit'])-state['seconds'])
+        state['deducted']=bool(state.get('domain_passed'))
+        if state['deducted']:
+            entry['time_limit']=entry['_partition_remaining_time']
+            entry['incumbent_time_extension']=max(0.,float(entry.get('incumbent_time_extension',0))-state['seconds'])
         _emit(state)
 
 
@@ -776,10 +781,7 @@ def finish(result,args,kwargs):
     from discopt import debug
     active=_ACTIVE_REQUEST.get()
     if active is not None and active[0] is model and getattr(debug._TLS,'depth',0)==0:
-        if active[1]['outcome']=='proof-finish':
-            result.wall_time=max(float(result.wall_time or 0),active[1]['seconds'])
-        else:
-            result.wall_time=float(result.wall_time or 0)+active[1]['seconds']
+        result.wall_time=max(float(result.wall_time or 0),time.perf_counter()-active[1]['start'])
         _ACTIVE_REQUEST.set(None)
     if not hasattr(model,'__dict__'):return result
     state=model.__dict__.pop(_BINDING,None)
@@ -812,4 +814,4 @@ def clock_start(model):
     # Anchoring before the completed step charges proof time once, preserves the
     # caller's option values, and leaves no additional active callback frame.
     active=_ACTIVE_REQUEST.get()
-    return active[1]['start'] if active is not None and active[0] is model else time.perf_counter()
+    return active[1]['start'] if active is not None and active[0] is model and not active[1].get('deducted') else time.perf_counter()
