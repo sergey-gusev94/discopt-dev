@@ -640,7 +640,7 @@ class Engine:
 
     def setup(self):
         tiny = math.ulp(0.0)
-        if tiny * 1.0 != tiny:
+        if (tiny * 1.0).hex() != tiny.hex():
             raise Refuse("nonstandard subnormal mode")
         s = self.s
         w = self.w
