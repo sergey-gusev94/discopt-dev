@@ -464,6 +464,22 @@ _SLICE_CATEGORY = {(p, s): c for p, s, c in KNOWN_SLICES}
 
 # (module-relative path, source line, category). See the module docstring.
 KNOWN: tuple[tuple[str, str, str], ...] = (
+    # Default-OFF facility pricing: deterministic visits, columns, iterations
+    # and exact-arithmetic caps govern ordinary work. These clocks are the
+    # explicitly reviewed safety limits for proposals and weak progress; they
+    # can change which certified price is retained on slow/large models, so
+    # they are residual, not the caller's contract. Final exact checking has
+    # its reserved share; no incomplete price is ever published as a proof.
+    (
+        "_relax/facility_lagrangian.py",
+        "work.deadline = time.perf_counter() + proposal_seconds",
+        "residual",
+    ),
+    (
+        "_relax/facility_lagrangian.py",
+        "weak_deadline = min(work.deadline, time.perf_counter() + 2.0)",
+        "residual",
+    ),
     # #1624: the convex-route probe classifies under the caller's own deadline,
     # so classification stops when the caller's time_limit is spent -- the
     # ``contract`` role. The probe's work is bounded by its own budget, not this.
@@ -886,8 +902,13 @@ def test_residual_count_is_visible():
     # panel). A wall-clock observation by design -- it races two exact formulations
     # because no structural predictor survived -- and off under ``deterministic``;
     # see its KNOWN entry.
-    assert len(residual) == 23, (
-        f"the #912 residual inventory changed ({len(residual)} entries, expected 23). "
+    # 23 -> 25: facility pricing's proposal/final split and weak-progress safety
+    # caps, added behind its default-OFF structural gate. The coordinator asked
+    # for both reserved exact checking and a limit on a clearly weak master.
+    # Deterministic work caps coexist with these clocks; this records their
+    # remaining effect rather than claiming they are caller-owned deadlines.
+    assert len(residual) == 25, (
+        f"the #912 residual inventory changed ({len(residual)} entries, expected 25). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "
         "backlog — see the module docstring for the evidence and the condition that "
