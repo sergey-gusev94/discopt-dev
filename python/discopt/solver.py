@@ -13546,7 +13546,7 @@ def _stamp_layer_timing(fn: _F) -> _F:
                 result = fn(*args, **kwargs)
         finally:
             if _PARTITION_PATTERNS and sys.exc_info()[0] is not None:
-                _partition_abort(args,kwargs)
+                _partition_abort(args, kwargs)
             _route_note = (
                 _ROUTE_FALLBACK_NOTE[_route_depth]
                 if len(_ROUTE_FALLBACK_NOTE) > _route_depth
@@ -13598,7 +13598,7 @@ def _stamp_layer_timing(fn: _F) -> _F:
         if not isinstance(result, SolveResult):
             return result
         if _PARTITION_PATTERNS:
-            result = _partition_finish(result,args,kwargs)
+            result = _partition_finish(result, args, kwargs)
         spent = _timing.since(before)
         wall = result.wall_time if result.wall_time else elapsed
 
@@ -13966,9 +13966,21 @@ def _validate_gdp_options(gdp_method: str, gdp_options: object) -> dict[str, Any
 _PARTITION_PATTERNS = os.environ.get("DISCOPT_PARTITION_PATTERNS", "0") == "1"
 if _PARTITION_PATTERNS:
     from discopt.solvers.partition_patterns import (
-        enter as _partition_enter, seed_tree as _partition_seed_tree,
-        finish as _partition_finish, abort as _partition_abort, clock_start as _partition_clock_start,
+        abort as _partition_abort,
     )
+    from discopt.solvers.partition_patterns import (
+        clock_start as _partition_clock_start,
+    )
+    from discopt.solvers.partition_patterns import (
+        enter as _partition_enter,
+    )
+    from discopt.solvers.partition_patterns import (
+        finish as _partition_finish,
+    )
+    from discopt.solvers.partition_patterns import (
+        seed_tree as _partition_seed_tree,
+    )
+
 
 @_solve_leaves_model_unchanged
 @_refusing_on_callback_failure
