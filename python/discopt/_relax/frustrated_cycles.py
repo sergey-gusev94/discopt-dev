@@ -134,6 +134,8 @@ class _Reader:
         self.offsets = {}
         self.unbounded_products = set()
         for var in model._variables:
+            if var.size>1_000_000-self.budget.visits:
+                raise Refusal("coordinate visit budget")
             self.offsets[id(var)] = len(self.boxes)
             if snapshot is None:
                 try:
@@ -142,6 +144,8 @@ class _Reader:
                 except (TypeError,ValueError,OverflowError):
                     raise Refusal("unsupported variable bounds before lowering") from None
             for elem in range(var.size):
+                self.budget.visits+=1
+                self.budget.charge()
                 i=len(self.boxes)
                 lo,hi = (float(lb[elem]),float(ub[elem])) if snapshot is None else snapshot.boxes[i]
                 if math.isnan(lo) or math.isnan(hi) or lo > hi:
@@ -626,29 +630,12 @@ def _active_owners(model):
 
 
 def prepare(model,time_limit,outer=False,gap_tolerance=1e-4,abs_gap_tolerance=None):
-    """Return before ordinary solving; retain no preparation frame in callbacks."""
+    """Return before ordinary solving; charge successful and refused gate work."""
+    owners=_active_owners(model)
     if outer:
-        owners=_active_owners(model)
         _PREP_WORK.set(tuple(e for e in _PREP_WORK.get() if e[0]() is not None and not(e[0]() is model and e[1]==owners)))
-    try:
-        _platform()
-    except Refusal:
-        return time_limit
     if time.perf_counter is not ORIGINAL_PERF_COUNTER:
         return time_limit  # An injected solve clock cannot price real preparation work.
-    if model._objective is None or any(not isinstance(row,Constraint) for row in model._constraints):
-        return time_limit
-    units=0
-    for variable in model._variables:
-        try:
-            lo=np.broadcast_to(np.asarray(variable.lb,dtype=float),variable.shape or ())
-            hi=np.broadcast_to(np.asarray(variable.ub,dtype=float),variable.shape or ())
-        except (TypeError,ValueError,OverflowError):
-            return time_limit
-        units+=int(np.count_nonzero((lo==0)&(hi==1)))
-        if units>=2: break
-    if units<2:
-        return time_limit
     try:
         limit=float(time_limit)
     except (TypeError,ValueError,OverflowError):
@@ -656,7 +643,6 @@ def prepare(model,time_limit,outer=False,gap_tolerance=1e-4,abs_gap_tolerance=No
     if math.isnan(limit) or limit<=0:
         return time_limit
     existing=getattr(model,"_frustrated_cycles",None)
-    owners=_active_owners(model)
     if existing is not None and not existing.finalized and getattr(existing,"outer",False) and owners>=(2 if outer else 1):
         return time_limit
     pending=_PENDING_OWNER.get()
@@ -670,21 +656,36 @@ def prepare(model,time_limit,outer=False,gap_tolerance=1e-4,abs_gap_tolerance=No
     if hasattr(model,"_frustrated_cycles"):
         del model._frustrated_cycles
     try:
+        _platform()
+        if model._objective is None or len(model._constraints)>1_000_000 or any(not isinstance(row,Constraint) for row in model._constraints):
+            raise Refusal("unsupported constraint layout")
+        units=coordinates=0
+        for variable in model._variables:
+            coordinates+=variable.size
+            if coordinates>1_000_000 or time.perf_counter()>=started+limit:
+                raise Refusal("coordinate precheck budget")
+            try:
+                lo=np.broadcast_to(np.asarray(variable.lb,dtype=float),variable.shape or ())
+                hi=np.broadcast_to(np.asarray(variable.ub,dtype=float),variable.shape or ())
+            except (TypeError,ValueError,OverflowError):
+                raise Refusal("unsupported bounds before lowering") from None
+            units+=int(np.count_nonzero((lo==0)&(hi==1)))
+            if units>=2: break
+        if units<2:
+            raise Refusal("fewer than two unit coordinates")
         data=capture(model,deadline=started+limit)
         if time.perf_counter()<started+limit:
             pack(data)
         else:
             data.bound,data.support=certify(data,[])
         data.seconds=time.perf_counter()-started
-        data.prepare_seconds=data.seconds
         data.outer=outer
         data.gap_tolerance=gap_tolerance
         data.abs_gap_tolerance=abs_gap_tolerance
         model._frustrated_cycles=data
     except Refusal:
         pass
-    # A valid positive user budget can be spent in preparation. Passing zero
-    # would turn an honest timeout into the API's invalid-argument exception.
+    # Never turn an exhausted positive caller budget into an invalid argument.
     spent=time.perf_counter()-started
     if outer:
         _PREP_WORK.set((*_PREP_WORK.get(),(weakref.ref(model),owners,spent)))

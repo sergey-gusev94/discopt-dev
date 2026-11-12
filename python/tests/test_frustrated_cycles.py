@@ -351,3 +351,25 @@ def test_native_fortet_tolerance_corner_is_accepted_and_paid(negate):
     assert price<-1
     native,_=native_allowance(data,linear,product=deviations)
     assert F(acceptance_endpoint(data,F(-1),native))<=price
+
+
+def test_refused_coordinate_precheck_is_charged(monkeypatch):
+    import numpy as np
+    import time
+    from discopt._relax.frustrated_cycles import prepare,prework_seconds
+    m=dm.Model();x=m.continuous('x',lb=0,ub=1);m.minimize(x*x)
+    ordinary=np.count_nonzero
+    def slow_count(value):
+        time.sleep(.02)
+        return ordinary(value)
+    monkeypatch.setattr(np,'count_nonzero',slow_count)
+    left=prepare(m,1.,True)
+    assert left<.99
+    assert prework_seconds(m,0.)==pytest.approx(1-left,abs=math.ulp(1.),rel=0)
+    assert not hasattr(m,'_frustrated_cycles')
+
+
+def test_coordinate_budget_refuses_before_building_a_million_references():
+    m=triangle();m.continuous('unused',shape=(1_000_001,),lb=0,ub=1)
+    with pytest.raises(Refusal,match='coordinate visit budget'):
+        capture(m)
