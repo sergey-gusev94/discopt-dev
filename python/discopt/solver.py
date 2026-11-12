@@ -41073,8 +41073,8 @@ def _add_cut_witness(witnesses: list, x) -> None:
     if len(witnesses) > _CUT_WITNESS_CAP:
         del witnesses[0]
 
-# Resolve this switch at import time. With it off, solve_model's code object,
-# local layout and call frames are exactly those of the baseline.
+# Import-time selection keeps solve_model's code and search call stack unchanged
+# in both modes. The presolve step returns before relaxation and NLP search.
 if os.environ.get("DISCOPT_PACKING_FLOORS") == "1":
-    from discopt._relax.packing_floors import enabled_solve as _packing_enabled_solve
-    solve_model = _packing_enabled_solve(solve_model)
+    from discopt._relax.packing_floors import before_declared_tightening
+    _declared_box_tightening = before_declared_tightening(_declared_box_tightening)

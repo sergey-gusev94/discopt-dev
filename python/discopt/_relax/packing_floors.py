@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from fractions import Fraction
 import functools
+import weakref
 import math
 import os
 import time
@@ -94,9 +95,10 @@ class Budget:
         self.left = limit
 
     def use(self, n=1):
-        self.left -= n
-        if self.left < 0:
+        if n > self.left:
+            self.left = 0
             raise Refuse("work limit")
+        self.left -= n
 
 
 def exact(x):
@@ -511,11 +513,10 @@ def allowance(row, boxes):
     scale = max(1.0, abs(row.rhs))
     derivative = {}
     if row.root:
-        # A Euclidean norm has each coordinate derivative bounded by one;
-        # the verifier's singular zero-distance case does not loosen its test.
-        for k in row.root:
-            for j in k:
-                derivative[j] = as_interval(1)
+        # Polynomial normalization cannot bound the stored sqrt evaluator's
+        # Jacobian near cancellation or a singular radicand. No norm action is
+        # allowed until that accepting path has a certified derivative envelope.
+        raise Refuse("stored norm Jacobian is not certified")
     for key, coefficient in row.poly.items():
         if key == (-1,):
             continue
@@ -740,9 +741,11 @@ def carrier_depth(tree, carrier):
     return depth if count == 1 else None
 
 
-def certificate(model, block, limit=2_000_000):
+def certificate(model, block, limit=2_000_000, *, budget=None):
     """Return (carrier, lower, upper), or refuse without changing the model."""
-    boxes, budget = widened_boxes(model), Budget(limit)
+    boxes = widened_boxes(model)
+    if budget is None:
+        budget = Budget(limit)
     used = block.xs + block.ys + (list(block.sides) if block.mode == "area" else [])
     if any(not math.isfinite(boxes[j].lo) or not math.isfinite(boxes[j].hi) for j in used):
         raise Refuse("finite premise box required")
@@ -868,43 +871,66 @@ def certificate(model, block, limit=2_000_000):
 
 
 def prepare(model):
+    """Tighten working bounds in place; the solve owner restores caller bounds.
+
+    One recognition budget and one numeric budget cover this entire attempt,
+    including every block and duplicate supported link. Only complete updates
+    (including a certified partial-cover fallback) are installed.
+    """
     start = time.perf_counter()
-    blocks = recognize(model)
-    updates = []
-    for block in blocks:
-        try:
-            i, lo, hi = certificate(model, block)
-            v = model._variables[i]
-            if lo <= float(v.ub) and hi >= float(v.lb) and (lo > float(v.lb) or hi < float(v.ub)):
-                updates.append((i, lo, hi))
-        except (Refuse, ValueError, OverflowError, RecursionError):
-            continue
-    result = model
-    if updates:
-        result = model.clone()
+    blocks, updates = [], []
+    try:
+        blocks = recognize(model)
+        budget = Budget(2_000_000)
+        for block in blocks:
+            if budget.left <= 0:
+                break
+            try:
+                i, lo, hi = certificate(model, block, budget=budget)
+                v = model._variables[i]
+                if lo <= float(v.ub) and hi >= float(v.lb) and (lo > float(v.lb) or hi < float(v.ub)):
+                    updates.append((i, lo, hi))
+            except Exception:
+                # Optional strengthening must not prevent the original solve.
+                continue
+    except Exception:
+        updates = []
+    old = []
+    try:
         for i, lo, hi in updates:
-            v = result._variables[i]
+            v = model._variables[i]
+            old.append((v, v.lb, v.ub))
             v.lb, v.ub = max(float(v.lb), lo), min(float(v.ub), hi)
+    except Exception:
+        for v, lo, hi in old:
+            v.lb, v.ub = lo, hi
+        updates = []
     if os.environ.get("DISCOPT_FEATURE_MARKERS") == "1":
         print(
             f"[feature] name=packingfloors applicable={int(bool(blocks))} acted={int(bool(updates))} seconds={time.perf_counter() - start:.9f}"
         )
-    return result
+    return model
 
 
-def enabled_solve(original):
-    """Installed only at import time in enabled mode; off keeps the original."""
+def before_declared_tightening(original):
+    """Install on a presolve step, never around the search entry point.
+
+    This step is after the whole-solve clock starts. All preparation, including
+    refusal, is charged by that existing clock. Its frame returns before search.
+    The weak entry-box reference identifies an owned solve, without retaining
+    a model or its bound arrays. Reentrant calls on that working model do not
+    replenish either budget; a subsequent owned solve gets a fresh attempt.
+    """
+    prepared = weakref.WeakKeyDictionary()
 
     @functools.wraps(original)
-    def solve(model, *args, **kwargs):
-        start = time.perf_counter()
-        prepared = prepare(model)
-        elapsed = time.perf_counter() - start
-        if prepared is not model:
-            if args:
-                args = (max(0.0, args[0] - elapsed),) + args[1:]
-            else:
-                kwargs["time_limit"] = max(0.0, kwargs.get("time_limit", 3600.0) - elapsed)
-        return original(prepared, *args, **kwargs)
+    def step(model, *args, **kwargs):
+        from discopt.modeling.core import solve_entry_box
 
-    return solve
+        entry = solve_entry_box(model)
+        if entry is not None and prepared.get(model, lambda: None)() is not entry[0]:
+            prepared[model] = weakref.ref(entry[0])
+            prepare(model)
+        return original(model, *args, **kwargs)
+
+    return step

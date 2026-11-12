@@ -83,11 +83,12 @@ def test_published_c41_floor_and_original_model_preserved():
     i, floor, _ = certificate(m, b)
     assert 0.7 < floor < 4 - math.pi - 1e-4
     old = [(v.lb, v.ub) for v in m._variables]
-    clone = prepare(m)
-    assert clone is not m
-    assert clone._variables[i].lb == floor
+    from discopt.modeling.core import _solve_owns_model
+
+    with _solve_owns_model(m):
+        assert prepare(m) is m
+        assert m._variables[i].lb == floor
     assert old == [(v.lb, v.ub) for v in m._variables]
-    assert len(clone._constraints) == len(m._constraints)
 
 
 def test_pair_chains_preserve_a_grid_configuration():
@@ -108,30 +109,33 @@ def test_near_tolerance_point_survives_published_floor():
     import numpy as np
     from discopt.validation.feasibility import verify_point
 
-    tau = 2e-7
-    side = 2 - 2 * tau
-    near = 0.5 - tau / 2
-    far = side - 0.5 + tau / 2
-    values = {
-        "x0": near,
-        "x1": near,
-        "x2": far,
-        "x3": far,
-        "y0": near,
-        "y1": far,
-        "y2": near,
-        "y3": far,
-        "W": side,
-        "area": side * side - tau / 2,
-        "objective": side * side - math.pi - tau,
-    }
-    point = np.array([values[v.name] for v in m._variables])
+    def point_at(tau):
+        side = 2 - 2 * tau
+        near, far = 0.5 - tau / 2, side - 0.5 + tau / 2
+        values = dict(zip([f"x{i}" for i in range(4)], [near, near, far, far]))
+        values.update(zip([f"y{i}" for i in range(4)], [near, far, near, far]))
+        values.update(W=side, area=side * side - tau / 2,
+                      objective=side * side - math.pi - tau)
+        return np.array([values[v.name] for v in m._variables])
+
+    accepted, rejected = 0.0, 0.001
+    assert not verify_point(m, point_at(rejected)).ok
+    for _ in range(50):
+        mid = (accepted + rejected) / 2
+        if verify_point(m, point_at(mid)).ok:
+            accepted = mid
+        else:
+            rejected = mid
+    point = point_at(accepted)
+    assert accepted > 2e-7
     assert verify_point(m, point).ok
-    assert values["objective"] < 4 - math.pi
-    assert values["objective"] > floor
+    assert not verify_point(m, point_at(rejected)).ok
+    objective = point[-1]
+    assert floor < objective < 4 - math.pi
 
 
-def test_off_function_has_no_wrapper_in_fresh_interpreter():
+@pytest.mark.parametrize("enabled", ["0", "1"])
+def test_search_function_has_no_wrapper_in_fresh_interpreter(enabled):
     code = """import discopt.solver as s
 f=s.solve_model
 frames=[]
@@ -146,7 +150,7 @@ print('baseline frames')
     import os
 
     env = os.environ.copy()
-    env["DISCOPT_PACKING_FLOORS"] = "0"
+    env["DISCOPT_PACKING_FLOORS"] = enabled
     result = subprocess.run(
         [sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True
     )
@@ -243,7 +247,7 @@ def test_objective_grammar_and_signed_dispersion_carriers():
         t = m.continuous("t", lb=-math.inf, ub=math.inf)
         for i in range(3):
             for j in range(i):
-                m.subject_to(sign * t - dm.sqrt((x[i] - x[j]) ** 2 + (y[i] - y[j]) ** 2) <= 0)
+                m.subject_to(sign * t - ((x[i] - x[j]) ** 2 + (y[i] - y[j]) ** 2) <= 0)
         m.maximize(sign * t)
         (block,) = recognize(m)
         _, lo, hi = certificate(m, block)
@@ -273,23 +277,6 @@ def test_sos_and_array_rows_refuse_without_hiding_an_independent_block():
     assert recognize(m) == []
 
 
-def test_refusal_forwards_the_original_call_and_missing_bound():
-    from discopt._relax.packing_floors import enabled_solve
-
-    m = dm.Model()
-    x = m.continuous("x", lb=0, ub=1)
-    m.minimize(x)
-    calls = []
-    missing = object()
-
-    def original(model, *args, **kwargs):
-        calls.append((model, args, kwargs))
-        return missing
-
-    assert enabled_solve(original)(m, time_limit=60) is missing
-    assert calls == [(m, (), {"time_limit": 60})]
-
-
 def test_independent_array_variables_do_not_enter_the_certificate():
     import numpy as np
 
@@ -299,3 +286,124 @@ def test_independent_array_variables_do_not_enter_the_certificate():
     (block,) = recognize(m)
     _, floor, _ = certificate(m, block)
     assert 0.7 < floor < 4 - math.pi
+
+
+def test_stored_norm_jacobian_cancellation_point_is_preserved():
+    import numpy as np
+    from discopt.validation.feasibility import verify_point
+
+    m = dm.Model()
+    x = [m.continuous(f"x{i}", lb=1e8 - 1, ub=1e8 + 1) for i in range(3)]
+    y = [m.continuous(f"y{i}", lb=1e8 - 1, ub=1e8 + 1) for i in range(3)]
+    u, v = [m.continuous(name, lb=0, ub=2) for name in ("u", "v")]
+    t = m.continuous("t", lb=0, ub=math.inf)
+    for i in range(3):
+        for j in range(i):
+            q = x[i] ** 2 + x[j] ** 2 - 2*x[i]*x[j] + y[i] ** 2 + y[j] ** 2 - 2*y[i]*y[j]
+            rad = q - ((1e16*u + 1e-100*v) - 1e16*u) + 1e-100*v
+            m.subject_to(t - dm.sqrt(rad) <= 0)
+    m.maximize(t)
+    point = np.array([1e8, 1e8 + .25, 1e8 + .5] + [1e8]*3 + [1, 1, 1e10])
+    assert verify_point(m, point).ok
+    block, = recognize(m)
+    with pytest.raises(Refuse, match="norm Jacobian"):
+        certificate(m, block)
+    assert prepare(m) is m
+    assert t.ub == math.inf and verify_point(m, point).ok
+
+
+def test_one_numeric_budget_for_multiple_blocks_and_links(monkeypatch):
+    import discopt._relax.packing_floors as pf
+
+    m = packing(n=8)
+    # A second independent coordinate block shares the objective carrier.
+    z = m._variables[-1]
+    x = [m.continuous(f"other_x{i}", lb=.5, ub=6) for i in range(8)]
+    y = [m.continuous(f"other_y{i}", lb=.5, ub=6) for i in range(8)]
+    W, H = [m.continuous(name, lb=1, ub=6) for name in ("other_W", "other_H")]
+    A = m.continuous("other_A", lb=0, ub=36)
+    for i in range(8):
+        m.subject_to(x[i] - W <= -.5)
+        m.subject_to(y[i] - H <= -.5)
+        for j in range(i):
+            m.subject_to((x[i] - x[j])**2 + (y[i] - y[j])**2 >= 1)
+    m.subject_to(A - W*H == 0)
+    m.subject_to(z - A == -math.pi)
+    m.subject_to(z - A == -math.pi)
+    assert len(recognize(m)) >= 2
+    budgets = []
+    original = pf.Budget.__init__
+
+    def record(self, limit):
+        original(self, limit)
+        budgets.append((limit, self))
+
+    monkeypatch.setattr(pf.Budget, "__init__", record)
+    prepare(m)
+    numeric = [b for limit, b in budgets if limit == 2_000_000]
+    assert len(numeric) == 1 and numeric[0].left <= 0
+    assert sum(limit == 100_000 for limit, _ in budgets) == 1
+
+
+def test_presolve_step_returns_before_search_and_restores_bounds(monkeypatch):
+    import discopt._relax.packing_floors as pf
+    from discopt.modeling.core import _solve_owns_model
+
+    m = packing(square=True)
+    old = [(v.lb, v.ub) for v in m._variables]
+    calls = []
+    original_prepare = pf.prepare
+
+    def observed(model):
+        calls.append(model)
+        return original_prepare(model)
+
+    monkeypatch.setattr(pf, "prepare", observed)
+    step = pf.before_declared_tightening(lambda model, **kwargs: kwargs)
+    for _ in range(2):
+        with _solve_owns_model(m):
+            assert step(m, deadline=123) == {"deadline": 123}
+            assert m._variables[-1].lb > old[-1][0]
+            step(m)
+        assert [(v.lb, v.ub) for v in m._variables] == old
+    assert calls == [m, m]
+
+
+def test_optional_failures_do_not_mutate_or_abort(monkeypatch, capsys):
+    import discopt._relax.packing_floors as pf
+
+    m = packing(square=True)
+    old = [(v.lb, v.ub) for v in m._variables]
+    def fail(*args, **kwargs):
+        raise TypeError("unexpected optional failure")
+    monkeypatch.setattr(pf, "certificate", fail)
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    assert prepare(m) is m
+    assert [(v.lb, v.ub) for v in m._variables] == old
+    assert "applicable=1 acted=0" in capsys.readouterr().out
+    monkeypatch.setattr(pf, "recognize", fail)
+    assert prepare(m) is m
+
+
+def test_preparation_is_inside_the_whole_solve_clock():
+    code = '''
+import time
+import discopt._relax.packing_floors as pf
+from discopt.modeling import Model
+m=Model()
+x=m.continuous("x",lb=-1,ub=1)
+m.subject_to(x*x >= .1)
+m.minimize(x)
+def slow(model):
+    time.sleep(.1)
+    return model
+pf.prepare=slow
+r=m.solve(time_limit=.02, threads=1)
+assert r.wall_time >= .1, r.wall_time
+assert r.node_count == 0, r.node_count
+'''
+    import os
+    env = os.environ.copy()
+    env["DISCOPT_PACKING_FLOORS"] = "1"
+    subprocess.run([sys.executable, "-c", code], env=env, check=True,
+                   capture_output=True, text=True)
