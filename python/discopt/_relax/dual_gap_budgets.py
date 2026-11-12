@@ -521,6 +521,13 @@ def proposal(q, b, sides, w):
     import numpy as np
 
     n = len(q)
+    for value in (
+        [v for row in q for v in row]
+        + b
+        + [v for row, _ in sides for v in row]
+        + [v for _, v in sides]
+    ):
+        w.charge(value)
     a = np.asarray([r for r, _ in sides], dtype=float)
     rhs = np.asarray([d for _, d in sides], dtype=float)
     w.fp(4 * n**3 + 4 * len(sides) * n * n)
@@ -567,11 +574,16 @@ def certify(q, b, c, sides, weights, m, d, w):
     z = [0.0] * n
     for i in reversed(range(n)):
         w.fp(4 * (n - i) + 3)
-        z[i] = -float(p[i]) / 2 - sum(float(m[j][i]) * z[j] for j in range(i + 1, n))
+        w.charge(p[i])
+        z[i] = -float(p[i]) / 2 - sum(
+            (mi[j][i][0] / 2 + mi[j][i][1] / 2) * z[j] for j in range(i + 1, n)
+        )
     t = [0.0] * n
     for i in range(n):
         w.fp(4 * i + 5)
-        value = z[i] / float(d[i]) - sum(float(m[i][j]) * t[j] for j in range(i))
+        value = z[i] / (di[i][0] / 2 + di[i][1] / 2) - sum(
+            (mi[i][j][0] / 2 + mi[i][j][1] / 2) * t[j] for j in range(i)
+        )
         if not math.isfinite(value) or abs(value) > 2**52:
             raise Refuse("center range")
         t[i] = math.ldexp(round(math.ldexp(value, 40)), -40)
@@ -658,6 +670,9 @@ class Engine:
                     self.q[i][i] = value
                 else:
                     self.q[i][j] = self.q[j][i] = C("/", value, F(2))
+        for row in self.q:
+            for value in row:
+                w.charge(value)
         # Floating pivots screen clear failures; exact pivots remain authoritative.
         import numpy as np
 
