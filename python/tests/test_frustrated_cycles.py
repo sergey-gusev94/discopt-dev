@@ -5,7 +5,7 @@ import math
 
 import pytest
 import discopt.modeling as dm
-from discopt._relax.frustrated_cycles import Refusal, capture, certify
+from discopt._relax.frustrated_cycles import Acceptance, Refusal, acceptance_endpoint, capture, certify
 
 
 def triangle(*, continuous=False, maximize=False):
@@ -99,3 +99,128 @@ def test_negated_carrier_keeps_the_same_exact_normalization():
     data = capture(m)
     assert data.multiplier == F(-1,2)
     assert certify(data, [([0,1,2], .5)])[0] == -1
+
+
+def test_compiled_search_has_hard_budgets_and_exactly_checkable_output():
+    from discopt._rust import frustrated_cycle_pack
+    data = capture(triangle())
+    graph = [(u,v,float(c),odd) for u,v,c,odd in data.atoms]
+    short, long, wedges, scans, finished = frustrated_cycle_pack(3,graph,10_000,1_000,1_000)
+    assert wedges <= 1_000 and scans <= 10_000 and finished
+    assert certify(data,short)[0] == certify(data,long)[0] == -1
+    short, long, wedges, scans, finished = frustrated_cycle_pack(3,graph,0,0,0)
+    assert (short,long,wedges,scans,finished) == ([],[],0,0,False)
+
+
+def test_compiled_oracle_rows_are_valid_at_every_binary_corner():
+    from discopt._rust import frustrated_cycle_separate
+    # A five-cycle reached through a zero-cost bridge tests odd-part extraction.
+    graph = [(0,1,1.,False),(1,2,1.,False),(2,3,1.,False),
+             (3,4,1.,False),(4,5,1.,False),(1,5,1.,False)]
+    values = [0.,0.,0.,0.,0.,1.]
+    rows, scans = frustrated_cycle_separate(6,graph,values,1_000,100,32)
+    assert rows and scans <= 1_000
+    for row in rows:
+        assert len(row) == 5 and sum(odd for _,odd in row) % 2 == 1
+        assert sum(1-values[e] if odd else values[e] for e,odd in row) < 1
+        for x in itertools.product([0,1],repeat=6):
+            t = [x[u]+x[v]-2*x[u]*x[v] for u,v,_,_ in graph]
+            assert sum(1-t[e] if odd else t[e] for e,odd in row) >= 1
+
+
+@pytest.mark.parametrize('edges', [[(0,0,1.,True)],[(0,3,1.,True)],
+                                  [(0,1,-1.,True)],[(0,1,1.,True),(1,0,1.,False)]])
+def test_compiled_search_refuses_invalid_graphs(edges):
+    from discopt._rust import frustrated_cycle_pack
+    with pytest.raises(ValueError):
+        frustrated_cycle_pack(3,edges,100,100,100)
+
+
+def test_accepted_product_tolerance_corner_pays_the_lifted_objective():
+    data = capture(triangle())
+    eps = F(1,1_000_000)
+    x = [1-eps,eps,eps]
+    lifted = {(0,1):-eps,(0,2):-eps,(1,2):-eps}
+    for (i,j), y in lifted.items():
+        # The native AND checks and the resultant's accepted bound excursion.
+        assert -eps <= y <= 1+eps
+        assert y <= min(1,x[i],x[j])+eps
+        assert y >= x[i]+x[j]-1-eps
+    objective = -sum(x)+sum(lifted.values())
+    assert objective < -1  # This point really exercises the acceptance payment.
+    allowance = Acceptance([F(0)]*3, product={m:abs(y-x[m[0]]*x[m[1]]) for m,y in lifted.items()})
+    assert F(acceptance_endpoint(data,F(-1),allowance)) <= objective
+
+
+def test_relative_carrier_residual_at_large_side_is_not_absolute_tolerance():
+    m = triangle()
+    expression = m._objective.expression
+    z = m.continuous('z',lb=-math.inf,ub=math.inf)
+    side = F(100_000_000)
+    m.subject_to(z-expression >= float(side))
+    m.minimize(z)
+    data = capture(m)
+    eps = F(1,1_000_000)
+    accepted_objective = side-1-99
+    activity = accepted_objective+1
+    assert (side-activity)/max(1,abs(side),abs(activity)) <= eps
+    allowance = Acceptance([F(0)]*4,carrier_absolute=eps*side/(1-eps))
+    assert F(acceptance_endpoint(data,side-1,allowance)) <= accepted_objective
+
+
+def test_raw_binary_square_pricing_uses_original_projection_polynomial():
+    m = triangle()
+    m.minimize(m._objective.expression-3*m._variables[0]**2)
+    data = capture(m)
+    assert data.original_polynomial[(0,0)] == -3
+    assert (0,0) not in data.polynomial
+    eps = F(1,1_000_000)
+    x = [1+eps,F(1),F(0)]
+    original_objective = -sum(x)+x[0]*x[1]+x[1]*x[2]+x[0]*x[2]-3*x[0]*x[0]
+    allowance = Acceptance([eps,F(0),F(0)],original_pricing=True)
+    assert F(acceptance_endpoint(data,F(-4),allowance)) <= original_objective
+
+
+def test_incomplete_or_uninvertible_acceptance_refuses():
+    data = capture(triangle())
+    with pytest.raises(Refusal,match='coordinate'):
+        acceptance_endpoint(data,F(-1),Acceptance([]))
+    with pytest.raises(Refusal,match='inversion'):
+        acceptance_endpoint(data,F(-1),Acceptance([F(0)]*3,objective_relative=F(9,10)))
+
+
+def test_fortet_acceptance_and_missing_native_premise():
+    from discopt._relax.binary_multilinear_reform import reformulate_binary_multilinear
+    from discopt._relax.frustrated_cycles import _fortet, native_allowance
+    m=triangle()
+    data=capture(m)
+    linear=reformulate_binary_multilinear(m)
+    assert linear is not m
+    product,_,deviations=_fortet(data,linear)
+    assert len(product)==3
+    allowance,_=native_allowance(data,linear,product=deviations)
+    floor=acceptance_endpoint(data,F(-1),allowance)
+    assert -1.1<floor<-1
+    linear._constraints.pop()
+    with pytest.raises(Refusal,match='premise'):
+        _fortet(data,linear)
+
+
+def test_stored_ast_magnitude_keeps_cancelled_intermediates():
+    from discopt._relax.frustrated_cycles import native_allowance
+    m=triangle()
+    m.minimize(m._objective.expression+2.**60-2.**60)
+    data=capture(m)
+    allowance,_=native_allowance(data,m,raw=True)
+    assert allowance.objective_absolute>100
+
+
+def test_rejected_preparation_leaves_no_model_state():
+    from discopt._relax.frustrated_cycles import prepare
+    m=dm.Model()
+    x=m.continuous('x',lb=-1,ub=1)
+    m.minimize(x*x)
+    before=set(vars(m))
+    remaining=prepare(m,10,True)
+    assert set(vars(m))==before
+    assert 9<remaining<=10

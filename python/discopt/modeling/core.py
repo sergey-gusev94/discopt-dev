@@ -59,6 +59,7 @@ from typing import (
 
 import numpy as np
 
+from discopt._relax import frustrated_cycles_entry as _frustrated_cycles
 from discopt.constants import SENTINEL_THRESHOLD as _SENTINEL_THRESHOLD
 
 
@@ -10154,6 +10155,9 @@ class Model:
         TypeError
             If *initial_solution* contains non-Variable keys.
         """
+        if _frustrated_cycles.ENABLED:
+            time_limit = _frustrated_cycles.prepare(self, time_limit, True)
+
         # Entry clock: the #844 fallback below caps its budget at what is left of
         # ``time_limit`` measured from HERE, not from the primary's start.
         _t_solve0 = _time.perf_counter()
@@ -12057,6 +12061,8 @@ class Model:
                 stacklevel=2,
             )
 
+        if _frustrated_cycles.ENABLED:
+            result = _frustrated_cycles.finish(self, result, True)
         return result
 
     def _withhold_user_big_m_certificate(

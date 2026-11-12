@@ -5177,6 +5177,10 @@ def build_uniform_relaxation(
     if rlt_ineq and not build_truncated:
         _emit_linear_inequality_rlt(ctx, model)
 
+    from discopt._relax import frustrated_cycles_entry
+    if frustrated_cycles_entry.ENABLED:
+        frustrated_cycles_entry.uniform_rows(ctx, model)
+
     obj_offset = obj_lin.const
 
     # ── Plain box-interval objective floor + validity (soundness guard) ──

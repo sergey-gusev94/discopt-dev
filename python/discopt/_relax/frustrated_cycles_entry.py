@@ -1,0 +1,35 @@
+"""Import-time switch and completed preparation boundary for frustrated cycles.
+
+This module deliberately has no dependency on the modeling classes. Solve
+entries import it without a cycle, and never acquire an extra active frame.
+"""
+import os
+
+ENABLED = os.environ.get("DISCOPT_FRUSTRATED_CYCLES", "0").strip().lower() in {
+    "1", "true", "yes", "on",
+}
+
+
+def prepare(model, time_limit, outer=False):
+    from discopt._relax.frustrated_cycles import prepare as prepare_feature
+    return prepare_feature(model, time_limit, outer)
+
+
+def adopt(source, model, remaining):
+    from discopt._relax.frustrated_cycles import adopt as adopt_feature
+    return adopt_feature(source, model, remaining)
+
+
+def seed(tree, model):
+    from discopt._relax.frustrated_cycles import seed as seed_feature
+    return seed_feature(tree, model)
+
+
+def finish(model, result, raw=False):
+    from discopt._relax.frustrated_cycles import finish as finish_feature
+    return finish_feature(model, result, raw)
+
+
+def uniform_rows(ctx, model):
+    from discopt._relax.frustrated_cycles import uniform_rows as add_rows
+    return add_rows(ctx, model)

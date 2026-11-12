@@ -45,6 +45,7 @@ import numpy as np
 # sites, so a pure LP/MILP/MIQP solve never pays JAX/XLA cold-start.
 from discopt import _timing
 from discopt._relax import _fallback
+from discopt._relax import frustrated_cycles_entry as _frustrated_cycles
 from discopt._relax._numeric import roundoff_slack
 from discopt._relax.model_utils import flat_variable_bounds
 from discopt._relax.problem_classifier import _DENSE_A_MAX_BYTES, _sp_issparse
@@ -13684,6 +13685,8 @@ def _stamp_layer_timing(fn: _F) -> _F:
                 stats = {}
                 result.solver_stats = stats
             stats["cheap_first/probe_nodes"] = float(_probe_nodes)
+        if _frustrated_cycles.ENABLED:
+            result = _frustrated_cycles.finish(args[0] if args else kwargs.get("model"), result)
         return result
 
     return cast(_F, wrapper)
@@ -14656,6 +14659,8 @@ def solve_model(
     # (``now - t_start > time_limit``) and the reported wall time include the
     # preprocessing, and ``_remaining_budget()`` lets each preprocessing phase
     # clamp its own internal budget to the time actually left.
+    if _frustrated_cycles.ENABLED:
+        time_limit = _frustrated_cycles.prepare(model, time_limit)
     _solve_t0 = time.perf_counter()
 
     def _remaining_budget() -> float:
@@ -16681,6 +16686,8 @@ def solve_model(
                     len(model._constraints),
                     len(_bml._constraints),
                 )
+                if _frustrated_cycles.ENABLED:
+                    _frustrated_cycles.adopt(model, _bml, _remaining_budget())
                 model = _bml
                 model._convexity_classification_cache = None
                 model._convexity_time_budget = _convexity_time_budget
@@ -18891,6 +18898,8 @@ def solve_model(
         strategy,
     )
     tree.initialize()
+    if _frustrated_cycles.ENABLED:
+        _frustrated_cycles.seed(tree, model)
     rust_time += time.perf_counter() - t_rust_start
     # #1492: the box the Rust brancher measures relative widths against (its
     # ``global_lb``/``global_ub`` never change after construction), and the columns
@@ -27933,6 +27942,8 @@ def _solve_nlp_bb(
         strategy,
     )
     tree.initialize()
+    if _frustrated_cycles.ENABLED:
+        _frustrated_cycles.seed(tree, model)
     rust_time += time.perf_counter() - t_rust_start
 
     # --- Compile NLP evaluator ---
@@ -39011,6 +39022,8 @@ def _solve_milp_bb(
     t_rust_start = time.perf_counter()
     tree = _tree_manager(n_vars, lb.tolist(), ub.tolist(), int_offsets, int_sizes, strategy)
     tree.initialize()
+    if _frustrated_cycles.ENABLED:
+        _frustrated_cycles.seed(tree, model)
     # #1535: integer columns and probe count for a caller-chosen branching rule.
     _branch_int_cols = np.array(
         [j for off, sz in zip(int_offsets, int_sizes) for j in range(off, off + int(sz))],
@@ -40062,6 +40075,8 @@ def _solve_miqp_bb(
     t_rust_start = time.perf_counter()
     tree = _tree_manager(n_vars, lb.tolist(), ub.tolist(), int_offsets, int_sizes, strategy)
     tree.initialize()
+    if _frustrated_cycles.ENABLED:
+        _frustrated_cycles.seed(tree, model)
     rust_time += time.perf_counter() - t_rust_start
 
     # A node relaxation that stalled at the iteration limit (converged==3) is
