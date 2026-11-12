@@ -26,8 +26,8 @@ def check_arithmetic_environment():
     """
     import ctypes
     import platform
-    import sys
     import struct
+    import sys
 
     if sys.platform != "linux" or platform.machine() not in ("x86_64", "AMD64"):
         raise Refuse("unsupported arithmetic platform")
@@ -441,6 +441,9 @@ def capture(model, w):
         )
     ):
         raise Refuse("nonalgebraic rows")
+    continuous = [i for i, v in enumerate(vs) if v.var_type == VarType.CONTINUOUS]
+    if len(continuous) > 1:
+        raise Refuse("continuous core")
     indices = {id(v): i for i, v in enumerate(vs)}
     # Structural pass before allocating rational polynomials.
     pending = [model._objective.expression] + [r.body for r in model._constraints]
@@ -490,7 +493,7 @@ def capture(model, w):
             or not math.isinf(float(vs[carrier].ub))
         ):
             raise Refuse("carrier objective or bounds")
-        uses = [k for k, (p, _, _) in enumerate(rows) if any(carrier in key for key in p.terms)]
+        uses = [k for k, (p, _, _) in enumerate(rows) if any(carrier in key for key in p.absolute)]
         if len(uses) != 1:
             raise Refuse("carrier ownership")
         k = uses[0]
@@ -675,9 +678,9 @@ class Certificate:
 
 
 class Engine:
-    def __init__(self, source, *, tolerance=1e-4, integrality=1e-5):
+    def __init__(self, source, *, tolerance=1e-4, integrality=1e-5, work=None):
         self.s = source
-        self.w = Work()
+        self.w = Work() if work is None else work
         self.iv = Interval(self.w)
         self.result = Certificate()
         self.tol = F(tolerance)
@@ -702,19 +705,9 @@ class Engine:
                     self.q[i][i] = value
                 else:
                     self.q[i][j] = self.q[j][i] = C("/", value, F(2))
-        for row in self.q:
-            for value in row:
-                w.charge(value)
-        # Floating pivots screen clear failures; exact pivots remain authoritative.
-        import numpy as np
-
-        w.fp(4 * n**3)
-        try:
-            np.linalg.cholesky(np.asarray(self.q, dtype=float))
-        except np.linalg.LinAlgError:
-            pass
         self.m, self.d = factor(self.q, w)
-        # Discopt's declared bound checker is absolute. Include its tolerance.
+        # Diagnostic outer tube only. Native bounds use relative allowances;
+        # only the exact stored-model certificate is eligible for return.
         self.Ylo = [None if v is None else C("-", v, self.tol) for v in s.lower]
         self.Yhi = [None if v is None else C("+", v, self.tol) for v in s.upper]
         # Derive missing upper bounds from a positive affine upper budget.
@@ -832,15 +825,15 @@ class Engine:
                 )
         self.result.counters["applicable"] = 1
 
-    def rounds(self):
+    def rounds(self, *, initial=False):
         w = self.w
         C = w.op
         iv = self.iv
         s = self.s
         n = len(s.lower)
         cert = self.cert
-        w.exact_limit = w.exact + 2_000_000
-        w.float_limit = w.floating + 8_000_000
+        w.exact_limit = w.exact + (250_000 if initial else 2_000_000)
+        w.float_limit = w.floating + (500_000 if initial else 8_000_000)
         # The row allowances affect only the constant, not r, C+ or h.
         phi = cert["phi"]
         for weight, (kind, k) in zip(cert["weights"], self.kinds):
@@ -1000,16 +993,16 @@ class Engine:
             self.result.exact_lower = min(final_T, V) if V is not None else final_T
             if relevant:
                 winners = [(v, x) for v, x, ex in relevant if ex and v == V]
-                self.result.counters["ties"] = len({tuple(x) for _, x, _ in relevant}) > 1
+                self.result.counters["ties"] = int(len({tuple(x) for _, x, _ in relevant}) > 1)
                 if winners:
                     self.result.value, self.result.winner = winners[0]
                 break
         self.result.counters.update(values=w.values, exact=w.exact, floating=w.floating)
 
-    def run(self):
+    def run(self, *, initial=False):
         try:
             self.setup()
-            self.rounds()
+            self.rounds(initial=initial)
         except (Refuse, OverflowError, ValueError, ZeroDivisionError) as exc:
             self.result.reason = str(exc)
         self.result.counters.update(
@@ -1027,6 +1020,8 @@ def step(model, time_limit, gap_tolerance, abs_gap_tolerance, allowed=True):
         "DISCOPT_FEATURE_MARKERS",
         "DISCOPT_MILP_CONCURRENT_CROSS",
         "DISCOPT_DETERMINISTIC",
+        "DISCOPT_EAGER_IMPORTS",
+        "DISCOPT_EVALUATOR_CACHE",
     }
     if any(key.startswith("DISCOPT_") and key not in neutral for key in os.environ):
         return None
@@ -1040,14 +1035,19 @@ def step(model, time_limit, gap_tolerance, abs_gap_tolerance, allowed=True):
 
         abs_gap_tolerance = _resolve_abs_gap_tolerance(abs_gap_tolerance)
         w = Work(deadline=started + time_limit)
+        # Bound dense initial setup before allocating rational polynomials.
+        # This root-only adapter has no later solver-owned continuation.
+        if len(model._variables) ** 3 > 4096:
+            raise Refuse("initial dense setup work")
+        w.exact_limit = 2_000_000
+        w.float_limit = 1_000_000
         source = capture(model, w)
-        engine = Engine(source)
-        engine.w = w
-        engine.iv = Interval(w)
-        result = engine.run()
+        engine = Engine(source, work=w)
+        result = engine.run(initial=True)
         if result.winner is None or result.value != result.exact_lower:
             return None
         import numpy as np
+
         from discopt.modeling.core import SolveResult
         from discopt.validation.feasibility import verify_point
 
@@ -1083,7 +1083,7 @@ def step(model, time_limit, gap_tolerance, abs_gap_tolerance, allowed=True):
             node_count=0,
             bound_valid=True,
             gap_certified=True,
-            bound_source="convex_proof",
+            bound_source="exact_model",
             algorithm_route="dual-gap-budgets",
             solver_stats={
                 "dual_gap_budgets": result.counters,
@@ -1104,8 +1104,9 @@ def step(model, time_limit, gap_tolerance, abs_gap_tolerance, allowed=True):
         answer._problem_fingerprint = solution_state_fingerprint(model)
         model._last_solve_result = answer
         return answer
-    except (Refuse, OverflowError, ValueError, ZeroDivisionError, RecursionError) as exc:
-        result.reason = str(exc)
+    except Exception as exc:
+        # Optional certification must never abort the ordinary solver.
+        result.reason = f"{type(exc).__name__}: {exc}"
         return None
     finally:
         elapsed = time.perf_counter() - started
@@ -1113,7 +1114,8 @@ def step(model, time_limit, gap_tolerance, abs_gap_tolerance, allowed=True):
             result.counters.update(exact=w.exact, floating=w.floating)
         if os.environ.get("DISCOPT_FEATURE_MARKERS") == "1":
             print(
-                f"[feature] name=dual-gap-budgets applicable={result.counters['applicable']} acted={result.counters['published']} seconds={elapsed:.9f}"
+                f"[feature] name=dual-gap-budgets applicable={result.counters['applicable']} "
+                f"acted={result.counters['published']} seconds={elapsed:.9f}"
             )
             print(
                 "[dual-gap-budgets] "

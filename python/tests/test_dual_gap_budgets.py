@@ -6,7 +6,6 @@ from fractions import Fraction as F
 
 import numpy as np
 import pytest
-
 from discopt._relax.dual_gap_budgets import Engine, Interval, Refuse, Work, capture, step
 from discopt.modeling.core import Model
 
@@ -198,6 +197,7 @@ def test_explicit_route_and_marker_contract(monkeypatch, capsys):
 def test_server_and_local_arithmetic_contract(monkeypatch, version, rounding, accept):
     import ctypes
     import platform
+
     from discopt._relax.dual_gap_budgets import check_arithmetic_environment
 
     class Function:
@@ -225,6 +225,7 @@ def test_actual_x86_subnormal_modes_refuse_and_restore(mask):
     import ctypes
     import platform
     import struct
+
     from discopt._relax.dual_gap_budgets import check_arithmetic_environment
 
     if platform.machine() != "x86_64":
@@ -244,3 +245,261 @@ def test_actual_x86_subnormal_modes_refuse_and_restore(mask):
     finally:
         assert libc.fesetenv(saved) == 0
     check_arithmetic_environment()
+
+
+@pytest.mark.parametrize("extra", [False, True])
+def test_cancelled_carrier_occurrence_refuses_and_native_solve_survives(extra, monkeypatch):
+    import discopt.modeling.core as core
+
+    m = Model()
+    x = m.integer("x", lb=0, ub=3)
+    z = m.continuous("z", lb=-math.inf, ub=math.inf)
+    m.minimize(z)
+    m.subject_to((x - 1.25) ** 2 <= z)
+    m.subject_to(z - z + (x if extra else 0) <= (2 if extra else 0))
+    with pytest.raises(Refuse, match="carrier ownership"):
+        capture(m, Work())
+    assert step(m, 10, 1e-4, None) is None
+    monkeypatch.setattr(core, "_DUALGAP_ENABLED", False)
+    off = m.solve(time_limit=5)
+    monkeypatch.setattr(core, "_DUALGAP_ENABLED", True)
+    on = m.solve(time_limit=5)
+    assert (on.status, on.objective) == (off.status, off.objective)
+
+
+def test_unexpected_exception_is_a_refusal(monkeypatch, capsys):
+    import discopt._relax.dual_gap_budgets as module
+
+    m = Model()
+    x = m.integer("x", lb=0, ub=2)
+    m.minimize(x * x)
+
+    def unexpected(*args):
+        raise KeyError("unexpected capture failure")
+
+    monkeypatch.setattr(module, "capture", unexpected)
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    assert step(m, 10, 1e-4, None) is None
+    output = capsys.readouterr().out
+    assert "acted=0" in output and "KeyError" in output
+
+
+@pytest.mark.parametrize("coefficient", [-2, 1])
+def test_nonunit_carrier_refuses(coefficient):
+    m = Model()
+    x = m.integer("x", lb=0, ub=3)
+    z = m.continuous("z", lb=-math.inf, ub=math.inf)
+    m.minimize(z)
+    m.subject_to((x - 1.25) ** 2 + 1 + coefficient * z <= 0)
+    with pytest.raises(Refuse, match="carrier row"):
+        capture(m, Work())
+    assert step(m, 10, 1e-4, None) is None
+
+
+def test_equality_band_is_not_exact_completion():
+    m = Model()
+    x = m.integer("x", lb=0, ub=3)
+    m.minimize((x - 1) ** 2)
+    m.subject_to(x == 1.0000000005)
+    got = engine(m).run()
+    assert got.counters["ambiguous"] > 0 and got.value is None
+    assert step(m, 10, 1e-4, None) is None
+
+
+def test_budget_with_negative_lower_bounds_and_infinite_uppers():
+    m = Model()
+    x = m.integer("x", lb=-3, ub=math.inf)
+    y = m.integer("y", lb=-4, ub=math.inf)
+    m.subject_to(2 * x + y <= 1)
+    m.minimize((x + 2.25) ** 2 + (y - 5.25) ** 2)
+    got = engine(m).run()
+    exact = min(
+        (F(a) + F(2.25)) ** 2 + (F(b) - F(5.25)) ** 2
+        for a in range(-3, 3)
+        for b in range(-4, 8)
+        if 2 * a + b <= 1
+    )
+    assert got.value == exact and got.exact_lower <= exact
+
+
+def solve_exact(matrix, rhs):
+    """Independent Gauss-Jordan oracle; no production factors or intervals."""
+    a = [list(map(F, row)) + [F(value)] for row, value in zip(matrix, rhs)]
+    for j in range(len(a)):
+        pivot = next(i for i in range(j, len(a)) if a[i][j])
+        a[j], a[pivot] = a[pivot], a[j]
+        scale = a[j][j]
+        a[j] = [v / scale for v in a[j]]
+        for i in range(len(a)):
+            if i != j:
+                scale = a[i][j]
+                a[i] = [v - scale * u for v, u in zip(a[i], a[j])]
+    return [row[-1] for row in a]
+
+
+def test_exact_residual_correction_and_center_against_independent_inverse():
+    from discopt._relax.dual_gap_budgets import certify, factor
+
+    # Off-grid rational minimizers make the tiny residual correction observable
+    # to exact comparisons, even though a floating comparison would round it away.
+    for scale in [F(1), F(2**24), F(1, 2**20)]:
+        q = [[F(3) * scale, F(1)], [F(1), F(7) / scale]]
+        b, c = [F(1), F(-2)], F(3, 8)
+        sides, weights = [([F(2), F(-1)], F(5, 4))], [0.375]
+        p = [b[i] - F(weights[0]) * sides[0][0][i] for i in range(2)]
+        k = c + F(weights[0]) * sides[0][1]
+        h = solve_exact(q, [-v / 2 for v in p])
+        minimum = k + sum(p[i] * h[i] / 2 for i in range(2))
+        w = Work()
+        m, d = factor(q, w)
+        cert = certify(q, b, c, sides, weights, m, d, w)
+        assert cert["phi"] <= minimum
+        for (lo, hi), value in zip(cert["h"], h):
+            assert F(lo) <= value <= F(hi)
+
+
+def test_published_diagnostic_bound_includes_near_integer_epigraph_point():
+    m = Model()
+    x = m.integer("x", lb=0, ub=3)
+    z = m.continuous("z", lb=-math.inf, ub=math.inf)
+    m.minimize(z)
+    m.subject_to((x - 1.25) ** 2 <= z)
+    got = Engine(capture(m, Work()), tolerance=1e-6, integrality=1e-6).run()
+    y = F(1) + F(0.999e-6)
+    accepted_carrier = (y - F(1.25)) ** 2 - F(0.999e-6)
+    assert got.lower <= accepted_carrier < got.value
+
+
+def test_initial_dense_work_is_refused_before_capture(monkeypatch, capsys):
+    import discopt._relax.dual_gap_budgets as module
+
+    m = Model()
+    xs = [m.integer(f"x{i}", lb=0, ub=2) for i in range(17)]
+    m.minimize(sum(x * x for x in xs))
+
+    def unexpected(*args):
+        pytest.fail("dense setup must be deferred before rational capture")
+
+    monkeypatch.setattr(module, "capture", unexpected)
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    assert step(m, 10, 1e-4, None) is None
+    assert "exact=0" in capsys.readouterr().out
+
+
+def test_seeded_small_models_against_exact_and_near_integer_enumeration():
+    import itertools
+    import random
+
+    rng = random.Random(70319)
+    completed = 0
+    tau = F(0.999e-6)
+    for case in range(300):
+        n = 1 + case % 3
+        m = Model()
+        xs = [m.integer(f"x{i}", lb=-1, ub=2) for i in range(n)]
+        objective = sum(F(1, 4) * x * x for x in xs)
+        for i in range(n):
+            coefficients = [rng.randint(-2, 2) for _ in xs]
+            objective += (
+                sum(a * x for a, x in zip(coefficients, xs)) - rng.randint(-6, 6) / 4
+            ) ** 2
+        if case % 2:
+            z = m.continuous("z", lb=-math.inf, ub=math.inf)
+            m.minimize(z)
+            m.subject_to(objective <= z)
+        else:
+            m.minimize(objective)
+        anchor = [rng.randint(-1, 2) for _ in xs]
+        coefficients = [rng.choice([-2, -1, 1, 2]) for _ in xs]
+        affine = sum(a * x for a, x in zip(coefficients, xs))
+        side = sum(a * x for a, x in zip(coefficients, anchor)) + rng.choice([-1, 0, 1]) * 0.5e-6
+        if case % 8 == 0:
+            m.subject_to(affine == side)
+        elif case % 2:
+            m.subject_to(affine <= side)
+        else:
+            m.subject_to(affine >= side)
+        # Quadratic premise and both row orientations use the same independent
+        # enumeration. Some instances have only tolerance-band feasible points.
+        if case % 5 == 0:
+            m.subject_to(sum(x * x for x in xs) <= sum(a * a for a in anchor) + 0.5e-6)
+        source = capture(m, Work())
+        e = Engine(source, tolerance=1e-6, integrality=1e-6)
+        got = e.run()
+
+        def value(poly, point):
+            return sum(c * math.prod(point[i] for i in key) for key, c in poly.terms.items())
+
+        exact_min = None
+        accepted_min = None
+        for point in itertools.product(range(-1, 3), repeat=n):
+            feasible = all(
+                (lo is None or value(p, point) >= lo) and (hi is None or value(p, point) <= hi)
+                for p, lo, hi in source.rows
+            )
+            if feasible:
+                v = value(source.objective, point)
+                exact_min = v if exact_min is None else min(exact_min, v)
+            for direction in itertools.product([-1, 0, 1], repeat=n):
+                y = [F(x) + d * tau for x, d in zip(point, direction)]
+                if not all(F(-1) - F(1e-6) <= v <= F(2) + F(1e-6) for v in y):
+                    continue
+                if all(
+                    (lo is None or value(p, y) >= lo - F(1e-6))
+                    and (hi is None or value(p, y) <= hi + F(1e-6))
+                    for p, lo, hi in source.rows
+                ):
+                    v = value(source.objective, y) - (tau if source.carrier is not None else 0)
+                    accepted_min = v if accepted_min is None else min(accepted_min, v)
+        if got.exact_lower is not None and exact_min is not None:
+            assert got.exact_lower <= exact_min, case
+        if got.lower is not None and accepted_min is not None:
+            assert got.lower <= accepted_min, case
+        if got.value is not None:
+            assert got.value == exact_min, case
+        if got.counters["completed"]:
+            completed += 1
+    assert completed >= 100
+
+
+@pytest.mark.parametrize("lower", [True, False])
+def test_row_allowance_covers_native_error_and_integrality_movement(lower):
+    m = Model()
+    x = m.integer("x", lb=0, ub=3)
+    z = m.continuous("z", lb=-math.inf, ub=math.inf)
+    m.minimize(z)
+    m.subject_to((x - 1.25) ** 2 <= z)
+    movement = 0.999e-6
+    if lower:
+        m.subject_to(8 * x >= 8 + 9 * movement)
+    else:
+        m.subject_to(8 * x <= 8 - 9 * movement)
+    got = Engine(capture(m, Work()), tolerance=1e-6, integrality=1e-6).run()
+    y = F(1) + (F(movement) if lower else -F(movement))
+    assert got.lower is not None and got.lower <= (y - F(1.25)) ** 2 - F(movement)
+
+
+def test_terminal_result_refuses_a_winner_above_the_certified_cutoff():
+    m = Model()
+    x = m.integer("x", lb=0, ub=3)
+    m.minimize((x + 1e-6) ** 2)
+    m.subject_to(x * x >= 1)
+    got = engine(m).run()
+    assert got.value is not None and got.exact_lower < got.value
+    assert step(m, 10, 1e-4, None) is None
+
+
+@pytest.mark.parametrize("ok,objective", [(False, 0.0625), (True, None), (True, 1.0)])
+def test_terminal_native_check_refusals(monkeypatch, ok, objective):
+    from types import SimpleNamespace
+
+    import discopt.validation.feasibility as feasibility
+
+    m = Model()
+    x = m.integer("x", lb=0, ub=3)
+    m.minimize((x - 1.25) ** 2)
+    monkeypatch.setattr(
+        feasibility, "verify_point", lambda *a, **k: SimpleNamespace(ok=ok, objective=objective)
+    )
+    assert step(m, 10, 1e-4, None) is None
+    assert m._last_solve_result is None

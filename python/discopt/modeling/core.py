@@ -4555,6 +4555,7 @@ _NON_GAP_CERTIFICATE_STATUSES = frozenset({"infeasible"})
 #:
 #: * ``"bnb_tree"`` -- the branch-and-bound frontier minimum, over a tree in
 #:   which every node's bound entered with a soundness proof.
+#: * ``"exact_model"`` -- an exhaustive original stored-model integer certificate.
 #: * ``"convex_proof"`` -- the objective value at a KKT point of a model *proved*
 #:   convex. A local minimum of a convex problem is the global minimum, so the
 #:   incumbent is simultaneously a valid lower bound.
@@ -4567,7 +4568,7 @@ _NON_GAP_CERTIFICATE_STATUSES = frozenset({"infeasible"})
 #:   the true optimum of MINLPLib ``ex1252a`` on a faithfully translated model,
 #:   so the number is information, not a certificate.
 BOUND_SOURCES = frozenset(
-    {"bnb_tree", "convex_proof", "root_relaxation", "lp_dual", "external_solver"}
+    {"bnb_tree", "convex_proof", "exact_model", "root_relaxation", "lp_dual", "external_solver"}
 )
 
 #: Statuses that make no claim about the GLOBAL problem (#1148). Imported from
