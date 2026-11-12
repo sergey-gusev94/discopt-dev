@@ -547,8 +547,6 @@ def attempt(model, seconds, *, stats=None, scan_only=False, search_limit=200_000
     try:
         n, ends, owners, structural = pair_representation(len(binaries), rows, budget)
         publication_ok = all(margins[j][1] < 1 for j in structural)
-        if any(margins[j][0] >= 1 for j in structural):
-            raise NumericalRefusal("ambiguous triangle")
         # Each star row becomes a polynomial in membership. With its owner in
         # the cluster, a missing endpoint variable is identically separated.
         transformed = []
@@ -582,6 +580,8 @@ def attempt(model, seconds, *, stats=None, scan_only=False, search_limit=200_000
                         raise Refusal("part cost degree")
                     cost[kk] = cost.get(kk, 0) + val
         stats.update(applicable=True, kind="P")
+        if not scan_only and any(margins[j][0] >= 1 for j in structural):
+            raise NumericalRefusal("ambiguous triangle")
         groups.append((list(range(n)), [1 << i for i in range(n)], 0, 0, cost, transformed, True))
         kind = "P"
         back = ends
@@ -594,7 +594,7 @@ def attempt(model, seconds, *, stats=None, scan_only=False, search_limit=200_000
         )
         stats.update(applicable=True, kind="E")
         publication_ok = all(margins[j][1] < 1 for j in structural)
-        if any(margins[j][0] >= 1 for j in structural):
+        if not scan_only and any(margins[j][0] >= 1 for j in structural):
             raise Refusal("ambiguous linking row")
         linked = set().union(*linking)
         switches_by_block = []
@@ -627,7 +627,7 @@ def attempt(model, seconds, *, stats=None, scan_only=False, search_limit=200_000
                 switch_rows = [
                     j for v in vs if v != sw for j in jj if rows[j] == {(v,): Q(1), (sw,): Q(-1)}
                 ]
-                if any(margins[j][0] >= 1 for j in switch_rows):
+                if not scan_only and any(margins[j][0] >= 1 for j in switch_rows):
                     raise Refusal("ambiguous switch")
                 publication_ok &= all(margins[j][1] < 1 for j in switch_rows)
             if sw is not None:

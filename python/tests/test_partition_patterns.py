@@ -412,6 +412,7 @@ def test_wrong_direction_carrier_refuses(sense):
         m.maximize(t)
     with pytest.raises(Refusal, match="carrier direction"):
         attempt(m, 10)
+    assert m.solve(time_limit=10, threads=1).status != "optimal"
 
 
 def test_allowance_and_native_accepted_ambiguous_row():
