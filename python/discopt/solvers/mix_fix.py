@@ -6,6 +6,7 @@ supply original-row residual bands on an enclosing original declared box.
 from __future__ import annotations
 
 from collections import defaultdict
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from fractions import Fraction as Q
 import math
@@ -527,6 +528,20 @@ def upward(value):
     return math.nextafter(result, math.inf) if Q(result) < value else result
 
 
+def native_endpoints(variable):
+    """Exact binary64 thresholds used by check_variable_bounds, as rationals."""
+    import numpy as np
+    from discopt.validation import feasibility as feasibility
+
+    lower, upper = np.float64(variable.lb), np.float64(variable.ub)
+    low_tol = feasibility.ABS_TOL + feasibility.BOUND_REL_TOL * np.abs(lower)
+    high_tol = feasibility.ABS_TOL + feasibility.BOUND_REL_TOL * np.abs(upper)
+    low, high = float(lower - low_tol), float(upper + high_tol)
+    if not math.isfinite(low) or not math.isfinite(high):
+        raise Refusal('nonfinite native endpoint comparison')
+    return Q(low), Q(high)
+
+
 def capture(model, budget):
     """Capture scalar algebra before presolve; refuse unsupported evaluator programs.
 
@@ -536,6 +551,12 @@ def capture(model, budget):
     import numpy as np
     from discopt.modeling.core import BinaryOp, Constant, Constraint, UnaryOp, Variable, VarType
 
+    from discopt.validation import feasibility
+    tolerances = ((feasibility.ABS_TOL, 1e-6),
+                  (feasibility.BOUND_REL_TOL, 1e-4), (feasibility.INT_TOL, 1e-5))
+    if any(not math.isfinite(value) or value < 0 or value > maximum
+           for value, maximum in tolerances):
+        raise Refusal("unsupported native acceptance tolerance")
     variables = model._variables
     if not any(v.var_type in (VarType.BINARY, VarType.INTEGER) for v in variables):
         raise Refusal("no discrete columns")
@@ -551,8 +572,9 @@ def capture(model, budget):
             raise Refusal("unbounded declared box")
         lower.append(Q(lo))
         upper.append(Q(hi))
-        box_lower.append(Q(lo) - Q(1, 10**4) * (1 + abs(Q(lo))) - guard)
-        box_upper.append(Q(hi) + Q(1, 10**4) * (1 + abs(Q(hi))) + guard)
+        native_lo, native_hi = native_endpoints(v)
+        box_lower.append(min(native_lo, Q(lo) - Q(1, 10**4) * (1 + abs(Q(lo))) - guard))
+        box_upper.append(max(native_hi, Q(hi) + Q(1, 10**4) * (1 + abs(Q(hi))) + guard))
         if v.var_type == VarType.BINARY or v.var_type == VarType.INTEGER and lo == 0 and hi == 1:
             binaries.add(j)
     magnitude = [max(abs(lo), abs(hi)) for lo, hi in zip(box_lower, box_upper)]
@@ -710,11 +732,113 @@ def installable(variable, cap):
     return upper > lower + 1e-12 and upper < float(variable.ub)
 
 
-def wrap_solve(function):
-    """Select only at import time; the disabled solve entry remains unwrapped.
+@dataclass
+class NativeCaps:
+    """A certificate awaiting an unchanged native-kernel model and unit column map."""
 
-    This adapter is deliberately limited to scalar quadratic models with affine
-    objectives and no factorable lift, callbacks, decomposition or external route.
+    model: object
+    problem: Problem
+    caps: dict[int, Q]
+    budget: Budget
+    variables: tuple = field(init=False)
+    types: tuple = field(init=False)
+    rows: tuple = field(init=False)
+    objective: object = field(init=False)
+    acted: bool = False
+    seconds: float = 0.0
+
+    def __post_init__(self):
+        self.variables = tuple(self.model._variables)
+        self.types = tuple(v.var_type for v in self.variables)
+        self.rows = tuple((c, c.body, c.sense, c.rhs) for c in self.model._constraints)
+        self.objective = self.model._objective.expression if self.model._objective else None
+
+    def owns(self, model):
+        self.budget.charge(len(self.variables) + len(self.rows))
+        if model is not self.model or getattr(model, '_builder_linear_blocks', None):
+            return False
+        if len(model._variables) != len(self.variables) or len(model._constraints) != len(self.rows):
+            return False
+        if (model._objective.expression if model._objective else None) is not self.objective:
+            return False
+        for j, (current, original) in enumerate(zip(model._variables, self.variables)):
+            if current is not original or current.var_type != self.types[j]:
+                return False
+            if (not math.isfinite(float(current.lb)) or not math.isfinite(float(current.ub))
+                    or Q(float(current.lb)) < self.problem.lower[j]
+                    or Q(float(current.ub)) > self.problem.upper[j]):
+                return False
+        return all(c is old and c.body is body and c.sense == sense and c.rhs == rhs
+                   for c, (old, body, sense, rhs) in zip(model._constraints, self.rows))
+
+
+_native_caps = ContextVar('discopt_mixfix_native_caps', default=None)
+
+
+def wrap_native(function):
+    """Install bounds only in a private native attempt; Python fallbacks stay uncapped."""
+    import functools
+    import inspect
+    import numpy as np
+
+    signature = inspect.signature(function)
+
+    @functools.wraps(function)
+    def native(model, *args, **kwargs):
+        state = _native_caps.get()
+        if state is None:
+            return function(model, *args, **kwargs)
+        start = time.monotonic()
+        candidate = None
+        try:
+            arguments = signature.bind(model, *args, **kwargs)
+            arguments.apply_defaults()
+            options = arguments.arguments
+            if options.get('source') is not None or not state.owns(model):
+                raise Refusal('native premise ownership or source map')
+            lower = np.asarray(options['lb'], dtype=np.float64)
+            upper = np.asarray(options['ub'], dtype=np.float64)
+            if (options['n_vars'] != len(state.variables) or lower.shape != (len(state.variables),)
+                    or upper.shape != lower.shape or not np.all(np.isfinite(lower))
+                    or not np.all(np.isfinite(upper))):
+                raise Refusal('native column map')
+            installed = {j: upward(cap) for j, cap in state.caps.items()
+                         if installable(model._variables[j], cap)
+                         and upward(cap) > lower[j] + 1e-12 and upward(cap) < upper[j]}
+            if not installed:
+                raise Refusal('native box already contains the caps')
+            candidate = model.clone()
+            capped_upper = upper.copy()
+            for j, cap in installed.items():
+                candidate._variables[j].ub = cap
+                capped_upper[j] = cap
+                if candidate._variables[j].is_fixed:
+                    raise Refusal('positive cap became fixed')
+            for j, variable in enumerate(candidate._variables):
+                state.budget.charge()
+                low, high = native_endpoints(variable)
+                if low < state.problem.box_lower[j] or high > state.problem.box_upper[j]:
+                    raise Refusal('native incumbent box exceeds the certified box')
+            options['model'], options['ub'] = candidate, capped_upper
+        except (Refusal, MemoryError):
+            candidate = None
+        finally:
+            state.seconds += time.monotonic() - start
+        if candidate is None:
+            return function(model, *args, **kwargs)
+        state.acted = True
+        # No caller-owned model, bound array or row is changed. If the native
+        # attempt declines, its Python fallback receives the original arguments.
+        return function(**options)
+
+    return native
+
+
+def wrap_solve(function):
+    """Select only at import time; keep the disabled solve entry unwrapped.
+
+    Network contradictions are complete original-space certificates. Individual
+    caps are published only by wrap_native after checking unchanged premises.
     """
     import functools
     import inspect
@@ -724,13 +848,15 @@ def wrap_solve(function):
 
     @functools.wraps(function)
     def solve(model, *args, **kwargs):
+        if _native_caps.get() is not None:
+            return function(model, *args, **kwargs)
         start = time.monotonic()
         arguments = signature.bind(model, *args, **kwargs)
         arguments.apply_defaults()
         options = arguments.arguments
-        applicable = acted = False
-        candidate = model
+        applicable = False
         proof = None
+        state = None
         try:
             for name in ('lazy_constraints', 'incumbent_callback', 'node_callback',
                          'cut_callback', 'decomposition', 'decomposition_structure'):
@@ -748,41 +874,38 @@ def wrap_solve(function):
                 raise Refusal('factorable source map not certified')
             proof = Certifier(problem, budget).certify()
             applicable = bool(proof.caps or proof.contradictions)
-            if proof.contradictions:
-                acted = True
-            elif proof.caps:
-                installed = {j: value for j, value in proof.caps.items()
-                             if installable(model._variables[j], value)}
-                if installed:
-                    candidate = model.clone()
-                    for j, value in installed.items():
-                        candidate._variables[j].ub = upward(value)
-                        if candidate._variables[j].is_fixed:
-                            raise Refusal('positive cap became fixed')
-                    acted = True
+            if proof.caps and not proof.contradictions:
+                state = NativeCaps(model, problem, proof.caps, budget)
         except (Refusal, MemoryError):
-            candidate, proof, acted = model, None, False
+            proof, state = None, None
         elapsed = time.monotonic() - start
-        print(f'[feature] name=mixfix applicable={int(applicable)} '
-              f'acted={int(acted)} seconds={elapsed:.9f}', flush=True)
-        if not acted:
-            return function(model, *args, **kwargs)
+
+        def marker(acted, seconds):
+            print(f'[feature] name=mixfix applicable={int(applicable)} '
+                  f'acted={int(acted)} seconds={seconds:.9f}', flush=True)
+
         if proof is not None and proof.contradictions:
             from discopt.solver import _presolve_infeasible_fields
             certificate = proof.contradictions[0]
+            marker(True, elapsed)
             print(f'mixfix certificate upper={upward(certificate["upper"]):.17g} '
                   f'lower={float(certificate["lower"]):.17g} '
                   f'records={certificate["records"]}', flush=True)
             return SolveResult(status='infeasible', gap_certified=True,
                                wall_time=elapsed, python_time=elapsed, **_presolve_infeasible_fields('mixfix'))
-        options['model'] = candidate
+        if state is None:
+            marker(False, elapsed)
+            return function(model, *args, **kwargs)
         options['time_limit'] = max(0.0, float(options['time_limit']) - elapsed)
-        # The existing scoping decorators read named options from kwargs.
-        # Keep them named when passing the modified model and solve budget.
         call_options = dict(options)
         call_options.pop('model')
         call_options.update(call_options.pop('kwargs', {}))
-        result = function(candidate, **call_options)
+        token = _native_caps.set(state)
+        try:
+            result = function(model, **call_options)
+        finally:
+            _native_caps.reset(token)
+            marker(state.acted, elapsed + state.seconds)
         result.wall_time += elapsed
         result.python_time += elapsed
         return result

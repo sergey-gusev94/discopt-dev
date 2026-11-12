@@ -1,7 +1,4 @@
-"""Acceptance and algebra regressions for the mixing certificate draft.
-
-These exercise certificates directly. The solver switch is not integrated yet.
-"""
+"""Acceptance, native ownership and algebra regressions for mixing certificates."""
 from fractions import Fraction as Q
 import math
 
@@ -156,25 +153,91 @@ def test_installation_refuses_round_to_zero_interval():
     assert not variable.is_fixed
 
 
-def test_wrapper_clones_only_after_certificate_and_retains_original_rows(capsys):
+def test_caps_are_private_to_native_attempt_and_preserve_accepted_point(capsys):
     from types import SimpleNamespace
-    from discopt.solvers.mix_fix import wrap_solve
+    import numpy as np
+    from discopt.solvers.mix_fix import wrap_native, wrap_solve
     model = delivery_toy()
     original_rows = list(model._constraints)
+    original_upper = np.ones(5)
     calls = []
 
-    def ordinary(model, time_limit=60, **kwargs):
+    def kernel(model, lb, ub, n_vars, source=None):
         calls.append(model)
+        assert 0 < float(model._variables[1].ub) == ub[1] < 1
+        assert verify_point(model, [1e-6, 1e-6, 0.2, 0, 1]).ok
         return SimpleNamespace(wall_time=0, python_time=0)
 
+    native = wrap_native(kernel)
+
+    def ordinary(model, time_limit=60, **kwargs):
+        assert float(model._variables[1].ub) == 1
+        return native(model, np.array([0, 0, -1, 0, 0]), original_upper, 5)
+
     result = wrap_solve(ordinary)(model)
-    assert len(calls) == 1
-    assert calls[0] is not model
-    assert 0 < float(calls[0]._variables[1].ub) < 1
+    assert len(calls) == 1 and calls[0] is not model
     assert float(model._variables[1].ub) == 1
+    assert original_upper[1] == 1
     assert all(a is b for a, b in zip(original_rows, model._constraints))
     assert result.wall_time > 0
-    assert '[feature] name=mixfix applicable=1 acted=1 seconds=' in capsys.readouterr().out
+    assert 'applicable=1 acted=1 seconds=' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('change', ['row', 'source', 'model', 'columns'])
+def test_native_premise_or_map_change_refuses_caps(change, capsys):
+    from types import SimpleNamespace
+    import numpy as np
+    from discopt.solvers.mix_fix import wrap_native, wrap_solve
+    model = delivery_toy()
+    seen = []
+
+    def kernel(model, lb, ub, n_vars, source=None):
+        seen.append(float(model._variables[1].ub))
+        assert ub[1] == 1
+        return SimpleNamespace(wall_time=0, python_time=0)
+
+    native = wrap_native(kernel)
+
+    def ordinary(model, time_limit=60, **kwargs):
+        source = None
+        if change == 'row':
+            model._constraints[0].body = model._constraints[0].body + 0
+        elif change == 'model':
+            model = model.clone()
+        elif change == 'source':
+            source = (model, 5)
+        lower, upper = np.array([0, 0, -1, 0, 0]), np.ones(5)
+        n_vars = 4 if change == 'columns' else 5
+        return native(model, lower, upper, n_vars, source=source)
+
+    wrap_solve(ordinary)(model)
+    assert seen == [1]
+    assert 'acted=0' in capsys.readouterr().out
+
+
+def test_native_decline_leaves_python_fallback_uncapped():
+    from types import SimpleNamespace
+    import numpy as np
+    from discopt.solvers.mix_fix import wrap_native, wrap_solve
+    model = delivery_toy()
+    calls = []
+
+    def kernel(model, lb, ub, n_vars, source=None):
+        assert ub[1] < 1
+        calls.append('native')
+        return None
+
+    native = wrap_native(kernel)
+
+    def ordinary(model, time_limit=60, **kwargs):
+        upper = np.ones(5)
+        assert native(model, np.array([0, 0, -1, 0, 0]), upper, 5) is None
+        assert upper[1] == 1 and float(model._variables[1].ub) == 1
+        calls.append('python')
+        return SimpleNamespace(wall_time=0, python_time=0)
+
+    wrap_solve(ordinary)(model)
+    assert calls == ['native', 'python']
 
 
 def test_wrapper_returns_certified_infeasible_without_search(capsys):
@@ -279,4 +342,60 @@ def test_uncovered_solve_modes_refuse_before_action(option):
 
     wrap_solve(ordinary)(model, **{option: True})
     assert calls == [model]
+    assert float(model._variables[1].ub) == 1
+
+
+@pytest.mark.parametrize('bound', [-1e19, -1e12, -2.0, 0.0, 2.0, 1e12, 1e19])
+def test_native_endpoint_rounding_is_contained_at_large_magnitudes(bound):
+    from discopt.solvers.mix_fix import native_endpoints
+    from discopt.validation.feasibility import check_variable_bounds
+    import numpy as np
+    model = delivery_toy()
+    variable = model._variables[1]
+    variable.lb, variable.ub = min(0, bound), max(0, bound)
+    variable.ub = max(float(variable.ub), 1)
+    problem = capture(model, Budget())
+    low, high = native_endpoints(variable)
+    for endpoint in (low, high):
+        point = np.array([0, float(endpoint), 0, 0, 0])
+        assert check_variable_bounds(model, point).ok
+        assert problem.box_lower[1] <= endpoint <= problem.box_upper[1]
+
+
+def test_loosened_acceptance_tolerance_refuses(monkeypatch):
+    from discopt.validation import feasibility
+    monkeypatch.setattr(feasibility, 'ABS_TOL', 1e-3)
+    with pytest.raises(Refusal, match='acceptance tolerance'):
+        capture(delivery_toy(), Budget())
+
+
+def test_native_driver_installs_checked_pricing_before_incumbent_adoption(monkeypatch):
+    import time
+    import numpy as np
+    import discopt._rust as rust
+    import discopt.solver as solver
+    from discopt.solvers.mix_fix import wrap_native, wrap_solve
+    model = delivery_toy()
+    calls = []
+    driver = rust.solve_spatial_tree_py
+
+    def trace(**kwargs):
+        if 'incumbent_value' in kwargs:
+            assert callable(kwargs['incumbent_value'])
+            calls.append('checked driver')
+        return driver(**kwargs)
+
+    monkeypatch.setattr(rust, 'solve_spatial_tree_py', trace)
+    # The ordinary production helper may already have the import-time wrapper.
+    native = solver._try_native_spatial_kernel
+    if not hasattr(native, '__wrapped__'):
+        native = wrap_native(native)
+
+    def ordinary(model, time_limit=10, **kwargs):
+        return native(model, np.array([0, 0, -1, 0, 0]), np.ones(5), 5,
+                      1e-4, 10, time_limit, time.perf_counter(), 0, 0)
+
+    result = wrap_solve(ordinary)(model)
+    assert result is not None and result.status == 'optimal'
+    assert calls, 'the native incumbent-pricing driver must execute'
     assert float(model._variables[1].ub) == 1

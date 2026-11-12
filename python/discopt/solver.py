@@ -41076,6 +41076,10 @@ def _add_cut_witness(witnesses: list, x) -> None:
 
 # Import-time selection keeps the disabled solve entry and callback stack intact.
 if os.environ.get("DISCOPT_MIX_FIX", "0") == "1":
-    from discopt.solvers.mix_fix import wrap_solve as _mixfix_wrap_solve
+    from discopt.solvers.mix_fix import (
+        wrap_native as _mixfix_wrap_native,
+        wrap_solve as _mixfix_wrap_solve,
+    )
 
+    _try_native_spatial_kernel = _mixfix_wrap_native(_try_native_spatial_kernel)
     solve_model = _mixfix_wrap_solve(solve_model)
