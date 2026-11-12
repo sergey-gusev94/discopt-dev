@@ -44,6 +44,9 @@ def _kernel_results(monkeypatch, name, **solve_kwargs):
     The second element is what makes the probe auditable: an empty list means the
     kernel never ran and every assertion below would be vacuous.
     """
+    # Select the native kernel explicitly: this probe measures that route,
+    # including when an optional root certificate could finish first.
+    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "1")
     seen = []
     original = solver_mod._try_native_spatial_kernel
 
