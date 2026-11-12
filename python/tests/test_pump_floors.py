@@ -162,6 +162,22 @@ def test_native_fixed_rows_are_identical_for_probe_and_real_boxes(monkeypatch):
     assert len(a.nonenvelope_rows) >= k
 
 
+def test_native_builder_declined_side_leaves_the_ordinary_relaxation(monkeypatch):
+    from discopt._relax.uniform_relax import build_uniform_relaxation
+
+    m = fixture_model()
+    monkeypatch.setenv("DISCOPT_PUMP_FLOORS", "1")
+    ordinary = build_uniform_relaxation(m)
+    # This valid but vacuous row has a finite binary64 side beyond the native
+    # builder's supported range. Its refusal must leave a usable relaxation.
+    m._pump_floor_rows = (export({0: Q(1)}, Q(-1e20), [(Q(0), Q(2))]),)
+    m._pump_floor_columns = tuple(m._variables)
+    refused = build_uniform_relaxation(m)
+    assert np.array_equal(ordinary.model._A_ub.toarray(), refused.model._A_ub.toarray())
+    assert np.array_equal(ordinary.model._b_ub, refused.model._b_ub)
+    assert ordinary.nonenvelope_rows == refused.nonenvelope_rows
+
+
 def test_native_accepted_link_tolerance_is_preserved():
     import math
 

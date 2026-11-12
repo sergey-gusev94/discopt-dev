@@ -1031,7 +1031,7 @@ def emit(ctx, model):
         before = len(ctx.rows)
         ctx.add_row({v: -a for v, a in row}, -side)
         if len(ctx.rows) != before + 1:
-            raise RuntimeError("certified pump row lost during export")
+            continue  # The LP builder declined an oversized side; refuse this row.
         ctx.nonenvelope_rows.append(before)
 
 
