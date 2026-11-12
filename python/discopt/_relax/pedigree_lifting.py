@@ -90,7 +90,7 @@ def capture(root, refs, budget):
     Products may contain constants and up to two variable leaves. No binary
     reduction or floating coefficient accumulation takes place here.
     """
-    if root.shape != ():
+    if getattr(root, "shape", None) != ():
         raise Refuse("non-scalar expression")
     result = {}
     budget.magnitude = Q(0)
@@ -109,7 +109,7 @@ def capture(root, refs, budget):
         if isinstance(node, UnaryOp) and node.op == "neg":
             stack.append((node.operand, -coef))
             continue
-        if isinstance(node, SumExpression) and node.operand.shape == ():
+        if isinstance(node, SumExpression) and getattr(node.operand, "shape", None) == ():
             stack.append((node.operand, coef))
             continue
         if isinstance(node, BinaryOp) and node.op == "*":
@@ -128,12 +128,12 @@ def capture(root, refs, budget):
             a = todo.pop()
             if isinstance(a, Constant):
                 coef = bounded(coef * exact(a.value))
-            elif isinstance(a, Variable) and a.shape == ():
+            elif isinstance(a, Variable) and getattr(a, "shape", None) == ():
                 factors.append(refs[(id(a), 0)])
             elif (
                 isinstance(a, IndexExpression)
                 and isinstance(a.base, Variable)
-                and a.shape == ()
+                and getattr(a, "shape", None) == ()
                 and len(a.base.shape) == 1
                 and isinstance(a.index, (int, np.integer))
             ):
@@ -315,7 +315,7 @@ def plan(model, deadline):
         raise Refuse("linear objective required")
     captured, quad = [], None
     for c in model._constraints:
-        if c.body.shape != () or np.ndim(c.rhs) != 0:
+        if getattr(c.body, "shape", None) != () or np.ndim(c.rhs) != 0:
             raise Refuse("non-scalar constraint body or side")
         p = capture(c.body, refs, budget)
         if any(len(k) == 2 for k in p):

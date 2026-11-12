@@ -402,3 +402,15 @@ print(json.dumps([r.status,r.objective,r.bound]))
             assert "acted=1" not in out.stderr
     assert results[0] == results[1]
     assert results[1][0:2] == ["optimal", -1.0]
+
+
+def test_unknown_static_shape_refuses_before_the_ordinary_route():
+    import discopt.modeling as dm
+
+    m = Model()
+    x = m.binary("x", shape=(3,))
+    m.minimize(dm.sum(x))
+    m.subject_to(dm.sum(x) >= 1)
+    with pytest.raises(Refuse, match="scalar"):
+        plan(m, time.perf_counter() + 10)
+    assert _run_step(lambda model, time_limit=10: "ordinary", m) == "ordinary"
