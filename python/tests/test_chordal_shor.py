@@ -370,3 +370,20 @@ def test_literal_norm_walk_is_bounded_on_shared_dags():
     assert _literal_norm(expr, index, {1, 2}, Budget(work=10000))
     with pytest.raises(Refusal):
         _literal_norm(expr, index, {1, 2}, Budget(work=10))
+
+
+def test_infeasibility_reporting_and_conflicting_witness_veto(monkeypatch, caplog):
+    pytest.importorskip("clarabel")
+    from discopt._relax import _chordal_shor_hooks as hooks
+
+    m, _ = network(0.05)
+    _, _, result = hooks.prepare(m, (), {"time_limit": 60})
+    assert result.status == "infeasible" and result.gap_certified
+    assert result.x is None and result.objective is None and result.bound is None
+    feasible, point = network()
+    b = Budget()
+    p = recognize(feasible, b)
+    d = accepted_domain(feasible, p, b)
+    monkeypatch.setattr(hooks, "check", lambda *a, **k: Certificate(1.0, Q(1), True))
+    assert hooks._contradiction(feasible, p, ([], []), d, b, [point], None) is None
+    assert "feasible witness; vetoed" in caplog.text

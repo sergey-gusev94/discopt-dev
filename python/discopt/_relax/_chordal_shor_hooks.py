@@ -222,14 +222,15 @@ def _contradiction(model, problem, ray, domain, budget, witnesses, point):
         norms=domain[1],
         allowances=domain[2],
     )
-    if (
-        candidate.infeasible
-        and not any(witness(model, x) for x in witnesses)
-        and not witness(model, point)
-    ):
-        budget.charge()
-        return candidate
-    return None
+    if not candidate.infeasible:
+        return None
+    if any(witness(model, x) for x in witnesses) or witness(model, point):
+        logging.getLogger(__name__).warning(
+            "chordal Shor infeasibility proposal conflicts with a feasible witness; vetoed"
+        )
+        return None
+    budget.charge()
+    return candidate
 
 
 def _remaining(args, kwargs, limit, spent):
