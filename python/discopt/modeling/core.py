@@ -4557,7 +4557,7 @@ _NON_GAP_CERTIFICATE_STATUSES = frozenset({"infeasible"})
 #:   the true optimum of MINLPLib ``ex1252a`` on a faithfully translated model,
 #:   so the number is information, not a certificate.
 BOUND_SOURCES = frozenset(
-    {"bnb_tree", "convex_proof", "root_relaxation", "lp_dual", "external_solver"}
+    {"bnb_tree", "convex_proof", "root_relaxation", "lp_dual", "external_solver", "trim_loss_cells"}
 )
 
 #: Statuses that make no claim about the GLOBAL problem (#1148). Imported from
@@ -14733,3 +14733,8 @@ def from_description(
             print(f"LLM explanation: {content}")
 
     return builder.model
+
+
+if __import__("os").environ.get("DISCOPT_TRIM_LOSS_CELLS", "0") == "1":
+    from discopt.solvers.trim_loss_cells import wrap_solve as _wrap_trim_loss_solve
+    Model.solve = _wrap_trim_loss_solve(Model.solve)

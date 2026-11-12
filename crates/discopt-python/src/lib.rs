@@ -16,6 +16,7 @@ mod expr_bindings;
 mod lp_bindings;
 mod nl_bindings;
 mod spatial_bindings;
+mod trim_loss_bindings;
 
 /// Returns the discopt version.
 #[pyfunction]
@@ -27,6 +28,7 @@ fn version() -> &'static str {
 #[pymodule]
 fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
+    m.add_function(wrap_pyfunction!(trim_loss_bindings::trim_loss_search, m)?)?;
     m.add_class::<batch::PyBatchDispatcher>()?;
     m.add_class::<bnb_bindings::PyTreeManager>()?;
     m.add_class::<expr_bindings::PyModelRepr>()?;

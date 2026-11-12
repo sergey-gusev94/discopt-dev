@@ -111,6 +111,7 @@ pub struct Budget {
     share: Duration,
     work: u64,
     checks: u64,
+    source_storage: usize,
     reserved_work: u64,
     reserved_time: Duration,
 }
@@ -122,9 +123,29 @@ impl Budget {
             share: remaining.div_f64(10.0).min(Duration::from_secs(5)),
             work: 0,
             checks: 0,
+            source_storage: 0,
             reserved_work: 0,
             reserved_time: Duration::ZERO,
         }
+    }
+    /// Resume the same attempt after caller-owned source recognition.
+    pub fn resume(
+        remaining: Duration,
+        elapsed: Duration,
+        charged: u64,
+        source_storage: usize,
+    ) -> Result<Self, Stop> {
+        let mut b = Self::new(remaining);
+        b.start = Instant::now()
+            .checked_sub(elapsed)
+            .ok_or(Stop::Arithmetic)?;
+        b.work = charged;
+        b.source_storage = source_storage;
+        if source_storage > MEMORY_LIMIT {
+            return Err(Stop::Memory);
+        }
+        b.check()?;
+        Ok(b)
     }
     /// Charge caller-owned recognition, domain, lifting or verification work.
     pub fn charge(&mut self, units: u64) {
@@ -609,7 +630,9 @@ pub fn search(p: &Problem, b: &mut Budget, cancelled: &mut dyn FnMut() -> bool) 
         // cost and fee rationals, their containers, and setup temporaries.
         let bytes = entries
             .checked_mul(8)
-            .and_then(|n| n.checked_add(p.patterns.len() * 24 + 2048 * p.caps.len()))
+            .and_then(|n| {
+                n.checked_add(p.patterns.len() * 24 + 2048 * p.caps.len() + b.source_storage)
+            })
             .ok_or(Stop::Memory)?;
         if bytes > MEMORY_LIMIT {
             return Err(Stop::Memory);
