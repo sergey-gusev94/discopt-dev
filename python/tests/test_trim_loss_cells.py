@@ -178,16 +178,17 @@ def test_budget_refusal_does_not_mutate_source():
 def test_accepted_point_is_the_snapped_claim():
     from discopt.validation.feasibility import verify_point
 
-    m = direct(caps=(1,), fees=(0,), demand=(1,), weights=(1,), lower=1, width=1)
+    m = direct(caps=(1,), fees=(0,), demand=(1,), weights=(1,), lower=1, width=1, alpha=1e6)
     a = attempt(m, 60)
     raw = np.array([float(v) for v in a.point])
     raw[1] -= 2**-21
     checked = verify_point(m, raw, with_objective=True)
-    assert checked.ok and checked.objective == 1
+    assert checked.ok and checked.objective == 1e6
     assert a.bound <= checked.objective
-    # A continuation row admits the unsnapped coordinates as well.
+    # The scaled continuation row also admits the raw, pre-snap objective,
+    # whose loss is about 0.477 despite the snapped claim's tiny delta_f.
     row = F(a.bound) - a.certificate.raw_shift - a.certificate.row_error
-    assert F(float(raw[1])) >= row
+    assert F(1e6) * F(float(raw[1])) >= row
 
 
 def test_large_tolerance_amplification_refuses():
