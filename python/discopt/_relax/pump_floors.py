@@ -19,6 +19,11 @@ from fractions import Fraction as Q
 import numpy as np
 
 
+def covered_libm(libc, machine):
+    # Tagged glibc 2.34 and 2.39 e_pow.c both document <=0.54 ULP.
+    return libc in (("glibc", "2.34"), ("glibc", "2.39")) and machine == "x86_64"
+
+
 class Exhausted(Exception):
     """The whole attempt exhausted its certified work budget."""
 
@@ -106,9 +111,9 @@ class Capture:
         if len(variables) > 100_000:
             raise Refusal("capture size")
         # A verified libm envelope for the integer powers in the native tape.
-        # glibc dbl-64/e_pow.c states 0.54 ULP; 256u/node below covers this,
+        # glibc 2.34/2.39 dbl-64/e_pow.c state 0.54 ULP; 256u/node below covers this,
         # tape arithmetic, side subtraction and comparison. Refuse other libms.
-        if platform.libc_ver() != ("glibc", "2.39") or platform.machine() != "x86_64":
+        if not covered_libm(platform.libc_ver(), platform.machine()):
             raise Refusal("unverified native power evaluation")
         self.binary = {
             i
@@ -150,10 +155,10 @@ class Capture:
             while stack:
                 e, done = stack.pop()
                 key = id(e)
+                budget.pay()
+                self.visits += 1
                 if key in cache:
                     continue
-                self.visits += 1
-                budget.pay()
                 if self.visits > 100_000:
                     raise Refusal("expression visits")
                 if isinstance(e, Variable):
@@ -171,12 +176,17 @@ class Capture:
                     p = {m: -a for m, a in cache[id(e.operand)].items()}
                 elif isinstance(e, SumOverExpression):
                     if not done:
+                        budget.pay(len(e.terms))
+                        if len(e.terms) > 100_000:
+                            raise Refusal("expression references")
                         stack.append((e, True))
                         stack.extend((term, False) for term in reversed(e.terms))
                         continue
                     p = {}
                     for term in e.terms:
+                        budget.pay(len(p) + 1, p.values())
                         p = add(p, cache[id(term)])
+                        budget.pay(values=p.values())
                 elif isinstance(e, BinaryOp):
                     if not done:
                         stack.extend(((e, True), (e.right, False), (e.left, False)))
@@ -201,7 +211,11 @@ class Capture:
                 elif isinstance(e, UnaryOp):
                     node = ("sum", ((indices[id(e.operand)], Q(-1)),), Q(0))
                 elif isinstance(e, SumOverExpression):
-                    node = ("sum", tuple((indices[id(term)], Q(1)) for term in e.terms), Q(0))
+                    children = []
+                    for term in e.terms:
+                        budget.pay()
+                        children.append((indices[id(term)], Q(1)))
+                    node = ("sum", tuple(children), Q(0))
                 elif e.op in ("+", "-"):
                     node = (
                         "sum",
@@ -311,16 +325,20 @@ class Capture:
         u = Q(1, 2**53)
         eta = Q(1, 2**1074)
 
+        def checked(pair):
+            budget.pay(0, pair)
+            return pair
+
         def plus(a, b):
-            return (a[0] + b[0], a[1] + b[1])
+            return checked((a[0] + b[0], a[1] + b[1]))
 
         def scale(a, c):
-            return (a[0] * c, a[1] * c)
+            return checked((a[0] * c, a[1] * c))
 
         def times(a, b):
             if a[1] * b[1]:
                 raise Refusal("self dependence")
-            return (a[0] * b[0], a[0] * b[1] + a[1] * b[0])
+            return checked((a[0] * b[0], a[0] * b[1] + a[1] * b[0]))
 
         def product(a, b):
             B, e, D, S = a
@@ -328,6 +346,18 @@ class Capture:
             err = plus(plus(times(B, f), times(C, e)), times(e, f))
             err = plus(err, plus(scale(times(plus(B, e), plus(C, f)), u), (eta, Q(0))))
             return times(B, C), err, plus(times(D, C), times(E, B)), plus(times(S, C), times(T, B))
+
+        def outward(value):
+            def up(q):
+                budget.pay(0, (q,))
+                f = float(q)
+                if not math.isfinite(f):
+                    raise Refusal("evaluation overflow")
+                if Q(f) < q:
+                    f = math.nextafter(f, math.inf)
+                return Q(f)
+
+            return tuple(tuple(up(x) for x in pair) for pair in value)
 
         zero = (Q(0), Q(0))
         one = (Q(1), Q(0))
@@ -348,6 +378,7 @@ class Capture:
                 B = (abs(node[2]), Q(0))
                 e = D = S = zero
                 for child, c in node[1]:
+                    budget.pay()
                     C, f, E, T = values[child]
                     c = abs(c)
                     # Explicit coefficient multiplication, then ordered sum.
@@ -357,6 +388,7 @@ class Capture:
                     B = plus(B, C)
                     D = plus(D, scale(E, c))
                     S = plus(S, scale(T, c))
+                    B, e, D, S = outward((B, e, D, S))
                 # The tape can flatten a source sum. Bound any summation order,
                 # while retaining the source products and amplified input errors.
                 operations = 2 * len(node[1]) + 4
@@ -366,7 +398,8 @@ class Capture:
             elif node[0] == "prod":
                 value = (abs(node[2]), Q(0)), zero, zero, zero
                 for child in node[1]:
-                    value = product(value, values[child])
+                    budget.pay()
+                    value = outward(product(value, values[child]))
             else:
                 B, e, D, S = values[node[1]]
                 n = node[2]
@@ -375,21 +408,12 @@ class Capture:
                 # libm path has <=2u relative error plus subnormal error, and
                 # input error uses the mean-value bound.
                 for _ in range(n):
-                    value = product(value, (B, e, D, S))
+                    budget.pay()
+                    value = outward(product(value, (B, e, D, S)))
                 BN, en, DN, SN = value
                 value = BN, plus(en, plus(scale(BN, 2 * u), (2 * eta, Q(0)))), DN, SN
 
-            def up(q):
-                f = float(q)
-                if not math.isfinite(f):
-                    raise Refusal("evaluation overflow")
-                if Q(f) < q:
-                    f = math.nextafter(f, math.inf)
-                return Q(f)
-
-            value = tuple(tuple(up(x) for x in pair) for pair in value)
-            for pair in value:
-                budget.pay(values=pair)
+            value = outward(value)
             values.append(value)
         B, e, D, S = values[-1]
         # Every admitted graph has bounded positive degree and <=100000 visits.
@@ -639,7 +663,7 @@ def derive(cap):
             support = {v for m in non for v in m}
             if not row.equality and a <= 0:
                 continue
-            if len(support) == 2 and not p.get((), 0):
+            if len(support) == 2 and not row.side and not p.get((), 0):
                 heads.append((H, a, p, e + cap.residual(row), row))
     for row in rows:
         priced = [
@@ -878,6 +902,8 @@ def derive(cap):
             losses[root(m[0])].append((L, m[0], rr, e))
     for D, group in groups.items():
         qs = frozenset(p["q"] for p in group)
+        if len(qs) != len(group):
+            continue  # A pipe sum must count each pump flow exactly once.
         candidates = []
         matching = []
         for V, total in totals[qs]:
@@ -993,7 +1019,7 @@ def prepare(model, snapshot, variables, deadline):
     model._pump_floor_rows = ()
     model._pump_floor_columns = tuple(model._variables)
     counts = dict(pumps=0, stations=0)
-    reason = "none"
+    reason = "no candidate"
     try:
         if snapshot is None or variables is None:
             raise Refusal("no verification snapshot")
@@ -1003,6 +1029,8 @@ def prepare(model, snapshot, variables, deadline):
         cap = Capture(model, evaluator, variables, Budget(deadline))
         certified, counts = derive(cap)
         model._pump_floor_rows = certified
+        if certified:
+            reason = "none"
     except (Refusal, Exhausted) as exc:
         reason = str(exc)
     elapsed = time.perf_counter() - started

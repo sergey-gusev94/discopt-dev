@@ -5,6 +5,7 @@ from fractions import Fraction as Q
 
 import discopt.modeling as dm
 import numpy as np
+import pytest
 from discopt._relax.pump_floors import Budget, Capture, Row, certificate, derive, export, prepare
 from discopt._tape_nlp_evaluator import make_evaluator
 from discopt.validation.feasibility import declared_variables, verify_point
@@ -330,3 +331,318 @@ def test_failed_floating_proposal_refuses(monkeypatch):
             Q(1),
             Budget(time.perf_counter() + 10),
         )
+
+
+def tight_station_model(scale=1, base=0.5, resistance=0.5, qu=1, total_lower=1):
+    m = dm.Model("tight station")
+    q = [m.continuous(f"q{i}", lb=qu / 5, ub=qu) for i in range(2)]
+    w = m.continuous("w", lb=1 if base < 1 else 30, ub=2 if base < 1 else 40)
+    H = [m.continuous(f"H{i}", lb=0, ub=10 if base < 1 else 2000) for i in range(2)]
+    D = m.continuous("D", lb=0, ub=100 if base < 1 else 2000)
+    L = m.continuous("L", lb=0, ub=100 if base < 1 else 1000)
+    V = m.continuous("V", lb=0, ub=100 if base < 1 else 0.001)
+    T = m.continuous("T", lb=base, ub=base)
+    X = m.continuous("X", lb=total_lower, ub=10 if base < 1 else 2 * qu)
+    P = [
+        m.continuous(
+            f"P{i}", lb=0.4 * scale if scale > 1 else 0, ub=0.8 * scale if scale > 1 else 20
+        )
+        for i in range(2)
+    ]
+    for i in range(2):
+        m.subject_to(H[i] <= w**2 - q[i] ** 2)
+        m.subject_to(H[i] >= D)
+        m.subject_to(P[i] >= scale * (q[i] * w**2 - q[i] ** 3))
+    m.subject_to(D == L + T)
+    m.subject_to(V == X**2)
+    m.subject_to(L == resistance * V)
+    m.subject_to(X == q[0] + q[1])
+    m.minimize(P[0] + P[1])
+    return m
+
+
+def tight_values(m, q=0.5, base=0.5, resistance=0.5, loss=None, scale=1):
+    import math
+
+    if loss is None:
+        loss = (2 * q) ** 2
+    d = base + resistance * loss
+    vals = dict(
+        q0=q,
+        q1=q,
+        w=math.sqrt(d + q * q),
+        H0=d,
+        H1=d,
+        D=d,
+        L=resistance * loss,
+        V=loss,
+        T=base,
+        X=2 * q,
+        P0=scale * q * d,
+        P1=scale * q * d,
+    )
+    return np.array([vals[v.name] for v in m._variables])
+
+
+def assert_stored_rows(m, x, expected_stations=1):
+    from discopt._relax.uniform_relax import build_uniform_relaxation
+
+    cap, e, variables = capture(m)
+    assert verify_point(m, x, evaluator=e, variables=variables).ok
+    rows, counts = derive(cap)
+    assert counts["stations"] == expected_stations
+    assert rows
+    assert all(sum(Q(a) * Q(float(x[j])) for j, a in row) >= Q(side) for row, side in rows)
+    m._pump_floor_rows = rows
+    m._pump_floor_columns = tuple(m._variables)
+    import os
+    from unittest.mock import patch
+
+    with patch.dict(os.environ, DISCOPT_PUMP_FLOORS="1"):
+        lp = build_uniform_relaxation(m)
+    assert np.all(
+        lp.model._A_ub[-len(rows) :, : len(x)] @ x <= lp.model._b_ub[-len(rows) :] + 1e-12
+    )
+    return rows
+
+
+def test_tight_optimal_station_witness_checks_every_native_row(monkeypatch):
+    monkeypatch.setenv("DISCOPT_PUMP_FLOORS", "1")
+    m = tight_station_model()
+    x = tight_values(m)
+    assert sum(x[i] for i, v in enumerate(m._variables) if v.name.startswith("P")) == 1
+    assert len(assert_stored_rows(m, x)) == 11
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_shared_flow_and_redundant_power_rows_refuse_station(duplicate):
+    # opus1 dup.cip: the true optimum is .75; both power columns use one q.
+    m = dm.Model("duplicate flow")
+    q = m.continuous("q", lb=0.5, ub=1)
+    w = m.continuous("w", lb=1, ub=2)
+    H = m.continuous("H", lb=0, ub=10)
+    D = m.continuous("D", lb=0, ub=100)
+    L = m.continuous("L", lb=0, ub=100)
+    T = m.continuous("T", lb=0.5, ub=0.5)
+    X = m.continuous("X", lb=0, ub=10)
+    ps = [m.continuous(f"P{i}", lb=0, ub=10) for i in range(2)]
+    m.subject_to(H <= w**2 - q**2)
+    m.subject_to(H >= D)
+    m.subject_to(D == L + T)
+    m.subject_to(L == X**2)
+    m.subject_to(X == q)
+    for P in ps:
+        m.subject_to(P >= q * w**2 - q**3)
+    if duplicate:
+        m.subject_to(2 * ps[0] >= 2 * q * w**2 - 2 * q**3)
+    m.minimize(ps[0] + ps[1])
+    x = np.array([0.5, 1, 0.75, 0.75, 0.25, 0.5, 0.5, 0.375, 0.375])
+    rows = assert_stored_rows(m, x, expected_stations=0)
+    assert len(rows) == (3 if duplicate else 2)
+
+
+@pytest.mark.parametrize(
+    "case", ["head_direction", "link_direction", "head_side", "power_side", "foreign_gate"]
+)
+def test_invalid_premises_refuse_all_pump_and_station_rows(case):
+    m = fixture_model()
+    v = {v.name: v for v in m._variables}
+    from discopt.modeling.core import Constraint
+
+    changed = []
+    for c in m._constraints:
+        # Rebuild the two pump blocks so only the selected premise is invalid.
+        if any(c is m._constraints[i] for i in (5, 10)):
+            continue
+        if any(c is m._constraints[i] for i in (6, 11)):
+            continue
+        if any(c is m._constraints[i] for i in (7, 12)):
+            continue
+        changed.append(c)
+    m._constraints = changed
+    for i in range(2):
+        q, w, H, D, P, y = [
+            v[n] for n in (f"flow{i}", "speed", f"head{i}", "network_head", f"power{i}", f"on{i}")
+        ]
+        m.subject_to(
+            Constraint(
+                H - w**2 - q**2 - (1 if case == "head_side" else 0),
+                ">=" if case == "head_direction" else "==",
+                0,
+            )
+        )
+        m.subject_to(
+            Constraint(H - D + 10 * (1 - y), "<=" if case == "link_direction" else ">=", 0)
+        )
+        gate = v[f"on{1 - i}"] if case == "foreign_gate" else y
+        m.subject_to(
+            Constraint(
+                P - gate * w**3 - q * w**2 - q**3 - (1 if case == "power_side" else 0), ">=", 0
+            )
+        )
+    cap, _, _ = capture(m)
+    rows, counts = derive(cap)
+    assert rows == () and counts["pumps"] == counts["stations"] == 0
+
+
+@pytest.mark.parametrize("inequality", [False, True])
+def test_opus2_head_side_accepted_probe_refuses(inequality):
+    m = dm.Model("opus2 head_side.py")
+    w = m.continuous("speed", lb=1, ub=1)
+    X = m.continuous("pipe", lb=0, ub=2)
+    loss = m.continuous("loss", lb=0, ub=10)
+    D = m.continuous("D", lb=0, ub=12)
+    base = m.continuous("base", lb=1.8125, ub=1.8125)
+    T = m.continuous("T", lb=0, ub=4)
+    m.subject_to(T >= base)
+    m.subject_to(loss == 0.25 * X**2)
+    m.subject_to(D == T + loss)
+    qs = []
+    ps = []
+    for i in range(2):
+        y = m.binary(f"y{i}")
+        q = m.continuous(f"q{i}", lb=0, ub=1)
+        H = m.continuous(f"H{i}", lb=0, ub=3)
+        P = m.continuous(f"P{i}", lb=0, ub=5)
+        m.subject_to(q >= 0.25 * y)
+        m.subject_to(q <= y)
+        m.subject_to(H <= w**2 + q**2 + 1 if inequality else H == w**2 + q**2 + 1)
+        m.subject_to(H - D >= -10 * (1 - y))
+        m.subject_to(P >= 0.0078125 * y * w**3 + q**3)
+        qs.append(q)
+        ps.append(P)
+    m.subject_to(X == qs[0] + qs[1])
+    m.subject_to(qs[0] + qs[1] >= 0.25)
+    m.minimize(ps[0] + ps[1])
+    vals = dict(
+        speed=1,
+        pipe=0.25,
+        loss=0.25 * 0.25**2,
+        D=1.8125 + 0.25 * 0.25**2,
+        base=1.8125,
+        T=1.8125,
+        y0=1,
+        q0=0.25,
+        H0=2.0625,
+        P0=0.0234375,
+        y1=0,
+        q1=0,
+        H1=2,
+        P1=0,
+    )
+    cap, e, variables = capture(m)
+    x = np.array([vals[v.name] for v in m._variables])
+    assert verify_point(m, x, evaluator=e, variables=variables).ok
+    assert derive(cap)[0] == ()
+
+
+def test_station_witness_needs_its_acceptance_allowance():
+    m = tight_station_model(base=1000, resistance=1e6, qu=0.005, total_lower=0)
+    x = tight_values(m, q=0.005, base=1000, resistance=1e6, loss=0.0000991)
+    rows = assert_stored_rows(m, x)
+    assert len(rows) == 11
+    assert (
+        sum(x[i] for i, v in enumerate(m._variables) if v.name.startswith("P"))
+        < 1000 * 0.01 + 1e6 * 0.01**3
+    )
+
+
+def test_recentred_tight_optimal_point_satisfies_every_translated_row():
+    from discopt._relax.pump_floors import prepare_recentred
+    from discopt.modeling._recentre import recentre
+
+    m = tight_station_model(scale=1e6)
+    x = tight_values(m, scale=1e6)
+    cap, e, variables = capture(m)
+    assert verify_point(m, x, evaluator=e, variables=variables).ok
+    rc = recentre(m)
+    assert rc is not None
+    prepare_recentred(m, rc, time.perf_counter() + 30)
+    zmap = rc.to_inner({v.name: np.array(x[i]) for i, v in enumerate(m._variables)})
+    z = [float(zmap[v.name]) for v in rc.model._variables]
+    assert len(rc.model._pump_floor_rows) == 11
+    assert all(
+        sum(Q(a) * Q(z[j]) for j, a in row) >= Q(side) for row, side in rc.model._pump_floor_rows
+    )
+
+
+def test_libm_versions_are_explicit_and_runtime_checked(monkeypatch):
+    import discopt._relax.pump_floors as pf
+
+    for version in ["2.34", "2.39"]:
+        monkeypatch.setattr(pf.platform, "libc_ver", lambda: ("glibc", version))
+        assert derive(capture(fixture_model())[0])[1]["pumps"] == 2
+    monkeypatch.setattr(pf.platform, "libc_ver", lambda: ("glibc", "2.40"))
+    with pytest.raises(pf.Refusal, match="power evaluation"):
+        capture(fixture_model())
+    assert not pf.covered_libm(("musl", "2.34"), "x86_64")
+    assert not pf.covered_libm(("glibc", "2.34"), "aarch64")
+
+
+def test_nary_shared_edges_and_intermediates_are_budgeted():
+    from discopt._relax.pump_floors import Exhausted
+    from discopt.modeling.core import SumOverExpression
+
+    m = dm.Model("long source sum")
+    x = m.continuous("x", lb=0, ub=1)
+    p = m.continuous("p", lb=0, ub=1)
+    m.minimize(p)
+    m.subject_to(SumOverExpression([x] * 10000) <= 1)
+    e = make_evaluator(m)
+    budget = Budget(time.perf_counter() + 30)
+    cap = Capture(m, e, declared_variables(m), budget)
+    assert budget.work >= 10000 and cap.visits >= 10000
+    budget.deadline = time.perf_counter() - 1
+    with pytest.raises(Exhausted, match="deadline"):
+        cap.band(cap.rows[0])
+    budget.deadline = time.perf_counter() + 30
+    before = budget.work
+    cap.band(cap.rows[0])  # No denominator growth across the 10000 children.
+    assert budget.work - before >= 10000
+    from discopt._relax.pump_floors import Row
+
+    bad = Row({(0,): Q(1)}, Q(0), False, (("var", 0), ("sum", ((0, Q(1, 2**4097)),), Q(0))))
+    with pytest.raises(Exhausted, match="bit size"):
+        cap.band(bad)
+
+
+def test_recentre_map_rounding_allowance_is_outward(monkeypatch):
+    import math
+
+    import discopt._relax.pump_floors as pf
+    from discopt.modeling._recentre import recentre
+
+    m = dm.Model("rounding at an accepted bound")
+    x = m.continuous("x", lb=1e6, ub=1e6 + 1)
+    m.minimize(x)
+    rc = recentre(m)
+    assert rc is not None
+    lower = float(x.lb) - (1e-6 + 1e-4 * abs(float(x.lb)))
+
+    def certified_bound(model, snapshot, variables, deadline):
+        # This is precisely the declared-bound acceptance threshold. Isolate
+        # translation from the independent curve certificate's larger padding.
+        model._pump_floor_rows = ((((0, 1.0),), lower),)
+        model._pump_floor_columns = tuple(model._variables)
+
+    monkeypatch.setattr(pf, "prepare", certified_bound)
+    pf.prepare_recentred(m, rc, time.perf_counter() + 30)
+    shift = float(rc.shifts["x"])
+    z = math.nextafter(lower - shift, -math.inf)
+    outer = float(z + shift)
+    assert outer == lower
+    assert verify_point(
+        m, np.array([outer]), evaluator=make_evaluator(m), variables=declared_variables(m)
+    ).ok
+    row, side = rc.model._pump_floor_rows[0]
+    assert Q(z) < Q(lower) - Q(shift)
+    assert sum(Q(a) * Q(z) for j, a in row) >= Q(side)
+
+
+def test_unequal_pump_prices_keep_tight_station_witness():
+    m = tight_station_model()
+    v = {v.name: v for v in m._variables}
+    m._constraints[5] = v["P1"] >= 2 * (v["q1"] * v["w"] ** 2 - v["q1"] ** 3)
+    x = tight_values(m)
+    x[next(i for i, v in enumerate(m._variables) if v.name == "P1")] = 1
+    assert len(assert_stored_rows(m, x)) == 11
