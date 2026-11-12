@@ -14513,17 +14513,19 @@ def solve_model(
         Contains solution values, objective, gap, node count, and
         per-layer profiling times (Rust, JAX, Python).
     """
-    # Preparation returns before the ordinary solve starts. Reuse an existing
-    # local so neither switch setting changes this frame's allocation.
-    if _mixfix_prepare is not None:
-        result, time_limit = _mixfix_prepare(model, locals())
-        if result is not None:
-            return result
-        del result
     # #1940: the arguments exactly as received, before anything below rebinds one.
     # The lift race re-enters ``solve_model`` with these, so each of its arms is
     # the same solve the caller asked for, differing only in its time limit.
     _ipx_entry_args = dict(locals())
+    # Preparation returns before ordinary solving. The existing solve clock
+    # pays its work; retain the original time limit to avoid charging it twice.
+    # Reuse existing locals, preserving this frame's allocation in both modes.
+    if _mixfix_prepare is not None:
+        _solve_t0 = time.perf_counter()
+        result = _mixfix_prepare(model, _ipx_entry_args)
+        if result[0] is not None:
+            return result[0]
+        del result
     # #1959: set where this call adopts the lift as a race's opening lift SLICE;
     # read at the MILP engine's deferral below.
     _ipx_race_lift_slice = False
@@ -14665,7 +14667,8 @@ def solve_model(
     # (``now - t_start > time_limit``) and the reported wall time include the
     # preprocessing, and ``_remaining_budget()`` lets each preprocessing phase
     # clamp its own internal budget to the time actually left.
-    _solve_t0 = time.perf_counter()
+    if _mixfix_prepare is None:
+        _solve_t0 = time.perf_counter()
 
     def _remaining_budget() -> float:
         return max(0.0, float(time_limit) - (time.perf_counter() - _solve_t0))
