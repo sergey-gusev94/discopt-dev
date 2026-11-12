@@ -441,3 +441,25 @@ def test_platform_rounding_refuses_and_restores():
             _platform_contract(Budget(60))
     finally:
         assert libc.fesetround(original) == 0
+
+
+def test_interrupted_certificate_cannot_cross_a_later_refusal():
+    from discopt.solvers.trim_loss_cells import finish
+
+    m = direct()
+    signature = lambda self, time_limit=60, gap_tolerance=0, abs_gap_tolerance=1e-30: None
+    result, _, _ = step(m, signature, (), {"gap_tolerance": 0, "abs_gap_tolerance": 1e-30})
+    assert result is None and "_trim_loss_pending" in m.__dict__
+    # Interruption skips finish. The ownership boundary restores the temporary
+    # row; a caller may then change the model before the next solve.
+    m._constraints.pop()
+    m.minimize(0)
+    m._trim_loss_prework = 100
+    ordinary = SolveResult(status="optimal", objective=0, bound=0, bound_valid=True,
+                           gap_certified=True, bound_source="bnb_tree")
+    refused = lambda self, time_limit=60, nlp_solver="pounce": None
+    result, _, _ = step(m, refused, (), {"nlp_solver": "pounce"})
+    assert result is None
+    assert finish(m, ordinary) is ordinary
+    assert ordinary.objective == ordinary.bound == 0 and ordinary.bound_source == "bnb_tree"
+    assert "_trim_loss_prework" not in m.__dict__

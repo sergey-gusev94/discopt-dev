@@ -1220,6 +1220,10 @@ def merge_bound(result, a, gap_tolerance, abs_gap_tolerance):
 def step(model, fn, args, kwargs):
     """Return a result or reduced arguments before the ordinary solve starts."""
     start = time.perf_counter()
+    # A cancelled ordinary continuation never reaches finish(). Its proof
+    # belongs to that solve's original model, not to a later invocation.
+    model.__dict__.pop("_trim_loss_pending", None)
+    model.__dict__.pop("_trim_loss_prework", None)
     signature = inspect.signature(fn)
     bound = signature.bind_partial(model, *args, **kwargs)
     options = dict(bound.arguments)
