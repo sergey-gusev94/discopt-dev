@@ -368,7 +368,7 @@ def tree_factory(native):
 
 def owner_wrapper(fn):
     # This replaces an EXISTING ownership wrapper, rather than adding a solve
-    # frame. Locals/free variables and evaluation stack are tested against main.
+    # frame. Locals/free variables and stack are tested against the frozen baseline.
     from discopt.modeling import core
 
     globals()["_attach_block_duals"] = core._attach_block_duals
