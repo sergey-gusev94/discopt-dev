@@ -117,6 +117,7 @@ class Source:
         if not any(v.var_type.value == "binary" for v in self.variables):
             raise Refusal("binary activation")
         self.ids = {id(v): i for i, v in enumerate(self.variables)}
+        b.charge(128 * len(self.variables))
         self.bounds = [(bound(v.lb), bound(v.ub)) for v in self.variables]
         self.types = [v.var_type.value for v in self.variables]
 
@@ -314,6 +315,12 @@ class Decoded:
             if enclosing_domains > 200_000:
                 raise Refusal("domain enclosure budget")
             self.counts[x] = Count(x, (), (), tuple(range(lo, hi + 1)), None, None)
+        # Fixed conservative setup tariff covers scalar reads/copies,
+        # comparisons and loop control in all incidence, ownership, definition,
+        # and affine-use passes, including candidates subsequently rejected.
+        b.charge(
+            256 * (len(self.counts) + 1) * sum(len(r.linear) + len(r.terms) + 1 for r in s.rows)
+        )
         # Lower links give the multiplicity count, including its offset. A
         # candidate is valid only when the matching upper link is also exact.
         multiplicities = {}
@@ -542,6 +549,7 @@ class Decoded:
             u = max((mu for yy, mu in admitted if yy), default=0)
             if sorted(admitted) != [(0, 0)] + [(1, v) for v in range(1, u + 1)] or u < 1:
                 raise Refusal("multiplicity holes")
+            c.domain = {value: state for value, state in c.domain.items() if value <= u}
             self.caps.append(u)
         for x in all_contents:
             c = self.counts[x]
@@ -564,6 +572,7 @@ class Decoded:
         if self.alpha <= 0 or any(co.get(m, 0) != self.alpha for m in self.ms):
             raise Refusal("roll cost")
         self.fees = [co.get(y, F(0)) for y in self.ys]
+        b.charge(16 * len(self.ms) ** 2 + 16 * len(self.ms))
         self.order = sorted(range(len(self.ms)), key=lambda j: (-self.caps[j], self.fees[j]))
         if [self.fees[j] for j in self.order] != sorted(self.fees):
             raise Refusal("cap fee order")
@@ -604,6 +613,7 @@ class Decoded:
             sorted(set().union(*(set(self.counts[item[j]].domain) for j in range(len(self.ms)))))
             for item in self.items
         ]
+        b.charge(sum(16 * len(domain) ** 2 + 16 * len(domain) for domain in domains))
         pattern = []
 
         def visit(i, load, count):
@@ -690,9 +700,8 @@ class Decoded:
     def collapse(self, a, constant=F(0), only=None):
         a = dict(a)
         out = {}
-        for x, c in self.counts.items():
-            if only is not None and x not in only:
-                continue
+        candidates = self.counts.items() if only is None else ((x, self.counts[x]) for x in only)
+        for x, c in candidates:
             if not c.selectors:
                 continue
             touched = any(v in a for v in self.owned(c))
@@ -947,6 +956,9 @@ def attempt(model, remaining, start=None):
     b = Budget(remaining)
     if start is not None:
         b.start = start
+    if len(model._variables) > 20_000 or len(model._constraints) > 20_000:
+        raise Refusal("size")
+    b.charge(128 * (len(model._variables) + len(model._constraints) + 1))
     from discopt._rust import trim_loss_search
     from discopt.validation.feasibility import verify_point, has_declared_logic
 
@@ -964,7 +976,7 @@ def attempt(model, remaining, start=None):
         raise Refusal("memory")
     pair = lambda q: (str(F(q).numerator), str(F(q).denominator))
     order = d.order
-    reserve = 128 * (b.nodes + len(s.variables) + len(s.rows) + 1)
+    reserve = 4096 * (b.nodes + len(s.variables) + len(s.rows) + 1)
     b.charge(64 * (len(d.patterns) * len(d.weights) + len(order)))
     outcome, n, den, columns, verdicts, work = trim_loss_search(
         [d.caps[j] for j in order],
@@ -996,6 +1008,7 @@ def attempt(model, remaining, start=None):
         exact = s.check(point)
         if exact != z:
             raise Refusal("witness objective")
+        b.charge(reserve)
         native = verify_point(model, [float(v) for v in point], with_objective=True)
         if not native.ok or native.objective is None:
             raise Refusal("native witness check")
@@ -1043,6 +1056,7 @@ def _direct(model, a, start):
         bound_source="trim_loss_cells",
         algorithm_route="trim_loss_cells",
     )
+    result._model = model
     for v, value in zip(model._variables, a.point):
         v.value = float(value)
     return result

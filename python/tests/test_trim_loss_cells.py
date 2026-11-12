@@ -1,4 +1,5 @@
 """Discrete proof, source ownership, acceptance and entry-frame contracts."""
+
 from fractions import Fraction as F
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,137 +14,197 @@ from discopt import Model
 from discopt.modeling import from_nl
 from discopt.modeling.core import SolveResult
 from discopt.solvers.trim_loss_cells import (
-    Attempt, Budget, Certificate, Decoded, Refusal, Source, attempt,
-    down, merge_bound, step, _closed,
+    Attempt,
+    Budget,
+    Certificate,
+    Decoded,
+    Refusal,
+    Source,
+    attempt,
+    down,
+    merge_bound,
+    step,
+    _closed,
 )
 
 
-def direct(caps=(3,3), fees=(0,10), demand=(3,3), weights=(1,1), lower=2, width=3, alpha=1):
-    m=Model();ys=[];mus=[];contents=[]
-    for j,cap in enumerate(caps):
-        y=m.binary(f'y{j}');mu=m.integer(f'm{j}',lb=0,ub=cap)
-        a=[m.integer(f'a{i}_{j}',lb=0,ub=width//w) for i,w in enumerate(weights)]
-        m.subject_to(y<=mu);m.subject_to(mu<=cap*y)
-        m.subject_to(sum(w*v for w,v in zip(weights,a))<=width)
-        m.subject_to(sum(w*v for w,v in zip(weights,a))>=lower)
-        ys.append(y);mus.append(mu);contents.append(a)
-    for i,d in enumerate(demand):m.subject_to(sum(mu*a[i] for mu,a in zip(mus,contents))>=d)
-    m.minimize(sum(alpha*mu+f*y for mu,f,y in zip(mus,fees,ys)))
+def direct(caps=(3, 3), fees=(0, 10), demand=(3, 3), weights=(1, 1), lower=2, width=3, alpha=1):
+    m = Model()
+    ys = []
+    mus = []
+    contents = []
+    for j, cap in enumerate(caps):
+        y = m.binary(f"y{j}")
+        mu = m.integer(f"m{j}", lb=0, ub=cap)
+        a = [m.integer(f"a{i}_{j}", lb=0, ub=width // w) for i, w in enumerate(weights)]
+        m.subject_to(y <= mu)
+        m.subject_to(mu <= cap * y)
+        m.subject_to(sum(w * v for w, v in zip(weights, a)) <= width)
+        m.subject_to(sum(w * v for w, v in zip(weights, a)) >= lower)
+        ys.append(y)
+        mus.append(mu)
+        contents.append(a)
+    for i, d in enumerate(demand):
+        m.subject_to(sum(mu * a[i] for mu, a in zip(mus, contents)) >= d)
+    m.minimize(sum(alpha * mu + f * y for mu, f, y in zip(mus, fees, ys)))
     return m
 
 
 def levels(shift=1, continuous_m=False):
     from discopt import sqrt
-    m=Model();mu=[];aa=[];mx=[];ax=[];ys=[];selectors=[]
+
+    m = Model()
+    mu = []
+    aa = []
+    mx = []
+    ax = []
+    ys = []
+    selectors = []
     for j in range(2):
-        y=m.binary(f'y{j}');ys.append(y)
-        pair=[];groups=[]
-        for name,continuous in [('m',continuous_m),('a',True)]:
-            bs=[m.binary(f'{name}b{j}_{k}') for k in (1,2)]
-            x=(m.continuous if continuous else m.integer)(f'{name}X{j}',lb=shift**2,ub=(shift+2)**2)
-            m.subject_to(sum(bs)<=1)
-            m.subject_to(x==shift**2+sum(((k+shift)**2-shift**2)*b for k,b in zip((1,2),bs)))
-            pair.append((x,bs[0]+2*bs[1]));groups.append(bs)
-        mx.append(pair[0][0]);mu.append(pair[0][1]);ax.append(pair[1][0]);aa.append(pair[1][1]);selectors.append(groups)
-        m.subject_to(y<=mu[-1]);m.subject_to(mu[-1]<=2*y)
-        m.subject_to(aa[-1]>=1);m.subject_to(aa[-1]<=2)
-    m.subject_to(sum(sqrt(x*z)-shift*(v+a) for x,z,v,a in zip(mx,ax,mu,aa))>=3+2*shift**2)
-    m.minimize(sum(mu)+0.1*ys[0]+0.2*ys[1])
-    return m,mx,selectors
+        y = m.binary(f"y{j}")
+        ys.append(y)
+        pair = []
+        groups = []
+        for name, continuous in [("m", continuous_m), ("a", True)]:
+            bs = [m.binary(f"{name}b{j}_{k}") for k in (1, 2)]
+            x = (m.continuous if continuous else m.integer)(
+                f"{name}X{j}", lb=shift**2, ub=(shift + 2) ** 2
+            )
+            m.subject_to(sum(bs) <= 1)
+            m.subject_to(
+                x == shift**2 + sum(((k + shift) ** 2 - shift**2) * b for k, b in zip((1, 2), bs))
+            )
+            pair.append((x, bs[0] + 2 * bs[1]))
+            groups.append(bs)
+        mx.append(pair[0][0])
+        mu.append(pair[0][1])
+        ax.append(pair[1][0])
+        aa.append(pair[1][1])
+        selectors.append(groups)
+        m.subject_to(y <= mu[-1])
+        m.subject_to(mu[-1] <= 2 * y)
+        m.subject_to(aa[-1] >= 1)
+        m.subject_to(aa[-1] <= 2)
+    m.subject_to(
+        sum(sqrt(x * z) - shift * (v + a) for x, z, v, a in zip(mx, ax, mu, aa)) >= 3 + 2 * shift**2
+    )
+    m.minimize(sum(mu) + 0.1 * ys[0] + 0.2 * ys[1])
+    return m, mx, selectors
 
 
 def decode(m):
-    return Decoded(Source(m,Budget(60)))
+    return Decoded(Source(m, Budget(60)))
 
 
 def test_cost_order_and_original_witness():
-    m=direct();a=attempt(m,60)
-    assert a.source.check(a.point)==3
-    assert a.bound<=3<=a.upper
-    assert a.verdicts[-1][:2]==(3,1)
-    assert a.decoded.patterns==[(0,2),(0,3),(1,1),(1,2),(2,0),(2,1),(3,0)]
+    m = direct()
+    a = attempt(m, 60)
+    assert a.source.check(a.point) == 3
+    assert a.bound <= 3 <= a.upper
+    assert a.verdicts[-1][:2] == (3, 1)
+    assert a.decoded.patterns == [(0, 2), (0, 3), (1, 1), (1, 2), (2, 0), (2, 1), (3, 0)]
 
 
 def test_exact_dyadic_cost_tie():
-    alpha=0.1;m=direct(fees=(0,math.nextafter(alpha,math.inf)),alpha=alpha)
-    a=attempt(m,60)
-    assert a.source.check(a.point)==3*F(alpha)
-    assert a.verdicts[-1][:2]==(3,1)
+    alpha = 0.1
+    m = direct(fees=(0, math.nextafter(alpha, math.inf)), alpha=alpha)
+    a = attempt(m, 60)
+    assert a.source.check(a.point) == 3 * F(alpha)
+    assert a.verdicts[-1][:2] == (3, 1)
 
 
 def test_signed_fees_and_repeated_columns():
-    a=attempt(direct(caps=(1,1),fees=(-4,-3),demand=(1,),weights=(1,),lower=1,width=1),60)
-    assert a.source.check(a.point)==-5
-    assert a.verdicts[-1][:2]==(2,2)
+    a = attempt(direct(caps=(1, 1), fees=(-4, -3), demand=(1,), weights=(1,), lower=1, width=1), 60)
+    assert a.source.check(a.point) == -5
+    assert a.verdicts[-1][:2] == (2, 2)
 
 
-@pytest.mark.parametrize('shift,continuous',[(1,False),(1,True),(2,True)])
-def test_finite_table_and_continuous_square(shift,continuous):
-    m,_,_=levels(shift,continuous);a=attempt(m,60)
-    assert a.source.check(a.point)==F(21,10)+F(0.1)-F(1,10)
-    assert a.decoded.caps==[2,2]
-    assert a.decoded.patterns==[(1,),(2,)]
-    assert a.bound<=2.1<=a.upper
+@pytest.mark.parametrize("shift,continuous", [(1, False), (1, True), (2, True)])
+def test_finite_table_and_continuous_square(shift, continuous):
+    m, _, _ = levels(shift, continuous)
+    a = attempt(m, 60)
+    assert a.source.check(a.point) == F(21, 10) + F(0.1) - F(1, 10)
+    assert a.decoded.caps == [2, 2]
+    assert a.decoded.patterns == [(1,), (2,)]
+    assert a.bound <= 2.1 <= a.upper
 
 
 def test_square_bounds_and_missing_level_refusal():
-    m,xs,bs=levels();xs[0].ub=4
-    with pytest.raises(Refusal):decode(m)  # cheap slot loses its cap compatibility
-    m,xs,bs=levels();bs[0][0][0].ub=0
-    with pytest.raises(Refusal,match='holes'):decode(m)
+    m, xs, bs = levels()
+    xs[0].ub = 4
+    with pytest.raises(Refusal):
+        decode(m)  # cheap slot loses its cap compatibility
+    m, xs, bs = levels()
+    bs[0][0][0].ub = 0
+    with pytest.raises(Refusal, match="holes"):
+        decode(m)
 
 
 def test_unowned_cross_slot_and_duplicate_columns_refuse():
-    m=direct();m.subject_to(m._variables[2]<=m._variables[6])
-    with pytest.raises(Refusal):decode(m)
-    m=direct();y,mu=m._variables[:2];m.subject_to(y+y-mu<=0)
-    with pytest.raises(Refusal,match='repeated'):decode(m)
+    m = direct()
+    m.subject_to(m._variables[2] <= m._variables[6])
+    with pytest.raises(Refusal):
+        decode(m)
+    m = direct()
+    y, mu = m._variables[:2]
+    m.subject_to(y + y - mu <= 0)
+    with pytest.raises(Refusal, match="repeated"):
+        decode(m)
 
 
 def test_budget_refusal_does_not_mutate_source():
-    m=direct();before=(tuple(m._variables),tuple(m._constraints),m._objective)
-    b=Budget(0)
-    with pytest.raises(Refusal,match='budget'):Source(m,b)
-    assert tuple(map(id,m._variables))==tuple(map(id,before[0]))
-    assert tuple(map(id,m._constraints))==tuple(map(id,before[1]))
+    m = direct()
+    before = (tuple(m._variables), tuple(m._constraints), m._objective)
+    b = Budget(0)
+    with pytest.raises(Refusal, match="budget"):
+        Source(m, b)
+    assert tuple(map(id, m._variables)) == tuple(map(id, before[0]))
+    assert tuple(map(id, m._constraints)) == tuple(map(id, before[1]))
     assert m._objective is before[2]
 
 
 def test_accepted_point_is_the_snapped_claim():
     from discopt.validation.feasibility import verify_point
-    m=direct(caps=(1,),fees=(0,),demand=(1,),weights=(1,),lower=1,width=1)
-    a=attempt(m,60);raw=np.array([float(v) for v in a.point]);raw[1]-=2**-21
-    checked=verify_point(m,raw,with_objective=True)
-    assert checked.ok and checked.objective==1
-    assert a.bound<=checked.objective
+
+    m = direct(caps=(1,), fees=(0,), demand=(1,), weights=(1,), lower=1, width=1)
+    a = attempt(m, 60)
+    raw = np.array([float(v) for v in a.point])
+    raw[1] -= 2**-21
+    checked = verify_point(m, raw, with_objective=True)
+    assert checked.ok and checked.objective == 1
+    assert a.bound <= checked.objective
     # A continuation row admits the unsnapped coordinates as well.
-    row=F(a.bound)-a.certificate.raw_shift-a.certificate.row_error
-    assert F(float(raw[1]))>=row
+    row = F(a.bound) - a.certificate.raw_shift - a.certificate.row_error
+    assert F(float(raw[1])) >= row
 
 
 def test_large_tolerance_amplification_refuses():
-    m=direct(caps=(1,),fees=(0,),demand=(1,),weights=(1,),lower=2**21,width=2**21)
+    m = direct(caps=(1,), fees=(0,), demand=(1,), weights=(1,), lower=2**21, width=2**21)
     # Avoid enumerating a huge box: the declared singleton still has a wide
     # native bound tolerance, so its exact pattern is not a native certificate.
-    m._variables[2].lb=2**21
-    d=decode(m)
-    with pytest.raises(Refusal):Certificate(d)
+    m._variables[2].lb = 2**21
+    d = decode(m)
+    with pytest.raises(Refusal):
+        Certificate(d)
 
 
 def test_gap_uses_actual_pair_and_invalid_tree_bound_is_not_promoted():
-    a=attempt(direct(),60)
-    a.bound=down(F(3)-F(1,1000));a.upper=3.0
-    assert _closed(3,a.bound,1e-3,1e-9)
-    assert not _closed(3,a.bound,1e-5,1e-9)
-    r=SolveResult(status='time_limit',objective=None,bound=100,bound_valid=False,gap_certified=False)
-    r=merge_bound(r,a,1e-5,1e-9)
-    assert r.bound==a.bound and r.bound_valid and r.bound_source=='trim_loss_cells'
-    assert not r.gap_certified and r.gap>0
+    a = attempt(direct(), 60)
+    a.bound = down(F(3) - F(1, 1000))
+    a.upper = 3.0
+    assert _closed(3, a.bound, 1e-3, 1e-9)
+    assert not _closed(3, a.bound, 1e-5, 1e-9)
+    r = SolveResult(
+        status="time_limit", objective=None, bound=100, bound_valid=False, gap_certified=False
+    )
+    r = merge_bound(r, a, 1e-5, 1e-9)
+    assert r.bound == a.bound and r.bound_valid and r.bound_source == "trim_loss_cells"
+    assert not r.gap_certified and r.gap > 0
 
 
-@pytest.mark.skipif(not os.getenv('TRIMLOSS_BASE_PYTHON'),reason='explicit baseline environment')
+@pytest.mark.skipif(not os.getenv("TRIMLOSS_BASE_PYTHON"), reason="explicit baseline environment")
 def test_no_new_entry_frames_on_or_off():
-    script='''import json
+    script = """import json
 from discopt.modeling.core import Model
 from discopt.solver import solve_model
 out=[]
@@ -152,36 +213,74 @@ for f in (Model.solve,solve_model):
   c=f.__code__;out.append((c.co_qualname,c.co_nlocals,c.co_stacksize,c.co_varnames,c.co_cellvars,c.co_freevars))
   if not hasattr(f,'__wrapped__'):break
   f=f.__wrapped__
-print(json.dumps(out))'''
+print(json.dumps(out))"""
     import sys
-    expected=subprocess.check_output([os.environ['TRIMLOSS_BASE_PYTHON'],'-c',script],env={**os.environ,'DISCOPT_TRIM_LOSS_CELLS':'0'},text=True)
-    for switch in ('0','1'):
-        got=subprocess.check_output([sys.executable,'-c',script],env={**os.environ,'DISCOPT_TRIM_LOSS_CELLS':switch},text=True)
-        assert json.loads(got)==json.loads(expected)
+
+    expected = subprocess.check_output(
+        [os.environ["TRIMLOSS_BASE_PYTHON"], "-c", script],
+        env={**os.environ, "DISCOPT_TRIM_LOSS_CELLS": "0"},
+        text=True,
+    )
+    for switch in ("0", "1"):
+        got = subprocess.check_output(
+            [sys.executable, "-c", script],
+            env={**os.environ, "DISCOPT_TRIM_LOSS_CELLS": switch},
+            text=True,
+        )
+        assert json.loads(got) == json.loads(expected)
 
 
-TARGETS={
- 'tln2':([15,15],2,5.3),'tln4':([12]*4,34,8.3),'tln5':([15]*5,78,10.3),
- 'tln6':([16]*6,51,15.3),'tln7':([15]*7,94,15),'tln12':([48]*12,63,90.5),
- 'tls2':([8,7],2,5.3),'tls4':([8,7,4,2],34,8.3),'tls5':([9,6,6,3,2],78,10.3),
- 'tls6':([9,9,8,7,4,2],51,15.3),'tls7':([9,9,9,8,8,6,5],94,15),
- 'tls12':([9]*9+[8]*3,63,93.8),
+TARGETS = {
+    "tln2": ([15, 15], 2, 5.3),
+    "tln4": ([12] * 4, 34, 8.3),
+    "tln5": ([15] * 5, 78, 10.3),
+    "tln6": ([16] * 6, 51, 15.3),
+    "tln7": ([15] * 7, 94, 15),
+    "tln12": ([48] * 12, 63, 90.5),
+    "tls2": ([8, 7], 2, 5.3),
+    "tls4": ([8, 7, 4, 2], 34, 8.3),
+    "tls5": ([9, 6, 6, 3, 2], 78, 10.3),
+    "tls6": ([9, 9, 8, 7, 4, 2], 51, 15.3),
+    "tls7": ([9, 9, 9, 8, 8, 6, 5], 94, 15),
+    "tls12": ([9] * 9 + [8] * 3, 63, 93.8),
 }
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize('name',TARGETS)
+@pytest.mark.parametrize("name", TARGETS)
 def test_benchmark_nl_certificate(name):
-    directory=Path(os.environ.get('MINLPLIB_NL_DIR',Path.home()/'.cache/minlplib/nl'))
-    path=directory/(name+'.nl')
-    if not path.exists():pytest.skip('MINLPLIB_NL_DIR is not populated')
-    m=from_nl(str(path));a=attempt(m,60)
-    caps,patterns,z=TARGETS[name]
-    assert a.decoded.caps==caps and len(a.decoded.patterns)==patterns
+    directory = Path(os.environ.get("MINLPLIB_NL_DIR", Path.home() / ".cache/minlplib/nl"))
+    path = directory / (name + ".nl")
+    if not path.exists():
+        pytest.skip("MINLPLIB_NL_DIR is not populated")
+    m = from_nl(str(path))
+    a = attempt(m, 60)
+    caps, patterns, z = TARGETS[name]
+    assert a.decoded.caps == caps and len(a.decoded.patterns) == patterns
     assert a.point is not None
-    exact=a.source.check(a.point)
-    assert float(exact)==pytest.approx(z,abs=1e-12)
-    assert a.bound<=z<=a.upper
-    if name=='tln12':
-        assert [tuple(v) for v in a.verdicts]==[(86,5,False),(86,6,False),(87,5,False),(86,7,False),(87,6,False),(88,5,False),(86,8,False),(87,7,False),(88,6,False),(86,9,True)]
-    if name=='tls12':assert [tuple(v) for v in a.verdicts]==[(86,12,True)]
+    exact = a.source.check(a.point)
+    rolls, slots = {
+        "2": (5, 2),
+        "4": (8, 2),
+        "5": (10, 2),
+        "6": (15, 2),
+        "7": (14, 4),
+        "12": (86, 12 if name.startswith("tls") else 9),
+    }[name[3:]]
+    assert exact == F(rolls) + sum((F(j / 10) for j in range(1, slots + 1)), F(0))
+    assert a.bound <= z <= a.upper
+    if name == "tln12":
+        assert [tuple(v) for v in a.verdicts] == [
+            (86, 5, False),
+            (86, 6, False),
+            (87, 5, False),
+            (86, 7, False),
+            (87, 6, False),
+            (88, 5, False),
+            (86, 8, False),
+            (87, 7, False),
+            (88, 6, False),
+            (86, 9, True),
+        ]
+    if name == "tls12":
+        assert [tuple(v) for v in a.verdicts] == [(86, 12, True)]
