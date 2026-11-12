@@ -155,3 +155,85 @@ def test_strict_margin_on_coarse_row_grid_keeps_a_clear_unit_exclusion():
     r=attempt(m,10)
     assert r.status=='optimal' and r.objective==r.bound==11
     assert r.x['x0']==1
+
+
+def test_cubic_part_cost_is_included_in_certificate():
+    pool=PartitionPool(3,5)
+    group(pool,3)
+    pool.add_cubic_costs(0,[(7,-10)])
+    complete,bound,winner,_=pool.prove([])
+    assert complete and bound==-10*65536
+    assert pool.winners(winner)==[(7,7,-10)]
+
+
+def test_unfinished_proof_exports_only_a_bound():
+    pool=PartitionPool(4,5)
+    group(pool,4,objective=(0,[1,2,3,4],[[0]*4 for _ in range(4)]))
+    complete,bound,winner,_=pool.prove([[7,-3,9,0]],0)
+    assert not complete and not winner and bound<=10*65536
+
+
+def test_duplicate_triangle_rows_preserve_recognition():
+    n=5;edges=list(combinations(range(n),2));index={e:i for i,e in enumerate(edges)}
+    rows=[]
+    for a,b,c in combinations(range(n),3):
+        triple=[index[a,b],index[a,c],index[b,c]]
+        for positive in triple:rows.append({(v,):Q(1 if v==positive else -1) for v in triple})
+    rows.extend([dict(p) for p in rows[:4]])
+    assert len(pair_representation(len(edges),rows)[3])==len(rows)
+
+
+def test_bound_transport_checks_alias_objective_and_preserves_offset():
+    import discopt.modeling as dm
+    from discopt.solvers.partition_patterns import attempt,BoundCertificate,transported_bound
+    m=dm.Model();x=[m.binary('x'+str(i)) for i in range(3)]
+    for i in range(3):m.subject_to(x[i]<=sum(x[j] for j in range(3) if j!=i))
+    m.subject_to(x[1]==x[2]);m.minimize(7+2*x[1]+3*x[2])
+    cert=attempt(m,20,search_limit=0)
+    assert isinstance(cert,BoundCertificate) and cert.exact<=7
+    clone=m.clone();clone.minimize(7+5*clone._variables[1])
+    safe=transported_bound(clone,cert)
+    assert safe<=7
+    clone.minimize(7+4*clone._variables[1])
+    with pytest.raises(Refusal,match='objective mapping'):transported_bound(clone,cert)
+
+
+def test_rejected_gate_preserves_entry_frames_in_both_switch_modes():
+    import json,os,subprocess,sys
+    script=r'''
+import json
+from discopt.modeling import Model
+from discopt.solver import solve_model
+m=Model();x=m.continuous('x',lb=0,ub=3);m.minimize((x-2)**2)
+def chain(fn):
+    out=[]
+    while True:
+        out.append((fn.__code__.co_qualname,fn.__code__.co_nlocals,fn.__code__.co_stacksize))
+        if not hasattr(fn,'__wrapped__'):return out
+        fn=fn.__wrapped__
+r=m.solve(time_limit=20,threads=1)
+print(json.dumps({'frames':chain(solve_model),'status':r.status,'objective':r.objective,'nodes':r.node_count}))
+'''
+    records=[]
+    for switch in ('0','1'):
+        env={**os.environ,'DISCOPT_PARTITION_PATTERNS':switch,'OMP_NUM_THREADS':'1','OPENBLAS_NUM_THREADS':'1','RAYON_NUM_THREADS':'1'}
+        run=subprocess.run([sys.executable,'-c',script],env=env,capture_output=True,text=True,check=True,timeout=40)
+        records.append(json.loads(run.stdout.splitlines()[-1]))
+        if switch=='1':assert 'applicable=0 acted=0 seconds=' in run.stdout
+    assert records[0]==records[1]
+    assert all('partition' not in name for name,_,_ in records[1]['frames'])
+
+
+def test_bound_reaches_inner_root_and_leaves_no_certificate_on_model(monkeypatch):
+    import discopt.modeling as dm
+    import discopt.solver as solver
+    import discopt.solvers.partition_patterns as feature
+    if not solver._PARTITION_PATTERNS:pytest.skip('requires the import-time feature switch')
+    monkeypatch.setattr(feature,'_SEARCH_LIMIT',0)
+    m=dm.Model();x=[m.binary('x'+str(i)) for i in range(3)]
+    m.subject_to(sum(x)==1);m.minimize(x[0]+2*x[1]+3*x[2])
+    r=m.solve(time_limit=20,threads=1,milp_backend='native',max_nodes=10)
+    assert r.status=='optimal' and r.objective==1
+    assert r.solver_stats['partitionpatterns/root_seeds']>=1
+    assert '_partition_pattern_certificate' not in m.__dict__
+    assert feature._ACTIVE_REQUEST.get() is None

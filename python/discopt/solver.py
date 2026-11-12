@@ -13545,6 +13545,8 @@ def _stamp_layer_timing(fn: _F) -> _F:
             with convexity_charge_scope() as _charge_scope:
                 result = fn(*args, **kwargs)
         finally:
+            if _PARTITION_PATTERNS and sys.exc_info()[0] is not None:
+                _partition_abort(args,kwargs)
             _route_note = (
                 _ROUTE_FALLBACK_NOTE[_route_depth]
                 if len(_ROUTE_FALLBACK_NOTE) > _route_depth
@@ -13595,6 +13597,8 @@ def _stamp_layer_timing(fn: _F) -> _F:
         # leave anything that is not a SolveResult untouched rather than guessing.
         if not isinstance(result, SolveResult):
             return result
+        if _PARTITION_PATTERNS:
+            result = _partition_finish(result,args,kwargs)
         spent = _timing.since(before)
         wall = result.wall_time if result.wall_time else elapsed
 
@@ -13957,6 +13961,14 @@ def _validate_gdp_options(gdp_method: str, gdp_options: object) -> dict[str, Any
                 )
     return dict(gdp_options)
 
+
+# A default-off step; neither arm adds a wrapper or hot-frame local.
+_PARTITION_PATTERNS = os.environ.get("DISCOPT_PARTITION_PATTERNS", "0") == "1"
+if _PARTITION_PATTERNS:
+    from discopt.solvers.partition_patterns import (
+        enter as _partition_enter, seed_tree as _partition_seed_tree,
+        finish as _partition_finish, abort as _partition_abort,
+    )
 
 @_solve_leaves_model_unchanged
 @_refusing_on_callback_failure
@@ -14646,6 +14658,13 @@ def solve_model(
         raise ValueError(f"root_cut_rounds must be >= 0, got {_root_cut_rounds}")
     if _root_cut_max < 1:
         raise ValueError(f"root_cut_max must be >= 1, got {_root_cut_max}")
+
+    if _PARTITION_PATTERNS:
+        result = _partition_enter(_ipx_entry_args)
+        if result is not None:
+            return result
+        time_limit = _ipx_entry_args["time_limit"]
+        incumbent_time_extension = _ipx_entry_args["incumbent_time_extension"]
 
     # Anchor the whole-solve clock HERE, before any reformulation / presolve /
     # relaxation-build work — not at the B&B loop entry below. Preprocessing
@@ -18891,6 +18910,8 @@ def solve_model(
         strategy,
     )
     tree.initialize()
+    if _PARTITION_PATTERNS:
+        _partition_seed_tree(tree, _ipx_entry_args["model"])
     rust_time += time.perf_counter() - t_rust_start
     # #1492: the box the Rust brancher measures relative widths against (its
     # ``global_lb``/``global_ub`` never change after construction), and the columns
@@ -39011,6 +39032,8 @@ def _solve_milp_bb(
     t_rust_start = time.perf_counter()
     tree = _tree_manager(n_vars, lb.tolist(), ub.tolist(), int_offsets, int_sizes, strategy)
     tree.initialize()
+    if _PARTITION_PATTERNS:
+        _partition_seed_tree(tree, model)
     # #1535: integer columns and probe count for a caller-chosen branching rule.
     _branch_int_cols = np.array(
         [j for off, sz in zip(int_offsets, int_sizes) for j in range(off, off + int(sz))],

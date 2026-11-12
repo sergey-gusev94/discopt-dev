@@ -31,6 +31,7 @@ pub struct PartitionPool {
     updates: u64,
     memberships: u64,
     search_scans: u64,
+    search_limit: u64,
     final_ok: bool,
     publication_ok: bool,
 }
@@ -50,6 +51,7 @@ impl PartitionPool {
             updates: 0,
             memberships: 0,
             search_scans: 0,
+            search_limit: 200_000_000,
             final_ok: true,
             publication_ok: true,
         })
@@ -299,6 +301,27 @@ impl PartitionPool {
         )
     }
 
+    /// Add centre-private cubic part costs after exact generation, before any proof.
+    fn add_cubic_costs(&mut self, start: usize, terms: Vec<(u64, i128)>) -> PyResult<()> {
+        if start > self.columns.len() {
+            return Err(refusal("column range"));
+        }
+        for j in start..self.columns.len() {
+            if j % 4096 == 0 {
+                self.check()?;
+            }
+            for &(mask, value) in &terms {
+                self.updates += 1;
+                if self.updates > 100_000_000 {
+                    return Err(refusal("coefficient updates"));
+                }
+                if self.columns[j].pattern & mask == mask {
+                    self.columns[j].cost = add(self.columns[j].cost, value)?;
+                }
+            }
+        }
+        Ok(())
+    }
     fn summary(&self) -> (usize, u64, u64, bool, bool, f64) {
         (
             self.columns.len(),
@@ -433,7 +456,13 @@ impl PartitionPool {
     }
     /// Recertify arbitrary multiplier proposals then completely search with nonnegative reduced costs.
     /// Returns (complete, bound, winner columns, scans). All values use 2^-16 cost units.
-    fn prove(&mut self, proposals: Vec<Vec<i128>>) -> PyResult<(bool, i128, Vec<usize>, u64)> {
+    #[pyo3(signature=(proposals, scan_limit=200_000_000))]
+    fn prove(
+        &mut self,
+        proposals: Vec<Vec<i128>>,
+        scan_limit: u64,
+    ) -> PyResult<(bool, i128, Vec<usize>, u64)> {
+        self.search_limit = scan_limit.min(200_000_000);
         self.check()?;
         if !self.final_ok {
             return Err(refusal("ambiguous final row"));
@@ -531,7 +560,7 @@ impl PartitionPool {
             let mut completed = true;
             for &j in &lists[e] {
                 p.search_scans += 1;
-                if p.search_scans > 200_000_000
+                if p.search_scans > p.search_limit
                     || p.search_scans % 1024 == 0 && p.started.elapsed().as_secs_f64() >= p.seconds
                 {
                     return Ok(false);

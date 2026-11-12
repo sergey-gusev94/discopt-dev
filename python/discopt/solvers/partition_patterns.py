@@ -1,16 +1,19 @@
-"""Private partition-pattern implementation, awaiting solver integration.
+"""Certified partition-pattern proof step and bound transport.
 
 The source rows remain authoritative. The pool and cover search are private;
 the native kernel returns only a bound on interruption, never a point.
-The adapter currently refuses such attempts pending bound transport. All data
+Source-safe partial bounds reach the ordinary B&B root. All data
 arithmetic uses the stored binary64 dyadics, with bounded exact integers.
 
-No solve entry point installs this module yet. Source acceptance adapters and
-partial-bound transport still require integration and independent review.
+The default-off entry is a completed step: it leaves no wrapper around ordinary
+solves. Alias transport independently checks premises and objective units.
 """
 from __future__ import annotations
 
 import math
+import contextvars
+from dataclasses import dataclass
+from collections import Counter
 import time
 from fractions import Fraction as Q
 from itertools import combinations
@@ -18,7 +21,7 @@ from itertools import combinations
 import numpy as np
 
 from discopt.modeling.core import (
-    BinaryOp, Constant, ObjectiveSense, SolveResult, SumExpression,
+    BinaryOp, Constant, Constraint, Model, ObjectiveSense, SolveResult, SumExpression,
     UnaryOp, Variable, VarType,
 )
 
@@ -27,11 +30,19 @@ class Refusal(Exception):
     """No certificate; the source solve is still needed."""
 
 
+class NumericalRefusal(Refusal):
+    """A matched representation has an ambiguous final row test."""
+
+
 class Budget:
     def __init__(self, seconds):
         self.start = time.perf_counter()
         self.deadline = self.start + min(30., max(0., seconds) / 2)
         self.work = 0
+
+    def check(self):
+        if time.perf_counter()>=self.deadline:
+            raise Refusal('deadline')
 
     def tick(self, amount=1):
         self.work += amount
@@ -52,12 +63,48 @@ def scalar(x):
     return Q(float(a.reshape(-1)[0]))
 
 
-def polynomial(root, owned, budget):
+def _program_range(root, owned, budget):
+    # Bound every intermediate of the actual scalar source program, including
+    # children later multiplied by zero. This prevents hidden overflow or
+    # underflow from invalidating the forward-error contract.
+    values={};active=set();pending=[(root,False)]
+    while pending:
+        node,leaving=pending.pop();key=id(node)
+        if not leaving:
+            budget.tick()
+            if key in active:raise Refusal('cyclic source')
+            if key in values:continue
+            active.add(key)
+            if type(node) in (Constant,Variable):children=()
+            elif type(node) is UnaryOp and node.op=='neg':children=(node.operand,)
+            elif type(node) is SumExpression and node.axis is None:children=(node.operand,)
+            elif type(node) is BinaryOp and node.op in ('+','-','*','/','**'):children=(node.left,node.right)
+            else:raise Refusal('source atom')
+            pending.append((node,True));pending.extend((c,False) for c in reversed(children))
+            continue
+        if type(node) is Constant:v=abs(checked(scalar(node.value)))
+        elif type(node) is Variable:
+            if key not in owned:raise Refusal('foreign variable')
+            v=Q(100001,100000)
+        elif type(node) in (UnaryOp,SumExpression):v=values[id(node.operand)]
+        else:
+            a,b=values[id(node.left)],values[id(node.right)]
+            if node.op in ('+','-'):v=a+b
+            elif node.op=='*':v=a*b
+            elif node.op=='/' and type(node.right) is Constant and b:v=a/b
+            elif node.op=='**' and type(node.right) is Constant and scalar(node.right.value) in (1,2):v=a**int(scalar(node.right.value))
+            else:raise Refusal('source operator')
+        values[key]=checked(v);active.remove(key)
+    return values[id(root)]
+
+
+def polynomial(root, owned, budget, carrier=None):
     """Expand a validated scalar sum/product program; retain raw error magnitudes.
 
     Monomials retain degrees before idempotence for sensitivity and roundoff.
     Every source reference is charged, including shared references.
     """
+    _program_range(root,owned,budget)
     terms = [(Q(1), (), (root,))]
     result = {}
     magnitude = sensitivity = Q(0)
@@ -94,6 +141,8 @@ def polynomial(root, owned, budget):
                     raise Refusal('source operator')
             else:
                 raise Refusal('source atom')
+        if carrier is not None and monomial.count(carrier) > 1:
+            raise Refusal('nonlinear carrier')
         key = tuple(sorted(set(monomial)))
         result[key] = checked(result.get(key, Q(0)) + c)
         magnitude += abs(c)
@@ -122,6 +171,14 @@ def evaluate(poly, ones):
 
 
 def source(model, budget):
+    if type(model) is not Model:
+        raise Refusal('model type')
+    for attr in ('_parameters', '_builder_linear_blocks', '_builder_linear_objective',
+                 '_builder_quadratic_objective', '_complementarities',
+                 '_gdp_factory_disjunctions', '_gdp_factory_disjuncts',
+                 '_atan2_preconditions', '_piecewise_domains'):
+        if getattr(model, attr, None):
+            raise Refusal('unsupported source store')
     variables = list(model._variables)
     if not variables or model._objective is None or getattr(model, '_builder', None) is not None:
         raise Refusal('source ownership')
@@ -141,14 +198,14 @@ def source(model, budget):
                 raise Refusal('domain')
             carrier = i
     owned = {id(v): i for i, v in enumerate(variables)}
-    obj, objraw = polynomial(model._objective.expression, owned, budget)
+    obj, objraw = polynomial(model._objective.expression, owned, budget, carrier)
     sign = 1 if model._objective.sense == ObjectiveSense.MINIMIZE else -1
     obj = {m: sign*c for m, c in obj.items()}
     original = []
     for row in model._constraints:
-        if row.rhs != 0 or row.sense not in ('<=', '>=', '=='):
+        if type(row) is not Constraint or row.rhs != 0 or row.sense not in ('<=', '>=', '=='):
             raise Refusal('row side')
-        p, raw = polynomial(row.body, owned, budget)
+        p, raw = polynomial(row.body, owned, budget, carrier)
         original.append((p, row.sense, raw))
     binary_obj = obj
     carrier_lift = None
@@ -182,16 +239,17 @@ def source(model, budget):
     return variables, binary_obj, rows, margins, original, obj, sign, carrier, carrier_lift
 
 
-def pair_representation(nv, rows):
+def pair_representation(nv, rows, budget=None):
     n = math.isqrt(2*nv)+1
     if n*(n-1)//2 != nv or n < 3 or n > 63:
         raise Refusal('pair cardinality')
     metric = {}
     for j, p in enumerate(rows):
+        if budget is not None and j%256==0:budget.check()
         nonconstant = {m[0]: c for m, c in p.items() if len(m) == 1}
         if len(p) == 3 and len(nonconstant) == 3 and sorted(nonconstant.values()) == [-1, -1, 1]:
             key = frozenset(nonconstant)
-            metric.setdefault(key, {})[next(v for v, c in nonconstant.items() if c == 1)] = j
+            metric.setdefault(key, {}).setdefault(next(v for v,c in nonconstant.items() if c==1),[]).append(j)
     triples = [t for t, orientations in metric.items() if len(orientations) == 3]
     if len(triples) != math.comb(n, 3):
         raise Refusal('triangle orientations')
@@ -204,6 +262,7 @@ def pair_representation(nv, rows):
     stars = set()
     if n >= 5:
         for t in triples:
+            if budget is not None:budget.check()
             for a,b in combinations(t,2):
                 c = next(v for v in t if v not in (a,b))
                 candidate = frozenset(({a, b} | (adj[a] & adj[b])) - {c})
@@ -237,9 +296,10 @@ def pair_representation(nv, rows):
         t = frozenset((edge[a,b], edge[a,c], edge[b,c]))
         if t not in metric or len(metric[t]) != 3:
             raise Refusal('triangle certificate')
-        required.update(metric[t].values())
+        required.update(j for indices in metric[t].values() for j in indices)
     owners = {}
     for j, p in enumerate(rows):
+        if budget is not None and j%256==0:budget.check()
         if j in required:
             continue
         centre = set(range(n))
@@ -268,14 +328,16 @@ def substitute(poly, maps):
     return {m: c for m, c in out.items() if c}
 
 
-def block_representation(nv, obj, rows):
+def block_representation(nv, obj, rows, budget=None):
     # Linking equalities are detected from their explicitly captured opposite sides.
     linking = []
     used = set()
     for j, p in enumerate(rows):
+        if budget is not None and j%256==0:budget.check()
         if p.get(()) != -1 or any(len(m) != 1 or c != 1 for m, c in p.items() if m):
             continue
         for k in range(j+1, len(rows)):
+            if budget is not None and k%256==0:budget.check()
             if rows[k] == {m: -c for m, c in p.items()}:
                 linking.append(set(m[0] for m in p if m)); used.update((j,k)); break
     if not linking:
@@ -291,6 +353,7 @@ def block_representation(nv, obj, rows):
             for v in vs:
                 parent[find(v)] = find(first)
     for j, p in enumerate(rows):
+        if budget is not None and j%256==0:budget.check()
         if j not in used:
             join({v for m in p for v in m})
     for m in obj:
@@ -302,6 +365,7 @@ def block_representation(nv, obj, rows):
     private = [[] for _ in blocks]
     owner = {v: b for b, block in enumerate(blocks) for v in block}
     for j, p in enumerate(rows):
+        if budget is not None and j%256==0:budget.check()
         if j not in used:
             vs = {v for m in p for v in m}
             if not vs:
@@ -310,6 +374,7 @@ def block_representation(nv, obj, rows):
                 continue
             private[owner[min(vs)]].append(j)
     for block, jj in zip(blocks, private):
+        if budget is not None:budget.check()
         if len(block) > 1 and not jj:
             raise Refusal('row-free label block')
         if any(len(block&r) > 1 for r in linking):
@@ -334,7 +399,9 @@ def integers(poly, n, denominator):
     return constant, a, q
 
 
-def attempt(model, seconds):
+def attempt(model, seconds, *, stats=None, scan_only=False, search_limit=200_000_000):
+    if stats is None:
+        stats = {}
     from discopt._rust import PartitionPool
     budget = Budget(seconds)
     variables, obj, rows, margins, original, source_obj, sign, carrier, lift = source(model, budget)
@@ -347,10 +414,13 @@ def attempt(model, seconds):
     kappa = obj.pop((), Q(0))
     denominator = math.lcm(*(c.denominator for c in obj.values())) if obj else 1
     groups = []
+    publication_ok = True
     try:
-        n, ends, owners, structural = pair_representation(len(binaries), rows)
+        n, ends, owners, structural = pair_representation(len(binaries), rows,budget)
+        stats.update(applicable=True,kind='P')
+        publication_ok = all(margins[j][1] < 1 for j in structural)
         if any(margins[j][0] >= 1 for j in structural):
-            raise Refusal('ambiguous triangle')
+            raise NumericalRefusal('ambiguous triangle')
         # Each star row becomes a polynomial in membership. With its owner in
         # the cluster, a missing endpoint variable is identically separated.
         transformed = []
@@ -380,16 +450,18 @@ def attempt(model, seconds):
                 p = substitute({m:c}, mapping)
                 for key, val in p.items():
                     kk = tuple(sorted(set(key+(u,))))
-                    if len(kk) > 2:
-                        # A cubic part-cost is supported by the representation,
-                        # but this native polynomial interface is quadratic.
-                        raise Refusal('cubic part cost')
+                    if len(kk) > 3:
+                        raise Refusal('part cost degree')
                     cost[kk] = cost.get(kk, 0)+val
         groups.append((list(range(n)), [1<<i for i in range(n)], 0, 0, cost, transformed, True))
         kind = 'P'
         back = ends
+    except NumericalRefusal:
+        raise
     except Refusal:
-        blocks, private, linking, structural = block_representation(len(binaries), obj, rows)
+        blocks, private, linking, structural = block_representation(len(binaries), obj, rows,budget)
+        stats.update(applicable=True,kind='E')
+        publication_ok = all(margins[j][1] < 1 for j in structural)
         if any(margins[j][0] >= 1 for j in structural):
             raise Refusal('ambiguous linking row')
         n = len(linking)
@@ -406,6 +478,12 @@ def attempt(model, seconds):
                     switches.append(sw)
             sw = switches[0] if switches else None
             if sw is not None:
+                switch_rows = [j for v in vs if v != sw for j in jj
+                               if rows[j] == {(v,):Q(1),(sw,):Q(-1)}]
+                if any(margins[j][0] >= 1 for j in switch_rows):
+                    raise Refusal('ambiguous switch')
+                publication_ok &= all(margins[j][1] < 1 for j in switch_rows)
+            if sw is not None:
                 vs = [sw]+[v for v in vs if v != sw]
                 mapping = {v: {(i,):Q(1)} for i,v in enumerate(vs)}
                 transformed = [(0, substitute(rows[j],mapping),margins[j]) for j in jj]
@@ -417,12 +495,19 @@ def attempt(model, seconds):
             groups.append((vs, supports, int(sw is not None), extra, cost, transformed, sw is not None))
             back.append(vs)
         kind = 'E'
+    stats.update(applicable=True, kind=kind)
+    if scan_only:
+        return kind
     # All group costs share a common exact scale, including the P half costs.
     denominator = math.lcm(denominator, *(c.denominator for g in groups for c in g[4].values()))
     if sum(len(g[0])**2*(1+len(g[5])) for g in groups) > 2_000_000:
         raise Refusal('dense row storage')
-    pool = PartitionPool(n, max(.001, budget.deadline-time.perf_counter()))
+    remaining=budget.deadline-time.perf_counter()
+    reserve=min(3.,max(.001,remaining/10))
+    if remaining<=reserve:raise Refusal('certification reserve')
+    pool = PartitionPool(n,remaining-reserve)
     offsets = []
+    enumeration_seconds=0.
     for vs, supports, fixed, extra, cost, transformed, omit in groups:
         if time.perf_counter() >= budget.deadline:
             raise Refusal('row conversion deadline')
@@ -434,8 +519,16 @@ def attempt(model, seconds):
             # The residual is integer in this row's scale. r > A is exactly
             # r > floor(A), including the strict equality/ambiguity boundary.
             native_rows.append((owner,c,a,q,math.floor(af*den),math.floor(ap*den)))
-        pool.group(supports, fixed, extra, integers(cost, len(vs), denominator), native_rows, omit)
+        quadratic={m:c for m,c in cost.items() if len(m)<=2}
+        native_objective=integers(quadratic,len(vs),denominator)
+        enumeration_started=time.perf_counter()
+        pool.group(supports, fixed, extra, native_objective, native_rows, omit)
+        cubics=[(sum(1<<i for i in m),int(checked(c*denominator))) for m,c in cost.items() if len(m)==3]
+        if cubics:
+            pool.add_cubic_costs(offsets[-1],cubics)
+        enumeration_seconds+=time.perf_counter()-enumeration_started
     summary = pool.summary()
+    stats.update(columns=summary[0], enumeration_seconds=enumeration_seconds)
     if not summary[3]:
         raise Refusal('ambiguous final exclusion')
     proposals = []
@@ -456,10 +549,17 @@ def attempt(model, seconds):
             if lp.eqlin.marginals is not None and np.isfinite(lp.eqlin.marginals).all():
                 proposals.append([round(float(v)) for v in lp.eqlin.marginals])
     proposals.append(pool.ascent(max(0., proposal_until-time.perf_counter())))
-    complete, bound, winner, scans = pool.prove(proposals)
-    # Pending a checked root-bound adapter, interrupted certificates remain private.
+    search_started=time.perf_counter()
+    complete, bound, winner, scans = pool.prove(proposals, search_limit)
+    stats.update(search_scans=scans, search_seconds=time.perf_counter()-search_started)
     if not complete:
-        raise Refusal('unfinished cover proof')
+        if not publication_ok or not summary[4] or carrier is not None:
+            raise Refusal('partial publication not certified')
+        full_objective = dict(obj)
+        full_objective[()] = kappa
+        return BoundCertificate(kappa+Q(bound,denominator*65536),
+            tuple(v.name for v in variables), tuple(_row_key(p,s) for p,s,_ in original),
+            full_objective, sign,budget.deadline)
     selected = pool.winners(winner)
     ones = set()
     if kind == 'P':
@@ -496,4 +596,206 @@ def attempt(model, seconds):
         x={v.name:np.array(float(x)).reshape(v.shape) for v,x in zip(variables,values)},
         wall_time=time.perf_counter()-budget.start,node_count=0,gap_certified=True,
         bound_valid=True,bound_source='exact_search',algorithm_route='partition-patterns',
-        solver_stats={'partitionpatterns/columns':summary[0], 'partitionpatterns/search_scans':scans, 'partitionpatterns/enumeration_seconds':summary[5]} ,termination='gap')
+        solver_stats={'partitionpatterns/columns':summary[0], 'partitionpatterns/search_scans':scans, 'partitionpatterns/enumeration_seconds':enumeration_seconds,'partitionpatterns/search_seconds':stats['search_seconds']} ,termination='gap')
+
+
+def _row_key(poly, sense):
+    return sense, tuple(sorted(poly.items()))
+
+
+@dataclass(frozen=True)
+class BoundCertificate:
+    exact: Q
+    names: tuple
+    rows: tuple
+    objective: dict
+    sign: int
+    deadline: float=math.inf
+
+
+def _alias_maps(variables, original):
+    """Certify unit binary identities independently of the alias proposal."""
+    n=len(variables)
+    parent=list(range(n)); parity=[0]*n; fixed={}
+    def find(i):
+        if parent[i]!=i:
+            r,p=find(parent[i]);parity[i]^=p;parent[i]=r
+        return parent[i],parity[i]
+    for i,v in enumerate(variables):
+        if scalar(v.lb)==scalar(v.ub):
+            fixed[i]=int(scalar(v.lb))
+    for p,sense,raw in original:
+        if sense!='==' or any(len(m)>1 for m in p) or allowance(raw,Q(1,100_000))>=1:
+            continue
+        terms=[(m[0],c) for m,c in p.items() if m]
+        c=p.get((),Q(0))
+        if len(terms)==1:
+            i,a=terms[0]
+            if a not in (-1,1) or -c/a not in (0,1):continue
+            r,b=find(i);value=int(-c/a)^b
+            if r in fixed and fixed[r]!=value:raise Refusal('conflicting identities')
+            fixed[r]=value
+        elif len(terms)==2:
+            (i,a),(j,b)=terms
+            if a not in (-1,1) or b not in (-1,1):continue
+            same=a==-b and c==0
+            opposite=a==b and c==-a
+            if not (same or opposite):continue
+            ri,pi=find(i);rj,pj=find(j);bit=int(opposite)^pi^pj
+            if ri==rj:
+                if bit:raise Refusal('conflicting identities')
+                continue
+            if ri>rj:ri,rj=rj,ri
+            if rj in fixed:
+                value=fixed.pop(rj)^bit
+                if ri in fixed and fixed[ri]!=value:raise Refusal('conflicting identities')
+                fixed[ri]=value
+            parent[rj]=ri;parity[rj]=bit
+    maps={}
+    for i in range(n):
+        r,b=find(i)
+        maps[i]=({():Q(fixed[r]^b)} if r in fixed else
+                 {():Q(1),(r,):Q(-1)} if b else {(r,):Q(1)})
+    return maps
+
+
+def _down(q):
+    value=float(q)
+    if not math.isfinite(value) or abs(value)>=1e18:raise Refusal('bound range')
+    if Q(value)>q:value=math.nextafter(value,-math.inf)
+    return value
+
+
+def transported_bound(model, certificate):
+    """Map a full-objective certificate through independently checked unit aliases.
+
+    All original premise rows must remain. At rounded binaries the unit identities
+    hold exactly; quotient objectives must coincide there. This permits new
+    near-integral objective allowances, rather than reusing a source allowance.
+    """
+    budget=Budget(4.)
+    budget.deadline=min(budget.deadline,certificate.deadline)
+    budget.check()
+    variables,obj,rows,margins,original,_,sign,carrier,_=source(model,budget)
+    if carrier is not None or sign!=certificate.sign or tuple(v.name for v in variables)!=certificate.names:
+        raise Refusal('bound coordinate or sense mapping')
+    available=Counter(_row_key(p,s) for p,s,_ in original)
+    if Counter(certificate.rows)-available:raise Refusal('bound premises changed')
+    maps=_alias_maps(variables,original)
+    if substitute(certificate.objective,maps)!=substitute(obj,maps):
+        raise Refusal('bound objective mapping')
+    eta=Q(1,100_000)
+    H=sum(abs(c)*len(m)*(1+eta)**(len(m)-1) for m,c in obj.items() if m)
+    _,(magnitude,_,visits)=polynomial(model._objective.expression,
+        {id(v):i for i,v in enumerate(variables)},budget)
+    ku=Q(4*visits+16,2**53)
+    if ku>=1:raise Refusal('objective evaluation allowance')
+    safe=certificate.exact-eta*H-ku/(1-ku)*magnitude*(1+eta)**2
+    return _down(safe)
+
+
+_SEARCH_LIMIT=200_000_000
+_BINDING='_partition_pattern_certificate'
+_ACTIVE_REQUEST=contextvars.ContextVar('partition_patterns_request',default=None)
+
+
+def _emit(state):
+    print('[feature] name=partitionpatterns applicable=%d acted=%d seconds=%.9f'%(
+        state.get('applicable',False),state.get('acted',False),state['seconds']),flush=True)
+    print('[partitionpatterns] outcome=%s columns=%s scans=%s seeds=%s reason=%s'%(
+        state.get('outcome','refused'),state.get('columns',0),state.get('search_scans',0),
+        state.get('seeded',0),state.get('reason','none')),flush=True)
+    if state.get('applicable'):
+        print('[partitionpatterns] enumeration=%.9f search=%.9f'%(state.get('enumeration_seconds',0.),state.get('search_seconds',0.)),flush=True)
+
+
+def _fingerprint(model):
+    return (id(model._objective.expression),tuple(id(r.body) for r in model._constraints),
+            tuple((float(np.asarray(v.lb).reshape(-1)[0]),float(np.asarray(v.ub).reshape(-1)[0]))
+                  for v in model._variables))
+
+
+def enter(entry):
+    """A completed step: no feature frame surrounds the ordinary solve."""
+    from discopt import debug
+    if getattr(debug._TLS,'depth',0)!=1 or _ACTIVE_REQUEST.get() is not None:return None
+    model=entry['model']
+    if hasattr(model,'__dict__') and _BINDING in model.__dict__:return None
+    state=dict(applicable=False,acted=False,seconds=0.,outcome='refused')
+    _ACTIVE_REQUEST.set((model,state))
+    blocked=('solver','initial_point','warm_start','lazy_constraints','incumbent_callback',
+             'node_callback','cut_callback','decomposition','decomposition_structure',
+             'highs_options','pounce_scaling','nlp_bb','ipopt_options','pounce_options')
+    started=time.perf_counter()
+    try:
+        if any(entry.get(k) is not None for k in blocked) or entry.get('kwargs') or not entry.get('presolve',True):
+            raise Refusal('unsupported options')
+        result=attempt(model,float(entry['time_limit']),stats=state,search_limit=_SEARCH_LIMIT)
+        if isinstance(result,BoundCertificate):
+            state.update(safe=transported_bound(model,result),certificate=result,
+                         fingerprint=_fingerprint(model),outcome='bound-L',acted=True)
+            model.__dict__[_BINDING]=state
+            return None
+        state.update(outcome='proof-finish',acted=True)
+        return result
+    except (Refusal,ValueError,OverflowError) as exc:
+        state['reason']=str(exc)
+        return None
+    finally:
+        state['seconds']=time.perf_counter()-started
+        for key in ('time_limit','incumbent_time_extension'):
+            entry[key]=max(0.,float(entry.get(key,0))-state['seconds'])
+        _emit(state)
+
+
+def _mapped_bound(model,state):
+    fingerprint=_fingerprint(model)
+    if fingerprint==state['fingerprint']:return state['safe']
+    value=transported_bound(model,state['certificate'])
+    state.update(fingerprint=fingerprint,safe=value)
+    return value
+
+
+def seed_tree(tree,model):
+    state=model.__dict__.get(_BINDING)
+    if state is None:return
+    try:value=_mapped_bound(model,state)
+    except (Refusal,ValueError,OverflowError):return
+    tree.seed_root_bound(value)
+    state['seeded']=state.get('seeded',0)+1
+
+
+def finish(result,args,kwargs):
+    model=args[0] if args else kwargs.get('model')
+    if model is None:return result
+    from discopt import debug
+    active=_ACTIVE_REQUEST.get()
+    if active is not None and active[0] is model and getattr(debug._TLS,'depth',0)==0:
+        if active[1]['outcome']=='proof-finish':
+            result.wall_time=max(float(result.wall_time or 0),active[1]['seconds'])
+        else:
+            result.wall_time=float(result.wall_time or 0)+active[1]['seconds']
+        _ACTIVE_REQUEST.set(None)
+    if not hasattr(model,'__dict__'):return result
+    state=model.__dict__.pop(_BINDING,None)
+    if state is None:return result
+    try:safe=_mapped_bound(model,state)
+    except (Refusal,ValueError,OverflowError):return result
+    cert=state['certificate'];value=safe*cert.sign
+    if result.objective is not None and cert.sign*(float(result.objective)-value)<0:
+        raise RuntimeError('partition certificate exceeds accepted incumbent')
+    if not result.bound_valid or result.bound is None or cert.sign*value>cert.sign*result.bound:
+        result._set_bound(value,valid=True,source='root_relaxation')
+    result.solver_stats=dict(result.solver_stats or {})
+    result.solver_stats['partitionpatterns/root_seeds']=state.get('seeded',0)
+    print('[partitionpatterns] outcome=bound-L seeds=%d exact=%s safe=%.17g'%(
+        state.get('seeded',0),str(cert.exact),safe),flush=True)
+    return result
+
+
+def abort(args,kwargs):
+    model=args[0] if args else kwargs.get('model')
+    from discopt import debug
+    active=_ACTIVE_REQUEST.get()
+    if active is not None and active[0] is model and getattr(debug._TLS,'depth',0)==0:_ACTIVE_REQUEST.set(None)
+    if model is not None and hasattr(model,'__dict__'):model.__dict__.pop(_BINDING,None)
