@@ -646,3 +646,270 @@ def test_unequal_pump_prices_keep_tight_station_witness():
     x = tight_values(m)
     x[next(i for i, v in enumerate(m._variables) if v.name == "P1")] = 1
     assert len(assert_stored_rows(m, x)) == 11
+
+
+def accepted_floor_rows(model, point, monkeypatch, *, native=True):
+    """Check the source first, then prepared rows and their native LP storage."""
+    from discopt._relax.uniform_relax import build_uniform_relaxation
+
+    x = np.asarray(point, dtype=float)
+    evaluator = make_evaluator(model)
+    variables = declared_variables(model)
+    assert verify_point(model, x, evaluator=evaluator, variables=variables).ok
+    prepare(
+        model, (evaluator, [v.name for v in model._variables]), variables, time.perf_counter() + 30
+    )
+    rows = model._pump_floor_rows
+    for row, side in rows:
+        assert sum(Q(a) * Q(float(x[j])) for j, a in row) >= Q(side)
+    if native:
+        monkeypatch.setenv("DISCOPT_PUMP_FLOORS", "1")
+        lp = build_uniform_relaxation(model)
+        if rows:
+            assert np.all(
+                lp.model._A_ub[-len(rows) :, : len(x)] @ x <= lp.model._b_ub[-len(rows) :] + 1e-12
+            )
+    return rows
+
+
+@pytest.mark.parametrize("premise", ["head", "power", "link"])
+def test_scaled_premise_acceptance_errors(premise, monkeypatch):
+    import math
+
+    model = dm.Model(f"accepted scaled {premise}")
+    d, flow = 0.001, 0.1
+    speed = math.sqrt(d + flow**2)
+    q = model.continuous("q", lb=0.05, ub=0.2)
+    w = model.continuous("w", lb=0.9 * speed, ub=1.1 * speed)
+    h = model.continuous("H", lb=0, ub=0.002)
+    head = model.continuous("D", lb=d, ub=d)
+    p = model.continuous("P", lb=0, ub=0.0002)
+    model.subject_to((0.001 if premise == "head" else 1) * (h - w**2 + q**2) <= 0)
+    model.subject_to((0.001 if premise == "power" else 1) * (p - q * w**2 + q**3) >= 0)
+    if premise == "link":
+        y = model.binary("y")
+        model.subject_to(q >= 0.05 * y)
+        model.subject_to(q <= 0.2 * y)
+        model.subject_to(h - head >= -100 * (1 - y))
+    else:
+        model.subject_to(h >= head)
+    model.minimize(p)
+    gap = 9e-6 if premise == "power" else 9e-5
+    point = [
+        flow,
+        speed if premise == "power" else math.sqrt(d + flow**2 - gap),
+        d - gap if premise == "link" else d,
+        d,
+        flow * (d - gap),
+    ]
+    if premise == "power":
+        point[4] = flow * d - gap
+    if premise == "link":
+        point.append(1)
+    assert not accepted_floor_rows(model, point, monkeypatch)
+
+
+def test_accepted_head_bound_enters_the_certificate_domain(monkeypatch):
+    import math
+
+    model = dm.Model("accepted D below its declared singleton")
+    q = model.continuous("q", lb=0.004, ub=0.006)
+    w = model.continuous("w", lb=0.01, ub=0.01)
+    h = model.continuous("H", lb=0, ub=0.0002)
+    d = model.continuous("D", lb=0.000075, ub=0.000075)
+    p = model.continuous("P", lb=0, ub=1)
+    model.subject_to(1e6 * (h - w * w + q * q) <= 0)
+    model.subject_to(1e6 * (h - d) >= 0)
+    model.subject_to(p >= 1e6 * (q * w * w - 3 * q**3))
+    model.minimize(p)
+    head = 0.000075 - 9e-7
+    flow = math.sqrt(0.0001 - head)
+    accepted_floor_rows(
+        model, [flow, 0.01, head, head, 1e6 * (flow * 0.0001 - 3 * flow**3)], monkeypatch
+    )
+
+
+def test_scaled_lift_jacobian_acceptance_band(monkeypatch):
+    model = dm.Model("amplified cubic definition residual")
+    q = model.continuous("q", lb=0.25, ub=1)
+    w = model.continuous("w", lb=0.5, ub=2)
+    z = model.continuous("z", lb=0, ub=1)
+    h = model.continuous("H", lb=0, ub=5)
+    d = model.continuous("D", lb=0.75, ub=0.75)
+    p = model.continuous("P", lb=0, ub=5)
+    model.subject_to(1e6 * (z - q**3) == 0)
+    model.subject_to(1e6 * (h - w * w + q * q) <= 0)
+    model.subject_to(1e6 * (h - d) >= 0)
+    model.subject_to(1e6 * (p - q * w * w + q**3 - 1e4 * (z - q**3)) >= 0)
+    model.minimize(p)
+    assert not accepted_floor_rows(model, [0.5, 1, 0.125 - 1e-7, 0.75, 0.75, 0.374], monkeypatch)
+
+
+def test_accepted_speed_outside_declared_singleton(monkeypatch):
+    import math
+
+    model = dm.Model("accepted speed needs widened box")
+    q = model.continuous("q", lb=0.49, ub=0.51)
+    w = model.continuous("w", lb=1, ub=1)
+    h = model.continuous("H", lb=0, ub=1)
+    d = model.continuous("D", lb=0.75, ub=0.75)
+    p = model.continuous("P", lb=0, ub=0.1)
+    model.subject_to(1e6 * (h - w * w + q * q) <= 0)
+    model.subject_to(1e6 * (h - d) >= 0)
+    model.subject_to(1e6 * (p - q * w * w + 3.9 * q**3) >= 0)
+    model.minimize(p)
+    speed = 1.00009
+    flow = math.sqrt(speed * speed - 0.75)
+    accepted_floor_rows(
+        model, [flow, speed, 0.75, 0.75, flow * speed * speed - 3.9 * flow**3], monkeypatch
+    )
+
+
+def test_off_pump_can_have_negative_accepted_power(monkeypatch):
+    model = dm.Model("off pump with accepted positive flow")
+    q = model.continuous("q", lb=0, ub=1)
+    w = model.continuous("w", lb=1, ub=1)
+    h = model.continuous("H", lb=0, ub=2)
+    d = model.continuous("D", lb=1, ub=1)
+    p = model.continuous("P", lb=-0.01, ub=2)
+    y = model.binary("y")
+    model.subject_to(q >= 0.5 * y)
+    model.subject_to(0.01 * (q - y) <= 0)
+    model.subject_to(h <= w * w + q * q)
+    model.subject_to(h - d >= -(1 - y))
+    model.subject_to(p >= q**3 - 0.24 * q * w * w)
+    model.minimize(p)
+    flow = 9e-5
+    assert not accepted_floor_rows(model, [flow, 1, 1, 1, flow**3 - 0.24 * flow, 0], monkeypatch)
+
+
+def test_unbounded_cancellation_lift_refuses_a_finite_box(monkeypatch):
+    import math
+
+    model = dm.Model("unbounded checked lift with amplified cancellation")
+    q = model.continuous("q", lb=0.00005, ub=0.0002)
+    w = model.continuous("w", lb=0.01, ub=2)
+    z = model.continuous("z", lb=-math.inf, ub=math.inf)
+    h = model.continuous("H", lb=0, ub=5)
+    d = model.continuous("D", lb=1, ub=1)
+    p = model.continuous("P", lb=0, ub=0.001)
+    model.subject_to(z + 1e16 * z - 1e16 * z - q**2 == 0)
+    model.subject_to(h == w * w + z)
+    model.subject_to(h >= d)
+    model.subject_to(p >= q * w * w + q**3)
+    model.minimize(p)
+    assert not accepted_floor_rows(
+        model, [0.0001, 0.01, 1, 1.0001, 1, 1.0001e-8], monkeypatch, native=False
+    )
+    assert capture(model)[0].box[2] is None
+
+
+def test_scaled_station_alias_needs_its_residual_band(monkeypatch):
+    import math
+
+    model = dm.Model("accepted pipe flow differs from pump total")
+    qs = [model.continuous(f"q{i}", lb=0.0001, ub=0.001) for i in range(2)]
+    w = model.continuous("w", lb=0.5, ub=2)
+    hs = [model.continuous(f"H{i}", lb=0, ub=5) for i in range(2)]
+    d = model.continuous("D", lb=0, ub=5)
+    loss = model.continuous("L", lb=0, ub=5)
+    square = model.continuous("V", lb=0, ub=0.00001)
+    base = model.continuous("T", lb=0.5, ub=0.5)
+    total = model.continuous("X", lb=0, ub=0.002)
+    ps = [model.continuous(f"P{i}", lb=0, ub=0.01) for i in range(2)]
+    for q, h, p in zip(qs, hs, ps):
+        model.subject_to(1e6 * (h - w * w + q * q) <= 0)
+        model.subject_to(1e6 * (h - d) >= 0)
+        model.subject_to(1e6 * (p - q * w * w + q**3) >= 0)
+    model.subject_to(1e6 * (d - loss - base) == 0)
+    model.subject_to(1e6 * (square - total**2) == 0)
+    model.subject_to(1e6 * (loss - 1e6 * square) == 0)
+    model.subject_to(0.01 * (total - qs[0] - qs[1]) == 0)
+    model.minimize(ps[0] + ps[1])
+    flow, pipe = 0.0005, 0.00091
+    head = 0.5 + 1e6 * pipe * pipe
+    rows = accepted_floor_rows(
+        model,
+        [
+            flow,
+            flow,
+            math.sqrt(head + flow * flow),
+            head,
+            head,
+            head,
+            1e6 * pipe * pipe,
+            pipe * pipe,
+            0.5,
+            pipe,
+            flow * head,
+            flow * head,
+        ],
+        monkeypatch,
+    )
+    assert len(rows) == 2  # Only independently valid pump rows.
+
+
+def test_emit_refuses_reordered_columns_at_an_accepted_point(monkeypatch):
+    from types import SimpleNamespace
+
+    from discopt._relax.pump_floors import emit
+
+    model = dm.Model("stale LP column order")
+    q = model.continuous("q", lb=0.25, ub=1)
+    w = model.continuous("w", lb=0.5, ub=2)
+    h = model.continuous("H", lb=0, ub=5)
+    d = model.continuous("D", lb=2, ub=2)
+    p = model.continuous("P", lb=0, ub=5)
+    model.subject_to(h <= w * w - q * q)
+    model.subject_to(h >= d)
+    model.subject_to(p >= q * w * w - q**3)
+    model.minimize(p)
+    point = np.array([0.5, 1.5, 2, 2, 1])
+    assert accepted_floor_rows(model, point, monkeypatch)
+    model._variables[0], model._variables[4] = model._variables[4], model._variables[0]
+    point[[0, 4]] = point[[4, 0]]
+    assert verify_point(
+        model, point, evaluator=make_evaluator(model), variables=declared_variables(model)
+    ).ok
+    ctx = SimpleNamespace(rows=[], nonenvelope_rows=[])
+    ctx.add_row = lambda row, side: ctx.rows.append((row, side))
+    emit(ctx, model)
+    assert not ctx.rows
+
+
+def balanced_addition(terms):
+    if len(terms) == 1:
+        return terms[0]
+    split = len(terms) // 2
+    return balanced_addition(terms[:split]) + balanced_addition(terms[split:])
+
+
+@pytest.mark.parametrize("quarters,head", [(1024, 10000), (4096, 1000000)])
+def test_flattened_balanced_addition_covers_native_acceptance(quarters, head, monkeypatch):
+    import math
+
+    from discopt.modeling.core import Constant
+
+    model = dm.Model("native flattened signed sum")
+    q = model.continuous("q", lb=0.5, ub=1)
+    w = model.continuous("w", lb=0.9 * math.sqrt(head), ub=1.1 * math.sqrt(head))
+    h = model.continuous("H", lb=0, ub=2 * head)
+    d = model.continuous("D", lb=head, ub=head)
+    p = model.continuous("P", lb=0, ub=2 * head)
+    large, negative_large, small, negative_small = map(Constant, [2.0**54, -(2.0**54), 0.25, -0.25])
+    body = balanced_addition(
+        [large]
+        + [small] * quarters
+        + [negative_large]
+        + [negative_small] * quarters
+        + [h, -(w**2), q**2]
+    )
+    model.subject_to(body <= 0)
+    model.subject_to(h >= d)
+    model.subject_to(p >= q * w**2 - q**3)
+    model.minimize(p)
+    point = np.array([1, math.sqrt(head - quarters / 4 + 1), head, head, head - quarters / 4])
+    cap, _, _ = capture(model)
+    exact_residual = Q(point[2]) - Q(point[1]) ** 2 + Q(point[0]) ** 2
+    assert cap.residual(cap.rows[0]) >= exact_residual
+    accepted_floor_rows(model, point, monkeypatch)

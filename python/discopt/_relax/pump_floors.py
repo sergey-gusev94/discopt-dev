@@ -362,8 +362,10 @@ class Capture:
         zero = (Q(0), Q(0))
         one = (Q(1), Q(0))
         values = []
+        additive_operands = []
         for node in row.nodes:
             budget.pay(4)
+            operands = 1
             if node[0] == "var":
                 v = node[1]
                 B = (Q(0), Q(1)) if v == unknown else (Q(0), Q(0))
@@ -375,6 +377,16 @@ class Capture:
             elif node[0] == "const":
                 value = (abs(node[1]), Q(0)), zero, zero, zero
             elif node[0] == "sum":
+                # Lowering may flatten the entire signed additive subtree,
+                # including balanced trees and repeated references. Count its
+                # operands, not merely this source node's immediate children.
+                operands = int(bool(node[2]))
+                for child, _ in node[1]:
+                    budget.pay()
+                    operands += additive_operands[child]
+                    if operands > 100_000:
+                        raise Refusal("flattened sum size")
+                budget.pay(operands)
                 B = (abs(node[2]), Q(0))
                 e = D = S = zero
                 for child, c in node[1]:
@@ -389,9 +401,11 @@ class Capture:
                     D = plus(D, scale(E, c))
                     S = plus(S, scale(T, c))
                     B, e, D, S = outward((B, e, D, S))
-                # The tape can flatten a source sum. Bound any summation order,
-                # while retaining the source products and amplified input errors.
-                operations = 2 * len(node[1]) + 4
+                # B bounds the unsigned ideal leaves and e includes their
+                # input errors. Any order of n operands needs <=n-1 additions.
+                # gamma_(2n+4)*(B+e)+(2n+4)*eta covers their rounding and
+                # underflow (n*u<1/2), independently of the source tree.
+                operations = 2 * operands + 4
                 gamma = operations * u / (1 - operations * u)
                 e = plus(e, plus(scale(plus(B, e), gamma), (operations * eta, Q(0))))
                 value = B, e, D, S
@@ -415,6 +429,7 @@ class Capture:
 
             value = outward(value)
             values.append(value)
+            additive_operands.append(operands)
         B, e, D, S = values[-1]
         # Every admitted graph has bounded positive degree and <=100000 visits.
         # Twice the unsigned derivative recurrence covers AD evaluation roundoff
