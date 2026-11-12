@@ -362,7 +362,7 @@ KNOWN_SLICES: tuple[tuple[str, str, str], ...] = (
     # room for local fallback and exact checking. It never receives a new grant.
     (
         "_relax/_chordal_shor_ipm.py",
-        "min(2.75, max(0.0, (budget.end - time.monotonic()) * 0.55))",
+        "(budget.end - time.monotonic()) * 0.55",
         "residual",
     ),
     # Caps one piece LP of the integer-ratio dive by what is left of the dive's
