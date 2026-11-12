@@ -600,6 +600,8 @@ def _magnitudes(reader, expression, eta, carrier=None):
                 cache[key] = (ZERO, F(1))
             else:
                 lo, hi = reader.boxes[leaf]
+                if lo == hi:
+                    raise Refusal("fixed expression needs a substitution acceptance witness")
                 if not math.isfinite(lo) or not math.isfinite(hi):
                     raise Refusal("unbounded evaluation intermediate")
                 cache[key] = (max(abs(F(lo)), abs(F(hi)))+eta[leaf], ZERO)

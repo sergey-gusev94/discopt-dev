@@ -224,3 +224,15 @@ def test_rejected_preparation_leaves_no_model_state():
     remaining=prepare(m,10,True)
     assert set(vars(m))==before
     assert 9<remaining<=10
+
+
+def test_fixed_substitution_does_not_publish_without_native_witness():
+    from discopt._relax.frustrated_cycles import native_allowance
+    m=triangle()
+    fixed=m.continuous('fixed',lb=0,ub=0)
+    m.minimize(m._objective.expression+2.**60*fixed)
+    data=capture(m)
+    # Mathematical substitution is exact on the declared box. Native bound
+    # tolerance permits a small excursion, amplified by the original cost.
+    with pytest.raises(Refusal,match='substitution acceptance witness'):
+        native_allowance(data,m,raw=True)
