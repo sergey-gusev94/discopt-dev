@@ -232,6 +232,13 @@ def carrier_occurrences(root, carrier, budget):
     return count
 
 
+def _constraint_body(row):
+    """Reject non-algebraic stores before inspecting an expression body."""
+    if type(row) is not Constraint or row.rhs != 0 or row.sense not in ("<=", ">=", "=="):
+        raise Refusal("row side")
+    return row.body
+
+
 def source(model, budget, stats=None):
     if type(model) is not Model:
         raise Refusal("model type")
@@ -278,6 +285,11 @@ def source(model, budget, stats=None):
     if stats is not None:
         stats["domain_passed"] = True
     owned = {id(v): i for i, v in enumerate(variables)}
+    # SOS, indicator and logical rows share this store with algebraic rows.
+    # Validate the whole store before the raw-carrier ownership pass.
+    for row in model._constraints:
+        budget.tick()
+        _constraint_body(row)
     rawowners = []
     if carrier is not None:
         variable = variables[carrier]
@@ -296,8 +308,6 @@ def source(model, budget, stats=None):
     obj = {m: sign * c for m, c in obj.items()}
     original = []
     for row in model._constraints:
-        if type(row) is not Constraint or row.rhs != 0 or row.sense not in ("<=", ">=", "=="):
-            raise Refusal("row side")
         p, raw = polynomial(row.body, owned, budget, carrier)
         original.append((p, row.sense, raw))
     binary_obj = obj
@@ -968,7 +978,7 @@ def _emit(state):
 def _fingerprint(model):
     return (
         id(model._objective.expression),
-        tuple(id(r.body) for r in model._constraints),
+        tuple(id(_constraint_body(r)) for r in model._constraints),
         tuple(
             (float(np.asarray(v.lb).reshape(-1)[0]), float(np.asarray(v.ub).reshape(-1)[0]))
             for v in model._variables

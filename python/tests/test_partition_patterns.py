@@ -639,3 +639,72 @@ def test_exhaustive_owned_rows_and_interrupted_cover_fuzz():
         assert (complete and bound == dp[allmask] * 65536) or (not complete and not winner)
         complete, bound, _, _ = pool.prove(proposal)
         assert complete and bound == dp[allmask] * 65536
+
+
+@pytest.mark.parametrize("kind", ["sos", "indicator", "unknown"])
+def test_non_algebraic_rows_refuse_before_carrier_scan_and_fingerprint(kind):
+    from discopt.modeling import Model
+    from discopt.solvers.partition_patterns import _fingerprint, attempt
+
+    m = Model()
+    x = [m.binary("x" + str(i)) for i in range(3)]
+    t = m.continuous("t", lb=-float("inf"), ub=float("inf"))
+    for i in range(3):
+        m.subject_to(x[i] <= sum(x[j] for j in range(3) if j != i))
+    m.subject_to(t >= 1)
+    if kind == "sos":
+        m.sos1(x[:2])
+    elif kind == "indicator":
+        m.if_then(x[0], [x[1] <= 0])
+    else:
+        m._constraints.append(object())
+    m.minimize(t)
+    with pytest.raises(Refusal, match="row side"):
+        attempt(m, 10)
+    with pytest.raises(Refusal, match="row side"):
+        _fingerprint(m)
+
+
+def test_sos_refusal_preserves_ordinary_solve_with_either_switch():
+    import json
+    import os
+    import subprocess
+    import sys
+
+    script = r"""
+import json
+from discopt.modeling import Model
+m = Model()
+x = [m.binary('x' + str(i)) for i in range(3)]
+t = m.continuous('t', lb=-float('inf'), ub=float('inf'))
+for i in range(3):
+    m.subject_to(x[i] <= sum(x[j] for j in range(3) if j != i))
+m.subject_to(t >= 1)
+m.sos1(x[:2])
+m.minimize(t)
+r = m.solve(time_limit=20, threads=1)
+print(json.dumps(dict(status=r.status, objective=r.objective, bound=r.bound)))
+"""
+    records = []
+    for switch in ("0", "1"):
+        env = {
+            **os.environ,
+            "DISCOPT_PARTITION_PATTERNS": switch,
+            "DISCOPT_FEATURE_MARKERS": "1",
+            "OMP_NUM_THREADS": "1",
+            "OPENBLAS_NUM_THREADS": "1",
+            "RAYON_NUM_THREADS": "1",
+        }
+        run = subprocess.run(
+            [sys.executable, "-c", script],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=40,
+        )
+        records.append(json.loads(run.stdout.splitlines()[-1]))
+        if switch == "1":
+            assert "applicable=0 acted=0 seconds=" in run.stdout
+            assert "reason=row side" in run.stdout
+    assert records == [dict(status="optimal", objective=1.0, bound=1.0)] * 2
