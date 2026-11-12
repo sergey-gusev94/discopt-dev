@@ -17,6 +17,36 @@ class Refuse(Exception):
     """The independent check cannot finish under its declared contract."""
 
 
+def check_arithmetic_environment():
+    """Known IEEE/libm contracts, including the EL9 decision-run platform.
+
+    glibc 2.34 and 2.39 dbl-64/e_sqrt.c specify correctly rounded sqrt;
+    basic binary64 operations require nearest rounding and gradual underflow.
+    Native expression evaluation only verifies a terminal exact-model point.
+    """
+    import ctypes
+    import platform
+    import sys
+
+    if sys.platform != "linux" or platform.machine() not in ("x86_64", "AMD64"):
+        raise Refuse("unsupported arithmetic platform")
+    try:
+        libc = ctypes.CDLL(None)
+        libc.gnu_get_libc_version.restype = ctypes.c_char_p
+        version = libc.gnu_get_libc_version()
+        rounding = libc.fegetround()
+    except (AttributeError, OSError) as exc:
+        raise Refuse("unknown libc arithmetic") from exc
+    if version not in (b"2.34", b"2.39"):
+        raise Refuse("unverified libc version")
+    info = sys.float_info
+    if (info.radix, info.mant_dig, info.max_exp) != (2, 53, 1024) or rounding != 0:
+        raise Refuse("unsupported binary64 or rounding mode")
+    tiny = math.ulp(0.0)
+    if (tiny * 1.0).hex() != tiny.hex():
+        raise Refuse("nonstandard subnormal mode")
+
+
 @dataclass
 class Work:
     exact_limit: int = 8_000_000
@@ -651,9 +681,8 @@ class Engine:
         self.tau = F(integrality)
 
     def setup(self):
-        tiny = math.ulp(0.0)
-        if (tiny * 1.0).hex() != tiny.hex():
-            raise Refuse("nonstandard subnormal mode")
+        self.w.fp(8)
+        check_arithmetic_environment()
         s = self.s
         w = self.w
         C = w.op

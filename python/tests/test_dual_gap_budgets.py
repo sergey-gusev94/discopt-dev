@@ -183,3 +183,38 @@ def test_explicit_route_and_marker_contract(monkeypatch, capsys):
     monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     assert step(m, 10, 1e-4, None) is not None
     assert "acted=1" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "version,rounding,accept",
+    [
+        (b"2.34", 0, True),
+        (b"2.39", 0, True),
+        (b"2.28", 0, False),
+        (b"2.40", 0, False),
+        (b"2.34", 1024, False),
+    ],
+)
+def test_server_and_local_arithmetic_contract(monkeypatch, version, rounding, accept):
+    import ctypes
+    import platform
+    from discopt._relax.dual_gap_budgets import check_arithmetic_environment
+
+    class Function:
+        def __init__(self, value):
+            self.value = value
+
+        def __call__(self):
+            return self.value
+
+    class Libc:
+        gnu_get_libc_version = Function(version)
+        fegetround = Function(rounding)
+
+    monkeypatch.setattr(ctypes, "CDLL", lambda _: Libc())
+    monkeypatch.setattr(platform, "machine", lambda: "x86_64")
+    if accept:
+        check_arithmetic_environment()
+    else:
+        with pytest.raises(Refuse):
+            check_arithmetic_environment()
