@@ -11,6 +11,7 @@ from __future__ import annotations
 import math
 import platform
 from fractions import Fraction as Q
+from functools import lru_cache
 
 import numpy as np
 
@@ -19,14 +20,41 @@ from .chordal_shor import Refusal, rational
 _U = Q(1, 1 << 53)
 _RND = _U / (1 - _U)
 _TINY = Q(1, 1 << 1074)
-_TRIG = Q(4, 1 << 52)  # coordinator premise, x86-64 glibc 2.39 table: 1 ULP * 4
+# Scalar double sin/cos, x86_64 libm-test-ulps in glibc release/2.34/master
+# and release/2.39/master: 1 ULP each. Four times that observed maximum is an
+# explicit coordinator premise, not a global accuracy proof.
+_GLIBC_SCALAR_ULPS = {"2.34": 1, "2.39": 1}
+_TRIG = Q(4, 1 << 52)
 _ATOL = Q(1, 10000)
 _RTOL = Q(1001, 1_000_000_000)  # encloses all supported row scale predicates
 
 
+def trig_ulp_limit(version, machine):
+    return 4 * _GLIBC_SCALAR_ULPS.get(version, 0) if machine == "x86_64" else 0
+
+
+@lru_cache(maxsize=1)
+def _native_libm():
+    import ctypes
+
+    try:
+        native = ctypes.CDLL(None)
+        native.gnu_get_libc_version.restype = ctypes.c_char_p
+        native.fegetround.restype = ctypes.c_int
+        return (
+            native.gnu_get_libc_version().decode("ascii"),
+            platform.machine(),
+            native.fegetround,
+        )
+    except (AttributeError, OSError, UnicodeError):
+        return None
+
+
 def trig_premise():
-    libc, version = platform.libc_ver()
-    return platform.machine() == "x86_64" and libc == "glibc" and version == "2.39"
+    native = _native_libm()
+    return bool(
+        native is not None and trig_ulp_limit(native[0], native[1]) and native[2]() == 0
+    )  # x86_64 FE_TONEAREST
 
 
 def _flup(x):
@@ -244,6 +272,9 @@ def _literal_norm(expr, index, pair, budget):
 
 
 def accepted_domain(model, problem, budget):
+    native = _native_libm()
+    if native is None or native[2]() != 0:
+        raise Refusal("unknown native rounding premise")
     from discopt import solver
     from discopt.validation import feasibility as verifier
 

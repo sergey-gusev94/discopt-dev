@@ -187,12 +187,14 @@ def test_optional_package_is_not_a_default_dependency():
 
 
 def test_native_trig_premise():
-    from discopt._relax._chordal_shor_accept import trig_premise
+    from discopt._relax._chordal_shor_accept import _native_libm, trig_premise, trig_ulp_limit
 
     if not trig_premise():
         pytest.skip("documented platform adapter unavailable")
     mp = pytest.importorskip("mpmath")
     mp.mp.dps = 100
+    native = _native_libm()
+    ulps = trig_ulp_limit(native[0], native[1])
     from discopt._tape_nlp_evaluator import make_evaluator
 
     for kind in ("sin", "cos"):
@@ -210,7 +212,7 @@ def test_native_trig_premise():
         for v in points:
             actual = float(ev.evaluate_objective(np.array([v])))
             exact = getattr(mp, kind)(mp.mpf(float(v)))
-            assert abs(mp.mpf(actual) - exact) <= 4 * mp.mpf(math.ulp(float(exact)))
+            assert abs(mp.mpf(actual) - exact) <= ulps * mp.mpf(math.ulp(float(exact)))
 
 
 def test_ipm_bound_and_elastic_infeasibility():
@@ -387,3 +389,19 @@ def test_infeasibility_reporting_and_conflicting_witness_veto(monkeypatch, caplo
     monkeypatch.setattr(hooks, "check", lambda *a, **k: Certificate(1.0, Q(1), True))
     assert hooks._contradiction(feasible, p, ([], []), d, b, [point], None) is None
     assert "feasible witness; vetoed" in caplog.text
+
+
+def test_runtime_glibc_policy_and_unknown_version_refusal(monkeypatch):
+    from discopt._relax import _chordal_shor_accept as adapter
+
+    for version in ("2.34", "2.39"):
+        assert adapter.trig_ulp_limit(version, "x86_64") == 4
+        monkeypatch.setattr(adapter, "_native_libm", lambda v=version: (v, "x86_64", lambda: 0))
+        assert adapter.trig_premise()
+    for version, machine, rounding in [
+        ("2.35", "x86_64", 0),
+        ("2.34", "aarch64", 0),
+        ("2.34", "x86_64", 1),
+    ]:
+        monkeypatch.setattr(adapter, "_native_libm", lambda: (version, machine, lambda: rounding))
+        assert not adapter.trig_premise()
