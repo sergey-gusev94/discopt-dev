@@ -428,3 +428,28 @@ def test_early_infeasibility_does_not_swallow_native_option_validation(monkeypat
         _, _, result = hooks.prepare(m, (), {"time_limit": 60, **option})
         assert result is None and calls == [False]
         abandon(m)
+
+
+def test_failed_ipm_status_keeps_a_finite_exactly_checked_proposal(monkeypatch):
+    clarabel = pytest.importorskip("clarabel")
+    from discopt._relax._chordal_shor_ipm import propose
+
+    real = clarabel.DefaultSolver
+
+    class WithFailedStatus:
+        def __init__(self, *args):
+            self.inner = real(*args)
+
+        def solve(self):
+            result = self.inner.solve()
+            from types import SimpleNamespace
+
+            return SimpleNamespace(z=result.z, status="NumericalError")
+
+    monkeypatch.setattr(clarabel, "DefaultSolver", WithFailedStatus)
+    m, _ = network()
+    b = Budget()
+    p = recognize(m, b)
+    proposal = propose(p, b)
+    assert proposal is not None
+    assert math.isfinite(check(p, *proposal, b).bound)

@@ -187,11 +187,8 @@ def propose(problem, budget, *, elastic=False, bounds=None, norms=None, allowanc
         sp.diags(P, format="csc"), c, A, np.array(rhs), cones, settings
     ).solve()
     budget.charge()
-    # Status selects which untrusted producer to try, never whether to trust a
-    # certificate. Failed objective iterates can have enormous ray multipliers;
-    # spend the remaining grant on the elastic feasibility problem instead.
-    if not elastic and str(result.status) not in ("Solved", "AlmostSolved"):
-        return None
+    # Every finite iterate is an untrusted proposal, including after numerical
+    # failure. The exact checker alone decides whether it proves anything.
     z = np.asarray(result.z, dtype=float)
     if len(z) != len(rhs) or not np.isfinite(z).all():
         return None

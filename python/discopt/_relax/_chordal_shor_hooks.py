@@ -146,7 +146,7 @@ def prepare(model, args, kwargs):
     except (Refusal, ValueError, ArithmeticError, RuntimeError):
         pass
     domain = None
-    if certificate is None and not has_witness and can_infeasible and available():
+    if not has_witness and can_infeasible and available():
         try:
             from ._chordal_shor_accept import accepted_domain
 
