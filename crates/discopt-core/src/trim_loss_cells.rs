@@ -582,6 +582,33 @@ struct Stream {
     fee: BigRational,
 }
 
+// Min-heap over exact (cost, rolls, slots), with every comparison and logical
+// move charged. Costs increase strictly along each stream because alpha > 0.
+fn stream_less(a: &Stream, c: &Stream, b: &mut Budget) -> bool {
+    b.charge(18);
+    (&a.cost, a.r, a.k) < (&c.cost, c.r, c.k)
+}
+fn stream_sift(streams: &mut [Stream], mut root: usize, b: &mut Budget) {
+    loop {
+        b.charge(8);
+        let left = 2 * root + 1;
+        if left >= streams.len() {
+            return;
+        }
+        let mut child = left;
+        if left + 1 < streams.len() && stream_less(&streams[left + 1], &streams[left], b) {
+            child += 1;
+            b.charge(2);
+        }
+        if !stream_less(&streams[child], &streams[root], b) {
+            return;
+        }
+        b.charge(20);
+        streams.swap(root, child);
+        root = child;
+    }
+}
+
 fn record(
     log: &mut Vec<Verdict>,
     v: Verdict,
@@ -672,21 +699,17 @@ pub fn search(p: &Problem, b: &mut Budget, cancelled: &mut dyn FnMut() -> bool) 
                 });
             }
         }
+        for root in (0..streams.len() / 2).rev() {
+            b.charge(3);
+            stream_sift(&mut streams, root, b);
+        }
         let mut verdicts = Vec::new();
         loop {
             b.charge(4);
             if streams.is_empty() {
                 return Err(Stop::AllCellsRefuted);
             }
-            let mut best = 0;
-            for i in 1..streams.len() {
-                b.charge(18);
-                if (&streams[i].cost, streams[i].r, streams[i].k)
-                    < (&streams[best].cost, streams[best].r, streams[best].k)
-                {
-                    best = i;
-                }
-            }
+            let best = 0;
             b.charge(5);
             let active = streams[best].clone();
             let log_bytes = verdicts.capacity() * std::mem::size_of::<Verdict>();
@@ -762,6 +785,7 @@ pub fn search(p: &Problem, b: &mut Budget, cancelled: &mut dyn FnMut() -> bool) 
                         let cost = b.exact(&p.offset + &p.alpha * BigInt::from(r) + &active.fee)?;
                         streams[best] = Stream { cost, r, ..active };
                     }
+                    stream_sift(&mut streams, 0, b);
                 }
                 Err(reason @ (Stop::Work | Stop::Time | Stop::Memory)) => {
                     return Ok(Outcome::Frontier {

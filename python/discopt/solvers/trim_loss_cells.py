@@ -1136,6 +1136,10 @@ def step(model, fn, args, kwargs):
         not isinstance(absolute, (int, float)) or not math.isfinite(absolute) or absolute <= 0
     ):
         eligible = False
+    if not isinstance(options.get("threads", 1), int) or options.get("threads", 1) < 1:
+        eligible = False
+    if not isinstance(options.get("deterministic", False), bool):
+        eligible = False
     a = None
     result = None
     acted = 0

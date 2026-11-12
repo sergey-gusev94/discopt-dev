@@ -28,7 +28,16 @@ from discopt.solvers.trim_loss_cells import (
 )
 
 
-def direct(caps=(3, 3), fees=(0, 10), demand=(3, 3), weights=(1, 1), lower=2, width=3, alpha=1):
+def direct(
+    caps=(3, 3),
+    fees=(0, 10),
+    demand=(3, 3),
+    weights=(1, 1),
+    lower=2,
+    width=3,
+    alpha=1,
+    binary_content=False,
+):
     m = Model()
     ys = []
     mus = []
@@ -36,7 +45,10 @@ def direct(caps=(3, 3), fees=(0, 10), demand=(3, 3), weights=(1, 1), lower=2, wi
     for j, cap in enumerate(caps):
         y = m.binary(f"y{j}")
         mu = m.integer(f"m{j}", lb=0, ub=cap)
-        a = [m.integer(f"a{i}_{j}", lb=0, ub=width // w) for i, w in enumerate(weights)]
+        a = [
+            m.binary(f"a{i}_{j}") if binary_content else m.integer(f"a{i}_{j}", lb=0, ub=width // w)
+            for i, w in enumerate(weights)
+        ]
         m.subject_to(y <= mu)
         m.subject_to(mu <= cap * y)
         m.subject_to(sum(w * v for w, v in zip(weights, a)) <= width)
@@ -200,6 +212,66 @@ def test_gap_uses_actual_pair_and_invalid_tree_bound_is_not_promoted():
     r = merge_bound(r, a, 1e-5, 1e-9)
     assert r.bound == a.bound and r.bound_valid and r.bound_source == "trim_loss_cells"
     assert not r.gap_certified and r.gap > 0
+
+
+def test_shared_activation_and_incompatible_fee_order_refuse():
+    m = direct()
+    y0, mu0, _, _, y1, mu1 = m._variables[:6]
+    m._constraints[4] = y0 <= mu1
+    m._constraints[5] = mu1 <= 3 * y0
+    with pytest.raises(Refusal):
+        decode(m)
+    with pytest.raises(Refusal, match="cap fee"):
+        decode(direct(caps=(1, 2), fees=(0, 10)))
+
+
+def test_perturbed_pair_table_and_inactive_domain_refuse():
+    m, xs, bs = levels()
+    d = decode(m)
+    c = next(
+        c
+        for c in d.counts.values()
+        if c.selectors and c.x == next(i for i, v in enumerate(m._variables) if v is xs[0])
+    )
+    m._constraints[c.definition] = xs[0] == 1 + 3 * bs[0][0][0] + 7 * bs[0][0][1]
+    with pytest.raises(Refusal):
+        decode(m)
+    m = direct()
+    m._variables[1].lb = 1
+    with pytest.raises(Refusal):
+        decode(m)
+
+
+def test_binary_product_factor_and_continuous_definition_accepted_point():
+    from discopt.validation.feasibility import verify_point
+
+    m = direct(
+        caps=(1,), fees=(0,), demand=(1,), weights=(1,), lower=1, width=1, binary_content=True
+    )
+    a = attempt(m, 60)
+    assert a.source.check(a.point) == 1
+    m, xs, _ = levels(continuous_m=True)
+    a = attempt(m, 60)
+    p = np.array([float(v) for v in a.point])
+    xindex = next(i for i, v in enumerate(m._variables) if v is xs[0])
+    p[xindex] += 2**-25
+    checked = verify_point(m, p, with_objective=True)
+    assert checked.ok and a.bound <= checked.objective
+
+
+def test_native_gap_refuses_direct_return_when_tighter_than_allowance():
+    from discopt.validation.feasibility import verify_point
+
+    m = direct()
+    signature = lambda self, time_limit=60, gap_tolerance=0, abs_gap_tolerance=1e-30: None
+    result, args, kwargs = step(
+        m, signature, (), {"time_limit": 60, "gap_tolerance": 0, "abs_gap_tolerance": 1e-30}
+    )
+    assert result is None and len(m._constraints) == 11
+    a, gap, absolute = m._trim_loss_pending
+    assert not _closed(a.upper, a.bound, gap, absolute)
+    assert verify_point(m, [float(v) for v in a.point]).ok
+    assert 0 <= kwargs.get("time_limit", args[0] if args else 0) < 60
 
 
 @pytest.mark.skipif(not os.getenv("TRIMLOSS_BASE_PYTHON"), reason="explicit baseline environment")
