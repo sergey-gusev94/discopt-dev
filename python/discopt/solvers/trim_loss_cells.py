@@ -268,6 +268,7 @@ class Decoded:
         # Defining equalities plus an actual at-most-one row, not a square
         # syntactic pattern. Count levels are recovered below from affine uses.
         for r in linear:
+            b.charge(64 * (len(s.rows[r].linear) + 1))
             row = s.rows[r]
             if row.lhs is None or row.lhs != row.rhs:
                 continue
@@ -278,6 +279,7 @@ class Decoded:
             selectors = tuple(v for v in row.linear if v != x)
             if not selectors or any(s.types[v] != "binary" for v in selectors):
                 continue
+            b.charge(64 * len(linear) * (len(selectors) + 1))
             amo = [
                 t
                 for t in linear
