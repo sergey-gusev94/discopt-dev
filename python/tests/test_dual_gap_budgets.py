@@ -155,3 +155,18 @@ def test_deadline_and_opt_out_do_not_return_a_certificate():
     m.minimize(x * x)
     assert step(m, 0, 1e-4, None) is None
     assert step(m, 10, 1e-4, None, allowed=False) is None
+
+
+def test_explicit_route_and_marker_contract(monkeypatch, capsys):
+    m = Model()
+    x = m.integer("x", lb=0, ub=3)
+    m.minimize((x - 1.25) ** 2)
+    monkeypatch.setenv("DISCOPT_RECENTRE", "0")
+    assert step(m, 10, 1e-4, None) is None
+    monkeypatch.delenv("DISCOPT_RECENTRE")
+    monkeypatch.delenv("DISCOPT_FEATURE_MARKERS", raising=False)
+    assert step(m, 10, 1e-4, None) is not None
+    assert capsys.readouterr().out == ""
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    assert step(m, 10, 1e-4, None) is not None
+    assert "acted=1" in capsys.readouterr().out

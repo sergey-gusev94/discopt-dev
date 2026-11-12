@@ -464,6 +464,9 @@ _SLICE_CATEGORY = {(p, s): c for p, s, c in KNOWN_SLICES}
 
 # (module-relative path, source line, category). See the module docstring.
 KNOWN: tuple[tuple[str, str, str], ...] = (
+    # The original caller's full time limit, never a component-local work gate.
+    ("_relax/dual_gap_budgets.py",
+     "if time.perf_counter() - started >= time_limit:", "contract"),
     # #1624: the convex-route probe classifies under the caller's own deadline,
     # so classification stops when the caller's time_limit is spent -- the
     # ``contract`` role. The probe's work is bounded by its own budget, not this.

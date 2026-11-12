@@ -7,6 +7,7 @@ and complete traversal determine every bound. No model row is rewritten.
 from __future__ import annotations
 
 import math
+import os
 import time
 from dataclasses import dataclass, field
 from fractions import Fraction as F
@@ -353,7 +354,7 @@ def capture_expression(expr, indices, w):
                             out[key] = w.op("+", out.get(key, F(0)), w.op("*", va, vb))
             operations = a.operations + b.operations + 2
         terms = {k: v for k, v in terms.items() if v}
-        if sum(len(p.terms) + len(p.absolute) for p in values) + len(terms) + len(absolute) > 60000:
+        if sum(len(p.terms) + len(p.absolute) for p in values) + len(terms) + len(absolute) > 10000:
             raise Refuse("proof storage")
         values.append(Polynomial(terms, absolute, operations, graph))
     if len(values) != 1:
@@ -440,7 +441,7 @@ def capture(model, w):
         rows.append(
             (poly, F(0) if row.sense != "<=" else None, F(0) if row.sense != ">=" else None)
         )
-        if sum(len(p.terms) + len(p.absolute) for p, _, _ in rows) > 60000:
+        if sum(len(p.terms) + len(p.absolute) for p, _, _ in rows) > 10000:
             raise Refuse("proof storage")
     continuous = [i for i, v in enumerate(vs) if v.var_type == VarType.CONTINUOUS]
     carrier = None
@@ -871,11 +872,12 @@ class Engine:
                     w.charge(value, C("+", final_T, delta))
                     if value > final_T + delta:
                         return
-                    exact = all(
-                        (s.lower[j] is None or x[j] >= s.lower[j])
-                        and (s.upper[j] is None or x[j] <= s.upper[j])
-                        for j in range(n)
-                    )
+                    exact = True
+                    for j in range(n):
+                        for bound, lower_bound in ((s.lower[j], True), (s.upper[j], False)):
+                            if bound is not None:
+                                w.charge(F(x[j]), bound)
+                                exact &= x[j] >= bound if lower_bound else x[j] <= bound
                     for r, (p, lo, up) in enumerate(s.rows):
                         activity = p.value(x, w)
                         if lo is not None:
@@ -890,6 +892,10 @@ class Engine:
                             exact &= activity <= up
                     if not exact:
                         self.result.counters["ambiguous"] += 1
+                    # Include list capacity, tuple/integers and worst-case
+                    # rational limbs in a conservative retained-leaf allowance.
+                    if (len(survivors) + 1) * (2304 + 40 * n) > 32 * 1024 * 1024:
+                        raise Refuse("proof leaf storage")
                     survivors.append((value, x.copy(), exact))
                     if exact and value < final_T:
                         final_T = F(iv.enc(value)[1])
@@ -967,6 +973,16 @@ class Engine:
 
 def step(model, time_limit, gap_tolerance, abs_gap_tolerance, allowed=True):
     """Returns before the ordinary solve. No solve wrapper or retained frame."""
+    # Explicit solver configuration selects the ordinary route. This optional
+    # entry step applies only to the default configuration.
+    neutral = {
+        "DISCOPT_DUAL_GAP_BUDGETS",
+        "DISCOPT_FEATURE_MARKERS",
+        "DISCOPT_MILP_CONCURRENT_CROSS",
+        "DISCOPT_DETERMINISTIC",
+    }
+    if any(key.startswith("DISCOPT_") and key not in neutral for key in os.environ):
+        return None
     if not allowed or time_limit <= 0:
         return None
     started = time.perf_counter()
@@ -1008,7 +1024,6 @@ def step(model, time_limit, gap_tolerance, abs_gap_tolerance, allowed=True):
             return None
         if time.perf_counter() - started >= time_limit:
             return None
-        result.counters.update(published=1, incumbents=1)
         elapsed = time.perf_counter() - started
         answer = SolveResult(
             status="optimal",
@@ -1029,6 +1044,14 @@ def step(model, time_limit, gap_tolerance, abs_gap_tolerance, allowed=True):
             },
             _model=model,
         )
+        from discopt.solver import _withhold_unresolved_objective_certificate
+
+        _withhold_unresolved_objective_certificate(
+            answer, model, float(gap_tolerance), abs_gap_tolerance
+        )
+        if not answer.gap_certified:
+            return None
+        result.counters.update(published=1, incumbents=1)
         from discopt._evaluator_cache import solution_state_fingerprint
 
         answer._problem_fingerprint = solution_state_fingerprint(model)
@@ -1041,12 +1064,13 @@ def step(model, time_limit, gap_tolerance, abs_gap_tolerance, allowed=True):
         elapsed = time.perf_counter() - started
         if w is not None:
             result.counters.update(exact=w.exact, floating=w.floating)
-        print(
-            f"[feature] name=dual-gap-budgets applicable={result.counters['applicable']} acted={result.counters['published']} seconds={elapsed:.9f}"
-        )
-        print(
-            "[dual-gap-budgets] "
-            + " ".join(f"{k}={v}" for k, v in result.counters.items())
-            + " reason="
-            + result.reason
-        )
+        if os.environ.get("DISCOPT_FEATURE_MARKERS") == "1":
+            print(
+                f"[feature] name=dual-gap-budgets applicable={result.counters['applicable']} acted={result.counters['published']} seconds={elapsed:.9f}"
+            )
+            print(
+                "[dual-gap-budgets] "
+                + " ".join(f"{k}={v}" for k, v in result.counters.items())
+                + " reason="
+                + result.reason
+            )

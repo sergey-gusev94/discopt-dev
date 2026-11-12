@@ -606,3 +606,5 @@ Two things are worth carrying forward:
    the caller "falls back to JAX"; it falls through to the tape. A docstring that
    describes a mechanism the tree does not ship is worse than a missing one — this
    audit's own `HEUR_ENTRY_SHARE` row was wrong *because* it trusted that docstring.
+
+| `DISCOPT_DUAL_GAP_BUDGETS` | Exact stored-model terminal certificate for bounded integer strictly convex quadratics; deterministic work caps and conservative refusal preserve the ordinary solve. | Class C; minlp-bench dual-gap-budgets method and affected sets | **Panel owed, never run.** Default OFF; code panel precedes the server campaign. |
