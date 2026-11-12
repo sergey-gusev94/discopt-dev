@@ -214,12 +214,12 @@ def source(model, budget, stats=None):
     if carrier is not None:
         a = obj.get((carrier,), 0)
         owners = [j for j, (p, _, _) in enumerate(original) if any(carrier in m for m in p)]
-        if a <= 0 or len(owners) != 1 or any(carrier in m and m != (carrier,) for m in obj):
+        if a == 0 or len(owners) != 1 or any(carrier in m and m != (carrier,) for m in obj):
             raise Refusal('carrier ownership')
         j = owners[0]
         p, sense, raw = original[j]
         b = p.get((carrier,), 0)
-        if not b or any(carrier in m and m != (carrier,) for m in p) or (sense == '<=' and b >= 0) or (sense == '>=' and b <= 0):
+        if not b or any(carrier in m and m != (carrier,) for m in p) or (sense == '<=' and a*b >= 0) or (sense == '>=' and a*b <= 0):
             raise Refusal('carrier direction')
         carrier_lift = {m: -c/b for m, c in p.items() if carrier not in m}
         binary_obj = {m: c for m, c in obj.items() if carrier not in m}
