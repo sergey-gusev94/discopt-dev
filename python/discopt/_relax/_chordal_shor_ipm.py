@@ -10,6 +10,16 @@ import numpy as np
 from .chordal_shor import Refusal
 
 
+def available():
+    from importlib import import_module
+
+    try:
+        import_module("clarabel")
+        return True
+    except ImportError:
+        return False
+
+
 def propose(problem, budget, *, elastic=False, bounds=None, norms=None, allowances=None):
     try:
         import clarabel
@@ -177,6 +187,11 @@ def propose(problem, budget, *, elastic=False, bounds=None, norms=None, allowanc
         sp.diags(P, format="csc"), c, A, np.array(rhs), cones, settings
     ).solve()
     budget.charge()
+    # Status selects which untrusted producer to try, never whether to trust a
+    # certificate. Failed objective iterates can have enormous ray multipliers;
+    # spend the remaining grant on the elastic feasibility problem instead.
+    if not elastic and str(result.status) not in ("Solved", "AlmostSolved"):
+        return None
     z = np.asarray(result.z, dtype=float)
     if len(z) != len(rhs) or not np.isfinite(z).all():
         return None

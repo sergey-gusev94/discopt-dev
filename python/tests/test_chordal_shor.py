@@ -256,6 +256,7 @@ def test_feasible_witness_veto_before_elastic_proposal(monkeypatch, polar):
 
 def test_optional_package_absent_is_inert(monkeypatch):
     import sys
+
     from discopt._relax._chordal_shor_ipm import propose
 
     m, _ = network()
@@ -355,3 +356,17 @@ def test_custom_acceptance_or_mutating_callbacks_refuse(option, monkeypatch):
     )
     a, k, result = hooks.prepare(m, (), options)
     assert a == () and k is options and result is None
+
+
+def test_literal_norm_walk_is_bounded_on_shared_dags():
+    from discopt._relax._chordal_shor_accept import _literal_norm
+
+    m, _ = network()
+    e, f = m._variables[1:3]
+    expr = e * e + f * f
+    for _ in range(300):
+        expr = expr + expr
+    index = {id(v): i for i, v in enumerate(m._variables)}
+    assert _literal_norm(expr, index, {1, 2}, Budget(work=10000))
+    with pytest.raises(Refusal):
+        _literal_norm(expr, index, {1, 2}, Budget(work=10))

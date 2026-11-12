@@ -199,28 +199,48 @@ def _allowance(expr, index, bounds, budget, side, unknown=None):
     return tuple(Q(x) for x in _sum(result, _sum(_scale(result, 8 * _RND), (Q(0), 8 * _TINY))))
 
 
-def _literal_norm(expr, index, pair):
+def _literal_norm(expr, index, pair, budget):
     from discopt.modeling.core import BinaryOp, Constant, UnaryOp, Variable
 
-    if isinstance(expr, Constant):
-        return True
-    if isinstance(expr, UnaryOp) and expr.op == "neg":
-        return isinstance(expr.operand, Constant)
-    if isinstance(expr, BinaryOp):
-        if expr.op == "+":
-            return _literal_norm(expr.left, index, pair) and _literal_norm(expr.right, index, pair)
-        if expr.op == "-" and isinstance(expr.right, Constant):
-            return _literal_norm(expr.left, index, pair)
-        if expr.op == "**" and isinstance(expr.left, Variable) and isinstance(expr.right, Constant):
-            return index[id(expr.left)] in pair and float(expr.right.value) == 2
-        if expr.op == "*":
-            if expr.left is expr.right and isinstance(expr.left, Variable):
-                return index[id(expr.left)] in pair
-            if isinstance(expr.left, Constant) and float(expr.left.value) > 0:
-                return _literal_norm(expr.right, index, pair)
-            if isinstance(expr.right, Constant) and float(expr.right.value) > 0:
-                return _literal_norm(expr.left, index, pair)
-    return False
+    memo = {}
+    pending = [(expr, False)]
+    while pending:
+        node, ready = pending.pop()
+        if id(node) in memo:
+            continue
+        budget.charge()
+        children = (
+            [node.left, node.right]
+            if isinstance(node, BinaryOp)
+            else [node.operand]
+            if isinstance(node, UnaryOp)
+            else []
+        )
+        if children and not ready:
+            budget.charge(len(children))
+            pending.append((node, True))
+            pending.extend((child, False) for child in children)
+            continue
+        valid = isinstance(node, Constant)
+        if isinstance(node, UnaryOp) and node.op == "neg":
+            valid = isinstance(node.operand, Constant)
+        if isinstance(node, BinaryOp):
+            left, right = node.left, node.right
+            if node.op == "+":
+                valid = memo[id(left)] and memo[id(right)]
+            elif node.op == "-" and isinstance(right, Constant):
+                valid = memo[id(left)]
+            elif node.op == "**" and isinstance(left, Variable) and isinstance(right, Constant):
+                valid = index[id(left)] in pair and float(right.value) == 2
+            elif node.op == "*":
+                if left is right and isinstance(left, Variable):
+                    valid = index[id(left)] in pair
+                elif isinstance(left, Constant) and float(left.value) > 0:
+                    valid = memo[id(right)]
+                elif isinstance(right, Constant) and float(right.value) > 0:
+                    valid = memo[id(left)]
+        memo[id(node)] = bool(valid)
+    return memo[id(expr)]
 
 
 def accepted_domain(model, problem, budget):
@@ -294,7 +314,8 @@ def accepted_domain(model, problem, budget):
                 if problem.source_rows[rid][1] in ("<=", "==")
             ]
             if not uppers or any(
-                not _literal_norm(bodies[rid], index, set(problem.buses[i])) for rid in uppers
+                not _literal_norm(bodies[rid], index, set(problem.buses[i]), budget)
+                for rid in uppers
             ):
                 raise Refusal("nonliteral norm acceptance bootstrap")
             zero_bounds = list(bounds)

@@ -8,9 +8,9 @@ from __future__ import annotations
 
 import contextvars
 import functools
+import logging
 import math
 import os
-import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -121,7 +121,7 @@ def prepare(model, args, kwargs):
     certificate = None
     point = None
     infeasible = None
-    from ._chordal_shor_ipm import propose
+    from ._chordal_shor_ipm import available, propose
 
     supplied = kwargs.get(
         "initial_solution", kwargs.get("initial_point", getattr(model, "_initial_point", None))
@@ -138,23 +138,13 @@ def prepare(model, args, kwargs):
             certificate = check(problem, *proposal, budget)
     except (Refusal, ValueError, ArithmeticError, RuntimeError):
         pass
-    local = None
-    try:
-        local = local_proposal(model, problem, budget)
-        if local is not None:
-            ll, dd, point = local
-            candidate = check(problem, ll, dd, budget)
-            if certificate is None or candidate.exact > certificate.exact:
-                certificate = candidate
-            has_witness = has_witness or witness(model, point)
-    except (Refusal, ValueError, ArithmeticError, RuntimeError):
-        pass
-    if not has_witness:
+    domain = None
+    if certificate is None and not has_witness and available():
         try:
             from ._chordal_shor_accept import accepted_domain
 
             domain = accepted_domain(model, problem, budget)
-            proposal = propose(
+            ray = propose(
                 problem,
                 budget,
                 elastic=True,
@@ -162,24 +152,25 @@ def prepare(model, args, kwargs):
                 norms=domain[1],
                 allowances=domain[2],
             )
-            if proposal is None and local is not None:
-                proposal = local[:2]
-            if proposal is not None:
-                candidate = check(
-                    problem,
-                    *proposal,
-                    budget,
-                    objective_free=True,
-                    bounds=domain[0],
-                    norms=domain[1],
-                    allowances=domain[2],
-                )
-                if (
-                    candidate.infeasible
-                    and not any(witness(model, value) for value in witnesses)
-                    and not witness(model, point)
-                ):
-                    infeasible = candidate
+            if ray is not None:
+                infeasible = _contradiction(model, problem, ray, domain, budget, witnesses, point)
+        except (Refusal, ValueError, ArithmeticError, RuntimeError):
+            pass
+    if certificate is None and infeasible is None:
+        try:
+            local = local_proposal(model, problem, budget)
+            if local is not None:
+                ll, dd, point = local
+                certificate = check(problem, ll, dd, budget)
+                has_witness = has_witness or witness(model, point)
+                if not has_witness:
+                    from ._chordal_shor_accept import accepted_domain
+
+                    if domain is None:
+                        domain = accepted_domain(model, problem, budget)
+                    infeasible = _contradiction(
+                        model, problem, (ll, dd), domain, budget, witnesses, point
+                    )
         except (Refusal, ValueError, ArithmeticError, RuntimeError):
             pass
     spent = time.monotonic() - started
@@ -219,6 +210,26 @@ def prepare(model, args, kwargs):
     )
     _STATES.set({**_STATES.get(), id(model): state})
     return args, kwargs, None
+
+
+def _contradiction(model, problem, ray, domain, budget, witnesses, point):
+    candidate = check(
+        problem,
+        *ray,
+        budget,
+        objective_free=True,
+        bounds=domain[0],
+        norms=domain[1],
+        allowances=domain[2],
+    )
+    if (
+        candidate.infeasible
+        and not any(witness(model, x) for x in witnesses)
+        and not witness(model, point)
+    ):
+        budget.charge()
+        return candidate
+    return None
 
 
 def _remaining(args, kwargs, limit, spent):
