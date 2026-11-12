@@ -35,6 +35,7 @@ import functools as _functools
 import gc
 import itertools as _itertools
 import math
+import os as _dualgap_os
 import re
 import threading as _threading
 import time as _time
@@ -60,6 +61,18 @@ from typing import (
 import numpy as np
 
 from discopt.constants import SENTINEL_THRESHOLD as _SENTINEL_THRESHOLD
+
+# Select at import time. The ordinary solve has the same locals and call depth
+# for switch-off and gate refusals; no wrapper is installed on either entry.
+_DUALGAP_ENABLED = _dualgap_os.environ.get("DISCOPT_DUAL_GAP_BUDGETS", "0") == "1"
+
+def _dualgap_step(*args):
+    from discopt._relax.dual_gap_budgets import step
+    return step(*args)
+
+def _dualgap_finish(*args):
+    from discopt._relax.dual_gap_budgets import finish
+    return finish(*args)
 
 
 def _lp_spatial_fallback_enabled() -> bool:
@@ -10357,6 +10370,23 @@ class Model:
 
         _validate_solve_budgets(gap_tolerance, time_limit)
 
+        if _DUALGAP_ENABLED:
+            result = _dualgap_step(
+                self, max(0.0, time_limit - (_time.perf_counter() - _t_solve0)),
+                gap_tolerance, abs_gap_tolerance,
+                solver is None and not stream and not sensitivity and not llm
+                and lazy_constraints is None and incumbent_callback is None
+                and node_callback is None and cut_callback is None and debug is None
+                and initial_solution is None and warm_start is None and tuning is None
+                and not skip_convex_check and nlp_bb is None and not validate
+                and threads == 1 and not gauss_newton and verify_incumbent
+                and all(k == "max_nodes" for k in kwargs)
+                and ("max_nodes" not in kwargs or isinstance(kwargs["max_nodes"], int)
+                     and kwargs["max_nodes"] > 0),
+            )
+            if result is not None:
+                return result
+
         # A declared complementarity relation that no lowering emitted rows for
         # would be solved as if the condition were absent — and certified
         # optimal against a feasible set the model does not describe. Refuse
@@ -10928,6 +10958,8 @@ class Model:
                 self._withhold_default_box_certificate(_ck_res)
                 self._withhold_user_big_m_certificate(_ck_res, _ubm_snapshot)
                 self._withhold_conservative_ro_certificate(_ck_res)
+                if _DUALGAP_ENABLED:
+                    _dualgap_finish(self, _ck_res)
                 return _ck_res
 
         from discopt._relax.deadline import deadline_scope
@@ -12057,6 +12089,8 @@ class Model:
                 stacklevel=2,
             )
 
+        if _DUALGAP_ENABLED:
+            _dualgap_finish(self, result)
         return result
 
     def _withhold_user_big_m_certificate(
