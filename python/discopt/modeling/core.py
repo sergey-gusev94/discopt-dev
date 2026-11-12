@@ -70,9 +70,6 @@ def _dualgap_step(*args):
     from discopt._relax.dual_gap_budgets import step
     return step(*args)
 
-def _dualgap_finish(*args):
-    from discopt._relax.dual_gap_budgets import finish
-    return finish(*args)
 
 
 def _lp_spatial_fallback_enabled() -> bool:
@@ -10958,8 +10955,6 @@ class Model:
                 self._withhold_default_box_certificate(_ck_res)
                 self._withhold_user_big_m_certificate(_ck_res, _ubm_snapshot)
                 self._withhold_conservative_ro_certificate(_ck_res)
-                if _DUALGAP_ENABLED:
-                    _dualgap_finish(self, _ck_res)
                 return _ck_res
 
         from discopt._relax.deadline import deadline_scope
@@ -12089,8 +12084,6 @@ class Model:
                 stacklevel=2,
             )
 
-        if _DUALGAP_ENABLED:
-            _dualgap_finish(self, result)
         return result
 
     def _withhold_user_big_m_certificate(
