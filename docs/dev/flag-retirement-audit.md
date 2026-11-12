@@ -178,6 +178,8 @@ in the audit.
 
 <!-- live-solver-math-gates: 50 -->
 
+_49 -> 50 (2026-11-12): `DISCOPT_FACILITY_LAGRANGIAN` added default-OFF; structural root certificate retained as a documented opt-out pending its independent decision._
+
 _48 -> 49 (2026-11-01, #1917): `DISCOPT_OBBT_NS_STRICT` added default-OFF; §5 corpus panel run, kept OFF as a documented opt-out (row below)._
 
 _50 -> 48 (2026-11-01, #1917): `DISCOPT_GDP_BOUND_PRETRANSFORM` graduated default-ON and `DISCOPT_MBIGM_CONDITIONED` retired after their GDP panels (rows below). `DISCOPT_GDP_DISJUNCT_FBBT`, `DISCOPT_HULL_LIFTED_RATIO` and `DISCOPT_GDP_ENUMERATE_CUTOFF` were added and decided on the same branch, so they never counted on `main`; the branch's interim marker (53) is superseded._
@@ -272,6 +274,7 @@ steady state.
 
 | flag | what its own text records | state | verdict |
 |---|---|---|---|
+| `DISCOPT_FACILITY_LAGRANGIAN` | Original-model root bounds for one-hot facility allocation with one concave square-root aggregate per block. Exact pricing certifies LP-proposed prices; only gap-closing original witnesses are submitted. | Local pricing, endpoint, sparse-master and original-row checks; independent code review and decision measurement required. | **Kept as a documented opt-out.** Defaults OFF; enables only the structural facility gate. |
 | ~~`DISCOPT_LP_SPATIAL_MIXED`~~ | *"it ran its graduation panel and did NOT graduate, on **both**"*; *"Sound but harmful stays OFF, with the measurement recorded"* | panel ran, failed | **RETIRED (#1357).** Flag and both production call sites removed; the `mixed=` capability and its tests kept, with the killing measurement moved onto `_is_in_scope` so it survives the flag. |
 | ~~`DISCOPT_POUNCE_DECLARED_BOX`~~ | *"Default-OFF pending the §5 graduation gate"*; #1327's panel: gate 1 cert-clean **PASS**, gate 2 net-positive **INCONCLUSIVE** (only 2 of 66 instances are in the affected window) | panel ran, inconclusive by construction | **RETIRED (#1358).** Flag removed; the **scoped** `declared_box_honored()` override kept — it is what #1327's retry uses, and moving the threshold for one call is a different mechanism from moving it for the process. Panel result preserved on `finite_bound_threshold`. |
 | ~~`DISCOPT_CONVEX_KERNEL`~~ | default-OFF, never default-ON; 3,105 lines of Rust behind it | panel run, **passed both bars** | **GRADUATED (#1346).** Default-ON, `=0` opt-out kept per §5. The park was never a failed panel: #798 proved both bars and #800 deferred graduation to #807's *SCIP wall parity*, a bar above what §5 asks. Graduation also had to fix a latent routing defect — the gate claimed every pure LP/MILP — which the corpus panel could not see. |
@@ -606,5 +609,3 @@ Two things are worth carrying forward:
    the caller "falls back to JAX"; it falls through to the tape. A docstring that
    describes a mechanism the tree does not ship is worse than a missing one — this
    audit's own `HEUR_ENTRY_SHARE` row was wrong *because* it trusted that docstring.
-
-| `DISCOPT_FACILITY_LAGRANGIAN` | Original-model root bounds for one-hot facility allocation with one concave square-root aggregate per block. Exact pricing certifies LP-proposed prices; only gap-closing original witnesses are submitted. | Local pricing, endpoint, sparse-master and original-row checks; independent code review and decision measurement required. | **Kept as a documented opt-out.** Defaults OFF; enables only the structural facility gate. |

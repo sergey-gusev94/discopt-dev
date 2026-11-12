@@ -29,10 +29,11 @@ class Work:
     def __init__(self, deadline=math.inf):
         self.deadline = deadline
         self.visits = 0
+        self.max_visits = 20_000_000
 
     def charge(self, n=1):
         self.visits += n
-        if self.visits > 20_000_000:
+        if self.visits > self.max_visits:
             raise Refuse("work-visits")
         if time.perf_counter() >= self.deadline:
             raise Refuse("safety-cap")
@@ -538,11 +539,6 @@ class Structure:
                         a[v] * a[next(iter(z.values()))] > 0 for v in self.work.walk(z.values())
                     ):
                         continue
-                    aa = {
-                        v: -c
-                        / abs(next(c for v, c in self.work.walk(a.items()) if v in z.values()))
-                        for v, c in self.work.walk(a.items())
-                    }
                     # Normalize by the flow coefficient (all must be one).
                     ff = [v for v in self.work.walk(a) if v not in z.values()]
                     if len(ff) != len(suppliers) + 1 or not ff:
@@ -928,119 +924,133 @@ def master(structure, work):
 
     checkpoint = list(prices)
     checkpoint_score = _real(best)
-    # Keep one second of the safety allowance for the independent final proof.
-    # Deterministic iteration, column, pivot and item-visit caps still govern
-    # normal completion; this reserve never changes the published arithmetic.
-    for iteration in range(1000):
-        if time.perf_counter() >= work.deadline - 1.0:
-            reason = "safety-cap"
-            break
-        work.charge()
-        pending = columns[loaded:]
-        starts = [0]
-        indices = []
-        for (j, oi, S), c in pending:
-            indices.extend([j] + [J + k for k in S])
-            starts.append(len(indices))
-        real_ids.extend(range(h.getNumCol(), h.getNumCol() + len(pending)))
-        h.addCols(
-            len(pending),
-            np.zeros(len(pending)) if phase_one else np.array([c for _, c in pending]),
-            np.zeros(len(pending)),
-            np.full(len(pending), highspy.kHighsInf),
-            len(indices),
-            np.array(starts, dtype=np.int32),
-            np.array(indices, dtype=np.int32),
-            np.ones(len(indices)),
-        )
-        loaded = len(columns)
-        h.setOptionValue("time_limit", max(0.001, work.deadline - time.perf_counter() - 1.0))
-        status = h.run()
-        if (
-            status == highspy.HighsStatus.kError
-            and h.getModelStatus() == highspy.HighsModelStatus.kNotset
-        ):
-            # A different caller may already own HiGHS's global scheduler.
-            # Borrow it for serial simplex without resetting or resizing it.
-            h.setOptionValue("threads", 0)
-            h.run()
-        if h.getModelStatus() != highspy.HighsModelStatus.kOptimal:
-            if iteration == 0 and h.getModelStatus() == highspy.HighsModelStatus.kInfeasible:
-                artificial_ids = np.arange(h.getNumCol(), h.getNumCol() + J + K, dtype=np.int32)
-                h.changeColsCost(
-                    len(real_ids), np.array(real_ids, dtype=np.int32), np.zeros(len(real_ids))
-                )
-                h.addCols(
-                    J + K,
-                    np.ones(J + K),
-                    np.zeros(J + K),
-                    np.full(J + K, highspy.kHighsInf),
-                    J + K,
-                    np.arange(J + K + 1, dtype=np.int32),
-                    np.arange(J + K, dtype=np.int32),
-                    np.ones(J + K),
-                )
-                phase_one = True
-                continue
-            reason = "master-status"
-            break
-        sol = h.getSolution()
-        if phase_one and sum(sol.col_value[i] for i in artificial_ids) <= 1e-7:
-            h.changeColsBounds(J + K, artificial_ids, np.zeros(J + K), np.zeros(J + K))
-            h.changeColsCost(
-                len(real_ids), np.array(real_ids, dtype=np.int32), np.array([c for _, c in columns])
+    final_deadline, final_visits = work.deadline, work.max_visits
+    remaining = max(0.0, final_deadline - time.perf_counter())
+    work.deadline = time.perf_counter() + 0.6 * remaining
+    work.max_visits = work.visits + int(0.6 * max(0, final_visits - work.visits))
+    iteration = -1
+    try:
+        for iteration in range(1000):
+            work.charge()
+            pending = columns[loaded:]
+            starts = [0]
+            indices = []
+            for (j, oi, S), c in pending:
+                indices.extend([j] + [J + k for k in S])
+                starts.append(len(indices))
+            real_ids.extend(range(h.getNumCol(), h.getNumCol() + len(pending)))
+            h.addCols(
+                len(pending),
+                np.zeros(len(pending)) if phase_one else np.array([c for _, c in pending]),
+                np.zeros(len(pending)),
+                np.full(len(pending), highspy.kHighsInf),
+                len(indices),
+                np.array(starts, dtype=np.int32),
+                np.array(indices, dtype=np.int32),
+                np.ones(len(indices)),
             )
-            phase_one = False
-            continue
-        if phase_one:
-            previous = len(columns)
-            for j, b in enumerate(blocks):
-                for oi, o in enumerate(b.options):
-                    selected = tuple(
-                        k
-                        for k in o.alpha
-                        if sol.row_dual[J + k] > 0 or not structure.allowed(b.z[k], 0)
+            loaded = len(columns)
+            h.setOptionValue("time_limit", max(0.001, work.deadline - time.perf_counter()))
+            status = h.run()
+            if (
+                status == highspy.HighsStatus.kError
+                and h.getModelStatus() == highspy.HighsModelStatus.kNotset
+            ):
+                # A different caller may already own HiGHS's global scheduler.
+                # Borrow it for serial simplex without resetting or resizing it.
+                h.setOptionValue("threads", 0)
+                h.run()
+            if h.getModelStatus() != highspy.HighsModelStatus.kOptimal:
+                if iteration == 0 and h.getModelStatus() == highspy.HighsModelStatus.kInfeasible:
+                    artificial_ids = np.arange(h.getNumCol(), h.getNumCol() + J + K, dtype=np.int32)
+                    h.changeColsCost(
+                        len(real_ids), np.array(real_ids, dtype=np.int32), np.zeros(len(real_ids))
                     )
-                    value = -sum(sol.row_dual[J + k] for k in selected)
-                    work.charge(len(o.alpha))
-                    if value < sol.row_dual[j] - 1e-7:
-                        add(j, oi, selected)
-            if len(columns) == previous:
-                reason = "phase-one-refusal"
+                    h.addCols(
+                        J + K,
+                        np.ones(J + K),
+                        np.zeros(J + K),
+                        np.full(J + K, highspy.kHighsInf),
+                        J + K,
+                        np.arange(J + K + 1, dtype=np.int32),
+                        np.arange(J + K, dtype=np.int32),
+                        np.ones(J + K),
+                    )
+                    phase_one = True
+                    continue
+                reason = "master-status"
                 break
-            continue
-        lam = sol.row_dual[J:]
-        require(all(math.isfinite(v) for v in lam))
-        prices = list(lam)
-        real_values = [sol.col_value[i] for i in real_ids]
-        positive = [columns[i][0] for i, v in enumerate(real_values) if v > 1e-7]
-        if (
-            len(positive) == J
-            and all(abs(v - 1) < 1e-7 for v in real_values if v > 1e-7)
-            and len({j for j, oi, S in positive}) == J
-        ):
-            patterns = [(oi, S) for j, oi, S in sorted(positive)]
-        previous = len(columns)
-        estimate = _real(structure.data.constant) + sum(lam)
-        for j, b in enumerate(blocks):
-            block_estimate = _real(b.closed[0]) if b.closed is not None else math.inf
-            for oi, o in enumerate(b.options):
-                val, S = propose(j, oi, lam)
-                block_estimate = min(block_estimate, _real(val))
-                if _real(val) < sol.row_dual[j] - 1e-7:
-                    add(j, oi, S)
-            estimate += block_estimate
-        # This ranking remains untrusted. Only the selected vector's exact
-        # oracle certificate can be published after an incomplete master.
-        if math.isfinite(estimate) and estimate > checkpoint_score:
-            checkpoint = list(lam)
-            checkpoint_score = estimate
-        if len(columns) == previous:
-            reason = "converged"
-            break
+            sol = h.getSolution()
+            if phase_one and sum(sol.col_value[i] for i in artificial_ids) <= 1e-7:
+                h.changeColsBounds(J + K, artificial_ids, np.zeros(J + K), np.zeros(J + K))
+                h.changeColsCost(
+                    len(real_ids),
+                    np.array(real_ids, dtype=np.int32),
+                    np.array([c for _, c in columns]),
+                )
+                phase_one = False
+                continue
+            if phase_one:
+                previous = len(columns)
+                for j, b in enumerate(blocks):
+                    for oi, o in enumerate(b.options):
+                        selected = tuple(
+                            k
+                            for k in o.alpha
+                            if sol.row_dual[J + k] > 0 or not structure.allowed(b.z[k], 0)
+                        )
+                        value = -sum(sol.row_dual[J + k] for k in selected)
+                        work.charge(len(o.alpha))
+                        if value < sol.row_dual[j] - 1e-7:
+                            add(j, oi, selected)
+                if len(columns) == previous:
+                    reason = "phase-one-refusal"
+                    break
+                continue
+            lam = sol.row_dual[J:]
+            require(all(math.isfinite(v) for v in lam))
+            prices = list(lam)
+            real_values = [sol.col_value[i] for i in real_ids]
+            positive = [columns[i][0] for i, v in enumerate(real_values) if v > 1e-7]
+            if (
+                len(positive) == J
+                and all(abs(v - 1) < 1e-7 for v in real_values if v > 1e-7)
+                and len({j for j, oi, S in positive}) == J
+            ):
+                patterns = [(oi, S) for j, oi, S in sorted(positive)]
+            previous = len(columns)
+            estimate = _real(structure.data.constant) + sum(lam)
+            for j, b in enumerate(blocks):
+                block_estimate = _real(b.closed[0]) if b.closed is not None else math.inf
+                for oi, o in enumerate(b.options):
+                    val, S = propose(j, oi, lam)
+                    block_estimate = min(block_estimate, _real(val))
+                    if _real(val) < sol.row_dual[j] - 1e-7:
+                        add(j, oi, S)
+                estimate += block_estimate
+            # This ranking remains untrusted. Only the selected vector's exact
+            # oracle certificate can be published after an incomplete master.
+            if math.isfinite(estimate) and estimate > checkpoint_score:
+                checkpoint = list(lam)
+                checkpoint_score = estimate
+            if iteration >= 7 and checkpoint_score <= _real(best):
+                reason = "weak-progress"
+                break
+            if len(columns) == previous:
+                reason = "converged"
+                break
+    except Refuse as exc:
+        reason = str(exc)
+    finally:
+        work.deadline, work.max_visits = final_deadline, final_visits
     if reason != "converged":
         prices = checkpoint
-    checked = structure.certify(prices)
+    try:
+        checked = structure.certify(prices)
+    except Refuse as exc:
+        reason = str(exc)
+        checked = best
+        prices = [0.0] * K
     if checked >= best:
         best = checked
     else:
@@ -1179,6 +1189,8 @@ def enabled_solve(original):
             or extra.get("solver") is not None
             or call.arguments.get("threads", 1) != 1
             or call.arguments.get("stream", False)
+            or call.arguments.get("sensitivity", False)
+            or call.arguments.get("llm", False)
             or model._num_builder_constraint_rows()
         ):
             print(
@@ -1195,7 +1207,7 @@ def enabled_solve(original):
             return original(*args, **kwargs)
         from discopt.solver import _resolve_abs_gap_tolerance, solve_model_accepted_kwargs
 
-        absolute = _resolve_abs_gap_tolerance(extra.get("abs_gap_tolerance"))
+        absolute = _resolve_abs_gap_tolerance(call.arguments.get("abs_gap_tolerance"))
 
         if set(extra) - set(solve_model_accepted_kwargs(None)):
             return original(*args, **kwargs)
@@ -1208,6 +1220,7 @@ def enabled_solve(original):
         prices = None
         stats = {"stop": "structure"}
         result = None
+        acted = False
         token = active.set(True)
         try:
             try:
@@ -1284,8 +1297,11 @@ def enabled_solve(original):
                                     <= Q(rel) * max(abs(upper), abs(bound), Q(1, 10**10))
                                 )
                                 lower = min(down(bound), float(verdict.objective))
+                                acted = True
                                 result = SolveResult(
                                     status="optimal",
+                                    termination="optimal",
+                                    algorithm_route="facility-lagrangian: original-model certificate",
                                     objective=float(verdict.objective),
                                     bound=lower,
                                     bound_valid=True,
@@ -1303,6 +1319,10 @@ def enabled_solve(original):
                                         "facility-lagrangian/certified_gap": up(upper - bound)
                                     },
                                 )
+                                result._model = model
+                                result._solve_options = dict(call.arguments)
+                                result._solve_options.pop("self", None)
+                                model._last_solve_result = result
                     except Refuse:
                         stats["witness"] = "refused"
             except Refuse as exc:
@@ -1317,7 +1337,7 @@ def enabled_solve(original):
                 call.arguments["time_limit"] = max(0.0, limit - elapsed)
                 result = original(*call.args, **call.kwargs)
                 if bound is not None:
-                    retain_bound(result, down(bound))
+                    acted = retain_bound(result, down(bound))
                 result.wall_time += elapsed
             if bound is not None:
                 if result.solver_stats is None:
@@ -1331,7 +1351,7 @@ def enabled_solve(original):
                 )
             print(
                 f"[feature] name=facility-lagrangian applicable={int(applicable)} "
-                f"acted={int(bound is not None)} seconds={elapsed:.9f}",
+                f"acted={int(acted)} seconds={elapsed:.9f}",
                 file=sys.stderr,
             )
             return result

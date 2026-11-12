@@ -370,3 +370,149 @@ assert patterns is not None
 assert h.run()==highspy.HighsStatus.kOk
 """
     subprocess.run([sys.executable, "-c", code], check=True, timeout=30)
+
+
+def flow_data():
+    lower, upper, binary, rows, costs, roots = [], [], set(), [], {}, {}
+
+    def var(hi=100, discrete=False):
+        v = len(lower)
+        lower.append(Q(0))
+        upper.append(Q(hi))
+        if discrete:
+            binary.add(v)
+        return v
+
+    y = var(1, True)
+    xs = [var(1, True), var(1, True)]
+    zs = [var(1, True), var(1, True)]
+    ell = var(10)
+    items = [var(), var()]
+    aggregate = var()
+    costs[y] = Q(1)
+    roots[aggregate] = (Q(1), Q(0))
+    rows.append(row({xs[0]: 1, xs[1]: 1, y: -1}, "==", 0))
+    ag = {aggregate: 1}
+    for k, z in enumerate(zs):
+        rows += [row({z: 1}, "==", 1), row({z: 1, y: -1}, "<=", 0)]
+        w, wp = var(), var()
+        rows += [
+            row({w: 1, wp: 1, ell: -1}, "==", 0),
+            row({w: 1, z: -10}, "<=", 0),
+            row({wp: 1, z: 10}, "<=", 10),
+            row({items[k]: -1, w: 1, z: k + 1}, "<=", 0),
+        ]
+        roots[items[k]] = (Q(1), Q(0))
+        ag[w] = k + 1
+    slacks = []
+    for system in range(2):
+        balance = {zs[0]: -(system + 1), zs[1]: -(system + 2)}
+        M = 2 * system + 3
+        for i, x in enumerate(xs):
+            f = var()
+            balance[f] = 1
+            rows.append(row({f: 1, x: -M}, "<=", 0))
+            if system == 0:
+                ag[f] = -(6 + 2 * i)
+            else:
+                costs[f] = Q(1)
+        slack = var()
+        slacks.append(slack)
+        balance[slack] = 1
+        rows += [row(balance, "==", 0), row({slack: 1, y: M}, "<=", M)]
+    rows.append(row(ag, "==", 0))
+    return Input(lower, upper, binary, rows, costs, roots), slacks
+
+
+def test_flow_recognition_endpoint_pricing_and_exact_witness():
+    data, _ = flow_data()
+    s = Structure(data, Work())
+    assert len(s.blocks[0].options) == 4
+    for o in s.blocks[0].options:
+        value, _ = s.price(s.blocks[0], o, [Q(2), Q(3)])
+        brute = min(
+            o.fixed
+            + sum((o.alpha[k][0] - [2, 3][k] for k in S), Q(0))
+            + root_box(sum((o.weights[k] for k in S), Q(0)))[0]
+            for S in [(), (0,), (1,), (0, 1)]
+        )
+        assert value == brute
+    bound, prices, patterns, _ = master(s, s.work)
+    point, interval, submitted = s.witness(patterns)
+    assert interval[1] - bound < Q(1, 10**9)
+    for r in data.rows:
+        value = sum(c * point[v] for v, c in r.terms)
+        assert value == r.rhs if r.sense == "==" else value <= r.rhs
+    assert s.certify(prices) == bound
+
+
+@pytest.mark.parametrize("kind", ["costed-slack", "missing-cap", "sigma"])
+def test_flow_refuses_incomplete_or_inconsistent_rows(kind):
+    data, slacks = flow_data()
+    if kind == "costed-slack":
+        data.linear[slacks[0]] = Q(1)
+    elif kind == "missing-cap":
+        data.rows = [r for r in data.rows if not (r.sense == "<=" and slacks[0] in r.a)]
+    else:
+        r = data.rows[-1]
+        a = r.a
+        w = next(v for v, c in r.terms if c == 2)
+        a[w] = 3
+        data.rows[-1] = row(a, r.sense, r.rhs)
+    with pytest.raises(Refuse):
+        Structure(data, Work())
+
+
+def public_gap_model():
+    import discopt.modeling as dm
+
+    m = dm.Model()
+    y = [m.binary(f"y{j}") for j in range(2)]
+    z = [[m.binary(f"z{j}_{k}") for k in range(2)] for j in range(2)]
+    s = [m.continuous(f"s{j}", lb=0, ub=10) for j in range(2)]
+    for k in range(2):
+        m.subject_to(z[0][k] + z[1][k] == 1)
+    for j in range(2):
+        for k in range(2):
+            m.subject_to(z[j][k] <= y[j])
+        m.subject_to(s[j] == z[j][0] + z[j][1])
+    m.minimize(5e-8 * z[0][1] + 5e-8 * z[1][0] + 1e-9 * dm.sqrt(s[0]) + 1e-9 * dm.sqrt(s[1]))
+    return m
+
+
+def test_public_named_gap_tolerance_and_off_callable():
+    import os
+    import subprocess
+    import sys
+
+    code = f"""import runpy, math
+ns=runpy.run_path({__file__!r})
+make=ns['public_gap_model']
+r=make().solve(time_limit=10, max_nodes=0, threads=1, gap_tolerance=0, abs_gap_tolerance=0)
+assert 'facility-lagrangian/certified_gap' not in (r.solver_stats or {{}}), r
+for tol in [None,1e-6]:
+    r=make().solve(time_limit=10, max_nodes=0, threads=1, gap_tolerance=0, abs_gap_tolerance=tol)
+    assert r.status=='optimal'
+    assert 0 < r.solver_stats['facility-lagrangian/certified_gap'] <= 1e-6, r
+for tol in [-1,math.inf,math.nan]:
+    try: make().solve(time_limit=10, threads=1, abs_gap_tolerance=tol)
+    except ValueError: pass
+    else: raise AssertionError(tol)
+"""
+    subprocess.run(
+        [sys.executable, "-c", code],
+        env={**os.environ, "DISCOPT_FACILITY_LAGRANGIAN": "1"},
+        check=True,
+        timeout=60,
+    )
+    code = """import sys
+from discopt.modeling.core import Model
+assert 'discopt._relax.facility_lagrangian' not in sys.modules
+assert Model.solve.__name__=='solve'
+"""
+    subprocess.run(
+        [sys.executable, "-c", code],
+        env={**os.environ, "DISCOPT_FACILITY_LAGRANGIAN": "0"},
+        check=True,
+        timeout=30,
+    )
