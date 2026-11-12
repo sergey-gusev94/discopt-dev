@@ -1171,223 +1171,268 @@ def _potential(model):
     return found
 
 
-def enabled_solve(original):
-    """Constructed only at import time when enabled; the off callable is untouched."""
-    import contextvars
+class _PreparedSolve:
+    """One invocation only: no recognition or mutable model state is cached."""
 
-    active = contextvars.ContextVar("facility_lagrangian_active", default=False)
-    signature = inspect.signature(original)
+    def __init__(self, args, kwargs):
+        from discopt.modeling.core import _SOLVE_DEPTH
+
+        self.args, self.kwargs = args, kwargs
+        self.started = time.perf_counter()
+        self.nested = _SOLVE_DEPTH.get() > 0
+        self.depth_token = _SOLVE_DEPTH.set(_SOLVE_DEPTH.get() + 1)
+        self.call = None
+        self.limit = None
+        self.result = None
+        self.bound = None
+        self.applicable = False
+        self.closed = False
+        self.elapsed = 0.0
+
+    def finish(self):
+        result = self.result
+        acted = self.closed
+        if not self.closed:
+            if self.bound is not None:
+                acted = retain_bound(result, down(self.bound))
+            if hasattr(result, "wall_time"):
+                result.wall_time += self.elapsed
+        else:
+            result.wall_time = self.elapsed
+        if self.bound is not None:
+            if result.solver_stats is None:
+                result.solver_stats = {}
+            result.solver_stats["facility-lagrangian/lower"] = down(self.bound)
+        print(
+            f"[feature] name=facility-lagrangian applicable={int(self.applicable)} "
+            f"acted={int(acted)} seconds={self.elapsed:.9f}",
+            file=sys.stderr,
+        )
+        return result
+
+    def exit(self):
+        from discopt.modeling.core import _SOLVE_DEPTH
+
+        _SOLVE_DEPTH.reset(self.depth_token)
+
+
+def _prepare(state):
+    call = state.call
+    model = call.arguments["self"]
+    extra = call.arguments.get("kwargs", {})
+    unsupported = (
+        "lazy_constraints",
+        "incumbent_callback",
+        "node_callback",
+        "cut_callback",
+        "warm_start",
+        "initial_solution",
+        "initial_point",
+        "decomposition",
+        "decomposition_structure",
+        "debug",
+        "tuning",
+    )
+    if (
+        any(call.arguments.get(k) is not None or extra.get(k) is not None for k in unsupported)
+        or call.arguments.get("solver") is not None
+        or extra.get("solver") is not None
+        or call.arguments.get("threads", 1) != 1
+        or call.arguments.get("stream", False)
+        or call.arguments.get("sensitivity", False)
+        or call.arguments.get("llm", False)
+        or model._num_builder_constraint_rows()
+    ):
+        return
+    try:
+        limit = float(call.arguments["time_limit"])
+        rel = float(call.arguments.get("gap_tolerance", 1e-4))
+    except (TypeError, ValueError):
+        return
+    if not math.isfinite(limit) or limit < 0 or not math.isfinite(rel) or rel < 0:
+        return
+    from discopt.solver import _resolve_abs_gap_tolerance, solve_model_accepted_kwargs
+
+    absolute = _resolve_abs_gap_tolerance(call.arguments.get("abs_gap_tolerance"))
+
+    if set(extra) - set(solve_model_accepted_kwargs(None)):
+        return
+    state.call, state.limit = call, limit
+    start = state.started
+    work = Work(start + min(10.0, 0.2 * max(0.0, limit)))
+    applicable = False
+    master_seconds = 0.0
+    master_started = None
+    bound = None
+    prices = None
+    stats = {"stop": "structure"}
+    result = None
+    try:
+        structure = Structure(capture(model, work), work)
+        applicable = True
+        prices = [0.0] * structure.K
+        initial = structure.certify(prices)
+        _real(initial)
+        bound = initial
+        master_started = time.perf_counter()
+        best, prices, patterns, stats = master(structure, work)
+        master_seconds = time.perf_counter() - master_started
+        master_started = None
+        _real(best)
+        bound = max(bound, best)
+        if patterns is not None:
+            try:
+                point, interval, submitted = structure.witness(patterns)
+                gap = max(interval[1], submitted[1]) - bound
+                rel = float(call.arguments.get("gap_tolerance", 1e-4))
+                # Only a closing witness is eligible for native submission.
+                if gap <= absolute or gap <= Q(rel) * max(
+                    abs(interval[1]), abs(bound), Q(1, 10**10)
+                ):
+                    import numpy as np
+
+                    from discopt.modeling.core import SolveResult
+                    from discopt.solvers._gap import reported_gap
+                    from discopt.validation.feasibility import verify_point
+
+                    model.validate()
+                    verdict = verify_point(
+                        model, np.array(list(map(float, point))), with_objective=True
+                    )
+                    work.charge()
+                    if (
+                        verdict.ok
+                        and verdict.objective is not None
+                        and math.isfinite(verdict.objective)
+                    ):
+                        # Independently check that native objective evaluation
+                        # agrees with the captured original expression.
+                        magnitude = sum(
+                            (abs(c * Q(float(point[k]))) for k, c in structure.data.linear.items()),
+                            Q(0),
+                        )
+                        magnitude += sum(
+                            (
+                                q * root_box(eps + Q(float(point[k])))[1]
+                                for k, (q, eps) in structure.data.roots.items()
+                            ),
+                            Q(0),
+                        )
+                        rounding = Q(100_000, 2**52) * max(Q(1), magnitude)
+                        native = Q(float(verdict.objective))
+                        require(submitted[0] - rounding <= native <= submitted[1] + rounding)
+                        upper = max(interval[1], submitted[1], native)
+                        native_distance = max(interval[0] - native, submitted[0] - native, Q(0))
+                        require(
+                            native_distance <= absolute
+                            or native_distance <= Q(rel) * max(abs(upper), abs(bound), Q(1, 10**10))
+                        )
+                        require(
+                            upper - bound <= absolute
+                            or upper - bound <= Q(rel) * max(abs(upper), abs(bound), Q(1, 10**10))
+                        )
+                        lower = min(down(bound), float(verdict.objective))
+                        result = SolveResult(
+                            status="optimal",
+                            termination="optimal",
+                            algorithm_route="facility-lagrangian certificate",
+                            objective=float(verdict.objective),
+                            bound=lower,
+                            bound_valid=True,
+                            bound_source="root_relaxation",
+                            gap_certified=True,
+                            gap=reported_gap(float(verdict.objective), lower),
+                            root_bound=lower,
+                            x={
+                                v.name: np.asarray(float(point[k]))
+                                for k, v in enumerate(model._variables)
+                            },
+                            node_count=0,
+                            wall_time=time.perf_counter() - start,
+                            solver_stats={"facility-lagrangian/certified_gap": up(upper - bound)},
+                        )
+                        result._model = model
+                        result._solve_options = dict(call.arguments)
+                        result._solve_options.pop("self", None)
+                        from discopt._evaluator_cache import solution_state_fingerprint
+
+                        result._problem_fingerprint = solution_state_fingerprint(model)
+                        model._last_solve_result = result
+            except Refuse:
+                stats["witness"] = "refused"
+    except Refuse as exc:
+        stats["stop"] = str(exc)
+    except MemoryError:
+        structure = None
+        stats["stop"] = "memory"
+    if master_started is not None:
+        master_seconds = time.perf_counter() - master_started
+    state.bound, state.result, state.applicable = bound, result, applicable
+    if bound is not None:
+        print(f"[facility-lagrangian] master_seconds={master_seconds:.9f}", file=sys.stderr)
+        print(
+            f"[facility-lagrangian] lower={down(bound)!r} prices={prices!r} stop={stats!r}",
+            file=sys.stderr,
+        )
+
+
+def enabled_solve(original):
+    """Replace the existing depth wrapper; never add a live ordinary-solve frame.
+
+    Off selection returns the original callable before importing this module.
+    On selection keeps that outer frame's locals, closure and stack footprint.
+    All feature preparation returns before calling the unchanged ownership
+    wrapper and solve body, including full-recognition and control refusals.
+    """
+
+    class Dispatch:
+        def __init__(self):
+            self.inner = original.__wrapped__
+            self.signature = inspect.signature(original)
+
+        def enter(self, model, args, kwargs):
+            state = _PreparedSolve((model,) + args, kwargs)
+            try:
+                state.call = self.signature.bind(*state.args, **state.kwargs)
+                state.call.apply_defaults()
+                try:
+                    limit = float(state.call.arguments["time_limit"])
+                    if math.isfinite(limit) and limit >= 0:
+                        state.limit = limit
+                except (KeyError, TypeError, ValueError):
+                    pass  # Preserve the ordinary entry's argument error.
+                if not state.nested and _potential(model):
+                    _prepare(state)
+                state.elapsed = time.perf_counter() - state.started
+                state.closed = state.result is not None
+                if state.limit is not None and not state.closed:
+                    state.call.arguments["time_limit"] = max(0.0, state.limit - state.elapsed)
+                    state.args, state.kwargs = state.call.args, state.call.kwargs
+                return state
+            except BaseException:
+                state.exit()
+                raise
+
+    dispatch = Dispatch()
 
     @functools.wraps(original)
-    def solve(*args, **kwargs):
-        if active.get():
-            return original(*args, **kwargs)
-        call = signature.bind(*args, **kwargs)
-        call.apply_defaults()
-        model = call.arguments["self"]
-        extra = call.arguments.get("kwargs", {})
-        unsupported = (
-            "lazy_constraints",
-            "incumbent_callback",
-            "node_callback",
-            "cut_callback",
-            "warm_start",
-            "initial_solution",
-            "initial_point",
-            "decomposition",
-            "decomposition_structure",
-            "debug",
-            "tuning",
-        )
-        if (
-            any(call.arguments.get(k) is not None or extra.get(k) is not None for k in unsupported)
-            or call.arguments.get("solver") is not None
-            or extra.get("solver") is not None
-            or call.arguments.get("threads", 1) != 1
-            or call.arguments.get("stream", False)
-            or call.arguments.get("sensitivity", False)
-            or call.arguments.get("llm", False)
-            or model._num_builder_constraint_rows()
-        ):
-            print(
-                "[feature] name=facility-lagrangian applicable=0 acted=0 seconds=0.0",
-                file=sys.stderr,
-            )
-            return original(*args, **kwargs)
+    def wrapper(self, *args, **kwargs):
+        token = dispatch.enter(self, args, kwargs)
         try:
-            limit = float(call.arguments["time_limit"])
-            rel = float(call.arguments.get("gap_tolerance", 1e-4))
-        except (TypeError, ValueError):
-            return original(*args, **kwargs)
-        if not math.isfinite(limit) or limit < 0 or not math.isfinite(rel) or rel < 0:
-            return original(*args, **kwargs)
-        from discopt.solver import _resolve_abs_gap_tolerance, solve_model_accepted_kwargs
-
-        absolute = _resolve_abs_gap_tolerance(call.arguments.get("abs_gap_tolerance"))
-
-        if set(extra) - set(solve_model_accepted_kwargs(None)):
-            return original(*args, **kwargs)
-        start = time.perf_counter()
-        work = Work(start + min(10.0, 0.2 * max(0.0, limit)))
-        applicable = False
-        master_seconds = 0.0
-        master_started = None
-        bound = None
-        prices = None
-        stats = {"stop": "structure"}
-        result = None
-        acted = False
-        token = active.set(True)
-        try:
-            try:
-                structure = Structure(capture(model, work), work)
-                applicable = True
-                prices = [0.0] * structure.K
-                initial = structure.certify(prices)
-                _real(initial)
-                bound = initial
-                master_started = time.perf_counter()
-                best, prices, patterns, stats = master(structure, work)
-                master_seconds = time.perf_counter() - master_started
-                master_started = None
-                _real(best)
-                bound = max(bound, best)
-                if patterns is not None:
-                    try:
-                        point, interval, submitted = structure.witness(patterns)
-                        gap = max(interval[1], submitted[1]) - bound
-                        rel = float(call.arguments.get("gap_tolerance", 1e-4))
-                        # Only a closing witness is eligible for native submission.
-                        if gap <= absolute or gap <= Q(rel) * max(
-                            abs(interval[1]), abs(bound), Q(1, 10**10)
-                        ):
-                            import numpy as np
-
-                            from discopt.modeling.core import SolveResult
-                            from discopt.solvers._gap import reported_gap
-                            from discopt.validation.feasibility import verify_point
-
-                            model.validate()
-                            verdict = verify_point(
-                                model, np.array(list(map(float, point))), with_objective=True
-                            )
-                            work.charge()
-                            if (
-                                verdict.ok
-                                and verdict.objective is not None
-                                and math.isfinite(verdict.objective)
-                            ):
-                                # Independently check that native objective evaluation
-                                # agrees with the captured original expression.
-                                magnitude = sum(
-                                    (
-                                        abs(c * Q(float(point[k])))
-                                        for k, c in structure.data.linear.items()
-                                    ),
-                                    Q(0),
-                                )
-                                magnitude += sum(
-                                    (
-                                        q * root_box(eps + Q(float(point[k])))[1]
-                                        for k, (q, eps) in structure.data.roots.items()
-                                    ),
-                                    Q(0),
-                                )
-                                rounding = Q(100_000, 2**52) * max(Q(1), magnitude)
-                                native = Q(float(verdict.objective))
-                                require(
-                                    submitted[0] - rounding <= native <= submitted[1] + rounding
-                                )
-                                upper = max(interval[1], submitted[1], native)
-                                native_distance = max(
-                                    interval[0] - native, submitted[0] - native, Q(0)
-                                )
-                                require(
-                                    native_distance <= absolute
-                                    or native_distance
-                                    <= Q(rel) * max(abs(upper), abs(bound), Q(1, 10**10))
-                                )
-                                require(
-                                    upper - bound <= absolute
-                                    or upper - bound
-                                    <= Q(rel) * max(abs(upper), abs(bound), Q(1, 10**10))
-                                )
-                                lower = min(down(bound), float(verdict.objective))
-                                acted = True
-                                result = SolveResult(
-                                    status="optimal",
-                                    termination="optimal",
-                                    algorithm_route="facility-lagrangian certificate",
-                                    objective=float(verdict.objective),
-                                    bound=lower,
-                                    bound_valid=True,
-                                    bound_source="root_relaxation",
-                                    gap_certified=True,
-                                    gap=reported_gap(float(verdict.objective), lower),
-                                    root_bound=lower,
-                                    x={
-                                        v.name: np.asarray(float(point[k]))
-                                        for k, v in enumerate(model._variables)
-                                    },
-                                    node_count=0,
-                                    wall_time=time.perf_counter() - start,
-                                    solver_stats={
-                                        "facility-lagrangian/certified_gap": up(upper - bound)
-                                    },
-                                )
-                                result._model = model
-                                result._solve_options = dict(call.arguments)
-                                result._solve_options.pop("self", None)
-                                model._last_solve_result = result
-                    except Refuse:
-                        stats["witness"] = "refused"
-            except Refuse as exc:
-                stats["stop"] = str(exc)
-            except MemoryError:
-                structure = None
-                stats["stop"] = "memory"
-            if master_started is not None:
-                master_seconds = time.perf_counter() - master_started
-            elapsed = time.perf_counter() - start
-            if result is None:
-                call.arguments["time_limit"] = max(0.0, limit - elapsed)
-                result = original(*call.args, **call.kwargs)
-                if bound is not None:
-                    acted = retain_bound(result, down(bound))
-                result.wall_time += elapsed
-            if bound is not None:
-                if result.solver_stats is None:
-                    result.solver_stats = {}
-                result.solver_stats["facility-lagrangian/lower"] = down(bound)
-                print(f"[facility-lagrangian] master_seconds={master_seconds:.9f}", file=sys.stderr)
-                # Prices are kept in diagnostic output for exact certificate replay.
-                print(
-                    f"[facility-lagrangian] lower={down(bound)!r} prices={prices!r} stop={stats!r}",
-                    file=sys.stderr,
-                )
-            print(
-                f"[feature] name=facility-lagrangian applicable={int(applicable)} "
-                f"acted={int(acted)} seconds={elapsed:.9f}",
-                file=sys.stderr,
-            )
-            return result
+            if token.result is None:
+                token.result = dispatch.inner(*token.args, **token.kwargs)
+            return token.finish()
         finally:
-            active.reset(token)
+            token.exit()
 
-    class EnabledSolve:
-        # Lookup work ends before the ordinary solve starts. Refused models
-        # receive the exact original bound method, so their NLP callbacks keep
-        # the baseline call stack rather than a pass-through wrapper frame.
-        def __get__(self, instance, owner=None):
-            if instance is None:
-                return solve
-            started = time.perf_counter()
-            potential = _potential(instance)
-            elapsed = time.perf_counter() - started
-            print(
-                f"[feature] name=facility-lagrangian applicable=0 acted=0 seconds={elapsed:.9f}",
-                file=sys.stderr,
-            )
-            return (solve if potential else original).__get__(instance, owner)
-
-    return EnabledSolve()
+    # CPython frame chunks depend on locals-plus and operand-stack slots, not
+    # just frame count. Replacing the baseline's four-local depth wrapper must
+    # preserve both. Padding unused stack capacity is safe; shrinking it is not.
+    before, after = original.__code__, wrapper.__code__
+    assert after.co_nlocals == before.co_nlocals
+    assert len(after.co_freevars) == len(before.co_freevars)
+    assert len(after.co_cellvars) == len(before.co_cellvars)
+    assert after.co_stacksize <= before.co_stacksize
+    wrapper.__code__ = after.replace(co_stacksize=before.co_stacksize)
+    wrapper.__wrapped__ = original.__wrapped__
+    return wrapper

@@ -281,7 +281,9 @@ def test_bound_only_exit_with_none_solver_stats(monkeypatch):
     def host(self, time_limit=60, gap_tolerance=1e-4, **kwargs):
         return SolveResult(status="time_limit", solver_stats=None)
 
-    result = facility.enabled_solve(host).__get__(m, type(m))()
+    from discopt.modeling.core import _counts_solve_depth
+
+    result = facility.enabled_solve(_counts_solve_depth(host)).__get__(m, type(m))()
     assert result.objective is None and result.bound_valid
     assert result.bound == 2.0 and result.solver_stats["facility-lagrangian/lower"] == 2.0
 
@@ -314,24 +316,33 @@ def test_sparse_phase_one_columns_never_become_witnesses():
     assert float(st.witness(patterns)[1][1] - bound) < 1e-12
 
 
-def test_enabled_inapplicable_models_receive_the_original_bound_method():
+def test_enabled_inapplicable_models_keep_the_original_depth_wrapper_footprint():
     import discopt.modeling as dm
     from discopt._relax.facility_lagrangian import enabled_solve
+    from discopt.modeling.core import _SOLVE_DEPTH, _counts_solve_depth
 
     m = dm.Model()
     x = m.continuous("x", lb=0, ub=1)
     m.minimize(x * x)
 
-    def original(self, time_limit=60, gap_tolerance=1e-4, **kwargs):
+    def host(self, time_limit=60, gap_tolerance=1e-4, **kwargs):
+        assert _SOLVE_DEPTH.get() == 1
         return 37
 
-    descriptor = enabled_solve(original)
-    bound = descriptor.__get__(m, type(m))
-    assert bound.__func__ is original and bound() == 37
-    # An integer model with unsupported nonlinear operators also bypasses it.
+    original = _counts_solve_depth(host)
+    enabled = enabled_solve(original)
+
+    def footprint(f):
+        c = f.__code__
+        return (c.co_nlocals, c.co_stacksize, len(c.co_freevars), len(c.co_cellvars))
+
+    assert footprint(enabled) == footprint(original)
+    assert enabled(m) == 37 and _SOLVE_DEPTH.get() == 0
     y = m.binary("y")
+    m.minimize(y + dm.sqrt(x))  # passes the pointer screen, fails full recognition
+    assert enabled(m) == 37 and _SOLVE_DEPTH.get() == 0
     m.minimize(dm.exp(x) + y)
-    assert descriptor.__get__(m, type(m)).__func__ is original
+    assert enabled(m) == 37 and _SOLVE_DEPTH.get() == 0
 
 
 def test_recognition_charges_the_shared_work_budget():
@@ -513,6 +524,89 @@ assert Model.solve.__name__=='solve'
     subprocess.run(
         [sys.executable, "-c", code],
         env={**os.environ, "DISCOPT_FACILITY_LAGRANGIAN": "0"},
+        check=True,
+        timeout=30,
+    )
+
+
+def test_public_full_refusal_depth_and_saved_method_freshness():
+    import json
+    import os
+    import subprocess
+    import sys
+
+    code = f"""import json,sys,runpy
+import discopt.modeling as dm
+ns=runpy.run_path({__file__!r})
+from discopt.modeling.core import _SOLVE_DEPTH
+m=dm.Model(); y=m.binary('y'); x=m.continuous('x',lb=1,ub=2)
+m.minimize(y+dm.sqrt(x))
+seen=[]
+def profile(frame,event,arg):
+    if (event=='call' and frame.f_code.co_name=='solve'
+            and frame.f_code.co_filename.endswith('/modeling/core.py')):
+        chain=[]
+        while frame is not None:
+            c=frame.f_code
+            chain.append((c.co_name,c.co_nlocals,c.co_stacksize,len(c.co_freevars),len(c.co_cellvars)))
+            frame=frame.f_back
+        seen.append(chain)
+sys.setprofile(profile)
+m.solve(time_limit=10,threads=1,deterministic=True,max_nodes=0)
+sys.setprofile(None)
+assert seen and _SOLVE_DEPTH.get()==0
+# A saved callable cannot retain recognition from before an edit.
+m=ns['public_gap_model'](); saved=m.solve
+m.subject_to(m._variables[0] <= 0)
+sys.setprofile(profile)
+saved(time_limit=10,threads=1,deterministic=True,max_nodes=0)
+sys.setprofile(None)
+assert len(seen)==2 and _SOLVE_DEPTH.get()==0
+# Caller-control refusal also returns before the original solve starts.
+m=ns['public_gap_model']()
+sys.setprofile(profile)
+m.solve(time_limit=10,threads=2,deterministic=True,max_nodes=0)
+sys.setprofile(None)
+assert len(seen)==3 and _SOLVE_DEPTH.get()==0
+print('FRAMES '+json.dumps(seen))
+"""
+    frames = []
+    for flag in ["0", "1"]:
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            env={**os.environ, "DISCOPT_FACILITY_LAGRANGIAN": flag},
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=90,
+        )
+        frames.append(
+            json.loads(
+                next(line[7:] for line in proc.stdout.splitlines() if line.startswith("FRAMES "))
+            )
+        )
+    assert frames[0] == frames[1]
+
+
+def test_certificate_result_has_fresh_reference_fingerprint():
+    import os
+    import subprocess
+    import sys
+
+    code = f"""import runpy
+ns=runpy.run_path({__file__!r})
+from discopt.sensitivity import _reference_point
+m=ns['public_gap_model']()
+r=m.solve(time_limit=10,threads=1,max_nodes=0)
+assert r.algorithm_route=='facility-lagrangian certificate'
+x,obj,stale=_reference_point(m,None)
+assert x is not None and obj==r.objective and not stale
+m.subject_to(m._variables[0]<=0)
+assert _reference_point(m,None)[2]
+"""
+    subprocess.run(
+        [sys.executable, "-c", code],
+        env={**os.environ, "DISCOPT_FACILITY_LAGRANGIAN": "1"},
         check=True,
         timeout=30,
     )
