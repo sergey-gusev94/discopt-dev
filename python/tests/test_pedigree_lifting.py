@@ -414,3 +414,19 @@ def test_unknown_static_shape_refuses_before_the_ordinary_route():
     with pytest.raises(Refuse, match="scalar"):
         plan(m, time.perf_counter() + 10)
     assert _run_step(lambda model, time_limit=10: "ordinary", m) == "ordinary"
+
+
+def test_pre_step_does_not_intercept_other_timing_layer_callables(monkeypatch):
+    import discopt.solver as solver
+    from discopt.modeling.core import SolveResult
+
+    def unexpected(*args):
+        pytest.fail("pedigree pre-step intercepted a different callable")
+
+    expected = SolveResult(status="feasible", objective=-1, bound=-2)
+
+    def fake(model):
+        return expected
+
+    monkeypatch.setattr(solver, "_pedigree_step", unexpected)
+    assert solver._stamp_layer_timing(fake)(family()) is expected

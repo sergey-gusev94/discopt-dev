@@ -13545,7 +13545,7 @@ def _stamp_layer_timing(fn: _F) -> _F:
             with convexity_charge_scope() as _charge_scope:
                 # Reuse existing locals: the pre-step returns before fn starts,
                 # preserving the ordinary callback stack in both switch modes.
-                if _pedigree_step is None:
+                if _pedigree_step is None or getattr(fn, "__name__", None) != "solve_model":
                     result = fn(*args, **kwargs)
                 else:
                     result, args, kwargs = _pedigree_step(args, kwargs)
