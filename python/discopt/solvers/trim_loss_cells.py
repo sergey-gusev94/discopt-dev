@@ -1032,9 +1032,12 @@ def attempt(model, remaining, start=None):
     storage += verification_storage
     # Python Unicode and native UTF-8 names can both be retained during arena
     # lowering. This guard covers their copies as well as the numeric tape.
-    storage += 16 * sum(
-        len(getattr(v, "name", None) or "") for v in (*model._variables, *model._constraints, model)
-    )
+    for entry in (*model._variables, *model._constraints):
+        name = getattr(entry, "name", None)
+        if name is not None:
+            if not isinstance(name, str):
+                raise Refusal("native naming metadata")
+            storage += 16 * len(name)
     if storage > 512 * 1024**2:
         raise Refusal("memory")
     pair = lambda q: (str(F(q).numerator), str(F(q).denominator))
