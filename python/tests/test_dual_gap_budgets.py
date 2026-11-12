@@ -1,6 +1,7 @@
 """Independent contracts for original-model quadratic certificates."""
 
 import math
+import os
 from fractions import Fraction as F
 
 import numpy as np
@@ -10,6 +11,18 @@ from discopt._relax.dual_gap_budgets import Engine, Interval, Refuse, Work, capt
 from discopt.modeling.core import Model
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.fixture(autouse=True)
+def default_solver_environment(monkeypatch):
+    # Collection can install backend selectors (for example the reduced-LP
+    # scipy backend). These tests exercise this entry step's default route.
+    for key in list(os.environ):
+        if key.startswith("DISCOPT_") and key not in {
+            "DISCOPT_DUAL_GAP_BUDGETS",
+            "DISCOPT_FEATURE_MARKERS",
+        }:
+            monkeypatch.delenv(key)
 
 
 def engine(model):
