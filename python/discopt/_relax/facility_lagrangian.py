@@ -928,9 +928,13 @@ def master(structure, work):
     remaining = max(0.0, final_deadline - time.perf_counter())
     work.deadline = time.perf_counter() + 0.6 * remaining
     work.max_visits = work.visits + int(0.6 * max(0, final_visits - work.visits))
+    weak_deadline = min(work.deadline, time.perf_counter() + 2.0)
     iteration = -1
     try:
         for iteration in range(1000):
+            if checkpoint_score <= _real(best) and time.perf_counter() >= weak_deadline:
+                reason = "weak-progress"
+                break
             work.charge()
             pending = columns[loaded:]
             starts = [0]
@@ -950,7 +954,18 @@ def master(structure, work):
                 np.ones(len(indices)),
             )
             loaded = len(columns)
-            h.setOptionValue("time_limit", max(0.001, work.deadline - time.perf_counter()))
+            h.setOptionValue(
+                "time_limit",
+                max(
+                    0.001,
+                    (
+                        min(work.deadline, weak_deadline)
+                        if checkpoint_score <= _real(best)
+                        else work.deadline
+                    )
+                    - time.perf_counter(),
+                ),
+            )
             status = h.run()
             if (
                 status == highspy.HighsStatus.kError
@@ -1033,7 +1048,7 @@ def master(structure, work):
             if math.isfinite(estimate) and estimate > checkpoint_score:
                 checkpoint = list(lam)
                 checkpoint_score = estimate
-            if iteration >= 7 and checkpoint_score <= _real(best):
+            if iteration >= 63 and checkpoint_score <= _real(best):
                 reason = "weak-progress"
                 break
             if len(columns) == previous:
