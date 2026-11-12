@@ -183,7 +183,7 @@ def test_caps_are_private_to_native_attempt_and_preserve_accepted_point(capsys):
     assert original_upper[1] == 1
     assert all(a is b for a, b in zip(original_rows, model._constraints))
     assert remaining < 60
-    assert 'applicable=1 acted=1 seconds=' in capsys.readouterr().out
+    assert 'applicable=1 acted=1 seconds=' in capsys.readouterr().err
 
 
 @pytest.mark.parametrize('change', ['row', 'source', 'model', 'columns'])
@@ -219,7 +219,7 @@ def test_native_premise_or_map_change_refuses_caps(change, capsys):
     assert result is None
     ordinary(model, time_limit=remaining)
     assert seen == [1]
-    assert 'acted=0' in capsys.readouterr().out
+    assert 'acted=0' in capsys.readouterr().err
 
 
 def test_native_decline_leaves_python_fallback_uncapped():
@@ -266,7 +266,7 @@ def test_preparation_returns_certified_infeasible_without_search(capsys):
     assert result.gap_certified
     assert result.objective is None and result.bound is None
     assert 'mixfix' in result.algorithm_route
-    assert 'acted=1' in capsys.readouterr().out
+    assert 'acted=1' in capsys.readouterr().err
 
 
 def test_refusal_returns_remaining_time_before_ordinary_call():

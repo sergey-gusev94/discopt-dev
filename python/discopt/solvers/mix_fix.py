@@ -9,6 +9,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from fractions import Fraction as Q
 import math
+import sys
 import time
 
 
@@ -775,7 +776,7 @@ class NativeCaps:
 
 def marker(applicable, acted, seconds):
     print(f'[feature] name=mixfix applicable={int(applicable)} '
-          f'acted={int(acted)} seconds={seconds:.9f}', flush=True)
+          f'acted={int(acted)} seconds={seconds:.9f}', file=sys.stderr, flush=True)
 
 
 def prepare_native(model, lb, ub, n_vars, source=None):
@@ -876,7 +877,7 @@ def prepare(model, options):
         marker(True, True, elapsed)
         print(f'mixfix certificate upper={upward(certificate["upper"]):.17g} '
               f'lower={float(certificate["lower"]):.17g} '
-              f'records={certificate["records"]}', flush=True)
+              f'records={certificate["records"]}', file=sys.stderr, flush=True)
         return (SolveResult(status='infeasible', gap_certified=True,
                             **_presolve_infeasible_fields('mixfix')),
                 max(0.0, limit - elapsed))

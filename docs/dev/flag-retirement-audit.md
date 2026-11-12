@@ -176,7 +176,7 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 49 -->
+<!-- live-solver-math-gates: 50 -->
 
 _48 -> 49 (2026-11-01, #1917): `DISCOPT_OBBT_NS_STRICT` added default-OFF; §5 corpus panel run, kept OFF as a documented opt-out (row below)._
 
@@ -611,3 +611,7 @@ Two things are worth carrying forward:
 mixing delivery caps and aggregate infeasibility certificates. The minlp-bench
 mixfix topic owns its local acceptance checks and subsequent decision panel.
 It has not passed the graduation gate and must remain off pending that evidence.
+
+| Gate | Evidence | Measurement state | Verdict |
+| --- | --- | --- | --- |
+| `DISCOPT_MIX_FIX` | Original-space mixing delivery caps and strict network contradictions; native census and local acceptance replay documented in minlp-bench mixfix. | Local checks complete; decision panel not run. | **Panel owed.** Remains default off pending the minlp-bench code panel and decision run. |
