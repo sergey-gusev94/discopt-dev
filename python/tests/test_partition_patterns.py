@@ -270,3 +270,26 @@ def test_original_sonet25v6_complete_proof():
     result=attempt(from_nl(str(Path(nlroot)/'sonet25v6.nl')),60)
     assert result.status=='optimal' and result.objective==result.bound==-30820
     assert result.bound_valid and result.gap_certified
+
+
+def test_main_alias_recursion_preserves_consumed_root_bound(monkeypatch):
+    import discopt.modeling as dm
+    import discopt.solver as solver
+    import discopt.solvers.partition_patterns as feature
+    if not solver._PARTITION_PATTERNS or not hasattr(solver,'_binary_aliases_requested'):
+        pytest.skip('requires the feature and main binary-alias integration')
+    monkeypatch.setattr(feature,'_SEARCH_LIMIT',0)
+    # The explicit backend keyword disables aliases. Select the actual native
+    # backend through its default resolver to exercise alias recursion and a real tree.
+    monkeypatch.setattr(solver,'_lp_milp_backend',lambda:'native')
+    monkeypatch.setenv('DISCOPT_INTEGER_QUADRATIC','0')
+    monkeypatch.setenv('DISCOPT_BOOLEAN_EXACT','0')
+    m=dm.Model();x=[m.binary('x'+str(i)) for i in range(3)]
+    for i in range(3):m.subject_to(x[i]<=sum(x[j] for j in range(3) if j!=i))
+    m.subject_to(x[1]==x[2]);m.minimize(7+2*x[1]+3*x[2])
+    result=m.solve(time_limit=20,threads=1,max_nodes=10)
+    assert result.status=='optimal' and result.objective==7 and result.bound<=7
+    assert result.solver_stats['binary_aliases/activated']==1
+    assert result.solver_stats['partitionpatterns/root_seeds']>=1
+    assert feature._ACTIVE_REQUEST.get() is None
+    assert '_partition_pattern_certificate' not in m.__dict__

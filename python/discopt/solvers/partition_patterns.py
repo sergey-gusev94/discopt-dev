@@ -794,7 +794,8 @@ def finish(result,args,kwargs):
     if not result.bound_valid or result.bound is None or cert.sign*value>cert.sign*result.bound:
         result._set_bound(value,valid=True,source='root_relaxation')
     result.solver_stats=dict(result.solver_stats or {})
-    result.solver_stats['partitionpatterns/root_seeds']=state.get('seeded',0)
+    result.solver_stats['partitionpatterns/root_seeds']=max(
+        state.get('seeded',0),result.solver_stats.get('partitionpatterns/root_seeds',0))
     if os.environ.get('DISCOPT_FEATURE_MARKERS','0')=='1':
         print('[partitionpatterns] outcome=%s seeds=%d exact=%s safe=%.17g'%(
             cert.origin,state.get('seeded',0),str(cert.exact),safe),flush=True)
