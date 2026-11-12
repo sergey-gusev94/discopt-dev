@@ -184,21 +184,20 @@ def prepare(model, args, kwargs):
         from discopt.solver import _presolve_infeasible_fields
 
         _marker(True, True, spent)
-        return (
-            args,
-            kwargs,
-            SolveResult(
-                status="infeasible",
-                objective=None,
-                bound=None,
-                gap=None,
-                x=None,
-                node_count=0,
-                wall_time=spent,
-                gap_certified=True,
-                **_presolve_infeasible_fields("chordal Shor certificate"),
-            ),
+        result = SolveResult(
+            status="infeasible",
+            objective=None,
+            bound=None,
+            gap=None,
+            x=None,
+            node_count=0,
+            wall_time=spent,
+            gap_certified=True,
+            **_presolve_infeasible_fields("chordal Shor certificate"),
         )
+        result._chordal_shor_certificate = infeasible
+        result._chordal_shor_signature = problem.signature
+        return args, kwargs, result
     if certificate is not None and abs(certificate.bound) >= 1e19:
         certificate = None
     state = State(

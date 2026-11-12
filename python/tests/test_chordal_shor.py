@@ -382,6 +382,8 @@ def test_infeasibility_reporting_and_conflicting_witness_veto(monkeypatch, caplo
     _, _, result = hooks.prepare(m, (), {"time_limit": 60})
     assert result.status == "infeasible" and result.gap_certified
     assert result.x is None and result.objective is None and result.bound is None
+    assert result._chordal_shor_certificate.exact > 0
+    assert result._chordal_shor_signature
     feasible, point = network()
     b = Budget()
     p = recognize(feasible, b)
