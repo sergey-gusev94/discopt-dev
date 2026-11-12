@@ -322,3 +322,32 @@ def test_unrepresentable_native_endpoint_refuses():
     data=capture(triangle())
     with pytest.raises(Refusal,match='overflow'):
         acceptance_endpoint(data,F(-10**1000),Acceptance([F(0)]*3))
+
+
+@pytest.mark.parametrize('negate',[False,True])
+def test_native_fortet_tolerance_corner_is_accepted_and_paid(negate):
+    import numpy as np
+    from discopt.modeling.core import Constraint
+    from discopt._relax.binary_multilinear_reform import reformulate_binary_multilinear
+    from discopt._relax.frustrated_cycles import _fortet,native_allowance,_Reader,Budget,_evaluate
+    from discopt.solver import _highs_std_form
+    from discopt.solvers.lp_milp_highs import complete_seed,feasibility_problem
+    from discopt.validation.feasibility import verify_point
+    m=triangle(); data=capture(m); linear=reformulate_binary_multilinear(m)
+    if negate:
+        row=linear._constraints[0]
+        linear._constraints[0]=Constraint(-row.body,{'<=':'>=','>=':'<=','==':'=='}[row.sense],0.)
+    product,_,deviations=_fortet(data,linear)
+    _,n,sf=_highs_std_form(linear)
+    eps=9e-7;point=np.zeros(n);point[:3]=[1-eps,eps,eps]
+    for col in product.values():point[col]=-eps
+    complete=complete_seed(sf,point,n)
+    assert complete is not None
+    assert feasibility_problem(complete,sf,False) is None
+    # The original verifier checks the integral realization as its own route.
+    assert verify_point(linear,point,with_objective=True).ok
+    reader=_Reader(linear,Budget())
+    price=_evaluate(reader.expand(linear._objective.expression),[F(v) for v in point])
+    assert price<-1
+    native,_=native_allowance(data,linear,product=deviations)
+    assert F(acceptance_endpoint(data,F(-1),native))<=price
