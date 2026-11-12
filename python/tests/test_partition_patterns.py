@@ -257,3 +257,16 @@ def test_maximizing_carrier_uses_a_virtual_sign_change():
     r=attempt(m,10)
     assert r.status=='optimal' and r.objective==r.bound==14
     assert r.x['t']==1 and r.x['s0']==1
+
+
+def test_original_sonet25v6_complete_proof():
+    import os
+    from pathlib import Path
+    from discopt.modeling import from_nl
+    from discopt.solvers.partition_patterns import attempt
+    nlroot=os.environ.get('MINLPLIB_NL_DIR')
+    if not nlroot or not (Path(nlroot)/'sonet25v6.nl').exists():
+        pytest.skip('set MINLPLIB_NL_DIR for the original-model regression')
+    result=attempt(from_nl(str(Path(nlroot)/'sonet25v6.nl')),60)
+    assert result.status=='optimal' and result.objective==result.bound==-30820
+    assert result.bound_valid and result.gap_certified
