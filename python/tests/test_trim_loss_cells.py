@@ -25,6 +25,7 @@ from discopt.solvers.trim_loss_cells import (
     merge_bound,
     step,
     _closed,
+    _verification_budget,
 )
 
 
@@ -258,6 +259,19 @@ def test_binary_product_factor_and_continuous_definition_accepted_point():
     p[xindex] += 2**-25
     checked = verify_point(m, p, with_objective=True)
     assert checked.ok and a.bound <= checked.objective
+
+
+def test_native_verification_tariff_contract():
+    b = Budget(60)
+    b.nodes = 4
+    source = SimpleNamespace(
+        b=b,
+        variables=(0, 1),
+        objective=("c", F(0)),
+        rows=[SimpleNamespace(expr=("+", ("v", 0), ("v", 1)))],
+    )
+    work, storage = _verification_budget(source)
+    assert (work, storage, b.work) == (35328, 1792, 128)
 
 
 def test_unbudgeted_native_backend_refuses(monkeypatch):
