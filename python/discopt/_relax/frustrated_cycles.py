@@ -665,7 +665,7 @@ def native_allowance(data, model, *, product=None, raw=False):
     absolute = max(_number(f.ABS_TOL), F(1,10**6))
     eta = []
     for lo,hi in reader.boxes:
-        finite = [abs(F(v)) for v in (lo,hi) if math.isfinite(v) and abs(v)<1e19]
+        finite = [abs(F(v)) for v in (lo,hi) if math.isfinite(v)]
         magnitude = max(finite, default=ZERO)
         eta.append((absolute+relative*magnitude)/(1-relative)+_number(f.INT_TOL))
     carrier = data.carrier[1] if data.carrier else None
@@ -724,7 +724,7 @@ def _fortet(data, model):
     from discopt.validation.feasibility import FEASIBLE_DISTANCE_TOL, ABS_TOL
     # Each Fortet row has at most three unit terms. This covers its gradient
     # distance cap, both native relative tests, and stored floating evaluation.
-    e = _number(ABS_TOL)+3*_number(FEASIBLE_DISTANCE_TOL)+(F(1,10**6)+_gamma(16))*3*(1+max(eta,default=ZERO))
+    e = _number(ABS_TOL)+3*_number(FEASIBLE_DISTANCE_TOL)+(F(1,10**6)+_gamma(16))*3*(1+max((eta[i] for mono,k in product.items() for i in (*mono,k)),default=ZERO))
     row_deviation={}
     for mono,k in product.items():
         i,j=mono
