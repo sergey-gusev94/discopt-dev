@@ -272,6 +272,11 @@ def _literal_norm(expr, index, pair, budget):
 
 
 def accepted_domain(model, problem, budget):
+    # Check the canonical factory's actual result, including fallback selection.
+    from discopt._tape_nlp_evaluator import TapeNLPEvaluator, make_evaluator
+
+    if type(make_evaluator(model)) is not TapeNLPEvaluator:
+        raise Refusal("unsupported acceptance evaluator")
     native = _native_libm()
     if native is None or native[2]() != 0:
         raise Refusal("unknown native rounding premise")

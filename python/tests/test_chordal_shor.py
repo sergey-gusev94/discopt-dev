@@ -108,7 +108,7 @@ def test_crossing_clears_certificate_even_after_native_cap():
     _STATES.set({id(m): state})
     from discopt._rust import PyTreeManager
 
-    t = tree_factory(PyTreeManager)(5, [-2.0] * 5, [2.0] * 5, [], [], "best_first")
+    t = owned_tree(m, PyTreeManager, 5, [-2.0] * 5, [2.0] * 5, [], [], "best_first")
     t.initialize()
     t.inject_incumbent(np.ones(5), 999.9995)
     assert state.crossed
@@ -332,7 +332,7 @@ def test_existing_incumbent_is_checked_before_seeding():
 
     state = State(m, p, Certificate(1000.0, Q(1000)), 0.0)
     _STATES.set({id(m): state})
-    tree_factory(lambda *args: Native())().initialize()
+    owned_tree(m, lambda *args: Native(), 5).initialize()
     assert state.crossed and not state.acted
     abandon(m)
 
@@ -453,3 +453,234 @@ def test_failed_ipm_status_keeps_a_finite_exactly_checked_proposal(monkeypatch):
     proposal = propose(p, b)
     assert proposal is not None
     assert math.isfinite(check(p, *proposal, b).bound)
+
+
+def kernel_problem(rows=(), objective=None, bounds=(), norms=()):
+    from types import SimpleNamespace
+    n = len(norms)
+    return SimpleNamespace(rows=list(rows), objective=objective or {}, bounds=list(bounds),
+        norms=list(norms), voltage=set(), angles=set(), order=list(range(n)),
+        cliques=[list(range(n))] if n else [],
+        supports=[list(range(k, n)) for k in range(n)])
+
+
+def test_rational_network_vertex_and_clipping():
+    p = kernel_problem(objective={(0, 0): Q(3), (0,): Q(1), (): Q(2)},
+                       bounds=[(-math.inf, math.inf)])
+    c = check(p, [], [], Budget())
+    assert Q(23, 12) - Q(1, 1 << 40) < c.exact <= Q(23, 12)
+    p.bounds = [(Q(1), Q(2))]
+    assert check(p, [], [], Budget()).exact == 6
+    p.objective = {(0,): Q(1)}
+    p.bounds = [(-math.inf, math.inf)]
+    with pytest.raises(Refusal, match="uncancelled"):
+        check(p, [], [], Budget())
+    p.objective = {(0, 0): Q(-1)}
+    with pytest.raises(Refusal, match="curvature"):
+        check(p, [], [], Budget())
+
+
+def test_coupled_two_bus_exact_shift_and_both_residual_endpoints():
+    from discopt._relax.chordal_shor import Row
+    # Unit bus norms: min 2|u|^2+3|v|^2+Re(u* v)/2 = 9/2.
+    row = Row({}, {(0, 0): Q(2), (1, 1): Q(2), (2, 2): Q(3), (3, 3): Q(3),
+                   (0, 2): Q(1, 4), (1, 3): Q(1, 4)}, Q(0), True, 0, 1)
+    p = kernel_problem([row], norms=[(Q(1), Q(1))] * 2)
+    t = Q(1e-9)
+    a = math.sqrt(0.25 + float(t))
+    z = 0.25 / a
+    b = math.sqrt(0.25 + float(t) - z * z)
+    r0 = Q(1, 4) + t - Q(a)**2
+    r1 = Q(1, 4) - Q(a)*Q(z)
+    r2 = Q(1, 4) + t - Q(z)**2 - Q(b)**2
+    assert r1 and r0 + r2  # the case must exercise actual nonzero residuals
+    expected = Q(9, 2) - 2*t - abs(r0) - 2*abs(r1) - abs(r2)
+    c = check(p, [1], [1.75, 2.75], Budget(), objective_free=True)
+    assert c.exact == expected
+    assert Q(9, 2) - Q(1, 1000000) < c.exact < Q(9, 2)
+    # A vacuous inequality 0 <= 1 cannot contribute a negative multiplier.
+    p.rows = [Row({}, {}, Q(1), False, 0, 1)]
+    assert check(p, [-1], [0, 0], Budget()).exact == check(p, [0], [0, 0], Budget()).exact
+    # Free slope includes both the objective and every dualized row.
+    p.bounds = [(-math.inf, math.inf)]
+    p.rows = [Row({(0,): Q(2)}, {(0, 2): Q(-1, 2), (1, 3): Q(-1, 2)}, Q(0), True, 0, 1),
+              Row({(0,): Q(3)}, {}, Q(0), True, 1, 1)]
+    p.objective = {(0,): Q(1)}
+    c = check(p, [0, 1], [-1, -1], Budget())
+    assert -Q(2001, 1000) < c.exact <= -Q(2)
+
+
+def test_overlapping_clique_residual_repair(monkeypatch):
+    from discopt._relax import chordal_shor as kernel
+    from discopt._relax.chordal_shor import Row
+    a = {(i, i): Q(3 if i in (2, 3) else 2) for i in range(6)}
+    a.update({(0, 2): Q(-1), (1, 3): Q(-1), (2, 4): Q(-1), (3, 5): Q(-1)})
+    p = kernel_problem([Row({}, a, Q(3), True, 0, 1)], norms=[(Q(1), Q(1))]*3)
+    p.cliques = [[0, 1], [1, 2]]
+    p.supports = [[0, 1], [1, 2], [2]]
+    from types import SimpleNamespace
+    monkeypatch.setattr(kernel, "math", SimpleNamespace(sqrt=lambda x: math.sqrt(x)/2,
+                            isfinite=math.isfinite, inf=math.inf))
+    assert check(p, [1], [1, 1, 1], Budget(), objective_free=True).exact <= 0
+
+
+def owned_tree(model, native, *args):
+    from discopt.modeling.core import _SOLVE_DEPTH, _SOLVE_OWNED_MODELS
+    depth = _SOLVE_DEPTH.set(1)
+    owner = _SOLVE_OWNED_MODELS.set({id(model)})
+    try:
+        return tree_factory(native)(*args)
+    finally:
+        _SOLVE_OWNED_MODELS.reset(owner)
+        _SOLVE_DEPTH.reset(depth)
+
+
+def test_tree_factory_rejects_other_owners_depths_sizes_and_objectives():
+    from discopt.modeling.core import _SOLVE_DEPTH, _SOLVE_OWNED_MODELS
+    from discopt._relax._chordal_shor_hooks import _Tree
+    m, _ = network()
+    p = recognize(m, Budget())
+    _STATES.set({id(m): State(m, p, Certificate(0.0, Q(0)), 0)})
+    native = object()
+    factory = tree_factory(lambda *a: native)
+    try:
+        for depth, owners, size in [(2, {id(m)}, 5), (1, {id(m), -1}, 5),
+                                     (1, {-1}, 5), (1, {id(m)}, 6)]:
+            d = _SOLVE_DEPTH.set(depth);o = _SOLVE_OWNED_MODELS.set(owners)
+            try:
+                assert factory(size) is native
+            finally:
+                _SOLVE_DEPTH.reset(d);_SOLVE_OWNED_MODELS.reset(o)
+        assert isinstance(owned_tree(m, lambda *a: native, 5), _Tree)
+        m.minimize(2*m._variables[0])
+        assert owned_tree(m, lambda *a: native, 5) is native
+    finally:
+        abandon(m)
+
+
+def test_complete_keeps_stronger_native_bound_without_promoting_status():
+    m, point = network()
+    p = recognize(m, Budget())
+    state = State(m, p, Certificate(0.0, Q(0)), 0)
+    _STATES.set({id(m): state})
+    try:
+        r = dm.SolveResult(status="feasible", objective=1.0, bound=1.0,
+                           bound_valid=True, bound_source="lp_dual", x=point,
+                           gap_certified=False)
+        assert complete(m, r) is r
+        assert r.status == "feasible" and r.bound == 1.0 and not r.gap_certified
+        assert r.bound_source == "lp_dual"
+        r = dm.SolveResult(status="infeasible", bound=None, gap_certified=True)
+        complete(m, r)
+        assert r.bound is None and r.status == "infeasible"
+    finally:
+        abandon(m)
+
+
+@pytest.mark.parametrize("route", ["jax", "fallback"])
+def test_acceptance_requires_actual_scalar_tape_evaluator(monkeypatch, route):
+    import discopt._tape_nlp_evaluator as tape
+    m, _ = network(polar=True)
+    p = recognize(m, Budget())
+    if route == "jax":
+        monkeypatch.setenv("DISCOPT_NLP_EVAL", "jax")
+    else:
+        monkeypatch.setenv("DISCOPT_NLP_EVAL", "tape")
+        monkeypatch.setattr(tape, "pounce_usable", lambda: False)
+    monkeypatch.setattr(tape, "jax_fallback_evaluator", lambda model: object())
+    with pytest.raises(Refusal, match="evaluator"):
+        accepted_domain(m, p, Budget())
+
+
+def test_recognition_exceptions_are_refusals(monkeypatch):
+    from discopt._relax import _chordal_shor_hooks as hooks
+    m, _ = network()
+    for kind in (KeyError, AttributeError):
+        def broken(*a):
+            raise kind("malformed expression")
+        monkeypatch.setattr(hooks, "recognize", broken)
+        args, options, result = hooks.prepare(m, (), {"time_limit": 60})
+        assert result is None and options == {"time_limit": 60}
+
+
+def test_negative_curvature_and_trig_coefficients_refuse():
+    m, _ = network()
+    m.subject_to(-m._variables[0]**2 <= 4)
+    with pytest.raises(Refusal, match="curvature"):
+        recognize(m, Budget())
+    m, _ = network(polar=True)
+    v, w, t, a = m._variables[1:5]
+    m.subject_to(v*w*dm.cos(2*t - 2*a) <= 1)
+    with pytest.raises(Refusal, match="coefficient"):
+        recognize(m, Budget())
+
+
+def test_allowance_bounds_roundoff_and_trig_components():
+    from discopt._relax import _chordal_shor_accept as adapter
+    m, _ = network()
+    v = m._variables[0]
+    # Native accepts a lower-bound violation inside its absolute+relative test.
+    from discopt.validation.feasibility import verify_point
+    m = dm.Model(); x = m.continuous("x", lb=1, ub=2);m.subject_to(x*x <= 4);m.minimize(x)
+    assert verify_point(m, np.array([1-5e-5])).ok
+    base, _ = network();p = recognize(base, Budget());b, n, e = accepted_domain(base,p,Budget())
+    y = next(i for i,v in enumerate(base._variables) if v.name == "y")
+    assert b[y][0] < Q(-4) and b[y][1] > Q(4)
+    # A singleton equality has its own permitted row residual.
+    base.subject_to(base._variables[y] == 1)
+    p = recognize(base, Budget());b, n, e = accepted_domain(base,p,Budget())
+    assert b[y][0] <= Q(1-5e-5) and b[y][1] >= Q(1+5e-5)
+    # Actual floating cancellation: (2^54+x)-2^54 can equal zero at x=1.
+    expr = (2.0**54 + x) - 2.0**54
+    _, error, _ = adapter.majorants(expr, {id(x):0}, [(Q(1), Q(2))], Budget())
+    assert error[1] >= 1
+    # Norm expansion contains both the row tolerance and positive gamma repair.
+    assert n[0][1] > Q(1)+Q(1,10000)
+    polar, _ = network(polar=True);p = recognize(polar, Budget())
+    bounds, _, _ = accepted_domain(polar,p,Budget())
+    index = {id(v):i for i,v in enumerate(polar._variables)}
+    trig = dm.cos(polar._variables[3]-polar._variables[4])
+    _, error, _ = adapter.majorants(trig,index,bounds,Budget())
+    assert error[1] >= Q(4,1<<52)
+    assert adapter._TRIG >= Q(4,1<<52)
+
+
+def test_syntactic_screen_refuses_large_affine_and_shared_dags():
+    from discopt._relax.chordal_shor import _screen, _expression
+    m = dm.Model(); x = m.continuous("x",lb=-1,ub=1);m.minimize(x)
+    expr = x
+    for i in range(30):expr = expr + expr
+    m.subject_to(expr <= 1)
+    with pytest.raises(Refusal, match="seed"):_screen(m)
+    v = m.continuous("array", shape=(2,))
+    with pytest.raises(Refusal, match="array"):_expression(v,{id(v):0},Budget(),{})
+
+
+def test_switch_on_model_solve_subprocess():
+    import inspect
+    import json
+    import os
+    import subprocess
+    import sys
+
+    script = "import discopt.modeling as dm, json\n" + inspect.getsource(network) + '''
+m, _ = network()
+r = m.solve(time_limit=10, threads=1)
+print("RESULT", json.dumps([r.status, r.objective, r.bound, r.bound_source, r.gap_certified]))
+n = dm.Model(); x = n.continuous("x", lb=0, ub=1); n.minimize(x)
+s = n.solve(time_limit=10, threads=1)
+print("REFUSED", json.dumps([s.status, s.objective, s.bound]))
+'''
+    env = dict(os.environ, DISCOPT_CHORDAL_SHOR="1", DISCOPT_FEATURE_MARKERS="1",
+               OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", RAYON_NUM_THREADS="1")
+    text = subprocess.check_output([sys.executable, "-c", script], env=env, text=True, timeout=45)
+    result = json.loads(next(x[7:] for x in text.splitlines() if x.startswith("RESULT ")))
+    assert result[0] == "optimal" and result[4]
+    assert abs(result[1]+2) < 1e-4 and result[2] <= result[1]
+    assert result[3] == "root_relaxation"
+    assert "name=chordal-shor applicable=1 acted=1" in text
+    assert "name=chordal-shor applicable=0 acted=0" in text
+    off = subprocess.check_output([sys.executable, "-c", script],
+                                 env={**env, "DISCOPT_CHORDAL_SHOR":"0"}, text=True, timeout=45)
+    assert next(x for x in text.splitlines() if x.startswith("REFUSED")) == next(
+        x for x in off.splitlines() if x.startswith("REFUSED"))

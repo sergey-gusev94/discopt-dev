@@ -113,6 +113,7 @@ def _expression(expr, index, budget, memo):
         elif isinstance(node, IndexExpression):
             if (
                 not isinstance(node.base, Variable)
+                or id(node.base) not in index
                 or node.base.size != 1
                 or node.index not in (0, (0,))
             ):
@@ -162,6 +163,8 @@ def _expression(expr, index, budget, memo):
                     if b != {(): Q(2)}:
                         raise Refusal("power")
                     value = _mul(a, a, budget)
+            if len(value) > 32768:
+                raise Refusal("row expansion")
             memo[id(node)] = value
     return memo[id(expr)]
 
@@ -211,6 +214,87 @@ def signature(model):
     )
 
 
+def _screen(model):
+    """Bounded syntactic seed search; no full polynomial expansion or evaluator.
+
+    Only retain at most three monomials per node, enough for a literal norm
+    plus its constant side. Unknown forms fail closed. The full recognizer
+    still establishes every algebraic premise. Resource refusals stay in A.
+    """
+    from discopt.modeling.core import BinaryOp, Constant, FunctionCall, UnaryOp, Variable
+
+    memo = {}
+    left = 20_000
+    if len(model._constraints) > 32768:
+        raise Refusal("screen row budget")
+    for row in model._constraints:
+        todo = [(row.body, False)]
+        while todo:
+            node, ready = todo.pop()
+            if id(node) in memo:
+                continue
+            left -= 1
+            if left < 0:
+                raise Refusal("screen reference budget")
+            if isinstance(node, FunctionCall) and node.func_name in ("sin", "cos"):
+                return
+            if isinstance(node, Variable):
+                value = {(id(node),): 1.0} if node.size == 1 else None
+            elif isinstance(node, Constant):
+                value = {(): float(node.value)} if np.size(node.value) == 1 else None
+            else:
+                if isinstance(node, BinaryOp):
+                    children = (node.left, node.right)
+                elif isinstance(node, UnaryOp):
+                    children = (node.operand,)
+                elif isinstance(node, FunctionCall) and node.func_name == "square":
+                    children = node.args
+                else:
+                    memo[id(node)] = None
+                    continue
+                if not ready:
+                    todo.append((node, True))
+                    todo.extend((c, False) for c in children)
+                    continue
+                a = memo[id(children[0])]
+                value = None
+                if a is not None:
+                    if isinstance(node, UnaryOp) and node.op == "neg":
+                        value = {k: -v for k, v in a.items()}
+                    elif isinstance(node, FunctionCall):
+                        value = {tuple(sorted(k + j)): v * w for k, v in a.items()
+                                 for j, w in a.items()} if len(a) == 1 else None
+                    else:
+                        b = memo[id(children[1])]
+                        if b is not None:
+                            if node.op in ("+", "-"):
+                                value = dict(a)
+                                for k, v in b.items():
+                                    value[k] = value.get(k, 0.0) + (v if node.op == "+" else -v)
+                            elif node.op == "*" and len(a) * len(b) <= 3:
+                                value = {}
+                                for k, v in a.items():
+                                    for j, w in b.items():
+                                        ij = tuple(sorted(k + j))
+                                        value[ij] = value.get(ij, 0.0) + v * w
+                            elif node.op == "**" and b == {(): 2.0} and len(a) == 1:
+                                value = {tuple(sorted(k + k)): v * v for k, v in a.items()}
+                            elif node.op == "/" and set(b) == {()} and b[()]:
+                                value = {k: v / b[()] for k, v in a.items()}
+            if value is not None:
+                value = {k: v for k, v in value.items() if v}
+                if len(value) > 3 or any(len(k) > 2 for k in value):
+                    value = None
+            memo[id(node)] = value
+        value = memo[id(row.body)]
+        terms = None if value is None else [(k, v) for k, v in value.items() if k]
+        if (terms is not None and len(terms) == 2
+            and all(len(k) == 2 and k[0] == k[1] for k, v in terms)
+            and terms[0][1] == terms[1][1] and terms[0][1] > 0):
+            return
+    raise Refusal("no syntactic phasor seed")
+
+
 def recognize(model, budget):
     from discopt.modeling.core import Constraint, VarType, objective_sense_sign
 
@@ -219,6 +303,7 @@ def recognize(model, budget):
     variables = list(model._variables)
     if any(v.var_type != VarType.CONTINUOUS or v.size != 1 for v in variables):
         raise Refusal("noncontinuous or array variable")
+    _screen(model)
     index = {id(v): i for i, v in enumerate(variables)}
     memo = {}
     source = []

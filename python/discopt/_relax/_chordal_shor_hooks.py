@@ -87,10 +87,11 @@ def witness(model, point):
 
 
 def prepare(model, args, kwargs):
-    from discopt.modeling.core import _SOLVE_DEPTH
+    from discopt.modeling.core import _SOLVE_DEPTH, _SOLVE_OWNED_MODELS
 
     if (
-        _SOLVE_DEPTH.get() > 1
+        (_SOLVE_OWNED_MODELS.get() and _SOLVE_OWNED_MODELS.get() != {id(model)})
+        or _SOLVE_DEPTH.get() > 1
         or len(args) > 1
         or kwargs.get("stream")
         or kwargs.get("solver") not in (None, "auto")
@@ -118,7 +119,7 @@ def prepare(model, args, kwargs):
     budget = Budget(min(5.0, max(0.0, limit) * 0.1))
     try:
         problem = recognize(model, budget)
-    except (Refusal, ValueError, TypeError, OverflowError):
+    except (Refusal, ValueError, TypeError, OverflowError, KeyError, AttributeError):
         spent = time.monotonic() - started
         _marker(False, False, spent)
         # A refused model keeps the native entry's budget contract bit-for-bit.
@@ -275,7 +276,7 @@ def complete(model, result):
     if state is None or not isinstance(result, SolveResult):
         return result
     certificate = state.certificate
-    if certificate is not None:
+    if certificate is not None and result.status != "infeasible":
         from discopt.solvers._gap import reported_gap
 
         sign = objective_sense_sign(model)
@@ -284,7 +285,8 @@ def complete(model, result):
         native = (
             None if result.bound is None or not result.bound_valid else sign * float(result.bound)
         )
-        if native is None or not math.isfinite(native) or certificate.bound > native:
+        installed = native is None or not math.isfinite(native) or certificate.bound > native
+        if installed:
             value = certificate.bound
             if internal is not None and math.isfinite(internal):
                 value = min(value, internal)
@@ -299,7 +301,8 @@ def complete(model, result):
             if result.status in ("optimal", "infeasible"):
                 result.status = "feasible" if result.objective is not None else "unknown"
         elif (
-            result.objective is not None
+            installed
+            and result.objective is not None
             and result.bound is not None
             and result.status
             in ("optimal", "feasible", "time_limit", "node_limit", "iteration_limit", "unknown")
@@ -346,8 +349,15 @@ class _Tree:
 def tree_factory(native):
     def create(*args, **kwargs):
         tree = native(*args, **kwargs)
+        from discopt.modeling.core import _SOLVE_DEPTH, _SOLVE_OWNED_MODELS
+
         state = next(reversed(_STATES.get().values()), None)
-        if state is None or state.certificate is None:
+        if (
+            state is None or state.certificate is None
+            or _SOLVE_DEPTH.get() != 1
+            or _SOLVE_OWNED_MODELS.get() != {id(state.model)}
+            or not args or args[0] != len(state.problem.bounds)
+        ):
             return tree
         # No map through a factorable objective rewrite is guessed. Native
         # spatial bounds include the original minimization offset.
