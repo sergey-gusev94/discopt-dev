@@ -27,6 +27,8 @@ and the actual native box. No caller-owned row, variable or bound array changes.
 children-first memo without algebraic reconstruction, preserving evaluation
 order and constants. If the native attempt declines, the ordinary Python
 fallback receives the original model and bounds. Nested `Model.solve` and `solve_model` calls refuse recapture of a working box.
+The existing model-ownership context and its unique entry box identify an
+entry across copied worker contexts; stack inspection is not an ownership test.
 The first native attempt consumes the plan; a later solve clears any unused
 plan before preparing its own. Plans are never inherited by another model.
 

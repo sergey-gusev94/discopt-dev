@@ -428,3 +428,42 @@ def test_nested_solve_cannot_capture_a_presolved_box():
         _SOLVE_DEPTH.reset(token)
     assert result is None and remaining <= 60
     assert '_mixfix_pending_native' not in model.__dict__
+
+
+def test_copied_worker_context_cannot_recapture_a_presolved_box(monkeypatch):
+    import contextvars
+    from concurrent.futures import ThreadPoolExecutor
+    import discopt.solvers.mix_fix as mixfix
+    from discopt.modeling.core import _solve_owns_model
+    model = delivery_toy()
+    captures = []
+    original_capture = mixfix.capture
+
+    def trace(model, budget):
+        captures.append(float(model._variables[1].ub))
+        return original_capture(model, budget)
+
+    monkeypatch.setattr(mixfix, 'capture', trace)
+    with _solve_owns_model(model):
+        assert mixfix.prepare(model, {'time_limit': 60})[0] is None
+        model._variables[1].ub = 0.5
+        context = contextvars.copy_context()
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            result, remaining = worker.submit(context.run, mixfix.prepare,
+                                               model, {'time_limit': 60}).result()
+        assert result is None and remaining <= 60
+        assert captures == [1.0]
+        assert '_mixfix_pending_native' not in model.__dict__
+    # A new caller entry has a new ownership token and may certify again.
+    with _solve_owns_model(model):
+        mixfix.prepare(model, {'time_limit': 60})
+    assert captures == [1.0, 1.0]
+
+
+def test_different_nested_owned_model_refuses_capture():
+    from discopt.modeling.core import _solve_owns_model
+    from discopt.solvers.mix_fix import prepare
+    parent, child = delivery_toy(), delivery_toy()
+    with _solve_owns_model(parent), _solve_owns_model(child):
+        assert prepare(child, {'time_limit': 60})[0] is None
+        assert '_mixfix_pending_native' not in child.__dict__

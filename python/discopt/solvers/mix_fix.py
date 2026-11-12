@@ -828,8 +828,9 @@ def prepare(model, options):
     A pending plan belongs to this model and is consumed by its first native
     attempt. Any later solve clears an unused plan before doing new work.
     """
-    from discopt.modeling.core import SolveResult, _SOLVE_DEPTH
-    import sys
+    from discopt.modeling.core import (
+        SolveResult, _SOLVE_DEPTH, _SOLVE_OWNED_MODELS, solve_entry_box,
+    )
 
     model.__dict__.pop('_mixfix_pending_native', None)
     start = time.monotonic()
@@ -842,14 +843,15 @@ def prepare(model, options):
         # it as an original declared box, even when they reuse the same model.
         if _SOLVE_DEPTH.get() > 1:
             raise Refusal('nested solve')
-        frame, depth = sys._getframe(), 0
-        while frame is not None:
-            if (frame.f_code.co_name == 'solve_model'
-                    and frame.f_globals.get('__name__') == 'discopt.solver'):
-                depth += 1
-            frame = frame.f_back
-        if depth > 1:
-            raise Refusal('nested solve_model')
+        entry = solve_entry_box(model)
+        if len(_SOLVE_OWNED_MODELS.get()) > 1:
+            raise Refusal('nested owned model')
+        if entry is not None:
+            if model.__dict__.get('_mixfix_seen_entry') is entry:
+                raise Refusal('already prepared this solve entry')
+            # Existing ownership contexts cross copied worker contexts. A stack
+            # walk cannot detect a parent suspended on another thread.
+            model._mixfix_seen_entry = entry
         for name in ('lazy_constraints', 'incumbent_callback', 'node_callback',
                      'cut_callback', 'decomposition', 'decomposition_structure'):
             if options.get(name) is not None:
