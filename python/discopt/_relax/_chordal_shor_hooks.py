@@ -9,6 +9,8 @@ from __future__ import annotations
 import contextvars
 import functools
 import math
+import os
+import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -41,11 +43,15 @@ class State:
         b = self.certificate.bound
         if b > float(value) + bound_inversion_tolerance(b, float(value), self.abs_gap_tolerance):
             if not self.crossed:
-                print("[chordal-shor] uncapped certificate crosses tolerance-accepted incumbent")
+                logging.getLogger(__name__).warning(
+                    "uncapped chordal Shor certificate crosses tolerance-accepted incumbent"
+                )
             self.crossed = True
 
 
 def _marker(applicable, acted, seconds):
+    if os.environ.get("DISCOPT_FEATURE_MARKERS") != "1":
+        return
     print(
         f"[feature] name=chordal-shor applicable={int(applicable)} "
         f"acted={int(acted)} seconds={max(0.0, seconds):.9f}"
@@ -93,15 +99,22 @@ def prepare(model, args, kwargs):
         )
     ):
         return args, kwargs, None
+    try:
+        limit = float(args[0] if args else kwargs.get("time_limit", 3600.0))
+    except (TypeError, ValueError):
+        return args, kwargs, None
+    if not math.isfinite(limit) or limit < 0:
+        return args, kwargs, None
     started = time.monotonic()
-    limit = float(args[0] if args else kwargs.get("time_limit", 3600.0))
     budget = Budget(min(5.0, max(0.0, limit) * 0.1))
     try:
         problem = recognize(model, budget)
     except (Refusal, ValueError, TypeError, OverflowError):
         spent = time.monotonic() - started
         _marker(False, False, spent)
-        return _remaining(args, kwargs, limit, spent) + (None,)
+        # A refused model keeps the native entry's budget contract bit-for-bit.
+        # Recognition overhead is reported separately by the activity marker.
+        return args, kwargs, None
     budget.work = 2_000_000
     certificate = None
     point = None
@@ -322,7 +335,9 @@ def tree_factory(native):
             return tree
         return _Tree(tree, state)
 
-    return create
+    # A function would become a bound method if a native client stores this
+    # factory on a class. partial preserves the original class-call contract.
+    return functools.partial(create)
 
 
 def owner_wrapper(fn):

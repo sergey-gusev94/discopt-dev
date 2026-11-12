@@ -169,7 +169,7 @@ def propose(problem, budget, *, elastic=False, bounds=None, norms=None, allowanc
     settings.tol_gap_abs = settings.tol_gap_rel = settings.tol_feas = 1e-10
     settings.equilibrate_max_iter = 30
     settings.iterative_refinement_max_iter = 20
-    settings.time_limit = max(0.0, (budget.end - time.monotonic()) * 0.55)
+    settings.time_limit = min(2.75, max(0.0, (budget.end - time.monotonic()) * 0.55))
     if settings.time_limit <= 0:
         raise Refusal("producer deadline")
     budget.charge()

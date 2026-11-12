@@ -358,6 +358,13 @@ def _scan_carved_slice() -> set[tuple[str, str]]:
 # time that gates nothing. (The gate it feeds, when there is one, is recorded
 # separately in ``KNOWN`` under its own category.)
 KNOWN_SLICES: tuple[tuple[str, str, str], ...] = (
+    # The optional IPM receives part of the same capped feature grant, leaving
+    # room for local fallback and exact checking. It never receives a new grant.
+    (
+        "_relax/_chordal_shor_ipm.py",
+        "min(2.75, max(0.0, (budget.end - time.monotonic()) * 0.55))",
+        "residual",
+    ),
     # Caps one piece LP of the integer-ratio dive by what is left of the dive's
     # own deadline. That deadline is already ``_role2``-suppressed at its origin
     # (``mccormick_lp``, recorded in KNOWN), so under the flag it is ``None`` and
@@ -464,6 +471,10 @@ _SLICE_CATEGORY = {(p, s): c for p, s, c in KNOWN_SLICES}
 
 # (module-relative path, source line, category). See the module docstring.
 KNOWN: tuple[tuple[str, str, str], ...] = (
+    # Chordal Shor's two-million-operation exact checker also has the approved
+    # common <=5 s wall cap. Proposal availability can vary with machine speed;
+    # correctness depends only on the exact checker, not on producer status.
+    ("_relax/chordal_shor.py", "self.end = time.monotonic() + max(0.0, seconds)", "residual"),
     # #1624: the convex-route probe classifies under the caller's own deadline,
     # so classification stops when the caller's time_limit is spent -- the
     # ``contract`` role. The probe's work is bounded by its own budget, not this.
