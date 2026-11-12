@@ -278,3 +278,15 @@ def test_elastic_certificate_distinguishes_exact_and_accepted_infeasibility():
             p, *proposal, b, objective_free=True, bounds=bounds, norms=norms, allowances=allowances
         )
         assert c.infeasible is expected
+
+
+def test_scaled_norm_does_not_exclude_native_boundary_witness():
+    m, point = network(0.05)
+    m._constraints[0].body = 1e-12 * m._constraints[0].body
+    point["e"] = math.sqrt(1.05)
+    point["y"] = point["e"]
+    assert witness(m, point)
+    b = Budget()
+    p = recognize(m, b)
+    bounds, norms, allowances = accepted_domain(m, p, b)
+    assert norms[0][1] >= Q(1.05)
