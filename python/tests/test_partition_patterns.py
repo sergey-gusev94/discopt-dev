@@ -251,7 +251,7 @@ def test_completed_failed_targets_survive_interruption_without_a_point():
 def test_maximizing_carrier_uses_a_virtual_sign_change():
     import discopt.modeling as dm
     from discopt.solvers.partition_patterns import attempt
-    m=dm.Model();x=[m.binary('s'+str(i)) for i in range(3)];t=m.continuous('t',lb=-float('inf'))
+    m=dm.Model();x=[m.binary('s'+str(i)) for i in range(3)];t=m.continuous('t',lb=-float('inf'),ub=float('inf'))
     for i in range(3):m.subject_to(x[i]<=sum(x[j] for j in range(3) if j!=i))
     m.subject_to(2*t<=1+x[0]);m.maximize(4*t+3*x[0]+7)
     r=attempt(m,10)
