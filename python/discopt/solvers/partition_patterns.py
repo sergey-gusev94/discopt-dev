@@ -40,6 +40,7 @@ class Budget:
         self.start = time.perf_counter()
         self.deadline = self.start + min(30., max(0., seconds) / 2)
         self.work = 0
+        self.validation_work = 0
 
     def check(self):
         if time.perf_counter()>=self.deadline:
@@ -49,6 +50,11 @@ class Budget:
         self.work += amount
         if self.work > 200_000 or time.perf_counter() >= self.deadline:
             raise Refusal('capture budget')
+
+    def validate_tick(self):
+        self.validation_work += 1
+        if self.validation_work > 200_000 or time.perf_counter() >= self.deadline:
+            raise Refusal('program validation budget')
 
 
 def checked(q):
@@ -72,7 +78,7 @@ def _program_range(root, owned, budget):
     while pending:
         node,leaving=pending.pop();key=id(node)
         if not leaving:
-            budget.tick()
+            budget.validate_tick()
             if key in active:raise Refusal('cyclic source')
             if key in values:continue
             active.add(key)
