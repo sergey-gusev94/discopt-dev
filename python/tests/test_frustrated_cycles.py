@@ -373,3 +373,21 @@ def test_coordinate_budget_refuses_before_building_a_million_references():
     m=triangle();m.continuous('unused',shape=(1_000_001,),lb=0,ub=1)
     with pytest.raises(Refusal,match='coordinate visit budget'):
         capture(m)
+
+
+def test_lazy_preparation_import_is_charged(monkeypatch):
+    import builtins
+    import time
+    from discopt._relax import frustrated_cycles_entry as entry
+    from discopt._relax.frustrated_cycles import prework_seconds
+    m=dm.Model();x=m.continuous('x',lb=0,ub=1);m.minimize(x*x)
+    ordinary=builtins.__import__
+    def slow_import(name,*args,**kwargs):
+        if name=='discopt._relax.frustrated_cycles':
+            time.sleep(.02)
+        return ordinary(name,*args,**kwargs)
+    monkeypatch.setattr(builtins,'__import__',slow_import)
+    left=entry.prepare(m,1.,True)
+    assert left<.99
+    assert prework_seconds(m,0.)==pytest.approx(1-left,abs=math.ulp(1.),rel=0)
+    assert not hasattr(m,'_frustrated_cycles')

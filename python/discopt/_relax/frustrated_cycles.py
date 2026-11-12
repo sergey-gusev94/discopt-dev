@@ -629,7 +629,7 @@ def _active_owners(model):
     return count
 
 
-def prepare(model,time_limit,outer=False,gap_tolerance=1e-4,abs_gap_tolerance=None):
+def prepare(model,time_limit,outer=False,gap_tolerance=1e-4,abs_gap_tolerance=None,*,_started=None):
     """Return before ordinary solving; charge successful and refused gate work."""
     owners=_active_owners(model)
     if outer:
@@ -650,7 +650,7 @@ def prepare(model,time_limit,outer=False,gap_tolerance=1e-4,abs_gap_tolerance=No
         _PENDING_OWNER.set(None)
         if owners:
             return time_limit
-    started=time.perf_counter()
+    started=time.perf_counter() if _started is None else _started
     if outer:
         _PENDING_OWNER.set(weakref.ref(model))
     if hasattr(model,"_frustrated_cycles"):
