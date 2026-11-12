@@ -14,6 +14,7 @@ import functools
 import inspect
 import math
 import time
+import sys
 
 
 class Refusal(Exception):
@@ -1147,7 +1148,7 @@ def step(model, fn, args, kwargs):
         try:
             a = attempt(model, remaining, start)
         except (Refusal, RecursionError, OverflowError, MemoryError) as reason:
-            print("[trim-loss-cells] refusal=" + str(reason))
+            print("[trim-loss-cells] refusal=" + str(reason), file=sys.stderr)
     if a is not None:
         if _closed(a.upper, a.bound, gap, absolute):
             result = _direct(model, a, start)
@@ -1167,14 +1168,17 @@ def step(model, fn, args, kwargs):
             model._trim_loss_pending = (a, gap, absolute)
             acted = 1
     elapsed = time.perf_counter() - start
-    if result is None and eligible:
+    if result is None and eligible and fn.__name__ == "solve":
+        model._trim_loss_prework = elapsed
+    elif result is None and eligible:
         # bind_partial includes the model argument. It is removed again below
         # because the pre-existing caller owns that argument and call frame.
         bound.arguments["time_limit"] = max(0.0, float(remaining) - elapsed)
         args = bound.args[1:]
         kwargs = bound.kwargs
     print(
-        f"[feature] name=trim-loss-cells applicable={int(a is not None)} acted={acted} seconds={elapsed:.9f}"
+        f"[feature] name=trim-loss-cells applicable={int(a is not None)} acted={acted} seconds={elapsed:.9f}",
+        file=sys.stderr,
     )
     return result, args, kwargs
 

@@ -464,6 +464,14 @@ _SLICE_CATEGORY = {(p, s): c for p, s, c in KNOWN_SLICES}
 
 # (module-relative path, source line, category). See the module docstring.
 KNOWN: tuple[tuple[str, str, str], ...] = (
+    # Exact cell search has a separate 1e10 scalar-work limit. This protective
+    # remaining-time share can retain only a completed, independently verified
+    # frontier certificate; the feature stays default off pending its panel.
+    (
+        "solvers/trim_loss_cells.py",
+        "if self.work > 10_000_000_000 or time.perf_counter() - self.start >= self.share:",
+        "residual",
+    ),
     # #1624: the convex-route probe classifies under the caller's own deadline,
     # so classification stops when the caller's time_limit is spent -- the
     # ``contract`` role. The probe's work is bounded by its own budget, not this.
