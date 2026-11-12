@@ -760,3 +760,11 @@ print("REFUSED", json.dumps([s.status, s.objective, s.bound]))
     assert next(x for x in text.splitlines() if x.startswith("REFUSED")) == next(
         x for x in off.splitlines() if x.startswith("REFUSED")
     )
+
+
+def test_negative_equality_multiplier_charges_absolute_allowance():
+    from discopt._relax.chordal_shor import Row
+
+    p = kernel_problem([Row({}, {}, Q(-1), True, 0, 1)])
+    c = check(p, [-1], [], Budget(), objective_free=True, allowances=[Q(2)])
+    assert c.exact == -3 and not c.infeasible
