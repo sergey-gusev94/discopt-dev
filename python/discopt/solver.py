@@ -41072,8 +41072,3 @@ def _add_cut_witness(witnesses: list, x) -> None:
     witnesses.append(arr.copy())
     if len(witnesses) > _CUT_WITNESS_CAP:
         del witnesses[0]
-
-
-if __import__("os").environ.get("DISCOPT_TRIM_LOSS_CELLS", "0") == "1":
-    from discopt.solvers.trim_loss_cells import wrap_solve as _wrap_trim_loss_solve
-    solve_model = _wrap_trim_loss_solve(solve_model)

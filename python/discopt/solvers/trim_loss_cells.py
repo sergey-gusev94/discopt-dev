@@ -94,6 +94,8 @@ class Source:
                      "_logical_constraints", "_complementarities"):
             if getattr(model, name, None):
                 raise Refusal("nonalgebraic rows")
+        if len({v.name for v in self.variables})!=len(self.variables):raise Refusal("duplicate names")
+        if getattr(model,"_gdp_factory_disjunctions",None) or getattr(model,"_gdp_factory_disjuncts",None):raise Refusal("GDP factory state")
         self.ids = {id(v): i for i, v in enumerate(self.variables)}
         self.bounds = [(bound(v.lb), bound(v.ub)) for v in self.variables]
         self.types = [v.var_type.value for v in self.variables]
@@ -622,8 +624,8 @@ class Certificate:
             a=args[0]
             if a[0]<0:raise Refusal("accepted root domain")
             lo,hi=sqrt_down(a[0]),sqrt_up(a[1])
-            if a[0]>0:
-                lip=1/(2*sqrt_down(a[0]));error=lip*a[2];variation=lip*a[3]
+            if a[0]>a[2]:
+                lip=1/(2*sqrt_down(a[0]-a[2]));error=lip*a[2];variation=lip*a[3]
                 grad=lip*a[4]
             else:
                 error=sqrt_up(a[2]);variation=sqrt_up(a[3])
@@ -631,7 +633,7 @@ class Certificate:
                 if argument[0]=="*" and argument[1][0]==argument[2][0]=="v":
                     # Weighted derivatives of sqrt(XY) sum to sqrt(XY),
                     # including its limiting zero-coordinate cases.
-                    grad=hi
+                    grad=4*hi
                 elif a[4]:raise Refusal("unbounded root derivative")
                 else:grad=F(0)
         elif op=="**" and e[2]==("c",F(2)):
@@ -747,65 +749,52 @@ def merge_bound(result,a,gap_tolerance,abs_gap_tolerance):
     return result
 
 
-def wrap_solve(fn):
-    """Import-time wrapper selection; never called when the switch is off."""
+
+def step(model, fn, args, kwargs):
+    """Return a result or reduced arguments before the ordinary solve starts."""
+    start=time.perf_counter()
     signature=inspect.signature(fn)
-    @functools.wraps(fn)
-    def wrapped(model,*args,**kwargs):
-        # An on-path recursion guard handles Model.solve -> solve_model without
-        # adding a frame or a local to either off-path entry point.
-        if getattr(model,"_trim_loss_active",False):return fn(model,*args,**kwargs)
-        values=signature.bind_partial(model,*args,**kwargs).arguments
-        extra=values.get("kwargs",{})
-        options=dict(values)|extra
-        allowed={"model","self","time_limit","gap_tolerance","abs_gap_tolerance","threads","deterministic","max_nodes","verbose","solver"}
-        options.pop("kwargs",None)
-        if set(options)-allowed:return fn(model,*args,**kwargs)
-        unsupported=("lazy_constraints","incumbent_callback","cut_callback","gdp_options","user_cuts","scip_options","baron_options")
-        if any(options.get(k) for k in unsupported) or options.get("solver") not in (None,"auto"):
-            return fn(model,*args,**kwargs)
-        remaining=float(options.get("time_limit",3600.0));gap=float(options.get("gap_tolerance",1e-4));absolute=options.get("abs_gap_tolerance")
-        if not math.isfinite(remaining) or remaining<=0 or not math.isfinite(gap) or gap<0 or (absolute is not None and (not math.isfinite(float(absolute)) or float(absolute)<0)):
-            return fn(model,*args,**kwargs)
-        start=time.perf_counter();applicable=acted=0;a=None;feature_seconds=0.0
+    bound=signature.bind_partial(model,*args,**kwargs)
+    options=dict(bound.arguments)
+    options.update(options.pop("kwargs",{}))
+    allowed={"model","self","time_limit","gap_tolerance","abs_gap_tolerance","threads","deterministic","max_nodes","verbose","solver"}
+    eligible=not (set(options)-allowed) and options.get("solver") in (None,"auto")
+    remaining=options.get("time_limit",3600.0)
+    gap=options.get("gap_tolerance",1e-4)
+    absolute=options.get("abs_gap_tolerance")
+    if not isinstance(remaining,(int,float)) or not math.isfinite(remaining) or remaining<=0 or not isinstance(gap,(int,float)) or not math.isfinite(gap) or gap<0:
+        eligible=False
+    if absolute is not None and (not isinstance(absolute,(int,float)) or not math.isfinite(absolute) or absolute<=0):eligible=False
+    a=None;result=None;acted=0
+    if eligible:
         try:
-            try:
-                a=attempt(model,remaining,start);applicable=1
-            except (Refusal,RecursionError,OverflowError,MemoryError) as reason:
-                print("[trim-loss-cells] refusal="+str(reason))
-            feature_seconds=time.perf_counter()-start
-            if a is not None:
-                if _closed(a.upper,a.bound,gap,absolute):
-                    acted=1
-                    return _direct(model,a,start)
-                # Scale by an exact power of two. The extra weakening covers
-                # raw integer columns before verify_point snaps the claim.
-                safe=down(F(a.bound)-a.certificate.raw_shift-a.certificate.row_error)
-                scale=math.ldexp(1.0,-max(0,math.frexp(max([abs(float(v)) for v in a.source.obj.values()]+[1.0]))[1]))
-                from discopt.modeling.core import Constraint,BinaryOp,Constant
-                body=model._objective.expression*scale
-                row=body>=down(F(safe)*F(scale))
-                rows=len(model._constraints)
-                model._constraints.append(row);model._trim_loss_active=True
-                originals=[getattr(v,"value",None) for v in model._variables]
-                try:
-                    if a.point is not None:
-                        for v,value in zip(model._variables,a.point):v.value=float(value)
-                    # Deduct every feature stage from the original solve limit.
-                    bound=signature.bind_partial(model,*args,**kwargs)
-                    if "time_limit" in signature.parameters:bound.arguments["time_limit"]=max(0.0,remaining-(time.perf_counter()-start))
-                    else:bound.arguments.setdefault("kwargs",{})["time_limit"]=max(0.0,remaining-(time.perf_counter()-start))
-                    result=fn(*bound.args,**bound.kwargs)
-                finally:
-                    del model._constraints[rows:]
-                    model.__dict__.pop("_trim_loss_active",None)
-                acted=1
-                return merge_bound(result,a,gap,absolute)
-            model._trim_loss_active=True
-            try:return fn(model,*args,**kwargs)
-            finally:model.__dict__.pop("_trim_loss_active",None)
-        finally:
-            # The continuation's ordinary solve is outside feature timing.
-            if not feature_seconds:feature_seconds=time.perf_counter()-start
-            print(f"[feature] name=trim-loss-cells applicable={applicable} acted={acted} seconds={feature_seconds:.9f}")
-    return wrapped
+            a=attempt(model,remaining,start)
+        except (Refusal,RecursionError,OverflowError,MemoryError) as reason:
+            print("[trim-loss-cells] refusal="+str(reason))
+    if a is not None:
+        if _closed(a.upper,a.bound,gap,absolute):
+            result=_direct(model,a,start);acted=1
+        else:
+            safe=down(F(a.bound)-a.certificate.raw_shift-a.certificate.row_error)
+            scale=math.ldexp(1.0,-max(0,math.frexp(max([abs(float(v)) for v in a.source.obj.values()]+[1.0]))[1]))
+            model._constraints.append(model._objective.expression*scale>=down(F(safe)*F(scale)))
+            if a.point is not None:
+                for v,value in zip(model._variables,a.point):v.value=float(value)
+            model._trim_loss_pending=(a,gap,absolute)
+            acted=1
+    elapsed=time.perf_counter()-start
+    if result is None and eligible:
+        # bind_partial includes the model argument. It is removed again below
+        # because the pre-existing caller owns that argument and call frame.
+        bound.arguments["time_limit"]=max(0.0,float(remaining)-elapsed)
+        args=bound.args[1:];kwargs=bound.kwargs
+    print(f"[feature] name=trim-loss-cells applicable={int(a is not None)} acted={acted} seconds={elapsed:.9f}")
+    return result,args,kwargs
+
+
+def finish(model,result):
+    """Merge an independent bound after the ordinary solve has returned."""
+    pending=model.__dict__.pop("_trim_loss_pending",None)
+    if pending is None:return result
+    a,gap,absolute=pending
+    return merge_bound(result,a,gap,absolute)

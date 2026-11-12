@@ -6210,7 +6210,13 @@ def _solve_leaves_model_unchanged(fn):
     @_functools.wraps(fn)
     def wrapper(model, *args, **kwargs):
         with _solve_owns_model(model) as owner:
-            result = fn(model, *args, **kwargs)
+            if owner and _TRIM_LOSS_CELLS:
+                result, args, kwargs = _trim_loss_step(model, fn, args, kwargs)
+                if result is None:
+                    result = fn(model, *args, **kwargs)
+                result = _trim_loss_finish(model, result)
+            else:
+                result = fn(model, *args, **kwargs)
         if owner and getattr(result, "_problem_fingerprint", None) is not None:
             from discopt._evaluator_cache import solution_state_fingerprint
 
@@ -14735,6 +14741,8 @@ def from_description(
     return builder.model
 
 
-if __import__("os").environ.get("DISCOPT_TRIM_LOSS_CELLS", "0") == "1":
-    from discopt.solvers.trim_loss_cells import wrap_solve as _wrap_trim_loss_solve
-    Model.solve = _wrap_trim_loss_solve(Model.solve)
+# Select the step at import time. No wrapper, new hot-frame local or additional
+# ordinary-solve call frame is introduced in either switch arm.
+_TRIM_LOSS_CELLS = __import__("os").environ.get("DISCOPT_TRIM_LOSS_CELLS", "0") == "1"
+if _TRIM_LOSS_CELLS:
+    from discopt.solvers.trim_loss_cells import step as _trim_loss_step, finish as _trim_loss_finish
