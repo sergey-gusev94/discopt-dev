@@ -93,9 +93,11 @@ def prepare(model, args, kwargs):
         _SOLVE_DEPTH.get() > 1
         or kwargs.get("stream")
         or kwargs.get("solver") not in (None, "auto")
+        or kwargs.get("tuning") is not None
+        or kwargs.get("verify_incumbent") is False
         or any(
             kwargs.get(k) is not None
-            for k in ("lazy_constraints", "incumbent_callback", "cut_callback")
+            for k in ("lazy_constraints", "incumbent_callback", "node_callback", "cut_callback")
         )
     ):
         return args, kwargs, None
@@ -124,7 +126,12 @@ def prepare(model, args, kwargs):
     supplied = kwargs.get(
         "initial_solution", kwargs.get("initial_point", getattr(model, "_initial_point", None))
     )
-    has_witness = witness(model, supplied)
+    witnesses = [
+        supplied,
+        getattr(kwargs.get("warm_start"), "x", None),
+        getattr(getattr(model, "_last_solve_result", None), "x", None),
+    ]
+    has_witness = any(witness(model, value) for value in witnesses)
     try:
         proposal = propose(problem, budget)
         if proposal is not None:
@@ -169,7 +176,7 @@ def prepare(model, args, kwargs):
                 )
                 if (
                     candidate.infeasible
-                    and not witness(model, supplied)
+                    and not any(witness(model, value) for value in witnesses)
                     and not witness(model, point)
                 ):
                     infeasible = candidate

@@ -897,8 +897,11 @@ def test_residual_count_is_visible():
     # panel). A wall-clock observation by design -- it races two exact formulations
     # because no structural predictor survived -- and off under ``deterministic``;
     # see its KNOWN entry.
-    assert len(residual) == 23, (
-        f"the #912 residual inventory changed ({len(residual)} entries, expected 23). "
+    # 23 -> 24: chordal Shor has both an operation cap and the explicitly
+    # required <=5 s shared producer/checker grant. This residual is deliberate;
+    # a time-limited external conic proposal is never a proof by itself.
+    assert len(residual) == 24, (
+        f"the #912 residual inventory changed ({len(residual)} entries, expected 24). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "
         "backlog — see the module docstring for the evidence and the condition that "
@@ -991,9 +994,11 @@ def test_carved_slice_residual_count_is_visible():
     deciding the tree of a certifying ``deterministic`` solve.
     """
     residual = sorted(k for k, c in _SLICE_CATEGORY.items() if c == "residual")
-    assert len(residual) == 10, (
+    # 10 -> 11: the optional conic producer spends part of that same capped
+    # chordal Shor grant, with no second grant for fallback or exact checking.
+    assert len(residual) == 11, (
         f"the carved-slice residual inventory changed ({len(residual)} entries, "
-        "expected 10). If you routed one through _role2_*, drop it from "
+        "expected 11). If you routed one through _role2_*, drop it from "
         "KNOWN_SLICES and lower this number; if you added one, route it "
         "instead.\n" + "\n".join(f"  {p}: {s}" for p, s in residual)
     )

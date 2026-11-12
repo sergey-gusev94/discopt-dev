@@ -342,3 +342,16 @@ def test_finite_but_invalid_native_bound_is_replaced():
     r = complete(m, r)
     assert r.bound == -1 and r.bound_valid
     abandon(m)
+
+
+@pytest.mark.parametrize("option", ["node_callback", "tuning", "verify_incumbent"])
+def test_custom_acceptance_or_mutating_callbacks_refuse(option, monkeypatch):
+    from discopt._relax import _chordal_shor_hooks as hooks
+
+    m, _ = network()
+    options = {option: False if option == "verify_incumbent" else object(), "time_limit": 60}
+    monkeypatch.setattr(
+        hooks, "recognize", lambda *args: pytest.fail("custom contract reached gate")
+    )
+    a, k, result = hooks.prepare(m, (), options)
+    assert a == () and k is options and result is None
