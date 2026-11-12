@@ -18,9 +18,14 @@ from discopt._relax.pedigree_lifting import (
     Refuse,
     facets,
     final_check,
-    install,
     plan,
+    prepare,
 )
+
+
+def _run_step(original, *args, **kwargs):
+    result, args, kwargs = prepare(inspect.signature(original), args, kwargs)
+    return original(*args, **kwargs) if result is None else result
 
 
 def family():
@@ -117,21 +122,48 @@ def test_remaining_time_fallback_and_no_mutation(monkeypatch):
         raise Refuse("invalid final rounding")
 
     monkeypatch.setattr(feature, "attempt", fail)
-    assert install(original)(m, time_limit=10) == "fallback"
+    assert _run_step(original, m, time_limit=10) == "fallback"
     assert 0 < received[0] < 9.995
     assert all(a is b for a, b in zip(m._constraints, constraints))
     assert all(a is b for a, b in zip(m._variables, variables))
 
 
-def test_off_entry_point_code_and_frames_equal_baseline():
-    # No hot solve source is edited: a disabled import returns every baseline
-    # decorator and the innermost solve bytecode untouched.
-    import discopt.solver as solver
-    from discopt.modeling.core import Model
+def test_entry_point_frame_layout_matches_baseline():
+    # The frozen baseline contract includes every decorator, all local/cell
+    # names and stack capacities. Only the existing outer timing layer may
+    # change bytecode; its frame layout and the inner call chain must not.
+    import hashlib
+    from pathlib import Path
 
-    assert inspect.unwrap(Model.solve).__code__.co_name == "solve"
-    if os.environ.get("DISCOPT_PEDIGREE_LIFTING") != "1":
-        assert "pedigree_lifting" not in solver.solve_model.__code__.co_filename
+    import discopt.solver as solver
+
+    if sys.version_info[:2] != (3, 12):
+        pytest.skip("the frozen baseline frame contract is for CPython 3.12")
+    expected = json.loads(Path(__file__).with_name("pedigree_baseline_frames.json").read_text())
+    for name, fn in (("Model.solve", Model.solve), ("solve_model", solver.solve_model)):
+        actual = []
+        while True:
+            c = fn.__code__
+            actual.append(
+                dict(
+                    name=c.co_name,
+                    qualname=c.co_qualname,
+                    varnames=list(c.co_varnames),
+                    cellvars=list(c.co_cellvars),
+                    freevars=list(c.co_freevars),
+                    nlocals=c.co_nlocals,
+                    stacksize=c.co_stacksize,
+                    bytecode=hashlib.sha256(c.co_code).hexdigest(),
+                )
+            )
+            if not hasattr(fn, "__wrapped__"):
+                break
+            fn = fn.__wrapped__
+        for a, e in zip(actual, expected[name], strict=True):
+            if a["qualname"] == "_stamp_layer_timing.<locals>.wrapper":
+                a.pop("bytecode")
+                e.pop("bytecode")
+            assert a == e
 
 
 def _fresh_attempt(options, conflict=False):
@@ -242,14 +274,15 @@ def test_attempt_fallback_preserves_keyword_scopes(monkeypatch):
 
     monkeypatch.setattr(feature, "attempt", fail)
     m = family()
-    assert install(original)(m, time_limit=10.0, deterministic=True) == "ordinary"
+    assert _run_step(original, m, time_limit=10.0, deterministic=True) == "ordinary"
     args, kw = seen[0]
     assert len(args) == 1 and args[0] is m
     assert kw["deterministic"] is True
     assert 0 < kw["time_limit"] < 10
 
 
-def test_fast_refusal_keeps_budget_and_json_stdout_clean(capsys):
+def test_fast_refusal_keeps_budget_and_json_stdout_clean(capsys, monkeypatch):
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     seen = []
 
     def original(model, time_limit=20.0, deterministic=False):
@@ -258,10 +291,114 @@ def test_fast_refusal_keeps_budget_and_json_stdout_clean(capsys):
 
     m = Model()
     m.continuous("x", lb=0, ub=1)
-    assert install(original)(m, time_limit=20.0, deterministic=True) == "ordinary"
+    assert _run_step(original, m, time_limit=20.0, deterministic=True) == "ordinary"
     assert seen == [(20.0, True)]
     output = capsys.readouterr()
     assert output.out == ""
     assert re.fullmatch(
         r"\[feature\] name=pedigree-lifting applicable=0 acted=0 seconds=[0-9.]+\n", output.err
     )
+
+
+@pytest.mark.parametrize("kind", ["slice", "constant", "power", "rhs", "body"])
+def test_non_scalar_capture_refuses_without_typeerror(kind):
+    from discopt._relax.pedigree_lifting import Budget, capture
+
+    m = family()
+    if kind == "slice":
+        X = m.binary("X", shape=(3, 2))
+        with pytest.raises(Refuse, match="scalar"):
+            capture(X[0], {}, Budget(time.perf_counter() + 10))
+        m._constraints[0].body = X[0] ** 2 + X[1] ** 2 + X[2] ** 2 + X[0] * X[2] + X[1] * X[2]
+    elif kind == "constant":
+        from discopt.modeling.core import Constant
+
+        with pytest.raises(Refuse, match="scalar"):
+            capture(Constant(np.array([1.0])), {}, Budget(time.perf_counter() + 10))
+        return
+    elif kind == "power":
+        m._constraints[0].body = m._variables[0] ** np.array([2.0])
+    elif kind == "rhs":
+        m._constraints[0].rhs = np.array([1.0])
+    else:
+        m._constraints[0].body = m.binary("y", shape=(1,))
+    with pytest.raises(Refuse, match="scalar"):
+        plan(m, time.perf_counter() + 10)
+    assert _run_step(lambda model, time_limit=10: "ordinary", m) == "ordinary"
+
+
+def test_negative_scalar_index_has_its_actual_column():
+    from discopt._relax.pedigree_lifting import Budget, capture
+
+    m = Model()
+    x = m.binary("x", shape=(3,))
+    assert capture(x[-1], {(id(x), j): j for j in range(3)}, Budget(time.perf_counter() + 10)) == {
+        (2,): Q(1)
+    }
+
+
+def test_backend_stop_reasons_are_not_all_time_limits():
+    import highspy
+    from discopt._relax.pedigree_lifting import stop_reason
+
+    for status, reason in (
+        ("kOptimal", "unresolved"),
+        ("kTimeLimit", "time_limit"),
+        ("kIterationLimit", "iteration_limit"),
+        ("kSolutionLimit", "solution_limit"),
+        ("kInterrupt", "interrupted"),
+    ):
+        assert stop_reason(getattr(highspy.HighsModelStatus, status)) == reason
+
+
+def test_near_zero_optimum_is_unresolved_after_cutoff_charge():
+    # Exhausting the uncorrected tree does not close the charged zero-objective
+    # interval. The stop label must not invent a time limit.
+    script = """
+import time, json
+from discopt import Model
+from discopt._relax.pedigree_lifting import plan, attempt
+m=Model(); x=[m.binary('x'+str(i)) for i in range(3)]
+m.minimize(0*x[0]); m.subject_to(x[0]**2+x[1]**2+x[2]**2+x[0]*x[2]+x[1]*x[2]<=1)
+t=time.perf_counter(); r=attempt(m,plan(m,t+10),{},t+10)
+print(json.dumps([r.status,r.termination,r.gap_certified,r.objective,r.bound]))
+"""
+    out = subprocess.run(
+        [sys.executable, "-c", script], text=True, capture_output=True, check=True, timeout=30
+    )
+    r = json.loads(out.stdout.splitlines()[-1])
+    assert r[:4] == ["feasible", "unresolved", False, 0.0]
+    assert r[4] < -1e-6
+
+
+@pytest.mark.parametrize("kind", ["slice"])
+def test_non_scalar_switch_on_falls_back_to_same_answer(kind):
+    script = """
+import json, numpy as np
+from discopt import Model
+m=Model()
+if KIND == 'slice':
+    X=m.binary('X',shape=(3,2)); y=m.binary('y')
+    m.subject_to(X[0]**2+X[1]**2+X[2]**2+X[0]*X[2]+X[1]*X[2]<=1)
+    m.subject_to(y-X[2]<=0); m.minimize(-y)
+else:
+    x=m.binary('x',shape=(2,)); m.minimize(-x[0])
+    m.subject_to(x[0]**np.array([2.])+x[1]**2<=1)
+r=m.solve(time_limit=20,threads=1,deterministic=True)
+print(json.dumps([r.status,r.objective,r.bound]))
+""".replace("KIND", repr(kind))
+    results = []
+    for switch in ("0", "1"):
+        out = subprocess.run(
+            [sys.executable, "-c", script],
+            env={**os.environ, "DISCOPT_PEDIGREE_LIFTING": switch},
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=40,
+        )
+        results.append(json.loads(out.stdout.splitlines()[-1]))
+        if switch == "1":
+            assert "acted=1" not in out.stderr
+    assert results[0] == results[1]
+    assert results[1][0:2] == ["optimal", -1.0]

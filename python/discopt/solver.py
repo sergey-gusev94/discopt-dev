@@ -13543,7 +13543,14 @@ def _stamp_layer_timing(fn: _F) -> _F:
             # #1682: every convexity charge accepted during THIS call is recorded
             # here and subtracted from the published bound below.
             with convexity_charge_scope() as _charge_scope:
-                result = fn(*args, **kwargs)
+                # Reuse existing locals: the pre-step returns before fn starts,
+                # preserving the ordinary callback stack in both switch modes.
+                if _pedigree_step is None:
+                    result = fn(*args, **kwargs)
+                else:
+                    result, args, kwargs = _pedigree_step(args, kwargs)
+                    if result is None:
+                        result = fn(*args, **kwargs)
         finally:
             _route_note = (
                 _ROUTE_FALLBACK_NOTE[_route_depth]
@@ -41073,8 +41080,9 @@ def _add_cut_witness(witnesses: list, x) -> None:
     if len(witnesses) > _CUT_WITNESS_CAP:
         del witnesses[0]
 
-# No entry-point wrapper or extra hot-frame locals when disabled.
+# Bind the pre-step at import time; it never wraps an entry point.
+_pedigree_step = None
 if os.environ.get("DISCOPT_PEDIGREE_LIFTING", "0") == "1":
-    from discopt._relax.pedigree_lifting import install as _install_pedigree_lifting
+    from discopt._relax.pedigree_lifting import prepare as _pedigree_prepare
 
-    solve_model = _install_pedigree_lifting(solve_model)
+    _pedigree_step = functools.partial(_pedigree_prepare, inspect.signature(solve_model))

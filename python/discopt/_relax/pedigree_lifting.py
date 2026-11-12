@@ -6,9 +6,8 @@ The certificate uses exact stored doubles. Refusal never mutates the input model
 
 from __future__ import annotations
 
-import functools
-import inspect
 import math
+import os
 import sys
 import time
 from dataclasses import dataclass
@@ -43,7 +42,15 @@ def bounded(x):
 
 
 def exact(x):
-    return bounded(float(x))
+    if np.ndim(x) != 0:
+        raise Refuse("non-scalar constant or side")
+    try:
+        value = float(x)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise Refuse("unsupported numeric scalar") from exc
+    if not math.isfinite(value):
+        raise Refuse("nonfinite numeric scalar")
+    return bounded(value)
 
 
 def up(x):
@@ -83,6 +90,8 @@ def capture(root, refs, budget):
     Products may contain constants and up to two variable leaves. No binary
     reduction or floating coefficient accumulation takes place here.
     """
+    if root.shape != ():
+        raise Refuse("non-scalar expression")
     result = {}
     budget.magnitude = Q(0)
     budget.repeated_linear = False
@@ -119,21 +128,26 @@ def capture(root, refs, budget):
             a = todo.pop()
             if isinstance(a, Constant):
                 coef = bounded(coef * exact(a.value))
-            elif isinstance(a, Variable) and a.size == 1:
+            elif isinstance(a, Variable) and a.shape == ():
                 factors.append(refs[(id(a), 0)])
             elif (
                 isinstance(a, IndexExpression)
                 and isinstance(a.base, Variable)
+                and a.shape == ()
+                and len(a.base.shape) == 1
                 and isinstance(a.index, (int, np.integer))
             ):
-                factors.append(refs[(id(a.base), int(a.index))])
+                index = int(a.index)
+                if not -a.base.size <= index < a.base.size:
+                    raise Refuse("index out of bounds")
+                factors.append(refs[(id(a.base), index % a.base.size)])
             elif isinstance(a, BinaryOp) and a.op == "*":
                 todo.extend((a.left, a.right))
             elif (
                 isinstance(a, BinaryOp)
                 and a.op == "**"
                 and isinstance(a.right, Constant)
-                and float(a.right.value) == 2
+                and exact(a.right.value) == 2
             ):
                 todo.extend((a.left, a.left))
             else:
@@ -301,6 +315,8 @@ def plan(model, deadline):
         raise Refuse("linear objective required")
     captured, quad = [], None
     for c in model._constraints:
+        if c.body.shape != () or np.ndim(c.rhs) != 0:
+            raise Refuse("non-scalar constraint body or side")
         p = capture(c.body, refs, budget)
         if any(len(k) == 2 for k in p):
             if quad is not None or c.sense != "<=":
@@ -469,7 +485,6 @@ def attempt(model, p, options, deadline):
         ("mip_abs_gap", 0.0),
         ("mip_feasibility_tolerance", 1e-6),
         ("random_seed", 0),
-        ("mip_max_nodes", min(int(options.get("max_nodes", 100000)), 2**31 - 1)),
         ("time_limit", max(0.0, deadline - time.perf_counter())),
     ]:
         if h.setOptionValue(k, v) != highspy.HighsStatus.kOk:
@@ -477,6 +492,12 @@ def attempt(model, p, options, deadline):
     _, why = _pass_model(h, highspy, sf, True, row_bounds=(np.array(rl), np.array(ru)))
     if why:
         raise Refuse(why)
+    if "max_nodes" in options:
+        if (
+            h.setOptionValue("mip_max_nodes", min(int(options["max_nodes"]), 2**31 - 1))
+            != highspy.HighsStatus.kOk
+        ):
+            raise Refuse("backend node limit")
     if h.run() == highspy.HighsStatus.kError:
         raise Refuse("backend error")
     if h.getModelStatus() not in (
@@ -516,7 +537,15 @@ def attempt(model, p, options, deadline):
         node_count=int(info.mip_node_count),
         solver_stats={"pedigree/E_m": up(E), "pedigree/g": g, "pedigree/Delta": up(p.delta)},
         algorithm_route="pedigree-lifting: final checked HiGHS MILP",
-        termination="gap" if done else "time_limit",
+        termination="gap"
+        if done
+        else (
+            "node_limit"
+            if h.getModelStatus() == highspy.HighsModelStatus.kIterationLimit
+            and "max_nodes" in options
+            and info.mip_node_count >= options["max_nodes"]
+            else stop_reason(h.getModelStatus())
+        ),
     )
 
 
@@ -540,6 +569,8 @@ def _possible_domains(model):
 
 def _marker(applicable, acted, elapsed):
     # Keep machine-readable JSON stdout clean; the harness captures both streams.
+    if os.environ.get("DISCOPT_FEATURE_MARKERS", "0") != "1":
+        return
     print(
         f"[feature] name=pedigree-lifting applicable={int(applicable)} "
         f"acted={int(acted)} seconds={elapsed:.9f}",
@@ -547,53 +578,70 @@ def _marker(applicable, acted, elapsed):
     )
 
 
-def install(original):
-    """Installed at module import only when the feature switch is on."""
-    signature = inspect.signature(original)
+def stop_reason(status):
+    """The backend stop reason is independent of the corrected gap."""
+    import highspy
 
-    @functools.wraps(original)
-    def solve(model, *args, **kwargs):
-        t0 = time.perf_counter()
-        bound = signature.bind(model, *args, **kwargs)
-        bound.apply_defaults()
-        opts = bound.arguments
-        limit = float(opts.get("time_limit", 3600))
-        deadline = t0 + limit
-        applicable = acted = False
-        # Respect explicit engine/callback/state requests by refusing the route.
-        incompatible = (
-            "solver",
-            "warm_start",
-            "initial_point",
-            "lazy_constraints",
-            "incumbent_callback",
-            "node_callback",
-            "cut_callback",
-            "highs_options",
-            "decomposition",
+    return {
+        highspy.HighsModelStatus.kOptimal: "unresolved",
+        highspy.HighsModelStatus.kTimeLimit: "time_limit",
+        highspy.HighsModelStatus.kIterationLimit: "iteration_limit",
+        highspy.HighsModelStatus.kSolutionLimit: "solution_limit",
+        highspy.HighsModelStatus.kInterrupt: "interrupted",
+    }[status]
+
+
+def prepare(signature, args, kwargs):
+    """Return (result or None, args, kwargs), before the ordinary solve starts.
+
+    Called from an existing timing layer, never left on an ordinary solve's
+    stack. No model mutation, result/bound transfer or ordinary-solve call here.
+    """
+    t0 = time.perf_counter()
+    bound = signature.bind(*args, **kwargs)
+    # Keep explicit options separate: in particular, a default branch-and-bound
+    # node limit is not a request for the same number of HiGHS nodes.
+    explicit = dict(bound.arguments)
+    bound.apply_defaults()
+    opts = bound.arguments
+    model = opts["model"]
+    limit = float(opts.get("time_limit", 3600))
+    deadline = t0 + limit
+    applicable = acted = False
+    incompatible = (
+        "solver",
+        "warm_start",
+        "initial_point",
+        "lazy_constraints",
+        "incumbent_callback",
+        "node_callback",
+        "cut_callback",
+        "highs_options",
+        "decomposition",
+    )
+    if any(opts.get(k) is not None for k in incompatible) or not _possible_domains(model):
+        _marker(False, False, time.perf_counter() - t0)
+        return None, args, kwargs
+    try:
+        p = plan(model, deadline)
+        applicable = True
+        result = attempt(
+            model, p, {k: v for k, v in opts.items() if k != "max_nodes" or k in explicit}, deadline
         )
-        if any(opts.get(k) is not None for k in incompatible) or not _possible_domains(model):
-            _marker(False, False, time.perf_counter() - t0)
-            return original(model, *args, **kwargs)
-        try:
-            p = plan(model, deadline)
-            applicable = True
-            result = attempt(model, p, opts, deadline)
-            acted = True
-        except (Refuse, KeyError, OverflowError, ValueError) as exc:
-            result = None
-            reason = str(exc)
-        elapsed = time.perf_counter() - t0
-        _marker(applicable, acted, elapsed)
-        if result is not None:
-            result.wall_time = elapsed
-            return result
+        acted = True
+    except Refuse as exc:
+        result = None
+        reason = str(exc)
+    elapsed = time.perf_counter() - t0
+    _marker(applicable, acted, elapsed)
+    if result is not None:
+        result.wall_time = elapsed
+        return result, args, kwargs
+    if os.environ.get("DISCOPT_FEATURE_MARKERS", "0") == "1":
         print(f"[pedigree-lifting] refused: {reason}", file=sys.stderr)
-        remaining = max(0.0, limit - elapsed)
-        # Preserve the caller's argument layout: existing scope decorators peek
-        # at keyword options such as deterministic and highs_options.
-        if args:
-            return original(model, remaining, *args[1:], **kwargs)
-        return original(model, **{**kwargs, "time_limit": remaining})
-
-    return solve
+    remaining = max(0.0, limit - elapsed)
+    if len(args) > 1:
+        args = (args[0], remaining, *args[2:])
+    else:
+        kwargs = {**kwargs, "time_limit": remaining}
+    return None, args, kwargs
