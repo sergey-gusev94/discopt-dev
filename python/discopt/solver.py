@@ -2443,6 +2443,8 @@ def _try_native_spatial_kernel(
     and the native tree against the outer ``Model.solve(time_limit=...)`` deadline."""
     if not _native_spatial_kernel_enabled():
         return None
+    if _mixfix_prepare_native is not None:
+        model, ub = _mixfix_prepare_native(model, lb, ub, n_vars, source)
     # #902 finding 3: this path used to hand ``SolveResult`` the caller's
     # ``rust_time``/``jax_time`` counters UNCHANGED, so a solve that spent ~7 s inside
     # the Rust tree reported ``rust_time`` ~1e-4 s and ``jax_time`` 0.0 (measured on
@@ -14511,6 +14513,13 @@ def solve_model(
         Contains solution values, objective, gap, node count, and
         per-layer profiling times (Rust, JAX, Python).
     """
+    # Preparation returns before the ordinary solve starts. Reuse an existing
+    # local so neither switch setting changes this frame's allocation.
+    if _mixfix_prepare is not None:
+        result, time_limit = _mixfix_prepare(model, locals())
+        if result is not None:
+            return result
+        del result
     # #1940: the arguments exactly as received, before anything below rebinds one.
     # The lift race re-enters ``solve_model`` with these, so each of its arms is
     # the same solve the caller asked for, differing only in its time limit.
@@ -41074,12 +41083,7 @@ def _add_cut_witness(witnesses: list, x) -> None:
         del witnesses[0]
 
 
-# Import-time selection keeps the disabled solve entry and callback stack intact.
+# Import-time selection adds no solve or native-kernel wrapper.
+_mixfix_prepare = _mixfix_prepare_native = None
 if os.environ.get("DISCOPT_MIX_FIX", "0") == "1":
-    from discopt.solvers.mix_fix import (
-        wrap_native as _mixfix_wrap_native,
-        wrap_solve as _mixfix_wrap_solve,
-    )
-
-    _try_native_spatial_kernel = _mixfix_wrap_native(_try_native_spatial_kernel)
-    solve_model = _mixfix_wrap_solve(solve_model)
+    from discopt.solvers.mix_fix import prepare as _mixfix_prepare, prepare_native as _mixfix_prepare_native

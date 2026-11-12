@@ -156,7 +156,7 @@ def test_installation_refuses_round_to_zero_interval():
 def test_caps_are_private_to_native_attempt_and_preserve_accepted_point(capsys):
     from types import SimpleNamespace
     import numpy as np
-    from discopt.solvers.mix_fix import wrap_native, wrap_solve
+    from discopt.solvers.mix_fix import prepare_native, prepare
     model = delivery_toy()
     original_rows = list(model._constraints)
     original_upper = np.ones(5)
@@ -168,18 +168,21 @@ def test_caps_are_private_to_native_attempt_and_preserve_accepted_point(capsys):
         assert verify_point(model, [1e-6, 1e-6, 0.2, 0, 1]).ok
         return SimpleNamespace(wall_time=0, python_time=0)
 
-    native = wrap_native(kernel)
+    def native(model, lb, ub, n_vars, source=None):
+        model, ub = prepare_native(model, lb, ub, n_vars, source)
+        return kernel(model, lb, ub, n_vars, source)
 
     def ordinary(model, time_limit=60, **kwargs):
         assert float(model._variables[1].ub) == 1
         return native(model, np.array([0, 0, -1, 0, 0]), original_upper, 5)
 
-    result = wrap_solve(ordinary)(model)
+    result, remaining = prepare(model, {'time_limit': 60})
+    result = result if result is not None else ordinary(model, time_limit=remaining)
     assert len(calls) == 1 and calls[0] is not model
     assert float(model._variables[1].ub) == 1
     assert original_upper[1] == 1
     assert all(a is b for a, b in zip(original_rows, model._constraints))
-    assert result.wall_time > 0
+    assert remaining < 60
     assert 'applicable=1 acted=1 seconds=' in capsys.readouterr().out
 
 
@@ -187,7 +190,7 @@ def test_caps_are_private_to_native_attempt_and_preserve_accepted_point(capsys):
 def test_native_premise_or_map_change_refuses_caps(change, capsys):
     from types import SimpleNamespace
     import numpy as np
-    from discopt.solvers.mix_fix import wrap_native, wrap_solve
+    from discopt.solvers.mix_fix import prepare_native, prepare
     model = delivery_toy()
     seen = []
 
@@ -196,7 +199,9 @@ def test_native_premise_or_map_change_refuses_caps(change, capsys):
         assert ub[1] == 1
         return SimpleNamespace(wall_time=0, python_time=0)
 
-    native = wrap_native(kernel)
+    def native(model, lb, ub, n_vars, source=None):
+        model, ub = prepare_native(model, lb, ub, n_vars, source)
+        return kernel(model, lb, ub, n_vars, source)
 
     def ordinary(model, time_limit=60, **kwargs):
         source = None
@@ -210,7 +215,9 @@ def test_native_premise_or_map_change_refuses_caps(change, capsys):
         n_vars = 4 if change == 'columns' else 5
         return native(model, lower, upper, n_vars, source=source)
 
-    wrap_solve(ordinary)(model)
+    result, remaining = prepare(model, {'time_limit': 60})
+    assert result is None
+    ordinary(model, time_limit=remaining)
     assert seen == [1]
     assert 'acted=0' in capsys.readouterr().out
 
@@ -218,7 +225,7 @@ def test_native_premise_or_map_change_refuses_caps(change, capsys):
 def test_native_decline_leaves_python_fallback_uncapped():
     from types import SimpleNamespace
     import numpy as np
-    from discopt.solvers.mix_fix import wrap_native, wrap_solve
+    from discopt.solvers.mix_fix import prepare_native, prepare
     model = delivery_toy()
     calls = []
 
@@ -227,7 +234,9 @@ def test_native_decline_leaves_python_fallback_uncapped():
         calls.append('native')
         return None
 
-    native = wrap_native(kernel)
+    def native(model, lb, ub, n_vars, source=None):
+        model, ub = prepare_native(model, lb, ub, n_vars, source)
+        return kernel(model, lb, ub, n_vars, source)
 
     def ordinary(model, time_limit=60, **kwargs):
         upper = np.ones(5)
@@ -236,12 +245,14 @@ def test_native_decline_leaves_python_fallback_uncapped():
         calls.append('python')
         return SimpleNamespace(wall_time=0, python_time=0)
 
-    wrap_solve(ordinary)(model)
+    result, remaining = prepare(model, {'time_limit': 60})
+    assert result is None
+    ordinary(model, time_limit=remaining)
     assert calls == ['native', 'python']
 
 
-def test_wrapper_returns_certified_infeasible_without_search(capsys):
-    from discopt.solvers.mix_fix import wrap_solve
+def test_preparation_returns_certified_infeasible_without_search(capsys):
+    from discopt.solvers.mix_fix import prepare
     model = delivery_toy()
     inventory = model.continuous('inventory', lb=0, ub=1)
     model.subject_to(inventory - model._variables[1] == -0.1)
@@ -249,7 +260,8 @@ def test_wrapper_returns_certified_infeasible_without_search(capsys):
     def ordinary(model, time_limit=60, **kwargs):
         pytest.fail('a certified contradiction must precede search')
 
-    result = wrap_solve(ordinary)(model)
+    result, remaining = prepare(model, {'time_limit': 60})
+    result = result if result is not None else ordinary(model, time_limit=remaining)
     assert result.status == 'infeasible'
     assert result.gap_certified
     assert result.objective is None and result.bound is None
@@ -257,8 +269,8 @@ def test_wrapper_returns_certified_infeasible_without_search(capsys):
     assert 'acted=1' in capsys.readouterr().out
 
 
-def test_refusal_passes_original_call_arguments_unchanged():
-    from discopt.solvers.mix_fix import wrap_solve
+def test_refusal_returns_remaining_time_before_ordinary_call():
+    from discopt.solvers.mix_fix import prepare
     model = delivery_toy()
     calls = []
 
@@ -266,8 +278,10 @@ def test_refusal_passes_original_call_arguments_unchanged():
         calls.append((model, time_limit, solver, kwargs))
         return object()
 
-    wrap_solve(ordinary)(model, time_limit=12, solver='scip')
-    assert calls == [(model, 12, 'scip', {})]
+    result, remaining = prepare(model, {'time_limit': 12, 'solver': 'scip'})
+    assert result is None and 0 < remaining <= 12
+    ordinary(model, time_limit=remaining, solver='scip')
+    assert calls == [(model, remaining, 'scip', {})]
 
 
 def test_large_affine_objective_uses_a_degree_screen():
@@ -331,7 +345,7 @@ def test_imported_network_certificates(name, records, deliveries, margin):
 
 @pytest.mark.parametrize('option', ['nlp_bb', 'presolve_reverse_ad', 'presolve_polynomial'])
 def test_uncovered_solve_modes_refuse_before_action(option):
-    from discopt.solvers.mix_fix import wrap_solve
+    from discopt.solvers.mix_fix import prepare
     model = delivery_toy()
     calls = []
 
@@ -340,7 +354,9 @@ def test_uncovered_solve_modes_refuse_before_action(option):
         calls.append(model)
         return object()
 
-    wrap_solve(ordinary)(model, **{option: True})
+    result, remaining = prepare(model, {'time_limit': 60, option: True})
+    assert result is None
+    ordinary(model, time_limit=remaining, **{option: True})
     assert calls == [model]
     assert float(model._variables[1].ub) == 1
 
@@ -374,7 +390,7 @@ def test_native_driver_installs_checked_pricing_before_incumbent_adoption(monkey
     import numpy as np
     import discopt._rust as rust
     import discopt.solver as solver
-    from discopt.solvers.mix_fix import wrap_native, wrap_solve
+    from discopt.solvers.mix_fix import prepare_native, prepare
     model = delivery_toy()
     calls = []
     driver = rust.solve_spatial_tree_py
@@ -386,16 +402,29 @@ def test_native_driver_installs_checked_pricing_before_incumbent_adoption(monkey
         return driver(**kwargs)
 
     monkeypatch.setattr(rust, 'solve_spatial_tree_py', trace)
-    # The ordinary production helper may already have the import-time wrapper.
-    native = solver._try_native_spatial_kernel
-    if not hasattr(native, '__wrapped__'):
-        native = wrap_native(native)
+    def native(model, lb, ub, n_vars, *args):
+        model, ub = prepare_native(model, lb, ub, n_vars)
+        return solver._try_native_spatial_kernel(model, lb, ub, n_vars, *args)
 
     def ordinary(model, time_limit=10, **kwargs):
         return native(model, np.array([0, 0, -1, 0, 0]), np.ones(5), 5,
                       1e-4, 10, time_limit, time.perf_counter(), 0, 0)
 
-    result = wrap_solve(ordinary)(model)
+    result, remaining = prepare(model, {'time_limit': 60})
+    result = result if result is not None else ordinary(model, time_limit=remaining)
     assert result is not None and result.status == 'optimal'
     assert calls, 'the native incumbent-pricing driver must execute'
     assert float(model._variables[1].ub) == 1
+
+
+def test_nested_solve_cannot_capture_a_presolved_box():
+    from discopt.modeling.core import _SOLVE_DEPTH
+    from discopt.solvers.mix_fix import prepare
+    model = delivery_toy()
+    token = _SOLVE_DEPTH.set(2)
+    try:
+        result, remaining = prepare(model, {'time_limit': 60})
+    finally:
+        _SOLVE_DEPTH.reset(token)
+    assert result is None and remaining <= 60
+    assert '_mixfix_pending_native' not in model.__dict__

@@ -1,15 +1,17 @@
 # Mixfix acceptance and route ownership
 
-`DISCOPT_MIX_FIX=1` is selected at import time. Disabled `Model.solve`,
-`solve_model` and `_try_native_spatial_kernel` retain their original functions,
-locals and call frames. The feature enables no other solver switch.
+`DISCOPT_MIX_FIX=1` is selected at import time. `Model.solve` and `solve_model` receive no added wrappers. A preparation step
+returns before ordinary solving begins, including on refusal. It reuses an
+existing local, preserving the original local count and stack allocation with
+both switch settings. The native admission step also returns before the native driver begins;
+it adds no live wrapper frame. Disabled steps are import-time null hooks. The feature enables no other solver switch.
 
 A completed network contradiction returns before any incumbent is proposed or
 used. It is an original-model certificate, including the declared variable box,
 all used row allowances and every product inflow outside the selected delivery
 set. It does not infer infeasibility from a downstream solver's result.
 
-Individual caps are deferred to `_try_native_spatial_kernel`. The outer scope
+Individual caps are deferred to `_try_native_spatial_kernel`. A one-use pending plan
 retains the original constraints, expression roots, sides, variable identities,
 types and objective expression. At the native call site, all must still match;
 current declared bounds must be inside their originals. Builder-resident rows,
@@ -24,8 +26,9 @@ and the actual native box. No caller-owned row, variable or bound array changes.
 `Model.__deepcopy__` and `Expression.__deepcopy__` copy node fields through a
 children-first memo without algebraic reconstruction, preserving evaluation
 order and constants. If the native attempt declines, the ordinary Python
-fallback receives the original model and bounds. Nested solves cannot publish
-a second feature certificate in the parent scope.
+fallback receives the original model and bounds. Nested `Model.solve` and `solve_model` calls refuse recapture of a working box.
+The first native attempt consumes the plan; a later solve clears any unused
+plan before preparing its own. Plans are never inherited by another model.
 
 ## Every incumbent-accepting route in the admitted native attempt
 
