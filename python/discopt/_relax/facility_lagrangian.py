@@ -926,7 +926,8 @@ def master(structure, work):
     checkpoint_score = _real(best)
     final_deadline, final_visits = work.deadline, work.max_visits
     remaining = max(0.0, final_deadline - time.perf_counter())
-    work.deadline = time.perf_counter() + min(6.0, 0.6 * remaining)
+    proposal_seconds = min(6.0, 0.6 * remaining)
+    work.deadline = time.perf_counter() + proposal_seconds
     work.max_visits = work.visits + int(0.6 * max(0, final_visits - work.visits))
     weak_deadline = min(work.deadline, time.perf_counter() + 2.0)
     iteration = -1
