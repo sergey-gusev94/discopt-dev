@@ -446,6 +446,7 @@ def test_copied_worker_context_cannot_recapture_a_presolved_box(monkeypatch):
     monkeypatch.setattr(mixfix, 'capture', trace)
     with _solve_owns_model(model):
         assert mixfix.prepare(model, {'time_limit': 60})[0] is None
+        pending = model._mixfix_pending_native
         model._variables[1].ub = 0.5
         context = contextvars.copy_context()
         with ThreadPoolExecutor(max_workers=1) as worker:
@@ -453,7 +454,7 @@ def test_copied_worker_context_cannot_recapture_a_presolved_box(monkeypatch):
                                                model, {'time_limit': 60}).result()
         assert result is None and remaining <= 60
         assert captures == [1.0]
-        assert '_mixfix_pending_native' not in model.__dict__
+        assert model._mixfix_pending_native is pending
     # A new caller entry has a new ownership token and may certify again.
     with _solve_owns_model(model):
         mixfix.prepare(model, {'time_limit': 60})

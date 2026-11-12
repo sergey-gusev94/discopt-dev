@@ -832,7 +832,6 @@ def prepare(model, options):
         SolveResult, _SOLVE_DEPTH, _SOLVE_OWNED_MODELS, solve_entry_box,
     )
 
-    model.__dict__.pop('_mixfix_pending_native', None)
     start = time.monotonic()
     limit = float(options.get('time_limit', 3600))
     applicable = False
@@ -852,6 +851,7 @@ def prepare(model, options):
             # Existing ownership contexts cross copied worker contexts. A stack
             # walk cannot detect a parent suspended on another thread.
             model._mixfix_seen_entry = entry
+        model.__dict__.pop('_mixfix_pending_native', None)
         for name in ('lazy_constraints', 'incumbent_callback', 'node_callback',
                      'cut_callback', 'decomposition', 'decomposition_structure'):
             if options.get(name) is not None:
