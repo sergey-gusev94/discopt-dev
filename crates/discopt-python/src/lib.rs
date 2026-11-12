@@ -13,6 +13,7 @@ mod bnb_bindings;
 mod convex_bindings;
 mod decomp_bindings;
 mod expr_bindings;
+mod frustrated_cycles;
 mod lp_bindings;
 mod nl_bindings;
 mod spatial_bindings;
@@ -27,6 +28,8 @@ fn version() -> &'static str {
 #[pymodule]
 fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
+    m.add_function(wrap_pyfunction!(frustrated_cycles::frustrated_cycle_pack, m)?)?;
+    m.add_function(wrap_pyfunction!(frustrated_cycles::frustrated_cycle_separate, m)?)?;
     m.add_class::<batch::PyBatchDispatcher>()?;
     m.add_class::<bnb_bindings::PyTreeManager>()?;
     m.add_class::<expr_bindings::PyModelRepr>()?;
