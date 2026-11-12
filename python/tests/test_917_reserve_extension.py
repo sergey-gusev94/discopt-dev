@@ -55,6 +55,19 @@ class _FakeModel:
     pass
 
 
+@pytest.fixture(autouse=True)
+def _restore_role1_deadline():
+    # These unit tests call the extension helper outside a scoped solve. It
+    # intentionally updates role 1; restore that context before another test
+    # asks what an unscoped deterministic budget should return.
+    from discopt.solver import _ROLE1_DEADLINE
+    token=_ROLE1_DEADLINE.set(None)
+    try:
+        yield
+    finally:
+        _ROLE1_DEADLINE.reset(token)
+
+
 @pytest.fixture
 def ext(monkeypatch):
     def _set(value):
