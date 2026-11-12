@@ -412,7 +412,8 @@ def test_wrong_direction_carrier_refuses(sense):
         m.maximize(t)
     with pytest.raises(Refusal, match="carrier direction"):
         attempt(m, 10)
-    assert m.solve(time_limit=10, threads=1).status != "optimal"
+    with pytest.warns(UserWarning, match="very large or infinite"):
+        assert m.solve(time_limit=10, threads=1).status != "optimal"
 
 
 def test_allowance_and_native_accepted_ambiguous_row():
@@ -615,6 +616,17 @@ def test_exhaustive_owned_rows_and_interrupted_cover_fuzz():
         cubic = rng.randrange(-5, 6)
         pool.add_cubic_costs(0, [(7, cubic)] if n >= 3 else [])
         columns = pool.winners(list(range(pool.summary()[0])))
+        for _, mask, cost in columns:
+            exact = (
+                c
+                + sum(a[i] for i in range(n) if mask >> i & 1)
+                + sum(
+                    q[i][j] for i, j in combinations(range(n), 2) if mask >> i & 1 and mask >> j & 1
+                )
+            )
+            if n >= 3 and mask & 7 == 7:
+                exact += cubic
+            assert cost == exact
         dp = [10**9] * (allmask + 1)
         dp[0] = 0
         for mask in range(1, allmask + 1):
