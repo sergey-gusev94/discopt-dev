@@ -684,11 +684,12 @@ def test_record_source_and_constant_refusals(guard):
     if guard=='unmatched_constant':mside=Q(1)
     if guard=='source_in_volume':
         volume[(6,)]=Q(1);mass={(0,1):Q(1),(2,6):Q(-1)}
+        upper[2]=upper[6]=Q(0)
     if guard=='negative_bound':lower[2]=Q(-1)
     if guard=='multiple_negative':
         volume.update({(3,):Q(1),(4,):Q(-1),(5,):Q(1)})
         mass={(0,1):Q(1),(2,):Q(-9,10),(3,):Q(9,10),(4,):Q(-1,2),(5,):Q(1,2)}
-        upper[3]=upper[5]=Q(0)
+        upper[2]=upper[3]=upper[4]=upper[5]=Q(0)
     p=Problem([Row(volume,Q(0),Q(0),Q(1,1000)),Row(mass,mside,mside,Q(1,1000))],lower,upper,lower[:],upper[:],set(),Q(0))
     c=Certifier(p,Budget());c.index()
     assert c._record(1,1,{0:Q(1)},0) is None
