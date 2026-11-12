@@ -242,7 +242,9 @@ def complete(model, result):
         sign = objective_sense_sign(model)
         internal = None if result.objective is None else sign * float(result.objective)
         state.observe(internal)
-        native = None if result.bound is None else sign * float(result.bound)
+        native = (
+            None if result.bound is None or not result.bound_valid else sign * float(result.bound)
+        )
         if native is None or not math.isfinite(native) or certificate.bound > native:
             value = certificate.bound
             if internal is not None and math.isfinite(internal):
@@ -291,12 +293,12 @@ class _Tree:
 
         def call(*args, **kwargs):
             answer = value(*args, **kwargs)
-            if name == "initialize" and not self._state.crossed:
-                self._native.seed_root_bound(self._state.certificate.bound)
-                self._state.acted = True
             incumbent = self._native.incumbent()
             if incumbent is not None:
                 self._state.observe(incumbent[1])
+            if name == "initialize" and not self._state.crossed:
+                self._native.seed_root_bound(self._state.certificate.bound)
+                self._state.acted = True
             return answer
 
         return call

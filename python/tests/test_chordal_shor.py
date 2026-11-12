@@ -290,3 +290,55 @@ def test_scaled_norm_does_not_exclude_native_boundary_witness():
     p = recognize(m, b)
     bounds, norms, allowances = accepted_domain(m, p, b)
     assert norms[0][1] >= Q(1.05)
+
+
+def test_near_tolerance_incumbent_clears_certification():
+    m = dm.Model()
+    x = m.continuous("x", lb=0, ub=2)
+    m.subject_to(x >= 1)
+    m.minimize(1000 * x)
+    point = {"x": 1 - 5e-7}
+    assert witness(m, point)
+    _STATES.set({id(m): State(m, None, Certificate(1000.0, Q(1000)), 0.0)})
+    r = dm.SolveResult(
+        status="optimal",
+        objective=1000 * point["x"],
+        bound=1000 * point["x"],
+        bound_valid=True,
+        x=point,
+        gap_certified=True,
+    )
+    r = complete(m, r)
+    assert not r.gap_certified and r.status == "feasible"
+    abandon(m)
+
+
+def test_existing_incumbent_is_checked_before_seeding():
+    m, _ = network()
+    p = recognize(m, Budget())
+
+    class Native:
+        def initialize(self):
+            pass
+
+        def incumbent(self):
+            return np.ones(5), 999.9995
+
+        def seed_root_bound(self, value):
+            raise AssertionError("crossed seed was installed")
+
+    state = State(m, p, Certificate(1000.0, Q(1000)), 0.0)
+    _STATES.set({id(m): state})
+    tree_factory(lambda *args: Native())().initialize()
+    assert state.crossed and not state.acted
+    abandon(m)
+
+
+def test_finite_but_invalid_native_bound_is_replaced():
+    m, _ = network()
+    p = recognize(m, Budget())
+    _STATES.set({id(m): State(m, p, Certificate(-1.0, Q(-1)), 0.0)})
+    r = dm.SolveResult(status="unknown", bound=1e9, bound_valid=False)
+    r = complete(m, r)
+    assert r.bound == -1 and r.bound_valid
+    abandon(m)
