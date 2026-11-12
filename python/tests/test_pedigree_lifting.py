@@ -355,12 +355,12 @@ def test_near_zero_optimum_is_unresolved_after_cutoff_charge():
     # Exhausting the uncorrected tree does not close the charged zero-objective
     # interval. The stop label must not invent a time limit.
     script = """
-import time, json
+import os, json
+os.environ["DISCOPT_PEDIGREE_LIFTING"]="1"
 from discopt import Model
-from discopt._relax.pedigree_lifting import plan, attempt
 m=Model(); x=[m.binary('x'+str(i)) for i in range(3)]
 m.minimize(0*x[0]); m.subject_to(x[0]**2+x[1]**2+x[2]**2+x[0]*x[2]+x[1]*x[2]<=1)
-t=time.perf_counter(); r=attempt(m,plan(m,t+10),{},t+10)
+r=m.solve(time_limit=10)
 print(json.dumps([r.status,r.termination,r.gap_certified,r.objective,r.bound]))
 """
     out = subprocess.run(
