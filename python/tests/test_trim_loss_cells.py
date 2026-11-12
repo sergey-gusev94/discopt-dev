@@ -368,6 +368,37 @@ def test_benchmark_nl_certificate(name):
     a = attempt(m, 60)
     caps, patterns, z = TARGETS[name]
     assert a.decoded.caps == caps and len(a.decoded.patterns) == patterns
+    # Enumerate all weak compositions up to the knife limit independently of
+    # the production resource-pruned enumerator, then filter the resource band.
+    widths, demands, lower, width, knife = {
+        "2": ([460, 570], [8, 7], 1700, 1900, 5),
+        "4": ([330, 360, 385, 415], [8, 7, 12, 11], 1700, 1900, 5),
+        "5": ([330, 360, 370, 415, 435], [12, 6, 15, 6, 9], 1800, 2000, 5),
+        "6": ([330, 360, 380, 430, 490, 530], [8, 16, 12, 7, 14, 16], 2100, 2200, 5),
+        "7": ([550, 630, 685, 720, 760, 810, 850], [8, 11, 15, 5, 8, 12, 6], 3200, 3400, 6),
+        "12": ([350, 450, 550, 650, 700, 740, 800, 840, 910, 960, 1010, 1060],
+               [10, 28, 48, 28, 40, 30, 21, 22, 8, 8, 9, 8], 2000, 2100, 5),
+    }[name[3:]]
+    d = a.decoded
+    assert [v for _, v in d.demand_rows] == demands and d.knife == knife
+    assert (list(d.weights), d.width) in ((widths, width), ([1] * len(widths), knife))
+    content_caps = {"2": [4, 3], "4": [4, 5, 4, 2], "5": [3, 5, 5, 4, 3],
+                      "6": [2, 3, 3, 5, 3, 4], "7": [6, 5, 4, 4, 4, 4, 4],
+                      "12": [6, 4, 3, 3, 3, 2, 2, 2, 2, 2, 2, 1]}[name[3:]]
+    for i, item in enumerate(d.items):
+        cap = content_caps[i] if name.startswith("tls") else knife
+        for x in item:
+            assert sorted(d.counts[x].domain) == list(range(cap + 1))
+    def compositions(length, remaining):
+        if length == 0:
+            yield ()
+        else:
+            for first in range(remaining + 1):
+                for rest in compositions(length - 1, remaining - first):
+                    yield (first, *rest)
+    expected = {p for p in compositions(len(widths), knife)
+                if lower <= sum(w * v for w, v in zip(widths, p)) <= width}
+    assert set(map(tuple, d.patterns)) == expected
     assert a.point is not None
     exact = a.source.check(a.point)
     rolls, slots = {

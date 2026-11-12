@@ -4,7 +4,7 @@
 //! for a native solver model: a caller must first prove recognition, complete
 //! domains and patterns, and the native acceptance envelope. The returned exact
 //! cost still needs the objective allowance, original-row witness checks and
-//! outward publication. No solve entry point calls this module yet.
+//! outward publication. Native solver integration belongs to the Python adapter.
 //!
 //! Work counts scalar arithmetic/comparisons, array accesses and explicit loop
 //! control. Fixed conservative tariffs for short formulas are documented at
