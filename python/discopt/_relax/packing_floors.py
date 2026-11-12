@@ -11,10 +11,12 @@ from fractions import Fraction
 import functools
 import weakref
 import math
+import logging
 import os
 import time
 
 INF = math.inf
+logger = logging.getLogger(__name__)
 
 
 class Refuse(Exception):
@@ -890,10 +892,12 @@ def prepare(model):
                 v = model._variables[i]
                 if lo <= float(v.ub) and hi >= float(v.lb) and (lo > float(v.lb) or hi < float(v.ub)):
                     updates.append((i, lo, hi))
-            except Exception:
+            except Exception as exc:
                 # Optional strengthening must not prevent the original solve.
+                logger.debug("Packing certificate refused: %s: %s", type(exc).__name__, exc)
                 continue
-    except Exception:
+    except Exception as exc:
+        logger.debug("Packing recognition refused: %s: %s", type(exc).__name__, exc)
         updates = []
     old = []
     try:
@@ -901,7 +905,8 @@ def prepare(model):
             v = model._variables[i]
             old.append((v, v.lb, v.ub))
             v.lb, v.ub = max(float(v.lb), lo), min(float(v.ub), hi)
-    except Exception:
+    except Exception as exc:
+        logger.debug("Packing update rolled back: %s: %s", type(exc).__name__, exc)
         for v, lo, hi in old:
             v.lb, v.ub = lo, hi
         updates = []
