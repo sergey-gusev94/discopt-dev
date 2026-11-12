@@ -796,24 +796,36 @@ class Decoded:
         return point
 
 
-def sqrt_up(x):
+def _root_bounds(x):
+    # Normalize to [1/2, 4); integer sqrt brackets the result without
+    # converting the radicand to double. Keep every temporary below 2048 bits.
     if x < 0:
         raise Refusal("root enclosure")
-    y = math.sqrt(float(x))
-    if not math.isfinite(y):
-        raise Refusal("root overflow")
-    while F(y) * F(y) < x:
-        y = math.nextafter(y, math.inf)
-    return F(math.nextafter(y, math.inf))
+    if not x:
+        return F(0), F(0)
+    x = F(x)
+    n, d = x.numerator, x.denominator
+    precision = min(64, (2048 - max(n.bit_length(), d.bit_length()) - 4) // 2)
+    if precision < 16:
+        raise Refusal("root enclosure precision")
+    exponent = 2 * ((n.bit_length() - d.bit_length()) // 2)
+    shift = 2 * precision - exponent
+    scaled = (n << shift) // d if shift >= 0 else n // (d << -shift)
+    root = math.isqrt(scaled)
+    shift = exponent // 2 - precision
+    unit = F(2) ** shift
+    lo, hi = root * unit, (root + 1) * unit
+    if not lo * lo <= x < hi * hi:
+        raise Refusal("root enclosure check")
+    return lo, hi
+
+
+def sqrt_up(x):
+    return _root_bounds(x)[1]
 
 
 def sqrt_down(x):
-    if x < 0:
-        raise Refusal("root enclosure")
-    y = math.sqrt(float(x))
-    while F(y) * F(y) > x:
-        y = math.nextafter(y, -math.inf)
-    return max(F(0), F(math.nextafter(y, -math.inf)))
+    return _root_bounds(x)[0]
 
 
 class Certificate:

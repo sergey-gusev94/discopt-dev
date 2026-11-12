@@ -463,3 +463,14 @@ def test_interrupted_certificate_cannot_cross_a_later_refusal():
     assert finish(m, ordinary) is ordinary
     assert ordinary.objective == ordinary.bound == 0 and ordinary.bound_source == "bnb_tree"
     assert "_trim_loss_prework" not in m.__dict__
+
+
+def test_root_enclosures_do_not_step_through_underflow():
+    from discopt.solvers.trim_loss_cells import sqrt_up, sqrt_down
+
+    for q in (F(1, 2**1500), F(2**1500), F(2)):
+        lo, hi = sqrt_down(q), sqrt_up(q)
+        assert lo * lo <= q < hi * hi
+        assert hi <= lo * (1 + F(1, 2**60))
+    with pytest.raises(Refusal, match="root enclosure precision"):
+        sqrt_up(F(1, 2**2044))
