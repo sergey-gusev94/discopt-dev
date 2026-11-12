@@ -559,7 +559,8 @@ def attempt(model, seconds, *, stats=None, scan_only=False, search_limit=200_000
         full_objective[()] = kappa
         return BoundCertificate(kappa+Q(bound,denominator*65536),
             tuple(v.name for v in variables), tuple(_row_key(p,s) for p,s,_ in original),
-            full_objective, sign,budget.deadline)
+            full_objective, sign,budget.deadline,
+            "bound-target" if pool.bound_from_target() else "bound-L")
     selected = pool.winners(winner)
     ones = set()
     if kind == 'P':
@@ -611,6 +612,7 @@ class BoundCertificate:
     objective: dict
     sign: int
     deadline: float=math.inf
+    origin: str="bound-L"
 
 
 def _alias_maps(variables, original):
@@ -733,7 +735,7 @@ def enter(entry):
         result=attempt(model,float(entry['time_limit']),stats=state,search_limit=_SEARCH_LIMIT)
         if isinstance(result,BoundCertificate):
             state.update(safe=transported_bound(model,result),certificate=result,
-                         fingerprint=_fingerprint(model),outcome='bound-L',acted=True)
+                         fingerprint=_fingerprint(model),outcome=result.origin,acted=True)
             model.__dict__[_BINDING]=state
             return None
         state.update(outcome='proof-finish',acted=True)
@@ -788,8 +790,8 @@ def finish(result,args,kwargs):
         result._set_bound(value,valid=True,source='root_relaxation')
     result.solver_stats=dict(result.solver_stats or {})
     result.solver_stats['partitionpatterns/root_seeds']=state.get('seeded',0)
-    print('[partitionpatterns] outcome=bound-L seeds=%d exact=%s safe=%.17g'%(
-        state.get('seeded',0),str(cert.exact),safe),flush=True)
+    print('[partitionpatterns] outcome=%s seeds=%d exact=%s safe=%.17g'%(
+        cert.origin,state.get('seeded',0),str(cert.exact),safe),flush=True)
     return result
 
 

@@ -34,6 +34,7 @@ pub struct PartitionPool {
     search_limit: u64,
     final_ok: bool,
     publication_ok: bool,
+    target_bound: bool,
 }
 #[pymethods]
 impl PartitionPool {
@@ -54,6 +55,7 @@ impl PartitionPool {
             search_limit: 200_000_000,
             final_ok: true,
             publication_ok: true,
+            target_bound: false,
         })
     }
     /// Enumerate a group. A row applies when all owner bits are selected. Its polynomial
@@ -462,6 +464,7 @@ impl PartitionPool {
         proposals: Vec<Vec<i128>>,
         scan_limit: u64,
     ) -> PyResult<(bool, i128, Vec<usize>, u64)> {
+        self.target_bound = false;
         self.search_limit = scan_limit.min(200_000_000);
         self.check()?;
         if !self.final_ok {
@@ -655,11 +658,15 @@ impl PartitionPool {
                 return Ok((true, trial, trial_win, self.search_scans));
             }
             proved = target;
+            self.target_bound = true;
             if target == incumbent {
                 return Ok((true, incumbent, winner, self.search_scans));
             }
         }
         Ok((false, proved, Vec::new(), self.search_scans))
+    }
+    fn bound_from_target(&self) -> bool {
+        self.target_bound
     }
     fn winners(&self, indices: Vec<usize>) -> PyResult<Vec<(u64, u64, i128)>> {
         indices

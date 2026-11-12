@@ -237,3 +237,12 @@ def test_bound_reaches_inner_root_and_leaves_no_certificate_on_model(monkeypatch
     assert r.solver_stats['partitionpatterns/root_seeds']>=1
     assert '_partition_pattern_certificate' not in m.__dict__
     assert feature._ACTIVE_REQUEST.get() is None
+
+
+def test_completed_failed_targets_survive_interruption_without_a_point():
+    pool=PartitionPool(3,5)
+    q=[[0,-20,-20],[-20,0,-20],[-20,-20,0]]
+    group(pool,3,objective=(0,[10,10,10],q),rows=[(0,-2,[1,1,1],[[0]*3 for _ in range(3)],0,0)])
+    complete,bound,winner,_=pool.prove([],12)
+    assert not complete and 0<bound<=10*65536 and not winner
+    assert pool.bound_from_target()
