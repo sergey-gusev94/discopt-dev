@@ -90,6 +90,32 @@ def test_final_bound_uses_actual_drift_both_senses(drift, maximize):
     assert final_check(p, raw, z + drift, z - 0.1, 1e-6)[1] == obj
 
 
+@pytest.mark.parametrize("maximize", [False, True])
+@pytest.mark.parametrize("suboptimal", [False, True])
+def test_corrected_minimum_retains_both_bounds(maximize, suboptimal):
+    from discopt.solvers._gap import reported_gap
+
+    m = family()
+    x0, x1, _ = m._variables
+    if maximize:
+        m.maximize(1000 + x0 - x1)
+    else:
+        m.minimize(-1000 - x0 + x1)
+    p = plan(m, time.perf_counter() + 10)
+    # The child-only incumbent is feasible but one unit worse than the optimum.
+    raw = np.array([0, 0, 1, 1, 1, -1000.0] if suboptimal else [1, 0, 0, 4, 0, -1001.0])
+    backend_bound = -1001.0
+    _, z, lower, error = final_check(p, raw, raw[-1], backend_bound, 1e-6)
+    if suboptimal:
+        assert z == -1000
+        assert lower == Q(-1001)  # The backend bound, below the charged incumbent.
+        assert reported_gap(float(z), float(lower)) > 1e-4
+        assert z - lower > Q(1e-6)
+    else:
+        assert z == -1001
+        assert lower == z - error - Q(1e-6) < Q(backend_bound)
+
+
 def test_missing_bound_wrong_incumbent_and_uncertain_original_refuse():
     p = plan(family(), time.perf_counter() + 10)
     raw = np.array([1.0, 0.0, 0.0, 4.0, 0.0, -1.0])
@@ -430,3 +456,41 @@ def test_pre_step_does_not_intercept_other_timing_layer_callables(monkeypatch):
 
     monkeypatch.setattr(solver, "_pedigree_step", unexpected)
     assert solver._stamp_layer_timing(fake)(family()) is expected
+
+
+@pytest.mark.parametrize("inner_raises", [False, True])
+def test_refused_attempt_is_not_repeated_in_nested_solves(monkeypatch, inner_raises):
+    import discopt._relax.pedigree_lifting as feature
+    import discopt.solver as solver
+    from discopt.modeling.core import SolveResult
+
+    attempts = []
+
+    def refuse(*args):
+        attempts.append(1)
+        raise Refuse("controlled refusal")
+
+    monkeypatch.setattr(feature, "attempt", refuse)
+    monkeypatch.setattr(
+        solver, "_pedigree_step", functools.partial(prepare, inspect.signature(solver.solve_model))
+    )
+
+    def solve_model(model, time_limit=10, nested=False):
+        solver._GAP_TOLERANCES.append((1e-4, 1e-6))
+        if not nested:
+            wrapped(model, nested=True)
+            wrapped(model, nested=True)
+        elif inner_raises:
+            raise RuntimeError("inner solve")
+        return SolveResult(status="feasible", objective=-1, bound=-2)
+
+    wrapped = solver._stamp_layer_timing(solve_model)
+    assert not solver._GAP_TOLERANCES
+    for expected in (1, 2):
+        if inner_raises:
+            with pytest.raises(RuntimeError, match="inner solve"):
+                wrapped(family())
+        else:
+            wrapped(family())
+        assert len(attempts) == expected
+        assert not solver._GAP_TOLERANCES
