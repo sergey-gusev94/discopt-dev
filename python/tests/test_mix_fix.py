@@ -468,3 +468,19 @@ def test_different_nested_owned_model_refuses_capture():
     with _solve_owns_model(parent), _solve_owns_model(child):
         assert prepare(child, {'time_limit': 60})[0] is None
         assert '_mixfix_pending_native' not in child.__dict__
+
+
+def test_model_document_drops_runtime_mixfix_authority():
+    from discopt.modeling.core import _solve_owns_model
+    from discopt.serialize import dumps, loads
+    from discopt.solvers.mix_fix import prepare
+    model = delivery_toy()
+    with _solve_owns_model(model):
+        assert prepare(model, {'time_limit': 60})[0] is None
+        assert model._mixfix_pending_native is not None
+        document = dumps(model)
+    restored = loads(document)
+    assert '_mixfix_seen_entry' not in restored.__dict__
+    assert '_mixfix_pending_native' not in restored.__dict__
+    assert prepare(restored, {'time_limit': 60})[0] is None
+    assert restored._mixfix_pending_native is not None

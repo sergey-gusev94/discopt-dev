@@ -31,6 +31,8 @@ The existing model-ownership context and its unique entry box identify an
 entry across copied worker contexts; stack inspection is not an ownership test.
 The first native attempt consumes the plan; a later solve clears any unused
 plan before preparing its own. Plans are never inherited by another model.
+Model documents omit the pending plan and entry identity as runtime caches;
+a reloaded model must certify afresh.
 
 ## Every incumbent-accepting route in the admitted native attempt
 
