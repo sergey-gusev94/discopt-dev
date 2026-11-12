@@ -6,7 +6,7 @@ supply original-row residual bands on an enclosing original declared box.
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from fractions import Fraction as Q
 import math
 import sys
@@ -19,7 +19,7 @@ class Refusal(Exception):
 
 @dataclass
 class Budget:
-    remaining: int = 1 << 20
+    remaining: int = 1 << 22
     deadline: float = math.inf
 
     def charge(self, count=1, *values):
@@ -161,6 +161,7 @@ class Certifier:
     def _record(self, mass, quality, stock, volume):
         p = self.p
         r, e = p.rows[mass], p.rows[volume]
+        self.budget.charge(4 * len(e.terms) + 3 * len(r.terms) + len(stock))
         ec = {term[0]: value for term, value in e.terms.items() if term}
         if quality in ec:
             return None
@@ -232,6 +233,7 @@ class Certifier:
                         if p.rows[self.packing[pair]].error + 2 * p.binary_distance >= 1:
                             return None
         record = Record(quality, stock, list(groups.values()), mass, volume, scale)
+        self.budget.charge(sum(5 * len(g.members) for g in groups.values()) + len(stock))
         record.beta = sum(a * self.slack[j] for j, a in stock.items())
         for group in record.groups:
             positive_slack = sum(a * self.slack[j] for j, a in group.members.items() if a > 0)
@@ -239,6 +241,7 @@ class Certifier:
                 group.gamma = positive_slack
             else:
                 try:
+                    self.budget.charge(sum(len(g.members) for g in record.groups))
                     off_negative = positive_slack + sum(-a * self.off(j) for j, a in group.members.items() if a < 0)
                     off_other = abs(scale) * e.error + record.beta + sum(
                         a * self.off(j) for other in record.groups if other is not group
@@ -299,6 +302,7 @@ class Certifier:
                     if not all(j in record.witnesses for j, _ in positive):
                         continue
                     for j, a in group.members.items():
+                        self.budget.charge(3 * len(group.members) + 1)
                         if a >= 0 or j in record.witnesses:
                             continue
                         kappa = sum(v * record.witnesses[w][0] for w, v in positive) / -a
@@ -322,6 +326,7 @@ class Certifier:
                     if group.source is not None:
                         ul, uu = p.lower[group.source], p.upper[group.source]
                         for parent in self.by_quality[group.source]:
+                            self.budget.charge(len(group.members) + 1)
                             if all(j in self.records[parent].witnesses for j, a in group.members.items() if a > 0):
                                 ul, uu = max(ul, hulls[parent][0]), min(uu, hulls[parent][1])
                         gl, gu = sorted((group.factor * ul, group.factor * uu))
@@ -345,12 +350,16 @@ class Certifier:
         p, r = self.p, self.records[index]
         self.budget.charge(1, threshold)
         radius = max(Q(0), threshold - min(sign * p.box_lower[r.quality], sign * p.box_upper[r.quality]))
+        self.budget.charge(len(r.stock) + len(visiting))
         stock_max = sum(a * (p.box_upper[j] + self.slack[j]) for j, a in r.stock.items())
         box = radius * stock_max
-        if index in visiting:
+        # Every truncated dependency uses the enclosing box, independently of
+        # caller stack depth. No deeper hull inference is needed for validity.
+        if index in visiting or len(visiting) >= 64:
             return box
         result = p.rows[r.mass].error + abs(threshold * r.volume_scale) * p.rows[r.volume].error + radius * r.beta
         for group in r.groups:
+            self.budget.charge(len(group.members))
             lo, hi = _source_range(group, p.box_lower, p.box_upper)
             lo, hi = sorted((sign * lo, sign * hi))
             source_radius, excess = max(Q(0), threshold - lo), max(Q(0), hi - threshold)
@@ -359,6 +368,7 @@ class Certifier:
             if group.source is not None and group.factor:
                 factor = sign * group.factor
                 for parent in self.by_quality[group.source]:
+                    self.budget.charge(4 * len(group.members) + len(visiting) + 1)
                     witness = self.records[parent].witnesses
                     if not all(j in witness for j, a in group.members.items() if a > 0):
                         continue
@@ -483,7 +493,11 @@ class Certifier:
             if lower is not None and lower > upper:
                 result.contradictions.append(dict(upper=upper, lower=lower, margin=lower - upper,
                                                   threshold=threshold, sign=sign, records=len(component),
-                                                  deliveries=tuple(sorted(gaps)), error=error))
+                                                  deliveries=tuple(sorted(gaps)), error=error, gap=min(gaps.values()),
+                                                  component=tuple(sorted(component)),
+                                                  edge_partition={x: dict(a) for x,a in outgoing.items()},
+                                                  sinks=sinks, off={w: self.off(w) for w in gaps},
+                                                  record_premises=[asdict(self.records[k]) for k in sorted(component)]))
 
     def inventory_lower(self, deliveries, caps):
         """Sum inventory identities and enclose EVERY remaining product inflow."""
@@ -525,7 +539,10 @@ def upward(value):
     result = float(value)
     if not math.isfinite(result):
         raise Refusal("nonfinite installation")
-    return math.nextafter(result, math.inf) if Q(result) < value else result
+    result = math.nextafter(result, math.inf) if Q(result) < value else result
+    if not math.isfinite(result) or Q(result) < value:
+        raise Refusal("uncertified outward conversion")
+    return result
 
 
 def native_endpoints(variable):
@@ -557,6 +574,8 @@ def capture(model, budget):
     if any(not math.isfinite(value) or value < 0 or value > maximum
            for value, maximum in tolerances):
         raise Refusal("unsupported native acceptance tolerance")
+    if sys.float_info.mant_dig != 53 or sys.float_info.radix != 2:
+        raise Refusal("unsupported floating-point format")
     variables = model._variables
     if not any(v.var_type in (VarType.BINARY, VarType.INTEGER) for v in variables):
         raise Refusal("no discrete columns")
@@ -814,7 +833,7 @@ def prepare_native(model, lb, ub, n_vars, source=None):
             low, high = native_endpoints(variable)
             if low < state.problem.box_lower[j] or high > state.problem.box_upper[j]:
                 raise Refusal('native incumbent box exceeds the certified box')
-    except (Refusal, MemoryError):
+    except Exception:
         candidate = None
     finally:
         marker(True, candidate is not None, time.monotonic() - start)
@@ -833,7 +852,11 @@ def prepare(model, options):
     )
 
     start = time.monotonic()
-    limit = float(options.get('time_limit', 3600))
+    try:
+        limit = float(options.get('time_limit', 3600))
+    except Exception:
+        marker(False, False, time.monotonic() - start)
+        return None, options.get('time_limit', 3600)
     applicable = False
     proof = None
     state = None
@@ -862,24 +885,31 @@ def prepare(model, options):
                 or options.get('skip_convex_check') or options.get('nlp_bb') is True):
             raise Refusal('unsupported rewrite or forced route')
         budget = Budget(deadline=start + max(0.0, limit))
-        problem = capture(model, budget)
         from discopt._relax.factorable_reform import has_factorable_work
         if has_factorable_work(model):
             raise Refusal('factorable source map not certified')
+        if entry is not None:
+            budget.charge(len(model._variables))
+            if any(float(v.lb) != float(entry[0][j]) or float(v.ub) != float(entry[1][j])
+                   for j, v in enumerate(model._variables)):
+                raise Refusal('working box differs from solve entry')
+        problem = capture(model, budget)
         proof = Certifier(problem, budget).certify()
         applicable = bool(proof.caps or proof.contradictions)
         if proof.caps and not proof.contradictions:
             state = NativeCaps(model, problem, proof.caps, budget)
-    except (Refusal, MemoryError):
+    except Exception:
         proof, state = None, None
     elapsed = time.monotonic() - start
     if proof is not None and proof.contradictions:
         from discopt.solver import _presolve_infeasible_fields
         certificate = proof.contradictions[0]
         marker(True, True, elapsed)
-        print(f'mixfix certificate upper={upward(certificate["upper"]):.17g} '
+        print(f'mixfix summary upper={upward(certificate["upper"]):.17g} '
               f'lower={float(certificate["lower"]):.17g} '
               f'records={certificate["records"]}', file=sys.stderr, flush=True)
+        print('mixfix exact certificate ' + repr(certificate), file=sys.stderr, flush=True)
+        print('mixfix exact premises ' + repr(asdict(problem)), file=sys.stderr, flush=True)
         return (SolveResult(status='infeasible', gap_certified=True,
                             **_presolve_infeasible_fields('mixfix')),
                 max(0.0, limit - elapsed))

@@ -118,7 +118,10 @@ def test_reconstruction_pays_binary64_coefficient_error():
     problem, _ = certify(model)
     row = problem.rows[1]
     assert row.terms[(0,)] == -Q('0.3')
-    assert row.error > abs(Q(0.3) - Q('0.3'))
+    mag = [max(abs(lo), abs(hi)) for lo, hi in zip(problem.box_lower, problem.box_upper)]
+    gradient = 2 * mag[1] * mag[2] + Q(0.3) * mag[0]
+    base = Q(1, 10000) + Q(2, 10**6) * max(Q(1), gradient)
+    assert row.error - base == abs(Q(0.3) - Q('0.3')) * mag[0] > 0
 
 
 def test_work_exhaustion_returns_no_partial_certificate():
@@ -484,3 +487,262 @@ def test_model_document_drops_runtime_mixfix_authority():
     assert '_mixfix_pending_native' not in restored.__dict__
     assert prepare(restored, {'time_limit': 60})[0] is None
     assert restored._mixfix_pending_native is not None
+
+# Closed-form certificate contracts. These do not infer expectations from the
+# implementation: each fixture isolates one term of the proved inequality.
+def algebra_fixture():
+    from discopt.solvers.mix_fix import Problem, Row, Record, Group, Gate
+    p = Problem([Row({}, Q(0), Q(0), Q(1, 1000)),
+                 Row({}, Q(0), Q(0), Q(2, 1000)),
+                 Row({}, None, Q(0), Q(3, 1000))],
+                [Q(0)] * 5, [Q(10)] * 5, [Q(-1, 100)] * 5,
+                [Q(100)] * 5, {4}, Q(1, 1000))
+    c = Certifier(p, Budget())
+    r = Record(0, {1: Q(1)}, [], 0, 1, Q(2), Q(1, 100))
+    c.records = [r]; c.by_quality[0] = [0]
+    c.gates[1] = Gate(4, Q(7), 2, Q(3))
+    return c, r, Group
+
+
+def test_closed_form_off_deficit_and_excess_allowances():
+    c, r, Group = algebra_fixture()
+    assert c.off(1) == Q(8, 1000)
+    # radius=.51, mass=.001, |h*scale|*volume=.002, beta=.0051
+    assert c.deficit(0, Q(1, 2), 1) == Q(81, 10000)
+    c.deficits.clear()
+    r.groups = [Group(None, Q(3, 4), gamma=Q(1, 5))]
+    assert c.deficit(0, Q(1, 2), 1) == Q(581, 10000)
+
+
+def test_closed_form_upstream_eta_and_witness_slack():
+    from discopt.solvers.mix_fix import Record
+    c, r, Group = algebra_fixture()
+    parent = Record(2, {3: Q(1)}, [], 0, 1, Q(1), Q(0), {3: (Q(2), Q(3, 100))})
+    c.records.append(parent); c.by_quality[2] = [1]
+    r.groups = [Group(2, Q(1), {3: Q(1), 2: Q(-1)}, gamma=Q(0))]
+    # Parent deficit=.002, composition=2*.002+.51*(.03+.01).
+    assert c.deficit(0, Q(1, 2), 1) == Q(325, 10000)
+
+
+def test_cycle_uses_box_without_spending_dependency_budget():
+    c, r, Group = algebra_fixture()
+    r.groups = [Group(0, Q(1), {1: Q(1)})]
+    r.witnesses[1] = Q(1), Q(0)
+    c.budget = Budget(remaining=40)
+    value = c.deficit(0, Q(1, 2), 1)
+    assert value >= 0
+
+
+@pytest.mark.parametrize('change', ['boundary', 'factor', 'partition'])
+def test_network_refuses_invalid_boundary_factor_and_partition(change):
+    from discopt.solvers.mix_fix import Certificate, Row
+    c, r, Group = algebra_fixture()
+    # A one-record closed network with one unit of specified external delivery.
+    r.groups = [Group(0, Q(1), {1: Q(1), 3: Q(-1)}, gamma=Q(1, 100))]
+    c.gates[3] = c.gates[1]
+    c.p.rows.append(Row({(2,): Q(1), (3,): Q(-1)}, Q(-10), Q(-10), Q(1, 100)))
+    targets = [(0, 3, Q(1, 2), 1, Q(1, 5))]
+    result = Certificate()
+    c.networks(targets, result)
+    assert result.contradictions
+    if change == 'boundary':
+        r.groups.append(Group(None, Q(499, 1000)))
+    elif change == 'factor':
+        r.groups[0].factor = Q(2)
+    else:
+        r.groups[0].members[1] = Q(2)
+    result = Certificate(); c.networks(targets, result)
+    assert not result.contradictions
+
+
+def test_network_exact_error_offsum_and_inventory_allowance():
+    from discopt.solvers.mix_fix import Certificate, Row
+    c, r, Group = algebra_fixture()
+    r.groups = [Group(0, Q(1), {1: Q(1), 3: Q(-1)}, gamma=Q(1, 100))]
+    c.gates[3] = c.gates[1]
+    c.p.rows.append(Row({(2,): Q(1), (3,): Q(-1)}, Q(-10), Q(-10), Q(1, 100)))
+    result = Certificate(); c.networks([(0, 3, Q(1, 2), 1, Q(1, 5))], result)
+    proof = result.contradictions[0]
+    # error = .001 + .002 + .51*.01 + 100.01*.01 + .51*.01
+    assert proof['error'] == Q(10133, 10000)
+    assert proof['upper'] == Q(10133, 3000) + Q(8, 1000)
+    assert proof['lower'] == Q(998, 100)
+    assert c.inventory_lower({1, 3}, {}) is None
+
+
+@pytest.mark.parametrize('fixed_receipt', [True, False])
+def test_fixed_receipt_and_missing_packing_accepted_counterexamples(fixed_receipt):
+    m = dm.Model()
+    v = m.continuous('V', lb=0, ub=1); o = m.continuous('O', lb=0, ub=1)
+    w = None if fixed_receipt else m.continuous('I', lb=0, ub=1)
+    s = m.continuous('S', lb=0, ub=1); x = m.continuous('x', lb=0, ub=1)
+    z, u = m.binary('z'), m.binary('u')
+    if w is None:
+        m.subject_to(s-v+o == 1); m.subject_to(x*s-.9*v+.9*o == .5)
+        point = [.5, 1, .5, .1, 1, 1]
+    else:
+        y = m.binary('y'); m.subject_to(w <= y)
+        m.subject_to(s-v+o-w == 0); m.subject_to(x*s-.9*v+.9*o-.5*w == 0)
+        point = [.5, 1, 1, .5, .1, 1, 1, 1]
+    m.subject_to(s <= z); m.subject_to(o <= u); m.subject_to(x+.8*z <= 1); m.minimize(s)
+    assert verify_point(m, point).ok
+    p, proof = certify(m)
+    assert not proof.contradictions
+    assert all(cap >= Q(point[j]) for j, cap in proof.caps.items())
+    assert not proof.caps
+
+
+@pytest.mark.parametrize('fault', ['prepare', 'native'])
+def test_unexpected_preparation_exception_refuses_atomically(monkeypatch, fault):
+    import numpy as np
+    import discopt.solvers.mix_fix as mf
+    m = delivery_toy(); bounds = [(v.lb, v.ub) for v in m._variables]
+    if fault == 'prepare':
+        monkeypatch.setattr(mf, 'capture', lambda *a: (_ for _ in ()).throw(RuntimeError('unexpected')))
+        assert mf.prepare(m, {'time_limit': 10})[0] is None
+        assert not hasattr(m, '_mixfix_pending_native')
+    else:
+        mf.prepare(m, {'time_limit': 10})
+        assert hasattr(m, '_mixfix_pending_native')
+        monkeypatch.setattr(m, 'clone', lambda: (_ for _ in ()).throw(RuntimeError('unexpected')))
+        ub = np.array([v.ub for v in m._variables]); lb = np.array([v.lb for v in m._variables])
+        original, same_ub = mf.prepare_native(m, lb, ub, len(ub))
+        assert original is m and same_ub is ub
+    assert [(v.lb, v.ub) for v in m._variables] == bounds
+
+
+def test_declared_entry_box_mismatch_refuses():
+    from discopt.modeling.core import _solve_owns_model
+    from discopt.solvers.mix_fix import prepare
+    m = delivery_toy()
+    with _solve_owns_model(m):
+        m._variables[1].ub = .5
+        assert prepare(m, {'time_limit': 10})[0] is None
+        assert not hasattr(m, '_mixfix_pending_native')
+
+
+def test_integer_installation_and_widened_native_owner_refuse():
+    from discopt.solvers.mix_fix import NativeCaps, installable
+    m = delivery_toy(); p, proof = certify(m)
+    assert not installable(m._variables[-1], Q(1, 2))
+    state = NativeCaps(m, p, proof.caps, Budget())
+    m._variables[1].ub = 2
+    assert not state.owns(m)
+
+
+@pytest.mark.parametrize('case', ['cap', 'infeasible', 'chain', 'off'])
+def test_public_solve_wiring_in_fresh_process(case):
+    import os, subprocess, sys, textwrap
+    script = '''
+import discopt.modeling as dm
+import discopt.solver as solver
+from discopt.validation.feasibility import verify_point
+from test_mix_fix import delivery_toy
+case = CASE
+if case == 'chain':
+    n=600; m=dm.Model()
+    s=[m.continuous(f's{i}',lb=0,ub=1) for i in range(n+1)]
+    x=[m.continuous(f'x{i}',lb=.3,ub=1) for i in range(n)]
+    z=m.binary('z')
+    for i in range(n):
+        m.subject_to(s[i+1]-s[i]==0)
+        m.subject_to(x[i]*s[i+1]-(.3 if i==0 else x[i-1])*s[i]==0)
+    m.subject_to(s[-1]<=z);m.subject_to(x[-1]+.8*z<=1);m.minimize(s[-1])
+    assert verify_point(m,[0.]*(n+1)+[.3]*n+[0.]).ok
+else:
+    m=delivery_toy()
+    if case=='infeasible':
+        v=m.continuous('inventory',lb=0,ub=1);m.subject_to(v-m._variables[1]==-.1)
+if case=='off':
+    assert solver._mixfix_prepare is None and solver._mixfix_prepare_native is None
+bounds=[(v.lb,v.ub) for v in m._variables]
+r=m.solve(time_limit=8,threads=1,max_nodes=1)
+assert r.status in ('optimal','infeasible','time_limit','node_limit','suboptimal'),r.status
+if case=='infeasible':assert r.status=='infeasible'
+else:assert r.status!='infeasible'
+assert [(v.lb,v.ub) for v in m._variables]==bounds
+print('PUBLIC_ENTRY_OK')
+'''.replace('CASE', repr(case))
+    env = dict(os.environ, DISCOPT_MIX_FIX='0' if case == 'off' else '1',
+               OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1')
+    env['PYTHONPATH'] = os.pathsep.join([os.path.dirname(__file__), env.get('PYTHONPATH', '')])
+    run = subprocess.run([sys.executable, '-c', textwrap.dedent(script)], env=env,
+                         text=True, capture_output=True, timeout=45)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert 'PUBLIC_ENTRY_OK' in run.stdout
+    if case in ('cap', 'infeasible'):
+        assert 'acted=1' in run.stderr
+    if case == 'off':assert '[feature]' not in run.stderr
+
+@pytest.mark.parametrize('guard', ['unmatched_constant', 'source_in_volume', 'negative_bound', 'multiple_negative'])
+def test_record_source_and_constant_refusals(guard):
+    from discopt.solvers.mix_fix import Problem, Row
+    # stock S=0, quality x=1, V=2, O=3, F=4, P=5, source y=6.
+    lower=[Q(0)]*7;upper=[Q(1)]*7
+    volume={(0,):Q(1),(2,):Q(-1)}
+    mass={(0,1):Q(1),(2,):Q(-3,10)};mside=Q(0)
+    if guard=='unmatched_constant':mside=Q(1)
+    if guard=='source_in_volume':
+        volume[(6,)]=Q(1);mass={(0,1):Q(1),(2,6):Q(-1)}
+    if guard=='negative_bound':lower[2]=Q(-1)
+    if guard=='multiple_negative':
+        volume.update({(3,):Q(1),(4,):Q(-1),(5,):Q(1)})
+        mass={(0,1):Q(1),(2,):Q(-9,10),(3,):Q(9,10),(4,):Q(-1,2),(5,):Q(1,2)}
+        upper[3]=upper[5]=Q(0)
+    p=Problem([Row(volume,Q(0),Q(0),Q(1,1000)),Row(mass,mside,mside,Q(1,1000))],lower,upper,lower[:],upper[:],set(),Q(0))
+    c=Certifier(p,Budget());c.index()
+    assert c._record(1,1,{0:Q(1)},0) is None
+
+
+def test_gamma_max_both_branches_and_negative_witness_slack():
+    from discopt.solvers.mix_fix import Problem, Row, Record, Group, Gate
+    p=Problem([], [Q(0)]*8,[Q(1)]*8,[-Q(1,100)]*8,[Q(101,100)]*8,{5,6,7},Q(1,1000))
+    def row(terms, side=0, error=Q(1,1000), equality=True):
+        return Row({k:Q(v) for k,v in terms.items()},Q(side) if equality else None,Q(side),error)
+    p.rows=[row({(3,):1,(0,):-1,(1,):1,(2,):-1},error=Q(2,1000)),
+            row({(3,4):1,(0,):-Q(9,10),(1,):Q(9,10),(2,):-Q(1,2)}),
+            row({(1,):1,(7,):-1},error=Q(3,1000),equality=False),
+            row({(2,):1,(5,):-1},error=Q(3,100),equality=False),
+            row({(5,):1,(7,):1},side=1,equality=False)]
+    c=Certifier(p,Budget());c.index()
+    rec=c._record(1,4,{3:Q(1)},0);assert rec is not None
+    special=next(g for g in rec.groups if 1 in g.members)
+    assert special.gamma==Q(43,1000)
+    p.rows[2].error=Q(1,10)
+    special=next(g for g in c._record(1,4,{3:Q(1)},0).groups if 1 in g.members)
+    assert special.gamma==Q(111,1000)
+    p.rows=[]
+    r=Record(0,{1:Q(1)},[Group(0,Q(1),{1:Q(1),2:Q(-1),3:Q(-1)},gamma=Q(1,10))],0,0,Q(1),witnesses={1:(Q(1),Q(0))})
+    c.records=[r];c.recognize()
+    assert r.witnesses[2][1]==Q(11,100)
+
+
+def test_evaluator_cancellation_requires_rounding_refusal():
+    m=delivery_toy();x=m._variables[2]
+    m.subject_to(1e15+x-1e15==0)
+    with pytest.raises(Refusal,match='arithmetic'):
+        capture(m,Budget())
+
+
+def test_native_threshold_admission_is_checked_after_clone():
+    import numpy as np
+    from discopt.solvers.mix_fix import NativeCaps, prepare_native
+    m=delivery_toy();p,proof=certify(m)
+    # A pending state alone is insufficient authority if its claimed enclosure
+    # does not contain the actual native bound-check thresholds.
+    p.box_lower[0]=Q(0)
+    m._mixfix_pending_native=NativeCaps(m,p,proof.caps,Budget())
+    lb=np.array([v.lb for v in m._variables]);ub=np.array([v.ub for v in m._variables])
+    returned,upper=prepare_native(m,lb,ub,len(lb))
+    assert returned is m and upper is ub
+
+
+def test_cap_pays_spec_binary_distance_row_error_and_witness_eta():
+    c,r,Group=algebra_fixture()
+    r.groups=[Group(None,Q(3,10),constant=Q(1))]
+    r.witnesses={1:(Q(1),Q(1,10))}
+    c.specifications[4]=[(0,Q(1),Q(4,5),Q(1),2)]
+    proof=c.certify()
+    # D=.001+.3*2*.002+(.3+.01)*.01=.0053;
+    # g=.3-(.2+.8*.001+.003)=.0962; eta=.1.
+    assert proof.caps[1]==Q(53,962)+Q(1,10)
