@@ -955,6 +955,58 @@ class Attempt:
     outcome: str
 
 
+def _verification_budget(source):
+    """Bound native tape dependency storage and scalar compilation work."""
+    complexity = 0
+    for expression in [source.objective, *(r.expr for r in source.rows)]:
+        nodes = leaves = 0
+        pending = [expression]
+        while pending:
+            source.b.charge(32)
+            e = pending.pop()
+            nodes += 1
+            if e[0] == "v":
+                leaves += 1
+            elif e[0] != "c":
+                pending.extend(e[1:])
+        # Each tape node's dependency set is contained in this row's leaves.
+        complexity += nodes * (leaves + 1)
+    size = source.b.nodes + len(source.variables) + len(source.rows) + 1
+    return 4096 * size + 256 * complexity, 128 * complexity + 64 * size
+
+
+def _native_witness(model, point):
+    """Use the native checker without entering an unbudgeted Jacobian build."""
+    import numpy as np
+    from discopt._affine_evaluator import AffineEvaluator
+    from discopt._tape_nlp_evaluator import TapeNLPEvaluator, make_evaluator
+    from discopt.validation.feasibility import (
+        ABS_TOL,
+        SMALL_ROW_ABS_FLOOR,
+        _sense_str,
+        _row_violation,
+        verify_point,
+    )
+
+    x = np.asarray([float(v) for v in point], dtype=np.float64)
+    evaluator = make_evaluator(model)
+    if not isinstance(evaluator, (TapeNLPEvaluator, AffineEvaluator)):
+        raise Refusal("native verification backend")
+    values = np.asarray(evaluator.evaluate_constraints(x), dtype=np.float64)
+    for start, stop, row in evaluator.constraint_row_map():
+        sense = _sense_str(row)
+        rhs = float(getattr(row, "rhs", 0.0) or 0.0)
+        if sense is None or values.ndim != 1 or stop > len(values):
+            raise Refusal("native verification row map")
+        for i in range(start, stop):
+            residual = float(values[i]) - rhs
+            if not math.isfinite(residual) or _row_violation(residual, sense) > min(
+                float(ABS_TOL) * max(1.0, abs(rhs)), float(SMALL_ROW_ABS_FLOOR)
+            ):
+                raise Refusal("native verification gradient budget")
+    return verify_point(model, x, with_objective=True, evaluator=evaluator)
+
+
 def attempt(model, remaining, start=None):
     b = Budget(remaining)
     if start is not None:
@@ -963,7 +1015,11 @@ def attempt(model, remaining, start=None):
         raise Refusal("size")
     b.charge(128 * (len(model._variables) + len(model._constraints) + 1))
     from discopt._rust import trim_loss_search
-    from discopt.validation.feasibility import verify_point, has_declared_logic
+    from discopt.validation.feasibility import has_declared_logic
+    from discopt._tape_nlp_evaluator import tape_backend_requested
+
+    if not tape_backend_requested():
+        raise Refusal("native verification backend")
 
     if has_declared_logic(model):
         raise Refusal("declared logic")
@@ -975,11 +1031,12 @@ def attempt(model, remaining, start=None):
         + 128 * sum(map(len, d.patterns))
         + 256 * sum(len(c.levels) for c in d.counts.values())
     )
+    reserve, verification_storage = _verification_budget(s)
+    storage += verification_storage
     if storage > 512 * 1024**2:
         raise Refusal("memory")
     pair = lambda q: (str(F(q).numerator), str(F(q).denominator))
     order = d.order
-    reserve = 4096 * (b.nodes + len(s.variables) + len(s.rows) + 1)
     b.charge(64 * (len(d.patterns) * len(d.weights) + len(order)))
     outcome, n, den, columns, verdicts, work = trim_loss_search(
         [d.caps[j] for j in order],
@@ -1012,7 +1069,7 @@ def attempt(model, remaining, start=None):
         if exact != z:
             raise Refusal("witness objective")
         b.charge(reserve)
-        native = verify_point(model, [float(v) for v in point], with_objective=True)
+        native = _native_witness(model, point)
         if not native.ok or native.objective is None:
             raise Refusal("native witness check")
         if abs(F(float(native.objective)) - z) > certificate.row_error:

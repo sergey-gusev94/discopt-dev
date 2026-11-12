@@ -260,6 +260,12 @@ def test_binary_product_factor_and_continuous_definition_accepted_point():
     assert checked.ok and a.bound <= checked.objective
 
 
+def test_unbudgeted_native_backend_refuses(monkeypatch):
+    monkeypatch.setenv("DISCOPT_NLP_EVAL", "jax")
+    with pytest.raises(Refusal, match="native verification backend"):
+        attempt(direct(), 60)
+
+
 def test_native_gap_refuses_direct_return_when_tighter_than_allowance():
     from discopt.validation.feasibility import verify_point
 
