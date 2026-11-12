@@ -80,6 +80,9 @@ llm = ["litellm>=1.0"]
 # First-order conic solver for the strong-Shor SDP root bound (issue #661,
 # `DISCOPT_SHOR_SDP_ROOT_BOUND`). Missing scs is a sound no-op.
 sdp = ["scs>=3.2"]
+# Optional, untrusted chordal phasor SDP proposals. Never imported by the
+# default solve path; absence retains the native local-NLP producer.
+chordal-shor = ["clarabel==0.11.1"]
 nn = ["onnx>=1.14", "onnxruntime>=1.16"]
 # Use discopt as a Pyomo solver: `SolverFactory("discopt")`. Pure-Python bridge
 # that round-trips through a temporary AMPL .nl file. See docs/notebooks/pyomo_solver.ipynb.

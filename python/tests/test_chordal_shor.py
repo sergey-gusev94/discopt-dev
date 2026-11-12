@@ -1,0 +1,139 @@
+"""Contracts for the exact phasor root certificate, independent of optimizer status."""
+from fractions import Fraction as Q
+import math
+import importlib.util
+import os
+import subprocess
+import sys
+import numpy as np
+import pytest
+import discopt.modeling as dm
+from discopt._relax.chordal_shor import Budget,Certificate,Refusal,check,downward,recognize,squared_endpoint_active
+from discopt._relax._chordal_shor_accept import accepted_domain
+from discopt._relax._chordal_shor_hooks import State,_STATES,abandon,complete,owner_wrapper,tree_factory,witness
+
+
+def network(gap=0.,polar=False,offset=0.):
+    m=dm.Model();y=m.continuous('y',lb=-4,ub=4)
+    if polar:
+        v=m.continuous('v',lb=.5,ub=2);w=m.continuous('w',lb=.5,ub=2)
+        t=m.continuous('t',lb=-1,ub=1);s=m.continuous('s',lb=-1,ub=1)
+        a=v*v;b=w*w;pair=v*w*dm.cos(t-s)
+        point={'y':1.,'v':1.,'w':1.,'t':0.,'s':0.}
+    else:
+        e=m.continuous('e',lb=-2,ub=2);f=m.continuous('f',lb=-2,ub=2)
+        g=m.continuous('g',lb=-2,ub=2);h=m.continuous('h',lb=-2,ub=2)
+        a=e*e+f*f;b=g*g+h*h;pair=e*g+f*h
+        point={'y':1.,'e':1.,'f':0.,'g':1.,'h':0.}
+    m.subject_to(a<=1);m.subject_to(a>=1+gap);m.subject_to(b<=4);m.subject_to(y==pair);m.minimize(y+offset)
+    return m,point
+
+
+def test_signed_interval_kkt_counterexample():
+    # min -p, p-v^2=0 at v=1: lambda=1, mu_upper=2 is KKT,
+    # but the proposed squared-end multiplier has complementarity -3.
+    assert -1+1==0 and -2+2==0
+    assert Q(2)/(2*Q(1))*(Q(1)-Q(4))==-3
+    assert not squared_endpoint_active(-2,1,1,True)
+    assert squared_endpoint_active(0,1,1,True)
+
+
+def test_exact_binary64_and_downward_edges():
+    assert Q(.1)+Q(.2)-Q(.3)==Q(1,1<<55)
+    assert downward(-Q(1,1<<2000))==-math.ulp(0.)
+    with pytest.raises(Refusal):downward(-Q(1<<2000))
+    assert Q(downward(Q(1,3)))<=Q(1,3)
+
+
+def test_original_native_recognition_and_scope():
+    m,_=network();p=recognize(m,Budget());assert len(p.buses)==2 and p.rows
+    # A discrete or unsupported product model must not partially change itself.
+    m.binary('switch')
+    before=(tuple(m._variables),tuple(m._constraints))
+    with pytest.raises(Refusal):recognize(m,Budget())
+    assert before==(tuple(m._variables),tuple(m._constraints))
+
+
+def test_near_tolerance_witness_veto():
+    m,point=network(5e-7)
+    # Positive exact contradiction is insufficient: this boundary point is
+    # accepted by the original native validator.
+    point['e']=math.sqrt(1+2.5e-7);point['y']=point['e']
+    assert witness(m,point)
+    assert not (Q(5,10_000_000)-2*Q(1,10000)>0)
+    assert witness(*network())
+
+
+def test_crossing_clears_certificate_even_after_native_cap():
+    m,point=network();p=recognize(m,Budget())
+    state=State(m,p,Certificate(1000.,Q(1000)),0.)
+    _STATES.set({id(m):state})
+    from discopt._rust import PyTreeManager
+    t=tree_factory(PyTreeManager)(5,[-2.]*5,[2.]*5,[],[],'best_first');t.initialize()
+    t.inject_incumbent(np.ones(5),999.9995)
+    assert state.crossed
+    r=dm.SolveResult(status='optimal',objective=999.9995,bound=999.9995,x=point,gap_certified=True)
+    r=complete(m,r)
+    assert not r.gap_certified and r.status=='feasible'
+    abandon(m)
+
+
+def test_bound_survives_absent_or_invalid_native_bound():
+    m,point=network(offset=3.);p=recognize(m,Budget())
+    for value in [None,float('nan'),-math.inf]:
+        _STATES.set({id(m):State(m,p,Certificate(2.,Q(2)),0.)})
+        r=dm.SolveResult(status='time_limit',objective=4.,bound=value,x=point,gap_certified=False)
+        r=complete(m,r);assert r.bound==2. and r.bound_valid
+        abandon(m)
+
+
+def test_refusal_and_exact_zero_margin():
+    m,_=network();p=recognize(m,Budget())
+    c=check(p,[0.]*len(p.rows),[0.]*len(p.norms),Budget(),objective_free=True,allowances=[Q(0)]*len(p.rows))
+    assert not c.infeasible and c.exact<=0
+    with pytest.raises(Refusal):check(p,[math.nan]*len(p.rows),[0.]*len(p.norms),Budget())
+    with pytest.raises(Refusal):recognize(m,Budget(work=1))
+
+
+def test_changed_tolerances_refuse_infeasibility(monkeypatch):
+    from discopt.validation import feasibility
+    m,_=network();p=recognize(m,Budget());monkeypatch.setattr(feasibility,'ABS_TOL',1e-3)
+    with pytest.raises(Refusal,match='changed acceptance'):accepted_domain(m,p,Budget())
+
+
+def test_selected_owner_frame_matches_baseline_shape():
+    from discopt.modeling.core import _solve_leaves_model_unchanged
+    # When enabled, the factory selects this same wrapper, so compare to a
+    # committed baseline field contract as well as the current selection.
+    fn=lambda model:None
+    for wrapper in [owner_wrapper(fn),_solve_leaves_model_unchanged(fn)]:
+        code=wrapper.__code__
+        assert (code.co_nlocals,code.co_cellvars,code.co_freevars,code.co_stacksize)==(6,(),('fn',),7)
+
+
+def test_optional_package_is_not_a_default_dependency():
+    import importlib.metadata
+    deps=importlib.metadata.requires('discopt')
+    assert not any('clarabel' in d and 'extra ==' not in d for d in deps)
+
+
+def test_native_trig_premise():
+    from discopt._relax._chordal_shor_accept import trig_premise
+    if not trig_premise():pytest.skip('documented platform adapter unavailable')
+    mp=pytest.importorskip('mpmath');mp.mp.dps=100
+    from discopt._tape_nlp_evaluator import make_evaluator
+    for kind in ('sin','cos'):
+        m=dm.Model();x=m.continuous('x',lb=-16,ub=16);m.minimize(getattr(dm,kind)(x));ev=make_evaluator(m)
+        points=np.concatenate([np.linspace(-.261,.261,257),np.linspace(-16,16,129),[0.,math.ulp(0.),-.26,.26]])
+        for v in points:
+            actual=float(ev.evaluate_objective(np.array([v])));exact=getattr(mp,kind)(mp.mpf(float(v)))
+            assert abs(mp.mpf(actual)-exact)<=4*mp.mpf(math.ulp(float(exact)))
+
+
+def test_ipm_bound_and_elastic_infeasibility():
+    pytest.importorskip('clarabel')
+    from discopt._relax._chordal_shor_ipm import propose
+    # A feasible boundary model cannot produce a positive accepted-point proof.
+    m,_=network();b=Budget();p=recognize(m,b);d=accepted_domain(m,p,b)
+    proposal=propose(p,b,elastic=True,bounds=d[0],norms=d[1],allowances=d[2])
+    c=check(p,*proposal,b,objective_free=True,bounds=d[0],norms=d[1],allowances=d[2]);assert not c.infeasible
