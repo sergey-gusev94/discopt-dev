@@ -1064,8 +1064,6 @@ def _direct(model, a, start):
 
 def merge_bound(result, a, gap_tolerance, abs_gap_tolerance):
     """Keep the independent certificate without certifying an invalid tree."""
-    from discopt.validation.feasibility import verify_point
-
     bound = a.bound
     old = getattr(result, "bound", None)
     if (
