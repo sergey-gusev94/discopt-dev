@@ -91,6 +91,7 @@ def prepare(model, args, kwargs):
 
     if (
         _SOLVE_DEPTH.get() > 1
+        or len(args) > 1
         or kwargs.get("stream")
         or kwargs.get("solver") not in (None, "auto")
         or kwargs.get("tuning") is not None
@@ -107,6 +108,12 @@ def prepare(model, args, kwargs):
         return args, kwargs, None
     if not math.isfinite(limit) or limit < 0:
         return args, kwargs, None
+    # Early infeasibility is restricted to the benchmark's ordinary public
+    # option profile. Other arguments still reach native validation; in
+    # particular a proof must not swallow an invalid gap/option or warm start.
+    can_infeasible = not (set(kwargs) - {"time_limit", "threads", "solver"}) and (
+        kwargs.get("threads", 1) == 1
+    )
     started = time.monotonic()
     budget = Budget(min(5.0, max(0.0, limit) * 0.1))
     try:
@@ -139,7 +146,7 @@ def prepare(model, args, kwargs):
     except (Refusal, ValueError, ArithmeticError, RuntimeError):
         pass
     domain = None
-    if certificate is None and not has_witness and available():
+    if certificate is None and not has_witness and can_infeasible and available():
         try:
             from ._chordal_shor_accept import accepted_domain
 
@@ -163,7 +170,7 @@ def prepare(model, args, kwargs):
                 ll, dd, point = local
                 certificate = check(problem, ll, dd, budget)
                 has_witness = has_witness or witness(model, point)
-                if not has_witness:
+                if not has_witness and can_infeasible:
                     from ._chordal_shor_accept import accepted_domain
 
                     if domain is None:
@@ -197,6 +204,7 @@ def prepare(model, args, kwargs):
         )
         result._chordal_shor_certificate = infeasible
         result._chordal_shor_signature = problem.signature
+        model._last_solve_result = result
         return args, kwargs, result
     if certificate is not None and abs(certificate.bound) >= 1e19:
         certificate = None

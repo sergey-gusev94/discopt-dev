@@ -384,6 +384,7 @@ def test_infeasibility_reporting_and_conflicting_witness_veto(monkeypatch, caplo
     assert result.x is None and result.objective is None and result.bound is None
     assert result._chordal_shor_certificate.exact > 0
     assert result._chordal_shor_signature
+    assert m._last_solve_result is result
     feasible, point = network()
     b = Budget()
     p = recognize(feasible, b)
@@ -407,3 +408,23 @@ def test_runtime_glibc_policy_and_unknown_version_refusal(monkeypatch):
     ]:
         monkeypatch.setattr(adapter, "_native_libm", lambda: (version, machine, lambda: rounding))
         assert not adapter.trig_premise()
+
+
+def test_early_infeasibility_does_not_swallow_native_option_validation(monkeypatch):
+    from discopt._relax import _chordal_shor_hooks as hooks
+    from discopt._relax import _chordal_shor_ipm as ipm
+
+    m, _ = network(0.05)
+    calls = []
+
+    def proposal(problem, budget, **kwargs):
+        calls.append(kwargs.get("elastic", False))
+        return None
+
+    monkeypatch.setattr(ipm, "propose", proposal)
+    monkeypatch.setattr(hooks, "local_proposal", lambda *args: None)
+    for option in [{"gap_tolerance": math.nan}, {"unknown_option": 1}, {"threads": 0}]:
+        calls.clear()
+        _, _, result = hooks.prepare(m, (), {"time_limit": 60, **option})
+        assert result is None and calls == [False]
+        abandon(m)
