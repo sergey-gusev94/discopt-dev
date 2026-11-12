@@ -216,6 +216,24 @@ def test_gap_uses_actual_pair_and_invalid_tree_bound_is_not_promoted():
     assert not r.gap_certified and r.gap > 0
 
 
+def test_unaccompanied_objective_and_refuted_tree_bound_are_not_certificates():
+    a = attempt(direct(), 60)
+    a.bound = down(F(3) - F(1, 1000))
+    a.upper = 3.0
+    r = SolveResult(
+        status="time_limit",
+        objective=2,
+        bound=100,
+        bound_valid=True,
+        bound_source="bnb_tree",
+        gap_certified=False,
+    )
+    r = merge_bound(r, a, 1e-5, 1e-9)
+    assert r.objective == 3 and r.x
+    assert r.bound == a.bound and r.bound_source == "trim_loss_cells"
+    assert not r.gap_certified and r.gap > 0
+
+
 def test_shared_activation_and_incompatible_fee_order_refuse():
     m = direct()
     y0, mu0, _, _, y1, mu1 = m._variables[:6]

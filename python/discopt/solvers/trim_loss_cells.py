@@ -1129,6 +1129,19 @@ def _direct(model, a, start):
 
 def merge_bound(result, a, gap_tolerance, abs_gap_tolerance):
     """Keep the independent certificate without certifying an invalid tree."""
+    # Ordinary results reach this boundary after the ordinary solver's
+    # original-model point check. An objective without its complete point is
+    # not an upper certificate. Our own checked witness is independent.
+    upper = getattr(result, "objective", None)
+    point = getattr(result, "x", None)
+    if (
+        upper is None
+        or not math.isfinite(float(upper))
+        or not isinstance(point, dict)
+        or any(v.name not in point for v in a.source.variables)
+    ):
+        upper = None
+        result.objective = None
     bound = a.bound
     old = getattr(result, "bound", None)
     if (
@@ -1136,16 +1149,13 @@ def merge_bound(result, a, gap_tolerance, abs_gap_tolerance):
         and old is not None
         and math.isfinite(float(old))
         and old > bound
+        and (upper is None or old <= upper)
+        and (a.upper is None or old <= a.upper)
     ):
-        # Retain its existing provenance only if the ordinary tree itself made
-        # a validity claim. A missing/invalid tree bound never joins this max.
         bound = float(old)
         source = result.bound_source
     else:
         source = "trim_loss_cells"
-    upper = getattr(result, "objective", None)
-    if upper is not None and not math.isfinite(float(upper)):
-        upper = None
     if a.upper is not None and (upper is None or a.upper < float(upper)):
         upper = a.upper
         result.objective = upper
@@ -1161,7 +1171,7 @@ def merge_bound(result, a, gap_tolerance, abs_gap_tolerance):
     if result.gap_certified:
         result.status = "optimal"
     elif result.status == "optimal":
-        result.status = "feasible"
+        result.status = "feasible" if upper is not None else "unknown"
     return result
 
 
