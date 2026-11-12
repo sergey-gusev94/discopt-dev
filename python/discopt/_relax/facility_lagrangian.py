@@ -1301,7 +1301,7 @@ def enabled_solve(original):
                                 result = SolveResult(
                                     status="optimal",
                                     termination="optimal",
-                                    algorithm_route="facility-lagrangian: original-model certificate",
+                                    algorithm_route="facility-lagrangian certificate",
                                     objective=float(verdict.objective),
                                     bound=lower,
                                     bound_valid=True,
