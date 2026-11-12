@@ -467,8 +467,11 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
     # Optional exact proof: counted enumeration/search plus a shared 30 s cap.
     # Its LP proposals get at most 7.5 s and the remaining proof is independently
     # recertified. On interruption only a checked bound can survive.
-    ("solvers/partition_patterns.py",
-     "proposal_until = time.perf_counter() + proposal_seconds", "residual"),
+    (
+        "solvers/partition_patterns.py",
+        "proposal_until = time.perf_counter() + proposal_seconds",
+        "residual",
+    ),
     # #1624: the convex-route probe classifies under the caller's own deadline,
     # so classification stops when the caller's time_limit is spent -- the
     # ``contract`` role. The probe's work is bounded by its own budget, not this.
