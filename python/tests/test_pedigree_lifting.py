@@ -148,7 +148,7 @@ def test_entry_point_frame_layout_matches_baseline():
                 dict(
                     name=c.co_name,
                     qualname=c.co_qualname,
-                    varnames=list(c.co_varnames),
+                    varnames_sha256=hashlib.sha256(json.dumps(c.co_varnames).encode()).hexdigest(),
                     cellvars=list(c.co_cellvars),
                     freevars=list(c.co_freevars),
                     nlocals=c.co_nlocals,
