@@ -27,6 +27,7 @@ def check_arithmetic_environment():
     import ctypes
     import platform
     import sys
+    import struct
 
     if sys.platform != "linux" or platform.machine() not in ("x86_64", "AMD64"):
         raise Refuse("unsupported arithmetic platform")
@@ -42,8 +43,10 @@ def check_arithmetic_environment():
     info = sys.float_info
     if (info.radix, info.mant_dig, info.max_exp) != (2, 53, 1024) or rounding != 0:
         raise Refuse("unsupported binary64 or rounding mode")
-    tiny = math.ulp(0.0)
-    if (tiny * 1.0).hex() != tiny.hex():
+    # Neither arithmetic nor float.hex may inspect the reference value:
+    # DAZ can make comparisons with a subnormal behave as comparisons with 0.
+    tiny = struct.unpack("<d", b"\x01" + b"\x00" * 7)[0]
+    if struct.pack("<d", tiny * 1.0) != b"\x01" + b"\x00" * 7:
         raise Refuse("nonstandard subnormal mode")
 
 

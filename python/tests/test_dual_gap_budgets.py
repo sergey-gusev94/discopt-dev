@@ -218,3 +218,29 @@ def test_server_and_local_arithmetic_contract(monkeypatch, version, rounding, ac
     else:
         with pytest.raises(Refuse):
             check_arithmetic_environment()
+
+
+@pytest.mark.parametrize("mask", [1 << 6, 1 << 15, (1 << 6) | (1 << 15)])
+def test_actual_x86_subnormal_modes_refuse_and_restore(mask):
+    import ctypes
+    import platform
+    import struct
+    from discopt._relax.dual_gap_budgets import check_arithmetic_environment
+
+    if platform.machine() != "x86_64":
+        pytest.skip("glibc x86_64 fenv_t layout")
+    libc = ctypes.CDLL(None)
+    saved = ctypes.create_string_buffer(128)
+    assert libc.fegetenv(saved) == 0
+    raw = bytearray(saved.raw)
+    # glibc x86_64 fenv_t appends MXCSR at offset 28 after the x87 state.
+    mxcsr = struct.unpack_from("<I", raw, 28)[0]
+    struct.pack_into("<I", raw, 28, mxcsr | mask)
+    changed = ctypes.create_string_buffer(bytes(raw))
+    try:
+        assert libc.fesetenv(changed) == 0
+        with pytest.raises(Refuse, match="subnormal"):
+            check_arithmetic_environment()
+    finally:
+        assert libc.fesetenv(saved) == 0
+    check_arithmetic_environment()
