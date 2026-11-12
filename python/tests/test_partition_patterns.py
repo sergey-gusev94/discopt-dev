@@ -430,7 +430,7 @@ def test_allowance_and_native_accepted_ambiguous_row():
     )
     assert allowance(raw, eta) == expected
     m, x = pair_model()
-    m.subject_to(1 + 5e-7 * x[0] <= 1)
+    m.subject_to(100000 * x[0] - 99999 * x[1] <= 1 - 5e-7)
     assert verify_point(m, np.array([1.0, 1.0, 0.0])).ok
     with pytest.raises(Refusal, match="ambiguous final"):
         attempt(m, 10)
