@@ -621,6 +621,8 @@ class Decoded:
 
         def visit(i, load, count):
             b.charge(64)
+            if i > 768:
+                raise Refusal("pattern stack budget")
             if load > self.width or (self.knife is not None and count > self.knife):
                 return
             if i == len(domains):
@@ -956,23 +958,18 @@ class Attempt:
 
 
 def _verification_budget(source):
-    """Bound native tape dependency storage and scalar compilation work."""
-    complexity = 0
-    for expression in [source.objective, *(r.expr for r in source.rows)]:
-        nodes = leaves = 0
-        pending = [expression]
-        while pending:
-            source.b.charge(32)
-            e = pending.pop()
-            nodes += 1
-            if e[0] == "v":
-                leaves += 1
-            elif e[0] != "c":
-                pending.extend(e[1:])
-        # Each tape node's dependency set is contained in this row's leaves.
-        complexity += nodes * (leaves + 1)
+    """Reserve tape construction and value checking, without a Jacobian build.
+
+    The admitted nonlinear components have at most two owned factors. Tape
+    variable sets reuse their last-use storage, and source.nodes counts every
+    expression reference before DAG sharing. Allow 1 KiB extra per expanded
+    entry for native expressions, tapes, sparse supports and work vectors.
+    The 4096-unit tariff also covers sparse preprocessing of the slot/item
+    graph; pattern depth is bounded below. Dense derivative evaluation refuses.
+    """
     size = source.b.nodes + len(source.variables) + len(source.rows) + 1
-    return 4096 * size + 256 * complexity, 128 * complexity + 64 * size
+    source.b.charge(32 * size)
+    return 4096 * size, 1024 * size
 
 
 def _native_witness(model, point):
@@ -1033,6 +1030,11 @@ def attempt(model, remaining, start=None):
     )
     reserve, verification_storage = _verification_budget(s)
     storage += verification_storage
+    # Python Unicode and native UTF-8 names can both be retained during arena
+    # lowering. This guard covers their copies as well as the numeric tape.
+    storage += 16 * sum(
+        len(getattr(v, "name", None) or "") for v in (*model._variables, *model._constraints, model)
+    )
     if storage > 512 * 1024**2:
         raise Refusal("memory")
     pair = lambda q: (str(F(q).numerator), str(F(q).denominator))

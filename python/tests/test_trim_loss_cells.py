@@ -271,7 +271,7 @@ def test_native_verification_tariff_contract():
         rows=[SimpleNamespace(expr=("+", ("v", 0), ("v", 1)))],
     )
     work, storage = _verification_budget(source)
-    assert (work, storage, b.work) == (35328, 1792, 128)
+    assert (work, storage, b.work) == (32768, 8192, 256)
 
 
 def test_unbudgeted_native_backend_refuses(monkeypatch):
