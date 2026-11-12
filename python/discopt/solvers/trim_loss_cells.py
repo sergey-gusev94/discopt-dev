@@ -21,6 +21,47 @@ class Refusal(Exception):
     """No certificate from this attempt."""
 
 
+def _platform_contract(b):
+    """Check the arithmetic contract, including EL9's glibc 2.34.
+
+    glibc 2.34--2.39 dbl-64/e_pow.c bounds pow error by 0.54 ulp,
+    including its no-FMA path; our per-operation allowance is 32 epsilon.
+    Exact comparisons below are runtime probes, not substitutes for that bound.
+    """
+    import ctypes
+    import platform
+
+    b.charge(8192)
+    try:
+        libc = ctypes.CDLL(None)
+        libc.gnu_get_libc_version.restype = ctypes.c_char_p
+        version = libc.gnu_get_libc_version().decode("ascii").split(".")
+        valid = len(version) == 2 and int(version[0]) == 2 and 34 <= int(version[1]) <= 39
+        valid = valid and platform.machine() == "x86_64" and libc.fegetround() == 0
+    except (AttributeError, OSError, ValueError):
+        valid = False
+    if not valid or sys.float_info.radix != 2 or sys.float_info.mant_dig != 53:
+        raise Refusal("floating platform")
+    tiny = math.ldexp(1.0, -1022)
+    half = math.ldexp(1.0, -1023)
+    if tiny * 0.5 != half or half * 2.0 != tiny:
+        raise Refusal("gradual underflow")
+    u = F(32, 2**52)
+    for x in (tiny, 0.25, 1.0 - 2**-52, 2.0, 2.0**100, 2.0**500):
+        q = F(x)
+        root, square, sqroot = math.pow(x, 0.5), math.pow(x, 2.0), math.sqrt(x)
+        if (
+            not all(math.isfinite(v) for v in (root, square, sqroot))
+            or min(root, sqroot) < 0
+            or abs(F(root) ** 2 - q) > u * max(1, q)
+            or abs(F(sqroot) ** 2 - q) > u * max(1, q)
+            or abs(F(square) - q * q) > u * max(1, q * q)
+            or math.pow(x, 1.0) != x
+            or math.pow(x, 0.0) != 1.0
+        ):
+            raise Refusal("floating arithmetic probe")
+
+
 class Budget:
     def __init__(self, remaining):
         self.start = time.perf_counter()
@@ -117,6 +158,7 @@ class Source:
             raise Refusal("GDP factory state")
         if not any(v.var_type.value == "binary" for v in self.variables):
             raise Refusal("binary activation")
+        _platform_contract(b)
         self.ids = {id(v): i for i, v in enumerate(self.variables)}
         b.charge(128 * len(self.variables))
         self.bounds = [(bound(v.lb), bound(v.ub)) for v in self.variables]

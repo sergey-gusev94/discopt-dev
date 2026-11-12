@@ -395,3 +395,18 @@ def test_benchmark_nl_certificate(name):
         ]
     if name == "tls12":
         assert [tuple(v) for v in a.verdicts] == [(86, 12, True)]
+
+
+def test_platform_rounding_refuses_and_restores():
+    import ctypes
+    from discopt.solvers.trim_loss_cells import _platform_contract
+
+    libc = ctypes.CDLL(None)
+    original = libc.fegetround()
+    _platform_contract(Budget(60))
+    try:
+        assert libc.fesetround(0x400) == 0  # GNU x86 FE_DOWNWARD
+        with pytest.raises(Refusal, match="floating platform"):
+            _platform_contract(Budget(60))
+    finally:
+        assert libc.fesetround(original) == 0
