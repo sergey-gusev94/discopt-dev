@@ -596,9 +596,11 @@ def test_certificate_result_has_fresh_reference_fingerprint():
     code = f"""import runpy
 ns=runpy.run_path({__file__!r})
 from discopt.sensitivity import _reference_point
+from discopt.modeling.core import last_solve_prework_seconds
 m=ns['public_gap_model']()
 r=m.solve(time_limit=10,threads=1,max_nodes=0)
 assert r.algorithm_route=='facility-lagrangian certificate'
+assert r.python_time==r.wall_time==last_solve_prework_seconds() and r.rust_time==0
 x,obj,stale=_reference_point(m,None)
 assert x is not None and obj==r.objective and not stale
 m.subject_to(m._variables[0]<=0)

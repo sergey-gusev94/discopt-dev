@@ -1190,6 +1190,8 @@ class _PreparedSolve:
         self.elapsed = 0.0
 
     def finish(self):
+        from discopt.modeling.core import _PREWORK
+
         result = self.result
         acted = self.closed
         if not self.closed:
@@ -1197,8 +1199,12 @@ class _PreparedSolve:
                 acted = retain_bound(result, down(self.bound))
             if hasattr(result, "wall_time"):
                 result.wall_time += self.elapsed
+            if hasattr(result, "python_time"):
+                result.python_time += self.elapsed
+            _PREWORK.seconds += self.elapsed
         else:
-            result.wall_time = self.elapsed
+            result.wall_time = result.python_time = self.elapsed
+            _PREWORK.seconds = self.elapsed
         if self.bound is not None:
             if result.solver_stats is None:
                 result.solver_stats = {}
@@ -1408,6 +1414,10 @@ def enabled_solve(original):
                 if state.limit is not None and not state.closed:
                     state.call.arguments["time_limit"] = max(0.0, state.limit - state.elapsed)
                     state.args, state.kwargs = state.call.args, state.call.kwargs
+                from discopt.modeling.core import _PREWORK
+
+                # The ordinary body may return before starting its prework clock.
+                _PREWORK.seconds = 0.0
                 return state
             except BaseException:
                 state.exit()
