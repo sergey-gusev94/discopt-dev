@@ -638,6 +638,9 @@ class Engine:
         self.tau = F(integrality)
 
     def setup(self):
+        tiny = math.ulp(0.0)
+        if tiny * 1.0 != tiny:
+            raise Refuse("nonstandard subnormal mode")
         s = self.s
         w = self.w
         C = w.op
