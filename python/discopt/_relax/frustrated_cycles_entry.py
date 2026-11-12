@@ -36,3 +36,8 @@ def finish(model, result, raw=False):
 def uniform_rows(ctx, model):
     from discopt._relax.frustrated_cycles import uniform_rows as add_rows
     return add_rows(ctx, model)
+
+
+def prework_seconds(model,seconds):
+    from discopt._relax.frustrated_cycles import prework_seconds as total
+    return total(model,seconds)

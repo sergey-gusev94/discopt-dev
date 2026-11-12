@@ -139,7 +139,7 @@ class _Reader:
                 try:
                     lb = np.broadcast_to(np.asarray(var.lb,dtype=float), var.shape or ()).reshape(-1)
                     ub = np.broadcast_to(np.asarray(var.ub,dtype=float), var.shape or ()).reshape(-1)
-                except (TypeError,ValueError):
+                except (TypeError,ValueError,OverflowError):
                     raise Refusal("unsupported variable bounds before lowering") from None
             for elem in range(var.size):
                 i=len(self.boxes)
@@ -510,11 +510,7 @@ def pack(data):
     compact = {i: j for j,i in enumerate(vertices)}
     capacities = []
     for u, v, capacity, odd in data.atoms:
-        rounded = float(capacity)
-        if not math.isfinite(rounded) or rounded <= 0:
-            raise Refusal("unrepresentable capacity")
-        if F(rounded) > capacity:
-            rounded = math.nextafter(rounded, -math.inf)
+        rounded = _down(capacity)
         if rounded <= 0:
             raise Refusal("capacity underflow")
         capacities.append((compact[u],compact[v],rounded,odd))
@@ -593,16 +589,26 @@ def acceptance_endpoint(data, bound, allowance):
     alpha += beta*(other+eval_absolute)
     endpoint = bound-alpha
     endpoint /= 1+beta if endpoint >= 0 else 1-beta
-    rounded = float(endpoint)
-    if not math.isfinite(rounded) or abs(rounded) >= 1e19:
+    rounded = _down(endpoint)
+    if abs(rounded) >= 1e19:
         raise Refusal("native objective infinity")
-    return _down(endpoint)
+    return rounded
 
 
 # A weak pending owner avoids retaining a solved Model. An outer Model.solve
 # refusal is consumed at solve_model's boundary, without adding attributes to
 # models outside the gate. The frame check distinguishes a later direct call.
 _PENDING_OWNER = contextvars.ContextVar("frustrated_cycles_pending_owner", default=None)
+_PREP_WORK = contextvars.ContextVar("frustrated_cycles_prework",default=())
+
+
+def prework_seconds(model,seconds):
+    """Report preparation and ordinary prework in the existing budget metric."""
+    owners=_active_owners(model)
+    entries=_PREP_WORK.get()
+    extra=sum(e[2] for e in entries if e[0]() is model and e[1]==owners)
+    _PREP_WORK.set(tuple(e for e in entries if e[0]() is not None and not(e[0]() is model and e[1]==owners)))
+    return seconds+extra
 
 
 def _active_owners(model):
@@ -621,6 +627,9 @@ def _active_owners(model):
 
 def prepare(model,time_limit,outer=False,gap_tolerance=1e-4,abs_gap_tolerance=None):
     """Return before ordinary solving; retain no preparation frame in callbacks."""
+    if outer:
+        owners=_active_owners(model)
+        _PREP_WORK.set(tuple(e for e in _PREP_WORK.get() if e[0]() is not None and not(e[0]() is model and e[1]==owners)))
     try:
         _platform()
     except Refusal:
@@ -634,7 +643,7 @@ def prepare(model,time_limit,outer=False,gap_tolerance=1e-4,abs_gap_tolerance=No
         try:
             lo=np.broadcast_to(np.asarray(variable.lb,dtype=float),variable.shape or ())
             hi=np.broadcast_to(np.asarray(variable.ub,dtype=float),variable.shape or ())
-        except (TypeError,ValueError):
+        except (TypeError,ValueError,OverflowError):
             return time_limit
         units+=int(np.count_nonzero((lo==0)&(hi==1)))
         if units>=2: break
@@ -642,7 +651,7 @@ def prepare(model,time_limit,outer=False,gap_tolerance=1e-4,abs_gap_tolerance=No
         return time_limit
     try:
         limit=float(time_limit)
-    except (TypeError,ValueError):
+    except (TypeError,ValueError,OverflowError):
         return time_limit  # The ordinary API owns invalid-argument errors.
     if math.isnan(limit) or limit<=0:
         return time_limit
@@ -676,7 +685,12 @@ def prepare(model,time_limit,outer=False,gap_tolerance=1e-4,abs_gap_tolerance=No
         pass
     # A valid positive user budget can be spent in preparation. Passing zero
     # would turn an honest timeout into the API's invalid-argument exception.
-    return max(math.ulp(0.),limit-(time.perf_counter()-started))
+    spent=time.perf_counter()-started
+    if outer:
+        _PREP_WORK.set((*_PREP_WORK.get(),(weakref.ref(model),owners,spent)))
+    current=getattr(model,"_frustrated_cycles",None)
+    if current is not None: current.prepare_seconds=spent
+    return max(math.ulp(0.),limit-spent)
 
 
 def _gamma(operations):
@@ -1038,12 +1052,12 @@ def _root_rows(data,model,product,row_deviation,eta,budget,remaining):
     from discopt.solvers.lp_milp_highs import solve_lp_std
     from discopt.modeling.core import Constraint
     refs=_Reader(model,Budget()).references
-    from discopt.solver import _role2_deadline
     seen=set(); total=0; scans=0
     whole_deadline=time.perf_counter()+remaining
     # The caller deadline remains active in deterministic mode. Only the
     # component slice below is neutralized; the fixed row/arc caps still apply.
 
+    from discopt.solver import _role2_deadline
     deadline=_role2_deadline(time.perf_counter()+budget)
     def add(mask):
         nonlocal total
@@ -1116,7 +1130,10 @@ def _source_point(data,result,allowance):
         error=allowance.carrier_absolute+allowance.carrier_relative*abs(data.carrier[2]*point[data.carrier[1]])
         if data.multiplier>0 and activity<-error or data.multiplier<0 and activity>error:
             raise Refusal("returned point exceeds source carrier allowance")
-    value=float(_evaluate(data.objective_polynomial,point))
+    try:
+        value=float(_evaluate(data.objective_polynomial,point))
+    except OverflowError:
+        raise Refusal("nonfinite source price") from None
     if not math.isfinite(value):
         raise Refusal("nonfinite source price")
     return value

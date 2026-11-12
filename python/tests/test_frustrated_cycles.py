@@ -308,3 +308,17 @@ def test_source_snapshot_survives_bounds_tightening():
     m._variables[0].lb=1
     after,_=native_allowance(data,m,raw=True)
     assert before==after
+
+
+def test_preparation_is_in_the_existing_prework_metric():
+    from discopt._relax.frustrated_cycles import prepare,prework_seconds
+    m=triangle()
+    left=prepare(m,10,True)
+    assert prework_seconds(m,0.)==pytest.approx(10-left,abs=math.ulp(10.),rel=0)
+    assert prework_seconds(m,2.)==2.
+
+
+def test_unrepresentable_native_endpoint_refuses():
+    data=capture(triangle())
+    with pytest.raises(Refusal,match='overflow'):
+        acceptance_endpoint(data,F(-10**1000),Acceptance([F(0)]*3))

@@ -11070,7 +11070,7 @@ class Model:
 
         _max_expr_node_count(self)
         _prework_s = _time.perf_counter() - _t_solve0
-        _PREWORK.seconds = _prework_s
+        _PREWORK.seconds = _frustrated_cycles.prework_seconds(self, _prework_s) if _frustrated_cycles.ENABLED else _prework_s
         _remaining_tl = max(0.0, time_limit - _prework_s)
         _fb_reserve = 0.0
         if (
