@@ -13967,7 +13967,7 @@ _PARTITION_PATTERNS = os.environ.get("DISCOPT_PARTITION_PATTERNS", "0") == "1"
 if _PARTITION_PATTERNS:
     from discopt.solvers.partition_patterns import (
         enter as _partition_enter, seed_tree as _partition_seed_tree,
-        finish as _partition_finish, abort as _partition_abort,
+        finish as _partition_finish, abort as _partition_abort, clock_start as _partition_clock_start,
     )
 
 @_solve_leaves_model_unchanged
@@ -14675,7 +14675,7 @@ def solve_model(
     # (``now - t_start > time_limit``) and the reported wall time include the
     # preprocessing, and ``_remaining_budget()`` lets each preprocessing phase
     # clamp its own internal budget to the time actually left.
-    _solve_t0 = time.perf_counter()
+    _solve_t0 = _partition_clock_start(model) if _PARTITION_PATTERNS else time.perf_counter()
 
     def _remaining_budget() -> float:
         return max(0.0, float(time_limit) - (time.perf_counter() - _solve_t0))

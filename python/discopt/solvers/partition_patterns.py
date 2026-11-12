@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 import contextvars
+import os
 from dataclasses import dataclass
 from collections import Counter
 import time
@@ -534,7 +535,8 @@ def attempt(model, seconds, *, stats=None, scan_only=False, search_limit=200_000
     proposals = []
     # LP output proposes multipliers only; prove() corrects them over every column.
     remaining = budget.deadline-time.perf_counter()
-    proposal_until = time.perf_counter()+max(0.,remaining)/4
+    proposal_seconds=min(7.5,max(0.,remaining)/4)
+    proposal_until = time.perf_counter()+proposal_seconds
     if remaining > .01:
         try:
             rr, cc, costs = pool.matrix()
@@ -545,7 +547,7 @@ def attempt(model, seconds, *, stats=None, scan_only=False, search_limit=200_000
             from scipy.optimize import linprog
             from scipy.sparse import csc_matrix
             matrix = csc_matrix((np.ones(len(rr)), (rr,cc)), shape=(n,len(costs)))
-            lp = linprog(costs, A_eq=matrix, b_eq=np.ones(n), bounds=(0,None), method='highs', options={'time_limit':remaining/4, 'threads':1})
+            lp = linprog(costs, A_eq=matrix, b_eq=np.ones(n), bounds=(0,None), method='highs', options={'time_limit':proposal_seconds, 'threads':1})
             if lp.eqlin.marginals is not None and np.isfinite(lp.eqlin.marginals).all():
                 proposals.append([round(float(v)) for v in lp.eqlin.marginals])
     proposals.append(pool.ascent(max(0., proposal_until-time.perf_counter())))
@@ -702,6 +704,7 @@ _ACTIVE_REQUEST=contextvars.ContextVar('partition_patterns_request',default=None
 
 
 def _emit(state):
+    if os.environ.get('DISCOPT_FEATURE_MARKERS','0')!='1':return
     print('[feature] name=partitionpatterns applicable=%d acted=%d seconds=%.9f'%(
         state.get('applicable',False),state.get('acted',False),state['seconds']),flush=True)
     print('[partitionpatterns] outcome=%s columns=%s scans=%s seeds=%s reason=%s'%(
@@ -729,6 +732,7 @@ def enter(entry):
              'node_callback','cut_callback','decomposition','decomposition_structure',
              'highs_options','pounce_scaling','nlp_bb','ipopt_options','pounce_options')
     started=time.perf_counter()
+    state['start']=started
     try:
         if any(entry.get(k) is not None for k in blocked) or entry.get('kwargs') or not entry.get('presolve',True):
             raise Refusal('unsupported options')
@@ -745,8 +749,7 @@ def enter(entry):
         return None
     finally:
         state['seconds']=time.perf_counter()-started
-        for key in ('time_limit','incumbent_time_extension'):
-            entry[key]=max(0.,float(entry.get(key,0))-state['seconds'])
+        entry['_partition_remaining_time']=max(0.,float(entry['time_limit'])-state['seconds'])
         _emit(state)
 
 
@@ -790,8 +793,9 @@ def finish(result,args,kwargs):
         result._set_bound(value,valid=True,source='root_relaxation')
     result.solver_stats=dict(result.solver_stats or {})
     result.solver_stats['partitionpatterns/root_seeds']=state.get('seeded',0)
-    print('[partitionpatterns] outcome=%s seeds=%d exact=%s safe=%.17g'%(
-        cert.origin,state.get('seeded',0),str(cert.exact),safe),flush=True)
+    if os.environ.get('DISCOPT_FEATURE_MARKERS','0')=='1':
+        print('[partitionpatterns] outcome=%s seeds=%d exact=%s safe=%.17g'%(
+            cert.origin,state.get('seeded',0),str(cert.exact),safe),flush=True)
     return result
 
 
@@ -801,3 +805,11 @@ def abort(args,kwargs):
     active=_ACTIVE_REQUEST.get()
     if active is not None and active[0] is model and getattr(debug._TLS,'depth',0)==0:_ACTIVE_REQUEST.set(None)
     if model is not None and hasattr(model,'__dict__'):model.__dict__.pop(_BINDING,None)
+
+
+def clock_start(model):
+    # The ordinary solver owns the caller's unchanged time limit and extension.
+    # Anchoring before the completed step charges proof time once, preserves the
+    # caller's option values, and leaves no additional active callback frame.
+    active=_ACTIVE_REQUEST.get()
+    return active[1]['start'] if active is not None and active[0] is model else time.perf_counter()

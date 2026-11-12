@@ -176,7 +176,7 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 49 -->
+<!-- live-solver-math-gates: 50 -->
 
 _48 -> 49 (2026-11-01, #1917): `DISCOPT_OBBT_NS_STRICT` added default-OFF; §5 corpus panel run, kept OFF as a documented opt-out (row below)._
 
@@ -606,3 +606,8 @@ Two things are worth carrying forward:
    the caller "falls back to JAX"; it falls through to the tape. A docstring that
    describes a mechanism the tree does not ship is worse than a missing one — this
    audit's own `HEUR_ENTRY_SHARE` row was wrong *because* it trusted that docstring.
+
+
+| Flag | Capability | Evidence | Verdict |
+| --- | --- | --- | --- |
+| `DISCOPT_PARTITION_PATTERNS` | Exact partition-pattern enumeration, cover proofs and independently checked source bounds. | Native diagnostics cover thirteen completed pools; source/alias and tolerance regressions are local checks. Corpus decision runs and independent code review remain required. | **Kept as a documented opt-out.** This optional mathematical route remains default off while its capability and cost are evaluated in the MINLP campaign; no default-on claim is made. |

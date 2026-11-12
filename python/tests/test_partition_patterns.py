@@ -216,7 +216,7 @@ print(json.dumps({'frames':chain(solve_model),'status':r.status,'objective':r.ob
 '''
     records=[]
     for switch in ('0','1'):
-        env={**os.environ,'DISCOPT_PARTITION_PATTERNS':switch,'OMP_NUM_THREADS':'1','OPENBLAS_NUM_THREADS':'1','RAYON_NUM_THREADS':'1'}
+        env={**os.environ,'DISCOPT_PARTITION_PATTERNS':switch,'DISCOPT_FEATURE_MARKERS':'1','OMP_NUM_THREADS':'1','OPENBLAS_NUM_THREADS':'1','RAYON_NUM_THREADS':'1'}
         run=subprocess.run([sys.executable,'-c',script],env=env,capture_output=True,text=True,check=True,timeout=40)
         records.append(json.loads(run.stdout.splitlines()[-1]))
         if switch=='1':assert 'applicable=0 acted=0 seconds=' in run.stdout
