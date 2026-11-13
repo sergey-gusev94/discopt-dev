@@ -6195,6 +6195,8 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
                 # the restored Python-side records (the path ``clone`` uses).
                 model._replay_builder()
         finally:
+            if _frustrated_cycles.ENABLED:
+                _frustrated_cycles.cleanup(model)
             _SOLVE_ENTRY_BOXES.reset(box_token)
             _SOLVE_OWNED_MODELS.reset(token)
 

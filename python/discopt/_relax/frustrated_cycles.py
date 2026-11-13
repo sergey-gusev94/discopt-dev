@@ -8,20 +8,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from fractions import Fraction
-import contextvars
 import math
 import json
 import os
 import struct
 import sys
 import time
-import weakref
 
 import numpy as np
 
 from discopt.modeling.core import (
     BinaryOp, Constant, Constraint, IndexExpression, Model, ObjectiveSense, Parameter,
-    SumExpression, SumOverExpression, UnaryOp, Variable, VarType,
+    SumExpression, SumOverExpression, UnaryOp, Variable, VarType, solve_entry_box,
 )
 
 from discopt._relax.frustrated_cycles_entry import ENABLED, ORIGINAL_PERF_COUNTER
@@ -32,6 +30,10 @@ HALF = F(1, 2)
 
 class Refusal(Exception):
     """Unsupported structure, arithmetic, acceptance path, or exhausted budget."""
+
+
+class _Deadline(Refusal):
+    """Optional exact source repricing exhausted its remaining time."""
 
 
 @dataclass
@@ -45,7 +47,7 @@ class Budget:
         if self.operations > 2_000_000 or self.visits > 1_000_000:
             raise Refusal("normalization work budget")
         if self.operations % 1024 < amount and time.perf_counter() >= self.deadline:
-            raise Refusal("normalization deadline")
+            raise _Deadline("normalization deadline")
 
 
 def _platform():
@@ -126,6 +128,10 @@ class Quadratic:
     wedges: int = 0
     rows: int = 0
     root_metrics: dict = field(default_factory=dict)
+    raw_allowance: object = None
+    raw_eta: list = field(default_factory=list)
+    raw_floor: float | None = None
+    deadline: float = math.inf
 
 
 class _Reader:
@@ -291,9 +297,11 @@ class _Reader:
         return cache[id(root)]
 
 
-def _evaluate(poly, point, products=None):
+def _evaluate(poly, point, products=None, *, deadline=math.inf):
     result = ZERO
-    for mono, coef in poly.items():
+    for index, (mono, coef) in enumerate(poly.items()):
+        if index % 32 == 0 and time.perf_counter() >= deadline:
+            raise _Deadline("source pricing deadline")
         if products is not None and len(mono) == 2:
             value = products[mono]
         else:
@@ -602,60 +610,57 @@ def acceptance_endpoint(data, bound, allowance):
     return rounded
 
 
-# A weak pending owner avoids retaining a solved Model. An outer Model.solve
-# refusal is consumed at solve_model's boundary, without adding attributes to
-# models outside the gate. The frame check distinguishes a later direct call.
-_PENDING_OWNER = contextvars.ContextVar("frustrated_cycles_pending_owner", default=None)
-_PREP_WORK = contextvars.ContextVar("frustrated_cycles_prework",default=())
+@dataclass
+class _Session:
+    # The stack belongs to the model, so worker-thread and heuristic entries
+    # see the same ownership. A borrowed entry never finalizes its owner.
+    calls: list = field(default_factory=list)
+    prework: float = 0.
+    scope: object = None
+
+
+def cleanup(model):
+    """Release a creator's unfinished session when its existing solve scope exits.
+
+    The ordinary model-ownership scope already unwinds on exceptions. Borrowed
+    adopted/heuristic entries cannot invalidate their creator's certificate.
+    """
+    session=getattr(model,"_frustrated_cycles_session",None)
+    if session is not None and session.scope is solve_entry_box(model) and any(owner for _,owner in session.calls):
+        data=getattr(model,"_frustrated_cycles",None)
+        if data is not None:
+            data.finalized=True
+        del model._frustrated_cycles_session
 
 
 def prework_seconds(model,seconds):
-    """Report preparation and ordinary prework in the existing budget metric."""
-    owners=_active_owners(model)
-    entries=_PREP_WORK.get()
-    extra=sum(e[2] for e in entries if e[0]() is model and e[1]==owners)
-    _PREP_WORK.set(tuple(e for e in entries if e[0]() is not None and not(e[0]() is model and e[1]==owners)))
+    session=getattr(model,"_frustrated_cycles_session",None)
+    if session is None:
+        return seconds
+    extra=session.prework
+    session.prework=0.
     return seconds+extra
 
 
-def _active_owners(model):
-    import sys
-    frame=sys._getframe(1)
-    count=0
-    try:
-        while frame is not None:
-            if frame.f_code.co_qualname=="Model.solve" and frame.f_globals.get("__name__")==Model.__module__ and frame.f_locals.get("self") is model:
-                count+=1
-            frame=frame.f_back
-    finally:
-        del frame
-    return count
-
-
 def prepare(model,time_limit,outer=False,gap_tolerance=1e-4,abs_gap_tolerance=None,*,_started=None):
-    """Return before ordinary solving; charge successful and refused gate work."""
-    owners=_active_owners(model)
-    if outer:
-        _PREP_WORK.set(tuple(e for e in _PREP_WORK.get() if e[0]() is not None and not(e[0]() is model and e[1]==owners)))
+    """Complete preparation once per solve, before ordinary solve frames start."""
+    session=getattr(model,"_frustrated_cycles_session",None)
+    existing=getattr(model,"_frustrated_cycles",None)
+    if session is not None or existing is not None and not existing.finalized:
+        if session is None:
+            session=model._frustrated_cycles_session=_Session()
+        session.calls.append((outer,False))
+        return time_limit
     if time.perf_counter is not ORIGINAL_PERF_COUNTER:
-        return time_limit  # An injected solve clock cannot price real preparation work.
+        return time_limit
     try:
         limit=float(time_limit)
     except (TypeError,ValueError,OverflowError):
-        return time_limit  # The ordinary API owns invalid-argument errors.
+        return time_limit
     if math.isnan(limit) or limit<=0:
         return time_limit
-    existing=getattr(model,"_frustrated_cycles",None)
-    if existing is not None and not existing.finalized and getattr(existing,"outer",False) and owners>=(2 if outer else 1):
-        return time_limit
-    pending=_PENDING_OWNER.get()
-    if not outer and pending is not None and pending() is model:
-        _PENDING_OWNER.set(None)
-        if owners:
-            return time_limit
+    session=model._frustrated_cycles_session=_Session([(outer,True)],scope=solve_entry_box(model))
     started=time.perf_counter() if _started is None else _started
-    if outer:
-        _PENDING_OWNER.set(weakref.ref(model))
     if hasattr(model,"_frustrated_cycles"):
         del model._frustrated_cycles
     try:
@@ -677,24 +682,29 @@ def prepare(model,time_limit,outer=False,gap_tolerance=1e-4,abs_gap_tolerance=No
         if units<2:
             raise Refusal("fewer than two unit coordinates")
         data=capture(model,deadline=started+limit)
-        if time.perf_counter()<started+limit:
+        data.deadline=started+limit
+        if time.perf_counter()<data.deadline:
             pack(data)
         else:
             data.bound,data.support=certify(data,[])
+        data.raw_allowance,data.raw_eta=native_allowance(data,model,raw=True,deadline=data.deadline)
+        data.raw_floor=acceptance_endpoint(data,data.bound,data.raw_allowance)
+        if time.perf_counter()>=data.deadline:
+            raise Refusal("preparation deadline")
         data.seconds=time.perf_counter()-started
         data.outer=outer
         data.gap_tolerance=gap_tolerance
         data.abs_gap_tolerance=abs_gap_tolerance
         model._frustrated_cycles=data
-    except Refusal:
+    except Exception:
+        # Preparation is optional; malformed/unsupported backend data refuses.
+        # finish's contradiction assertion remains deliberately fail-loud.
         pass
-    # Never turn an exhausted positive caller budget into an invalid argument.
     current=getattr(model,"_frustrated_cycles",None)
     if current is None and os.environ.get("DISCOPT_FEATURE_MARKERS")=="1":
         print(f"[feature] name=frustrated-cycles applicable=0 acted=0 seconds={time.perf_counter()-started:.9f}")
     spent=time.perf_counter()-started
-    if outer:
-        _PREP_WORK.set((*_PREP_WORK.get(),(weakref.ref(model),owners,spent)))
+    session.prework=spent if outer else 0.
     if current is not None: current.prepare_seconds=spent
     return max(math.ulp(0.),limit-spent)
 
@@ -857,7 +867,7 @@ def _standard_form(data,model,reader,rows,objective):
     return sf
 
 
-def native_allowance(data, model, *, product=None, raw=False):
+def native_allowance(data, model, *, product=None, raw=False, deadline=math.inf):
     """Cover original, matrix, Rust MILP and HiGHS row/pricing tolerances.
 
     The distance cap is bounded by T*sum(abs(gradient)); the cancellation,
@@ -871,13 +881,14 @@ def native_allowance(data, model, *, product=None, raw=False):
         from types import SimpleNamespace
         if tuple((id(v),v.shape,v.size) for v in data.variables)!=data.layout:
             raise Refusal("changed declared variable layout")
-        reader=_Reader(SimpleNamespace(_variables=data.variables),Budget(),data)
+        reader=_Reader(SimpleNamespace(_variables=data.variables),Budget(deadline),data)
     else:
-        reader = _Reader(model, Budget())
+        reader = _Reader(model, Budget(deadline))
     relative = max(_number(f.BOUND_REL_TOL), F(1,10**6))
     absolute = max(_number(f.ABS_TOL), F(1,10**6))
     eta = []
     for lo,hi in reader.boxes:
+        reader.budget.charge()
         finite = [abs(F(v)) for v in (lo,hi) if math.isfinite(v)]
         magnitude = max(finite, default=ZERO)
         eta.append((absolute+relative*magnitude)/(1-relative)+_number(f.INT_TOL))
@@ -931,6 +942,8 @@ def _fortet(data, model):
     product = {tuple(sorted(s[1])): n0+i for i,s in enumerate(spec)}
     if len(product)!=len(spec):
         raise Refusal("duplicate product provenance")
+    if any(reader.boxes[k] != (0.,1.) for k in product.values()):
+        raise Refusal("nonunit Fortet auxiliary box")
     rows=[]
     upper=set()
     for row in model._constraints:
@@ -1022,8 +1035,10 @@ def adopt(source, model, remaining):
     try:
         product,row_deviation,deviations=_fortet(data,model)
         native,eta=native_allowance(data,model,product=deviations)
-        raw,_=native_allowance(data,source,raw=True)
-        floor=min(acceptance_endpoint(data,data.bound,native),acceptance_endpoint(data,data.bound,raw))
+        raw_floor=data.raw_floor
+        if raw_floor is None:
+            raise Refusal("missing prepared source allowance")
+        floor=min(acceptance_endpoint(data,data.bound,native),raw_floor)
         if F(floor)-data.half<F(1,200)*max(F(1),abs(data.half)):
             raise Refusal("acceptance allowance erases predicted improvement")
         # Keep the independent certificate separate from the LP objective.
@@ -1035,7 +1050,7 @@ def adopt(source, model, remaining):
         model._frustrated_cycles_native=data
         left=max(0.,float(remaining)-(time.perf_counter()-started))
         _root_rows(data,model,product,row_deviation,eta,left*.1,left)
-    except Refusal as error:
+    except Exception as error:
         data.refusal=str(error)
     finally:
         data.seconds+=time.perf_counter()-started
@@ -1060,7 +1075,7 @@ def _root_rows(data,model,product,row_deviation,eta,budget,remaining):
         if signature in seen: return False
         coefficients,side=_row(data,mask,product,row_deviation,eta)
         expression=sum(c*refs[i] for i,c in coefficients.items())
-        model._constraints.append(Constraint(expression,">=",side))
+        model._constraints.append(Constraint(expression-side,">=",0.))
         seen.add(signature); total+=1
         return True
     base_rows=len(model._constraints)
@@ -1122,7 +1137,8 @@ def _root_rows(data,model,product,row_deviation,eta,budget,remaining):
         data.rows+=total
         data.scans+=scans
         metrics["added_rows"]=total
-        print("frustratedcycles root: "+json.dumps(metrics),flush=True)
+        if os.environ.get("DISCOPT_FEATURE_MARKERS")=="1":
+            print("frustratedcycles root: "+json.dumps(metrics),flush=True)
 
 
 def seed(tree,model):
@@ -1140,25 +1156,32 @@ def _source_point(data,result,allowance):
         return None
     point=[]
     for variable in data.variables:
+        if time.perf_counter()>=data.deadline:
+            raise _Deadline("source pricing deadline")
         if variable.name not in result.x:
             raise Refusal("result does not carry the declared source point")
         values=np.asarray(result.x[variable.name],dtype=float).reshape(-1)
         if values.size!=variable.size or not np.isfinite(values).all():
             raise Refusal("invalid declared source point")
-        point.extend(_number(v) for v in values)
+        for index,v in enumerate(values):
+            if index % 32 == 0 and time.perf_counter()>=data.deadline:
+                raise _Deadline("source pricing deadline")
+            point.append(_number(v))
     for i,(lo,hi) in enumerate(data.boxes):
+        if i % 32 == 0 and time.perf_counter()>=data.deadline:
+            raise _Deadline("source pricing deadline")
         rho=allowance.coordinate[i]
         if math.isfinite(lo) and point[i]<F(lo)-rho or math.isfinite(hi) and point[i]>F(hi)+rho:
             raise Refusal("returned point exceeds source coordinate allowance")
         if data.binary[i] and abs(point[i]-round(point[i]))>rho:
             raise Refusal("returned point exceeds source integrality allowance")
     if data.carrier:
-        activity=_evaluate(data.carrier[3],point)
+        activity=_evaluate(data.carrier[3],point,deadline=data.deadline)
         error=allowance.carrier_absolute+allowance.carrier_relative*abs(data.carrier[2]*point[data.carrier[1]])
         if data.multiplier>0 and activity<-error or data.multiplier<0 and activity>error:
             raise Refusal("returned point exceeds source carrier allowance")
     try:
-        value=float(_evaluate(data.objective_polynomial,point))
+        value=float(_evaluate(data.objective_polynomial,point,deadline=data.deadline))
     except OverflowError:
         raise Refusal("nonfinite source price") from None
     if not math.isfinite(value):
@@ -1167,22 +1190,38 @@ def _source_point(data,result,allowance):
 
 
 def finish(model,result,raw=False):
+    session=getattr(model,"_frustrated_cycles_session",None)
+    if session is not None:
+        if not session.calls or session.calls[-1][0]!=raw:
+            return result
+        _,owner=session.calls.pop()
+        if not session.calls:
+            del model._frustrated_cycles_session
+        if not owner:
+            return result
     data=getattr(model,"_frustrated_cycles",None)
     if data is None or data.finalized:
-        return result
-    # The outer Model owns its declared-model presentation. Its existing
-    # guards run before this final step; direct solve_model owns the same step.
-    if getattr(data,"outer",False) and (not raw or _active_owners(model)>1):
         return result
     started=time.perf_counter()
     try:
         if result.status=='infeasible':
             raise Refusal("the result already carries an infeasibility certificate")
-        allowance,_=native_allowance(data,model,raw=True)
-        floor=acceptance_endpoint(data,data.bound,allowance)
+        allowance=data.raw_allowance
+        floor=data.raw_floor
+        if allowance is None or floor is None:
+            raise Refusal("missing prepared source allowance")
         if F(floor)-data.half<F(1,200)*max(F(1),abs(data.half)):
             raise Refusal("acceptance allowance erases the publication margin")
-        source_price=_source_point(data,result,allowance)
+        source_price=None
+        if time.perf_counter()<data.deadline:
+            try:
+                source_price=_source_point(data,result,allowance)
+            except _Deadline:
+                pass
+        # The cached floor already pays native original-pricing error. After
+        # the deadline preserve the solver's checked incumbent and status.
+        if result.objective is not None and floor>(-1 if data.sense==ObjectiveSense.MAXIMIZE else 1)*result.objective:
+            raise Refusal("prepared bound crosses reported incumbent")
         sign=-1 if data.sense==ObjectiveSense.MAXIMIZE else 1
         if source_price is not None:
             if source_price<floor:
@@ -1208,14 +1247,16 @@ def finish(model,result,raw=False):
         data.seconds+=time.perf_counter()-started
         result.wall_time+=data.prepare_seconds+time.perf_counter()-started
         data.finalized=True
-        print(f"[feature] name=frustrated-cycles applicable=1 acted={int(acted)} seconds={data.seconds:.9f}")
-        print(f"frustratedcycles counters: atoms={len(data.atoms)} bound={floor:.17g} rows={data.rows} arcs={data.scans} wedges={data.wedges}")
+        if os.environ.get("DISCOPT_FEATURE_MARKERS")=="1":
+            print(f"[feature] name=frustrated-cycles applicable=1 acted={int(acted)} seconds={data.seconds:.9f}")
+            print(f"frustratedcycles counters: atoms={len(data.atoms)} bound={floor:.17g} rows={data.rows} arcs={data.scans} wedges={data.wedges}")
     except Refusal as error:
         data.seconds+=time.perf_counter()-started
         result.wall_time+=data.prepare_seconds+time.perf_counter()-started
         data.finalized=True
-        print(f"[feature] name=frustrated-cycles applicable=1 acted={int(getattr(data,'seeded',False) or data.rows>0)} seconds={data.seconds:.9f}")
-        print(f"frustratedcycles publication refusal: {error}")
+        if os.environ.get("DISCOPT_FEATURE_MARKERS")=="1":
+            print(f"[feature] name=frustrated-cycles applicable=1 acted={int(getattr(data,'seeded',False) or data.rows>0)} seconds={data.seconds:.9f}")
+            print(f"frustratedcycles publication refusal: {error}")
     return result
 
 
@@ -1226,17 +1267,22 @@ def uniform_rows(ctx,model):
     this route. The independent original-pricing bound remains reportable.
     """
     data=getattr(model,"_frustrated_cycles",None)
-    if data is None or ctx.n_orig != len(data.boxes): return
+    if data is None or not data.short_support or ctx.n_orig != len(data.boxes): return
     if tuple((id(v),v.shape,v.size) for v in model._variables)!=data.layout: return
+    product={tuple(sorted(m)):int(k) for m,k in ctx.bilinear_map.items() if int(k)>=ctx.n_orig}
+    supports=[edges for edges in data.short_support[:1000] if len(edges)<=4 and all(
+        data.atoms[e][0]==len(data.boxes) or data.atoms[e][1]==len(data.boxes) or
+        tuple(sorted(data.atoms[e][:2])) in product for e in edges)]
+    if not supports or not data.raw_eta or time.perf_counter()>=data.deadline:
+        return
     started=time.perf_counter()
     try:
-        _,eta=native_allowance(data,model,raw=True)
-        product={tuple(sorted(m)):int(k) for m,k in ctx.bilinear_map.items() if int(k)>=ctx.n_orig}
+        eta=data.raw_eta
         # Auxiliaries here are relaxation-only: they can be completed with the
         # true product at an accepted original point. Pay only clipping motion.
         deviations={m:eta[m[0]]+eta[m[1]]+2*(eta[m[0]]+eta[m[1]]+eta[m[0]]*eta[m[1]]) for m in product}
-        for edges in data.short_support[:1000]:
-            if len(edges)>4: continue
+        for edges in supports:
+            if time.perf_counter()>=data.deadline: break
             try:
                 coefficients,side=_row(data,[(e,data.atoms[e][3]) for e in edges],product,deviations,eta)
             except Refusal:
@@ -1246,7 +1292,7 @@ def uniform_rows(ctx,model):
             if len(ctx.rows)>before:
                 ctx.nonenvelope_rows.append(before)
                 data.rows+=1
-    except Refusal:
+    except Exception:
         pass
     finally:
         data.seconds+=time.perf_counter()-started

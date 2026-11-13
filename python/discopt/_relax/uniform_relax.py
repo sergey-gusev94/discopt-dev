@@ -44,6 +44,8 @@ and is reported ``loose-but-sound`` — never unsound, never a fallback.
 
 from __future__ import annotations
 
+from discopt._relax import frustrated_cycles_entry
+
 import contextlib
 import contextvars
 import dataclasses
@@ -5177,7 +5179,6 @@ def build_uniform_relaxation(
     if rlt_ineq and not build_truncated:
         _emit_linear_inequality_rlt(ctx, model)
 
-    from discopt._relax import frustrated_cycles_entry
     if frustrated_cycles_entry.ENABLED:
         frustrated_cycles_entry.uniform_rows(ctx, model)
 

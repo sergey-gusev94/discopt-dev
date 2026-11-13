@@ -222,6 +222,10 @@ def test_rejected_preparation_leaves_no_model_state():
     m.minimize(x*x)
     before=set(vars(m))
     remaining=prepare(m,10,True)
+    from discopt.modeling.core import SolveResult
+    from discopt._relax.frustrated_cycles import finish
+    # A temporary model-owned refusal ticket prevents the worker from retrying.
+    finish(m,SolveResult(status="time_limit",gap_certified=False),raw=True)
     assert set(vars(m))==before
     assert 9<remaining<=10
 
@@ -441,6 +445,9 @@ def test_native_root_cuts_keep_the_lp_objective_and_bound_the_added_matrix(weak_
     if weak_certificate:
         triangle_edges=[i for i,(u,v,_,_) in enumerate(data.atoms) if u<3 and v<3]
         data.bound,_=certify(data,[(triangle_edges,1.)])
+    from discopt._relax.frustrated_cycles import native_allowance, acceptance_endpoint
+    data.raw_allowance,data.raw_eta=native_allowance(data,m,raw=True)
+    data.raw_floor=acceptance_endpoint(data,data.bound,data.raw_allowance)
     m._frustrated_cycles=data
     linear=reformulate_binary_multilinear(m);before=len(linear._constraints)
     original_rows=tuple(linear._constraints)
@@ -474,8 +481,304 @@ def test_an_unused_native_certificate_is_not_an_action(capsys, monkeypatch, refu
         from discopt._relax import frustrated_cycles as fc
         def refuse_allowance(*args, **kwargs):
             raise fc.Refusal('deliberate final allowance refusal')
-        monkeypatch.setattr(fc, 'native_allowance', refuse_allowance)
+        m._frustrated_cycles.raw_allowance=None
     result=SolveResult(status='optimal',objective=-1.,x={v.name:0. for v in m._variables},
         bound=-1.,bound_valid=True,bound_source='bnb_tree',gap_certified=True)
     finish(m,result,raw=True)
     assert 'acted=0' in capsys.readouterr().out
+
+
+@pytest.fixture(autouse=True)
+def explicit_feature_markers(monkeypatch):
+    monkeypatch.setenv('DISCOPT_FEATURE_MARKERS','1')
+
+
+@pytest.mark.parametrize('kind',['even_cycle','odd_path'])
+def test_certificate_parity_and_degree_are_independent(kind):
+    data=capture(triangle())
+    if kind=='even_cycle':
+        u,v,c,_=data.atoms[0];data.atoms[0]=(u,v,c,False);support=[0,1,2]
+    else:
+        u,v,c,_=data.atoms[1];data.atoms[1]=(u,v,c,False);support=[0,1]
+    with pytest.raises(Refusal,match='support'):
+        certify(data,[(support,.1)])
+
+
+@pytest.mark.parametrize('mask',[[(0,True),(1,True),(2,False)],[(0,True),(1,False)]])
+def test_row_checks_parity_and_incidence_separately(mask):
+    from discopt._relax.frustrated_cycles import _row
+    data=capture(triangle());products={tuple(sorted(a[:2])):3+i for i,a in enumerate(data.atoms)}
+    with pytest.raises(Refusal,match='parity or incidence'):
+        _row(data,mask,products,{m:F(0) for m in products},[F(0)]*3)
+
+
+@pytest.mark.parametrize('negated',[False,True])
+def test_stored_cycle_row_at_an_accepted_fortet_point(negated):
+    import numpy as np
+    from discopt.modeling.core import Constraint
+    from discopt._relax.binary_multilinear_reform import reformulate_binary_multilinear
+    from discopt._relax.frustrated_cycles import _fortet,_row,native_allowance
+    from discopt.validation.feasibility import verify_point
+    m=triangle();data=capture(m);linear=reformulate_binary_multilinear(m)
+    if negated:
+        linear._constraints[:]=[Constraint(-r.body,{'>=':'<=','<=':'>=','==':'=='}[r.sense],0.) for r in linear._constraints]
+    product,deviation,_=_fortet(data,linear);_,eta=native_allowance(data,linear)
+    e=9e-7;point=np.zeros(6);point[:3]=[1-e,e,e]
+    for k in product.values():point[k]=-e
+    assert verify_point(linear,point,with_objective=True).ok
+    for bits in [1,2,4,7]:
+        mask=[(i,bool(bits>>i&1)) for i in range(3)]
+        co,side=_row(data,mask,product,deviation,eta)
+        # Constraint bodies have rhs zero, just like retained production rows.
+        from discopt._relax.frustrated_cycles import _Reader,Budget
+        refs=_Reader(linear,Budget()).references
+        stored=Constraint(sum(v*refs[i] for i,v in co.items())-side,">=",0.)
+        poly=_Reader(linear,Budget()).expand(stored.body)
+        from discopt._relax.frustrated_cycles import _evaluate
+        assert _evaluate(poly,[F(v) for v in point])>=0
+
+
+def test_anchor_payment_on_a_tolerance_accepted_continuous_point():
+    from discopt._relax.frustrated_cycles import _row
+    from discopt.validation.feasibility import verify_point
+    import numpy as np
+    m=triangle(continuous=True);data=capture(m);e=F(9,10**7);point=[-e,F(1,2),F(0)]
+    assert verify_point(m,np.array(list(map(float,point))),with_objective=True).ok
+    # The product-edge disagreement is exactly 1/2 before and after clipping.
+    # Its required movement payment is zero; only the anchor moves by e.
+    assert point[0]+point[1]-2*point[0]*point[1]==F(1,2)
+    data.atoms=[(0,1,F(1),True),(0,3,F(1),False),(1,3,F(1),False)]
+    co,side=_row(data,[(0,True),(1,False),(2,False)],{(0,1):3},{(0,1):F(0)},[e,F(0),F(0)])
+    extended=point+[point[0]*point[1]]
+    assert sum(F(c)*extended[i] for i,c in co.items())>=F(side)
+
+
+def test_raw_coordinate_allowance_covers_an_accepted_bound_excursion():
+    import numpy as np
+    from discopt.validation.feasibility import verify_point
+    from discopt._relax.frustrated_cycles import native_allowance
+    m=triangle();data=capture(m);point=np.array([1+9e-7,0.,0.])
+    assert verify_point(m,point,with_objective=True).ok
+    allowance,eta=native_allowance(data,m,raw=True)
+    assert F(point[0])-1<=eta[0]
+    assert F(acceptance_endpoint(data,F(-1),allowance))<=-F(point[0])
+
+
+def carrier_model():
+    m=triangle();q=m._objective.expression;z=m.continuous('z',lb=-math.inf,ub=math.inf)
+    m.subject_to(z-q-1>=0);m.minimize(z);return m
+
+
+def test_native_carrier_residual_and_endpoint_payment():
+    import numpy as np
+    from discopt.validation.feasibility import verify_point,FEASIBLE_DISTANCE_TOL
+    from discopt._relax.frustrated_cycles import native_allowance,_evaluate
+    m=carrier_model();data=capture(m);e=9e-7
+    point=np.array([1.,0.,0.,-e]);assert verify_point(m,point,with_objective=True).ok
+    allowance,_=native_allowance(data,m,raw=True)
+    residual=-_evaluate(data.carrier[3],[F(v) for v in point])
+    assert residual<=allowance.carrier_absolute+allowance.carrier_relative*abs(F(point[3]))
+    # Coordinates are exact; isolate the carrier premise at this witness.
+    allowance.coordinate=[F(0)]*4
+    assert F(acceptance_endpoint(data,F(0),allowance))<=F(point[3])
+
+
+def test_wrong_carrier_orientation_refuses():
+    m=triangle();q=m._objective.expression;z=m.continuous('z',lb=-math.inf,ub=math.inf)
+    m.subject_to(z-q<=0);m.minimize(z)
+    with pytest.raises(Refusal,match='carrier'):capture(m)
+
+
+def test_nonunit_product_coordinate_refuses():
+    m=triangle(continuous=True);m._variables[0].ub=2
+    with pytest.raises(Refusal,match='unit'):capture(m)
+
+
+def test_nonbinary_fortet_provenance_refuses():
+    from discopt._relax.binary_multilinear_reform import reformulate_binary_multilinear
+    from discopt._relax.frustrated_cycles import _fortet
+    m=triangle();data=capture(m);linear=reformulate_binary_multilinear(m);data.binary[0]=False
+    with pytest.raises(Refusal,match='nonbinary'):_fortet(data,linear)
+
+
+@pytest.mark.parametrize('bounds',[(-1.,1.),(0.,2.)])
+def test_fortet_auxiliary_boxes_are_checked(bounds):
+    from discopt._relax.binary_multilinear_reform import reformulate_binary_multilinear
+    from discopt._relax.frustrated_cycles import _fortet
+    m=triangle();data=capture(m);linear=reformulate_binary_multilinear(m)
+    linear._variables[-1].lb,linear._variables[-1].ub=bounds
+    with pytest.raises(Refusal,match='auxiliary box'):_fortet(data,linear)
+
+
+def test_boolean_product_allowance_covers_native_distance_acceptance(monkeypatch):
+    import numpy as np
+    from discopt.validation.feasibility import verify_point,FEASIBLE_DISTANCE_TOL
+    from discopt._relax.binary_multilinear_reform import reformulate_binary_multilinear
+    from discopt._relax.frustrated_cycles import _fortet
+    m=triangle();data=capture(m);linear=reformulate_binary_multilinear(m)
+    from discopt._relax import frustrated_cycles as fc
+    ordinary=fc.native_allowance
+    def exact_operands(*args,**kwargs):
+        allowance,eta=ordinary(*args,**kwargs)
+        # A tight witness for the exact factors in this accepted-point slice
+        # isolates the resultant/row component from coordinate overpayment.
+        eta[:3]=[F(0)]*3
+        return allowance,eta
+    monkeypatch.setattr(fc,'native_allowance',exact_operands)
+    product,row_deviation,deviation=_fortet(data,linear)
+    point=np.ones(6)
+    for k in product.values():point[k]-=9e-7
+    assert verify_point(linear,point,with_objective=True).ok
+    for mono,k in product.items():
+        actual=abs(F(point[k])-1)
+        assert actual<=deviation[mono]
+        assert 2*actual<=row_deviation[mono]
+
+
+def test_native_matrix_row_identity_refuses_a_changed_rhs(monkeypatch):
+    from discopt._relax.binary_multilinear_reform import reformulate_binary_multilinear
+    from discopt._relax.frustrated_cycles import _fortet
+    import discopt.solver as solver
+    m=triangle();data=capture(m);linear=reformulate_binary_multilinear(m);ordinary=solver._highs_std_form
+    def changed(model):
+        lp,n,sf=ordinary(model);sf.b[0]+=.5;return lp,n,sf
+    monkeypatch.setattr(solver,'_highs_std_form',changed)
+    with pytest.raises(Refusal,match='matrix rows'):_fortet(data,linear)
+
+
+def test_droppable_native_coefficient_refuses_even_when_rows_match(monkeypatch):
+    import numpy as np
+    from scipy.sparse import csr_matrix
+    from types import SimpleNamespace
+    import discopt.solver as solver
+    from discopt._relax.frustrated_cycles import _standard_form,_Reader,Budget
+    m=dm.Model();x=m.binary('x');m.minimize(0*x);m.subject_to(1e-13*x<=1)
+    reader=_Reader(m,Budget());row=reader.expand(m._constraints[0].body)
+    sf=SimpleNamespace(m=1,obj_const=0.,c=np.zeros(2),int_idx=[0],A=csr_matrix([[1e-13,1.]]),b=np.ones(1),xl=np.zeros(2),xu=np.array([1.,math.inf]))
+    monkeypatch.setattr(solver,'_highs_std_form',lambda model:(None,1,sf))
+    with pytest.raises(Refusal,match='droppable'):_standard_form(None,m,reader,[row],{})
+
+
+def test_scaled_underflow_isolated_from_unrelated_rounding_payments():
+    from discopt._relax.frustrated_cycles import _magnitudes,_Reader,Budget,_gamma
+    m=triangle();x=m._variables[0];tiny=math.ulp(0.)
+    expr=((tiny*x)*.5)*2.**1000
+    a,b,n,da,db=_magnitudes(_Reader(m,Budget()),expr,[F(0)]*3)
+    exact=F(tiny)/2*F(2)**1000
+    evaluated=F((tiny*.5)*2.**1000)
+    assert abs(exact-evaluated)<=_gamma(2*n+8)*a+da
+
+
+def test_source_point_integrality_is_checked():
+    from types import SimpleNamespace
+    from discopt._relax.frustrated_cycles import _source_point,native_allowance
+    m=triangle();data=capture(m);allowance,_=native_allowance(data,m,raw=True)
+    result=SimpleNamespace(x={'x0':.5,'x1':0.,'x2':0.},objective=-.5)
+    with pytest.raises(Refusal,match='integrality'):_source_point(data,result,allowance)
+
+
+def test_final_publication_margin_is_required():
+    from discopt._relax.frustrated_cycles import prepare,finish
+    from discopt.modeling.core import SolveResult
+    m=triangle();prepare(m,10.,True);m._frustrated_cycles.raw_floor=float(m._frustrated_cycles.half)
+    result=SolveResult(status='time_limit',bound=None,gap_certified=False)
+    finish(m,result,True);assert result.bound is None
+
+
+def test_finished_state_is_removed_before_a_refused_new_solve():
+    from discopt._relax.frustrated_cycles import prepare
+    m=triangle();data=capture(m);data.finalized=True;m._frustrated_cycles=data
+    m.minimize(m._variables[0]**3)
+    prepare(m,10.)
+    assert not hasattr(m,'_frustrated_cycles')
+
+
+def test_uniform_row_is_paid_at_an_accepted_original_point():
+    from types import SimpleNamespace
+    import numpy as np
+    from discopt._relax.frustrated_cycles import prepare,uniform_rows
+    from discopt.validation.feasibility import verify_point
+    m=triangle();prepare(m,10.,True);data=m._frustrated_cycles
+    product={tuple(sorted(a[:2])):3+i for i,a in enumerate(data.atoms)}
+    ctx=SimpleNamespace(n_orig=3,bilinear_map=product,rows=[],nonenvelope_rows=[])
+    ctx.add_row=lambda co,rhs:ctx.rows.append((co,rhs))
+    uniform_rows(ctx,m);assert ctx.rows
+    e=9e-7;point=[F(1+e),F(e),F(e)]
+    assert verify_point(m,np.array(list(map(float,point))),with_objective=True).ok
+    extended=point+[F(0)]*3
+    for (i,j),k in product.items():extended[k]=point[i]*point[j]
+    for co,rhs in ctx.rows:assert sum(F(v)*extended[i] for i,v in co.items())<=F(rhs)
+
+
+@pytest.mark.parametrize('outer',[False,True])
+def test_nested_worker_solve_preserves_its_owner(outer,monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from discopt._relax import frustrated_cycles as fc
+    from discopt.solver import solve_model
+    from discopt.modeling.core import SolveResult
+    m=triangle();ordinary=fc.capture;calls=[]
+    def capture_once(*args,**kwargs):calls.append(1);return ordinary(*args,**kwargs)
+    monkeypatch.setattr(fc,'capture',capture_once)
+    fc.prepare(m,10.,outer);data=m._frustrated_cycles;floor=data.raw_floor
+    m.subject_to(m._variables[0]<=0)  # Not a valid half-point predictor anymore.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(solve_model,m,time_limit=1.,threads=1,max_nodes=1,deterministic=True).result()
+    assert len(calls)==1 and m._frustrated_cycles is data and not data.finalized
+    result=SolveResult(status='time_limit',bound=None,gap_certified=False)
+    fc.finish(m,result,outer)
+    assert data.finalized and result.bound==floor
+    assert not hasattr(m,'_frustrated_cycles_session')
+
+
+def test_nested_preparation_keeps_the_limit_unchanged():
+    from discopt._relax.frustrated_cycles import prepare,finish
+    from discopt.modeling.core import SolveResult
+    m=triangle();prepare(m,10.,True);data=m._frustrated_cycles
+    assert prepare(m,.12345)==.12345
+    finish(m,SolveResult(status='time_limit',gap_certified=False))
+    assert not data.finalized
+    finish(m,SolveResult(status='time_limit',gap_certified=False),True)
+
+
+def test_allowance_is_prepaid_once_and_finish_respects_deadline(monkeypatch):
+    from types import SimpleNamespace
+    from discopt._relax import frustrated_cycles as fc
+    from discopt.modeling.core import SolveResult
+    m=triangle();ordinary=fc.native_allowance;calls=[]
+    def counted(*args,**kwargs):calls.append(kwargs.get('raw',False));return ordinary(*args,**kwargs)
+    monkeypatch.setattr(fc,'native_allowance',counted)
+    fc.prepare(m,10.,True);data=m._frustrated_cycles;assert calls==[True]
+    ctx=SimpleNamespace(n_orig=3,bilinear_map={},rows=[])
+    monkeypatch.setattr(fc,'_row',lambda *a:pytest.fail('no mapped support should be built'))
+    fc.uniform_rows(ctx,m);assert calls==[True]
+    data.deadline=0.
+    monkeypatch.setattr(fc,'_source_point',lambda *a:pytest.fail('late exact repricing'))
+    result=SolveResult(status='time_limit',objective=0.,bound=None,gap_certified=False)
+    fc.finish(m,result,True)
+    assert calls==[True] and result.bound==data.raw_floor
+
+
+def test_unexpected_preparation_exception_is_a_refusal(monkeypatch):
+    from discopt._relax import frustrated_cycles as fc
+    m=triangle();monkeypatch.setattr(fc,'capture',lambda *a,**kw:1/0)
+    assert 0<fc.prepare(m,1.,True)<=1 and not hasattr(m,'_frustrated_cycles')
+
+
+def test_all_feature_output_obeys_the_marker_switch(monkeypatch,capsys):
+    from discopt._relax.frustrated_cycles import prepare,finish
+    from discopt.modeling.core import SolveResult
+    monkeypatch.delenv('DISCOPT_FEATURE_MARKERS',raising=False)
+    m=triangle();prepare(m,10.,True)
+    finish(m,SolveResult(status='time_limit',gap_certified=False),True)
+    assert capsys.readouterr().out==''
+
+
+def test_owner_exception_releases_the_prepared_session():
+    from discopt._relax import frustrated_cycles as fc
+    m=triangle()
+    with pytest.raises(TypeError):
+        m.solve(unknown_frustrated_cycle_option=True)
+    assert not hasattr(m,'_frustrated_cycles_session')
+    old=getattr(m,'_frustrated_cycles',None)
+    fc.prepare(m,10.,True)
+    assert m._frustrated_cycles is not old

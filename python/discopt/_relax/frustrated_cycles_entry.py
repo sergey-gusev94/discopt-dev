@@ -43,3 +43,10 @@ def uniform_rows(ctx, model):
 def prework_seconds(model,seconds):
     from discopt._relax.frustrated_cycles import prework_seconds as total
     return total(model,seconds)
+
+
+def cleanup(model):
+    if not hasattr(model, "_frustrated_cycles_session"):
+        return
+    from discopt._relax.frustrated_cycles import cleanup as cleanup_feature
+    return cleanup_feature(model)
