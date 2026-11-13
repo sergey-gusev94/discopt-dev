@@ -429,3 +429,47 @@ def test_finish_does_not_claim_an_unused_bound_action(status,previous,capsys):
     finish(m,result,raw=True)
     assert result.bound==previous
     assert 'applicable=1 acted=0 seconds=' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("weak_certificate",[False,True])
+def test_native_root_cuts_keep_the_lp_objective_and_bound_the_added_matrix(weak_certificate):
+    from discopt._relax.binary_multilinear_reform import reformulate_binary_multilinear
+    from discopt._relax.frustrated_cycles import pack,adopt,seed
+    m=dm.Model();x=[m.binary(f'x{i}') for i in range(7)]
+    m.maximize(sum(x[i]+x[j]-2*x[i]*x[j] for i in range(7) for j in range(i)))
+    data=capture(m);pack(data)
+    if weak_certificate:
+        triangle_edges=[i for i,(u,v,_,_) in enumerate(data.atoms) if u<3 and v<3]
+        data.bound,_=certify(data,[(triangle_edges,1.)])
+    m._frustrated_cycles=data
+    linear=reformulate_binary_multilinear(m);before=len(linear._constraints)
+    original_rows=tuple(linear._constraints)
+    adopt(m,linear,30.)
+    assert data.native_certified
+    # The uncut Fortet LP has value 21, although the full-box certificate
+    # is already below 20. Keeping it at 21 preserves its search gradient.
+    assert data.root_metrics['initial_bound']==pytest.approx(21.,abs=1e-5)
+    assert data.acceptance_bound>-21
+    assert data.rows==len(linear._constraints)-before<=2*max(1,before//20)
+    if weak_certificate:
+        assert data.rows>0 and data.root_metrics['kept']
+    else:
+        assert data.root_metrics['proposed_rows']>0
+        assert data.rows==0 and tuple(linear._constraints)==original_rows
+    assert data.root_metrics['lp_calls']<=3
+    assert data.root_metrics['final_bound']<=21.+1e-5
+    class Tree:
+        def seed_root_bound(self,value):self.value=value
+    tree=Tree();seed(tree,linear)
+    assert tree.value==data.acceptance_bound and data.seeded
+
+
+def test_an_unused_native_certificate_is_not_an_action(capsys):
+    from discopt.modeling.core import SolveResult
+    from discopt._relax.frustrated_cycles import prepare,finish
+    m=triangle();prepare(m,10.,True)
+    m._frustrated_cycles.native_certified=True
+    result=SolveResult(status='optimal',objective=-1.,x={v.name:0. for v in m._variables},
+        bound=-1.,bound_valid=True,bound_source='bnb_tree',gap_certified=True)
+    finish(m,result,raw=True)
+    assert 'acted=0' in capsys.readouterr().out

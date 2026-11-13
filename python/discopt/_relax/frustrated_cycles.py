@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 import contextvars
 import math
+import json
 import os
 import struct
 import sys
@@ -124,6 +125,7 @@ class Quadratic:
     scans: int = 0
     wedges: int = 0
     rows: int = 0
+    root_metrics: dict = field(default_factory=dict)
 
 
 class _Reader:
@@ -1024,20 +1026,9 @@ def adopt(source, model, remaining):
         floor=min(acceptance_endpoint(data,data.bound,native),acceptance_endpoint(data,data.bound,raw))
         if F(floor)-data.half<F(1,200)*max(F(1),abs(data.half)):
             raise Refusal("acceptance allowance erases predicted improvement")
-        # All premises are now verified. This global row is safe for the actual
-        # adopted price, and feeds opaque MILP backends without new callbacks.
-        sign=-1 if model._objective.sense==ObjectiveSense.MAXIMIZE else 1
-        reader=_Reader(model,Budget())
-        objective=reader.expand(model._objective.expression)
-        coefficient={m:sign*c for m,c in objective.items() if m}
-        maximum=max((abs(c) for c in coefficient.values()),default=ZERO)
-        if not maximum: raise Refusal("empty native objective floor")
-        scale=F(2)**(maximum.numerator.bit_length()-maximum.denominator.bit_length())
-        if any(F(float(c/scale))!=c/scale or abs(float(c/scale))<=1e-12 for c in coefficient.values()):
-            raise Refusal("objective-floor scaling is not exactly representable")
-        expression=sum(float(c/scale)*reader.references[m[0]] for m,c in coefficient.items())
-        side=_down((F(floor)-sign*objective.get((),ZERO))/scale)
-        model.subject_to(expression >= side)
+        # Keep the independent certificate separate from the LP objective.
+        # A dense objective-floor row flattens the relaxation at this value,
+        # obscures cut progress and can make the native MILP much slower.
         data.acceptance_bound=floor
         data.native_certified=True
         model._frustrated_cycles=data
@@ -1072,35 +1063,66 @@ def _root_rows(data,model,product,row_deviation,eta,budget,remaining):
         model._constraints.append(Constraint(expression,">=",side))
         seen.add(signature); total+=1
         return True
-    for edges in data.short_support[:1000]:
-        if len(edges)<=4:
-            add([(edge,data.atoms[edge][3]) for edge in edges])
+    base_rows=len(model._constraints)
+    round_cap=max(1,min(100,base_rows//20))
+    metrics=data.root_metrics={"base_rows":base_rows,"round_cap":round_cap,
+        "initial_bound":None,"final_bound":None,"lp_iterations":0.,"lp_seconds":0.,"lp_calls":0,"added_rows":0}
     vertices=sorted({i for u,v,_,_ in data.atoms for i in (u,v)})
     compact={i:j for j,i in enumerate(vertices)}
     edges=[(compact[u],compact[v],float(c),odd) for u,v,c,odd in data.atoms]
-    for _ in range(100):
-        left=min(deadline,whole_deadline)-time.perf_counter()
-        if left<=.01 or total>=10000 or scans>=200_000_000: break
-        _,_,sf=_highs_std_form(model)
-        out=solve_lp_std(sf.relaxed(),time_limit=left)
-        if out.x is None: break
-        values=[]
-        for u,v,_,_ in data.atoms:
-            if v==len(data.boxes): t=out.x[u]
-            elif u==len(data.boxes): t=out.x[v]
-            else: t=out.x[u]+out.x[v]-2*out.x[product[tuple(sorted((u,v)))]]
-            values.append(float(t))
-        rows,used=frustrated_cycle_separate(len(vertices),edges,values,
-            min(200_000_000-scans,100_000_000),min(2*len(vertices),10000-total),32)
-        scans+=used
-        added=0
-        for mask in rows:
-            coefficients,side=_row(data,mask,product,row_deviation,eta)
-            if sum(c*out.x[i] for i,c in coefficients.items())<side-1e-6:
-                added+=add(mask)
-        if not added: break
-    data.rows+=total
-    data.scans+=scans
+    sign=-1 if model._objective.sense==ObjectiveSense.MAXIMIZE else 1
+    try:
+        # Each of two batches adds at most five percent of the initial rows
+        # (one row on tiny models, at most 100). The last LP only measures.
+        for batch in range(3):
+            left=min(deadline,whole_deadline)-time.perf_counter()
+            if left<=.01 or scans>=200_000_000: break
+            _,_,sf=_highs_std_form(model)
+            before=time.perf_counter()
+            out=solve_lp_std(sf.relaxed(),time_limit=left)
+            metrics["lp_seconds"]+=time.perf_counter()-before
+            metrics["lp_iterations"]+=out.stats.get("lp/iters",0.)
+            metrics["lp_calls"]+=1
+            metrics["lp_rows"],metrics["lp_cols"],metrics["lp_nnz"]=int(sf.A.shape[0]),int(sf.A.shape[1]),int(sf.A.nnz)
+            bound=out.bound
+            if bound is not None and math.isfinite(bound):
+                if metrics["initial_bound"] is None: metrics["initial_bound"]=sign*bound
+                metrics["final_bound"]=sign*bound
+            if batch==2 or out.x is None: break
+            values=[]
+            for u,v,_,_ in data.atoms:
+                if v==len(data.boxes): t=out.x[u]
+                elif u==len(data.boxes): t=out.x[v]
+                else: t=out.x[u]+out.x[v]-2*out.x[product[tuple(sorted((u,v)))]]
+                values.append(float(t))
+            rows,used=frustrated_cycle_separate(len(vertices),edges,values,
+                min(200_000_000-scans,100_000_000),2*len(vertices),32)
+            scans+=used
+            added=0
+            for mask in sorted(rows,key=len):
+                if added>=round_cap: break
+                coefficients,side=_row(data,mask,product,row_deviation,eta)
+                violation=side-sum(c*out.x[i] for i,c in coefficients.items())
+                # Efficacy is only a proposal filter. The outward row above
+                # supplies validity independently of this floating score.
+                norm=math.sqrt(sum(c*c for c in coefficients.values()))
+                if violation>max(1e-6,1e-4*norm):
+                    added+=add(mask)
+            if not added: break
+    finally:
+        trial=metrics["final_bound"]
+        kept=(trial is not None and sign*trial>data.acceptance_bound+1e-6*max(1.,abs(data.acceptance_bound)))
+        # Rows that cannot improve the already certified root floor have no
+        # demonstrated bound benefit. Do not carry their basis cost into B&B.
+        metrics["trial_bound"],metrics["proposed_rows"],metrics["kept"]=trial,total,kept
+        if not kept:
+            del model._constraints[base_rows:]
+            total=0
+            metrics["final_bound"]=metrics["initial_bound"]
+        data.rows+=total
+        data.scans+=scans
+        metrics["added_rows"]=total
+        print("frustratedcycles root: "+json.dumps(metrics),flush=True)
 
 
 def seed(tree,model):
@@ -1110,6 +1132,7 @@ def seed(tree,model):
         # allowances for native Fortet and raw original pricing. General LP
         # cut-pool reuse and other engines' root bounds remain unchanged.
         tree.seed_root_bound(data.acceptance_bound)
+        data.seeded=True
 
 
 def _source_point(data,result,allowance):
@@ -1175,7 +1198,7 @@ def finish(model,result,raw=False):
                 result.status,result.gap,result.gap_certified=status,gap,certified
                 result._set_bound(bound,valid=bound is not None,source=result.bound_source if bound is not None else None)
         current=sign*result.bound if result.bound is not None and result.bound_valid else -math.inf
-        acted=bool(getattr(data,'native_certified',False) or data.rows>0)
+        acted=bool(getattr(data,'seeded',False) or data.rows>0)
         if floor>current:
             result._set_bound(sign*floor,valid=True,source="root_relaxation")
             acted=True
