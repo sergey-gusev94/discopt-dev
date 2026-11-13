@@ -181,6 +181,38 @@ def test_raw_binary_square_pricing_uses_original_projection_polynomial():
     assert F(acceptance_endpoint(data,F(-4),allowance)) <= original_objective
 
 
+def test_endpoint_pays_the_quadratic_excursion_of_an_independent_binary():
+    import numpy as np
+    from discopt._relax.frustrated_cycles import _evaluate
+    from discopt.validation.feasibility import verify_point
+    m=triangle();y=m.binary('independent')
+    m.minimize(m._objective.expression-3*y**2)
+    data=capture(m);bound,_=certify(data,[])
+    point=np.array([1.,0.,0.,1.+9e-7])
+    assert verify_point(m,point,with_objective=True).ok and bound==F(-4)
+    delta=F(point[-1])-1
+    # The other coordinates are exact. No unrelated payment may hide delta^2.
+    allowance=Acceptance([F(0),F(0),F(0),delta],original_pricing=True)
+    price=_evaluate(data.original_polynomial,list(map(F,point)))
+    assert price==bound-6*delta-3*delta**2
+    assert F(acceptance_endpoint(data,bound,allowance))<=price
+
+
+def test_endpoint_inverts_a_tight_relative_carrier_residual():
+    import numpy as np
+    from discopt.validation.feasibility import verify_point
+    m=triangle();q=m._objective.expression
+    z=m.continuous('carrier',lb=-math.inf,ub=math.inf)
+    m.subject_to(z-q>=0);m.minimize(z)
+    data=capture(m);bound,_=certify(data,[])
+    point=np.array([1.,0.,0.,-1.-9e-7])
+    assert verify_point(m,point,with_objective=True).ok and bound==F(-1)
+    price=F(point[-1]);residual=bound-price
+    # Exact binary coordinates and zero absolute error isolate relative inversion.
+    allowance=Acceptance([F(0)]*4,carrier_relative=residual/abs(price))
+    assert F(acceptance_endpoint(data,bound,allowance))<=price
+
+
 def test_incomplete_or_uninvertible_acceptance_refuses():
     data = capture(triangle())
     with pytest.raises(Refusal,match='coordinate'):
@@ -738,6 +770,64 @@ def test_nested_preparation_keeps_the_limit_unchanged():
     finish(m,SolveResult(status='time_limit',gap_certified=False))
     assert not data.finalized
     finish(m,SolveResult(status='time_limit',gap_certified=False),True)
+
+
+@pytest.mark.parametrize('outer',[False,True])
+@pytest.mark.parametrize('worker',[False,True])
+def test_caught_nested_validation_error_restores_the_prepared_owner(outer,worker,capsys):
+    from concurrent.futures import ThreadPoolExecutor
+    from discopt._relax import frustrated_cycles as fc
+    from discopt.modeling.core import SolveResult
+    from discopt.solver import solve_model
+    m=triangle();fc.prepare(m,10.,outer);data=m._frustrated_cycles
+    before=list(m._frustrated_cycles_session.calls)
+    def nested():
+        return solve_model(m,time_limit=1.,threads=1,pounce_scaling='invalid')
+    with pytest.raises(ValueError,match='pounce_scaling'):
+        if worker:
+            with ThreadPoolExecutor(max_workers=1) as pool:pool.submit(nested).result()
+        else:nested()
+    assert m._frustrated_cycles is data and not data.finalized
+    assert m._frustrated_cycles_session.calls==before
+    assert not hasattr(m,'_frustrated_cycles_entries')
+    result=SolveResult(status='time_limit',gap_certified=False)
+    fc.finish(m,result,outer)
+    assert result.bound==data.raw_floor and data.finalized
+    assert not hasattr(m,'_frustrated_cycles_session')
+    markers=[s for s in capsys.readouterr().out.splitlines() if s.startswith('[feature]')]
+    assert len(markers)==1 and 'applicable=1 acted=1' in markers[0]
+
+
+@pytest.mark.parametrize('outer',[False,True])
+@pytest.mark.parametrize('worker',[False,True])
+def test_caught_nested_runtime_error_still_publishes_from_the_real_owner(outer,worker,monkeypatch,capsys):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    import discopt.solver as solver
+    from discopt.modeling.core import SolveResult
+    m=triangle();inside=Event();caught=[]
+    def ordinary_result(model,started):
+        if inside.is_set():raise RuntimeError('nested backend failed')
+        inside.set()
+        try:
+            with pytest.raises(RuntimeError,match='nested backend failed'):
+                if worker:
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        pool.submit(solver.solve_model,model,time_limit=1.,threads=1).result()
+                else:solver.solve_model(model,time_limit=1.,threads=1)
+            caught.append(True)
+        finally:inside.clear()
+        return SolveResult(status='time_limit',bound=-2.,bound_valid=True,
+                           bound_source='bnb_tree',gap_certified=False)
+    monkeypatch.setattr(solver,'_constant_objective_result',ordinary_result)
+    options=dict(time_limit=10.,threads=1,deterministic=True,max_nodes=1)
+    result=m.solve(**options) if outer else solver.solve_model(m,**options)
+    assert caught==[True] and result.bound==m._frustrated_cycles.raw_floor
+    assert m._frustrated_cycles.finalized
+    assert not hasattr(m,'_frustrated_cycles_session')
+    assert not hasattr(m,'_frustrated_cycles_entries')
+    markers=[s for s in capsys.readouterr().out.splitlines() if s.startswith('[feature]')]
+    assert len(markers)==1 and 'applicable=1 acted=1' in markers[0]
 
 
 def test_allowance_is_prepaid_once_and_finish_respects_deadline(monkeypatch):

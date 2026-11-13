@@ -45,8 +45,36 @@ def prework_seconds(model,seconds):
     return total(model,seconds)
 
 
-def cleanup(model):
-    if not hasattr(model, "_frustrated_cycles_session"):
-        return
-    from discopt._relax.frustrated_cycles import cleanup as cleanup_feature
-    return cleanup_feature(model)
+def begin(model):
+    """Checkpoint this entry without importing or running numerical preparation."""
+    session = getattr(model, "_frustrated_cycles_session", None)
+    entries = getattr(model, "_frustrated_cycles_entries", None)
+    if entries is None:
+        entries = model._frustrated_cycles_entries = []
+    entries.append([session, len(session.calls) if session is not None else 0, None])
+
+
+def register_owner(model, data):
+    """Associate a newly prepared certificate with the entry that created it."""
+    entries = getattr(model, "_frustrated_cycles_entries", None)
+    if entries:
+        entries[-1][2] = data
+
+
+def end(model):
+    """Unwind this entry on every exit; borrowed solves cannot finalize an owner."""
+    entries = model._frustrated_cycles_entries
+    previous, depth, created = entries.pop()
+    session = getattr(model, "_frustrated_cycles_session", None)
+    if session is previous and session is not None:
+        del session.calls[depth:]
+    elif session is not None:
+        # A session created here is ours to release, including an adopted
+        # model's borrowed-only session. Its shared certificate stays alive.
+        del model._frustrated_cycles_session
+    if created is not None:
+        # finish may already have removed the session before raising its
+        # fail-loud contradiction. Do not leave that creator reusable as nested.
+        created.finalized = True
+    if not entries:
+        del model._frustrated_cycles_entries

@@ -20,10 +20,10 @@ import numpy as np
 
 from discopt.modeling.core import (
     BinaryOp, Constant, Constraint, IndexExpression, Model, ObjectiveSense, Parameter,
-    SumExpression, SumOverExpression, UnaryOp, Variable, VarType, solve_entry_box,
+    SumExpression, SumOverExpression, UnaryOp, Variable, VarType,
 )
 
-from discopt._relax.frustrated_cycles_entry import ENABLED, ORIGINAL_PERF_COUNTER
+from discopt._relax.frustrated_cycles_entry import ENABLED, ORIGINAL_PERF_COUNTER, register_owner
 F = Fraction
 ZERO = F(0)
 HALF = F(1, 2)
@@ -618,21 +618,6 @@ class _Session:
     # see the same ownership. A borrowed entry never finalizes its owner.
     calls: list = field(default_factory=list)
     prework: float = 0.
-    scope: object = None
-
-
-def cleanup(model):
-    """Release a creator's unfinished session when its existing solve scope exits.
-
-    The ordinary model-ownership scope already unwinds on exceptions. Borrowed
-    adopted/heuristic entries cannot invalidate their creator's certificate.
-    """
-    session=getattr(model,"_frustrated_cycles_session",None)
-    if session is not None and session.scope is solve_entry_box(model) and any(owner for _,owner in session.calls):
-        data=getattr(model,"_frustrated_cycles",None)
-        if data is not None:
-            data.finalized=True
-        del model._frustrated_cycles_session
 
 
 def prework_seconds(model,seconds):
@@ -661,7 +646,7 @@ def prepare(model,time_limit,outer=False,gap_tolerance=1e-4,abs_gap_tolerance=No
         return time_limit
     if math.isnan(limit) or limit<=0:
         return time_limit
-    session=model._frustrated_cycles_session=_Session([(outer,True)],scope=solve_entry_box(model))
+    session=model._frustrated_cycles_session=_Session([(outer,True)])
     started=time.perf_counter() if _started is None else _started
     if hasattr(model,"_frustrated_cycles"):
         del model._frustrated_cycles
@@ -698,6 +683,7 @@ def prepare(model,time_limit,outer=False,gap_tolerance=1e-4,abs_gap_tolerance=No
         data.gap_tolerance=gap_tolerance
         data.abs_gap_tolerance=abs_gap_tolerance
         model._frustrated_cycles=data
+        register_owner(model,data)
     except Exception as error:
         # Preparation is optional; malformed/unsupported backend data refuses.
         # finish's contradiction assertion remains deliberately fail-loud.

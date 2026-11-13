@@ -6195,8 +6195,6 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
                 # the restored Python-side records (the path ``clone`` uses).
                 model._replay_builder()
         finally:
-            if _frustrated_cycles.ENABLED:
-                _frustrated_cycles.cleanup(model)
             _SOLVE_ENTRY_BOXES.reset(box_token)
             _SOLVE_OWNED_MODELS.reset(token)
 
@@ -6213,7 +6211,13 @@ def _solve_leaves_model_unchanged(fn):
     @_functools.wraps(fn)
     def wrapper(model, *args, **kwargs):
         with _solve_owns_model(model) as owner:
-            result = fn(model, *args, **kwargs)
+            if _frustrated_cycles.ENABLED:
+                _frustrated_cycles.begin(model)
+            try:
+                result = fn(model, *args, **kwargs)
+            finally:
+                if _frustrated_cycles.ENABLED:
+                    _frustrated_cycles.end(model)
         if owner and getattr(result, "_problem_fingerprint", None) is not None:
             from discopt._evaluator_cache import solution_state_fingerprint
 
