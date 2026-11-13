@@ -29,6 +29,15 @@ from discopt._relax.sparse_hessian import build_hessian_coloring
 pytestmark = pytest.mark.unit
 
 
+@pytest.fixture(autouse=True)
+def _restore_recursion_limit():
+    original = sys.getrecursionlimit()
+    try:
+        yield
+    finally:
+        sys.setrecursionlimit(original)
+
+
 def _dae_estimation_model(nfe: int = 25, n_states: int = 1):
     """Radau-collocation parameter estimation with an arrowhead Hessian.
 
