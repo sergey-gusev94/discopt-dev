@@ -14112,8 +14112,8 @@ def _solve_with_binary_aliases(entry_args: dict, abs_gap_tol: float) -> Optional
     return solve_with_binary_aliases(entry_args, solve_model, abs_gap_tol)
 
 
-# A default-off step; neither arm adds a wrapper or hot-frame local.
-_PARTITION_PATTERNS = os.environ.get("DISCOPT_PARTITION_PATTERNS", "0") == "1"
+# A completed proof step; neither switch mode adds a wrapper or hot-frame local.
+_PARTITION_PATTERNS = os.environ.get("DISCOPT_PARTITION_PATTERNS", "1") == "1"
 if _PARTITION_PATTERNS:
     from discopt.solvers.partition_patterns import (
         enter as _partition_enter, seed_tree as _partition_seed_tree,

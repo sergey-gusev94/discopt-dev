@@ -975,7 +975,7 @@ def test_residual_count_is_visible():
     # 27 -> 28: the finite-fibers proof's clock, also an optional exact proof.
     # 28 -> 33: five exact-block proof consumer clocks, listed above.
     # 34 -> 36: facility pricing proposal and weak-progress safety caps.
-        # 36 -> 37: the bounded partition-pattern proposal.
+    # 36 -> 37: the bounded partition-pattern proposal.
     assert len(residual) == 37, (
         f"the #912 residual inventory changed ({len(residual)} entries, expected 37). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "

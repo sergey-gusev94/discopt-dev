@@ -183,7 +183,7 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 53 -->
+<!-- live-solver-math-gates: 52 -->
 
 _49 -> 52 (2026-11-09): `DISCOPT_POLAR_PAIR_CONES`, `DISCOPT_POLAR_SHARING` and `DISCOPT_POLAR_PAIR_PERSPECTIVE` merged default-OFF after the MINLP benchmark's decision run (off, available; rows below)._
 
@@ -684,4 +684,4 @@ scoped [-1,1] policy before preprocessing. The frozen baseline is unchanged.
 
 | Flag | Capability | Evidence | Verdict |
 | --- | --- | --- | --- |
-| `DISCOPT_PARTITION_PATTERNS` | Exact partition-pattern enumeration, cover proofs and independently checked source bounds. | Native diagnostics cover thirteen completed pools; source/alias and tolerance regressions are local checks. Corpus decision runs and independent code review remain required. | **Kept as a documented opt-out.** This optional mathematical route remains default off while its capability and cost are evaluated in the MINLP campaign; no default-on claim is made. |
+| `DISCOPT_PARTITION_PATTERNS` | Exact partition-pattern enumeration, cover proofs and independently checked source bounds. | Native diagnostics cover thirteen completed pools; source/alias and tolerance regressions are local checks. The paired full-corpus run gains thirteen completions with no clear loss; independent decision agents agree on enabling. | **ON by default** after the class C decision; outside time ratio 0.998 with incomplete gate coverage. Opt out with `=0`; reconsider cost on workloads with many late rejections. |
