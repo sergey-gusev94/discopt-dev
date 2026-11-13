@@ -183,7 +183,9 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 52 -->
+<!-- live-solver-math-gates: 53 -->
+
+_52 -> 53 (2026-11-13): `DISCOPT_PACKING_FLOORS` merged default-OFF after the benchmark decision (off, available; row below)._
 
 _52 -> 52 (2026-11-13): `DISCOPT_DUAL_GAP_BUDGETS` added default-OFF and graduated default-ON after the class C MINLP benchmark decision; its row records the ex1252 baseline-variability attribution and reconsideration conditions._
 
@@ -689,3 +691,9 @@ scoped [-1,1] policy before preprocessing. The frozen baseline is unchanged.
 | `DISCOPT_PARTITION_PATTERNS` | Exact partition-pattern enumeration, cover proofs and independently checked source bounds. | Native diagnostics cover thirteen completed pools; source/alias and tolerance regressions are local checks. The paired full-corpus run gains thirteen completions with no clear loss; independent decision agents agree on enabling. | **ON by default** after the class C decision; outside time ratio 0.998 with incomplete gate coverage. Opt out with `=0`; reconsider cost on workloads with many late rejections. |
 
 | `DISCOPT_DUAL_GAP_BUDGETS` | Exact stored-model terminal certificate for bounded integer strictly convex quadratics; deterministic work caps and conservative refusal preserve the ordinary solve. | Class C; minlp-bench dual-gap-budgets method and affected sets | **ON by default** after the class C MINLP benchmark decision: affected time ratio 0.557 with no affected loss; the outside ex1252 timeout also occurs in the same unmodified baseline build. Opt out with `=0`; reconsider if ex1252 times out while the feature acts or enters the flaky list. |
+
+### Packing floors
+
+| Flag | Capability | Evidence | Verdict |
+|---|---|---|---|
+| `DISCOPT_PACKING_FLOORS` (`solver.py`, `_relax/packing_floors.py`) | Certified root bounds for complete planar separation blocks; original rows and objective checks remain. Exact structural detection and acceptance allowances precede bounded window and subset-chain calculations. | At 600 s, 23 unfinished models have materially better bounds and one completion is gained, but c31 loses a completion at 60 s and finished-instance time ratios regress. Independent decision agents agree. | **Keep as a documented opt-in**, default OFF after the class C decision; enable for container packing and squared-distance dispersion when bound progress is useful despite search risk. |
