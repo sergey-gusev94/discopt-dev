@@ -391,3 +391,15 @@ def test_lazy_preparation_import_is_charged(monkeypatch):
     assert left<.99
     assert prework_seconds(m,0.)==pytest.approx(1-left,abs=math.ulp(1.),rel=0)
     assert not hasattr(m,'_frustrated_cycles')
+
+
+def test_refused_gate_reports_its_measured_cost(monkeypatch,capsys):
+    import re
+    from discopt._relax.frustrated_cycles import prepare
+    monkeypatch.setenv('DISCOPT_FEATURE_MARKERS','1')
+    m=dm.Model();x=m.continuous('x',lb=0,ub=1);m.minimize(x*x)
+    left=prepare(m,1.,True)
+    match=re.fullmatch(r'\[feature\] name=frustrated-cycles applicable=0 acted=0 seconds=([0-9.]+)\n',capsys.readouterr().out)
+    assert match is not None
+    assert 0<=float(match[1])<=1-left+1e-9
+    assert not hasattr(m,'_frustrated_cycles')

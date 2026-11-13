@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 import contextvars
 import math
+import os
 import struct
 import sys
 import time
@@ -686,10 +687,12 @@ def prepare(model,time_limit,outer=False,gap_tolerance=1e-4,abs_gap_tolerance=No
     except Refusal:
         pass
     # Never turn an exhausted positive caller budget into an invalid argument.
+    current=getattr(model,"_frustrated_cycles",None)
+    if current is None and os.environ.get("DISCOPT_FEATURE_MARKERS")=="1":
+        print(f"[feature] name=frustrated-cycles applicable=0 acted=0 seconds={time.perf_counter()-started:.9f}")
     spent=time.perf_counter()-started
     if outer:
         _PREP_WORK.set((*_PREP_WORK.get(),(weakref.ref(model),owners,spent)))
-    current=getattr(model,"_frustrated_cycles",None)
     if current is not None: current.prepare_seconds=spent
     return max(math.ulp(0.),limit-spent)
 
