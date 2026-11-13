@@ -979,6 +979,8 @@ def test_residual_count_is_visible():
     # 28 -> 33: five exact-block proof consumer clocks, listed above.
     # 34 -> 36: facility pricing proposal and weak-progress safety caps.
     # 36 -> 37: the bounded partition-pattern proposal.
+    # 37 -> 37: dual-gap budgets add only the caller deadline (contract),
+    # with deterministic work limits rather than another residual clock.
     assert len(residual) == 37, (
         f"the #912 residual inventory changed ({len(residual)} entries, expected 37). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "

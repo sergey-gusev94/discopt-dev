@@ -35,7 +35,6 @@ import functools as _functools
 import gc
 import itertools as _itertools
 import math
-import os as _dualgap_os
 import os as _os
 import re
 import threading as _threading
@@ -65,7 +64,7 @@ from discopt.constants import SENTINEL_THRESHOLD as _SENTINEL_THRESHOLD
 
 # Select at import time. The ordinary solve has the same locals and call depth
 # for switch-off and gate refusals; no wrapper is installed on either entry.
-_DUALGAP_ENABLED = _dualgap_os.environ.get("DISCOPT_DUAL_GAP_BUDGETS", "1") == "1"
+_DUALGAP_ENABLED = _os.environ.get("DISCOPT_DUAL_GAP_BUDGETS", "1") == "1"
 
 def _dualgap_step(*args):
     from discopt._relax.dual_gap_budgets import step
