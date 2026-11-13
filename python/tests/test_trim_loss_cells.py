@@ -144,6 +144,16 @@ def test_structural_screen_passes_incidence_without_certifying_it():
         attempt(m, 60)
 
 
+def test_structural_screen_refuses_native_sos_rows_before_capture(monkeypatch):
+    import discopt.solvers.trim_loss_cells as feature
+
+    m = direct()
+    m.sos1(m._variables[:2])
+    monkeypatch.setattr(feature, "Source", lambda *args: pytest.fail("exact capture reached"))
+    with pytest.raises(Refusal, match="^structural screen: nonalgebraic row$"):
+        attempt(m, 60)
+
+
 @pytest.mark.parametrize("location", ["objective", "row"])
 def test_deep_expression_refuses_before_capture(location, monkeypatch):
     import discopt.solvers.trim_loss_cells as feature

@@ -1094,11 +1094,14 @@ def _structural_screen(model, b):
         UnaryOp,
         FunctionCall,
         SumOverExpression,
+        Constraint,
     )
 
     # Source already refuses these without traversing any expression.
     if not any(v.var_type.value == "binary" for v in model._variables):
         return
+    if any(not isinstance(row, Constraint) for row in model._constraints):
+        raise Refusal("structural screen: nonalgebraic row")
 
     def children(e):
         if type(e) is BinaryOp:
