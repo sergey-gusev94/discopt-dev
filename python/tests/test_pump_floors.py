@@ -1017,3 +1017,20 @@ def test_screen_rejects_unpriced_or_maximized_power_before_constraint_parse(monk
         time.perf_counter() + 30,
     )
     assert not m._pump_floor_rows
+
+
+def test_rejected_feature_skips_column_scans_in_repeated_lp_builds():
+    from discopt._relax.pump_floors import emit
+
+    class RejectedModel:
+        _pump_floor_rows = ()
+
+        @property
+        def _variables(self):
+            pytest.fail("an empty feature row set scanned the LP columns")
+
+        @property
+        def _pump_floor_columns(self):
+            pytest.fail("an empty feature row set read captured columns")
+
+    emit(None, RejectedModel())

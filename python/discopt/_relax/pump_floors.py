@@ -1369,6 +1369,8 @@ def prepare(model, snapshot, variables, deadline):
 
 
 def emit(ctx, model):
+    if not getattr(model, "_pump_floor_rows", ()):
+        return
     columns = getattr(model, "_pump_floor_columns", ())
     if len(model._variables) < len(columns) or any(
         a is not b for a, b in zip(columns, model._variables)
