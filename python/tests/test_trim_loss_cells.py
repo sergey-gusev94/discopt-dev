@@ -530,6 +530,86 @@ def guarded_model(kind=None):
     return m
 
 
+def test_unowned_column_sos_and_two_sided_demand_have_distinct_refusals():
+    m = guarded_model()
+    m.binary("unused")
+    with pytest.raises(Refusal, match="^unowned variable$"):
+        decode(m)
+    m = guarded_model()
+    m._sos_constraints = [object()]
+    with pytest.raises(Refusal, match="^nonalgebraic rows$"):
+        decode(m)
+    m = guarded_model()
+    m._constraints[-1].sense = "=="
+    with pytest.raises(Refusal, match="^demand sides$"):
+        decode(m)
+
+
+def test_original_row_checker_rejects_a_bounded_integral_noncovering_point():
+    a = attempt(direct(), 60)
+    point = list(a.point)
+    for mu, y in zip(a.decoded.ms, a.decoded.ys):
+        point[mu] = F(0)
+        point[y] = F(0)
+    with pytest.raises(Refusal, match="^original witness row$"):
+        a.source.check(point)
+
+
+def test_native_search_cost_and_native_point_verdict_are_checked(monkeypatch):
+    import discopt._rust as native
+    import discopt.solvers.trim_loss_cells as feature
+
+    original = native.trim_loss_search
+
+    def wrong_cost(*args):
+        outcome, n, den, columns, verdicts, work = original(*args)
+        return outcome, str(int(n) + int(den)), den, columns, verdicts, work
+
+    monkeypatch.setattr(native, "trim_loss_search", wrong_cost)
+    with pytest.raises(Refusal, match="^witness objective$"):
+        attempt(direct(), 60)
+    monkeypatch.setattr(native, "trim_loss_search", original)
+    monkeypatch.setattr(
+        feature, "_native_witness", lambda *args: SimpleNamespace(ok=False, objective=0)
+    )
+    with pytest.raises(Refusal, match="^native witness check$"):
+        attempt(direct(), 60)
+
+
+def test_witness_free_merge_rejects_an_ordinary_bound_above_its_checked_upper():
+    a = attempt(direct(), 60)
+    point = {v.name: float(x) for v, x in zip(a.source.variables, a.point)}
+    a.bound, a.point, a.upper = 1.0, None, None
+    r = SolveResult(
+        status="time_limit",
+        objective=3.0,
+        x=point,
+        bound=4.0,
+        bound_valid=True,
+        bound_source="bnb_tree",
+        gap_certified=False,
+    )
+    r = merge_bound(r, a, 0, 0)
+    assert r.bound == 1 and r.objective == 3 and r.bound_source == "trim_loss_cells"
+    assert r.bound_valid and not r.gap_certified
+
+
+def test_partial_ordinary_point_cannot_supply_an_upper_certificate():
+    a = attempt(direct(), 60)
+    a.bound, a.upper = down(F(3) - F(1, 1000)), 3.0
+    r = SolveResult(
+        status="time_limit",
+        objective=0.0,
+        x={a.source.variables[0].name: 0.0},
+        bound=None,
+        bound_valid=False,
+        gap_certified=False,
+    )
+    r = merge_bound(r, a, 0, 0)
+    assert r.objective == 3 and len(r.x) == len(a.source.variables)
+    assert r.bound_valid and not r.gap_certified
+
+
 @pytest.mark.parametrize(
     "guard",
     [

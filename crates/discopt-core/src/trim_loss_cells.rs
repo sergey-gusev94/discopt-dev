@@ -882,24 +882,6 @@ mod tests {
             search(&p, &mut Budget::new(Duration::from_secs(60)), &mut || false),
             Outcome::Refused(Stop::AllCellsRefuted)
         ));
-        // The valid optimum uses (9,2,2). Removing the per-rank guard
-        // returns (9,3,1) at the same cost, with an invalid second column.
-        p.weights = vec![2, 1];
-        p.width = 2;
-        p.knife = Some(2);
-        p.patterns = vec![vec![1, 0], vec![0, 2]];
-        p.demand = vec![9, 7];
-        let expected = oracle(&p).unwrap();
-        match search(&p, &mut Budget::new(Duration::from_secs(60)), &mut || false) {
-            Outcome::Witness { cost, columns, .. } => {
-                assert_eq!(cost, expected);
-                assert!(columns
-                    .iter()
-                    .zip(&p.caps)
-                    .all(|(c, u)| c.multiplicity <= *u));
-            }
-            other => panic!("rank-cap witness missing: {other:?}"),
-        }
     }
     #[test]
     fn cancellation_and_zero_time_publish_nothing() {
@@ -1062,6 +1044,24 @@ mod tests {
             search(&p, &mut Budget::new(Duration::from_secs(60)), &mut || false),
             Outcome::Refused(Stop::AllCellsRefuted)
         ));
+        // The valid optimum uses (9,2,2). Removing the per-rank guard
+        // returns (9,3,1) at the same cost, with an invalid second column.
+        p.weights = vec![2, 1];
+        p.width = 2;
+        p.knife = Some(2);
+        p.patterns = vec![vec![1, 0], vec![0, 2]];
+        p.demand = vec![9, 7];
+        let expected = oracle(&p).unwrap();
+        match search(&p, &mut Budget::new(Duration::from_secs(60)), &mut || false) {
+            Outcome::Witness { cost, columns, .. } => {
+                assert_eq!(cost, expected);
+                assert!(columns
+                    .iter()
+                    .zip(&p.caps)
+                    .all(|(c, u)| c.multiplicity <= *u));
+            }
+            other => panic!("rank-cap witness missing: {other:?}"),
+        }
         for caps in [vec![3, 3], vec![3, 1], vec![3, 2, 1], vec![2, 2, 1]] {
             for fees in [vec![-1, 0, 1], vec![0, 0, 0], vec![0, 2, 2]] {
                 for weights in [vec![1, 1], vec![1, 2]] {
