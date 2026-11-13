@@ -185,6 +185,8 @@ in the audit.
 
 <!-- live-solver-math-gates: 53 -->
 
+_52 -> 53 (2026-11-13): `DISCOPT_PACKING_FLOORS` merged default-OFF after the benchmark decision (off, available; row below)._
+
 _49 -> 52 (2026-11-09): `DISCOPT_POLAR_PAIR_CONES`, `DISCOPT_POLAR_SHARING` and `DISCOPT_POLAR_PAIR_PERSPECTIVE` merged default-OFF after the MINLP benchmark's decision run (off, available; rows below)._
 
 _50 -> 49 (2026-11-09): `DISCOPT_ROTATED_CONE_ORACLE` graduated default-ON after the MINLP benchmark's decision run (row below)._
@@ -690,4 +692,4 @@ scoped [-1,1] policy before preprocessing. The frozen baseline is unchanged.
 
 | Flag | Capability | Evidence | Verdict |
 |---|---|---|---|
-| `DISCOPT_PACKING_FLOORS` (`solver.py`, `_relax/packing_floors.py`) | Certified root bounds for complete planar separation blocks; original rows and objective checks remain. Exact structural detection and acceptance allowances precede bounded window and subset-chain calculations. | At 600 s, 23 unfinished models have materially better bounds and one completion is gained, but c31 loses a completion at 60 s and finished-instance time ratios regress. Independent decision agents agree. | **Keep as a documented opt-out**, default OFF after the class C decision; enable for container packing and squared-distance dispersion when bound progress is useful despite search risk. |
+| `DISCOPT_PACKING_FLOORS` (`solver.py`, `_relax/packing_floors.py`) | Certified root bounds for complete planar separation blocks; original rows and objective checks remain. Exact structural detection and acceptance allowances precede bounded window and subset-chain calculations. | At 600 s, 23 unfinished models have materially better bounds and one completion is gained, but c31 loses a completion at 60 s and finished-instance time ratios regress. Independent decision agents agree. | **Keep as a documented opt-in**, default OFF after the class C decision; enable for container packing and squared-distance dispersion when bound progress is useful despite search risk. |
