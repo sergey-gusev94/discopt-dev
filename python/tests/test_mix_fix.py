@@ -664,7 +664,7 @@ assert [(v.lb,v.ub) for v in m._variables]==bounds
 print('PUBLIC_ENTRY_OK')
 '''.replace('CASE', repr(case))
     env = dict(os.environ, DISCOPT_MIX_FIX='0' if case == 'off' else '1',
-               OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1')
+               OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', DISCOPT_FEATURE_MARKERS='1')
     env['PYTHONPATH'] = os.pathsep.join([os.path.dirname(__file__), env.get('PYTHONPATH', '')])
     run = subprocess.run([sys.executable, '-c', textwrap.dedent(script)], env=env,
                          text=True, capture_output=True, timeout=45)
@@ -747,3 +747,56 @@ def test_cap_pays_spec_binary_distance_row_error_and_witness_eta():
     # D=.001+.3*2*.002+(.3+.01)*.01=.0053;
     # g=.3-(.2+.8*.001+.003)=.0962; eta=.1.
     assert proof.caps[1]==Q(53,962)+Q(1,10)
+
+
+@pytest.mark.parametrize('array', [False, True])
+def test_necessary_screen_precedes_factorable_walk(monkeypatch, array):
+    import discopt._relax.factorable_reform as fr
+    from discopt.solvers.mix_fix import prepare
+    m=dm.Model()
+    x=m.continuous('x',shape=(4,) if array else (),lb=0,ub=1)
+    if array:m.binary('z')
+    def unexpected(*args,**kwargs):
+        pytest.fail('an ineligible model reached the factorable walk')
+    monkeypatch.setattr(fr,'has_factorable_work',unexpected)
+    assert prepare(m,{'time_limit':.1})[0] is None
+    assert not hasattr(m,'_mixfix_pending_native')
+
+
+def test_runtime_cap_authority_is_discarded_by_pickle():
+    import pickle
+    from discopt.solvers.mix_fix import NativeCaps
+    m=delivery_toy();p,proof=certify(m)
+    state=NativeCaps(m,p,proof.caps,Budget())
+    assert pickle.loads(pickle.dumps(state)) is None
+    assert state.owns(m)
+
+
+def test_activity_marker_obeys_explicit_global_toggle(monkeypatch, capsys):
+    from discopt.solvers.mix_fix import marker
+    monkeypatch.setenv('DISCOPT_FEATURE_MARKERS','0')
+    marker(True,True,.25)
+    assert capsys.readouterr().err==''
+    monkeypatch.setenv('DISCOPT_FEATURE_MARKERS','1')
+    marker(True,True,.25)
+    assert capsys.readouterr().err=='[feature] name=mixfix applicable=1 acted=1 seconds=0.250000000\n'
+
+
+def test_diagnostic_exception_refuses_before_publishing_infeasibility(monkeypatch):
+    import discopt.solvers.mix_fix as mf
+    m=delivery_toy();v=m.continuous('inventory',lb=0,ub=1)
+    m.subject_to(v-m._variables[1]==-.1)
+    original=[(v.lb,v.ub) for v in m._variables]
+    def unexpected(*a,**k):raise RuntimeError('diagnostic failure')
+    monkeypatch.setattr(mf,'upward',unexpected)
+    assert mf.prepare(m,{'time_limit':10})[0] is None
+    assert not hasattr(m,'_mixfix_pending_native')
+    assert [(v.lb,v.ub) for v in m._variables]==original
+
+
+def test_prefix_accumulation_enforces_the_rational_operand_limit():
+    # Every input fits, but a chain of relatively prime denominators must stop
+    # before forming an unchecked large intermediate or formatting a proof.
+    terms=[Q(1,2**4095-1),Q(1,2**4095-3)]
+    with pytest.raises(Refusal,match='operand'):
+        Budget().total(terms)
