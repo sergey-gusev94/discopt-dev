@@ -195,13 +195,42 @@ def _fold_const_call(name: str, values: tuple[float, ...]) -> Optional[float]:
 # --------------------------------------------------------------------------- #
 # Canonicalizer
 # --------------------------------------------------------------------------- #
+class _ProbeKey(tuple):
+    """Flat probe key with a cached hash and charged collision comparisons."""
+
+    def __new__(cls, values, budget, cost):
+        key = super().__new__(cls, values)
+        key._budget = budget
+        key._cost = cost
+        key._hash = tuple.__hash__(key)
+        return key
+
+    def __hash__(self):
+        return self._hash
+
+    def __eq__(self, other):
+        self._budget[0] -= self._cost + getattr(other, "_cost", 1)
+        if self._budget[0] < 0:
+            raise RelaxationBuildAborted("canonical key comparison budget exhausted")
+        return tuple.__eq__(self, other)
+
+    def __ne__(self, other):
+        result = self.__eq__(other)
+        return NotImplemented if result is NotImplemented else not result
+
+
 class _Canonicalizer:
     """Builds interned CNodes for one model (one build's lifetime)."""
 
-    def __init__(self, model: Model, abort_deadline: Optional[float] = None):
+    def __init__(
+        self, model: Model, abort_deadline: Optional[float] = None, work_budget=None,
+        *, scalar_probe=False
+    ):
         self.model = model
         self.n_vars = sum(v.size for v in model._variables)
         self._abort_deadline = abort_deadline
+        self._work_budget = work_budget
+        self._scalar_probe = scalar_probe
         self._abort_polls = 0
         self._intern: dict[tuple, CNode] = {}
         # id(expr) -> (expr, CNode). Each entry PINS its source Expression, so an
@@ -225,12 +254,27 @@ class _Canonicalizer:
         # as ``frozenset({key_i, key_j})``; filled by :func:`canonicalize`.
         self._existing_pairs: frozenset = frozenset()
 
+    def _charge(self, amount=1):
+        """Deterministic optional work limit, shared by both canonical passes."""
+        if self._work_budget is not None:
+            self._work_budget[0] -= amount
+            if self._work_budget[0] < 0:
+                raise RelaxationBuildAborted("canonicalization work budget exhausted")
+
     # -- interning ---------------------------------------------------------- #
     def _mk(self, kind: str, key: tuple, children: tuple[CNode, ...], payload: Any) -> CNode:
+        self._charge(1 + len(children))
+        if self._scalar_probe:
+            key = _ProbeKey(key, self._work_budget, 1 + len(children))
         existing = self._intern.get(key)
         if existing is not None:
             return existing
-        node = CNode(kind=kind, key=key, children=children, payload=payload)
+        # The bounded recognition probe uses child ids, never nested keys.
+        # Its DAG is private and discarded before ordinary row construction.
+        # Leaf keys name scalar slots/constants; composite keys name intern ids.
+        node_key = (_ProbeKey((kind, len(self._intern)), self._work_budget, 1)
+                    if self._scalar_probe and children else key)
+        node = CNode(kind=kind, key=node_key, children=children, payload=payload)
         self._intern[key] = node
         return node
 
@@ -280,8 +324,10 @@ class _Canonicalizer:
         """
         acc: dict[tuple, list] = {}  # child.key -> [coef, child]
         const_acc = float(const)
+        self._charge(len(terms))
         stack = list(terms)
         while stack:
+            # Every pop was reserved before its collection entered the stack.
             coef, child = stack.pop()
             coef = float(coef)
             if coef == 0.0:
@@ -292,6 +338,7 @@ class _Canonicalizer:
             if child.kind == "sum":
                 child_coeffs, child_const = child.payload
                 const_acc += coef * child_const
+                self._charge(len(child.children))
                 for cc, ch in zip(child_coeffs, child.children):
                     stack.append((coef * cc, ch))
                 continue
@@ -300,6 +347,8 @@ class _Canonicalizer:
                 acc[child.key] = [coef, child]
             else:
                 slot[0] += coef
+        # Each sort item came from a reserved normalization input. That same
+        # reservation bounds this pass by a constant (<=64 comparisons/item).
         ordered = sorted(
             ((c, ch) for c, ch in acc.values() if c != 0.0),
             key=lambda t: _sort_key(t[1]),
@@ -326,6 +375,7 @@ class _Canonicalizer:
         merged: dict[tuple, list] = {}  # base.key -> [exp_sum, base] (mergeable set)
         unmerged: list[tuple[CNode, float]] = []  # non-mergeable factors kept as-is
         coef_acc = float(coef)
+        self._charge(len(factors))
         stack = list(factors)
         # Preserve coupled univariate atoms: when a factor is a transcendental
         # ``call`` (log/exp/…), a sibling scaled factor ``c·g`` must stay INTACT so
@@ -337,6 +387,7 @@ class _Canonicalizer:
         # which carry no ``call`` factor, so gate it off when one is present.
         _has_call_factor = any(getattr(b, "kind", None) == "call" for b, _ in factors)
         while stack:
+            # Input/child reservations also cover visits and subsequent sorting.
             base, exp = stack.pop()
             exp = float(exp)
             if exp == 0.0:
@@ -360,11 +411,13 @@ class _Canonicalizer:
                 inner_exps = base.payload[0]
                 inner_coef = base.payload[1] if len(base.payload) > 1 else 1.0
                 coef_acc *= float(inner_coef) ** exp
+                self._charge(len(base.children))
                 for ie, ich in zip(inner_exps, base.children):
                     stack.append((ich, ie * exp))
                 continue
             if base.kind == "pow":
                 # (b^q)^exp -> b^(q*exp), keep folding.
+                self._charge()
                 stack.append((base.children[0], base.payload * exp))
                 continue
             if base.kind == "sum":
@@ -392,6 +445,7 @@ class _Canonicalizer:
                     if isinstance(factor, complex):
                         raise UnsupportedCanonicalization("non-real scaled-factor power")
                     coef_acc *= factor
+                    self._charge()
                     stack.append((base.children[0], exp))
                     continue
             # Mergeable only when positive (see docstring).
@@ -484,6 +538,7 @@ class _Canonicalizer:
 
     # -- the recursive walk ------------------------------------------------- #
     def canon(self, expr: Expression) -> CNode:
+        self._charge()
         cached = self._memo.get(id(expr))
         if cached is not None:
             assert cached[0] is expr, "canonical memo id() collision (#1283)"
@@ -652,7 +707,7 @@ class _Canonicalizer:
     def _canon_call(self, expr: FunctionCall) -> CNode:
         name = expr.func_name
         args = expr.args
-        if name.startswith("norm") and len(args) == 1:
+        if not self._scalar_probe and name.startswith("norm") and len(args) == 1:
             # ``dm.norm`` of a VECTOR is a reduction over its elements, spelled out
             # here exactly as the POUNCE tape lowers it (``_nl_expr_compiler.
             # _lower_norm``): ``norm1 = sum|e_i|``, ``norminf = max|e_i|``,
@@ -681,7 +736,7 @@ class _Canonicalizer:
                             f"specnorm:{shape[0]}x{shape[1]}",
                             tuple(self.canon(e) for e in elems),
                         )
-        if name == "prod" and len(args) == 1:
+        if not self._scalar_probe and name == "prod" and len(args) == 1:
             # ``prod`` of an array is the product of its ELEMENTS (``jnp.prod``;
             # the tape's ``*`` fold in ``_nl_expr_compiler``), so it is spelled
             # out exactly as the user's ``x[0] * x[1] * ...`` would be and relaxes
@@ -691,7 +746,7 @@ class _Canonicalizer:
             spelled = _prod_scalar_spelling(args[0])
             if spelled is not None:
                 return self.canon(spelled)
-        if any(_array_valued(a) for a in args):
+        if not self._scalar_probe and any(_array_valued(a) for a in args):
             # A call over an array-valued argument has no scalar canonical form
             # (a 2-D ``norm`` is jnp's MATRIX norm, not a fold over elements).
             # Keep the WHOLE call opaque -- a scalar node with its interval
@@ -869,7 +924,8 @@ def _walk_model(
     con_index: list[int] = []
     con_exprs: list[Expression] = []
     for i, c in enumerate(model._constraints):
-        rows = scalar_elements(c.body)
+        rows = ([c.body] if canon._scalar_probe
+                else scalar_elements(c.body))
         if rows is None:
             rows = [c.body]  # not statically scalarizable — unchanged behaviour
         for body in rows:
@@ -879,7 +935,10 @@ def _walk_model(
     return obj_node, con_nodes, con_index, con_exprs
 
 
-def canonicalize(model: Model, abort_deadline: Optional[float] = None) -> CanonicalDAG:
+def canonicalize(
+    model: Model, abort_deadline: Optional[float] = None, *, max_work: Optional[int] = None,
+    scalar_probe: bool = False
+) -> CanonicalDAG:
     """Hash-cons ``model``'s objective + constraint bodies into a canonical DAG.
 
     Pure and box-independent. Unsupported nodes become ``opaque`` CNodes wrapping
@@ -894,16 +953,28 @@ def canonicalize(model: Model, abort_deadline: Optional[float] = None) -> Canoni
     objective floor. An element that cannot be scalarized statically keeps the
     whole constraint unexpanded, exactly as before.
 
+    ``max_work`` bounds visits, key entries and normalization. ``scalar_probe``
+    selects compact child ids for the polar gate, whose prefilter must already
+    have checked the scalar grammar. Probe keys remain private; ordinary row
+    construction retains content keys.
+
     ``abort_deadline`` (absolute ``time.perf_counter()``): past it, raise
     :class:`RelaxationBuildAborted` instead of finishing. On a dense quadratic this
     walk alone is ~12 s (QPLIB_3709, 165,300 products) and runs before any of the
     relaxation builder's own polls.
     """
-    canon = _Canonicalizer(model, abort_deadline=abort_deadline)
+    budget = None if max_work is None else [max_work]
+    canon = _Canonicalizer(model, abort_deadline=abort_deadline, work_budget=budget,
+                           scalar_probe=scalar_probe)
+    if scalar_probe:
+        if budget is None:
+            raise ValueError("scalar_probe requires max_work")
+        if canon._distribute_max:
+            raise RelaxationBuildAborted("distribution unsupported in recognition probe")
     if canon._distribute_max:
         # #1944: distribution pays only where a pair lands on a product the model
         # already has, so first find those products with distribution off.
-        pre = _Canonicalizer(model, abort_deadline=abort_deadline)
+        pre = _Canonicalizer(model, abort_deadline=abort_deadline, work_budget=budget)
         pre._distribute_max = 0
         _walk_model(pre, model)
         canon._existing_pairs = frozenset(

@@ -39,6 +39,14 @@ def _true_min(lo: float, hi: float, n: int = 2) -> float:
     return n * min(t * math.log(t) for t in cands)
 
 
+@pytest.fixture(autouse=True)
+def _isolate_atom_comparison(monkeypatch):
+    # These tests measure this atom's ON/OFF delta. The independent composite
+    # range feature can supply the same bound in both arms. Its joint use with
+    # these atoms is covered in test_composite_envelopes.py.
+    monkeypatch.setenv("DISCOPT_COMPOSITE_ENVELOPES", "0")
+
+
 @pytest.fixture
 def _flag_on(monkeypatch):
     # The atom is default ON since the #1979-#1982 bundle graduation, so the OFF arm

@@ -544,10 +544,15 @@ pub fn solve_lp_warm_py<'py>(
 /// computed a per-LP budget had it silently dropped — on nvs24 one node LP ran 47 s
 /// against the 0.2 s its caller passed, 59 494 degenerate dual pivots deep, turning
 /// a 3.9 s solve budget into 53 s.
+///
+/// `strict_pivot_budget` is a cold-proposal mode: one grant covers both primal
+/// phases and cleanup with zero overrun, and no recovery attempt restarts it.
+/// A rejected original-space audit returns `numerical` rather than retrying.
+/// The default keeps the native warm/cold recovery policy unchanged.
 #[pyfunction]
 #[pyo3(signature = (c, m, n, col_ptr, row_idx, vals, b, lb, ub,
                     start_col_status=None, start_basic_vars=None, tol=1e-9, max_iter=100_000,
-                    time_limit_s=None, warm_flip_boxed=false))]
+                    time_limit_s=None, warm_flip_boxed=false, strict_pivot_budget=false))]
 #[allow(clippy::too_many_arguments)]
 pub fn solve_lp_warm_csc_py<'py>(
     py: Python<'py>,
@@ -566,6 +571,7 @@ pub fn solve_lp_warm_csc_py<'py>(
     max_iter: usize,
     time_limit_s: Option<f64>,
     warm_flip_boxed: bool,
+    strict_pivot_budget: bool,
 ) -> PyResult<(
     String,
     Bound<'py, PyArray1<f64>>,
@@ -581,6 +587,11 @@ pub fn solve_lp_warm_csc_py<'py>(
     // otherwise leave profiling uninitialized and dump() a no-op. Cheap; first call
     // per process fixes the flag.
     discopt_core::profile::init_from_env();
+    if strict_pivot_budget && (start_col_status.is_some() || start_basic_vars.is_some()) {
+        return Err(PyValueError::new_err(
+            "strict pivot proposals require a cold start",
+        ));
+    }
     check_box_not_nan(lb.as_slice()?, ub.as_slice()?)?;
     let col_ptr: Vec<usize> = col_ptr.as_slice()?.iter().map(|&x| x as usize).collect();
     let row_idx: Vec<usize> = row_idx.as_slice()?.iter().map(|&x| x as usize).collect();
@@ -622,17 +633,30 @@ pub fn solve_lp_warm_csc_py<'py>(
         (Some(cs), Some(bv)) => build_extended_basis(cs.as_slice()?, bv.as_slice()?, n, m),
         _ => None,
     };
-    let sol = solve_lp_warm_csc(
-        sp,
-        m,
-        n,
-        c.as_slice()?,
-        lb.as_slice()?,
-        ub.as_slice()?,
-        b.as_slice()?,
-        start.as_ref(),
-        &opts,
-    );
+    let sol = if strict_pivot_budget {
+        discopt_core::lp::simplex::dual::solve_lp_proposal_csc(
+            sp,
+            m,
+            n,
+            c.as_slice()?,
+            lb.as_slice()?,
+            ub.as_slice()?,
+            b.as_slice()?,
+            &opts,
+        )
+    } else {
+        solve_lp_warm_csc(
+            sp,
+            m,
+            n,
+            c.as_slice()?,
+            lb.as_slice()?,
+            ub.as_slice()?,
+            b.as_slice()?,
+            start.as_ref(),
+            &opts,
+        )
+    };
     // THRU-5: emit the per-node warm-dual phase profile to stderr when
     // DISCOPT_PROFILE is set (no-op otherwise), so the pure-LP node-bound path
     // (the dominant per-node cost) is visible alongside the solve_milp_py driver.
