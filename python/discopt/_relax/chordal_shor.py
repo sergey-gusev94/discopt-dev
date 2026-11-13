@@ -245,9 +245,10 @@ def _screen(model):
             else:
                 if isinstance(node, BinaryOp):
                     children = (node.left, node.right)
-                elif isinstance(node, UnaryOp):
+                elif isinstance(node, UnaryOp) and node.op == "neg":
                     children = (node.operand,)
-                elif isinstance(node, FunctionCall) and node.func_name == "square":
+                elif (isinstance(node, FunctionCall) and node.func_name == "square"
+                      and len(node.args) == 1):
                     children = node.args
                 else:
                     memo[id(node)] = None

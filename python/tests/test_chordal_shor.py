@@ -117,6 +117,7 @@ def test_crossing_clears_certificate_even_after_native_cap():
     )
     r = complete(m, r)
     assert not r.gap_certified and r.status == "feasible"
+    assert r.bound == r.objective
     abandon(m)
 
 
@@ -251,7 +252,8 @@ def test_feasible_witness_veto_before_elastic_proposal(monkeypatch, polar):
 
     monkeypatch.setattr(ipm, "propose", proposal)
     monkeypatch.setattr(hooks, "local_proposal", lambda *args: None)
-    args, kwargs, result = hooks.prepare(m, (), {"time_limit": 60, "initial_solution": supplied})
+    m._initial_point = supplied
+    args, kwargs, result = hooks.prepare(m, (), {"time_limit": 60})
     assert result is None and attempts == [False]
     abandon(m)
 
@@ -768,3 +770,14 @@ def test_negative_equality_multiplier_charges_absolute_allowance():
     p = kernel_problem([Row({}, {}, Q(-1), True, 0, 1)])
     c = check(p, [-1], [], Budget(), objective_free=True, allowances=[Q(2)])
     assert c.exact == -3 and not c.infeasible
+
+
+def test_screen_unsupported_unary_operation_is_a_refusal():
+    from discopt._relax.chordal_shor import _screen
+
+    m = dm.Model()
+    x = m.continuous("x", lb=-2, ub=2)
+    m.subject_to(abs(x) <= 1)
+    m.minimize(x)
+    with pytest.raises(Refusal, match="seed"):
+        _screen(m)
