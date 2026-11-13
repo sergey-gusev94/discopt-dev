@@ -758,10 +758,13 @@ def test_allowance_is_prepaid_once_and_finish_respects_deadline(monkeypatch):
     assert calls==[True] and result.bound==data.raw_floor
 
 
-def test_unexpected_preparation_exception_is_a_refusal(monkeypatch):
+def test_unexpected_preparation_exception_is_a_refusal(monkeypatch,caplog):
+    import logging
     from discopt._relax import frustrated_cycles as fc
     m=triangle();monkeypatch.setattr(fc,'capture',lambda *a,**kw:1/0)
-    assert 0<fc.prepare(m,1.,True)<=1 and not hasattr(m,'_frustrated_cycles')
+    with caplog.at_level(logging.DEBUG,logger=fc.__name__):
+        assert 0<fc.prepare(m,1.,True)<=1 and not hasattr(m,'_frustrated_cycles')
+    assert 'ZeroDivisionError' in caplog.text and 'division by zero' in caplog.text
 
 
 def test_all_feature_output_obeys_the_marker_switch(monkeypatch,capsys):

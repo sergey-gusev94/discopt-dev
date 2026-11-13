@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 import math
 import json
+import logging
 import os
 import struct
 import sys
@@ -26,6 +27,7 @@ from discopt._relax.frustrated_cycles_entry import ENABLED, ORIGINAL_PERF_COUNTE
 F = Fraction
 ZERO = F(0)
 HALF = F(1, 2)
+logger = logging.getLogger(__name__)
 
 
 class Refusal(Exception):
@@ -696,10 +698,10 @@ def prepare(model,time_limit,outer=False,gap_tolerance=1e-4,abs_gap_tolerance=No
         data.gap_tolerance=gap_tolerance
         data.abs_gap_tolerance=abs_gap_tolerance
         model._frustrated_cycles=data
-    except Exception:
+    except Exception as error:
         # Preparation is optional; malformed/unsupported backend data refuses.
         # finish's contradiction assertion remains deliberately fail-loud.
-        pass
+        logger.debug("Frustrated-cycle preparation refused: %s: %s", type(error).__name__, error)
     current=getattr(model,"_frustrated_cycles",None)
     if current is None and os.environ.get("DISCOPT_FEATURE_MARKERS")=="1":
         print(f"[feature] name=frustrated-cycles applicable=0 acted=0 seconds={time.perf_counter()-started:.9f}")
@@ -1292,7 +1294,7 @@ def uniform_rows(ctx,model):
             if len(ctx.rows)>before:
                 ctx.nonenvelope_rows.append(before)
                 data.rows+=1
-    except Exception:
-        pass
+    except Exception as error:
+        logger.debug("Frustrated-cycle fallback rows refused: %s: %s", type(error).__name__, error)
     finally:
         data.seconds+=time.perf_counter()-started
