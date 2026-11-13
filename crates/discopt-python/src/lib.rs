@@ -12,6 +12,7 @@ mod batch;
 mod bnb_bindings;
 mod convex_bindings;
 mod decomp_bindings;
+mod dual_gap_bindings;
 mod expr_bindings;
 mod lp_bindings;
 mod nl_bindings;
@@ -29,6 +30,7 @@ fn version() -> &'static str {
 fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
     m.add_class::<partition_bindings::PartitionPool>()?;
+    m.add_function(wrap_pyfunction!(dual_gap_bindings::dual_gap_preview, m)?)?;
     m.add_class::<batch::PyBatchDispatcher>()?;
     m.add_class::<bnb_bindings::PyTreeManager>()?;
     m.add_class::<expr_bindings::PyModelRepr>()?;

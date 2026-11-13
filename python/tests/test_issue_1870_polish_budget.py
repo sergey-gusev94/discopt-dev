@@ -189,6 +189,8 @@ def test_clock_limited_kernel_exit_leaves_the_polish_a_live_deadline(monkeypatch
     from discopt import _rust
     from discopt import solver as S
 
+    # Keep this deadline probe on the native route it measures.
+    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "1")
     seen: dict = {}
     real_kernel = _rust.solve_spatial_tree_py
 

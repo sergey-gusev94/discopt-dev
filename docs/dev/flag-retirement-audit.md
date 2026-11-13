@@ -185,6 +185,8 @@ in the audit.
 
 <!-- live-solver-math-gates: 52 -->
 
+_52 -> 52 (2026-11-13): `DISCOPT_DUAL_GAP_BUDGETS` added default-OFF and graduated default-ON after the class C MINLP benchmark decision; its row records the ex1252 baseline-variability attribution and reconsideration conditions._
+
 _49 -> 52 (2026-11-09): `DISCOPT_POLAR_PAIR_CONES`, `DISCOPT_POLAR_SHARING` and `DISCOPT_POLAR_PAIR_PERSPECTIVE` merged default-OFF after the MINLP benchmark's decision run (off, available; rows below)._
 
 _50 -> 49 (2026-11-09): `DISCOPT_ROTATED_CONE_ORACLE` graduated default-ON after the MINLP benchmark's decision run (row below)._
@@ -685,3 +687,5 @@ scoped [-1,1] policy before preprocessing. The frozen baseline is unchanged.
 | Flag | Capability | Evidence | Verdict |
 | --- | --- | --- | --- |
 | `DISCOPT_PARTITION_PATTERNS` | Exact partition-pattern enumeration, cover proofs and independently checked source bounds. | Native diagnostics cover thirteen completed pools; source/alias and tolerance regressions are local checks. The paired full-corpus run gains thirteen completions with no clear loss; independent decision agents agree on enabling. | **ON by default** after the class C decision; outside time ratio 0.998 with incomplete gate coverage. Opt out with `=0`; reconsider cost on workloads with many late rejections. |
+
+| `DISCOPT_DUAL_GAP_BUDGETS` | Exact stored-model terminal certificate for bounded integer strictly convex quadratics; deterministic work caps and conservative refusal preserve the ordinary solve. | Class C; minlp-bench dual-gap-budgets method and affected sets | **ON by default** after the class C MINLP benchmark decision: affected time ratio 0.557 with no affected loss; the outside ex1252 timeout also occurs in the same unmodified baseline build. Opt out with `=0`; reconsider if ex1252 times out while the feature acts or enters the flaky list. |

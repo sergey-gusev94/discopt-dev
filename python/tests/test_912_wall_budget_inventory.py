@@ -519,6 +519,9 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
     ("_relax/convexity/termwise.py", "proof.expression, state.indices, inputs, Budget(time.perf_counter() + 0.2)", "residual"),
     ("_relax/convexity/termwise.py", "work = Budget(min(time.perf_counter() + 30, deadline))", "residual"),
     ("solver.py", "_tw_bound = (verified_bound(model, nlp_result.x, t_start+time_limit)", "contract"),
+    # The original caller's full time limit, never a component-local work gate.
+    ("_relax/dual_gap_budgets.py",
+     "if time.perf_counter() - started >= time_limit:", "contract"),
     # #1624: the convex-route probe classifies under the caller's own deadline,
     # so classification stops when the caller's time_limit is spent -- the
     # ``contract`` role. The probe's work is bounded by its own budget, not this.
@@ -976,6 +979,8 @@ def test_residual_count_is_visible():
     # 28 -> 33: five exact-block proof consumer clocks, listed above.
     # 34 -> 36: facility pricing proposal and weak-progress safety caps.
     # 36 -> 37: the bounded partition-pattern proposal.
+    # 37 -> 37: dual-gap budgets add only the caller deadline (contract),
+    # with deterministic work limits rather than another residual clock.
     assert len(residual) == 37, (
         f"the #912 residual inventory changed ({len(residual)} entries, expected 37). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
