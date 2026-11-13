@@ -913,3 +913,107 @@ def test_flattened_balanced_addition_covers_native_acceptance(quarters, head, mo
     exact_residual = Q(point[2]) - Q(point[1]) ** 2 + Q(point[0]) ** 2
     assert cap.residual(cap.rows[0]) >= exact_residual
     accepted_floor_rows(model, point, monkeypatch)
+
+
+@pytest.mark.parametrize("nonlinear_objective", [False, True])
+def test_screen_refuses_before_exact_capture(monkeypatch, nonlinear_objective):
+    import discopt._relax.pump_floors as pf
+
+    m = dm.Model("outside the pump operating domains")
+    if nonlinear_objective:
+        x = m.continuous("x", lb=1, ub=2)
+        m.minimize(x * x)
+    else:
+        x = m.binary("x")
+        p = m.continuous("P", lb=-100, ub=100)
+        m.subject_to(p >= x * x)
+        m.minimize(p)
+    evaluator = make_evaluator(m)
+
+    def forbidden(*args):
+        pytest.fail("screen rejection entered exact capture")
+
+    monkeypatch.setattr(pf, "Capture", forbidden)
+    pf.prepare(
+        m,
+        (evaluator, [v.name for v in m._variables]),
+        declared_variables(m),
+        time.perf_counter() + 30,
+    )
+    assert not m._pump_floor_rows
+
+
+def test_support_screen_skips_bands_and_bound_sweeps(monkeypatch):
+    m = dm.Model("bilinear model with positive operating bounds")
+    q = m.continuous("q", lb=0, ub=2)
+    w = m.continuous("w", lb=1, ub=2)
+    p = m.continuous("P", lb=0, ub=5)
+    m.subject_to(p >= q * w)
+    m.minimize(p)
+    cap, _, _ = capture(m)
+
+    def forbidden(*args):
+        pytest.fail("noncubic model entered tolerance or domain arithmetic")
+
+    monkeypatch.setattr(cap, "band", forbidden)
+    monkeypatch.setattr(cap, "linear_bounds", forbidden)
+    assert derive(cap)[0] == ()
+
+
+def test_support_screen_keeps_a_cubic_visible_only_through_a_lift(monkeypatch):
+    import math
+
+    m = dm.Model("cubic power through a square lift")
+    q = m.continuous("q", lb=0.5, ub=1)
+    w = m.continuous("w", lb=1, ub=2)
+    z = m.continuous("z", lb=0, ub=4)
+    h = m.continuous("H", lb=0, ub=5)
+    d = m.continuous("D", lb=1, ub=1)
+    p = m.continuous("P", lb=0, ub=5)
+    m.subject_to(z == w * w)
+    m.subject_to(h <= w * w - q * q)
+    m.subject_to(h >= d)
+    m.subject_to(p >= q * z)
+    m.minimize(p)
+    # The raw rows have degree at most two; support substitution must keep it.
+    point = [0.5, math.sqrt(1.25), 1.25, 1, 1, 0.625]
+    assert len(accepted_floor_rows(m, point, monkeypatch)) == 1
+
+
+@pytest.mark.parametrize("maximize", [False, True])
+def test_screen_rejects_unpriced_or_maximized_power_before_constraint_parse(monkeypatch, maximize):
+    import discopt._relax.pump_floors as pf
+
+    m = dm.Model("unpriced or maximized power")
+    q = m.continuous("q", lb=0.5, ub=1)
+    w = m.continuous("w", lb=1, ub=2)
+    m.subject_to(q * w * w <= 5)
+    if maximize:
+        m.maximize(q)
+    else:
+        m.minimize(-q)
+    evaluator = make_evaluator(m)
+
+    class NoConstraintParse:
+        def __init__(self):
+            self.calls = 0
+
+        def constraint_row_map(self):
+            self.calls += 1
+            pytest.fail("screen rejection parsed constraints")
+
+    no_parse = NoConstraintParse()
+    # prepare requires the production evaluator's type; the proposal itself can
+    # be checked with a sentinel evaluator after the necessary prefix screen.
+    if maximize:
+        assert not pf.screen(m, declared_variables(m))
+    else:
+        assert not pf.preflight(m, no_parse, declared_variables(m), time.perf_counter() + 30)
+    assert no_parse.calls == 0
+    pf.prepare(
+        m,
+        (evaluator, [v.name for v in m._variables]),
+        declared_variables(m),
+        time.perf_counter() + 30,
+    )
+    assert not m._pump_floor_rows

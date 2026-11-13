@@ -24,6 +24,75 @@ def covered_libm(libc, machine):
     return libc in (("glibc", "2.34"), ("glibc", "2.39")) and machine == "x86_64"
 
 
+def screen(model, variables):
+    """Cheap necessary operating-domain and syntactically affine-objective checks."""
+    from discopt.modeling.core import (
+        BinaryOp,
+        Constant,
+        ObjectiveSense,
+        SumOverExpression,
+        UnaryOp,
+        Variable,
+    )
+
+    if model._objective.sense != ObjectiveSense.MINIMIZE or len(variables) > 100000:
+        return False
+    speed = False
+    for v in variables:
+        if v.size != 1 or getattr(v.lb, "ndim", 0) != 0 or getattr(v.ub, "ndim", 0) != 0:
+            return False
+        try:
+            lower, _upper = float(v.lb), float(v.ub)
+        except (ValueError, TypeError):
+            return False
+        speed |= 0 < lower < 1e20
+    if not speed:
+        return False
+    # No exact coefficients, domains or constraint graph are constructed here.
+    stack = [(model._objective.expression, False)]
+    degree = {}
+    visits = 0
+    while stack:
+        e, done = stack.pop()
+        visits += 1
+        if visits > 100000:
+            return False
+        if id(e) in degree:
+            continue
+        if isinstance(e, Variable):
+            d = 1
+        elif isinstance(e, Constant):
+            d = 0
+        else:
+            if isinstance(e, UnaryOp) and e.op == "neg":
+                children = [e.operand]
+            elif isinstance(e, SumOverExpression):
+                children = e.terms
+            elif isinstance(e, BinaryOp) and e.op in ("+", "-", "*", "**"):
+                children = [e.left, e.right]
+            else:
+                return False
+            if len(children) > 100000:
+                return False
+            if not done:
+                stack.append((e, True))
+                stack.extend((c, False) for c in children)
+                continue
+            ds = [degree[id(c)] for c in children]
+            if isinstance(e, BinaryOp) and e.op == "*":
+                d = sum(ds)
+            elif isinstance(e, BinaryOp) and e.op == "**":
+                if not isinstance(e.right, Constant) or e.right.value.size != 1:
+                    return False
+                d = ds[0] * float(e.right.value)
+            else:
+                d = max(ds, default=0)
+        if d > 1 or d < 0:
+            return False
+        degree[id(e)] = d
+    return True
+
+
 class Exhausted(Exception):
     """The whole attempt exhausted its certified work budget."""
 
@@ -36,10 +105,11 @@ class Refusal(Exception):
 class Budget:
     deadline: float
     work: int = 0
+    limit: int = 1_000_000
 
     def pay(self, n=1, values=()):
         self.work += n
-        if self.work > 1_000_000 or time.perf_counter() > self.deadline:
+        if self.work > self.limit or time.perf_counter() > self.deadline:
             raise Exhausted("work/deadline")
         for v in values:
             if v.numerator.bit_length() > 4096 or v.denominator.bit_length() > 4096:
@@ -293,6 +363,10 @@ class Capture:
                     if v not in self.defs:
                         a = row.p[(v,)]
                         self.defs[v] = ({(u,): -row.p[(u,)] / a}, row, abs(a))
+        self.bands = {}
+        self.delta = Q(1e-5)
+
+    def resolve_lifts(self):
         # Resolve initially free lift bounds through their own native checks.
         for _ in range(9):
             for v, (p, row, a) in self.defs.items():
@@ -306,10 +380,8 @@ class Capture:
                 if theta >= a:
                     continue
                 bound = (a * B + alpha) / (a - theta)
-                budget.pay(values=(bound,))
+                self.budget.pay(values=(bound,))
                 self.box[v] = (-bound, bound)
-        self.bands = {}
-        self.delta = Q(1e-5)
 
     def band(self, row, unknown=None):
         """Absolute residual band alpha + theta*|unknown|, including snapping.
@@ -635,8 +707,236 @@ def export(coeff, side, box):
     return tuple(sorted(stored.items())), rhs
 
 
+def preflight(model, evaluator, variables, deadline):
+    """Untrusted floating support proposal; a refusal leaves the model alone."""
+    from types import SimpleNamespace
+
+    from discopt.modeling.core import (
+        BinaryOp,
+        Constant,
+        SumOverExpression,
+        UnaryOp,
+        Variable,
+        VarType,
+    )
+
+    budget = Budget(deadline, limit=100000)
+    ids = {id(v): j for j, v in enumerate(model._variables)}
+    binary = {
+        j
+        for j, v in enumerate(variables)
+        if v.var_type in (VarType.BINARY, VarType.INTEGER) and float(v.lb) == 0 and float(v.ub) == 1
+    }
+
+    def parse(expr):
+        cache = {}
+        stack = [(expr, False)]
+        while stack:
+            e, done = stack.pop()
+            budget.pay()
+            if id(e) in cache:
+                continue
+            if isinstance(e, Variable):
+                if e.size != 1:
+                    raise Refusal("screen scalar column")
+                p = {(ids[id(e)],): 1.0}
+            elif isinstance(e, Constant):
+                if e.value.size != 1:
+                    raise Refusal("screen scalar constant")
+                p = {(): float(e.value)}
+            else:
+                if isinstance(e, UnaryOp) and e.op == "neg":
+                    children = [e.operand]
+                elif isinstance(e, SumOverExpression):
+                    children = e.terms
+                elif isinstance(e, BinaryOp) and e.op in ("+", "-", "*", "**"):
+                    children = [e.left, e.right]
+                else:
+                    raise Refusal("screen operator")
+                if not done:
+                    if len(children) > 100000:
+                        raise Refusal("screen arity")
+                    stack.append((e, True))
+                    stack.extend((c, False) for c in children)
+                    continue
+                parts = [cache[id(c)] for c in children]
+
+                def product(a, b):
+                    out = {}
+                    for m, x in a.items():
+                        for n, y in b.items():
+                            budget.pay()
+                            mon = tuple(sorted(m + n))
+                            if len(mon) > 4:
+                                raise Refusal("screen degree")
+                            out[mon] = out.get(mon, 0.0) + x * y
+                    if len(out) > 64:
+                        raise Refusal("screen product size")
+                    return out
+
+                if isinstance(e, BinaryOp) and e.op == "*":
+                    p = product(*parts)
+                elif isinstance(e, BinaryOp) and e.op == "**":
+                    n = parts[1].get((), 0)
+                    if set(parts[1]) - {()} or n not in (0, 1, 2, 3):
+                        raise Refusal("screen power")
+                    p = {(): 1.0}
+                    for _ in range(int(n)):
+                        p = product(p, parts[0])
+                else:
+                    p = {}
+                    for j, part in enumerate(parts):
+                        sign = (
+                            -1.0
+                            if isinstance(e, UnaryOp)
+                            or isinstance(e, BinaryOp)
+                            and e.op == "-"
+                            and j == 1
+                            else 1.0
+                        )
+                        for mon, x in part.items():
+                            budget.pay()
+                            p[mon] = p.get(mon, 0.0) + sign * x
+                        if len(p) > 1024:
+                            raise Refusal("screen terms")
+            if any(not math.isfinite(x) for x in p.values()):
+                raise Refusal("screen arithmetic")
+            # Spend the larger proposal budget only after a cubic support hint.
+            # Purely quadratic and unrelated models keep the small screen cap.
+            if any(
+                len([v for v in mon if v not in binary]) == 3 and len(set(mon) - binary) <= 2
+                for mon in p
+            ):
+                budget.limit = 1000000
+            cache[id(e)] = {m: x for m, x in p.items() if x}
+        return cache[id(expr)]
+
+    objective = parse(model._objective.expression)
+    if any(len(m) > 1 for m in objective):
+        return False
+    prices = {m[0]: x for m, x in objective.items() if len(m) == 1 and x > 0}
+    if not prices:
+        return False
+    rows = []
+    defs = {}
+    entries = evaluator.constraint_row_map()
+    if len(entries) > 100000:
+        return False
+    for start, stop, c in entries:
+        if stop - start != 1:
+            return False
+        try:
+            p = parse(c.body)
+        except Refusal:
+            continue
+        if np.ndim(c.rhs) != 0:
+            return False
+        side = float(c.rhs) - p.pop((), 0.0)
+        if c.sense == ">=":
+            p = {m: -x for m, x in p.items()}
+        row = SimpleNamespace(p=p, side=0, equality=c.sense == "==")
+        rows.append(row)
+        lin = [(m[0], x) for m, x in p.items() if len(m) == 1]
+        non = [(m, x) for m, x in p.items() if len(m) > 1]
+        if row.equality and side == 0 and len(lin) == 1 and len(non) == 1:
+            v, a = lin[0]
+            mon, b = non[0]
+            if v not in mon:
+                defs[v] = ({mon: -b / a}, row, abs(a))
+        if (
+            not row.equality
+            and any(len(mon) == 1 and mon[0] in prices and x < 0 for mon, x in p.items())
+            and any(len(mon) > 1 for mon in p)
+        ):
+            if structural_candidate(
+                SimpleNamespace(rows=rows, defs=defs, prices=prices, binary=binary, budget=budget)
+            ):
+                return True
+    for _ in range(8):
+        for row in rows:
+            budget.pay()
+            if not row.equality or len(row.p) != 2 or any(len(m) != 1 for m in row.p):
+                continue
+            known = [m[0] for m in row.p if m[0] in defs]
+            if len(known) == 1:
+                u = known[0]
+                v = next(m[0] for m in row.p if m[0] != u)
+                if v not in defs:
+                    defs[v] = ({(u,): 1.0}, row, 1.0)
+    return structural_candidate(
+        SimpleNamespace(rows=rows, defs=defs, prices=prices, binary=binary, budget=budget)
+    )
+
+
+def structural_candidate(cap):
+    """Match cubic/head supports before any tolerance bands or bound sweeps.
+
+    Definitions contain one monomial, so support substitution needs no exact
+    coefficient arithmetic. Ignoring cancellations only admits extra candidates.
+    """
+
+    def expand(mon, trail=()):
+        out = []
+        for v in mon:
+            cap.budget.pay()
+            if v in cap.binary:
+                continue
+            if v in cap.defs:
+                if v in trail or len(trail) > 8:
+                    raise Refusal("screen definition cycle/depth")
+                part = expand(next(iter(cap.defs[v][0])), trail + (v,))
+            else:
+                part = (v,)
+            out.extend(part)
+            if len(out) > 3:
+                return tuple(out[:4])
+        return tuple(sorted(out))
+
+    heads = defaultdict(set)
+    for row in cap.rows:
+        cap.budget.pay()
+        if row.side:
+            continue
+        support = [expand(mon) for mon in row.p]
+        linear = {mon[0] for mon in support if len(mon) == 1}
+        linear.update(mon[0] for mon in row.p if len(mon) == 1 and mon[0] in cap.binary)
+        for mon in support:
+            if len(mon) == 2:
+                heads[frozenset(mon)].update(linear - set(mon))
+    for row in cap.rows:
+        cap.budget.pay()
+        if row.equality or row.side:
+            continue
+        for mon, coef in row.p.items():
+            if len(mon) != 1 or mon[0] not in cap.prices or coef >= 0:
+                continue
+            singles = set()
+            for other in row.p:
+                if other == mon:
+                    continue
+                expanded = expand(other)
+                pair = frozenset(expanded)
+                if len(expanded) != 3 or len(pair) > 2:
+                    continue
+                if len(pair) == 1:
+                    singles.update(pair)
+                    continue
+                if any(heads[key] - pair for key in (pair, *(frozenset([v]) for v in pair))):
+                    return True
+            for v in singles:
+                for w in singles - {v}:
+                    cap.budget.pay()
+                    pair = frozenset((v, w))
+                    if any(heads[key] - pair for key in (pair, frozenset([v]), frozenset([w]))):
+                        return True
+    return False
+
+
 def derive(cap):
     """Return immutable global rows and activity counts from captured premises."""
+    if not structural_candidate(cap):
+        return (), dict(pumps=0, stations=0)
+    cap.resolve_lifts()
     rows = cap.rows
     budget = cap.budget
     pumps = []
@@ -1041,6 +1341,10 @@ def prepare(model, snapshot, variables, deadline):
         evaluator = snapshot[0]
         if type(evaluator).__name__ != "TapeNLPEvaluator":
             raise Refusal("unverified evaluator")
+        if not screen(model, variables):
+            raise Refusal("structural screen")
+        if not preflight(model, evaluator, variables, deadline):
+            raise Refusal("no cubic/head support")
         cap = Capture(model, evaluator, variables, Budget(deadline))
         certified, counts = derive(cap)
         model._pump_floor_rows = certified
