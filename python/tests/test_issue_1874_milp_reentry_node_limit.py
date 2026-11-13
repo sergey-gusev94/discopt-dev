@@ -34,6 +34,8 @@ def _legacy_lift_adoption(monkeypatch):
     lift must be the whole solve.
     """
     monkeypatch.setenv("DISCOPT_IPX_RACE", "0")
+    # finite-fibers would solve these small models before the engine runs.
+    monkeypatch.setenv("DISCOPT_FINITE_FIBERS", "0")
 
 
 def _milp_route_model() -> Model:

@@ -36,6 +36,7 @@ import gc
 import itertools as _itertools
 import math
 import os as _dualgap_os
+import os as _os
 import re
 import threading as _threading
 import time as _time
@@ -4562,13 +4563,17 @@ _NON_GAP_CERTIFICATE_STATUSES = frozenset({"infeasible"})
 #: * ``"root_relaxation"`` -- a rigorous bound proved on the root box alone,
 #:   used when the tree's own bound had to be discarded as tainted.
 #: * ``"lp_dual"`` -- a dual-feasible point of an LP relaxation (weak duality).
+#: * ``"exact_search"`` -- a completed exact finite-domain optimization, with
+#:   an attaining point verified against the original model.
 #: * ``"external_solver"`` -- a dual bound an external solver reported and discopt
 #:   did not prove (``solver="scip"``, #1784). It never accompanies
 #:   ``bound_valid=True``: SCIP's presolve was measured certifying a bound past
 #:   the true optimum of MINLPLib ``ex1252a`` on a faithfully translated model,
 #:   so the number is information, not a certificate.
+#: ``"exact_search"`` is a completed exact finite-domain proof whose attainer
+#: passes the original model verifier.
 BOUND_SOURCES = frozenset(
-    {"bnb_tree", "convex_proof", "exact_model", "root_relaxation", "lp_dual", "external_solver"}
+    {"bnb_tree", "convex_proof", "exact_model", "root_relaxation", "lp_dual", "external_solver", "exact_search"}
 )
 
 #: Statuses that make no claim about the GLOBAL problem (#1148). Imported from
@@ -4994,7 +4999,8 @@ class SolveResult:
     bound_source : str or None
         Where a valid bound came from — one of
         :data:`~discopt.modeling.core.BOUND_SOURCES` (``"bnb_tree"``,
-        ``"convex_proof"``, ``"root_relaxation"``, ``"lp_dual"``, and
+        ``"convex_proof"``, ``"root_relaxation"``, ``"lp_dual"``,
+        ``"exact_search"`` for a complete exact finite-domain search, and
         ``"external_solver"`` for an unproved bound from ``solver="scip"``) — or ``None``
         when there is no bound, or when the producer asserted validity without
         naming a provenance. Diagnostic: ``bound_valid`` is the safety-critical
@@ -6209,6 +6215,31 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
             _SOLVE_OWNED_MODELS.reset(token)
 
 
+@_contextlib.contextmanager
+def _solve_entry_scope(fn, model):
+    """Keep the existing ownership frame and scope a solve's independent bound.
+
+    Context-manager generators are suspended while the solve runs. Keeping this
+    work out of the entry wrapper preserves its locals and callback stack layout.
+    Model.solve also uses this wrapper, but only solve_model owns the certificate.
+    """
+    with _solve_owns_model(model) as owner:
+        if fn.__name__ == "solve_model" and _os.environ.get("DISCOPT_NUCLEAR_ROOT_BOUNDS", "1") == "1":
+            from discopt.solver import _nuclear_bound_scope
+
+            with _nuclear_bound_scope():
+                yield owner
+        else:
+            yield owner
+
+
+def _retain_solve_entry_bound(fn, result):
+    if fn.__name__ == "solve_model" and _os.environ.get("DISCOPT_NUCLEAR_ROOT_BOUNDS", "1") == "1":
+        from discopt.solver import _retain_nuclear_result
+
+        _retain_nuclear_result(result)
+
+
 def _solve_leaves_model_unchanged(fn):
     """Run ``fn(model, ...)`` under :func:`_solve_owns_model` (#1610).
 
@@ -6220,8 +6251,26 @@ def _solve_leaves_model_unchanged(fn):
 
     @_functools.wraps(fn)
     def wrapper(model, *args, **kwargs):
-        with _solve_owns_model(model) as owner:
-            result = fn(model, *args, **kwargs)
+        with _solve_entry_scope(fn, model) as owner:
+            if owner and _os.environ.get("DISCOPT_SHARED_SERVICE_PERSPECTIVE", "1") == "1":
+                import inspect
+                from discopt._relax.shared_service import prepare
+
+                bound = inspect.signature(fn).bind(model, *args, **kwargs)
+                bound.apply_defaults()
+                allowance = bound.arguments.get("time_limit")
+                limit = float(allowance) if allowance is not None else None
+                if limit is None or limit > 0:
+                    started = _time.perf_counter()
+                    rows = prepare(model)
+                    if rows:
+                        model._constraints.extend(rows)
+                    if getattr(rows, "matched", bool(rows)) and limit is not None:
+                        bound.arguments["time_limit"] = limit - (_time.perf_counter() - started)
+                result = fn(*bound.args, **bound.kwargs)
+            else:
+                result = fn(model, *args, **kwargs)
+            _retain_solve_entry_bound(fn, result)
         if owner and getattr(result, "_problem_fingerprint", None) is not None:
             from discopt._evaluator_cache import solution_state_fingerprint
 
@@ -6562,6 +6611,16 @@ def _recover_if_else_auxes(model: "Model") -> int:
                 )
                 found += 1
     return found
+
+
+from discopt._relax.polar_pair import (
+    scoped as _polar_scoped,
+    current_deadline as _polar_current_deadline,
+    remaining_time_limit as _polar_remaining_time_limit,
+    available_time as _polar_available_time,
+    reserved_deadline as _polar_reserved_deadline,
+    solve_clock_start as _polar_solve_clock_start,
+)
 
 
 class Model:
@@ -9689,6 +9748,7 @@ class Model:
 
     # ── Solve ──
 
+    @_polar_scoped
     @_counts_solve_depth
     @_solve_leaves_model_unchanged
     def solve(
@@ -10165,9 +10225,9 @@ class Model:
         TypeError
             If *initial_solution* contains non-Variable keys.
         """
-        # Entry clock: the #844 fallback below caps its budget at what is left of
-        # ``time_limit`` measured from HERE, not from the primary's start.
-        _t_solve0 = _time.perf_counter()
+        # Entry clock: includes an enabled polar gate before this body. The #844
+        # fallback caps its budget at what is left of the requested time_limit.
+        _t_solve0 = _polar_solve_clock_start(self, "solve", time_limit)
         # #1873: refuse the retired McCormick-"nlp" route's options before any
         # route (native kernel, convex kernel, HiGHS, ...) can take the model and
         # silently ignore them.
@@ -10180,6 +10240,27 @@ class Model:
             kwargs.get("use_learned_relaxations", False),
         )
         self.validate()
+        # Recognize positive monomials before recentring replaces x by z+c.
+        # Only the caller's model is augmented; nested solve-time models retain
+        # their ordinary pipeline. Off reads only the switch.
+        if (
+            _os.environ.get("DISCOPT_LOG_SPACE_MONOMIALS", "1") == "1"
+            and _SOLVE_DEPTH.get() == 1
+            and not getattr(self, "_logspace_augmented", False)
+        ):
+            _logspace_args = dict(locals())
+            _logspace_args.pop("_t_solve0")
+            _logspace_args.pop("_refuse_retired_relaxation_options")
+            from discopt.gp.logspace import solve_augmented
+
+            _logspace_result = solve_augmented(
+                self, _logspace_args, time_limit=time_limit, model_entry=True
+            )
+            del _logspace_args, solve_augmented
+            if _logspace_result is not None:
+                return _logspace_result
+            del _logspace_result
+
         # #1775 G2.6: which user big-M disjunctions this solve's lowerings read.
         from discopt.gdp.user_big_m import use_counts as _ubm_use_counts
 
@@ -10478,7 +10559,7 @@ class Model:
                     "seam for a starting point or its duals. Solve without stream=True to use it."
                 )
             return self._solve_streaming(
-                time_limit=time_limit,
+                time_limit=_polar_available_time(time_limit),
                 gap_tolerance=gap_tolerance,
                 abs_gap_tolerance=abs_gap_tolerance,
                 **kwargs,
@@ -10902,7 +10983,7 @@ class Model:
                         "node_callback": node_callback,
                         "abs_gap_tolerance": abs_gap_tolerance,
                     },
-                    time_limit=time_limit,
+                    time_limit=_polar_available_time(time_limit),
                 )
 
             try:
@@ -10926,10 +11007,11 @@ class Model:
                     # See ``convex_kernel_reserve_seconds`` for the measured closure
                     # of every other candidate (predictor, free seed, pump seed, and
                     # the ORACLE-seed ceiling that kills the #764 port outright).
-                    _ck_reserve = convex_kernel_reserve_seconds(float(time_limit))
+                    _ck_reserve = convex_kernel_reserve_seconds(float(_polar_available_time(time_limit)))
                     _ck_res = try_convex_solve(
                         self,
-                        time_limit=max(0.0, float(time_limit) - _ck_reserve),
+                        time_limit=max(0.0, float(_polar_available_time(time_limit)) - _ck_reserve),
+                        deadline=_polar_reserved_deadline(_ck_reserve),
                         gap_tolerance=gap_tolerance,
                         defer_to=_route_preempts_convex_kernel,
                     )
@@ -14761,3 +14843,10 @@ def from_description(
             print(f"LLM explanation: {content}")
 
     return builder.model
+
+# Import-time selection leaves Model.solve's callable, frames and locals exactly
+# as in the baseline when this optional root certificate is disabled.
+if __import__("os").environ.get("DISCOPT_FACILITY_LAGRANGIAN", "1") == "1":
+    from discopt._relax.facility_lagrangian import enabled_solve as _facility_solve
+
+    Model.solve = _facility_solve(Model.solve)
