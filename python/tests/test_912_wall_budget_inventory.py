@@ -472,6 +472,14 @@ _SLICE_CATEGORY = {(p, s): c for p, s, c in KNOWN_SLICES}
 
 # (module-relative path, source line, category). See the module docstring.
 KNOWN: tuple[tuple[str, str, str], ...] = (
+    # Optional exact proof: counted enumeration/search plus a shared 30 s cap.
+    # Its LP proposals get at most 7.5 s and the remaining proof is independently
+    # recertified. On interruption only a checked bound can survive.
+    (
+        "solvers/partition_patterns.py",
+        "proposal_until = time.perf_counter() + proposal_seconds",
+        "residual",
+    ),
     # Facility pricing: deterministic visits, columns, iterations
     # and exact-arithmetic caps govern ordinary work. These clocks are the
     # explicitly reviewed safety limits for proposals and weak progress; they
@@ -967,8 +975,9 @@ def test_residual_count_is_visible():
     # 27 -> 28: the finite-fibers proof's clock, also an optional exact proof.
     # 28 -> 33: five exact-block proof consumer clocks, listed above.
     # 34 -> 36: facility pricing proposal and weak-progress safety caps.
-    assert len(residual) == 36, (
-        f"the #912 residual inventory changed ({len(residual)} entries, expected 36). "
+    # 36 -> 37: the bounded partition-pattern proposal.
+    assert len(residual) == 37, (
+        f"the #912 residual inventory changed ({len(residual)} entries, expected 37). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "
         "backlog — see the module docstring for the evidence and the condition that "

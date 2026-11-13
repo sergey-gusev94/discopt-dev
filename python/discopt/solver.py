@@ -13630,6 +13630,8 @@ def _stamp_layer_timing(fn: _F) -> _F:
             with convexity_charge_scope() as _charge_scope:
                 result = fn(*args, **kwargs)
         finally:
+            if _PARTITION_PATTERNS and sys.exc_info()[0] is not None:
+                _partition_abort(args,kwargs)
             _route_note = (
                 _ROUTE_FALLBACK_NOTE[_route_depth]
                 if len(_ROUTE_FALLBACK_NOTE) > _route_depth
@@ -13680,6 +13682,8 @@ def _stamp_layer_timing(fn: _F) -> _F:
         # leave anything that is not a SolveResult untouched rather than guessing.
         if not isinstance(result, SolveResult):
             return result
+        if _PARTITION_PATTERNS:
+            result = _partition_finish(result,args,kwargs)
         spent = _timing.since(before)
         wall = result.wall_time if result.wall_time else elapsed
 
@@ -14106,6 +14110,15 @@ def _solve_with_binary_aliases(entry_args: dict, abs_gap_tol: float) -> Optional
     from discopt.solvers.binary_aliases import solve_with_binary_aliases
 
     return solve_with_binary_aliases(entry_args, solve_model, abs_gap_tol)
+
+
+# A completed proof step; neither switch mode adds a wrapper or hot-frame local.
+_PARTITION_PATTERNS = os.environ.get("DISCOPT_PARTITION_PATTERNS", "1") == "1"
+if _PARTITION_PATTERNS:
+    from discopt.solvers.partition_patterns import (
+        enter as _partition_enter, seed_tree as _partition_seed_tree,
+        finish as _partition_finish, abort as _partition_abort, clock_start as _partition_clock_start,
+    )
 
 
 @_scoped_composite_envelopes
@@ -14865,6 +14878,13 @@ def solve_model(
     if _root_cut_max < 1:
         raise ValueError(f"root_cut_max must be >= 1, got {_root_cut_max}")
 
+    if _PARTITION_PATTERNS:
+        result = _partition_enter(_ipx_entry_args)
+        if result is not None:
+            return result
+        time_limit = _ipx_entry_args["time_limit"]
+        incumbent_time_extension = _ipx_entry_args["incumbent_time_extension"]
+
     # Optional binary aliases, after validation and with this solve's gap tolerances
     # recorded, so the published result passes the same certificate checks. The check
     # sits in this body, not in a wrapper, and binds no new local, so a solve the
@@ -14888,6 +14908,8 @@ def solve_model(
     # preprocessing, and ``_remaining_budget()`` lets each preprocessing phase
     # clamp its own internal budget to the time actually left.
     _solve_t0 = _polar_solve_clock_start(model, "solve_model", time_limit)
+    if _PARTITION_PATTERNS:
+        _solve_t0 = min(_solve_t0,_partition_clock_start(model))
     if os.environ.get("DISCOPT_COMPOSITE_ENVELOPES", "1") == "1":
         from discopt._relax.composite_envelopes import prepare_radial, root_certificate
 
@@ -19445,6 +19467,8 @@ def solve_model(
         if certificate is not None and certificate.contains(lb, ub):
             tree.seed_root_bound(certificate.lower)
             _STATE.get().acted = True
+    if _PARTITION_PATTERNS:
+        _partition_seed_tree(tree, _ipx_entry_args["model"])
     rust_time += time.perf_counter() - t_rust_start
     # #1492: the box the Rust brancher measures relative widths against (its
     # ``global_lb``/``global_ub`` never change after construction), and the columns
@@ -39677,6 +39701,8 @@ def _solve_milp_bb(
     t_rust_start = time.perf_counter()
     tree = _tree_manager(n_vars, lb.tolist(), ub.tolist(), int_offsets, int_sizes, strategy)
     tree.initialize()
+    if _PARTITION_PATTERNS:
+        _partition_seed_tree(tree, model)
     # #1535: integer columns and probe count for a caller-chosen branching rule.
     _branch_int_cols = np.array(
         [j for off, sz in zip(int_offsets, int_sizes) for j in range(off, off + int(sz))],
