@@ -534,6 +534,66 @@ def capture(model, w):
     )
 
 
+class _PreviewWork(Work):
+    """Floating capture for work prediction; never used by a certificate."""
+
+    def charge(self, a, b=0):
+        self.fp(4)
+
+    def rational(self, value):
+        self.fp(4)
+        value = float(value)
+        if not math.isfinite(value):
+            raise Refuse("nonfinite preview data")
+        return value
+
+    def op(self, op, a, b):
+        self.fp(6)
+        a, b = float(a), float(b)
+        v = a + b if op == "+" else a - b if op == "-" else a * b if op == "*" else a / b
+        if not math.isfinite(v):
+            raise Refuse("nonfinite preview arithmetic")
+        return v
+
+
+def prepare(model, w):
+    """The production gate: a counted preview followed by exact source setup.
+
+    The preview has no authority over a bound, tuple or pruning comparison.
+    Its only output used here is permission to spend the exact work allowance.
+    """
+    from discopt._rust import dual_gap_preview
+
+    check_arithmetic_environment()
+    preview = _PreviewWork(float_limit=4_000_000, deadline=w.deadline)
+    try:
+        source = capture(model, preview)
+    finally:
+        w.fp(preview.floating)
+    polys = [source.objective] + [p for p, _, _ in source.rows]
+    data = [[(list(key), float(v)) for key, v in p.terms.items()] for p in polys]
+    # Reserve the native predictor's entire scalar-work allowance before entry.
+    # This conservative charge includes unsuccessful attempts and is not refunded.
+    w.float_limit = w.floating + 12_000_000
+    w.fp(12_000_000)
+    admitted, used, values = dual_gap_preview(
+        data,
+        [None if lo is None else float(lo) for _, lo, _ in source.rows],
+        [None if hi is None else float(hi) for _, _, hi in source.rows],
+        [None if v is None else float(v) for v in source.lower],
+        [None if v is None else float(v) for v in source.upper],
+    )
+    w.preview_work, w.preview_values = used, values
+    if not admitted:
+        raise Refuse("predicted lattice work or floating setup")
+    # All proof data and multipliers are reconstructed independently.
+    w.exact_limit = 8_000_000
+    w.float_limit = w.floating + 4_000_000
+    engine = Engine(capture(model, w), work=w)
+    engine.setup()
+    return engine
+
+
 def factor(q, w):
     n = len(q)
     a = [r[:] for r in q]
@@ -1035,15 +1095,13 @@ def step(model, time_limit, gap_tolerance, abs_gap_tolerance, allowed=True):
 
         abs_gap_tolerance = _resolve_abs_gap_tolerance(abs_gap_tolerance)
         w = Work(deadline=started + time_limit)
-        # Bound dense initial setup before allocating rational polynomials.
-        # This root-only adapter has no later solver-owned continuation.
-        if len(model._variables) ** 3 > 4096:
-            raise Refuse("initial dense setup work")
-        w.exact_limit = 2_000_000
-        w.float_limit = 1_000_000
-        source = capture(model, w)
-        engine = Engine(source, work=w)
-        result = engine.run(initial=True)
+        engine = prepare(model, w)
+        source = engine.s
+        result = engine.result
+        try:
+            engine.rounds()
+        except (Refuse, OverflowError, ValueError, ZeroDivisionError) as exc:
+            result.reason = str(exc)
         if result.winner is None or result.value != result.exact_lower:
             return None
         import numpy as np
@@ -1111,7 +1169,12 @@ def step(model, time_limit, gap_tolerance, abs_gap_tolerance, allowed=True):
     finally:
         elapsed = time.perf_counter() - started
         if w is not None:
-            result.counters.update(exact=w.exact, floating=w.floating)
+            result.counters.update(
+                exact=w.exact,
+                floating=w.floating,
+                preview_values=getattr(w, "preview_values", 0),
+                preview_work=getattr(w, "preview_work", 0),
+            )
         if os.environ.get("DISCOPT_FEATURE_MARKERS") == "1":
             print(
                 f"[feature] name=dual-gap-budgets applicable={result.counters['applicable']} "

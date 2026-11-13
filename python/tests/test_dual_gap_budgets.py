@@ -377,20 +377,35 @@ def test_published_diagnostic_bound_includes_near_integer_epigraph_point():
     assert got.lower <= accepted_carrier < got.value
 
 
-def test_initial_dense_work_is_refused_before_capture(monkeypatch, capsys):
-    import discopt._relax.dual_gap_budgets as module
-
+def test_large_easy_lattice_is_not_rejected_by_dimension():
     m = Model()
     xs = [m.integer(f"x{i}", lb=0, ub=2) for i in range(17)]
     m.minimize(sum(x * x for x in xs))
+    result = step(m, 10, 1e-4, None)
+    assert result is not None and result.objective == 0
 
-    def unexpected(*args):
-        pytest.fail("dense setup must be deferred before rational capture")
 
-    monkeypatch.setattr(module, "capture", unexpected)
-    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
-    assert step(m, 10, 1e-4, None) is None
-    assert "exact=0" in capsys.readouterr().out
+def test_directional_stop_with_a_valid_widened_center(monkeypatch):
+    import discopt._relax.dual_gap_budgets as module
+
+    monkeypatch.setattr(module, "proposal", lambda q, b, sides, w: [0.0, 0.0, 8.0, 0.0])
+    original = module.certify
+
+    def widened(*args):
+        cert = original(*args)
+        lo, hi = cert["h"][1]
+        cert["h"][1] = (lo, hi + 4.5)
+        return cert
+
+    monkeypatch.setattr(module, "certify", widened)
+    m = Model()
+    x = m.integer("x", lb=-1, ub=0)
+    y = m.integer("y", lb=-3, ub=3)
+    m.minimize((4 * x + y) ** 2 + (5 / 32) * x * x)
+    got = engine(m).run()
+    assert got.exact_lower is None or got.exact_lower <= 0
+    answer = step(m, 30, 1e-4, None)
+    assert answer is None or answer.objective == 0
 
 
 def test_seeded_small_models_against_exact_and_near_integer_enumeration():
