@@ -202,7 +202,7 @@ def test_large_tolerance_amplification_refuses():
         Certificate(d)
 
 
-def test_gap_uses_actual_pair_and_invalid_tree_bound_is_not_promoted():
+def test_gap_uses_actual_pair_and_contradicted_tree_bound_is_not_promoted():
     a = attempt(direct(), 60)
     a.bound = down(F(3) - F(1, 1000))
     a.upper = 3.0
@@ -245,7 +245,7 @@ def test_shared_activation_and_incompatible_fee_order_refuse():
         decode(direct(caps=(1, 2), fees=(0, 10)))
 
 
-def test_perturbed_pair_table_and_inactive_domain_refuse():
+def test_nonrational_root_and_inactive_domain_refuse():
     m, xs, bs = levels()
     d = decode(m)
     c = next(
@@ -474,3 +474,130 @@ def test_root_enclosures_do_not_step_through_underflow():
         assert hi <= lo * (1 + F(1, 2**60))
     with pytest.raises(Refusal, match="root enclosure precision"):
         sqrt_up(F(1, 2**2044))
+
+
+def guarded_model(kind=None):
+    m = Model()
+    ys, mus, aa = [], [], []
+    for j in range(2):
+        y = m.binary(f"y{j}"); mu = m.integer(f"mu{j}", lb=0, ub=3)
+        a = m.integer(f"a{j}", lb=0, ub=2)
+        m.subject_to(y <= mu); m.subject_to(mu <= 3*y)
+        m.subject_to(a <= 2); m.subject_to(a >= 1)
+        ys.append(y); mus.append(mu); aa.append(a)
+    if kind == "heterogeneous patterns": m.subject_to(aa[0] <= 1)
+    expr = mus[0]*aa[0] + mus[1]*aa[1]
+    if kind == "finite grid identity": expr = mus[0]*mus[0]*aa[0] + mus[1]*mus[1]*aa[1]
+    if kind == "unpaired affine use": expr = expr + 10*ys[0]
+    if kind == "duplicate slot term": expr = expr + mus[0]*aa[0]
+    m.subject_to(expr >= (4 if kind == "heterogeneous patterns" else 8))
+    obj = mus[0]+mus[1]+10*ys[1]
+    if kind == "objective ownership": obj = obj - 5*aa[1]
+    if kind == "roll cost": obj = mus[0] + .25*mus[1]
+    m.minimize(obj)
+    return m
+
+
+@pytest.mark.parametrize("guard", ["finite grid identity", "unpaired affine use", "duplicate slot term",
+                                   "heterogeneous patterns", "objective ownership", "roll cost"])
+def test_each_soundness_guard_refuses_before_search(guard, monkeypatch):
+    # These checks must run before either a witness or a witness-free frontier.
+    import discopt._rust as rust
+    monkeypatch.setattr(rust, "trim_loss_search", lambda *a: pytest.fail("search reached"))
+    with pytest.raises(Refusal, match=guard):
+        attempt(guarded_model(guard), 60)
+
+
+def test_fractional_local_rows_refuse():
+    m = direct(caps=(2,), fees=(0,), demand=(2,0), weights=(1,1), lower=0, width=2)
+    a,b = m._variables[2:4]
+    m.subject_to(2**-42*a - 2**-42*b <= 0)
+    with pytest.raises(Refusal, match="noninteger local row"): decode(m)
+    m = direct(caps=(15,15,15), fees=(.1,.2,.3), demand=(40,3), weights=(460,570), lower=1700,width=1900)
+    for j in range(3): m.subject_to(.1*m._variables[4*j+1] <= 1)
+    with pytest.raises(Refusal, match="noninteger local row"): decode(m)
+    m = direct(); m.subject_to(.1*m._variables[2] <= 0)
+    with pytest.raises(Refusal, match="noninteger local row"): decode(m)
+
+
+def linear_image(lower=1, upper=3):
+    m=Model(); y=m.binary("y"); b1=m.binary("b1"); b2=m.binary("b2")
+    x=m.continuous("x",lb=lower,ub=upper); a=m.integer("a",lb=1,ub=2)
+    m.subject_to(x==1+b1+2*b2); m.subject_to(b1+b2<=1)
+    m.subject_to(y<=b1+2*b2); m.subject_to(b1+2*b2<=2*y)
+    m.subject_to(a>=1); m.subject_to(a<=2)
+    m.subject_to(x*a-a>=2); m.minimize(x)
+    return m
+
+
+@pytest.mark.parametrize("lower,upper", [(1,2-2**-30),(1+2**-30,3)])
+def test_fractional_image_bounds_refuse(lower, upper):
+    with pytest.raises(Refusal, match="fractional image bound"): decode(linear_image(lower,upper))
+
+
+def test_continuous_objective_allowance_is_required():
+    from discopt.validation.feasibility import verify_point
+    m=linear_image(); a=attempt(m,60)
+    point=np.array([float(x) for x in a.point]); point[3]-=2**-25
+    native=verify_point(m,point,with_objective=True)
+    assert native.ok and native.objective < 2
+    assert a.bound < 2 and a.bound <= native.objective
+    assert a.certificate.delta > 2**-25
+
+
+def test_row_margin_refuses_at_its_own_guard():
+    m=guarded_model(); m.subject_to(1_000_000*m._variables[2]<=2_000_000)
+    with pytest.raises(Refusal, match="row acceptance margin"): attempt(m,60)
+
+
+def test_invalid_ordinary_frontier_bound_never_acquires_validity():
+    a=attempt(direct(),60); a.point=None; a.upper=None; a.bound=1.0
+    r=SolveResult(status="time_limit", objective=3, x={v.name:np.asarray(0.) for v in a.source.variables},
+                  bound=2, bound_valid=False, bound_source="bnb_tree", gap_certified=False)
+    r=merge_bound(r,a,1e-6,1e-9)
+    assert r.bound==1 and r.bound_valid and r.bound_source=="trim_loss_cells"
+    assert not r.gap_certified
+
+
+def test_prepaid_scan_polls_deadline_and_propagates_cancellation(monkeypatch):
+    m=Model(); m.binary("unused"); xs=[]
+    for i in range(40):
+        a=m.integer(f"a{i}",lb=0,ub=2); c=m.integer(f"c{i}",lb=0,ub=2)
+        m.subject_to(a*c>=1); m.subject_to(a+c<=2); xs.append(a)
+    m.minimize(xs[0]); b=Budget(60); s=Source(m,b)
+    now=[b.start]; polls=[0]; real=b.poll
+    monkeypatch.setattr("discopt.solvers.trim_loss_cells.time.perf_counter", lambda:now[0])
+    def poll():
+        polls[0]+=1
+        if polls[0]==3: now[0]=b.start+6
+        real()
+    b.poll=poll
+    with pytest.raises(Refusal,match="budget"): Decoded(s)
+    assert polls[0]==3
+    now[0]=b.start
+    def cancel(): raise KeyboardInterrupt()
+    b.poll=cancel
+    with pytest.raises(KeyboardInterrupt): Decoded(s)
+
+
+def test_step_refuses_library_errors_and_respects_marker_switch(monkeypatch,capsys):
+    import discopt.solvers.trim_loss_cells as module
+    def fail(*args): raise ValueError("library refusal")
+    monkeypatch.setattr(module,"attempt",fail)
+    monkeypatch.delenv("DISCOPT_FEATURE_MARKERS",raising=False)
+    step(direct(),lambda self,time_limit=60:None,(),{})
+    assert capsys.readouterr().err==""
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS","1")
+    step(direct(),lambda self,time_limit=60:None,(),{})
+    assert "[feature] name=trim-loss-cells" in capsys.readouterr().err
+
+
+def test_sol1_fractional_bound_keeps_an_accepted_cost_one_point():
+    from discopt.validation.feasibility import verify_point
+    m=Model(); y=m.binary("y"); b=m.binary("b"); mu=m.integer("m",lb=0,ub=2)
+    x=m.continuous("x",lb=1,ub=2-2**-30)
+    m.subject_to(y<=mu); m.subject_to(mu<=2*y); m.subject_to(x-b==1)
+    m.subject_to(b<=1); m.subject_to(x<=2); m.subject_to(mu*x>=2); m.minimize(mu)
+    accepted=verify_point(m,[1,1,1,2],with_objective=True)
+    assert accepted.ok and accepted.objective==1
+    with pytest.raises(Refusal,match="fractional image bound"): attempt(m,60)

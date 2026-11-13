@@ -68,8 +68,8 @@ pub fn trim_loss_search(
         fees: fees.into_iter().map(rational).collect::<PyResult<_>>()?,
     };
     let mut b = match Budget::resume(
-        Duration::from_secs_f64(remaining),
-        Duration::from_secs_f64(elapsed),
+        Duration::try_from_secs_f64(remaining).map_err(|_| pyo3::exceptions::PyValueError::new_err("time budget"))?,
+        Duration::try_from_secs_f64(elapsed).map_err(|_| pyo3::exceptions::PyValueError::new_err("time budget"))?,
         charged,
         storage,
     ) {
@@ -86,7 +86,7 @@ pub fn trim_loss_search(
         }
     };
     if let Err(reason) =
-        b.reserve_verification(reserve_work, Duration::from_secs_f64(reserve_seconds))
+        b.reserve_verification(reserve_work, Duration::try_from_secs_f64(reserve_seconds).map_err(|_| pyo3::exceptions::PyValueError::new_err("time budget"))?)
     {
         return Ok((
             format!("refused:{reason:?}"),

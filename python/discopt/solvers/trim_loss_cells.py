@@ -13,6 +13,8 @@ from itertools import product
 import functools
 import inspect
 import math
+import os
+import numpy as np
 import time
 import sys
 
@@ -69,6 +71,10 @@ class Budget:
         self.work = 0
         self.nodes = 0
         self.domains = 0
+
+    def poll(self):
+        if time.perf_counter() - self.start >= self.share:
+            raise Refusal("budget")
 
     def charge(self, n=1):
         self.work += n
@@ -336,6 +342,10 @@ class Decoded:
             enclosing_domains += len(selectors) + 1
             if enclosing_domains > 200_000:
                 raise Refusal("domain enclosure budget")
+            if s.types[x] == "continuous" and any(
+                side is not None and side.denominator != 1 for side in s.bounds[x]
+            ):
+                raise Refusal("fractional image bound")
             values = (integer(row.rhs), *(integer(row.rhs - row.linear[v]) for v in selectors))
             for v in selectors:
                 selector_owner[v] = x
@@ -370,7 +380,9 @@ class Decoded:
         # candidate is valid only when the matching upper link is also exact.
         multiplicities = {}
         for x, c in self.counts.items():
+            b.poll()
             for r in linear:
+                b.poll()
                 if r in consumed:
                     continue
                 row = s.rows[r]
@@ -403,6 +415,7 @@ class Decoded:
                 c.levels = levels
                 upper = []
                 for t in linear:
+                    b.poll()
                     if t in consumed or t == r:
                         continue
                     co, const = self.collapse(s.rows[t].linear, only={x})
@@ -545,6 +558,7 @@ class Decoded:
             if row.terms:
                 raise Refusal("extra nonlinear row")
             co, constant = self.collapse(row.linear)
+            self.integer_local(co, constant)
             if not co:
                 raise Refusal("constant row")
             assigned = False
@@ -778,7 +792,13 @@ class Decoded:
                 out[v] = c
         return out, constant
 
+    @staticmethod
+    def integer_local(a, c):
+        if F(c).denominator != 1 or any(F(v).denominator != 1 for v in a.values()):
+            raise Refusal("noninteger local row")
+
     def linear_holds(self, r, a, c, values):
+        self.integer_local(a, c)
         self.b.charge(64 * (len(a) + 1))
         value = sum((coef * values[x] for x, coef in a.items()), c)
         row = self.s.rows[r]
@@ -1065,6 +1085,7 @@ def attempt(model, remaining, start=None):
     if len(model._variables) > 20_000 or len(model._constraints) > 20_000:
         raise Refusal("size")
     b.charge(128 * (len(model._variables) + len(model._constraints) + 1))
+    s = Source(model, b)
     from discopt._rust import trim_loss_search
     from discopt.validation.feasibility import has_declared_logic
     from discopt._tape_nlp_evaluator import tape_backend_requested
@@ -1074,7 +1095,6 @@ def attempt(model, remaining, start=None):
 
     if has_declared_logic(model):
         raise Refusal("declared logic")
-    s = Source(model, b)
     d = Decoded(s)
     certificate = Certificate(d)
     storage = (
@@ -1214,7 +1234,7 @@ def merge_bound(result, a, gap_tolerance, abs_gap_tolerance):
         upper = a.upper
         result.objective = upper
         result.x = {
-            v.name: __import__("numpy").asarray(float(x)).reshape(v.shape)
+            v.name: np.asarray(float(x)).reshape(v.shape)
             for v, x in zip(a.source.variables, a.point)
         }
         if result.status == "infeasible":
@@ -1279,8 +1299,9 @@ def step(model, fn, args, kwargs):
     if eligible:
         try:
             a = attempt(model, remaining, start)
-        except (Refusal, RecursionError, OverflowError, MemoryError) as reason:
-            print("[trim-loss-cells] refusal=" + str(reason), file=sys.stderr)
+        except Exception as reason:
+            if os.environ.get("DISCOPT_FEATURE_MARKERS"):
+                print("[trim-loss-cells] refusal=" + str(reason), file=sys.stderr)
     if a is not None:
         if _closed(a.upper, a.bound, gap, absolute):
             result = _direct(model, a, start)
@@ -1308,10 +1329,11 @@ def step(model, fn, args, kwargs):
         bound.arguments["time_limit"] = max(0.0, float(remaining) - elapsed)
         args = bound.args[1:]
         kwargs = bound.kwargs
-    print(
-        f"[feature] name=trim-loss-cells applicable={int(a is not None)} acted={acted} seconds={elapsed:.9f}",
-        file=sys.stderr,
-    )
+    if os.environ.get("DISCOPT_FEATURE_MARKERS"):
+        print(
+            f"[feature] name=trim-loss-cells applicable={int(a is not None)} acted={acted} seconds={elapsed:.9f}",
+            file=sys.stderr,
+        )
     return result, args, kwargs
 
 
