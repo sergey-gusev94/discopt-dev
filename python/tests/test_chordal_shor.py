@@ -612,6 +612,10 @@ def test_complete_keeps_stronger_native_bound_without_promoting_status():
         r = dm.SolveResult(status="infeasible", bound=None, gap_certified=True)
         complete(m, r)
         assert r.bound is None and r.status == "infeasible"
+        state.crossed = True
+        r = dm.SolveResult(status="infeasible", bound=None, gap_certified=True)
+        complete(m, r)
+        assert r.bound is None and r.status == "unknown" and not r.gap_certified
     finally:
         abandon(m)
 
@@ -730,6 +734,14 @@ def test_switch_on_model_solve_subprocess():
         "import discopt.modeling as dm, json\n"
         + inspect.getsource(network)
         + """
+from discopt._relax import _chordal_shor_hooks as hooks
+real_complete = hooks.complete
+def traced_complete(model, result):
+    state = hooks._STATES.get().get(id(model))
+    if state is not None and state.certificate is not None:
+        assert state.acted, "owner tree did not consume the checked seed"
+    return real_complete(model, result)
+hooks.complete = traced_complete
 m, _ = network()
 r = m.solve(time_limit=10, threads=1)
 print("RESULT", json.dumps([r.status, r.objective, r.bound, r.bound_source, r.gap_certified]))

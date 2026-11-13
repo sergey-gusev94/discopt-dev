@@ -276,7 +276,7 @@ def complete(model, result):
     if state is None or not isinstance(result, SolveResult):
         return result
     certificate = state.certificate
-    if certificate is not None and result.status != "infeasible":
+    if certificate is not None:
         from discopt.solvers._gap import reported_gap
 
         sign = objective_sense_sign(model)
@@ -285,7 +285,9 @@ def complete(model, result):
         native = (
             None if result.bound is None or not result.bound_valid else sign * float(result.bound)
         )
-        installed = native is None or not math.isfinite(native) or certificate.bound > native
+        installed = result.status != "infeasible" and (
+            native is None or not math.isfinite(native) or certificate.bound > native
+        )
         if installed:
             value = certificate.bound
             if internal is not None and math.isfinite(internal):
