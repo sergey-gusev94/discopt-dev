@@ -41779,7 +41779,7 @@ def _add_cut_witness(witnesses: list, x) -> None:
 
 # Bind the pre-step at import time; it never wraps an entry point.
 _pedigree_step = None
-if os.environ.get("DISCOPT_PEDIGREE_LIFTING", "0") == "1":
+if os.environ.get("DISCOPT_PEDIGREE_LIFTING", "1") == "1":
     from discopt._relax.pedigree_lifting import prepare as _pedigree_prepare
 
     _pedigree_step = functools.partial(_pedigree_prepare, inspect.signature(solve_model))

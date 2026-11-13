@@ -183,7 +183,7 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 54 -->
+<!-- live-solver-math-gates: 53 -->
 
 _52 -> 53 (2026-11-13): `DISCOPT_PACKING_FLOORS` merged default-OFF after the benchmark decision (off, available; row below)._
 
@@ -700,4 +700,4 @@ scoped [-1,1] policy before preprocessing. The frozen baseline is unchanged.
 
 | Flag | Mathematical contract | Local evidence | Verdict |
 | --- | --- | --- | --- |
-| `DISCOPT_PEDIGREE_LIFTING` | Exact two-generation Gram/parity certificate, certified integer-square rows, exact final original-row checks and corrected cutoff bound; bounded capture and remaining-time fallback. | Local activation and exact original checks on eight models; no decision run yet. | **Default OFF, panel owed for graduation.** The code panel and side-by-side corpus decision are pending; no default change is claimed. |
+| `DISCOPT_PEDIGREE_LIFTING` | Exact two-generation Gram/parity certificate, certified integer-square rows, exact final original-row checks and corrected cutoff bound; bounded capture and remaining-time fallback. | Eight clear gains on all eight affected models save at least 454 s; outside time ratio 1.001 and no clear loss. | **ON by default** after the class G MINLP benchmark decision. Opt out with `=0`. |
