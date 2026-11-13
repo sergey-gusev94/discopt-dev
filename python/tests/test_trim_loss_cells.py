@@ -376,19 +376,30 @@ def test_benchmark_nl_certificate(name):
         "5": ([330, 360, 370, 415, 435], [12, 6, 15, 6, 9], 1800, 2000, 5),
         "6": ([330, 360, 380, 430, 490, 530], [8, 16, 12, 7, 14, 16], 2100, 2200, 5),
         "7": ([550, 630, 685, 720, 760, 810, 850], [8, 11, 15, 5, 8, 12, 6], 3200, 3400, 6),
-        "12": ([350, 450, 550, 650, 700, 740, 800, 840, 910, 960, 1010, 1060],
-               [10, 28, 48, 28, 40, 30, 21, 22, 8, 8, 9, 8], 2000, 2100, 5),
+        "12": (
+            [350, 450, 550, 650, 700, 740, 800, 840, 910, 960, 1010, 1060],
+            [10, 28, 48, 28, 40, 30, 21, 22, 8, 8, 9, 8],
+            2000,
+            2100,
+            5,
+        ),
     }[name[3:]]
     d = a.decoded
     assert [v for _, v in d.demand_rows] == demands and d.knife == knife
     assert (list(d.weights), d.width) in ((widths, width), ([1] * len(widths), knife))
-    content_caps = {"2": [4, 3], "4": [4, 5, 4, 2], "5": [3, 5, 5, 4, 3],
-                      "6": [2, 3, 3, 5, 3, 4], "7": [6, 5, 4, 4, 4, 4, 4],
-                      "12": [6, 4, 3, 3, 3, 2, 2, 2, 2, 2, 2, 1]}[name[3:]]
+    content_caps = {
+        "2": [4, 3],
+        "4": [4, 5, 4, 2],
+        "5": [3, 5, 5, 4, 3],
+        "6": [2, 3, 3, 5, 3, 4],
+        "7": [6, 5, 4, 4, 4, 4, 4],
+        "12": [6, 4, 3, 3, 3, 2, 2, 2, 2, 2, 2, 1],
+    }[name[3:]]
     for i, item in enumerate(d.items):
         cap = content_caps[i] if name.startswith("tls") else knife
         for x in item:
             assert sorted(d.counts[x].domain) == list(range(cap + 1))
+
     def compositions(length, remaining):
         if length == 0:
             yield ()
@@ -396,8 +407,12 @@ def test_benchmark_nl_certificate(name):
             for first in range(remaining + 1):
                 for rest in compositions(length - 1, remaining - first):
                     yield (first, *rest)
-    expected = {p for p in compositions(len(widths), knife)
-                if lower <= sum(w * v for w, v in zip(widths, p)) <= width}
+
+    expected = {
+        p
+        for p in compositions(len(widths), knife)
+        if lower <= sum(w * v for w, v in zip(widths, p)) <= width
+    }
     assert set(map(tuple, d.patterns)) == expected
     assert a.point is not None
     exact = a.source.check(a.point)
@@ -455,8 +470,14 @@ def test_interrupted_certificate_cannot_cross_a_later_refusal():
     m._constraints.pop()
     m.minimize(0)
     m._trim_loss_prework = 100
-    ordinary = SolveResult(status="optimal", objective=0, bound=0, bound_valid=True,
-                           gap_certified=True, bound_source="bnb_tree")
+    ordinary = SolveResult(
+        status="optimal",
+        objective=0,
+        bound=0,
+        bound_valid=True,
+        gap_certified=True,
+        bound_source="bnb_tree",
+    )
     refused = lambda self, time_limit=60, nlp_solver="pounce": None
     result, _, _ = step(m, refused, (), {"nlp_solver": "pounce"})
     assert result is None
@@ -480,124 +501,216 @@ def guarded_model(kind=None):
     m = Model()
     ys, mus, aa = [], [], []
     for j in range(2):
-        y = m.binary(f"y{j}"); mu = m.integer(f"mu{j}", lb=0, ub=3)
+        y = m.binary(f"y{j}")
+        mu = m.integer(f"mu{j}", lb=0, ub=3)
         a = m.integer(f"a{j}", lb=0, ub=2)
-        m.subject_to(y <= mu); m.subject_to(mu <= 3*y)
-        m.subject_to(a <= 2); m.subject_to(a >= 1)
-        ys.append(y); mus.append(mu); aa.append(a)
-    if kind == "heterogeneous patterns": m.subject_to(aa[0] <= 1)
-    expr = mus[0]*aa[0] + mus[1]*aa[1]
-    if kind == "finite grid identity": expr = mus[0]*mus[0]*aa[0] + mus[1]*mus[1]*aa[1]
-    if kind == "unpaired affine use": expr = expr + 10*ys[0]
-    if kind == "duplicate slot term": expr = expr + mus[0]*aa[0]
+        m.subject_to(y <= mu)
+        m.subject_to(mu <= 3 * y)
+        m.subject_to(a <= 2)
+        m.subject_to(a >= 1)
+        ys.append(y)
+        mus.append(mu)
+        aa.append(a)
+    if kind == "heterogeneous patterns":
+        m.subject_to(aa[0] <= 1)
+    expr = mus[0] * aa[0] + mus[1] * aa[1]
+    if kind == "finite grid identity":
+        expr = mus[0] * mus[0] * aa[0] + mus[1] * mus[1] * aa[1]
+    if kind == "unpaired affine use":
+        expr = expr + 10 * ys[0]
+    if kind == "duplicate slot term":
+        expr = expr + mus[0] * aa[0]
     m.subject_to(expr >= (4 if kind == "heterogeneous patterns" else 8))
-    obj = mus[0]+mus[1]+10*ys[1]
-    if kind == "objective ownership": obj = obj - 5*aa[1]
-    if kind == "roll cost": obj = mus[0] + .25*mus[1]
+    obj = mus[0] + mus[1] + 10 * ys[1]
+    if kind == "objective ownership":
+        obj = obj - 5 * aa[1]
+    if kind == "roll cost":
+        obj = mus[0] + 0.25 * mus[1]
     m.minimize(obj)
     return m
 
 
-@pytest.mark.parametrize("guard", ["finite grid identity", "unpaired affine use", "duplicate slot term",
-                                   "heterogeneous patterns", "objective ownership", "roll cost"])
+@pytest.mark.parametrize(
+    "guard",
+    [
+        "finite grid identity",
+        "unpaired affine use",
+        "duplicate slot term",
+        "heterogeneous patterns",
+        "objective ownership",
+        "roll cost",
+    ],
+)
 def test_each_soundness_guard_refuses_before_search(guard, monkeypatch):
     # These checks must run before either a witness or a witness-free frontier.
     import discopt._rust as rust
+
     monkeypatch.setattr(rust, "trim_loss_search", lambda *a: pytest.fail("search reached"))
     with pytest.raises(Refusal, match=guard):
         attempt(guarded_model(guard), 60)
 
 
 def test_fractional_local_rows_refuse():
-    m = direct(caps=(2,), fees=(0,), demand=(2,0), weights=(1,1), lower=0, width=2)
-    a,b = m._variables[2:4]
-    m.subject_to(2**-42*a - 2**-42*b <= 0)
-    with pytest.raises(Refusal, match="noninteger local row"): decode(m)
-    m = direct(caps=(15,15,15), fees=(.1,.2,.3), demand=(40,3), weights=(460,570), lower=1700,width=1900)
-    for j in range(3): m.subject_to(.1*m._variables[4*j+1] <= 1)
-    with pytest.raises(Refusal, match="noninteger local row"): decode(m)
-    m = direct(); m.subject_to(.1*m._variables[2] <= 0)
-    with pytest.raises(Refusal, match="noninteger local row"): decode(m)
+    m = direct(caps=(2,), fees=(0,), demand=(2, 0), weights=(1, 1), lower=0, width=2)
+    a, b = m._variables[2:4]
+    m.subject_to(2**-42 * a - 2**-42 * b <= 0)
+    with pytest.raises(Refusal, match="noninteger local row"):
+        decode(m)
+    m = direct(
+        caps=(15, 15, 15),
+        fees=(0.1, 0.2, 0.3),
+        demand=(40, 3),
+        weights=(460, 570),
+        lower=1700,
+        width=1900,
+    )
+    for j in range(3):
+        m.subject_to(0.1 * m._variables[4 * j + 1] <= 1)
+    with pytest.raises(Refusal, match="noninteger local row"):
+        decode(m)
+    m = direct()
+    m.subject_to(0.1 * m._variables[2] <= 0)
+    with pytest.raises(Refusal, match="noninteger local row"):
+        decode(m)
 
 
 def linear_image(lower=1, upper=3):
-    m=Model(); y=m.binary("y"); b1=m.binary("b1"); b2=m.binary("b2")
-    x=m.continuous("x",lb=lower,ub=upper); a=m.integer("a",lb=1,ub=2)
-    m.subject_to(x==1+b1+2*b2); m.subject_to(b1+b2<=1)
-    m.subject_to(y<=b1+2*b2); m.subject_to(b1+2*b2<=2*y)
-    m.subject_to(a>=1); m.subject_to(a<=2)
-    m.subject_to(x*a-a>=2); m.minimize(x)
+    m = Model()
+    y = m.binary("y")
+    b1 = m.binary("b1")
+    b2 = m.binary("b2")
+    x = m.continuous("x", lb=lower, ub=upper)
+    a = m.integer("a", lb=1, ub=2)
+    m.subject_to(x == 1 + b1 + 2 * b2)
+    m.subject_to(b1 + b2 <= 1)
+    m.subject_to(y <= b1 + 2 * b2)
+    m.subject_to(b1 + 2 * b2 <= 2 * y)
+    m.subject_to(a >= 1)
+    m.subject_to(a <= 2)
+    m.subject_to(x * a - a >= 2)
+    m.minimize(x)
     return m
 
 
-@pytest.mark.parametrize("lower,upper", [(1,2-2**-30),(1+2**-30,3)])
+@pytest.mark.parametrize("lower,upper", [(1, 2 - 2**-30), (1 + 2**-30, 3)])
 def test_fractional_image_bounds_refuse(lower, upper):
-    with pytest.raises(Refusal, match="fractional image bound"): decode(linear_image(lower,upper))
+    with pytest.raises(Refusal, match="fractional image bound"):
+        decode(linear_image(lower, upper))
 
 
 def test_continuous_objective_allowance_is_required():
     from discopt.validation.feasibility import verify_point
-    m=linear_image(); a=attempt(m,60)
-    point=np.array([float(x) for x in a.point]); point[3]-=2**-25
-    native=verify_point(m,point,with_objective=True)
+
+    m = linear_image()
+    a = attempt(m, 60)
+    point = np.array([float(x) for x in a.point])
+    point[3] -= 2**-25
+    native = verify_point(m, point, with_objective=True)
     assert native.ok and native.objective < 2
     assert a.bound < 2 and a.bound <= native.objective
     assert a.certificate.delta > 2**-25
 
 
 def test_row_margin_refuses_at_its_own_guard():
-    m=guarded_model(); m.subject_to(1_000_000*m._variables[2]<=2_000_000)
-    with pytest.raises(Refusal, match="row acceptance margin"): attempt(m,60)
+    m = guarded_model()
+    m.subject_to(1_000_000 * m._variables[2] <= 2_000_000)
+    with pytest.raises(Refusal, match="row acceptance margin"):
+        attempt(m, 60)
 
 
 def test_invalid_ordinary_frontier_bound_never_acquires_validity():
-    a=attempt(direct(),60); a.point=None; a.upper=None; a.bound=1.0
-    r=SolveResult(status="time_limit", objective=3, x={v.name:np.asarray(0.) for v in a.source.variables},
-                  bound=2, bound_valid=False, bound_source="bnb_tree", gap_certified=False)
-    r=merge_bound(r,a,1e-6,1e-9)
-    assert r.bound==1 and r.bound_valid and r.bound_source=="trim_loss_cells"
+    a = attempt(direct(), 60)
+    a.point = None
+    a.upper = None
+    a.bound = 1.0
+    r = SolveResult(
+        status="time_limit",
+        objective=3,
+        x={v.name: np.asarray(0.0) for v in a.source.variables},
+        bound=2,
+        bound_valid=False,
+        bound_source="bnb_tree",
+        gap_certified=False,
+    )
+    r = merge_bound(r, a, 1e-6, 1e-9)
+    assert r.bound == 1 and r.bound_valid and r.bound_source == "trim_loss_cells"
     assert not r.gap_certified
 
 
 def test_prepaid_scan_polls_deadline_and_propagates_cancellation(monkeypatch):
-    m=Model(); m.binary("unused"); xs=[]
+    m = Model()
+    m.binary("unused")
+    xs = []
     for i in range(40):
-        a=m.integer(f"a{i}",lb=0,ub=2); c=m.integer(f"c{i}",lb=0,ub=2)
-        m.subject_to(a*c>=1); m.subject_to(a+c<=2); xs.append(a)
-    m.minimize(xs[0]); b=Budget(60); s=Source(m,b)
-    now=[b.start]; polls=[0]; real=b.poll
-    monkeypatch.setattr("discopt.solvers.trim_loss_cells.time.perf_counter", lambda:now[0])
+        a = m.integer(f"a{i}", lb=0, ub=2)
+        c = m.integer(f"c{i}", lb=0, ub=2)
+        m.subject_to(a * c >= 1)
+        m.subject_to(a + c <= 2)
+        xs.append(a)
+    m.minimize(xs[0])
+    b = Budget(60)
+    s = Source(m, b)
+    now = [b.start]
+    polls = [0]
+    real = b.poll
+    monkeypatch.setattr("discopt.solvers.trim_loss_cells.time.perf_counter", lambda: now[0])
+
     def poll():
-        polls[0]+=1
-        if polls[0]==3: now[0]=b.start+6
+        polls[0] += 1
+        if polls[0] == 3:
+            now[0] = b.start + 6
         real()
-    b.poll=poll
-    with pytest.raises(Refusal,match="budget"): Decoded(s)
-    assert polls[0]==3
-    now[0]=b.start
-    def cancel(): raise KeyboardInterrupt()
-    b.poll=cancel
-    with pytest.raises(KeyboardInterrupt): Decoded(s)
+
+    b.poll = poll
+    with pytest.raises(Refusal, match="budget"):
+        Decoded(s)
+    assert polls[0] == 3
+    now[0] = b.start
+
+    def cancel():
+        raise KeyboardInterrupt()
+
+    b.poll = cancel
+    with pytest.raises(KeyboardInterrupt):
+        Decoded(s)
 
 
-def test_step_refuses_library_errors_and_respects_marker_switch(monkeypatch,capsys):
+def test_step_refuses_library_errors_and_respects_marker_switch(monkeypatch, capsys):
     import discopt.solvers.trim_loss_cells as module
-    def fail(*args): raise ValueError("library refusal")
-    monkeypatch.setattr(module,"attempt",fail)
-    monkeypatch.delenv("DISCOPT_FEATURE_MARKERS",raising=False)
-    step(direct(),lambda self,time_limit=60:None,(),{})
-    assert capsys.readouterr().err==""
-    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS","1")
-    step(direct(),lambda self,time_limit=60:None,(),{})
+
+    def fail(*args):
+        raise ValueError("library refusal")
+
+    monkeypatch.setattr(module, "attempt", fail)
+    monkeypatch.delenv("DISCOPT_FEATURE_MARKERS", raising=False)
+    step(direct(), lambda self, time_limit=60: None, (), {})
+    assert capsys.readouterr().err == ""
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    step(direct(), lambda self, time_limit=60: None, (), {})
     assert "[feature] name=trim-loss-cells" in capsys.readouterr().err
 
 
 def test_sol1_fractional_bound_keeps_an_accepted_cost_one_point():
     from discopt.validation.feasibility import verify_point
-    m=Model(); y=m.binary("y"); b=m.binary("b"); mu=m.integer("m",lb=0,ub=2)
-    x=m.continuous("x",lb=1,ub=2-2**-30)
-    m.subject_to(y<=mu); m.subject_to(mu<=2*y); m.subject_to(x-b==1)
-    m.subject_to(b<=1); m.subject_to(x<=2); m.subject_to(mu*x>=2); m.minimize(mu)
-    accepted=verify_point(m,[1,1,1,2],with_objective=True)
-    assert accepted.ok and accepted.objective==1
-    with pytest.raises(Refusal,match="fractional image bound"): attempt(m,60)
+
+    m = Model()
+    y = m.binary("y")
+    b = m.binary("b")
+    mu = m.integer("m", lb=0, ub=2)
+    x = m.continuous("x", lb=1, ub=2 - 2**-30)
+    m.subject_to(y <= mu)
+    m.subject_to(mu <= 2 * y)
+    m.subject_to(x - b == 1)
+    m.subject_to(b <= 1)
+    m.subject_to(x <= 2)
+    m.subject_to(mu * x >= 2)
+    m.minimize(mu)
+    accepted = verify_point(m, [1, 1, 1, 2], with_objective=True)
+    assert accepted.ok and accepted.objective == 1
+    with pytest.raises(Refusal, match="fractional image bound"):
+        attempt(m, 60)
+
+
+def test_enormous_time_limit_refuses_without_a_rust_panic():
+    result, _, _ = step(direct(), lambda self, time_limit=60: None, (), {"time_limit": 1e20})
+    assert result is None

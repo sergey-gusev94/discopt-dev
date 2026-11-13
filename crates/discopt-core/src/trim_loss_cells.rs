@@ -882,6 +882,24 @@ mod tests {
             search(&p, &mut Budget::new(Duration::from_secs(60)), &mut || false),
             Outcome::Refused(Stop::AllCellsRefuted)
         ));
+        // The valid optimum uses (9,2,2). Removing the per-rank guard
+        // returns (9,3,1) at the same cost, with an invalid second column.
+        p.weights = vec![2, 1];
+        p.width = 2;
+        p.knife = Some(2);
+        p.patterns = vec![vec![1, 0], vec![0, 2]];
+        p.demand = vec![9, 7];
+        let expected = oracle(&p).unwrap();
+        match search(&p, &mut Budget::new(Duration::from_secs(60)), &mut || false) {
+            Outcome::Witness { cost, columns, .. } => {
+                assert_eq!(cost, expected);
+                assert!(columns
+                    .iter()
+                    .zip(&p.caps)
+                    .all(|(c, u)| c.multiplicity <= *u));
+            }
+            other => panic!("rank-cap witness missing: {other:?}"),
+        }
     }
     #[test]
     fn cancellation_and_zero_time_publish_nothing() {
@@ -1032,31 +1050,61 @@ mod tests {
     #[test]
     fn rank_caps_bind_and_oracle_covers_resources() {
         let mut p = tiny();
-        p.caps = vec![10, 2, 2]; p.fees = vec![q(0);3];
-        p.weights = vec![1,1]; p.width = 1; p.knife = Some(1);
-        p.patterns = vec![vec![1,0],vec![0,1]]; p.demand = vec![6,6];
+        p.caps = vec![10, 2, 2];
+        p.fees = vec![q(0); 3];
+        p.weights = vec![1, 1];
+        p.width = 1;
+        p.knife = Some(1);
+        p.patterns = vec![vec![1, 0], vec![0, 1]];
+        p.demand = vec![6, 6];
         assert!(oracle(&p).is_none());
-        assert!(matches!(search(&p,&mut Budget::new(Duration::from_secs(60)),&mut || false),
-                         Outcome::Refused(Stop::AllCellsRefuted)));
-        for caps in [vec![3,3],vec![3,1],vec![3,2,1],vec![2,2,1]] {
-          for fees in [vec![-1,0,1],vec![0,0,0],vec![0,2,2]] {
-            for weights in [vec![1,1],vec![1,2]] {
-              for knife in [1,2] { for a in 1..=4 { for b in 0..=3 {
-                p.caps=caps.clone();p.fees=fees[..caps.len()].iter().map(|v|q(*v)).collect();
-                p.weights=weights.clone();p.width=3;p.knife=Some(knife);p.demand=vec![a,b];
-                p.patterns=(0..=2).flat_map(|x|(0..=2).map(move|y|vec![x,y]))
-                  .filter(|v|v.iter().sum::<i64>()>0 && v.iter().sum::<i64>()<=knife && weights[0]*v[0]+weights[1]*v[1]<=3).collect();
-                match (oracle(&p),search(&p,&mut Budget::new(Duration::from_secs(60)),&mut ||false)) {
-                  (Some(z),Outcome::Witness{cost,columns,..})=>{
-                    assert_eq!(z,cost);
-                    assert!(columns.iter().zip(&p.caps).all(|(c,u)|c.multiplicity<=*u));
-                  },
-                  (None,Outcome::Refused(Stop::AllCellsRefuted))=>{}, x=>panic!("{x:?}")
+        assert!(matches!(
+            search(&p, &mut Budget::new(Duration::from_secs(60)), &mut || false),
+            Outcome::Refused(Stop::AllCellsRefuted)
+        ));
+        for caps in [vec![3, 3], vec![3, 1], vec![3, 2, 1], vec![2, 2, 1]] {
+            for fees in [vec![-1, 0, 1], vec![0, 0, 0], vec![0, 2, 2]] {
+                for weights in [vec![1, 1], vec![1, 2]] {
+                    for knife in [1, 2] {
+                        for a in 1..=4 {
+                            for b in 0..=3 {
+                                p.caps = caps.clone();
+                                p.fees = fees[..caps.len()].iter().map(|v| q(*v)).collect();
+                                p.weights = weights.clone();
+                                p.width = 3;
+                                p.knife = Some(knife);
+                                p.demand = vec![a, b];
+                                p.patterns = (0..=2)
+                                    .flat_map(|x| (0..=2).map(move |y| vec![x, y]))
+                                    .filter(|v| {
+                                        v.iter().sum::<i64>() > 0
+                                            && v.iter().sum::<i64>() <= knife
+                                            && weights[0] * v[0] + weights[1] * v[1] <= 3
+                                    })
+                                    .collect();
+                                match (
+                                    oracle(&p),
+                                    search(
+                                        &p,
+                                        &mut Budget::new(Duration::from_secs(60)),
+                                        &mut || false,
+                                    ),
+                                ) {
+                                    (Some(z), Outcome::Witness { cost, columns, .. }) => {
+                                        assert_eq!(z, cost);
+                                        assert!(columns
+                                            .iter()
+                                            .zip(&p.caps)
+                                            .all(|(c, u)| c.multiplicity <= *u));
+                                    }
+                                    (None, Outcome::Refused(Stop::AllCellsRefuted)) => {}
+                                    x => panic!("{x:?}"),
+                                }
+                            }
+                        }
+                    }
                 }
-              }}}
             }
-          }
         }
     }
-
 }

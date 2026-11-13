@@ -328,13 +328,15 @@ class Decoded:
             if not selectors or any(s.types[v] != "binary" for v in selectors):
                 continue
             b.charge(64 * len(linear) * (len(selectors) + 1))
-            amo = [
-                t
-                for t in linear
-                if s.rows[t].rhs == 1
-                and s.rows[t].lhs is None
-                and s.rows[t].linear == {v: F(1) for v in selectors}
-            ]
+            amo = []
+            for t in linear:
+                b.poll()
+                if (
+                    s.rows[t].rhs == 1
+                    and s.rows[t].lhs is None
+                    and s.rows[t].linear == {v: F(1) for v in selectors}
+                ):
+                    amo.append(t)
             if len(amo) != 1:
                 continue
             if any(v in selector_owner for v in selectors) or x in self.counts:
