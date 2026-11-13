@@ -1214,7 +1214,7 @@ def finish(model,result,raw=False):
         data.seconds+=time.perf_counter()-started
         result.wall_time+=data.prepare_seconds+time.perf_counter()-started
         data.finalized=True
-        print(f"[feature] name=frustrated-cycles applicable=1 acted={int(getattr(data,'native_certified',False) or data.rows>0)} seconds={data.seconds:.9f}")
+        print(f"[feature] name=frustrated-cycles applicable=1 acted={int(getattr(data,'seeded',False) or data.rows>0)} seconds={data.seconds:.9f}")
         print(f"frustratedcycles publication refusal: {error}")
     return result
 

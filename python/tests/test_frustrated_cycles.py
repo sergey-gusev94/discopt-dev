@@ -464,11 +464,17 @@ def test_native_root_cuts_keep_the_lp_objective_and_bound_the_added_matrix(weak_
     assert tree.value==data.acceptance_bound and data.seeded
 
 
-def test_an_unused_native_certificate_is_not_an_action(capsys):
+@pytest.mark.parametrize("refuse", [False, True])
+def test_an_unused_native_certificate_is_not_an_action(capsys, monkeypatch, refuse):
     from discopt.modeling.core import SolveResult
     from discopt._relax.frustrated_cycles import prepare,finish
     m=triangle();prepare(m,10.,True)
     m._frustrated_cycles.native_certified=True
+    if refuse:
+        from discopt._relax import frustrated_cycles as fc
+        def refuse_allowance(*args, **kwargs):
+            raise fc.Refusal('deliberate final allowance refusal')
+        monkeypatch.setattr(fc, 'native_allowance', refuse_allowance)
     result=SolveResult(status='optimal',objective=-1.,x={v.name:0. for v in m._variables},
         bound=-1.,bound_valid=True,bound_source='bnb_tree',gap_certified=True)
     finish(m,result,raw=True)
