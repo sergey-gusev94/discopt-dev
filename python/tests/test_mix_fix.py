@@ -800,3 +800,25 @@ def test_prefix_accumulation_enforces_the_rational_operand_limit():
     terms=[Q(1,2**4095-1),Q(1,2**4095-3)]
     with pytest.raises(Refusal,match='operand'):
         Budget().total(terms)
+
+
+def test_preparation_remaining_budget_reaches_the_ordinary_route(monkeypatch):
+    import discopt.solver as solver
+    from discopt.modeling.core import SolveResult
+
+    seen = {}
+    def prepare(model, options):
+        seen["input"] = options["time_limit"]
+        return None, 7.25
+    def route(model, t_start, time_limit=None, threads=None, options=None, **kwargs):
+        seen["remaining"] = time_limit
+        return SolveResult(status="optimal", objective=0.0, bound=0.0, gap=0.0)
+    monkeypatch.setattr(solver, "_mixfix_prepare", prepare)
+    monkeypatch.setattr(solver, "_solve_lp_gurobi", route)
+    model = dm.Model()
+    x = model.continuous("x", lb=0, ub=1)
+    model.minimize(x)
+    result = model.solve(solver="gurobi", time_limit=12.0)
+    assert result.status == "optimal"
+    assert 7.25 < seen["input"] <= 12.0
+    assert seen["remaining"] == 7.25

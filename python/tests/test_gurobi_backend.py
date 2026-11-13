@@ -20,6 +20,11 @@ def _install_fake_rust_classifier(monkeypatch, problem_kind: str) -> None:
     extension, while CI builds it before running the broader suite.
     """
 
+    # These mocks test ordinary dispatch and its exact pre-work deduction.
+    # Feature preparation and remaining-time forwarding have their own test.
+    import discopt.solver as solver
+    monkeypatch.setattr(solver, "_mixfix_prepare", None)
+
     linear_constraint_kinds = {"lp", "milp", "qp", "miqp"}
     quadratic_constraint_kinds = {"qcp", "qcqp", "miqcp", "miqcqp"}
 

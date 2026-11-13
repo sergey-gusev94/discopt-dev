@@ -259,6 +259,10 @@ class TestRouteBudget:
 
     @staticmethod
     def _capture(monkeypatch):
+        # Pin this unit test to the ordinary routing budget. Mixfix preparation
+        # consumes its own budget, tested separately in test_mix_fix.
+        import discopt.solver as solver
+        monkeypatch.setattr(solver, "_mixfix_prepare", None)
         seen = {}
         import discopt.solvers.mip_nlp as mn
 
