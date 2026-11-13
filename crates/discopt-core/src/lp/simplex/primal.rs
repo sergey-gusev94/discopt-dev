@@ -170,6 +170,31 @@ pub fn solve_lp_cols(
     sol
 }
 
+/// One cold proposal, with one pivot grant across both phases and cleanup.
+/// No dense or EXPAND retry can restart the grant. Ordinary solves retain
+/// their existing phase limits and recovery paths.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn solve_lp_cols_proposal(
+    cols: SparseCols,
+    m: usize,
+    n: usize,
+    c: &[f64],
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+    opts: &SimplexOptions,
+) -> LpSolve {
+    crate::profile::incr(crate::profile::Ctr::EntryCols);
+    let mut sx = Simplex::new_from_cols(cols, m, n, c, l, u, b, opts);
+    sx.strict_pivot_limit = true;
+    sx.no_expand = expand_suppressed_globally();
+    let mut sol = sx.run();
+    if sol.status == LpStatus::Numerical && sol.iters == opts.max_iter {
+        sol.status = LpStatus::IterLimit;
+    }
+    sol
+}
+
 /// Whether the #956 T2' EXPAND-free retry is enabled. Default OFF pending the
 /// plan's §5 panel; `DISCOPT_PRIMAL_EXPAND_RESET=1` opts in. Read once.
 fn expand_reset_retry_available() -> bool {
@@ -1273,6 +1298,9 @@ struct Simplex<'a> {
     na: usize, // n + m (with artificials appended)
     tol: f64,
     max_iter: usize,
+    /// Proposal-only cumulative cap, including both cleanup passes. Native
+    /// callers leave this off and keep their existing accounting and retries.
+    strict_pivot_limit: bool,
     /// Absolute wall-clock deadline (polled inside the iteration loop); `None`
     /// disables the check. See [`SimplexOptions::deadline`].
     deadline: Option<std::time::Instant>,
@@ -1363,6 +1391,7 @@ impl<'a> Simplex<'a> {
             na,
             tol: opts.tol,
             max_iter: opts.max_iter,
+            strict_pivot_limit: false,
             deadline: opts.deadline,
             lu: node_feral_lu(),
             basis: Vec::new(),
@@ -2061,6 +2090,7 @@ impl<'a> Simplex<'a> {
                 degenerate_run = 0;
             }
 
+            self.reserve_cleanup_pivot()?;
             // Advance basic values.
             for (i, xbi) in xb.iter_mut().enumerate() {
                 *xbi -= dir * t * alpha[i];
@@ -2250,6 +2280,10 @@ impl<'a> Simplex<'a> {
                 Some(q) => q,
                 None => continue, // genuinely redundant row: leave the artificial
             };
+            self.reserve_cleanup_pivot()?;
+            if self.strict_pivot_limit {
+                crate::profile::incr(crate::profile::Ctr::Phase2Pivots);
+            }
             // Degenerate pivot: q enters basic (value 0, since it sits at a bound
             // and the step is 0), the artificial leaves nonbasic at its [0,0] bound.
             let leaving = self.basis[slot];
@@ -3021,6 +3055,9 @@ impl<'a> Simplex<'a> {
             if expand_tol >= EXPAND_MAX {
                 expand_tol = EXPAND_MIN;
             }
+            if self.proposal_limit_reached() {
+                return Err(LpStatus::IterLimit);
+            }
             crate::profile::incr(if is_phase1 {
                 crate::profile::Ctr::Phase1Pivots
             } else {
@@ -3415,6 +3452,24 @@ impl<'a> Simplex<'a> {
         }
     }
 
+    #[inline]
+    fn proposal_limit_reached(&self) -> bool {
+        self.strict_pivot_limit && self.total_pivots >= self.max_iter
+    }
+
+    /// Charge before changing the basis or taking a bound-flip step. Cleanup
+    /// counts join the same total as phase 1/2 only on the strict proposal path.
+    #[inline]
+    fn reserve_cleanup_pivot(&mut self) -> Result<(), ()> {
+        if self.proposal_limit_reached() {
+            return Err(());
+        }
+        if self.strict_pivot_limit {
+            self.total_pivots += 1;
+        }
+        Ok(())
+    }
+
     fn failed(self) -> LpSolve {
         let n = self.n;
         let iters = self.total_pivots;
@@ -3436,6 +3491,80 @@ impl<'a> Simplex<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_proposal_cleanup_obeys_the_shared_phase_grant() {
+        // Two non-singleton columns, so either artificial needs a genuine
+        // cleanup pivot (the slack relabel shortcut is unavailable).
+        let a = [1.0, 1.0, 1.0, 2.0];
+        let c = [0.0; 2];
+        let l = [0.0; 2];
+        let u = [INF; 2];
+        for zero_cleanup in [false, true] {
+            for cap in [1, 2] {
+                let b = if zero_cleanup { [0.0; 2] } else { [1.0; 2] };
+                let lp = LpView {
+                    a: &a,
+                    m: 2,
+                    n: 2,
+                    c: &c,
+                    l: &l,
+                    u: &u,
+                };
+                let opts = SimplexOptions {
+                    max_iter: cap,
+                    ..SimplexOptions::default()
+                };
+                let mut sx = Simplex::new(&lp, &b, &opts);
+                sx.strict_pivot_limit = true;
+                sx.total_pivots = 1; // the preceding phases used this grant
+                sx.basis = vec![2, 3];
+                for i in 0..2 {
+                    sx.stat[2 + i] = BASIC;
+                    sx.slot_of[2 + i] = i as i64;
+                    sx.ub[2 + i] = if zero_cleanup { 0.0 } else { INF };
+                }
+                let signs = [1.0; 2];
+                sx.refactorize(&signs).unwrap();
+                let result = if zero_cleanup {
+                    sx.expel_zero_basic_artificials(&signs)
+                } else {
+                    sx.drive_out_basic_artificials(&signs)
+                };
+                assert_eq!(sx.total_pivots, cap);
+                if cap == 1 {
+                    assert!(result.is_err());
+                    assert_eq!(sx.basis, vec![2, 3], "spent grant cannot change the basis");
+                } else {
+                    assert!(
+                        sx.basis.iter().any(|&j| j < 2),
+                        "one cleanup pivot must execute"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn strict_proposal_zero_grant_cannot_pivot() {
+        let cols = SparseCols::from_dense(&[1.0, 1.0, 1.0, 2.0], 2, 2);
+        let opts = SimplexOptions {
+            max_iter: 0,
+            ..SimplexOptions::default()
+        };
+        let sol = super::super::dual::solve_lp_proposal_csc(
+            cols,
+            2,
+            2,
+            &[1.0, 0.0],
+            &[0.0; 2],
+            &[INF; 2],
+            &[1.0; 2],
+            &opts,
+        );
+        assert_eq!(sol.status, LpStatus::IterLimit);
+        assert_eq!(sol.iters, 0);
+    }
 
     /// #A0'.1: a nonbasic row singleton at a NONZERO bound is a valid basis
     /// substitute when its reduced cost vanishes.

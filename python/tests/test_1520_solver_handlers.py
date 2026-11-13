@@ -31,6 +31,12 @@ from discopt._relax import problem_classifier as pc
 from discopt._relax import term_classifier as tc
 
 
+@pytest.fixture(autouse=True)
+def _no_finite_fibers(monkeypatch):
+    """finite-fibers would solve these small models before the route under test runs."""
+    monkeypatch.setenv("DISCOPT_FINITE_FIBERS", "0")
+
+
 class _Boom(RuntimeError):
     """The injected defect; a distinct type so an assertion cannot match by luck."""
 
