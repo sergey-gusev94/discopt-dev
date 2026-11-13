@@ -697,3 +697,7 @@ scoped [-1,1] policy before preprocessing. The frozen baseline is unchanged.
 | Flag | Capability | Evidence | Verdict |
 |---|---|---|---|
 | `DISCOPT_PACKING_FLOORS` (`solver.py`, `_relax/packing_floors.py`) | Certified root bounds for complete planar separation blocks; original rows and objective checks remain. Exact structural detection and acceptance allowances precede bounded window and subset-chain calculations. | At 600 s, 23 unfinished models have materially better bounds and one completion is gained, but c31 loses a completion at 60 s and finished-instance time ratios regress. Independent decision agents agree. | **Keep as a documented opt-in**, default OFF after the class C decision; enable for container packing and squared-distance dispersion when bound progress is useful despite search risk. |
+
+| Flag | Mathematical contract | Local evidence | Verdict |
+| --- | --- | --- | --- |
+| `DISCOPT_PEDIGREE_LIFTING` | Exact two-generation Gram/parity certificate, certified integer-square rows, exact final original-row checks and corrected cutoff bound; bounded capture and remaining-time fallback. | Eight clear gains on all eight affected models save at least 454 s; outside time ratio 1.001 and no clear loss. | **ON by default** after the class G MINLP benchmark decision. Opt out with `=0`. |
