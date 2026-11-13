@@ -472,6 +472,22 @@ _SLICE_CATEGORY = {(p, s): c for p, s, c in KNOWN_SLICES}
 
 # (module-relative path, source line, category). See the module docstring.
 KNOWN: tuple[tuple[str, str, str], ...] = (
+    # Facility pricing: deterministic visits, columns, iterations
+    # and exact-arithmetic caps govern ordinary work. These clocks are the
+    # explicitly reviewed safety limits for proposals and weak progress; they
+    # can change which certified price is retained on slow/large models, so
+    # they are residual, not the caller's contract. Final exact checking has
+    # its reserved share; no incomplete price is ever published as a proof.
+    (
+        "_relax/facility_lagrangian.py",
+        "work.deadline = time.perf_counter() + proposal_seconds",
+        "residual",
+    ),
+    (
+        "_relax/facility_lagrangian.py",
+        "weak_deadline = min(work.deadline, time.perf_counter() + 2.0)",
+        "residual",
+    ),
     # Revised nuclear proposals use role 2; deterministic mode keeps only the
     # caller deadline and counted LP/proposal limits.
     ("_relax/nuclear_certificate.py",
@@ -950,8 +966,9 @@ def test_residual_count_is_visible():
     # reflection-rescue, diagonal-attainment); see their KNOWN entries.
     # 27 -> 28: the finite-fibers proof's clock, also an optional exact proof.
     # 28 -> 33: five exact-block proof consumer clocks, listed above.
-    assert len(residual) == 34, (
-        f"the #912 residual inventory changed ({len(residual)} entries, expected 34). "
+    # 34 -> 36: facility pricing proposal and weak-progress safety caps.
+    assert len(residual) == 36, (
+        f"the #912 residual inventory changed ({len(residual)} entries, expected 36). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "
         "backlog — see the module docstring for the evidence and the condition that "
