@@ -403,3 +403,29 @@ def test_refused_gate_reports_its_measured_cost(monkeypatch,capsys):
     assert match is not None
     assert 0<=float(match[1])<=1-left+1e-9
     assert not hasattr(m,'_frustrated_cycles')
+
+
+@pytest.mark.parametrize('previous,objective',[(None,0.),(-2.,0.),(None,None)])
+def test_finish_composes_a_bound_through_the_real_result_api(previous,objective):
+    from discopt.modeling.core import SolveResult
+    from discopt._relax.frustrated_cycles import finish,prepare
+    m=triangle();prepare(m,10.,True)
+    result=SolveResult(status='feasible' if objective is not None else 'time_limit',objective=objective,
+        x={v.name:0. for v in m._variables} if objective is not None else None,
+        bound=previous,bound_valid=previous is not None,
+        bound_source='bnb_tree' if previous is not None else None,gap_certified=False)
+    assert finish(m,result,raw=True) is result
+    assert -2.<result.bound<=-1.
+    assert result.bound_valid and result.bound_source=='root_relaxation'
+
+
+@pytest.mark.parametrize('status,previous',[('feasible',-1.),('infeasible',None)])
+def test_finish_does_not_claim_an_unused_bound_action(status,previous,capsys):
+    from discopt.modeling.core import SolveResult
+    from discopt._relax.frustrated_cycles import finish,prepare
+    m=triangle();prepare(m,10.,True)
+    result=SolveResult(status=status,bound=previous,bound_valid=previous is not None,
+        bound_source='bnb_tree' if previous is not None else None,gap_certified=False)
+    finish(m,result,raw=True)
+    assert result.bound==previous
+    assert 'applicable=1 acted=0 seconds=' in capsys.readouterr().out

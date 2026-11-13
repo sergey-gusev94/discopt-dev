@@ -1153,6 +1153,8 @@ def finish(model,result,raw=False):
         return result
     started=time.perf_counter()
     try:
+        if result.status=='infeasible':
+            raise Refusal("the result already carries an infeasibility certificate")
         allowance,_=native_allowance(data,model,raw=True)
         floor=acceptance_endpoint(data,data.bound,allowance)
         if F(floor)-data.half<F(1,200)*max(F(1),abs(data.half)):
@@ -1173,15 +1175,17 @@ def finish(model,result,raw=False):
                 result.status,result.gap,result.gap_certified=status,gap,certified
                 result._set_bound(bound,valid=bound is not None,source=result.bound_source if bound is not None else None)
         current=sign*result.bound if result.bound is not None and result.bound_valid else -math.inf
+        acted=bool(getattr(data,'native_certified',False) or data.rows>0)
         if floor>current:
-            result._set_bound(sign*floor,valid=True,source="frustrated_cycles")
+            result._set_bound(sign*floor,valid=True,source="root_relaxation")
+            acted=True
             if result.objective is not None:
                 from discopt.solvers._gap import reported_gap
                 result.gap=reported_gap(result.objective,result.bound)
         data.seconds+=time.perf_counter()-started
         result.wall_time+=data.prepare_seconds+time.perf_counter()-started
         data.finalized=True
-        print(f"[feature] name=frustrated-cycles applicable=1 acted=1 seconds={data.seconds:.9f}")
+        print(f"[feature] name=frustrated-cycles applicable=1 acted={int(acted)} seconds={data.seconds:.9f}")
         print(f"frustratedcycles counters: atoms={len(data.atoms)} bound={floor:.17g} rows={data.rows} arcs={data.scans} wedges={data.wedges}")
     except Refusal as error:
         data.seconds+=time.perf_counter()-started
