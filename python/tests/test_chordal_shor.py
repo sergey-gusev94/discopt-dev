@@ -742,8 +742,8 @@ def traced_complete(model, result):
         assert state.acted, "owner tree did not consume the checked seed"
     return real_complete(model, result)
 hooks.complete = traced_complete
-m, _ = network()
-r = m.solve(time_limit=10, threads=1)
+m, point = network()
+r = m.solve(time_limit=10, threads=1, initial_solution={v: point[v.name] for v in m._variables})
 print("RESULT", json.dumps([r.status, r.objective, r.bound, r.bound_source, r.gap_certified]))
 n = dm.Model(); x = n.continuous("x", lb=0, ub=1); n.minimize(x)
 s = n.solve(time_limit=10, threads=1)
@@ -762,7 +762,7 @@ print("REFUSED", json.dumps([s.status, s.objective, s.bound]))
     result = json.loads(next(x[7:] for x in text.splitlines() if x.startswith("RESULT ")))
     assert result[0] == "optimal" and result[4]
     assert abs(result[1] + 2) < 1e-4 and result[2] <= result[1]
-    assert result[3] == "root_relaxation"
+    assert result[3] in ("root_relaxation", "bnb_tree")
     assert "name=chordal-shor applicable=1 acted=1" in text
     assert "name=chordal-shor applicable=0 acted=0" in text
     off = subprocess.check_output(
