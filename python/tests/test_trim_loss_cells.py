@@ -109,6 +109,85 @@ def decode(m):
     return Decoded(Source(m, Budget(60)))
 
 
+@pytest.mark.parametrize("kind", ["few equalities", "mixed equality", "no selector"])
+def test_structural_screen_refuses_missing_images_before_capture(kind, monkeypatch):
+    import discopt.solvers.trim_loss_cells as feature
+
+    m = Model()
+    m.binary("b")
+    x = m.continuous("x", lb=0, ub=2)
+    if kind == "few equalities":
+        m.subject_to(x <= 1)
+    elif kind == "mixed equality":
+        z = m.integer("z", lb=0, ub=2)
+        m.subject_to(x + z == 1)
+    else:
+        m.subject_to(x == 1)
+    m.minimize(x)
+    original = (tuple(map(id, m._variables)), tuple(map(id, m._constraints)))
+    monkeypatch.setattr(feature, "Source", lambda *args: pytest.fail("exact capture reached"))
+    with pytest.raises(Refusal, match="^structural screen: continuous encoding$"):
+        attempt(m, 60)
+    assert original == (tuple(map(id, m._variables)), tuple(map(id, m._constraints)))
+
+
+def test_structural_screen_passes_incidence_without_certifying_it():
+    from discopt.solvers.trim_loss_cells import _structural_screen
+
+    m = Model()
+    b = m.binary("b")
+    x = m.continuous("x", lb=0, ub=2)
+    m.subject_to(x == b * b)
+    m.minimize(x)
+    _structural_screen(m, Budget(60))
+    with pytest.raises(Refusal):
+        attempt(m, 60)
+
+
+@pytest.mark.parametrize("location", ["objective", "row"])
+def test_deep_expression_refuses_before_capture(location, monkeypatch):
+    import discopt.solvers.trim_loss_cells as feature
+
+    m = direct()
+    expr = m._objective.expression
+    for _ in range(769):
+        expr = expr + 1
+    if location == "objective":
+        m.minimize(expr)
+    else:
+        m.subject_to(expr <= 1000)
+    monkeypatch.setattr(feature, "Source", lambda *args: pytest.fail("exact capture reached"))
+    with pytest.raises(Refusal, match="^structural screen: expression budget$"):
+        attempt(m, 60)
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_structural_screen_polls_before_unbounded_walks(cancel, monkeypatch):
+    import discopt.solvers.trim_loss_cells as feature
+
+    m = direct()
+    expr = m._objective.expression
+    for _ in range(700):
+        expr = expr + 1
+    m.minimize(expr)
+    b = Budget(60)
+    real = b.charge
+    calls = []
+
+    def charge(n=1):
+        calls.append(n)
+        if len(calls) == 2:
+            if cancel:
+                raise KeyboardInterrupt()
+            monkeypatch.setattr(feature.time, "perf_counter", lambda: b.start + 6)
+        real(n)
+
+    b.charge = charge
+    with pytest.raises(KeyboardInterrupt if cancel else Refusal):
+        feature._structural_screen(m, b)
+    assert len(calls) == 2
+
+
 def test_cost_order_and_original_witness():
     m = direct()
     a = attempt(m, 60)

@@ -1080,6 +1080,96 @@ def _native_witness(model, point):
     return verify_point(model, x, with_objective=True, evaluator=evaluator)
 
 
+def _structural_screen(model, b):
+    """Necessary syntax tests before exact capture; passing proves nothing.
+
+    Every continuous column must be a finite-table image: its defining
+    equality has exactly one nonbinary column, and binary selectors. Counting
+    and variable incidence suffice to rule out missing definitions. No numeric
+    expression evaluation or model mutation is needed here.
+    """
+    from discopt.modeling.core import (
+        Variable,
+        BinaryOp,
+        UnaryOp,
+        FunctionCall,
+        SumOverExpression,
+    )
+
+    # Source already refuses these without traversing any expression.
+    if not any(v.var_type.value == "binary" for v in model._variables):
+        return
+
+    def children(e):
+        if type(e) is BinaryOp:
+            return (e.left, e.right)
+        if type(e) is UnaryOp:
+            return (e.operand,)
+        if type(e) is FunctionCall:
+            return e.args
+        if type(e) is SumOverExpression:
+            return e.terms
+        return ()
+
+    needed = {id(v) for v in model._variables if v.var_type.value == "continuous"}
+    if len(needed) > sum(c.sense == "==" for c in model._constraints):
+        raise Refusal("structural screen: continuous encoding")
+    visits = 0
+    for i, row in enumerate(model._constraints):
+        if not needed:
+            break
+        if i % 1024 == 0:
+            b.charge(128 * 1024)
+        if row.sense != "==":
+            continue
+        stack = [row.body]
+        owner = None
+        binary = False
+        while stack:
+            if visits % 1024 == 0:
+                b.charge(128 * 1024)
+            visits += 1
+            if visits > 200_000:
+                raise Refusal("structural screen: expression budget")
+            e = stack.pop()
+            if type(e) is Variable:
+                if e.var_type.value == "binary":
+                    binary = True
+                elif owner is None:
+                    owner = id(e)
+                elif owner != id(e):
+                    break
+            else:
+                kids = children(e)
+                if visits + len(stack) + len(kids) > 200_000:
+                    raise Refusal("structural screen: expression budget")
+                stack.extend(kids)
+        else:
+            if binary:
+                needed.discard(owner)
+    if needed:
+        raise Refusal("structural screen: continuous encoding")
+
+    # Check Source.capture's existing syntax limits without exact arithmetic
+    # or a graph copy. Start with the objective, which Source captures last.
+    roots = [model._objective.expression] if model._objective is not None else []
+    roots.extend(row.body for row in model._constraints)
+    visits = 0
+    for root in roots:
+        stack = [(root, 0)]
+        while stack:
+            if visits % 1024 == 0:
+                b.charge(128 * 1024)
+            visits += 1
+            e, depth = stack.pop()
+            if depth > 768 or visits > 200_000:
+                raise Refusal("structural screen: expression budget")
+            kids = children(e)
+            if visits + len(stack) + len(kids) > 200_000:
+                raise Refusal("structural screen: expression budget")
+            stack.extend((child, depth + 1) for child in kids)
+
+
 def attempt(model, remaining, start=None):
     b = Budget(remaining)
     if start is not None:
@@ -1087,7 +1177,11 @@ def attempt(model, remaining, start=None):
     if len(model._variables) > 20_000 or len(model._constraints) > 20_000:
         raise Refusal("size")
     b.charge(128 * (len(model._variables) + len(model._constraints) + 1))
+    _structural_screen(model, b)
     s = Source(model, b)
+    d = Decoded(s)
+    certificate = Certificate(d)
+    # Refusals need neither native-search nor witness-verification imports.
     from discopt._rust import trim_loss_search
     from discopt.validation.feasibility import has_declared_logic
     from discopt._tape_nlp_evaluator import tape_backend_requested
@@ -1097,8 +1191,6 @@ def attempt(model, remaining, start=None):
 
     if has_declared_logic(model):
         raise Refusal("declared logic")
-    d = Decoded(s)
-    certificate = Certificate(d)
     storage = (
         2048 * b.nodes
         + 128 * sum(map(len, d.patterns))
