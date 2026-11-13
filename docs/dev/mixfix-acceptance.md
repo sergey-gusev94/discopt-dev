@@ -6,6 +6,28 @@ existing local, preserving the original local count and stack allocation with
 both switch settings. The native admission step also returns before the native driver begins;
 it adds no live wrapper frame. Preparation returns its remaining time, and the ordinary solve clock retains its baseline anchor. Disabled steps are import-time null hooks. The feature enables no other solver switch.
 
+Before coefficient capture, a read-only structural screen requires scalar binary
+and continuous columns, a small mixed two-column affine inequality, and a
+distinct-continuous-variable bilinear equality involving a candidate column.
+Its scan has a deterministic 131,072-reference limit; individual affine-row
+probes stop after 64 references. These are incomplete necessary-witness probes,
+never certificate premises. A second bounded DAG walk admits only sums of
+scaled atoms and direct distinct-variable products. Such programs contain none
+of the division, powers, calls, repeated factors or non-atomic product factors
+handled by factorable lifting. It does not call the general detector, whose
+distribution can itself be expensive. Unsupported encodings simply refuse.
+Full capture and rational certification still establish every original premise.
+
+Preparation, audit formatting and native admission share 10% of the supplied
+solve time. Cooperative checks stop work at the deadline, including inside
+polynomial accumulation and after cloning; no partial plan or bound is published
+on exhaustion. Native admission receives only the unused feature allowance;
+ordinary solving between the two steps does not replenish or spend it. All
+preparation time is also subtracted from the ordinary solve/race budget. As with
+other solver deadlines, one bounded operation or an output write can finish
+between checks; this is not asynchronous interruption. Deterministic work,
+operand, row and variable limits remain in force.
+
 A completed network contradiction returns before any incumbent is proposed or
 used. It is an original-model certificate, including the declared variable box,
 all used row allowances and every product inflow outside the selected delivery

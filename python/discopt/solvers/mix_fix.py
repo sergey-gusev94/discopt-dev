@@ -598,6 +598,132 @@ def screen(model, budget):
         raise Refusal("row limit")
 
 
+def structural_screen(model, budget):
+    """Refuse absent syntactic witnesses without expanding a polynomial.
+
+    A certificate needs a binary/continuous two-column affine row and a
+    bilinear equality involving a candidate continuous column. This deliberately
+    incomplete screen grants no authority: capture and certification still check
+    every premise. Builder rows and more elaborate encodings may refuse.
+    """
+    from discopt.modeling.core import BinaryOp, Constant, Constraint, UnaryOp, Variable, VarType
+
+    binaries = {id(v) for v in model._variables
+                if v.var_type == VarType.BINARY or
+                v.var_type == VarType.INTEGER and float(v.lb) == 0 and float(v.ub) == 1}
+    continuous = {id(v) for v in model._variables if v.var_type == VarType.CONTINUOUS}
+    if not binaries or not continuous:
+        raise Refusal('no binary/continuous columns')
+    # A separate, deterministic allowance bounds screening even on long DAGs.
+    work = 1 << 17
+
+    def visit():
+        nonlocal work
+        work -= 1
+        budget.charge()
+        if work < 0:
+            raise Refusal('structural screen work limit')
+
+    candidates = set()
+    for row in model._constraints:
+        visit()
+        if type(row) is not Constraint or row.sense == '==':
+            continue
+        pending = [row.body]
+        columns = set()
+        # Only small affine rows can witness a gate/specification here. Rejecting
+        # a long or unsupported row here does not reject any solver point.
+        for _ in range(64):
+            if not pending:
+                break
+            visit()
+            node = pending.pop()
+            if type(node) is Variable:
+                columns.add(id(node))
+                if len(columns) > 2:
+                    break
+            elif type(node) is Constant:
+                continue
+            elif type(node) is UnaryOp and node.op == 'neg':
+                pending.append(node.operand)
+            elif type(node) is BinaryOp and node.op in ('+', '-'):
+                pending.extend((node.left, node.right))
+            elif type(node) is BinaryOp and node.op == '*':
+                if type(node.left) is Constant:
+                    pending.append(node.right)
+                elif type(node.right) is Constant:
+                    pending.append(node.left)
+                else:
+                    break
+            else:
+                break
+        else:
+            continue
+        if not pending and len(columns) == 2 and columns & binaries and columns & continuous:
+            candidates.update(columns & continuous)
+    if not candidates:
+        raise Refusal('no mixed two-column affine row')
+    for row in model._constraints:
+        visit()
+        if type(row) is not Constraint or row.sense != '==':
+            continue
+        pending = [row.body]
+        seen = set()
+        while pending:
+            visit()
+            node = pending.pop()
+            if id(node) in seen:
+                continue
+            seen.add(id(node))
+            if type(node) is BinaryOp:
+                if (node.op == '*' and type(node.left) is Variable
+                        and type(node.right) is Variable
+                        and id(node.left) != id(node.right)
+                        and id(node.left) in continuous and id(node.right) in continuous
+                        and (id(node.left) in candidates or id(node.right) in candidates)):
+                    return
+                pending.extend((node.left, node.right))
+            elif type(node) is UnaryOp:
+                pending.append(node.operand)
+    raise Refusal('no candidate bilinear balance')
+
+
+def source_map_screen(model, budget):
+    """Admit only sums of scaled atoms and direct, distinct-variable products.
+
+    These tapes have no division, powers, calls, repeated-factor products or
+    non-atomic product factors for factorable reformulation to lift. Unlike the
+    general reformulation detector this walk never distributes expressions.
+    """
+    from discopt.modeling.core import BinaryOp, Constant, Constraint, UnaryOp, Variable
+
+    pending = [c.body for c in model._constraints if type(c) is Constraint]
+    if model._objective is not None:
+        pending.append(model._objective.expression)
+    seen = set()
+    while pending:
+        budget.charge()
+        node = pending.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if len(seen) > 1 << 18:
+            raise Refusal('source map screen work limit')
+        if type(node) in (Variable, Constant):
+            continue
+        if type(node) is UnaryOp and node.op == 'neg':
+            pending.append(node.operand)
+        elif type(node) is BinaryOp and node.op in ('+', '-', '*'):
+            if (node.op == '*' and type(node.left) is not Constant
+                    and type(node.right) is not Constant
+                    and not (type(node.left) is Variable and type(node.right) is Variable
+                             and node.left is not node.right)):
+                raise Refusal('factorable source map not certified')
+            pending.extend((node.left, node.right))
+        else:
+            raise Refusal('unsupported source map tape')
+
+
 def capture(model, budget):
     """Capture scalar algebra before presolve; refuse unsupported evaluator programs.
 
@@ -640,6 +766,7 @@ def capture(model, budget):
         if operation == '*':
             for a, av in left.items():
                 for b, bv in right.items():
+                    budget.charge(0)
                     term = tuple(sorted(a + b))
                     if len(term) > 2:
                         raise Refusal("degree exceeds two")
@@ -647,6 +774,7 @@ def capture(model, budget):
         else:
             result.update(left)
             for term, value in right.items():
+                budget.charge(0)
                 result[term] += value if operation == '+' else -value
         budget.charge(0, *result.values())
         if len(result) > 1 << 18:
@@ -799,6 +927,7 @@ class NativeCaps:
     problem: Problem
     caps: dict[int, Q]
     budget: Budget
+    seconds_remaining: float = math.inf
     variables: tuple = field(init=False)
     types: tuple = field(init=False)
     rows: tuple = field(init=False)
@@ -854,6 +983,8 @@ def prepare_native(model, lb, ub, n_vars, source=None):
     start = time.monotonic()
     candidate = None
     try:
+        state.budget.deadline = start + state.seconds_remaining
+        state.budget.charge(0)
         if source is not None or not state.owns(model):
             raise Refusal('native premise ownership or source map')
         lower = np.asarray(lb, dtype=np.float64)
@@ -868,6 +999,7 @@ def prepare_native(model, lb, ub, n_vars, source=None):
         if not installed:
             raise Refusal('native box already contains the caps')
         candidate = model.clone()
+        state.budget.charge(0)
         capped_upper = upper.copy()
         for j, cap in installed.items():
             candidate._variables[j].ub = cap
@@ -930,16 +1062,19 @@ def prepare(model, options):
         if (options.get('presolve_polynomial') or options.get('presolve_reverse_ad')
                 or options.get('skip_convex_check') or options.get('nlp_bb') is True):
             raise Refusal('unsupported rewrite or forced route')
-        budget = Budget(deadline=start + max(0.0, limit))
+        # Preparation and native admission together may consume at most 10%
+        # of the supplied solve budget. Ordinary solving between the two steps
+        # does not consume this allowance; its own remaining time still does.
+        allowance = max(0.0, limit) * 0.1
+        budget = Budget(deadline=start + allowance)
         screen(model, budget)
+        structural_screen(model, budget)
         if entry is not None:
             budget.charge(len(model._variables))
             if any(float(v.lb) != float(entry[0][j]) or float(v.ub) != float(entry[1][j])
                    for j, v in enumerate(model._variables)):
                 raise Refusal('working box differs from solve entry')
-        from discopt._relax.factorable_reform import has_factorable_work
-        if has_factorable_work(model, deadline=lambda: time.monotonic() >= budget.deadline):
-            raise Refusal('factorable source map not certified')
+        source_map_screen(model, budget)
         budget.charge(0)
         problem = capture(model, budget)
         proof = Certifier(problem, budget).certify()
@@ -957,12 +1092,18 @@ def prepare(model, options):
             premises = 'mixfix exact premises ' + repr(asdict(problem))
             result = SolveResult(status='infeasible', gap_certified=True,
                                  **_presolve_infeasible_fields('mixfix'))
-            marker(True, True, elapsed)
+            budget.charge(0)
             print(summary, file=sys.stderr, flush=True)
             print(details, file=sys.stderr, flush=True)
             print(premises, file=sys.stderr, flush=True)
+            elapsed = time.monotonic() - start
+            budget.charge(0)
+            marker(True, True, elapsed)
             return result, max(0.0, limit - elapsed)
         if state is not None:
+            budget.charge(0)
+            elapsed = time.monotonic() - start
+            state.seconds_remaining = max(0.0, allowance - elapsed)
             model._mixfix_pending_native = state
         marker(applicable, False, elapsed)
         return None, max(0.0, limit - elapsed)

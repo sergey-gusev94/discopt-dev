@@ -864,3 +864,105 @@ def test_depth_cap_returns_the_box_before_recursing():
     model.minimize(stock[-1])
     _, proof = certify(model)
     assert proof.caps
+
+
+@pytest.mark.parametrize('kind', ['binary_only', 'no_mixed_row', 'no_balance'])
+def test_structural_refusal_precedes_capture_and_factorable_walk(monkeypatch, kind):
+    import discopt.solvers.mix_fix as mf
+    import discopt._relax.factorable_reform as fr
+    model = dm.Model()
+    z = model.binary('z')
+    if kind != 'binary_only':
+        x = model.continuous('x', lb=0, ub=1)
+        y = model.continuous('y', lb=0, ub=1)
+        model.subject_to(x <= z if kind == 'no_balance' else x * y == 0)
+    before = [(v.lb, v.ub) for v in model._variables]
+    def unexpected(*args, **kwargs):
+        pytest.fail('structurally unrelated model reached expensive capture')
+    monkeypatch.setattr(mf, 'capture', unexpected)
+    monkeypatch.setattr(fr, 'has_factorable_work', unexpected)
+    assert mf.prepare(model, {'time_limit': 60})[0] is None
+    assert not hasattr(model, '_mixfix_pending_native')
+    assert [(v.lb, v.ub) for v in model._variables] == before
+
+
+def test_structural_screen_accepts_the_delivery_witness_without_expansion():
+    from discopt.solvers.mix_fix import structural_screen
+    structural_screen(delivery_toy(), Budget())
+
+
+def test_structural_screen_has_a_deterministic_scan_limit():
+    from discopt.solvers.mix_fix import structural_screen
+    model = delivery_toy()
+    # Shared roots must not turn many row references into uncharged work.
+    model._constraints = [model._constraints[-1]] * (1 << 17)
+    with pytest.raises(Refusal, match='structural screen work limit'):
+        structural_screen(model, Budget())
+
+
+@pytest.mark.parametrize('operation', ['affine_product', 'square', 'division', 'call'])
+def test_source_map_screen_refuses_reformulation_without_distribution(operation):
+    from discopt.solvers.mix_fix import source_map_screen
+    model = dm.Model()
+    x = model.continuous('x', lb=1, ub=2)
+    y = model.continuous('y', lb=1, ub=2)
+    expressions = {'affine_product': (x + 1) * y, 'square': x * x,
+                   'division': x / y, 'call': dm.exp(x)}
+    model.subject_to(expressions[operation] <= 2)
+    with pytest.raises(Refusal):
+        source_map_screen(model, Budget())
+
+
+def test_source_map_screen_admits_scaled_distinct_variable_products():
+    from discopt.solvers.mix_fix import source_map_screen
+    source_map_screen(delivery_toy(), Budget())
+
+
+def test_preparation_time_share_refuses_atomically_and_debits_time(monkeypatch):
+    import discopt.solvers.mix_fix as mf
+    clock = [100.0]
+    monkeypatch.setattr(mf.time, 'monotonic', lambda: clock[0])
+    def overrun(model, budget):
+        assert budget.deadline == 106.0
+        clock[0] = 106.01
+        budget.charge(0)
+        pytest.fail('expired feature continued capture')
+    monkeypatch.setattr(mf, 'capture', overrun)
+    model = delivery_toy()
+    before = [(v.lb, v.ub) for v in model._variables]
+    result, remaining = mf.prepare(model, {'time_limit': 60.0})
+    assert result is None and remaining == pytest.approx(53.99)
+    assert not hasattr(model, '_mixfix_pending_native')
+    assert [(v.lb, v.ub) for v in model._variables] == before
+
+
+def test_native_admission_shares_only_the_unused_feature_time(monkeypatch):
+    import numpy as np
+    import discopt.solvers.mix_fix as mf
+    clock = [100.0]
+    monkeypatch.setattr(mf.time, 'monotonic', lambda: clock[0])
+    original_capture = mf.capture
+    def capture(model, budget):
+        problem = original_capture(model, budget)
+        clock[0] += 2.0
+        return problem
+    monkeypatch.setattr(mf, 'capture', capture)
+    model = delivery_toy()
+    assert mf.prepare(model, {'time_limit': 60.0}) == (None, 58.0)
+    state = model._mixfix_pending_native
+    assert state.seconds_remaining == 4.0
+    # Ordinary solving between steps must not consume the feature allowance.
+    clock[0] = 130.0
+    clone = model.clone
+    def slow_clone():
+        result = clone()
+        clock[0] += 4.01
+        return result
+    monkeypatch.setattr(model, 'clone', slow_clone)
+    lower = np.array([float(v.lb) for v in model._variables])
+    upper = np.array([float(v.ub) for v in model._variables])
+    admitted, bounds = mf.prepare_native(model, lower, upper, len(lower))
+    assert state.budget.deadline == 134.0
+    assert admitted is model and bounds is upper
+    assert not hasattr(model, '_mixfix_pending_native')
+    assert all(float(v.ub) == upper[j] for j, v in enumerate(model._variables))
