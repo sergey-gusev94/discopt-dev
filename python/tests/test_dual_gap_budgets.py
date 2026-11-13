@@ -525,3 +525,24 @@ def test_terminal_native_check_refusals(monkeypatch, ok, objective):
     )
     assert step(m, 10, 1e-4, None) is None
     assert m._last_solve_result is None
+
+
+def test_preview_is_only_a_work_gate(monkeypatch):
+    import discopt._rust as native
+
+    m = Model()
+    x = m.integer("x", lb=0, ub=3)
+    m.minimize((x - 1.25) ** 2)
+    # Permission from a faulty preview is not permission to publish a bound.
+    monkeypatch.setattr(native, "dual_gap_preview", lambda *a: (True, 0, 0))
+    m.subject_to(x == 1.0000000005)
+    assert step(m, 10, 1e-4, None) is None
+
+
+def test_preview_rejects_invalid_native_shapes():
+    from discopt._rust import dual_gap_preview
+
+    with pytest.raises(ValueError, match="invalid dual-gap"):
+        dual_gap_preview([[([1, 1], 1.0)]], [], [], [0.0], [1.0])
+    with pytest.raises(ValueError, match="invalid dual-gap"):
+        dual_gap_preview([[([0, 0], math.nan)]], [], [], [0.0], [1.0])

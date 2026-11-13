@@ -60,7 +60,9 @@ impl Walk<'_> {
     fn visit(&mut self, i: usize, cost: f64, x: &mut [f64], count: &mut Count) -> Option<()> {
         let n = x.len();
         if i == n {
-            count.pay(32 * self.polys.iter().map(|p| p.len()).sum::<usize>() + 8)?;
+            count.pay(
+                32 * self.polys.iter().map(|p| p.len()).sum::<usize>() + 16 * self.lhs.len() + 8,
+            )?;
             let f = evaluate(&self.polys[0], x);
             if !f.is_finite() || f > self.cutoff + 1e-4 {
                 return Some(());
@@ -89,11 +91,11 @@ impl Walk<'_> {
         let mut left = self.hi[i].min(vertex.floor());
         let mut right = self.lo[i].max(vertex.floor() + 1.0);
         while left >= self.lo[i] || right <= self.hi[i] {
-            count.pay(4 * i + 80)?;
-            count.values += 1;
-            if count.values > 16_384 {
+            if count.values >= 16_384 {
                 return None;
             }
+            count.pay(4 * i + 80)?;
+            count.values += 1;
             let take_left = right > self.hi[i]
                 || left >= self.lo[i] && (left - vertex).abs() <= (right - vertex).abs();
             let v = if take_left { left } else { right };
@@ -296,6 +298,9 @@ fn predict(
     let mut x = vec![0.0; n];
     for k in 0..64 {
         let cutoff = phi + g * 2f64.powi(k);
+        if !cutoff.is_finite() {
+            return None;
+        }
         let mut walk = Walk {
             polys,
             lhs,
