@@ -4,7 +4,7 @@
 returns before ordinary solving begins, including on refusal. It reuses an
 existing local, preserving the original local count and stack allocation with
 both switch settings. The native admission step also returns before the native driver begins;
-it adds no live wrapper frame. Disabled steps are import-time null hooks. The feature enables no other solver switch.
+it adds no live wrapper frame. Preparation returns its remaining time, and the ordinary solve clock retains its baseline anchor. Disabled steps are import-time null hooks. The feature enables no other solver switch.
 
 A completed network contradiction returns before any incumbent is proposed or
 used. It is an original-model certificate, including the declared variable box,
@@ -32,7 +32,7 @@ entry across copied worker contexts; stack inspection is not an ownership test.
 The first native attempt consumes the plan; a later solve clears any unused
 plan before preparing its own. Plans are never inherited by another model.
 Model documents omit the pending plan and entry identity as runtime caches;
-a reloaded model must certify afresh.
+a reloaded model must certify afresh. Pickle discards the pending plan too. The last entry identity remains until the next preparation so copied worker contexts cannot recapture it.
 
 ## Every incumbent-accepting route in the admitted native attempt
 
