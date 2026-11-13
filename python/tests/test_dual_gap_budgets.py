@@ -60,21 +60,28 @@ def test_tolerance_band_leaf_blocks_exact_completion():
 
 
 def test_equal_optima_refuse_single_tuple_fixing():
-    m = Model()
-    x = m.integer("x", lb=0, ub=1)
-    m.minimize((x - 0.5) ** 2)
-    got = engine(m).run()
-    assert got.counters["ties"] and got.counters["fixings"] == 0
-    assert got.value == F(1, 4)
+    for center in [0.5, 0.5000001]:
+        m = Model()
+        x = m.integer("x", lb=0, ub=1)
+        m.minimize((x - center) ** 2)
+        got = engine(m).run()
+        # A second distinct tuple blocks fixing even when its value differs
+        # from the exact winner but lies inside the objective allowance.
+        assert got.counters["ties"] and got.counters["fixings"] == 0
+        assert got.value == min(F(center) ** 2, (1 - F(center)) ** 2)
 
 
 def test_rounded_bound_violation_is_not_an_exact_winner():
-    m = Model()
-    x = m.integer("x", lb=0.0000005, ub=2)
-    m.minimize(x * x)
-    got = engine(m).run()
-    assert got.value is None and got.lower <= 0
-    assert got.counters["ambiguous"] > 0
+    from discopt.validation.feasibility import verify_point
+
+    for lower, integer in [(0.0000005, 0), (1.00005, 1)]:
+        m = Model()
+        x = m.integer("x", lb=lower, ub=integer + 2)
+        m.minimize((x - integer) ** 2)
+        assert verify_point(m, np.asarray([float(integer)]), with_objective=True).ok
+        got = engine(m).run()
+        assert got.value is None and got.lower <= 0
+        assert got.counters["ambiguous"] > 0
 
 
 def test_cancellation_envelope_covers_an_accepted_integer():
