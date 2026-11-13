@@ -65,7 +65,7 @@ from discopt.constants import SENTINEL_THRESHOLD as _SENTINEL_THRESHOLD
 
 # Select at import time. The ordinary solve has the same locals and call depth
 # for switch-off and gate refusals; no wrapper is installed on either entry.
-_DUALGAP_ENABLED = _dualgap_os.environ.get("DISCOPT_DUAL_GAP_BUDGETS", "0") == "1"
+_DUALGAP_ENABLED = _dualgap_os.environ.get("DISCOPT_DUAL_GAP_BUDGETS", "1") == "1"
 
 def _dualgap_step(*args):
     from discopt._relax.dual_gap_budgets import step
