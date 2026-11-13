@@ -62,6 +62,15 @@ import numpy as np
 
 from discopt.constants import SENTINEL_THRESHOLD as _SENTINEL_THRESHOLD
 
+# Select at import time. The ordinary solve has the same locals and call depth
+# for switch-off and gate refusals; no wrapper is installed on either entry.
+_DUALGAP_ENABLED = _os.environ.get("DISCOPT_DUAL_GAP_BUDGETS", "1") == "1"
+
+def _dualgap_step(*args):
+    from discopt._relax.dual_gap_budgets import step
+    return step(*args)
+
+
 
 def _lp_spatial_fallback_enabled() -> bool:
     """#844 no-incumbent fallback to the LP-per-node spatial engine.
@@ -4546,6 +4555,7 @@ _NON_GAP_CERTIFICATE_STATUSES = frozenset({"infeasible"})
 #:
 #: * ``"bnb_tree"`` -- the branch-and-bound frontier minimum, over a tree in
 #:   which every node's bound entered with a soundness proof.
+#: * ``"exact_model"`` -- an exhaustive original stored-model integer certificate.
 #: * ``"convex_proof"`` -- the objective value at a KKT point of a model *proved*
 #:   convex. A local minimum of a convex problem is the global minimum, so the
 #:   incumbent is simultaneously a valid lower bound.
@@ -4562,7 +4572,7 @@ _NON_GAP_CERTIFICATE_STATUSES = frozenset({"infeasible"})
 #: ``"exact_search"`` is a completed exact finite-domain proof whose attainer
 #: passes the original model verifier.
 BOUND_SOURCES = frozenset(
-    {"bnb_tree", "convex_proof", "root_relaxation", "lp_dual", "external_solver", "exact_search"}
+    {"bnb_tree", "convex_proof", "exact_model", "root_relaxation", "lp_dual", "external_solver", "exact_search"}
 )
 
 #: Statuses that make no claim about the GLOBAL problem (#1148). Imported from
@@ -10437,6 +10447,23 @@ class Model:
         from discopt.solver import _validate_solve_budgets
 
         _validate_solve_budgets(gap_tolerance, time_limit)
+
+        if _DUALGAP_ENABLED:
+            result = _dualgap_step(
+                self, max(0.0, time_limit - (_time.perf_counter() - _t_solve0)),
+                gap_tolerance, abs_gap_tolerance,
+                solver is None and not stream and not sensitivity and not llm
+                and lazy_constraints is None and incumbent_callback is None
+                and node_callback is None and cut_callback is None and debug is None
+                and initial_solution is None and warm_start is None and tuning is None
+                and not skip_convex_check and nlp_bb is None and not validate
+                and threads == 1 and not gauss_newton and verify_incumbent
+                and all(k == "max_nodes" for k in kwargs)
+                and ("max_nodes" not in kwargs or isinstance(kwargs["max_nodes"], int)
+                     and kwargs["max_nodes"] > 0),
+            )
+            if result is not None:
+                return result
 
         # A declared complementarity relation that no lowering emitted rows for
         # would be solved as if the condition were absent — and certified
