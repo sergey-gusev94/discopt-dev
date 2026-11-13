@@ -14525,6 +14525,7 @@ def solve_model(
         if result[0] is not None:
             return result[0]
         time_limit = result[1]
+        _ipx_entry_args["time_limit"] = time_limit
         del result
     # #1959: set where this call adopts the lift as a race's opening lift SLICE;
     # read at the MILP engine's deferral below.

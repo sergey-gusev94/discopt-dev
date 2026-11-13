@@ -822,3 +822,45 @@ def test_preparation_remaining_budget_reaches_the_ordinary_route(monkeypatch):
     assert result.status == "optimal"
     assert 7.25 < seen["input"] <= 12.0
     assert seen["remaining"] == 7.25
+
+
+def test_preparation_remaining_budget_reaches_the_default_lift_race(monkeypatch):
+    from pathlib import Path
+    import discopt.solver as solver
+    from discopt.modeling.core import SolveResult
+
+    seen = {}
+    def prepare(model, options):
+        seen["input"] = options["time_limit"]
+        seen["remaining"] = options["time_limit"] - 5.0
+        return None, seen["remaining"]
+    def race(options, start, maximize):
+        seen["race"] = options["time_limit"]
+        return SolveResult(status="time_limit")
+    monkeypatch.delenv("DISCOPT_IPX_RACE", raising=False)
+    monkeypatch.delenv("DISCOPT_IPX_CHEAP_FIRST", raising=False)
+    monkeypatch.setattr(solver, "_mixfix_prepare", prepare)
+    monkeypatch.setattr(solver, "_ipx_lift_race", race)
+    model = dm.from_nl(str(Path(__file__).parent / "data/minlplib/prob03.nl"))
+    model.solve(time_limit=60.0, threads=1)
+    assert seen["race"] == seen["remaining"]
+    assert seen["input"] - seen["race"] == 5.0
+
+
+def test_depth_cap_returns_the_box_before_recursing():
+    # A direct certifier call has no preparation exception boundary that could
+    # hide an unbounded dependency traversal as a refusal.
+    model = dm.Model()
+    n = 600
+    stock = [model.continuous(f"s{i}", lb=0, ub=1) for i in range(n + 1)]
+    quality = [model.continuous(f"x{i}", lb=.3, ub=1) for i in range(n)]
+    z = model.binary("z")
+    for i in range(n):
+        model.subject_to(stock[i + 1] - stock[i] == 0)
+        model.subject_to(quality[i] * stock[i + 1]
+                         - (.3 if i == 0 else quality[i - 1]) * stock[i] == 0)
+    model.subject_to(stock[-1] <= z)
+    model.subject_to(quality[-1] + .8 * z <= 1)
+    model.minimize(stock[-1])
+    _, proof = certify(model)
+    assert proof.caps
