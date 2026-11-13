@@ -546,3 +546,13 @@ def test_preview_rejects_invalid_native_shapes():
         dual_gap_preview([[([1, 1], 1.0)]], [], [], [0.0], [1.0])
     with pytest.raises(ValueError, match="invalid dual-gap"):
         dual_gap_preview([[([0, 0], math.nan)]], [], [], [0.0], [1.0])
+
+
+def test_floating_capture_work_cap_is_independent_of_dimension():
+    from discopt._relax.dual_gap_budgets import _PreviewWork
+
+    work = _PreviewWork(float_limit=12)
+    assert work.op("+", 1.0, 2.0) == 3.0
+    assert work.op("*", 2.0, 3.0) == 6.0
+    with pytest.raises(Refuse, match="interval work"):
+        work.op("+", 1.0, 2.0)

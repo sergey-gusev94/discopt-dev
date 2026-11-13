@@ -565,7 +565,7 @@ def prepare(model, w):
     from discopt._rust import dual_gap_preview
 
     check_arithmetic_environment()
-    preview = _PreviewWork(float_limit=4_000_000, deadline=w.deadline)
+    preview = _PreviewWork(float_limit=65_536, deadline=w.deadline)
     try:
         source = capture(model, preview)
     finally:
