@@ -234,13 +234,35 @@ def test_unaccompanied_objective_and_refuted_tree_bound_are_not_certificates():
     assert not r.gap_certified and r.gap > 0
 
 
-def test_shared_activation_and_incompatible_fee_order_refuse():
-    m = direct()
-    y0, mu0, _, _, y1, mu1 = m._variables[:6]
-    m._constraints[4] = y0 <= mu1
-    m._constraints[5] = mu1 <= 3 * y0
-    with pytest.raises(Refusal):
-        decode(m)
+def test_shared_activation_refuses_before_search(monkeypatch):
+    import discopt._rust as rust
+    from discopt.validation.feasibility import verify_point
+
+    m = Model()
+    y = m.binary("y")
+    production = []
+    rolls = []
+    for j in range(2):
+        mu = m.integer(f"m{j}", lb=0, ub=3)
+        a = m.integer(f"a{j}", lb=1, ub=2)
+        m.subject_to(y <= mu)
+        m.subject_to(mu <= 3 * y)
+        m.subject_to(a >= 1)
+        m.subject_to(a <= 2)
+        production.append(mu * a)
+        rolls.append(mu)
+    m.subject_to(sum(production) >= 8)
+    m.minimize(sum(rolls) + y)
+    accepted = verify_point(m, np.array([1.0, 2.0, 2.0, 2.0, 2.0]), with_objective=True)
+    assert accepted.ok and accepted.objective == 5
+    # Demand needs four rolls and forces y=1. Charging y twice would give
+    # six; a witness-free frontier cannot rely on the witness-objective check.
+    monkeypatch.setattr(rust, "trim_loss_search", lambda *args: pytest.fail("search reached"))
+    with pytest.raises(Refusal, match="^shared activation$"):
+        attempt(m, 60)
+
+
+def test_incompatible_fee_order_refuses():
     with pytest.raises(Refusal, match="cap fee"):
         decode(direct(caps=(1, 2), fees=(0, 10)))
 
