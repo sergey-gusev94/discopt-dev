@@ -1302,7 +1302,7 @@ def step(model, fn, args, kwargs):
         try:
             a = attempt(model, remaining, start)
         except Exception as reason:
-            if os.environ.get("DISCOPT_FEATURE_MARKERS"):
+            if os.environ.get("DISCOPT_FEATURE_MARKERS", "0") == "1":
                 print("[trim-loss-cells] refusal=" + str(reason), file=sys.stderr)
     if a is not None:
         if _closed(a.upper, a.bound, gap, absolute):
@@ -1331,7 +1331,7 @@ def step(model, fn, args, kwargs):
         bound.arguments["time_limit"] = max(0.0, float(remaining) - elapsed)
         args = bound.args[1:]
         kwargs = bound.kwargs
-    if os.environ.get("DISCOPT_FEATURE_MARKERS"):
+    if os.environ.get("DISCOPT_FEATURE_MARKERS", "0") == "1":
         print(
             f"[feature] name=trim-loss-cells applicable={int(a is not None)} acted={acted} seconds={elapsed:.9f}",
             file=sys.stderr,

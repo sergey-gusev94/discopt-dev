@@ -765,6 +765,9 @@ def test_step_refuses_library_errors_and_respects_marker_switch(monkeypatch, cap
     monkeypatch.delenv("DISCOPT_FEATURE_MARKERS", raising=False)
     step(direct(), lambda self, time_limit=60: None, (), {})
     assert capsys.readouterr().err == ""
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "0")
+    step(direct(), lambda self, time_limit=60: None, (), {})
+    assert capsys.readouterr().err == ""
     monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     step(direct(), lambda self, time_limit=60: None, (), {})
     assert "[feature] name=trim-loss-cells" in capsys.readouterr().err

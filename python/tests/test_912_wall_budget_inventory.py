@@ -472,6 +472,14 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "if self.work > 10_000_000_000 or time.perf_counter() - self.start >= self.share:",
         "residual",
     ),
+    # The same protective share, polled inside prepaid candidate scans. The
+    # independent deterministic scalar-work cap and publication contract above
+    # are unchanged; prepayment alone cannot observe deadline exhaustion.
+    (
+        "solvers/trim_loss_cells.py",
+        "if time.perf_counter() - self.start >= self.share:",
+        "residual",
+    ),
     # #1624: the convex-route probe classifies under the caller's own deadline,
     # so classification stops when the caller's time_limit is spent -- the
     # ``contract`` role. The probe's work is bounded by its own budget, not this.
@@ -896,8 +904,10 @@ def test_residual_count_is_visible():
     # see its KNOWN entry.
     # Trim-loss cells adds a protective share alongside its exact scalar-work
     # limit; only a checked witness/frontier may survive that deadline.
-    assert len(residual) == 24, (
-        f"the #912 residual inventory changed ({len(residual)} entries, expected 24). "
+    # 24 -> 25 counts the second poll site of that same trim-loss share,
+    # inside prepaid scans. It adds no time allocation or work allowance.
+    assert len(residual) == 25, (
+        f"the #912 residual inventory changed ({len(residual)} entries, expected 25). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "
         "backlog — see the module docstring for the evidence and the condition that "
