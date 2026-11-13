@@ -472,7 +472,7 @@ _SLICE_CATEGORY = {(p, s): c for p, s, c in KNOWN_SLICES}
 
 # (module-relative path, source line, category). See the module docstring.
 KNOWN: tuple[tuple[str, str, str], ...] = (
-    # Default-OFF facility pricing: deterministic visits, columns, iterations
+    # Facility pricing: deterministic visits, columns, iterations
     # and exact-arithmetic caps govern ordinary work. These clocks are the
     # explicitly reviewed safety limits for proposals and weak progress; they
     # can change which certified price is retained on slow/large models, so

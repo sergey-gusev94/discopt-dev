@@ -14816,7 +14816,7 @@ def from_description(
 
 # Import-time selection leaves Model.solve's callable, frames and locals exactly
 # as in the baseline when this optional root certificate is disabled.
-if __import__("os").environ.get("DISCOPT_FACILITY_LAGRANGIAN", "0") == "1":
+if __import__("os").environ.get("DISCOPT_FACILITY_LAGRANGIAN", "1") == "1":
     from discopt._relax.facility_lagrangian import enabled_solve as _facility_solve
 
     Model.solve = _facility_solve(Model.solve)
