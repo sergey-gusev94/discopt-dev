@@ -1220,7 +1220,7 @@ def finish(model,result,raw=False):
                 pass
         # The cached floor already pays native original-pricing error. After
         # the deadline preserve the solver's checked incumbent and status.
-        if result.objective is not None and floor>(-1 if data.sense==ObjectiveSense.MAXIMIZE else 1)*result.objective:
+        if source_price is None and result.objective is not None and floor>(-1 if data.sense==ObjectiveSense.MAXIMIZE else 1)*result.objective:
             raise Refusal("prepared bound crosses reported incumbent")
         sign=-1 if data.sense==ObjectiveSense.MAXIMIZE else 1
         if source_price is not None:

@@ -782,3 +782,12 @@ def test_owner_exception_releases_the_prepared_session():
     old=getattr(m,'_frustrated_cycles',None)
     fc.prepare(m,10.,True)
     assert m._frustrated_cycles is not old
+
+
+def test_a_checked_certificate_contradiction_stays_fail_loud():
+    from discopt._relax.frustrated_cycles import prepare,finish
+    from discopt.modeling.core import SolveResult
+    m=triangle();prepare(m,10.,True);m._frustrated_cycles.raw_floor=.5
+    result=SolveResult(status='feasible',objective=0.,x={v.name:0. for v in m._variables},gap_certified=False)
+    with pytest.raises(AssertionError,match='source-priced incumbent'):
+        finish(m,result,True)
