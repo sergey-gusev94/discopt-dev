@@ -374,7 +374,7 @@ pub fn solve_lp_warm_csc(
     // usable dual. Failure-triggered; the cloned CSC is paid only when the flag is
     // on. A retry that also fails falls through to the original verdict.
     let retry_sp = super::linsolve::hardening_retry_available().then(|| sp.clone());
-    let sol = solve_lp_warm_csc_inner(sp, m, n, c, l, u, b, start, opts);
+    let sol = solve_lp_warm_csc_inner(sp, m, n, c, l, u, b, start, opts, false);
     if let Some(sp2) = retry_sp {
         if matches!(sol.status, LpStatus::Numerical | LpStatus::IterLimit) {
             // Bound the hardened re-solve: a completed factorization lets the simplex
@@ -402,7 +402,7 @@ pub fn solve_lp_warm_csc(
                 ..opts.clone()
             };
             let hardened = super::linsolve::with_hardening_active(|| {
-                solve_lp_warm_csc_inner(sp2, m, n, c, l, u, b, start, &opts_h)
+                solve_lp_warm_csc_inner(sp2, m, n, c, l, u, b, start, &opts_h, false)
             });
             if matches!(
                 hardened.status,
@@ -443,9 +443,25 @@ fn hardening_retry_iter_cap(m: usize, n: usize) -> usize {
 /// flag can never stall the enclosing solve even when many node LPs fail.
 const HARDENING_RETRY_DEADLINE_MS: u64 = 3000;
 
+/// Cold LP proposal with a cumulative pivot cap and zero overrun. Scaling and
+/// the original-space audit are retained; failed/audit-rejected proposals are
+/// returned without unscaled, dense, EXPAND or hardening retries.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_lp_proposal_csc(
+    sp: SparseCols,
+    m: usize,
+    n: usize,
+    c: &[f64],
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+    opts: &SimplexOptions,
+) -> LpSolve {
+    solve_lp_warm_csc_inner(sp, m, n, c, l, u, b, None, opts, true)
+}
+
 /// The body of [`solve_lp_warm_csc`] (scaling + warm/cold solve + the #649 unscaled
-/// retry). Split out so the #671 hardened retry can re-run it under
-/// [`super::linsolve::with_hardening_active`] without recursing.
+/// retry). Strict proposals share scaling/audits, but never enter recovery.
 #[allow(clippy::too_many_arguments)]
 fn solve_lp_warm_csc_inner(
     mut sp: SparseCols,
@@ -457,6 +473,7 @@ fn solve_lp_warm_csc_inner(
     b: &[f64],
     start: Option<&Basis>,
     opts: &SimplexOptions,
+    strict_proposal: bool,
 ) -> LpSolve {
     match Scaling::from_sparse(&sp, m, n) {
         Some(scaling) => {
@@ -465,7 +482,18 @@ fn solve_lp_warm_csc_inner(
             let b_s = scaling.scale_b(b);
             let l_s = scaling.scale_lower(l);
             let u_s = scaling.scale_upper(u);
-            let mut sol = solve_csc_core(&sp, m, n, &c_s, &l_s, &u_s, &b_s, start, opts);
+            let mut sol = solve_csc_core(
+                &sp,
+                m,
+                n,
+                &c_s,
+                &l_s,
+                &u_s,
+                &b_s,
+                start,
+                opts,
+                strict_proposal,
+            );
             // Map x and the dual/Farkas/primal-ray certificates back to the
             // original space (see the matching note in `solve_lp_warm`).
             scaling.unscale_x(&mut sol.x);
@@ -486,9 +514,9 @@ fn solve_lp_warm_csc_inner(
             // so a returned Optimal/Infeasible/Unbounded is genuine — we never
             // accept a scaled point the audit rejected, only recover a bound the
             // scaling lost. No allocation on the success path (the common case).
-            if matches!(sol.status, LpStatus::Numerical | LpStatus::IterLimit) {
+            if !strict_proposal && matches!(sol.status, LpStatus::Numerical | LpStatus::IterLimit) {
                 scaling.unscale_cols(&mut sp); // exact pow2 → original matrix
-                let alt = solve_csc_core(&sp, m, n, c, l, u, b, start, opts);
+                let alt = solve_csc_core(&sp, m, n, c, l, u, b, start, opts, false);
                 if matches!(
                     alt.status,
                     LpStatus::Optimal | LpStatus::Infeasible | LpStatus::Unbounded
@@ -504,7 +532,10 @@ fn solve_lp_warm_csc_inner(
             if sol.status == LpStatus::Optimal {
                 scaling.unscale_cols(&mut sp); // exact pow2 → original matrix
                 if optimal_fails_original_audit(&sol, &sp, m, n, b, l, u) {
-                    let alt = solve_csc_core(&sp, m, n, c, l, u, b, start, opts);
+                    if strict_proposal {
+                        return downgrade_false_optimal(sol);
+                    }
+                    let alt = solve_csc_core(&sp, m, n, c, l, u, b, start, opts, false);
                     return if retry_decided(&alt) {
                         alt
                     } else {
@@ -514,7 +545,7 @@ fn solve_lp_warm_csc_inner(
             }
             sol
         }
-        None => solve_csc_core(&sp, m, n, c, l, u, b, start, opts),
+        None => solve_csc_core(&sp, m, n, c, l, u, b, start, opts, strict_proposal),
     }
 }
 
@@ -801,7 +832,12 @@ fn solve_csc_core(
     b: &[f64],
     start: Option<&Basis>,
     opts: &SimplexOptions,
+    strict_proposal: bool,
 ) -> LpSolve {
+    if strict_proposal {
+        debug_assert!(start.is_none());
+        return super::primal::solve_lp_cols_proposal(sp.clone(), m, n, c, l, u, b, opts);
+    }
     match start {
         Some(basis) => match PreparedDual::prepare_cols(sp, m, n, c, l, u, basis, opts) {
             Some(p) => warm_dual_armed(&p, sp, m, n, c, l, u, b, basis, opts),
@@ -3385,7 +3421,7 @@ mod tests {
         let mut o = opts();
         o.bank_deadline_duals = true;
 
-        let cold = solve_csc_core(&sp, m, n, &c, &l, &u, &b, None, &o);
+        let cold = solve_csc_core(&sp, m, n, &c, &l, &u, &b, None, &o, false);
         let rejects = crate::profile::counter(crate::profile::Ctr::UnboundedRejectRowResidual)
             + crate::profile::counter(crate::profile::Ctr::UnboundedRejectObjective)
             + crate::profile::counter(crate::profile::Ctr::UnboundedRejectBox);
