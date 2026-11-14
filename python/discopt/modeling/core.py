@@ -5852,11 +5852,13 @@ _PREWORK = _PreworkClock()
 
 
 def last_solve_prework_seconds() -> float:
-    """Wall ``Model.solve`` spent on this thread before handing over to
-    ``solve_model`` -- the amount deducted from ``time_limit`` (the convex-kernel
-    attempt, :func:`discopt.solvers._convex_kernel.last_attempt_seconds`, is part
-    of it). Read it after a solve to compute exactly what the default path was
-    given; 0.0 on a thread that has not solved."""
+    """Preparation deducted from the solve's ``time_limit`` on this thread.
+
+    Includes Model.solve's preparation, the convex-kernel attempt and accepted
+    nuclear-root work, including work returned from a deep-recursion worker.
+    Read it after a solve to compute what the default path was given; 0.0 on a
+    thread that has not solved.
+    """
     return _PREWORK.seconds
 
 
