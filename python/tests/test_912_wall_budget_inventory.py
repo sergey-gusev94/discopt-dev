@@ -358,6 +358,13 @@ def _scan_carved_slice() -> set[tuple[str, str]]:
 # time that gates nothing. (The gate it feeds, when there is one, is recorded
 # separately in ``KNOWN`` under its own category.)
 KNOWN_SLICES: tuple[tuple[str, str, str], ...] = (
+    # Both entry clocks count already-spent gate work against the same caller
+    # deadline; choosing the earlier start allocates no extra time slice.
+    (
+        "modeling/core.py",
+        "min(_t_solve0, _time.perf_counter() - self.__dict__.pop('_trim_loss_prework'))",
+        "contract",
+    ),
     # Caps one piece LP of the integer-ratio dive by what is left of the dive's
     # own deadline. That deadline is already ``_role2``-suppressed at its origin
     # (``mccormick_lp``, recorded in KNOWN), so under the flag it is ``None`` and

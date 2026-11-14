@@ -452,6 +452,51 @@ print(json.dumps(out))"""
         assert json.loads(got) == json.loads(expected)
 
 
+def test_facility_wrapper_forwarded_defaults_allow_exact_completion(monkeypatch):
+    import inspect
+    import discopt.modeling.core as core
+
+    original = core._trim_loss_step
+    forwarded = []
+
+    def observe(model, fn, args, kwargs):
+        forwarded.append(inspect.signature(fn).bind_partial(model, *args, **kwargs).arguments)
+        return original(model, fn, args, kwargs)
+
+    monkeypatch.setattr(core, "_trim_loss_step", observe)
+    result = direct().solve(time_limit=60, threads=1)
+    assert forwarded and forwarded[0]["lazy_constraints"] is None
+    assert forwarded[0]["verify_incumbent"] is True
+    assert result.status == "optimal" and result.node_count == 0
+    assert result.bound_source == "trim_loss_cells" and result.gap_certified
+
+
+@pytest.mark.parametrize("option,value", [
+    ("sensitivity", True),
+    ("skip_convex_check", True),
+    ("node_callback", lambda *args: None),
+    ("unknown_solve_option", None),
+])
+def test_nondefault_unsupported_options_still_refuse(monkeypatch, option, value):
+    import inspect
+    import discopt.solvers.trim_loss_cells as feature
+
+    def unexpected_attempt(*args):
+        pytest.fail("unsupported solve option reached exact search")
+
+    monkeypatch.setattr(feature, "attempt", unexpected_attempt)
+    m = direct()
+    bound = inspect.signature(Model.solve).bind_partial(m, time_limit=60)
+    bound.apply_defaults()
+    args, kwargs = bound.args[1:], {**bound.kwargs, option: value}
+    # Overrides of named parameters must not also be passed positionally.
+    if option in bound.arguments:
+        bound.arguments[option] = value
+        args, kwargs = bound.args[1:], bound.kwargs
+    result, kept_args, kept_kwargs = step(m, Model.solve, args, kwargs)
+    assert result is None and kept_args == args and kept_kwargs == kwargs
+
+
 TARGETS = {
     "tln2": ([15, 15], 2, 5.3),
     "tln4": ([12] * 4, 34, 8.3),

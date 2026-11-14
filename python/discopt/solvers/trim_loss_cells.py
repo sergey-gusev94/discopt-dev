@@ -1369,6 +1369,19 @@ def step(model, fn, args, kwargs):
         "verbose",
         "solver",
     }
+    # Main's outer solve wrappers can forward the whole signature explicitly.
+    # Ignore unsupported options only when they retain the solver's default;
+    # leave the caller's actual arguments untouched for ordinary continuation.
+    for name, parameter in signature.parameters.items():
+        if name in allowed or name not in options or parameter.default is inspect.Parameter.empty:
+            continue
+        value = options[name]
+        if value is parameter.default or (
+            type(value) in (str, bool, int, float)
+            and type(value) is type(parameter.default)
+            and value == parameter.default
+        ):
+            options.pop(name)
     eligible = not (set(options) - allowed) and options.get("solver") in (None, "auto")
     remaining = options.get("time_limit", 3600.0)
     gap = options.get("gap_tolerance", 1e-4)
