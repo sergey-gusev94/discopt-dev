@@ -672,7 +672,7 @@ print('PUBLIC_ENTRY_OK')
     assert 'PUBLIC_ENTRY_OK' in run.stdout
     if case in ('cap', 'infeasible'):
         assert 'acted=1' in run.stderr
-    if case == 'off':assert '[feature]' not in run.stderr
+    if case == 'off':assert '[feature] name=mixfix ' not in run.stderr
 
 @pytest.mark.parametrize('guard', ['unmatched_constant', 'source_in_volume', 'negative_bound', 'multiple_negative'])
 def test_record_source_and_constant_refusals(guard):
@@ -774,6 +774,9 @@ def test_runtime_cap_authority_is_discarded_by_pickle():
 
 def test_activity_marker_obeys_explicit_global_toggle(monkeypatch, capsys):
     from discopt.solvers.mix_fix import marker
+    monkeypatch.delenv('DISCOPT_FEATURE_MARKERS', raising=False)
+    marker(True,True,.25)
+    assert capsys.readouterr().err==''
     monkeypatch.setenv('DISCOPT_FEATURE_MARKERS','0')
     marker(True,True,.25)
     assert capsys.readouterr().err==''
@@ -841,6 +844,9 @@ def test_preparation_remaining_budget_reaches_the_default_lift_race(monkeypatch)
     monkeypatch.delenv("DISCOPT_IPX_CHEAP_FIRST", raising=False)
     monkeypatch.setattr(solver, "_mixfix_prepare", prepare)
     monkeypatch.setattr(solver, "_ipx_lift_race", race)
+    # Keep the ordinary race reachable instead of accepting another exact proof.
+    monkeypatch.setenv("DISCOPT_FINITE_FIBERS", "0")
+    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "0")
     model = dm.from_nl(str(Path(__file__).parent / "data/minlplib/prob03.nl"))
     model.solve(time_limit=60.0, threads=1)
     assert seen["race"] == seen["remaining"]

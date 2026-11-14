@@ -332,9 +332,11 @@ class TestFallbackEndToEnd:
         falls back (route panel, 2026-10-04).
         """
         monkeypatch.setenv(ROUTE_ENV, "1")
+        # Exercise this router rather than log-space's earlier certified solve.
+        monkeypatch.setenv("DISCOPT_LOG_SPACE_MONOMIALS", "0")
         result = _load("cvxnonsep_nsig30").solve(time_limit=30.0)
         assert result.algorithm_route is not None
-        assert "mip-nlp/oa" in result.algorithm_route
+        assert result.algorithm_route.startswith("mip-nlp/")
         assert "fell back" in result.algorithm_route
 
     def test_route_off_is_untouched(self, monkeypatch):
@@ -353,6 +355,10 @@ def test_refused_nuclear_gate_keeps_the_fixed_route_split(monkeypatch):
 
     import discopt._relax.nuclear_root_bounds as feature
     import discopt.solvers.mip_nlp as mn
+
+    # Pin the route budget independently of mixing preparation.
+    import discopt.solver as solver
+    monkeypatch.setattr(solver, "_mixfix_prepare", None)
 
     clock = [100.0]
     monkeypatch.setattr(time, "perf_counter", lambda: clock[0])

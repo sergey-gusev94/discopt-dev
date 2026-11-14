@@ -967,7 +967,7 @@ class NativeCaps:
 
 
 def marker(applicable, acted, seconds):
-    if os.environ.get("DISCOPT_FEATURE_MARKERS", "1") == "0":
+    if os.environ.get("DISCOPT_FEATURE_MARKERS", "0") == "0":
         return
     print(f'[feature] name=mixfix applicable={int(applicable)} '
           f'acted={int(acted)} seconds={seconds:.9f}', file=sys.stderr, flush=True)

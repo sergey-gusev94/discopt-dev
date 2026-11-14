@@ -970,6 +970,9 @@ def test_deep_recursion_worker_returns_its_independent_certificate(monkeypatch):
 def test_gate_budget_and_prework_are_charged_only_on_acceptance(monkeypatch, accepted):
     import discopt._relax.nuclear_root_bounds as feature
     import discopt.solver as solver
+
+    # This test measures nuclear preparation alone.
+    monkeypatch.setattr(solver, "_mixfix_prepare", None)
     from discopt.modeling.core import _PREWORK, SolveResult, last_solve_prework_seconds
 
     clock = [100.0]
