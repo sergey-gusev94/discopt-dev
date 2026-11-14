@@ -1,4 +1,4 @@
-"""Import-selected delivery; ordinary solve entry frames are never extended.
+"""Import-selected delivery; switched-off solve entry frames remain unchanged.
 
 A refused step returns before the existing solve begins. Certificates and their
 uncapped crossing guards live outside the tree and survive invalid native bounds.

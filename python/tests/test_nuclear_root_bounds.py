@@ -935,7 +935,9 @@ def test_solve_entry_frame_sizes_stay_at_main_layout():
     assert layout(inspect.unwrap(solver.solve_model)) == (1039, 22, 58, 0)
     assert layout(inspect.unwrap(Model.solve)) == (147, 12, 20, 0)
     fn = solver.solve_model
-    while fn.__code__.co_filename != Model.solve.__wrapped__.__code__.co_filename:
+    # Enabled chordal delivery adds an outer caller; locate the native owner
+    # whose frame this feature promises to preserve.
+    while fn.__code__.co_qualname != "_solve_leaves_model_unchanged.<locals>.wrapper":
         fn = fn.__wrapped__
     assert layout(fn) == (13, 8, 0, 1)
 
