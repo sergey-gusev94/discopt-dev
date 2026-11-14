@@ -272,8 +272,11 @@ def test_preparation_returns_certified_infeasible_without_search(capsys):
     assert 'acted=1' in capsys.readouterr().err
 
 
-def test_refusal_returns_remaining_time_before_ordinary_call():
+def test_refusal_preserves_unrelated_route_budget(monkeypatch):
+    import discopt.solvers.mix_fix as mf
     from discopt.solvers.mix_fix import prepare
+    ticks = iter([100.0, 100.25, 100.5])
+    monkeypatch.setattr(mf.time, 'monotonic', lambda: next(ticks))
     model = delivery_toy()
     calls = []
 
@@ -282,9 +285,31 @@ def test_refusal_returns_remaining_time_before_ordinary_call():
         return object()
 
     result, remaining = prepare(model, {'time_limit': 12, 'solver': 'scip'})
-    assert result is None and 0 < remaining <= 12
+    assert result is None and remaining == 12
     ordinary(model, time_limit=remaining, solver='scip')
     assert calls == [(model, remaining, 'scip', {})]
+
+
+@pytest.mark.parametrize('stage', ['screen', 'structural_screen', 'source_map_screen'])
+def test_screen_refusal_preserves_budget_without_capture(monkeypatch, stage):
+    import discopt.solvers.mix_fix as mf
+    clock = [100.0]
+    monkeypatch.setattr(mf.time, 'monotonic', lambda: clock[0])
+
+    def refuse(model, budget):
+        clock[0] += 0.25
+        raise Refusal('unrelated model')
+
+    def unexpected(*args):
+        pytest.fail('a refused screen reached coefficient capture')
+
+    monkeypatch.setattr(mf, stage, refuse)
+    monkeypatch.setattr(mf, 'capture', unexpected)
+    model = delivery_toy()
+    before = [(v.lb, v.ub) for v in model._variables]
+    assert mf.prepare(model, {'time_limit': 60}) == (None, 60)
+    assert not hasattr(model, '_mixfix_pending_native')
+    assert [(v.lb, v.ub) for v in model._variables] == before
 
 
 def test_large_affine_objective_uses_a_degree_screen():
