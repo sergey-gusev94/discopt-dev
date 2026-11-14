@@ -884,3 +884,69 @@ def test_a_checked_certificate_contradiction_stays_fail_loud():
     result=SolveResult(status='feasible',objective=0.,x={v.name:0. for v in m._variables},gap_certified=False)
     with pytest.raises(AssertionError,match='source-priced incumbent'):
         finish(m,result,True)
+
+
+@pytest.mark.parametrize('sense', ['<=', '>=', '=='])
+def test_canonical_screen_refuses_before_expansion(monkeypatch, sense):
+    import discopt._relax.frustrated_cycles as fc
+    m = triangle()
+    x = m._variables[0]
+    body = x - (F(1, 4) if sense != '>=' else F(3, 4))
+    m.subject_to(body <= 0 if sense == '<=' else body >= 0 if sense == '>=' else body == 0)
+    def unexpected(*args, **kwargs):
+        pytest.fail('screened model reached polynomial expansion')
+    monkeypatch.setattr(fc, 'capture', unexpected)
+    fc.prepare(m, 60)
+    assert not hasattr(m, '_frustrated_cycles')
+
+
+def test_canonical_screen_exact_arithmetic_and_reused_parameters():
+    from discopt._relax.frustrated_cycles import _screen
+    m = triangle()
+    x, y = m._variables[:2]
+    # Stored binary64 cancellation has an exact value of zero at half.
+    m.subject_to((2**60*x + y - 2**60*x - .5) == 0)
+    _screen(m)
+    m.subject_to(-x + y >= 0)
+    _screen(m)
+    m.subject_to(x + y - 1 - 2**-52 >= 0)
+    with pytest.raises(Refusal, match='canonical half-point'):
+        _screen(m)
+
+
+def test_canonical_screen_unknown_rows_do_not_supply_a_certificate():
+    from discopt._relax.frustrated_cycles import _screen
+    m = triangle()
+    x, y = m._variables[:2]
+    z = m.continuous('nonunit', lb=0, ub=2)
+    fixed = m.continuous('fixed', lb=2, ub=2)
+    m.subject_to(x*y >= 1)  # Nonaffine: leave it to capture.
+    m.subject_to(x + z >= 2)  # Unknown nonunit coordinate.
+    m.subject_to((fixed*x)/2 - .5 == 0)
+    _screen(m)
+    with pytest.raises(Refusal):
+        capture(m)
+
+
+def test_canonical_screen_is_an_extra_predictor_for_linear_coordinates():
+    from discopt._relax.frustrated_cycles import _screen
+    m = triangle()
+    y = m.continuous('linear', lb=0, ub=1)
+    m.minimize(m._objective.expression + y)
+    m.subject_to(y <= 0)
+    capture(m)  # The full predictor puts this nonproduct coordinate at zero.
+    with pytest.raises(Refusal, match='canonical half-point'):
+        _screen(m)
+
+
+def test_canonical_screen_has_a_deterministic_visit_budget():
+    from discopt._relax.frustrated_cycles import _screen
+    m = triangle()
+    x = m._variables[0]
+    # Unique nodes exceed the traversal budget without polynomial expansion.
+    expr = x
+    for _ in range(100_001):
+        expr = expr + 0
+    m.subject_to(expr >= 0)
+    with pytest.raises(Refusal, match='canonical screen visit budget'):
+        _screen(m)

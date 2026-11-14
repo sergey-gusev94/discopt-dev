@@ -314,6 +314,86 @@ def _evaluate(poly, point, products=None, *, deadline=math.inf):
     return result
 
 
+def _screen(model):
+    """Refuse failed canonical half points before polynomial expansion.
+
+    Only syntactically affine scalar rows on unit or fixed variables are
+    tested. Other rows are unknown, not satisfied. This extra predictor may
+    refuse a model whose nonproduct linear coordinates would use endpoints
+    in capture; it never supplies a premise to a row or bound certificate.
+    A fixed 100,000-node visit cap also refuses before expensive normalization.
+    """
+    cache = {}
+    visits = 0
+    for row in model._constraints:
+        if not isinstance(row, Constraint) or row.rhs != 0:
+            continue
+        stack = [(row.body, False)]
+        while stack:
+            node, ready = stack.pop()
+            key = id(node)
+            if key in cache:
+                continue
+            if not ready:
+                visits += 1
+                if visits > 100_000:
+                    raise Refusal("canonical screen visit budget")
+                if isinstance(node, Variable) and node.size == 1:
+                    lo, hi = np.asarray(node.lb), np.asarray(node.ub)
+                    if lo.size == hi.size == 1:
+                        lo, hi = float(lo.reshape(())), float(hi.reshape(()))
+                        cache[key] = ((0, _number(lo)) if lo == hi else
+                                      (1, HALF) if (lo, hi) == (0., 1.) else None)
+                    else:
+                        cache[key] = None
+                    continue
+                if isinstance(node, (Constant, Parameter)):
+                    v = np.asarray(node.value)
+                    cache[key] = (0, _number(v.reshape(()))) if v.size == 1 else None
+                    continue
+                if isinstance(node, BinaryOp) and node.op in ("+", "-", "*", "/"):
+                    children = [node.left, node.right]
+                elif isinstance(node, UnaryOp) and node.op == "neg":
+                    children = [node.operand]
+                elif isinstance(node, SumOverExpression):
+                    children = node.terms
+                elif isinstance(node, SumExpression):
+                    # Array reductions are left to the full reader.
+                    cache[key] = None
+                    continue
+                else:
+                    cache[key] = None
+                    continue
+                stack.append((node, True))
+                stack.extend((child, False) for child in reversed(children))
+                continue
+            if isinstance(node, BinaryOp):
+                a, b = cache[id(node.left)], cache[id(node.right)]
+                value = None
+                if a is not None and b is not None:
+                    da, va = a; db, vb = b
+                    if node.op in ("+", "-"):
+                        value = max(da, db), _checked(va + vb if node.op == "+" else va - vb)
+                    elif node.op == "*" and da + db <= 1:
+                        value = da + db, _checked(va * vb)
+                    elif node.op == "/" and db == 0 and vb:
+                        value = da, _checked(va / vb)
+            elif isinstance(node, UnaryOp):
+                a = cache[id(node.operand)]
+                value = (a[0], -a[1]) if a is not None else None
+            else:
+                terms = [cache[id(child)] for child in node.terms]
+                value = None if any(t is None for t in terms) else (
+                    max((t[0] for t in terms), default=0),
+                    _checked(sum((t[1] for t in terms), ZERO)))
+            cache[key] = value
+        value = cache[id(row.body)]
+        if value is not None:
+            v = value[1]
+            if row.sense == "==" and v != 0 or row.sense == "<=" and v > 0 or row.sense == ">=" and v < 0:
+                raise Refusal("canonical half-point screen")
+
+
 def capture(model, *, deadline=math.inf):
     """Production structural gate, independent of model names and graph degree."""
     if model._objective is None:
@@ -668,6 +748,7 @@ def prepare(model,time_limit,outer=False,gap_tolerance=1e-4,abs_gap_tolerance=No
             if units>=2: break
         if units<2:
             raise Refusal("fewer than two unit coordinates")
+        _screen(model)
         data=capture(model,deadline=started+limit)
         data.deadline=started+limit
         if time.perf_counter()<data.deadline:
