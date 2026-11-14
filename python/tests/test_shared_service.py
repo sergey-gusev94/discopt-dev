@@ -289,6 +289,8 @@ def test_array_power_prefilter_refuses_without_exact_parsing(monkeypatch):
 def test_matching_refusal_preserves_the_owner_budget(monkeypatch):
     from discopt.modeling import core
     from discopt._relax import shared_service as ss
+    # The two-tick clock measures this separator alone, not other proof gates.
+    monkeypatch.setattr(core, '_TRIM_LOSS_CELLS', False)
     monkeypatch.setenv('DISCOPT_SHARED_SERVICE_PERSPECTIVE','1')
     monkeypatch.setattr(ss,'prepare',lambda m:ss.PreparedRows(matched=True))
     ticks=iter([10.,12.]);monkeypatch.setattr(core._time,'perf_counter',lambda:next(ticks))
@@ -367,6 +369,8 @@ def test_accepted_owner_deducts_preparation_and_preserves_other_arguments(monkey
     from discopt._relax import shared_service as ss
     from discopt.modeling import core
 
+    # The two-tick clock measures this separator alone, not other proof gates.
+    monkeypatch.setattr(core, '_TRIM_LOSS_CELLS', False)
     monkeypatch.setenv('DISCOPT_SHARED_SERVICE_PERSPECTIVE', '1')
     m = Model()
     x = m.continuous('x', lb=0, ub=2)
