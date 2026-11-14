@@ -13150,9 +13150,18 @@ def _nuclear_bound_scope():
     # The existing deep-recursion worker copies the context. Share this call's
     # cell so its certificate returns to the caller; nested solves get new cells.
     token = _NUCLEAR_BOUND.set([None, 0.0])
+    if _PARTITION_PATTERNS:
+        from discopt.solvers.partition_patterns import _ACTIVE_REQUEST
+
+        # A nuclear clone differs from the caller held by the timing wrapper.
+        # Restore the enclosing request even when that clone returns or raises
+        # before the ordinary partition cleanup can identify its owner.
+        partition_token = _ACTIVE_REQUEST.set(_ACTIVE_REQUEST.get())
     try:
         yield
     finally:
+        if _PARTITION_PATTERNS:
+            _ACTIVE_REQUEST.reset(partition_token)
         _NUCLEAR_BOUND.reset(token)
 
 

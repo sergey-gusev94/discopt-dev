@@ -998,3 +998,59 @@ def test_gate_budget_and_prework_are_charged_only_on_acceptance(monkeypatch, acc
         m.solve(solver="pounce", time_limit=20, threads=1)
         assert last_solve_prework_seconds() == (2.0 if accepted and switch == "1" else 0.0)
     assert seen == [20.0, 18.0 if accepted else 20.0]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("raises", [False, True])
+def test_nuclear_clone_restores_partition_request_for_the_next_solve(monkeypatch, raises):
+    import discopt._relax.nuclear_root_bounds as nuclear
+    import discopt.solver as solver
+    import discopt.solvers.partition_patterns as partition
+    from discopt.modeling.core import SolveResult
+
+    if not solver._PARTITION_PATTERNS:
+        pytest.skip("requires the import-time partition switch")
+    monkeypatch.setenv("DISCOPT_NUCLEAR_ROOT_BOUNDS", "1")
+    monkeypatch.setenv("DISCOPT_FRACTIONAL_HOMOGENIZATION", "0")
+    monkeypatch.setenv("DISCOPT_LOG_SPACE_MONOMIALS", "0")
+    monkeypatch.setenv("DISCOPT_SHARED_SERVICE_PERSPECTIVE", "0")
+    attempts = []
+    routed = []
+
+    def bound(model, **kwargs):
+        return (0, 1.3) if model.name == "nuclear-clone" else None
+
+    def attempt(model, seconds, **kwargs):
+        attempts.append(model.name)
+        raise partition.Refusal("controlled structural refusal")
+
+    def route(model, **kwargs):
+        routed.append(model)
+        if raises and model.name == "nuclear-clone":
+            raise RuntimeError("failure after nuclear cloning")
+        return SolveResult(status="unknown")
+
+    monkeypatch.setattr(nuclear, "eigenvalue_bound", bound)
+    monkeypatch.setattr(partition, "attempt", attempt)
+    monkeypatch.setattr(solver, "_solve_pounce_route", route)
+    m = dm.Model("nuclear-clone")
+    x = m.continuous("carrier", lb=0, ub=10)
+    m.minimize(-x)
+    try:
+        if raises:
+            with pytest.raises(RuntimeError, match="after nuclear cloning"):
+                solver.solve_model(m, solver="pounce", time_limit=20)
+        else:
+            solver.solve_model(m, solver="pounce", time_limit=20)
+        assert routed and routed[0] is not m
+        assert partition._ACTIVE_REQUEST.get() is None
+        later = dm.Model("later-solve")
+        y = later.continuous("y", lb=0, ub=1)
+        later.minimize(y)
+        # An explicit backend declines before attempt(). Use the ordinary entry
+        # for the later model so the request must reach the recognizer again.
+        solver.solve_model(later, time_limit=20)
+        assert attempts == ["later-solve"]
+        assert partition._ACTIVE_REQUEST.get() is None
+    finally:
+        partition._ACTIVE_REQUEST.set(None)
