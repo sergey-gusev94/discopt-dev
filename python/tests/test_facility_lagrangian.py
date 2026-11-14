@@ -327,6 +327,7 @@ def test_enabled_inapplicable_models_keep_the_original_depth_wrapper_footprint()
 
     def host(self, time_limit=60, gap_tolerance=1e-4, **kwargs):
         assert _SOLVE_DEPTH.get() == 1
+        assert time_limit == 60
         return 37
 
     original = _counts_solve_depth(host)

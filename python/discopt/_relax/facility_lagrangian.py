@@ -1411,7 +1411,7 @@ def enabled_solve(original):
                     _prepare(state)
                 state.elapsed = time.perf_counter() - state.started
                 state.closed = state.result is not None
-                if state.limit is not None and not state.closed:
+                if state.limit is not None and state.applicable and not state.closed:
                     state.call.arguments["time_limit"] = max(0.0, state.limit - state.elapsed)
                     state.args, state.kwargs = state.call.args, state.call.kwargs
                 from discopt.modeling.core import _PREWORK

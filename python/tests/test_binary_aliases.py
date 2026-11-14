@@ -482,16 +482,19 @@ def test_tiny_budget_preserves_ordinary_invalid_option_errors(monkeypatch, optio
     assert errors[0] == errors[1]
 
 
-def test_preparation_expiry_leaves_the_ordinary_solve_no_budget(monkeypatch):
+def test_preparation_expiry_after_admission_leaves_the_ordinary_solve_no_budget(monkeypatch):
+    original = _endpoint_model()
+    plan = aliases.prepare(original)
+    assert plan is not None
     clock = [0.0]
     monkeypatch.setattr(aliases.time, "perf_counter", lambda: clock[0])
 
     def preparation(*args, **kwargs):
         clock[0] = 2.0
-        return None
+        return plan
 
     monkeypatch.setattr(aliases, "_prepare", preparation)
-    entry = _entry(_endpoint_model(), time_limit=1, incumbent_time_extension=20)
+    entry = _entry(original, time_limit=1, incumbent_time_extension=20)
     assert _attempt(entry, _no_solve) is None
     # The ordinary solve continues with these, and keeps its zero-budget semantics.
     assert entry["time_limit"] == 0.0 and entry["incumbent_time_extension"] == 0.0
@@ -757,6 +760,34 @@ def _no_alias_model():
     model.subject_to(x + y <= 1)
     model.minimize(x * y - x)
     return model
+
+
+@pytest.mark.parametrize("elapsed", [0.25, 60.0])
+def test_refused_assignment_quadratic_preserves_every_entry_argument(monkeypatch, elapsed):
+    # One-hot assignment rows with three choices are not endpoint identities.
+    # Capture succeeds, but this binary quadratic has no alias reduction.
+    model = dm.Model()
+    groups = [[model.binary(f"x{i}_{j}") for j in range(3)] for i in range(4)]
+    for group in groups:
+        model.subject_to(sum(group) == 1)
+    model.minimize(sum(groups[i][j] * groups[(i + 1) % 4][j]
+                       for i in range(4) for j in range(3)))
+    clock = [0.0]
+    monkeypatch.setattr(aliases.time, "perf_counter", lambda: clock[0])
+    prepare = aliases._prepare
+
+    def timed_prepare(*args, **kwargs):
+        plan = prepare(*args, **kwargs)
+        assert kwargs["admitted"] == [True] and plan is None
+        clock[0] = elapsed
+        return plan
+
+    monkeypatch.setattr(aliases, "_prepare", timed_prepare)
+    entry = _entry(model, incumbent_time_extension=7.0, deterministic=True, threads=1)
+    original = dict(entry)
+    assert _attempt(entry, _no_solve) is None
+    assert entry == original
+    assert all(entry[key] is value for key, value in original.items())
 
 
 _NLP_CALLBACK = "_charge_evaluator.<locals>.wrapper"
@@ -1394,10 +1425,11 @@ def test_unexpected_preparation_error_leaves_the_ordinary_solve(monkeypatch, cap
 
     monkeypatch.setattr(aliases, "_prepare", broken)
     entry = _entry(_endpoint_model())
+    unchanged = dict(entry)
     with caplog.at_level(logging.DEBUG, logger=aliases.__name__):
         assert _attempt(entry, _no_solve) is None
     assert "preparation failed" in caplog.text
-    assert 0 < entry["time_limit"] <= 30
+    assert entry == unchanged
     monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "1")
     monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS", "0")
     result = solver.solve_model(_endpoint_model(), time_limit=30, threads=1, max_nodes=100)

@@ -639,6 +639,8 @@ def prepare(signature, args, kwargs):
         return result, args, kwargs
     if os.environ.get("DISCOPT_FEATURE_MARKERS", "0") == "1":
         print(f"[pedigree-lifting] refused: {reason}", file=sys.stderr)
+    if not applicable:
+        return None, args, kwargs
     remaining = max(0.0, limit - elapsed)
     if len(args) > 1:
         args = (args[0], remaining, *args[2:])

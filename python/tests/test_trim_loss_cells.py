@@ -452,7 +452,7 @@ print(json.dumps(out))"""
         assert json.loads(got) == json.loads(expected)
 
 
-def test_facility_wrapper_forwarded_defaults_allow_exact_completion(monkeypatch):
+def test_facility_refusal_preserves_trim_loss_option_presence(monkeypatch):
     import inspect
     import discopt.modeling.core as core
 
@@ -465,8 +465,8 @@ def test_facility_wrapper_forwarded_defaults_allow_exact_completion(monkeypatch)
 
     monkeypatch.setattr(core, "_trim_loss_step", observe)
     result = direct().solve(time_limit=60, threads=1)
-    assert forwarded and forwarded[0]["lazy_constraints"] is None
-    assert forwarded[0]["verify_incumbent"] is True
+    assert forwarded and "lazy_constraints" not in forwarded[0]
+    assert "verify_incumbent" not in forwarded[0]
     assert result.status == "optimal" and result.node_count == 0
     assert result.bound_source == "trim_loss_cells" and result.gap_certified
 
@@ -909,6 +909,27 @@ def test_prepaid_scan_polls_deadline_and_propagates_cancellation(monkeypatch):
     b.poll = cancel
     with pytest.raises(KeyboardInterrupt):
         Decoded(s)
+
+
+@pytest.mark.parametrize("public", [False, True])
+@pytest.mark.parametrize("positional", [False, True])
+def test_unrelated_model_refusal_preserves_budgets_and_argument_presence(public, positional):
+    m = Model()
+    x = m.continuous("x", lb=0, ub=2)
+    m.minimize(x * x)
+
+    def solve(self, time_limit=60.0, threads=1):
+        pass
+
+    def solve_model(model, time_limit=60.0, threads=1):
+        pass
+
+    args = (60.0,) if positional else ()
+    kwargs = {"threads": 1} if positional else {"time_limit": 60.0, "threads": 1}
+    result, forwarded_args, forwarded_kwargs = step(m, solve if public else solve_model, args, kwargs)
+    assert result is None
+    assert forwarded_args is args and forwarded_kwargs is kwargs
+    assert "_trim_loss_prework" not in m.__dict__
 
 
 def test_step_refuses_library_errors_and_respects_marker_switch(monkeypatch, capsys):

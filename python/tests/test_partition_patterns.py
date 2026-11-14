@@ -528,7 +528,8 @@ def test_structural_refusal_does_not_claim_applicability():
     assert not stats.get("applicable", False)
 
 
-def test_entry_charges_time_once_and_does_not_leak_an_option(monkeypatch):
+@pytest.mark.parametrize("admitted", [False, True])
+def test_entry_charges_only_admitted_time_and_does_not_leak_an_option(monkeypatch, admitted):
     import discopt.solvers.partition_patterns as feature
     from discopt import debug
 
@@ -537,6 +538,7 @@ def test_entry_charges_time_once_and_does_not_leak_an_option(monkeypatch):
 
     def refuse(model, seconds, stats, **kwargs):
         stats["domain_passed"] = True
+        stats["applicable"] = admitted
         raise Refusal("test")
 
     monkeypatch.setattr(feature, "attempt", refuse)
@@ -545,7 +547,8 @@ def test_entry_charges_time_once_and_does_not_leak_an_option(monkeypatch):
     monkeypatch.setattr(feature.time, "perf_counter", lambda: next(times))
     try:
         assert feature.enter(entry) is None
-        assert entry["time_limit"] == 7 and entry["incumbent_time_extension"] == 5
+        assert entry["time_limit"] == (7 if admitted else 10)
+        assert entry["incumbent_time_extension"] == 5
         assert "_partition_remaining_time" not in entry
     finally:
         feature._ACTIVE_REQUEST.set(None)

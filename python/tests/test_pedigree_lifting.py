@@ -330,6 +330,25 @@ def test_fast_refusal_keeps_budget_and_json_stdout_clean(capsys, monkeypatch):
     )
 
 
+@pytest.mark.parametrize("positional", [False, True])
+def test_full_recognition_refusal_preserves_original_arguments(positional):
+    # The binary-domain screen passes; a quadratic objective refuses the
+    # pedigree formulation before a plan or backend solve is admitted.
+    m = Model()
+    x, y = m.binary("x"), m.binary("y")
+    m.subject_to(x + y <= 1)
+    m.minimize(x * y)
+
+    def ordinary(model, time_limit=20.0, deterministic=False):
+        pass
+
+    args = (m, 20.0) if positional else (m,)
+    kwargs = {"deterministic": True} if positional else {"time_limit": 20.0, "deterministic": True}
+    result, forwarded_args, forwarded_kwargs = prepare(inspect.signature(ordinary), args, kwargs)
+    assert result is None
+    assert forwarded_args is args and forwarded_kwargs is kwargs
+
+
 @pytest.mark.parametrize("kind", ["slice", "constant", "power", "rhs", "body"])
 def test_non_scalar_capture_refuses_without_typeerror(kind):
     from discopt._relax.pedigree_lifting import Budget, capture

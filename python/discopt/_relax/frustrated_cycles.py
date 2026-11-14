@@ -806,6 +806,8 @@ def prepare(model,time_limit,outer=False,gap_tolerance=1e-4,abs_gap_tolerance=No
     current=getattr(model,"_frustrated_cycles",None)
     if current is None and os.environ.get("DISCOPT_FEATURE_MARKERS")=="1":
         print(f"[feature] name=frustrated-cycles applicable=0 acted=0 seconds={time.perf_counter()-started:.9f}")
+    if current is None:
+        return time_limit
     spent=time.perf_counter()-started
     session.prework=spent if outer else 0.
     if current is not None: current.prepare_seconds=spent
