@@ -6266,9 +6266,16 @@ def _solve_leaves_model_unchanged(fn):
                     rows = prepare(model)
                     if rows:
                         model._constraints.extend(rows)
-                    if getattr(rows, "matched", bool(rows)) and limit is not None:
-                        bound.arguments["time_limit"] = limit - (_time.perf_counter() - started)
-                result = fn(*bound.args, **bound.kwargs)
+                        if limit is not None:
+                            allowance = limit - (_time.perf_counter() - started)
+                            # Both solve entries take time_limit immediately after
+                            # the model. Keep all other arguments in their original
+                            # form so ordinary option validators still see them.
+                            if args:
+                                args = (allowance,) + args[1:]
+                            else:
+                                kwargs = {**kwargs, "time_limit": allowance}
+                result = fn(model, *args, **kwargs)
             else:
                 result = fn(model, *args, **kwargs)
             _retain_solve_entry_bound(fn, result)
@@ -6280,6 +6287,10 @@ def _solve_leaves_model_unchanged(fn):
             _attach_block_duals(model, result)
         return result
 
+    # Preserve the ownership frame's capacity in both switch modes. CPython's
+    # native-callback frame allocation depends on unused stack slots too.
+    assert wrapper.__code__.co_stacksize <= 8
+    wrapper.__code__ = wrapper.__code__.replace(co_stacksize=8)
     return wrapper
 
 

@@ -22,7 +22,7 @@
       ],
       "nlocals": 13,
       "stacksize": 8,
-      "bytecode": "d98648a80abf242d3460f89d400046834ae29ee2ec06d7605ddd6fbb57b9d86e"
+      "bytecode": "d2016924a10ea2f67f8d6dab892eedf8f97ac8be73165544d02725092953a303"
     },
     {
       "name": "solve",
@@ -79,7 +79,7 @@
       ],
       "nlocals": 13,
       "stacksize": 8,
-      "bytecode": "d98648a80abf242d3460f89d400046834ae29ee2ec06d7605ddd6fbb57b9d86e"
+      "bytecode": "d2016924a10ea2f67f8d6dab892eedf8f97ac8be73165544d02725092953a303"
     },
     {
       "name": "wrapped",

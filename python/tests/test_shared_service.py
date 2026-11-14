@@ -286,7 +286,7 @@ def test_array_power_prefilter_refuses_without_exact_parsing(monkeypatch):
     assert not discover(m)[0]
 
 
-def test_matching_refusal_charges_the_owner_budget(monkeypatch):
+def test_matching_refusal_preserves_the_owner_budget(monkeypatch):
     from discopt.modeling import core
     from discopt._relax import shared_service as ss
     monkeypatch.setenv('DISCOPT_SHARED_SERVICE_PERSPECTIVE','1')
@@ -294,7 +294,7 @@ def test_matching_refusal_charges_the_owner_budget(monkeypatch):
     ticks=iter([10.,12.]);monkeypatch.setattr(core._time,'perf_counter',lambda:next(ticks))
     @core._solve_leaves_model_unchanged
     def capture(m,time_limit=7):return time_limit
-    assert capture(Model())==5
+    assert capture(Model())==7
 
 
 def test_actual_matching_refusal_reports_matched():
@@ -314,3 +314,47 @@ def test_reference_lp_iterations_share_one_budget(monkeypatch):
     monkeypatch.setattr(scipy.optimize,'linprog',oracle)
     assert len(prepare(m))>8
     assert calls==[1000,350]
+
+
+@pytest.mark.parametrize('matched', [False, True])
+@pytest.mark.parametrize('positional', [False, True])
+def test_refused_owner_preserves_the_original_call(monkeypatch, matched, positional):
+    import functools
+
+    from discopt._relax import shared_service as ss
+    from discopt.modeling.core import _solve_leaves_model_unchanged
+
+    monkeypatch.setenv('DISCOPT_SHARED_SERVICE_PERSPECTIVE', '1')
+    monkeypatch.setattr(ss, 'prepare', lambda m: ss.PreparedRows(matched=matched))
+    seen = []
+
+    def signature(m, time_limit=10, *, option=None):
+        pass
+
+    @functools.wraps(signature)
+    def capture(*args, **kwargs):
+        seen.append((args, kwargs))
+
+    capture = _solve_leaves_model_unchanged(capture)
+    m = Model()
+    option = object()
+    args = (m, 12) if positional else (m,)
+    kwargs = {'option': option} if positional else {'time_limit': 12, 'option': option}
+    capture(*args, **kwargs)
+    assert seen == [(args, kwargs)]
+
+
+@pytest.mark.parametrize('switch', ['0', '1'])
+@pytest.mark.parametrize('entry', ['model', 'solver'])
+def test_matching_model_keeps_reserved_highs_option_validation(monkeypatch, switch, entry):
+    import discopt.solver as solver
+
+    monkeypatch.setenv('DISCOPT_SHARED_SERVICE_PERSPECTIVE', switch)
+    m, *_ = model()
+    before = list(m._constraints)
+    with pytest.raises(ValueError, match='cannot be set'):
+        if entry == 'model':
+            m.solve(time_limit=10, highs_options={'time_limit': 1})
+        else:
+            solver.solve_model(m, time_limit=10, highs_options={'time_limit': 1})
+    assert m._constraints == before
