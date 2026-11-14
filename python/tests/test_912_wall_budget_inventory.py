@@ -479,6 +479,11 @@ _SLICE_CATEGORY = {(p, s): c for p, s, c in KNOWN_SLICES}
 
 # (module-relative path, source line, category). See the module docstring.
 KNOWN: tuple[tuple[str, str, str], ...] = (
+    # Frustrated-cycle preparation spends the caller's remaining solve budget.
+    ("_relax/frustrated_cycles.py", "whole_deadline=time.perf_counter()+remaining", "contract"),
+    # The optional adopted-root LP loop spends at most 10% in timed mode;
+    # deterministic mode neutralizes this slice and retains fixed work caps.
+    ("_relax/frustrated_cycles.py", "deadline=_role2_deadline(time.perf_counter()+budget)", "residual"),
     # Optional exact proof: counted enumeration/search plus a shared 30 s cap.
     # Its LP proposals get at most 7.5 s and the remaining proof is independently
     # recertified. On interruption only a checked bound can survive.
@@ -992,9 +997,10 @@ def test_residual_count_is_visible():
     # 36 -> 37: the bounded partition-pattern proposal.
     # 37 -> 37: dual-gap budgets add only the caller deadline (contract),
     # with deterministic work limits rather than another residual clock.
-    # 37 -> 38: chordal Shor adds its shared five-second safety cap.
-    assert len(residual) == 38, (
-        f"the #912 residual inventory changed ({len(residual)} entries, expected 38). "
+    # 37 -> 38: frustrated-cycle root separation keeps its role-2 clock.
+    # 38 -> 39: chordal Shor adds its shared five-second safety cap.
+    assert len(residual) == 39, (
+        f"the #912 residual inventory changed ({len(residual)} entries, expected 39). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "
         "backlog — see the module docstring for the evidence and the condition that "
@@ -1143,8 +1149,9 @@ def test_1116_wrapped_gates_stay_wrapped():
     )
     # 11 -> 12: LOA's convexity-certification slice (#1775 G4.1).
     # 12 -> 14: the reflection-rescue and diagonal-attainment hooks' clocks.
-    assert len(wrapped) == 15, (
-        f"the #1116 role-2 suppression count changed ({len(wrapped)} gates, expected 15).\n"
+    # 15 -> 16: frustrated-cycle separation is wrapped from introduction.
+    assert len(wrapped) == 16, (
+        f"the #1116 role-2 suppression count changed ({len(wrapped)} gates, expected 16).\n"
         + "\n".join(f"  {p}: {s}" for p, s in sorted(wrapped))
     )
     for path, line in wrapped:

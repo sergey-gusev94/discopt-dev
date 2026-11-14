@@ -44,6 +44,8 @@ and is reported ``loose-but-sound`` — never unsound, never a fallback.
 
 from __future__ import annotations
 
+from discopt._relax import frustrated_cycles_entry
+
 import contextlib
 import contextvars
 import dataclasses
@@ -5214,6 +5216,9 @@ def build_uniform_relaxation(
     if rlt_ineq and not build_truncated:
         _emit_linear_inequality_rlt(ctx, model)
 
+    if frustrated_cycles_entry.ENABLED:
+        frustrated_cycles_entry.uniform_rows(ctx, model)
+
     obj_offset = obj_lin.const
 
     # ── Plain box-interval objective floor + validity (soundness guard) ──
@@ -5306,6 +5311,11 @@ def build_uniform_relaxation(
     # every atom depending on a partitioned variable. No-op when ``disc_state`` is
     # empty (every non-AMP caller and the root), so the base build is unchanged.
     _apply_partition_refinement(ctx, disc_state)
+
+    if os.environ.get("DISCOPT_PUMP_FLOORS", "1") == "1":
+        from discopt._relax.pump_floors import emit
+
+        emit(ctx, model)
 
     if os.environ.get("DISCOPT_POLAR_PAIR_CONES") == "1" or os.environ.get("DISCOPT_POLAR_SHARING") == "1":
         from discopt._relax.polar_pair import build as build_polar

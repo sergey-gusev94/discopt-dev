@@ -46,6 +46,7 @@ import numpy as np
 from discopt._feature_markers import feature_marker
 from discopt import _timing
 from discopt._relax import _fallback
+from discopt._relax import frustrated_cycles_entry as _frustrated_cycles
 from discopt._relax._numeric import roundoff_slack
 from discopt._relax.model_utils import flat_variable_bounds
 from discopt._relax.problem_classifier import _DENSE_A_MAX_BYTES, _sp_issparse
@@ -70,6 +71,7 @@ from discopt.debug import instruments_this_solve as _debug_instruments_this_solv
 from discopt.debug import outermost_solve as _debug_outermost_solve
 from discopt.debug import solve_depth as _debug_solve_depth
 from discopt.modeling.core import (
+    _PREWORK,
     Constant,
     Constraint,
     CustomCall,
@@ -2459,6 +2461,8 @@ def _try_native_spatial_kernel(
     and the native tree against the outer ``Model.solve(time_limit=...)`` deadline."""
     if not _native_spatial_kernel_enabled():
         return None
+    if _mixfix_prepare_native is not None:
+        model, ub = _mixfix_prepare_native(model, lb, ub, n_vars, source)
     # #902 finding 3: this path used to hand ``SolveResult`` the caller's
     # ``rust_time``/``jax_time`` counters UNCHANGED, so a solve that spent ~7 s inside
     # the Rust tree reported ``rust_time`` ~1e-4 s and ``jax_time`` 0.0 (measured on
@@ -13151,10 +13155,19 @@ _NUCLEAR_BOUND: contextvars.ContextVar[Optional[list[Optional[float]]]] = contex
 def _nuclear_bound_scope():
     # The existing deep-recursion worker copies the context. Share this call's
     # cell so its certificate returns to the caller; nested solves get new cells.
-    token = _NUCLEAR_BOUND.set([None])
+    token = _NUCLEAR_BOUND.set([None, 0.0])
+    if _PARTITION_PATTERNS:
+        from discopt.solvers.partition_patterns import _ACTIVE_REQUEST
+
+        # A nuclear clone differs from the caller held by the timing wrapper.
+        # Restore the enclosing request even when that clone returns or raises
+        # before the ordinary partition cleanup can identify its owner.
+        partition_token = _ACTIVE_REQUEST.set(_ACTIVE_REQUEST.get())
     try:
         yield
     finally:
+        if _PARTITION_PATTERNS:
+            _ACTIVE_REQUEST.reset(partition_token)
         _NUCLEAR_BOUND.reset(token)
 
 
@@ -13164,8 +13177,19 @@ def _publish_nuclear_bound(bound):
         state[0] = bound
 
 
+def _charge_nuclear_prework(seconds):
+    state = _NUCLEAR_BOUND.get()
+    if state is not None:
+        state[1] += seconds
+
+
 def _retain_nuclear_result(result):
     state = _NUCLEAR_BOUND.get()
+    if state is not None:
+        # The gate may run on a deep-recursion worker. Its shared scope returns
+        # the charge to the caller's prework clock, once, without changing frames.
+        _PREWORK.seconds += state[1]
+        state[1] = 0.0
     bound = state[0] if state is not None else None
     if bound is not None and isinstance(result, SolveResult):
         from discopt._relax.nuclear_root_bounds import retain_bound
@@ -13788,6 +13812,8 @@ def _stamp_layer_timing(fn: _F) -> _F:
                 stats = {}
                 result.solver_stats = stats
             stats["cheap_first/probe_nodes"] = float(_probe_nodes)
+        if _frustrated_cycles.ENABLED:
+            result = _frustrated_cycles.finish(args[0] if args else kwargs.get("model"), result)
         return result
 
     return cast(_F, wrapper)
@@ -14694,6 +14720,16 @@ def solve_model(
     """
     # #1940: snapshot caller arguments before optional passes or helper locals.
     _ipx_entry_args = dict(locals())
+    # Preparation returns before ordinary solving with its remaining budget.
+    # Keep the ordinary solve clock at its baseline anchor below.
+    # Reuse existing locals, preserving this frame's allocation in both modes.
+    if _mixfix_prepare is not None:
+        result = _mixfix_prepare(model, _ipx_entry_args)
+        if result[0] is not None:
+            return result[0]
+        time_limit = result[1]
+        _ipx_entry_args["time_limit"] = time_limit
+        del result
     # Optional proved upper bound on the terminal eigenvalue of nuclear reload
     # models. The disabled path reads only its switch. On a match the solve goes
     # on with a copy of the model whose objective variable has the bound, so the
@@ -14741,11 +14777,15 @@ def solve_model(
             seconds=time.perf_counter() - _nuclear_started,
         )
 
-        # The ordinary solve anchors its clock later. Charge this original-row
-        # pass now, including copies, so early routes receive the same remainder.
-        time_limit = max(0.0, float(time_limit) - (time.perf_counter() - _nuclear_started))
-        _ipx_entry_args["time_limit"] = time_limit
-        _ipx_entry_args["model"] = model
+        # A refused gate keeps the ordinary route's allowance unchanged. Charge
+        # recognized work (including copies) once, before the solve clock starts,
+        # and include the deduction in Model.solve's existing prework report.
+        if _nuclear_match is not None:
+            _nuclear_started = time.perf_counter() - _nuclear_started
+            time_limit = max(0.0, float(time_limit) - _nuclear_started)
+            _charge_nuclear_prework(_nuclear_started)
+            _ipx_entry_args["time_limit"] = time_limit
+            _ipx_entry_args["model"] = model
 
     # Optional additive log-space rows. Off reads only the switch.
     if os.environ.get("DISCOPT_LOG_SPACE_MONOMIALS", "1") == "1" and not getattr(model, "_logspace_augmented", False):
@@ -14922,6 +14962,8 @@ def solve_model(
     # (``now - t_start > time_limit``) and the reported wall time include the
     # preprocessing, and ``_remaining_budget()`` lets each preprocessing phase
     # clamp its own internal budget to the time actually left.
+    if _frustrated_cycles.ENABLED:
+        time_limit = _frustrated_cycles.prepare(model, time_limit, False, gap_tolerance, abs_gap_tolerance)
     _solve_t0 = _polar_solve_clock_start(model, "solve_model", time_limit)
     if _PARTITION_PATTERNS:
         _solve_t0 = min(_solve_t0,_partition_clock_start(model))
@@ -17232,6 +17274,8 @@ def solve_model(
                     len(model._constraints),
                     len(_bml._constraints),
                 )
+                if _frustrated_cycles.ENABLED:
+                    _frustrated_cycles.adopt(model, _bml, _remaining_budget())
                 model = _bml
                 model._convexity_classification_cache = None
                 model._convexity_time_budget = _convexity_time_budget
@@ -19475,6 +19519,8 @@ def solve_model(
         strategy,
     )
     tree.initialize()
+    if _frustrated_cycles.ENABLED:
+        _frustrated_cycles.seed(tree, model)
     if os.environ.get("DISCOPT_COMPOSITE_ENVELOPES", "1") == "1":
         from discopt._relax.composite_envelopes import root_certificate, _STATE
 
@@ -28568,6 +28614,8 @@ def _solve_nlp_bb(
         if _cone_source is not None:
             tree = _cone_source.wrap(tree, model)
     tree.initialize()
+    if _frustrated_cycles.ENABLED:
+        _frustrated_cycles.seed(tree, model)
     rust_time += time.perf_counter() - t_rust_start
 
     # --- Compile NLP evaluator ---
@@ -39716,6 +39764,8 @@ def _solve_milp_bb(
     t_rust_start = time.perf_counter()
     tree = _tree_manager(n_vars, lb.tolist(), ub.tolist(), int_offsets, int_sizes, strategy)
     tree.initialize()
+    if _frustrated_cycles.ENABLED:
+        _frustrated_cycles.seed(tree, model)
     if _PARTITION_PATTERNS:
         _partition_seed_tree(tree, model)
     # #1535: integer columns and probe count for a caller-chosen branching rule.
@@ -40769,6 +40819,8 @@ def _solve_miqp_bb(
     t_rust_start = time.perf_counter()
     tree = _tree_manager(n_vars, lb.tolist(), ub.tolist(), int_offsets, int_sizes, strategy)
     tree.initialize()
+    if _frustrated_cycles.ENABLED:
+        _frustrated_cycles.seed(tree, model)
     rust_time += time.perf_counter() - t_rust_start
 
     # A node relaxation that stalled at the iteration limit (converged==3) is
@@ -41780,6 +41832,11 @@ def _add_cut_witness(witnesses: list, x) -> None:
     if len(witnesses) > _CUT_WITNESS_CAP:
         del witnesses[0]
 
+
+# Import-time selection adds no solve or native-kernel wrapper.
+_mixfix_prepare = _mixfix_prepare_native = None
+if os.environ.get("DISCOPT_MIX_FIX", "1") == "1":
+    from discopt.solvers.mix_fix import prepare as _mixfix_prepare, prepare_native as _mixfix_prepare_native
 # Bind the pre-step at import time; it never wraps an entry point.
 _pedigree_step = None
 if os.environ.get("DISCOPT_PEDIGREE_LIFTING", "1") == "1":

@@ -183,7 +183,11 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 53 -->
+<!-- live-solver-math-gates: 54 -->
+
+_53 -> 54 (2026-11-14): `DISCOPT_FRUSTRATED_CYCLES` added default-OFF; kept OFF as a documented opt-in after the class C MINLP benchmark decision._
+
+_53 -> 54 -> 53 (2026-11-13): `DISCOPT_PUMP_FLOORS` added default-OFF, then enabled after the class C MINLP benchmark decision; opt out with `=0`._
 
 _52 -> 53 (2026-11-13): `DISCOPT_PACKING_FLOORS` merged default-OFF after the benchmark decision (off, available; row below)._
 
@@ -582,6 +586,7 @@ the count is 29, not zero.
 | `DISCOPT_XEXP_ATOM` | Same family. `t·exp(t)` is convex on `t >= -2`; the factorable path shatters it into a bilinear — measured **root gap ~2.3** on an interior-min box. Falls through to the sound product path on `lo < -2` (box spans the inflection) or an overflow-prone `hi` | sound by construction; motivation measured; abstains outside its envelope | **Panel owed (family).** |
 | `DISCOPT_ENTROPY_ATOM` | Same family. McCormick on the decoupled box allows `x=x_ub` with `log=log(x_lb)` simultaneously — a floor far below the true convex minimum — and the generic interval-Hessian certifier cannot recover the factored form's convexity (the dependency problem). Emits the **exact** convex hull via the shared 1-D emitter; since #1979 it also fires on `[0, hi]` (the `ex8_5_*` Gibbs terms) | **panel RUN 2026-10-26** as one bundle of `DISCOPT_FBBT_SIGN_DOMAIN`, `DISCOPT_POLE_ENVELOPE`, `DISCOPT_POLY_ROOT_BOUND`, `DISCOPT_ENTROPY_ATOM` (`flag_onoff_corpus_panel.py`, in-repo corpus + the 227-instance #1975 class = 287 instances, 20 s, interleaved; the 38 differing instances replicated 3x; data `docs/dev/data/1978-1982-panels/panel_bundle.jsonl`, `rep_bundle_*.jsonl`): cert-clean, 463 incumbent checks, 0 bounds past a reference; bound where OFF has none 4/4 runs on `chakra`, `ex8_5_1..6`, `hhfair`; `launch` certified 4/4 vs 0/4; `prob07` bound 87,193 -> 134,073 4/4; `chenery` 0.4 % looser 4/4 (identical root bound; the tree path differs); certification flips (`ex14_1_2`, `slay06m`) split across both arms in replicates. The first bundle run, which also carried the one-sided product division, is superseded: that rule is the retired `DISCOPT_FBBT_ONE_SIDED_DIV` and was removed before this run | **Graduated (2026-10-26, with the #1979-#1982 bundle)** -- default ON, `=0` opts out. The other four atoms remain panel owed. |
 | `DISCOPT_RELENT_ATOM` | Same family. `x·log(x/y)` is jointly convex on `x,y>0` (the perspective of `x log x`) but is relaxed as a bilinear against a concave `log(x/y)`. Emits joint tangent planes; sound for any `(x0,y0)` with `x0,y0>0` | sound by construction | **Panel owed (family).** |
+| `DISCOPT_FRUSTRATED_CYCLES` | Certified full-box cycle packing for a frustrated quadratic objective, with accepted-point allowances and verified affine Fortet rows; short relaxation rows on the fallback route. Default OFF. | Unit tests cover corrupted certificates and accepted product tolerance corners; the paired class C run gains one completion and improves 58 unfinished models across six families. | **Keep as a documented opt-in**, default OFF with independent decision-agent agreement: finished-pair time ratio 1.115 and outside gate cost 0.1153% rule out the default. Enable for stronger certified bounds on admitted signed unit-box quadratics. |
 
 **On the five atoms.** They are one mechanism applied to five expressions and should be
 panelled as **one arm**, not five. Each is sound by construction (a tangent of a convex
@@ -642,6 +647,23 @@ Two things are worth carrying forward:
    the caller "falls back to JAX"; it falls through to the tape. A docstring that
    describes a mechanism the tree does not ship is worse than a missing one — this
    audit's own `HEUR_ENTRY_SHARE` row was wrong *because* it trusted that docstring.
+
+## Mixing delivery bounds
+
+`DISCOPT_MIX_FIX` is on by default after the class C MINLP benchmark decision,
+with independent decision-agent agreement. It bounds deliveries using mixing
+specifications and can prove that a network cannot meet its required demand.
+Opt out with `DISCOPT_MIX_FIX=0`.
+
+| Flag | Evidence | Verdict |
+| --- | --- | --- |
+| `DISCOPT_MIX_FIX` | Three clear completion gains across two families save at least 138.2 s; finished-pair time ratio 0.932 and outside ratio 1.001, with no clear loss. Gate-time coverage is incomplete and refusal on genuine mixing models can cost several seconds. | **ON by default** after the class C decision; opt out with `=0`. |
+
+## Certified pump floors
+
+| Flag | State | Reason and owner |
+| --- | --- | --- |
+| `DISCOPT_PUMP_FLOORS` | **ON by default** | Certified affinity-law pump and station-friction rows, on by default after the class C MINLP benchmark decision: five materially better unfinished models, finished-pair time ratio 0.877 and outside ratio 1.000, with no clear loss. Opt out with `=0`. |
 
 | Gate | Structural class and evidence | Panel | Verdict |
 | --- | --- | --- | --- |

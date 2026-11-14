@@ -328,7 +328,10 @@ def test_marker_line_reports_the_gate_once_per_solve(monkeypatch, capfd):
         monkeypatch.setenv(f"DISCOPT_{other}", "0")
     result = _marker_model().solve(time_limit=10)
     assert result.bound_source == "exact_search"
-    lines = [ln for ln in capfd.readouterr().out.splitlines() if ln.startswith("[feature]")]
+    lines = [
+        ln for ln in capfd.readouterr().out.splitlines()
+        if ln.startswith("[feature] name=boolean-exact ")
+    ]
     assert len(lines) == 1
     assert re.fullmatch(
         r"\[feature\] name=boolean-exact applicable=1 acted=1 seconds=\d+\.\d+", lines[0]

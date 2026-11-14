@@ -286,7 +286,7 @@ def test_array_power_prefilter_refuses_without_exact_parsing(monkeypatch):
     assert not discover(m)[0]
 
 
-def test_matching_refusal_charges_the_owner_budget(monkeypatch):
+def test_matching_refusal_preserves_the_owner_budget(monkeypatch):
     from discopt.modeling import core
     from discopt._relax import shared_service as ss
     monkeypatch.setenv('DISCOPT_SHARED_SERVICE_PERSPECTIVE','1')
@@ -294,7 +294,7 @@ def test_matching_refusal_charges_the_owner_budget(monkeypatch):
     ticks=iter([10.,12.]);monkeypatch.setattr(core._time,'perf_counter',lambda:next(ticks))
     @core._solve_leaves_model_unchanged
     def capture(m,time_limit=7):return time_limit
-    assert capture(Model())==5
+    assert capture(Model())==7
 
 
 def test_actual_matching_refusal_reports_matched():
@@ -314,3 +314,110 @@ def test_reference_lp_iterations_share_one_budget(monkeypatch):
     monkeypatch.setattr(scipy.optimize,'linprog',oracle)
     assert len(prepare(m))>8
     assert calls==[1000,350]
+
+
+@pytest.mark.parametrize('matched', [False, True])
+@pytest.mark.parametrize('positional', [False, True])
+def test_refused_owner_preserves_the_original_call(monkeypatch, matched, positional):
+    import functools
+
+    from discopt._relax import shared_service as ss
+    from discopt.modeling.core import _solve_leaves_model_unchanged
+
+    monkeypatch.setenv('DISCOPT_SHARED_SERVICE_PERSPECTIVE', '1')
+    monkeypatch.setattr(ss, 'prepare', lambda m: ss.PreparedRows(matched=matched))
+    seen = []
+
+    def signature(m, time_limit=10, *, option=None):
+        pass
+
+    @functools.wraps(signature)
+    def capture(*args, **kwargs):
+        seen.append((args, kwargs))
+
+    capture = _solve_leaves_model_unchanged(capture)
+    m = Model()
+    option = object()
+    args = (m, 12) if positional else (m,)
+    kwargs = {'option': option} if positional else {'time_limit': 12, 'option': option}
+    capture(*args, **kwargs)
+    assert seen == [(args, kwargs)]
+
+
+@pytest.mark.parametrize('switch', ['0', '1'])
+@pytest.mark.parametrize('entry', ['model', 'solver'])
+def test_matching_model_keeps_reserved_highs_option_validation(monkeypatch, switch, entry):
+    import discopt.solver as solver
+
+    monkeypatch.setenv('DISCOPT_SHARED_SERVICE_PERSPECTIVE', switch)
+    m, *_ = model()
+    before = list(m._constraints)
+    with pytest.raises(ValueError, match='cannot be set'):
+        if entry == 'model':
+            m.solve(time_limit=10, highs_options={'time_limit': 1})
+        else:
+            solver.solve_model(m, time_limit=10, highs_options={'time_limit': 1})
+    assert m._constraints == before
+
+
+@pytest.mark.parametrize('positional', [False, True])
+def test_accepted_owner_deducts_preparation_and_preserves_other_arguments(monkeypatch, positional):
+    import functools
+
+    from discopt._relax import shared_service as ss
+    from discopt.modeling import core
+
+    monkeypatch.setenv('DISCOPT_SHARED_SERVICE_PERSPECTIVE', '1')
+    m = Model()
+    x = m.continuous('x', lb=0, ub=2)
+    row = x <= 1
+    monkeypatch.setattr(ss, 'prepare', lambda m: ss.PreparedRows([row], matched=True))
+    ticks = iter([100.0, 102.0])
+    monkeypatch.setattr(core._time, 'perf_counter', lambda: next(ticks))
+    seen = []
+
+    def signature(m, time_limit=10, extra=None, *, option=None):
+        pass
+
+    @functools.wraps(signature)
+    def capture(*args, **kwargs):
+        assert m._constraints == [row]
+        seen.append((args, kwargs))
+
+    capture = core._solve_leaves_model_unchanged(capture)
+    extra, option = object(), object()
+    if positional:
+        capture(m, 12, extra, option=option)
+        assert seen == [((m, 10.0, extra), {'option': option})]
+    else:
+        capture(m, time_limit=12, extra=extra, option=option)
+        assert seen == [((m,), {'time_limit': 10.0, 'extra': extra, 'option': option})]
+    assert m._constraints == []
+
+
+def test_stack_capacity_guard_survives_python_optimization():
+    import subprocess
+    import sys
+
+    code = '''
+from discopt.modeling import core
+original = core._functools.wraps
+
+def larger_frame(fn):
+    decorate = original(fn)
+    def apply(wrapper):
+        wrapper = decorate(wrapper)
+        wrapper.__code__ = wrapper.__code__.replace(co_stacksize=9)
+        return wrapper
+    return apply
+
+core._functools.wraps = larger_frame
+try:
+    core._solve_leaves_model_unchanged(lambda model: None)
+except RuntimeError as error:
+    if "pinned stack capacity" not in str(error):
+        raise
+else:
+    raise RuntimeError("optimized Python removed the stack-capacity guard")
+'''
+    subprocess.run([sys.executable, '-O', '-c', code], check=True, timeout=30)

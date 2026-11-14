@@ -2332,9 +2332,19 @@ _LAZY_NOT_CARRIED = frozenset(
         "_convexity_time_budget",
         "_solve_deadline",
         "_disjunctive_config_floor",
+        # Mixing proofs and entry identities are solve-local authority, not model data.
+        "_mixfix_pending_native",
+        "_mixfix_seen_entry",
         # #1979: ``function_domains.affine_domain_rows``'s cache, derived from the
         # model's own expressions and keyed by them -- recomputed on first use.
         "_function_domain_rows",
+        # Certified relaxation rows and their original-model snapshot belong to
+        # one solve. Reloading recomputes them from the declared model.
+        "_pump_floor_rows",
+        "_pump_floor_columns",
+        "_pump_floor_counts",
+        "_pump_floor_verification",
+        "_pump_floor_prepared",
         # Exact block proofs hold expression identities and per-solve boxes.
         # Rebuild them from the restored model rather than persisting a context.
         "_termwise_proofs",

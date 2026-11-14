@@ -60,6 +60,7 @@ from typing import (
 
 import numpy as np
 
+from discopt._relax import frustrated_cycles_entry as _frustrated_cycles
 from discopt.constants import SENTINEL_THRESHOLD as _SENTINEL_THRESHOLD
 
 # Select at import time. The ordinary solve has the same locals and call depth
@@ -639,6 +640,30 @@ def _copy_node_into_memo(node: "Expression", memo: dict) -> None:
     if y is not node:
         memo[id(node)] = y
         _copy._keep_alive(node, memo)
+
+
+def _pump_floors_prepare(model, snapshot, variables, deadline):
+    # This step returns before the ordinary solve. No wrapper, new solve-entry
+    # local, or extra frame remains on the NLP callback stack on a refusal.
+    import os
+
+    if os.environ.get("DISCOPT_PUMP_FLOORS", "1") != "1":
+        for key in (
+            "_pump_floor_rows",
+            "_pump_floor_columns",
+            "_pump_floor_counts",
+            "_pump_floor_verification",
+            "_pump_floor_prepared",
+        ):
+            if hasattr(model, key):
+                delattr(model, key)
+        return
+    if getattr(model, "_pump_floor_prepared", False):
+        model._pump_floor_prepared = False
+        return
+    from discopt._relax.pump_floors import prepare
+
+    prepare(model, snapshot, variables, deadline)
 
 
 class Expression:
@@ -5841,7 +5866,16 @@ _MODEL_INIT_CACHES = frozenset({"_flat_var_offsets_cache"})
 #: per-model relaxation analysis (``discopt._relax.uniform_relax``): keyed by
 #: ``id()`` of the original's DAG nodes, holding locally defined compiled closures
 #: that cannot be pickled, and cleared at the start of every solve anyway.
-_MODEL_UNNAMED_CACHES = frozenset({"_uniform_relax_analysis"})
+_MODEL_UNNAMED_CACHES = frozenset(
+    {
+        "_uniform_relax_analysis",
+        "_pump_floor_rows",
+        "_pump_floor_columns",
+        "_pump_floor_counts",
+        "_pump_floor_verification",
+        "_pump_floor_prepared",
+    }
+)
 
 
 class _PreworkClock(_threading.local):
@@ -5852,11 +5886,13 @@ _PREWORK = _PreworkClock()
 
 
 def last_solve_prework_seconds() -> float:
-    """Wall ``Model.solve`` spent on this thread before handing over to
-    ``solve_model`` -- the amount deducted from ``time_limit`` (the convex-kernel
-    attempt, :func:`discopt.solvers._convex_kernel.last_attempt_seconds`, is part
-    of it). Read it after a solve to compute exactly what the default path was
-    given; 0.0 on a thread that has not solved."""
+    """Preparation deducted from the solve's ``time_limit`` on this thread.
+
+    Includes Model.solve's preparation, the convex-kernel attempt and accepted
+    nuclear-root work, including work returned from a deep-recursion worker.
+    Read it after a solve to compute what the default path was given; 0.0 on a
+    thread that has not solved.
+    """
     return _PREWORK.seconds
 
 
@@ -5920,6 +5956,13 @@ def carry_validation_guards(src: "Model", dst: "Model") -> None:
     twice, or through any number of passes, is idempotent and
     :func:`missing_validation_guards` can check by identity.
     """
+    # These relaxation certificates refer to the same original verification
+    # snapshot. A rewrite may carry them only with their column identities.
+    if getattr(src, "_pump_floor_rows", ()):
+        from discopt._relax.pump_floors import carry
+
+        carry(src, dst)
+
     for attr in VALIDATION_GUARD_ATTRS:
         records = getattr(src, attr, None) or []
         if not records:
@@ -6223,13 +6266,19 @@ def _solve_entry_scope(fn, model):
     Model.solve also uses this wrapper, but only solve_model owns the certificate.
     """
     with _solve_owns_model(model) as owner:
-        if fn.__name__ == "solve_model" and _os.environ.get("DISCOPT_NUCLEAR_ROOT_BOUNDS", "1") == "1":
-            from discopt.solver import _nuclear_bound_scope
+        if _frustrated_cycles.ENABLED:
+            _frustrated_cycles.begin(model)
+        try:
+            if fn.__name__ == "solve_model" and _os.environ.get("DISCOPT_NUCLEAR_ROOT_BOUNDS", "1") == "1":
+                from discopt.solver import _nuclear_bound_scope
 
-            with _nuclear_bound_scope():
+                with _nuclear_bound_scope():
+                    yield owner
+            else:
                 yield owner
-        else:
-            yield owner
+        finally:
+            if _frustrated_cycles.ENABLED:
+                _frustrated_cycles.end(model)
 
 
 def _retain_solve_entry_bound(fn, result):
@@ -6264,9 +6313,16 @@ def _solve_leaves_model_unchanged(fn):
                     rows = prepare(model)
                     if rows:
                         model._constraints.extend(rows)
-                    if getattr(rows, "matched", bool(rows)) and limit is not None:
-                        bound.arguments["time_limit"] = limit - (_time.perf_counter() - started)
-                result = fn(*bound.args, **bound.kwargs)
+                        if limit is not None:
+                            allowance = limit - (_time.perf_counter() - started)
+                            # Both solve entries take time_limit immediately after
+                            # the model. Keep all other arguments in their original
+                            # form so ordinary option validators still see them.
+                            if args:
+                                args = (allowance,) + args[1:]
+                            else:
+                                kwargs = {**kwargs, "time_limit": allowance}
+                result = fn(model, *args, **kwargs)
             else:
                 result = fn(model, *args, **kwargs)
             _retain_solve_entry_bound(fn, result)
@@ -6278,6 +6334,11 @@ def _solve_leaves_model_unchanged(fn):
             _attach_block_duals(model, result)
         return result
 
+    # Preserve the ownership frame's capacity in both switch modes. CPython's
+    # native-callback frame allocation depends on unused stack slots too.
+    if wrapper.__code__.co_stacksize > 8:
+        raise RuntimeError("solve ownership wrapper exceeds its pinned stack capacity")
+    wrapper.__code__ = wrapper.__code__.replace(co_stacksize=8)
     if __import__('os').environ.get('DISCOPT_CHORDAL_SHOR','1').strip() == '1':
         from discopt._relax._chordal_shor_hooks import owner_wrapper
         return owner_wrapper(wrapper)
@@ -10227,6 +10288,9 @@ class Model:
         TypeError
             If *initial_solution* contains non-Variable keys.
         """
+        if _frustrated_cycles.ENABLED and not stream:
+            time_limit = _frustrated_cycles.prepare(self, time_limit, True, gap_tolerance, abs_gap_tolerance)
+
         # Entry clock: includes an enabled polar gate before this body. The #844
         # fallback caps its budget at what is left of the requested time_limit.
         _t_solve0 = _polar_solve_clock_start(self, "solve", time_limit)
@@ -10349,6 +10413,8 @@ class Model:
                     if _unrecentred.solver_stats is None:
                         _unrecentred.solver_stats = {}
                     _unrecentred.solver_stats["recentre/skipped"] = str(exc)
+                if _frustrated_cycles.ENABLED and isinstance(_unrecentred, SolveResult):
+                    _unrecentred = _frustrated_cycles.finish(self, _unrecentred, True)
                 return _unrecentred
             if _rc is not None:
                 _solve_args["time_limit"] = _left_of_limit()
@@ -10394,6 +10460,8 @@ class Model:
                             _val_exc,
                         )
                         result.validation_report = None
+                if _frustrated_cycles.ENABLED:
+                    result = _frustrated_cycles.finish(self, result, True)
                 return result
 
         # Reject misspelled / unknown solve() keyword arguments loudly (M6).
@@ -11040,6 +11108,8 @@ class Model:
                 self._withhold_default_box_certificate(_ck_res)
                 self._withhold_user_big_m_certificate(_ck_res, _ubm_snapshot)
                 self._withhold_conservative_ro_certificate(_ck_res)
+                if _frustrated_cycles.ENABLED:
+                    _ck_res = _frustrated_cycles.finish(self, _ck_res, True)
                 return _ck_res
 
         from discopt._relax.deadline import deadline_scope
@@ -11137,6 +11207,8 @@ class Model:
                     stacklevel=2,
                 )
 
+        _pump_floors_prepare(self, _verify_snap, _verify_snap_vars, _t_solve0 + time_limit)
+
         # Install a process-global wall-clock deadline that JAX-compiled
         # while_loops (LP/QP/NLP IPM) can poll via host callback so they
         # self-terminate within ``time_limit + ε`` instead of running to
@@ -11172,7 +11244,7 @@ class Model:
 
         _max_expr_node_count(self)
         _prework_s = _time.perf_counter() - _t_solve0
-        _PREWORK.seconds = _prework_s
+        _PREWORK.seconds = _frustrated_cycles.prework_seconds(self, _prework_s) if _frustrated_cycles.ENABLED else _prework_s
         _remaining_tl = max(0.0, time_limit - _prework_s)
         _fb_reserve = 0.0
         if (
@@ -12169,6 +12241,8 @@ class Model:
                 stacklevel=2,
             )
 
+        if _frustrated_cycles.ENABLED:
+            result = _frustrated_cycles.finish(self, result, True)
         return result
 
     def _withhold_user_big_m_certificate(
