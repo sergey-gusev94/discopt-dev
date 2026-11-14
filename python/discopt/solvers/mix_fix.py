@@ -1080,8 +1080,11 @@ def prepare(model, options):
         # this feature. Capture without a usable plan is still a refusal.
         problem = capture(model, budget)
         proof = Certifier(problem, budget).certify()
-        applicable = bool(proof.caps or proof.contradictions)
-        if proof.caps and not proof.contradictions:
+        applicable = bool(proof.contradictions)
+        if proof.caps and not proof.contradictions and any(
+            installable(model._variables[j], cap) for j, cap in proof.caps.items()
+        ):
+            applicable = True
             state = NativeCaps(model, problem, proof.caps, budget)
         elapsed = time.monotonic() - start
         if proof is not None and proof.contradictions:

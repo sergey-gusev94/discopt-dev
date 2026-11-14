@@ -1022,3 +1022,20 @@ def test_successful_capture_without_cap_or_contradiction_keeps_budget(monkeypatc
     result, remaining = feature.prepare(model, {"time_limit": 60})
     assert result is None and remaining == 60
     assert seen and not hasattr(model, "_mixfix_pending_native")
+
+
+def test_checked_caps_without_installable_plan_keep_budget(monkeypatch):
+    import discopt.solvers.mix_fix as feature
+    clock = [100.0]
+    monkeypatch.setattr(feature.time, 'monotonic', lambda: clock[0])
+    model = delivery_toy()
+
+    def noninstallable(self):
+        clock[0] += 0.25
+        # Native installation deliberately refuses all integer columns.
+        return feature.Certificate(caps={len(model._variables) - 1: Q(1, 2)})
+
+    monkeypatch.setattr(feature.Certifier, 'certify', noninstallable)
+    result, remaining = feature.prepare(model, {'time_limit': 60})
+    assert result is None and remaining == 60
+    assert not hasattr(model, '_mixfix_pending_native')
