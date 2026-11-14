@@ -794,7 +794,7 @@ def test_caught_nested_validation_error_restores_the_prepared_owner(outer,worker
     fc.finish(m,result,outer)
     assert result.bound==data.raw_floor and data.finalized
     assert not hasattr(m,'_frustrated_cycles_session')
-    markers=[s for s in capsys.readouterr().out.splitlines() if s.startswith('[feature]')]
+    markers=[s for s in capsys.readouterr().out.splitlines() if s.startswith('[feature] name=frustrated-cycles ')]
     assert len(markers)==1 and 'applicable=1 acted=1' in markers[0]
 
 
@@ -826,7 +826,7 @@ def test_caught_nested_runtime_error_still_publishes_from_the_real_owner(outer,w
     assert m._frustrated_cycles.finalized
     assert not hasattr(m,'_frustrated_cycles_session')
     assert not hasattr(m,'_frustrated_cycles_entries')
-    markers=[s for s in capsys.readouterr().out.splitlines() if s.startswith('[feature]')]
+    markers=[s for s in capsys.readouterr().out.splitlines() if s.startswith('[feature] name=frustrated-cycles ')]
     assert len(markers)==1 and 'applicable=1 acted=1' in markers[0]
 
 
