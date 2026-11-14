@@ -865,7 +865,8 @@ def _analysis_token(model: Model) -> tuple:
 
     _tun = _tuning()
     dist = int(_tun.distribute_affine_products_max) if _tun.distribute_affine_products else 0
-    return (len(model._variables), len(model._constraints), id(model._objective), dist)
+    return (len(model._variables), len(model._constraints), id(model._objective), dist,
+            os.environ.get("DISCOPT_COMPOSITE_ENVELOPES", "1") == "1")
 
 
 class _ModelAnalysisCache:
@@ -884,6 +885,7 @@ class _ModelAnalysisCache:
         "hessian_abstain",
         "linear_rows",
         "implied_by_box",
+        "composite",
     )
 
     def __init__(self, model: Model, dag: CanonicalDAG):
@@ -910,6 +912,7 @@ class _ModelAnalysisCache:
         self.hessian_abstain: dict[int, list[tuple[np.ndarray, np.ndarray]]] = {}
         # #2012: the model's linear rows (``poles._LinearRows``, built on first need)
         # and (id(cnode), lb.tobytes(), ub.tobytes()) -> proved implied range.
+        self.composite: Any = None
         self.linear_rows: Any = None
         self.implied_by_box: dict[tuple, tuple[float, float]] = {}
 
@@ -1671,6 +1674,17 @@ class _Builder:
         if not (math.isfinite(hi)):
             hi = math.inf
         result = (lo, hi)
+        if os.environ.get("DISCOPT_COMPOSITE_ENVELOPES", "1") == "1":
+            from discopt._relax.composite_envelopes import scalar_range, state_for
+
+            certified = scalar_range(node, self._flat_lb, self._flat_ub,
+                                     self._analysis, self._abort_deadline)
+            if certified is not None:
+                nlo, nhi = max(lo, certified[0]), min(hi, certified[1])
+                if nlo <= nhi:
+                    result = (nlo, nhi)
+                    if nlo > lo or nhi < hi:
+                        state_for(self._analysis).acted = True
         if len(box_cache) >= _BOUNDS_CACHE_CAP:
             box_cache.clear()
         box_cache[key] = result
@@ -1851,7 +1865,17 @@ class _Builder:
         # Certify curvature: global DCP first (box-independent, cached), else the
         # sound box-restricted interval-Hessian PSD/NSD certificate (monotone-inherited
         # across sub-boxes, cached; abstains -> None).
-        curv = self._dcp(node)
+        termwise_proof = None
+        termwise_support = None
+        if (os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "1").lower() in {"1", "true", "yes", "on"}
+                and getattr(self.model, "_termwise_proofs", None) is not None
+                and self.model._termwise_proofs.acted):
+            from discopt._relax.convexity.termwise import certificate_for, support_function
+
+            termwise_proof = certificate_for(self._expr(node), self.model, flat_lb, flat_ub)
+            if termwise_proof is not None:
+                termwise_support = support_function(termwise_proof, self.model._termwise_proofs)
+        curv = termwise_proof.curvature if termwise_proof is not None else self._dcp(node)
         if curv == Curvature.CONVEX:
             curvature = "convex"
         elif curv == Curvature.CONCAVE:
@@ -1864,8 +1888,16 @@ class _Builder:
 
         # Sound interval enclosure of g over the box -> finite aux column bounds.
         col_lo, col_hi = self.bounds(node)
+        if termwise_proof is not None:
+            from discopt._relax.convexity.termwise import box_value
+
+            certified_range = box_value(termwise_proof, self.model._termwise_proofs)
+            if certified_range is None:
+                return None
+            col_lo, col_hi = certified_range
         if (
-            not (
+            termwise_proof is None
+            and not (
                 math.isfinite(col_lo)
                 and math.isfinite(col_hi)
                 and max(abs(col_lo), abs(col_hi)) <= _LIFT_MAX_CROSS_TERM_ARG_MAGNITUDE
@@ -1945,6 +1977,7 @@ class _Builder:
                 idxs=tuple(idxs),
                 value_fn=f,
                 grad_fn=grad_f,
+                support_fn=termwise_support,
             )
         )
         self.coverage[id(node)] = ("composite_convex", True)
@@ -4996,6 +5029,10 @@ def _apply_partition_refinement(ctx: "_Builder", disc_state: object) -> None:
         _add_piecewise_univariate(ctx, w, v, coeff, const, _fpow_a, _fppow_a, curv_a, pts)
 
 
+from discopt._relax.polar_pair import scoped as _polar_scoped
+
+
+@_polar_scoped
 def build_uniform_relaxation(
     model: Model,
     box: Optional[tuple[np.ndarray, np.ndarray]] = None,
@@ -5270,6 +5307,10 @@ def build_uniform_relaxation(
     # empty (every non-AMP caller and the root), so the base build is unchanged.
     _apply_partition_refinement(ctx, disc_state)
 
+    if os.environ.get("DISCOPT_POLAR_PAIR_CONES") == "1" or os.environ.get("DISCOPT_POLAR_SHARING") == "1":
+        from discopt._relax.polar_pair import build as build_polar
+        build_polar(ctx, dag)
+
     # Assemble the LP.
     n_cols = len(ctx.col_lb)
     c = np.zeros(n_cols, dtype=np.float64)
@@ -5309,6 +5350,9 @@ def build_uniform_relaxation(
         integrality=None,
         objective_bound_valid=obj_bound_valid,
     )
+    if hasattr(ctx, "polar_specs"):
+        milp._polar_specs = ctx.polar_specs
+        milp._polar_counts = ctx.polar_counts
     # Rigorous box-interval objective floor (issue #640 Bucket 2, nvs22). A valid
     # global lower bound on the (minimize-equivalent) objective, computed from the
     # cost-column bounds alone — independent of the constraint rows and of the

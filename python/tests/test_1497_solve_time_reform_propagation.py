@@ -26,6 +26,12 @@ from discopt._relax import disjunctive_config_bound as dcb
 from discopt._relax import integer_product_reform as ipr
 
 
+@pytest.fixture(autouse=True)
+def _no_finite_fibers(monkeypatch):
+    """finite-fibers would solve these small models before the route under test runs."""
+    monkeypatch.setenv("DISCOPT_FINITE_FIBERS", "0")
+
+
 class _Boom(RuntimeError):
     """The injected defect; a distinct type so the assertion cannot match by luck."""
 
@@ -74,6 +80,8 @@ def _counting_raiser(exc_factory, calls):
 
 
 def test_binary_multilinear_defect_fails_the_solve(monkeypatch):
+    # boolean-exact would solve this model before the pass under test runs.
+    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT", "0")
     calls: list[int] = []
     monkeypatch.setattr(
         bml, "_reformulate", _counting_raiser(lambda: _Boom("injected bml defect"), calls)
@@ -84,6 +92,8 @@ def test_binary_multilinear_defect_fails_the_solve(monkeypatch):
 
 
 def test_binary_multilinear_unsupported_still_skips(monkeypatch):
+    # boolean-exact would solve this model before the pass under test runs.
+    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT", "0")
     calls: list[int] = []
     monkeypatch.setattr(
         bml, "_reformulate", _counting_raiser(lambda: bml._Unsupported("injected"), calls)

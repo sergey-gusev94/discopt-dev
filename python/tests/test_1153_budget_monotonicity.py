@@ -340,7 +340,7 @@ def _scan() -> dict[tuple[str, str], int]:
 
 
 # (module-relative path, source line, count, why it is not an unsaturated role-2
-# carve). The COUNT is load-bearing: see ``_scan``. Every entry is 1 today; a new
+# carve). The COUNT is load-bearing: see ``_scan``. Entries are 1 unless noted; a new
 # carve colliding with one of the generic recorded prefixes would make it 2 and
 # fail, which a set-keyed ratchet missed entirely.
 #
@@ -360,6 +360,18 @@ KNOWN: tuple[tuple[str, str, int, str], ...] = (
         "settings.time_limit = max(0.0, (budget.end - time.monotonic()) * 0.55)",
         1,
         "derived",
+    ),
+    (
+        "solvers/binary_aliases.py",
+        "self.deadline = started + min(3.0, 0.05 * time_limit)",
+        1,
+        "derived",  # an absolute deadline; the preparation ceilings at 3 s
+    ),
+    (
+        "_relax/integer_quadratic.py",
+        "radius_squared = remaining / diagonal[i]",
+        1,
+        "derived",  # a squared radius in the ellipsoid search, not a time budget
     ),
     (
         "_relax/root_reduce.py",
@@ -394,8 +406,10 @@ KNOWN: tuple[tuple[str, str, int, str], ...] = (
     (
         "solver.py",
         "deadline=min(",
-        1,
-        "derived",  # an absolute deadline; the duration inside ceilings at 15 s
+        2,
+        # Absolute deadlines. One duration ceilings at 15 s. The other is the
+        # boolean-exact hook's ``min(0.5, 0.05 * time_limit)``, capped at 0.5 s.
+        "derived",
     ),
     (
         "solver.py",
