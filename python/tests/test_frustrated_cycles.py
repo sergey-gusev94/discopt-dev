@@ -889,10 +889,12 @@ def test_a_checked_certificate_contradiction_stays_fail_loud():
 @pytest.mark.parametrize('sense', ['<=', '>=', '=='])
 def test_canonical_screen_refuses_before_expansion(monkeypatch, sense):
     import discopt._relax.frustrated_cycles as fc
+    from discopt.modeling.core import Constraint
     m = triangle()
     x = m._variables[0]
     body = x - (F(1, 4) if sense != '>=' else F(3, 4))
-    m.subject_to(body <= 0 if sense == '<=' else body >= 0 if sense == '>=' else body == 0)
+    # Exercise all stored orientations. subject_to normalizes >= into <=.
+    m._constraints.append(Constraint(body, sense, 0.))
     def unexpected(*args, **kwargs):
         pytest.fail('screened model reached polynomial expansion')
     monkeypatch.setattr(fc, 'capture', unexpected)
