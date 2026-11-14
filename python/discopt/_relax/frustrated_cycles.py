@@ -321,15 +321,38 @@ def _screen(model, *, deadline=math.inf):
     tested. Other rows are unknown, not satisfied. This extra predictor may
     refuse a model whose nonproduct linear coordinates would use endpoints
     in capture; it never supplies a premise to a row or bound certificate.
-    A fixed 100,000-node visit cap also refuses before expensive normalization.
+    Retain the 100,000 unique-node ceiling. A separate one-million work
+    ceiling (the full reader's visit ceiling) counts traversal references,
+    cache hits, completion frames and sum terms. Pending references are
+    checked before allocating traversal storage.
     """
     cache = {}
+    work = 0
     visits = 0
+
+    def charge(amount=1):
+        nonlocal work
+        before = work
+        work += amount
+        if work > 1_000_000:
+            raise Refusal("canonical screen work budget")
+        if before == 0 or work // 1024 != before // 1024:
+            if time.perf_counter() >= deadline:
+                raise _Deadline("canonical screen deadline")
+
+    def reserve(amount):
+        if amount > 1_000_000 - work:
+            raise Refusal("canonical screen work budget")
+        if time.perf_counter() >= deadline:
+            raise _Deadline("canonical screen deadline")
+
     for row in model._constraints:
+        charge()
         if not isinstance(row, Constraint) or row.rhs != 0:
             continue
         stack = [(row.body, False)]
         while stack:
+            charge()
             node, ready = stack.pop()
             key = id(node)
             if key in cache:
@@ -338,8 +361,6 @@ def _screen(model, *, deadline=math.inf):
                 visits += 1
                 if visits > 100_000:
                     raise Refusal("canonical screen visit budget")
-                if visits % 1024 == 1 and time.perf_counter() >= deadline:
-                    raise _Deadline("canonical screen deadline")
                 if isinstance(node, Variable) and node.size == 1:
                     lo, hi = np.asarray(node.lb), np.asarray(node.ub)
                     if lo.size == hi.size == 1:
@@ -366,6 +387,9 @@ def _screen(model, *, deadline=math.inf):
                 else:
                     cache[key] = None
                     continue
+                # Each pending reference will be charged when popped. A sum
+                # also needs one unit per term during exact accumulation.
+                reserve(len(stack) + 1 + len(children) * (2 if isinstance(node, SumOverExpression) else 1))
                 stack.append((node, True))
                 stack.extend((child, False) for child in reversed(children))
                 continue
@@ -384,10 +408,18 @@ def _screen(model, *, deadline=math.inf):
                 a = cache[id(node.operand)]
                 value = (a[0], -a[1]) if a is not None else None
             else:
-                terms = [cache[id(child)] for child in node.terms]
-                value = None if any(t is None for t in terms) else (
-                    max((t[0] for t in terms), default=0),
-                    _checked(sum((t[1] for t in terms), ZERO)))
+                reserve(len(node.terms))
+                degree, total = 0, ZERO
+                value = (degree, total)
+                for child in node.terms:
+                    charge()
+                    term = cache[id(child)]
+                    if term is None:
+                        value = None
+                        break
+                    degree = max(degree, term[0])
+                    total = _checked(total + term[1])
+                    value = degree, total
             cache[key] = value
         value = cache[id(row.body)]
         if value is not None:

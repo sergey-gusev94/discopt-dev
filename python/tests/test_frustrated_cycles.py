@@ -960,3 +960,82 @@ def test_canonical_screen_obeys_the_preparation_deadline():
     m.subject_to(m._variables[0] >= 0)
     with pytest.raises(Refusal, match='canonical screen deadline'):
         _screen(m, deadline=0)
+
+
+def test_canonical_screen_reserves_shared_sum_work_before_allocation():
+    from discopt._relax.frustrated_cycles import _screen
+    from discopt.modeling.core import Constraint, SumOverExpression
+    m = triangle()
+    class SharedTerms(list):
+        def __reversed__(self):
+            pytest.fail('oversized shared sum was scheduled before its budget check')
+    terms = SharedTerms([m._variables[0]] * 500_001)
+    m._constraints.append(Constraint(SumOverExpression(terms), '>=', 0.))
+    with pytest.raises(Refusal, match='canonical screen work budget'):
+        _screen(m)
+
+
+def test_canonical_screen_counts_cached_references():
+    from discopt._relax.frustrated_cycles import _screen
+    from discopt.modeling.core import Constraint
+    m = triangle()
+    row = Constraint(m._variables[0], '>=', 0.)
+    m._constraints = [row] * 500_001
+    with pytest.raises(Refusal, match='canonical screen work budget'):
+        _screen(m)
+
+
+def test_canonical_screen_checks_a_deadline_during_cached_references(monkeypatch):
+    from discopt._relax import frustrated_cycles as fc
+    from discopt.modeling.core import Constraint
+    m = triangle()
+    m._constraints = [Constraint(m._variables[0], '>=', 0.)] * 2000
+    ticks = iter([0., 2.])
+    monkeypatch.setattr(fc.time, 'perf_counter', lambda: next(ticks, 2.))
+    with pytest.raises(Refusal, match='canonical screen deadline'):
+        fc._screen(m, deadline=1.)
+
+
+def test_canonical_screen_checks_the_deadline_during_sum_accumulation(monkeypatch):
+    from discopt._relax import frustrated_cycles as fc
+    from discopt.modeling.core import Constraint, SumOverExpression
+    m = triangle()
+    m._constraints.append(Constraint(SumOverExpression([m._variables[0]] * 5000), '>=', 0.))
+    checked = fc._checked
+    additions = 0
+    def accumulating(value):
+        nonlocal additions
+        additions += 1
+        return checked(value)
+    monkeypatch.setattr(fc, '_checked', accumulating)
+    monkeypatch.setattr(fc.time, 'perf_counter', lambda: 2. if additions >= 100 else 0.)
+    with pytest.raises(Refusal, match='canonical screen deadline'):
+        fc._screen(m, deadline=1.)
+    assert 100 <= additions < 1124
+
+
+def test_canonical_screen_checks_intermediate_sum_bits_before_cancellation():
+    from discopt._relax.frustrated_cycles import _screen
+    from discopt.modeling.core import Constant, Constraint, SumOverExpression
+    m = triangle()
+    big = Constant(float(2**1023))
+    tiny = Constant(1.)
+    for _ in range(4):
+        tiny = tiny / big
+    m._constraints.append(Constraint(SumOverExpression([tiny, big, -big]), '>=', 0.))
+    with pytest.raises(Refusal, match='coefficient bit budget'):
+        _screen(m)
+
+
+def test_canonical_screen_checks_deadline_before_scheduling_shared_terms(monkeypatch):
+    from discopt._relax import frustrated_cycles as fc
+    from discopt.modeling.core import Constraint, SumOverExpression
+    m = triangle()
+    class SharedTerms(list):
+        def __reversed__(self):
+            pytest.fail('shared sum was allocated after its deadline')
+    m._constraints.append(Constraint(SumOverExpression(SharedTerms([m._variables[0]] * 3000)), '>=', 0.))
+    ticks = iter([0., 2.])
+    monkeypatch.setattr(fc.time, 'perf_counter', lambda: next(ticks, 2.))
+    with pytest.raises(Refusal, match='canonical screen deadline'):
+        fc._screen(m, deadline=1.)
