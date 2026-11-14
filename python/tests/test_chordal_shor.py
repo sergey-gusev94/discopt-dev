@@ -162,22 +162,63 @@ def test_changed_tolerances_refuse_infeasibility(monkeypatch):
         accepted_domain(m, p, Budget())
 
 
-def test_selected_owner_frame_matches_baseline_shape():
-    from discopt.modeling.core import _solve_leaves_model_unchanged
+def test_enabled_wrapper_preserves_main_preparation_order(monkeypatch):
+    from contextlib import contextmanager
+    from discopt.modeling import core
+    from discopt._relax import _chordal_shor_hooks as hooks, shared_service
 
-    # When enabled, the factory selects this same wrapper, so compare to a
-    # committed baseline field contract as well as the current selection.
-    def fn(model):
-        return None
+    calls = []
+    original_scope = core._solve_entry_scope
 
-    for wrapper in [owner_wrapper(fn), _solve_leaves_model_unchanged(fn)]:
-        code = wrapper.__code__
-        assert (code.co_nlocals, code.co_cellvars, code.co_freevars, code.co_stacksize) == (
-            6,
-            (),
-            ("fn",),
-            7,
-        )
+    @contextmanager
+    def scope(fn, model):
+        calls.append("scope")
+        with original_scope(fn, model) as owner:
+            yield owner
+        calls.append("restored")
+
+    def native(model):
+        calls.append("native")
+        # A nested entry must preserve native scope/retention without retrying
+        # chordal recognition, even when the outer recognition refused.
+        return core._solve_leaves_model_unchanged(lambda model: object())(model)
+
+    def capture(model, args, kwargs):
+        calls.append("chordal")
+        return args, kwargs, None
+
+    monkeypatch.setenv("DISCOPT_CHORDAL_SHOR", "1")
+    monkeypatch.setenv("DISCOPT_SHARED_SERVICE_PERSPECTIVE", "1")
+    monkeypatch.setattr(core, "_solve_entry_scope", scope)
+    monkeypatch.setattr(core, "_retain_solve_entry_bound", lambda fn, result: calls.append("retain"))
+    monkeypatch.setattr(shared_service, "prepare", lambda model: calls.append("shared") or [])
+    monkeypatch.setattr(hooks, "prepare", capture)
+    monkeypatch.setattr(hooks, "complete", lambda model, result: calls.append("complete") or result)
+    model = dm.Model()
+    core._solve_leaves_model_unchanged(native)(model)
+    assert calls == ["chordal", "scope", "shared", "native", "scope", "retain",
+                     "restored", "retain", "restored", "complete"]
+    assert not hooks._STATES.get()
+
+
+def test_refused_wrapper_keeps_positional_and_keyword_arguments(monkeypatch):
+    from discopt._relax import _chordal_shor_hooks as hooks
+
+    model = dm.Model()
+    point = {"x": 1.0}
+    seen = []
+
+    def native(model, time_limit=3600, threads=1, initial_solution=None, **kwargs):
+        return time_limit, threads, initial_solution, kwargs
+
+    def refused(model, args, kwargs):
+        seen.append((args, kwargs))
+        return args, kwargs, None
+
+    monkeypatch.setattr(hooks, "prepare", refused)
+    result = hooks.owner_wrapper(native)(model, 600, 1, point, max_nodes=3)
+    assert seen == [((), {"time_limit": 600, "initial_solution": point, "max_nodes": 3})]
+    assert result == (600, 1, point, {"max_nodes": 3})
 
 
 def test_optional_package_is_not_a_default_dependency():

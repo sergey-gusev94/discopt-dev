@@ -6280,7 +6280,7 @@ def _solve_leaves_model_unchanged(fn):
 
     if __import__('os').environ.get('DISCOPT_CHORDAL_SHOR','1').strip() == '1':
         from discopt._relax._chordal_shor_hooks import owner_wrapper
-        return owner_wrapper(fn)
+        return owner_wrapper(wrapper)
     return wrapper
 
 

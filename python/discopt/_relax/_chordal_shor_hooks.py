@@ -8,19 +8,16 @@ from __future__ import annotations
 
 import contextvars
 import functools
+import inspect
 import logging
 import math
 import os
 import time
-from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
 
 from .chordal_shor import Budget, Refusal, check, local_proposal, recognize
-
-_solve_owns_model: Callable = None  # assigned when the existing wrapper is replaced
-_attach_block_duals: Callable = None
 
 _STATES = contextvars.ContextVar("discopt_chordal_shor_states", default={})
 
@@ -378,39 +375,54 @@ def tree_factory(native):
     return functools.partial(create)
 
 
-def owner_wrapper(fn):
-    # This replaces an EXISTING ownership wrapper, rather than adding a solve
-    # frame. Locals/free variables and stack are tested against the frozen baseline.
-    from discopt.modeling import core
+def _prepare_call(model, args, kwargs, signature):
+    # Main's outer features bind defaults and may pass the whole public solve
+    # signature positionally. Normalize only the feature's view of that call.
+    try:
+        bound = signature.bind(model, *args, **kwargs)
+    except TypeError:
+        return args, kwargs, None  # leave native argument validation in charge
+    options = dict(bound.arguments)
+    options.pop(next(iter(signature.parameters)))
+    for name, param in signature.parameters.items():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            options.update(options.pop(name, {}))
+        elif name in options and param.default is not inspect.Parameter.empty:
+            value = options[name]
+            if value is param.default or (
+                type(value) in (str, bool, int, float)
+                and type(value) is type(param.default) and value == param.default
+            ):
+                options.pop(name)
+    _, remaining, result = prepare(model, (), options)
+    if id(model) in _STATES.get():
+        bound.arguments["time_limit"] = remaining["time_limit"]
+        return bound.args[1:], bound.kwargs, result
+    # Refusal preserves the original call, including its time argument.
+    return args, kwargs, result
 
-    globals()["_attach_block_duals"] = core._attach_block_duals
-    globals()["_solve_owns_model"] = core._solve_owns_model
+
+def owner_wrapper(fn):
+    """Surround the native ownership wrapper without taking its ownership.
+
+    Capture original rows before native preparation, then finish only after the
+    native wrapper has restored them. Nested entries retain main's own scopes
+    and preparations but share the outer chordal attempt.
+    """
+    from discopt.modeling.core import _SOLVE_OWNED_MODELS
+
+    signature = inspect.signature(fn)
 
     @functools.wraps(fn)
     def wrapper(model, *args, **kwargs):
-        with _solve_owns_model(model) as owner:
-            if owner:
-                args, kwargs, result = prepare(model, args, kwargs)
-            else:
-                result = None
-            try:
-                if result is None:
-                    result = fn(model, *args, **kwargs)
-            except BaseException:
-                if owner:
-                    abandon(model)
-                raise
-        if owner:
-            try:
-                result = complete(model, result)
-            finally:
-                abandon(model)
-        if owner and getattr(result, "_problem_fingerprint", None) is not None:
-            from discopt._evaluator_cache import solution_state_fingerprint
-
-            setattr(result, "_problem_fingerprint", solution_state_fingerprint(model))
-        if owner:
-            _attach_block_duals(model, result)
-        return result
+        if id(model) in _SOLVE_OWNED_MODELS.get():
+            return fn(model, *args, **kwargs)
+        try:
+            args, kwargs, result = _prepare_call(model, args, kwargs, signature)
+            if result is None:
+                result = fn(model, *args, **kwargs)
+            return complete(model, result)
+        finally:
+            abandon(model)
 
     return wrapper
