@@ -185,6 +185,8 @@ in the audit.
 
 <!-- live-solver-math-gates: 53 -->
 
+_53 -> 54 -> 53 (2026-11-14): `DISCOPT_TRIM_LOSS_CELLS` added default-OFF, then enabled after the class C MINLP benchmark decision; its main comparison precedes the merge, and `=0` opts out._
+
 _53 -> 54 -> 53 (2026-11-13): `DISCOPT_PUMP_FLOORS` added default-OFF, then enabled after the class C MINLP benchmark decision; opt out with `=0`._
 
 _52 -> 53 (2026-11-13): `DISCOPT_PACKING_FLOORS` merged default-OFF after the benchmark decision (off, available; row below)._
