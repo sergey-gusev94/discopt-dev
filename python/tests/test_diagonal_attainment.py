@@ -233,7 +233,10 @@ def test_marker_line_reports_the_gate_once_per_solve(monkeypatch, capfd):
     model, _ = _model()
     result = model.solve(time_limit=10)
     assert result.bound_source == "exact_search"
-    lines = [ln for ln in capfd.readouterr().out.splitlines() if ln.startswith("[feature]")]
+    lines = [
+        ln for ln in capfd.readouterr().out.splitlines()
+        if ln.startswith("[feature] name=diagonal-attainment ")
+    ]
     assert len(lines) == 1
     assert re.fullmatch(
         r"\[feature\] name=diagonal-attainment applicable=1 acted=1 seconds=\d+\.\d+", lines[0]
