@@ -641,6 +641,30 @@ def _copy_node_into_memo(node: "Expression", memo: dict) -> None:
         _copy._keep_alive(node, memo)
 
 
+def _pump_floors_prepare(model, snapshot, variables, deadline):
+    # This step returns before the ordinary solve. No wrapper, new solve-entry
+    # local, or extra frame remains on the NLP callback stack on a refusal.
+    import os
+
+    if os.environ.get("DISCOPT_PUMP_FLOORS", "1") != "1":
+        for key in (
+            "_pump_floor_rows",
+            "_pump_floor_columns",
+            "_pump_floor_counts",
+            "_pump_floor_verification",
+            "_pump_floor_prepared",
+        ):
+            if hasattr(model, key):
+                delattr(model, key)
+        return
+    if getattr(model, "_pump_floor_prepared", False):
+        model._pump_floor_prepared = False
+        return
+    from discopt._relax.pump_floors import prepare
+
+    prepare(model, snapshot, variables, deadline)
+
+
 class Expression:
     """
     Base class for all mathematical expressions in a discopt model.
@@ -5841,7 +5865,16 @@ _MODEL_INIT_CACHES = frozenset({"_flat_var_offsets_cache"})
 #: per-model relaxation analysis (``discopt._relax.uniform_relax``): keyed by
 #: ``id()`` of the original's DAG nodes, holding locally defined compiled closures
 #: that cannot be pickled, and cleared at the start of every solve anyway.
-_MODEL_UNNAMED_CACHES = frozenset({"_uniform_relax_analysis"})
+_MODEL_UNNAMED_CACHES = frozenset(
+    {
+        "_uniform_relax_analysis",
+        "_pump_floor_rows",
+        "_pump_floor_columns",
+        "_pump_floor_counts",
+        "_pump_floor_verification",
+        "_pump_floor_prepared",
+    }
+)
 
 
 class _PreworkClock(_threading.local):
@@ -5922,6 +5955,13 @@ def carry_validation_guards(src: "Model", dst: "Model") -> None:
     twice, or through any number of passes, is idempotent and
     :func:`missing_validation_guards` can check by identity.
     """
+    # These relaxation certificates refer to the same original verification
+    # snapshot. A rewrite may carry them only with their column identities.
+    if getattr(src, "_pump_floor_rows", ()):
+        from discopt._relax.pump_floors import carry
+
+        carry(src, dst)
+
     for attr in VALIDATION_GUARD_ATTRS:
         records = getattr(src, attr, None) or []
         if not records:
@@ -11147,6 +11187,8 @@ class Model:
                     RuntimeWarning,
                     stacklevel=2,
                 )
+
+        _pump_floors_prepare(self, _verify_snap, _verify_snap_vars, _t_solve0 + time_limit)
 
         # Install a process-global wall-clock deadline that JAX-compiled
         # while_loops (LP/QP/NLP IPM) can poll via host callback so they
