@@ -1,7 +1,7 @@
 """Certified affinity-law pump prices and fixed station-loss tangents.
 
-Default off: DISCOPT_PUMP_FLOORS=1. This is an experiment awaiting the
-minlp-bench code panel and side-by-side decision, not a default-on feature.
+Enabled by default after the class C MINLP benchmark decision.
+Set DISCOPT_PUMP_FLOORS=0 to disable the certified rows.
 Only the pre-presolve incumbent-verification snapshot supplies premises.
 All arithmetic in the implication proof is exact on stored binary64 data.
 """

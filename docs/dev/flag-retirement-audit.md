@@ -642,11 +642,12 @@ Two things are worth carrying forward:
    describes a mechanism the tree does not ship is worse than a missing one — this
    audit's own `HEUR_ENTRY_SHARE` row was wrong *because* it trusted that docstring.
 
-## Pump-floor experiment
+## Certified pump floors
 
 | Flag | State | Reason and owner |
 | --- | --- | --- |
-| `DISCOPT_PUMP_FLOORS` | Kept as a documented opt-out | Optional affinity-law pump and station-friction rows; default off until the minlp-bench code panel and side-by-side decision. The pump-floors topic lead owns the measurement. |
+| `DISCOPT_PUMP_FLOORS` | Kept as a documented opt-out | Certified affinity-law pump and station-friction rows, on by default after the class C MINLP benchmark decision: five materially better unfinished models, finished-pair time ratio 0.877 and outside ratio 1.000, with no clear loss. Opt out with `=0`. |
+
 | Gate | Structural class and evidence | Panel | Verdict |
 | --- | --- | --- | --- |
 | `DISCOPT_SHARED_SERVICE_PERSPECTIVE` | Exclusive rational-capacity modes sharing one service column, with certified off links and packing. Independent perspective rows use geometric seeds and bounded ratio refinement. Local real-model root and off checks pass. | Two full-corpus 60 s runs: two repeated clear gains, no losses, time ratio 0.403 on finished affected pairs and 17 materially better bounds; both runs disturbed. | **ON by default** after the MINLP benchmark decision; reconsider timing on an undisturbed run. Opt out with `=0`. |
