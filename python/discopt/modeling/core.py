@@ -10283,16 +10283,15 @@ class Model:
         TypeError
             If *initial_solution* contains non-Variable keys.
         """
-        # Entry clock: the #844 fallback below caps its budget at what is left of
-        # ``time_limit`` measured from HERE, not from the primary's start.
-        _t_solve0 = (
-            _time.perf_counter() - self.__dict__.pop("_trim_loss_prework", 0.0)
-            if _TRIM_LOSS_CELLS
-            else _time.perf_counter()
-        )
-        # Entry clock: includes an enabled polar gate before this body. The #844
-        # fallback caps its budget at what is left of the requested time_limit.
+        # Count either gate's prework once. A polar entry clock may already
+        # include the trim-loss attempt; otherwise its elapsed time is charged
+        # here, before ordinary routing and the #844 fallback use the budget.
         _t_solve0 = _polar_solve_clock_start(self, "solve", time_limit)
+        if _TRIM_LOSS_CELLS and "_trim_loss_prework" in self.__dict__:
+            _t_solve0 = min(
+                _t_solve0,
+                _time.perf_counter() - self.__dict__.pop("_trim_loss_prework"),
+            )
         # #1873: refuse the retired McCormick-"nlp" route's options before any
         # route (native kernel, convex kernel, HiGHS, ...) can take the model and
         # silently ignore them.
