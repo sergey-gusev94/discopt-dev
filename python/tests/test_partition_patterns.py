@@ -529,7 +529,7 @@ def test_structural_refusal_does_not_claim_applicability():
 
 
 @pytest.mark.parametrize("admitted", [False, True])
-def test_entry_charges_only_admitted_time_and_does_not_leak_an_option(monkeypatch, admitted):
+def test_recognition_without_plan_keeps_time_and_does_not_leak_an_option(monkeypatch, admitted):
     import discopt.solvers.partition_patterns as feature
     from discopt import debug
 
@@ -547,7 +547,7 @@ def test_entry_charges_only_admitted_time_and_does_not_leak_an_option(monkeypatc
     monkeypatch.setattr(feature.time, "perf_counter", lambda: next(times))
     try:
         assert feature.enter(entry) is None
-        assert entry["time_limit"] == (7 if admitted else 10)
+        assert entry["time_limit"] == 10
         assert entry["incumbent_time_extension"] == 5
         assert "_partition_remaining_time" not in entry
         assert feature.clock_start(m) == 104.0

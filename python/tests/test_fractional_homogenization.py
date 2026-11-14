@@ -770,3 +770,25 @@ def test_integer_coefficient_range_check_matches_the_fraction_contract():
     # A ratio near one can still exceed the separate exact-arithmetic size cap.
     with pytest.raises(fh.Refuse, match="coefficient bits"):
         fh._check_coefficient(Q((1 << 2100) + 1, (1 << 2100) - 1))
+
+
+def test_recognition_without_bound_preserves_native_call(monkeypatch):
+    from discopt.modeling.core import SolveResult
+    clock = [100.0]
+    monkeypatch.setattr(fh.time, "perf_counter", lambda: clock[0])
+
+    def no_bound(*args):
+        clock[0] += 3.0
+        return fh.Attempt(applicable=True, bound=None, reason="no certified bound")
+
+    monkeypatch.setattr(fh, "attempt", no_bound)
+    native_result = SolveResult(status="time_limit")
+    model = ratio_model()
+    options = {"time_limit": 60}
+
+    def native(model, time_limit=60, gap_tolerance=1e-4, abs_gap_tolerance=None,
+               threads=1, deterministic=False, max_nodes=100):
+        assert time_limit == 60
+        return native_result
+
+    assert fh.solve_with_fractional(native, model, (), options) is native_result

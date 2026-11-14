@@ -677,7 +677,8 @@ def _prepare_pump_floors(outer, rc, args):
 
         started = time.perf_counter()
         prepare_recentred(outer, rc, started + float(args["time_limit"]))
-        args["time_limit"] = max(0.0, float(args["time_limit"]) - (time.perf_counter() - started))
+        if getattr(rc.model, "_pump_floor_rows", ()):
+            args["time_limit"] = max(0.0, float(args["time_limit"]) - (time.perf_counter() - started))
 
 
 def _verify_pump_source(outer, flat):

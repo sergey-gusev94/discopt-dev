@@ -834,3 +834,25 @@ def test_screen_unsupported_unary_operation_is_a_refusal():
     m.minimize(x)
     with pytest.raises(Refusal, match="seed"):
         _screen(m)
+
+
+@pytest.mark.parametrize("positional", [False, True])
+def test_recognized_model_without_certificate_keeps_original_call(monkeypatch, positional):
+    from discopt._relax import _chordal_shor_hooks as feature
+    from discopt._relax import _chordal_shor_ipm as ipm
+
+    model, _ = network()
+    clock = [100.0]
+    monkeypatch.setattr(feature.time, "monotonic", lambda: clock[0])
+
+    def no_proposal(*args, **kwargs):
+        clock[0] += 0.25
+        return None
+
+    monkeypatch.setattr(ipm, "propose", no_proposal)
+    monkeypatch.setattr(feature, "local_proposal", lambda *args: None)
+    args = (60,) if positional else ()
+    options = {} if positional else {"time_limit": 60}
+    actual_args, actual_options, result = feature.prepare(model, args, options)
+    assert result is None and actual_args is args and actual_options is options
+    assert id(model) not in feature._STATES.get()

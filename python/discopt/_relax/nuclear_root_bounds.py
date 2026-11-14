@@ -886,6 +886,10 @@ def eigenvalue_bound(model, deadline):
         target, (bound, detail) = _recognize(model, work)
         if bound < 0 or bound > _MAX_BOUND:
             return None
+        # The solve entry cannot publish or install a bound below this box.
+        # Without a usable proposal there is no admitted work to charge.
+        if float(upper(bound)) < float(model._variables[target].lb):
+            return None
         return target, float(upper(bound))
     except (
         Refuse,

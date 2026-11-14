@@ -613,3 +613,35 @@ assert _reference_point(m,None)[2]
         check=True,
         timeout=30,
     )
+
+
+@pytest.mark.parametrize("recognized", [False, True])
+def test_no_plan_keeps_budget_and_reported_prework(monkeypatch, recognized):
+    import discopt.modeling as dm
+    from discopt._relax import facility_lagrangian as feature
+    from discopt.modeling.core import (
+        SolveResult, _PREWORK, _counts_solve_depth, last_solve_prework_seconds,
+    )
+
+    clock = [100.0]
+    monkeypatch.setattr(feature.time, "perf_counter", lambda: clock[0])
+    monkeypatch.setattr(feature, "_potential", lambda model: True)
+
+    def no_plan(state):
+        state.applicable = recognized
+        clock[0] += 3.0
+
+    monkeypatch.setattr(feature, "_prepare", no_plan)
+    model = dm.Model()
+    x = model.continuous("x", lb=0, ub=1)
+    model.minimize(x*x)
+    options = {"time_limit": 60, "route_object": object()}
+
+    def host(self, time_limit=60, **kwargs):
+        assert time_limit == 60 and kwargs == {"route_object": options["route_object"]}
+        _PREWORK.seconds = 2.0  # the ordinary body's actual deduction
+        return SolveResult(status="time_limit", wall_time=5.0, python_time=5.0)
+
+    result = feature.enabled_solve(_counts_solve_depth(host))(model, **options)
+    assert last_solve_prework_seconds() == 2.0
+    assert result.wall_time == result.python_time == 8.0  # real gate time is still reported

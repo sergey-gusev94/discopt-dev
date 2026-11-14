@@ -1041,7 +1041,7 @@ def enter(entry):
     finally:
         state["seconds"] = time.perf_counter() - started
         remaining = max(0.0, float(entry["time_limit"]) - state["seconds"])
-        state["deducted"] = bool(state.get("applicable"))
+        state["deducted"] = bool(state.get("acted"))
         if state["deducted"]:
             entry["time_limit"] = remaining
 

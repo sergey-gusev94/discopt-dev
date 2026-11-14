@@ -1288,7 +1288,7 @@ def _solve_with_fractional(solve, model, args, kwargs):
     ):
         return unchanged("unsupported solve options")
     out = attempt(model, limit)
-    if not out.applicable:
+    if not out.applicable or out.bound is None:
         # A refused recognizer must not change option presence, budgets, route
         # selection, or any general solver switch on an unrelated model.
         return unchanged(out.reason or "structural refusal")
