@@ -358,3 +358,66 @@ def test_matching_model_keeps_reserved_highs_option_validation(monkeypatch, swit
         else:
             solver.solve_model(m, time_limit=10, highs_options={'time_limit': 1})
     assert m._constraints == before
+
+
+@pytest.mark.parametrize('positional', [False, True])
+def test_accepted_owner_deducts_preparation_and_preserves_other_arguments(monkeypatch, positional):
+    import functools
+
+    from discopt._relax import shared_service as ss
+    from discopt.modeling import core
+
+    monkeypatch.setenv('DISCOPT_SHARED_SERVICE_PERSPECTIVE', '1')
+    m = Model()
+    x = m.continuous('x', lb=0, ub=2)
+    row = x <= 1
+    monkeypatch.setattr(ss, 'prepare', lambda m: ss.PreparedRows([row], matched=True))
+    ticks = iter([100.0, 102.0])
+    monkeypatch.setattr(core._time, 'perf_counter', lambda: next(ticks))
+    seen = []
+
+    def signature(m, time_limit=10, extra=None, *, option=None):
+        pass
+
+    @functools.wraps(signature)
+    def capture(*args, **kwargs):
+        assert m._constraints == [row]
+        seen.append((args, kwargs))
+
+    capture = core._solve_leaves_model_unchanged(capture)
+    extra, option = object(), object()
+    if positional:
+        capture(m, 12, extra, option=option)
+        assert seen == [((m, 10.0, extra), {'option': option})]
+    else:
+        capture(m, time_limit=12, extra=extra, option=option)
+        assert seen == [((m,), {'time_limit': 10.0, 'extra': extra, 'option': option})]
+    assert m._constraints == []
+
+
+def test_stack_capacity_guard_survives_python_optimization():
+    import subprocess
+    import sys
+
+    code = '''
+from discopt.modeling import core
+original = core._functools.wraps
+
+def larger_frame(fn):
+    decorate = original(fn)
+    def apply(wrapper):
+        wrapper = decorate(wrapper)
+        wrapper.__code__ = wrapper.__code__.replace(co_stacksize=9)
+        return wrapper
+    return apply
+
+core._functools.wraps = larger_frame
+try:
+    core._solve_leaves_model_unchanged(lambda model: None)
+except RuntimeError as error:
+    if "pinned stack capacity" not in str(error):
+        raise
+else:
+    raise RuntimeError("optimized Python removed the stack-capacity guard")
+'''
+    subprocess.run([sys.executable, '-O', '-c', code], check=True, timeout=30)

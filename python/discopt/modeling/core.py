@@ -6289,7 +6289,8 @@ def _solve_leaves_model_unchanged(fn):
 
     # Preserve the ownership frame's capacity in both switch modes. CPython's
     # native-callback frame allocation depends on unused stack slots too.
-    assert wrapper.__code__.co_stacksize <= 8
+    if wrapper.__code__.co_stacksize > 8:
+        raise RuntimeError("solve ownership wrapper exceeds its pinned stack capacity")
     wrapper.__code__ = wrapper.__code__.replace(co_stacksize=8)
     return wrapper
 
