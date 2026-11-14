@@ -23,7 +23,10 @@ solve time. Cooperative checks stop work at the deadline, including inside
 polynomial accumulation and after cloning; no partial plan or bound is published
 on exhaustion. Native admission receives only the unused feature allowance;
 ordinary solving between the two steps does not replenish or spend it. All
-preparation time is also subtracted from the ordinary solve/race budget. As with
+preparation time for an admitted capture is also subtracted from the ordinary
+solve/race budget, including when capture or certification refuses. Refusal
+during route or structural screening preserves the supplied ordinary budget;
+unrelated models and unsupported routes receive no feature time deduction. As with
 other solver deadlines, one bounded operation or an output write can finish
 between checks; this is not asynchronous interruption. Deterministic work,
 operand, row and variable limits remain in force.

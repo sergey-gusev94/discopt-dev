@@ -224,7 +224,7 @@
     {
       "name": "solve_model",
       "qualname": "solve_model",
-      "varnames_sha256": "188e52103499504c40d6ceb8e1a232f8ac3c238a23f391b0f96bb34fecda0a23",
+      "varnames_sha256": "3da2bcc65dd800cb4ef36cf874c802a7b08ffec9cbaf6c5d789ff5eae1c1c20f",
       "cellvars": [
         "model",
         "time_limit",
@@ -288,7 +288,7 @@
       "freevars": [],
       "nlocals": 1039,
       "stacksize": 22,
-      "bytecode": "88b6d6dbbdf4b49ff254a431d8e427b21566f4748ecb78426cb13d2e6e185cf6"
+      "bytecode": "bfae3123952d77be20438a36549ccb347b430704b1419827806a408727622687"
     }
   ]
 }
