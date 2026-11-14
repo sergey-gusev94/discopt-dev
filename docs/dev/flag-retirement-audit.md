@@ -183,7 +183,7 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 54 -->
+<!-- live-solver-math-gates: 53 -->
 
 _52 -> 53 (2026-11-13): `DISCOPT_PACKING_FLOORS` merged default-OFF after the benchmark decision (off, available; row below)._
 
@@ -703,5 +703,4 @@ scoped [-1,1] policy before preprocessing. The frozen baseline is unchanged.
 | --- | --- | --- | --- |
 | `DISCOPT_PEDIGREE_LIFTING` | Exact two-generation Gram/parity certificate, certified integer-square rows, exact final original-row checks and corrected cutoff bound; bounded capture and remaining-time fallback. | Eight clear gains on all eight affected models save at least 454 s; outside time ratio 1.001 and no clear loss. | **ON by default** after the class G MINLP benchmark decision. Opt out with `=0`. |
 
-| `DISCOPT_CHORDAL_SHOR` | Exact checked chordal Shor root bound, with optional tolerance-covered infeasibility. Native original rows and bounds remain authoritative. | Mathematics panel clean; local code and differential checks in the benchmark topic. | **Keep as a documented opt-out pending the code panel and decision run.** Default off; optional Clarabel is only an untrusted proposal producer. |
-
+| `DISCOPT_CHORDAL_SHOR` | Exact checked chordal Shor root bound, with optional tolerance-covered infeasibility. Native original rows and bounds remain authoritative. | Mathematics panel clean; local code and differential checks in the benchmark topic. | **ON by default** after the class C MINLP benchmark decision: ten clear gains, no clear losses and outside time ratio 1.000. Opt out with `=0`. The 0039 and 0057 gains use optional Clarabel 0.10.0, installed in the benchmark environment; proposals remain untrusted. |

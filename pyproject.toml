@@ -81,7 +81,7 @@ llm = ["litellm>=1.0"]
 # `DISCOPT_SHOR_SDP_ROOT_BOUND`). Missing scs is a sound no-op.
 sdp = ["scs>=3.2"]
 # Optional, untrusted chordal phasor SDP proposals. Never imported by the
-# default solve path; absence retains the native local-NLP producer.
+# switched-off solve path; absence retains the native local-NLP producer.
 chordal-shor = ["clarabel==0.10.0"]
 nn = ["onnx>=1.14", "onnxruntime>=1.16"]
 # Use discopt as a Pyomo solver: `SolverFactory("discopt")`. Pure-Python bridge

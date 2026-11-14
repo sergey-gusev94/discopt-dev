@@ -57,7 +57,7 @@ if TYPE_CHECKING:
     from discopt._relax.nlp_evaluator import NLPEvaluator
     from discopt.modeling.core import ObjectiveSense
 from discopt._rust import PyTreeManager
-if os.environ.get('DISCOPT_CHORDAL_SHOR','').strip() == '1':
+if os.environ.get('DISCOPT_CHORDAL_SHOR','1').strip() == '1':
     from discopt._relax._chordal_shor_hooks import tree_factory as _chordal_tree_factory
     PyTreeManager = _chordal_tree_factory(PyTreeManager)
 from discopt.constants import CONSTRAINT_INF as _CONSTRAINT_INF

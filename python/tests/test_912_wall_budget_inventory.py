@@ -533,7 +533,6 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
     # common <=5 s wall cap. Proposal availability can vary with machine speed;
     # correctness depends only on the exact checker, not on producer status.
     ("_relax/chordal_shor.py", "self.end = time.monotonic() + max(0.0, seconds)", "residual"),
-
     # #1624: the convex-route probe classifies under the caller's own deadline,
     # so classification stops when the caller's time_limit is spent -- the
     # ``contract`` role. The probe's work is bounded by its own budget, not this.
@@ -996,7 +995,6 @@ def test_residual_count_is_visible():
     # 37 -> 38: chordal Shor adds its shared five-second safety cap.
     assert len(residual) == 38, (
         f"the #912 residual inventory changed ({len(residual)} entries, expected 38). "
-
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "
         "backlog — see the module docstring for the evidence and the condition that "
@@ -1090,9 +1088,8 @@ def test_carved_slice_residual_count_is_visible():
     10 -> 11: the finite-fibers proof's 2 s clock.
     """
     residual = sorted(k for k, c in _SLICE_CATEGORY.items() if c == "residual")
-    # 10 -> 11: the optional conic producer spends part of that same capped
+    # 11 -> 12: the optional conic producer spends part of that same capped
     # chordal Shor grant, with no second grant for fallback or exact checking.
-
     assert len(residual) == 12, (
         f"the carved-slice residual inventory changed ({len(residual)} entries, "
         "expected 12). If you routed one through _role2_*, drop it from "

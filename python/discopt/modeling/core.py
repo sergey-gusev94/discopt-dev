@@ -6278,7 +6278,7 @@ def _solve_leaves_model_unchanged(fn):
             _attach_block_duals(model, result)
         return result
 
-    if __import__('os').environ.get('DISCOPT_CHORDAL_SHOR','').strip() == '1':
+    if __import__('os').environ.get('DISCOPT_CHORDAL_SHOR','1').strip() == '1':
         from discopt._relax._chordal_shor_hooks import owner_wrapper
         return owner_wrapper(fn)
     return wrapper
