@@ -353,6 +353,14 @@ def _scan() -> dict[tuple[str, str], int]:
 # ``counted`` the wall figure is a secondary bound; a deterministic count is the
 #             real one.
 KNOWN: tuple[tuple[str, str, int, str], ...] = (
+    # The caller supplies at most 5 seconds TOTAL, including recognition,
+    # optional IPM, local fallback and checking. This derived share is <=2.75 s.
+    (
+        "_relax/_chordal_shor_ipm.py",
+        "settings.time_limit = max(0.0, (budget.end - time.monotonic()) * 0.55)",
+        1,
+        "derived",
+    ),
     (
         "solvers/binary_aliases.py",
         "self.deadline = started + min(3.0, 0.05 * time_limit)",

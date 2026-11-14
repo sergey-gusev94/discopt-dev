@@ -213,6 +213,7 @@ _49 -> 50 (2026-11-03): `DISCOPT_NUCLEAR_ROOT_BOUNDS` added default-OFF; the MIN
 
 _52 -> 52 (2026-11-12): `DISCOPT_FACILITY_LAGRANGIAN` added and graduated default-ON after the paired MINLP benchmark decision._
 
+
 _48 -> 49 (2026-11-01, #1917): `DISCOPT_OBBT_NS_STRICT` added default-OFF; §5 corpus panel run, kept OFF as a documented opt-out (row below)._
 
 _50 -> 48 (2026-11-01, #1917): `DISCOPT_GDP_BOUND_PRETRANSFORM` graduated default-ON and `DISCOPT_MBIGM_CONDITIONED` retired after their GDP panels (rows below). `DISCOPT_GDP_DISJUNCT_FBBT`, `DISCOPT_HULL_LIFTED_RATIO` and `DISCOPT_GDP_ENUMERATE_CUTOFF` were added and decided on the same branch, so they never counted on `main`; the branch's interim marker (53) is superseded._
@@ -726,3 +727,5 @@ scoped [-1,1] policy before preprocessing. The frozen baseline is unchanged.
 | Flag | Mathematical contract | Local evidence | Verdict |
 | --- | --- | --- | --- |
 | `DISCOPT_PEDIGREE_LIFTING` | Exact two-generation Gram/parity certificate, certified integer-square rows, exact final original-row checks and corrected cutoff bound; bounded capture and remaining-time fallback. | Eight clear gains on all eight affected models save at least 454 s; outside time ratio 1.001 and no clear loss. | **ON by default** after the class G MINLP benchmark decision. Opt out with `=0`. |
+
+| `DISCOPT_CHORDAL_SHOR` | Exact checked chordal Shor root bound, with optional tolerance-covered infeasibility. Native original rows and bounds remain authoritative. | Mathematics panel clean; local code and differential checks in the benchmark topic. | **ON by default** by coordinator decision with second-agent input: ten clear gains, outside time ratio 1.002 and small cost; a matched main-only server control both times out and finishes on crudeoil_pooling_ct2, attributing its refused-row completion loss to main variability. Opt out with `=0`. The 0039 and 0057 gains use optional Clarabel 0.10.0 in the benchmark environment; proposals remain untrusted. Revisit if crudeoil_pooling_ct2 times out on the benchmark host while the feature acts, or if repeated main-only server runs at 600 s all finish. |
