@@ -25,6 +25,12 @@ from discopt.solvers.milp_highs import _fit_rows_to_window, solve_milp  # noqa: 
 DATA = pathlib.Path(__file__).parent / "data"
 
 
+@pytest.fixture(autouse=True)
+def _no_finite_fibers(monkeypatch):
+    """finite-fibers would solve these small models before the route under test runs."""
+    monkeypatch.setenv("DISCOPT_FINITE_FIBERS", "0")
+
+
 def test_a_row_with_a_tiny_entry_is_rescaled_not_rejected():
     """``x + 1e-11 y <= 3.5``: an exact power-of-two rescale lifts the entry."""
     r = solve_milp(
