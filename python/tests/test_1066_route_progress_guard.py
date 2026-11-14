@@ -430,6 +430,9 @@ class TestRouteBudgetWiring:
         # consumes its own budget, tested separately in test_mix_fix.
         import discopt.solver as solver
         monkeypatch.setattr(solver, "_mixfix_prepare", None)
+        # binary-aliases charges its preparation to the limit it passes on, so
+        # the route would not see the exact split pinned here.
+        monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "0")
         seen = {}
         import discopt.solvers.mip_nlp as mn
 

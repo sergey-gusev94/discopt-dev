@@ -1,0 +1,294 @@
+{
+  "Model.solve": [
+    {
+      "name": "wrapper",
+      "qualname": "enabled_solve.<locals>.wrapper",
+      "varnames_sha256": "a0ac35c96a513399d053b717400bf02b2781015284bf57edd80d918894ade6f3",
+      "cellvars": [],
+      "freevars": [
+        "dispatch"
+      ],
+      "nlocals": 4,
+      "stacksize": 5,
+      "bytecode": "438be927aa2bda83dd3c057699a5226c65cb85ce09d1ccbf27e638c8df30ccea"
+    },
+    {
+      "name": "wrapper",
+      "qualname": "_solve_leaves_model_unchanged.<locals>.wrapper",
+      "varnames_sha256": "1dfa1e7ff946fc5fea6b9c70b821d175e8267f2ec6323f964ead6e380f363590",
+      "cellvars": [],
+      "freevars": [
+        "fn"
+      ],
+      "nlocals": 13,
+      "stacksize": 8,
+      "bytecode": "d2016924a10ea2f67f8d6dab892eedf8f97ac8be73165544d02725092953a303"
+    },
+    {
+      "name": "solve",
+      "qualname": "Model.solve",
+      "varnames_sha256": "cdfbcfd9f62187d3445fc159677587e58b4514fa8627b2675f8509b50122524c",
+      "cellvars": [
+        "self",
+        "time_limit",
+        "gap_tolerance",
+        "abs_gap_tolerance",
+        "threads",
+        "deterministic",
+        "partitions",
+        "skip_convex_check",
+        "nlp_bb",
+        "lazy_constraints",
+        "incumbent_callback",
+        "node_callback",
+        "kwargs",
+        "_declared_builder_rows_entry",
+        "_declared_cons_entry",
+        "_declared_logic_now",
+        "_declared_vars_entry",
+        "_model_unchanged_since_entry",
+        "_t_solve0",
+        "jax_fallback_evaluator"
+      ],
+      "freevars": [],
+      "nlocals": 147,
+      "stacksize": 12,
+      "bytecode": "d031376c7c519976362a39724e47b6ac469192a6e26d6868145ea7eae60dd948"
+    }
+  ],
+  "solve_model": [
+    {
+      "name": "wrapped",
+      "qualname": "_scoped_composite_envelopes.<locals>.wrapped",
+      "varnames_sha256": "23183825e05bdbf97322429fa610d53cf7e7b654857a54caba16e01f125ac5e8",
+      "cellvars": [],
+      "freevars": [
+        "fn"
+      ],
+      "nlocals": 4,
+      "stacksize": 6,
+      "bytecode": "7c07e6f196cc8563df1adb938061eefcf2018119d1328b453d37a14a1fd90168"
+    },
+    {
+      "name": "wrapper",
+      "qualname": "_solve_leaves_model_unchanged.<locals>.wrapper",
+      "varnames_sha256": "1dfa1e7ff946fc5fea6b9c70b821d175e8267f2ec6323f964ead6e380f363590",
+      "cellvars": [],
+      "freevars": [
+        "fn"
+      ],
+      "nlocals": 13,
+      "stacksize": 8,
+      "bytecode": "d2016924a10ea2f67f8d6dab892eedf8f97ac8be73165544d02725092953a303"
+    },
+    {
+      "name": "wrapped",
+      "qualname": "_fractional_homogenization.<locals>.wrapped",
+      "varnames_sha256": "4a0306211146a378fff5fecd746a5aaa434d19caba70552c688ca1c80f5a608f",
+      "cellvars": [],
+      "freevars": [
+        "solve"
+      ],
+      "nlocals": 4,
+      "stacksize": 6,
+      "bytecode": "3fc1bf19b61320c3e970fb3b187e736d534c24600c1d26787b5a56f587db1eb7"
+    },
+    {
+      "name": "wrapper",
+      "qualname": "_refusing_on_callback_failure.<locals>.wrapper",
+      "varnames_sha256": "5a3bf88b317dce58d697cb69457ec3511ebaeda7ac62659676b3ce5e698e157a",
+      "cellvars": [],
+      "freevars": [
+        "_sig",
+        "fn"
+      ],
+      "nlocals": 7,
+      "stacksize": 6,
+      "bytecode": "0f061729d4e10f278a9fd887683ae0976c6a04fcb2b7fc93f8c92415fabefa88"
+    },
+    {
+      "name": "wrapper",
+      "qualname": "_scoped_fallback_warnings.<locals>.wrapper",
+      "varnames_sha256": "ced06b246ca7aedecc0ab14e8c739f15324c90c7aac6c35366025ea5c3e68835",
+      "cellvars": [],
+      "freevars": [
+        "fn"
+      ],
+      "nlocals": 2,
+      "stacksize": 5,
+      "bytecode": "9ab8d11f23a6be81a31895826fed7a8a8d3afd743e8240f1de7542256ca6a488"
+    },
+    {
+      "name": "wrapper",
+      "qualname": "_stamp_layer_timing.<locals>.wrapper",
+      "varnames_sha256": "7f2b41fb6c98431e5049ed8d844f9474b664f87a7f7fe3ba695857cdb366e0c6",
+      "cellvars": [],
+      "freevars": [
+        "fn"
+      ],
+      "nlocals": 33,
+      "stacksize": 7,
+      "bytecode": "574035aaa586bd974c84429bd2164c180e4e8e6554ceea8060c19c30cf3962ce"
+    },
+    {
+      "name": "wrapper",
+      "qualname": "_scoped_deep_recursion.<locals>.wrapper",
+      "varnames_sha256": "a9758bda7b633fe9fe02d1c112df0909f5248eef0560bb6f0e7aab0b2c8baead",
+      "cellvars": [
+        "model",
+        "args",
+        "kwargs",
+        "caller_thread",
+        "worker_state"
+      ],
+      "freevars": [
+        "fn"
+      ],
+      "nlocals": 8,
+      "stacksize": 8,
+      "bytecode": "93cdb3bb393c788d7fb6ceeb8522523346f26a7d96db9fa8c24a3899f3a8479a"
+    },
+    {
+      "name": "wrapper",
+      "qualname": "_scoped_tuning.<locals>.wrapper",
+      "varnames_sha256": "9920385649b18a39fcd9193db5c21e493ff4b3850c026e3c6417fbb6b3ae04f2",
+      "cellvars": [],
+      "freevars": [
+        "fn"
+      ],
+      "nlocals": 5,
+      "stacksize": 5,
+      "bytecode": "bf63fa180512bd7d1d1565b7488280e7b6b09aac88edd22c4aeb3c0094a0ac56"
+    },
+    {
+      "name": "wrapper",
+      "qualname": "_scoped_determinism.<locals>.wrapper",
+      "varnames_sha256": "f976503d6fd3c5f07880c5180be2d740d434d482219c354ae9832a9aedff6085",
+      "cellvars": [],
+      "freevars": [
+        "fn"
+      ],
+      "nlocals": 3,
+      "stacksize": 6,
+      "bytecode": "e2114dad6ab89adcc9e84fdf6aa796760a3b423b39fc362605b7e0ae680fd7da"
+    },
+    {
+      "name": "wrapper",
+      "qualname": "_scoped_role1_deadline.<locals>.wrapper",
+      "varnames_sha256": "f976503d6fd3c5f07880c5180be2d740d434d482219c354ae9832a9aedff6085",
+      "cellvars": [],
+      "freevars": [
+        "fn"
+      ],
+      "nlocals": 3,
+      "stacksize": 5,
+      "bytecode": "d664b2a19fc2d256d5ea30219035e81df4f3c13e56a0660f6c2ed074d227228a"
+    },
+    {
+      "name": "wrapper",
+      "qualname": "_scoped_highs_options.<locals>.wrapper",
+      "varnames_sha256": "7367cb07a4d8dde6bf6845f006f25fecdc8e8a231e54710e54ee7664d7e8956e",
+      "cellvars": [],
+      "freevars": [
+        "fn"
+      ],
+      "nlocals": 8,
+      "stacksize": 5,
+      "bytecode": "3ef6d6c761eb003999a6a8e490e24013c847af14d3d2b4f19ef7896ab4e907ef"
+    },
+    {
+      "name": "wrapper",
+      "qualname": "_scoped_strategy.<locals>.wrapper",
+      "varnames_sha256": "bad1785211e0374b73077039d01cdf40fba7a800dd8752c3fd0a3e63ce6f4631",
+      "cellvars": [],
+      "freevars": [
+        "fn",
+        "sig"
+      ],
+      "nlocals": 10,
+      "stacksize": 9,
+      "bytecode": "7e9ee5251f1ad1e3c759c4042987900f700b97a7c0fa3e7f24b7e98759a694bd"
+    },
+    {
+      "name": "wrapper",
+      "qualname": "outermost_solve.<locals>.wrapper",
+      "varnames_sha256": "6541cce735b400e488aed18dd97dd9b3de0096e480f96d6494f3fa8345c26a40",
+      "cellvars": [],
+      "freevars": [
+        "fn"
+      ],
+      "nlocals": 3,
+      "stacksize": 5,
+      "bytecode": "e852016da57730fbb2c3b824440ee1ceb4f4ea624789767c2204d5e36fc3044e"
+    },
+    {
+      "name": "solve_model",
+      "qualname": "solve_model",
+      "varnames_sha256": "188e52103499504c40d6ceb8e1a232f8ac3c238a23f391b0f96bb34fecda0a23",
+      "cellvars": [
+        "model",
+        "time_limit",
+        "gap_tolerance",
+        "lazy_constraints",
+        "incumbent_callback",
+        "subnlp_options",
+        "_HEUR_BUDGET_OFFSET",
+        "_HEUR_BUDGET_QUOT",
+        "_HEUR_SUCCESS_GAIN",
+        "_NBB_MIN_REL_WIDTH",
+        "_batch_relax_lb",
+        "_clear_hook",
+        "_clear_logged",
+        "_cut_pool",
+        "_deadline",
+        "_gap_certified",
+        "_gdp_cfg_deferred",
+        "_gdp_cfg_ran",
+        "_heur_budget_on",
+        "_heur_nlp_cost",
+        "_heur_state",
+        "_inject_incumbent",
+        "_ipx_entry_args",
+        "_model_is_convex",
+        "_nbb_int_mask",
+        "_nbb_root_width",
+        "_reduced_bound_fn",
+        "_reduced_model",
+        "_reduced_n_orig",
+        "_remaining_budget",
+        "_root_budget_gate_on",
+        "_root_heur_nlp_entry_ok",
+        "_root_optimum_proven",
+        "_root_setup_build_deadline",
+        "_rr_reserve_s",
+        "_solve_t0",
+        "_solver",
+        "_spent_checkpoints_on",
+        "_subnlp_backend_fn",
+        "_subnlp_calls",
+        "_subnlp_feasible",
+        "_subnlp_incumbent_updates",
+        "_worst_heur_nlp_cost",
+        "evaluator",
+        "ignored_amp_options",
+        "ignored_gp_minlp_options",
+        "ignored_gp_options",
+        "int_offsets",
+        "int_sizes",
+        "iteration",
+        "lb",
+        "n_batch",
+        "n_vars",
+        "result_lbs",
+        "result_sols",
+        "t_start",
+        "tree",
+        "ub"
+      ],
+      "freevars": [],
+      "nlocals": 1039,
+      "stacksize": 22,
+      "bytecode": "88b6d6dbbdf4b49ff254a431d8e427b21566f4748ecb78426cb13d2e6e185cf6"
+    }
+  ]
+}

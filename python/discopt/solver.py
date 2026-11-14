@@ -43,6 +43,7 @@ import numpy as np
 # does not pull in JAX. The JAX-dependent helpers (NLPEvaluator, alphaBB,
 # nonlinear bound tightening) are imported lazily at their nonlinear-path call
 # sites, so a pure LP/MILP/MIQP solve never pays JAX/XLA cold-start.
+from discopt._feature_markers import feature_marker
 from discopt import _timing
 from discopt._relax import _fallback
 from discopt._relax._numeric import roundoff_slack
@@ -61,9 +62,12 @@ from discopt.constants import DEFAULT_VARIABLE_BOUND
 from discopt.constants import INFEASIBILITY_SENTINEL as _INFEASIBILITY_SENTINEL
 from discopt.constants import SENTINEL_THRESHOLD as _SENTINEL_THRESHOLD
 from discopt.constants import clip_start_box as _clip_start_box
+from discopt.debug import carry_solve_depth as _debug_carry_solve_depth
 from discopt.debug import instruments_this_solve as _debug_instruments_this_solve
 from discopt.debug import outermost_solve as _debug_outermost_solve
+from discopt.debug import solve_depth as _debug_solve_depth
 from discopt.modeling.core import (
+    _PREWORK,
     Constant,
     Constraint,
     CustomCall,
@@ -723,6 +727,9 @@ def _apply_convex_node_safe_bounds(
     """
     from discopt.solvers.convex_node_bound import convex_node_safe_bound
 
+    bound_evaluator = evaluator
+    if os.environ.get("DISCOPT_ROTATED_CONE_ORACLE", "1").lower() in {"1", "true", "yes", "on"}:
+        bound_evaluator = getattr(evaluator, "_rotated_cone_bound_evaluator", evaluator)
     n_batch = len(result_lbs)
     points = np.full(n_batch, np.nan)
     m = 0 if cl is None else len(cl)
@@ -731,10 +738,13 @@ def _apply_convex_node_safe_bounds(
     proved = abstained = raised = 0
     for i in range(n_batch):
         raw = float(result_lbs[i])
-        if not np.isfinite(raw) or raw >= _SENTINEL_THRESHOLD:
+        cone_owned = bound_evaluator is not evaluator
+        if not cone_owned and (not np.isfinite(raw) or raw >= _SENTINEL_THRESHOLD):
             continue
+        # An owned cone support is valid at any finite point, including a
+        # stalled search iterate. The source guard still controls tree entry.
         safe, why = convex_node_safe_bound(
-            evaluator,
+            bound_evaluator,
             result_sols[i],
             np.asarray(batch_lb[i], dtype=np.float64),
             np.asarray(batch_ub[i], dtype=np.float64),
@@ -749,11 +759,12 @@ def _apply_convex_node_safe_bounds(
             abstained += 1
             continue
         proved += 1
-        if safe >= raw:
+        if safe >= raw and not cone_owned:
             raised += 1
             continue
         result_lbs[i] = safe
-        points[i] = raw
+        if np.isfinite(raw) and raw < _SENTINEL_THRESHOLD:
+            points[i] = raw
     return points, proved, abstained, raised
 
 
@@ -1275,6 +1286,9 @@ def _native_kernel_bypass_reasons(
     ``tuning`` (e.g. ``SolverTuning(root_fixpoint=False)``) did (#1983).
     """
     reasons: list[str] = []
+    from discopt._relax.polar_pair import ACTIVE as _polar_active
+    if _polar_active.get():
+        reasons.append("polar_pair_cones")
     if incumbent_callback is not None:
         reasons.append("incumbent_callback")
     if node_callback is not None:
@@ -3929,7 +3943,18 @@ def _make_evaluator(model: Model):
     """
     from discopt._tape_nlp_evaluator import build_evaluator, jax_fallback_evaluator
 
-    return build_evaluator(model, lambda: jax_fallback_evaluator(model))
+    target = model
+    if os.environ.get("DISCOPT_ROTATED_CONE_ORACLE", "1").lower() in {"1", "true", "yes", "on"}:
+        target = getattr(model, "_rotated_cone_nlp_model", model)
+    evaluator = build_evaluator(target, lambda: jax_fallback_evaluator(target))
+    if os.environ.get("DISCOPT_ROTATED_CONE_ORACLE", "1").lower() in {"1", "true", "yes", "on"}:
+        source = getattr(model, "_rotated_cone_source", None)
+        if source is not None:
+            evaluator._rotated_cone_source = source
+            bound = getattr(model, "_rotated_cone_bound_evaluator", None)
+            if bound is not None:
+                evaluator._rotated_cone_bound_evaluator = bound
+    return evaluator
 
 
 def _alphabb_node_box(model, node_lb, node_ub):
@@ -4588,7 +4613,11 @@ def _extract_variable_info(model: Model):
 _FEAS_SMALL_ROW_ABS_FLOOR = _validation_small_row_abs_floor
 
 
-def _point_within_variable_box(evaluator, x, tol: float = 1e-6) -> bool:
+_SOURCE_BOX_TOL = 1e-6
+_SOURCE_ROW_TOL = 1e-4
+
+
+def _point_within_variable_box(evaluator, x, tol: float = _SOURCE_BOX_TOL) -> bool:
     """Whether ``x`` lies inside the evaluator's own variable box.
 
     #1316: the incumbent-acceptance guards checked integrality and the general
@@ -4622,7 +4651,7 @@ def _point_within_variable_box(evaluator, x, tol: float = 1e-6) -> bool:
     return bool(np.all(xv >= lb - tol) and np.all(xv <= ub + tol))
 
 
-def _check_constraint_feasibility(evaluator, x, cl_list, cu_list, tol=1e-4):
+def _check_constraint_feasibility(evaluator, x, cl_list, cu_list, tol=_SOURCE_ROW_TOL):
     """Return True if x satisfies all constraints within tolerance.
 
     Parameters
@@ -4648,6 +4677,10 @@ def _check_constraint_feasibility(evaluator, x, cl_list, cu_list, tol=1e-4):
         True if all constraints are satisfied within *tol* AND within the
         feasible-distance cap.
     """
+    if os.environ.get("DISCOPT_ROTATED_CONE_ORACLE", "1").lower() in {"1", "true", "yes", "on"}:
+        source = getattr(evaluator, "_rotated_cone_source", None)
+        if source is not None and not source.check(x):
+            return False
     if evaluator.n_constraints == 0:
         return True
     x = np.asarray(x, dtype=np.float64)
@@ -6074,6 +6107,7 @@ def _solve_root_node_multistart(
         cl = [b[0] for b in constraint_bounds]
         cu = [b[1] for b in constraint_bounds]
 
+    cone_owned = isinstance(getattr(evaluator, "_rotated_cone_deadline", None), (int, float))
     best_result = None
     best_feasible = False
     best_obj = np.inf
@@ -6137,7 +6171,11 @@ def _solve_root_node_multistart(
         if observe_cost is not None:
             observe_cost(_start_wall)
         last_result = nlp_result
-        if nlp_result.status not in (SolveStatus.OPTIMAL, SolveStatus.ITERATION_LIMIT):
+        usable_timeout = (cone_owned and nlp_result.status == SolveStatus.TIME_LIMIT
+                          and nlp_result.objective is not None and np.isfinite(nlp_result.objective)
+                          and nlp_result.x is not None and np.all(np.isfinite(nlp_result.x)))
+        if (nlp_result.status not in (SolveStatus.OPTIMAL, SolveStatus.ITERATION_LIMIT)
+                and not usable_timeout):
             continue
         feasible = cl is None or _check_constraint_feasibility(evaluator, nlp_result.x, cl, cu)
         obj = nlp_result.objective
@@ -6156,6 +6194,9 @@ def _solve_root_node_multistart(
             best_result = nlp_result
             best_feasible = feasible
             best_obj = obj
+
+        if usable_timeout:
+            break  # bounding needs a point, not another full primal solve
 
         # Convex relaxation: a feasible KKT (OPTIMAL) point is the unique global
         # optimum, so the remaining starts would only re-converge to it. Stop.
@@ -9633,6 +9674,7 @@ def _classify_model_convexity(
     *,
     failure_label: str = "Convexity detection failed",
     log_nonconvex_continuous: bool = False,
+    _allow_termwise: bool = True,
 ) -> tuple[bool, bool, list[bool] | None]:
     """Run the sound model convexity classifier once for solver dispatch.
 
@@ -9658,7 +9700,7 @@ def _classify_model_convexity(
     conservative verdict that routes to spatial Branch and Bound.
     """
     cached = getattr(model, "_convexity_classification_cache", None)
-    if cached is not None:
+    if cached is not None and _allow_termwise:
         return cast("tuple[bool, bool, list[bool] | None]", cached)
 
     from discopt._relax.convexity.rules import ConvexityBudgetExceeded
@@ -9676,9 +9718,14 @@ def _classify_model_convexity(
 
         # use_certificate=True enables the sound interval-Hessian fallback
         # for constraints/objective the syntactic walker leaves unproven.
-        is_convex, constraint_mask = _classify_convexity(
-            model, use_certificate=True, deadline=deadline
-        )
+        if _allow_termwise:
+            is_convex, constraint_mask = _classify_convexity(
+                model, use_certificate=True, deadline=deadline
+            )
+        else:
+            is_convex, constraint_mask = _classify_convexity(
+                model, use_certificate=True, deadline=deadline, _termwise=False
+            )
         if log_nonconvex_continuous and not is_convex:
             logger.info("Nonconvex continuous model detected — using spatial Branch and Bound")
         result = (True, bool(is_convex), list(constraint_mask))
@@ -13093,6 +13140,60 @@ def _scoped_role1_deadline(fn: _F) -> _F:
     return cast(_F, wrapper)
 
 
+# Scoped by the existing model-ownership wrapper, before fractional and other
+# routes can return. No decorator frame or solve-entry local is added.
+_NUCLEAR_BOUND: contextvars.ContextVar[Optional[list[Optional[float]]]] = contextvars.ContextVar(
+    "discopt_nuclear_objective_bound", default=None
+)
+
+
+@contextlib.contextmanager
+def _nuclear_bound_scope():
+    # The existing deep-recursion worker copies the context. Share this call's
+    # cell so its certificate returns to the caller; nested solves get new cells.
+    token = _NUCLEAR_BOUND.set([None, 0.0])
+    if _PARTITION_PATTERNS:
+        from discopt.solvers.partition_patterns import _ACTIVE_REQUEST
+
+        # A nuclear clone differs from the caller held by the timing wrapper.
+        # Restore the enclosing request even when that clone returns or raises
+        # before the ordinary partition cleanup can identify its owner.
+        partition_token = _ACTIVE_REQUEST.set(_ACTIVE_REQUEST.get())
+    try:
+        yield
+    finally:
+        if _PARTITION_PATTERNS:
+            _ACTIVE_REQUEST.reset(partition_token)
+        _NUCLEAR_BOUND.reset(token)
+
+
+def _publish_nuclear_bound(bound):
+    state = _NUCLEAR_BOUND.get()
+    if state is not None:
+        state[0] = bound
+
+
+def _charge_nuclear_prework(seconds):
+    state = _NUCLEAR_BOUND.get()
+    if state is not None:
+        state[1] += seconds
+
+
+def _retain_nuclear_result(result):
+    state = _NUCLEAR_BOUND.get()
+    if state is not None:
+        # The gate may run on a deep-recursion worker. Its shared scope returns
+        # the charge to the caller's prework clock, once, without changing frames.
+        _PREWORK.seconds += state[1]
+        state[1] = 0.0
+    bound = state[0] if state is not None else None
+    if bound is not None and isinstance(result, SolveResult):
+        from discopt._relax.nuclear_root_bounds import retain_bound
+
+        if retain_bound(result, bound):
+            feature_marker("nuclear-root-bounds", applicable=True, acted=True, seconds=0.0)
+
+
 # #1615 D-03: whether the active solve scope was given an explicit ``tuning=``.
 _EXPLICIT_TUNING: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "discopt_explicit_tuning", default=False
@@ -13182,13 +13283,18 @@ def _scoped_deep_recursion(fn: _F) -> _F:
         # back. Without this a deep model's B&B marked enforcement on the worker and
         # the caller refused a correctly screened result (lazy TSP, n=24), and a
         # callback failure on the worker was invisible to the #1436 refusal.
-        worker_state: dict[str, Any] = {}
+        # The solve depth is thread-local too. With binary aliases on, a solve nested
+        # in another stays nested on the worker, so only the outermost one tries them;
+        # otherwise the worker starts at depth 0, as any fresh thread does.
+        worker_state: dict[str, Any] = {"solve_depth": _binary_aliases_worker_depth()}
         caller_thread = threading.get_ident()
 
         def _run_and_capture():
             if threading.get_ident() == caller_thread:  # ran inline: nothing to carry
                 return fn(model, *args, **kwargs)
             worker_state["ran_on_worker"] = True
+            if worker_state["solve_depth"]:
+                _debug_carry_solve_depth(worker_state["solve_depth"])
             _CALLBACK_ENFORCEMENT.enforced = False
             _CALLBACK_FAILURES.failures = []
             try:
@@ -13545,8 +13651,22 @@ def _stamp_layer_timing(fn: _F) -> _F:
             # #1682: every convexity charge accepted during THIS call is recorded
             # here and subtracted from the published bound below.
             with convexity_charge_scope() as _charge_scope:
-                result = fn(*args, **kwargs)
+                # Reuse existing locals: the pre-step returns before fn starts,
+                # preserving the ordinary callback stack in both switch modes.
+                # The enclosing ordinary solve already made its one attempt.
+                if (
+                    _pedigree_step is None
+                    or _gap_depth
+                    or getattr(fn, "__name__", None) != "solve_model"
+                ):
+                    result = fn(*args, **kwargs)
+                else:
+                    result, args, kwargs = _pedigree_step(args, kwargs)
+                    if result is None:
+                        result = fn(*args, **kwargs)
         finally:
+            if _PARTITION_PATTERNS and sys.exc_info()[0] is not None:
+                _partition_abort(args,kwargs)
             _route_note = (
                 _ROUTE_FALLBACK_NOTE[_route_depth]
                 if len(_ROUTE_FALLBACK_NOTE) > _route_depth
@@ -13597,6 +13717,8 @@ def _stamp_layer_timing(fn: _F) -> _F:
         # leave anything that is not a SolveResult untouched rather than guessing.
         if not isinstance(result, SolveResult):
             return result
+        if _PARTITION_PATTERNS:
+            result = _partition_finish(result,args,kwargs)
         spent = _timing.since(before)
         wall = result.wall_time if result.wall_time else elapsed
 
@@ -13960,11 +14082,88 @@ def _validate_gdp_options(gdp_method: str, gdp_options: object) -> dict[str, Any
     return dict(gdp_options)
 
 
+from discopt._relax.polar_pair import (
+    scoped as _polar_scoped,
+    current_deadline as _polar_current_deadline,
+    remaining_time_limit as _polar_remaining_time_limit,
+    route_time_limit as _polar_route_time_limit,
+    solve_clock_start as _polar_solve_clock_start,
+)
+
+
+def _scoped_composite_envelopes(fn):
+    @functools.wraps(fn)
+    def wrapped(model, *args, **kwargs):
+        if os.environ.get("DISCOPT_COMPOSITE_ENVELOPES", "1") != "1":
+            return fn(model, *args, **kwargs)
+        from discopt._relax.composite_envelopes import solve_scope
+
+        with solve_scope():
+            return fn(model, *args, **kwargs)
+    return wrapped
+
+
+def _fractional_homogenization(solve):
+    @functools.wraps(solve)
+    def wrapped(model, *args, **kwargs):
+        if os.environ.get("DISCOPT_FRACTIONAL_HOMOGENIZATION", "1") != "1":
+            return solve(model, *args, **kwargs)
+        from discopt._relax.fractional_homogenization import solve_with_fractional
+        return solve_with_fractional(solve, model, args, kwargs)
+    return wrapped
+
+
+def _binary_aliases_switch() -> bool:
+    """``DISCOPT_BINARY_ALIASES``, default on."""
+    flag = os.environ.get("DISCOPT_BINARY_ALIASES", "1").strip().lower()
+    return flag not in ("", "0", "false", "off", "no")
+
+
+def _binary_aliases_requested() -> bool:
+    """Whether this solve tries binary aliases.
+
+    Only the outermost solve on a thread tries them: the feature's own transformed and
+    fallback solves, and every heuristic sub-solve, re-enter ``solve_model`` nested. An
+    explicit ``tuning`` keeps the ordinary route.
+    """
+    if not _binary_aliases_switch():
+        return False
+    return _debug_solve_depth() == 1 and not _EXPLICIT_TUNING.get()
+
+
+def _binary_aliases_worker_depth() -> int:
+    """The solve depth a deep-recursion worker thread starts at.
+
+    With binary aliases on, the depth of the solve moving there, so a nested solve
+    stays nested. Otherwise 0, as on any fresh thread.
+    """
+    return _debug_solve_depth() if _binary_aliases_switch() else 0
+
+
+def _solve_with_binary_aliases(entry_args: dict, abs_gap_tol: float) -> Optional[SolveResult]:
+    """Run :func:`discopt.solvers.binary_aliases.solve_with_binary_aliases` on this call."""
+    from discopt.solvers.binary_aliases import solve_with_binary_aliases
+
+    return solve_with_binary_aliases(entry_args, solve_model, abs_gap_tol)
+
+
+# A completed proof step; neither switch mode adds a wrapper or hot-frame local.
+_PARTITION_PATTERNS = os.environ.get("DISCOPT_PARTITION_PATTERNS", "1") == "1"
+if _PARTITION_PATTERNS:
+    from discopt.solvers.partition_patterns import (
+        enter as _partition_enter, seed_tree as _partition_seed_tree,
+        finish as _partition_finish, abort as _partition_abort, clock_start as _partition_clock_start,
+    )
+
+
+@_scoped_composite_envelopes
 @_solve_leaves_model_unchanged
+@_fractional_homogenization
 @_refusing_on_callback_failure
 @_scoped_fallback_warnings
 @_stamp_layer_timing
 @_scoped_deep_recursion
+@_polar_scoped
 @_scoped_tuning
 @_scoped_determinism
 @_scoped_role1_deadline
@@ -14513,9 +14712,7 @@ def solve_model(
         Contains solution values, objective, gap, node count, and
         per-layer profiling times (Rust, JAX, Python).
     """
-    # #1940: the arguments exactly as received, before anything below rebinds one.
-    # The lift race re-enters ``solve_model`` with these, so each of its arms is
-    # the same solve the caller asked for, differing only in its time limit.
+    # #1940: snapshot caller arguments before optional passes or helper locals.
     _ipx_entry_args = dict(locals())
     # Preparation returns before ordinary solving with its remaining budget.
     # Keep the ordinary solve clock at its baseline anchor below.
@@ -14527,6 +14724,77 @@ def solve_model(
         time_limit = result[1]
         _ipx_entry_args["time_limit"] = time_limit
         del result
+    # Optional proved upper bound on the terminal eigenvalue of nuclear reload
+    # models. The disabled path reads only its switch. On a match the solve goes
+    # on with a copy of the model whose objective variable has the bound, so the
+    # caller's model keeps its declared box. Options that hold objects of the
+    # caller's model keep the model itself.
+    _caller_model = model
+    if os.environ.get("DISCOPT_NUCLEAR_ROOT_BOUNDS", "1") == "1":
+        _nuclear_started = time.perf_counter()
+        _nuclear_match = None
+        _nuclear_acted = False
+        if (
+            lazy_constraints is None
+            and incumbent_callback is None
+            and node_callback is None
+            and cut_callback is None
+            and kwargs.get("iteration_callback") is None
+            and warm_start is None
+            and decomposition_structure is None
+        ):
+            from discopt._relax.nuclear_root_bounds import eigenvalue_bound
+
+            _validate_solve_budgets(gap_tolerance, time_limit)
+            _nuclear_match = eigenvalue_bound(
+                model, deadline=_nuclear_started + float(time_limit)
+            )
+        if _nuclear_match is not None:
+            _nuclear_index, _nuclear_upper = _nuclear_match
+            _nuclear_var = model._variables[_nuclear_index]
+            if float(_nuclear_var.lb) <= _nuclear_upper:
+                _publish_nuclear_bound(-_nuclear_upper)
+            if float(_nuclear_var.lb) <= _nuclear_upper < float(_nuclear_var.ub):
+                try:
+                    _nuclear_model = model.clone()
+                except MemoryError:
+                    _nuclear_model = None
+                if _nuclear_model is not None:
+                    _carry_solve_clocks(model, _nuclear_model)
+                    _nuclear_model._variables[_nuclear_index].ub = _nuclear_upper
+                    model = _nuclear_model
+                    _nuclear_acted = True
+        feature_marker(
+            "nuclear-root-bounds",
+            applicable=_nuclear_match is not None,
+            acted=_nuclear_acted,
+            seconds=time.perf_counter() - _nuclear_started,
+        )
+
+        # A refused gate keeps the ordinary route's allowance unchanged. Charge
+        # recognized work (including copies) once, before the solve clock starts,
+        # and include the deduction in Model.solve's existing prework report.
+        if _nuclear_match is not None:
+            _nuclear_started = time.perf_counter() - _nuclear_started
+            time_limit = max(0.0, float(time_limit) - _nuclear_started)
+            _charge_nuclear_prework(_nuclear_started)
+            _ipx_entry_args["time_limit"] = time_limit
+            _ipx_entry_args["model"] = model
+
+    # Optional additive log-space rows. Off reads only the switch.
+    if os.environ.get("DISCOPT_LOG_SPACE_MONOMIALS", "1") == "1" and not getattr(model, "_logspace_augmented", False):
+        from discopt.modeling.core import _SOLVE_DEPTH
+        # Model.solve already tried its caller's coordinates before recentring.
+        # This entry is for direct low-level callers only.
+        if _SOLVE_DEPTH.get() == 0:
+            from discopt.gp.logspace import solve_augmented
+            _logspace_result = solve_augmented(model, _ipx_entry_args, time_limit=time_limit)
+            del solve_augmented
+            if _logspace_result is not None:
+                return _logspace_result
+            del _logspace_result
+        del _SOLVE_DEPTH
+
     # #1959: set where this call adopts the lift as a race's opening lift SLICE;
     # read at the MILP engine's deferral below.
     _ipx_race_lift_slice = False
@@ -14659,6 +14927,26 @@ def solve_model(
     if _root_cut_max < 1:
         raise ValueError(f"root_cut_max must be >= 1, got {_root_cut_max}")
 
+    if _PARTITION_PATTERNS:
+        result = _partition_enter(_ipx_entry_args)
+        if result is not None:
+            return result
+        time_limit = _ipx_entry_args["time_limit"]
+        incumbent_time_extension = _ipx_entry_args["incumbent_time_extension"]
+
+    # Optional binary aliases, after validation and with this solve's gap tolerances
+    # recorded, so the published result passes the same certificate checks. The check
+    # sits in this body, not in a wrapper, and binds no new local, so a solve the
+    # feature leaves alone runs at the ordinary call depth and frame sizes: the timing
+    # of native callbacks into Python depends on both.
+    if _binary_aliases_requested():
+        result = _solve_with_binary_aliases(_ipx_entry_args, abs_gap_tol)
+        if result is not None:
+            return result
+        # The gate's time counts against this solve's budgets.
+        time_limit = _ipx_entry_args["time_limit"]
+        incumbent_time_extension = _ipx_entry_args["incumbent_time_extension"]
+
     # Anchor the whole-solve clock HERE, before any reformulation / presolve /
     # relaxation-build work — not at the B&B loop entry below. Preprocessing
     # (root presolve, OBBT, relaxation build) can take tens of seconds on large
@@ -14668,10 +14956,36 @@ def solve_model(
     # (``now - t_start > time_limit``) and the reported wall time include the
     # preprocessing, and ``_remaining_budget()`` lets each preprocessing phase
     # clamp its own internal budget to the time actually left.
-    _solve_t0 = time.perf_counter()
+    _solve_t0 = _polar_solve_clock_start(model, "solve_model", time_limit)
+    if _PARTITION_PATTERNS:
+        _solve_t0 = min(_solve_t0,_partition_clock_start(model))
+    if os.environ.get("DISCOPT_COMPOSITE_ENVELOPES", "1") == "1":
+        from discopt._relax.composite_envelopes import prepare_radial, root_certificate
+
+        prepare_radial(model, _solve_t0 + float(time_limit), solve_seconds=float(time_limit))
+        _ce_lb, _ce_ub = flat_variable_bounds(model)
+        root_certificate(model, _ce_lb, _ce_ub, _solve_t0 + float(time_limit))
+
+    # Optional complete exact search before reformulation or nonlinear work.
+    # Explicit backend choices and callback solves retain their owning route.
+    if os.environ.get("DISCOPT_INTEGER_QUADRATIC", "1") == "1":
+        from discopt._relax.integer_quadratic import default_route, try_solve
+
+        if not _EXPLICIT_TUNING.get() and default_route(_ipx_entry_args, solve_model):
+            _integer_quadratic = try_solve(
+                model, time_limit=float(time_limit) - (time.perf_counter() - _solve_t0),
+                gap_tolerance=float(gap_tolerance), abs_gap_tolerance=abs_gap_tol,
+            )
+            if _integer_quadratic is not None:
+                _integer_quadratic.wall_time = time.perf_counter() - _solve_t0
+                _integer_quadratic.python_time = _integer_quadratic.wall_time
+                return _integer_quadratic
 
     def _remaining_budget() -> float:
-        return max(0.0, float(time_limit) - (time.perf_counter() - _solve_t0))
+        return _polar_remaining_time_limit(
+            max(0.0, float(time_limit) - (time.perf_counter() - _solve_t0)),
+            _polar_current_deadline(),
+        )
 
     def _deadline_exhausted(floor: float = _DEADLINE_NODE_FLOOR_S) -> bool:
         """True once the whole-solve budget is spent past a small floor.
@@ -14928,7 +15242,7 @@ def solve_model(
         # exception is a defect in an engine the caller explicitly asked for.
         _lps = solve_lp_spatial_bb(
             model,
-            time_limit=time_limit,
+            time_limit=_polar_route_time_limit(model, time_limit, _solve_t0),
             gap_tolerance=gap_tolerance,
             max_nodes=max_nodes,
             root_cut_rounds=int(kwargs.get("lp_spatial_cut_rounds", 0)),
@@ -15187,6 +15501,186 @@ def solve_model(
             "that GDP decomposition route has no hook that screens candidate incumbents.",
         )
 
+    # Optional exact assignment-clique presolve. The off path reads only its
+    # switch; imports and model recognition occur only in the enabled arm.
+    if os.environ.get("DISCOPT_GRID_COUNTS", "1") == "1":
+        if (
+            _solver in (None, "bb")
+            and presolve
+            and decomposition is None
+            and lazy_constraints is None
+            and incumbent_callback is None
+            and node_callback is None
+            and cut_callback is None
+            and nlp_bb is not True
+            and nlp_solver == "pounce"
+            and milp_backend is None
+            and gdp_method in ("big-m", "auto")
+            and gdp_options is None
+            and not kwargs
+            and highs_options is None
+            and ipopt_options is None
+        ):
+            from discopt.solvers.grid_counts import solve_grid_counts
+
+            _grid_result = solve_grid_counts(
+                model,
+                started=_solve_t0,
+                deadline=min(_solve_t0 + float(time_limit), time.perf_counter() + 1.0),
+            )
+            if _grid_result is not None:
+                return _grid_result
+
+    # Complete optional finite proof. The disabled path reads only its switch.
+    if os.environ.get("DISCOPT_REFLECTION_RESCUE", "1") == "1":
+        if (
+            _solver in (None, "bb")
+            and presolve
+            and decomposition is None
+            and not _feasibility_callbacks
+            and node_callback is None
+            and cut_callback is None
+            and initial_point is None
+            and warm_start is None
+            and decomposition_structure is None
+            and not record_decomposition
+            and batch_size == 16
+            and strategy == "best_first"
+            and sparse is None
+            and not cutting_planes
+            and not psd_cuts
+            and not rlt_cuts
+            and rlt == "auto"
+            and cuts == "auto"
+            and partitions == 0
+            and not use_learned_relaxations
+            and mccormick_bounds == "auto"
+            and not lagrangian_bound
+            and lagrangian_frequency == 1
+            and lagrangian_method == "subgradient"
+            and not skip_convex_check
+            and not presolve_polynomial
+            and not presolve_reverse_ad
+            and in_tree_presolve_stride == 1
+            and not eigenvalue_root_bound
+            and relaxation_arithmetic == "mccormick"
+            and subnlp_enabled
+            and subnlp_backend == "auto"
+            and subnlp_frequency == 20
+            and subnlp_max_calls == 200
+            and subnlp_options is None
+            and structure_cuts is None
+            and root_cut_rounds is None
+            and root_cut_max is None
+            and _lns_enabled
+            and rens
+            and nlp_bb is None
+            and nlp_solver == "pounce"
+            and milp_backend is None
+            and milp_cuts is None
+            and branching_rule is None
+            and gdp_method in ("big-m", "auto")
+            and gdp_options is None
+            and not kwargs
+            and highs_options is None
+            and ipopt_options is None
+            and pounce_options is None
+            and pounce_scaling is None
+            and not _EXPLICIT_TUNING.get()
+        ):
+            from discopt.solvers.reflection_rescue import try_reflection_rescue
+
+            _reflection_deadline = _role2_deadline(time.perf_counter() + 8.0)
+            _reflection_result = try_reflection_rescue(
+                model, started=_solve_t0,
+                deadline=min(
+                    _solve_t0 + float(time_limit),
+                    _reflection_deadline if _reflection_deadline is not None else math.inf,
+                ),
+            )
+            if _reflection_result is not None:
+                return _reflection_result
+
+    # The structural reduction has no callback or explicit-backend contract.
+    # With the switch off, even its recognizer and decimal evaluator stay lazy.
+    if _tuning().diagonal_attainment:
+        if (
+            solver is None
+            and not kwargs
+            and decomposition is None
+            and presolve
+            and lazy_constraints is None
+            and incumbent_callback is None
+            and node_callback is None
+            and cut_callback is None
+            and nlp_solver == "pounce"
+            and milp_backend is None
+            and nlp_bb is None
+            and milp_cuts is None
+            and branching_rule is None
+            and highs_options is None
+            and pounce_scaling is None
+            and ipopt_options is None
+        ):
+            from discopt._relax.diagonal_attainment import prove_diagonal_attainment
+
+            _diagonal_started = time.perf_counter()
+            _diagonal_admitted: list[bool] = []
+            _diagonal = prove_diagonal_attainment(
+                model,
+                deadline=min(model._solve_deadline, _role2_deadline(time.perf_counter() + 0.1)),
+                admitted=_diagonal_admitted,
+            )
+            _diagonal_acted = _diagonal is not None and _gap_values_converged(
+                _diagonal.upper, _diagonal.lower, gap_tolerance, abs_gap_tol
+            )
+            feature_marker(
+                "diagonal-attainment",
+                applicable=_diagonal_admitted,
+                acted=_diagonal_acted,
+                seconds=time.perf_counter() - _diagonal_started,
+            )
+            if _diagonal_acted:
+                return SolveResult(
+                    status="optimal",
+                    objective=_diagonal.upper,
+                    bound=_diagonal.lower,
+                    gap_certified=True,
+                    bound_source="exact_search",
+                    gap=_gap_mod.reported_gap(
+                        _diagonal.upper, _diagonal.lower, abs_tol=abs_gap_tol
+                    ),
+                    x={v.name: np.asarray(float(_diagonal.value)) for v in model._variables},
+                    wall_time=time.perf_counter() - _solve_t0,
+                    node_count=0,
+                    termination="exhausted",
+                    algorithm_route="diagonal_attainment",
+                    solver_stats={
+                        "diagonal_attainment/variables": len(model._variables),
+                        "diagonal_attainment/domain_size": _diagonal.domain_size,
+                        "diagonal_attainment/value": _diagonal.value,
+                    },
+                )
+
+    # Complete finite proofs inspect the original model, before reformulations
+    # or presolve. Explicit engines and callbacks retain their owning route.
+    # With the switch off no feature module is imported or source inspected.
+    if os.environ.get("DISCOPT_FINITE_FIBERS", "1") == "1":
+        if (
+            _solver in (None, "bb") and not _feasibility_callbacks
+            and node_callback is None and cut_callback is None
+            and decomposition is None and nlp_bb is not True
+            and milp_backend is None and not _tree_opts and not kwargs
+        ):
+            from discopt.solvers.finite_fibers import solve as _solve_finite_fibers
+
+            _finite_result = _solve_finite_fibers(
+                model, solve_started=_solve_t0, time_limit=time_limit,
+                gap_tolerance=gap_tolerance, abs_gap_tolerance=abs_gap_tol,
+            )
+            if _finite_result is not None:
+                return _finite_result
+
     # --- #1059: check the declared box BEFORE dispatching to a solver family ---
     # This block used to sit ~1700 lines below, past the point where six of the
     # eight families return. Measured on a convex MINLP with an unbounded ``x``:
@@ -15318,7 +15812,9 @@ def solve_model(
     from discopt._relax.soc_rewrite import record_squared_soc_rows, rewrite_squared_soc_rows
 
     _presolve_deadline = PresolveDeadline(_deadline_exhausted)
-    _soc_caller_model = model
+    # Row records go to the caller's model; a copy made above keeps its rows
+    # and variable order.
+    _soc_caller_model = _caller_model
     _soc_rows: list = []
     if _presolve_deadline.afford("squared_soc"):
         model, _soc_rows = rewrite_squared_soc_rows(
@@ -15328,6 +15824,50 @@ def solve_model(
         record_squared_soc_rows(_soc_caller_model, _soc_rows)
         _carry_solve_clocks(_soc_caller_model, model)
         logger.debug("rewrote %d squared-form cone row(s) to norm form", len(_soc_rows))
+
+    # Rotated-cone convex oracle: opt-in, original-source checks before every
+    # tree entry. It uses NLP-BB's existing KKT/abstention and safe-bound contract.
+    if os.environ.get("DISCOPT_ROTATED_CONE_ORACLE", "1").lower() in {"1", "true", "yes", "on"}:
+        from discopt._relax.rotated_cone import prepare as _prepare_rotated_cones
+        if (_solver is None and nlp_bb is None and decomposition is None
+                and decomposition_structure is None and not record_decomposition
+                and not lagrangian_bound and warm_start is None
+                and ipopt_options is None and pounce_options is None and sparse is None
+                and pounce_scaling is None and highs_options is None
+                and in_tree_presolve_stride == 1
+                and not cutting_planes and not psd_cuts and not rlt_cuts
+                and rlt == "auto" and cuts == "auto" and mccormick_bounds == "auto"
+                and presolve and not presolve_polynomial and not presolve_reverse_ad
+                and not eigenvalue_root_bound and subnlp_enabled
+                and subnlp_backend == "auto" and subnlp_frequency == 20
+                and subnlp_max_calls == 200 and subnlp_options is None
+                and root_cut_rounds is None and root_cut_max is None
+                and lazy_constraints is None
+                and incumbent_callback is None and cut_callback is None
+                and node_callback is None and nlp_solver == "pounce"
+                and os.environ.get("DISCOPT_NLP_EVAL", "tape") == "tape"
+                and not _native_nlp_enabled({})
+                and _convex_stall_abstain_enabled() and _convex_node_safe_bound_enabled()):
+            _cone_model = _prepare_rotated_cones(model, deadline=_deadline_exhausted)
+            if _cone_model is not model:
+                _carry_solve_clocks(model, _cone_model)
+                _declare_route(
+                    "nlp-bb: discopt nonlinear branch and bound (rotated-cone convex oracle)"
+                )
+                _cone_result = _solve_nlp_bb(
+                    _cone_model, time_limit, gap_tolerance, batch_size, strategy,
+                    max_nodes, _solve_t0, nlp_solver,
+                    initial_point=initial_point,
+                    in_tree_presolve_stride=in_tree_presolve_stride,
+                    rens_enabled=False, _lns_enabled=False,
+                    precomputed_is_convex=True,
+                    incumbent_time_extension=incumbent_time_extension,
+                    abs_gap_tol=abs_gap_tol,
+                )
+                return _cone_model._rotated_cone_source.finalize(
+                    _cone_result, gap_tolerance, abs_gap_tol
+                )
+
 
     # --- #1059: auto-route a convexity-certified MINLP to the MIP-NLP family ---
     # Only when the caller expressed no preference -- neither an explicit
@@ -15517,18 +16057,18 @@ def solve_model(
         # 50% wall would have (``portfol_classical050_1`` at 30.5 s). When the
         # guard declines -- flag off, non-OA method, caller's own hook -- the
         # fixed split stands exactly as before.
-        _route_budget = time_limit
+        _route_budget = _polar_route_time_limit(model, time_limit, _solve_t0)
         _route_guard: Optional[_RouteProgressGuard] = None
         if _auto_route_reason is not None:
             mip_nlp_options, _route_guard = _route_progress_guard_options(
                 mip_nlp_options,
                 method_key=mip_nlp_method_key,
-                time_limit=time_limit,
+                time_limit=_polar_route_time_limit(model, time_limit, _solve_t0),
             )
             if _route_guard is None:
                 _route_budget = max(
-                    time_limit * _CONVEX_ROUTE_BUDGET_FRACTION,
-                    min(time_limit, _CONVEX_ROUTE_FALLBACK_FLOOR_S),
+                    _polar_route_time_limit(model, time_limit, _solve_t0) * _CONVEX_ROUTE_BUDGET_FRACTION,
+                    min(_polar_route_time_limit(model, time_limit, _solve_t0), _CONVEX_ROUTE_FALLBACK_FLOOR_S),
                 )
         _route_t0 = time.perf_counter()
         _route_raised: Optional[BaseException] = None
@@ -15633,7 +16173,9 @@ def solve_model(
             except Exception as _dual_exc:  # pragma: no cover - reporting only
                 logger.debug("MIP-NLP dual recovery skipped: %s", _dual_exc)
 
-        _route_remaining = time_limit - _route_elapsed
+        _route_remaining = (
+            _polar_route_time_limit(model, time_limit, _solve_t0, _route_elapsed)
+        )
         if _route_raised is None and (
             _auto_route_reason is None
             or _route_result_is_certified(_mip_nlp_result, gap_tolerance)
@@ -15776,7 +16318,7 @@ def solve_model(
 
         return solve_surrogate(
             model,
-            time_limit=time_limit,
+            time_limit=_polar_route_time_limit(model, time_limit, _solve_t0),
             nlp_solver=nlp_solver,
             initial_point=initial_point,
             **surrogate_kwargs,
@@ -15848,7 +16390,7 @@ def solve_model(
         try:
             return solve_direct(
                 model,
-                time_limit=time_limit,
+                time_limit=_polar_route_time_limit(model, time_limit, _solve_t0),
                 nlp_solver=nlp_solver,
                 initial_point=initial_point,
                 **direct_kwargs,
@@ -15997,7 +16539,7 @@ def solve_model(
         _declare_route("amp: adaptive multivariate partitioning (MILP relaxation + local NLP)")
         return solve_amp(
             model,
-            time_limit=time_limit,
+            time_limit=_polar_route_time_limit(model, time_limit, _solve_t0),
             nlp_solver=nlp_solver,
             skip_convex_check=skip_convex_check,
             **amp_kwargs,
@@ -16047,7 +16589,7 @@ def solve_model(
 
         result = solve_gp(
             model,
-            time_limit=time_limit,
+            time_limit=_polar_route_time_limit(model, time_limit, _solve_t0),
             gap_tolerance=gap_tolerance,
             nlp_solver=nlp_solver,
             ipopt_options=ipopt_options,
@@ -16085,7 +16627,7 @@ def solve_model(
         _warn_abs_gap_ignored("The signomial global engine", abs_gap_tolerance)
         sgo_result = solve_signomial_global(
             model,
-            time_limit=time_limit,
+            time_limit=_polar_route_time_limit(model, time_limit, _solve_t0),
             gap_tolerance=gap_tolerance,
             max_nodes=max_nodes if max_nodes else 100000,
         )
@@ -16139,7 +16681,7 @@ def solve_model(
 
         result = solve_gp_minlp(
             model,
-            time_limit=time_limit,
+            time_limit=_polar_route_time_limit(model, time_limit, _solve_t0),
             gap_tolerance=gap_tolerance,
             max_nodes=max_nodes,
             nlp_solver=nlp_solver,
@@ -16163,6 +16705,37 @@ def solve_model(
         or node_callback is not None
         or kwargs.get("iteration_callback") is not None
     )
+    # Optional complete Boolean optimization. The disabled path reads only its
+    # switch; source recognition and imports are charged to this solve's clock.
+    if os.environ.get("DISCOPT_BOOLEAN_EXACT", "1").strip().lower() in ("1", "true", "yes", "on"):
+        if (
+            _solver is None
+            and milp_backend is None
+            and decomposition is None
+            and nlp_bb is None
+            and nlp_solver == "pounce"
+            and subnlp_backend == "auto"
+            and branching_rule is None
+            and milp_cuts is None
+            and not _has_bb_callbacks
+            and not _feasibility_callbacks
+            and cut_callback is None
+            and not kwargs
+            and gdp_method == "big-m"
+        ):
+            from discopt.solvers.boolean_exact import try_solve_boolean
+
+            _boolean_result = try_solve_boolean(
+                model,
+                deadline=min(
+                    _solve_t0 + float(time_limit),
+                    time.perf_counter() + min(0.5, 0.05 * float(time_limit)),
+                ),
+            )
+            if _boolean_result is not None:
+                _boolean_result.wall_time = time.perf_counter() - _solve_t0
+                return _boolean_result
+
     # #1500: ``_has_bb_callbacks`` covers incumbent_callback but not
     # lazy_constraints, which the GP path would drop just the same.
     if (
@@ -16195,7 +16768,7 @@ def solve_model(
         ):
             gp_result = solve_gp(
                 model,
-                time_limit=time_limit,
+                time_limit=_polar_route_time_limit(model, time_limit, _solve_t0),
                 gap_tolerance=gap_tolerance,
                 nlp_solver=nlp_solver,
                 ipopt_options=ipopt_options,
@@ -16213,7 +16786,7 @@ def solve_model(
             return solve_benders(
                 model,
                 structure=decomposition_structure,
-                time_limit=time_limit,
+                time_limit=_polar_route_time_limit(model, time_limit, _solve_t0),
                 gap_tolerance=gap_tolerance,
                 max_iterations=max_nodes,
                 nlp_solver=nlp_solver,
@@ -16227,7 +16800,7 @@ def solve_model(
             return solve_lagrangian(
                 model,
                 structure=decomposition_structure,
-                time_limit=time_limit,
+                time_limit=_polar_route_time_limit(model, time_limit, _solve_t0),
                 gap_tolerance=gap_tolerance,
                 max_iterations=max_nodes,
                 nlp_solver=nlp_solver,
@@ -16252,7 +16825,7 @@ def solve_model(
             if expl.recommendation is not MethodKind.NONE:
                 decomposed = advisor.decompose()
                 result = decomposed.solve(
-                    time_limit=time_limit,
+                    time_limit=_polar_route_time_limit(model, time_limit, _solve_t0),
                     gap_tolerance=gap_tolerance,
                     max_iterations=max_nodes,
                     nlp_solver=nlp_solver,
@@ -16333,7 +16906,7 @@ def solve_model(
         return solve_mip_nlp(
             model,
             method="ecp" if mip_nlp_kwargs.get("ecp_mode", False) else "oa",
-            time_limit=time_limit,
+            time_limit=_polar_route_time_limit(model, time_limit, _solve_t0),
             gap_tolerance=gap_tolerance,
             max_iterations=max_nodes,
             nlp_solver=nlp_solver,
@@ -16757,7 +17330,16 @@ def solve_model(
     # nothing.
     _factorable_expired = _presolve_deadline.abandon_hook("factorable")
 
-    if _presolve_deadline.afford("factorable") and has_factorable_work(
+    _keep_composite_literal = False
+    if os.environ.get("DISCOPT_COMPOSITE_ENVELOPES", "1") == "1":
+        from discopt._relax.composite_envelopes import keep_literal_objective
+
+        # A completed source certificate authorizes preserving this literal
+        # model. Rewriting it into a rounded lifted objective would lose the
+        # exact identity needed by the whole-sum bound. The LP still builds its
+        # ordinary factorable relaxation, and every original row is retained.
+        _keep_composite_literal = keep_literal_objective(model)
+    if not _keep_composite_literal and _presolve_deadline.afford("factorable") and has_factorable_work(
         model, deadline=_factorable_expired
     ):
         # Tighten variable bounds with FBBT *before* the reform so its interval
@@ -18248,7 +18830,21 @@ def solve_model(
                 )
             return True
 
-        if _model_contains_nonsmooth_node(model):
+        _tw_retry = (os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "1").lower() in {"1", "true", "yes", "on"}
+                     and getattr(getattr(model, "_termwise_proofs", None), "acted", False))
+        if _tw_retry:
+            if result.x is not None:
+                # Spatial entry completes and verifies this named point against
+                # its current model before using it as an incumbent.
+                from discopt.warm_start import primal_point_from_result
+
+                initial_point = primal_point_from_result(model, result)
+                if _remaining_budget() <= 0.0:
+                    return result
+            logger.info("Termwise convex NLP did not close its verified gap; retrying spatial B&B")
+            _pure_continuous_is_convex = _root_is_convex = False
+            _pure_continuous_force_spatial = True
+        elif _model_contains_nonsmooth_node(model):
             # (1) Non-smooth objective/constraints (abs/min/max): a smooth
             # gradient-based solver oscillates at the kink (e.g. min |x| over
             # [-1, 1] returns ~0.99 with iteration_limit). The spatial McCormick
@@ -18557,6 +19153,16 @@ def solve_model(
     # shrinks the envelope for the whole tree. ``obbt_tighten_root`` self-gates to
     # a no-op when there is no relaxable nonlinearity, so a pure-linear (MILP)
     # model pays nothing here.
+    # Scoped proofs feed the audited continuous-NLP and lifted-block paths.
+    # The generic spatial solver's masks and convex-node bound producers do
+    # not carry proof boxes, so they retain the baseline classification.
+    if os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "1").lower() in {"1", "true", "yes", "on"}:
+        _tw_spatial_state = getattr(model, "_termwise_proofs", None)
+        if _tw_spatial_state is not None and _tw_spatial_state.acted:
+            _root_convexity_known, _root_is_convex, _root_constraint_mask = _classify_model_convexity(
+                model, _allow_termwise=False
+            )
+
     _obbt_has_continuous = any(v.var_type == VarType.CONTINUOUS for v in model._variables)
     _obbt_has_nonlinear = False
     if not _obbt_has_continuous:
@@ -18903,6 +19509,15 @@ def solve_model(
         strategy,
     )
     tree.initialize()
+    if os.environ.get("DISCOPT_COMPOSITE_ENVELOPES", "1") == "1":
+        from discopt._relax.composite_envelopes import root_certificate, _STATE
+
+        certificate = root_certificate(model, lb, ub, t_start + time_limit)
+        if certificate is not None and certificate.contains(lb, ub):
+            tree.seed_root_bound(certificate.lower)
+            _STATE.get().acted = True
+    if _PARTITION_PATTERNS:
+        _partition_seed_tree(tree, _ipx_entry_args["model"])
     rust_time += time.perf_counter() - t_rust_start
     # #1492: the box the Rust brancher measures relative widths against (its
     # ``global_lb``/``global_ub`` never change after construction), and the columns
@@ -23476,6 +24091,11 @@ def solve_model(
             )
         tree.process_evaluated()
         rust_time += time.perf_counter() - t_rust_start
+        if os.environ.get("DISCOPT_COMPOSITE_ENVELOPES", "1") == "1":
+            from discopt._relax.composite_envelopes import refine_after_root
+
+            refine_after_root(model, lb, ub, tree, _deadline)
+
 
         # #1510: the tree keeps every node it fathomed as a TIGHT box (no
         # branchable dimension left) as a permanent floor of its global dual
@@ -27190,9 +27810,38 @@ def _solve_continuous(
     # both the bound and the ``optimal`` status.
     # ``False`` (the field's declared default), never ``None``: ``bound_valid`` is
     # a bool, and ``__post_init__`` still raises it from a surviving certified gap.
-    _c_bound_valid: bool = False
-    _c_bound_source: Optional[str] = None
-    if certify_convex and status == "optimal" and _c_bound is not None:
+    # A context-restricted exact proof is not an unrestricted boolean. Do not
+    # publish the native KKT-based bound from a point outside its recorded box.
+    _termwise_bound_valid = False
+    if os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "1").lower() in {"1", "true", "yes", "on"} and certify_convex:
+        _tw_state = getattr(model, "_termwise_proofs", None)
+        if _tw_state is not None and _tw_state.acted:
+            from discopt._relax.convexity.termwise import verified_bound
+
+            _tw_bound = (verified_bound(model, nlp_result.x, t_start+time_limit)
+                         if nlp_result.x is not None else None)
+            if _tw_bound is None:
+                _c_bound = _c_gap = None
+                _gap_certified = False
+                if status == "optimal":
+                    status = "feasible" if x_dict is not None else "unknown"
+            else:
+                _tw_sign = -1 if model._objective.sense == ObjectiveSense.MAXIMIZE else 1
+                _c_bound = _tw_sign*_tw_bound
+                _termwise_bound_valid = True
+                _c_gap = (_relative_gap_from_objective_bound(obj_val, _c_bound)
+                          if obj_val is not None else None)
+                _gap_certified = (obj_val is not None and
+                                  _gap_values_converged(_tw_sign*obj_val, _tw_bound, gap_tolerance))
+                if status == "optimal" and not _gap_certified:
+                    status = "feasible"
+
+            wall_time = time.perf_counter() - t_start
+            python_time = max(0.0, wall_time - jax_time)
+
+    _c_bound_valid: bool = _termwise_bound_valid
+    _c_bound_source: Optional[str] = "convex_proof" if _termwise_bound_valid else None
+    if certify_convex and status == "optimal" and _c_bound is not None and not _termwise_bound_valid:
         _c_bound_valid = True
         _c_bound_source = "convex_proof"
 
@@ -27548,6 +28197,7 @@ def _solve_pounce_route(
                     relaxes_huge_bounds=True,
                     gap_tolerance=gap_tolerance,
                     abs_gap_tolerance=abs_gap_tolerance,
+                    deadline=_polar_current_deadline(),
                 )
             else:
                 outcome = _solve_qp_matrix(
@@ -27562,6 +28212,7 @@ def _solve_pounce_route(
                     x0=qp_x0,
                     iterate_start=qp_iterate_start,
                     sparse=True,
+                    deadline=_polar_current_deadline(),
                 )
         except _cvx.IndefiniteQPError as exc:
             # #1616 A-18: an objective that is structurally a positive-weighted sum
@@ -27594,6 +28245,7 @@ def _solve_pounce_route(
                     iterate_start=qp_iterate_start,
                     sos_lift=lift,
                     sparse=True,
+                    deadline=_polar_current_deadline(),
                 )
             else:
                 warnings.warn(
@@ -27789,7 +28441,7 @@ def _solve_nlp_bb(
         try:
             from discopt._relax.convexity import classify_model as _classify_model
 
-            _model_is_convex, _ = _classify_model(model, use_certificate=True)
+            _model_is_convex, _ = _classify_model(model, use_certificate=True, _termwise=False)
         except Exception as exc:  # noqa: BLE001 - see below
             # #1520: kept as a sound fallback: "not convex" runs NLP-BB in its
             # heuristic (uncertified) mode.
@@ -27944,12 +28596,20 @@ def _solve_nlp_bb(
         int_sizes,
         strategy,
     )
+    _cone_source = None
+    if os.environ.get("DISCOPT_ROTATED_CONE_ORACLE", "1").lower() in {"1", "true", "yes", "on"}:
+        _cone_source = getattr(model, "_rotated_cone_source", None)
+        if _cone_source is not None:
+            tree = _cone_source.wrap(tree, model)
     tree.initialize()
     rust_time += time.perf_counter() - t_rust_start
 
     # --- Compile NLP evaluator ---
     t_jax_start = time.perf_counter()
     evaluator = _make_evaluator(model)
+    if _cone_source is not None:
+        evaluator._rotated_cone_deadline = t_start + time_limit
+        evaluator._rotated_cone_bound_evaluator._rotated_cone_deadline = t_start + time_limit
     jax_time += time.perf_counter() - t_jax_start
 
     # --- Infer constraint bounds ---
@@ -28185,6 +28845,11 @@ def _solve_nlp_bb(
 
         # Update per-iteration time budget for NLP subproblem solves (issue #5).
         remaining = time_limit - elapsed
+        if _cone_source is not None:
+            # The caller may reclaim its reserved fallback time after finding
+            # an incumbent. Both owners follow the same effective deadline.
+            evaluator._rotated_cone_deadline = t_start + time_limit
+            evaluator._rotated_cone_bound_evaluator._rotated_cone_deadline = t_start + time_limit
         opts["max_wall_time"] = max(remaining, 0.1)
 
         # #1775 G6.2 (``DISCOPT_GDP_CONFIG_DEFER``): the held-back rest of the root
@@ -28277,7 +28942,10 @@ def _solve_nlp_bb(
         # that line for `_unconverged_fathom`; the flag carries it across the
         # Rust boundary so TreeManager can refuse to prune on the other kind.
         result_excl = np.zeros(n_batch, dtype=bool)
-        if cl_list:
+        # Exact-search FBBT must not narrow the accepted-point bound box.
+        # The root already propagates the widened outer model. Search clips
+        # only its private box below; no exact-search inference is a proof.
+        if cl_list and _cone_source is None:
             for i in range(n_batch):
                 node_lb_i = np.array(batch_lb[i])
                 node_ub_i = np.array(batch_ub[i])
@@ -28349,14 +29017,17 @@ def _solve_nlp_bb(
                     batch_lb[i] = list(delta["lb"])
                     batch_ub[i] = list(delta["ub"])
 
+        _cone_outer_empty = node_infeasible_mask.copy() if _cone_source is not None else None
         # Solve NLP at each node (no relaxation, no multistart for convex)
         t_jax_start = time.perf_counter()
 
         if _use_pounce_batch and n_batch > 1:
             result_ids, result_lbs, result_sols, result_feas, _batch_trusted = _solve_batch_pounce(
                 evaluator,
-                batch_lb,
-                batch_ub,
+                (batch_lb if _cone_source is None
+                 else np.maximum(batch_lb, evaluator.variable_bounds[0])),
+                (batch_ub if _cone_source is None
+                 else np.minimum(batch_ub, evaluator.variable_bounds[1])),
                 batch_ids,
                 n_vars,
                 constraint_bounds,
@@ -28438,6 +29109,13 @@ def _solve_nlp_bb(
             for i in range(n_batch):
                 node_lb = np.array(batch_lb[i])
                 node_ub = np.array(batch_ub[i])
+                if _cone_source is not None:
+                    # Exact-cone search is only a primal heuristic. Keep it in
+                    # its own nonnegative domain; bounding uses the wider outer
+                    # node box below and never trusts search infeasibility.
+                    _search_lb, _search_ub = evaluator.variable_bounds
+                    node_lb = np.maximum(node_lb, np.asarray(_search_lb))
+                    node_ub = np.minimum(node_ub, np.asarray(_search_ub))
 
                 if iteration == 0:
                     nlp_result = _solve_root_node_multistart(
@@ -28470,7 +29148,14 @@ def _solve_nlp_bb(
                     )
 
                 result_ids[i] = int(batch_ids[i])
-                if nlp_result.status in (SolveStatus.OPTIMAL, SolveStatus.ITERATION_LIMIT):
+                usable_timeout = (_cone_source is not None
+                                  and nlp_result.status == SolveStatus.TIME_LIMIT
+                                  and nlp_result.objective is not None
+                                  and np.isfinite(nlp_result.objective)
+                                  and nlp_result.x is not None
+                                  and np.all(np.isfinite(nlp_result.x)))
+                if (nlp_result.status in (SolveStatus.OPTIMAL, SolveStatus.ITERATION_LIMIT)
+                        or usable_timeout):
                     nlp_lb = nlp_result.objective
                     # Convex node bound is only valid if the relaxation reached
                     # KKT. ITERATION_LIMIT here means non-KKT and unpolished
@@ -28478,7 +29163,7 @@ def _solve_nlp_bb(
                     # objective is not a valid lower bound — decertify the gap
                     # (roadmap P0.3) while still using it as a branching point.
                     _serial_abstain = False
-                    if _model_is_convex and nlp_result.status == SolveStatus.ITERATION_LIMIT:
+                    if _model_is_convex and nlp_result.status != SolveStatus.OPTIMAL:
                         if _stall_abstain:
                             _serial_abstain = True
                         else:
@@ -28587,7 +29272,10 @@ def _solve_nlp_bb(
                 result_feas[i] = False
 
         # --- Feasibility pump after root node ---
-        if iteration == 0 and not _fp_ran:
+        # Generic pump/diving helpers pin variables on their model. This
+        # route's primal evaluator belongs to a separate exact-search model;
+        # its tree node solves own the clipped primal boxes and the deadline.
+        if iteration == 0 and not _fp_ran and _cone_source is None:
             _fp_ran = True
             best_root_idx = None
             best_root_obj = np.inf
@@ -28906,7 +29594,7 @@ def _solve_nlp_bb(
             result_lbs,
             result_sols,
             result_feas,
-            node_infeasible_mask,
+            node_infeasible_mask if _cone_outer_empty is None else _cone_outer_empty,
             result_excl,
             **({} if _safe_points is None else {"point_values": _safe_points}),
         )
@@ -30110,6 +30798,21 @@ def _solve_node_nlp_pounce(
     opts["max_wall_time"] = min(30.0, caller_limit)
 
     def _attempt(start: np.ndarray, attempt_opts: dict):
+        # Only the cone route owns this absolute clock. Each retry and polish
+        # gets the live remainder, not a fresh copy of the initial node grant.
+        cone_deadline = getattr(evaluator, "_rotated_cone_deadline", None)
+        if not isinstance(cone_deadline, (int, float)):
+            cone_deadline = None
+        if cone_deadline is not None:
+            remaining = cone_deadline - time.perf_counter()
+            if remaining <= 0:
+                return NLPResult(status=SolveStatus.TIME_LIMIT, x=start,
+                                 objective=_INFEASIBILITY_SENTINEL)
+            attempt_opts = dict(attempt_opts)
+            attempt_opts["max_wall_time"] = min(attempt_opts["max_wall_time"], remaining)
+            proxy._rotated_cone_deadline = min(
+                cone_deadline, time.perf_counter()+attempt_opts["max_wall_time"]
+            )
         try:
             return solve_nlp_pounce(
                 proxy,  # type: ignore[arg-type]
@@ -30168,6 +30871,10 @@ def _solve_node_nlp_pounce(
         return res
 
     result = _attempt_once(np.asarray(x0, dtype=np.float64))
+    if (isinstance(getattr(evaluator, "_rotated_cone_deadline", None), (int, float))
+            and result.status == SolveStatus.TIME_LIMIT):
+        return result  # a finite timed-out iterate can already supply owned supports
+
     if result.status not in (SolveStatus.OPTIMAL, SolveStatus.ITERATION_LIMIT):
         for alt in (midpoint, off_center):
             if np.allclose(alt, x0, atol=1e-12):
@@ -30264,8 +30971,8 @@ def _solve_batch_pounce(
         _IPOPT_STATUS_MAP,
         IPOPT_LOCALLY_INFEASIBLE,
         _infer_constraint_bounds,
-        _IpoptCallbacks,
     )
+    from discopt.solvers.nlp_pounce import _make_pounce_callbacks
 
     n_batch = len(batch_ids)
     m = evaluator.n_constraints
@@ -30384,7 +31091,7 @@ def _solve_batch_pounce(
                 # never share mutable Python state. The JAX evaluator is
                 # pure/reentrant.
                 proxy = _BoundOverrideEvaluator(evaluator, node_lb, node_ub)
-                callbacks = _IpoptCallbacks(proxy)
+                callbacks = _make_pounce_callbacks(proxy)
                 problems.append(
                     pounce.Problem(
                         n=n_vars,
@@ -31863,6 +32570,7 @@ def _solve_lp_simplex(
         "simplex",
         gap_tolerance=gap_tolerance,
         abs_gap_tolerance=abs_gap_tolerance,
+        deadline=_polar_current_deadline(),
     )
 
 
@@ -31907,6 +32615,7 @@ def _solve_lp_pounce(
         relaxes_huge_bounds=True,
         gap_tolerance=gap_tolerance,
         abs_gap_tolerance=abs_gap_tolerance,
+        deadline=_polar_current_deadline(),
     )
     _attach_solve_report(result, reports)
     return result
@@ -31941,6 +32650,7 @@ def _solve_lp_gurobi(
         relaxes_huge_bounds=False,
         gap_tolerance=gap_tolerance,
         abs_gap_tolerance=abs_gap_tolerance,
+        deadline=_polar_current_deadline(),
     )
     if result is None:  # pragma: no cover - strict mode raises before this
         raise RuntimeError("Gurobi LP solve failed without returning a result.")
@@ -31958,6 +32668,7 @@ def _solve_lp_matrix(
     relaxes_huge_bounds: bool = False,
     gap_tolerance: float | None = None,
     abs_gap_tolerance: float | None = None,
+    deadline: float | None = None,
 ) -> "SolveResult | _DeferredUnbounded | None":
     """Solve a pure LP through a matrix-form ``solve_lp`` backend.
 
@@ -31975,6 +32686,9 @@ def _solve_lp_matrix(
     finite — #1328) — discarding *its*
     verdict would throw away a certificate about the box actually declared.
     """
+    if deadline is None:
+        deadline = _polar_current_deadline()
+
     import scipy.sparse as _sp
 
     from discopt._relax.problem_classifier import extract_lp_data, sparse_constraint_matrices
@@ -32028,7 +32742,7 @@ def _solve_lp_matrix(
             A_eq=A_eq,
             b_eq=b_eq,
             bounds=bounds,
-            time_limit=time_limit,
+            time_limit=_polar_remaining_time_limit(time_limit, deadline),
         )
     except Exception as e:
         if strict:
@@ -32080,7 +32794,9 @@ def _solve_lp_matrix(
         # cost misjudged as noise ended a simplex at a vertex 0.25 above the optimum
         # with ``bound`` equal to it. Certify the point as the HiGHS route does: the
         # NS safe bound from the engine's own dual over the problem it solved.
-        _deadline = None if time_limit is None else t_start + float(time_limit)
+        _deadline = deadline
+        if _deadline is None and time_limit is not None:
+            _deadline = t_start + float(time_limit)
         _obj_min, _ns, _prov, _why = _native_lp_ns_certificate(
             np.asarray(lp_data.c[:n_orig], dtype=np.float64),
             A_ub,
@@ -32521,6 +33237,7 @@ def _solve_qp_pounce(
         "POUNCE",
         relaxes_huge_bounds=True,
         reject_reason=reject_reason,
+        deadline=_polar_current_deadline(),
     )
     _attach_solve_report(result, reports)
     return result
@@ -32552,6 +33269,7 @@ def _solve_qp_gurobi(
         "Gurobi",
         gap_tolerance=gap_tolerance,
         strict=True,
+        deadline=_polar_current_deadline(),
     )
     if result is None:  # pragma: no cover - strict mode raises before this
         raise RuntimeError("Gurobi QP/MIQP solve failed without returning a result.")
@@ -32674,7 +33392,7 @@ def _solve_qcp_gurobi(
         bounds=bounds,
         quadratic_constraints=qcp_data.quadratic_constraints,
         integrality=integrality,
-        time_limit=time_limit,
+        time_limit=_polar_remaining_time_limit(time_limit, _polar_current_deadline()),
         gap_tolerance=gap_tolerance,
         threads=threads,
         options=options,
@@ -33896,6 +34614,7 @@ def _solve_qp_matrix(
     sos_lift: tuple | None = None,
     sparse: bool = False,
     iterate_start: dict | None = None,
+    deadline: float | None = None,
 ) -> SolveResult | None:
     """Solve a QP/MIQP through a matrix-form ``solve_qp`` backend.
 
@@ -33943,6 +34662,9 @@ def _solve_qp_matrix(
     ``solver="pounce"`` route); the chain QP of the issue (n = 4000, 4000
     nonzeros in ``Q``) peaked at 722.7 MB dense.
     """
+    if deadline is None:
+        deadline = _polar_current_deadline()
+
     import scipy.sparse as _sp
 
     from discopt._relax.problem_classifier import extract_qp_data, sparse_qp_matrices
@@ -34070,7 +34792,7 @@ def _solve_qp_matrix(
             b_eq=b_eq_s,
             bounds=bounds_s,
             integrality=integrality,
-            time_limit=time_limit,
+            time_limit=_polar_remaining_time_limit(time_limit, deadline),
             gap_tolerance=gap_tolerance,
             **start_kw,
         )
@@ -34275,7 +34997,7 @@ def _solve_qp_matrix(
                 b_ub=b_ub,
                 A_eq=A_eq,
                 b_eq=b_eq,
-                time_limit=time_limit,
+                time_limit=_polar_remaining_time_limit(time_limit, deadline),
                 Q_orig=Q_orig,
             )
 
@@ -34469,7 +35191,7 @@ def _solve_milp_gurobi(
         b_eq=b_eq,
         bounds=bounds,
         integrality=int_arr,
-        time_limit=time_limit,
+        time_limit=_polar_remaining_time_limit(time_limit, _polar_current_deadline()),
         gap_tolerance=gap_tolerance,
         threads=threads,
         options=options,
@@ -34503,7 +35225,7 @@ def _solve_milp_gurobi(
             b_ub=b_ub,
             A_eq=A_eq,
             b_eq=b_eq,
-            time_limit=time_limit,
+            time_limit=_polar_remaining_time_limit(time_limit, _polar_current_deadline()),
         )
         return SolveResult(
             status="optimal",
@@ -38209,6 +38931,11 @@ def _solve_milp_simplex(
         if _tuning().deterministic
         else max(0.5, min(0.5 * _remaining, _SIMPLEX_MILP_BUDGET_CAP_S))
     )
+    _milp_deadline = _polar_current_deadline()
+    if _milp_deadline is not None:
+        _milp_budget = min(
+            _milp_budget, _polar_remaining_time_limit(time_limit, _milp_deadline)
+        )
     # Interactive debugger: install the Rust checkpoint hook only when a debugger
     # is attached now (bound-neutral otherwise). This is the pure-Rust MILP
     # fast-path — the hook fires the same node-lifecycle checkpoints as the
@@ -39023,6 +39750,8 @@ def _solve_milp_bb(
     t_rust_start = time.perf_counter()
     tree = _tree_manager(n_vars, lb.tolist(), ub.tolist(), int_offsets, int_sizes, strategy)
     tree.initialize()
+    if _PARTITION_PATTERNS:
+        _partition_seed_tree(tree, model)
     # #1535: integer columns and probe count for a caller-chosen branching rule.
     _branch_int_cols = np.array(
         [j for off, sz in zip(int_offsets, int_sizes) for j in range(off, off + int(sz))],
@@ -41090,3 +41819,15 @@ def _add_cut_witness(witnesses: list, x) -> None:
 _mixfix_prepare = _mixfix_prepare_native = None
 if os.environ.get("DISCOPT_MIX_FIX", "0") == "1":
     from discopt.solvers.mix_fix import prepare as _mixfix_prepare, prepare_native as _mixfix_prepare_native
+# Bind the pre-step at import time; it never wraps an entry point.
+_pedigree_step = None
+if os.environ.get("DISCOPT_PEDIGREE_LIFTING", "1") == "1":
+    from discopt._relax.pedigree_lifting import prepare as _pedigree_prepare
+
+    _pedigree_step = functools.partial(_pedigree_prepare, inspect.signature(solve_model))
+
+# Import-time selection keeps solve_model's code and search call stack unchanged
+# in both modes. The presolve step returns before relaxation and NLP search.
+if os.environ.get("DISCOPT_PACKING_FLOORS") == "1":
+    from discopt._relax.packing_floors import before_declared_tightening
+    _declared_box_tightening = before_declared_tightening(_declared_box_tightening)

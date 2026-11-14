@@ -263,6 +263,9 @@ class TestRouteBudget:
         # consumes its own budget, tested separately in test_mix_fix.
         import discopt.solver as solver
         monkeypatch.setattr(solver, "_mixfix_prepare", None)
+        # binary-aliases charges its preparation to the limit it passes on, so
+        # the route would not see the exact split pinned here.
+        monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "0")
         seen = {}
         import discopt.solvers.mip_nlp as mn
 
@@ -342,3 +345,33 @@ class TestFallbackEndToEnd:
         assert (result.algorithm_route or "").startswith("miqp-bb:"), result.algorithm_route
         assert result.gap_certified is True
         assert result.objective == pytest.approx(2.925, abs=1e-3)
+
+
+@pytest.mark.unit
+def test_refused_nuclear_gate_keeps_the_fixed_route_split(monkeypatch):
+    import time
+
+    import discopt._relax.nuclear_root_bounds as feature
+    import discopt.solvers.mip_nlp as mn
+
+    clock = [100.0]
+    monkeypatch.setattr(time, "perf_counter", lambda: clock[0])
+    monkeypatch.setenv(ROUTE_ENV, "1")
+    monkeypatch.setenv(GUARD_ENV, "0")
+    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "0")
+    seen = []
+
+    def refused(model, **kwargs):
+        clock[0] += 2.0
+        return None
+
+    def route(model, **kwargs):
+        seen.append(kwargs["time_limit"])
+        return SolveResult(status="optimal", objective=0.0, bound=0.0, gap_certified=True)
+
+    monkeypatch.setattr(feature, "eigenvalue_bound", refused)
+    monkeypatch.setattr(mn, "solve_mip_nlp", route)
+    for switch in ("0", "1"):
+        monkeypatch.setenv("DISCOPT_NUCLEAR_ROOT_BOUNDS", switch)
+        _load("gbd").solve(time_limit=20.0)
+    assert seen == [20.0 * _CONVEX_ROUTE_BUDGET_FRACTION] * 2
