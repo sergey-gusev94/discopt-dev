@@ -1125,12 +1125,6 @@ def abort(args, kwargs):
 
 
 def clock_start(model):
-    # The ordinary solver owns the caller's unchanged time limit and extension.
-    # Anchoring before the completed step charges proof time once, preserves the
-    # caller's option values, and leaves no additional active callback frame.
-    active = _ACTIVE_REQUEST.get()
-    return (
-        active[1]["start"]
-        if active is not None and active[0] is model and not active[1].get("deducted")
-        else time.perf_counter()
-    )
+    # Admitted preparation was already debited from the entry arguments.
+    # Refusal keeps both those arguments and the ordinary clock unchanged.
+    return time.perf_counter()

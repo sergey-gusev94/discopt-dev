@@ -543,13 +543,14 @@ def test_entry_charges_only_admitted_time_and_does_not_leak_an_option(monkeypatc
 
     monkeypatch.setattr(feature, "attempt", refuse)
     monkeypatch.setattr(debug._TLS, "depth", 1, raising=False)
-    times = iter([100.0, 103.0])
+    times = iter([100.0, 103.0, 104.0])
     monkeypatch.setattr(feature.time, "perf_counter", lambda: next(times))
     try:
         assert feature.enter(entry) is None
         assert entry["time_limit"] == (7 if admitted else 10)
         assert entry["incumbent_time_extension"] == 5
         assert "_partition_remaining_time" not in entry
+        assert feature.clock_start(m) == 104.0
     finally:
         feature._ACTIVE_REQUEST.set(None)
 
