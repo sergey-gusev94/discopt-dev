@@ -41817,7 +41817,7 @@ def _add_cut_witness(witnesses: list, x) -> None:
 
 # Import-time selection adds no solve or native-kernel wrapper.
 _mixfix_prepare = _mixfix_prepare_native = None
-if os.environ.get("DISCOPT_MIX_FIX", "0") == "1":
+if os.environ.get("DISCOPT_MIX_FIX", "1") == "1":
     from discopt.solvers.mix_fix import prepare as _mixfix_prepare, prepare_native as _mixfix_prepare_native
 # Bind the pre-step at import time; it never wraps an entry point.
 _pedigree_step = None

@@ -183,7 +183,7 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 54 -->
+<!-- live-solver-math-gates: 53 -->
 
 _53 -> 54 -> 53 (2026-11-13): `DISCOPT_PUMP_FLOORS` added default-OFF, then enabled after the class C MINLP benchmark decision; opt out with `=0`._
 
@@ -644,14 +644,17 @@ Two things are worth carrying forward:
    describes a mechanism the tree does not ship is worse than a missing one — this
    audit's own `HEUR_ENTRY_SHARE` row was wrong *because* it trusted that docstring.
 
-`DISCOPT_MIX_FIX` is default off and under development. It owns original-space
-mixing delivery caps and aggregate infeasibility certificates. The minlp-bench
-mixfix topic owns its local acceptance checks and subsequent decision panel.
-It has not passed the graduation gate and must remain off pending that evidence.
+## Mixing delivery bounds
 
-| Gate | Evidence | Measurement state | Verdict |
-| --- | --- | --- | --- |
-| `DISCOPT_MIX_FIX` | Original-space mixing delivery caps and strict network contradictions; native census and local acceptance replay documented in minlp-bench mixfix. | Local checks complete; decision panel not run. | **Panel owed.** Remains default off pending the minlp-bench code panel and decision run. |
+`DISCOPT_MIX_FIX` is on by default after the class C MINLP benchmark decision,
+with independent decision-agent agreement. It bounds deliveries using mixing
+specifications and can prove that a network cannot meet its required demand.
+Opt out with `DISCOPT_MIX_FIX=0`.
+
+| Flag | Evidence | Verdict |
+| --- | --- | --- |
+| `DISCOPT_MIX_FIX` | Three clear completion gains across two families save at least 138.2 s; finished-pair time ratio 0.932 and outside ratio 1.001, with no clear loss. Gate-time coverage is incomplete and refusal on genuine mixing models can cost several seconds. | **ON by default** after the class C decision; opt out with `=0`. |
+
 ## Certified pump floors
 
 | Flag | State | Reason and owner |
