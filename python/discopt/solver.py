@@ -2457,6 +2457,8 @@ def _try_native_spatial_kernel(
     and the native tree against the outer ``Model.solve(time_limit=...)`` deadline."""
     if not _native_spatial_kernel_enabled():
         return None
+    if _mixfix_prepare_native is not None:
+        model, ub = _mixfix_prepare_native(model, lb, ub, n_vars, source)
     # #902 finding 3: this path used to hand ``SolveResult`` the caller's
     # ``rust_time``/``jax_time`` counters UNCHANGED, so a solve that spent ~7 s inside
     # the Rust tree reported ``rust_time`` ~1e-4 s and ``jax_time`` 0.0 (measured on
@@ -14712,6 +14714,16 @@ def solve_model(
     """
     # #1940: snapshot caller arguments before optional passes or helper locals.
     _ipx_entry_args = dict(locals())
+    # Preparation returns before ordinary solving with its remaining budget.
+    # Keep the ordinary solve clock at its baseline anchor below.
+    # Reuse existing locals, preserving this frame's allocation in both modes.
+    if _mixfix_prepare is not None:
+        result = _mixfix_prepare(model, _ipx_entry_args)
+        if result[0] is not None:
+            return result[0]
+        time_limit = result[1]
+        _ipx_entry_args["time_limit"] = time_limit
+        del result
     # Optional proved upper bound on the terminal eigenvalue of nuclear reload
     # models. The disabled path reads only its switch. On a match the solve goes
     # on with a copy of the model whose objective variable has the bound, so the
@@ -41802,6 +41814,11 @@ def _add_cut_witness(witnesses: list, x) -> None:
     if len(witnesses) > _CUT_WITNESS_CAP:
         del witnesses[0]
 
+
+# Import-time selection adds no solve or native-kernel wrapper.
+_mixfix_prepare = _mixfix_prepare_native = None
+if os.environ.get("DISCOPT_MIX_FIX", "1") == "1":
+    from discopt.solvers.mix_fix import prepare as _mixfix_prepare, prepare_native as _mixfix_prepare_native
 # Bind the pre-step at import time; it never wraps an entry point.
 _pedigree_step = None
 if os.environ.get("DISCOPT_PEDIGREE_LIFTING", "1") == "1":

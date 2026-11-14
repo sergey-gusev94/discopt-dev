@@ -644,6 +644,17 @@ Two things are worth carrying forward:
    describes a mechanism the tree does not ship is worse than a missing one — this
    audit's own `HEUR_ENTRY_SHARE` row was wrong *because* it trusted that docstring.
 
+## Mixing delivery bounds
+
+`DISCOPT_MIX_FIX` is on by default after the class C MINLP benchmark decision,
+with independent decision-agent agreement. It bounds deliveries using mixing
+specifications and can prove that a network cannot meet its required demand.
+Opt out with `DISCOPT_MIX_FIX=0`.
+
+| Flag | Evidence | Verdict |
+| --- | --- | --- |
+| `DISCOPT_MIX_FIX` | Three clear completion gains across two families save at least 138.2 s; finished-pair time ratio 0.932 and outside ratio 1.001, with no clear loss. Gate-time coverage is incomplete and refusal on genuine mixing models can cost several seconds. | **ON by default** after the class C decision; opt out with `=0`. |
+
 ## Certified pump floors
 
 | Flag | State | Reason and owner |
