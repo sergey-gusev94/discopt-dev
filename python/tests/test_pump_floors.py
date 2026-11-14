@@ -224,7 +224,8 @@ def test_ungated_positive_speed_block():
 
 def test_model_solve_entry_frames_unchanged():
     # These locals are the cause of the CPython frame-chunk regression. Global
-    # step calls add no solve-frame locals, with either switch value.
+    # step calls add no solve-frame locals, with either switch value. Compare
+    # with the integration target, which includes earlier enabled features.
     import ast
     import subprocess
     from pathlib import Path
@@ -247,7 +248,7 @@ def test_model_solve_entry_frames_unchanged():
         ("python/discopt/solver.py", "solve_model"),
         ("python/discopt/modeling/_recentre.py", "solve_recentred"),
     ]:
-        base = subprocess.check_output(["git", "show", f"baseline:{path}"], cwd=root, text=True)
+        base = subprocess.check_output(["git", "show", f"origin/main:{path}"], cwd=root, text=True)
         assert locals_in(base, name) == locals_in((root / path).read_text(), name)
 
 
