@@ -185,6 +185,8 @@ in the audit.
 
 <!-- live-solver-math-gates: 53 -->
 
+_53 -> 54 -> 53 (2026-11-13): `DISCOPT_PUMP_FLOORS` added default-OFF, then enabled after the class C MINLP benchmark decision; opt out with `=0`._
+
 _52 -> 53 (2026-11-13): `DISCOPT_PACKING_FLOORS` merged default-OFF after the benchmark decision (off, available; row below)._
 
 _52 -> 52 (2026-11-13): `DISCOPT_DUAL_GAP_BUDGETS` added default-OFF and graduated default-ON after the class C MINLP benchmark decision; its row records the ex1252 baseline-variability attribution and reconsideration conditions._
@@ -646,7 +648,7 @@ Two things are worth carrying forward:
 
 | Flag | State | Reason and owner |
 | --- | --- | --- |
-| `DISCOPT_PUMP_FLOORS` | Kept as a documented opt-out | Certified affinity-law pump and station-friction rows, on by default after the class C MINLP benchmark decision: five materially better unfinished models, finished-pair time ratio 0.877 and outside ratio 1.000, with no clear loss. Opt out with `=0`. |
+| `DISCOPT_PUMP_FLOORS` | **ON by default** | Certified affinity-law pump and station-friction rows, on by default after the class C MINLP benchmark decision: five materially better unfinished models, finished-pair time ratio 0.877 and outside ratio 1.000, with no clear loss. Opt out with `=0`. |
 
 | Gate | Structural class and evidence | Panel | Verdict |
 | --- | --- | --- | --- |
