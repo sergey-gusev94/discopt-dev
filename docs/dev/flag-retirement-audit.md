@@ -1,5 +1,12 @@
 # Default-OFF flag audit (CLAUDE.md §5 retirement rule)
 
+## October 27 campaign: exact reflection rescue
+
+`DISCOPT_REFLECTION_RESCUE` is an exact finite route owned by the MINLP campaign. It
+is on by default since the campaign decided it `on`; `DISCOPT_REFLECTION_RESCUE=0`
+turns it off. Its original-source contract and fixed caps are in
+`reflection-rescue.md`.
+
 Standing record of every `DISCOPT_*` gate over **solver math** that defaults OFF, and
 which of §5's three states it is in: **graduated**, **retired**, or **kept as a
 documented opt-out**. A gate in none of them is a defect.
@@ -176,7 +183,31 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 50 -->
+<!-- live-solver-math-gates: 54 -->
+
+_53 -> 54 -> 53 (2026-11-13): `DISCOPT_PUMP_FLOORS` added default-OFF, then enabled after the class C MINLP benchmark decision; opt out with `=0`._
+
+_52 -> 53 (2026-11-13): `DISCOPT_PACKING_FLOORS` merged default-OFF after the benchmark decision (off, available; row below)._
+
+_52 -> 52 (2026-11-13): `DISCOPT_DUAL_GAP_BUDGETS` added default-OFF and graduated default-ON after the class C MINLP benchmark decision; its row records the ex1252 baseline-variability attribution and reconsideration conditions._
+
+_49 -> 52 (2026-11-09): `DISCOPT_POLAR_PAIR_CONES`, `DISCOPT_POLAR_SHARING` and `DISCOPT_POLAR_PAIR_PERSPECTIVE` merged default-OFF after the MINLP benchmark's decision run (off, available; rows below)._
+
+_50 -> 49 (2026-11-09): `DISCOPT_ROTATED_CONE_ORACLE` graduated default-ON after the MINLP benchmark's decision run (row below)._
+
+_49 -> 50 (2026-11-06): `DISCOPT_ROTATED_CONE_ORACLE` added default-OFF; the MINLP benchmark's decision run decides it (row below)._
+
+_50 -> 49 (2026-11-08): `DISCOPT_FRACTIONAL_HOMOGENIZATION` graduated default-ON after its paired measurement and fairness repeat; both runs were disturbed, so the decision retains a reconsider note (row below)._
+
+_49 -> 50 (2026-11-06): `DISCOPT_FRACTIONAL_HOMOGENIZATION` added default-OFF, panel owed. `DISCOPT_FEATURE_MARKERS` controls diagnostic output and is outside solver math._
+
+_49 -> 49 (2026-11-05): `DISCOPT_BINARY_ALIASES` added default-OFF and graduated default-ON on its own branch after the MINLP benchmark's decision run, so it never counted on `main`; the count is unchanged (row below)._
+
+_50 -> 49 (2026-11-04): `DISCOPT_NUCLEAR_ROOT_BOUNDS` graduated default-ON after the MINLP benchmark's decision run (row below)._
+
+_49 -> 50 (2026-11-03): `DISCOPT_NUCLEAR_ROOT_BOUNDS` added default-OFF; the MINLP benchmark's decision run decides it (row below)._
+
+_52 -> 52 (2026-11-12): `DISCOPT_FACILITY_LAGRANGIAN` added and graduated default-ON after the paired MINLP benchmark decision._
 
 _48 -> 49 (2026-11-01, #1917): `DISCOPT_OBBT_NS_STRICT` added default-OFF; §5 corpus panel run, kept OFF as a documented opt-out (row below)._
 
@@ -257,8 +288,9 @@ recorded, because an audit that deletes its own history cannot show the rule wor
 **Out of scope, and why.** `DISCOPT_HEUR_OFFSET` and `DISCOPT_ROOT_CUT_ROUNDS` are
 numeric knobs — `float(os.environ.get(...))` / `int(...)`, where `0` is a value (zero
 offset, zero rounds), not an off-switch. `DISCOPT_EAGER_IMPORTS`,
-`DISCOPT_DISABLE_JAX_CACHE` and `DISCOPT_GAMS_NO_DAEMON` are booleans, but they gate an
-import strategy, a compilation cache and a subprocess daemon — no §5 panel can apply to
+`DISCOPT_DISABLE_JAX_CACHE`, `DISCOPT_GAMS_NO_DAEMON` and `DISCOPT_FEATURE_MARKERS` are
+booleans, but they gate an import strategy, a compilation cache, a subprocess daemon
+and diagnostic output — no §5 panel can apply to
 them. Opt-*outs* for shipped defaults (`DISCOPT_NATIVE_SPATIAL_KERNEL=0`,
 `DISCOPT_LP_MILP_BACKEND=rust`, `DISCOPT_NS_MARGIN=0`) never appear here: they exist so a
 default can be A/B'd, which is the rule working.
@@ -272,6 +304,9 @@ steady state.
 
 | flag | what its own text records | state | verdict |
 |---|---|---|---|
+| `DISCOPT_ROTATED_CONE_ORACLE` | Recognize scalar on/off rotated-cone costs and route to convex NLP-BB. Original rows/objective check incumbents; outward source-tolerance supports certify bounds. Recognition and exact direction checks have fixed work limits. | Class C full-set 60 s comparison: all fourteen affected allocation-cone models reach a materially better bound, no clear losses; outside time ratio 1.001. | **ON by default** after the minlp-bench decision; reconsider timing with a layout-robust comparison. Opt out with `=0`. |
+| `DISCOPT_TERMWISE_CONVEXITY` | Exact rational-log and entropy block proofs, scoped outward supports, and a verified convex-route bound | Class C full-set 60 s comparison: three clear gains on arki0019–arki0021, no losses; outside time ratio 1.000. | Default ON after the minlp-bench decision; `=0` restores the previous classifier and routes. Keep the original model and withdraw unsupported proofs. |
+| `DISCOPT_FACILITY_LAGRANGIAN` | Original-model root bounds for one-hot facility allocation with one concave square-root aggregate per block. Exact pricing certifies LP-proposed prices; only gap-closing original witnesses are submitted. | Class C full-set 60 s comparison: two clear gains, no losses and outside time ratio 1.000. | **ON by default** after the minlp-bench decision; opt out with `=0`. |
 | ~~`DISCOPT_LP_SPATIAL_MIXED`~~ | *"it ran its graduation panel and did NOT graduate, on **both**"*; *"Sound but harmful stays OFF, with the measurement recorded"* | panel ran, failed | **RETIRED (#1357).** Flag and both production call sites removed; the `mixed=` capability and its tests kept, with the killing measurement moved onto `_is_in_scope` so it survives the flag. |
 | ~~`DISCOPT_POUNCE_DECLARED_BOX`~~ | *"Default-OFF pending the §5 graduation gate"*; #1327's panel: gate 1 cert-clean **PASS**, gate 2 net-positive **INCONCLUSIVE** (only 2 of 66 instances are in the affected window) | panel ran, inconclusive by construction | **RETIRED (#1358).** Flag removed; the **scoped** `declared_box_honored()` override kept — it is what #1327's retry uses, and moving the threshold for one call is a different mechanism from moving it for the process. Panel result preserved on `finite_bound_threshold`. |
 | ~~`DISCOPT_CONVEX_KERNEL`~~ | default-OFF, never default-ON; 3,105 lines of Rust behind it | panel run, **passed both bars** | **GRADUATED (#1346).** Default-ON, `=0` opt-out kept per §5. The park was never a failed panel: #798 proved both bars and #800 deferred graduation to #807's *SCIP wall parity*, a bar above what §5 asks. Graduation also had to fix a latent routing defect — the gate claimed every pure LP/MILP — which the corpus panel could not see. |
@@ -291,6 +326,7 @@ steady state.
 
 | flag | what its own text records | state | verdict |
 |---|---|---|---|
+| `DISCOPT_NUCLEAR_ROOT_BOUNDS` (`_relax/nuclear_root_bounds.py`, `nuclear_certificate.py`) | Original-row F1/F2/F3 recognition, capture-derived screening limits and tolerance-aware peaking certificates. A private clone tightens the carrier; a solve-scoped independent objective floor survives incomplete returns and clone allocation failure. | Revised certificate is ON after the main-base decision: sixteen of eighteen affected models improve materially with no material regression. The tighter objective box can hurt primal search on nuclearvc. | **ON by default**, retaining the existing switch. Measure main with the earlier version enabled against this branch with the replacement enabled; `=0` disables either version. |
 | `DISCOPT_OA_CONVEXITY_CERTIFICATE` | #1352: OA consults the interval-Hessian certificate and the exact-QP route for objective (and per-row) convexity, so a PSD objective written with `dm.sum` gets objective cuts. The first panel's "not net-positive" was OA's master-gap window and fixed-NLP tolerance, both fixed in #1360 — retracted in the flag's docstring | panel ran (performance-plan §73) | **Graduated in #1360** — default ON, opt-out `=0`. The default solve does not route a certificate-only objective to OA (`DISCOPT_CONVEX_ROUTE_SYNTACTIC_OBJECTIVE`, default ON, opt-out `=0`), so the graduation changes explicit OA-family callers only. |
 | `DISCOPT_FARKAS_RAY_CLEANUP` (Rust, `lp/simplex/primal.rs`) | #1355: re-verify a rejected infeasibility ray with its rounding-noise entries (`\|y_i\| ≤ 1e-12·‖y‖∞`) zeroed; soundness rests on the unchanged rigorous verifier. Captured OA master: 278-node `ITERATION_LIMIT` → 149-node `OPTIMAL` | panel ran (performance-plan §73) | **Graduated in #1360** — default ON, opt-out `=0`. The §5 panel (990 rows, 7346 certificate checks, 198 instances × 30 s, the two arms differing only in this flag) is *cert-clean* — no bound above its reference optimum, no certification regression — and *net-positive*: 97 → 100 certified instances, total wall 3362.6 s → 3293.8 s. The one instance that loses a certificate with the cleanup ON is `gams01`, which certifies **falsely** with it OFF (bound 28274.71 against a reference optimum of 21380.20), so that loss is the fix, not a regression. |
 | `DISCOPT_TREE_SENTINEL_PRUNE_GUARD` (Rust, `bnb/tree_manager.rs`) | C-47: `import_results` took `result.lower_bound.max(node.local_lower_bound)` unconditionally, so a *failure* sentinel (`1e30`) became the node's lower bound, pruned it as "dominated" and let `update_global_lower_bound` collapse the tree bound onto the incumbent. The guard demotes a sentinel that did not arrive with `sentinel_is_exclusion` to `-inf` | panel ran (this PR) | **Graduated on introduction** — default ON, opt-out `=0`. 63 instances × 20 s, interleaved, 340 executed checks: *cert-clean*, 0 violations, certified 49/63 in both arms, `CERT_GAINED=[] CERT_LOST=[]`. Cost: 5/63 changed node count, +570 nodes (11284 → 11854) for +0.6 s wall; four of the five are at the time limit (two improved their dual bound), and among instances that terminate exactly one moved — `ex14_1_9`, 5 → 11 nodes, same objective, same certificate. §5's *net-positive* bar is not the applicable gate: it exists for bound-tightening features, and this is a soundness guard, which §1 governs. |
@@ -520,6 +556,7 @@ the count is 29, not zero.
 | `DISCOPT_DISTRIBUTE_AFFINE_PRODUCTS` (`canonical_expr._Canonicalizer._distribute_affine_pair`) | #1944: `(c + a'x)(d + b'y)` over disjoint variables becomes `cd + c b'y + d a'x + Σ aᵢbⱼ xᵢyⱼ` before relaxing. Never looser: the scaled pair McCormick inequalities sum to the affine-form ones. The pairs share columns with the same products elsewhere. nous1 root LP −0.847 → −0.636, nous2 −0.830 → −0.435; with `DISCOPT_RLT_LINEQ`, 0.0795 / 0.2384 | **panel ran (#1944, bundled): cert-clean, not net-positive alone.** Its gains (ex5_2_5 1 node / 2.3 s, nous2) need the lineq rows too; alone it moves ex5_2_5's 30 s bound −8333 → −7938 | **Kept OFF — graduation blocked by a measured interaction (#1944).** It was in the cert-clean, net-positive bundle panel, gated to products with a shared pair after tanksize lost its certificate ungated. It then broke #671's row-filter recovery on hda's raw-box root: filter on/off certifies −7,063 / −7.0e8 without it and −5.6e8 / −5.4e6 with it (`test_hda_root_bound_is_not_the_loose_safe_bound`). The real solve's root is unaffected (−7002.39 both ways after presolve). What would graduate it: a root cause and fix for that interaction, then the bundle panel re-run. |
 | `DISCOPT_RLT_INEQ` (`uniform_relax._emit_linear_inequality_rlt`, kernel producer only) | #1944: linear-inequality × bound-factor rows over existing products, at the kernel's root box (`UniformRelaxation.root_box_rows`, taken from the real-box build, valid in every sub-box). SCIP's tln4 RLT cuts are all this family. Unlifted tln4/5/6 roots 3.02/4.03/5.37 → 7.66/9.66/14.69; with `DISCOPT_NATIVE_WARM_START=2`, tln4/5/6 certify in 0.9/2.2/36.3 s (warm start alone: 1.3 s / 20.1 s / open) | **panel ran (#1944, bundled): cert-clean**; inert on the panel's default routes (tln is lifted to a MILP by default). Alone, under #1943's strong branching, tln5's cold child LPs leave 4,943 of 11,869 nodes undecided | **GRADUATED (#1944, 2026-10-25)** together with `RLT_LINEQ` (`DISCOPT_RLT_LINEQ_MAX` default 0); `DISTRIBUTE_AFFINE_PRODUCTS` was measured with them but stays opt-in (its row). Panel on the warm-start `main` (#1949): `issue1944_rlt_panel.py --with-corpus`, ON = lineq + ineq, OFF = both `=0`, distribution off in both, 270 instances, 30 s, interleaved, every incumbent `verify_point`-ed. Cert-clean: 1,620 checks, 0 problems. Net-positive: none gained or lost; where both certify nodes 66,530 → 63,066, wall 558.8 → 518.3 s; hda's 30 s bound −64,510 → −7,002, nous1 0.41 → 0.89; Haverly 1–3 close at the root. `=0` opts out. `performance-plan.md` §83. |
 | `DISCOPT_RLT_SPARSE_AUTO` | Widens the RLT auto-engage gate from raw variable count (a "poor cost proxy") to a product-term envelope for sparse-bilinear models. #727 | reasoned; **no measurement of its own** | **Panel owed — and #727 is the cautionary tale attached to this exact family** (synthetic root-gain 0.68, real gain 0.0). Its entry experiment must be on real pooling/bilinear-flow instances, per CLAUDE.md's "Working on an issue" §2. |
+| `DISCOPT_FRACTIONAL_HOMOGENIZATION` (`_relax/fractional_homogenization.py`, `solver._fractional_homogenization`) | Certified common-denominator root relaxation on a positive finite accepted box; no candidate generation or integer search. Every bound includes the signed dual residual and source acceptance allowances. | Paired full 60 s measurement and fairness repeat: four materially better unfinished instances (csched1a, csched2, csched2a, milinfract), no clear losses; local feature tests and deterministic equivalence checks. | **Default ON**, `=0` opt-out. Both runs were disturbed; reconsider whether an undisturbed run changes the progress or outside-cost evidence. [Decision](https://github.com/sergey-gusev94/minlp-bench/tree/main/report/topics/ratio-objectives). |
 | `DISCOPT_RLT1_ROOT_BOUND` | RLT-1 for constrained binary QPs; surfaces the **Neumaier–Shcherbina safe dual bound**, not the raw vertex objective (issue #145); joins the root candidates via `max`, so it can only raise the bound | sound by construction; motivating phenomenon measured (qap root LP ~0) | **Panel owed.** |
 | `DISCOPT_RLT1_LAGRANGIAN` | Same rigorous RLT-1 bound via Lagrangian dual, avoiding the degenerate all-pairs LP; `g(mu) <= RLT-1 opt <= true opt` for every `mu` by weak duality, so every iterate is valid. Reaches **100 % of the monolithic RLT-1 bound on synthetic QAPs**, target-free; inner McCormick LP ~0.1 s against >25 min for the monolithic solve | **synthetic only, and its own docstring says so** | **Panel owed, and the entry experiment comes first** — "default off pending the qap-scale entry experiment on the **real** instance" (`rlt-lagrangian-plan.md` §3). #727 again: a 100 % result on synthetic QAPs is exactly the shape that was 0.0 on the real class. |
 | `DISCOPT_MULTILINEAR_COUPLING_RLT` | Coupling rows tie the lifted product back to its continuous factor; entry experiment **12658 → ~57435 at that node** (`performance-plan.md` §6) | entry experiment, single node | **Panel owed.** |
@@ -546,7 +583,7 @@ the count is 29, not zero.
 | `DISCOPT_XEXP_ATOM` | Same family. `t·exp(t)` is convex on `t >= -2`; the factorable path shatters it into a bilinear — measured **root gap ~2.3** on an interior-min box. Falls through to the sound product path on `lo < -2` (box spans the inflection) or an overflow-prone `hi` | sound by construction; motivation measured; abstains outside its envelope | **Panel owed (family).** |
 | `DISCOPT_ENTROPY_ATOM` | Same family. McCormick on the decoupled box allows `x=x_ub` with `log=log(x_lb)` simultaneously — a floor far below the true convex minimum — and the generic interval-Hessian certifier cannot recover the factored form's convexity (the dependency problem). Emits the **exact** convex hull via the shared 1-D emitter; since #1979 it also fires on `[0, hi]` (the `ex8_5_*` Gibbs terms) | **panel RUN 2026-10-26** as one bundle of `DISCOPT_FBBT_SIGN_DOMAIN`, `DISCOPT_POLE_ENVELOPE`, `DISCOPT_POLY_ROOT_BOUND`, `DISCOPT_ENTROPY_ATOM` (`flag_onoff_corpus_panel.py`, in-repo corpus + the 227-instance #1975 class = 287 instances, 20 s, interleaved; the 38 differing instances replicated 3x; data `docs/dev/data/1978-1982-panels/panel_bundle.jsonl`, `rep_bundle_*.jsonl`): cert-clean, 463 incumbent checks, 0 bounds past a reference; bound where OFF has none 4/4 runs on `chakra`, `ex8_5_1..6`, `hhfair`; `launch` certified 4/4 vs 0/4; `prob07` bound 87,193 -> 134,073 4/4; `chenery` 0.4 % looser 4/4 (identical root bound; the tree path differs); certification flips (`ex14_1_2`, `slay06m`) split across both arms in replicates. The first bundle run, which also carried the one-sided product division, is superseded: that rule is the retired `DISCOPT_FBBT_ONE_SIDED_DIV` and was removed before this run | **Graduated (2026-10-26, with the #1979-#1982 bundle)** -- default ON, `=0` opts out. The other four atoms remain panel owed. |
 | `DISCOPT_RELENT_ATOM` | Same family. `x·log(x/y)` is jointly convex on `x,y>0` (the perspective of `x log x`) but is relaxed as a bilinear against a concave `log(x/y)`. Emits joint tangent planes; sound for any `(x0,y0)` with `x0,y0>0` | sound by construction | **Panel owed (family).** |
-| `DISCOPT_FRUSTRATED_CYCLES` | Certified full-box cycle packing for a frustrated quadratic objective, with accepted-point allowances and verified affine Fortet rows; short relaxation rows on the fallback route. Default OFF. | Unit tests cover corrupted certificates and accepted product tolerance corners. Corpus decision evidence is pending. | **Panel owed, never run.** Phase 2 implementation; keep OFF until the code panel and decision run. |
+| `DISCOPT_FRUSTRATED_CYCLES` | Certified full-box cycle packing for a frustrated quadratic objective, with accepted-point allowances and verified affine Fortet rows; short relaxation rows on the fallback route. Default OFF. | Unit tests cover corrupted certificates and accepted product tolerance corners; the paired class C run gains one completion and improves 58 unfinished models across six families. | **Keep as a documented opt-in**, default OFF with independent decision-agent agreement: finished-pair time ratio 1.115 and outside gate cost 0.1153% rule out the default. Enable for stronger certified bounds on admitted signed unit-box quadratics. |
 
 **On the five atoms.** They are one mechanism applied to five expressions and should be
 panelled as **one arm**, not five. Each is sound by construction (a tangent of a convex
@@ -607,3 +644,80 @@ Two things are worth carrying forward:
    the caller "falls back to JAX"; it falls through to the tape. A docstring that
    describes a mechanism the tree does not ship is worse than a missing one — this
    audit's own `HEUR_ENTRY_SHARE` row was wrong *because* it trusted that docstring.
+
+## Mixing delivery bounds
+
+`DISCOPT_MIX_FIX` is on by default after the class C MINLP benchmark decision,
+with independent decision-agent agreement. It bounds deliveries using mixing
+specifications and can prove that a network cannot meet its required demand.
+Opt out with `DISCOPT_MIX_FIX=0`.
+
+| Flag | Evidence | Verdict |
+| --- | --- | --- |
+| `DISCOPT_MIX_FIX` | Three clear completion gains across two families save at least 138.2 s; finished-pair time ratio 0.932 and outside ratio 1.001, with no clear loss. Gate-time coverage is incomplete and refusal on genuine mixing models can cost several seconds. | **ON by default** after the class C decision; opt out with `=0`. |
+
+## Certified pump floors
+
+| Flag | State | Reason and owner |
+| --- | --- | --- |
+| `DISCOPT_PUMP_FLOORS` | **ON by default** | Certified affinity-law pump and station-friction rows, on by default after the class C MINLP benchmark decision: five materially better unfinished models, finished-pair time ratio 0.877 and outside ratio 1.000, with no clear loss. Opt out with `=0`. |
+
+| Gate | Structural class and evidence | Panel | Verdict |
+| --- | --- | --- | --- |
+| `DISCOPT_SHARED_SERVICE_PERSPECTIVE` | Exclusive rational-capacity modes sharing one service column, with certified off links and packing. Independent perspective rows use geometric seeds and bounded ratio refinement. Local real-model root and off checks pass. | Two full-corpus 60 s runs: two repeated clear gains, no losses, time ratio 0.403 on finished affected pairs and 17 materially better bounds; both runs disturbed. | **ON by default** after the MINLP benchmark decision; reconsider timing on an undisturbed run. Opt out with `=0`. |
+| `DISCOPT_LOG_SPACE_MONOMIALS` | Additive positive-monomial log rows and finite count/code tubes; original rows and objective remain checked. Bounded exact recognition; preserves existing continuous-GP and exact integer-bilinear routes. | MINLPLib: clear gains on prob07 at 60 s and batch0812_nc at 600 s; batch_nc finishes in 84 s instead of 143 s. No clear losses; ex7_2_4 has a worse bound at 600 s. | **ON by default** after the class C decision. Outside time ratio 1.001 and small detection cost. Opt out with `=0`. |
+
+## MINLP benchmark campaign: DISCOPT_BINARY_ALIASES
+
+| Flag | Mechanism | Evidence and disposition |
+| --- | --- | --- |
+| `DISCOPT_BINARY_ALIASES` | Exact binary aliases and fixings from endpoint rows or strict spin dominance, solved on a private model and checked on the original. | **ON by default** after the MINLP benchmark's decision run (minlp-bench topic `binary-aliases`): `on`. On the 13 declared all-binary models, `ising2_5-300_5555` goes from the 60 s limit to 11 s and `toroidal2g20_5555` from 47 s to 34 s, with no lost finish and no slowdown outside them (ratio 0.999). Opt out with `=0`. |
+
+## Composite expression certificates
+
+`DISCOPT_COMPOSITE_ENVELOPES=1` enables budgeted scalar interval covers and
+literal radial objective Taylor covers. It is on by default after three clear
+completion gains repeated in the benchmark. Opt out with `=0`. Both runs were
+disturbed; timing should be reconsidered with a layout-robust comparison.
+The gate is expression structure, exact coefficient identities and finite boxes.
+Original rows and objective evaluators are retained. No trig certificate is used.
+
+| Flag | Method | Verdict |
+| --- | --- | --- |
+| `DISCOPT_COMPOSITE_ENVELOPES` | Whole scalar ranges and literal radial root bounds under deterministic work caps. | **ON by default** after the class C decision; three repeated radial gains, no clear losses. Reconsider timing because both full runs were disturbed and inactive NLP timings carry a Python frame-layout effect. Opt out with `=0`. |
+
+## Polar pair LP supports
+
+`DISCOPT_POLAR_SHARING`, `DISCOPT_POLAR_PAIR_CONES`,
+and `DISCOPT_POLAR_PAIR_PERSPECTIVE` are default-off
+code-panel candidates owned by the minlp-bench polar-pair-cones topic. The entry
+experiment exposes nine native pairs on powerflow0009p and cone separation
+moves its root bound. Matched angle-row transfer and chord supports remain
+deferred until their source-row acceptance allowances can be certified. This is bound evidence, not a timing claim. The
+feature-on suite, native affected census, off-checks and side-by-side campaign
+decided off, available: switch it on for small and medium AC power-flow models in polar form. Original nonlinear
+rows remain checked. The known argument-reduction issue #2190 is avoided with a
+scoped [-1,1] policy before preprocessing. The frozen baseline is unchanged.
+
+
+| Flag | Structural action | Evidence | Verdict |
+| --- | --- | --- | --- |
+| `DISCOPT_POLAR_PAIR_CONES` | Joint norm supports for matched common-scale sine/cosine products | Local power-flow bound movement; exact direction and stored-row tests, with declared-bound acceptance allowances | Default off after the minlp-bench decision (off, available): better root bounds on small power-flow models, no dual bound within 60 s on some larger ones |
+| `DISCOPT_POLAR_SHARING` | Exact LP links between matched opposite-orientation product carriers | Source-preservation, affine-offset and switch-on/outside-gate identity checks | Default off after the minlp-bench decision (off, available): better root bounds on small power-flow models, no dual bound within 60 s on some larger ones |
+| `DISCOPT_POLAR_PAIR_PERSPECTIVE` | Switched cone on complete products and switched square carriers | Binary and integer-domain switched/factored tests; native switched-pair census | Default off after the minlp-bench decision (off, available); requires the cone switch |
+
+| Flag | Capability | Evidence | Verdict |
+| --- | --- | --- | --- |
+| `DISCOPT_PARTITION_PATTERNS` | Exact partition-pattern enumeration, cover proofs and independently checked source bounds. | Native diagnostics cover thirteen completed pools; source/alias and tolerance regressions are local checks. The paired full-corpus run gains thirteen completions with no clear loss; independent decision agents agree on enabling. | **ON by default** after the class C decision; outside time ratio 0.998 with incomplete gate coverage. Opt out with `=0`; reconsider cost on workloads with many late rejections. |
+
+| `DISCOPT_DUAL_GAP_BUDGETS` | Exact stored-model terminal certificate for bounded integer strictly convex quadratics; deterministic work caps and conservative refusal preserve the ordinary solve. | Class C; minlp-bench dual-gap-budgets method and affected sets | **ON by default** after the class C MINLP benchmark decision: affected time ratio 0.557 with no affected loss; the outside ex1252 timeout also occurs in the same unmodified baseline build. Opt out with `=0`; reconsider if ex1252 times out while the feature acts or enters the flaky list. |
+
+### Packing floors
+
+| Flag | Capability | Evidence | Verdict |
+|---|---|---|---|
+| `DISCOPT_PACKING_FLOORS` (`solver.py`, `_relax/packing_floors.py`) | Certified root bounds for complete planar separation blocks; original rows and objective checks remain. Exact structural detection and acceptance allowances precede bounded window and subset-chain calculations. | At 600 s, 23 unfinished models have materially better bounds and one completion is gained, but c31 loses a completion at 60 s and finished-instance time ratios regress. Independent decision agents agree. | **Keep as a documented opt-in**, default OFF after the class C decision; enable for container packing and squared-distance dispersion when bound progress is useful despite search risk. |
+
+| Flag | Mathematical contract | Local evidence | Verdict |
+| --- | --- | --- | --- |
+| `DISCOPT_PEDIGREE_LIFTING` | Exact two-generation Gram/parity certificate, certified integer-square rows, exact final original-row checks and corrected cutoff bound; bounded capture and remaining-time fallback. | Eight clear gains on all eight affected models save at least 454 s; outside time ratio 1.001 and no clear loss. | **ON by default** after the class G MINLP benchmark decision. Opt out with `=0`. |
