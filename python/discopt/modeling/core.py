@@ -60,6 +60,7 @@ from typing import (
 
 import numpy as np
 
+from discopt._relax import frustrated_cycles_entry as _frustrated_cycles
 from discopt.constants import SENTINEL_THRESHOLD as _SENTINEL_THRESHOLD
 
 # Select at import time. The ordinary solve has the same locals and call depth
@@ -6265,13 +6266,19 @@ def _solve_entry_scope(fn, model):
     Model.solve also uses this wrapper, but only solve_model owns the certificate.
     """
     with _solve_owns_model(model) as owner:
-        if fn.__name__ == "solve_model" and _os.environ.get("DISCOPT_NUCLEAR_ROOT_BOUNDS", "1") == "1":
-            from discopt.solver import _nuclear_bound_scope
+        if _frustrated_cycles.ENABLED:
+            _frustrated_cycles.begin(model)
+        try:
+            if fn.__name__ == "solve_model" and _os.environ.get("DISCOPT_NUCLEAR_ROOT_BOUNDS", "1") == "1":
+                from discopt.solver import _nuclear_bound_scope
 
-            with _nuclear_bound_scope():
+                with _nuclear_bound_scope():
+                    yield owner
+            else:
                 yield owner
-        else:
-            yield owner
+        finally:
+            if _frustrated_cycles.ENABLED:
+                _frustrated_cycles.end(model)
 
 
 def _retain_solve_entry_bound(fn, result):
@@ -10278,6 +10285,9 @@ class Model:
         TypeError
             If *initial_solution* contains non-Variable keys.
         """
+        if _frustrated_cycles.ENABLED and not stream:
+            time_limit = _frustrated_cycles.prepare(self, time_limit, True, gap_tolerance, abs_gap_tolerance)
+
         # Entry clock: includes an enabled polar gate before this body. The #844
         # fallback caps its budget at what is left of the requested time_limit.
         _t_solve0 = _polar_solve_clock_start(self, "solve", time_limit)
@@ -10400,6 +10410,8 @@ class Model:
                     if _unrecentred.solver_stats is None:
                         _unrecentred.solver_stats = {}
                     _unrecentred.solver_stats["recentre/skipped"] = str(exc)
+                if _frustrated_cycles.ENABLED and isinstance(_unrecentred, SolveResult):
+                    _unrecentred = _frustrated_cycles.finish(self, _unrecentred, True)
                 return _unrecentred
             if _rc is not None:
                 _solve_args["time_limit"] = _left_of_limit()
@@ -10445,6 +10457,8 @@ class Model:
                             _val_exc,
                         )
                         result.validation_report = None
+                if _frustrated_cycles.ENABLED:
+                    result = _frustrated_cycles.finish(self, result, True)
                 return result
 
         # Reject misspelled / unknown solve() keyword arguments loudly (M6).
@@ -11091,6 +11105,8 @@ class Model:
                 self._withhold_default_box_certificate(_ck_res)
                 self._withhold_user_big_m_certificate(_ck_res, _ubm_snapshot)
                 self._withhold_conservative_ro_certificate(_ck_res)
+                if _frustrated_cycles.ENABLED:
+                    _ck_res = _frustrated_cycles.finish(self, _ck_res, True)
                 return _ck_res
 
         from discopt._relax.deadline import deadline_scope
@@ -11225,7 +11241,7 @@ class Model:
 
         _max_expr_node_count(self)
         _prework_s = _time.perf_counter() - _t_solve0
-        _PREWORK.seconds = _prework_s
+        _PREWORK.seconds = _frustrated_cycles.prework_seconds(self, _prework_s) if _frustrated_cycles.ENABLED else _prework_s
         _remaining_tl = max(0.0, time_limit - _prework_s)
         _fb_reserve = 0.0
         if (
@@ -12222,6 +12238,8 @@ class Model:
                 stacklevel=2,
             )
 
+        if _frustrated_cycles.ENABLED:
+            result = _frustrated_cycles.finish(self, result, True)
         return result
 
     def _withhold_user_big_m_certificate(
