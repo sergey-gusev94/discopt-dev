@@ -358,6 +358,13 @@ def _scan_carved_slice() -> set[tuple[str, str]]:
 # time that gates nothing. (The gate it feeds, when there is one, is recorded
 # separately in ``KNOWN`` under its own category.)
 KNOWN_SLICES: tuple[tuple[str, str, str], ...] = (
+    # Both entry clocks count already-spent gate work against the same caller
+    # deadline; choosing the earlier start allocates no extra time slice.
+    (
+        "modeling/core.py",
+        "min(_t_solve0, _time.perf_counter() - self.__dict__.pop('_trim_loss_prework'))",
+        "contract",
+    ),
     # Caps one piece LP of the integer-ratio dive by what is left of the dive's
     # own deadline. That deadline is already ``_role2``-suppressed at its origin
     # (``mccormick_lp``, recorded in KNOWN), so under the flag it is ``None`` and
@@ -472,6 +479,22 @@ _SLICE_CATEGORY = {(p, s): c for p, s, c in KNOWN_SLICES}
 
 # (module-relative path, source line, category). See the module docstring.
 KNOWN: tuple[tuple[str, str, str], ...] = (
+    # Exact cell search has a separate 1e10 scalar-work limit. This protective
+    # remaining-time share can retain only a completed, independently verified
+    # frontier certificate; the benchmark decision enables the feature.
+    (
+        "solvers/trim_loss_cells.py",
+        "if self.work > 10_000_000_000 or time.perf_counter() - self.start >= self.share:",
+        "residual",
+    ),
+    # The same protective share, polled inside prepaid candidate scans. The
+    # independent deterministic scalar-work cap and publication contract above
+    # are unchanged; prepayment alone cannot observe deadline exhaustion.
+    (
+        "solvers/trim_loss_cells.py",
+        "if time.perf_counter() - self.start >= self.share:",
+        "residual",
+    ),
     # Frustrated-cycle preparation spends the caller's remaining solve budget.
     ("_relax/frustrated_cycles.py", "whole_deadline=time.perf_counter()+remaining", "contract"),
     # The optional adopted-root LP loop spends at most 10% in timed mode;
@@ -987,8 +1010,9 @@ def test_residual_count_is_visible():
     # 37 -> 37: dual-gap budgets add only the caller deadline (contract),
     # with deterministic work limits rather than another residual clock.
     # 37 -> 38: frustrated-cycle root separation keeps its role-2 clock.
-    assert len(residual) == 38, (
-        f"the #912 residual inventory changed ({len(residual)} entries, expected 38). "
+    # 38 -> 40: two polls of the trim-loss protective time share.
+    assert len(residual) == 40, (
+        f"the #912 residual inventory changed ({len(residual)} entries, expected 40). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "
         "backlog — see the module docstring for the evidence and the condition that "

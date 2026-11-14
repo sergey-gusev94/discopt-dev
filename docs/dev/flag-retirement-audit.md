@@ -187,6 +187,8 @@ in the audit.
 
 _53 -> 54 (2026-11-14): `DISCOPT_FRUSTRATED_CYCLES` added default-OFF; kept OFF as a documented opt-in after the class C MINLP benchmark decision._
 
+_53 -> 54 -> 53 (2026-11-14): `DISCOPT_TRIM_LOSS_CELLS` added default-OFF, then enabled after the class C MINLP benchmark decision; its main comparison precedes the merge, and `=0` opts out._
+
 _53 -> 54 -> 53 (2026-11-13): `DISCOPT_PUMP_FLOORS` added default-OFF, then enabled after the class C MINLP benchmark decision; opt out with `=0`._
 
 _52 -> 53 (2026-11-13): `DISCOPT_PACKING_FLOORS` merged default-OFF after the benchmark decision (off, available; row below)._
@@ -306,6 +308,7 @@ steady state.
 
 | flag | what its own text records | state | verdict |
 |---|---|---|---|
+| `DISCOPT_TRIM_LOSS_CELLS` | Exact pattern-cell optimization with original-row acceptance certificates and bounded scalar work. | Class C full-set comparison: eight clear gains, no clear losses, outside time ratio 1.000 and gate cost 0.0023%; independent decision agreement. | **ON by default** after the MINLP benchmark decision; reconsider repeated budget exits on larger admitted models or reproducible outside regressions; opt out with `=0`. |
 | `DISCOPT_ROTATED_CONE_ORACLE` | Recognize scalar on/off rotated-cone costs and route to convex NLP-BB. Original rows/objective check incumbents; outward source-tolerance supports certify bounds. Recognition and exact direction checks have fixed work limits. | Class C full-set 60 s comparison: all fourteen affected allocation-cone models reach a materially better bound, no clear losses; outside time ratio 1.001. | **ON by default** after the minlp-bench decision; reconsider timing with a layout-robust comparison. Opt out with `=0`. |
 | `DISCOPT_TERMWISE_CONVEXITY` | Exact rational-log and entropy block proofs, scoped outward supports, and a verified convex-route bound | Class C full-set 60 s comparison: three clear gains on arki0019–arki0021, no losses; outside time ratio 1.000. | Default ON after the minlp-bench decision; `=0` restores the previous classifier and routes. Keep the original model and withdraw unsupported proofs. |
 | `DISCOPT_FACILITY_LAGRANGIAN` | Original-model root bounds for one-hot facility allocation with one concave square-root aggregate per block. Exact pricing certifies LP-proposed prices; only gap-closing original witnesses are submitted. | Class C full-set 60 s comparison: two clear gains, no losses and outside time ratio 1.000. | **ON by default** after the minlp-bench decision; opt out with `=0`. |
