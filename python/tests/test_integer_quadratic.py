@@ -348,7 +348,10 @@ def test_marker_line_reports_the_gate_once_per_solve(monkeypatch, capfd):
     x = model.integer("x", lb=0, ub=5)
     model.minimize((x - 2.625) ** 2)
     assert model.solve(time_limit=10).algorithm_route == "integer-quadratic"
-    lines = [ln for ln in capfd.readouterr().out.splitlines() if ln.startswith("[feature]")]
+    lines = [
+        ln for ln in capfd.readouterr().out.splitlines()
+        if ln.startswith("[feature] name=integer-quadratic ")
+    ]
     assert len(lines) == 1
     assert re.fullmatch(
         r"\[feature\] name=integer-quadratic applicable=1 acted=1 seconds=\d+\.\d+", lines[0]
@@ -365,11 +368,25 @@ def test_marker_line_says_a_refused_model_is_not_applicable(monkeypatch, capfd):
 
 
 def test_the_method_is_on_by_default(monkeypatch):
+    import os
+    import subprocess
+    import sys
+
     monkeypatch.delenv("DISCOPT_INTEGER_QUADRATIC", raising=False)
-    model = dm.Model()
-    x = model.integer("x", lb=0, ub=5)
-    model.minimize((x - 2.625) ** 2)
-    assert model.solve(time_limit=10).algorithm_route == "integer-quadratic"
+    # The earlier dual-gap certificate is selected at import time. Leave this
+    # feature at its default while letting its own route receive the model.
+    subprocess.run(
+        [sys.executable, "-c", """
+import discopt.modeling as dm
+model = dm.Model()
+x = model.integer("x", lb=0, ub=5)
+model.minimize((x - 2.625) ** 2)
+assert model.solve(time_limit=10).algorithm_route == "integer-quadratic"
+"""],
+        env={**os.environ, "DISCOPT_DUAL_GAP_BUDGETS": "0"},
+        check=True,
+        timeout=30,
+    )
 
 
 def test_no_marker_line_with_the_switch_off(monkeypatch, capfd):

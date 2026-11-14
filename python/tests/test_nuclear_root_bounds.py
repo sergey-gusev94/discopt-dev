@@ -941,19 +941,116 @@ def test_solve_entry_frame_sizes_stay_at_main_layout():
 
 
 @pytest.mark.unit
-def test_deep_recursion_worker_returns_its_independent_certificate():
+def test_deep_recursion_worker_returns_its_independent_certificate(monkeypatch):
     import sys
 
     import discopt.solver as solver
     from discopt._relax.convexity.rules import _run_with_deep_recursion
-    from discopt.modeling.core import SolveResult
+    from discopt.modeling.core import _PREWORK, SolveResult, last_solve_prework_seconds
+
+    monkeypatch.setattr(_PREWORK, "seconds", 1.0)
+
+    def prepare():
+        solver._publish_nuclear_bound(-2.0)
+        solver._charge_nuclear_prework(2.0)
 
     with solver._nuclear_bound_scope():
-        _run_with_deep_recursion(
-            lambda: solver._publish_nuclear_bound(-2.0),
-            depth_need=sys.getrecursionlimit() + 100,
-        )
+        _run_with_deep_recursion(prepare, depth_need=sys.getrecursionlimit() + 100)
         result = SolveResult(status="time_limit", bound=None, bound_valid=False)
         solver._retain_nuclear_result(result)
         assert result.bound == -2.0 and result.bound_valid
+        assert last_solve_prework_seconds() == 3.0
+        solver._retain_nuclear_result(result)
+        assert last_solve_prework_seconds() == 3.0
     assert solver._NUCLEAR_BOUND.get() is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("accepted", [False, True])
+def test_gate_budget_and_prework_are_charged_only_on_acceptance(monkeypatch, accepted):
+    import discopt._relax.nuclear_root_bounds as feature
+    import discopt.solver as solver
+    from discopt.modeling.core import _PREWORK, SolveResult, last_solve_prework_seconds
+
+    clock = [100.0]
+    monkeypatch.setattr(time, "perf_counter", lambda: clock[0])
+    monkeypatch.setenv("DISCOPT_FRACTIONAL_HOMOGENIZATION", "0")
+    monkeypatch.setenv("DISCOPT_LOG_SPACE_MONOMIALS", "0")
+    monkeypatch.setenv("DISCOPT_SHARED_SERVICE_PERSPECTIVE", "0")
+    monkeypatch.setattr(_PREWORK, "seconds", 0.0)
+    seen = []
+
+    def gate(model, **kwargs):
+        clock[0] += 2.0
+        return (0, 1.3) if accepted else None
+
+    def route(model, *args, **kwargs):
+        seen.append(kwargs["time_limit"])
+        return SolveResult(status="unknown")
+
+    monkeypatch.setattr(feature, "eigenvalue_bound", gate)
+    monkeypatch.setattr(solver, "_solve_pounce_route", route)
+    for switch in ("0", "1"):
+        monkeypatch.setenv("DISCOPT_NUCLEAR_ROOT_BOUNDS", switch)
+        m = dm.Model()
+        x = m.continuous("carrier", lb=0, ub=10)
+        m.minimize(-x)
+        m.solve(solver="pounce", time_limit=20, threads=1)
+        assert last_solve_prework_seconds() == (2.0 if accepted and switch == "1" else 0.0)
+    assert seen == [20.0, 18.0 if accepted else 20.0]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("raises", [False, True])
+def test_nuclear_clone_restores_partition_request_for_the_next_solve(monkeypatch, raises):
+    import discopt._relax.nuclear_root_bounds as nuclear
+    import discopt.solver as solver
+    import discopt.solvers.partition_patterns as partition
+    from discopt.modeling.core import SolveResult
+
+    if not solver._PARTITION_PATTERNS:
+        pytest.skip("requires the import-time partition switch")
+    monkeypatch.setenv("DISCOPT_NUCLEAR_ROOT_BOUNDS", "1")
+    monkeypatch.setenv("DISCOPT_FRACTIONAL_HOMOGENIZATION", "0")
+    monkeypatch.setenv("DISCOPT_LOG_SPACE_MONOMIALS", "0")
+    monkeypatch.setenv("DISCOPT_SHARED_SERVICE_PERSPECTIVE", "0")
+    attempts = []
+    routed = []
+
+    def bound(model, **kwargs):
+        return (0, 1.3) if model.name == "nuclear-clone" else None
+
+    def attempt(model, seconds, **kwargs):
+        attempts.append(model.name)
+        raise partition.Refusal("controlled structural refusal")
+
+    def route(model, **kwargs):
+        routed.append(model)
+        if raises and model.name == "nuclear-clone":
+            raise RuntimeError("failure after nuclear cloning")
+        return SolveResult(status="unknown")
+
+    monkeypatch.setattr(nuclear, "eigenvalue_bound", bound)
+    monkeypatch.setattr(partition, "attempt", attempt)
+    monkeypatch.setattr(solver, "_solve_pounce_route", route)
+    m = dm.Model("nuclear-clone")
+    x = m.continuous("carrier", lb=0, ub=10)
+    m.minimize(-x)
+    try:
+        if raises:
+            with pytest.raises(RuntimeError, match="after nuclear cloning"):
+                solver.solve_model(m, solver="pounce", time_limit=20)
+        else:
+            solver.solve_model(m, solver="pounce", time_limit=20)
+        assert routed and routed[0] is not m
+        assert partition._ACTIVE_REQUEST.get() is None
+        later = dm.Model("later-solve")
+        y = later.continuous("y", lb=0, ub=1)
+        later.minimize(y)
+        # An explicit backend declines before attempt(). Use the ordinary entry
+        # for the later model so the request must reach the recognizer again.
+        solver.solve_model(later, time_limit=20)
+        assert attempts == ["later-solve"]
+        assert partition._ACTIVE_REQUEST.get() is None
+    finally:
+        partition._ACTIVE_REQUEST.set(None)

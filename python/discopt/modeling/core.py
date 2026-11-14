@@ -5885,11 +5885,13 @@ _PREWORK = _PreworkClock()
 
 
 def last_solve_prework_seconds() -> float:
-    """Wall ``Model.solve`` spent on this thread before handing over to
-    ``solve_model`` -- the amount deducted from ``time_limit`` (the convex-kernel
-    attempt, :func:`discopt.solvers._convex_kernel.last_attempt_seconds`, is part
-    of it). Read it after a solve to compute exactly what the default path was
-    given; 0.0 on a thread that has not solved."""
+    """Preparation deducted from the solve's ``time_limit`` on this thread.
+
+    Includes Model.solve's preparation, the convex-kernel attempt and accepted
+    nuclear-root work, including work returned from a deep-recursion worker.
+    Read it after a solve to compute what the default path was given; 0.0 on a
+    thread that has not solved.
+    """
     return _PREWORK.seconds
 
 
@@ -6304,9 +6306,16 @@ def _solve_leaves_model_unchanged(fn):
                     rows = prepare(model)
                     if rows:
                         model._constraints.extend(rows)
-                    if getattr(rows, "matched", bool(rows)) and limit is not None:
-                        bound.arguments["time_limit"] = limit - (_time.perf_counter() - started)
-                result = fn(*bound.args, **bound.kwargs)
+                        if limit is not None:
+                            allowance = limit - (_time.perf_counter() - started)
+                            # Both solve entries take time_limit immediately after
+                            # the model. Keep all other arguments in their original
+                            # form so ordinary option validators still see them.
+                            if args:
+                                args = (allowance,) + args[1:]
+                            else:
+                                kwargs = {**kwargs, "time_limit": allowance}
+                result = fn(model, *args, **kwargs)
             else:
                 result = fn(model, *args, **kwargs)
             _retain_solve_entry_bound(fn, result)
@@ -6318,6 +6327,11 @@ def _solve_leaves_model_unchanged(fn):
             _attach_block_duals(model, result)
         return result
 
+    # Preserve the ownership frame's capacity in both switch modes. CPython's
+    # native-callback frame allocation depends on unused stack slots too.
+    if wrapper.__code__.co_stacksize > 8:
+        raise RuntimeError("solve ownership wrapper exceeds its pinned stack capacity")
+    wrapper.__code__ = wrapper.__code__.replace(co_stacksize=8)
     return wrapper
 
 

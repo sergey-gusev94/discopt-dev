@@ -67,6 +67,7 @@ from discopt.debug import instruments_this_solve as _debug_instruments_this_solv
 from discopt.debug import outermost_solve as _debug_outermost_solve
 from discopt.debug import solve_depth as _debug_solve_depth
 from discopt.modeling.core import (
+    _PREWORK,
     Constant,
     Constraint,
     CustomCall,
@@ -13148,10 +13149,19 @@ _NUCLEAR_BOUND: contextvars.ContextVar[Optional[list[Optional[float]]]] = contex
 def _nuclear_bound_scope():
     # The existing deep-recursion worker copies the context. Share this call's
     # cell so its certificate returns to the caller; nested solves get new cells.
-    token = _NUCLEAR_BOUND.set([None])
+    token = _NUCLEAR_BOUND.set([None, 0.0])
+    if _PARTITION_PATTERNS:
+        from discopt.solvers.partition_patterns import _ACTIVE_REQUEST
+
+        # A nuclear clone differs from the caller held by the timing wrapper.
+        # Restore the enclosing request even when that clone returns or raises
+        # before the ordinary partition cleanup can identify its owner.
+        partition_token = _ACTIVE_REQUEST.set(_ACTIVE_REQUEST.get())
     try:
         yield
     finally:
+        if _PARTITION_PATTERNS:
+            _ACTIVE_REQUEST.reset(partition_token)
         _NUCLEAR_BOUND.reset(token)
 
 
@@ -13161,8 +13171,19 @@ def _publish_nuclear_bound(bound):
         state[0] = bound
 
 
+def _charge_nuclear_prework(seconds):
+    state = _NUCLEAR_BOUND.get()
+    if state is not None:
+        state[1] += seconds
+
+
 def _retain_nuclear_result(result):
     state = _NUCLEAR_BOUND.get()
+    if state is not None:
+        # The gate may run on a deep-recursion worker. Its shared scope returns
+        # the charge to the caller's prework clock, once, without changing frames.
+        _PREWORK.seconds += state[1]
+        state[1] = 0.0
     bound = state[0] if state is not None else None
     if bound is not None and isinstance(result, SolveResult):
         from discopt._relax.nuclear_root_bounds import retain_bound
@@ -14738,11 +14759,15 @@ def solve_model(
             seconds=time.perf_counter() - _nuclear_started,
         )
 
-        # The ordinary solve anchors its clock later. Charge this original-row
-        # pass now, including copies, so early routes receive the same remainder.
-        time_limit = max(0.0, float(time_limit) - (time.perf_counter() - _nuclear_started))
-        _ipx_entry_args["time_limit"] = time_limit
-        _ipx_entry_args["model"] = model
+        # A refused gate keeps the ordinary route's allowance unchanged. Charge
+        # recognized work (including copies) once, before the solve clock starts,
+        # and include the deduction in Model.solve's existing prework report.
+        if _nuclear_match is not None:
+            _nuclear_started = time.perf_counter() - _nuclear_started
+            time_limit = max(0.0, float(time_limit) - _nuclear_started)
+            _charge_nuclear_prework(_nuclear_started)
+            _ipx_entry_args["time_limit"] = time_limit
+            _ipx_entry_args["model"] = model
 
     # Optional additive log-space rows. Off reads only the switch.
     if os.environ.get("DISCOPT_LOG_SPACE_MONOMIALS", "1") == "1" and not getattr(model, "_logspace_augmented", False):
