@@ -14914,7 +14914,7 @@ def from_description(
 
 # Select the step at import time. No wrapper, new hot-frame local or additional
 # ordinary-solve call frame is introduced in either switch arm.
-_TRIM_LOSS_CELLS = _os.environ.get("DISCOPT_TRIM_LOSS_CELLS", "0") == "1"
+_TRIM_LOSS_CELLS = _os.environ.get("DISCOPT_TRIM_LOSS_CELLS", "1") == "1"
 if _TRIM_LOSS_CELLS:
     from discopt.solvers.trim_loss_cells import step as _trim_loss_step, finish as _trim_loss_finish
 # Import-time selection leaves Model.solve's callable, frames and locals exactly
