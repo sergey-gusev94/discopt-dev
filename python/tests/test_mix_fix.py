@@ -156,7 +156,8 @@ def test_installation_refuses_round_to_zero_interval():
     assert not variable.is_fixed
 
 
-def test_caps_are_private_to_native_attempt_and_preserve_accepted_point(capsys):
+def test_caps_are_private_to_native_attempt_and_preserve_accepted_point(capsys, monkeypatch):
+    monkeypatch.setenv('DISCOPT_FEATURE_MARKERS', '1')
     from types import SimpleNamespace
     import numpy as np
     from discopt.solvers.mix_fix import prepare_native, prepare
@@ -190,7 +191,8 @@ def test_caps_are_private_to_native_attempt_and_preserve_accepted_point(capsys):
 
 
 @pytest.mark.parametrize('change', ['row', 'source', 'model', 'columns'])
-def test_native_premise_or_map_change_refuses_caps(change, capsys):
+def test_native_premise_or_map_change_refuses_caps(change, capsys, monkeypatch):
+    monkeypatch.setenv('DISCOPT_FEATURE_MARKERS', '1')
     from types import SimpleNamespace
     import numpy as np
     from discopt.solvers.mix_fix import prepare_native, prepare
@@ -254,7 +256,8 @@ def test_native_decline_leaves_python_fallback_uncapped():
     assert calls == ['native', 'python']
 
 
-def test_preparation_returns_certified_infeasible_without_search(capsys):
+def test_preparation_returns_certified_infeasible_without_search(capsys, monkeypatch):
+    monkeypatch.setenv('DISCOPT_FEATURE_MARKERS', '1')
     from discopt.solvers.mix_fix import prepare
     model = delivery_toy()
     inventory = model.continuous('inventory', lb=0, ub=1)
