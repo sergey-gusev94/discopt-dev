@@ -314,7 +314,7 @@ def _evaluate(poly, point, products=None, *, deadline=math.inf):
     return result
 
 
-def _screen(model):
+def _screen(model, *, deadline=math.inf):
     """Refuse failed canonical half points before polynomial expansion.
 
     Only syntactically affine scalar rows on unit or fixed variables are
@@ -338,6 +338,8 @@ def _screen(model):
                 visits += 1
                 if visits > 100_000:
                     raise Refusal("canonical screen visit budget")
+                if visits % 1024 == 1 and time.perf_counter() >= deadline:
+                    raise _Deadline("canonical screen deadline")
                 if isinstance(node, Variable) and node.size == 1:
                     lo, hi = np.asarray(node.lb), np.asarray(node.ub)
                     if lo.size == hi.size == 1:
@@ -748,7 +750,7 @@ def prepare(model,time_limit,outer=False,gap_tolerance=1e-4,abs_gap_tolerance=No
             if units>=2: break
         if units<2:
             raise Refusal("fewer than two unit coordinates")
-        _screen(model)
+        _screen(model, deadline=started+limit)
         data=capture(model,deadline=started+limit)
         data.deadline=started+limit
         if time.perf_counter()<data.deadline:

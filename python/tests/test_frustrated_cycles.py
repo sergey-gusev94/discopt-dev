@@ -900,7 +900,7 @@ def test_canonical_screen_refuses_before_expansion(monkeypatch, sense):
     assert not hasattr(m, '_frustrated_cycles')
 
 
-def test_canonical_screen_exact_arithmetic_and_reused_parameters():
+def test_canonical_screen_exact_arithmetic_and_shared_nodes():
     from discopt._relax.frustrated_cycles import _screen
     m = triangle()
     x, y = m._variables[:2]
@@ -950,3 +950,11 @@ def test_canonical_screen_has_a_deterministic_visit_budget():
     m.subject_to(expr >= 0)
     with pytest.raises(Refusal, match='canonical screen visit budget'):
         _screen(m)
+
+
+def test_canonical_screen_obeys_the_preparation_deadline():
+    from discopt._relax.frustrated_cycles import _screen
+    m = triangle()
+    m.subject_to(m._variables[0] >= 0)
+    with pytest.raises(Refusal, match='canonical screen deadline'):
+        _screen(m, deadline=0)
