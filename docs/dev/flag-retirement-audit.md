@@ -185,6 +185,8 @@ in the audit.
 
 <!-- live-solver-math-gates: 54 -->
 
+_53 -> 54 (2026-11-14): `DISCOPT_FRUSTRATED_CYCLES` added default-OFF; kept OFF as a documented opt-in after the class C MINLP benchmark decision._
+
 _53 -> 54 -> 53 (2026-11-13): `DISCOPT_PUMP_FLOORS` added default-OFF, then enabled after the class C MINLP benchmark decision; opt out with `=0`._
 
 _52 -> 53 (2026-11-13): `DISCOPT_PACKING_FLOORS` merged default-OFF after the benchmark decision (off, available; row below)._
