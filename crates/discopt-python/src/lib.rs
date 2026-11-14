@@ -19,6 +19,7 @@ mod lp_bindings;
 mod nl_bindings;
 mod partition_bindings;
 mod spatial_bindings;
+mod trim_loss_bindings;
 
 /// Returns the discopt version.
 #[pyfunction]
@@ -30,6 +31,7 @@ fn version() -> &'static str {
 #[pymodule]
 fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
+    m.add_function(wrap_pyfunction!(trim_loss_bindings::trim_loss_search, m)?)?;
     m.add_function(wrap_pyfunction!(frustrated_cycles::frustrated_cycle_pack, m)?)?;
     m.add_function(wrap_pyfunction!(frustrated_cycles::frustrated_cycle_separate, m)?)?;
     m.add_class::<partition_bindings::PartitionPool>()?;

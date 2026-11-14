@@ -237,6 +237,10 @@ rayon = { version = "1.10", optional = true }
 # functions) absent from Rust's std f64, used to evaluate the Gauss error
 # function in the expression IR. Pure-Rust, preserves clean-wheel builds.
 libm = "0.2"
+# Exact stored binary64 objective costs for bounded pattern-cell search.
+num-bigint = "0.4"
+num-rational = "0.4"
+num-traits = "0.2"
 
 [features]
 # Parallel node evaluation in the MILP B&B driver via rayon. On by default

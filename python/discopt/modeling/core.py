@@ -4597,7 +4597,7 @@ _NON_GAP_CERTIFICATE_STATUSES = frozenset({"infeasible"})
 #: ``"exact_search"`` is a completed exact finite-domain proof whose attainer
 #: passes the original model verifier.
 BOUND_SOURCES = frozenset(
-    {"bnb_tree", "convex_proof", "exact_model", "root_relaxation", "lp_dual", "external_solver", "exact_search"}
+    {"bnb_tree", "convex_proof", "exact_model", "root_relaxation", "lp_dual", "external_solver", "exact_search", "trim_loss_cells"}
 )
 
 #: Statuses that make no claim about the GLOBAL problem (#1148). Imported from
@@ -6322,9 +6322,14 @@ def _solve_leaves_model_unchanged(fn):
                                 args = (allowance,) + args[1:]
                             else:
                                 kwargs = {**kwargs, "time_limit": allowance}
-                result = fn(model, *args, **kwargs)
+            if owner and _TRIM_LOSS_CELLS:
+                result, args, kwargs = _trim_loss_step(model, fn, args, kwargs)
             else:
+                result = None
+            if result is None:
                 result = fn(model, *args, **kwargs)
+            if owner and _TRIM_LOSS_CELLS:
+                result = _trim_loss_finish(model, result)
             _retain_solve_entry_bound(fn, result)
         if owner and getattr(result, "_problem_fingerprint", None) is not None:
             from discopt._evaluator_cache import solution_state_fingerprint
@@ -10294,6 +10299,14 @@ class Model:
         # Entry clock: includes an enabled polar gate before this body. The #844
         # fallback caps its budget at what is left of the requested time_limit.
         _t_solve0 = _polar_solve_clock_start(self, "solve", time_limit)
+        # Count either gate's prework once. A polar entry clock may already
+        # include the trim-loss attempt; otherwise its elapsed time is charged
+        # here, before ordinary routing and the #844 fallback use the budget.
+        if _TRIM_LOSS_CELLS and "_trim_loss_prework" in self.__dict__:
+            _t_solve0 = min(
+                _t_solve0,
+                _time.perf_counter() - self.__dict__.pop("_trim_loss_prework"),
+            )
         # #1873: refuse the retired McCormick-"nlp" route's options before any
         # route (native kernel, convex kernel, HiGHS, ...) can take the model and
         # silently ignore them.
@@ -14920,6 +14933,12 @@ def from_description(
 
     return builder.model
 
+
+# Select the step at import time. No wrapper, new hot-frame local or additional
+# ordinary-solve call frame is introduced in either switch arm.
+_TRIM_LOSS_CELLS = _os.environ.get("DISCOPT_TRIM_LOSS_CELLS", "1") == "1"
+if _TRIM_LOSS_CELLS:
+    from discopt.solvers.trim_loss_cells import step as _trim_loss_step, finish as _trim_loss_finish
 # Import-time selection leaves Model.solve's callable, frames and locals exactly
 # as in the baseline when this optional root certificate is disabled.
 if __import__("os").environ.get("DISCOPT_FACILITY_LAGRANGIAN", "1") == "1":
