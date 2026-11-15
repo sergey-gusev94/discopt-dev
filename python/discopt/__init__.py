@@ -49,6 +49,9 @@ import logging as _logging
 import os as _os
 import sys as _sys
 
+# Freeze solve lifecycle availability before modeling or lazy solver imports.
+from discopt import _solve_features as _solve_features
+
 if _os.environ.get("JAX_ENABLE_X64", "1") != "0":
     _os.environ.setdefault("JAX_ENABLE_X64", "1")
     # The env var only takes effect if jax has not been imported yet. If the

@@ -895,7 +895,11 @@ def test_independent_bound_survives_main_early_routes(monkeypatch, route):
         monkeypatch.setattr(solver, "_check_model_scaling", lambda *a, **k: time.sleep(0.03))
         options["time_limit"] = 0.02
     answer = solver.solve_model(model, threads=1, **options)
-    assert answer.bound_valid and answer.bound >= -1.3
+    from discopt import _solve_features
+    if _solve_features.AVAILABLE[_solve_features.NUCLEAR]:
+        assert answer.bound_valid and answer.bound >= -1.3
+    else:
+        assert not answer.bound_valid and answer.bound is None
     assert answer.objective is None and not answer.gap_certified
     assert float(x.ub) == 10
     assert solver._NUCLEAR_BOUND.get() is None
@@ -995,14 +999,16 @@ def test_gate_budget_and_prework_are_charged_only_on_acceptance(monkeypatch, acc
 
     monkeypatch.setattr(feature, "eigenvalue_bound", gate)
     monkeypatch.setattr(solver, "_solve_pounce_route", route)
+    from discopt import _solve_features
+    admitted = accepted and _solve_features.AVAILABLE[_solve_features.NUCLEAR]
     for switch in ("0", "1"):
         monkeypatch.setenv("DISCOPT_NUCLEAR_ROOT_BOUNDS", switch)
         m = dm.Model()
         x = m.continuous("carrier", lb=0, ub=10)
         m.minimize(-x)
         m.solve(solver="pounce", time_limit=20, threads=1)
-        assert last_solve_prework_seconds() == (2.0 if accepted and switch == "1" else 0.0)
-    assert seen == [20.0, 18.0 if accepted else 20.0]
+        assert last_solve_prework_seconds() == (2.0 if admitted and switch == "1" else 0.0)
+    assert seen == [20.0, 18.0 if admitted else 20.0]
 
 
 @pytest.mark.unit
@@ -1047,7 +1053,9 @@ def test_nuclear_clone_restores_partition_request_for_the_next_solve(monkeypatch
                 solver.solve_model(m, solver="pounce", time_limit=20)
         else:
             solver.solve_model(m, solver="pounce", time_limit=20)
-        assert routed and routed[0] is not m
+        from discopt import _solve_features
+        assert routed
+        assert (routed[0] is not m) == _solve_features.AVAILABLE[_solve_features.NUCLEAR]
         assert partition._ACTIVE_REQUEST.get() is None
         later = dm.Model("later-solve")
         y = later.continuous("y", lb=0, ub=1)

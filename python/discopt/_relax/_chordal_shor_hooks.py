@@ -17,6 +17,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from discopt import _solve_features
+
 from .chordal_shor import Budget, Refusal, check, local_proposal, recognize
 
 _STATES = contextvars.ContextVar("discopt_chordal_shor_states", default={})
@@ -380,6 +382,8 @@ def tree_factory(native):
 
 
 def _prepare_call(model, args, kwargs, signature):
+    if not _solve_features.enabled(_solve_features.CHORDAL):
+        return args, kwargs, None
     # Main's outer features bind defaults and may pass the whole public solve
     # signature positionally. Normalize only the feature's view of that call.
     try:

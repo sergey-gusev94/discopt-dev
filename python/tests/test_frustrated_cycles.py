@@ -424,9 +424,13 @@ def test_lazy_preparation_import_is_charged(monkeypatch):
         return ordinary(name,*args,**kwargs)
     monkeypatch.setattr(builtins,'__import__',slow_import)
     left=entry.prepare(m,1.,True)
-    assert left<.99
-    assert prework_seconds(m,0.)==pytest.approx(1-left,abs=math.ulp(1.),rel=0)
-    assert hasattr(m,'_frustrated_cycles')
+    if entry.enabled():
+        assert left<.99
+        assert prework_seconds(m,0.)==pytest.approx(1-left,abs=math.ulp(1.),rel=0)
+        assert hasattr(m,'_frustrated_cycles')
+    else:
+        assert left == 1. and prework_seconds(m,0.) == 0.
+        assert not hasattr(m,'_frustrated_cycles')
 
 
 def test_refused_gate_reports_its_measured_cost(monkeypatch,capsys):
@@ -826,12 +830,20 @@ def test_caught_nested_runtime_error_still_publishes_from_the_real_owner(outer,w
     monkeypatch.setattr(solver,'_constant_objective_result',ordinary_result)
     options=dict(time_limit=10.,threads=1,deterministic=True,max_nodes=1)
     result=m.solve(**options) if outer else solver.solve_model(m,**options)
-    assert caught==[True] and result.bound==m._frustrated_cycles.raw_floor
-    assert m._frustrated_cycles.finalized
+    assert caught==[True]
+    if entry.enabled():
+        assert result.bound==m._frustrated_cycles.raw_floor
+        assert m._frustrated_cycles.finalized
+    else:
+        assert result.bound == -2.
+        assert not hasattr(m,'_frustrated_cycles')
     assert not hasattr(m,'_frustrated_cycles_session')
     assert not hasattr(m,'_frustrated_cycles_entries')
     markers=[s for s in capsys.readouterr().out.splitlines() if s.startswith('[feature] name=frustrated-cycles ')]
-    assert len(markers)==1 and 'applicable=1 acted=1' in markers[0]
+    if entry.enabled():
+        assert len(markers)==1 and 'applicable=1 acted=1' in markers[0]
+    else:
+        assert markers == []
 
 
 def test_allowance_is_prepaid_once_and_finish_respects_deadline(monkeypatch):
