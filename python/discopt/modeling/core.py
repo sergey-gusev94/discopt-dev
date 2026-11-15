@@ -6691,6 +6691,15 @@ from discopt._relax.polar_pair import (
 )
 
 
+def _solve_logspace_entry(model, options):
+    """Finish the caller-coordinate logspace attempt before ordinary solving."""
+    options.pop("_t_solve0")
+    options.pop("_refuse_retired_relaxation_options")
+    from discopt.gp.logspace import solve_augmented
+
+    return solve_augmented(model, options, time_limit=options["time_limit"], model_entry=True)
+
+
 class Model:
     """
     A Mixed-Integer Nonlinear Program.
@@ -10327,18 +10336,10 @@ class Model:
             and _SOLVE_DEPTH.get() == 1
             and not getattr(self, "_logspace_augmented", False)
         ):
-            _logspace_args = dict(locals())
-            _logspace_args.pop("_t_solve0")
-            _logspace_args.pop("_refuse_retired_relaxation_options")
-            from discopt.gp.logspace import solve_augmented
-
-            _logspace_result = solve_augmented(
-                self, _logspace_args, time_limit=time_limit, model_entry=True
-            )
-            del _logspace_args, solve_augmented
-            if _logspace_result is not None:
-                return _logspace_result
-            del _logspace_result
+            result = _solve_logspace_entry(self, dict(locals()))
+            if result is not None:
+                return result
+            del result
 
         # #1775 G2.6: which user big-M disjunctions this solve's lowerings read.
         from discopt.gdp.user_big_m import use_counts as _ubm_use_counts

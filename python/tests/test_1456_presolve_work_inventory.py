@@ -210,7 +210,17 @@ def _resolve_registry_target(nm: str, call: ast.Call) -> tuple[str, str]:
 # Solver-local helpers that run pre-solve passes for ``solve_model``. Their bodies
 # are scanned as part of the region. ``_convexity_rewrites`` (#1616 A-01) holds the
 # entropy and objective-epigraph rewrites so ``Model.convexity()`` shares them.
-_FOLLOWED_HELPERS = ("_convexity_rewrites",)
+_FOLLOWED_HELPERS = (
+    "_convexity_rewrites",
+    "_prepare_nuclear_entry",
+    "_try_logspace_entry",
+    "_prepare_composite_entry",
+    "_try_integer_quadratic_entry",
+    "_try_finite_proof_entries",
+    "_try_rotated_cone_entry",
+    "_try_boolean_entry",
+    "_keep_composite_literal",
+)
 
 
 def _scan() -> tuple[int, int, set[tuple[str, str]]]:

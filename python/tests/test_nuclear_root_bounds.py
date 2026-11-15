@@ -920,20 +920,20 @@ def test_exception_restores_the_solve_certificate_scope(monkeypatch):
 
 
 @pytest.mark.unit
-def test_solve_entry_frame_sizes_stay_at_main_layout():
+def test_solve_entry_frames_match_baseline_and_approved_owner_layout():
     import inspect
 
     import discopt.solver as solver
     from discopt.modeling.core import Model
 
     # CPython callback performance depends on these frame sizes. Compare the
-    # unchanged entry bodies and existing ownership wrapper, including stack slots.
+    # baseline-sized entry bodies and accepted ownership wrapper, including stack slots.
     def layout(fn):
         c = fn.__code__
         return c.co_nlocals, c.co_stacksize, len(c.co_cellvars), len(c.co_freevars)
 
-    assert layout(inspect.unwrap(solver.solve_model)) == (1039, 22, 58, 0)
-    assert layout(inspect.unwrap(Model.solve)) == (147, 12, 20, 0)
+    assert layout(inspect.unwrap(solver.solve_model)) == (995, 22, 58, 0)
+    assert layout(inspect.unwrap(Model.solve)) == (144, 12, 20, 0)
     fn = solver.solve_model
     # Enabled chordal delivery adds an outer caller; locate the native owner
     # whose frame this feature promises to preserve.

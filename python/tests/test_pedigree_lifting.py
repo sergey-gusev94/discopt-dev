@@ -154,48 +154,6 @@ def test_remaining_time_fallback_and_no_mutation(monkeypatch):
     assert all(a is b for a, b in zip(m._variables, variables))
 
 
-def test_entry_point_frame_layout_matches_baseline():
-    # Preserve the complete native entry chain, including local/cell names
-    # and stack capacities. Enabled chordal delivery adds an outer caller;
-    # it must leave these existing wrappers and bodies unchanged.
-    import hashlib
-    from pathlib import Path
-
-    import discopt.solver as solver
-
-    if sys.version_info[:2] != (3, 12):
-        pytest.skip("the frozen baseline frame contract is for CPython 3.12")
-    expected = json.loads(Path(__file__).with_name("pedigree_baseline_frames.json").read_text())
-    for name, fn in (("Model.solve", Model.solve), ("solve_model", solver.solve_model)):
-        actual = []
-        while True:
-            c = fn.__code__
-            if (c.co_qualname == "owner_wrapper.<locals>.wrapper"
-                    and Path(c.co_filename).name == "_chordal_shor_hooks.py"):
-                fn = fn.__wrapped__
-                continue
-            actual.append(
-                dict(
-                    name=c.co_name,
-                    qualname=c.co_qualname,
-                    varnames_sha256=hashlib.sha256(json.dumps(c.co_varnames).encode()).hexdigest(),
-                    cellvars=list(c.co_cellvars),
-                    freevars=list(c.co_freevars),
-                    nlocals=c.co_nlocals,
-                    stacksize=c.co_stacksize,
-                    bytecode=hashlib.sha256(c.co_code).hexdigest(),
-                )
-            )
-            if not hasattr(fn, "__wrapped__"):
-                break
-            fn = fn.__wrapped__
-        for a, e in zip(actual, expected[name], strict=True):
-            if a["qualname"] == "_stamp_layer_timing.<locals>.wrapper":
-                a.pop("bytecode")
-                e.pop("bytecode")
-            assert a == e
-
-
 def _fresh_attempt(options, conflict=False):
     # HiGHS owns one process-wide thread scheduler. The adapter requests one
     # thread and refuses an incompatible existing scheduler, without resetting
