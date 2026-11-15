@@ -804,8 +804,11 @@ def test_caught_nested_validation_error_restores_the_prepared_owner(outer,worker
 def test_caught_nested_runtime_error_still_publishes_from_the_real_owner(outer,worker,monkeypatch,capsys):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
+    from discopt._relax import frustrated_cycles_entry as entry
     import discopt.solver as solver
     from discopt.modeling.core import SolveResult
+    # Both solve entries share this switch, which is cached at import time.
+    monkeypatch.setattr(entry,'ENABLED',True)
     m=triangle();inside=Event();caught=[]
     def ordinary_result(model,started):
         if inside.is_set():raise RuntimeError('nested backend failed')
