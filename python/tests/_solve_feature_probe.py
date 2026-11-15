@@ -47,14 +47,28 @@ if mode == "selection":
     raise SystemExit
 
 if feature == "DISCOPT_COMPOSITE_ENVELOPES":
-    counts = []
-    scalar = composite.scalar_range
-    def scalar_range(*args, **kwargs):
-        result = scalar(*args, **kwargs)
-        if result is not None:
-            counts.append(composite._STATE.get() is not None)
-        return result
-    composite.scalar_range = scalar_range
+    import threading
+    from collections import Counter
+    from types import SimpleNamespace
+    from discopt._relax.uniform_relax import build_uniform_relaxation
+    counts = Counter()
+    scalar_scopes = []
+    def profile(frame, event, value):
+        if frame.f_globals.get("__name__") != composite.__name__:
+            return
+        if event == "call":
+            counts[frame.f_code.co_name] += 1
+        elif event == "return" and frame.f_code.co_name == "scalar_range" and value is not None:
+            scalar_scopes.append(composite._STATE.get() is not None)
+    @contextlib.contextmanager
+    def trace():
+        sys.setprofile(profile)
+        threading.setprofile(profile)
+        try:
+            yield
+        finally:
+            sys.setprofile(None)
+            threading.setprofile(None)
     m = discopt.Model()
     x = m.continuous("x", lb=0, ub=8)
     m.minimize(x * discopt.modeling.exp(-x))
@@ -62,20 +76,33 @@ if feature == "DISCOPT_COMPOSITE_ENVELOPES":
         options = dict(time_limit=10, threads=1, deterministic=True, max_nodes=1)
         return m.solve(**options) if entry == "model" else solver.solve_model(m, **options)
     os.environ[feature] = "0"
-    ordinary = solve()
+    with trace():
+        ordinary = solve()
     assert not counts, counts
     counts.clear()
     os.environ[feature] = "1"
     output = io.StringIO()
-    with contextlib.redirect_stdout(output):
+    with contextlib.redirect_stdout(output), trace():
         result = solve()
+        if mode == "off":
+            # Visit each guard even if this one-node solve did not reach a
+            # refinement stage. No call into composite is allowed here.
+            import time
+            started = time.perf_counter()
+            tree = SimpleNamespace(seed_root_bound=lambda value: None)
+            solver._prepare_composite_entry(dict(model=m, _solve_t0=started, time_limit=10))
+            solver._keep_composite_literal(dict(model=m))
+            solver._seed_composite_root(dict(model=m, lb=[0.], ub=[8.], tree=tree,
+                                              t_start=started, time_limit=10))
+            solver._refine_composite_root(m, [0.], [8.], tree, started + 10)
+            build_uniform_relaxation(m)
     if mode == "off":
         assert not counts, counts
         assert "name=composite " not in output.getvalue(), output.getvalue()
         assert (result.status, result.objective, result.bound, result.node_count) == (
             ordinary.status, ordinary.objective, ordinary.bound, ordinary.node_count)
     else:
-        assert counts and all(counts), counts
+        assert counts and scalar_scopes and all(scalar_scopes), (counts, scalar_scopes)
         assert "name=composite applicable=1 acted=1 " in output.getvalue(), output.getvalue()
     assert composite._STATE.get() is None
     print("composite passed")
