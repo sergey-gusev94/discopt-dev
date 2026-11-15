@@ -14098,6 +14098,10 @@ from discopt._relax.polar_pair import (
 
 
 def _scoped_composite_envelopes(fn):
+    # An import-time refusal must not add a live solve frame.
+    if os.environ.get("DISCOPT_COMPOSITE_ENVELOPES", "1") != "1":
+        return fn
+
     @functools.wraps(fn)
     def wrapped(model, *args, **kwargs):
         if os.environ.get("DISCOPT_COMPOSITE_ENVELOPES", "1") != "1":
@@ -14110,6 +14114,10 @@ def _scoped_composite_envelopes(fn):
 
 
 def _fractional_homogenization(solve):
+    # An import-time refusal must not add a live solve frame.
+    if os.environ.get("DISCOPT_FRACTIONAL_HOMOGENIZATION", "1") != "1":
+        return solve
+
     @functools.wraps(solve)
     def wrapped(model, *args, **kwargs):
         if os.environ.get("DISCOPT_FRACTIONAL_HOMOGENIZATION", "1") != "1":

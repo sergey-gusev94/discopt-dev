@@ -6297,6 +6297,29 @@ def _solve_leaves_model_unchanged(fn):
     problem, so the owner re-stamps it there.
     """
 
+    # With every ownership feature off at import, keep the baseline body and
+    # its frame layout. Any enabled feature retains the existing body below.
+    if (
+        _os.environ.get("DISCOPT_SHARED_SERVICE_PERSPECTIVE", "1") != "1"
+        and _os.environ.get("DISCOPT_TRIM_LOSS_CELLS", "1") != "1"
+        and _os.environ.get("DISCOPT_NUCLEAR_ROOT_BOUNDS", "1") != "1"
+        and _os.environ.get("DISCOPT_CHORDAL_SHOR", "1").strip() != "1"
+        and not _frustrated_cycles.ENABLED
+    ):
+        @_functools.wraps(fn)
+        def wrapper(model, *args, **kwargs):
+            with _solve_owns_model(model) as owner:
+                result = fn(model, *args, **kwargs)
+            if owner and getattr(result, "_problem_fingerprint", None) is not None:
+                from discopt._evaluator_cache import solution_state_fingerprint
+
+                setattr(result, "_problem_fingerprint", solution_state_fingerprint(model))
+            if owner:
+                _attach_block_duals(model, result)
+            return result
+
+        return wrapper
+
     @_functools.wraps(fn)
     def wrapper(model, *args, **kwargs):
         with _solve_entry_scope(fn, model) as owner:
