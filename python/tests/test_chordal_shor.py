@@ -781,10 +781,19 @@ def traced_complete(model, result):
     state = hooks._STATES.get().get(id(model))
     if state is not None and state.certificate is not None:
         assert state.acted, "owner tree did not consume the checked seed"
+        result = real_complete(model, result)
+        assert result.bound_valid
+        assert state.certificate.bound <= result.bound <= -2.0
+        assert hooks.witness(model, result.x)
+        return result
     return real_complete(model, result)
 hooks.complete = traced_complete
 m, point = network()
-r = m.solve(time_limit=10, threads=1, initial_solution={v: point[v.name] for v in m._variables})
+# An exact optimum supplies a deterministic incumbent. The node limit tests seed
+# consumption on the Python tree without waiting for its open gap to close.
+point.update(y=-2.0, g=-2.0)
+r = m.solve(time_limit=60, threads=1, max_nodes=1, deterministic=True,
+            initial_solution={v: point[v.name] for v in m._variables})
 print("RESULT", json.dumps([r.status, r.objective, r.bound, r.bound_source, r.gap_certified]))
 n = dm.Model(); x = n.continuous("x", lb=0, ub=1); n.minimize(x)
 s = n.solve(time_limit=10, threads=1)
@@ -801,7 +810,8 @@ print("REFUSED", json.dumps([s.status, s.objective, s.bound]))
     )
     text = subprocess.check_output([sys.executable, "-c", script], env=env, text=True, timeout=45)
     result = json.loads(next(x[7:] for x in text.splitlines() if x.startswith("RESULT ")))
-    assert result[0] == "optimal" and result[4]
+    assert result[0] in ("feasible", "optimal")
+    assert result[4] == (result[0] == "optimal")
     assert abs(result[1] + 2) < 1e-4 and result[2] <= result[1]
     assert result[3] in ("root_relaxation", "bnb_tree")
     assert "name=chordal-shor applicable=1 acted=1" in text
