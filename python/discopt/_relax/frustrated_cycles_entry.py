@@ -3,17 +3,22 @@
 This module deliberately has no dependency on the modeling classes. Solve
 entries import it without a cycle, and never acquire an extra active frame.
 """
-import os
 import time
 
 ORIGINAL_PERF_COUNTER = time.perf_counter
 
-ENABLED = os.environ.get("DISCOPT_FRUSTRATED_CYCLES", "0").strip().lower() in {
-    "1", "true", "yes", "on",
-}
+from discopt import _solve_features
+
+ENABLED = _solve_features.AVAILABLE[_solve_features.FRUSTRATED]
+
+
+def enabled():
+    return ENABLED and _solve_features.enabled(_solve_features.FRUSTRATED)
 
 
 def prepare(model, time_limit, outer=False, gap_tolerance=1e-4, abs_gap_tolerance=None):
+    if not enabled():
+        return time_limit
     started = ORIGINAL_PERF_COUNTER()
     from discopt._relax.frustrated_cycles import prepare as prepare_feature
     return prepare_feature(model, time_limit, outer, gap_tolerance, abs_gap_tolerance,
@@ -21,32 +26,44 @@ def prepare(model, time_limit, outer=False, gap_tolerance=1e-4, abs_gap_toleranc
 
 
 def adopt(source, model, remaining):
+    if not enabled():
+        return None
     from discopt._relax.frustrated_cycles import adopt as adopt_feature
     return adopt_feature(source, model, remaining)
 
 
 def seed(tree, model):
+    if not enabled():
+        return None
     from discopt._relax.frustrated_cycles import seed as seed_feature
     return seed_feature(tree, model)
 
 
 def finish(model, result, raw=False):
+    if not enabled():
+        return result
     from discopt._relax.frustrated_cycles import finish as finish_feature
     return finish_feature(model, result, raw)
 
 
 def uniform_rows(ctx, model):
+    if not enabled():
+        return None
     from discopt._relax.frustrated_cycles import uniform_rows as add_rows
     return add_rows(ctx, model)
 
 
 def prework_seconds(model,seconds):
+    if not enabled():
+        return seconds
     from discopt._relax.frustrated_cycles import prework_seconds as total
     return total(model,seconds)
 
 
 def begin(model):
     """Checkpoint this entry without importing or running numerical preparation."""
+    if not enabled():
+        return
     session = getattr(model, "_frustrated_cycles_session", None)
     entries = getattr(model, "_frustrated_cycles_entries", None)
     if entries is None:

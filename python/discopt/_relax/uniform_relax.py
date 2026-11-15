@@ -44,6 +44,7 @@ and is reported ``loose-but-sound`` — never unsound, never a fallback.
 
 from __future__ import annotations
 
+from discopt import _solve_features
 from discopt._relax import frustrated_cycles_entry
 
 import contextlib
@@ -868,7 +869,7 @@ def _analysis_token(model: Model) -> tuple:
     _tun = _tuning()
     dist = int(_tun.distribute_affine_products_max) if _tun.distribute_affine_products else 0
     return (len(model._variables), len(model._constraints), id(model._objective), dist,
-            os.environ.get("DISCOPT_COMPOSITE_ENVELOPES", "1") == "1")
+            _solve_features.enabled(_solve_features.COMPOSITE))
 
 
 class _ModelAnalysisCache:
@@ -1676,7 +1677,7 @@ class _Builder:
         if not (math.isfinite(hi)):
             hi = math.inf
         result = (lo, hi)
-        if os.environ.get("DISCOPT_COMPOSITE_ENVELOPES", "1") == "1":
+        if _solve_features.enabled(_solve_features.COMPOSITE):
             from discopt._relax.composite_envelopes import scalar_range, state_for
 
             certified = scalar_range(node, self._flat_lb, self._flat_ub,
@@ -5216,7 +5217,7 @@ def build_uniform_relaxation(
     if rlt_ineq and not build_truncated:
         _emit_linear_inequality_rlt(ctx, model)
 
-    if frustrated_cycles_entry.ENABLED:
+    if frustrated_cycles_entry.enabled():
         frustrated_cycles_entry.uniform_rows(ctx, model)
 
     obj_offset = obj_lin.const

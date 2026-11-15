@@ -43,6 +43,7 @@ import numpy as np
 # does not pull in JAX. The JAX-dependent helpers (NLPEvaluator, alphaBB,
 # nonlinear bound tightening) are imported lazily at their nonlinear-path call
 # sites, so a pure LP/MILP/MIQP solve never pays JAX/XLA cold-start.
+from discopt import _solve_features
 from discopt._feature_markers import feature_marker
 from discopt import _timing
 from discopt._relax import _fallback
@@ -58,7 +59,7 @@ if TYPE_CHECKING:
     from discopt._relax.nlp_evaluator import NLPEvaluator
     from discopt.modeling.core import ObjectiveSense
 from discopt._rust import PyTreeManager
-if os.environ.get('DISCOPT_CHORDAL_SHOR','1').strip() == '1':
+if _solve_features.AVAILABLE[_solve_features.CHORDAL]:
     from discopt._relax._chordal_shor_hooks import tree_factory as _chordal_tree_factory
     PyTreeManager = _chordal_tree_factory(PyTreeManager)
 from discopt.constants import CONSTRAINT_INF as _CONSTRAINT_INF
@@ -13812,7 +13813,7 @@ def _stamp_layer_timing(fn: _F) -> _F:
                 stats = {}
                 result.solver_stats = stats
             stats["cheap_first/probe_nodes"] = float(_probe_nodes)
-        if _frustrated_cycles.ENABLED:
+        if _frustrated_cycles.enabled():
             result = _frustrated_cycles.finish(args[0] if args else kwargs.get("model"), result)
         return result
 
@@ -14098,9 +14099,13 @@ from discopt._relax.polar_pair import (
 
 
 def _scoped_composite_envelopes(fn):
+    # Both solve entries use the snapshot taken at import discopt.
+    if not _solve_features.AVAILABLE[_solve_features.COMPOSITE]:
+        return fn
+
     @functools.wraps(fn)
     def wrapped(model, *args, **kwargs):
-        if os.environ.get("DISCOPT_COMPOSITE_ENVELOPES", "1") != "1":
+        if not _solve_features.enabled(_solve_features.COMPOSITE):
             return fn(model, *args, **kwargs)
         from discopt._relax.composite_envelopes import solve_scope
 
@@ -14110,9 +14115,13 @@ def _scoped_composite_envelopes(fn):
 
 
 def _fractional_homogenization(solve):
+    # Both solve entries use the snapshot taken at import discopt.
+    if not _solve_features.AVAILABLE[_solve_features.FRACTIONAL]:
+        return solve
+
     @functools.wraps(solve)
     def wrapped(model, *args, **kwargs):
-        if os.environ.get("DISCOPT_FRACTIONAL_HOMOGENIZATION", "1") != "1":
+        if not _solve_features.enabled(_solve_features.FRACTIONAL):
             return solve(model, *args, **kwargs)
         from discopt._relax.fractional_homogenization import solve_with_fractional
         return solve_with_fractional(solve, model, args, kwargs)
@@ -14135,7 +14144,7 @@ def _prepare_nuclear_entry(entry):
     time_limit = entry['time_limit']
     warm_start = entry['warm_start']
 
-    if os.environ.get("DISCOPT_NUCLEAR_ROOT_BOUNDS", "1") == "1":
+    if _solve_features.enabled(_solve_features.NUCLEAR):
         _nuclear_started = time.perf_counter()
         _nuclear_match = None
         _nuclear_acted = False
@@ -14216,7 +14225,7 @@ def _prepare_composite_entry(entry):
     model = entry['model']
     time_limit = entry['time_limit']
 
-    if os.environ.get("DISCOPT_COMPOSITE_ENVELOPES", "1") == "1":
+    if _solve_features.enabled(_solve_features.COMPOSITE):
         from discopt._relax.composite_envelopes import prepare_radial, root_certificate
 
         prepare_radial(model, _solve_t0 + float(time_limit), solve_seconds=float(time_limit))
@@ -14648,7 +14657,7 @@ def _keep_composite_literal(entry):
     model = entry['model']
 
     _keep_composite_literal = False
-    if os.environ.get("DISCOPT_COMPOSITE_ENVELOPES", "1") == "1":
+    if _solve_features.enabled(_solve_features.COMPOSITE):
         from discopt._relax.composite_envelopes import keep_literal_objective
 
         # A completed source certificate authorizes preserving this literal
@@ -14668,7 +14677,7 @@ def _seed_composite_root(entry):
     tree = entry['tree']
     ub = entry['ub']
 
-    if os.environ.get("DISCOPT_COMPOSITE_ENVELOPES", "1") == "1":
+    if _solve_features.enabled(_solve_features.COMPOSITE):
         from discopt._relax.composite_envelopes import root_certificate, _STATE
 
         certificate = root_certificate(model, lb, ub, t_start + time_limit)
@@ -14696,7 +14705,7 @@ def _termwise_retry_point(model, result):
 
 
 def _refine_composite_root(model, lb, ub, tree, deadline):
-    if os.environ.get("DISCOPT_COMPOSITE_ENVELOPES", "1") == "1":
+    if _solve_features.enabled(_solve_features.COMPOSITE):
         from discopt._relax.composite_envelopes import refine_after_root
 
         refine_after_root(model, lb, ub, tree, deadline)
@@ -15487,7 +15496,7 @@ def solve_model(
     # (``now - t_start > time_limit``) and the reported wall time include the
     # preprocessing, and ``_remaining_budget()`` lets each preprocessing phase
     # clamp its own internal budget to the time actually left.
-    if _frustrated_cycles.ENABLED:
+    if _frustrated_cycles.enabled():
         time_limit = _frustrated_cycles.prepare(model, time_limit, False, gap_tolerance, abs_gap_tolerance)
     _solve_t0 = _polar_solve_clock_start(model, "solve_model", time_limit)
     if _PARTITION_PATTERNS:
@@ -17544,7 +17553,7 @@ def solve_model(
                     len(model._constraints),
                     len(_bml._constraints),
                 )
-                if _frustrated_cycles.ENABLED:
+                if _frustrated_cycles.enabled():
                     _frustrated_cycles.adopt(model, _bml, _remaining_budget())
                 model = _bml
                 model._convexity_classification_cache = None
@@ -19774,7 +19783,7 @@ def solve_model(
         strategy,
     )
     tree.initialize()
-    if _frustrated_cycles.ENABLED:
+    if _frustrated_cycles.enabled():
         _frustrated_cycles.seed(tree, model)
     _seed_composite_root(locals())
     if _PARTITION_PATTERNS:
@@ -28860,7 +28869,7 @@ def _solve_nlp_bb(
         if _cone_source is not None:
             tree = _cone_source.wrap(tree, model)
     tree.initialize()
-    if _frustrated_cycles.ENABLED:
+    if _frustrated_cycles.enabled():
         _frustrated_cycles.seed(tree, model)
     rust_time += time.perf_counter() - t_rust_start
 
@@ -40010,7 +40019,7 @@ def _solve_milp_bb(
     t_rust_start = time.perf_counter()
     tree = _tree_manager(n_vars, lb.tolist(), ub.tolist(), int_offsets, int_sizes, strategy)
     tree.initialize()
-    if _frustrated_cycles.ENABLED:
+    if _frustrated_cycles.enabled():
         _frustrated_cycles.seed(tree, model)
     if _PARTITION_PATTERNS:
         _partition_seed_tree(tree, model)
@@ -41065,7 +41074,7 @@ def _solve_miqp_bb(
     t_rust_start = time.perf_counter()
     tree = _tree_manager(n_vars, lb.tolist(), ub.tolist(), int_offsets, int_sizes, strategy)
     tree.initialize()
-    if _frustrated_cycles.ENABLED:
+    if _frustrated_cycles.enabled():
         _frustrated_cycles.seed(tree, model)
     rust_time += time.perf_counter() - t_rust_start
 

@@ -9,19 +9,23 @@ import sys
 import pytest
 
 
-@pytest.mark.parametrize("route", ["worker", "inline"])
+@pytest.mark.parametrize("route", ["worker", "inline", "inline_off"])
 def test_ordinary_entropy_caller_chain(route, tmp_path):
     if sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12):
         pytest.skip("the recorded solve-frame contract is for CPython 3.12")
     root = Path(__file__).parent
-    expected = json.loads((root / "solve_frame_layout.json").read_text())[route]
+    fixture = json.loads((root / "solve_frame_layout.json").read_text())
+    expected = fixture[route]
     output = tmp_path / "frames.json"
-    # Feature defaults define the admitted ordinary path. Inherited experiment
-    # flags must not silently turn this into a switch-off-only regression.
+    # Pin defaults and startup-off separately; inherited experiment flags must
+    # not silently select a different path.
     env = {k: v for k, v in os.environ.items() if not k.startswith("DISCOPT_")}
     env.update(OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1", RAYON_NUM_THREADS="1")
+    if route == "inline_off":
+        env.update({switch: "0" for switch in fixture["off_switches"]})
     subprocess.run(
-        [sys.executable, str(root / "_frame_layout_probe.py"), route, str(output)],
+        [sys.executable, str(root / "_frame_layout_probe.py"),
+         "inline" if route == "inline_off" else route, str(output)],
         env=env, check=True, capture_output=True, text=True, timeout=90,
     )
     actual = json.loads(output.read_text())
@@ -30,5 +34,5 @@ def test_ordinary_entropy_caller_chain(route, tmp_path):
             row["file"] = "<driver>"
         elif row["file"].endswith("/threading.py"):
             row["file"] = "stdlib/threading.py"
-    assert len(actual) == (13 if route == "worker" else 24)
+    assert len(actual) == {"worker": 13, "inline": 24, "inline_off": 17}[route]
     assert actual == expected

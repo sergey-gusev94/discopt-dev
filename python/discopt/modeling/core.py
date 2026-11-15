@@ -60,6 +60,7 @@ from typing import (
 
 import numpy as np
 
+from discopt import _solve_features
 from discopt._relax import frustrated_cycles_entry as _frustrated_cycles
 from discopt.constants import SENTINEL_THRESHOLD as _SENTINEL_THRESHOLD
 
@@ -6266,10 +6267,11 @@ def _solve_entry_scope(fn, model):
     Model.solve also uses this wrapper, but only solve_model owns the certificate.
     """
     with _solve_owns_model(model) as owner:
-        if _frustrated_cycles.ENABLED:
+        frustrated = _frustrated_cycles.enabled()
+        if frustrated:
             _frustrated_cycles.begin(model)
         try:
-            if fn.__name__ == "solve_model" and _os.environ.get("DISCOPT_NUCLEAR_ROOT_BOUNDS", "1") == "1":
+            if fn.__name__ == "solve_model" and _solve_features.enabled(_solve_features.NUCLEAR):
                 from discopt.solver import _nuclear_bound_scope
 
                 with _nuclear_bound_scope():
@@ -6277,12 +6279,12 @@ def _solve_entry_scope(fn, model):
             else:
                 yield owner
         finally:
-            if _frustrated_cycles.ENABLED:
+            if frustrated:
                 _frustrated_cycles.end(model)
 
 
 def _retain_solve_entry_bound(fn, result):
-    if fn.__name__ == "solve_model" and _os.environ.get("DISCOPT_NUCLEAR_ROOT_BOUNDS", "1") == "1":
+    if fn.__name__ == "solve_model" and _solve_features.enabled(_solve_features.NUCLEAR):
         from discopt.solver import _retain_nuclear_result
 
         _retain_nuclear_result(result)
@@ -6297,10 +6299,27 @@ def _solve_leaves_model_unchanged(fn):
     problem, so the owner re-stamps it there.
     """
 
+    # With every ownership feature off at import, keep the baseline body and
+    # its frame layout. Any enabled feature retains the existing body below.
+    if not _solve_features.OWNERSHIP_INSTALLED:
+        @_functools.wraps(fn)
+        def wrapper(model, *args, **kwargs):
+            with _solve_owns_model(model) as owner:
+                result = fn(model, *args, **kwargs)
+            if owner and getattr(result, "_problem_fingerprint", None) is not None:
+                from discopt._evaluator_cache import solution_state_fingerprint
+
+                setattr(result, "_problem_fingerprint", solution_state_fingerprint(model))
+            if owner:
+                _attach_block_duals(model, result)
+            return result
+
+        return wrapper
+
     @_functools.wraps(fn)
     def wrapper(model, *args, **kwargs):
         with _solve_entry_scope(fn, model) as owner:
-            if owner and _os.environ.get("DISCOPT_SHARED_SERVICE_PERSPECTIVE", "1") == "1":
+            if owner and _solve_features.enabled(_solve_features.SHARED_SERVICE):
                 import inspect
                 from discopt._relax.shared_service import prepare
 
@@ -6322,13 +6341,13 @@ def _solve_leaves_model_unchanged(fn):
                                 args = (allowance,) + args[1:]
                             else:
                                 kwargs = {**kwargs, "time_limit": allowance}
-            if owner and _TRIM_LOSS_CELLS:
+            if owner and _TRIM_LOSS_CELLS and _solve_features.enabled(_solve_features.TRIM_LOSS):
                 result, args, kwargs = _trim_loss_step(model, fn, args, kwargs)
             else:
                 result = None
             if result is None:
                 result = fn(model, *args, **kwargs)
-            if owner and _TRIM_LOSS_CELLS:
+            if owner and _TRIM_LOSS_CELLS and _solve_features.enabled(_solve_features.TRIM_LOSS):
                 result = _trim_loss_finish(model, result)
             _retain_solve_entry_bound(fn, result)
         if owner and getattr(result, "_problem_fingerprint", None) is not None:
@@ -6344,7 +6363,7 @@ def _solve_leaves_model_unchanged(fn):
     if wrapper.__code__.co_stacksize > 8:
         raise RuntimeError("solve ownership wrapper exceeds its pinned stack capacity")
     wrapper.__code__ = wrapper.__code__.replace(co_stacksize=8)
-    if __import__('os').environ.get('DISCOPT_CHORDAL_SHOR','1').strip() == '1':
+    if _solve_features.AVAILABLE[_solve_features.CHORDAL]:
         from discopt._relax._chordal_shor_hooks import owner_wrapper
         return owner_wrapper(wrapper)
     return wrapper
@@ -10302,7 +10321,7 @@ class Model:
         TypeError
             If *initial_solution* contains non-Variable keys.
         """
-        if _frustrated_cycles.ENABLED and not stream:
+        if _frustrated_cycles.enabled() and not stream:
             time_limit = _frustrated_cycles.prepare(self, time_limit, True, gap_tolerance, abs_gap_tolerance)
 
         # Entry clock: includes an enabled polar gate before this body. The #844
@@ -10311,7 +10330,7 @@ class Model:
         # Count either gate's prework once. A polar entry clock may already
         # include the trim-loss attempt; otherwise its elapsed time is charged
         # here, before ordinary routing and the #844 fallback use the budget.
-        if _TRIM_LOSS_CELLS and "_trim_loss_prework" in self.__dict__:
+        if _TRIM_LOSS_CELLS and _solve_features.enabled(_solve_features.TRIM_LOSS) and "_trim_loss_prework" in self.__dict__:
             _t_solve0 = min(
                 _t_solve0,
                 _time.perf_counter() - self.__dict__.pop("_trim_loss_prework"),
@@ -10427,7 +10446,7 @@ class Model:
                     if _unrecentred.solver_stats is None:
                         _unrecentred.solver_stats = {}
                     _unrecentred.solver_stats["recentre/skipped"] = str(exc)
-                if _frustrated_cycles.ENABLED and isinstance(_unrecentred, SolveResult):
+                if _frustrated_cycles.enabled() and isinstance(_unrecentred, SolveResult):
                     _unrecentred = _frustrated_cycles.finish(self, _unrecentred, True)
                 return _unrecentred
             if _rc is not None:
@@ -10474,7 +10493,7 @@ class Model:
                             _val_exc,
                         )
                         result.validation_report = None
-                if _frustrated_cycles.ENABLED:
+                if _frustrated_cycles.enabled():
                     result = _frustrated_cycles.finish(self, result, True)
                 return result
 
@@ -11122,7 +11141,7 @@ class Model:
                 self._withhold_default_box_certificate(_ck_res)
                 self._withhold_user_big_m_certificate(_ck_res, _ubm_snapshot)
                 self._withhold_conservative_ro_certificate(_ck_res)
-                if _frustrated_cycles.ENABLED:
+                if _frustrated_cycles.enabled():
                     _ck_res = _frustrated_cycles.finish(self, _ck_res, True)
                 return _ck_res
 
@@ -11258,7 +11277,7 @@ class Model:
 
         _max_expr_node_count(self)
         _prework_s = _time.perf_counter() - _t_solve0
-        _PREWORK.seconds = _frustrated_cycles.prework_seconds(self, _prework_s) if _frustrated_cycles.ENABLED else _prework_s
+        _PREWORK.seconds = _frustrated_cycles.prework_seconds(self, _prework_s) if _frustrated_cycles.enabled() else _prework_s
         _remaining_tl = max(0.0, time_limit - _prework_s)
         _fb_reserve = 0.0
         if (
@@ -12255,7 +12274,7 @@ class Model:
                 stacklevel=2,
             )
 
-        if _frustrated_cycles.ENABLED:
+        if _frustrated_cycles.enabled():
             result = _frustrated_cycles.finish(self, result, True)
         return result
 
@@ -14937,7 +14956,7 @@ def from_description(
 
 # Select the step at import time. No wrapper, new hot-frame local or additional
 # ordinary-solve call frame is introduced in either switch arm.
-_TRIM_LOSS_CELLS = _os.environ.get("DISCOPT_TRIM_LOSS_CELLS", "1") == "1"
+_TRIM_LOSS_CELLS = _solve_features.AVAILABLE[_solve_features.TRIM_LOSS]
 if _TRIM_LOSS_CELLS:
     from discopt.solvers.trim_loss_cells import step as _trim_loss_step, finish as _trim_loss_finish
 # Import-time selection leaves Model.solve's callable, frames and locals exactly

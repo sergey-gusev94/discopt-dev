@@ -431,3 +431,16 @@ def test_many_component_walk_is_charged_before_native_search(monkeypatch):
     assert state.atoms == 0  # reserve the entire component walk before starting
     result = m.solve(time_limit=10, threads=1, deterministic=True, max_nodes=1)
     assert result.bound is not None and result.node_count >= 1
+
+
+@pytest.mark.parametrize("entry", ["model", "solver"])
+@pytest.mark.parametrize("order", ["before", "after"])
+@pytest.mark.parametrize("startup", ["off", "others_on"])
+def test_late_enable_cannot_enter_any_composite_consumer(entry, order, startup):
+    from discopt import _solve_features
+    from test_solve_feature_lifecycle import probe
+
+    # The fresh-process probe counts all calls into composite_envelopes, rather
+    # than successful scalar returns, including every solver consumer and the
+    # uniform-relaxation state_for path.
+    probe("off", _solve_features.COMPOSITE, entry, order, startup)

@@ -1,5 +1,27 @@
 # Default-OFF flag audit (CLAUDE.md §5 retirement rule)
 
+## Solve lifecycle switches
+
+Set `DISCOPT_NUCLEAR_ROOT_BOUNDS`, `DISCOPT_SHARED_SERVICE_PERSPECTIVE`,
+`DISCOPT_FRUSTRATED_CYCLES`, `DISCOPT_TRIM_LOSS_CELLS`, `DISCOPT_CHORDAL_SHOR`,
+`DISCOPT_COMPOSITE_ENVELOPES` and `DISCOPT_FRACTIONAL_HOMOGENIZATION` before the
+first `import discopt`. Their shared availability snapshot lives in
+[`_solve_features.py`](../../python/discopt/_solve_features.py). A startup-off
+feature stays off for the whole process; enabling it requires a fresh process.
+A startup-on feature can be disabled and re-enabled between solves. This rule
+also applies when `discopt.solver` is imported lazily after the environment changes.
+
+Ownership body selection, trim-loss step selection and every automatic consumer
+use the same cached decisions. A missing lifecycle means no partial preparation,
+feature-budget deduction, marker or retained context. `OWNERSHIP_FEATURES` lists
+all hooks supported by the ownership body once; adding a hook must extend that
+list and its lifecycle witness. Nuclear certificate/prework retention and
+partition-request cleanup, frustrated-cycle nested-error cleanup, and composite
+scope/budget/marker ownership are regression-tested in fresh processes on both
+solve entries. The [frame-layout contract](solve-frame-layout.md) retains its
+baseline worker and all-off inline fingerprints and its accepted default-on
+inline difference. Certificate arithmetic and refusal-budget admission are unchanged.
+
 ## October 27 campaign: exact reflection rescue
 
 `DISCOPT_REFLECTION_RESCUE` is an exact finite route owned by the MINLP campaign. It
