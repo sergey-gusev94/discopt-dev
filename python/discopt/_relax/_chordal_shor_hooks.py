@@ -179,7 +179,6 @@ def prepare(model, args, kwargs):
         except (Refusal, ValueError, ArithmeticError, RuntimeError):
             pass
     spent = time.monotonic() - started
-    args, kwargs = _remaining(args, kwargs, limit, spent)
     if time.monotonic() >= budget.end:
         # A completed certificate may survive a later refused attempt, provided
         # its own check completed before the deadline. No late result is installed.
@@ -203,9 +202,14 @@ def prepare(model, args, kwargs):
         result._chordal_shor_certificate = infeasible
         result._chordal_shor_signature = problem.signature
         model._last_solve_result = result
+        args, kwargs = _remaining(args, kwargs, limit, spent)
         return args, kwargs, result
     if certificate is not None and abs(certificate.bound) >= 1e19:
         certificate = None
+    if certificate is None:
+        _marker(False, False, spent)
+        return args, kwargs, None
+    args, kwargs = _remaining(args, kwargs, limit, spent)
     state = State(
         model,
         problem,

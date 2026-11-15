@@ -1059,3 +1059,29 @@ def test_nuclear_clone_restores_partition_request_for_the_next_solve(monkeypatch
         assert partition._ACTIVE_REQUEST.get() is None
     finally:
         partition._ACTIVE_REQUEST.set(None)
+
+
+def test_unpublishable_proposal_preserves_time_limit(monkeypatch):
+    from fractions import Fraction as Q
+    import discopt.solver as solver
+    from discopt._relax import nuclear_root_bounds as feature
+    from discopt.modeling.core import SolveResult
+
+    model = _donor_model(3)
+    model._variables[0].lb, model._variables[0].ub = 2.0, 4.0
+    original = 30.0
+    clock = [100.0]
+    monkeypatch.setenv("DISCOPT_NUCLEAR_ROOT_BOUNDS", "1")
+    monkeypatch.setattr(solver.time, "perf_counter", lambda: clock[0])
+
+    def unusable(*args, **kwargs):
+        clock[0] += 3.0
+        return 0, (Q(1), {})
+
+    def native(model, **kwargs):
+        assert kwargs["time_limit"] == original
+        return SolveResult(status="time_limit")
+
+    monkeypatch.setattr(feature, "_recognize", unusable)
+    monkeypatch.setattr(solver, "_solve_pounce_route", native)
+    solver.solve_model(model, solver="pounce", time_limit=original)

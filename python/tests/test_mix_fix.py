@@ -952,7 +952,7 @@ def test_source_map_screen_admits_scaled_distinct_variable_products():
     source_map_screen(delivery_toy(), Budget())
 
 
-def test_preparation_time_share_refuses_atomically_and_debits_time(monkeypatch):
+def test_preparation_time_share_refuses_atomically_without_debit(monkeypatch):
     import discopt.solvers.mix_fix as mf
     clock = [100.0]
     monkeypatch.setattr(mf.time, 'monotonic', lambda: clock[0])
@@ -965,7 +965,7 @@ def test_preparation_time_share_refuses_atomically_and_debits_time(monkeypatch):
     model = delivery_toy()
     before = [(v.lb, v.ub) for v in model._variables]
     result, remaining = mf.prepare(model, {'time_limit': 60.0})
-    assert result is None and remaining == pytest.approx(53.99)
+    assert result is None and remaining == 60.0
     assert not hasattr(model, '_mixfix_pending_native')
     assert [(v.lb, v.ub) for v in model._variables] == before
 
@@ -1000,3 +1000,42 @@ def test_native_admission_shares_only_the_unused_feature_time(monkeypatch):
     assert admitted is model and bounds is upper
     assert not hasattr(model, '_mixfix_pending_native')
     assert all(float(v.ub) == upper[j] for j, v in enumerate(model._variables))
+
+
+def test_successful_capture_without_cap_or_contradiction_keeps_budget(monkeypatch):
+    import discopt.solvers.mix_fix as feature
+    clock = [100.0]
+    monkeypatch.setattr(feature.time, "monotonic", lambda: clock[0])
+    capture_original = feature.capture
+    seen = []
+
+    def slow_capture(model, budget):
+        result = capture_original(model, budget)
+        clock[0] += 0.25
+        seen.append(result)
+        return result
+
+    monkeypatch.setattr(feature, "capture", slow_capture)
+    model = delivery_toy(mismatch=True)
+    _, proof = certify(model)
+    assert not proof.caps and not proof.contradictions
+    result, remaining = feature.prepare(model, {"time_limit": 60})
+    assert result is None and remaining == 60
+    assert seen and not hasattr(model, "_mixfix_pending_native")
+
+
+def test_checked_caps_without_installable_plan_keep_budget(monkeypatch):
+    import discopt.solvers.mix_fix as feature
+    clock = [100.0]
+    monkeypatch.setattr(feature.time, 'monotonic', lambda: clock[0])
+    model = delivery_toy()
+
+    def noninstallable(self):
+        clock[0] += 0.25
+        # Native installation deliberately refuses all integer columns.
+        return feature.Certificate(caps={len(model._variables) - 1: Q(1, 2)})
+
+    monkeypatch.setattr(feature.Certifier, 'certify', noninstallable)
+    result, remaining = feature.prepare(model, {'time_limit': 60})
+    assert result is None and remaining == 60
+    assert not hasattr(model, '_mixfix_pending_native')

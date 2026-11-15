@@ -389,7 +389,7 @@ def test_native_fortet_tolerance_corner_is_accepted_and_paid(negate):
     assert F(acceptance_endpoint(data,F(-1),native))<=price
 
 
-def test_refused_coordinate_precheck_is_charged(monkeypatch):
+def test_refused_coordinate_precheck_preserves_budget(monkeypatch):
     import numpy as np
     import time
     from discopt._relax.frustrated_cycles import prepare,prework_seconds
@@ -400,8 +400,8 @@ def test_refused_coordinate_precheck_is_charged(monkeypatch):
         return ordinary(value)
     monkeypatch.setattr(np,'count_nonzero',slow_count)
     left=prepare(m,1.,True)
-    assert left<.99
-    assert prework_seconds(m,0.)==pytest.approx(1-left,abs=math.ulp(1.),rel=0)
+    assert left == 1.
+    assert prework_seconds(m,0.) == 0.
     assert not hasattr(m,'_frustrated_cycles')
 
 
@@ -416,7 +416,7 @@ def test_lazy_preparation_import_is_charged(monkeypatch):
     import time
     from discopt._relax import frustrated_cycles_entry as entry
     from discopt._relax.frustrated_cycles import prework_seconds
-    m=dm.Model();x=m.continuous('x',lb=0,ub=1);m.minimize(x*x)
+    m=triangle()
     ordinary=builtins.__import__
     def slow_import(name,*args,**kwargs):
         if name=='discopt._relax.frustrated_cycles':
@@ -426,7 +426,7 @@ def test_lazy_preparation_import_is_charged(monkeypatch):
     left=entry.prepare(m,1.,True)
     assert left<.99
     assert prework_seconds(m,0.)==pytest.approx(1-left,abs=math.ulp(1.),rel=0)
-    assert not hasattr(m,'_frustrated_cycles')
+    assert hasattr(m,'_frustrated_cycles')
 
 
 def test_refused_gate_reports_its_measured_cost(monkeypatch,capsys):
@@ -437,7 +437,8 @@ def test_refused_gate_reports_its_measured_cost(monkeypatch,capsys):
     left=prepare(m,1.,True)
     match=re.fullmatch(r'\[feature\] name=frustrated-cycles applicable=0 acted=0 seconds=([0-9.]+)\n',capsys.readouterr().out)
     assert match is not None
-    assert 0<=float(match[1])<=1-left+1e-9
+    assert left == 1.
+    assert 0 <= float(match[1]) <= 1.
     assert not hasattr(m,'_frustrated_cycles')
 
 

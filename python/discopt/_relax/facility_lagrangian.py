@@ -1187,6 +1187,7 @@ class _PreparedSolve:
         self.bound = None
         self.applicable = False
         self.closed = False
+        self.charged = False
         self.elapsed = 0.0
 
     def finish(self):
@@ -1201,7 +1202,8 @@ class _PreparedSolve:
                 result.wall_time += self.elapsed
             if hasattr(result, "python_time"):
                 result.python_time += self.elapsed
-            _PREWORK.seconds += self.elapsed
+            if self.charged:
+                _PREWORK.seconds += self.elapsed
         else:
             result.wall_time = result.python_time = self.elapsed
             _PREWORK.seconds = self.elapsed
@@ -1411,7 +1413,8 @@ def enabled_solve(original):
                     _prepare(state)
                 state.elapsed = time.perf_counter() - state.started
                 state.closed = state.result is not None
-                if state.limit is not None and not state.closed:
+                if state.limit is not None and state.bound is not None and not state.closed:
+                    state.charged = True
                     state.call.arguments["time_limit"] = max(0.0, state.limit - state.elapsed)
                     state.args, state.kwargs = state.call.args, state.call.kwargs
                 from discopt.modeling.core import _PREWORK

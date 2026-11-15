@@ -1431,9 +1431,9 @@ def step(model, fn, args, kwargs):
             model._trim_loss_pending = (a, gap, absolute)
             acted = 1
     elapsed = time.perf_counter() - start
-    if result is None and eligible and fn.__name__ == "solve":
+    if result is None and a is not None and fn.__name__ == "solve":
         model._trim_loss_prework = elapsed
-    elif result is None and eligible:
+    elif result is None and a is not None:
         # bind_partial includes the model argument. It is removed again below
         # because the pre-existing caller owns that argument and call frame.
         bound.arguments["time_limit"] = max(0.0, float(remaining) - elapsed)

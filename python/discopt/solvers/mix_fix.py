@@ -1036,7 +1036,6 @@ def prepare(model, options):
         marker(False, False, time.monotonic() - start)
         return None, options.get('time_limit', 3600)
     applicable = False
-    admitted = False
     proof = None
     state = None
     try:
@@ -1077,13 +1076,15 @@ def prepare(model, options):
                 raise Refusal('working box differs from solve entry')
         source_map_screen(model, budget)
         budget.charge(0)
-        # Screening must not reduce the ordinary budget of unrelated models or
-        # routes. Once admitted, all preparation work is charged, even on refusal.
-        admitted = True
+        # Only a published contradiction or a ready native-cap plan admits
+        # this feature. Capture without a usable plan is still a refusal.
         problem = capture(model, budget)
         proof = Certifier(problem, budget).certify()
-        applicable = bool(proof.caps or proof.contradictions)
-        if proof.caps and not proof.contradictions:
+        applicable = bool(proof.contradictions)
+        if proof.caps and not proof.contradictions and any(
+            installable(model._variables[j], cap) for j, cap in proof.caps.items()
+        ):
+            applicable = True
             state = NativeCaps(model, problem, proof.caps, budget)
         elapsed = time.monotonic() - start
         if proof is not None and proof.contradictions:
@@ -1110,9 +1111,10 @@ def prepare(model, options):
             state.seconds_remaining = max(0.0, allowance - elapsed)
             model._mixfix_pending_native = state
         marker(applicable, False, elapsed)
-        return None, max(0.0, limit - elapsed)
+        return None, (max(0.0, limit - elapsed) if state is not None
+                      else options.get('time_limit', 3600))
     except Exception:
         if state is not None and model.__dict__.get('_mixfix_pending_native') is state:
             model.__dict__.pop('_mixfix_pending_native', None)
         marker(False, False, time.monotonic() - start)
-        return None, max(0.0, limit - (time.monotonic() - start)) if admitted else limit
+        return None, options.get('time_limit', 3600)

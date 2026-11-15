@@ -1066,3 +1066,31 @@ def test_rejected_feature_skips_column_scans_in_repeated_lp_builds():
             pytest.fail("an empty feature row set read captured columns")
 
     emit(None, RejectedModel())
+
+
+def test_recentred_structural_refusal_keeps_inner_budget(monkeypatch):
+    from discopt._relax import pump_floors as feature
+    from discopt.modeling._recentre import _prepare_pump_floors, recentre
+
+    model = dm.Model()
+    x = model.continuous("x", lb=1e6, ub=1e6 + 10)
+    y = model.continuous("y", lb=0, ub=1)
+    model.minimize((x - 1e6) ** 2 + y*y)
+    rc = recentre(model)
+    assert rc is not None
+    clock = [100.0]
+    original = feature.prepare_recentred
+
+    def slow_prepare(*args):
+        original(*args)
+        clock[0] += 3.0  # includes source-evaluator setup, even when no rows exist
+
+    monkeypatch.setenv("DISCOPT_PUMP_FLOORS", "1")
+    monkeypatch.setattr(feature.time, "perf_counter", lambda: clock[0])
+    monkeypatch.setattr(feature, "prepare_recentred", slow_prepare)
+    options = {"time_limit": 30, "route_object": object()}
+    before = dict(options)
+    _prepare_pump_floors(model, rc, options)
+    assert not model._pump_floor_rows and not rc.model._pump_floor_rows
+    assert options == before
+    assert all(options[k] is before[k] for k in before)

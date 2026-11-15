@@ -1070,8 +1070,9 @@ def solve_with_binary_aliases(entry: dict, solve, abs_gap_tolerance: float) -> S
     the public ``solve_model``. The transformed solve and any fallback re-enter it
     with the caller's options, as the lift race does. ``abs_gap_tolerance`` is the
     caller's resolved absolute gap tolerance. ``None`` means that no transformed
-    solve ran: the caller continues its ordinary solve, and ``entry`` then holds the
-    budgets left after the gate.
+    solve ran: the caller continues its ordinary solve with ``entry`` unchanged
+    when preparation found no plan. Preparation time is charged only after a
+    plan is admitted.
     """
     started = time.perf_counter()
     if _ACTIVE.get() or not _compatible(entry):
@@ -1094,15 +1095,14 @@ def solve_with_binary_aliases(entry: dict, solve, abs_gap_tolerance: float) -> S
             logger.debug("binary aliases: preparation failed; solving the original", exc_info=True)
             plan = None
         gate_seconds = time.perf_counter() - started
+        if plan is None:
+            return None
         remaining = limit - gate_seconds
         if remaining <= 0:
             # No transformed solve has started. The ordinary solve keeps its own
             # zero-budget termination.
             entry["time_limit"] = 0.0
             entry["incumbent_time_extension"] = 0.0
-            return None
-        if plan is None:
-            entry["time_limit"] = remaining
             return None
         stats = dict(plan.stats)
         # The solve is changed from here on, even if its result is not accepted.
