@@ -309,6 +309,25 @@ def test_array_columns_refuse_before_scalar_bound_conversion():
         certificate(m)
 
 
+def test_column_conversion_checks_the_gate_deadline(monkeypatch):
+    m = model()
+    for i in range(100):
+        m.continuous(f"unused{i}", lb=0, ub=1)
+    clock = [0.0]
+    converted = []
+
+    def counted(value):
+        converted.append(value)
+        clock[0] += 1
+        return Q(value)
+
+    monkeypatch.setattr(h.time, "perf_counter", lambda: clock[0])
+    monkeypatch.setattr(h, "dyadic", counted)
+    with pytest.raises(h.Refusal, match="recognition budget"):
+        h.capture(m, h.Budget(5.0))
+    assert len(converted) == 6
+
+
 def test_deterministic_request_refuses_before_capture(monkeypatch):
     def unexpected(*args, **kwargs):
         pytest.fail("a deterministic request entered the wall-clock transformation")

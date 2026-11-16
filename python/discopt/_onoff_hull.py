@@ -237,21 +237,18 @@ def capture(model, budget):
         raise Refusal("objective sense")
     if any(type(c) is not Constraint for c in model._constraints):
         raise Refusal("non-algebraic constraint")
-    ids = {id(v): i for i, v in enumerate(vs)}
-    binary = {
-        i
-        for i, v in enumerate(vs)
-        if v.var_type in (VarType.BINARY, VarType.INTEGER) and float(v.lb) == 0 and float(v.ub) == 1
-    }
-    bounds = {
-        i: tuple(
-            dyadic(np.asarray(b).item())
-            if math.isfinite(float(np.asarray(b)))
-            else float(np.asarray(b))
-            for b in (v.lb, v.ub)
-        )
-        for i, v in enumerate(vs)
-    }
+    ids = {}
+    binary = set()
+    bounds = {}
+    for i, v in enumerate(vs):
+        # Large rejected models must not convert every column to rationals
+        # before the next deadline check.
+        budget.charge()
+        ids[id(v)] = i
+        lo, hi = (float(np.asarray(b).item()) for b in (v.lb, v.ub))
+        if v.var_type in (VarType.BINARY, VarType.INTEGER) and lo == 0 and hi == 1:
+            binary.add(i)
+        bounds[i] = tuple(dyadic(b) if math.isfinite(b) else b for b in (lo, hi))
     memo = {}
     trees = []
     rows = []
