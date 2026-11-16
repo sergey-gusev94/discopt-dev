@@ -20,14 +20,7 @@ from discopt._relax.shared_service_tolerance import (
 )
 from discopt.validation.feasibility import ABS_TOL, INT_TOL, BOUND_REL_TOL
 
-try:
-    from scipy.optimize import linprog as _linprog
-    from scipy.sparse import csc_matrix as _csc_matrix
-    from discopt._rust import service_propose as _propose, service_price as _price
-    AVAILABLE = True
-except ImportError:
-    _linprog = _csc_matrix = _propose = _price = None
-    AVAILABLE = False
+from discopt._relax.shared_service_entry import AVAILABLE, _linprog, _csc_matrix, _propose, _price
 
 
 def require(ok, reason):
@@ -438,77 +431,3 @@ def prepare(model, seconds=5.):
         print(f'[feature] name=shared-service-models applicable={int(matched)} acted={int(acted)} seconds={elapsed:.9f}', file=sys.stderr)
         print(f'[shared-service-models] nodes={nodes} {reason}', file=sys.stderr)
 
-
-class _Call:
-    def __init__(self, dispatch, model, args, kwargs):
-        from discopt.modeling import core
-        self.dispatch, self.model = dispatch, model
-        self.args, self.kwargs = (model, *args), kwargs
-        self.context = core._solve_owns_model(model)
-        self.owner = self.context.__enter__()
-        try:
-            if self.owner:
-                bound = dispatch.signature.bind_partial(model, *args, **kwargs)
-                # User callbacks and alternate backends can change the model or
-                # bypass the constraint floor, so these routes refuse unchanged.
-                admissible = not any(bound.arguments.get(k) for k in (
-                    'lazy_constraints', 'incumbent_callback', 'node_callback', 'cut_callback', 'stream', 'solver', 'debug'))
-                seconds = bound.arguments.get('time_limit', 3600.)
-                if admissible and seconds is not None and seconds > 0:
-                    start = time.perf_counter()
-                    row = prepare(model, min(5., float(seconds)))
-                    if row is not None:
-                        bound.arguments['time_limit'] = max(0., float(seconds)-(time.perf_counter()-start))
-                        model._constraints.append(row)
-                        self.args, self.kwargs = bound.args, bound.kwargs
-        except BaseException:
-            self.context.__exit__(*sys.exc_info())
-            raise
-
-    def finish(self, result):
-        from discopt.modeling import core
-        self.context.__exit__(None, None, None)
-        self.context = None
-        if self.owner and getattr(result, '_problem_fingerprint', None) is not None:
-            from discopt._evaluator_cache import solution_state_fingerprint
-            result._problem_fingerprint = solution_state_fingerprint(self.model)
-        if self.owner:
-            core._attach_block_duals(self.model, result)
-        return result
-
-    def exit(self):
-        if self.context is not None:
-            self.context.__exit__(*sys.exc_info())
-            self.context = None
-
-
-class _Dispatch:
-    def __init__(self, fn):
-        self.inner, self.signature = fn, inspect.signature(fn)
-
-    def enter(self, model, args, kwargs):
-        return _Call(self, model, args, kwargs)
-
-
-def enabled_solve(fn, baseline):
-    """Replace the existing ownership frame; never add a solve frame."""
-    dispatch = _Dispatch(fn)
-
-    @functools.wraps(fn)
-    def wrapper(model, *args, **kwargs):
-        owner = dispatch.enter(model, args, kwargs)
-        result = None
-        solution_state_fingerprint = None  # pin baseline's six fast locals
-        try:
-            result = dispatch.inner(*owner.args, **owner.kwargs)
-            return owner.finish(result)
-        finally:
-            owner.exit()
-
-    require(wrapper.__code__.co_nlocals == baseline.__code__.co_nlocals and
-            len(wrapper.__code__.co_freevars) == len(baseline.__code__.co_freevars), 'ownership frame layout')
-    # CPython allocates the frame from co_stacksize as well as its locals. No
-    # recursive solver work runs inside the setup/teardown helpers above.
-    require(wrapper.__code__.co_stacksize <= baseline.__code__.co_stacksize, 'ownership frame stack')
-    wrapper.__code__ = wrapper.__code__.replace(co_stacksize=baseline.__code__.co_stacksize)
-    return wrapper

@@ -6224,7 +6224,7 @@ def _solve_leaves_model_unchanged(fn):
         return result
 
     if _SHARED_SERVICE_MODELS_ENABLED:
-        from discopt._relax.shared_service_models import enabled_solve
+        from discopt._relax.shared_service_entry import enabled_solve
         return enabled_solve(fn, wrapper)
     return wrapper
 
