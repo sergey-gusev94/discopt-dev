@@ -218,3 +218,10 @@ def test_nested_models_do_not_reopen_feature_budget(monkeypatch):
     active=entry.enabled_solve(solve,core._solve_leaves_model_unchanged(solve))
     active(outer,time_limit=19.)
     assert seen == [outer]
+
+
+def test_objective_service_cancellation_must_qualify_or_refuse():
+    m=station()
+    s,t0,t1,y0,y1,z=m._variables
+    m.minimize((1e20*s+s)-1e20*s+2*y0+5*y1)
+    assert feature.prepare(m) is None

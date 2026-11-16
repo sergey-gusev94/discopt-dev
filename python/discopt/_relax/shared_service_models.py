@@ -13,7 +13,8 @@ import sys
 import time
 import warnings
 
-from discopt.modeling.core import Constraint, ObjectiveSense, VarType
+from discopt.modeling.core import (Constraint, ObjectiveSense, VarType, Variable, Constant,
+                                  UnaryOp, BinaryOp, SumOverExpression)
 from discopt._relax.shared_service import Parser, _discover, Decline
 from discopt._relax.shared_service_tolerance import (
     Interval, expression, tolerance, outward, Refuse, U as UNIT, TINY,
@@ -206,6 +207,44 @@ def greedy(stations, n, end=None):
     return chosen
 
 
+def objective_magnitudes(expr, columns, count=None):
+    """Uncancelled affine contributions in the stored objective program.
+
+    Polynomial cancellation alone is insufficient: a nominally positive
+    service cost can disappear inside a large floating cancellation.
+    """
+    if count is None:
+        count=[0]
+    count[0]+=1
+    require(count[0]<=20000, 'objective program budget')
+    if type(expr) is Variable:
+        return {columns[id(expr)]:Q(1)},Q(0),count
+    if type(expr) is Constant and expr.value.shape == ():
+        return {},abs(Q(float(expr.value))),count
+    if type(expr) is UnaryOp and expr.op == 'neg':
+        return objective_magnitudes(expr.operand,columns,count)
+    if type(expr) is SumOverExpression:
+        children=expr.terms
+    elif type(expr) is BinaryOp and expr.op in ('+','-'):
+        children=(expr.left,expr.right)
+    elif type(expr) is BinaryOp and expr.op == '*':
+        for constant,child in ((expr.left,expr.right),(expr.right,expr.left)):
+            if type(constant) is Constant and constant.value.shape == ():
+                terms,offset,_=objective_magnitudes(child,columns,count)
+                factor=abs(Q(float(constant.value)))
+                return {j:a*factor for j,a in terms.items()},offset*factor,count
+        raise Refuse('objective program is not affine')
+    else:
+        raise Refuse('objective program is not affine')
+    terms,offset={},Q(0)
+    for child in children:
+        other,value,_=objective_magnitudes(child,columns,count)
+        offset+=value
+        for j,a in other.items():
+            terms[j]=terms.get(j,Q(0))+a
+    return terms,offset,count
+
+
 def qualify(model, stations, items, objective, chosen, end):
     """Live native acceptance envelope on the exact-objective cutoff box."""
     from discopt.validation.feasibility import verify_point
@@ -236,12 +275,22 @@ def qualify(model, stations, items, objective, chosen, end):
     # finite boxes. All binary coefficients enter with their signed minima.
     binary_floor = sum((min(Q(0), objective.get((j,), Q(0))) -
                         dy*abs(objective.get((j,), Q(0))) for j in binary), Q(0))
-    floor_total = sum(st.F*floors[st.s] for st in stations)
-    slack = upper-objective.get((), Q(0))-binary_floor-floor_total
-    require(slack >= 0, 'cutoff box')
+    columns = {id(v): j for j, v in enumerate(vs)}
+    magnitudes,constant,operations=objective_magnitudes(model._objective.expression,columns)
+    nops=8*operations[0]+16
+    require(nops*UNIT < 1, 'objective accumulation')
+    gamma=nops*UNIT/(1-nops*UNIT)
+    eta=max(gamma*magnitudes.get(st.s,Q(0))/st.F for st in stations)
+    require(eta < 1, 'objective cannot enclose positive service costs')
+    negative_service=sum(st.F*max(Q(0),-floors[st.s]) for st in stations)
+    absolute_negative=sum(magnitudes.get(st.s,Q(0))*max(Q(0),-floors[st.s]) for st in stations)
+    error_constant=gamma*(constant+absolute_negative+
+                         sum(magnitudes.get(j,Q(0))*(1+dy) for j in binary))+nops*TINY
+    total=(upper-objective.get((),Q(0))+negative_service-binary_floor+error_constant)/(1-eta)
+    require(total >= 0, 'cutoff box')
     box = {j: Interval(-dy, 1+dy) for j in binary}
     for st in stations:
-        box[st.s] = Interval(floors[st.s], floors[st.s]+slack/st.F)
+        box[st.s] = Interval(floors[st.s], total/st.F)
         for m in st.modes:
             from discopt._relax.shared_service_tolerance import affine_magnitude, CHECK_EPS
             columns = {id(v): j for j, v in enumerate(vs)}
@@ -444,8 +493,13 @@ def prepare(model, seconds=5.):
         side = (lower-objective.get((), Q(0)))*scale
         # Row evaluation error is subtracted before converting the side.
         columns = {id(v): j for j, v in enumerate(model._variables)}
-        error = Q(expression(body, columns, box, limit=20000).error)
-        row = body >= outward(side-error, False)
+        jet = expression(body, columns, box, limit=20000)
+        # Pay the final subtraction and stored side conversion too. The
+        # geometric factor covers their dependence on this outward allowance.
+        error = 4*(Q(jet.error)+UNIT*(Q(jet.value.mag())+abs(side))+TINY)/(1-4*UNIT)
+        stored_side=outward(side-error,False)
+        require(Q(stored_side)<=side-error,'floor side conversion')
+        row = body >= stored_side
         require(time.perf_counter() < end, 'deadline')
         acted = True
         reason = f'paid_bound={float(lower):.12g} complete={int(complete)}'
