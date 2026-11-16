@@ -1,0 +1,104 @@
+"""Contracts of the shared proof route, including refusal and frame layout."""
+
+from contextlib import contextmanager
+import inspect
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+import pytest
+import discopt.modeling as dm
+import discopt.modeling.core as core
+from discopt.solvers import lowdim
+
+
+def test_owner_frame_is_pinned_to_baseline():
+    code = core._solve_leaves_model_unchanged(lambda *a, **k: None).__code__
+    assert code.co_varnames == (
+        "model",
+        "args",
+        "kwargs",
+        "owner",
+        "result",
+        "solution_state_fingerprint",
+    )
+    assert code.co_cellvars == ()
+    assert code.co_freevars == ("fn",)
+    assert code.co_stacksize == 7
+
+    # Body and worker are unchanged; no helper remains on the ordinary stack.
+    @contextmanager
+    def owner(model):
+        yield False
+
+    original = core._solve_owns_model
+    original_enabled = core._LOWDIM_AVAILABLE
+    try:
+        core._solve_owns_model = owner
+        core._LOWDIM_AVAILABLE = True
+        fn = core._solve_leaves_model_unchanged(lambda model: [f.function for f in inspect.stack()])
+        model = dm.Model()
+        x = model.continuous("x", lb=-1, ub=1)
+        model.minimize(x * x)  # structural refusal
+        chain = fn(model)
+        assert "try_solve" not in chain and "_capture" not in chain
+        assert chain[:2] == ["<lambda>", "wrapper"]
+    finally:
+        core._solve_owns_model = original
+        core._LOWDIM_AVAILABLE = original_enabled
+
+
+def test_refusal_leaves_budgets_and_model_untouched():
+    model = dm.Model()
+    x = model.continuous("x", lb=0, ub=1)
+    model.minimize(x * x)
+    model.add_constraint(x >= 0.2)
+    original = (tuple(model._variables), tuple(model._constraints), model._objective)
+    for kw in ({}, {"time_limit": 123.0, "gap_tolerance": 1e-4}):
+        before = dict(kw)
+        t = time.monotonic()
+        assert lowdim.try_solve(model, (), kw) is None
+        assert time.monotonic() - t < 0.05
+        assert kw == before
+        assert (tuple(model._variables), tuple(model._constraints), model._objective) == original
+
+
+def test_import_time_availability_snapshot(monkeypatch):
+    before = lowdim.AVAILABLE
+    monkeypatch.setenv("DISCOPT_LOW_DIMENSION_ENGINE", "0" if before else "1")
+    assert lowdim.AVAILABLE == before
+    # Availability cannot be enabled by changing the environment after import.
+    command = "import os; os.environ['DISCOPT_LOW_DIMENSION_ENGINE']='0'; from discopt.solvers import lowdim; os.environ['DISCOPT_LOW_DIMENSION_ENGINE']='1'; assert not lowdim.AVAILABLE"
+    subprocess.run([sys.executable, "-c", command], check=True)
+
+
+@pytest.mark.skipif(not lowdim.AVAILABLE, reason="requires enabled native proof library")
+def test_radial_route_native_check_and_both_senses():
+    for maximize in (False, True):
+        model = dm.Model()
+        x = model.continuous("x", lb=-1, ub=1)
+        r = dm.sqrt(x * x)
+        kernel = (1 + 2 * r + 1.25 * x * x) * dm.exp(-2 * r)
+        # Negative kernel is minimized at zero, with a narrow certified gap.
+        (model.maximize if maximize else model.minimize)(kernel if maximize else -kernel)
+        result = lowdim.try_solve(model, (), {"time_limit": 60.0, "gap_tolerance": 1e-6})
+        assert result is not None
+        assert result.status == "optimal" and result.gap_certified and result.bound_valid
+        assert result.objective == pytest.approx(1 if maximize else -1, abs=1e-6)
+        assert result.algorithm_route == "certified_low_dimension"
+
+
+@pytest.mark.skipif(not lowdim.AVAILABLE, reason="requires enabled native proof library")
+def test_native_objective_crossing_refuses(monkeypatch):
+    from discopt.validation import feasibility
+
+    model = dm.Model()
+    x = model.continuous("x", lb=-1, ub=1)
+    r = dm.sqrt(x * x)
+    model.minimize(-(1 + 2 * r + 1.25 * x * x) * dm.exp(-2 * r))
+    monkeypatch.setattr(
+        feasibility, "verify_point", lambda *a, **k: feasibility.VerifyResult(True, -100.0)
+    )
+    assert lowdim.try_solve(model, (), {"time_limit": 60.0}) is None
