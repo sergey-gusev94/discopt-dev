@@ -602,13 +602,26 @@ def _try_solve_boolean(
                 [_float_exact(v) for v in values[offset : offset + variable.size]]
             ).reshape(variable.shape)
             offset += variable.size
+        from discopt.validation.feasibility import verify_point
+
+        native = verify_point(
+            model, np.array([_float_exact(v) for v in values]), with_objective=True
+        )
+        if not native.ok or native.objective is None or not math.isfinite(native.objective):
+            raise _Decline("native original-model witness check")
+        # Compare in minimized objective units, without relative tolerance or
+        # binary64 subtraction. _float_exact already checked bound transport.
+        # A value below the bound by more than epsilon is incompatible too.
+        difference = sign * (Fraction(native.objective) - objective_value)
+        if abs(difference) > Fraction(1, 10**9):
+            raise _Decline("native objective differs from exact minimum")
         if deadline is not None and time.perf_counter() >= deadline:
             return None
         stats["boolean_exact/activated"] = 1
         stats["boolean_exact/terms"] = len(scaled)
         return SolveResult(
             status="optimal",
-            objective=objective_float,
+            objective=native.objective,
             bound=objective_float,
             gap=0.0,
             x=packed,
