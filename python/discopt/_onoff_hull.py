@@ -1175,9 +1175,13 @@ def prepare(model, entry):
         cert = capture(model, budget)
         # All construction/certification before admission is bounded. Its own
         # fresh helpers return before the ordinary route on refusal.
-        from discopt.transformations import create_using
+        from discopt.transformations import get
 
-        proposal = create_using("core.onoff_hull", model, certificate=cert, relaxed=False)
+        # This functional pass already constructs a fresh model. create_using
+        # would clone the certificate and its spent budget as well as the
+        # source, splitting the stage's work accounting across copies.
+        transformation = get("core.onoff_hull")
+        proposal = transformation.apply(model, certificate=cert, relaxed=False)
         if time.perf_counter() > cert.budget.deadline:
             raise Refusal("construction budget")
         limit = float(entry.get("time_limit", 3600.0))
@@ -1220,9 +1224,7 @@ def prepare(model, entry):
         if values is not None:
             cert.budget = Budget(time.perf_counter() + _GATE_SECONDS)
             caps = objective_caps(cert, obj)
-            shadow = create_using(
-                "core.onoff_hull", model, certificate=cert, relaxed=True, upper_caps=caps
-            )
+            shadow = transformation.apply(model, certificate=cert, relaxed=True, upper_caps=caps)
             # Also use the proved caps for source objective evaluation error.
             _, box, _ = source_context(cert)
             for i, u in caps.items():

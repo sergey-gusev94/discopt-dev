@@ -220,7 +220,11 @@ def test_loosened_shadow_does_not_supply_proposals_or_close_a_paid_gap(monkeypat
             node_count=1,
         )
 
-    monkeypatch.setattr(transformations, "create_using", create)
+    monkeypatch.setattr(
+        transformations,
+        "get",
+        lambda name: SimpleNamespace(apply=lambda source, **kw: create(name, source, **kw)),
+    )
     monkeypatch.setattr(m, "solve", original)
     out = h.prepare(
         m,
@@ -599,3 +603,41 @@ def test_interval_arithmetic_refuses_before_repeated_squares_grow_unbounded():
     with pytest.raises(h.Refusal, match="exact arithmetic budget"):
         h.interval_ad(node, {0: (Q(2), Q(2))}, budget)
     assert budget.visits < 500
+
+
+def test_admission_keeps_one_budget_without_cloning_the_source(monkeypatch):
+    import discopt.transformations as transformations
+    from discopt.transformations import model_fingerprint
+
+    class ProposalReached(BaseException):
+        pass
+
+    m = model()
+    before = model_fingerprint(m)
+    saved = {}
+    real_capture = h.capture
+    real_copy = transformations.copy.deepcopy
+
+    def capture(source, budget):
+        cert = real_capture(source, budget)
+        saved.update(budget=budget, visits=budget.visits)
+        return cert
+
+    def no_source_copy(value, *args, **kwargs):
+        if isinstance(value, (Model, h.Budget)):
+            pytest.fail("admission cloned the source model or work budget")
+        return real_copy(value, *args, **kwargs)
+
+    def proposal(source, **kwargs):
+        assert source is not m
+        assert saved["budget"].visits > saved["visits"]
+        raise ProposalReached()
+
+    monkeypatch.setattr(h, "_GATE_SECONDS", math.inf)
+    monkeypatch.setattr(h, "capture", capture)
+    monkeypatch.setattr(transformations.copy, "deepcopy", no_source_copy)
+    monkeypatch.setattr(Model, "solve", proposal)
+    with pytest.raises(ProposalReached):
+        h.prepare(m, dict(time_limit=37, threads=1, gap_tolerance=0.003, kwargs={}))
+    assert model_fingerprint(m) == before
+    assert not getattr(h._STATE, "active", False)
