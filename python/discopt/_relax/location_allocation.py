@@ -105,10 +105,11 @@ class Data:
 
 def capture(model, work):
     from discopt.modeling.core import (
-        Variable, Constant, BinaryOp, UnaryOp, SumOverExpression, ObjectiveSense,
+        Variable, Constant, BinaryOp, UnaryOp, SumOverExpression, ObjectiveSense, Constraint,
     )
     require(model._objective is not None and model._objective.sense == ObjectiveSense.MINIMIZE)
     require(not model._num_builder_constraint_rows())
+    require(all(type(row) is Constraint for row in model._constraints), "non-algebraic row")
     vs = list(model._variables)
     require(0 < len(vs) <= 4096 and 0 < len(model._constraints) <= 20_000)
     lower, upper, binary = [], [], set()
@@ -123,8 +124,7 @@ def capture(model, work):
         lower.append(Q(l)); upper.append(Q(u))
     # Most unrelated models fail the scalar finite-domain screen. Do not load
     # the native validation stack for a refusal that needs none of its rules.
-    from discopt.validation.feasibility import has_declared_logic, BOUND_REL_TOL, ABS_TOL
-    require(not has_declared_logic(model))
+    from discopt.validation.feasibility import BOUND_REL_TOL, ABS_TOL
     ids = {id(v): j for j, v in enumerate(vs)}
     mags = [positive_up(max(abs(float(l)), abs(float(u))) * (1+BOUND_REL_TOL) + ABS_TOL)
             for l, u in zip(lower, upper)]
@@ -703,9 +703,13 @@ def floor(structure, capacity):
 def partition_search(s, member, loads, allowed, capacity):
     work = s.work
     parts = []
+    # Peak during packing includes list slots, tuple headers, integer objects
+    # and the new int32 array. Later packed/index/gather arrays fit this bound.
+    part_bytes = (sys.getsizeof((0,)*s.K)
+                  + s.K*(sys.getsizeof((1 << s.n)-1)+4)+32)
     def walk(rem, blocks):
         work.charge()
-        require(len(parts)*s.K*4 < 16*1024*1024, "partition storage")
+        require((len(parts)+1)*part_bytes < 16*1024*1024, "partition storage")
         if rem == 0:
             parts.append(blocks+(0,)*(s.K-len(blocks))); return
         left = s.K-len(blocks)
@@ -771,6 +775,7 @@ class _Call:
         self.elapsed = 0.0
         self.gate_seconds = 0.0
         self.reason = "screen"
+        self.exact = False
 
     def exit(self):
         from discopt.modeling.core import _SOLVE_DEPTH
@@ -779,16 +784,25 @@ class _Call:
     def finish(self):
         from discopt.modeling.core import _PREWORK
         result = self.result
+        if self.bound is not None and not self.exact:
+            # The paid route solves the caller's model unchanged. If its result
+            # contradicts our certificate checks, return that ordinary result
+            # unchanged and withdraw only this feature's bound.
+            try:
+                if result.x is not None and result.objective is not None:
+                    from discopt.validation.feasibility import verify_point
+                    point = np.array([float(np.asarray(result.x[v.name])) for v in self.model._variables])
+                    verdict = verify_point(self.model, point, with_objective=True)
+                    require(verdict.ok, "post-solve-source-check")
+                    require(Q(float(result.objective))+Q(self.model_data.objective_error) >= Q(self.bound),
+                            "post-solve-incumbent-below-floor")
+            except Refuse as exc:
+                self.bound = None
+                self.reason = str(exc)
+            except Exception:
+                self.bound = None
+                self.reason = "post-solve-internal-error"
         if self.bound is not None:
-            # The ordinary solve runs on a separate working model. Verify its
-            # final point against the unmodified caller's model before using it.
-            if result.x is not None and result.objective is not None:
-                from discopt.validation.feasibility import verify_point
-                point = np.array([float(np.asarray(result.x[v.name])) for v in self.model._variables])
-                verdict = verify_point(self.model, point, with_objective=True)
-                require(verdict.ok, "ordinary result failed source check")
-                require(Q(float(result.objective))+Q(self.model_data.objective_error) >= Q(self.bound),
-                        "incumbent below paid floor")
             if (not result.bound_valid or result.bound is None
                     or not math.isfinite(float(result.bound)) or result.bound < self.bound):
                 result.bound = self.bound
@@ -893,17 +907,13 @@ def _prepare(state):
             solver_stats={"location-allocation/precision": min(absolute, 1e-9)},
         )
         state.bound = bound
+        state.exact = True
         state.reason = "optimal within objective-comparison precision"
     else:
-        # Prepare a working-model floor. The caller's model and source checker
-        # stay unchanged. Clone preparation returns before ordinary solve frames.
-        working = _working_copy(model)
-        v = [working._variables[j] for j in data.objective]
-        expression = functools.reduce(lambda x, y: x+y, v)
-        working.subject_to(expression >= paid, name="location_allocation_floor")
+        # A paid floor is reported after the ordinary solve. Adding a row
+        # perturbs primal search without a measured dual benefit in this host.
         if candidate is not None:
-            a["initial_solution"] = {v: float(candidate[j]) for j, v in enumerate(working._variables)}
-        a["self"] = working
+            a["initial_solution"] = {v: float(candidate[j]) for j, v in enumerate(data.variables)}
         require(time.perf_counter()-state.started <= total_budget, "publication deadline")
         state.bound = paid
     state.model_data = data
@@ -914,25 +924,6 @@ def _prepare(state):
 
 
 
-def _working_copy(model):
-    """Copy only the bounded captured mathematical graph, not arbitrary metadata."""
-    import copy
-    from discopt.modeling.core import Model, Constraint
-    working = Model()
-    memo = {id(model): working}
-    for v in model._variables:
-        kind = v.var_type.value
-        make = getattr(working, kind)
-        if kind == "binary": new = make(v.name)
-        else: new = make(v.name, lb=float(v.lb), ub=float(v.ub))
-        memo[id(v)] = new
-    for row in model._constraints:
-        working.subject_to(Constraint(copy.deepcopy(row.body, memo), row.sense, row.rhs, row.name))
-    working.minimize(copy.deepcopy(model._objective.expression, memo))
-    working._initial_point = dict(model._initial_point)
-    return working
-
-
 def enabled_solve(original):
     """Replace only the baseline depth wrapper, preserving its active frame."""
     class Dispatch:
@@ -941,18 +932,24 @@ def enabled_solve(original):
             self.signature = inspect.signature(original)
 
         def enter(self, model, args, kwargs):
+            from discopt.modeling.core import _PREWORK
             state = _Call(model, args, kwargs, self.signature)
+            prework = getattr(_PREWORK, 'seconds', 0.0)
             try:
                 if AVAILABLE and os.environ.get(FLAG, "0") == "1" and not state.nested:
                     try:
                         _prepare(state)
-                    except (Refuse, MemoryError, RecursionError) as exc:
-                        state.reason = str(exc) or type(exc).__name__
+                    except Exception as exc:
+                        state.reason = (str(exc) or type(exc).__name__) if isinstance(
+                            exc, (Refuse, MemoryError, RecursionError)) else 'internal-error'
                         # Preparation has touched only private data. Arguments and
                         # every ordinary route budget stay exactly as supplied.
                         state.result = None
                         state.bound = None
                         state.elapsed = 0.0
+                        state.exact = False
+                        state.args, state.kwargs = (model,)+args, kwargs
+                        _PREWORK.seconds = prework
                     state.gate_seconds = time.perf_counter()-state.started
                 return state
             except BaseException:

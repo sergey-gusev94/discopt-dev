@@ -297,39 +297,109 @@ def test_rational_coordinates_enclose_the_exact_optimum_through_public_solve():
     assert not (result.status == 'optimal' and result.objective > float(optimum)+1e-9)
 
 
-@pytest.mark.parametrize('duplicate', [False, True], ids=['missing-axis', 'duplicate-axis'])
-def test_incomplete_coordinate_incidence_refuses_and_public_solve_falls_back(duplicate, capsys, monkeypatch):
+@pytest.mark.parametrize('kind', ['missing-axis', 'duplicate-axis', 'different-customer-axes'])
+def test_incomplete_coordinate_incidence_refuses_and_public_solve_falls_back(kind, capsys, monkeypatch):
     m, (y, b, ts, ds, os_, vs) = example(points=(0., .5, 1.), weights=(1., 1., 1.))
     s = recognize(m)
-    for k in range(2):
-        axis = y[k] if duplicate else m.continuous(f'extra_y{k}', lb=0, ub=1)
-        t = m.continuous(f'extra_t{k}', lb=0, ub=1)
-        m.subject_to(t >= axis)
-        m.subject_to(t >= -axis)
-        m._constraints[s.distance[0, k][1]] = ds[0][k] == ts[0][k]+t
-    with pytest.raises(la.Refuse, match='duplicate coordinate role' if duplicate else 'coordinate incidence'):
+    if kind == 'different-customer-axes':
+        m = dm.Model()
+        allocations = [m.binary(f'b{c}') for c in range(2)]
+        vs = []
+        for c, point in enumerate((1., 3.)):
+            y = m.continuous(f'y{c}', lb=0, ub=5)
+            t = m.continuous(f't{c}', lb=0, ub=10)
+            d = m.continuous(f'd{c}', lb=0, ub=10)
+            o = m.continuous(f'o{c}', lb=0, ub=10)
+            v = m.continuous(f'v{c}', lb=0, ub=10)
+            vs.append(v)
+            m.subject_to(allocations[c] == 1)
+            m.subject_to(t-y >= -point)
+            m.subject_to(t+y >= point)
+            m.subject_to(d-t == 0)
+            m.subject_to(o-2*allocations[c]*d >= 0)
+            m.subject_to(v-o >= 0)
+        m.subject_to(-allocations[0]-allocations[1] >= -2)
+        m.minimize(sum(vs))
+    else:
+        for k in range(2):
+            axis = y[k] if kind == 'duplicate-axis' else m.continuous(f'extra_y{k}', lb=0, ub=1)
+            t = m.continuous(f'extra_t{k}', lb=0, ub=1)
+            m.subject_to(t >= axis)
+            m.subject_to(t >= -axis)
+            m._constraints[s.distance[0, k][1]] = ds[0][k] == ts[0][k]+t
+    reason = 'duplicate coordinate role' if kind == 'duplicate-axis' else 'coordinate incidence'
+    with pytest.raises(la.Refuse, match=reason):
         recognize(m)
     monkeypatch.setenv('DISCOPT_FEATURE_MARKERS', '1')
-    monkeypatch.setattr(la, '_working_copy', lambda *_: pytest.fail('floor prepared after refusal'))
     from discopt.modeling.core import _SOLVE_DEPTH
     depth = _SOLVE_DEPTH.get()
     result = m.solve(time_limit=5., threads=1)
     assert _SOLVE_DEPTH.get() == depth
-    assert result.status == 'optimal' and abs(result.objective-.5) < 1e-6
+    optimum = 0. if kind == 'different-customer-axes' else .5
+    assert result.status == 'optimal' and abs(result.objective-optimum) < 1e-6
     assert 'location-allocation/lower' not in (result.solver_stats or {})
-    assert '[feature] name=location-allocation applicable=0 acted=0' in capsys.readouterr().err
+    markers = capsys.readouterr().err
+    assert '[feature] name=location-allocation applicable=0 acted=0' in markers
+    assert f'[location-allocation] stop={reason}' in markers and 'internal-error' not in markers
 
 
-def test_unexpected_preparation_error_restores_solve_context_and_propagates(monkeypatch):
-    from discopt.modeling.core import _SOLVE_DEPTH
+def test_unexpected_preparation_error_refuses_and_restores_context_arguments_and_budget(monkeypatch, capsys):
+    from discopt.modeling.core import _SOLVE_DEPTH, _PREWORK
     m, _ = example()
     depth = _SOLVE_DEPTH.get()
-    def fail(_):
+    monkeypatch.setenv('DISCOPT_FEATURE_MARKERS', '1')
+    monkeypatch.setattr(_PREWORK, 'seconds', .125, raising=False)
+    def fail(state):
+        state.args, state.kwargs = (), {'time_limit': 0.}
+        state.bound = 100.
+        _PREWORK.seconds = 100.
         raise RuntimeError('unexpected preparation failure')
+    dispatch = next(cell.cell_contents for cell in dm.Model.solve.__closure__
+                    if hasattr(cell.cell_contents, 'inner'))
+    ordinary = dm.SolveResult(status='time_limit')
+    def fallback(model, **kwargs):
+        assert model is m and kwargs == {'time_limit': 5., 'threads': 1}
+        assert _PREWORK.seconds == .125 and _SOLVE_DEPTH.get() == depth+1
+        return ordinary
     monkeypatch.setattr(la, '_prepare', fail)
-    with pytest.raises(RuntimeError, match='unexpected preparation failure'):
-        m.solve(time_limit=5., threads=1)
+    monkeypatch.setattr(dispatch, 'inner', fallback)
+    assert m.solve(time_limit=5., threads=1) is ordinary
     assert _SOLVE_DEPTH.get() == depth
+    assert '[location-allocation] stop=internal-error' in capsys.readouterr().err
+
+
+def test_paid_route_solves_the_source_model_without_an_added_row():
+    m, _ = example(single=False, summed=True)
+    before = tuple(m._constraints)
+    state = la._Call(m, (), {'time_limit': 60.}, __import__('inspect').signature(dm.Model.solve))
+    try:
+        la._prepare(state)
+        assert state.bound is not None and state.result is None
+        assert state.args[0] is m and tuple(m._constraints) == before
+    finally:
+        state.exit()
+
+
+@pytest.mark.parametrize('failure', ['source', 'below-floor', 'exception'])
+def test_post_solve_check_failure_returns_the_ordinary_result(failure, monkeypatch):
+    from discopt.validation import feasibility
+    m, _ = example()
+    state = la._Call(m, (), {}, __import__('inspect').signature(dm.Model.solve))
+    ordinary = dm.SolveResult(status='time_limit', objective=0., bound=-1.,
+                              x={v.name: np.asarray(0.) for v in m._variables})
+    state.result, state.bound = ordinary, .01
+    state.model_data = la.capture(m, la.Work(30))
+    before = dict(vars(ordinary))
+    def check(*args, **kwargs):
+        if failure == 'exception':
+            raise ValueError('post-solve error')
+        return SimpleNamespace(ok=failure != 'source')
+    monkeypatch.setattr(feasibility, 'verify_point', check)
+    try:
+        assert state.finish() is ordinary and vars(ordinary) == before
+        assert state.bound is None and state.reason.startswith('post-solve-')
+    finally:
+        state.exit()
 
 
 @pytest.mark.parametrize('route',['worker','inline'])
