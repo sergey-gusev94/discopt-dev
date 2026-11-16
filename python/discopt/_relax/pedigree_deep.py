@@ -434,10 +434,7 @@ def plan(model, deadline):
         raise Refuse("deep model type")
     if len(model._constraints) > MAX_ROWS:
         raise Refuse("deep source row ceiling")
-    # The shared state predicate scans this already bounded row list.
-    budget.charge(len(model._constraints) + 1)
-    if _model_carries_unsupported_state(model) or getattr(model, "_complementarities", ()):
-        raise Refuse("deep unsupported model state")
+    refs, lower, upper, selected = {}, [], [], []
     total = 0
     for v in model._variables:
         budget.charge()
@@ -446,8 +443,6 @@ def plan(model, deadline):
         total += v.size
         if total > 1_000_000 or total * total * 24 > MAX_BYTES:
             raise Refuse("deep variable/storage ceiling")
-    refs, lower, upper, selected = {}, [], [], []
-    for v in model._variables:
         for j in range(v.size):
             budget.charge()
             lo, hi = float(np.asarray(v.lb).flat[j]), float(np.asarray(v.ub).flat[j])
@@ -460,6 +455,10 @@ def plan(model, deadline):
             lower.append(lo)
             upper.append(hi)
             selected.append(binary)
+    # The shared state predicate scans this already bounded row list.
+    budget.charge(len(model._constraints) + 1)
+    if _model_carries_unsupported_state(model) or getattr(model, "_complementarities", ()):
+        raise Refuse("deep unsupported model state")
     if model._objective is None:
         raise Refuse("deep objective required")
     objective = {}
