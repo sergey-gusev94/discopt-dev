@@ -6198,6 +6198,17 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
             _SOLVE_OWNED_MODELS.reset(token)
 
 
+_ONEHOT_TRANSPORT_ENABLED = __import__("os").environ.get("DISCOPT_ONEHOT_TRANSPORT_FLOOR", "0") == "1"
+
+def _onehot_transport_step(model, fn, args, kwargs):
+    from discopt._relax.conditioned_assignment import step
+    return step(model, fn, args, kwargs)
+
+def _onehot_transport_finish(model, result):
+    from discopt._relax.conditioned_assignment import finish
+    finish(model, result)
+
+
 def _solve_leaves_model_unchanged(fn):
     """Run ``fn(model, ...)`` under :func:`_solve_owns_model` (#1610).
 
@@ -6210,7 +6221,16 @@ def _solve_leaves_model_unchanged(fn):
     @_functools.wraps(fn)
     def wrapper(model, *args, **kwargs):
         with _solve_owns_model(model) as owner:
-            result = fn(model, *args, **kwargs)
+            if _ONEHOT_TRANSPORT_ENABLED and owner:
+                result, args, kwargs = _onehot_transport_step(model, fn, args, kwargs)
+            else:
+                result = None
+            try:
+                if result is None:
+                    result = fn(model, *args, **kwargs)
+            finally:
+                if _ONEHOT_TRANSPORT_ENABLED and owner:
+                    _onehot_transport_finish(model, result)
         if owner and getattr(result, "_problem_fingerprint", None) is not None:
             from discopt._evaluator_cache import solution_state_fingerprint
 
