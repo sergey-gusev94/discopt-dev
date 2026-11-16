@@ -192,6 +192,42 @@ def test_objective_outside_public_bound_range_is_refused():
     assert try_solve_boolean(m) is None
 
 
+@pytest.mark.parametrize("sense", ["min", "max"])
+@pytest.mark.parametrize("offset", [0, 2**40])
+def test_native_objective_cancellation_refuses_exact_publication(sense, offset):
+    from discopt.validation.feasibility import verify_point
+
+    m = dm.Model()
+    x = m.binary("x", shape=(2,))
+    large = 2**30
+    # The last four terms cancel exactly on the Boolean cube. Native
+    # evaluation at the unique attainer loses 3, even with a large offset.
+    f = (offset + x[0]*x[1] - 3*x[0] - 2*x[1]
+         + (large+x[0])**2 - large**2 - 2*large*x[0] - x[0])
+    sign = 1 if sense == "min" else -1
+    (m.minimize if sense == "min" else m.maximize)(sign*f)
+    native = verify_point(m, np.ones(2), with_objective=True)
+    assert native.ok
+    assert sign*native.objective - (offset-4) == 3
+    assert try_solve_boolean(m) is None
+
+
+@pytest.mark.parametrize("difference", [5e-10, 5e-7, -5e-7, float("nan")])
+def test_native_objective_uses_absolute_epsilon(monkeypatch, difference):
+    from discopt.validation import feasibility
+
+    m = dm.Model()
+    x = m.binary("x", shape=(2,))
+    m.minimize(x[0]*x[1])
+    monkeypatch.setattr(feasibility, "verify_point", lambda *a, **k:
+                        feasibility.VerifyResult(ok=True, objective=difference, reason=""))
+    result = try_solve_boolean(m)
+    if difference == 5e-10:
+        assert result is not None and result.objective == difference and result.bound == 0
+    else:
+        assert result is None
+
+
 def test_budget_refusal_keeps_no_partial_authority():
     m = dm.Model()
     x = m.binary("x", shape=(3,))
