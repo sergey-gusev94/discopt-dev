@@ -176,7 +176,14 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 49 -->
+<!-- live-solver-math-gates: 50 -->
+
+_49 -> 50 (2026-11-16): `DISCOPT_OPTION_ZONOTOPES` adds certified option-hull rows. It stays default OFF pending its corpus decision._
+
+| Gate | Verdict | Evidence |
+| --- | --- | --- |
+| `DISCOPT_OPTION_ZONOTOPES` | Kept as a documented opt-out; default OFF | Exact rational support certificates and source-preserving rows for finite affine alternatives. Focused numerical and ownership regressions pass; the corpus decision is pending. |
+
 
 _48 -> 49 (2026-11-01, #1917): `DISCOPT_OBBT_NS_STRICT` added default-OFF; §5 corpus panel run, kept OFF as a documented opt-out (row below)._
 
