@@ -1,5 +1,6 @@
 """Paid station-pattern bounds. No native fixing or unpaid publication.
 
+Default off until the code and corpus decision panels pass.
 The import-time snapshot selects the optional LP/proposal backends. Exact
 supports and their complete search frontiers are the only bound authority.
 """

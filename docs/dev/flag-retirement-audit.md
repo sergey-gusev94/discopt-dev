@@ -176,7 +176,7 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 49 -->
+<!-- live-solver-math-gates: 50 -->
 
 _48 -> 49 (2026-11-01, #1917): `DISCOPT_OBBT_NS_STRICT` added default-OFF; §5 corpus panel run, kept OFF as a documented opt-out (row below)._
 
@@ -606,3 +606,10 @@ Two things are worth carrying forward:
    the caller "falls back to JAX"; it falls through to the tape. A docstring that
    describes a mechanism the tree does not ship is worse than a missing one — this
    audit's own `HEUR_ENTRY_SHARE` row was wrong *because* it trusted that docstring.
+
+
+## Shared-service station patterns
+
+| Flag | Mechanism | Evidence | Verdict |
+| --- | --- | --- | --- |
+| `DISCOPT_SHARED_SERVICE_MODELS` | Paid station-pattern objective floors for complete shared-service assignment blocks; original rows and integer coordinates remain in place. | Exact pricing/frontier and tolerance regressions; code and corpus decision panels pending. | **Panel owed; default OFF.** Enable by default only after the code panel and a cert-clean, net-positive corpus decision. |
