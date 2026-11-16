@@ -210,6 +210,8 @@ def greedy(stations, n, end=None):
 def objective_magnitudes(expr, columns, count=None):
     """Uncancelled affine contributions in the stored objective program.
 
+    Unit constants at arithmetic nodes also cover underflow amplified by
+    later scalar multiplications (one is larger than a subnormal error).
     Polynomial cancellation alone is insufficient: a nominally positive
     service cost can disappear inside a large floating cancellation.
     """
@@ -232,11 +234,11 @@ def objective_magnitudes(expr, columns, count=None):
             if type(constant) is Constant and constant.value.shape == ():
                 terms,offset,_=objective_magnitudes(child,columns,count)
                 factor=abs(Q(float(constant.value)))
-                return {j:a*factor for j,a in terms.items()},offset*factor,count
+                return {j:a*factor for j,a in terms.items()},offset*factor+1,count
         raise Refuse('objective program is not affine')
     else:
         raise Refuse('objective program is not affine')
-    terms,offset={},Q(0)
+    terms,offset={},Q(1)
     for child in children:
         other,value,_=objective_magnitudes(child,columns,count)
         offset+=value
@@ -246,7 +248,7 @@ def objective_magnitudes(expr, columns, count=None):
 
 
 def qualify(model, stations, items, objective, chosen, end):
-    """Live native acceptance envelope on the exact-objective cutoff box."""
+    """Live native acceptance envelope on a certified objective cutoff box."""
     from discopt.validation.feasibility import verify_point
     import numpy as np
     vs = model._variables
