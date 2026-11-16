@@ -264,54 +264,68 @@ def components(rows, lb, ub, integer, work):
     binary = {i for i in integer if lb[i] == 0 and ub[i] == 1}
     groups = {}
     incidence = {}
+    row_keys = set()
     for i, row in enumerate(rows):
-        work.charge(len(row.a) + 1)
+        work.charge(2 * len(row.a) + 1)
+        row_keys.add((tuple(sorted(row.a.items())), row.b))
         for v in row.a:
             incidence.setdefault(v, []).append(i)
         if 2 <= len(row.a) <= 32 and set(row.a) <= binary:
             coef = next(iter(row.a.values()))
             if coef > 0 and all(v == coef for v in row.a.values()) and row.b == coef:
                 key = tuple(sorted(row.a))
-                # Equality is represented by its opposite inequality as well.
-                opposite = any(
-                    r.b == -coef and r.a == {i: -v for i, v in row.a.items()}
-                    for r in (rows[j] for j in incidence.get(key[0], []))
-                )
-                groups[key] = opposite
+                groups[key] = None
+
+    def has_opposite(row):
+        work.charge(len(row.a) + 1)
+        return (tuple((i, -v) for i, v in sorted(row.a.items())), -row.b) in row_keys
+
     for G in groups:
         gs = set(G)
-        group_rows = [
-            rows[j]
-            for j in incidence[G[0]]
-            if set(rows[j].a) == gs and len(set(rows[j].a.values())) == 1
-        ]
+        group_rows = []
+        for j in incidence[G[0]]:
+            work.charge(len(rows[j].a) + 1)
+            if set(rows[j].a) == gs and len(set(rows[j].a.values())) == 1:
+                group_rows.append(rows[j])
         positive = next(
             r
             for r in group_rows
             if next(iter(r.a.values())) > 0 and r.b == next(iter(r.a.values()))
         )
-        eq = any(
-            r.b == -positive.b and r.a == {v: -a for v, a in positive.a.items()} for r in group_rows
-        )
+        eq = has_opposite(positive)
         if not eq and len(G) == 32:
             continue  # The null alternative counts toward the 32-option cap.
 
-        work.charge()
-        gs = set(G)
+        work.charge(sum(len(incidence[v]) for v in G) + 1)
         incident = sorted(set(j for v in G for j in incidence[v]))
-        opts = [j for j in incident if set(rows[j].a) & integer <= gs and set(rows[j].a) - integer]
-        block = set(v for j in opts for v in rows[j].a if v not in integer)
+        opts = set()
+        block = set()
+        for j in incident:
+            work.charge(2 * len(rows[j].a) + 1)
+            cols = set(rows[j].a)
+            if cols & integer <= gs and cols - integer:
+                opts.add(j)
+                block.update(cols - integer)
         if not block:
             continue
-        pure = sorted(set(j for v in block for j in incidence[v] if set(rows[j].a) <= block))
+        pure = set()
+        for v in block:
+            for j in incidence[v]:
+                work.charge(len(rows[j].a) + 1)
+                if set(rows[j].a) <= block:
+                    pure.add(j)
         parent = {v: v for v in block}
 
         def root(v):
             while parent[v] != v:
+                work.charge()
+                parent[v] = parent[parent[v]]
                 v = parent[v]
             return v
 
-        for j in opts + pure:
+        all_rows = opts | pure
+        for j in sorted(all_rows):
+            work.charge(len(rows[j].a) + 1)
             vv = [v for v in rows[j].a if v in block]
             for v in vv[1:]:
                 parent[root(v)] = root(vv[0])
@@ -323,7 +337,8 @@ def components(rows, lb, ub, integer, work):
                 continue
             B = sorted(B)
             bs = set(B)
-            rr = sorted(set(j for v in B for j in incidence[v] if j in opts or j in pure))
+            work.charge(sum(len(incidence[v]) for v in B))
+            rr = sorted(set(j for v in B for j in incidence[v] if j in all_rows))
             A = []
             C = []
             b = []
@@ -332,16 +347,14 @@ def components(rows, lb, ub, integer, work):
             sides = []
             for j in rr:
                 row = rows[j]
+                work.charge(len(row.a) + len(B) + len(G) + 1)
                 aa = [row.a.get(v, Q(0)) for v in B]
                 cc = [row.a.get(v, Q(0)) for v in G]
                 A.append(aa)
                 C.append(cc)
                 b.append(row.b)
                 source.append(row)
-                if not any(cc) and any(
-                    rows[t].b == -row.b and rows[t].a == {v: -x for v, x in row.a.items()}
-                    for t in rr
-                ):
+                if not any(cc) and has_opposite(row):
                     equalities.append(aa)
                     sides.append(row.b)
             for j, v in enumerate(B):
