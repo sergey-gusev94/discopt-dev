@@ -52,9 +52,20 @@ class Parser:
         self.variables = model._variables
         self.visits = self.operations = 0
         self.work = work
-        if work is not None:self.charge(len(self.variables))
-        self.columns = {id(v): j for j, v in enumerate(self.variables)}
+        if work is None:
+            self.columns = {id(v): j for j, v in enumerate(self.variables)}
+        else:
+            self.charge(len(self.variables))
+            self.columns = {}
+            for j, variable in enumerate(self.variables):
+                self.charge()
+                self.columns[id(variable)] = j
         if len(self.columns) != len(self.variables):raise Decline()
+
+    def iter_variables(self):
+        for variable in self.variables:
+            self.charge()
+            yield variable
 
     def charge(self, count=1):
         if self.work is not None:self.work.charge(count)
@@ -160,11 +171,12 @@ def _nonlinear_shape(expr, budget, parser=None):
 
 def _discover(model, parser=None):
     vs=model._variables
-    if model._parameters or any(v.shape!=() for v in vs):return [],[],None
-    binary={j for j,v in enumerate(vs) if v.var_type in (VarType.BINARY,VarType.INTEGER)
+    scan=(lambda: vs) if parser is None or parser.work is None else parser.iter_variables
+    if model._parameters or any(v.shape!=() for v in scan()):return [],[],None
+    binary={j for j,v in enumerate(scan()) if v.var_type in (VarType.BINARY,VarType.INTEGER)
             and 0<=float(v.lb)<=float(v.ub)<=1}
     if len(binary)<2:return [],[],None
-    nonneg={j for j,v in enumerate(vs) if float(v.lb)>=0}
+    nonneg={j for j,v in enumerate(scan()) if float(v.lb)>=0}
     if parser is None:parser=Parser(model)
     candidates=[];linear=[];affine=[];potential=[]
     try:

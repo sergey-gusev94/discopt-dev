@@ -1,4 +1,4 @@
-"""Import-time activation and baseline-sized ownership frame for station bounds."""
+"""Import-time backend snapshot and the station step in main's solve owner."""
 import inspect
 import math
 import sys

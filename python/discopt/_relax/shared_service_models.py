@@ -96,16 +96,16 @@ def capture(model, work=None):
     from discopt.validation.feasibility import has_declared_logic
     require(not has_declared_logic(model), "declared logic")
     vs = model._variables
+    parser = Parser(model, work)
     require(model._objective is not None and model._objective.sense == ObjectiveSense.MINIMIZE,
             'objective sense')
     require(not model._parameters and not model._builder_linear_blocks and
-            all(v.shape == () for v in vs), 'source layout')
-    parser = Parser(model, work)
+            all(v.shape == () for v in parser.iter_variables()), 'source layout')
     groups, _, proof = _discover(model, parser=parser)
     require(groups and proof is not None, 'capacity structure')
     objective, den = parser.expression(model._objective.expression)
     require(den == {(): Q(1)} and all(len(k) <= 1 for k in objective), 'linear objective')
-    binary = {j for j, v in enumerate(vs) if v.var_type in (VarType.BINARY, VarType.INTEGER)
+    binary = {j for j, v in enumerate(parser.iter_variables()) if v.var_type in (VarType.BINARY, VarType.INTEGER)
               and float(v.lb) == 0 and float(v.ub) == 1}
     rows = []
     for con in model._constraints:
@@ -115,12 +115,16 @@ def capture(model, work=None):
         sense = getattr(con.sense, 'value', con.sense)
         require(sense in ('==', '<=', '>='), 'row sense')
         rows.append((p, den, con, sense))
-    affine = [(p, con, sense) for p, den, con, sense in rows
-              if den == {(): Q(1)} and all(len(k) <= 1 for k in p)]
+    affine = []
+    for p, den, con, sense in rows:
+        parser.charge(1+len(p))
+        if den == {(): Q(1)} and all(len(k) <= 1 for k in p):
+            affine.append((p, con, sense))
     items = []
     item_of = {}
     used = set()
     for p, con, sense in affine:
+        parser.charge(1+len(p))
         terms = {k[0]: a for k, a in p.items() if k}
         if sense != '==' or not terms or not all(j in binary for j in terms):
             continue
@@ -137,12 +141,14 @@ def capture(model, work=None):
     roles = set()
     capacities, links, packs = proof
     for group in groups:
+        parser.charge(1+len(group))
         s = group[0].service
         require(vs[s].var_type == VarType.CONTINUOUS and s not in roles and float(vs[s].lb) >= 0 and objective.get((s,), 0) > 0,
                 'service ownership')
         roles.add(s)
         modes = []
         for m in group:
+            parser.charge()
             require(vs[m.load].var_type == VarType.CONTINUOUS and m.load not in roles and m.indicator not in roles and
                     m.indicator in binary and float(vs[m.load].lb) == 0 and
                     objective.get((m.load,), 0) == 0, 'mode ownership')
@@ -242,7 +248,7 @@ def greedy(stations, n, end=None):
     return chosen
 
 
-def objective_magnitudes(expr, columns, count=None):
+def objective_magnitudes(expr, columns, count=None, setup=None):
     """Uncancelled affine contributions in the stored objective program.
 
     Unit constants at arithmetic nodes also cover underflow amplified by
@@ -250,6 +256,7 @@ def objective_magnitudes(expr, columns, count=None):
     Polynomial cancellation alone is insufficient: a nominally positive
     service cost can disappear inside a large floating cancellation.
     """
+    if setup is not None: setup.charge()
     if count is None:
         count=[0]
     count[0]+=1
@@ -259,7 +266,7 @@ def objective_magnitudes(expr, columns, count=None):
     if type(expr) is Constant and expr.value.shape == ():
         return {},abs(Q(float(expr.value))),count
     if type(expr) is UnaryOp and expr.op == 'neg':
-        return objective_magnitudes(expr.operand,columns,count)
+        return objective_magnitudes(expr.operand,columns,count,setup)
     if type(expr) is SumOverExpression:
         children=expr.terms
     elif type(expr) is BinaryOp and expr.op in ('+','-'):
@@ -267,7 +274,7 @@ def objective_magnitudes(expr, columns, count=None):
     elif type(expr) is BinaryOp and expr.op == '*':
         for constant,child in ((expr.left,expr.right),(expr.right,expr.left)):
             if type(constant) is Constant and constant.value.shape == ():
-                terms,offset,_=objective_magnitudes(child,columns,count)
+                terms,offset,_=objective_magnitudes(child,columns,count,setup)
                 factor=abs(Q(float(constant.value)))
                 return {j:a*factor for j,a in terms.items()},offset*factor+1,count
         raise Refuse('objective program is not affine')
@@ -275,20 +282,24 @@ def objective_magnitudes(expr, columns, count=None):
         raise Refuse('objective program is not affine')
     terms,offset={},Q(1)
     for child in children:
-        other,value,_=objective_magnitudes(child,columns,count)
+        other,value,_=objective_magnitudes(child,columns,count,setup)
         offset+=value
         for j,a in other.items():
+            if setup is not None: setup.charge()
             terms[j]=terms.get(j,Q(0))+a
     return terms,offset,count
 
 
-def qualify(model, stations, items, objective, chosen, end):
+def qualify(model, stations, items, objective, chosen, end, setup=None):
     """Live native acceptance envelope on a certified objective cutoff box."""
     from discopt.validation.feasibility import verify_point
     import numpy as np
+    if setup is None: setup=SetupWork(end)
     vs = model._variables
+    setup.charge(len(vs))
     x = [Q(0)]*len(vs)
     for st, (k, subset) in zip(stations, chosen):
+        setup.charge(1+len(subset))
         x[st.s] = st.lo
         for i in subset:
             x[st.z[i]] = 1
@@ -313,7 +324,7 @@ def qualify(model, stations, items, objective, chosen, end):
     binary_floor = sum((min(Q(0), objective.get((j,), Q(0))) -
                         dy*abs(objective.get((j,), Q(0))) for j in binary), Q(0))
     columns = {id(v): j for j, v in enumerate(vs)}
-    magnitudes,constant,operations=objective_magnitudes(model._objective.expression,columns)
+    magnitudes,constant,operations=objective_magnitudes(model._objective.expression,columns,setup=setup)
     priced_columns=set(binary)|{st.s for st in stations}
     require(all(a == 0 or j in priced_columns for j,a in magnitudes.items()),
             'uncancelled utilization objective')
@@ -351,13 +362,13 @@ def qualify(model, stations, items, objective, chosen, end):
                          8*UNIT*(1+abs(Q(ub))))
             box[m.t] = Interval(Q(lb)-Q(ABS_TOL)-Q(BOUND_REL_TOL)*abs(Q(lb))-8*UNIT, hi)
     columns = {id(v): j for j, v in enumerate(vs)}
-    work = [0]
+    visits = [0]
     def allowance(con, local=None):
         require(time.perf_counter() < end, 'deadline')
         count = [0]
-        jet = expression(con.body, columns, box if local is None else local, count)
-        work[0] += count[0]
-        require(work[0] <= 20000, 'qualification budget')
+        jet = expression(con.body, columns, box if local is None else local, count, setup=setup)
+        visits[0] += count[0]
+        require(visits[0] <= 20000, 'qualification budget')
         # Preserve both the final scale-aware verifier and the ordinary solver's
         # absolute row check. Dropping their distance caps is conservative.
         return tolerance(jet, box if local is None else local, INTERNAL_ROW_ABS_TOL)
@@ -398,7 +409,7 @@ def qualify(model, stations, items, objective, chosen, end):
                     e += m.alpha*dy
             m.R = max(Q(0), rho+sum(k.K*e for k, e in zip(st.modes, leaks))-m.K*leak+m.K*e)
     count = [0]
-    objjet = expression(model._objective.expression, columns, box, count, limit=20000-work[0])
+    objjet = expression(model._objective.expression, columns, box, count, limit=20000-visits[0], setup=setup)
     objective_error = Q(objjet.error)
     return upper, box, objective_error
 
@@ -576,7 +587,7 @@ def prepare(model, seconds=2.):
         stations, items, objective, parser = capture(model, work)
         matched = True
         chosen = greedy(stations, len(items), end)
-        upper, box, objective_error = qualify(model, stations, items, objective, chosen, end)
+        upper, box, objective_error = qualify(model, stations, items, objective, chosen, end, work)
         pi, anchors, nodes = numerical_prices(stations, len(items), chosen, end, nodes, counter, work)
         lower = objective.get((), Q(0))+sum(pi)-objective_error
         complete = True
@@ -592,6 +603,7 @@ def prepare(model, seconds=2.):
         scale = Q(2)**(-exponent)
         terms = []
         for k, a in objective.items():
+            work.charge()
             if k:
                 c = a*scale
                 value = float(c)
@@ -602,7 +614,7 @@ def prepare(model, seconds=2.):
         side = (lower-objective.get((), Q(0)))*scale
         # Row evaluation error is subtracted before converting the side.
         columns = {id(v): j for j, v in enumerate(model._variables)}
-        jet = expression(body, columns, box, limit=20000)
+        jet = expression(body, columns, box, limit=20000, setup=work)
         # Pay the final subtraction and stored side conversion too. The
         # geometric factor covers their dependence on this outward allowance.
         error = 4*(Q(jet.error)+UNIT*(Q(jet.value.mag())+abs(side))+TINY)/(1-4*UNIT)
