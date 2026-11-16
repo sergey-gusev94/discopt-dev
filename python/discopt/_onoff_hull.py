@@ -534,6 +534,8 @@ def source_context(cert):
         raise Refusal("acceptance constants changed")
     eta = Q(1, 100000)
     box = {i: (l - bound_radius(l), u + bound_radius(u)) for i, (l, u) in cert.bounds.items()}
+    for i in cert.integral - cert.binary:
+        box[i] = (box[i][0] - eta, box[i][1] + eta)
     delta = {}
     for v, (y, l, u, rs) in cert.links.items():
         mag = max(abs(l), abs(u))
@@ -564,13 +566,17 @@ def source_context(cert):
 
 
 def row_allowance(e, box):
-    _, grad, err, n = interval_ad(e, box)
+    value, grad, err, n = interval_ad(e, box)
     if n >= 2**40:
         raise Refusal("row arithmetic budget")
     factor = (1 + Q(n, 2**48)) / (1 - Q(n, 2**48))
     grad = {i: (g[0] * factor, g[1] * factor) for i, g in grad.items()}
     scale = max([Q(1)] + [ivabs(g) * ivabs(box[i]) for i, g in grad.items()])
-    return up_grid(max(Q(1, 10000), Q(1, 10**6) * scale) + err), grad
+    tolerance = max(Q(1, 10000), Q(1, 10**6) * scale)
+    # Pay the source evaluator and the rebuilt evaluator separately, including
+    # the final outward weakening subtraction.
+    emission = (err + Q(1, 2**48) * (ivabs(value) + tolerance + err + 1)) / (1 - Q(1, 2**48))
+    return up_grid(tolerance + err + emission), grad
 
 
 def quadratic_max(p, box):
@@ -618,6 +624,8 @@ def compaction_rows(cert, relaxed, context=None):
                             if max(abs(z) for z in cert.bounds[v]) < Q(1e19)
                             else pad
                         )
+                if x in cert.integral:
+                    e += eta
                 es[y][x] = e
                 qs[y][x] = max(
                     e + d, max(bound_radius(cert.bounds[x][0]), bound_radius(cert.bounds[x][1]))
@@ -700,19 +708,28 @@ def build_expression(e, variables):
 def polynomial_expression(p, variables, box, outward=False):
     from discopt.modeling.core import Constant
 
+    largest = max([Q(1)] + [abs(c) for c in p.values()])
+    scale = Q(1, 2 ** max(0, math.frexp(float(largest))[1]))
+    p = {key: c * scale for key, c in p.items()}
     expr = Constant(0.0)
+    tree = ("n", Q(0))
     err = Q(0)
     for key, c in p.items():
         value = float(c)
         weight = Q(1)
         term = Constant(value)
+        term_tree = ("n", Q(value))
         for i in key:
             term = term * variables[i]
+            term_tree = ("*", term_tree, ("v", i))
             weight *= ivabs(box[i])
         err += abs(Q(value) - c) * weight
         expr = expr + term
+        tree = ("+", tree, term_tree)
     if outward:
-        expr = expr - Constant(math.nextafter(float(err), math.inf))
+        value, _, evaluation, _ = interval_ad(tree, box)
+        shift = (err + evaluation + Q(1, 2**48) * (ivabs(value) + 1)) / (1 - Q(1, 2**48))
+        expr = expr - Constant(math.nextafter(float(up_grid(shift)), math.inf))
     return expr
 
 
