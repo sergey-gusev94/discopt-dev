@@ -64,7 +64,7 @@ def test_band_fee_constant_and_exact_scalar_enclosure():
     m, *_ = family(True)
     p = paid(m)
     a = p.blocks[0].arcs[0]
-    assert a.selector_upper == (ap.Q(1e-5), 1 + ap.Q(1e-6))
+    assert a.selector_upper == (ap.Q(1e-5), 1 + ap.Q(1e-5))
     assert p.constant < 0 and p.fees[0] < 1
     for price in [0, 0.01, 4, 1e4]:
         H = ap.conjugate(a, 1, ap.Q(price), ap.Budget(time.perf_counter() + 5))
@@ -360,3 +360,21 @@ def test_certificate_storage_refuses_before_allocating_a_round(monkeypatch):
     monkeypatch.setattr(ap, "pay", lambda *args: pytest.fail("paid data allocated beyond cap"))
     with pytest.raises(ap.Refuse, match="certificate storage"):
         ap.root_bound(plan, 60)
+
+
+def test_root_envelope_covers_wider_box_before_route_ownership():
+    from discopt.validation.feasibility import check_variable_bounds
+
+    m, x, y, t = family(True)
+    m._constraints[2].body = 1e8 * x * x - t * y
+    m.minimize(t + y)
+    p = paid(m)
+    L, _ = ap.certify(p, [2e8], ap.Budget(time.perf_counter() + 5))
+    values = np.array([1, 1 + 5e-6, 1e8 / (1 + 5e-6)])
+    # These are the ordinary box/integrality and raw source-row checks. A later
+    # owner may impose stricter checks; the floor cannot assume its admission.
+    assert check_variable_bounds(m, values).ok
+    ev = _make_evaluator(m)
+    cl, cu = _infer_constraint_bounds(m, ev)
+    assert _check_constraint_feasibility(ev, values, cl, cu)
+    assert 9.9e7 < L <= ev.evaluate_objective(values)

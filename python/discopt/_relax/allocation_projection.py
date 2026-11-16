@@ -343,11 +343,11 @@ def pay(plan, budget):
     )
     if not (0 < rho <= Q(1e-4) and 0 < eta < Q(1, 2) and 0 < nu <= Q(1e-6)):
         raise Refuse("source acceptance profile")
-    # Plain validation can allow a relative upper-box margin; integrality is
-    # tighter there. Its lower selector bound still has absolute allowance nu.
-    has_cone = any(a.h is not None for b in plan.blocks for a in b.arcs)
+    # Acquisition precedes route ownership. Ordinary validation can allow a
+    # relative upper-box margin even if a cone rewrite later refuses. Pay that
+    # wider band for every encoding; integrality is its tighter upper limit.
     yl = (-min(nu, eta), 1 - eta)
-    yu = (eta, 1 + (min(nu, eta) if has_cone else eta))
+    yu = (eta, 1 + eta)
     go = _gamma(plan.objective_ops)
     phi0 = tuple(min(f * yl[0], f * yu[0]) for f in plan.fees)
     phi1 = tuple(min(f * yl[1], f * yu[1]) for f in plan.fees)
