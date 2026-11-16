@@ -128,7 +128,12 @@ def test_special_options_and_unlowered_relations_are_not_bypassed():
     x = model.continuous("x", lb=-1, ub=1)
     r = dm.sqrt(x * x)
     model.minimize(-(1 + 2 * r + 1.25 * x * x) * dm.exp(-2 * r))
-    for kwargs in ({"unknown_option": True}, {"max_nodes": 0}, {"validate": True}):
+    for kwargs in (
+        {"unknown_option": True},
+        {"max_nodes": 0},
+        {"validate": True},
+        {"deterministic": True},
+    ):
         before = dict(kwargs)
         assert lowdim.try_solve(model, (), kwargs) is None
         assert kwargs == before
@@ -167,3 +172,13 @@ def test_missing_column_incidence_refuses_before_conversion(monkeypatch):
     monkeypatch.setattr(native, "model_to_repr", lambda *a: pytest.fail("foreign column converted"))
     with pytest.raises(lowdim.Decline):
         lowdim._capture(model, time.monotonic() + 1)
+
+
+def test_environment_deterministic_mode_refuses_without_charging(monkeypatch):
+    model = dm.Model()
+    x = model.continuous("x", lb=-1, ub=1)
+    model.minimize(dm.exp(x) * dm.sqrt(x * x))
+    monkeypatch.setenv("DISCOPT_DETERMINISTIC", "1")
+    options = {"time_limit": 123.0}
+    assert lowdim.try_solve(model, (), options) is None
+    assert options == {"time_limit": 123.0}

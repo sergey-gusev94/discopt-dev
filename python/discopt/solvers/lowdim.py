@@ -262,6 +262,12 @@ def try_solve(model, args, kwargs):
         or any(kwargs.get(key, False) for key in ("llm", "sensitivity", "stream", "gauss_newton"))
     ):
         return None
+    from discopt.solver_tuning import _env_flag
+
+    # This optional route has a hard component wall backstop. Preserve the
+    # package's deterministic-mode contract by leaving that mode on its ordinary route.
+    if kwargs.get("deterministic", False) or _env_flag("DISCOPT_DETERMINISTIC", default=False):
+        return None
     from discopt.modeling.core import _SOLVE_DEPTH
 
     if _SOLVE_DEPTH.get() > 1:

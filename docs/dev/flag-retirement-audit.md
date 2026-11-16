@@ -607,4 +607,4 @@ Two things are worth carrying forward:
    describes a mechanism the tree does not ship is worse than a missing one — this
    audit's own `HEUR_ENTRY_SHARE` row was wrong *because* it trusted that docstring.
 
-| `DISCOPT_LOW_DIMENSION_ENGINE` | Certified row-free box route with at most three continuous scalar coordinates; independent native point/objective and gap checks | default OFF; bounded capture work, primitive and exact arithmetic work, plus hard wall ceilings; local checks recorded in minlp-bench topic low-dimension-engine | **Panel owed.** Keep opt-in pending code review and the protocol decision run. |
+| `DISCOPT_LOW_DIMENSION_ENGINE` | Certified row-free box route with at most three continuous scalar coordinates; independent native point/objective and gap checks | default OFF; inactive under deterministic mode; bounded capture work, primitive and exact arithmetic work, plus hard wall ceilings; local checks recorded in minlp-bench topic low-dimension-engine | **Panel owed.** Keep opt-in pending code review and the protocol decision run. |
