@@ -176,7 +176,9 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 49 -->
+<!-- live-solver-math-gates: 50 -->
+
+_49 -> 50: `DISCOPT_DISSECTION_LAYOUTS` is a documented experimental opt-in pending its protocol decision._
 
 _48 -> 49 (2026-11-01, #1917): `DISCOPT_OBBT_NS_STRICT` added default-OFF; §5 corpus panel run, kept OFF as a documented opt-out (row below)._
 
@@ -606,3 +608,10 @@ Two things are worth carrying forward:
    the caller "falls back to JAX"; it falls through to the tape. A docstring that
    describes a mechanism the tree does not ship is worse than a missing one — this
    audit's own `HEUR_ENTRY_SHARE` row was wrong *because* it trusted that docstring.
+
+
+## Dissection layouts
+
+| Flag | Evidence | Measurement | Verdict |
+| --- | --- | --- | --- |
+| `DISCOPT_DISSECTION_LAYOUTS` | [Method and affected set](https://github.com/sergey-gusev94/minlp-bench/tree/topic/dissection-layouts/report/topics/dissection-layouts) | Math panel reviewed; local 41-model on/off comparison and 1,609-model census. Five of seven primary paid floors are material at the charged cap. | **Keep as a documented opt-in.** This bounded root certificate is experimental and defaults OFF. The protocol code panel and queued server decision remain required before changing its default. The topic coordinator owns those decisions. Local dual progress alone establishes no speedup. |

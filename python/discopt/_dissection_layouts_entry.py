@@ -2,6 +2,8 @@
 
 No model dependency or numerical import belongs in this module. Its helpers
 return before the ordinary recursive solve work, leaving baseline frames intact.
+DISCOPT_DISSECTION_LAYOUTS remains an experimental opt-in pending the protocol
+code panel and server decision; local paid floors establish no default benefit.
 """
 
 import contextvars
