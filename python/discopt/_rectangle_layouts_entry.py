@@ -6,6 +6,7 @@ initially disabled feature cannot be enabled by a later environment change.
 
 import math
 import os
+import sys
 import time
 
 AVAILABLE = os.environ.get("DISCOPT_RECTANGLE_LAYOUTS", "0") == "1"
@@ -19,10 +20,14 @@ def prepare(entry):
     """
     if not AVAILABLE or os.environ.get("DISCOPT_RECTANGLE_LAYOUTS", "0") != "1":
         return None
-    from discopt.debug import _suppressed
-    from discopt.solver import _IPX_CHEAP_FIRST_IN_PROBE, _IPX_RACE_ARM
-
-    if _suppressed() or _IPX_CHEAP_FIRST_IN_PROBE.get() or _IPX_RACE_ARM.get() is not None:
+    # These modules already own the solve contexts. Do not import the solver
+    # merely to run a standalone gate or an import-availability check.
+    debug = sys.modules.get("discopt.debug")
+    solver = sys.modules.get("discopt.solver")
+    if (debug is not None and debug._suppressed()) or (
+        solver is not None
+        and (solver._IPX_CHEAP_FIRST_IN_PROBE.get() or solver._IPX_RACE_ARM.get() is not None)
+    ):
         return None
     started = time.perf_counter()
     applicable = acted = False
