@@ -606,3 +606,13 @@ Two things are worth carrying forward:
    the caller "falls back to JAX"; it falls through to the tape. A docstring that
    describes a mechanism the tree does not ship is worse than a missing one — this
    audit's own `HEUR_ENTRY_SHARE` row was wrong *because* it trusted that docstring.
+
+
+## Allocation projection root revision
+
+`DISCOPT_ALLOCATION_PROJECTION_MASTER` is a default-off measured revision of
+allocation projection. It supplies a paid, independently certified root bound
+for private quadratic allocation and preserves the ordinary solver's status.
+It is retained for the local and side-by-side progress evaluation; it is not a
+default-on claim. It will be decided under the benchmark protocol after its
+code review and measurement. The existing cone feature remains independent.

@@ -723,6 +723,8 @@ def _apply_convex_node_safe_bounds(
     """
     from discopt.solvers.convex_node_bound import convex_node_safe_bound
 
+    if _CONE_ENABLED:
+        evaluator = getattr(evaluator, "_rotated_cone_bound_evaluator", evaluator)
     n_batch = len(result_lbs)
     points = np.full(n_batch, np.nan)
     m = 0 if cl is None else len(cl)
@@ -731,8 +733,10 @@ def _apply_convex_node_safe_bounds(
     proved = abstained = raised = 0
     for i in range(n_batch):
         raw = float(result_lbs[i])
-        if not np.isfinite(raw) or raw >= _SENTINEL_THRESHOLD:
+        if not getattr(evaluator, "_allocation_cone_bound", False) and (not np.isfinite(raw) or raw >= _SENTINEL_THRESHOLD):
             continue
+        # An owned cone support is valid at any finite point, including a
+        # stalled search iterate. The source guard still controls tree entry.
         safe, why = convex_node_safe_bound(
             evaluator,
             result_sols[i],
@@ -749,11 +753,12 @@ def _apply_convex_node_safe_bounds(
             abstained += 1
             continue
         proved += 1
-        if safe >= raw:
+        if safe >= raw and not getattr(evaluator, "_allocation_cone_bound", False):
             raised += 1
             continue
         result_lbs[i] = safe
-        points[i] = raw
+        if np.isfinite(raw) and raw < _SENTINEL_THRESHOLD:
+            points[i] = raw
     return points, proved, abstained, raised
 
 
@@ -3927,6 +3932,8 @@ def _make_evaluator(model: Model):
     """
     from discopt._tape_nlp_evaluator import build_evaluator, jax_fallback_evaluator
 
+    if _CONE_ENABLED and hasattr(model, "_rotated_cone_source"):
+        return _cone_evaluator(model)
     return build_evaluator(model, lambda: jax_fallback_evaluator(model))
 
 
@@ -4586,7 +4593,11 @@ def _extract_variable_info(model: Model):
 _FEAS_SMALL_ROW_ABS_FLOOR = _validation_small_row_abs_floor
 
 
-def _point_within_variable_box(evaluator, x, tol: float = 1e-6) -> bool:
+_SOURCE_BOX_TOL = 1e-6
+_SOURCE_ROW_TOL = 1e-4
+
+
+def _point_within_variable_box(evaluator, x, tol: float = _SOURCE_BOX_TOL) -> bool:
     """Whether ``x`` lies inside the evaluator's own variable box.
 
     #1316: the incumbent-acceptance guards checked integrality and the general
@@ -4620,7 +4631,7 @@ def _point_within_variable_box(evaluator, x, tol: float = 1e-6) -> bool:
     return bool(np.all(xv >= lb - tol) and np.all(xv <= ub + tol))
 
 
-def _check_constraint_feasibility(evaluator, x, cl_list, cu_list, tol=1e-4):
+def _check_constraint_feasibility(evaluator, x, cl_list, cu_list, tol=_SOURCE_ROW_TOL):
     """Return True if x satisfies all constraints within tolerance.
 
     Parameters
@@ -4646,6 +4657,10 @@ def _check_constraint_feasibility(evaluator, x, cl_list, cu_list, tol=1e-4):
         True if all constraints are satisfied within *tol* AND within the
         feasible-distance cap.
     """
+    if os.environ.get("DISCOPT_ROTATED_CONE_ORACLE", "1").lower() in {"1", "true", "yes", "on"}:
+        source = getattr(evaluator, "_rotated_cone_source", None)
+        if source is not None and not source.check(x):
+            return False
     if evaluator.n_constraints == 0:
         return True
     x = np.asarray(x, dtype=np.float64)
@@ -6135,7 +6150,8 @@ def _solve_root_node_multistart(
         if observe_cost is not None:
             observe_cost(_start_wall)
         last_result = nlp_result
-        if nlp_result.status not in (SolveStatus.OPTIMAL, SolveStatus.ITERATION_LIMIT):
+        if (nlp_result.status not in (SolveStatus.OPTIMAL, SolveStatus.ITERATION_LIMIT)
+                and not _cone_usable(nlp_result, evaluator)):
             continue
         feasible = cl is None or _check_constraint_feasibility(evaluator, nlp_result.x, cl, cu)
         obj = nlp_result.objective
@@ -6154,6 +6170,9 @@ def _solve_root_node_multistart(
             best_result = nlp_result
             best_feasible = feasible
             best_obj = obj
+
+        if _cone_usable(nlp_result, evaluator):
+            break  # bounding needs a point, not another full primal solve
 
         # Convex relaxation: a feasible KKT (OPTIMAL) point is the unique global
         # optimum, so the remaining starts would only re-converge to it. Stop.
@@ -13543,7 +13562,12 @@ def _stamp_layer_timing(fn: _F) -> _F:
             # #1682: every convexity charge accepted during THIS call is recorded
             # here and subtracted from the published bound below.
             with convexity_charge_scope() as _charge_scope:
-                result = fn(*args, **kwargs)
+                if _allocation_step is None or _gap_depth or fn.__name__ != "solve_model":
+                    result = fn(*args, **kwargs)
+                else:
+                    result, args, kwargs = _allocation_step(args, kwargs)
+                    if result is None:
+                        result = fn(*args, **kwargs)
         finally:
             _route_note = (
                 _ROUTE_FALLBACK_NOTE[_route_depth]
@@ -27932,12 +27956,17 @@ def _solve_nlp_bb(
         int_sizes,
         strategy,
     )
+    if _CONE_ENABLED and getattr(model, "_rotated_cone_source", None) is not None:
+        tree = model._rotated_cone_source.wrap(tree, model)
     tree.initialize()
     rust_time += time.perf_counter() - t_rust_start
 
     # --- Compile NLP evaluator ---
     t_jax_start = time.perf_counter()
     evaluator = _make_evaluator(model)
+    if (_CONE_ENABLED and getattr(model, "_rotated_cone_source", None) is not None):
+        evaluator._rotated_cone_deadline = t_start + time_limit
+        evaluator._rotated_cone_bound_evaluator._rotated_cone_deadline = t_start + time_limit
     jax_time += time.perf_counter() - t_jax_start
 
     # --- Infer constraint bounds ---
@@ -28173,6 +28202,11 @@ def _solve_nlp_bb(
 
         # Update per-iteration time budget for NLP subproblem solves (issue #5).
         remaining = time_limit - elapsed
+        if (_CONE_ENABLED and getattr(model, "_rotated_cone_source", None) is not None):
+            # The caller may reclaim its reserved fallback time after finding
+            # an incumbent. Both owners follow the same effective deadline.
+            evaluator._rotated_cone_deadline = t_start + time_limit
+            evaluator._rotated_cone_bound_evaluator._rotated_cone_deadline = t_start + time_limit
         opts["max_wall_time"] = max(remaining, 0.1)
 
         # #1775 G6.2 (``DISCOPT_GDP_CONFIG_DEFER``): the held-back rest of the root
@@ -28265,7 +28299,10 @@ def _solve_nlp_bb(
         # that line for `_unconverged_fathom`; the flag carries it across the
         # Rust boundary so TreeManager can refuse to prune on the other kind.
         result_excl = np.zeros(n_batch, dtype=bool)
-        if cl_list:
+        # Exact-search FBBT must not narrow the accepted-point bound box.
+        # The root already propagates the widened outer model. Search clips
+        # only its private box below; no exact-search inference is a proof.
+        if cl_list and not (_CONE_ENABLED and getattr(model, "_rotated_cone_source", None) is not None):
             for i in range(n_batch):
                 node_lb_i = np.array(batch_lb[i])
                 node_ub_i = np.array(batch_ub[i])
@@ -28337,14 +28374,17 @@ def _solve_nlp_bb(
                     batch_lb[i] = list(delta["lb"])
                     batch_ub[i] = list(delta["ub"])
 
+        _cone_save_outer(evaluator, node_infeasible_mask)
         # Solve NLP at each node (no relaxation, no multistart for convex)
         t_jax_start = time.perf_counter()
 
         if _use_pounce_batch and n_batch > 1:
             result_ids, result_lbs, result_sols, result_feas, _batch_trusted = _solve_batch_pounce(
                 evaluator,
-                batch_lb,
-                batch_ub,
+                (batch_lb if not (_CONE_ENABLED and getattr(model, "_rotated_cone_source", None) is not None)
+                 else np.maximum(batch_lb, evaluator.variable_bounds[0])),
+                (batch_ub if not (_CONE_ENABLED and getattr(model, "_rotated_cone_source", None) is not None)
+                 else np.minimum(batch_ub, evaluator.variable_bounds[1])),
                 batch_ids,
                 n_vars,
                 constraint_bounds,
@@ -28426,6 +28466,11 @@ def _solve_nlp_bb(
             for i in range(n_batch):
                 node_lb = np.array(batch_lb[i])
                 node_ub = np.array(batch_ub[i])
+                if (_CONE_ENABLED and getattr(model, "_rotated_cone_source", None) is not None):
+                    # Exact-cone search is only a primal heuristic. Keep it in
+                    # its own nonnegative domain; bounding uses the wider outer
+                    # node box below and never trusts search infeasibility.
+                    node_lb, node_ub = _cone_search_bounds(evaluator, node_lb, node_ub)
 
                 if iteration == 0:
                     nlp_result = _solve_root_node_multistart(
@@ -28458,7 +28503,8 @@ def _solve_nlp_bb(
                     )
 
                 result_ids[i] = int(batch_ids[i])
-                if nlp_result.status in (SolveStatus.OPTIMAL, SolveStatus.ITERATION_LIMIT):
+                if (nlp_result.status in (SolveStatus.OPTIMAL, SolveStatus.ITERATION_LIMIT)
+                        or _cone_usable(nlp_result, evaluator)):
                     nlp_lb = nlp_result.objective
                     # Convex node bound is only valid if the relaxation reached
                     # KKT. ITERATION_LIMIT here means non-KKT and unpolished
@@ -28466,7 +28512,7 @@ def _solve_nlp_bb(
                     # objective is not a valid lower bound — decertify the gap
                     # (roadmap P0.3) while still using it as a branching point.
                     _serial_abstain = False
-                    if _model_is_convex and nlp_result.status == SolveStatus.ITERATION_LIMIT:
+                    if _model_is_convex and nlp_result.status != SolveStatus.OPTIMAL:
                         if _stall_abstain:
                             _serial_abstain = True
                         else:
@@ -28575,7 +28621,10 @@ def _solve_nlp_bb(
                 result_feas[i] = False
 
         # --- Feasibility pump after root node ---
-        if iteration == 0 and not _fp_ran:
+        # Generic pump/diving helpers pin variables on their model. This
+        # route's primal evaluator belongs to a separate exact-search model;
+        # its tree node solves own the clipped primal boxes and the deadline.
+        if iteration == 0 and not _fp_ran and not (_CONE_ENABLED and getattr(model, "_rotated_cone_source", None) is not None):
             _fp_ran = True
             best_root_idx = None
             best_root_obj = np.inf
@@ -28894,7 +28943,7 @@ def _solve_nlp_bb(
             result_lbs,
             result_sols,
             result_feas,
-            node_infeasible_mask,
+            _cone_outer_mask(evaluator, node_infeasible_mask),
             result_excl,
             **({} if _safe_points is None else {"point_values": _safe_points}),
         )
@@ -30098,6 +30147,10 @@ def _solve_node_nlp_pounce(
     opts["max_wall_time"] = min(30.0, caller_limit)
 
     def _attempt(start: np.ndarray, attempt_opts: dict):
+        attempt_opts = _cone_attempt_options(proxy, attempt_opts)
+        if attempt_opts is None:
+            return NLPResult(status=SolveStatus.TIME_LIMIT, x=start,
+                             objective=_INFEASIBILITY_SENTINEL)
         try:
             return solve_nlp_pounce(
                 proxy,  # type: ignore[arg-type]
@@ -30156,6 +30209,10 @@ def _solve_node_nlp_pounce(
         return res
 
     result = _attempt_once(np.asarray(x0, dtype=np.float64))
+    if (isinstance(getattr(evaluator, "_rotated_cone_deadline", None), (int, float))
+            and result.status == SolveStatus.TIME_LIMIT):
+        return result  # a finite timed-out iterate can already supply owned supports
+
     if result.status not in (SolveStatus.OPTIMAL, SolveStatus.ITERATION_LIMIT):
         for alt in (midpoint, off_center):
             if np.allclose(alt, x0, atol=1e-12):
@@ -30252,8 +30309,8 @@ def _solve_batch_pounce(
         _IPOPT_STATUS_MAP,
         IPOPT_LOCALLY_INFEASIBLE,
         _infer_constraint_bounds,
-        _IpoptCallbacks,
     )
+    from discopt.solvers.nlp_pounce import _make_pounce_callbacks
 
     n_batch = len(batch_ids)
     m = evaluator.n_constraints
@@ -30372,7 +30429,7 @@ def _solve_batch_pounce(
                 # never share mutable Python state. The JAX evaluator is
                 # pure/reentrant.
                 proxy = _BoundOverrideEvaluator(evaluator, node_lb, node_ub)
-                callbacks = _IpoptCallbacks(proxy)
+                callbacks = _make_pounce_callbacks(proxy)
                 problems.append(
                     pounce.Problem(
                         n=n_vars,
@@ -41072,3 +41129,40 @@ def _add_cut_witness(witnesses: list, x) -> None:
     witnesses.append(arr.copy())
     if len(witnesses) > _CUT_WITNESS_CAP:
         del witnesses[0]
+
+# Import-time pre-step selection: no entry-point wrapper and no hot solve locals.
+_allocation_step = None
+_CONE_ENABLED = os.environ.get("DISCOPT_ROTATED_CONE_ORACLE", "1").lower() in {"1","true","yes","on"}
+if _CONE_ENABLED or os.environ.get("DISCOPT_ALLOCATION_PROJECTION_MASTER", "0").lower() in {"1","true","yes","on"}:
+    from discopt._relax.allocation_dispatch import prepare as _allocation_prepare, cone_evaluator as _cone_evaluator
+    _allocation_step = functools.partial(_allocation_prepare, inspect.signature(solve_model))
+
+# Helpers return before ordinary native callbacks; no hidden wrapper frames.
+def _cone_save_outer(evaluator, mask):
+    if _CONE_ENABLED and hasattr(evaluator, "_rotated_cone_source"):
+        evaluator._allocation_outer_mask = mask.copy()
+
+def _cone_outer_mask(evaluator, ordinary):
+    return getattr(evaluator, "_allocation_outer_mask", ordinary) if _CONE_ENABLED else ordinary
+
+def _cone_search_bounds(evaluator, lower, upper):
+    bounds = evaluator.variable_bounds
+    return np.maximum(lower, bounds[0]), np.minimum(upper, bounds[1])
+
+def _cone_usable(result, evaluator):
+    return (_CONE_ENABLED and hasattr(evaluator, "_rotated_cone_deadline")
+            and result.status == SolveStatus.TIME_LIMIT
+            and result.objective is not None and np.isfinite(result.objective)
+            and result.x is not None and np.all(np.isfinite(result.x)))
+
+def _cone_attempt_options(proxy, options):
+    deadline = getattr(proxy, "_rotated_cone_deadline", None) if _CONE_ENABLED else None
+    if not isinstance(deadline, (int, float)):
+        return options
+    remaining = deadline - time.perf_counter()
+    if remaining <= 0:
+        return None
+    options = dict(options)
+    options["max_wall_time"] = min(options["max_wall_time"], remaining)
+    proxy._rotated_cone_deadline = min(deadline, time.perf_counter()+options["max_wall_time"])
+    return options
