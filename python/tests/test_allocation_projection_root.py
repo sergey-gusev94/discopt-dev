@@ -682,11 +682,14 @@ def test_expired_refusal_does_not_start_fresh_ordinary_budget(monkeypatch):
         assert result.bound is None and not result.bound_valid
 
 
-def test_stall_allows_round_progress_below_previous_best(monkeypatch):
+@pytest.mark.parametrize(
+    "exploration", [[1.0, -100.0, -10.0, -1.0], [1.0, -1.0, -10.0, -100.0]]
+)
+def test_stall_allows_price_exploration_below_previous_best(monkeypatch, exploration):
     m, *_ = family()
     plan = ap.recognize(m, time.perf_counter() + 5)
     original = ap.certify
-    values = iter([1.0, -100.0, -10.0, -1.0, 2.9, 2.9, 2.9, 2.9])
+    values = iter(exploration + [2.9, 2.9, 2.9, 2.9])
 
     def improving(*args):
         value, rows = original(*args)

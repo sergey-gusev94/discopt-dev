@@ -627,7 +627,7 @@ def root_bound(plan, time_limit, *, deterministic=False, clock=time.perf_counter
             prices = _prices(paid, point, budget)
             value, rows = certify(paid, prices, budget)
             rounds += 1
-            if previous is None or value - previous > 1e-6 * max(1.0, abs(best)):
+            if previous is None or abs(value - previous) > 1e-6 * max(1.0, abs(best)):
                 stalled = 0
             else:
                 stalled += 1
