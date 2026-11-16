@@ -2,8 +2,8 @@
 
 No model dependency or numerical import belongs in this module. Its helpers
 return before the ordinary recursive solve work, leaving baseline frames intact.
-DISCOPT_DISSECTION_LAYOUTS remains an experimental opt-in pending the protocol
-code panel and server decision; local paid floors establish no default benefit.
+The structural gate is enabled by default after the class-C decision run.
+Set DISCOPT_DISSECTION_LAYOUTS=0 before importing discopt to opt out.
 """
 
 import contextvars
@@ -11,13 +11,13 @@ import math
 import os
 import time
 
-AVAILABLE = os.environ.get("DISCOPT_DISSECTION_LAYOUTS", "0") == "1"
+AVAILABLE = os.environ.get("DISCOPT_DISSECTION_LAYOUTS", "1") == "1"
 CLOCK = time.perf_counter
 _SCOPES = contextvars.ContextVar("dissection_layouts_scopes", default=())
 
 
 def enabled():
-    return AVAILABLE and os.environ.get("DISCOPT_DISSECTION_LAYOUTS", "0") == "1"
+    return AVAILABLE and os.environ.get("DISCOPT_DISSECTION_LAYOUTS", "1") == "1"
 
 
 def begin(model):
