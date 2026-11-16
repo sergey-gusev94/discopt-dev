@@ -82,6 +82,29 @@ def test_scaled_partition_refuses_ambiguous_acceptance():
     assert not cuts
 
 
+@pytest.mark.parametrize("kind", [dm.VarType.CONTINUOUS, dm.VarType.INTEGER, dm.VarType.BINARY])
+def test_selectors_require_native_checked_integer_types(kind):
+    from discopt.solver import _integer_column_mask, _is_integer_feasible_solution
+    from discopt.warm_start import check_feasibility
+
+    m, _, _, y = model()
+    for yy in y:
+        yy.var_type = kind
+    point = np.array([0.0, 10.0, 0.5, 0.5])
+    cuts, _ = prepare(m)
+    assert check_feasibility(m, point)[0]  # row and bound checks
+    integer = np.flatnonzero(_integer_column_mask(m, len(point)))
+    integral = _is_integer_feasible_solution(point, integer, np.ones(len(integer), dtype=int))
+    if kind is dm.VarType.CONTINUOUS:
+        # Binary bounds and an exact simplex alone do not imply checked
+        # integrality. No option certificate may exclude this accepted point.
+        assert integral
+        assert not cuts
+    else:
+        assert not integral
+        assert cuts
+
+
 def test_clone_preserves_source_and_clears_source_records():
     m, *_ = model()
     m._source_nl_path = "not-a-real-file"
