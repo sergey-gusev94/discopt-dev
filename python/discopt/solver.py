@@ -9,6 +9,8 @@ Connects:
 
 from __future__ import annotations
 
+from discopt._rectangle_layouts_entry import prepare as _rectangle_layouts_prepare
+
 import collections
 import contextlib
 import contextvars
@@ -14656,6 +14658,11 @@ def solve_model(
     # (``now - t_start > time_limit``) and the reported wall time include the
     # preprocessing, and ``_remaining_budget()`` lets each preprocessing phase
     # clamp its own internal budget to the time actually left.
+    # Complete optional preparation before ordinary clocks and recursion.
+    # Reuse an existing local: the baseline caller-frame layout is unchanged.
+    _spent = _rectangle_layouts_prepare(locals())
+    if _spent is not None:
+        return _spent
     _solve_t0 = time.perf_counter()
 
     def _remaining_budget() -> float:

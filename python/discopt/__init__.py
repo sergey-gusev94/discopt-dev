@@ -25,6 +25,9 @@ solvers
     NLP solver backends: POUNCE (pure-Rust Ipopt port, the default) and cyipopt (Ipopt).
 """
 
+# Capture optional route availability before lazy solver imports.
+from . import _rectangle_layouts_entry as _rectangle_layouts_entry
+
 __version__ = "0.11.2.dev0"
 
 # Allow external distributions (e.g. the ``discopt-aggregation`` plugin) to
