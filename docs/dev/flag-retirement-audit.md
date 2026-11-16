@@ -206,7 +206,9 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 54 -->
+<!-- live-solver-math-gates: 55 -->
+
+_54 -> 55 (2026-11-16): `DISCOPT_SHARED_SERVICE_MODELS` adds a default-OFF paid station-pattern step; code-panel delta and main-based checks precede any decision run._
 
 _53 -> 54 (2026-11-14): `DISCOPT_FRUSTRATED_CYCLES` added default-OFF; kept OFF as a documented opt-in after the class C MINLP benchmark decision._
 
