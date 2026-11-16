@@ -329,7 +329,8 @@ def test_marker_line_reports_the_gate_once_per_solve(monkeypatch, capfd):
     result = _marker_model().solve(time_limit=10)
     assert result.bound_source == "exact_search"
     lines = [
-        ln for ln in capfd.readouterr().out.splitlines()
+        ln
+        for ln in capfd.readouterr().out.splitlines()
         if ln.startswith("[feature] name=boolean-exact ")
     ]
     assert len(lines) == 1
@@ -352,3 +353,36 @@ def test_no_marker_line_with_the_switch_off(monkeypatch, capfd):
     monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT", "0")
     _marker_model().solve(time_limit=10)
     assert "[feature]" not in capfd.readouterr().out
+
+
+def test_complete_certificate_preempts_optional_downstream_stages():
+    """An original-model exact certificate needs no later reform or primal seed."""
+    import os
+    import subprocess
+    import sys
+
+    script = """
+import discopt.modeling as dm
+from discopt._relax import binary_multilinear_reform
+import discopt.qubo_primal
+
+def unneeded(*args, **kwargs):
+    raise AssertionError("a downstream stage ran after an exact certificate")
+
+binary_multilinear_reform._reformulate = unneeded
+discopt.qubo_primal.qubo_local_search = unneeded
+m = dm.Model()
+x = m.binary("x", shape=(4,))
+m.maximize(x[0] * x[1] + x[2] * x[3])
+result = m.solve(time_limit=30)
+assert result.status == "optimal" and result.objective == result.bound == 2
+assert result.node_count == 0 and result.algorithm_route == "exact-boolean"
+"""
+    subprocess.run(
+        [sys.executable, "-c", script],
+        env=dict(os.environ, DISCOPT_BOOLEAN_EXACT="1", DISCOPT_BOOLEAN_EXACT_LEVELS="1"),
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )

@@ -176,7 +176,7 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 49 -->
+<!-- live-solver-math-gates: 51 -->
 
 _48 -> 49 (2026-11-01, #1917): `DISCOPT_OBBT_NS_STRICT` added default-OFF; §5 corpus panel run, kept OFF as a documented opt-out (row below)._
 
@@ -606,3 +606,13 @@ Two things are worth carrying forward:
    the caller "falls back to JAX"; it falls through to the tape. A docstring that
    describes a mechanism the tree does not ship is worse than a missing one — this
    audit's own `HEUR_ENTRY_SHARE` row was wrong *because* it trusted that docstring.
+
+## Exact Boolean benchmark candidate
+
+| Flag | Scope | Evidence and owner | Verdict |
+| --- | --- | --- | --- |
+| `DISCOPT_BOOLEAN_EXACT` | Complete exact Boolean polynomial optimization | MINLP benchmark boolean-exact topic; checked original witness and exact proof. | **Kept as a documented opt-out.** Default off for this baseline-based candidate. The code panel and corpus decision determine graduation. |
+| `DISCOPT_BOOLEAN_EXACT_LEVELS` | Bounded thin-level extension with a global flip quotient | Same owner; mathematical review complete, code and corpus review pending. | **Kept as a documented opt-out.** An explicit experimental route until both review and the benchmark decision pass. Requires the master switch at package import. |
+
+`DISCOPT_FEATURE_MARKERS` controls diagnostic output only. It prints nothing
+by default and changes no solver result or mathematical gate.

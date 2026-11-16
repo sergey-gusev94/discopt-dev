@@ -63,3 +63,25 @@ assert a.levels_enabled() == {startup == "1"}
         text=True,
         timeout=30,
     )
+
+
+def test_startup_disabled_level_extension_cannot_be_enabled_later():
+    env = dict(os.environ, DISCOPT_BOOLEAN_EXACT="1", DISCOPT_BOOLEAN_EXACT_LEVELS="0")
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import os, discopt
+from discopt import _boolean_availability as a
+assert a.AVAILABLE and not a.LEVELS_AVAILABLE
+os.environ['DISCOPT_BOOLEAN_EXACT_LEVELS']='1'
+assert a.enabled() and not a.levels_enabled()
+""",
+        ],
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )

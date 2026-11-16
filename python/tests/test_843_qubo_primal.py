@@ -118,6 +118,8 @@ def test_843_degree_cap_and_linear_are_not_qubo():
 def test_843_small_qubo_full_solve_seeds_incumbent_by_default(monkeypatch, caplog):
     """End-to-end at the graduated DEFAULT (env unset): the QUBO primal seeds the
     incumbent and the solve certifies the optimum — soundly (obj <= optimum)."""
+    # Exercise this downstream stage; a complete Boolean proof can preempt it.
+    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT", "0")
     monkeypatch.delenv("DISCOPT_QUBO_PRIMAL", raising=False)
     # The QUBO primal seeds the SPATIAL path. Since #1619 (C-01b) a QUBO this size
     # is linearized exactly and solved as a MILP instead; the seed still serves a
@@ -141,6 +143,8 @@ def test_843_small_qubo_full_solve_seeds_incumbent_by_default(monkeypatch, caplo
 
 def test_843_optout_restores_legacy_path(monkeypatch):
     """DISCOPT_QUBO_PRIMAL=0 is the graduation opt-out: the search is never invoked."""
+    # Exercise this downstream stage; a complete Boolean proof can preempt it.
+    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT", "0")
     import discopt.qubo_primal as qp
 
     calls: list[int] = []

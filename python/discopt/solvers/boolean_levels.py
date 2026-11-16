@@ -246,7 +246,8 @@ def try_solve_levels(model, *, deadline, activity=None, max_action_seconds=300.0
             or any(type(r) is not Constraint or r.rhs != 0 for r in model._constraints)
         ):
             return None
-        budget = _Budget(min(deadline, started + min(0.6, 0.01 * max(0, deadline - started))))
+        gate_seconds = min(0.6, 0.01 * max(0, deadline - started))
+        budget = _Budget(min(deadline, started + gate_seconds))
         source = _Source(model, budget, max_variables=40001)
         declaration = tuple(
             (id(v), v.shape, v.var_type, np.asarray(v.lb).tobytes(), np.asarray(v.ub).tobytes())
@@ -406,7 +407,7 @@ def try_solve_levels(model, *, deadline, activity=None, max_action_seconds=300.0
 
         remaining = deadline - time.perf_counter()
         action_started = time.perf_counter()
-        action_seconds = min(max_action_seconds, remaining / 2)
+        action_seconds = min(300.0, max_action_seconds, remaining / 2)
         answer = boolean_levels_solve(integer_fields, integer_edges, first, second, action_seconds)
         if answer is None:
             return None

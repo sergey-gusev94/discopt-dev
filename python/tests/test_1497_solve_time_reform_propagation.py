@@ -74,6 +74,8 @@ def _counting_raiser(exc_factory, calls):
 
 
 def test_binary_multilinear_defect_fails_the_solve(monkeypatch):
+    # Exercise this downstream stage; a complete Boolean proof can preempt it.
+    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT", "0")
     calls: list[int] = []
     monkeypatch.setattr(
         bml, "_reformulate", _counting_raiser(lambda: _Boom("injected bml defect"), calls)
@@ -84,6 +86,8 @@ def test_binary_multilinear_defect_fails_the_solve(monkeypatch):
 
 
 def test_binary_multilinear_unsupported_still_skips(monkeypatch):
+    # Exercise this downstream stage; a complete Boolean proof can preempt it.
+    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT", "0")
     calls: list[int] = []
     monkeypatch.setattr(
         bml, "_reformulate", _counting_raiser(lambda: bml._Unsupported("injected"), calls)

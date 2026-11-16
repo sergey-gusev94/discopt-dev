@@ -3,17 +3,24 @@
 import os
 
 
-def _on(name):
-    return os.environ.get(name, "0").strip().lower() in {"1", "true", "yes", "on"}
+def _env_flag(name, *, default=False):
+    return os.environ.get(name, "1" if default else "0").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
 
 
-AVAILABLE = _on("DISCOPT_BOOLEAN_EXACT")
-LEVELS_AVAILABLE = AVAILABLE and _on("DISCOPT_BOOLEAN_EXACT_LEVELS")
+AVAILABLE = _env_flag("DISCOPT_BOOLEAN_EXACT", default=False)
+LEVELS_AVAILABLE = AVAILABLE and _env_flag("DISCOPT_BOOLEAN_EXACT_LEVELS", default=False)
 
 
 def enabled():
-    return AVAILABLE and _on("DISCOPT_BOOLEAN_EXACT")
+    return AVAILABLE and _env_flag("DISCOPT_BOOLEAN_EXACT", default=False)
 
 
 def levels_enabled():
-    return enabled() and LEVELS_AVAILABLE and _on("DISCOPT_BOOLEAN_EXACT_LEVELS")
+    return (
+        enabled() and LEVELS_AVAILABLE and _env_flag("DISCOPT_BOOLEAN_EXACT_LEVELS", default=False)
+    )
