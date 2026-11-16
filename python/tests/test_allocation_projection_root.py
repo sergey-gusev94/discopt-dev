@@ -701,3 +701,34 @@ def test_stall_allows_price_exploration_below_previous_best(monkeypatch, explora
     monkeypatch.setattr(ap, "_lp_point", lambda *args: np.ones(1))
     result = ap.root_bound(plan, 60, deterministic=True)
     assert result.bound == 2.9 and result.rounds == 8
+
+
+def test_admitted_floor_preserves_earlier_convex_kernel_timing():
+    script = """
+import time
+from discopt import Model
+from discopt.solvers import _convex_kernel as ck
+def decline(*args,**kwargs):
+ time.sleep(.02)
+ return None
+ck.try_convex_solve=decline
+ck.last_attempt_seconds=lambda:.02
+ck.last_attempt_rust_seconds=lambda:.01
+m=Model();x=m.continuous('x',lb=0);y=m.binary('y')
+m.subject_to(x==1);m.subject_to(x-y<=0);m.minimize(2*x*x+y)
+r=m.solve(time_limit=2,threads=1,max_nodes=1)
+assert r.solver_stats['allocation_projection/root_bound']>2.9
+assert r.wall_time>=.02 and r.rust_time>=.01,(r.wall_time,r.rust_time)
+assert abs(r.wall_time-r.rust_time-r.python_time)<1e-8
+"""
+    env = {
+        **os.environ,
+        "DISCOPT_ALLOCATION_PROJECTION_MASTER": "1",
+        "DISCOPT_ROTATED_CONE_ORACLE": "0",
+        "DISCOPT_CONVEX_KERNEL": "1",
+        "DISCOPT_CONVEX_KERNEL_DEFER_TO_ROUTE": "0",
+    }
+    result = subprocess.run(
+        [sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=30
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

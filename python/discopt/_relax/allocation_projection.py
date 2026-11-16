@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import importlib.util
+import logging
 import math
 import os
 import sys
@@ -31,6 +32,8 @@ try:
     HIGHSPY_AVAILABLE = importlib.util.find_spec("highspy") is not None
 except (ImportError, ValueError):
     HIGHSPY_AVAILABLE = False
+
+_logger = logging.getLogger(__name__)
 
 MAX_BITS = 4096
 GATE_WORK = 2_000_000
@@ -657,9 +660,9 @@ def root_bound(plan, time_limit, *, deterministic=False, clock=time.perf_counter
             point = _lp_point(paid, bank, budget.deadline)
             if point is None:
                 break
-    except Exception:
+    except Exception as exc:
         # Proposals are untrusted; backend/numerical failures keep completed proofs.
-        pass
+        _logger.debug("allocation pricing stopped; retaining completed proofs: %s: %s", type(exc).__name__, exc)
     if best is None:
         raise Refuse("no completed root certificate")
     return Certificate(best, plan.signature, clock() - start, rounds)
@@ -677,7 +680,6 @@ class SolveState:
     started: float | None = None
     limit: float | None = None
     anchor_pending: bool = False
-    timing_before: object = None
 
 
 @contextlib.contextmanager
@@ -749,9 +751,6 @@ def pre_step(signature_, args, kwargs):
     start = time.perf_counter()
     state.started, state.limit = start, float(limit)
     state.anchor_pending = True
-    from discopt import _timing
-
-    state.timing_before = _timing.snapshot()
     try:
         plan = recognize(state.model, start + (limit if _deterministic(opts) else min(limit, 2.0)))
         state.applicable = True
@@ -816,20 +815,6 @@ def retain_result(model, result):
                     }
                 )
                 result.solver_stats = stats
-    if (
-        state.started is not None
-        and state.timing_before is not None
-        and isinstance(result, SolveResult)
-    ):
-        from discopt import _timing
-
-        elapsed = time.perf_counter() - state.started
-        spent = _timing.since(state.timing_before)
-        result.wall_time = elapsed
-        result.rust_time = min(spent["rust"] + spent["pounce"], elapsed)
-        result.pounce_time = min(spent["pounce"], result.rust_time)
-        result.python_time = max(0.0, elapsed - result.rust_time)
-        result.jax_time = min(spent["jax"], result.python_time)
     if os.environ.get("DISCOPT_FEATURE_MARKERS", "0") == "1":
         print(
             f"[allocationprojection-root] rounds={cert.rounds if cert else 0} "
