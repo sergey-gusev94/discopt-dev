@@ -9,8 +9,9 @@ import sys
 import pytest
 
 
+@pytest.mark.parametrize("onehot", ["0", "1"])
 @pytest.mark.parametrize("route", ["worker", "inline", "inline_off"])
-def test_ordinary_entropy_caller_chain(route, tmp_path):
+def test_ordinary_entropy_caller_chain(route, onehot, tmp_path):
     if sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12):
         pytest.skip("the recorded solve-frame contract is for CPython 3.12")
     root = Path(__file__).parent
@@ -23,6 +24,7 @@ def test_ordinary_entropy_caller_chain(route, tmp_path):
     env.update(OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1", RAYON_NUM_THREADS="1")
     if route == "inline_off":
         env.update({switch: "0" for switch in fixture["off_switches"]})
+    env["DISCOPT_ONEHOT_TRANSPORT_FLOOR"] = onehot
     subprocess.run(
         [sys.executable, str(root / "_frame_layout_probe.py"),
          "inline" if route == "inline_off" else route, str(output)],

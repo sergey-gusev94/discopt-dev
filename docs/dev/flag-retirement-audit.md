@@ -205,7 +205,7 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 54 -->
+<!-- live-solver-math-gates: 55 -->
 
 _53 -> 54 (2026-11-14): `DISCOPT_FRUSTRATED_CYCLES` added default-OFF; kept OFF as a documented opt-in after the class C MINLP benchmark decision._
 
@@ -759,3 +759,10 @@ scoped [-1,1] policy before preprocessing. The frozen baseline is unchanged.
 | Flag | Evidence | Verdict |
 | --- | --- | --- |
 | `DISCOPT_DISSECTION_LAYOUTS` | Class C paired full-corpus decision: 36 materially better unfinished bounds across fo, m, no and o layouts, none worse, no clear loss; outside ratio 1.001 and gate cost 0.0231%. The gate covers 41 layouts, including 34 with positive slack. | **ON by default.** A bounded tolerance-paid floor preserves original point checks and publishes only above the native bound. Opt out with `=0` before import. |
+
+
+## Conditioned assignment floors and DAG search
+
+| Flag | Scope | Evidence | Verdict |
+| --- | --- | --- | --- |
+| `DISCOPT_ONEHOT_TRANSPORT_FLOOR` | Exact conditioned assignment floors and checked DAG path certificates; paid scalar bounds on partial search | Mathematics and code panels clean; paired full-corpus decision has six exact completions and eleven materially better bounds, no loss | Default OFF in this integration commit; the decision's default flip is separate. |
