@@ -618,6 +618,7 @@ def root_bound(plan, time_limit, *, deterministic=False, clock=time.perf_counter
     best = None
     rounds = 0
     stalled = 0
+    previous = None
     stored_bytes = private_bytes
     try:
         for _ in range(MAX_ROUNDS):
@@ -626,11 +627,12 @@ def root_bound(plan, time_limit, *, deterministic=False, clock=time.perf_counter
             prices = _prices(paid, point, budget)
             value, rows = certify(paid, prices, budget)
             rounds += 1
-            if best is None or value - best > 1e-6 * max(1.0, abs(best)):
+            if previous is None or value - previous > 1e-6 * max(1.0, abs(best)):
                 stalled = 0
             else:
                 stalled += 1
             best = value if best is None else max(best, value)
+            previous = value
             if stalled >= 3:
                 break
             bank.extend((j, k, beta) for j, (k, beta) in enumerate(rows))

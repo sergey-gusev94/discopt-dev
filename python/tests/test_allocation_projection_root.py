@@ -680,3 +680,19 @@ def test_expired_refusal_does_not_start_fresh_ordinary_budget(monkeypatch):
         assert a is args and k is kwargs
         assert result.status == "time_limit"
         assert result.bound is None and not result.bound_valid
+
+
+def test_stall_allows_round_progress_below_previous_best(monkeypatch):
+    m, *_ = family()
+    plan = ap.recognize(m, time.perf_counter() + 5)
+    original = ap.certify
+    values = iter([1.0, -100.0, -10.0, -1.0, 2.9, 2.9, 2.9, 2.9])
+
+    def improving(*args):
+        value, rows = original(*args)
+        return min(value, next(values)), rows
+
+    monkeypatch.setattr(ap, "certify", improving)
+    monkeypatch.setattr(ap, "_lp_point", lambda *args: np.ones(1))
+    result = ap.root_bound(plan, 60, deterministic=True)
+    assert result.bound == 2.9 and result.rounds == 8
