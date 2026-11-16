@@ -14733,3 +14733,10 @@ def from_description(
             print(f"LLM explanation: {content}")
 
     return builder.model
+
+# Snapshot availability once; changing an unavailable feature requires a new
+# process. No new ordinary-solve local, cell or live frame is introduced.
+_LOCATION_ALLOCATION_AVAILABLE = __import__("os").environ.get("DISCOPT_LOCATION_ALLOCATION", "0") == "1"
+if _LOCATION_ALLOCATION_AVAILABLE:
+    from discopt._relax.location_allocation import enabled_solve as _location_allocation_solve
+    Model.solve = _location_allocation_solve(Model.solve)
