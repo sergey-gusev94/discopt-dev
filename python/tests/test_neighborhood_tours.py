@@ -1,0 +1,130 @@
+"""Contracts for independent, tolerance-paid neighborhood tour certificates."""
+import inspect
+import os
+import subprocess
+import sys
+from fractions import Fraction as F
+
+import numpy as np
+import pytest
+from discopt import Model
+import discopt.modeling as dm
+from discopt.solvers import neighborhood_tours as nt
+
+
+def model(n=3, extra=None, reverse=False):
+    m = Model()
+    p = [m.continuous(f'p{i}', lb=-2, ub=10*n) for i in range(n)]
+    edges = [(i, j) for i in range(n) for j in range(i+1, n)]
+    if extra is not None:
+        edges.append(extra)
+    y = [m.binary(f'y{k}') for k in range(len(edges))]
+    for i in range(n):
+        m.add_constraint((p[i]-10*i)**2 <= 1)
+        # The parallel binary is deliberately included at BOTH endpoints.
+        m.add_constraint(sum(y[k] for k, (a, b) in enumerate(edges) if i in (a, b)) == 2)
+    m.minimize(sum(y[k]*dm.sqrt((p[b]-p[a])**2 if reverse else (p[a]-p[b])**2)
+                   for k, (a, b) in enumerate(edges)))
+    return m
+
+
+@pytest.mark.parametrize('edge', [(0, 1), (1, 0), (0, 0)])
+def test_simple_graph_gate_with_consistent_degree_rows(edge):
+    with pytest.raises(nt.Refusal, match='parallel|self-loop|non-pair'):
+        nt.Capture(model(4, edge))
+
+
+def test_direction_and_private_region_contract():
+    c = nt.Capture(model(reverse=True))
+    assert c.edges == [(0, 1), (0, 2), (1, 2)]
+    assert c.allowance > F(1, 10**5)*c.sum_G
+    # verify_point's scale/distance band can exceed the targeted 1e-4 band.
+    assert c.regions[2]['r2'][0] > 1+F(1, 10**4)
+
+
+def test_near_tolerance_native_accepted_point_is_preserved():
+    from discopt.validation.feasibility import verify_point
+    m = model()
+    point = np.array([1+2e-8, 9., 19., 1., 1., 1.])
+    checked = verify_point(m, point, with_objective=True)
+    assert checked.ok, checked.reason
+    c = nt.Capture(m)
+    lower, *counts = c.bound(2.)
+    near_integer_objective = 2*(19-point[0])*(1-9e-6)
+    assert lower <= near_integer_objective < 36
+    assert counts[-1]
+
+
+@pytest.mark.parametrize('q', [F(0), F(1, 2**1074), F(2), F(10**100)])
+def test_roots_are_upper_certificates_at_zero_and_tiny_values(q):
+    r = nt.rootup(q)
+    assert r >= 0 and r*r >= q
+    with pytest.raises(nt.Refusal, match='domain'):
+        nt.rootup(-F(1, 2**1074))
+
+
+def test_zero_length_norm_uses_holder_error():
+    m = model()
+    c = nt.Capture(m)
+    p = m._variables[0]
+    interval, error = c.eval(dm.sqrt((p-p)**2))
+    assert interval[0] == 0 and error > 0
+
+
+def ordinary(model, time_limit=60, **kwargs):
+    return None
+
+
+@pytest.mark.parametrize('args,kwargs', [((60,), {}), ((), {'time_limit': 60}),
+                                        ((), {'time_limit': None})])
+def test_refusal_retains_argument_objects_and_model(monkeypatch, args, kwargs):
+    monkeypatch.setattr(nt, 'neighborhood_tours_enabled', lambda: True)
+    m = Model()
+    x = m.continuous('x', lb=-1, ub=1)
+    m.minimize(dm.sin(x))
+    before = tuple(m._variables), tuple(m._constraints), m._objective
+    got_args, got_kwargs = nt.prepare(m, ordinary, args, kwargs)
+    assert got_args is args and got_kwargs is kwargs
+    assert before == (tuple(m._variables), tuple(m._constraints), m._objective)
+    assert nt._PLANS.get() is None
+
+
+def test_startup_availability_snapshot():
+    script = """import os
+from discopt._solve_features import neighborhood_tours_enabled
+os.environ['DISCOPT_NEIGHBORHOOD_TOURS']='1'
+assert not neighborhood_tours_enabled()
+"""
+    env = {**os.environ, 'DISCOPT_NEIGHBORHOOD_TOURS': '0'}
+    subprocess.run([sys.executable, '-c', script], env=env, check=True, timeout=20)
+
+
+def test_baseline_wrapper_frame_fingerprint():
+    import discopt.modeling.core as core
+    wrapper = Model.solve.__code__
+    assert wrapper.co_varnames == ('model', 'args', 'kwargs', 'owner', 'result', 'solution_state_fingerprint')
+    assert (wrapper.co_stacksize, wrapper.co_freevars, wrapper.co_cellvars) == (7, ('fn',), ())
+    assert '_tours' not in ' '.join(inspect.unwrap(Model.solve).__code__.co_varnames)
+
+
+def test_interrupted_search_never_publishes_visited_leaf_minimum():
+    from discopt._rust import neighborhood_tours_bound
+    c = nt.Capture(model(5))
+    centers = [nt.enclosure(x) for r in c.regions for x in r['center']]
+    radii = [nt.enclosure(x) for r in c.regions for x in r['r2']]
+    value, nodes, leaves, evaluations, complete = neighborhood_tours_bound(
+        5, 1, centers, radii, c.edges, [], [], [], 2., maxnodes=0)
+    assert not complete and nodes == 1 and leaves == 0 and evaluations > 0
+    assert 0 <= value <= 76
+
+
+def test_keep_incumbent_fallback_withholds_bound():
+    from discopt.modeling.core import Solution
+    # The ordinary fallback's result must retain its independent provenance.
+    m = model()
+    proof = nt.Proof(35., .01, m, (), 1e-4, None, 1, 1, 1, True)
+    nt._PLANS.set({id(m): proof})
+    nt.refuse_incumbent_fallback()
+    assert proof.refused == 'keep-the-incumbent fallback'
+    nt.abort(m)
+    assert nt._PLANS.get() is None

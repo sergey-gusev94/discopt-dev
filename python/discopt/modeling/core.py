@@ -59,6 +59,10 @@ from typing import (
 
 import numpy as np
 
+from discopt._solve_features import NEIGHBORHOOD_TOURS_AVAILABLE as _TOURS_AVAILABLE
+if _TOURS_AVAILABLE:
+    from discopt.solvers.neighborhood_tours import prepare as _tours_prepare, finish as _tours_finish, abort as _tours_abort
+
 from discopt.constants import SENTINEL_THRESHOLD as _SENTINEL_THRESHOLD
 
 
@@ -4557,7 +4561,7 @@ _NON_GAP_CERTIFICATE_STATUSES = frozenset({"infeasible"})
 #:   the true optimum of MINLPLib ``ex1252a`` on a faithfully translated model,
 #:   so the number is information, not a certificate.
 BOUND_SOURCES = frozenset(
-    {"bnb_tree", "convex_proof", "root_relaxation", "lp_dual", "external_solver"}
+    {"bnb_tree", "convex_proof", "root_relaxation", "lp_dual", "external_solver", "neighborhood_tours"}
 )
 
 #: Statuses that make no claim about the GLOBAL problem (#1148). Imported from
@@ -6173,6 +6177,10 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
     try:
         with model.saved_bounds(vars_entry):
             yield True
+    except BaseException:
+        if _TOURS_AVAILABLE:
+            _tours_abort(model)
+        raise
     finally:
         try:
             grew = len(model._variables) != len(vars_entry) or any(
@@ -6210,7 +6218,11 @@ def _solve_leaves_model_unchanged(fn):
     @_functools.wraps(fn)
     def wrapper(model, *args, **kwargs):
         with _solve_owns_model(model) as owner:
+            if owner and _TOURS_AVAILABLE:
+                args, kwargs = _tours_prepare(model, fn, args, kwargs)
             result = fn(model, *args, **kwargs)
+        if owner and _TOURS_AVAILABLE:
+            _tours_finish(model, result)
         if owner and getattr(result, "_problem_fingerprint", None) is not None:
             from discopt._evaluator_cache import solution_state_fingerprint
 
