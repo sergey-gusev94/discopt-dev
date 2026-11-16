@@ -56,7 +56,31 @@ def end(model):
     _SCOPES.set(_SCOPES.get()[:-1])
 
 
-def prepare(model, started, time_limit, options):
+def prepare(
+    model,
+    started,
+    time_limit,
+    *,
+    stream=False,
+    verify_incumbent=True,
+    solver=None,
+    threads=1,
+    initial_solution=None,
+    warm_start=None,
+    lazy_constraints=None,
+    incumbent_callback=None,
+    node_callback=None,
+    cut_callback=None,
+    debug=None,
+    llm=False,
+    sensitivity=False,
+    partitions=0,
+    gauss_newton=False,
+    skip_convex_check=False,
+    tuning=None,
+    nlp_bb=None,
+    kwargs=None,
+):
     state = _current(model)
     if (
         not enabled()
@@ -68,29 +92,26 @@ def prepare(model, started, time_limit, options):
         return started
     before = CLOCK()
     if (
-        options.get("stream")
-        or not options.get("verify_incumbent", True)
-        or options.get("solver") not in (None, "bb")
-        or options.get("threads", 1) != 1
+        stream
+        or not verify_incumbent
+        or solver not in (None, "bb")
+        or threads != 1
         or any(
-            options.get(k) is not None
-            for k in (
-                "initial_solution",
-                "warm_start",
-                "lazy_constraints",
-                "incumbent_callback",
-                "node_callback",
-                "cut_callback",
-                "debug",
+            v is not None
+            for v in (
+                initial_solution,
+                warm_start,
+                lazy_constraints,
+                incumbent_callback,
+                node_callback,
+                cut_callback,
+                debug,
             )
         )
-        or any(
-            options.get(k)
-            for k in ("llm", "sensitivity", "partitions", "gauss_newton", "skip_convex_check")
-        )
-        or options.get("tuning") is not None
-        or options.get("nlp_bb") is not None
-        or any(k != "max_nodes" for k in options.get("kwargs", {}))
+        or any((llm, sensitivity, partitions, gauss_newton, skip_convex_check))
+        or tuning is not None
+        or nlp_bb is not None
+        or any(k != "max_nodes" for k in (kwargs or {}))
     ):
         return started
     from discopt.solvers.dissection_layouts import analyze
@@ -99,8 +120,9 @@ def prepare(model, started, time_limit, options):
     state["analysis"] = analyze(model, max(0.0, state["feature_limit"] - (CLOCK() - before) - 0.05))
     state["analysis"].seconds = max(0.0, CLOCK() - before)
     state["started"] = started
-    # Refused work is additive gate cost, not a reduction of ordinary route budgets.
-    return started + (CLOCK() - before) if state["analysis"].floor is None else started
+    # Only a structural refusal refunds its interval to the ordinary route.
+    # Once admitted, search work is charged even if no floor results.
+    return started if state["analysis"].applicable else started + (CLOCK() - before)
 
 
 def finish(model, result):
@@ -126,6 +148,12 @@ def finish(model, result):
         from discopt.solvers._layout_proof import CAPTURE_WORK, MAX_WORK, Budget, Refuse
         from discopt.solvers.dissection_layouts import downward, fingerprint
 
+        lower = downward(r.floor)
+        bound = result.bound
+        if bound is not None and math.isfinite(float(bound)) and float(bound) >= lower:
+            return result
+        if bound is not None and math.isnan(float(bound)):
+            raise Refuse("nonfinite native bound")
         check = Budget(
             CLOCK() + max(0.0, state.get("feature_limit", 5.0) - r.seconds),
             min(CAPTURE_WORK, max(0, MAX_WORK - r.work)),
@@ -134,26 +162,17 @@ def finish(model, result):
         r.work += check.work
         if signature != r.signature:
             raise Refuse("declared source changed")
-        lower = downward(r.floor)
         if result.objective is not None:
             incumbent = float(result.objective)
             if not math.isfinite(incumbent) or Fraction(incumbent) < r.floor:
                 raise Refuse("incumbent below the certificate")
             if Fraction(incumbent) - r.floor <= Fraction(1, 10**9):
                 raise Refuse("paid floor is not an exact-optimum certificate")
-        bound = result.bound
-        if bound is not None and math.isnan(float(bound)):
-            raise Refuse("nonfinite native bound")
-        native_valid = (
-            bool(result.bound_valid) and bound is not None and math.isfinite(float(bound))
-        )
-        native_wins = native_valid and float(bound) >= lower
-        new_bound = float(bound) if native_wins else lower
-        provenance = result.bound_source if native_wins else "root_relaxation"
+        new_bound = lower
         root = getattr(result, "root_bound", None)
         new_root = (
             max(lower, float(root))
-            if native_valid and root is not None and math.isfinite(float(root))
+            if result.bound_valid and root is not None and math.isfinite(float(root))
             else lower
         )
         from discopt.solvers._gap import reported_gap
@@ -169,8 +188,8 @@ def finish(model, result):
         wall_time = max(float(result.wall_time or 0.0), CLOCK() - state["started"])
         # All fallible derivation precedes publication. A later instrumentation
         # failure cannot turn a published valid floor into a reported refusal.
+        result._set_bound(new_bound, valid=True, source="root_relaxation")
         acted = True
-        result._set_bound(new_bound, valid=True, source=provenance)
         result.root_bound = new_root
         result.gap = new_gap
         result.root_gap = new_root_gap

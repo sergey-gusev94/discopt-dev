@@ -10182,7 +10182,16 @@ class Model:
         _ubm_snapshot = _ubm_use_counts(self)
 
         if _dissection_layouts_entry.enabled():
-            _t_solve0 = _dissection_layouts_entry.prepare(self, _t_solve0, time_limit, locals())
+            _t_solve0 = _dissection_layouts_entry.prepare(
+                self, _t_solve0, time_limit, stream=stream,
+                verify_incumbent=verify_incumbent, solver=solver, threads=threads,
+                initial_solution=initial_solution, warm_start=warm_start,
+                lazy_constraints=lazy_constraints, incumbent_callback=incumbent_callback,
+                node_callback=node_callback, cut_callback=cut_callback, debug=debug,
+                llm=llm, sensitivity=sensitivity, partitions=partitions,
+                gauss_newton=gauss_newton, skip_convex_check=skip_convex_check,
+                tuning=tuning, nlp_bb=nlp_bb, kwargs=kwargs,
+            )
 
         # --- #1537 C: exact recentring of large-offset variables (default ON; =0 opts out) ---
         # A box far from the origin is the same model in coordinates ``x = z + c``

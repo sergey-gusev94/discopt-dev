@@ -5,6 +5,7 @@ import math
 import os
 import subprocess
 import sys
+from copy import deepcopy
 from fractions import Fraction as Q
 from pathlib import Path
 from types import SimpleNamespace
@@ -282,7 +283,8 @@ def test_changed_declared_model_refuses(monkeypatch):
         entry._SCOPES.reset(token)
 
 
-def test_refusal_refunds_preparation_but_does_not_change_arguments(monkeypatch):
+@pytest.mark.parametrize("admitted", [False, True])
+def test_only_structural_refusal_refunds_preparation(monkeypatch, admitted):
     monkeypatch.setattr(entry, "AVAILABLE", True)
     monkeypatch.setenv("DISCOPT_DISSECTION_LAYOUTS", "1")
     m = rooms()[0]
@@ -293,13 +295,16 @@ def test_refusal_refunds_preparation_but_does_not_change_arguments(monkeypatch):
 
     monkeypatch.setattr(entry, "CLOCK", clock)
     monkeypatch.setattr(entry.time, "perf_counter", clock)
-    monkeypatch.setattr(adapter, "analyze", lambda *args: adapter.Analysis(reason="refused"))
-    options = {"time_limit": 60, "threads": 1}
+    monkeypatch.setattr(
+        adapter, "analyze", lambda *args: adapter.Analysis(applicable=admitted, reason="stopped")
+    )
+    options = {"max_nodes": 100}
     entry.begin(m)
     try:
-        start = entry.prepare(m, 5.0, 60, options)
-        assert start == pytest.approx(5.3)
-        assert options == {"time_limit": 60, "threads": 1}
+        start = entry.prepare(m, 5.0, 60, threads=1, kwargs=options)
+        assert start == pytest.approx(5.0 if admitted else 5.3)
+        assert options == {"max_nodes": 100}
+        assert entry._current(m)["analysis"].floor is None
     finally:
         entry.end(m)
     assert entry._SCOPES.get() == ()
@@ -466,27 +471,59 @@ def test_unsupported_publication_options_leave_budgets_untouched(monkeypatch, op
     monkeypatch.setattr(adapter, "analyze", lambda *args: pytest.fail("unsupported route admitted"))
     entry.begin(m)
     try:
-        assert entry.prepare(m, 7.0, 60.0, options) == 7.0
+        assert entry.prepare(m, 7.0, 60.0, **options) == 7.0
         assert entry._current(m)["analysis"] is None
     finally:
         entry.end(m)
 
 
 @pytest.mark.parametrize("native_valid", [False, True])
-def test_publication_preserves_only_verified_native_bounds(monkeypatch, native_valid):
+@pytest.mark.parametrize("native_bound", [1, 2])
+def test_native_bound_at_least_floor_keeps_entire_result(
+    monkeypatch, capsys, native_valid, native_bound
+):
     monkeypatch.setattr(entry, "AVAILABLE", True)
     monkeypatch.setenv("DISCOPT_DISSECTION_LAYOUTS", "1")
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     m = rooms()[0]
     a, token = attach(m, 1)
     result = SolveResult(status="time_limit", objective=3, bound=None, gap_certified=False)
-    result._set_bound(2, valid=native_valid, source="bnb_tree" if native_valid else None)
+    result._set_bound(native_bound, valid=native_valid, source="bnb_tree" if native_valid else None)
     result.root_bound = 2
+    result.gap = 0.0  # A native absolute-gap stamp must survive unchanged too.
+    result.root_gap = 0.0
+    result.wall_time = 0.125
+    result.solver_stats = {"native": 42}
+    before = deepcopy(vars(result))
+    monkeypatch.setattr(
+        adapter, "fingerprint", lambda *args: pytest.fail("unused publication audit")
+    )
+    try:
+        assert entry.finish(m, result) is result
+        assert vars(result) == before
+        assert "applicable=1 acted=0" in capsys.readouterr().out
+    finally:
+        entry._SCOPES.reset(token)
+
+
+@pytest.mark.parametrize("native_valid", [False, True])
+def test_only_higher_floor_is_published(monkeypatch, capsys, native_valid):
+    monkeypatch.setattr(entry, "AVAILABLE", True)
+    monkeypatch.setenv("DISCOPT_DISSECTION_LAYOUTS", "1")
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    m = rooms()[0]
+    a, token = attach(m, 1)
+    result = SolveResult(status="time_limit", objective=3, bound=None, gap_certified=False)
+    result._set_bound(0.5, valid=native_valid, source="bnb_tree" if native_valid else None)
+    result.root_bound = 0.25
     try:
         entry.finish(m, result)
-        assert result.bound == (2 if native_valid else 1)
-        assert result.root_bound == (2 if native_valid else 1)
+        assert result.bound == 1
+        assert result.root_bound == 1
         assert result.bound_valid
-        assert result.bound_source == ("bnb_tree" if native_valid else "root_relaxation")
+        assert result.bound_source == "root_relaxation"
         assert not result.gap_certified
+        assert result.solver_stats["dissection-layouts/floor"] == 1
+        assert "applicable=1 acted=1" in capsys.readouterr().out
     finally:
         entry._SCOPES.reset(token)
