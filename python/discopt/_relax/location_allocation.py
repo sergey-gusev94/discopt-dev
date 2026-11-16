@@ -628,12 +628,7 @@ def _costs(structure, member, weights):
     structure.work.charge(m*n*n*(len(member)+1)+m*n*len(member)+2*m*len(member)+n)
     ww = np.array([down(x) for x in weights])
     value = np.zeros(len(member))
-    for j in range(m):
-        # Reconstructed coordinates are rational sums of stored constants.
-        # Rounding them separately can erase or enlarge a small separation.
-        dist = _normal_array(np.array([
-            [down(abs(a[j]-b[j])) for b in structure.a] for a in structure.a
-        ]))
+    for dist in structure.distances:
         terms = _normal_array(ww[None, :]*dist)
         sums = _normal_array(np.einsum("sc,jc->sj", member, terms, optimize=False))
         value += np.min(sums, axis=1)
@@ -669,6 +664,13 @@ def floor(structure, capacity):
     estimate = (2*n+m*n*n+m*n+2*m+4)*N+m*n*n+2*C
     require(estimate+work.units < 50_000_000, "floor work")
     require(N*(16*n+64) < 48*1024*1024, "storage")
+    # Reconstructed coordinates are rational sums of stored constants.
+    # Difference them exactly before rounding; reuse this geometry for every
+    # scenario rather than repeating rational preprocessing in the cost kernel.
+    work.charge(m*n*n)
+    s.distances = _normal_array(np.array([
+        [[down(abs(a[j]-b[j])) for b in s.a] for a in s.a] for j in range(m)
+    ]))
     masks = np.arange(N, dtype=np.int32)
     member = ((masks[:, None] >> np.arange(n)) & 1).astype(np.float64)
     work.charge(N*n)
