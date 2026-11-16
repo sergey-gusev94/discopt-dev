@@ -47,3 +47,12 @@ OWNERSHIP_INSTALLED = any(AVAILABLE[switch] for switch in OWNERSHIP_FEATURES)
 def enabled(switch):
     """Permit work only when its lifecycle was selected and its switch is on."""
     return AVAILABLE[switch] and _READERS[switch]()
+
+
+NEIGHBORHOOD_TOURS = "DISCOPT_NEIGHBORHOOD_TOURS"
+NEIGHBORHOOD_TOURS_AVAILABLE = os.environ.get(NEIGHBORHOOD_TOURS, "0") == "1"
+
+
+def neighborhood_tours_enabled():
+    """A startup-on feature can be disabled between calls, but not added later."""
+    return NEIGHBORHOOD_TOURS_AVAILABLE and os.environ.get(NEIGHBORHOOD_TOURS, "0") == "1"

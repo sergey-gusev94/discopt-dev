@@ -205,7 +205,7 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 54 -->
+<!-- live-solver-math-gates: 55 -->
 
 _53 -> 54 (2026-11-14): `DISCOPT_FRUSTRATED_CYCLES` added default-OFF; kept OFF as a documented opt-in after the class C MINLP benchmark decision._
 
@@ -767,3 +767,9 @@ scoped [-1,1] policy before preprocessing. The frozen baseline is unchanged.
 | Flag | Scope | Evidence | Verdict |
 | --- | --- | --- | --- |
 | `DISCOPT_ONEHOT_TRANSPORT_FLOOR` | Exact conditioned assignment floors and checked DAG path certificates; paid scalar bounds on partial search | Mathematics and code panels clean; paired full-corpus decision has six exact completions and eleven materially better bounds, no loss | **ON by default** after the class C decision. Opt out with `=0` before importing discopt. |
+
+## Neighborhood-tour certificates
+
+| Flag | Scope | Evidence | Verdict |
+| --- | --- | --- | --- |
+| `DISCOPT_NEIGHBORHOOD_TOURS` | Independent, tolerance-paid neighborhood support and cycle-cover certificates. | The full-set decision run improves all four unfinished affected models without a lost finish or material worsening on A. | Default OFF until the separate default-flip commit; arguments and native route budgets are unchanged. |

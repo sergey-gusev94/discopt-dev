@@ -18,6 +18,7 @@ mod frustrated_cycles;
 mod lp_bindings;
 mod nl_bindings;
 mod partition_bindings;
+mod neighborhood_tours_bindings;
 mod spatial_bindings;
 mod trim_loss_bindings;
 mod rectangle_bindings;
@@ -38,6 +39,7 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<partition_bindings::PartitionPool>()?;
     m.add_function(wrap_pyfunction!(dual_gap_bindings::dual_gap_preview, m)?)?;
     m.add_function(wrap_pyfunction!(rectangle_bindings::rectangle_layout_proposal_py, m)?)?;
+    m.add_function(wrap_pyfunction!(neighborhood_tours_bindings::neighborhood_tours_bound, m)?)?;
     m.add_class::<batch::PyBatchDispatcher>()?;
     m.add_class::<bnb_bindings::PyTreeManager>()?;
     m.add_class::<expr_bindings::PyModelRepr>()?;

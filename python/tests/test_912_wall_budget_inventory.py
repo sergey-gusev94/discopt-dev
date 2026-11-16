@@ -478,6 +478,22 @@ KNOWN_SLICES: tuple[tuple[str, str, str], ...] = (
         "min(2.0, max(0.0, float(time_limit) - (time.perf_counter() - solve_started)))",
         "residual",
     ),
+    # Neighborhood tours has deterministic node/evaluation limits. These two
+    # AST expressions form one large, logged wall safety backstop for its
+    # independent result-bound producer. They never carve or change the native
+    # solve's time_limit or route grants. Still residual: if the backstop hits,
+    # the optional bound can weaken or be withheld, so it must remain visible.
+    (
+        "solvers/neighborhood_tours.py",
+        "max(0.0, limit - (time.perf_counter() - start)) * 0.5",
+        "residual",
+    ),
+    (
+        "solvers/neighborhood_tours.py",
+        "min(30.0, max(0.0, limit - (time.perf_counter() - start)) * 0.5)",
+        "residual",
+    ),
+
 )
 
 _KNOWN_SLICE_KEYS = {(p, s) for p, s, _ in KNOWN_SLICES}
@@ -1106,7 +1122,7 @@ def test_local_branching_slices_stay_routed():
 def test_carved_slice_residual_count_is_visible():
     """Publish the carved-slice residual count, as ``KNOWN``'s count is published.
 
-    10, not 12: the two ``* 1000.0`` entries are unit conversions
+    12, not 14: the two ``* 1000.0`` entries are unit conversions
     (``measurement`` / ``contract``), not budgets. The count started at 13 and
     dropped to 12 when #1187's RENS slice was routed through ``_role2_slice`` —
     which is what lowering this number is supposed to mean. It did **not** drop to
@@ -1118,11 +1134,13 @@ def test_carved_slice_residual_count_is_visible():
     10 -> 11: the finite-fibers proof's 2 s clock.
     """
     residual = sorted(k for k, c in _SLICE_CATEGORY.items() if c == "residual")
+    # 12 -> 14: the neighborhood-tour producer has one logged safety cap and
+    # its half-remaining subexpression; neither changes ordinary route budgets.
     # 11 -> 12: the optional conic producer spends part of that same capped
     # chordal Shor grant, with no second grant for fallback or exact checking.
-    assert len(residual) == 12, (
+    assert len(residual) == 14, (
         f"the carved-slice residual inventory changed ({len(residual)} entries, "
-        "expected 12). If you routed one through _role2_*, drop it from "
+        "expected 14). If you routed one through _role2_*, drop it from "
         "KNOWN_SLICES and lower this number; if you added one, route it "
         "instead.\n" + "\n".join(f"  {p}: {s}" for p, s in residual)
     )
