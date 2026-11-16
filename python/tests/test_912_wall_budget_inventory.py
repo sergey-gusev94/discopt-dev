@@ -794,6 +794,14 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "None if math.isinf(left) else time.perf_counter() + 0.5 * left",
         "residual",
     ),
+    # Exclusive-region recognition has a deterministic 100000-work screen cap.
+    # This default-off feature retains a 0.25 s safety backstop with measured
+    # load margin; it can still refuse under exceptional scheduling delays.
+    (
+        "solvers/exclusive_regions.py",
+        "budget.deadline = min(old_deadline, time.perf_counter() + 0.25)",
+        "residual",
+    ),
 )
 
 _KNOWN_KEYS = {(p, s) for p, s, _ in KNOWN}
@@ -886,8 +894,10 @@ def test_residual_count_is_visible():
     # panel). A wall-clock observation by design -- it races two exact formulations
     # because no structural predictor survived -- and off under ``deterministic``;
     # see its KNOWN entry.
-    assert len(residual) == 23, (
-        f"the #912 residual inventory changed ({len(residual)} entries, expected 23). "
+    # 23 -> 24: exclusive-region recognition's safety backstop, alongside its
+    # deterministic screen-work cap; see its KNOWN entry.
+    assert len(residual) == 24, (
+        f"the #912 residual inventory changed ({len(residual)} entries, expected 24). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "
         "backlog — see the module docstring for the evidence and the condition that "
