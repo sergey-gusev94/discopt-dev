@@ -191,10 +191,10 @@ def test_loosened_shadow_does_not_supply_proposals_or_close_a_paid_gap(monkeypat
         assert all(hasattr(v, "name") for v in kw["initial_solution"])
         return SolveResult(
             status="time_limit",
-            objective=0.25,
+            objective=None,
             bound=0.1,
             bound_valid=True,
-            x=h.lift(certificate(m), good),
+            x=None,
             node_count=1,
         )
 

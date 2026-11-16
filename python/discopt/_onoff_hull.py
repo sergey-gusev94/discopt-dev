@@ -900,7 +900,9 @@ def objective_caps(cert, upper):
 
 def finish(out, values, objective, bound, relative, absolute):
     """Combine only original-checked points and independently valid bounds."""
-    if objective is not None and (out.objective is None or objective < out.objective):
+    if objective is not None and (
+        out.objective is None or not math.isfinite(out.objective) or objective < out.objective
+    ):
         out.objective = objective
         out.x = values
     if out.objective is not None:
