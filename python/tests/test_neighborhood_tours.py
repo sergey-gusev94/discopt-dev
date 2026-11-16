@@ -440,3 +440,26 @@ def test_failed_native_bound_update_preserves_ordinary_result(monkeypatch):
     monkeypatch.setattr(SolveResult, "_set_bound", fail)
     nt.finish(m, result)
     assert vars(result) == before and nt._PLANS.get() is None
+
+
+def test_diagnostic_io_failure_preserves_the_completed_result(monkeypatch):
+    from discopt.modeling.core import SolveResult
+
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+
+    def fail(*args, **kwargs):
+        raise OSError("closed diagnostic stream")
+
+    monkeypatch.setattr(nt, "print", fail, raising=False)
+    m = model()
+    nt._PLANS.set({id(m): nt.Proof(0.25, 0.01, m, (), None, 1, 1, 1, True)})
+    result = SolveResult(
+        status="node_limit",
+        objective=0.5,
+        bound=0.1,
+        bound_valid=True,
+        bound_source="root_relaxation",
+    )
+    nt.finish(m, result)
+    assert result.status == "node_limit" and result.bound == 0.25
+    assert nt._PLANS.get() is None

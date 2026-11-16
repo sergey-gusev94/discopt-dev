@@ -616,17 +616,21 @@ class Capture:
 
 
 def _marker(applicable, acted, seconds, reason, wall_stop=False):
-    if os.environ.get("DISCOPT_FEATURE_MARKERS") == "1":
-        print(
-            f"[feature] name=neighborhoodtours applicable={int(applicable)} acted={int(acted)} seconds={seconds:.9f}",
-            file=sys.stderr,
-            flush=True,
-        )
-        print(
-            f"[neighborhoodtours] wall_stop={int(wall_stop)} refusal={reason}",
-            file=sys.stderr,
-            flush=True,
-        )
+    # Diagnostic I/O must not turn an ordinary result into an error.
+    try:
+        if os.environ.get("DISCOPT_FEATURE_MARKERS") == "1":
+            print(
+                f"[feature] name=neighborhoodtours applicable={int(applicable)} acted={int(acted)} seconds={seconds:.9f}",
+                file=sys.stderr,
+                flush=True,
+            )
+            print(
+                f"[neighborhoodtours] wall_stop={int(wall_stop)} refusal={reason}",
+                file=sys.stderr,
+                flush=True,
+            )
+    except Exception:
+        pass
 
 
 def prepare(model, fn, args, kwargs):
