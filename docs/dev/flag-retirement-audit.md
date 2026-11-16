@@ -176,7 +176,7 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 49 -->
+<!-- live-solver-math-gates: 50 -->
 
 _48 -> 49 (2026-11-01, #1917): `DISCOPT_OBBT_NS_STRICT` added default-OFF; §5 corpus panel run, kept OFF as a documented opt-out (row below)._
 
@@ -606,3 +606,10 @@ Two things are worth carrying forward:
    the caller "falls back to JAX"; it falls through to the tape. A docstring that
    describes a mechanism the tree does not ship is worse than a missing one — this
    audit's own `HEUR_ENTRY_SHARE` row was wrong *because* it trusted that docstring.
+
+
+## Location-allocation certificate evaluation
+
+| Flag | Mechanism and evidence | Measurement | Verdict |
+|---|---|---|---|
+| `DISCOPT_LOCATION_ALLOCATION` | Complete rectilinear location-allocation recognition, tolerance-paid cluster/partition bounds and exact stored-witness completion within objective-comparison precision. Refusals preserve source models, route budgets and baseline live frames; caller, ambient and environment deterministic modes refuse before optional work. See [solver PR #73](https://github.com/sergey-gusev94/discopt-dev/pull/73) and [the method](https://github.com/sergey-gusev94/minlp-bench/pull/314). | Local 60-second on/off check: 18 models, no wrong result, 8 optimal on versus 2 off. Cold full-set screen: 1,609 imports, exactly 18 admissions; 113.47 seconds outside A including native validation imports. One split case loses an incumbent despite its stronger bound. | **Panel pending; keep default OFF for controlled evaluation.** This is not a graduation or default recommendation. The code panel and server decision run remain due. |

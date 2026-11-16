@@ -821,6 +821,9 @@ def _prepare(state):
             or a.get("threads", 1) != 1 or a.get("partitions", 0) != 0
             or not a.get("verify_incumbent", True)):
         return
+    from discopt.solver_tuning import current
+    if a.get("deterministic", False) or current().deterministic:
+        return
     try:
         limit, relative = float(a["time_limit"]), float(a["gap_tolerance"])
     except (TypeError, ValueError):

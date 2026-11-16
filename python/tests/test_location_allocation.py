@@ -170,6 +170,27 @@ def test_availability_is_a_startup_snapshot():
     subprocess.run([sys.executable,'-c',code],env=env,check=True,capture_output=True,text=True,timeout=30)
 
 
+@pytest.mark.parametrize('mode',['api','environment','ambient'])
+def test_deterministic_mode_refuses_without_spending_route_budget(mode,monkeypatch):
+    from discopt.solver_tuning import SolverTuning,set_current,reset_current
+    m,_=example()
+    options={'time_limit':17.}
+    token=None
+    if mode=='api':options['deterministic']=True
+    elif mode=='environment':monkeypatch.setenv('DISCOPT_DETERMINISTIC','1')
+    else:token=set_current(SolverTuning(deterministic=True))
+    state=la._Call(m,(),dict(options),__import__('inspect').signature(dm.Model.solve))
+    before=list(m._constraints)
+    try:
+        la._prepare(state)
+        assert state.result is None and state.bound is None and state.elapsed==0
+        assert state.kwargs==options
+        assert all(a is b for a,b in zip(before,m._constraints))
+    finally:
+        state.exit()
+        if token is not None:reset_current(token)
+
+
 def test_refusal_marker_reports_measured_time(capsys,monkeypatch):
     monkeypatch.setenv('DISCOPT_FEATURE_MARKERS','1')
     m=dm.Model()
