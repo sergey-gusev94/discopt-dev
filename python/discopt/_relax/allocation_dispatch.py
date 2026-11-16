@@ -107,6 +107,7 @@ def prepare(signature, args, kwargs):
     remaining = max(0.0, limit - (time.perf_counter() - started))
     solver._carry_solve_clocks(o["model"], model)
     solver._declare_route("nlp-bb: discopt nonlinear branch and bound (rotated-cone convex oracle)")
+    route_started = time.perf_counter()
     result = solver._solve_nlp_bb(
         model,
         remaining,
@@ -114,7 +115,7 @@ def prepare(signature, args, kwargs):
         o["batch_size"],
         o["strategy"],
         o["max_nodes"],
-        time.perf_counter(),
+        route_started,
         o["nlp_solver"],
         initial_point=o["initial_point"],
         in_tree_presolve_stride=o["in_tree_presolve_stride"],

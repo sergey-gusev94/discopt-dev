@@ -464,6 +464,13 @@ _SLICE_CATEGORY = {(p, s): c for p, s, c in KNOWN_SLICES}
 
 # (module-relative path, source line, category). See the module docstring.
 KNOWN: tuple[tuple[str, str, str], ...] = (
+    # Owned cone callbacks spend the caller's current NLP allowance; no new
+    # component work slice is created here.
+    (
+        "solver.py",
+        'proxy._rotated_cone_deadline = min(deadline, time.perf_counter()+options["max_wall_time"])',
+        "contract",
+    ),
     # #1624: the convex-route probe classifies under the caller's own deadline,
     # so classification stops when the caller's time_limit is spent -- the
     # ``contract`` role. The probe's work is bounded by its own budget, not this.

@@ -277,3 +277,34 @@ assert not hasattr(m,"_allocation_projection_pending")
         [sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=30
     )
     assert out.returncode == 0, out.stdout + out.stderr
+
+
+def test_indicator_rows_refuse_before_scalar_row_access():
+    m, x, _, _ = family()
+    a, b = m.make_disjunct("a"), m.make_disjunct("b")
+    a.subject_to(x <= 1)
+    b.subject_to(x >= 0)
+    m.add_disjunction([a, b])
+    with pytest.raises((ap.Refuse, ap._Decline)):
+        ap.recognize(m, time.perf_counter() + 5)
+
+
+def test_weighted_private_block_with_signed_opening_fees():
+    m = dm.Model()
+    x, u = m.continuous("x", lb=0), m.continuous("u", lb=0)
+    y, z = m.binary("y"), m.binary("z")
+    m.subject_to(2 * x + u == 1)
+    m.subject_to(x - y <= 0)
+    m.subject_to(u - z <= 0)
+    m.minimize(3 * x * x + 5 * u * u + y - 0.5 * z)
+    p = paid(m)
+    L, _ = ap.certify(p, [2.0], ap.Budget(time.perf_counter() + 5))
+    # Independently solve all three nonempty exact labels. The unconstrained
+    # quadratic minimizers fit their caps in every case.
+    values = []
+    for b, c in [(1, 0), (0, 1), (1, 1)]:
+        reciprocal = ap.Q(4 * b, 3) + ap.Q(c, 5)
+        values.append(1 / reciprocal + b - ap.Q(c, 2))
+    assert 0 < L <= float(min(values))
+    # A negative fee uses the upper end of the open band, rather than 1-eta.
+    assert p.fees[1] < -0.5 + 1e-5

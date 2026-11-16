@@ -20,7 +20,7 @@ from fractions import Fraction as Q
 import numpy as np
 
 from discopt.constants import DEFAULT_VARIABLE_BOUND
-from discopt.modeling.core import Model, ObjectiveSense, Variable, VarType
+from discopt.modeling.core import Constraint, Model, ObjectiveSense, Variable, VarType
 
 from .rotated_cone import _Decline, _poly, _Work
 
@@ -190,9 +190,11 @@ def recognize(model, deadline):
     links, cones, demands = {}, {}, []
     occurrences = {i: 0 for i in continuous}
     for constraint in model._constraints:
-        if not isinstance(
-            constraint.rhs, (int, float, np.floating, np.integer)
-        ) or not math.isfinite(float(constraint.rhs)):
+        if (
+            not isinstance(constraint, Constraint)
+            or not isinstance(constraint.rhs, (int, float, np.floating, np.integer))
+            or not math.isfinite(float(constraint.rhs))
+        ):
             raise Refuse("row rhs")
         p, ops = parse(constraint.body)
         p[()] = p.get((), Q(0)) - Q(float(constraint.rhs))

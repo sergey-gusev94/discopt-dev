@@ -176,7 +176,7 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 49 -->
+<!-- live-solver-math-gates: 50 -->
 
 _48 -> 49 (2026-11-01, #1917): `DISCOPT_OBBT_NS_STRICT` added default-OFF; §5 corpus panel run, kept OFF as a documented opt-out (row below)._
 
@@ -616,3 +616,7 @@ for private quadratic allocation and preserves the ordinary solver's status.
 It is retained for the local and side-by-side progress evaluation; it is not a
 default-on claim. It will be decided under the benchmark protocol after its
 code review and measurement. The existing cone feature remains independent.
+
+| Gate | Scope | Evidence | Verdict |
+| --- | --- | --- | --- |
+| `DISCOPT_ALLOCATION_PROJECTION_MASTER` | Independent tolerance-paid root floor for private positive quadratic allocation | Certificate, accepted-point, baseline-frame and refusal checks; side-by-side measurement pending | **Panel owed; measured revision, default off.** |
