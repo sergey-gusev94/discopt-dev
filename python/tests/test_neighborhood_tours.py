@@ -242,11 +242,15 @@ def test_bound_publication_retains_default_absolute_gap_near_zero():
     assert result.bound == 0 and result.gap == 0 and result.status == "optimal"
 
 
+@pytest.mark.parametrize("probe_directory", ["neutral", "discopt"])
 @pytest.mark.parametrize("route", ["inline", "worker"])
 @pytest.mark.parametrize("switch", ["0", "1"])
-def test_pinned_baseline_active_frame_chain(route, switch, tmp_path):
+def test_pinned_baseline_active_frame_chain(route, switch, probe_directory, tmp_path):
     here = Path(__file__).parent
     output = tmp_path / "chain.json"
+    probe = tmp_path / probe_directory / "_neighborhood_frame_probe.py"
+    probe.parent.mkdir()
+    probe.write_text((here / "_neighborhood_frame_probe.py").read_text())
     env = {
         **os.environ,
         "DISCOPT_NEIGHBORHOOD_TOURS": switch,
