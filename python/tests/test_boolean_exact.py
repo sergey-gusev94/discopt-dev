@@ -313,7 +313,7 @@ def _marker_model():
 
 
 def test_marker_line_reports_the_gate_once_per_solve(monkeypatch, capfd):
-    monkeypatch.delenv("DISCOPT_BOOLEAN_EXACT", raising=False)  # on by default
+    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT", "1")  # default off; enable explicitly
     monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     # These hooks run first and would print their own refusal lines.
     for other in (

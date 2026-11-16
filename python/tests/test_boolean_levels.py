@@ -1,4 +1,5 @@
 """Native exact certificates, raw-source checks and transactional refusals."""
+
 from fractions import Fraction as Q
 import itertools, time
 import numpy as np
@@ -7,63 +8,85 @@ import discopt.modeling as dm
 from discopt.solvers.boolean_levels import try_solve_levels, folding_allowance, _orders, _profile
 from discopt.solvers.boolean_exact import _Budget, _Decline
 
+
 def layered():
-    m=dm.Model();x=m.binary('x',shape=(24,));z=m.continuous('z')
+    m = dm.Model()
+    x = m.binary("x", shape=(24,))
+    z = m.continuous("z", lb=-np.inf, ub=np.inf)
     # Eight rounds of three matches, permuted column order.
-    labels=[(i*7)%24 for i in range(24)];terms=[]
+    labels = [(i * 7) % 24 for i in range(24)]
+    terms = []
     for t in range(7):
         for i in range(3):
-            for j in (i,(i+1)%3):
-                u,v=labels[3*t+i],labels[3*(t+1)+j]
-                terms.append(x[u]+x[v]-2*x[u]*x[v])
-    body=sum(terms);m.subject_to(z<=body);m.maximize(z)
+            for j in (i, (i + 1) % 3):
+                u, v = labels[3 * t + i], labels[3 * (t + 1) + j]
+                terms.append(x[u] + x[v] - 2 * x[u] * x[v])
+    body = sum(terms)
+    m.subject_to(z <= body)
+    m.maximize(z)
     return m
+
 
 def test_complete_native_result_and_original_witness():
     # This direct test exercises the new route, even though the legacy route
     # can solve this small model too. The value is checked independently.
-    m=layered();before=list(m._constraints);activity={}
-    result=try_solve_levels(m,deadline=time.perf_counter()+30,activity=activity)
+    m = layered()
+    before = list(m._constraints)
+    activity = {}
+    result = try_solve_levels(m, deadline=time.perf_counter() + 30, activity=activity)
     assert result is not None
-    assert result.objective==result.bound==42
-    assert result.status=='optimal' and result.gap_certified and result.bound_valid
-    assert result.node_count==0 and result.solver_stats['boolean_exact/flip']==1
-    assert list(m._constraints)==before
+    assert result.objective == result.bound == 42
+    assert result.status == "optimal" and result.gap_certified and result.bound_valid
+    assert result.node_count == 0 and result.solver_stats["boolean_exact/flip"] == 1
+    assert list(m._constraints) == before
 
 
 def test_unfolded_square_payment_and_outside_bounds():
-    rho=Q(1,2**20)
-    for point in (1-rho,1+rho,-rho):
-        raw=1000*point*point-1000*point
-        payment=folding_allowance([1000],[rho])
-        assert abs(raw)<=payment
-    assert 1000*(1-rho)**2-1000*(1-rho)<0
-    assert folding_allowance([1000],[rho])>0 # folded linear coefficient is zero
+    rho = Q(1, 2**20)
+    for point in (1 - rho, 1 + rho, -rho):
+        raw = 1000 * point * point - 1000 * point
+        payment = folding_allowance([1000], [rho])
+        assert abs(raw) <= payment
+    assert 1000 * (1 - rho) ** 2 - 1000 * (1 - rho) < 0
+    assert folding_allowance([1000], [rho]) > 0  # folded linear coefficient is zero
 
 
 def test_refusal_keeps_model_and_arguments():
-    m=layered();rows=tuple(m._constraints);vars=tuple(m._variables)
-    deadline=time.perf_counter()-1;activity={}
-    assert try_solve_levels(m,deadline=deadline,activity=activity) is None
-    assert tuple(m._constraints)==rows and tuple(m._variables)==vars
-    assert deadline<time.perf_counter()
-    x=m._variables[0];m.subject_to(x[0]<=0)
-    assert try_solve_levels(m,deadline=time.perf_counter()+30) is None
+    m = layered()
+    rows = tuple(m._constraints)
+    vars = tuple(m._variables)
+    deadline = time.perf_counter() - 1
+    activity = {}
+    assert try_solve_levels(m, deadline=deadline, activity=activity) is None
+    assert tuple(m._constraints) == rows and tuple(m._variables) == vars
+    assert deadline < time.perf_counter()
+    x = m._variables[0]
+    m.subject_to(x[0] <= 0)
+    assert try_solve_levels(m, deadline=time.perf_counter() + 30) is None
 
 
 def test_failed_native_original_check_refuses(monkeypatch):
     import discopt.validation.feasibility as f
-    monkeypatch.setattr(f,'verify_point',lambda *a,**k:f.VerifyResult(False,None,'test rejection'))
-    assert try_solve_levels(layered(),deadline=time.perf_counter()+30) is None
+
+    monkeypatch.setattr(
+        f, "verify_point", lambda *a, **k: f.VerifyResult(False, None, "test rejection")
+    )
+    assert try_solve_levels(layered(), deadline=time.perf_counter() + 30) is None
 
 
 def test_kernel_flip_fields_and_input_boundaries():
     from discopt._rust import boolean_levels_solve
-    for fields in ([0,0,0,0],[2,-1,3,0]):
-        edges=[(0,1,3),(1,2,-2),(2,3,1)];order=[0,1,2,3]
-        expected=min(sum(h*(2*b[i]-1) for i,h in enumerate(fields))+sum(c*(2*b[i]-1)*(2*b[j]-1) for i,j,c in edges) for b in itertools.product((0,1),repeat=4))
-        result=boolean_levels_solve(fields,edges,order,list(reversed(order)),5)
-        assert result is not None and result[0]==expected
-        assert result[3]==(not any(fields))
-    assert boolean_levels_solve([0,0],[(0,1,1)],[0,0],[1,0],1) is None
-    assert boolean_levels_solve([0,0],[(0,1,1)],[0,1],[1,0],0) is None
+
+    for fields in ([0, 0, 0, 0], [2, -1, 3, 0]):
+        edges = [(0, 1, 3), (1, 2, -2), (2, 3, 1)]
+        order = [0, 1, 2, 3]
+        expected = min(
+            sum(h * (2 * b[i] - 1) for i, h in enumerate(fields))
+            + sum(c * (2 * b[i] - 1) * (2 * b[j] - 1) for i, j, c in edges)
+            for b in itertools.product((0, 1), repeat=4)
+        )
+        result = boolean_levels_solve(fields, edges, order, list(reversed(order)), 5)
+        assert result is not None and result[0] == expected
+        assert result[3] == (not any(fields))
+    assert boolean_levels_solve([0, 0], [(0, 1, 1)], [0, 0], [1, 0], 1) is None
+    assert boolean_levels_solve([0, 0], [(0, 1, 1)], [0, 1], [1, 0], 0) is None
