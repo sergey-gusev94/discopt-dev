@@ -13543,7 +13543,18 @@ def _stamp_layer_timing(fn: _F) -> _F:
             # #1682: every convexity charge accepted during THIS call is recorded
             # here and subtracted from the published bound below.
             with convexity_charge_scope() as _charge_scope:
-                result = fn(*args, **kwargs)
+                # The returning pre-step reuses existing frame slots; no solve
+                # wrapper or ordinary-worker locals are added in either mode.
+                if (
+                    _pedigree_step is None
+                    or _gap_depth
+                    or getattr(fn, "__name__", None) != "solve_model"
+                ):
+                    result = fn(*args, **kwargs)
+                else:
+                    result, args, kwargs = _pedigree_step(args, kwargs)
+                    if result is None:
+                        result = fn(*args, **kwargs)
         finally:
             _route_note = (
                 _ROUTE_FALLBACK_NOTE[_route_depth]
@@ -41072,3 +41083,11 @@ def _add_cut_witness(witnesses: list, x) -> None:
     witnesses.append(arr.copy())
     if len(witnesses) > _CUT_WITNESS_CAP:
         del witnesses[0]
+
+
+# Availability is frozen at import discopt, not at this module's lazy import.
+from discopt import _pedigree_features
+_pedigree_step = None
+if _pedigree_features.LEGACY or _pedigree_features.DEEP:
+    from discopt._relax.pedigree_deep import prepare as _pedigree_prepare
+    _pedigree_step = functools.partial(_pedigree_prepare, inspect.signature(solve_model))
