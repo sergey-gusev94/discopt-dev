@@ -103,6 +103,16 @@ def test_non_nearest_arithmetic_refuses_without_changing_mode():
 def test_incumbent_below_enclosure_refuses():
     with pytest.raises(la.Refuse,match='incumbent'):
         la.precision_certificate(1.,Q(1),1.,.9999,1e-6,1e-4)
+    m,_=example()
+    # Keep a prior accepted value below the exact minimum but above the paid
+    # floor. The complete integration must retain progress without completion.
+    m._last_solve_result=SimpleNamespace(objective=.03-2.**-26)
+    state=la._Call(m,(),{'time_limit':60.},__import__('inspect').signature(dm.Model.solve))
+    try:
+        la._prepare(state)
+        assert state.result is None and state.bound <= m._last_solve_result.objective
+        assert 'incumbent' in state.reason
+    finally:state.exit()
 
 
 def test_binary_summed_costs_refuse_and_continuous_sum_is_admitted():
