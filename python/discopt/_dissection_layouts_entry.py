@@ -142,10 +142,17 @@ def finish(model, result):
         bound = result.bound
         if bound is not None and math.isnan(float(bound)):
             raise Refuse("nonfinite native bound")
-        new_bound = max(lower, float(bound)) if bound is not None else lower
+        native_valid = (
+            bool(result.bound_valid) and bound is not None and math.isfinite(float(bound))
+        )
+        native_wins = native_valid and float(bound) >= lower
+        new_bound = float(bound) if native_wins else lower
+        provenance = result.bound_source if native_wins else "root_relaxation"
         root = getattr(result, "root_bound", None)
         new_root = (
-            lower if root is None or (math.isfinite(float(root)) and float(root) < lower) else root
+            max(lower, float(root))
+            if native_valid and root is not None and math.isfinite(float(root))
+            else lower
         )
         from discopt.solvers._gap import reported_gap
 
@@ -161,7 +168,7 @@ def finish(model, result):
         # All fallible derivation precedes publication. A later instrumentation
         # failure cannot turn a published valid floor into a reported refusal.
         acted = True
-        result.bound = new_bound
+        result._set_bound(new_bound, valid=True, source=provenance)
         result.root_bound = new_root
         result.gap = new_gap
         result.root_gap = new_root_gap

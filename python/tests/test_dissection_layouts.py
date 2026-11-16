@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 from discopt import Model
 from discopt import _dissection_layouts_entry as entry
+from discopt.modeling.core import SolveResult
 from discopt.solvers import _layout_proof as proof
 from discopt.solvers import dissection_layouts as adapter
 from discopt.validation.feasibility import verify_point
@@ -245,7 +246,7 @@ def test_publication_preserves_status_and_source(monkeypatch, objective):
     m = rooms()[0]
     a, token = attach(m, Q(1, 3))
     signature = adapter.fingerprint(m, budget())
-    result = SimpleNamespace(
+    result = SolveResult(
         status="node_limit",
         objective=objective,
         bound=None,
@@ -260,6 +261,8 @@ def test_publication_preserves_status_and_source(monkeypatch, objective):
         assert result.status == "node_limit"
         assert Q(result.bound) <= Q(1, 3)
         assert result.bound > 0
+        assert result.bound_valid
+        assert result.bound_source == "root_relaxation"
         assert adapter.fingerprint(m, budget()) == signature
     finally:
         entry._SCOPES.reset(token)
@@ -467,3 +470,23 @@ def test_unsupported_publication_options_leave_budgets_untouched(monkeypatch, op
         assert entry._current(m)["analysis"] is None
     finally:
         entry.end(m)
+
+
+@pytest.mark.parametrize("native_valid", [False, True])
+def test_publication_preserves_only_verified_native_bounds(monkeypatch, native_valid):
+    monkeypatch.setattr(entry, "AVAILABLE", True)
+    monkeypatch.setenv("DISCOPT_DISSECTION_LAYOUTS", "1")
+    m = rooms()[0]
+    a, token = attach(m, 1)
+    result = SolveResult(status="time_limit", objective=3, bound=None, gap_certified=False)
+    result._set_bound(2, valid=native_valid, source="bnb_tree" if native_valid else None)
+    result.root_bound = 2
+    try:
+        entry.finish(m, result)
+        assert result.bound == (2 if native_valid else 1)
+        assert result.root_bound == (2 if native_valid else 1)
+        assert result.bound_valid
+        assert result.bound_source == ("bnb_tree" if native_valid else "root_relaxation")
+        assert not result.gap_certified
+    finally:
+        entry._SCOPES.reset(token)
