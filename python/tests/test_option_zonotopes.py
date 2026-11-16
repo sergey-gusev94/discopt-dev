@@ -215,6 +215,25 @@ def test_three_dimensional_finite_rows_match_disaggregated_support(points):
                 for w, pts in zip(weights, points)
             )
             assert result.success and -result.fun == pytest.approx(expected, abs=1e-9)
+        sides = [
+            sum(
+                w * float(max(sum(a * b for a, b in zip(n, p)) for p in pts))
+                for w, pts in zip(weights, points)
+            )
+            for n in dirs
+        ]
+        for objective in [(1.0, 2.0, 3.0), (-2.0, 1.0, -3.0), (3.0, -2.0, 1.0)]:
+            c = [-sum(a * float(b) for a, b in zip(objective, p)) for p in columns]
+            oracle = linprog(c, A_eq=eq, b_eq=weights, bounds=(0, None), method="highs")
+            projected = linprog(
+                -np.array(objective),
+                A_ub=np.array(dirs, dtype=float),
+                b_ub=sides,
+                bounds=[(None, None)] * 3,
+                method="highs",
+            )
+            assert oracle.success and projected.success
+            assert projected.fun == pytest.approx(oracle.fun, abs=1e-9)
 
 
 def test_opaque_evaluator_refuses_before_cloning():
