@@ -87,6 +87,10 @@ class Layout:
         variables = model._variables
         require(0 < len(variables) <= 4096 and len(model._constraints) <= 8192)
         require(not model._builder_linear_blocks)
+        require(
+            model._builder_linear_objective is None and model._builder_quadratic_objective is None
+        )
+        require(not getattr(model._objective, "_is_placeholder", False))
         require(all(type(c) is Constraint for c in model._constraints))
         require(model._objective is not None and model._objective.sense == ObjectiveSense.MINIMIZE)
         require(all(type(v) is Variable and v.shape == () for v in variables))

@@ -37,6 +37,7 @@ def prepare(entry):
             )
             or entry.get("nlp_bb") is True
             or entry.get("kwargs")
+            or os.environ.get("DISCOPT_NLP_EVAL", "tape").strip().lower() == "jax"
         ):
             return None
         limit = float(entry["time_limit"])
@@ -66,9 +67,19 @@ def prepare(entry):
                 return None
             import numpy as np
 
+            from discopt._tape_nlp_evaluator import tape_backend_requested, try_build
             from discopt.validation.feasibility import verify_point
 
-            verdict = verify_point(entry["model"], np.asarray(x), with_objective=True)
+            # Cached native dispatch mutates the source LRU even if a later
+            # check refuses. Build the selected native checker privately.
+            if not tape_backend_requested():
+                return None
+            evaluator = try_build(entry["model"])
+            if evaluator is None:
+                return None
+            verdict = verify_point(
+                entry["model"], np.asarray(x), with_objective=True, evaluator=evaluator
+            )
             budget.step()
             if not verdict.ok or verdict.objective is None:
                 return None

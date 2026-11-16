@@ -65,7 +65,7 @@ def test_deep_reader_sum_is_bounded_without_recursive_parsing():
     m = layout_model()
     expression = m._objective.expression
     for _ in range(160):
-        expression = expression+0.0*m._variables[0]
+        expression = expression + 0.0 * m._variables[0]
     m.minimize(expression)
     p = Layout(m, Budget())
     assert p.constant == 7 and p.n == 4
@@ -75,7 +75,7 @@ def test_single_element_vector_refuses_before_bound_conversion():
     m = Model()
     x = m.continuous("one_element_array", shape=(1,), lb=0, ub=1)
     m.binary("selector")
-    m.minimize(x[0]*x[0])
+    m.minimize(x[0] * x[0])
     with pytest.raises(Refusal):
         Layout(m, Budget())
 
@@ -149,6 +149,45 @@ def test_refusal_preserves_model_arguments_and_budgets(monkeypatch):
     assert args == saved
     assert tuple(m._variables) == before[0] and tuple(m._constraints) == before[1]
     assert m._objective is before[2] and m.__dict__ == before[3]
+
+
+@pytest.mark.parametrize("existing_cache", [False, True])
+def test_late_refusal_does_not_create_or_reorder_native_cache(monkeypatch, existing_cache):
+    import discopt._rectangle_layouts_entry as entry
+    import discopt.solver as solver
+    from discopt._tape_nlp_evaluator import make_evaluator
+
+    monkeypatch.setattr(entry, "AVAILABLE", True)
+    monkeypatch.setenv("DISCOPT_RECTANGLE_LAYOUTS", "1")
+    monkeypatch.setenv("DISCOPT_NLP_EVAL", "tape")
+    m = layout_model()
+    if existing_cache:
+        objective = m._objective
+        make_evaluator(m)
+        m.minimize(objective.expression + 1)
+        make_evaluator(m)
+        m._objective = objective
+    before = dict(m.__dict__)
+    order = list(getattr(m, "_tape_evaluator_cache", {}).items())
+    args = dict(model=m, time_limit=60.0, gap_tolerance=1e-4, kwargs={})
+    saved = dict(args)
+    monkeypatch.setattr(solver, "_gap_values_converged", lambda *args: False)
+    assert entry.prepare(args) is None
+    assert args == saved and m.__dict__ == before
+    assert list(getattr(m, "_tape_evaluator_cache", {}).items()) == order
+
+
+def test_explicit_jax_checker_and_builder_placeholder_refuse(monkeypatch):
+    import discopt._rectangle_layouts_entry as entry
+
+    monkeypatch.setattr(entry, "AVAILABLE", True)
+    monkeypatch.setenv("DISCOPT_RECTANGLE_LAYOUTS", "1")
+    monkeypatch.setenv("DISCOPT_NLP_EVAL", "jax")
+    m = layout_model()
+    assert entry.prepare(dict(model=m, time_limit=60.0, gap_tolerance=1e-4, kwargs={})) is None
+    m._objective._is_placeholder = True
+    with pytest.raises(Refusal):
+        Layout(m, Budget())
 
 
 def test_unreliable_proposal_and_extra_source_row_refuse():
