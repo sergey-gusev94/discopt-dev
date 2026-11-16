@@ -288,6 +288,17 @@ def test_array_columns_refuse_before_scalar_bound_conversion():
         certificate(m)
 
 
+def test_deterministic_request_refuses_before_capture(monkeypatch):
+    def unexpected(*args, **kwargs):
+        pytest.fail("a deterministic request entered the wall-clock transformation")
+
+    monkeypatch.setattr(h, "capture", unexpected)
+    entry = {"deterministic": True, "time_limit": 37, "kwargs": {"max_nodes": 19}}
+    before = copy.deepcopy(entry)
+    assert h.prepare(model(), entry) is None
+    assert entry == before
+
+
 def test_shared_expression_walks_have_bounded_work():
     node = ("v", 0)
     for _ in range(100):

@@ -23,6 +23,7 @@ import discopt.transformations as dt
 import numpy as np
 import pytest
 from discopt import mpec
+from discopt import _onoff_hull
 from discopt._relax import (
     binary_multilinear_reform,
     gdp_reformulate,
@@ -129,6 +130,7 @@ def test_deepcopy_names_an_uncopyable_attribute():
 
 
 EXPECTED = {
+    "core.onoff_hull": _onoff_hull.transform,
     "gdp": gdp_reformulate.reformulate_gdp,
     "gdp.bigm": gdp_reformulate.reformulate_gdp,
     "gdp.hull": gdp_reformulate.reformulate_gdp,

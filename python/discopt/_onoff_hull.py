@@ -824,7 +824,6 @@ def transform(model, *, certificate, relaxed=False, upper_caps=None):
     for p, sense in new:
         out.subject_to(polynomial_expression(p, mapping, box, outward=relaxed) <= 0)
     out.minimize(build_expression(cert.objective, mapping))
-    out._onoff_hull_inner = True
     return out
 
 
@@ -943,7 +942,7 @@ def _marker(applicable, acted, seconds, reason=""):
 
 
 def prepare(model, entry):
-    if getattr(_STATE, "active", False) or getattr(model, "_onoff_hull_inner", False):
+    if getattr(_STATE, "active", False):
         return None
     start = time.perf_counter()
     applicable = False
@@ -952,6 +951,10 @@ def prepare(model, entry):
     obj = None
     bound = None
     try:
+        from discopt.solver_tuning import current
+
+        if entry.get("deterministic") or current().deterministic:
+            raise Refusal("deterministic mode is not supported by the multi-solve budget")
         if (
             any(
                 entry.get(k)
@@ -1017,7 +1020,6 @@ def prepare(model, entry):
                 values, obj = checked(model, values)
             except Refusal:
                 repair = model.clone()
-                repair._onoff_hull_inner = True
                 fixed = {v.name for b in cert.blocks for y in b.ys for v in [cert.variables[y]]}
                 for v in repair._variables:
                     if v.name in fixed:

@@ -632,6 +632,30 @@ def _bilinear_source():
     return m
 
 
+def _onoff_hull_source():
+    m = dm.Model("private-copy hull")
+    x = [m.continuous(f"x{i}", lb=-2, ub=2) for i in range(2)]
+    y = [m.binary(f"y{j}") for j in range(2)]
+    copies = [[m.continuous(f"v{i}_{j}", lb=-2, ub=2) for i in range(2)] for j in range(2)]
+    m.subject_to(y[0] + y[1] == 1)
+    for i in range(2):
+        m.subject_to(x[i] == copies[0][i] + copies[1][i])
+    for j in range(2):
+        for v in copies[j]:
+            m.subject_to(v <= 2 * y[j])
+            m.subject_to(v >= -2 * y[j])
+        m.subject_to(copies[j][0] + copies[j][1] <= y[j])
+    m.minimize(x[0] * x[0] + x[1] * x[1])
+    return m
+
+
+def _onoff_hull_options(m):
+    from discopt._onoff_hull import capture, Budget
+    import time
+
+    return {"certificate": capture(m, Budget(time.perf_counter() + 10))}
+
+
 def _create(name, source, **kwargs):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -670,6 +694,9 @@ _GDP_PASSES = [
 ]
 
 _TRANSFORM_ROUND_TRIPS = {
+    "transform:core.onoff_hull": _transform(
+        "core.onoff_hull", _onoff_hull_source, _onoff_hull_options
+    )[0],
     **{f"transform:{name}": _transform(name, _either_or("select_one"))[0] for name in _GDP_PASSES},
     "transform:gdp (piecewise sos2)": _transform("gdp", _piecewise_sos2)[0],
     "transform:gdp.fix_disjuncts": _transform(

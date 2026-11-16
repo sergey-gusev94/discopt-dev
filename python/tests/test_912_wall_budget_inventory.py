@@ -358,6 +358,10 @@ def _scan_carved_slice() -> set[tuple[str, str]]:
 # time that gates nothing. (The gate it feeds, when there is one, is recorded
 # separately in ``KNOWN`` under its own category.)
 KNOWN_SLICES: tuple[tuple[str, str, str], ...] = (
+    # The hull proposal, fixed-binary repair and bound solves spend one admitted
+    # caller budget. Deterministic mode refuses before these stages.
+    ("_onoff_hull.py", "min(limit * 0.15, deadline - time.perf_counter())", "residual"),
+    ("_onoff_hull.py", "min(limit * 0.4, deadline - time.perf_counter())", "residual"),
     # Caps one piece LP of the integer-ratio dive by what is left of the dive's
     # own deadline. That deadline is already ``_role2``-suppressed at its origin
     # (``mccormick_lp``, recorded in KNOWN), so under the flag it is ``None`` and
@@ -464,6 +468,16 @@ _SLICE_CATEGORY = {(p, s): c for p, s, c in KNOWN_SLICES}
 
 # (module-relative path, source line, category). See the module docstring.
 KNOWN: tuple[tuple[str, str, str], ...] = (
+    # The optional hull multi-solve refuses deterministic mode as a whole.
+    # These wall caps protect refusal cost and admitted certificate construction;
+    # exact visits, degrees, coefficient bits and derivative storage also cap work.
+    (
+        "_onoff_hull.py",
+        "budget = budget or Budget(time.perf_counter() + _GATE_SECONDS)",
+        "residual",
+    ),
+    ("_onoff_hull.py", "budget = Budget(time.perf_counter() + _GATE_SECONDS)", "residual"),
+    ("_onoff_hull.py", "cert.budget = Budget(time.perf_counter() + _GATE_SECONDS)", "residual"),
     # #1624: the convex-route probe classifies under the caller's own deadline,
     # so classification stops when the caller's time_limit is spent -- the
     # ``contract`` role. The probe's work is bounded by its own budget, not this.
@@ -886,8 +900,8 @@ def test_residual_count_is_visible():
     # panel). A wall-clock observation by design -- it races two exact formulations
     # because no structural predictor survived -- and off under ``deterministic``;
     # see its KNOWN entry.
-    assert len(residual) == 23, (
-        f"the #912 residual inventory changed ({len(residual)} entries, expected 23). "
+    assert len(residual) == 26, (
+        f"the #912 residual inventory changed ({len(residual)} entries, expected 26). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "
         "backlog — see the module docstring for the evidence and the condition that "
@@ -980,9 +994,9 @@ def test_carved_slice_residual_count_is_visible():
     deciding the tree of a certifying ``deterministic`` solve.
     """
     residual = sorted(k for k, c in _SLICE_CATEGORY.items() if c == "residual")
-    assert len(residual) == 10, (
+    assert len(residual) == 12, (
         f"the carved-slice residual inventory changed ({len(residual)} entries, "
-        "expected 10). If you routed one through _role2_*, drop it from "
+        "expected 12). If you routed one through _role2_*, drop it from "
         "KNOWN_SLICES and lower this number; if you added one, route it "
         "instead.\n" + "\n".join(f"  {p}: {s}" for p, s in residual)
     )
