@@ -176,7 +176,11 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 49 -->
+<!-- live-solver-math-gates: 50 -->
+
+| Gate | Evidence | Panel state | Disposition |
+|---|---|---|---|
+| `DISCOPT_NEIGHBORHOOD_TOURS` | Independent support certificates and bounded cycle-cover enumeration for private ellipsoidal neighborhoods. Local five-model checks retain stronger lower bounds on the four larger models; the ordinary solve already has the stronger bound on the smallest. | Local checks; corpus decision pending. | Default OFF. Experimental optional certificate, with unchanged ordinary arguments and route budgets. Keep only if the corpus screen confirms useful bound progress without regressions; otherwise retire it. |
 
 _48 -> 49 (2026-11-01, #1917): `DISCOPT_OBBT_NS_STRICT` added default-OFF; §5 corpus panel run, kept OFF as a documented opt-out (row below)._
 
