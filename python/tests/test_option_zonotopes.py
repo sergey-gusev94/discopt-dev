@@ -258,3 +258,63 @@ def test_cancelled_variable_is_not_a_constant_multiplier_or_hidden_premise():
     m.subject_to(x + 1e16 * t - 1e16 * t <= 0)
     rows, *_ = capture(m, Work())
     assert not any(r.a == {0: Q(1)} and r.b == 0 for r in rows)
+
+
+def test_invalid_bound_state_is_preserved_and_preparation_charged_once(monkeypatch):
+    from types import SimpleNamespace
+    import discopt.solver as solver
+
+    m, *_ = model()
+    before = model_fingerprint(m)
+    calls = []
+    expected = SimpleNamespace(x=None, objective=None, bound=None, wall_time=0.1)
+
+    def solve(**args):
+        calls.append(args)
+        return expected
+
+    monkeypatch.setenv("DISCOPT_OPTION_ZONOTOPES", "1")
+    monkeypatch.setattr(solver, "solve_model", solve)
+    entry = {"model": m, "time_limit": 60.0, "kwargs": {}}
+    assert enter(entry) is expected
+    assert expected.bound is None and expected.objective is None
+    assert len(calls) == 1 and calls[0]["model"] is not m
+    assert 0 < calls[0]["time_limit"] < 60 and entry["time_limit"] == 60
+    assert model_fingerprint(m) == before
+
+
+def test_source_check_failure_falls_back_with_only_the_remaining_budget(monkeypatch):
+    from types import SimpleNamespace
+    import discopt.solver as solver
+    import discopt._relax.option_zonotopes as feature
+
+    m, *_ = model()
+    cuts, details = prepare(m)
+    clock = [0.0]
+    calls = []
+
+    def prepared(*a, **kw):
+        clock[0] += 0.25
+        return cuts, details
+
+    def solve(**args):
+        calls.append(args)
+        clock[0] += 2.0 if len(calls) == 1 else 1.5
+        if len(calls) == 1:
+            return SimpleNamespace(
+                x={"x": 2.0, "z": 200.0, "a": 1.0, "b": 0.0},
+                objective=198.0,
+                bound=198.0,
+                wall_time=2.0,
+            )
+        return SimpleNamespace(x=None, objective=None, bound=None, wall_time=1.5)
+
+    monkeypatch.setenv("DISCOPT_OPTION_ZONOTOPES", "1")
+    monkeypatch.setattr(feature, "prepare", prepared)
+    monkeypatch.setattr(feature.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(solver, "solve_model", solve)
+    result = enter({"model": m, "time_limit": 60.0, "kwargs": {}})
+    assert len(calls) == 2 and calls[1]["model"] is m
+    assert calls[0]["time_limit"] == 59.75 and calls[1]["time_limit"] == 57.75
+    assert result.bound is None and result.objective is None
+    assert result.wall_time == 3.75 and not feature._ACTIVE.get()

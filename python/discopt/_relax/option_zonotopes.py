@@ -331,15 +331,18 @@ def enter(entry):
         ):
             # The clone contains every source row; a source-check disagreement
             # cannot authorize a result, cutoff, or cheaper route budget.
-            remaining = max(0.0, float(entry["time_limit"]) - (time.monotonic() - t))
+            spent = time.monotonic() - t
+            remaining = max(0.0, float(entry["time_limit"]) - spent)
             fallback = dict(entry)
             fallback["time_limit"] = remaining
             extra = fallback.pop("kwargs", {})
             fallback.update(extra)
             guard = _ACTIVE.set(True)
             try:
-                return solve_model(**fallback)
+                result = solve_model(**fallback)
             finally:
                 _ACTIVE.reset(guard)
+            result.wall_time += spent
+            return result
     result.wall_time += seconds
     return result
