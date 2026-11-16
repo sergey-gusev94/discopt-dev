@@ -119,6 +119,32 @@ fn filled<T: Copy>(n: usize, value: T) -> Option<Vec<T>> {
     v.resize(n, value);
     Some(v)
 }
+struct Progress {
+    began: Instant,
+    seconds: f64,
+    total: u64,
+    checkpoint: u64,
+    completed: u64,
+    decided: bool,
+}
+impl Progress {
+    fn check(&mut self) -> Option<()> {
+        let elapsed = self.began.elapsed().as_secs_f64();
+        if elapsed >= self.seconds {
+            return None;
+        }
+        if !self.decided
+            && self.completed > 0
+            && (self.completed >= self.checkpoint || elapsed >= 0.02 * self.seconds)
+        {
+            self.decided = true;
+            if elapsed * (self.total as f64) / (self.completed as f64) > self.seconds {
+                return None;
+            }
+        }
+        Some(())
+    }
+}
 struct Trace {
     kept: Vec<usize>,
     left: Vec<usize>,
@@ -136,10 +162,8 @@ struct Pass<'a> {
     recover: bool,
     tracebound: u64,
     width: usize,
-    began: Instant,
-    seconds: f64,
 }
-fn run<T: Cost>(p: Pass<'_>) -> Option<(i64, Vec<u8>)> {
+fn run<T: Cost>(p: Pass<'_>, progress: &mut Progress) -> Option<(i64, Vec<u8>)> {
     let n = p.graph.len();
     let mut pos = vec![0; n];
     for (i, &v) in p.order.iter().enumerate() {
@@ -178,9 +202,7 @@ fn run<T: Cost>(p: Pass<'_>) -> Option<(i64, Vec<u8>)> {
     let mut offset = 0u64;
     let mut active = Vec::new();
     for (step, &v) in p.order.iter().enumerate() {
-        if p.began.elapsed().as_secs_f64() >= p.seconds {
-            return None;
-        }
+        progress.check()?;
         let previous = active.len();
         let mut ext = active.clone();
         ext.push(v);
@@ -220,6 +242,7 @@ fn run<T: Cost>(p: Pass<'_>) -> Option<(i64, Vec<u8>)> {
         let visits = pow(ext.len() - usize::from(p.flip))?;
         let oldmask = pow(previous)? - 1;
         let (mut gray, mut keep, mut leave) = (0u64, 0u64, 0u64);
+        let mut accounted = 0;
         for j in 0..visits {
             if j > 0 {
                 let changed = j.trailing_zeros() as usize;
@@ -227,8 +250,10 @@ fn run<T: Cost>(p: Pass<'_>) -> Option<(i64, Vec<u8>)> {
                 keep ^= keepbit[changed];
                 leave ^= leftbit[changed];
             }
-            if j & 4095 == 0 && p.began.elapsed().as_secs_f64() >= p.seconds {
-                return None;
+            if j & 4095 == 0 {
+                progress.completed += j - accounted;
+                accounted = j;
+                progress.check()?;
             }
             let sign = if (gray >> previous) & 1 == 1 { 1 } else { -1 };
             let mut local = field * sign;
@@ -256,6 +281,7 @@ fn run<T: Cost>(p: Pass<'_>) -> Option<(i64, Vec<u8>)> {
                 }
             }
         }
+        progress.completed += visits - accounted;
         if p.recover {
             traces.push(Trace {
                 kept: kept.clone(),
@@ -367,6 +393,13 @@ pub fn solve(
     } else {
         second.trace
     };
+    // Half of the metadata reservation belongs to the Python source owner.
+    // Bound graph/trace vectors, their capacities and allocator overhead here.
+    let native_metadata =
+        (n as u64) * (512 + 16 * (width as u64 + 1)) + (edges.len() as u64) * 512 + 4096;
+    if native_metadata > (max_bytes / 16) / 2 {
+        return None;
+    }
     let e = if 3 * range <= i16::MAX as u64 { 2 } else { 4 };
     let reserve = max_bytes / 16;
     let bytes = 2 * e * pow(width - usize::from(flip))? + (l1 + 63) / 64 * 8 + reserve;
@@ -384,18 +417,25 @@ pub fn solve(
         recover,
         tracebound,
         width,
+    };
+    let divisor = if flip { 2 } else { 1 };
+    let mut progress = Progress {
         began,
         seconds,
+        total: 2 * (first.trace + second.trace) / divisor,
+        checkpoint: (2 * first.trace / divisor / 50).max(1),
+        completed: 0,
+        decided: false,
     };
     let (value, point) = if e == 2 {
-        run::<i16>(pass(orders[0], 1, false, true, l1))?
+        run::<i16>(pass(orders[0], 1, false, true, l1), &mut progress)?
     } else {
-        run::<i32>(pass(orders[0], 1, false, true, l1))?
+        run::<i32>(pass(orders[0], 1, false, true, l1), &mut progress)?
     };
     let other = if e == 2 {
-        run::<i16>(pass(orders[1], 3, true, false, 0))?
+        run::<i16>(pass(orders[1], 3, true, false, 0), &mut progress)?
     } else {
-        run::<i32>(pass(orders[1], 3, true, false, 0))?
+        run::<i32>(pass(orders[1], 3, true, false, 0), &mut progress)?
     };
     if other.0 != 3 * value {
         return None;

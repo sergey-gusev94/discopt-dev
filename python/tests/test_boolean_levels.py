@@ -9,14 +9,14 @@ from discopt.solvers.boolean_levels import try_solve_levels, folding_allowance, 
 from discopt.solvers.boolean_exact import _Budget, _Decline
 
 
-def layered():
+def layered(nlevels=8):
     m = dm.Model()
-    x = m.binary("x", shape=(24,))
+    x = m.binary("x", shape=(3 * nlevels,))
     z = m.continuous("z", lb=-np.inf, ub=np.inf)
     # Eight rounds of three matches, permuted column order.
-    labels = [(i * 7) % 24 for i in range(24)]
+    labels = [(i * 7) % (3 * nlevels) for i in range(3 * nlevels)]
     terms = []
-    for t in range(7):
+    for t in range(nlevels - 1):
         for i in range(3):
             for j in (i, (i + 1) % 3):
                 u, v = labels[3 * t + i], labels[3 * (t + 1) + j]
@@ -90,3 +90,37 @@ def test_kernel_flip_fields_and_input_boundaries():
         assert result[3] == (not any(fields))
     assert boolean_levels_solve([0, 0], [(0, 1, 1)], [0, 0], [1, 0], 1) is None
     assert boolean_levels_solve([0, 0], [(0, 1, 1)], [0, 1], [1, 0], 0) is None
+
+
+def test_wide_original_order_is_a_comparison_not_an_allocation():
+    result = try_solve_levels(layered(24), deadline=time.perf_counter() + 30)
+    assert result is not None and result.objective == 138
+
+
+def test_changed_source_after_native_work_refuses(monkeypatch):
+    import discopt._rust as native
+
+    original = native.boolean_levels_solve
+    model = layered()
+
+    def changed(*args):
+        result = original(*args)
+        if result is not None:
+            zero = result[1].index(0)
+            model.maximize(model._objective.expression + 1000 * model._variables[0][zero])
+        return result
+
+    monkeypatch.setattr(native, "boolean_levels_solve", changed)
+    assert try_solve_levels(model, deadline=time.perf_counter() + 30) is None
+
+
+def test_nonzero_field_without_legacy_reduction():
+    m = layered()
+    # A small field breaks complement symmetry without triggering dominance.
+    row = m._constraints[0]
+    x = m._variables[0]
+    row.body = row.body - x[0] / 8
+    result = try_solve_levels(m, deadline=time.perf_counter() + 30)
+    assert result is not None
+    assert result.objective == result.bound == 42.125
+    assert result.solver_stats["boolean_exact/flip"] == 0

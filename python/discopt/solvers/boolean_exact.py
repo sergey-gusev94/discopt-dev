@@ -282,6 +282,23 @@ def _substitute(poly: dict[int, int], index: int, other: int | None, value: int)
     return result
 
 
+def _quadratic_choice(field, edges):
+    chosen = None
+    for index in sorted(edges):
+        h = field.get(index, 0)
+        radius = sum(abs(c) for c in edges[index].values())
+        if abs(h) > radius:
+            chosen = index, None, int(h < 0)
+            break
+        for other, coefficient in sorted(edges[index].items()):
+            if abs(coefficient) > abs(h) + radius - abs(coefficient):
+                chosen = index, other, int(coefficient > 0)
+                break
+        if chosen is not None:
+            break
+    return chosen
+
+
 def _quadratic_reduce(poly: dict[int, int], budget: _Budget):
     trace = []
     if any(mask.bit_count() > 2 for mask in poly):
@@ -303,19 +320,7 @@ def _quadratic_reduce(poly: dict[int, int], budget: _Budget):
                 field[second] = field.get(second, 0) + coefficient
                 edges.setdefault(first, {})[second] = coefficient
                 edges.setdefault(second, {})[first] = coefficient
-        chosen = None
-        for index in sorted(edges):
-            h = field.get(index, 0)
-            radius = sum(abs(c) for c in edges[index].values())
-            if abs(h) > radius:
-                chosen = index, None, int(h < 0)
-                break
-            for other, coefficient in sorted(edges[index].items()):
-                if abs(coefficient) > abs(h) + radius - abs(coefficient):
-                    chosen = index, other, int(coefficient > 0)
-                    break
-            if chosen is not None:
-                break
+        chosen = _quadratic_choice(field, edges)
         if chosen is None:
             return poly, trace
         index, other, value = chosen
@@ -469,7 +474,9 @@ def _float_exact(value: Fraction) -> float:
     return result
 
 
-def try_solve_boolean(model: Model, *, deadline: float | None = None, emit_marker=True, activity=None) -> SolveResult | None:
+def try_solve_boolean(
+    model: Model, *, deadline: float | None = None, emit_marker=True, activity=None
+) -> SolveResult | None:
     """Try a complete source-checked Boolean solve without changing ``model``.
 
     Prints the feature's marker line: applicable means the source was admitted,
@@ -486,7 +493,9 @@ def try_solve_boolean(model: Model, *, deadline: float | None = None, emit_marke
             activity["applicable"] = bool(admitted) or activity.get("applicable", False)
         if emit_marker:
             feature_marker(
-                "boolean-exact", applicable=admitted, acted=result is not None,
+                "boolean-exact",
+                applicable=admitted,
+                acted=result is not None,
                 seconds=time.perf_counter() - started,
             )
 
@@ -604,7 +613,10 @@ def _try_solve_boolean(
             ).reshape(variable.shape)
             offset += variable.size
         from discopt.validation.feasibility import verify_point
-        native = verify_point(model, np.array([_float_exact(v) for v in values]), with_objective=True)
+
+        native = verify_point(
+            model, np.array([_float_exact(v) for v in values]), with_objective=True
+        )
         if not native.ok:
             raise _Decline("native original-model witness check")
         if deadline is not None and time.perf_counter() >= deadline:

@@ -9,6 +9,7 @@ from fractions import Fraction
 from collections import deque
 import math
 import time
+import sys
 import numpy as np
 from discopt.modeling.core import (
     Constraint,
@@ -31,7 +32,31 @@ from discopt.solvers.boolean_exact import (
     _float_exact,
     _check_bits,
     _bits,
+    _quadratic_choice,
 )
+
+
+def _metadata_bytes(roots, limit=2**25):
+    """Charge owned Python containers before allocating native tables."""
+    pending = list(roots)
+    seen = set()
+    total = 0
+    while pending:
+        obj = pending.pop()
+        if id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        total += sys.getsizeof(obj)
+        if total > limit:
+            raise _Decline("Python metadata budget")
+        if isinstance(obj, dict):
+            pending.extend(obj.keys())
+            pending.extend(obj.values())
+        elif isinstance(obj, (list, tuple, set, frozenset)):
+            pending.extend(obj)
+        elif isinstance(obj, Fraction):
+            pending.extend((obj.numerator, obj.denominator))
+    return total
 
 
 def folding_allowance(diagonal, radii):
@@ -119,7 +144,7 @@ def _orders(graph, budget):
     return closing(layers), closing(list(reversed(layers)))
 
 
-def _profile(graph, order, budget):
+def _profile(graph, order, budget, *, counts=True):
     if sorted(order) != list(range(len(graph))):
         raise _Decline("permutation")
     pos = {v: i for i, v in enumerate(order)}
@@ -129,11 +154,12 @@ def _profile(graph, order, budget):
     for i, v in enumerate(order):
         active.append(v)
         dimension = len(active)
-        if dimension >= 30:
+        if counts and dimension >= 30:
             raise _Decline("width")
         budget.charge(len(active))
         active = [j for j in active if last[j] > i]
-        trace += (1 << dimension) - (1 << len(active))
+        if counts:
+            trace += (1 << dimension) - (1 << len(active))
         width = max(width, len(active))
     return width, trace
 
@@ -202,7 +228,7 @@ def _exact_tree(source, root, values, budget):
     return cache[id(root)]
 
 
-def try_solve_levels(model, *, deadline, activity=None):
+def try_solve_levels(model, *, deadline, activity=None, max_action_seconds=300.0):
     """Return only a source-checked complete result; no partial publication."""
     if activity is None:
         activity = {}
@@ -222,6 +248,11 @@ def try_solve_levels(model, *, deadline, activity=None):
             return None
         budget = _Budget(min(deadline, started + min(0.6, 0.01 * max(0, deadline - started))))
         source = _Source(model, budget, max_variables=40001)
+        declaration = tuple(
+            (id(v), v.shape, v.var_type, np.asarray(v.lb).tobytes(), np.asarray(v.ub).tobytes())
+            for v in model._variables
+        )
+        row_owners = tuple(id(row) for row in model._constraints)
         if source.fixed:
             raise _Decline("restricted domain")
         for variable in model._variables:
@@ -292,13 +323,18 @@ def try_solve_levels(model, *, deadline, activity=None):
         first, second = _orders(graph, budget)
         w1, t1 = _profile(graph, first, budget)
         w2, t2 = _profile(graph, second, budget)
-        own, _ = _profile(graph, list(range(n)), budget)
+        own, _ = _profile(graph, list(range(n)), budget, counts=False)
         if w1 >= own:
             raise _Decline("original order comparison")
-        # Zero fields and equal incident magnitudes give no strict legacy reduction.
-        # For other sources refuse an ambiguous comparison rather than inventing its route.
-        if any(fields):
+        # Compare with the same unreduced graph only when the legacy strict
+        # dominance rules leave it unchanged. Scaling all spin costs is immaterial.
+        legacy_edges = {i: {} for i in range(n)}
+        for i, j, c in edges:
+            budget.charge()
+            legacy_edges[i][j] = legacy_edges[j][i] = c
+        if _quadratic_choice(dict(enumerate(fields)), legacy_edges) is not None:
             raise _Decline("legacy reduction comparison")
+        del legacy_edges
         if not _minimum_degree_wider(graph, w1, budget):
             raise _Decline("minimum degree comparison")
         denominator = 1
@@ -307,6 +343,31 @@ def try_solve_levels(model, *, deadline, activity=None):
             _check_bits(denominator)
         integer_fields = [int(q * denominator) for q in fields]
         integer_edges = [(i, j, int(q * denominator)) for i, j, q in edges]
+        # Reconstruct the entire Boolean polynomial from the actual native arrays.
+        # Matching one recovered point alone cannot certify an objective extractor.
+        restored = {0: constant}
+
+        def add(mask, value):
+            budget.charge()
+            value += restored.get(mask, 0)
+            _check_bits(value)
+            if value:
+                restored[mask] = value
+            else:
+                restored.pop(mask, None)
+
+        for i, h in enumerate(integer_fields):
+            h = Fraction(h, denominator)
+            add(0, -h)
+            add(1 << coordinates[i], 2 * h)
+        for i, j, c in integer_edges:
+            c = Fraction(c, denominator)
+            add(0, c)
+            add(1 << coordinates[i], -2 * c)
+            add(1 << coordinates[j], -2 * c)
+            add((1 << coordinates[i]) | (1 << coordinates[j]), 4 * c)
+        if restored != {m: c for m, c in reduced.items() if c}:
+            raise _Decline("native array identity")
         radius = sum(map(abs, integer_fields)) + sum(abs(c) for _, _, c in integer_edges)
         if radius * 3 > 2**31 - 1:
             raise _Decline("integer range")
@@ -317,12 +378,35 @@ def try_solve_levels(model, *, deadline, activity=None):
         memory = 2 * entry * (1 << (max(w1, w2) - int(flip))) + ((l1 + 63) // 64) * 8 + 2**26
         if memory > 2**30 or l1 + l2 > 8 * (2**30 - 2**26):
             raise _Decline("resources")
+        _metadata_bytes(
+            [
+                source.columns,
+                source.fixed,
+                source.variables,
+                objective,
+                rows,
+                carrier,
+                reduced,
+                coordinates,
+                remap,
+                graph,
+                fields,
+                edges,
+                first,
+                second,
+                integer_fields,
+                integer_edges,
+                declaration,
+                row_owners,
+                restored,
+            ]
+        )
         activity["applicable"] = True
         from discopt._rust import boolean_levels_solve
 
         remaining = deadline - time.perf_counter()
         action_started = time.perf_counter()
-        action_seconds = min(300.0, remaining / 2)
+        action_seconds = min(max_action_seconds, remaining / 2)
         answer = boolean_levels_solve(integer_fields, integer_edges, first, second, action_seconds)
         if answer is None:
             return None
@@ -353,6 +437,17 @@ def try_solve_levels(model, *, deadline, activity=None):
         actual = _exact_tree(source, model._objective.expression, values, check_budget)
         if sign * actual != minimum:
             raise _Decline("exact source objective")
+        if declaration != tuple(
+            (id(v), v.shape, v.var_type, np.asarray(v.lb).tobytes(), np.asarray(v.ub).tobytes())
+            for v in model._variables
+        ) or row_owners != tuple(id(row) for row in model._constraints):
+            raise _Decline("declaration changed during native work")
+        fresh = _Source(model, check_budget, max_variables=40001)
+        if (
+            fresh.polynomial(model._objective.expression) != objective
+            or [(fresh.polynomial(r.body), r.sense) for r in model._constraints] != rows
+        ):
+            raise _Decline("source changed during native work")
         flat = np.array([_float_exact(v) for v in values])
         native = verify_point(model, flat, with_objective=True)
         if not native.ok:
