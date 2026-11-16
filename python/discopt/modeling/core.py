@@ -4550,6 +4550,8 @@ _NON_GAP_CERTIFICATE_STATUSES = frozenset({"infeasible"})
 #:   incumbent is simultaneously a valid lower bound.
 #: * ``"root_relaxation"`` -- a rigorous bound proved on the root box alone,
 #:   used when the tree's own bound had to be discarded as tainted.
+#: * ``"exclusive_region_certificate"`` -- a checked geometric and assignment
+#:   lower-bound certificate, independent of the ordinary search frontier.
 #: * ``"lp_dual"`` -- a dual-feasible point of an LP relaxation (weak duality).
 #: * ``"external_solver"`` -- a dual bound an external solver reported and discopt
 #:   did not prove (``solver="scip"``, #1784). It never accompanies
@@ -4557,7 +4559,14 @@ _NON_GAP_CERTIFICATE_STATUSES = frozenset({"infeasible"})
 #:   the true optimum of MINLPLib ``ex1252a`` on a faithfully translated model,
 #:   so the number is information, not a certificate.
 BOUND_SOURCES = frozenset(
-    {"bnb_tree", "convex_proof", "root_relaxation", "lp_dual", "external_solver"}
+    {
+        "bnb_tree",
+        "convex_proof",
+        "root_relaxation",
+        "lp_dual",
+        "external_solver",
+        "exclusive_region_certificate",
+    }
 )
 
 #: Statuses that make no claim about the GLOBAL problem (#1148). Imported from
@@ -4983,8 +4992,9 @@ class SolveResult:
     bound_source : str or None
         Where a valid bound came from — one of
         :data:`~discopt.modeling.core.BOUND_SOURCES` (``"bnb_tree"``,
-        ``"convex_proof"``, ``"root_relaxation"``, ``"lp_dual"``, and
-        ``"external_solver"`` for an unproved bound from ``solver="scip"``) — or ``None``
+        ``"convex_proof"``, ``"root_relaxation"``, ``"lp_dual"``,
+        ``"exclusive_region_certificate"``, and ``"external_solver"`` for an
+        unproved bound from ``solver="scip"``) — or ``None``
         when there is no bound, or when the producer asserted validity without
         naming a provenance. Diagnostic: ``bound_valid`` is the safety-critical
         flag; this says which machinery earned it.
@@ -6200,9 +6210,9 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
 
 # Freeze availability before any solve starts. The disabled path imports no
 # feature code. Preparation and publication return before recursive work.
-_EXCLUSIVE_REGION_POINTS_AVAILABLE = __import__("os").environ.get(
-    "DISCOPT_EXCLUSIVE_REGION_POINTS", "0"
-) == "1"
+_EXCLUSIVE_REGION_POINTS_AVAILABLE = (
+    __import__("os").environ.get("DISCOPT_EXCLUSIVE_REGION_POINTS", "0") == "1"
+)
 if _EXCLUSIVE_REGION_POINTS_AVAILABLE:
     from discopt.solvers.exclusive_regions import (
         prepare as _exclusive_regions_prepare,

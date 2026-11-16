@@ -16,11 +16,26 @@ from discopt.solvers import exclusive_regions as er
 
 
 def example(
-    hull=False, capacity=True, *, row_scale=1, product_scale=1, body_scale=1, negate_product=False
+    hull=False,
+    capacity=True,
+    *,
+    row_scale=1,
+    product_scale=1,
+    body_scale=1,
+    negate_product=False,
+    denominator=(1e-4, 0.9999),
+    bare_copy=False,
+    continuous_selectors=False,
 ):
     m = Model()
     x = [m.continuous(f"p{i}", lb=0, ub=10) for i in range(2)]
-    y = [[m.binary(f"a{i}_{a}") for a in range(3)] for i in range(2)]
+    y = [
+        [
+            m.continuous(f"a{i}_{a}", lb=0, ub=1) if continuous_selectors else m.binary(f"a{i}_{a}")
+            for a in range(3)
+        ]
+        for i in range(2)
+    ]
     for line in y:
         m.subject_to(sum(line) == 1)
     if capacity:
@@ -34,8 +49,10 @@ def example(
                 v = m.continuous(f"copy{i}_{a}", lb=0, ub=10)
                 copies.append(v)
                 m.subject_to(v <= 10 * z)
-                scale = 1e-4 + 0.9999 * z
+                scale = denominator[0] + denominator[1] * z
                 body = (v / scale - c) ** 2 - 1
+                if bare_copy:
+                    body = body + 20 * (v - v / scale)
                 if body_scale != 1:
                     body = body_scale * body
                 product = scale * body
@@ -43,7 +60,7 @@ def example(
                     product = product_scale * product
                 if negate_product:
                     product = -product
-                extra = 1e-4 * (c * c - 1) * product_scale * body_scale
+                extra = denominator[0] * (c * c - 1) * product_scale * body_scale
                 m.subject_to(row_scale * (product + extra * z - extra) <= 0)
             else:
                 m.subject_to((x[i] - c) ** 2 + 200 * z <= 201)
@@ -57,14 +74,20 @@ def example(
 
 
 def unsafe_membership(kind):
-    """Models with native-accepted zero points that invalidate inward balls."""
-    if kind in ["negated", "scaled"]:
+    """Native-accepted points that exposed incorrect certificates."""
+    if kind in ["negated", "scaled", "conflated"]:
         m = example(
-            hull=True, negate_product=kind == "negated", row_scale=1e-12 if kind == "scaled" else 1
+            hull=True,
+            negate_product=kind == "negated",
+            row_scale=1e-12 if kind == "scaled" else 1,
+            denominator=(0.1, 0.85) if kind == "conflated" else (1e-4, 0.9999),
+            bare_copy=kind == "conflated",
         )
         values = {"a0_0": 1, "a1_1": 1}
         if kind == "scaled":
             values.update(p0=3.1, p1=3.9, copy0_0=3.1, copy1_1=3.9, distance=0.8)
+        elif kind == "conflated":
+            values.update(p0=3.5, p1=3.5, copy0_0=3.5, copy1_1=3.5)
     else:
         m = Model()
         x = [m.continuous(f"p{i}", lb=0, ub=10) for i in range(2)]
@@ -103,6 +126,7 @@ def unsafe_membership(kind):
         ("extra", "full aggregation"),
         ("negated", "positive perspective product"),
         ("scaled", "zero pair information"),
+        ("conflated", "bare variable in perspective body"),
     ],
 )
 def test_accepted_counterexamples_refuse_and_never_publish_without_an_incumbent(kind, reason):
@@ -187,6 +211,103 @@ def test_positive_whole_row_and_nested_product_scaling_cover_accepted_boundary(s
         assert r.objective is None and 0.5 < r.bound <= point[-1] and r.bound_valid
     finally:
         er.cleanup(m)
+
+
+def test_nonunit_selected_denominator_keeps_ratios_distinct():
+    from discopt.validation.feasibility import verify_point
+
+    m = example(hull=True, denominator=(0.1, 0.85))
+    values = {
+        "p0": 2.85,
+        "p1": 3.8,
+        "a0_0": 1,
+        "a1_1": 1,
+        "copy0_0": 2.85,
+        "copy1_1": 3.8,
+        "distance": 0.95,
+    }
+    point = np.array([values.get(v.name, 0.0) for v in m._variables])
+    assert verify_point(m, point, with_objective=True).ok
+    c = er.certify(m, deadline=time.perf_counter() + 5)
+    assert 0 < c.cheap_floor <= c.floor <= point[-1]
+
+
+def test_continuous_zero_one_selectors_are_not_integrality_premises(monkeypatch):
+    from discopt.validation.feasibility import verify_point
+
+    m = example(continuous_selectors=True)
+    point = np.array([1 / 3 if v.name.startswith("a") else 0.0 for v in m._variables])
+    assert verify_point(m, point, with_objective=True).ok
+    with pytest.raises(er.Refusal, match="binary grid"):
+        er.certify(m, deadline=time.perf_counter() + 5)
+    kwargs = {"time_limit": 60.0}
+    monkeypatch.setenv("DISCOPT_EXCLUSIVE_REGION_POINTS", "1")
+    er.prepare(m, (), kwargs, "solve")
+    assert kwargs == {"time_limit": 60.0}
+
+
+def test_grid_screen_precedes_continuous_row_polynomial_expansion(monkeypatch):
+    m = Model()
+    x = m.continuous("x", lb=0, ub=10)
+    m.binary("selector")
+    m.subject_to(x * x <= 4)
+    m.minimize(x)
+
+    def expensive(*args, **kwargs):
+        raise AssertionError("continuous/nonlinear row expanded before a grid was proved")
+
+    monkeypatch.setattr(er.Parser, "poly", expensive)
+    with pytest.raises(er.Refusal, match="grid"):
+        er.capture(m, budget())
+
+
+@pytest.mark.parametrize("hull", [False, True])
+@pytest.mark.parametrize("route", ["verify", "internal"])
+@pytest.mark.parametrize("near_binary", [False, True])
+def test_native_acceptance_limit_stays_above_the_certificate(hull, route, near_binary):
+    from discopt._tape_nlp_evaluator import make_evaluator
+    from discopt.solver import _check_constraint_feasibility
+    from discopt.validation.feasibility import verify_point
+
+    m = example(hull)
+    c = er.certify(m, deadline=time.perf_counter() + 5)
+    z = 1 - 1e-5 if near_binary else 1.0
+    ev = make_evaluator(m)
+    lower, upper = [], []
+    for start, stop, row in ev.constraint_row_map():
+        lower += [-1e20 if row.sense == "<=" else 0.0] * (stop - start)
+        upper += [1e20 if row.sense == ">=" else 0.0] * (stop - start)
+
+    def point(delta):
+        values = {
+            "p0": 3 + delta,
+            "p1": 4 - delta,
+            "a0_0": z,
+            "a1_1": z,
+            "copy0_0": 3 + delta,
+            "copy1_1": 4 - delta,
+            "distance": 1 - 2 * delta,
+        }
+        return np.array([values.get(v.name, 0.0) for v in m._variables])
+
+    def accepted(delta):
+        p = point(delta)
+        if route == "verify":
+            return verify_point(m, p).ok
+        return _check_constraint_feasibility(ev, p, lower, upper, tol=1e-4)
+
+    lo, hi = 0.0, 0.1
+    assert accepted(lo) and not accepted(hi)
+    for _ in range(60):
+        mid = (lo + hi) / 2
+        if mid in [lo, hi]:
+            break
+        if accepted(mid):
+            lo = mid
+        else:
+            hi = mid
+    assert accepted(lo) and not accepted(hi)
+    assert c.floor <= point(lo)[-1]
 
 
 def budget(limit=1000000):
@@ -342,7 +463,7 @@ def test_reporting_bound_keeps_absent_incumbent_and_stronger_valid_bound(monkeyp
     r = SolveResult(status="time_limit", objective=None, bound=None, gap_certified=False)
     er.finish(m, r)
     assert r.objective is None and r.gap is None
-    assert r.bound == c.floor and r.bound_valid and r.bound_source == "root_relaxation"
+    assert r.bound == c.floor and r.bound_valid and r.bound_source == "exclusive_region_certificate"
     r2 = SolveResult(
         status="time_limit",
         objective=None,
@@ -512,3 +633,26 @@ print(json.dumps([core._EXCLUSIVE_REGION_POINTS_AVAILABLE,
             [995, 22, 58, 0],
         ],
     ]
+
+
+@pytest.mark.parametrize("old", [None, 0.0, 0.999])
+def test_native_optimal_result_is_preserved(monkeypatch, old):
+    m, _ = admitted(monkeypatch)
+    r = SolveResult(status="optimal", objective=1.0, bound=old, gap_certified=True)
+    before = vars(r).copy()
+    er.finish(m, r)
+    assert vars(r) == before
+    er.cleanup(m)
+
+
+def test_unused_return_verification_budget_is_not_charged(monkeypatch):
+    m = example()
+    c = er.certify(m, deadline=time.perf_counter() + 5)
+    monkeypatch.setenv("DISCOPT_EXCLUSIVE_REGION_POINTS", "1")
+    monkeypatch.setattr(er, "certify", lambda *args, **kwargs: c)
+    kwargs = {"time_limit": 60.0}
+    try:
+        er.prepare(m, (), kwargs, "solve")
+        assert 59.95 < kwargs["time_limit"] <= 60.0
+    finally:
+        er.cleanup(m)

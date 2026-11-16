@@ -256,6 +256,7 @@ class Parser:
 
     def __init__(self, variables, budget):
         self.index = {id(v): i for i, v in enumerate(variables)}
+        self.nvariables = len(variables)
         self.budget = budget
         self.cache = {}
         self.storage = 0
@@ -311,7 +312,7 @@ class Parser:
                 pending.extend((c, False) for c in reversed(children))
         return self.cache[id(expr)]
 
-    def poly(self, root, denominator=None):
+    def poly(self, root):
         cache = {}
         stack = [(root, False)]
         while stack:
@@ -324,8 +325,6 @@ class Parser:
                 p = {(): t[1]}
             elif t[0] == "v":
                 p = {(t[1],): Q(1)}
-            elif denominator is not None and t[0] == "/" and t[2] == denominator and t[1][0] == "v":
-                p = {(t[1][1],): Q(1)}
             elif not ready:
                 stack.append((t, True))
                 stack.extend((c, False) for c in t[1:])
@@ -371,6 +370,31 @@ class Parser:
                 raise Refusal("capture storage")
             cache[key] = p
         return cache[id(root)]
+
+    def perspective_body(self, root, denominator):
+        """Prove a polynomial in independent v/t symbols, with no bare variables."""
+        symbols = {}
+        replaced = {}
+
+        def substitute(t):
+            key = id(t)
+            if key not in replaced:
+                self.budget.poll()
+                if t[0] == "/" and t[1][0] == "v" and t[2] == denominator:
+                    v = t[1][1]
+                    symbol = symbols.setdefault(v, self.nvariables + 1 + len(symbols))
+                    value = ("v", symbol)
+                elif t[0] == "v":
+                    raise Refusal("bare variable in perspective body")
+                elif t[0] == "q":
+                    value = t
+                else:
+                    value = (t[0], *(substitute(c) for c in t[1:]))
+                replaced[key] = value
+            return replaced[key]
+
+        p = self.poly(substitute(root))
+        return p, {symbol: v for v, symbol in symbols.items()}
 
 
 def affine(p):
@@ -449,8 +473,9 @@ def membership(tree, parser, binaries):
                 if len(zvars) != 1 or zvars[0] not in binaries or d.get((), 0) <= 0:
                     continue
                 try:
-                    g = parser.poly(body, denominator=den)
+                    g, ratio_columns = parser.perspective_body(body, den)
                     coords, c, r2, scale = ball_polynomial(g)
+                    coords = tuple(ratio_columns[j] for j in coords)
                 except Refusal as err:
                     if str(err) in [
                         "not a supported quadratic",
@@ -470,7 +495,7 @@ def membership(tree, parser, binaries):
 
     # An independent formal variable preserves the product's coefficient and
     # exposes nonlinear enclosing arithmetic instead of erasing it with zero.
-    atom = len(parser.index)
+    atom = parser.nvariables
     replaced = {}
 
     def substitute(root):
@@ -514,6 +539,126 @@ class Source:
     aggregates: dict
 
 
+def assignment_grid(model, binaries, parser):
+    """Find the written binary grid before expanding any continuous/nonlinear row."""
+    from discopt.modeling.core import BinaryOp, Constant, SumOverExpression, UnaryOp, Variable
+
+    budget = parser.budget
+    old_limit, old_deadline = budget.limit, budget.deadline
+    budget.limit = min(old_limit, budget.work + 100_000)
+    budget.deadline = min(old_deadline, time.perf_counter() + 0.05)
+    binary_cache, degree_cache = {}, {}
+
+    def binary_only(e, depth=0):
+        budget.poll()
+        if depth >= 128:
+            raise Refusal("grid expression depth")
+        key = id(e)
+        if key not in binary_cache:
+            if type(e) is Variable:
+                value = parser.index.get(id(e)) in binaries
+            elif type(e) is Constant:
+                value = True
+            elif type(e) is BinaryOp:
+                value = binary_only(e.left, depth + 1) and binary_only(e.right, depth + 1)
+            elif type(e) is UnaryOp:
+                value = binary_only(e.operand, depth + 1)
+            elif type(e) is SumOverExpression:
+                value = all(binary_only(c, depth + 1) for c in e.terms)
+            else:
+                value = False
+            binary_cache[key] = value
+        return binary_cache[key]
+
+    def degree(e, depth=0):
+        budget.poll()
+        if depth >= 128:
+            raise Refusal("grid expression depth")
+        key = id(e)
+        if key not in degree_cache:
+            if type(e) is Constant:
+                value = 0
+            elif type(e) is Variable:
+                value = 1
+            elif type(e) is UnaryOp and e.op == "neg":
+                value = degree(e.operand, depth + 1)
+            elif type(e) is SumOverExpression:
+                value = 0
+                for c in e.terms:
+                    value = max(value, degree(c, depth + 1))
+                    if value > 1:
+                        break
+            elif type(e) is BinaryOp:
+                a = degree(e.left, depth + 1)
+                if a > 1:
+                    value = 2
+                else:
+                    b = degree(e.right, depth + 1)
+                    if e.op in ["+", "-"]:
+                        value = max(a, b)
+                    elif e.op == "*":
+                        value = min(2, a + b)
+                    elif e.op == "/" and b == 0:
+                        value = a
+                    else:
+                        value = 2
+            else:
+                value = 2
+            degree_cache[key] = value
+        return degree_cache[key]
+
+    one, capacity, known = [], [], {}
+    try:
+        if degree(model._objective.expression) != 1 or binary_only(model._objective.expression):
+            raise Refusal("written continuous affine objective required")
+        for i, row in enumerate(model._constraints):
+            budget.poll()
+            if not binary_only(row.body) or degree(row.body) > 1:
+                continue
+            tree = parser.capture(row.body)
+            if row.sense == ">=":
+                tree = ("neg", tree)
+            elif row.sense not in ["<=", "=="]:
+                raise Refusal("row sense")
+            if row.rhs:
+                raise Refusal("non-normalized row")
+            p = parser.poly(tree)
+            known[i] = p
+            linear = {k[0]: v for k, v in p.items() if k}
+            side = -p.get((), Q(0))
+            if linear and side and all(v == side for v in linear.values()):
+                if row.sense == "==":
+                    one.append((i, frozenset(linear)))
+                elif side > 0:
+                    capacity.append((i, frozenset(linear)))
+        if sorted(j for _, r in one for j in r) != sorted(binaries) or sorted(
+            j for _, r in capacity for j in r
+        ) != sorted(binaries):
+            raise Refusal("partition/capacity grid")
+        n, K = len(one), len(capacity)
+        if (
+            n < 2
+            or K < n
+            or any(len(r) != K for _, r in one)
+            or any(len(r) != n for _, r in capacity)
+        ):
+            raise Refusal("grid dimensions")
+        region = {z: a for a, (_, r) in enumerate(capacity) for z in r}
+        grid = []
+        for _, line in one:
+            cells = [-1] * K
+            for z in line:
+                budget.poll()
+                a = region[z]
+                if cells[a] != -1:
+                    raise Refusal("grid intersection")
+                cells[a] = z
+            grid.append(tuple(cells))
+        return tuple(one + capacity), tuple(grid), known
+    finally:
+        budget.limit, budget.deadline = old_limit, old_deadline
+
+
 def capture(model, budget):
     from discopt.modeling.core import Constraint, ObjectiveSense, VarType
 
@@ -533,22 +678,22 @@ def capture(model, budget):
         raise Refusal("scalar variables required")
     if not any(v.var_type in [VarType.BINARY, VarType.INTEGER] for v in variables):
         raise Refusal("binary grid required")
-    bounds = []
-    for v in variables:
+    binaries = set()
+    for i, v in enumerate(variables):
         budget.poll()
-        bounds.append((number(v.lb), number(v.ub)))
-    bounds = tuple(bounds)
-    binaries = {
-        i
-        for i, v in enumerate(variables)
-        if v.var_type in [VarType.BINARY, VarType.INTEGER] and bounds[i] == (0, 1)
-    }
-    if not binaries or any(
-        v.shape != () or (v.var_type != VarType.CONTINUOUS and i not in binaries)
-        for i, v in enumerate(variables)
-    ):
+        if (
+            v.var_type in [VarType.BINARY, VarType.INTEGER]
+            and float(v.lb) == 0
+            and float(v.ub) == 1
+        ):
+            binaries.add(i)
+        elif v.var_type != VarType.CONTINUOUS:
+            raise Refusal("scalar binary grid required")
+    if not binaries:
         raise Refusal("scalar binary grid required")
     parser = Parser(variables, budget)
+    groups, grid, known = assignment_grid(model, binaries, parser)
+    n = len(grid)
     objective_tree = parser.capture(model._objective.expression)
     objective = parser.poly(objective_tree)
     if not affine(objective) or any(
@@ -556,16 +701,20 @@ def capture(model, budget):
     ):
         raise Refusal("positive linear objective required")
     costs = {k[0]: v for k, v in objective.items() if k}
-    if not costs:
-        raise Refusal("pair objective required")
+    if not costs or len(costs) % (n * (n - 1) // 2):
+        raise Refusal("complete pair objective required")
+    bounds = []
+    for v in variables:
+        budget.poll()
+        bounds.append((number(v.lb), number(v.ub)))
+    bounds = tuple(bounds)
     trees = []
     rows = []
     nonlinear = []
-    one = []
-    capacity = []
     links = {}
     aggregates = {}
-    for row in model._constraints:
+    for row_index, row in enumerate(model._constraints):
+        budget.poll()
         tree = parser.capture(row.body)
         if row.sense == ">=":
             tree = ("neg", tree)
@@ -575,7 +724,7 @@ def capture(model, budget):
             raise Refusal("non-normalized row")
         trees.append(tree)
         try:
-            p = parser.poly(tree)
+            p = known[row_index] if row_index in known else parser.poly(tree)
         except Refusal as err:
             if str(err) not in ["not a supported quadratic", "polynomial degree"]:
                 raise
@@ -587,11 +736,6 @@ def capture(model, budget):
             continue
         linear = {k[0]: v for k, v in p.items() if k}
         side = -p.get((), Q(0))
-        if linear and set(linear) <= binaries and side and all(v == side for v in linear.values()):
-            if row.sense == "==":
-                one.append((i, frozenset(linear)))
-            elif side > 0:
-                capacity.append((i, frozenset(linear)))
         if len(linear) == 2 and len(set(linear) & binaries) == 1 and not side and row.sense != "==":
             z = next(iter(set(linear) & binaries))
             v = next(iter(set(linear) - binaries))
@@ -607,17 +751,7 @@ def capture(model, budget):
                 ):
                     aggregates[x] = (frozenset(j for j in linear if j != x), i)
 
-    def partition(grid):
-        return sorted(j for _, r in grid for j in r) == sorted(binaries)
-
-    if not partition(one) or not partition(capacity):
-        raise Refusal("partition/capacity grid")
-    n, K = len(one), len(capacity)
-    if n < 2 or K < n or any(len(r) != K for _, r in one) or any(len(r) != n for _, r in capacity):
-        raise Refusal("grid dimensions")
-    if any(len(a & b) != 1 for _, a in one for _, b in capacity):
-        raise Refusal("grid intersection")
-    grid = tuple(tuple(next(iter(a & b)) for _, b in capacity) for _, a in one)
+    K = len(grid[0])
     matched = {}
     for i in nonlinear:
         m = membership(trees[i], parser, binaries)
@@ -722,7 +856,7 @@ def capture(model, budget):
         tuple(rows),
         objective,
         objective_tree,
-        tuple(one + capacity),
+        groups,
         grid,
         tuple(members),
         tuple(coordinate_groups),
@@ -1244,10 +1378,9 @@ def prepare(model, args, kwargs, entry_kind):
         "failed": False,
         "verification_limit": 0.2 * route_budget,
     }
-    # Charge admitted work once. A refused gate never touches kwargs.
-    kwargs["time_limit"] = max(
-        0.0, float(limit) - (time.perf_counter() - start) - 0.2 * route_budget
-    )
+    # Charge only preparation actually performed. Return verification is
+    # bounded reporting work; no unused reserve is taken from ordinary search.
+    kwargs["time_limit"] = max(0.0, float(limit) - (time.perf_counter() - start))
 
 
 def _point_values(certificate, result):
@@ -1347,6 +1480,9 @@ def finish(model, result):
     if not observe_incumbent(model, objective):
         marker(True, False, certificate.seconds + time.perf_counter() - started)
         return
+    if result.status == "optimal":
+        marker(True, False, certificate.seconds + time.perf_counter() - started)
+        return
     if objective is not None:
         if not math.isfinite(float(objective)) or certificate.floor > float(objective):
             state["failed"] = True
@@ -1378,7 +1514,7 @@ def finish(model, result):
         and math.isfinite(float(old))
         and old >= certificate.floor
     ):
-        result._set_bound(certificate.floor, valid=True, source="root_relaxation")
+        result._set_bound(certificate.floor, valid=True, source="exclusive_region_certificate")
         if objective is None:
             result.gap = None
             result.gap_certified = False
@@ -1389,8 +1525,6 @@ def finish(model, result):
             # This feature credits progress only. A time-limited native solve
             # remains time-limited even if a reporting bound is much stronger.
             result.gap_certified = False
-            if result.status == "optimal":
-                result.status = "feasible"
         state["published"] = certificate.floor
         acted = True
         if getattr(result, "root_bound", None) is None or result.root_bound < certificate.floor:
