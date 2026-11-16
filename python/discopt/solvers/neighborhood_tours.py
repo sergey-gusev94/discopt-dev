@@ -521,8 +521,8 @@ def prepare(model, fn, args, kwargs):
             raise Refusal('ordinary argument validation') from exc
         if not math.isfinite(limit) or limit <= 0:
             raise Refusal('time budget')
-        capture = Capture(model)
         platform_contract()
+        capture = Capture(model)
         # Build source verification privately before admitting the action. A
         # keep-the-incumbent fallback cannot establish this contract.
         source = copy.deepcopy(model)

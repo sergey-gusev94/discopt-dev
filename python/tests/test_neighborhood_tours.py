@@ -101,6 +101,19 @@ assert not neighborhood_tours_enabled()
     subprocess.run([sys.executable, '-c', script], env=env, check=True, timeout=20)
 
 
+def test_unsupported_arithmetic_refuses_before_exact_capture(monkeypatch):
+    monkeypatch.setattr(nt, 'neighborhood_tours_enabled', lambda: True)
+    def refuse():
+        raise nt.Refusal('unsupported arithmetic')
+    def unexpected(*args):
+        pytest.fail('capture ran before its arithmetic precondition')
+    monkeypatch.setattr(nt, 'platform_contract', refuse)
+    monkeypatch.setattr(nt, 'Capture', unexpected)
+    args, kwargs = (), {'time_limit': 60}
+    got_args, got_kwargs = nt.prepare(model(), ordinary, args, kwargs)
+    assert got_args is args and got_kwargs is kwargs
+
+
 def test_baseline_wrapper_frame_fingerprint():
     import discopt.modeling.core as core
     wrapper = Model.solve.__wrapped__.__code__
