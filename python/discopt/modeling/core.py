@@ -6198,6 +6198,10 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
             _SOLVE_OWNED_MODELS.reset(token)
 
 
+import os as _service_os
+_SHARED_SERVICE_MODELS_ENABLED = _service_os.environ.get("DISCOPT_SHARED_SERVICE_MODELS", "0") == "1"
+
+
 def _solve_leaves_model_unchanged(fn):
     """Run ``fn(model, ...)`` under :func:`_solve_owns_model` (#1610).
 
@@ -6219,6 +6223,9 @@ def _solve_leaves_model_unchanged(fn):
             _attach_block_duals(model, result)
         return result
 
+    if _SHARED_SERVICE_MODELS_ENABLED:
+        from discopt._relax.shared_service_models import enabled_solve
+        return enabled_solve(fn, wrapper)
     return wrapper
 
 

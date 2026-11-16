@@ -16,6 +16,7 @@ mod expr_bindings;
 mod lp_bindings;
 mod nl_bindings;
 mod spatial_bindings;
+mod service_bindings;
 
 /// Returns the discopt version.
 #[pyfunction]
@@ -77,5 +78,7 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
         decomp_bindings::decomp_articulation_and_bridges,
         m
     )?)?;
+    m.add_function(wrap_pyfunction!(service_bindings::service_propose, m)?)?;
+    m.add_function(wrap_pyfunction!(service_bindings::service_price, m)?)?;
     Ok(())
 }
