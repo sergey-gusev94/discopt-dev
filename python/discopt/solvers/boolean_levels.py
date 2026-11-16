@@ -5,43 +5,46 @@ checks its orders, integer arithmetic, two passes, storage and traceback. Refusa
 never changes a model or the caller's time and route arguments.
 """
 
-from fractions import Fraction
-from collections import deque
 import math
-import time
 import sys
+import time
+from collections import deque
+from fractions import Fraction
+
 import numpy as np
+
 from discopt.modeling.core import (
-    Constraint,
+    Constant,
+    IndexExpression,
     ObjectiveSense,
     SolveResult,
-    VarType,
-    Constant,
-    Variable,
-    IndexExpression,
-    UnaryOp,
-    BinaryOp,
     SumExpression,
     SumOverExpression,
+    UnaryOp,
+    Variable,
+    VarType,
 )
 from discopt.solvers.boolean_exact import (
-    _Source,
-    _Budget,
-    _Decline,
-    _rational,
-    _float_exact,
-    _check_bits,
+    _algebraic_source,
     _bits,
+    _Budget,
+    _check_bits,
+    _Decline,
+    _float_exact,
+    _native_objective,
     _quadratic_choice,
+    _rational,
+    _Source,
 )
 
 
-def _metadata_bytes(roots, limit=2**25):
+def _metadata_bytes(roots, budget, limit=2**25):
     """Charge owned Python containers before allocating native tables."""
     pending = list(roots)
     seen = set()
     total = 0
     while pending:
+        budget.charge()
         obj = pending.pop()
         if id(obj) in seen:
             continue
@@ -50,26 +53,63 @@ def _metadata_bytes(roots, limit=2**25):
         if total > limit:
             raise _Decline("Python metadata budget")
         if isinstance(obj, dict):
+            budget.charge(2 * len(obj))
             pending.extend(obj.keys())
             pending.extend(obj.values())
         elif isinstance(obj, (list, tuple, set, frozenset)):
+            budget.charge(len(obj))
             pending.extend(obj)
         elif isinstance(obj, Fraction):
             pending.extend((obj.numerator, obj.denominator))
     return total
 
 
-def folding_allowance(diagonal, radii):
-    """Exact discrepancy payment for raw Boolean squares, before folding."""
-    return sum(abs(Fraction(c)) * Fraction(r) * (1 + Fraction(r)) for c, r in zip(diagonal, radii))
+def _declaration_snapshot(model, budget, limit=2**25):
+    """Reserve snapshot containers and bound bytes before allocating copies."""
+    n = len(model._variables)
+    rows = len(model._constraints)
+    if rows > 1:
+        raise _Decline("side rows")
+    pointer = np.dtype(np.intp).itemsize
+    # During tuple conversion both the temporary list and tuple are live.
+    reserved = sys.getsizeof([]) + 2 * sys.getsizeof(()) + 2 * n * pointer
+    reserved += rows * (pointer + sys.getsizeof(sys.maxsize))
+    if reserved > limit:
+        raise _Decline("snapshot storage")
+    budget.charge(n + rows)
+    budget.charge(0)
+    snapshot = [None] * n
+    for i, variable in enumerate(model._variables):
+        budget.charge()
+        bounds = (variable.lb, variable.ub)
+        if any(not isinstance(b, (np.ndarray, float, int, np.number)) for b in bounds):
+            raise _Decline("bound storage")
+        lo, hi = map(np.asarray, bounds)
+        budget.charge(lo.size + hi.size)
+        reserved += (
+            sys.getsizeof((None,) * 5)
+            + sys.getsizeof(id(variable))
+            + sys.getsizeof(variable.shape)
+            + len(variable.shape) * sys.getsizeof(sys.maxsize)
+            + 2 * sys.getsizeof(b"")
+            + lo.nbytes
+            + hi.nbytes
+        )
+        if reserved > limit:
+            raise _Decline("snapshot storage")
+        snapshot[i] = (id(variable), variable.shape, variable.var_type, lo.tobytes(), hi.tobytes())
+    owners = tuple(id(row) for row in model._constraints)
+    return tuple(snapshot), owners
 
 
 def _bfs(graph, seeds, budget):
+    budget.charge(len(graph) + len(seeds))
     distances = [-1] * len(graph)
     queue = deque(seeds)
     for v in seeds:
         distances[v] = 0
     while queue:
+        budget.charge()
         v = queue.popleft()
         for u in graph[v]:
             budget.charge()
@@ -80,6 +120,7 @@ def _bfs(graph, seeds, budget):
 
 
 def _orders(graph, budget):
+    budget.charge(2 * len(graph))
     degree = min(map(len, graph))
     ends = [i for i, g in enumerate(graph) if len(g) == degree]
     first = _bfs(graph, [ends[0]], budget)
@@ -87,10 +128,13 @@ def _orders(graph, budget):
         raise _Decline("disconnected graph")
     far = max(ends, key=lambda v: (first[v], -v))
     last = _bfs(graph, [far], budget)
+    budget.charge(len(ends))
     seeds = [i for i in ends if first[i] < last[i]] or [ends[0]]
     depth = _bfs(graph, seeds, budget)
+    budget.charge(2 * len(graph))
     layers = [[] for _ in range(max(depth) + 1)]
     for i, neighbors in enumerate(graph):
+        budget.charge()
         layers[depth[i]].append(i)
         before = after = 0
         for j in neighbors:
@@ -107,31 +151,43 @@ def _orders(graph, budget):
     def closing(layers):
         order = list(layers[0])
         for a, b in zip(layers, layers[1:]):
+            budget.charge(2 * (len(a) + len(b)))
             old = set(a)
             new = set(b)
             vertices = old | new
-            slot = {v: graph[v] & vertices for v in vertices}
-            budget.charge(sum(map(len, slot.values())) + len(vertices))
+            slot = {}
+            for v in vertices:
+                budget.charge(1 + len(graph[v]))
+                slot[v] = graph[v] & vertices
             components = []
             while vertices:
+                budget.charge(len(vertices))
+                budget.charge(0)
                 seed = min(vertices)
                 todo = [seed]
                 component = {seed}
                 for v in todo:
+                    budget.charge(1 + len(slot[v]))
                     for u in slot[v]:
                         if u not in component:
                             component.add(u)
                             todo.append(u)
+                budget.charge(3 * len(component))
                 vertices -= component
                 components.append(
                     (len(component & new) - len(component & old), min(component), component)
                 )
+            budget.charge(len(components) * max(1, len(components).bit_length()))
             for _, _, component in sorted(components):
+                budget.charge(3 * len(component))
+                budget.charge(0)
                 endpoints = [v for v in component if len(slot[v]) < 2]
                 start = min([v for v in endpoints if v in old] or endpoints or component)
                 seen = set()
                 v = start
                 while v not in seen:
+                    budget.charge(1 + len(slot[v]))
+                    budget.charge(0)
                     seen.add(v)
                     if v in new:
                         order.append(v)
@@ -145,6 +201,9 @@ def _orders(graph, budget):
 
 
 def _profile(graph, order, budget, *, counts=True):
+    budget.charge(
+        len(order) * max(1, len(order).bit_length()) + 3 * len(graph) + sum(map(len, graph))
+    )
     if sorted(order) != list(range(len(graph))):
         raise _Decline("permutation")
     pos = {v: i for i, v in enumerate(order)}
@@ -165,6 +224,7 @@ def _profile(graph, order, budget, *, counts=True):
 
 
 def _minimum_degree_wider(graph, width, budget):
+    budget.charge(len(graph) + sum(map(len, graph)))
     adjacency = {i: set(a) for i, a in enumerate(graph)}
     while adjacency:
         budget.charge(len(adjacency))
@@ -228,39 +288,23 @@ def _exact_tree(source, root, values, budget):
     return cache[id(root)]
 
 
-def _supported_source(model):
-    from discopt.validation.feasibility import has_declared_logic
-
-    return not (
-        model._objective is None
-        or model._num_builder_constraint_rows()
-        or model._builder_linear_objective is not None
-        or model._builder_quadratic_objective is not None
-        or model._complementarities
-        or has_declared_logic(model)
-        or any(type(r) is not Constraint or r.rhs != 0 for r in model._constraints)
-    )
-
-
 def try_solve_levels(model, *, deadline, activity=None, max_action_seconds=300.0):
     """Return only a source-checked complete result; no partial publication."""
+    if len(model._constraints) > 1:
+        return None
     if activity is None:
         activity = {}
     started = time.perf_counter()
     try:
-        from discopt.validation.feasibility import verify_point
-
-        if not _supported_source(model):
-            return None
-        objective_sense = model._objective.sense
         gate_seconds = min(0.6, 0.01 * max(0, deadline - started))
         budget = _Budget(min(deadline, started + gate_seconds))
+        if not _algebraic_source(model, budget, max_rows=1):
+            return None
+        from discopt.validation.feasibility import verify_point
+
+        objective_sense = model._objective.sense
         source = _Source(model, budget, max_variables=40001)
-        declaration = tuple(
-            (id(v), v.shape, v.var_type, np.asarray(v.lb).tobytes(), np.asarray(v.ub).tobytes())
-            for v in model._variables
-        )
-        row_owners = tuple(id(row) for row in model._constraints)
+        declaration, row_owners = _declaration_snapshot(model, budget)
         if source.fixed:
             raise _Decline("restricted domain")
         for variable in model._variables:
@@ -407,7 +451,8 @@ def try_solve_levels(model, *, deadline, activity=None, max_action_seconds=300.0
                 declaration,
                 row_owners,
                 restored,
-            ]
+            ],
+            budget,
         )
         activity["applicable"] = True
         from discopt._rust import boolean_levels_solve
@@ -418,10 +463,13 @@ def try_solve_levels(model, *, deadline, activity=None, max_action_seconds=300.0
         answer = boolean_levels_solve(integer_fields, integer_edges, first, second, action_seconds)
         if answer is None:
             return None
-        if not _supported_source(model) or model._objective.sense != objective_sense:
+        check_budget = _Budget(min(deadline, action_started + action_seconds))
+        if (
+            not _algebraic_source(model, check_budget, max_rows=1)
+            or model._objective.sense != objective_sense
+        ):
             raise _Decline("source metadata changed during native work")
         optimum, point, width, used_flip, allocated = answer
-        check_budget = _Budget(min(deadline, action_started + action_seconds))
         minimum = constant + Fraction(optimum, denominator)
         minimum_float = _float_exact(minimum)
         values = [Fraction(0)] * len(source.variables)
@@ -447,10 +495,8 @@ def try_solve_levels(model, *, deadline, activity=None, max_action_seconds=300.0
         actual = _exact_tree(source, model._objective.expression, values, check_budget)
         if sign * actual != minimum:
             raise _Decline("exact source objective")
-        if declaration != tuple(
-            (id(v), v.shape, v.var_type, np.asarray(v.lb).tobytes(), np.asarray(v.ub).tobytes())
-            for v in model._variables
-        ) or row_owners != tuple(id(row) for row in model._constraints):
+        fresh_declaration, fresh_owners = _declaration_snapshot(model, check_budget)
+        if declaration != fresh_declaration or row_owners != fresh_owners:
             raise _Decline("declaration changed during native work")
         fresh = _Source(model, check_budget, max_variables=40001)
         if (
@@ -462,6 +508,7 @@ def try_solve_levels(model, *, deadline, activity=None, max_action_seconds=300.0
         native = verify_point(model, flat, with_objective=True)
         if not native.ok:
             raise _Decline("native original check")
+        witness_objective, gap = _native_objective(native.objective, minimum, sign)
         if time.perf_counter() >= check_budget.deadline:
             raise _Decline("check deadline")
         packed = {}
@@ -473,9 +520,9 @@ def try_solve_levels(model, *, deadline, activity=None, max_action_seconds=300.0
             offset += variable.size
         return SolveResult(
             status="optimal",
-            objective=sign * minimum_float,
+            objective=witness_objective,
             bound=sign * minimum_float,
-            gap=0.0,
+            gap=gap,
             x=packed,
             wall_time=time.perf_counter() - started,
             node_count=0,

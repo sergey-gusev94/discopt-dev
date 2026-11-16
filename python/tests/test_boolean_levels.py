@@ -1,16 +1,16 @@
 """Native exact certificates, raw-source checks and transactional refusals."""
 
+import itertools
+import time
 from fractions import Fraction as Q
-import itertools, time
-import numpy as np
-import pytest
+
 import discopt.modeling as dm
 
 # Import validation before capability assertions; cold-import time is deliberately
 # inside the production gate cap and may correctly cause a refusal under load.
-import discopt.validation.feasibility
-from discopt.solvers.boolean_levels import try_solve_levels, folding_allowance, _orders, _profile
-from discopt.solvers.boolean_exact import _Budget, _Decline
+import numpy as np
+import pytest
+from discopt.solvers.boolean_levels import try_solve_levels
 
 
 def layered(nlevels=8):
@@ -46,6 +46,11 @@ def test_complete_native_result_and_original_witness():
 
 
 def test_unfolded_square_payment_and_outside_bounds():
+    # This route publishes only exact results. The payment formula belongs to
+    # the proposed partial-bound path, not production code.
+    def folding_allowance(diagonal, radii):
+        return sum(abs(Q(c)) * r * (1 + r) for c, r in zip(diagonal, radii))
+
     rho = Q(1, 2**20)
     for point in (1 - rho, 1 + rho, -rho):
         raw = 1000 * point * point - 1000 * point

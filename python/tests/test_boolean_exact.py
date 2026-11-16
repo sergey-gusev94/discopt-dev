@@ -1,7 +1,9 @@
 """Exact Boolean root solving: independently enumerated answers and refusals."""
 
+import os
 import random
 import re
+import subprocess
 import sys
 import time
 from fractions import Fraction
@@ -215,16 +217,27 @@ def test_switch_off_does_not_import_optional_module(monkeypatch):
     assert result.status == "optimal" and result.objective == pytest.approx(0, abs=1e-12)
 
 
-def test_exact_environment_switch_activates_public_solve(monkeypatch):
-    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT", "1")
-    monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS", "0")
-    m = dm.Model()
-    x = m.binary("x", shape=(3,))
-    m.minimize(x[0] * x[1] - x[0] - x[1] + 2 * x[2])
-    result = m.solve(time_limit=60, deterministic=True, max_nodes=100)
-    assert result.status == "optimal" and result.objective == -1
-    assert result.solver_stats["boolean_exact/activated"] == 1
-    assert result.bound_source == "exact_search"
+def test_exact_environment_switch_activates_public_solve():
+    env = dict(os.environ, DISCOPT_BOOLEAN_EXACT="1", DISCOPT_MILP_CONCURRENT_CROSS="0")
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import discopt.modeling as dm
+m = dm.Model()
+x = m.binary("x", shape=(3,))
+m.minimize(x[0]*x[1] - x[0] - x[1] + 2*x[2])
+r = m.solve(time_limit=60, deterministic=True, max_nodes=100)
+assert r.status == "optimal" and r.objective == -1
+assert r.solver_stats["boolean_exact/activated"] == 1
+assert r.bound_source == "exact_search"
+""",
+        ],
+        env=env,
+        check=True,
+        timeout=90,
+    )
 
 
 def test_shared_exponential_dag_refuses_before_expansion_work_limit():
@@ -312,10 +325,8 @@ def _marker_model():
     return m
 
 
-def test_marker_line_reports_the_gate_once_per_solve(monkeypatch, capfd):
-    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT", "1")  # default off; enable explicitly
-    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
-    # These hooks run first and would print their own refusal lines.
+def test_marker_line_reports_the_gate_once_per_solve():
+    env = dict(os.environ, DISCOPT_BOOLEAN_EXACT="1", DISCOPT_FEATURE_MARKERS="1")
     for other in (
         "INTEGER_QUADRATIC",
         "GRID_COUNTS",
@@ -325,13 +336,27 @@ def test_marker_line_reports_the_gate_once_per_solve(monkeypatch, capfd):
         "NUCLEAR_ROOT_BOUNDS",
         "BINARY_ALIASES",
     ):
-        monkeypatch.setenv(f"DISCOPT_{other}", "0")
-    result = _marker_model().solve(time_limit=10)
-    assert result.bound_source == "exact_search"
+        env[f"DISCOPT_{other}"] = "0"
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import discopt.modeling as dm
+m = dm.Model()
+x = m.binary("x", shape=(3,))
+m.minimize(x[0]*x[1] - x[1]*x[2] + x[0] - x[2])
+assert m.solve(time_limit=10).bound_source == "exact_search"
+""",
+        ],
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
     lines = [
-        ln
-        for ln in capfd.readouterr().out.splitlines()
-        if ln.startswith("[feature] name=boolean-exact ")
+        ln for ln in completed.stdout.splitlines() if ln.startswith("[feature] name=boolean-exact ")
     ]
     assert len(lines) == 1
     assert re.fullmatch(

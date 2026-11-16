@@ -44,6 +44,7 @@ _MAX_WORK = 2_000_000
 _MAX_FRONTIER = 16
 _MAX_CELLS = 300_000
 _MAX_SOURCE_PENDING = 80_000
+_OBJECTIVE_EPS = Fraction(1, 10**9)
 
 
 class _Decline(Exception):
@@ -59,9 +60,50 @@ class _Budget:
         self.work += amount
         if self.work > _MAX_WORK:
             raise _Decline("work limit")
-        if self.work % 256 < amount and self.deadline is not None:
+        # A zero charge polls the deadline at an explicit loop boundary.
+        if (amount == 0 or self.work % 256 < amount) and self.deadline is not None:
             if time.perf_counter() >= self.deadline:
                 raise _Decline("deadline")
+
+
+def _algebraic_source(model, budget, *, max_rows=None):
+    count = len(model._constraints)
+    if max_rows is not None and count > max_rows:
+        return False
+    budget.charge(0)
+    # Count iteration and row predicates before entering either scan. This also
+    # refuses enormous row lists without touching a row or allocating a snapshot.
+    budget.charge(2 * count)
+    if (
+        model._objective is None
+        or getattr(model, "_builder_linear_blocks", None)
+        or model._builder_linear_objective is not None
+        or model._builder_quadratic_objective is not None
+        or model._complementarities
+    ):
+        return False
+    for row in model._constraints:
+        budget.charge()
+        if type(row) is not Constraint or row.rhs != 0:
+            return False
+    return True
+
+
+def _native_objective(value, minimum, sign):
+    """Check binary64 native value against an exactly transported minimum.
+
+    Both coordinates and the published bound must already have passed
+    _float_exact. Fraction converts the native binary64 value without rounding;
+    there is no relative or ulp allowance in this absolute comparison.
+    """
+    if value is None:
+        raise _Decline("missing native witness objective")
+    native = _rational(value)
+    discrepancy = sign * native - minimum
+    # The lower side is the incumbent guard, applied to the new witness too.
+    if abs(discrepancy) > _OBJECTIVE_EPS:
+        raise _Decline("native witness objective exceeds absolute epsilon")
+    return float(native), float(abs(discrepancy) / max(Fraction(1), abs(native)))
 
 
 def _rational(value: float) -> Fraction:
@@ -513,20 +555,10 @@ def _try_solve_boolean(
     started = time.perf_counter()
     if deadline is not None and started >= deadline:
         return None
-    from discopt.validation.feasibility import has_declared_logic
-
-    if (
-        model._objective is None
-        or model._num_builder_constraint_rows()
-        or model._builder_linear_objective is not None
-        or model._builder_quadratic_objective is not None
-        or model._complementarities
-        or has_declared_logic(model)
-        or any(type(row) is not Constraint or row.rhs != 0 for row in model._constraints)
-    ):
-        return None
     budget = _Budget(deadline)
     try:
+        if not _algebraic_source(model, budget):
+            return None
         source = _Source(model, budget)
         objective = source.polynomial(model._objective.expression)
         rows = [(source.polynomial(row.body), row.sense) for row in model._constraints]
@@ -619,15 +651,16 @@ def _try_solve_boolean(
         )
         if not native.ok:
             raise _Decline("native original-model witness check")
+        witness_objective, gap = _native_objective(native.objective, sign * objective_value, sign)
         if deadline is not None and time.perf_counter() >= deadline:
             return None
         stats["boolean_exact/activated"] = 1
         stats["boolean_exact/terms"] = len(scaled)
         return SolveResult(
             status="optimal",
-            objective=objective_float,
+            objective=witness_objective,
             bound=objective_float,
-            gap=0.0,
+            gap=gap,
             x=packed,
             wall_time=time.perf_counter() - started,
             node_count=0,
