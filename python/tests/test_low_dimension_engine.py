@@ -278,20 +278,22 @@ def test_native_output_must_be_complete_and_in_original_box(monkeypatch, fault):
 
 
 @pytest.mark.skipif(not lowdim.AVAILABLE, reason="requires enabled native proof library")
-def test_widened_box_covers_native_accepted_boundary():
+@pytest.mark.parametrize("side", ["lower", "upper"])
+def test_widened_box_covers_native_accepted_boundary(side):
     from discopt.validation.feasibility import verify_point
 
     model = dm.Model()
     x = model.continuous("x", lb=1, ub=2)
-    # Keep the structural radial gate, while the exact objective reduces to x.
-    model.minimize(x + 0.0 * dm.exp(dm.sqrt(x * x)))
+    # Keep the structural radial gate, with the minimum on the tested side.
+    upper = side == "upper"
+    model.minimize((-x if upper else x) + 0.0 * dm.exp(dm.sqrt(x * x)))
     result = lowdim.try_solve(
         model, (), {"time_limit": 60.0, "abs_gap_tolerance": 3.0, "gap_tolerance": 0.0}
     )
     assert result is not None
-    accepted = 1 - 0.5 * (1e-6 + 1e-4)
+    accepted = 2 + 0.5 * (1e-6 + 2e-4) if upper else 1 - 0.5 * (1e-6 + 1e-4)
     verdict = verify_point(model, [accepted], with_objective=True)
-    assert verdict.ok and verdict.objective < 1
+    assert verdict.ok and verdict.objective < (-2 if upper else 1)
     assert result.bound <= verdict.objective
     returned = verify_point(model, [float(result.x["x"])], with_objective=True)
     assert result.objective == returned.objective
