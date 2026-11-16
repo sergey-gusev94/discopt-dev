@@ -487,11 +487,13 @@ def test_cancelled_variable_is_not_a_constant_multiplier_or_hidden_premise():
 def test_invalid_bound_state_is_preserved_and_preparation_charged_once(monkeypatch):
     from types import SimpleNamespace
 
+    import discopt._relax.option_zonotopes as feature
     import discopt.solver as solver
 
     m, *_ = model()
     before = model_fingerprint(m)
     calls = []
+    preparations = []
     expected = SimpleNamespace(x=None, objective=None, bound=None, wall_time=0.1)
 
     def solve(**args):
@@ -500,12 +502,19 @@ def test_invalid_bound_state_is_preserved_and_preparation_charged_once(monkeypat
         assert enter(args) is None
         return expected
 
+    def prepare_once(*args, **kwargs):
+        preparations.append(True)
+        assert len(preparations) == 1, "an admitted inner solve prepared the clone again"
+        return prepare(*args, **kwargs)
+
     monkeypatch.setenv("DISCOPT_OPTION_ZONOTOPES", "1")
     monkeypatch.setattr(solver, "solve_model", solve)
+    monkeypatch.setattr(feature, "prepare", prepare_once)
     entry = {"model": m, "time_limit": 60.0, "kwargs": {}}
     assert enter(entry) is expected
     assert expected.bound is None and expected.objective is None
     assert len(calls) == 1 and calls[0]["model"] is not m
+    assert len(preparations) == 1
     assert 0 < calls[0]["time_limit"] < 60 and entry["time_limit"] == 60
     assert model_fingerprint(m) == before
 
