@@ -211,3 +211,18 @@ def test_refusal_preserves_unvalidated_arguments(kwargs):
     assert kwargs.keys() == original.keys()
     assert all(kwargs[k] is original[k] for k in kwargs)
     assert m not in ca._sessions
+
+
+@pytest.mark.parametrize("error", [AttributeError, IndexError, ImportError])
+def test_unexpected_preparation_error_refuses_without_mutation(monkeypatch, error):
+    m = Model()
+    a, b = m.binary("a"), m.binary("b")
+    m.subject_to(a+b == 1)
+    m.minimize(a*b)
+    def fail(*args):
+        raise error("preparation failed")
+    monkeypatch.setattr(ca, "capture_rows", fail)
+    args, kwargs = (), {"time_limit": 19.0}
+    result, forwarded, revised = ca.step(m, inspect.unwrap(Model.solve), args, kwargs)
+    assert result is None and forwarded is args and revised is kwargs
+    assert kwargs == {"time_limit": 19.0} and m not in ca._sessions

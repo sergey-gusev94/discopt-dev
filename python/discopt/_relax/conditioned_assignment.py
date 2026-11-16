@@ -666,7 +666,7 @@ def step(model, fn, args, kwargs, *, entry_started=None):
             forwarded, revised = args, dict(kwargs, time_limit=max(0.0, limit-elapsed))
         acted = True
         return None, forwarded, revised
-    except (Refuse, ArithmeticError, ValueError, TypeError, KeyError, RecursionError) as exc:
+    except Exception as exc:
         reason = str(exc)
         _sessions.pop(model, None)
         return None, args, kwargs
