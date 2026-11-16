@@ -6198,6 +6198,19 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
             _SOLVE_OWNED_MODELS.reset(token)
 
 
+# Freeze availability before any solve starts. The disabled path imports no
+# feature code. Preparation and publication return before recursive work.
+_EXCLUSIVE_REGION_POINTS_AVAILABLE = __import__("os").environ.get(
+    "DISCOPT_EXCLUSIVE_REGION_POINTS", "0"
+) == "1"
+if _EXCLUSIVE_REGION_POINTS_AVAILABLE:
+    from discopt.solvers.exclusive_regions import (
+        prepare as _exclusive_regions_prepare,
+        finish as _exclusive_regions_finish,
+        cleanup as _exclusive_regions_cleanup,
+    )
+
+
 def _solve_leaves_model_unchanged(fn):
     """Run ``fn(model, ...)`` under :func:`_solve_owns_model` (#1610).
 
@@ -6210,7 +6223,15 @@ def _solve_leaves_model_unchanged(fn):
     @_functools.wraps(fn)
     def wrapper(model, *args, **kwargs):
         with _solve_owns_model(model) as owner:
-            result = fn(model, *args, **kwargs)
+            try:
+                if owner and _EXCLUSIVE_REGION_POINTS_AVAILABLE:
+                    _exclusive_regions_prepare(model, args, kwargs, fn.__name__)
+                result = fn(model, *args, **kwargs)
+                if owner and _EXCLUSIVE_REGION_POINTS_AVAILABLE:
+                    _exclusive_regions_finish(model, result)
+            finally:
+                if owner and _EXCLUSIVE_REGION_POINTS_AVAILABLE:
+                    _exclusive_regions_cleanup(model)
         if owner and getattr(result, "_problem_fingerprint", None) is not None:
             from discopt._evaluator_cache import solution_state_fingerprint
 

@@ -1,0 +1,1243 @@
+"""Outward certificates for points assigned to exclusive ball regions.
+
+The ordinary solver and original rows remain authoritative. A backend status is
+never a certificate. Refusal changes no model, solve argument, or route budget.
+"""
+
+from __future__ import annotations
+
+import heapq
+import logging
+import math
+import os
+import platform
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from fractions import Fraction as Q
+from itertools import combinations
+
+_MAX_BITS = 4096
+_SCALE = 1 << 40
+
+
+class Refusal(Exception):
+    """Unsupported input, uncertified premises, or bounded work exhausted."""
+
+
+class Budget:
+    def __init__(self, deadline, limit=1_000_000):
+        self.deadline = deadline
+        self.limit = limit
+        self.work = 0
+
+    def poll(self, amount=1):
+        self.work += amount
+        if self.work > self.limit or time.perf_counter() >= self.deadline:
+            raise Refusal("work/deadline")
+
+
+def number(value):
+    value = float(value)
+    if not math.isfinite(value):
+        raise Refusal("nonfinite coefficient")
+    return checked(Q(value))
+
+
+def checked(q):
+    if q.numerator.bit_length() + q.denominator.bit_length() > _MAX_BITS:
+        raise Refusal("coefficient size")
+    return q
+
+
+def sqrt_upper(q):
+    """An exact dyadic upper enclosure, independent of libm accuracy."""
+    q = Q(q)
+    if q < 0:
+        raise Refusal("negative radicand")
+    if not q:
+        return Q(0)
+    k = math.isqrt((q.numerator << 256) // q.denominator)
+    return Q(k + 1, 1 << 128)
+
+
+def down(q):
+    f = float(q)
+    if not math.isfinite(f):
+        raise Refusal("bound overflow")
+    return math.nextafter(f, -math.inf)
+
+
+@dataclass(frozen=True)
+class Ball:
+    center: tuple[Q, ...]
+    radius: Q  # outward radius, not its square
+
+
+def pair_certificate(a, b, weights):
+    """Use floating water filling only to propose a clipped exact dual point."""
+    if len(a.center) != len(b.center) or len(weights) != len(a.center):
+        raise Refusal("coordinate mismatch")
+    if any(w <= 0 for w in weights):
+        raise Refusal("positive finite weights required")
+    z = [x - y for x, y in zip(a.center, b.center)]
+    R = a.radius + b.radius
+    if sum(x * x for x in z) <= R * R:
+        return Q(0), tuple(Q(0) for _ in z)
+    if not R:
+        s = [w if x > 0 else -w if x < 0 else Q(0) for x, w in zip(z, weights)]
+    else:
+        v = [abs(float(x)) for x in z]
+        w = [float(x) for x in weights]
+        if any(x <= 0 or not math.isfinite(x) for x in w):
+            raise Refusal("positive finite weights required")
+        lo, hi = 0.0, max(x / y for x, y in zip(v, w))
+        for _ in range(64):
+            tau = (lo + hi) / 2
+            if sum(min(x, tau * y) ** 2 for x, y in zip(v, w)) < float(R) ** 2:
+                lo = tau
+            else:
+                hi = tau
+        if hi <= 0 or not math.isfinite(hi):
+            raise Refusal("water level")
+        s = [
+            min(wi, max(-wi, number(math.copysign(min(float(wi), abs(float(x)) / hi), float(x)))))
+            for x, wi in zip(z, weights)
+        ]
+    result = sum(x * y for x, y in zip(s, z)) - R * sqrt_upper(sum(x * x for x in s))
+    if result <= 0:
+        return Q(0), tuple(Q(0) for _ in z)
+    return checked(result), tuple(s)
+
+
+def joint_certificate(balls, weights, edges, box=None, split=None):
+    """Every edge/split proposal is checked; no stationarity assumption."""
+    n, d = len(balls), len(weights)
+    g = [[Q(0)] * d for _ in balls]
+    for a, b in combinations(range(n), 2):
+        s = edges[a, b]
+        if len(s) != d:
+            raise Refusal("edge dimension")
+        for k, (v, w) in enumerate(zip(s, weights)):
+            v = min(w, max(-w, number(v)))
+            g[a][k] += v
+            g[b][k] -= v
+    result = Q(0)
+    for a, ball in enumerate(balls):
+        mu = [Q(0)] * d if split is None else [number(x) for x in split[a]]
+        if len(mu) != d or (box is None and any(mu)):
+            raise Refusal("box split")
+        v = [x - y for x, y in zip(g[a], mu)]
+        result += sum(x * y for x, y in zip(ball.center, v)) - ball.radius * sqrt_upper(
+            sum(x * x for x in v)
+        )
+        if box is not None:
+            result += sum(min(m * lo, m * hi) for m, (lo, hi) in zip(mu, box))
+    return checked(result)
+
+
+@dataclass(frozen=True)
+class Cover:
+    bound: Q
+    expansions: int
+    complete: bool
+    sets: tuple[tuple[int, ...], ...]
+
+
+def subset_floor(costs, count, budget, *, max_expansions=100000, max_frontier=4096, refine=None):
+    """Best-first subset cover with exact integer lower keys.
+
+    Stopping, even inside refinement, retains the entry being processed. There
+    is no cutoff threshold and no infeasibility claim. Nonfinite/empty input
+    refuses before creating a cover.
+    """
+    size = len(costs)
+    if count < 2 or size < count or any(len(row) != size for row in costs):
+        raise Refusal("nonempty complete grid required")
+    q = [[math.floor(Q(v) * _SCALE) for v in row] for row in costs]
+    if any(v < 0 for row in q for v in row):
+        raise Refusal("negative pair cost")
+
+    def key(selected, eligible, value):
+        m = count - len(selected)
+        if not m:
+            return 2 * value
+        if len(eligible) < m:
+            raise Refusal("empty subtree")
+        terms = []
+        for a in eligible:
+            terms.append(
+                2 * sum(q[a][b] for b in selected)
+                + sum(sorted(q[a][b] for b in eligible if b != a)[: m - 1])
+            )
+        return 2 * value + sum(sorted(terms)[:m])
+
+    # Keys are in units 1/(2*SCALE); all comparisons and additions are exact.
+    root = ((), tuple(range(size)), 0)
+    queue = [(key(*root), *root)]
+    best = None
+    seen = []
+    expansions = 0
+    pending = None
+    try:
+        while queue and expansions < max_expansions:
+            budget.poll()
+            if best is not None and queue[0][0] >= best:
+                break
+            pending = heapq.heappop(queue)
+            lower, selected, eligible, value = pending
+            if len(selected) == count:
+                leaf = Q(value, _SCALE)
+                if refine is not None:
+                    leaf = max(leaf, refine(selected))
+                leaf_key = math.floor(leaf * (2 * _SCALE))
+                best = leaf_key if best is None else min(best, leaf_key)
+                seen.append(selected)
+                pending = None
+                continue
+            m = count - len(selected)
+            # Do not remove pending coverage until all children are installed.
+            if len(queue) + len(eligible) - m + 1 > max_frontier:
+                break
+            children = []
+            for i, a in enumerate(eligible[: len(eligible) - m + 1]):
+                budget.poll()
+                t = selected + (a,)
+                r = eligible[i + 1 :]
+                v = value + sum(q[a][b] for b in selected)
+                children.append((key(t, r, v), t, r, v))
+            for child in children:
+                heapq.heappush(queue, child)
+            expansions += 1
+            pending = None
+    except Refusal:
+        # Coverage, not success of optional work, owns the bound.
+        pass
+    floors = [best] if best is not None else []
+    if queue:
+        floors.append(queue[0][0])
+    if pending is not None:
+        floors.append(pending[0])
+    if not floors:
+        raise Refusal("empty cover")
+    return Cover(
+        Q(min(floors), 2 * _SCALE),
+        expansions,
+        (pending is None and (not queue or (best is not None and queue[0][0] >= best))),
+        tuple(seen),
+    )
+
+
+class Parser:
+    """Bounded scalar AST capture and exact quadratic expansion."""
+
+    def __init__(self, variables, budget):
+        self.index = {id(v): i for i, v in enumerate(variables)}
+        self.budget = budget
+        self.cache = {}
+        self.storage = 0
+
+    def capture(self, expr):
+        from discopt.modeling.core import BinaryOp, Constant, SumOverExpression, UnaryOp, Variable
+
+        pending = [(expr, False)]
+        visiting = set()
+        while pending:
+            e, ready = pending.pop()
+            identity = id(e)
+            if identity in self.cache:
+                continue
+            self.budget.poll()
+            if ready:
+                visiting.remove(identity)
+                if type(e) is BinaryOp:
+                    if e.op not in ["+", "-", "*", "/", "**"]:
+                        raise Refusal("unsupported operation")
+                    t = (e.op, self.cache[id(e.left)], self.cache[id(e.right)])
+                elif type(e) is UnaryOp and e.op == "neg":
+                    t = ("neg", self.cache[id(e.operand)])
+                elif type(e) is SumOverExpression:
+                    t = ("sum", *(self.cache[id(x)] for x in e.terms))
+                else:
+                    raise Refusal("unsupported scalar expression")
+                self.cache[identity] = t
+                continue
+            if type(e) is Constant:
+                if e.value.shape != ():
+                    raise Refusal("scalar constants required")
+                self.cache[identity] = ("q", number(e.value))
+            elif type(e) is Variable:
+                if e.shape != () or id(e) not in self.index:
+                    raise Refusal("scalar variables required")
+                self.cache[identity] = ("v", self.index[id(e)])
+            else:
+                if identity in visiting:
+                    raise Refusal("cyclic expression")
+                if len(visiting) >= 256:
+                    raise Refusal("expression depth")
+                visiting.add(identity)
+                pending.append((e, True))
+                if type(e) is BinaryOp:
+                    children = [e.left, e.right]
+                elif type(e) is UnaryOp:
+                    children = [e.operand]
+                elif type(e) is SumOverExpression:
+                    children = e.terms
+                else:
+                    raise Refusal("unsupported expression")
+                pending.extend((c, False) for c in reversed(children))
+        return self.cache[id(expr)]
+
+    def poly(self, root, denominator=None):
+        cache = {}
+        stack = [(root, False)]
+        while stack:
+            t, ready = stack.pop()
+            key = id(t)
+            if key in cache:
+                continue
+            self.budget.poll()
+            if t[0] == "q":
+                p = {(): t[1]}
+            elif t[0] == "v":
+                p = {(t[1],): Q(1)}
+            elif denominator is not None and t[0] == "/" and t[2] == denominator and t[1][0] == "v":
+                p = {(t[1][1],): Q(1)}
+            elif not ready:
+                stack.append((t, True))
+                stack.extend((c, False) for c in t[1:])
+                continue
+            else:
+                parts = [cache[id(c)] for c in t[1:]]
+                op = t[0]
+                if op in ["+", "-", "neg", "sum"]:
+                    p = {}
+                    for i, part in enumerate(parts):
+                        sign = -1 if op == "neg" or (op == "-" and i == 1) else 1
+                        self.budget.poll(len(part))
+                        for k, v in part.items():
+                            p[k] = checked(p.get(k, Q(0)) + sign * v)
+                elif op == "*":
+                    p = {}
+                    self.budget.poll(len(parts[0]) * len(parts[1]))
+                    for a, v in parts[0].items():
+                        for b, w in parts[1].items():
+                            if len(a + b) > 2:
+                                raise Refusal("polynomial degree")
+                            k = tuple(sorted(a + b))
+                            p[k] = checked(p.get(k, Q(0)) + v * w)
+                elif op == "/" and set(parts[1]) <= {()} and parts[1].get((), 0):
+                    p = {k: checked(v / parts[1][()]) for k, v in parts[0].items()}
+                elif op == "**" and parts[1] == {(): Q(2)}:
+                    p = {}
+                    self.budget.poll(len(parts[0]) ** 2)
+                    for a, v in parts[0].items():
+                        for b, w in parts[0].items():
+                            if len(a + b) > 2:
+                                raise Refusal("polynomial degree")
+                            k = tuple(sorted(a + b))
+                            p[k] = checked(p.get(k, Q(0)) + v * w)
+                else:
+                    raise Refusal("not a supported quadratic")
+            p = {k: v for k, v in p.items() if v}
+            self.storage += sum(
+                320 + 8 * len(k) + (v.numerator.bit_length() + v.denominator.bit_length()) // 8
+                for k, v in p.items()
+            )
+            if self.storage > 48 * 1024 * 1024:
+                raise Refusal("capture storage")
+            cache[key] = p
+        return cache[id(root)]
+
+
+def affine(p):
+    return all(len(k) <= 1 for k in p)
+
+
+def ball_polynomial(p):
+    """Return exact completed-square data for an isotropic quadratic."""
+    diagonal = {k[0]: v for k, v in p.items() if len(k) == 2 and k[0] == k[1]}
+    if not diagonal or any(len(k) == 2 and k[0] != k[1] for k in p):
+        raise Refusal("not an isotropic ball")
+    leading = next(iter(diagonal.values()))
+    if leading <= 0 or any(v != leading for v in diagonal.values()):
+        raise Refusal("not an isotropic ball")
+    coords = tuple(sorted(diagonal))
+    if any(len(k) == 1 and k[0] not in diagonal for k in p):
+        raise Refusal("foreign ball coordinate")
+    center = tuple(-p.get((j,), Q(0)) / (2 * leading) for j in coords)
+    radius2 = sum(c * c for c in center) - p.get((), Q(0)) / leading
+    if radius2 < 0:
+        raise Refusal("empty ball")
+    return coords, center, radius2, leading
+
+
+@dataclass(frozen=True)
+class Membership:
+    selector: int
+    coords: tuple[int, ...]
+    center: tuple[Q, ...]
+    radius2: Q
+    scale: Q
+    big_m: Q = Q(0)
+    alpha: Q = Q(0)
+    beta: Q = Q(0)
+    extra: Q = Q(0)
+
+
+def membership(tree, parser, binaries):
+    try:
+        p = parser.poly(tree)
+    except Refusal as err:
+        if str(err) not in ["not a supported quadratic", "polynomial degree"]:
+            raise
+    else:
+        selectors = [k[0] for k in p if len(k) == 1 and k[0] in binaries]
+        if len(selectors) != 1:
+            raise Refusal("membership selector")
+        z = selectors[0]
+        M = p.get((z,), Q(0))
+        if M < 0:
+            raise Refusal("negative big M")
+        p = dict(p)
+        del p[(z,)]
+        p[()] = p.get((), Q(0)) + M
+        coords, c, r2, scale = ball_polynomial(p)
+        return Membership(z, coords, c, r2, scale, M / scale)
+    # A hull row is a perspective product plus affine terms. Discover the
+    # denominator, then prove the complete residual is E*y-E exactly.
+    candidates = []
+    stack = [tree]
+    while stack:
+        t = stack.pop()
+        parser.budget.poll()
+        if t[0] == "*":
+            for den, body in [(t[1], t[2]), (t[2], t[1])]:
+                try:
+                    d = parser.poly(den)
+                except Refusal as err:
+                    if str(err) in ["not a supported quadratic", "polynomial degree"]:
+                        continue
+                    raise
+                if not affine(d):
+                    continue
+                zvars = [k[0] for k in d if len(k) == 1]
+                if len(zvars) != 1 or zvars[0] not in binaries or d.get((), 0) <= 0:
+                    continue
+                try:
+                    g = parser.poly(body, denominator=den)
+                    coords, c, r2, scale = ball_polynomial(g)
+                except Refusal as err:
+                    if str(err) in [
+                        "not a supported quadratic",
+                        "polynomial degree",
+                        "not an isotropic ball",
+                        "foreign ball coordinate",
+                        "empty ball",
+                    ]:
+                        continue
+                    raise
+                candidates.append((t, zvars[0], d[()], d[(zvars[0],)], coords, c, r2, scale))
+        if t[0] not in ["q", "v"]:
+            stack.extend(t[1:])
+    if len(candidates) != 1:
+        raise Refusal("perspective product")
+    product, z, alpha, beta, coords, c, r2, scale = candidates[0]
+
+    # Replace exactly the discovered product by zero. Every operand was already
+    # captured and domain-checked; no zero multiplier erases an unsupported AST.
+    def residual(root):
+        if root is product:
+            return ("q", Q(0))
+        if root[0] in ["q", "v"]:
+            return root
+        return (root[0], *(residual(x) for x in root[1:]))
+
+    rest = parser.poly(residual(tree))
+    if set(rest) - {(), (z,)} or rest.get((), 0) != -rest.get((z,), 0):
+        raise Refusal("perspective affine residual")
+    return Membership(z, coords, c, r2, scale, Q(0), alpha, beta, rest.get((z,), Q(0)) / scale)
+
+
+@dataclass
+class Source:
+    variables: tuple
+    bounds: tuple[tuple[Q, Q], ...]
+    trees: tuple
+    rows: tuple
+    objective: dict
+    groups: tuple
+    grid: tuple
+    members: tuple
+    coordinate_groups: tuple
+    weights: tuple[Q, ...]
+    carriers: tuple
+    links: dict
+    aggregates: dict
+
+
+def capture(model, budget):
+    from discopt.modeling.core import ObjectiveSense, VarType
+
+    variables = tuple(model._variables)
+    if not variables or len(variables) > 20000 or len(model._constraints) > 20000:
+        raise Refusal("capture size")
+    if model._objective is None or model._objective.sense != ObjectiveSense.MINIMIZE:
+        raise Refusal("minimization required")
+    if (
+        model._builder_linear_blocks
+        or getattr(model, "_logical_constraints", [])
+        or getattr(model, "_disjunctions", [])
+    ):
+        raise Refusal("additional model semantics")
+    if any(v.shape != () for v in variables):
+        raise Refusal("scalar variables required")
+    bounds = tuple((number(v.lb), number(v.ub)) for v in variables)
+    binaries = {
+        i
+        for i, v in enumerate(variables)
+        if v.var_type in [VarType.BINARY, VarType.INTEGER] and bounds[i] == (0, 1)
+    }
+    if not binaries or any(
+        v.shape != () or (v.var_type != VarType.CONTINUOUS and i not in binaries)
+        for i, v in enumerate(variables)
+    ):
+        raise Refusal("scalar binary grid required")
+    parser = Parser(variables, budget)
+    objective = parser.poly(parser.capture(model._objective.expression))
+    if not affine(objective) or any(
+        len(k) == 1 and (v <= 0 or k[0] in binaries) for k, v in objective.items()
+    ):
+        raise Refusal("positive linear objective required")
+    costs = {k[0]: v for k, v in objective.items() if k}
+    if not costs:
+        raise Refusal("pair objective required")
+    trees = []
+    rows = []
+    nonlinear = []
+    one = []
+    capacity = []
+    links = {}
+    aggregates = {}
+    for row in model._constraints:
+        tree = parser.capture(row.body)
+        if row.sense == ">=":
+            tree = ("neg", tree)
+        elif row.sense not in ["<=", "=="]:
+            raise Refusal("row sense")
+        if row.rhs:
+            raise Refusal("non-normalized row")
+        trees.append(tree)
+        try:
+            p = parser.poly(tree)
+        except Refusal as err:
+            if str(err) not in ["not a supported quadratic", "polynomial degree"]:
+                raise
+            p = None
+        rows.append((p, row.sense == "=="))
+        i = len(rows) - 1
+        if p is None or not affine(p):
+            nonlinear.append(i)
+            continue
+        linear = {k[0]: v for k, v in p.items() if k}
+        side = -p.get((), Q(0))
+        if linear and set(linear) <= binaries and side and all(v == side for v in linear.values()):
+            if row.sense == "==":
+                one.append((i, frozenset(linear)))
+            elif side > 0:
+                capacity.append((i, frozenset(linear)))
+        if len(linear) == 2 and len(set(linear) & binaries) == 1 and not side and row.sense != "==":
+            z = next(iter(set(linear) & binaries))
+            v = next(iter(set(linear) - binaries))
+            a = linear[v]
+            if a > 0 and linear[z] <= 0:
+                links[v] = (z, -linear[z] / a, i, a)
+        if row.sense == "==" and not side and linear:
+            for x, a in linear.items():
+                if (
+                    x not in binaries
+                    and a in [1, -1]
+                    and all(c == -a for j, c in linear.items() if j != x)
+                ):
+                    aggregates[x] = (frozenset(j for j in linear if j != x), i)
+
+    def partition(grid):
+        return sorted(j for _, r in grid for j in r) == sorted(binaries)
+
+    if not partition(one) or not partition(capacity):
+        raise Refusal("partition/capacity grid")
+    n, K = len(one), len(capacity)
+    if n < 2 or K < n or any(len(r) != K for _, r in one) or any(len(r) != n for _, r in capacity):
+        raise Refusal("grid dimensions")
+    if any(len(a & b) != 1 for _, a in one for _, b in capacity):
+        raise Refusal("grid intersection")
+    grid = tuple(tuple(next(iter(a & b)) for _, b in capacity) for _, a in one)
+    matched = {}
+    for i in nonlinear:
+        m = membership(trees[i], parser, binaries)
+        if m.selector in matched:
+            raise Refusal("ambiguous membership")
+        matched[m.selector] = (m, i)
+    if set(matched) != binaries:
+        raise Refusal("complete membership grid")
+    coordinate_groups = []
+    members = []
+    for line in grid:
+        object_members = []
+        positions = None
+        for z in line:
+            m, i = matched[z]
+            if m.alpha:
+                targets = []
+                for v in m.coords:
+                    if v not in links or links[v][0] != z or bounds[v][0] != 0:
+                        raise Refusal("complete two-sided hull links")
+                    candidates = [x for x, (copies, _) in aggregates.items() if v in copies]
+                    if len(candidates) != 1:
+                        raise Refusal("copy aggregation")
+                    targets.append(candidates[0])
+                order = sorted(range(len(targets)), key=targets.__getitem__)
+                pos = tuple(targets[k] for k in order)
+                m = Membership(
+                    z,
+                    tuple(m.coords[k] for k in order),
+                    tuple(m.center[k] for k in order),
+                    m.radius2,
+                    m.scale,
+                    m.big_m,
+                    m.alpha,
+                    m.beta,
+                    m.extra,
+                )
+            else:
+                pos = m.coords
+            if positions is None:
+                positions = pos
+            if pos != positions:
+                raise Refusal("object coordinates")
+            object_members.append((m, i))
+        coordinate_groups.append(positions)
+        members.append(tuple(object_members))
+    if len({x for p in coordinate_groups for x in p}) != sum(map(len, coordinate_groups)):
+        raise Refusal("disjoint objects required")
+    d = len(coordinate_groups[0])
+    if not d or any(len(p) != d for p in coordinate_groups):
+        raise Refusal("common dimension")
+    # Aggregation must sum exactly the private copies of this object's regions.
+    for positions, mm in zip(coordinate_groups, members):
+        for k, x in enumerate(positions):
+            if mm[0][0].alpha and aggregates.get(x, (None,))[0] != frozenset(
+                m.coords[k] for m, _ in mm
+            ):
+                raise Refusal("full aggregation")
+    coordinate = {j: (i, k) for i, pos in enumerate(coordinate_groups) for k, j in enumerate(pos)}
+    triples = {}
+    carriers = []
+    for t, w in costs.items():
+        found = {}
+        for i, (p, eq) in enumerate(rows):
+            if p is None or eq or len(p) != 3 or () in p or (t,) not in p or p[(t,)] >= 0:
+                continue
+            a = -p[(t,)]
+            others = [(j[0], v / a) for j, v in p.items() if j != (t,)]
+            if len(others) != 2 or set(v for _, v in others) != {-1, 1}:
+                continue
+            plus = next(j for j, v in others if v == 1)
+            minus = next(j for j, v in others if v == -1)
+            if plus not in coordinate or minus not in coordinate:
+                continue
+            oi, k = coordinate[plus]
+            oj, other_coordinate = coordinate[minus]
+            if oi == oj or k != other_coordinate:
+                continue
+            found[plus, minus] = (i, a)
+        if len(found) != 2 or next(iter(found))[::-1] not in found:
+            raise Refusal("two epigraph signs")
+        plus, minus = next(iter(found))
+        oi, k = coordinate[plus]
+        oj, _ = coordinate[minus]
+        triple = (min(oi, oj), max(oi, oj), k)
+        if triple in triples:
+            raise Refusal("shared pair carrier")
+        triples[triple] = w
+        carriers.append((t, w, tuple(found.values())))
+    if set(triples) != {(i, j, k) for i, j in combinations(range(n), 2) for k in range(d)}:
+        raise Refusal("complete pair graph")
+    weights = tuple(triples[0, 1, k] for k in range(d))
+    if any(w != weights[k] for (i, j, k), w in triples.items()):
+        raise Refusal("uniform pair weights")
+    return Source(
+        variables,
+        bounds,
+        tuple(trees),
+        tuple(rows),
+        objective,
+        tuple(one + capacity),
+        grid,
+        tuple(members),
+        tuple(coordinate_groups),
+        weights,
+        tuple(carriers),
+        links,
+        aggregates,
+    )
+
+
+@dataclass(frozen=True)
+class Interval:
+    lo: Q
+    hi: Q
+
+    def __add__(self, b):
+        return Interval(self.lo + b.lo, self.hi + b.hi)
+
+    def __neg__(self):
+        return Interval(-self.hi, -self.lo)
+
+    def __sub__(self, b):
+        return self + -b
+
+    def __mul__(self, b):
+        v = [x * y for x in (self.lo, self.hi) for y in (b.lo, b.hi)]
+        return Interval(min(v), max(v))
+
+    def __truediv__(self, b):
+        if b.lo <= 0 <= b.hi:
+            raise Refusal("denominator crosses zero")
+        return self * Interval(1 / b.hi, 1 / b.lo)
+
+    def magnitude(self):
+        return max(abs(self.lo), abs(self.hi))
+
+
+def evaluate_interval(tree, box, budget):
+    """Rational expression range and forward floating-evaluation allowance.
+
+    Basic arithmetic uses a conservative binary64 roundoff factor; powers are
+    restricted to integer squares and receive a larger allowance. No libm is
+    used in the certificate or its square roots.
+    """
+    cache = {}
+    stack = [(tree, False)]
+    u = Q(1, 1 << 50)
+    tiny = Q(1, 1 << 1074)
+    while stack:
+        t, ready = stack.pop()
+        identity = id(t)
+        if identity in cache:
+            continue
+        budget.poll()
+        if t[0] == "q":
+            value, err = Interval(t[1], t[1]), Q(0)
+        elif t[0] == "v":
+            value, err = Interval(*box[t[1]]), Q(0)
+        elif not ready:
+            stack.append((t, True))
+            stack.extend((c, False) for c in t[1:])
+            continue
+        else:
+            parts = [cache[id(c)] for c in t[1:]]
+            a, ea = parts[0]
+            op = t[0]
+            if op == "neg":
+                value, err = -a, ea
+            elif op in ["+", "-", "sum"]:
+                value = Interval(Q(0), Q(0))
+                err = Q(0)
+                for i, (b, eb) in enumerate(parts):
+                    if op == "-" and i == 1:
+                        b = -b
+                    err = err + eb + u * (value.magnitude() + b.magnitude() + err + eb) + tiny
+                    value = value + b
+            elif op == "*" or (op == "**" and t[2] == ("q", Q(2))):
+                b, eb = parts[1] if op == "*" else (a, ea)
+                value = a * b
+                err = (
+                    a.magnitude() * eb
+                    + b.magnitude() * ea
+                    + ea * eb
+                    + u * (a.magnitude() + ea) * (b.magnitude() + eb)
+                    + tiny
+                )
+                if op == "**" and a.lo <= 0 <= a.hi:
+                    value = Interval(Q(0), value.hi)
+            elif op == "/":
+                b, eb = parts[1]
+                minimum = min(abs(b.lo), abs(b.hi))
+                value = a / b
+                if minimum <= eb:
+                    raise Refusal("unresolved denominator rounding")
+                err = (
+                    (ea + a.magnitude() * eb / minimum) / (minimum - eb)
+                    + u * (a.magnitude() + ea) / (minimum - eb)
+                    + tiny
+                )
+            else:
+                raise Refusal("unsupported interval operation")
+        if value.magnitude() + err > Q(float.fromhex("0x1.fffffffffffffp+1023")) / 4:
+            raise Refusal("evaluation overflow")
+        scale = 1 << 128
+        value = Interval(
+            Q(math.floor(value.lo * scale), scale), Q(math.ceil(value.hi * scale), scale)
+        )
+        err = Q(math.ceil(err * scale), scale)
+        cache[identity] = value, checked(err)
+    return cache[id(tree)]
+
+
+def polynomial_allowance(poly, tree, box, budget):
+    gradient = {}
+    for powers, coefficient in poly.items():
+        for i, var in enumerate(powers):
+            term = Interval(coefficient, coefficient)
+            for j, other in enumerate(powers):
+                if i != j:
+                    term = term * Interval(*box[other])
+            gradient[var] = gradient.get(var, Interval(Q(0), Q(0))) + term
+    scale = max([Q(1)] + [(g * Interval(*box[j])).magnitude() for j, g in gradient.items()])
+    _, error = evaluate_interval(tree, box, budget)
+    return max(Q(1, 10000), scale / Q(1000000)) + error
+
+
+@dataclass(frozen=True)
+class Envelope:
+    balls: tuple[Ball, ...]
+    box: tuple[tuple[Q, Q], ...]
+    epigraph_loss: Q
+    row_allowances: tuple[Q, ...]
+
+
+def envelope(source, budget):
+    """Cover both original internal row gates and the snapped reporting gate."""
+    eta = Q(1, 100000)
+    abs_tol = Q(1, 1000000)
+    relative_bound = Q(1, 10000)
+    box = []
+    binary = {z for line in source.grid for z in line}
+    for i, (lo, hi) in enumerate(source.bounds):
+        box.append(
+            (lo - abs_tol - relative_bound * abs(lo), hi + abs_tol + relative_bound * abs(hi))
+        )
+        if i in binary:
+            box[-1] = (-eta, 1 + eta)
+    allowances = []
+    for tree, (poly, _) in zip(source.trees, source.rows):
+        allowances.append(
+            polynomial_allowance(poly, tree, box, budget)
+            if poly is not None and affine(poly)
+            else Q(0)
+        )
+    for row, _ in source.groups:
+        p, _ = source.rows[row]
+        constant = -p.get((), Q(0))
+        nu = allowances[row] / abs(constant)
+        width = len(source.grid[0]) if source.rows[row][1] else len(source.grid)
+        if width * eta + nu >= 1:
+            raise Refusal("ambiguous rounded assignment")
+    K = len(source.grid[0])
+    d = len(source.weights)
+    per_region = [[] for _ in range(K)]
+    for positions, members in zip(source.coordinate_groups, source.members):
+        for a, (m, row) in enumerate(members):
+            budget.poll()
+            if not m.alpha:
+                poly, _ = source.rows[row]
+                nu = polynomial_allowance(poly, source.trees[row], box, budget)
+                allowances[row] = nu
+                radius = sqrt_upper(m.radius2 + m.big_m * eta + nu / m.scale)
+            else:
+                off = []
+                for v in m.coords:
+                    z, U, link_row, scale = source.links[v]
+                    upper = max(U * eta + allowances[link_row] / scale, -box[v][0])
+                    off.append(upper)
+                max_row_nu = Q(0)
+                for selected in [False, True]:
+                    y = Interval(1 - eta, 1 + eta) if selected else Interval(-eta, eta)
+                    t = Interval(m.alpha, m.alpha) + Interval(m.beta, m.beta) * y
+                    if t.lo <= 0:
+                        raise Refusal("perspective denominator")
+                    sector = list(box)
+                    sector[m.selector] = (y.lo, y.hi)
+                    for k, v in enumerate(m.coords):
+                        if not selected:
+                            sector[v] = (max(box[v][0], -off[k]), min(box[v][1], off[k]))
+                    normalized = []
+                    scale_value = Q(1)
+                    for v, c in zip(m.coords, m.center):
+                        vbox = Interval(*sector[v])
+                        normalized.append(vbox / t)
+                        derivative = Interval(2, 2) * (vbox / t - Interval(c, c))
+                        scale_value = max(scale_value, m.scale * (derivative * vbox).magnitude())
+                    norm2 = Interval(Q(0), Q(0))
+                    for v in normalized:
+                        norm2 = norm2 + v * v
+                    derivative_y = Interval(m.beta, m.beta) * (
+                        Interval(
+                            sum(c * c for c in m.center) - m.radius2,
+                            sum(c * c for c in m.center) - m.radius2,
+                        )
+                        - norm2
+                    ) + Interval(m.extra, m.extra)
+                    scale_value = max(scale_value, m.scale * (derivative_y * y).magnitude())
+                    _, err = evaluate_interval(source.trees[row], sector, budget)
+                    max_row_nu = max(max_row_nu, max(Q(1, 10000), scale_value / Q(1000000)) + err)
+                allowances[row] = max_row_nu
+                t = Interval(m.alpha, m.alpha) + Interval(m.beta, m.beta) * Interval(
+                    1 - eta, 1 + eta
+                )
+                radius = t.hi * sqrt_upper(
+                    m.radius2 + (abs(m.extra) * eta + max_row_nu / m.scale) / t.lo
+                )
+                radius += max(abs(t.lo - 1), abs(t.hi - 1)) * sqrt_upper(
+                    sum(c * c for c in m.center)
+                )
+                leakage = []
+                for k, x in enumerate(positions):
+                    copies, agg_row = source.aggregates[x]
+                    leak = allowances[agg_row]
+                    for copy in copies:
+                        if copy == m.coords[k]:
+                            continue
+                        _, U, link_row, scale = source.links[copy]
+                        leak += max(U * eta + allowances[link_row] / scale, -box[copy][0])
+                    leakage.append(leak)
+                radius += sqrt_upper(sum(x * x for x in leakage))
+            per_region[a].append(Ball(m.center, radius))
+    balls = []
+    for group in per_region:
+        center = group[0].center
+        radius = max(
+            b.radius + sqrt_upper(sum((x - y) ** 2 for x, y in zip(b.center, center)))
+            for b in group
+        )
+        balls.append(Ball(center, radius))
+    common_box = tuple(
+        (
+            min(box[pos[k]][0] for pos in source.coordinate_groups),
+            max(box[pos[k]][1] for pos in source.coordinate_groups),
+        )
+        for k in range(d)
+    )
+    for ball in balls:
+        gap = sum((max(lo, min(c, hi)) - c) ** 2 for c, (lo, hi) in zip(ball.center, common_box))
+        if gap > ball.radius**2:
+            raise Refusal("empty candidate region")
+    loss = sum(
+        w * max(allowances[i] / scale for i, scale in signs) for _, w, signs in source.carriers
+    )
+    return Envelope(tuple(balls), common_box, loss, tuple(allowances))
+
+
+@dataclass(frozen=True)
+class Certificate:
+    floor: float
+    cheap_floor: float
+    seconds: float
+    source: Source
+    envelope: Envelope
+
+
+def certify(model, *, deadline, joint=True):
+    """Return a completed lower-bound certificate or refuse without mutation."""
+    # The premise-error contract covers IEEE binary64 arithmetic and the
+    # documented <1 ulp pow implementation on the benchmark's two glibc builds:
+    # https://github.com/bminor/glibc/blob/release/2.34/master/sysdeps/ieee754/dbl-64/e_pow.c
+    # https://github.com/bminor/glibc/blob/release/2.39/master/sysdeps/ieee754/dbl-64/e_pow.c
+    if (
+        platform.machine() != "x86_64"
+        or platform.libc_ver() not in [("glibc", "2.34"), ("glibc", "2.39")]
+        or sys.float_info.mant_dig != 53
+        or sys.float_info.rounds != 1
+    ):
+        raise Refusal("unverified floating evaluation platform")
+    start = time.perf_counter()
+    budget = Budget(deadline)
+    source = capture(model, budget)
+    outer = envelope(source, budget)
+    K = len(outer.balls)
+    n = len(source.grid)
+    d = len(source.weights)
+    if K * K * (64 + 64 * d) > 16 * 1024 * 1024:
+        raise Refusal("pair storage")
+    costs = [[Q(0)] * K for _ in range(K)]
+    edges = {}
+    for a, b in combinations(range(K), 2):
+        budget.poll(d)
+        costs[a][b], edges[a, b] = pair_certificate(outer.balls[a], outer.balls[b], source.weights)
+        costs[b][a] = costs[a][b]
+    if not any(v for row in costs for v in row):
+        raise Refusal("zero pair information")
+    cheap = subset_floor(costs, n, budget)
+    constant = source.objective.get((), Q(0))
+    floor = cheap.bound + constant - outer.epigraph_loss
+    if floor <= 0:
+        raise Refusal("no positive floor")
+    cheap_value = down(floor)
+    if joint and time.perf_counter() < deadline:
+        import numpy as np
+
+        weights = np.array([float(w) for w in source.weights])
+
+        def refine(selected):
+            balls = tuple(outer.balls[a] for a in selected)
+            pairs = list(combinations(range(n), 2))
+            u = np.array([a for a, b in pairs])
+            v = np.array([b for a, b in pairs])
+            s = np.array([[float(x) for x in edges[selected[a], selected[b]]] for a, b in pairs])
+            centers = np.array([[float(x) for x in ball.center] for ball in balls])
+            radii = np.array([float(ball.radius) for ball in balls])
+            best = s.copy()
+            best_value = -math.inf
+            average = centers.copy()
+            for iteration in range(64):
+                budget.poll(len(pairs) * d)
+                g = np.zeros((n, d))
+                np.add.at(g, u, s)
+                np.add.at(g, v, -s)
+                norms = np.linalg.norm(g, axis=1)
+                value = float(np.sum(g * centers) - radii @ norms)
+                if math.isfinite(value) and value > best_value:
+                    best = s.copy()
+                    best_value = value
+                points = centers - radii[:, None] * g / np.maximum(norms[:, None], 1e-300)
+                average += (points - average) / (iteration + 1)
+                upper = float(np.sum(np.abs(average[u] - average[v]) * weights))
+                grad = points[u] - points[v]
+                norm2 = float(np.sum(grad * grad))
+                if not math.isfinite(upper) or not math.isfinite(norm2):
+                    break
+                if not norm2:
+                    break
+                step = max(0.0, upper - value) / norm2
+                s = np.clip(s + step * grad, -weights, weights)
+            proposal = {pair: best[i] for i, pair in enumerate(pairs)}
+            return joint_certificate(balls, source.weights, proposal)
+
+        stronger = subset_floor(costs, n, budget, refine=refine)
+        floor = max(floor, stronger.bound + constant - outer.epigraph_loss)
+    return Certificate(down(floor), cheap_value, time.perf_counter() - start, source, outer)
+
+
+# State exists only for an admitted outer Model.solve. Preparation helpers return
+# before ordinary recursive work; no wrapper or hot solve frame is introduced.
+_local = threading.local()
+_logger = logging.getLogger(__name__)
+
+
+def marker(applicable, acted, seconds):
+    if os.environ.get("DISCOPT_FEATURE_MARKERS") == "1":
+        print(
+            f"[feature] name=exclusive-region-points applicable={int(applicable)} "
+            f"acted={int(acted)} seconds={seconds:.9f}",
+            flush=True,
+        )
+
+
+def prepare(model, args, kwargs, entry_kind):
+    if os.environ.get("DISCOPT_EXCLUSIVE_REGION_POINTS", "0") != "1":
+        return
+    start = time.perf_counter()
+    if entry_kind != "solve" or args:
+        marker(False, False, time.perf_counter() - start)
+        return
+    excluded = [
+        "lazy_constraints",
+        "incumbent_callback",
+        "node_callback",
+        "cut_callback",
+        "initial_solution",
+        "warm_start",
+        "debug",
+        "tuning",
+        "decomposition",
+    ]
+    if (
+        any(kwargs.get(k) is not None for k in excluded)
+        or kwargs.get("stream")
+        or kwargs.get("llm")
+        or kwargs.get("sensitivity")
+        or kwargs.get("verify_incumbent") is False
+        or kwargs.get("solver") is not None
+    ):
+        marker(False, False, time.perf_counter() - start)
+        return
+    limit = kwargs.get("time_limit", 3600.0)
+    if not isinstance(limit, (float, int)) or not math.isfinite(limit) or limit <= 0:
+        marker(False, False, time.perf_counter() - start)
+        return
+    try:
+        route_budget = min(5.0, 0.1 * limit)
+        certificate = certify(model, deadline=start + 0.8 * route_budget)
+    except (Refusal, MemoryError, OverflowError, ZeroDivisionError):
+        marker(False, False, time.perf_counter() - start)
+        return
+    states = getattr(_local, "states", None)
+    if states is None:
+        states = {}
+        _local.states = states
+    states[id(model)] = {
+        "certificate": certificate,
+        "published": None,
+        "failed": False,
+        "verification_limit": 0.2 * route_budget,
+    }
+    # Charge admitted work once. A refused gate never touches kwargs.
+    kwargs["time_limit"] = max(
+        0.0, float(limit) - (time.perf_counter() - start) - 0.2 * route_budget
+    )
+
+
+def _point_values(certificate, result):
+    point = getattr(result, "x", None)
+    if point is None:
+        return None
+    values = []
+    for v in certificate.source.variables:
+        try:
+            x = point[v.name]
+            if getattr(x, "size", 1) != 1:
+                raise Refusal("scalar returned point")
+            values.append(number(x.item() if hasattr(x, "item") else x))
+        except (KeyError, TypeError, ValueError):
+            raise Refusal("original result variable map") from None
+    return values
+
+
+def original_envelope(certificate, result, *, deadline=None):
+    values = _point_values(certificate, result)
+    if values is None:
+        raise Refusal("missing original incumbent")
+    source = certificate.source
+    eta = Q(1, 100000)
+    tol = Q(1, 1000000)
+    rel = Q(1, 10000)
+    binaries = {z for line in source.grid for z in line}
+    for i, (x, (lo, hi)) in enumerate(zip(values, source.bounds)):
+        if not lo - tol - rel * abs(lo) <= x <= hi + tol + rel * abs(hi):
+            raise Refusal("original incumbent bounds")
+        if i in binaries and min(abs(x), abs(x - 1)) > eta:
+            raise Refusal("original incumbent integrality")
+    # The reporting verifier checks rows at snapped binaries. An internal
+    # incumbent may instead have been checked without snapping. Prove one
+    # complete branch, never a per-row mixture of the two acceptance sets.
+    snapped = [Q(1 if x > Q(1, 2) else 0) if i in binaries else x for i, x in enumerate(values)]
+    budget = Budget(deadline if deadline is not None else time.perf_counter() + 1.0)
+    valid = False
+    for candidate in [values, snapped]:
+        point = tuple((x, x) for x in candidate)
+        valid = True
+        for tree, (_, equality), allowance in zip(
+            source.trees, source.rows, certificate.envelope.row_allowances
+        ):
+            value, _ = evaluate_interval(tree, point, budget)
+            if value.hi > allowance or (equality and value.lo < -allowance):
+                valid = False
+                break
+        if valid:
+            break
+    if not valid:
+        raise Refusal("original incumbent premise")
+    objective = source.objective.get((), Q(0)) + sum(
+        v * values[k[0]] for k, v in source.objective.items() if k
+    )
+    return objective
+
+
+def observe_incumbent(model, objective):
+    """A publication contradiction is visible and never repaired by capping."""
+    state = getattr(_local, "states", {}).get(id(model))
+    if state is None or state["published"] is None:
+        return True
+    if (
+        objective is not None
+        and math.isfinite(float(objective))
+        and float(objective) < state["published"]
+    ):
+        state["failed"] = True
+        _logger.error(
+            "exclusive-region-points: later incumbent %.17g below published floor %.17g",
+            objective,
+            state["published"],
+        )
+        if os.environ.get("DISCOPT_FEATURE_MARKERS") == "1":
+            print("[exclusive-region-points] contract_failures=1 later_incumbent=1", flush=True)
+        return False
+    return not state["failed"]
+
+
+def finish(model, result):
+    """Publish only after ordinary search and its original reporting check.
+
+    The certificate never enters the ordinary tree or an incumbent cutoff. Thus
+    no earlier internal incumbent can be pruned by a newly published floor.
+    Every return through this scope is checked, including a later result after a
+    previous publication in the same scope. A new solve has a fresh scope.
+    """
+    state = getattr(_local, "states", {}).get(id(model))
+    if state is None:
+        return
+    certificate = state["certificate"]
+    started = time.perf_counter()
+    acted = False
+    if not hasattr(result, "_set_bound") or result.status in ["infeasible", "unbounded", "error"]:
+        marker(True, False, certificate.seconds + time.perf_counter() - started)
+        return
+    objective = getattr(result, "objective", None)
+    if not observe_incumbent(model, objective):
+        marker(True, False, certificate.seconds + time.perf_counter() - started)
+        return
+    if objective is not None:
+        if not math.isfinite(float(objective)) or certificate.floor > float(objective):
+            state["failed"] = True
+            _logger.error("exclusive-region-points: publication refused, floor exceeds incumbent")
+            marker(True, False, certificate.seconds + time.perf_counter() - started)
+            return
+        try:
+            repriced = original_envelope(
+                certificate, result, deadline=started + state.get("verification_limit", 1.0)
+            )
+        except Refusal:
+            _logger.error(
+                "exclusive-region-points: publication refused, original incumbent outside envelope"
+            )
+            marker(True, False, certificate.seconds + time.perf_counter() - started)
+            return
+        # Preserve the native objective, but never use a stale/underpriced value
+        # as evidence that this certificate closes a gap.
+        if abs(float(repriced) - float(objective)) > 1e-10 * max(1.0, abs(float(repriced))):
+            _logger.error(
+                "exclusive-region-points: publication refused, original objective mismatch"
+            )
+            marker(True, False, certificate.seconds + time.perf_counter() - started)
+            return
+    old = getattr(result, "bound", None)
+    if not (
+        getattr(result, "bound_valid", False)
+        and old is not None
+        and math.isfinite(float(old))
+        and old >= certificate.floor
+    ):
+        result._set_bound(certificate.floor, valid=True, source="root_relaxation")
+        if objective is None:
+            result.gap = None
+            result.gap_certified = False
+        else:
+            result.gap = max(0.0, float(objective) - certificate.floor) / max(
+                abs(float(objective)), abs(certificate.floor), 1e-10
+            )
+            # This feature credits progress only. A time-limited native solve
+            # remains time-limited even if a reporting bound is much stronger.
+            result.gap_certified = False
+            if result.status == "optimal":
+                result.status = "feasible"
+        state["published"] = certificate.floor
+        acted = True
+        if getattr(result, "root_bound", None) is None or result.root_bound < certificate.floor:
+            result.root_bound = certificate.floor
+    marker(True, acted, certificate.seconds + time.perf_counter() - started)
+
+
+def cleanup(model):
+    getattr(_local, "states", {}).pop(id(model), None)
