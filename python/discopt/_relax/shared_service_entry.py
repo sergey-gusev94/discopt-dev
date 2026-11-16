@@ -28,6 +28,7 @@ class _Call:
                 # bypass the constraint floor, so these routes refuse unchanged.
                 admissible = not any(bound.arguments.get(k) for k in (
                     'lazy_constraints', 'incumbent_callback', 'node_callback', 'cut_callback', 'stream', 'solver', 'debug'))
+                admissible = admissible and bound.arguments.get('verify_incumbent', True) is not False
                 seconds = bound.arguments.get('time_limit', 3600.)
                 try:
                     admitted_time = float(seconds) if seconds is not None else 0.

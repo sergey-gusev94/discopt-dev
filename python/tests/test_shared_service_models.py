@@ -225,3 +225,17 @@ def test_objective_service_cancellation_must_qualify_or_refuse():
     s,t0,t1,y0,y1,z=m._variables
     m.minimize((1e20*s+s)-1e20*s+2*y0+5*y1)
     assert feature.prepare(m) is None
+
+
+def test_bypassed_incumbent_verification_refuses_without_preparation(monkeypatch):
+    import discopt.modeling.core as core
+    m=station()
+    def fail(*args):
+        raise AssertionError('unsupported route must not prepare')
+    def solve(model,time_limit=17.,verify_incumbent=True):
+        assert time_limit == 19. and verify_incumbent is False
+        return SimpleNamespace()
+    monkeypatch.setattr(feature,'prepare',fail)
+    monkeypatch.setattr(core,'_SHARED_SERVICE_MODELS_ENABLED',False)
+    active=entry.enabled_solve(solve,core._solve_leaves_model_unchanged(solve))
+    active(m,time_limit=19.,verify_incumbent=False)
