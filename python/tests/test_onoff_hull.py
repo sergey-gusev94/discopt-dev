@@ -286,3 +286,13 @@ def test_array_columns_refuse_before_scalar_bound_conversion():
     m.minimize(b.sum())
     with pytest.raises(h.Refusal, match="scalar columns"):
         certificate(m)
+
+
+def test_shared_expression_walks_have_bounded_work():
+    node = ("v", 0)
+    for _ in range(100):
+        node = ("+", node, node)
+    budget = h.Budget(time.perf_counter() + 10)
+    assert h.poly(node, budget=budget) == {(0,): Q(2**100)}
+    assert budget.visits < 500
+    assert h.support(node) == {0}

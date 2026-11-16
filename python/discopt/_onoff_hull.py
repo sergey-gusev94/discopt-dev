@@ -8,7 +8,6 @@ All structural equalities and polynomial coefficients use stored dyadics.
 from __future__ import annotations
 from dataclasses import dataclass
 from fractions import Fraction as Q
-import copy
 import math
 import os
 import time
@@ -35,9 +34,7 @@ class Budget:
 
     def charge(self, n=1):
         self.visits += n
-        if self.visits > _MAX_VISITS or (
-            self.visits % 64 == 0 and time.perf_counter() > self.deadline
-        ):
+        if self.visits > _MAX_VISITS or time.perf_counter() > self.deadline:
             raise Refusal("recognition budget")
 
 
@@ -76,8 +73,12 @@ def ast(e, ids, budget, memo):
 def support(e):
     stack = [e]
     out = set()
+    seen = set()
     while stack:
         a = stack.pop()
+        if id(a) in seen:
+            continue
+        seen.add(id(a))
         if a[0] == "v":
             out.add(a[1])
         elif a[0] != "n":
@@ -99,6 +100,8 @@ def add(p, r, factor=Q(1)):
 
 
 def mul(p, r):
+    if len(p) * len(r) > 4096:
+        raise Refusal("polynomial work")
     out = {}
     for k, v in p.items():
         for l, w in r.items():
@@ -109,7 +112,22 @@ def mul(p, r):
     return out
 
 
-def poly(e, fixed=None):
+def poly(e, fixed=None, budget=None):
+    memo = {}
+    budget = budget or Budget(time.perf_counter() + _GATE_SECONDS)
+    fixed = fixed or {}
+
+    def visit(node):
+        budget.charge()
+        key = id(node)
+        if key not in memo:
+            memo[key] = _polynomial(node, fixed, visit)
+        return memo[key]
+
+    return visit(e)
+
+
+def _polynomial(e, fixed, visit):
     fixed = fixed or {}
     if e[0] == "n":
         return {(): e[1]} if e[1] else {}
@@ -117,10 +135,10 @@ def poly(e, fixed=None):
         if e[1] in fixed:
             return {(): fixed[e[1]]} if fixed[e[1]] else {}
         return {(e[1],): Q(1)}
-    p = poly(e[1], fixed)
+    p = visit(e[1])
     if e[0] == "neg":
         return {k: -v for k, v in p.items()}
-    r = poly(e[2], fixed)
+    r = visit(e[2])
     if e[0] == "+":
         return add(p, r)
     if e[0] == "-":
@@ -137,9 +155,9 @@ def poly(e, fixed=None):
     raise Refusal("not polynomial")
 
 
-def affine(e):
+def affine(e, budget=None):
     try:
-        p = poly(e)
+        p = poly(e, budget=budget)
         return p if all(len(k) <= 1 for k in p) else None
     except Refusal:
         return None
@@ -179,8 +197,12 @@ class Certificate:
 
 def has_perspective(e, y):
     stack = [e]
+    seen = set()
     while stack:
         a = stack.pop()
+        if id(a) in seen:
+            continue
+        seen.add(id(a))
         if a[0] == "/":
             p = affine(a[2])
             if p is not None and set(p) - {()} == {(y,)} and p.get((), 0) > 0 and p[(y,)] > 0:
@@ -234,13 +256,14 @@ def capture(model, budget):
     trees = []
     rows = []
     for c in model._constraints:
+        budget.charge()
         if c.rhs != 0 or c.sense not in ("<=", ">=", "=="):
             raise Refusal("row contract")
         e = ast(c.body, ids, budget, memo)
         if c.sense == ">=":
             e = ("neg", e)
         trees.append(e)
-        rows.append(affine(e))
+        rows.append(affine(e, budget))
     obj = ast(model._objective.expression, ids, budget, memo)
     objvars = support(obj)
     partitions = {
@@ -355,13 +378,13 @@ def capture(model, budget):
                 ok = False
                 break
             try:
-                active = poly(trees[r], {y: Q(1)})
+                active = poly(trees[r], {y: Q(1)}, budget)
                 if any(len(k) == 2 and (k[0] != k[1] or a < 0) for k, a in active.items()):
                     raise Refusal("nonconvex active row")
                 mapped = {}
                 for k, a in active.items():
                     mapped = add(mapped, {tuple(sorted(cp[v][0] for v in k)): a})
-                poly(trees[r], {v: Q(0) for v in supports[r]})  # original off domain
+                poly(trees[r], {v: Q(0) for v in supports[r]}, budget)  # original off domain
             except (Refusal, KeyError):
                 ok = False
                 break
@@ -434,6 +457,24 @@ def ivinv(a):
 
 
 def interval_ad(e, box):
+    memo = {}
+    budget = Budget(time.perf_counter() + _GATE_SECONDS)
+    entries = [0]
+
+    def visit(node):
+        budget.charge()
+        key = id(node)
+        if key not in memo:
+            memo[key] = _interval_ad(node, box, visit)
+            entries[0] += len(memo[key][1])
+            if entries[0] > 2_000_000:
+                raise Refusal("derivative storage budget")
+        return memo[key]
+
+    return visit(e)
+
+
+def _interval_ad(e, box, visit):
     t = e[0]
     if t == "n":
         return (e[1], e[1]), {}, Q(0), 1
@@ -441,10 +482,10 @@ def interval_ad(e, box):
         if not all(math.isfinite(float(x)) for x in box[e[1]]):
             raise Refusal("unbounded acceptance context")
         return box[e[1]], {e[1]: (Q(1), Q(1))}, Q(0), 1
-    a, g, err, n = interval_ad(e[1], box)
+    a, g, err, n = visit(e[1])
     if t == "neg":
         return ivneg(a), {i: ivneg(v) for i, v in g.items()}, err, n + 1
-    b, h, errb, m = interval_ad(e[2], box)
+    b, h, errb, m = visit(e[2])
     eps = Q(1, 2**48)
     if t in ("+", "-"):
         if t == "-":
@@ -538,6 +579,7 @@ def source_context(cert):
         box[i] = (box[i][0] - eta, box[i][1] + eta)
     delta = {}
     for v, (y, l, u, rs) in cert.links.items():
+        cert.budget.charge()
         mag = max(abs(l), abs(u))
         Y = 1 + eta
         pad = bound_radius(Q(0))
@@ -607,6 +649,7 @@ def compaction_rows(cert, relaxed, context=None):
             qs[y] = {}
             es[y] = {}
             for ar, x in block.aggregates.items():
+                cert.budget.charge()
                 ag, _ = row_allowance(cert.trees[ar], box)
                 e = ag
                 d = Q(0)
@@ -816,7 +859,6 @@ def checked(model, values):
 def objective_caps(cert, upper):
     # Written sums of nonnegative squares and positively priced nonnegative
     # columns give finite caps for otherwise unbounded objective carriers.
-    from discopt.modeling.core import VarType
 
     costs = {}
     nodes = [0]
