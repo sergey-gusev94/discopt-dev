@@ -9,6 +9,7 @@ from __future__ import annotations
 import ctypes as C
 import math
 import os
+import sys
 import time
 from pathlib import Path
 
@@ -91,6 +92,97 @@ class Decline(Exception):
     pass
 
 
+class _CaptureBudget:
+    """Logical visits, references and reserved allocations; shared wall ceiling."""
+
+    def __init__(self, deadline):
+        self.deadline = deadline
+        self.work = 0
+
+    def charge(self, amount=1):
+        if amount < 0 or amount > 500000 - self.work:
+            raise Decline()
+        self.work += amount
+        if time.monotonic() >= self.deadline:
+            raise Decline()
+
+
+def _preflight(model, budget):
+    from discopt.modeling.core import (
+        BinaryOp,
+        Constant,
+        FunctionCall,
+        IndexExpression,
+        SumExpression,
+        SumOverExpression,
+        UnaryOp,
+        Variable,
+    )
+
+    # The scalar graph is bounded before invoking the Rust converter. Hybrid
+    # builder arenas can contain hidden rows/dead nodes and are not this route.
+    if model._builder is not None:
+        raise Decline()
+    owned = {id(v) for v in model._variables}
+    todo = [model._objective.expression]
+    seen = set()
+    references = 0
+    has_exp = has_root = False
+    while todo:
+        budget.charge()
+        node = todo.pop()
+        identity = id(node)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        if len(seen) > 50000:
+            raise Decline()
+        if isinstance(node, Variable):
+            if identity not in owned:
+                raise Decline()
+            children = ()
+        elif type(node) is Constant:
+            if node.value.size != 1:
+                raise Decline()
+            children = ()
+        elif type(node) is BinaryOp:
+            children = (node.left, node.right)
+            if node.op in ("**", "pow") and type(node.right) is Constant:
+                has_root |= node.right.value.size == 1 and float(node.right.value) == 0.5
+        elif type(node) is UnaryOp:
+            children = (node.operand,)
+        elif type(node) is FunctionCall:
+            if node.func_name not in {"exp", "log", "sqrt", "tanh", "abs"} or len(node.args) != 1:
+                raise Decline()
+            has_exp |= node.func_name == "exp"
+            has_root |= node.func_name == "sqrt"
+            children = node.args
+        elif type(node) is IndexExpression:
+            index = node.index if isinstance(node.index, tuple) else (node.index,)
+            budget.charge(len(index))
+            for item in index:
+                budget.charge()
+                if isinstance(item, (bool, np.bool_)) or not isinstance(item, (int, np.integer)):
+                    raise Decline()
+            children = (node.base,)
+        elif type(node) is SumExpression:
+            children = (node.operand,)
+        elif type(node) is SumOverExpression:
+            children = node.terms
+        else:
+            raise Decline()
+        references += len(children)
+        if references > 200000:
+            raise Decline()
+        budget.charge(len(children) + 1)  # stack growth and graph incidences
+        todo.extend(children)
+    if not has_exp or not has_root:
+        raise Decline()
+    # Reserve converter nodes, identity maps and scalar variable registration
+    # before their allocations. Every supported node has bounded arity/work.
+    budget.charge(2 * len(seen) + references + 3 * len(owned))
+
+
 def _capture(model, deadline):
     """Fresh repr: never trust the cached repr of a mutable from_nl model."""
     from discopt._rust import model_to_repr
@@ -102,12 +194,19 @@ def _capture(model, deadline):
         or model._if_else_auxes
     ):
         raise Decline()
+    budget = _CaptureBudget(deadline)
     count = 0
     for v in model._variables:
+        budget.charge()
         count += v.size
         if count > 3 or v.var_type.value != "continuous":
             raise Decline()
-    rep = model_to_repr(model, getattr(model, "_builder", None))
+    _preflight(model, budget)
+    rep = model_to_repr(model, None)
+    budget.charge()
+    if rep.n_nodes > 50000:
+        raise Decline()
+    budget.charge(6 * rep.n_nodes + 3 * rep.n_vars)
     if rep.n_vars != count or rep.n_constraints or any(t != "continuous" for t in rep.var_types()):
         raise Decline()
     lo = [float(x) for i in range(rep.n_var_blocks) for x in rep.var_lb(i)]
@@ -115,12 +214,9 @@ def _capture(model, deadline):
     if len(lo) != count or any(not math.isfinite(x) for x in lo + hi):
         raise Decline()
     op, a, b, k, flat, ptr = rep.tape_program()
-    has_root = any(op == 24) or any(
-        int(code) == 7 and int(op[int(b[i])]) == 1 and k[int(b[i])] == 0.5
-        for i, code in enumerate(op)
-    )
-    if len(op) > 50000 or not any(op == 20) or not has_root:
+    if len(op) > 50000 or len(flat) > 200000:
         raise Decline()
+    budget.charge(len(op) + len(flat))
     # Keep ordinary validation guarantees without the solve-time rewrite, which
     # must not run on a probe that may refuse.
     model.validate(for_solve=False)
@@ -128,6 +224,7 @@ def _capture(model, deadline):
         raise Decline()
     arrays = (op, a, b, k, flat, ptr)
     for array, dtype in zip(arrays, (np.int32, np.int64, np.int64, np.float64, np.int64, np.int64)):
+        budget.charge()
         if array.dtype != np.dtype(dtype) or not array.flags.c_contiguous:
             raise Decline()
     if len(a) != len(op) or len(b) != len(op) or len(k) != len(op) or len(ptr) != len(op) + 1:
@@ -234,7 +331,11 @@ def try_solve(model, args, kwargs):
             raise Decline()
         # An unexpected crossing is a failed check, never a zero-gap clamp.
         if sense * verdict.objective < out.lower:
-            print("lowdim: certificate check failed: objective below bound", flush=True)
+            print(
+                "lowdim: certificate check failed: objective below bound",
+                file=sys.stderr,
+                flush=True,
+            )
             raise Decline()
         value = max(out.upper, sense * verdict.objective)
         gap = reported_gap(value, out.lower, abs_tol=abs_gap)
@@ -268,7 +369,16 @@ def try_solve(model, args, kwargs):
                 "lowdim/radial_terms": out.radial_terms,
             },
         )
-    except (Decline, ValueError, TypeError, OverflowError, AttributeError, RuntimeError):
+    except (
+        Decline,
+        ValueError,
+        TypeError,
+        OverflowError,
+        AttributeError,
+        RuntimeError,
+        IndexError,
+        KeyError,
+    ):
         pass
     if result is not None:
         from discopt._evaluator_cache import solution_state_fingerprint
@@ -284,6 +394,7 @@ def try_solve(model, args, kwargs):
     print(
         f"[feature] name=low-dimension-engine applicable={int(admitted)} "
         f"acted={int(result is not None)} seconds={elapsed:.9f}",
+        file=sys.stderr,
         flush=True,
     )
     return result

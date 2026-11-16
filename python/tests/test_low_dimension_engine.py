@@ -132,3 +132,38 @@ def test_special_options_and_unlowered_relations_are_not_bypassed():
         before = dict(kwargs)
         assert lowdim.try_solve(model, (), kwargs) is None
         assert kwargs == before
+
+
+@pytest.mark.skipif(not lowdim.AVAILABLE, reason="requires enabled native proof library")
+def test_refusal_marker_preserves_stdout(capsys):
+    model = dm.Model()
+    x = model.continuous("x", lb=0, ub=1)
+    model.minimize(x * x)
+    assert lowdim.try_solve(model, (), {}) is None
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "[feature] name=low-dimension-engine" in captured.err
+
+
+def test_capture_work_cap_before_conversion(monkeypatch):
+    import discopt._rust as native
+    from discopt.modeling.core import SumOverExpression
+
+    model = dm.Model()
+    x = model.continuous("x", lb=0, ub=1)
+    model.minimize(dm.exp(SumOverExpression([x] * 200001)) * dm.sqrt(x * x))
+    monkeypatch.setattr(native, "model_to_repr", lambda *a: pytest.fail("unbudgeted conversion"))
+    with pytest.raises(lowdim.Decline):
+        lowdim._capture(model, time.monotonic() + 1)
+
+
+def test_missing_column_incidence_refuses_before_conversion(monkeypatch):
+    import discopt._rust as native
+
+    model, foreign = dm.Model(), dm.Model()
+    model.continuous("x", lb=0, ub=1)
+    other = foreign.continuous("x", lb=0, ub=1)
+    model.minimize(dm.exp(other) * dm.sqrt(other * other))
+    monkeypatch.setattr(native, "model_to_repr", lambda *a: pytest.fail("foreign column converted"))
+    with pytest.raises(lowdim.Decline):
+        lowdim._capture(model, time.monotonic() + 1)

@@ -464,6 +464,9 @@ _SLICE_CATEGORY = {(p, s): c for p, s, c in KNOWN_SLICES}
 
 # (module-relative path, source line, category). See the module docstring.
 KNOWN: tuple[tuple[str, str, str], ...] = (
+    # Certified probe: deterministic host/backend ceilings plus a hard 50 ms
+    # component backstop. Admission may still vary with the wall ceiling.
+    ("solvers/lowdim.py", "if not n or time.monotonic() - start >= 0.045:", "residual"),
     # #1624: the convex-route probe classifies under the caller's own deadline,
     # so classification stops when the caller's time_limit is spent -- the
     # ``contract`` role. The probe's work is bounded by its own budget, not this.
