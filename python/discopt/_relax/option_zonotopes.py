@@ -3,6 +3,7 @@
 Import-time availability is owned by solver.py. A refusal never writes to the
 entry dictionary, its budgets, the model, or its solution records.
 """
+
 from __future__ import annotations
 
 from contextvars import ContextVar
@@ -13,67 +14,100 @@ import time
 
 from .option_hull import Refusal, Row, Work, components, discopt_certificate, rational
 
-_ACTIVE = ContextVar('option_zonotopes_active', default=False)
+_ACTIVE = ContextVar("option_zonotopes_active", default=False)
 
 
 def _affine(expression, offsets, work):
     from discopt.modeling.core import Constant, Variable, IndexExpression, BinaryOp, UnaryOp
+
     # A postorder walk avoids extra recursive frames on deep NL sums. The cache
     # belongs to this row; every visited reference and merge is budgeted.
-    stack=[(expression,False)];memo={}
+    stack = [(expression, False)]
+    memo = {}
     while stack:
-        e,done=stack.pop();work.charge()
+        e, done = stack.pop()
+        work.charge()
         if id(e) in memo:
             continue
-        typ=type(e)
+        typ = type(e)
         if typ is Constant:
-            if e.value.size!=1:
-                raise Refusal('array affine expression')
-            x=rational(e.value.item());memo[id(e)]=({},x,{},abs(x),1);continue
+            if e.value.size != 1:
+                raise Refusal("array affine expression")
+            x = rational(e.value.item())
+            memo[id(e)] = ({}, x, {}, abs(x), 1)
+            continue
         if typ is Variable:
-            if e.size!=1:
-                raise Refusal('array variable without scalar index')
-            i=offsets[id(e)];memo[id(e)]=({i:Q(1)},Q(0),{i:Q(1)},Q(0),1);continue
+            if e.size != 1:
+                raise Refusal("array variable without scalar index")
+            i = offsets[id(e)]
+            memo[id(e)] = ({i: Q(1)}, Q(0), {i: Q(1)}, Q(0), 1)
+            continue
         if typ is IndexExpression and type(e.base) is Variable:
             import numpy as np
-            var=e.base
+
+            var = e.base
             try:
-                col=np.arange(var.size).reshape(var.shape)[e.index]
-                if np.size(col)!=1:
-                    raise Refusal('nonscalar index')
-                i=offsets[id(var)]+int(col)
-            except (IndexError,ValueError,KeyError,TypeError):
-                raise Refusal('unknown variable index') from None
-            memo[id(e)]=({i:Q(1)},Q(0),{i:Q(1)},Q(0),1);continue
-        children=[e.operand] if typ is UnaryOp and e.op=='neg' else (
-            [e.left,e.right] if typ is BinaryOp and e.op in ['+','-','*','/'] else None)
+                index = e.index if isinstance(e.index, tuple) else (e.index,)
+                if len(index) != len(var.shape) or any(
+                    type(j) not in (int, np.int32, np.int64) for j in index
+                ):
+                    raise Refusal("nonscalar index")
+                index = tuple(j + n if j < 0 else j for j, n in zip(index, var.shape))
+                i = offsets[id(var)] + int(np.ravel_multi_index(index, var.shape))
+            except (IndexError, ValueError, KeyError, TypeError):
+                raise Refusal("unknown variable index") from None
+            memo[id(e)] = ({i: Q(1)}, Q(0), {i: Q(1)}, Q(0), 1)
+            continue
+        children = (
+            [e.operand]
+            if typ is UnaryOp and e.op == "neg"
+            else ([e.left, e.right] if typ is BinaryOp and e.op in ["+", "-", "*", "/"] else None)
+        )
         if children is None:
-            raise Refusal('nonaffine or unsupported expression')
+            raise Refusal("nonaffine or unsupported expression")
         if not done:
-            stack.append((e,True));stack.extend((c,False) for c in reversed(children));continue
-        values=[memo[id(c)] for c in children]
-        if len(values)==1:
-            a,b,mag,c,n=values[0]
-            memo[id(e)]=({i:-v for i,v in a.items()},-b,mag,c,n+1);continue
-        a,b,ma,ca,na=values[0];c,d,mc,cc,nc=values[1]
-        work.charge(len(a)+len(c)+len(ma)+len(mc))
-        if e.op in ['*','/']:
-            if e.op=='*' and not a:
-                a,b,c,d,ma,mc,ca,cc,na,nc=c,d,a,b,mc,ma,cc,ca,nc,na
-            if c or (e.op=='/' and not d):
-                raise Refusal('nonlinear multiplication or division')
-            if e.op=='/':
+            stack.append((e, True))
+            stack.extend((c, False) for c in reversed(children))
+            continue
+        values = [memo[id(c)] for c in children]
+        if len(values) == 1:
+            a, b, mag, c, n = values[0]
+            memo[id(e)] = ({i: -v for i, v in a.items()}, -b, mag, c, n + 1)
+            continue
+        a, b, ma, ca, na = values[0]
+        c, d, mc, cc, nc = values[1]
+        work.charge(len(a) + len(c) + len(ma) + len(mc))
+        if e.op in ["*", "/"]:
+            if e.op == "*" and not a:
+                a, b, c, d, ma, mc, ca, cc, na, nc = c, d, a, b, mc, ma, cc, ca, nc, na
+            if c or (e.op == "/" and not d):
+                raise Refusal("nonlinear multiplication or division")
+            if e.op == "/":
                 # Literal division has reciprocal rounding as well as product
                 # error. Refuse it rather than silently certify a multiplication.
-                raise Refusal('division expression')
-            memo[id(e)]=({i:work.number(v*d) for i,v in a.items()},work.number(b*d),
-                          {i:work.number(v*cc) for i,v in ma.items()},work.number(ca*cc),na+nc+1)
+                raise Refusal("division expression")
+            memo[id(e)] = (
+                {i: work.number(v * d) for i, v in a.items()},
+                work.number(b * d),
+                {i: work.number(v * cc) for i, v in ma.items()},
+                work.number(ca * cc),
+                na + nc + 1,
+            )
         else:
-            sign=1 if e.op=='+' else -1
-            aa=dict(a);mm=dict(ma)
-            for i,v in c.items():aa[i]=work.number(aa.get(i,Q(0))+sign*v)
-            for i,v in mc.items():mm[i]=work.number(mm.get(i,Q(0))+v)
-            memo[id(e)]=({i:v for i,v in aa.items() if v},work.number(b+sign*d),mm,ca+cc,na+nc+1)
+            sign = 1 if e.op == "+" else -1
+            aa = dict(a)
+            mm = dict(ma)
+            for i, v in c.items():
+                aa[i] = work.number(aa.get(i, Q(0)) + sign * v)
+            for i, v in mc.items():
+                mm[i] = work.number(mm.get(i, Q(0)) + v)
+            memo[id(e)] = (
+                {i: v for i, v in aa.items() if v},
+                work.number(b + sign * d),
+                mm,
+                ca + cc,
+                na + nc + 1,
+            )
     return memo[id(expression)]
 
 
@@ -81,149 +115,221 @@ def capture(model, work):
     """Read native model rows. Unsupported nonlinear rows are not premises."""
     import numpy as np
     from discopt.modeling.core import VarType
-    offsets={};lb=[];ub=[];integer=set();columns=[]
+
+    offsets = {}
+    lb = []
+    ub = []
+    integer = set()
+    columns = []
+    if sum(v.size for v in model._variables) > 262144:
+        raise Refusal("column capture budget")
     for var in model._variables:
-        offsets[id(var)]=len(lb)
-        for j,(lo,hi) in enumerate(zip(np.ravel(var.lb),np.ravel(var.ub))):
+        offsets[id(var)] = len(lb)
+        for j, (lo, hi) in enumerate(zip(np.ravel(var.lb), np.ravel(var.ub))):
             work.charge()
-            i=len(lb);lb.append(rational(lo) if math.isfinite(lo) else None)
+            i = len(lb)
+            lb.append(rational(lo) if math.isfinite(lo) else None)
             ub.append(rational(hi) if math.isfinite(hi) else None)
-            if var.var_type in (VarType.INTEGER,VarType.BINARY):integer.add(i)
-            columns.append(var if var.size==1 else var[np.unravel_index(j,var.shape)])
-    if sum(i in integer and lb[i]==0 and ub[i]==1 for i in range(len(lb)))<2:
-        return [],lb,ub,integer,columns
-    if len(model._constraints)>32768:
-        raise Refusal('row capture budget')
+            if var.var_type in (VarType.INTEGER, VarType.BINARY):
+                integer.add(i)
+            columns.append(var if var.size == 1 else var[np.unravel_index(j, var.shape)])
+    if sum(i in integer and lb[i] == 0 and ub[i] == 1 for i in range(len(lb))) < 2:
+        return [], lb, ub, integer, columns
+    if len(model._constraints) > 32768:
+        raise Refusal("row capture budget")
     # Lazy builder views avoid writing/moving the caller's builder-resident rows.
-    constraints=list(model._constraints)+model._builder_linear_constraints(lazy=True)
-    rows=[];refs=0
+    constraints = list(model._constraints) + model._builder_linear_constraints(lazy=True)
+    rows = []
+    refs = 0
     for con in constraints:
         try:
-            a,c,mag,cmag,operations=_affine(con.body,offsets,work)
+            a, c, mag, cmag, operations = _affine(con.body, offsets, work)
         except Refusal as exc:
-            if str(exc) in ['work/deadline','rational bit limit']:
+            if str(exc) in ["work/deadline", "rational bit limit"]:
                 raise
             continue
-        refs+=operations
-        if refs>262144:
-            raise Refusal('capture references')
+        refs += operations
+        if refs > 262144:
+            raise Refusal("capture references")
         if not a:
             continue
-        rhs=rational(con.rhs)-c
-        sense=getattr(con.sense,'value',con.sense)
-        for sign in ([1,-1] if sense=='==' else [1] if sense=='<=' else [-1] if sense=='>=' else []):
-            rows.append(Row({i:sign*v for i,v in a.items()},sign*rhs,mag,cmag,operations))
-    return rows,lb,ub,integer,columns
+        rhs = rational(con.rhs) - c
+        sense = getattr(con.sense, "value", con.sense)
+        for sign in (
+            [1, -1] if sense == "==" else [1] if sense == "<=" else [-1] if sense == ">=" else []
+        ):
+            rows.append(Row({i: sign * v for i, v in a.items()}, sign * rhs, mag, cmag, operations))
+    return rows, lb, ub, integer, columns
 
 
-def prepare(model, *, deadline=math.inf, work_limit=2_000_000):
+def prepare(model, *, deadline=math.inf, work_limit=4_000_000):
     """Return containing rows and counters; caller-owned state is read-only."""
-    work=Work(work_limit,deadline)
-    rows,lb,ub,integer,_=capture(model,work)
-    result=[];details=[]
-    for comp in components(rows,lb,ub,integer,work):
+    work = Work(work_limit, deadline)
+    rows, lb, ub, integer, _ = capture(model, work)
+    result = []
+    details = []
+    for comp in components(rows, lb, ub, integer, work):
         try:
-            cuts,detail=discopt_certificate(comp,work)
+            cuts, detail = discopt_certificate(comp, work)
         except Refusal as exc:
-            if str(exc)=='work/deadline':
+            if str(exc) == "work/deadline":
                 raise
             continue
-        if len(result)+len(cuts)>4096:
-            raise Refusal('output budget')
-        result.extend(cuts);details.append(detail)
+        if len(result) + len(cuts) > 4096:
+            raise Refusal("output budget")
+        result.extend(cuts)
+        details.append(detail)
     if result:
         # A copied opaque evaluator may retain caller-owned mutable state.
         # Only admitted models pay for this bounded whole-expression walk.
-        from discopt.modeling.core import (Constant, Variable, Parameter,
-            IndexExpression, BinaryOp, UnaryOp, FunctionCall, MatMulExpression,
-            SumExpression, SumOverExpression)
+        from discopt.modeling.core import (
+            Constant,
+            Variable,
+            Parameter,
+            IndexExpression,
+            BinaryOp,
+            UnaryOp,
+            FunctionCall,
+            MatMulExpression,
+            SumExpression,
+            SumOverExpression,
+        )
         from discopt.serialize import _children
-        known=(Constant,Variable,Parameter,IndexExpression,BinaryOp,UnaryOp,
-               FunctionCall,MatMulExpression,SumExpression,SumOverExpression)
-        stack=[c.body for c in model._constraints]
+
+        known = (
+            Constant,
+            Variable,
+            Parameter,
+            IndexExpression,
+            BinaryOp,
+            UnaryOp,
+            FunctionCall,
+            MatMulExpression,
+            SumExpression,
+            SumOverExpression,
+        )
+        stack = [c.body for c in model._constraints]
         if model._objective is not None:
             stack.append(model._objective.expression)
-        seen=set()
+        seen = set()
         while stack:
-            node=stack.pop();work.charge()
+            node = stack.pop()
+            work.charge()
             if id(node) in seen:
                 continue
             seen.add(id(node))
             if type(node) not in known:
-                raise Refusal('opaque evaluator')
+                raise Refusal("opaque evaluator")
             stack.extend(_children(node))
-    return result,details
+    return result, details
 
 
 def _add_rows(model, *, rows):
     # Invoked by the transformation registry on its private deep copy.
     import numpy as np
-    columns=[v if v.size==1 else v[np.unravel_index(j,v.shape)]
-             for v in model._variables for j in range(v.size)]
-    for a,b in rows:
-        expr=sum((value*columns[i] for i,value in sorted(a.items())),0.)
-        model.subject_to(expr<=b)
+
+    columns = [
+        v if v.size == 1 else v[np.unravel_index(j, v.shape)]
+        for v in model._variables
+        for j in range(v.size)
+    ]
+    for a, b in rows:
+        expr = sum((value * columns[i] for i, value in sorted(a.items())), 0.0)
+        model.subject_to(expr <= b)
 
 
-def _clone(model,rows):
+def _clone(model, rows):
     from discopt.transformations import Transformation
-    return Transformation('option-zonotopes',_add_rows,'in_place',
-                          'Certified outer hull rows for affine alternatives',exact=False).create_using(model,rows=rows)
+
+    return Transformation(
+        "option-zonotopes",
+        _add_rows,
+        "in_place",
+        "Certified outer hull rows for affine alternatives",
+        exact=False,
+    ).create_using(model, rows=rows)
 
 
-def _marker(applicable,acted,seconds):
-    if os.environ.get('DISCOPT_FEATURE_MARKERS','0')=='1':
-        print(f'[feature] name=option-zonotopes applicable={int(applicable)} acted={int(acted)} seconds={max(0.,seconds):.9f}',flush=True)
+def _marker(applicable, acted, seconds):
+    if os.environ.get("DISCOPT_FEATURE_MARKERS", "0") == "1":
+        print(
+            f"[feature] name=option-zonotopes applicable={int(applicable)} acted={int(acted)} seconds={max(0.0, seconds):.9f}",
+            flush=True,
+        )
 
 
 def enter(entry):
     """Complete an admitted clone solve, or return None without input writes."""
-    if _ACTIVE.get() or os.environ.get('DISCOPT_OPTION_ZONOTOPES','0')!='1':
+    if _ACTIVE.get() or os.environ.get("DISCOPT_OPTION_ZONOTOPES", "0") != "1":
         return None
-    t=time.monotonic();model=entry['model']
-    blocked=('lazy_constraints','incumbent_callback','node_callback','cut_callback',
-             'warm_start','initial_point','decomposition','decomposition_structure')
+    t = time.monotonic()
+    model = entry["model"]
+    blocked = (
+        "lazy_constraints",
+        "incumbent_callback",
+        "node_callback",
+        "cut_callback",
+        "warm_start",
+        "initial_point",
+        "decomposition",
+        "decomposition_structure",
+    )
     if any(entry.get(k) is not None for k in blocked):
-        _marker(False,False,time.monotonic()-t);return None
+        _marker(False, False, time.monotonic() - t)
+        return None
     try:
-        cuts,details=prepare(model,deadline=t+max(0.,float(entry['time_limit'])))
+        cuts, details = prepare(model, deadline=t + max(0.0, float(entry["time_limit"])))
         if not cuts:
-            _marker(False,False,time.monotonic()-t);return None
-        clone=_clone(model,cuts)
-    except (Refusal,ValueError,MemoryError,RecursionError,OverflowError):
-        _marker(False,False,time.monotonic()-t);return None
-    seconds=time.monotonic()-t
-    if seconds>=float(entry['time_limit']):
-        _marker(False,False,seconds);return None
-    args=dict(entry);args['model']=clone;args['time_limit']=max(0.,float(entry['time_limit'])-seconds)
+            _marker(False, False, time.monotonic() - t)
+            return None
+        clone = _clone(model, cuts)
+    except (Refusal, ValueError, MemoryError, RecursionError, OverflowError):
+        _marker(False, False, time.monotonic() - t)
+        return None
+    seconds = time.monotonic() - t
+    if seconds >= float(entry["time_limit"]):
+        _marker(False, False, seconds)
+        return None
+    args = dict(entry)
+    args["model"] = clone
+    args["time_limit"] = max(0.0, float(entry["time_limit"]) - seconds)
     # Existing solve entry arguments include the original **kwargs dictionary.
-    kwargs=args.pop('kwargs',{});args.update(kwargs)
-    _marker(True,True,seconds)
-    token=_ACTIVE.set(True)
+    kwargs = args.pop("kwargs", {})
+    args.update(kwargs)
+    _marker(True, True, seconds)
+    token = _ACTIVE.set(True)
     try:
         from discopt.solver import solve_model
-        result=solve_model(**args)
+
+        result = solve_model(**args)
     finally:
         _ACTIVE.reset(token)
     # Same variable layout and source objective; unknown/incomplete results stay
     # unknown. No certificate is fabricated from a missing/invalid inner bound.
-    if getattr(result,'x',None) is not None:
+    if getattr(result, "x", None) is not None:
         from discopt.validation.feasibility import verify_point
         import numpy as np
-        flat=np.concatenate([np.asarray(result.x[v.name],dtype=float).reshape(-1)
-                             for v in model._variables])
-        verdict=verify_point(model,flat,with_objective=True)
-        if not verdict.ok or (verdict.objective is not None and result.objective is not None
-            and abs(verdict.objective-result.objective)>1e-7*max(1.,abs(verdict.objective))):
+
+        flat = np.concatenate(
+            [np.asarray(result.x[v.name], dtype=float).reshape(-1) for v in model._variables]
+        )
+        verdict = verify_point(model, flat, with_objective=True)
+        if not verdict.ok or (
+            verdict.objective is not None
+            and result.objective is not None
+            and abs(verdict.objective - result.objective) > 1e-7 * max(1.0, abs(verdict.objective))
+        ):
             # The clone contains every source row; a source-check disagreement
             # cannot authorize a result, cutoff, or cheaper route budget.
-            remaining=max(0.,float(entry['time_limit'])-(time.monotonic()-t))
-            fallback=dict(entry);fallback['time_limit']=remaining
-            extra=fallback.pop('kwargs',{});fallback.update(extra)
-            guard=_ACTIVE.set(True)
+            remaining = max(0.0, float(entry["time_limit"]) - (time.monotonic() - t))
+            fallback = dict(entry)
+            fallback["time_limit"] = remaining
+            extra = fallback.pop("kwargs", {})
+            fallback.update(extra)
+            guard = _ACTIVE.set(True)
             try:
                 return solve_model(**fallback)
             finally:
                 _ACTIVE.reset(guard)
-    result.wall_time+=seconds
+    result.wall_time += seconds
     return result
