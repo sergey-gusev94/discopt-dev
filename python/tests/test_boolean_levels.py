@@ -136,6 +136,7 @@ def test_changed_objective_metadata_after_native_work_refuses(monkeypatch, chang
 
     original = native.boolean_levels_solve
     model = layered()
+    changed_metadata = []
 
     def changed(*args):
         result = original(*args)
@@ -147,7 +148,9 @@ def test_changed_objective_metadata_after_native_work_refuses(monkeypatch, chang
             else:
                 x = model._variables[0]
                 model.add_linear_objective(np.ones(x.size), x)
+            changed_metadata.append(change)
         return result
 
     monkeypatch.setattr(native, "boolean_levels_solve", changed)
     assert try_solve_levels(model, deadline=time.perf_counter() + 60) is None
+    assert changed_metadata == [change]
