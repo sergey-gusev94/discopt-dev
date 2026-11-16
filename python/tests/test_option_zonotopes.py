@@ -355,3 +355,16 @@ def test_outward_conversion_is_checked_on_rationals_and_subnormals():
 
     for value in [Q(1, 3), Q(-1, 3), Q(1, 2**1075)]:
         assert Q(upper(value)) >= value
+
+
+def test_sos_constraints_refuse_without_reading_an_algebraic_body(monkeypatch):
+    m, x, z, _ = model()
+    m.sos1([x, z])
+    before = model_fingerprint(m)
+    with pytest.raises(Refusal, match="unsupported constraint kind"):
+        prepare(m)
+    monkeypatch.setenv("DISCOPT_OPTION_ZONOTOPES", "1")
+    entry = {"model": m, "time_limit": 60.0, "incumbent_time_extension": 7.0}
+    saved = dict(entry)
+    assert enter(entry) is None and entry == saved
+    assert model_fingerprint(m) == before

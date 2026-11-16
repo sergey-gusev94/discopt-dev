@@ -114,7 +114,7 @@ def _affine(expression, offsets, work):
 def capture(model, work):
     """Read native model rows. Unsupported nonlinear rows are not premises."""
     import numpy as np
-    from discopt.modeling.core import VarType
+    from discopt.modeling.core import Constraint, VarType
 
     offsets = {}
     lb = []
@@ -145,6 +145,8 @@ def capture(model, work):
     rows = []
     refs = 0
     for con in constraints:
+        if not isinstance(con, Constraint):
+            raise Refusal("unsupported constraint kind")
         try:
             a, c, mag, cmag, operations = _affine(con.body, offsets, work)
         except Refusal as exc:
