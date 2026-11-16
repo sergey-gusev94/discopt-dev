@@ -228,24 +228,31 @@ def _exact_tree(source, root, values, budget):
     return cache[id(root)]
 
 
+def _supported_source(model):
+    from discopt.validation.feasibility import has_declared_logic
+
+    return not (
+        model._objective is None
+        or model._num_builder_constraint_rows()
+        or model._builder_linear_objective is not None
+        or model._builder_quadratic_objective is not None
+        or model._complementarities
+        or has_declared_logic(model)
+        or any(type(r) is not Constraint or r.rhs != 0 for r in model._constraints)
+    )
+
+
 def try_solve_levels(model, *, deadline, activity=None, max_action_seconds=300.0):
     """Return only a source-checked complete result; no partial publication."""
     if activity is None:
         activity = {}
     started = time.perf_counter()
     try:
-        from discopt.validation.feasibility import has_declared_logic, verify_point
+        from discopt.validation.feasibility import verify_point
 
-        if (
-            model._objective is None
-            or model._num_builder_constraint_rows()
-            or model._builder_linear_objective is not None
-            or model._builder_quadratic_objective is not None
-            or model._complementarities
-            or has_declared_logic(model)
-            or any(type(r) is not Constraint or r.rhs != 0 for r in model._constraints)
-        ):
+        if not _supported_source(model):
             return None
+        objective_sense = model._objective.sense
         gate_seconds = min(0.6, 0.01 * max(0, deadline - started))
         budget = _Budget(min(deadline, started + gate_seconds))
         source = _Source(model, budget, max_variables=40001)
@@ -263,7 +270,7 @@ def try_solve_levels(model, *, deadline, activity=None, max_action_seconds=300.0
                 raise _Decline("full box required")
         objective = source.polynomial(model._objective.expression)
         rows = [(source.polynomial(r.body), r.sense) for r in model._constraints]
-        sign = -1 if model._objective.sense == ObjectiveSense.MAXIMIZE else 1
+        sign = -1 if objective_sense == ObjectiveSense.MAXIMIZE else 1
         carrier = None
         if source.auxiliary is not None:
             bit = 1 << source.auxiliary
@@ -411,6 +418,8 @@ def try_solve_levels(model, *, deadline, activity=None, max_action_seconds=300.0
         answer = boolean_levels_solve(integer_fields, integer_edges, first, second, action_seconds)
         if answer is None:
             return None
+        if not _supported_source(model) or model._objective.sense != objective_sense:
+            raise _Decline("source metadata changed during native work")
         optimum, point, width, used_flip, allocated = answer
         check_budget = _Budget(min(deadline, action_started + action_seconds))
         minimum = constant + Fraction(optimum, denominator)

@@ -128,3 +128,26 @@ def test_nonzero_field_without_legacy_reduction():
     assert result is not None
     assert result.objective == result.bound == 42.125
     assert result.solver_stats["boolean_exact/flip"] == 0
+
+
+@pytest.mark.parametrize("change", ["sense", "builder_objective"])
+def test_changed_objective_metadata_after_native_work_refuses(monkeypatch, change):
+    import discopt._rust as native
+
+    original = native.boolean_levels_solve
+    model = layered()
+
+    def changed(*args):
+        result = original(*args)
+        if result is not None:
+            if change == "sense":
+                # The same point remains feasible, but minimizing the free
+                # carrier is now unbounded. A point check cannot catch this.
+                model.minimize(model._objective.expression)
+            else:
+                x = model._variables[0]
+                model.add_linear_objective(np.ones(x.size), x)
+        return result
+
+    monkeypatch.setattr(native, "boolean_levels_solve", changed)
+    assert try_solve_levels(model, deadline=time.perf_counter() + 60) is None
