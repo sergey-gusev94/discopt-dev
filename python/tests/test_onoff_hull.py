@@ -117,6 +117,27 @@ def test_shadow_point_is_not_an_original_proposal():
         )
 
 
+def test_nonlinear_perspective_block_keeps_a_native_accepted_boundary_point():
+    m = model()
+    v = {v.name: v for v in m._variables}
+    # Replace the two linear term rows by genuine quadratic perspectives.
+    m._constraints = m._constraints[:-3] + m._constraints[-1:]
+    for suffix in ("0", "1"):
+        t = 0.5 + 0.5 * v["y" + suffix]
+        m.subject_to((v["v" + suffix] ** 2 + v["u" + suffix] ** 2) / t <= v["y" + suffix])
+    c = certificate(m)
+    assert len(c.blocks) == 1 and len(c.blocks[0].terms) == 2
+    point = dict(x=1 + 2e-7, w=0, v0=1 + 2e-7, v1=0, u0=0, u1=0, y0=1, y1=0)
+    point["z"] = point["x"] ** 2
+    checked, _ = h.checked(m, point)
+    assert checked is not None
+    values = {i: Q(point[v.name]) for i, v in enumerate(c.variables)}
+    plain, _, _, _ = h.compaction_rows(c, False)
+    assert any(evaluate(p, values) > 0 for p, _ in plain)
+    relaxed, _, _, _ = h.compaction_rows(c, True)
+    assert all(evaluate(p, values) <= 0 for p, _ in relaxed)
+
+
 def test_empty_intersection_and_objective_copies_refuse():
     with pytest.raises(h.Refusal, match="empty term box"):
         h.intersect({0: (Q(0), Q(1))}, {0: (Q(2), Q(3))})
