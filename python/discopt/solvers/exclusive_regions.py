@@ -427,8 +427,9 @@ def membership(tree, parser, binaries):
         p[()] = p.get((), Q(0)) + M
         coords, c, r2, scale = ball_polynomial(p)
         return Membership(z, coords, c, r2, scale, M / scale)
-    # A hull row is a perspective product plus affine terms. Discover the
-    # denominator, then prove the complete residual is E*y-E exactly.
+    # Discover a perspective product, then prove the whole normalized row is
+    # k*product + E*y-E with k > 0. The enclosing coefficient is part of the
+    # membership scale, including every native acceptance allowance.
     candidates = []
     stack = [tree]
     while stack:
@@ -467,19 +468,32 @@ def membership(tree, parser, binaries):
         raise Refusal("perspective product")
     product, z, alpha, beta, coords, c, r2, scale = candidates[0]
 
-    # Replace exactly the discovered product by zero. Every operand was already
-    # captured and domain-checked; no zero multiplier erases an unsupported AST.
-    def residual(root):
-        if root is product:
-            return ("q", Q(0))
-        if root[0] in ["q", "v"]:
-            return root
-        return (root[0], *(residual(x) for x in root[1:]))
+    # An independent formal variable preserves the product's coefficient and
+    # exposes nonlinear enclosing arithmetic instead of erasing it with zero.
+    atom = len(parser.index)
+    replaced = {}
 
-    rest = parser.poly(residual(tree))
-    if set(rest) - {(), (z,)} or rest.get((), 0) != -rest.get((z,), 0):
+    def substitute(root):
+        key = id(root)
+        if key not in replaced:
+            parser.budget.poll()
+            if root is product:
+                value = ("v", atom)
+            elif root[0] in ["q", "v"]:
+                value = root
+            else:
+                value = (root[0], *(substitute(x) for x in root[1:]))
+            replaced[key] = value
+        return replaced[key]
+
+    whole = parser.poly(substitute(tree))
+    if set(whole) - {(), (z,), (atom,)} or whole.get((), 0) != -whole.get((z,), 0):
         raise Refusal("perspective affine residual")
-    return Membership(z, coords, c, r2, scale, Q(0), alpha, beta, rest.get((z,), Q(0)) / scale)
+    coefficient = whole.get((atom,), Q(0))
+    if coefficient <= 0:
+        raise Refusal("positive perspective product coefficient")
+    scale = checked(scale * coefficient)
+    return Membership(z, coords, c, r2, scale, Q(0), alpha, beta, whole.get((z,), Q(0)) / scale)
 
 
 @dataclass
@@ -615,6 +629,8 @@ def capture(model, budget):
     coordinate_groups = []
     members = []
     for line in grid:
+        if len({bool(matched[z][0].alpha) for z in line}) != 1:
+            raise Refusal("mixed object membership")
         object_members = []
         positions = None
         for z in line:
@@ -657,10 +673,11 @@ def capture(model, budget):
         raise Refusal("common dimension")
     # Aggregation must sum exactly the private copies of this object's regions.
     for positions, mm in zip(coordinate_groups, members):
+        if not mm[0][0].alpha:
+            continue
         for k, x in enumerate(positions):
-            if mm[0][0].alpha and aggregates.get(x, (None,))[0] != frozenset(
-                m.coords[k] for m, _ in mm
-            ):
+            copies = frozenset(m.coords[k] for m, _ in mm)
+            if len(copies) != K or aggregates.get(x, (None,))[0] != copies:
                 raise Refusal("full aggregation")
     coordinate = {j: (i, k) for i, pos in enumerate(coordinate_groups) for k, j in enumerate(pos)}
     triples = {}

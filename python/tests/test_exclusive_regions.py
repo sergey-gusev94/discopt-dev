@@ -15,7 +15,9 @@ from discopt.modeling.core import SolveResult
 from discopt.solvers import exclusive_regions as er
 
 
-def example(hull=False, capacity=True):
+def example(
+    hull=False, capacity=True, *, row_scale=1, product_scale=1, body_scale=1, negate_product=False
+):
     m = Model()
     x = [m.continuous(f"p{i}", lb=0, ub=10) for i in range(2)]
     y = [[m.binary(f"a{i}_{a}") for a in range(3)] for i in range(2)]
@@ -33,8 +35,16 @@ def example(hull=False, capacity=True):
                 copies.append(v)
                 m.subject_to(v <= 10 * z)
                 scale = 1e-4 + 0.9999 * z
-                extra = 1e-4 * (c * c - 1)
-                m.subject_to(scale * ((v / scale - c) ** 2 - 1) + extra * z <= extra)
+                body = (v / scale - c) ** 2 - 1
+                if body_scale != 1:
+                    body = body_scale * body
+                product = scale * body
+                if product_scale != 1:
+                    product = product_scale * product
+                if negate_product:
+                    product = -product
+                extra = 1e-4 * (c * c - 1) * product_scale * body_scale
+                m.subject_to(row_scale * (product + extra * z - extra) <= 0)
             else:
                 m.subject_to((x[i] - c) ** 2 + 200 * z <= 201)
         if hull:
@@ -44,6 +54,139 @@ def example(hull=False, capacity=True):
     m.subject_to(distance >= x[1] - x[0])
     m.minimize(distance)
     return m
+
+
+def unsafe_membership(kind):
+    """Models with native-accepted zero points that invalidate inward balls."""
+    if kind in ["negated", "scaled"]:
+        m = example(
+            hull=True, negate_product=kind == "negated", row_scale=1e-12 if kind == "scaled" else 1
+        )
+        values = {"a0_0": 1, "a1_1": 1}
+        if kind == "scaled":
+            values.update(p0=3.1, p1=3.9, copy0_0=3.1, copy1_1=3.9, distance=0.8)
+    else:
+        m = Model()
+        x = [m.continuous(f"p{i}", lb=0, ub=10) for i in range(2)]
+        y = [[m.binary(f"a{i}_{a}") for a in range(3)] for i in range(2)]
+        for line in y:
+            m.subject_to(sum(line) == 1)
+        for a in range(3):
+            m.subject_to(sum(line[a] for line in y) <= 1)
+        for i in range(2):
+            copies = []
+            for a, c in enumerate([2, 5, 9]):
+                if kind == "mixed" and a == 0:
+                    m.subject_to((x[i] - c) ** 2 + 200 * y[i][a] <= 201)
+                    continue
+                v = m.continuous(f"copy{i}_{a}", lb=0, ub=10)
+                copies.append(v)
+                m.subject_to(v <= 10 * y[i][a])
+                t = 1e-4 + 0.9999 * y[i][a]
+                E = 1e-4 * (c * c - 1)
+                m.subject_to(t * ((v / t - c) ** 2 - 1) + E * y[i][a] <= E)
+            q = m.continuous(f"extra{i}", lb=0, ub=10)
+            m.subject_to(q <= 10 * y[i][1])
+            m.subject_to(x[i] == sum(copies) + q)
+        distance = m.continuous("distance", lb=0, ub=10)
+        m.subject_to(distance >= x[0] - x[1])
+        m.subject_to(distance >= x[1] - x[0])
+        m.minimize(distance)
+        values = {"p0": 8, "p1": 8, "a0_1": 1, "a1_2": 1, "copy0_1": 4, "copy1_2": 8, "extra0": 4}
+    return m, np.array([values.get(v.name, 0.0) for v in m._variables])
+
+
+@pytest.mark.parametrize(
+    "kind,reason",
+    [
+        ("mixed", "mixed object membership"),
+        ("extra", "full aggregation"),
+        ("negated", "positive perspective product"),
+        ("scaled", "zero pair information"),
+    ],
+)
+def test_accepted_counterexamples_refuse_and_never_publish_without_an_incumbent(kind, reason):
+    from discopt.validation.feasibility import verify_point
+
+    m, point = unsafe_membership(kind)
+    native = verify_point(m, point, with_objective=True)
+    assert native.ok and native.objective == pytest.approx(point[-1])
+    with pytest.raises(er.Refusal, match=reason):
+        er.certify(m, deadline=time.perf_counter() + 5)
+    # Exercise the real public wrapper in a fresh interpreter with availability
+    # enabled before import. There is no incumbent to trigger a publication guard.
+    code = """
+import json,runpy,sys
+ns=runpy.run_path(sys.argv[1])
+m,point=ns['unsafe_membership'](sys.argv[2])
+r=m.solve(time_limit=2,threads=1,max_nodes=0)
+assert r.objective is None, (r.status,r.objective)
+assert r.bound is None or r.bound <= point[-1], (r.bound,r.bound_valid)
+print('RESULT',json.dumps([r.status,r.objective,r.bound,r.bound_valid]))
+"""
+    completed = subprocess.run(
+        [
+            os.path.expanduser("~/agent-tools/solver.sh"),
+            "25",
+            sys.executable,
+            "-c",
+            code,
+            __file__,
+            kind,
+        ],
+        env={
+            **os.environ,
+            "DISCOPT_EXCLUSIVE_REGION_POINTS": "1",
+            "DISCOPT_MILP_CONCURRENT_CROSS": "0",
+            "DISCOPT_DETERMINISTIC": "1",
+        },
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert "RESULT" in completed.stdout
+
+
+@pytest.mark.parametrize(
+    "scales",
+    [
+        {"row_scale": 8},
+        {"product_scale": 4},
+        {"body_scale": 8},
+        {"row_scale": 0.5, "product_scale": 0.25, "body_scale": 2},
+        {"row_scale": 1 / 2048},
+        {"product_scale": 1 / 2048},
+    ],
+)
+def test_positive_whole_row_and_nested_product_scaling_cover_accepted_boundary(scales, monkeypatch):
+    from discopt.validation.feasibility import verify_point
+
+    m = example(hull=True, **scales)
+    # Exercise the native small-row cap as well as the absolute row allowance.
+    delta = 5e-5 if min(scales.values()) <= 1 / 2048 else 1e-7
+    values = {
+        "p0": 3 + delta,
+        "p1": 4 - delta,
+        "a0_0": 1,
+        "a1_1": 1,
+        "copy0_0": 3 + delta,
+        "copy1_1": 4 - delta,
+        "distance": 1 - 2 * delta,
+    }
+    point = np.array([values.get(v.name, 0.0) for v in m._variables])
+    assert verify_point(m, point, with_objective=True).ok
+    certificate = er.certify(m, deadline=time.perf_counter() + 5)
+    assert 0.5 < certificate.cheap_floor <= certificate.floor <= point[-1]
+    monkeypatch.setenv("DISCOPT_EXCLUSIVE_REGION_POINTS", "1")
+    kwargs = {"time_limit": 5.0, "max_nodes": 0}
+    try:
+        er.prepare(m, (), kwargs, "solve")
+        r = SolveResult(status="node_limit", objective=None, bound=None, gap_certified=False)
+        er.finish(m, r)
+        assert r.objective is None and 0.5 < r.bound <= point[-1] and r.bound_valid
+    finally:
+        er.cleanup(m)
 
 
 def budget(limit=1000000):
