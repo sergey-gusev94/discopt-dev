@@ -787,6 +787,7 @@ def finish(model, result):
             "neighborhoodtours/wall_stop": proof.wall_stop,
         }
         wall_time = result.wall_time + proof.seconds
+        pending = copy.copy(result)
         if result.bound is None or not result.bound_valid or proof.lower > result.bound:
             from discopt.solvers._gap import reported_gap, GAP_ABS_TOL
 
@@ -797,11 +798,15 @@ def finish(model, result):
                     GAP_ABS_TOL if proof.absolute_gap is None else proof.absolute_gap
                 ),
             )
-            result._set_bound(proof.lower, valid=True, source="neighborhood_tours")
-            result.gap = gap
-            acted = True
-        result.solver_stats = stats
-        result.wall_time = wall_time
+            pending._set_bound(proof.lower, valid=True, source="neighborhood_tours")
+            pending.gap = gap
+        pending.solver_stats = stats
+        pending.wall_time = wall_time
+        acted = (
+            pending.bound_source == "neighborhood_tours"
+            and pending.bound != result.bound
+        )
+        result.__dict__.update(pending.__dict__)
     except Exception as exc:
         reason = str(exc)
     _marker(True, acted, proof.seconds, reason, proof.wall_stop)

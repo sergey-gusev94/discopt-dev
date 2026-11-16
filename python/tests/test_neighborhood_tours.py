@@ -416,3 +416,27 @@ def test_initial_floor_safety_stop_is_logged_as_refusal(monkeypatch, capsys):
     a, k = nt.prepare(m, ordinary, args, kwargs)
     assert a is args and k is kwargs and nt._PLANS.get() is None
     assert "wall_stop=1 refusal=wall safety cap" in capsys.readouterr().err
+
+
+def test_failed_native_bound_update_preserves_ordinary_result(monkeypatch):
+    from discopt.modeling.core import SolveResult
+
+    m = model()
+    nt._PLANS.set({id(m): nt.Proof(0.25, 0.01, m, (), None, 1, 1, 1, True)})
+    result = SolveResult(
+        status="node_limit",
+        objective=0.5,
+        bound=0.1,
+        bound_valid=True,
+        bound_source="root_relaxation",
+        gap=0.4,
+    )
+    before = dict(vars(result))
+
+    def fail(self, bound, **kwargs):
+        self.bound = bound
+        raise RuntimeError("failed private update")
+
+    monkeypatch.setattr(SolveResult, "_set_bound", fail)
+    nt.finish(m, result)
+    assert vars(result) == before and nt._PLANS.get() is None
