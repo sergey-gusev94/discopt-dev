@@ -135,8 +135,11 @@ def capture(model, work):
             columns.append(var if var.size == 1 else var[np.unravel_index(j, var.shape)])
     if sum(i in integer and lb[i] == 0 and ub[i] == 1 for i in range(len(lb))) < 2:
         return [], lb, ub, integer, columns
-    if len(model._constraints) > 32768:
+    blocks = getattr(model, "_builder_linear_blocks", ())
+    if len(model._constraints) + sum(A.shape[0] for A, *_ in blocks) > 32768:
         raise Refusal("row capture budget")
+    if sum(A.nnz for A, *_ in blocks) > 262144:
+        raise Refusal("builder capture references")
     # Lazy builder views avoid writing/moving the caller's builder-resident rows.
     constraints = list(model._constraints) + model._builder_linear_constraints(lazy=True)
     rows = []
@@ -273,8 +276,12 @@ def enter(entry):
         "initial_point",
         "decomposition",
         "decomposition_structure",
+        "ipopt_options",
+        "pounce_options",
+        "subnlp_options",
+        "highs_options",
     )
-    if any(entry.get(k) is not None for k in blocked):
+    if any(entry.get(k) is not None for k in blocked) or entry.get("solver") not in (None, "auto"):
         _marker(False, False, time.monotonic() - t)
         return None
     try:
@@ -283,7 +290,7 @@ def enter(entry):
             _marker(False, False, time.monotonic() - t)
             return None
         clone = _clone(model, cuts)
-    except (Refusal, ValueError, MemoryError, RecursionError, OverflowError):
+    except (Refusal, ValueError, TypeError, KeyError, MemoryError, RecursionError, OverflowError):
         _marker(False, False, time.monotonic() - t)
         return None
     seconds = time.monotonic() - t
