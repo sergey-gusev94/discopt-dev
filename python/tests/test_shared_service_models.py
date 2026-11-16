@@ -247,3 +247,10 @@ def test_pruned_frontiers_still_check_the_node_budget():
     num,den,nodes,complete=service_price(['1']*4,'10',raw,1.,5)
     assert Q(int(num),int(den)) == 0
     assert nodes > 5 and not complete
+
+
+def test_cancelled_utilization_objective_refuses():
+    m=station()
+    s,t0,t1,y0,y1,z=m._variables
+    m.minimize(s+2*y0+5*y1+1e10*t0-1e10*t0)
+    assert feature.prepare(m) is None

@@ -279,6 +279,9 @@ def qualify(model, stations, items, objective, chosen, end):
                         dy*abs(objective.get((j,), Q(0))) for j in binary), Q(0))
     columns = {id(v): j for j, v in enumerate(vs)}
     magnitudes,constant,operations=objective_magnitudes(model._objective.expression,columns)
+    priced_columns=set(binary)|{st.s for st in stations}
+    require(all(a == 0 or j in priced_columns for j,a in magnitudes.items()),
+            'uncancelled utilization objective')
     nops=8*operations[0]+16
     require(nops*UNIT < 1, 'objective accumulation')
     gamma=nops*UNIT/(1-nops*UNIT)
