@@ -416,15 +416,76 @@ impl Search {
         }
         accum
     }
-    fn leafdual(&self, floor: i64) -> Result<i64, String> {
+    fn location_value(&mut self, x: &[f64], gradient: bool) -> Result<(f64, Vec<f64>), String> {
+        self.budget.eval()?;
+        let mut g = vec![0.; self.n * self.d];
+        let mut points = vec![0.; self.n * self.d];
+        for (e, pair) in self.selected.iter().enumerate() {
+            for k in 0..self.d {
+                g[pair[0] * self.d + k] += x[e * self.d + k];
+                g[pair[1] * self.d + k] -= x[e * self.d + k];
+            }
+        }
+        let mut value = 0.;
+        for i in 0..self.n {
+            let norm = (1e-12
+                + (0..self.d)
+                    .map(|k| (self.r[i * self.d + k] * g[i * self.d + k]).powi(2))
+                    .sum::<f64>())
+            .sqrt();
+            value += norm;
+            for k in 0..self.d {
+                value -= self.cmid[i * self.d + k] * g[i * self.d + k];
+                points[i * self.d + k] = self.cmid[i * self.d + k]
+                    - self.r[i * self.d + k].powi(2) * g[i * self.d + k] / norm;
+            }
+        }
+        let mut grad = vec![0.; if gradient { x.len() } else { 0 }];
+        if gradient {
+            for (e, pair) in self.selected.iter().enumerate() {
+                for k in 0..self.d {
+                    grad[e * self.d + k] =
+                        points[pair[1] * self.d + k] - points[pair[0] * self.d + k];
+                }
+            }
+        }
+        Ok((value, grad))
+    }
+    fn location_project(&self, x: &mut [f64]) {
+        for edge in x.chunks_mut(self.d) {
+            let norm = edge.iter().map(|v| v * v).sum::<f64>().sqrt();
+            if norm > 1. {
+                for v in edge {
+                    *v /= norm;
+                }
+            }
+        }
+    }
+    fn certify_location(&self, x: &[f64]) -> Result<i64, String> {
+        let mut g = vec![vec![0_i64; self.d]; self.n];
+        for (e, pair) in self.selected.iter().enumerate() {
+            let q = quant(&x[e * self.d..(e + 1) * self.d])?;
+            for k in 0..self.d {
+                g[pair[0]][k] += q[k];
+                g[pair[1]][k] -= q[k];
+            }
+        }
+        let mut lower = 0.;
+        for (i, gg) in g.iter().enumerate() {
+            let v: Vec<f64> = gg.iter().map(|q| *q as f64 / DS as f64).collect();
+            lower = down(lower + self.minimum(i, &v)?);
+        }
+        grid(lower, 21)
+    }
+    fn leafdual(&mut self, floor: i64) -> Result<i64, String> {
         let mut neighbors = vec![Vec::new(); self.n];
         for e in &self.selected {
             neighbors[e[0]].push(e[1]);
             neighbors[e[1]].push(e[0]);
         }
-        let mut g = vec![vec![0_i64; self.d]; self.n];
-        for e in &self.selected {
-            let (i, j) = (e[0], e[1]);
+        let mut x = vec![0.; self.selected.len() * self.d];
+        for (e, pair) in self.selected.iter().enumerate() {
+            let (i, j) = (pair[0], pair[1]);
             let a = if neighbors[i][0] == j {
                 neighbors[i][1]
             } else {
@@ -438,17 +499,59 @@ impl Search {
             let u = &self.dirs[self.ix(i, j, a)];
             let v = &self.dirs[self.ix(j, i, b)];
             for k in 0..self.d {
-                let q = u[k] - v[k];
-                g[i][k] += q;
-                g[j][k] -= q;
+                x[e * self.d + k] = (u[k] - v[k]) as f64 / (2 * DS) as f64;
             }
         }
-        let mut lower = 0.0;
-        for (i, gg) in g.iter().enumerate() {
-            let v: Vec<f64> = gg.iter().map(|x| *x as f64 / (2 * DS) as f64).collect();
-            lower = down(lower + self.minimum(i, &v)?);
+        let certified = floor.max(self.certify_location(&x)?);
+        let mut y = x.clone();
+        let mut bestx = x.clone();
+        let mut bestvalue = self.location_value(&x, false)?.0;
+        let mut step = 1.;
+        let mut momentum: f64 = 1.;
+        for _ in 0..128 {
+            let (old, g) = self.location_value(&y, true)?;
+            let mut next = vec![0.; x.len()];
+            let mut accepted = false;
+            let mut value = old;
+            for _ in 0..40 {
+                for k in 0..x.len() {
+                    next[k] = y[k] - step * g[k];
+                }
+                self.location_project(&mut next);
+                let linear = next
+                    .iter()
+                    .zip(&y)
+                    .zip(&g)
+                    .map(|((a, b), g)| (a - b) * g)
+                    .sum::<f64>();
+                let square = next
+                    .iter()
+                    .zip(&y)
+                    .map(|(a, b)| (a - b).powi(2))
+                    .sum::<f64>();
+                value = self.location_value(&next, false)?.0;
+                if value <= old + linear + square / (2. * step) + 1e-12 {
+                    accepted = true;
+                    break;
+                }
+                step *= 0.5;
+            }
+            if !accepted {
+                break;
+            }
+            if value < bestvalue {
+                bestvalue = value;
+                bestx = next.clone();
+            }
+            let newer = (1. + (1. + 4. * momentum * momentum).sqrt()) / 2.;
+            for k in 0..x.len() {
+                y[k] = next[k] + (momentum - 1.) / newer * (next[k] - x[k]);
+            }
+            x = next;
+            momentum = newer;
+            step *= 1.05;
         }
-        Ok(floor.max(grid(lower, 21)?))
+        Ok(certified.max(self.certify_location(&bestx)?))
     }
     fn dfs(&mut self, mask: u64, accum: i64) -> Result<(), String> {
         self.budget.node()?;
@@ -471,7 +574,8 @@ impl Search {
                     .all(|q| self.rowval[q] >= self.lhs[q] && self.rowval[q] <= self.rhs[q])
                 {
                     self.leaves += 1;
-                    self.best = self.best.min(self.leafdual(z)?);
+                    let lower = self.leafdual(z)?;
+                    self.best = self.best.min(lower);
                 }
             } else {
                 let old = self.path.clone();
@@ -647,6 +751,56 @@ mod tests {
             let r = rootup(x).unwrap();
             assert!(I::point(r).mul(I::point(r)).lo >= x);
         }
+    }
+    #[test]
+    fn exhaustive_sparse_signed_cycle_covers() {
+        let positions: [f64; 6] = [0., 1., 3., 100., 104., 109.];
+        let mut edges: Vec<[usize; 2]> = (0..6)
+            .flat_map(|i| (i + 1..6).map(move |j| [i, j]))
+            .collect();
+        edges.pop();
+        let weights: Vec<i64> = (0..edges.len())
+            .map(|e| if e % 2 == 0 { -1 } else { 1 })
+            .collect();
+        let mut reference = f64::INFINITY;
+        let mut feasible = 0;
+        for mask in 0..(1_u64 << edges.len()) {
+            let mut degree = [0; 6];
+            let mut side = 0;
+            let mut objective = 0.;
+            for (e, pair) in edges.iter().enumerate() {
+                if mask & (1_u64 << e) != 0 {
+                    degree[pair[0]] += 1;
+                    degree[pair[1]] += 1;
+                    side += weights[e];
+                    objective += (positions[pair[0]] - positions[pair[1]]).abs();
+                }
+            }
+            if side == 0 && degree.iter().all(|d| *d == 2) {
+                feasible += 1;
+                reference = reference.min(objective);
+            }
+        }
+        let proof = bound(
+            6,
+            1,
+            positions.iter().map(|p| [*p; 2]).collect(),
+            vec![[2_f64.powi(-80); 2]; 6],
+            edges,
+            vec![weights],
+            vec![Some(0)],
+            vec![Some(0)],
+            5.,
+            1 << 24,
+            1 << 22,
+        )
+        .unwrap();
+        assert!(
+            feasible > 0
+                && proof.complete
+                && proof.lower <= reference
+                && proof.lower > reference - 1e-4
+        );
     }
     #[test]
     fn consistent_parallel_graph_refuses() {

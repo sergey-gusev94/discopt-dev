@@ -485,7 +485,7 @@ def prepare(model, fn, args, kwargs):
 
     This first version retains a bound after the ordinary solve; it does not
     feed a cutoff into that solve. Its separately counted preprocessing is
-    capped at one second and one percent of the requested native time limit.
+    capped at three seconds and five percent of the requested native time limit.
     Reserving native time here would make a later keep-incumbent fallback
     impossible to refund without replaying the solve.
     """
@@ -526,7 +526,7 @@ def prepare(model, fn, args, kwargs):
         if type(evaluator).__name__ != 'TapeNLPEvaluator':
             raise Refusal('unsupported source evaluator')
         applicable = True
-        allowance = min(1.0, limit*.01)-(time.perf_counter()-start)
+        allowance = min(3.0, limit*.05)
         if allowance <= 0:
             raise Refusal('preprocessing budget')
         lower, nodes, leaves, evaluations, complete = capture.bound(allowance)
