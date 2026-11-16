@@ -14,12 +14,12 @@ from discopt._relax.option_zonotopes import _clone, capture, enter, prepare
 from discopt.transformations import model_fingerprint
 
 
-def model(*, shared=False, scale=1.0):
+def model(*, shared=False, scale=1.0, null=False):
     m = dm.Model("choices")
     x = m.continuous("x", lb=0, ub=10)
     z = m.continuous("z", lb=0, ub=20)
     y = [m.binary("a"), m.binary("b")]
-    m.subject_to(scale * (y[0] + y[1]) == scale)
+    m.subject_to(scale * (y[0] + y[1]) <= scale if null else scale * (y[0] + y[1]) == scale)
     for yy, a in zip(y, [1.0, 2.0]):
         m.subject_to(z - a * x <= 40 * (1 - yy))
         m.subject_to(a * x - z <= 40 * (1 - yy))
@@ -51,6 +51,121 @@ def test_exact_hull_and_native_accepted_point_containment():
     # but is excluded by a certified coupling row.
     bad = [0.0, 10.0, 0.5, 0.5]
     assert any(sum(v * bad[i] for i, v in a.items()) > b + 1e-3 for a, b in cuts)
+
+
+@pytest.mark.parametrize("null", [False, True])
+@pytest.mark.parametrize("scale", [1.0, 0.01, 100.0])
+def test_native_boundary_extrema_for_every_option_and_published_normal(null, scale):
+    from discopt._tape_nlp_evaluator import make_evaluator
+    from discopt.solver import _check_constraint_feasibility, _is_integer_feasible_solution
+    from scipy.optimize import linprog
+
+    m, *_ = model(scale=scale, null=null)
+    cuts, details = prepare(m)
+    assert cuts and details  # a refused attempt cannot pass containment vacuously
+    rows, lb, ub, *_ = capture(m, Work())
+    A = np.array([[float(r.a.get(i, 0)) for i in range(4)] for r in rows])
+    # Independent LPs maximize each stored cut over a thin native acceptance
+    # neighbourhood. The native check, rather than the LP, admits each point.
+    b = np.array([float(r.b) + 0.9999e-4 for r in rows])
+    ev = make_evaluator(m)
+    cl, cu = [], []
+    for start, end, con in ev.constraint_row_map():
+        sense = getattr(con.sense, "value", con.sense)
+        cl += [float(con.rhs) if sense in ("==", ">=") else -np.inf] * (end - start)
+        cu += [float(con.rhs) if sense in ("==", "<=") else np.inf] * (end - start)
+    seen = set()
+    for option in range(2 + null):
+        bounds = [
+            (float(lower) - 0.999e-6, float(upper_bound) + 0.999e-6)
+            for lower, upper_bound in zip(lb, ub)
+        ]
+        for k in range(2):
+            center = float(option == k)
+            bounds[2 + k] = (center - 0.9999e-5, center + 0.9999e-5)
+        for a, _ in cuts:
+            result = linprog(
+                [-a.get(i, 0.0) for i in range(4)],
+                A_ub=A,
+                b_ub=b,
+                bounds=bounds,
+                method="highs",
+                options={"primal_feasibility_tolerance": 1e-9},
+            )
+            assert result.success
+            point = result.x
+            assert _check_constraint_feasibility(ev, point, cl, cu)
+            assert _is_integer_feasible_solution(point, [2, 3], [1, 1])
+            assert all(
+                sum(Q(v) * Q(float(point[i])) for i, v in c.items()) <= Q(side) for c, side in cuts
+            )
+            seen.add(option)
+    assert seen == set(range(2 + null))
+
+
+def test_support_certificate_rejects_a_corrupted_inverse(monkeypatch):
+    import discopt._relax.option_hull as hull
+
+    A = [[Q(1), Q(0)], [Q(-1), Q(0)], [Q(0), Q(1)], [Q(0), Q(-1)]]
+    points = [(Q(0), Q(0)), (Q(1), Q(0)), (Q(0), Q(1)), (Q(1), Q(1))]
+    monkeypatch.setattr(hull, "inverse", lambda *args: [[Q(2), Q(0)], [Q(0), Q(2)]])
+    with pytest.raises(Refusal, match="dual identity"):
+        hull.support_dual(A, [Q(1), Q(0), Q(1), Q(0)], points, [Q(1), Q(1)], Work())
+
+
+def test_expired_deadline_refuses_before_a_result():
+    m, *_ = model(null=True)
+    before = model_fingerprint(m)
+    with pytest.raises(Refusal, match="work/deadline"):
+        prepare(m, deadline=0.0)
+    assert model_fingerprint(m) == before
+
+
+@pytest.mark.parametrize("bad_first", [False, True])
+def test_an_empty_option_drops_only_its_own_component(bad_first):
+    from discopt.warm_start import check_feasibility
+
+    m = dm.Model("independent components")
+    y = [m.binary("a"), m.binary("b")]
+    m.subject_to(sum(y) == 1)
+    good = None
+    bad = None
+    for broken in [bad_first, not bad_first]:
+        name = "bad" if broken else "good"
+        x = m.continuous(name + "_x", lb=0, ub=10)
+        z = m.continuous(name + "_z", lb=0, ub=20)
+        for yy, slope in zip(y, [1.0, 2.0]):
+            m.subject_to(z - slope * x <= 40 * (1 - yy))
+            m.subject_to(slope * x - z <= 40 * (1 - yy))
+        if broken:
+            m.subject_to(x <= 1 - 2 * y[0])  # this option is empty only in this component
+            bad = (x, z)
+        else:
+            good = (x, z)
+    m.maximize(good[1] - good[0])
+    before = model_fingerprint(m)
+    cuts, details = prepare(m)
+    assert cuts and len(details) == 1 and model_fingerprint(m) == before
+    indices = {id(v): i for i, v in enumerate(m._variables)}
+    assert all(not ({indices[id(v)] for v in bad} & a.keys()) for a, _ in cuts)
+    point = np.zeros(6)
+    point[indices[id(y[1])]] = 1.0
+    point[indices[id(good[0])]] = 2.0
+    point[indices[id(good[1])]] = 4.0
+    assert check_feasibility(m, point)[0]
+    assert all(sum(Q(v) * Q(float(point[i])) for i, v in a.items()) <= Q(b) for a, b in cuts)
+
+
+def test_component_refusal_does_not_swallow_the_rational_bit_limit(monkeypatch):
+    import discopt._relax.option_hull as hull
+
+    def exhausted(*args):
+        raise Refusal("rational bit limit")
+
+    m, *_ = model()
+    monkeypatch.setattr(hull, "polytope", exhausted)
+    with pytest.raises(Refusal, match="rational bit limit"):
+        prepare(m)
 
 
 def test_shared_capacity_and_nonlinear_psi_counterexample():
@@ -312,6 +427,8 @@ def test_invalid_bound_state_is_preserved_and_preparation_charged_once(monkeypat
 
     def solve(**args):
         calls.append(args)
+        assert len(calls) == 1, "an admitted inner solve re-entered the feature"
+        assert enter(args) is None
         return expected
 
     monkeypatch.setenv("DISCOPT_OPTION_ZONOTOPES", "1")

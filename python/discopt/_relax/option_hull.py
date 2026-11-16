@@ -338,86 +338,93 @@ def components(rows, lb, ub, integer, work):
         for B in groups_x.values():
             if len(B) > 8:
                 continue
-            B = sorted(B)
-            work.charge(sum(len(incidence[v]) for v in B))
-            rr = sorted(set(j for v in B for j in incidence[v] if j in all_rows))
-            A = []
-            C = []
-            b = []
-            source = []
-            equalities = []
-            sides = []
-            for j in rr:
-                row = rows[j]
-                work.charge(len(row.a) + len(B) + len(G) + 1)
-                aa = [row.a.get(v, Q(0)) for v in B]
-                cc = [row.a.get(v, Q(0)) for v in G]
-                A.append(aa)
-                C.append(cc)
-                b.append(row.b)
-                source.append(row)
-                if not any(cc) and has_opposite(row):
-                    equalities.append(aa)
-                    sides.append(row.b)
-            for j, v in enumerate(B):
-                for sign, side in [(1, ub[v]), (-1, None if lb[v] is None else -lb[v])]:
-                    if side is not None:
-                        A.append([Q(sign if i == j else 0) for i in range(len(B))])
-                        C.append([Q(0)] * len(G))
-                        b.append(side)
-                        source.append(None)
-            x0, N, free = coordinates(equalities, sides, len(B), work)
-            d = len(free)
-            if d not in [2, 3]:
-                continue
-            reduced = [
-                [dot(aa, [N[i][j] for i in range(len(B))], work) for j in range(d)] for aa in A
-            ]
-            base = [v - dot(aa, x0, work) for aa, v in zip(A, b)]
-            opt_sides = [[v - cc[k] for v, cc in zip(base, C)] for k in range(len(G))]
-            if not eq:
-                opt_sides.append(base)
-            pp = [polytope(reduced, bb, d, work)[0] for bb in opt_sides]
-            fullpoints = [
-                [tuple(x + dot(row, p, work) for x, row in zip(x0, N)) for p in pts] for pts in pp
-            ]
-            dirs = normals(pp, d, work)
-            K = len(pp)
-            ra = list(reduced)
-            rb = [v - sum(cc, Q(0)) / K for v, cc in zip(base, C)]
-            # Full projection onto (all selectors, one original continuous column).
-            for j in range(len(B)):
-                lo = sum(min(p[j] for p in pts) for pts in fullpoints) / K
-                hi = sum(max(p[j] for p in pts) for pts in fullpoints) / K
-                ra.extend([N[j], [-v for v in N[j]]])
-                rb.extend([hi - x0[j], x0[j] - lo])
-            rp = polytope(ra, rb, d, work)[0]
-            depth = Q(0)
-            for n in dirs:
-                h = [max(dot(n, p, work) for p in pts) for pts in pp]
-                width = max(h) - min(dot(n, p, work) for pts in pp for p in pts)
-                gap = max(dot(n, p, work) for p in rp) - sum(h) / K
-                if gap > max(Q(1, 10**6), width / 20):
-                    depth = max(depth, gap)
-            if depth:
-                yield Component(
-                    B,
-                    list(G),
-                    not eq,
-                    A,
-                    C,
-                    b,
-                    source,
-                    pp,
-                    fullpoints,
-                    dirs,
-                    x0,
-                    N,
-                    free,
-                    depth,
-                    [tuple(x + dot(row, p, work) for x, row in zip(x0, N)) for p in rp],
-                    group_rows,
-                )
+            try:
+                B = sorted(B)
+                work.charge(sum(len(incidence[v]) for v in B))
+                rr = sorted(set(j for v in B for j in incidence[v] if j in all_rows))
+                A = []
+                C = []
+                b = []
+                source = []
+                equalities = []
+                sides = []
+                for j in rr:
+                    row = rows[j]
+                    work.charge(len(row.a) + len(B) + len(G) + 1)
+                    aa = [row.a.get(v, Q(0)) for v in B]
+                    cc = [row.a.get(v, Q(0)) for v in G]
+                    A.append(aa)
+                    C.append(cc)
+                    b.append(row.b)
+                    source.append(row)
+                    if not any(cc) and has_opposite(row):
+                        equalities.append(aa)
+                        sides.append(row.b)
+                for j, v in enumerate(B):
+                    for sign, side in [(1, ub[v]), (-1, None if lb[v] is None else -lb[v])]:
+                        if side is not None:
+                            A.append([Q(sign if i == j else 0) for i in range(len(B))])
+                            C.append([Q(0)] * len(G))
+                            b.append(side)
+                            source.append(None)
+                x0, N, free = coordinates(equalities, sides, len(B), work)
+                d = len(free)
+                if d not in [2, 3]:
+                    continue
+                reduced = [
+                    [dot(aa, [N[i][j] for i in range(len(B))], work) for j in range(d)] for aa in A
+                ]
+                base = [v - dot(aa, x0, work) for aa, v in zip(A, b)]
+                opt_sides = [[v - cc[k] for v, cc in zip(base, C)] for k in range(len(G))]
+                if not eq:
+                    opt_sides.append(base)
+                pp = [polytope(reduced, bb, d, work)[0] for bb in opt_sides]
+                fullpoints = [
+                    [tuple(x + dot(row, p, work) for x, row in zip(x0, N)) for p in pts]
+                    for pts in pp
+                ]
+                dirs = normals(pp, d, work)
+                K = len(pp)
+                ra = list(reduced)
+                rb = [v - sum(cc, Q(0)) / K for v, cc in zip(base, C)]
+                # Full projection onto (all selectors, one original continuous column).
+                for j in range(len(B)):
+                    lo = sum(min(p[j] for p in pts) for pts in fullpoints) / K
+                    hi = sum(max(p[j] for p in pts) for pts in fullpoints) / K
+                    ra.extend([N[j], [-v for v in N[j]]])
+                    rb.extend([hi - x0[j], x0[j] - lo])
+                rp = polytope(ra, rb, d, work)[0]
+                depth = Q(0)
+                for n in dirs:
+                    h = [max(dot(n, p, work) for p in pts) for pts in pp]
+                    width = max(h) - min(dot(n, p, work) for pts in pp for p in pts)
+                    gap = max(dot(n, p, work) for p in rp) - sum(h) / K
+                    if gap > max(Q(1, 10**6), width / 20):
+                        depth = max(depth, gap)
+                if depth:
+                    yield Component(
+                        B,
+                        list(G),
+                        not eq,
+                        A,
+                        C,
+                        b,
+                        source,
+                        pp,
+                        fullpoints,
+                        dirs,
+                        x0,
+                        N,
+                        free,
+                        depth,
+                        [tuple(x + dot(row, p, work) for x, row in zip(x0, N)) for p in rp],
+                        group_rows,
+                    )
+            except Refusal as exc:
+                # A bad option invalidates this component, not independent
+                # components already certified or still to be inspected.
+                if str(exc) in ("work/deadline", "rational bit limit"):
+                    raise
 
 
 def support_dual(A, b, points, n, work):
