@@ -77,11 +77,18 @@ def test_paid_leaf_oracle_matches_independent_subsets():
     assert complete and value == expected
 
 
-def test_recognizes_both_forms_and_preserves_cheaper_near_integral_fibers():
+def test_recognizes_both_forms_and_preserves_cheaper_near_integral_fibers(monkeypatch):
     from discopt.validation.feasibility import check_constraints, check_variable_bounds
     from discopt._tape_nlp_evaluator import make_evaluator
     for conditional in (False, True):
         for opening in (2**20, 2**30):
+            # Prices are untrusted proposals, so this tolerance-contract
+            # unit does not depend on HiGHS's process-global thread state
+            # left by unrelated tests. Exact pricing must qualify even an
+            # arbitrary price near the winning configuration's cost.
+            def prices(stations, n, chosen, end, nodes, counter=None):
+                return [Q(opening)+Q(1, 3)], {}, nodes
+            monkeypatch.setattr(feature, 'numerical_prices', prices)
             m = station(opening, conditional)
             before = list(m._constraints)
             row = feature.prepare(m)
