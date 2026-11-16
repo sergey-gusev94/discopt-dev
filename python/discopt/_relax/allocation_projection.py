@@ -557,14 +557,27 @@ class Certificate:
 def root_bound(plan, time_limit, *, clock=time.perf_counter):
     start = clock()
     budget = Budget(start + time_limit / 15)
+    F, J = len(plan.fees), len(plan.blocks)
+    arcs = sum(len(b.arcs) for b in plan.blocks)
+    # Reserve state data and one dense rational certificate round before pay()
+    # or certify() allocates them. Each fraction gets two MAX_BITS integers,
+    # object/header space and references. This also covers sparse-source models
+    # with many selectors but few arcs per customer.
+    fraction_bytes = 256 + 2 * ((MAX_BITS + 7) // 8)
+    private_bytes = fraction_bytes * (12 * F + 12 * arcs + 4 * J)
+    round_bytes = fraction_bytes * (F + 1) * J
+    if private_bytes + round_bytes > MAX_BYTES:
+        raise Refuse("certificate storage")
     paid = pay(plan, budget)
     point = np.ones(len(paid.fees))
     bank = []
     best = None
     rounds = 0
-    stored_bytes = 0
+    stored_bytes = private_bytes
     try:
         for _ in range(MAX_ROUNDS):
+            if stored_bytes + round_bytes > MAX_BYTES:
+                break
             prices = _prices(paid, point, budget)
             value, rows = certify(paid, prices, budget)
             rounds += 1

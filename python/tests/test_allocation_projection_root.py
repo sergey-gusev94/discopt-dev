@@ -319,7 +319,7 @@ def test_lp_peak_storage_is_checked_before_proposal_allocation(monkeypatch):
         m.subject_to(x - y <= 0)
     m.minimize(sum(x * x for x in flows) + y)
     plan = ap.recognize(m, time.perf_counter() + 5)
-    monkeypatch.setattr(ap, "MAX_BYTES", 100_000)
+    monkeypatch.setattr(ap, "MAX_BYTES", 1_200_000)
 
     def forbidden(*args):
         pytest.fail("LP construction ran beyond its private storage budget")
@@ -351,3 +351,12 @@ def test_nonzero_rhs_cannot_reinterpret_native_zero_sided_rows(row):
         assert ev.evaluate_objective(values) == 0
     with pytest.raises(ap.Refuse, match="zero-sided"):
         ap.recognize(m, time.perf_counter() + 5)
+
+
+def test_certificate_storage_refuses_before_allocating_a_round(monkeypatch):
+    m, *_ = family()
+    plan = ap.recognize(m, time.perf_counter() + 5)
+    monkeypatch.setattr(ap, "MAX_BYTES", 1024)
+    monkeypatch.setattr(ap, "pay", lambda *args: pytest.fail("paid data allocated beyond cap"))
+    with pytest.raises(ap.Refuse, match="certificate storage"):
+        ap.root_bound(plan, 60)
