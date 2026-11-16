@@ -629,7 +629,7 @@ def _marker(applicable, acted, seconds, reason, wall_stop=False):
                 file=sys.stderr,
                 flush=True,
             )
-    except Exception:
+    except (OSError, ValueError):
         pass
 
 

@@ -456,6 +456,22 @@ KNOWN_SLICES: tuple[tuple[str, str, str], ...] = (
         "min(float(local_refine_time_limit), max(0.0, deadline - time.perf_counter()))",
         "residual",
     ),
+    # Neighborhood tours has deterministic node/evaluation limits. These two
+    # AST expressions form one large, logged wall safety backstop for its
+    # independent result-bound producer. They never carve or change the native
+    # solve's time_limit or route grants. Still residual: if the backstop hits,
+    # the optional bound can weaken or be withheld, so it must remain visible.
+    (
+        "solvers/neighborhood_tours.py",
+        "max(0.0, limit - (time.perf_counter() - start)) * 0.5",
+        "residual",
+    ),
+    (
+        "solvers/neighborhood_tours.py",
+        "min(30.0, max(0.0, limit - (time.perf_counter() - start)) * 0.5)",
+        "residual",
+    ),
+
 )
 
 _KNOWN_SLICE_KEYS = {(p, s) for p, s, _ in KNOWN_SLICES}
@@ -969,7 +985,7 @@ def test_local_branching_slices_stay_routed():
 def test_carved_slice_residual_count_is_visible():
     """Publish the carved-slice residual count, as ``KNOWN``'s count is published.
 
-    10, not 12: the two ``* 1000.0`` entries are unit conversions
+    12, not 14: the two ``* 1000.0`` entries are unit conversions
     (``measurement`` / ``contract``), not budgets. The count started at 13 and
     dropped to 12 when #1187's RENS slice was routed through ``_role2_slice`` —
     which is what lowering this number is supposed to mean. It did **not** drop to
@@ -980,7 +996,7 @@ def test_carved_slice_residual_count_is_visible():
     deciding the tree of a certifying ``deterministic`` solve.
     """
     residual = sorted(k for k, c in _SLICE_CATEGORY.items() if c == "residual")
-    assert len(residual) == 10, (
+    assert len(residual) == 12, (
         f"the carved-slice residual inventory changed ({len(residual)} entries, "
         "expected 10). If you routed one through _role2_*, drop it from "
         "KNOWN_SLICES and lower this number; if you added one, route it "
