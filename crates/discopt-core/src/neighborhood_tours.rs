@@ -118,20 +118,27 @@ struct Budget {
     evals: u64,
     maxnodes: u64,
     maxevals: u64,
+    wall_stop: bool,
 }
 impl Budget {
     fn eval(&mut self) -> Result<(), String> {
         self.evals += 1;
-        if self.evals > self.maxevals || (self.evals & 255 == 0 && Instant::now() >= self.end) {
+        if self.evals > self.maxevals {
             Err("support budget".into())
+        } else if self.evals & 255 == 0 && Instant::now() >= self.end {
+            self.wall_stop = true;
+            Err("wall safety cap".into())
         } else {
             Ok(())
         }
     }
     fn node(&mut self) -> Result<(), String> {
         self.nodes += 1;
-        if self.nodes > self.maxnodes || (self.nodes & 255 == 0 && Instant::now() >= self.end) {
+        if self.nodes > self.maxnodes {
             Err("search budget".into())
+        } else if self.nodes & 255 == 0 && Instant::now() >= self.end {
+            self.wall_stop = true;
+            Err("wall safety cap".into())
         } else {
             Ok(())
         }
@@ -150,6 +157,8 @@ pub struct Output {
     pub evaluations: u64,
     /// Whether the complete search finished and had a feasible skeleton.
     pub complete: bool,
+    /// Whether the wall-clock safety cap interrupted work.
+    pub wall_stop: bool,
 }
 struct Search {
     n: usize,
@@ -718,6 +727,7 @@ pub fn bound(
             evals: 0,
             maxnodes,
             maxevals,
+            wall_stop: false,
         },
     };
     search.floors()?;
@@ -729,6 +739,7 @@ pub fn bound(
         leaves: search.leaves,
         evaluations: search.budget.evals,
         complete,
+        wall_stop: search.budget.wall_stop,
     })
 }
 
@@ -752,6 +763,30 @@ mod tests {
             nodes,
             1 << 22,
         )
+    }
+    #[test]
+    fn budgets_distinguish_work_limits_from_wall_safety() {
+        let mut b = Budget {
+            end: Instant::now() + Duration::from_secs(60),
+            nodes: 0,
+            evals: 0,
+            maxnodes: 0,
+            maxevals: 0,
+            wall_stop: false,
+        };
+        assert_eq!(b.node().unwrap_err(), "search budget");
+        assert_eq!(b.eval().unwrap_err(), "support budget");
+        assert!(!b.wall_stop);
+        b.end = Instant::now() - Duration::from_secs(1);
+        b.maxnodes = 1000;
+        b.maxevals = 1000;
+        b.nodes = 255;
+        b.evals = 255;
+        assert_eq!(b.node().unwrap_err(), "wall safety cap");
+        assert!(b.wall_stop);
+        b.wall_stop = false;
+        assert_eq!(b.eval().unwrap_err(), "wall safety cap");
+        assert!(b.wall_stop);
     }
     #[test]
     fn certified_line_and_interrupt() {

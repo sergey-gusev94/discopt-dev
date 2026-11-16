@@ -19,7 +19,7 @@ pub fn neighborhood_tours_bound(
     seconds: f64,
     maxnodes: u64,
     maxevals: u64,
-) -> PyResult<(f64, u64, u64, u64, bool)> {
+) -> PyResult<(f64, u64, u64, u64, bool, bool)> {
     let proof = py
         .allow_threads(move || {
             discopt_core::neighborhood_tours::bound(
@@ -33,5 +33,6 @@ pub fn neighborhood_tours_bound(
         proof.leaves,
         proof.evaluations,
         proof.complete,
+        proof.wall_stop,
     ))
 }
