@@ -401,3 +401,18 @@ def test_safety_cap_and_stop_diagnostic(monkeypatch, capsys):
     nt.finish(m, result)
     assert result.solver_stats["neighborhoodtours/wall_stop"]
     assert "wall_stop=1" in capsys.readouterr().err
+
+
+def test_initial_floor_safety_stop_is_logged_as_refusal(monkeypatch, capsys):
+    monkeypatch.setattr(nt, "neighborhood_tours_enabled", lambda: True)
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+
+    def stop(*args):
+        raise nt.Refusal("wall safety cap")
+
+    monkeypatch.setattr(nt.Capture, "bound", stop)
+    args, kwargs = (), {"time_limit": 60.0}
+    m = model()
+    a, k = nt.prepare(m, ordinary, args, kwargs)
+    assert a is args and k is kwargs and nt._PLANS.get() is None
+    assert "wall_stop=1 refusal=wall safety cap" in capsys.readouterr().err
