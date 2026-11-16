@@ -425,3 +425,22 @@ def test_outline_and_big_m_are_separate_and_fixed_bounds_are_widened(fixed):
     assert all(
         any(sum(a * z[j] for j, a in row.terms) <= row.rhs for row in group) for group in env.groups
     )
+
+
+def test_proposals_preserve_the_global_scheduler_convention(monkeypatch):
+    import highspy
+
+    original = highspy.Highs
+    options = []
+
+    class Observed(original):
+        def setOptionValue(self, key, value):
+            options.append((key, value))
+            return super().setOptionValue(key, value)
+
+    monkeypatch.setattr(highspy, "Highs", Observed)
+    proof.search(outer(rooms()[0]), budget(15000))
+    # The existing backend forbids changing the process-wide thread setting;
+    # local serial proposals must leave later native LP/MILP calls untouched.
+    assert ("parallel", "off") in options
+    assert not any(key == "threads" for key, value in options)

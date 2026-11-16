@@ -502,7 +502,9 @@ def search(env, budget):
     lp.a_matrix_.value_ = values
     proposal = highspy.Highs()
     proposal.setOptionValue("output_flag", False)
-    proposal.setOptionValue("threads", 1)
+    # Keep the backend's process-wide scheduler convention: never pin a
+    # nonzero thread count here. Only this proposal instance is made serial.
+    proposal.setOptionValue("parallel", "off")
     proposal.setOptionValue("presolve", "off")
     proposal.setOptionValue("solver", "simplex")
     proposal.setOptionValue("simplex_iteration_limit", 10000)
