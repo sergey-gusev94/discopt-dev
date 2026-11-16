@@ -318,3 +318,14 @@ def test_source_check_failure_falls_back_with_only_the_remaining_budget(monkeypa
     assert calls[0]["time_limit"] == 59.75 and calls[1]["time_limit"] == 57.75
     assert result.bound is None and result.objective is None
     assert result.wall_time == 3.75 and not feature._ACTIVE.get()
+
+
+def test_bound_profile_contains_the_native_representability_floor():
+    from discopt._relax.option_hull import _BOUND_SLOPE
+    from discopt.solver import _FEAS_SUM_FLOOR, _matrix_solution_feasible
+
+    assert _BOUND_SLOPE >= Q(1e-9) + Q(_FEAS_SUM_FLOOR)
+    # Two ulps of residual: the native floor admits it even with tol=rtol=0.
+    x = np.array([1e16])
+    bounds = np.array([[0.0, 1e16 - 4.0]])
+    assert _matrix_solution_feasible(x, None, None, None, None, bounds, tol=0, rtol=0)

@@ -12,6 +12,9 @@ from itertools import combinations
 from math import comb, isfinite, nextafter, inf
 import time
 
+# Native _FEAS_SUM_FLOOR is twice binary64 epsilon: 4 times unit roundoff.
+_BOUND_SLOPE = Q(1e-9) + Q(1, 2**51)
+
 
 class Refusal(Exception):
     """No certificate; callers must leave their input and budgets alone."""
@@ -426,14 +429,14 @@ def support_dual(A, b, points, n, work):
 def discopt_certificate(comp, work):
     n = len(comp.variables)
     K = len(comp.fullpoints)
-    eps = Q(1, 10**5)
+    eps = rational(1e-5)
     unit = Q(1, 2**53)
     alpha = []
     beta = []
     for aa, cc, side, row in zip(comp.A, comp.C, comp.b, comp.source):
         if row is None:
-            alpha.append(max(Q(1, 10**4), Q(1, 10**6) + abs(side) / 10**4))
-            beta.append(Q(1, 10**9) + 2 * unit)
+            alpha.append(max(rational(1e-4), Q(1, 10**6) + abs(side) * rational(1e-4)))
+            beta.append(_BOUND_SLOPE)
         else:
             magx = sum(row.magnitude.get(i, Q(0)) for i in comp.variables)
             magy = sum(row.magnitude.get(i, Q(0)) for i in comp.selectors)
@@ -441,7 +444,7 @@ def discopt_certificate(comp, work):
             gamma = ops * unit / (1 - ops * unit)
             fixed = row.constant_magnitude + (1 + eps) * magy
             alpha.append(
-                max(Q(1, 10**4), max(1, abs(side)) / 10**6)
+                max(rational(1e-4), max(1, abs(side)) / 10**6)
                 + eps * sum(abs(v) for v in cc)
                 + (Q(1, 10**6) + gamma) * fixed
                 + Q(ops, 2**1074)
@@ -472,7 +475,7 @@ def discopt_certificate(comp, work):
         tau_group = max(
             tau_group,
             (
-                max(Q(1, 10**4), max(1, abs(row.b)) / 10**6)
+                max(rational(1e-4), max(1, abs(row.b)) / 10**6)
                 + (Q(1, 10**6) + gamma) * literal
                 + Q(ops, 2**1074)
             )
