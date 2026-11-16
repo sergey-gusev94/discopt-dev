@@ -244,3 +244,17 @@ def test_column_capture_limit_refuses_before_expanding_bounds():
     m.minimize(x[0])
     with pytest.raises(Refusal, match="column capture budget"):
         prepare(m)
+
+
+def test_cancelled_variable_is_not_a_constant_multiplier_or_hidden_premise():
+    from discopt._relax.option_zonotopes import _affine
+
+    m, x, z, _ = model()
+    t = m.continuous("nuisance", lb=0, ub=1)
+    offsets = {id(v): i for i, v in enumerate(m._variables)}
+    with pytest.raises(Refusal, match="nonlinear multiplication"):
+        _affine((1e16 * t + 1 - 1e16 * t) * x, offsets, Work())
+    # A literal evaluation at x=t=1 gives zero, while its exact collection is x.
+    m.subject_to(x + 1e16 * t - 1e16 * t <= 0)
+    rows, *_ = capture(m, Work())
+    assert not any(r.a == {0: Q(1)} and r.b == 0 for r in rows)

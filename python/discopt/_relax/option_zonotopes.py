@@ -80,7 +80,7 @@ def _affine(expression, offsets, work):
         if e.op in ["*", "/"]:
             if e.op == "*" and not a:
                 a, b, c, d, ma, mc, ca, cc, na, nc = c, d, a, b, mc, ma, cc, ca, nc, na
-            if c or (e.op == "/" and not d):
+            if c or mc or (e.op == "/" and not d):
                 raise Refusal("nonlinear multiplication or division")
             if e.op == "/":
                 # Literal division has reciprocal rounding as well as product
@@ -154,7 +154,10 @@ def capture(model, work):
         refs += operations
         if refs > 262144:
             raise Refusal("capture references")
-        if not a:
+        a = {i: v for i, v in a.items() if v}
+        if not a or set(mag) - set(a):
+            # A cancelled nuisance column still affects literal floating
+            # evaluation. Its value has no certified component box here.
             continue
         rhs = rational(con.rhs) - c
         sense = getattr(con.sense, "value", con.sense)
