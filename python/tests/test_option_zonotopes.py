@@ -329,3 +329,10 @@ def test_bound_profile_contains_the_native_representability_floor():
     x = np.array([1e16])
     bounds = np.array([[0.0, 1e16 - 4.0]])
     assert _matrix_solution_feasible(x, None, None, None, None, bounds, tol=0, rtol=0)
+
+
+def test_outward_conversion_is_checked_on_rationals_and_subnormals():
+    from discopt._relax.option_hull import upper
+
+    for value in [Q(1, 3), Q(-1, 3), Q(1, 2**1075)]:
+        assert Q(upper(value)) >= value

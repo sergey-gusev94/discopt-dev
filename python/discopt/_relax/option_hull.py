@@ -47,7 +47,10 @@ def upper(x):
     f = float(x)
     if not isfinite(f):
         raise Refusal("coefficient overflow")
-    return nextafter(f, inf) if Q(f) < x else f
+    f = nextafter(f, inf) if Q(f) < x else f
+    if not isfinite(f) or Q(f) < x:
+        raise Refusal("outward conversion")
+    return f
 
 
 def dot(a, b, work):
