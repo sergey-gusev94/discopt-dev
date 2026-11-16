@@ -108,29 +108,29 @@ class Jet:
         return Jet(v,e,{j:(g*factor).rounded() for j,g in a.grad.items()})
 
 
-def expression(expr, columns, box, count=None):
+def expression(expr, columns, box, count=None, limit=256):
     if count is None: count=[0]
     count[0]+=1
-    if count[0]>256: raise Refuse()
+    if count[0]>limit: raise Refuse()
     if type(expr) is Variable and id(expr) in columns:
         j=columns[id(expr)]
         return Jet(box[j],Q(0),{j:ONE})
     if type(expr) is Constant and expr.value.shape==():
         v=Q(float(expr.value));return Jet(Interval(v,v),Q(0),{})
-    if type(expr) is UnaryOp and expr.op=='neg': return -expression(expr.operand,columns,box,count)
+    if type(expr) is UnaryOp and expr.op=='neg': return -expression(expr.operand,columns,box,count,limit)
     if type(expr) is SumOverExpression:
         v=Jet(ZERO,Q(0),{})
-        for child in expr.terms:v=v+expression(child,columns,box,count)
+        for child in expr.terms:v=v+expression(child,columns,box,count,limit)
         return v
     if type(expr) is not BinaryOp: raise Refuse()
-    a=expression(expr.left,columns,box,count)
+    a=expression(expr.left,columns,box,count,limit)
     if expr.op=='**':
         if type(expr.right) is not Constant: raise Refuse()
         exponent=float(expr.right.value)
         if exponent==2:return a*a
         if exponent==-1:return a.inv()
         raise Refuse()
-    b=expression(expr.right,columns,box,count)
+    b=expression(expr.right,columns,box,count,limit)
     if expr.op=='+':return a+b
     if expr.op=='-':return a-b
     if expr.op=='*':return a*b

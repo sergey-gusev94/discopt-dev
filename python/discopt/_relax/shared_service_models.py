@@ -302,7 +302,7 @@ def qualify(model, stations, items, objective, chosen, end):
                     e += m.alpha*dy
             m.R = max(Q(0), rho+sum(k.K*e for k, e in zip(st.modes, leaks))-m.K*leak+m.K*e)
     count = [0]
-    objjet = expression(model._objective.expression, columns, box, count)
+    objjet = expression(model._objective.expression, columns, box, count, limit=20000-work[0])
     objective_error = Q(objjet.error)
     return upper, box, objective_error
 
@@ -439,7 +439,7 @@ def prepare(model, seconds=5.):
         side = (lower-objective.get((), Q(0)))*scale
         # Row evaluation error is subtracted before converting the side.
         columns = {id(v): j for j, v in enumerate(model._variables)}
-        error = Q(expression(body, columns, box).error)
+        error = Q(expression(body, columns, box, limit=20000).error)
         row = body >= outward(side-error, False)
         require(time.perf_counter() < end, 'deadline')
         acted = True

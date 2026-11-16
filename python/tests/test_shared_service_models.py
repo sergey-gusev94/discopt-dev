@@ -145,6 +145,13 @@ print(json.dumps([shape(Model.solve),shape(solve_model)]))
         p=subprocess.run([sys.executable,'-c',script],text=True,capture_output=True,env=env,check=True)
         values.append(json.loads(p.stdout.strip().splitlines()[-1]))
     assert values[0] == values[1]
+    if sys.version_info[:2] == (3, 12):
+        # Pinned baseline a624e0f2, not just the candidate's own off path.
+        assert values[0] == [
+            [[4,0,1,5],[6,0,1,7],[144,20,0,12]],
+            [[6,0,1,7],[7,0,2,6],[2,0,1,5],[33,0,1,7],
+             [8,5,1,8],[5,0,1,5],[3,0,1,6],[3,0,1,5],
+             [8,0,1,5],[10,0,2,9],[3,0,1,5],[995,58,0,22]]]
     # This test deliberately changes availability after import: dispatch keeps
     # the original optional-backend snapshot, rather than probing each solve.
     saved=entry.AVAILABLE
