@@ -240,3 +240,10 @@ def test_bypassed_incumbent_verification_refuses_without_preparation(monkeypatch
     monkeypatch.setattr(core,'_SHARED_SERVICE_MODELS_ENABLED',False)
     active=entry.enabled_solve(solve,core._solve_leaves_model_unchanged(solve))
     active(m,time_limit=19.,verify_incumbent=False)
+
+
+def test_pruned_frontiers_still_check_the_node_budget():
+    raw=[('0','1',['0']*4)]
+    num,den,nodes,complete=service_price(['1']*4,'10',raw,1.,5)
+    assert Q(int(num),int(den)) == 0
+    assert nodes > 5 and not complete
