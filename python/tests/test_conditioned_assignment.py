@@ -178,7 +178,8 @@ def test_one_ulp_lower_incumbent_withdraws_scalar(bound):
     assert m not in ca._sessions
 
 
-def test_native_complete_search_and_owner_cleanup(monkeypatch):
+@pytest.mark.parametrize("entry", ["model", "direct"])
+def test_native_complete_search_and_owner_cleanup(monkeypatch, entry):
     from discopt.modeling import core
     monkeypatch.setattr(core, "_ONEHOT_TRANSPORT_ENABLED", True)
     m = Model()
@@ -186,7 +187,11 @@ def test_native_complete_search_and_owner_cleanup(monkeypatch):
     for row in (a+b == 1, -a+c == 0, -b+d == 0, -c-d == -1):
         m.subject_to(row)
     m.minimize(2*a+5*b+3*c+d+2*a*c-3*b*d)
-    result = m.solve(time_limit=5, threads=1)
+    if entry == "direct":
+        from discopt.solver import solve_model
+        result = solve_model(m, time_limit=5, threads=1)
+    else:
+        result = m.solve(time_limit=5, threads=1)
     assert result.status == "optimal" and result.objective == result.bound == 3
     assert result.algorithm_route == "onehot-transport-floor"
     assert m not in ca._sessions
