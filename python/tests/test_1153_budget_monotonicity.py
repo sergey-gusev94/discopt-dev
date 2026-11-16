@@ -353,6 +353,15 @@ def _scan() -> dict[tuple[str, str], int]:
 # ``counted`` the wall figure is a secondary bound; a deterministic count is the
 #             real one.
 KNOWN: tuple[tuple[str, str, int, str], ...] = (
+    # Complete-only level DP admits by deterministic work and memory caps.
+    # Its abort backstop is capped at 0.9 * 300 = 270 s; the scanner does
+    # not see that cap through the outer addition of the start timestamp.
+    (
+        "solvers/boolean_levels.py",
+        "backstop = started + 0.9 * min(300.0, max(0.0, (deadline - started) / 2))",
+        1,
+        "derived",
+    ),
     (
         "_relax/root_reduce.py",
         "obbt_budget = remaining * float(obbt_stage_frac)",

@@ -358,6 +358,16 @@ def _scan_carved_slice() -> set[tuple[str, str]]:
 # time that gates nothing. (The gate it feeds, when there is one, is recorded
 # separately in ``KNOWN`` under its own category.)
 KNOWN_SLICES: tuple[tuple[str, str, str], ...] = (
+    # Complete-only level DP has deterministic work/memory admission. This
+    # capped clock is an abort backstop shared by extraction, both passes
+    # and checking; no partial table or bound reaches the ordinary solver.
+    # It can still decide whether a certificate completes, so record that
+    # wall-clock dependence as residual rather than hiding it as contract.
+    (
+        "solvers/boolean_levels.py",
+        "min(max_action_seconds, max(0.0, backstop - time.perf_counter()))",
+        "residual",
+    ),
     # Caps one piece LP of the integer-ratio dive by what is left of the dive's
     # own deadline. That deadline is already ``_role2``-suppressed at its origin
     # (``mccormick_lp``, recorded in KNOWN), so under the flag it is ``None`` and
@@ -989,10 +999,12 @@ def test_carved_slice_residual_count_is_visible():
     routed through ``_role2_slice`` after GDPlib ``positioning`` showed them
     deciding the tree of a certifying ``deterministic`` solve.
     """
+    # 10 -> 11: the complete-only level DP's capped abort backstop. Its
+    # admission is counted, but completion still depends on wall-clock time.
     residual = sorted(k for k, c in _SLICE_CATEGORY.items() if c == "residual")
-    assert len(residual) == 10, (
+    assert len(residual) == 11, (
         f"the carved-slice residual inventory changed ({len(residual)} entries, "
-        "expected 10). If you routed one through _role2_*, drop it from "
+        "expected 11). If you routed one through _role2_*, drop it from "
         "KNOWN_SLICES and lower this number; if you added one, route it "
         "instead.\n" + "\n".join(f"  {p}: {s}" for p, s in residual)
     )
