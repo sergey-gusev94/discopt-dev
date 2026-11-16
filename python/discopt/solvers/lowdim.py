@@ -92,6 +92,10 @@ class Decline(Exception):
     pass
 
 
+_CAPTURE_NODES = 8192
+_CAPTURE_REFERENCES = 16384
+
+
 class _CaptureBudget:
     """Logical visits, references and reserved allocations; shared wall ceiling."""
 
@@ -113,7 +117,7 @@ class _CaptureBudget:
                 raise Decline()
 
 
-def _preflight(model, budget):
+def _preflight(model, budget, expansion):
     from discopt.modeling.core import (
         BinaryOp,
         Constant,
@@ -141,7 +145,7 @@ def _preflight(model, budget):
         if identity in seen:
             continue
         seen.add(identity)
-        if len(seen) > 50000:
+        if (len(seen) + 16 + 2 * len(owned)) * expansion > _CAPTURE_NODES:
             raise Decline()
         if isinstance(node, Variable):
             if identity not in owned:
@@ -178,15 +182,19 @@ def _preflight(model, budget):
         else:
             raise Decline()
         references += len(children)
-        if references > 200000:
+        if references * expansion > _CAPTURE_REFERENCES:
             raise Decline()
         budget.charge(len(children) + 1)  # stack growth and graph incidences
         todo.extend(children)
     if not has_exp or not has_root:
         raise Decline()
-    # Reserve converter nodes, identity maps and scalar variable registration
-    # before their allocations. Every supported node has bounded arity/work.
-    budget.charge(2 * len(seen) + references + 3 * len(owned))
+    # All supported array operations are componentwise, reductions or indexing.
+    # Their expansion is at most the largest admitted variable block (<= 3).
+    # Reserve conversion, identity maps, tape arrays and their scans BEFORE
+    # opaque native calls; these calls then have the stricter scalar size caps.
+    nodes = (len(seen) + 16 + 2 * len(owned)) * expansion
+    edges = references * expansion
+    budget.charge(10 * nodes + 3 * edges + 3 * len(owned))
 
 
 def _capture(model, deadline):
@@ -202,17 +210,18 @@ def _capture(model, deadline):
         raise Decline()
     budget = _CaptureBudget(deadline)
     count = 0
+    expansion = 1
     for v in model._variables:
         budget.charge()
         count += v.size
+        expansion = max(expansion, v.size)
         if count > 3 or v.var_type.value != "continuous":
             raise Decline()
-    _preflight(model, budget)
+    _preflight(model, budget, expansion)
     rep = model_to_repr(model, None)
     budget.charge()
-    if rep.n_nodes > 50000:
+    if rep.n_nodes > _CAPTURE_NODES:
         raise Decline()
-    budget.charge(6 * rep.n_nodes + 3 * rep.n_vars)
     if rep.n_vars != count or rep.n_constraints or any(t != "continuous" for t in rep.var_types()):
         raise Decline()
     lo = [float(x) for i in range(rep.n_var_blocks) for x in rep.var_lb(i)]
@@ -220,9 +229,9 @@ def _capture(model, deadline):
     if len(lo) != count or any(not math.isfinite(x) for x in lo + hi):
         raise Decline()
     op, a, b, k, flat, ptr = rep.tape_program()
-    if len(op) > 50000 or len(flat) > 200000:
+    if len(op) > _CAPTURE_NODES or len(flat) > _CAPTURE_REFERENCES:
         raise Decline()
-    budget.charge(len(op) + len(flat))
+    budget.charge()
     # Keep ordinary validation guarantees without the solve-time rewrite, which
     # must not run on a probe that may refuse.
     model.validate(for_solve=False)
@@ -282,7 +291,7 @@ def try_solve(model, args, kwargs):
     admitted = False
     result = None
     try:
-        arrays, root, lo, hi, sense = _capture(model, start + 0.04)
+        arrays, root, lo, hi, sense = _capture(model, start + 0.03)
         n = len(lo)
         if not n or time.monotonic() - start >= 0.045:
             raise Decline()

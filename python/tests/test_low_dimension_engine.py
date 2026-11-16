@@ -182,3 +182,33 @@ def test_environment_deterministic_mode_refuses_without_charging(monkeypatch):
     options = {"time_limit": 123.0}
     assert lowdim.try_solve(model, (), options) is None
     assert options == {"time_limit": 123.0}
+
+
+def test_large_scalar_graph_refuses_before_native_conversion(monkeypatch):
+    import discopt._rust as native
+    from discopt.modeling.core import SumOverExpression
+
+    model = dm.Model()
+    x = model.continuous("x", lb=-1, ub=1)
+    model.minimize(
+        dm.exp(x) * dm.sqrt(x * x)
+        + SumOverExpression([x + float(i) for i in range(15000)])
+    )
+    monkeypatch.setattr(native, "model_to_repr", lambda *a: pytest.fail("oversized conversion"))
+    with pytest.raises(lowdim.Decline):
+        lowdim._capture(model, time.monotonic() + 1)
+
+
+def test_capture_reserves_vector_expansion_before_conversion(monkeypatch):
+    import discopt._rust as native
+    from discopt.modeling.core import SumExpression, SumOverExpression
+
+    model = dm.Model()
+    x = model.continuous("x", shape=(3,), lb=-1, ub=1)
+    model.minimize(
+        dm.exp(x[0]) * dm.sqrt(x[0] * x[0])
+        + SumOverExpression([SumExpression(x + float(i)) for i in range(3000)])
+    )
+    monkeypatch.setattr(native, "model_to_repr", lambda *a: pytest.fail("unreserved expansion"))
+    with pytest.raises(lowdim.Decline):
+        lowdim._capture(model, time.monotonic() + 1)
