@@ -243,14 +243,19 @@ def test_main_dispatcher_keeps_station_and_parent_preparation(monkeypatch):
     rows = tuple(m._constraints)
     retained = m._variables[0] >= 0
     seen = []
+    clock = [100.]
+    monkeypatch.setattr(time, 'perf_counter', lambda: clock[0])
     def station_step(model, seconds):
+        clock[0] += .25
         seen.append('station')
         return retained
     def parent_step(model):
         assert len(model._constraints) == len(rows)+1
+        clock[0] += .5
         seen.append('parent')
         return [retained]
     def solve(model, time_limit=17.):
+        assert time_limit == 18.25
         assert len(model._constraints) == len(rows)+2
         seen.append('solve')
         return SimpleNamespace()
