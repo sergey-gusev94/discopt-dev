@@ -444,3 +444,26 @@ def test_proposals_preserve_the_global_scheduler_convention(monkeypatch):
     # local serial proposals must leave later native LP/MILP calls untouched.
     assert ("parallel", "off") in options
     assert not any(key == "threads" for key, value in options)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"kwargs": {"mip_nlp_options": {"feasibility_tol": 1}}},
+        {"kwargs": {"highs_options": {}}},
+        {"tuning": object()},
+        {"nlp_bb": False},
+        {"llm": True},
+    ],
+)
+def test_unsupported_publication_options_leave_budgets_untouched(monkeypatch, options):
+    monkeypatch.setattr(entry, "AVAILABLE", True)
+    monkeypatch.setenv("DISCOPT_DISSECTION_LAYOUTS", "1")
+    m = rooms()[0]
+    monkeypatch.setattr(adapter, "analyze", lambda *args: pytest.fail("unsupported route admitted"))
+    entry.begin(m)
+    try:
+        assert entry.prepare(m, 7.0, 60.0, options) == 7.0
+        assert entry._current(m)["analysis"] is None
+    finally:
+        entry.end(m)

@@ -83,25 +83,18 @@ def prepare(model, started, time_limit, options):
             )
         )
         or any(
-            options.get("kwargs", {}).get(k) is not None
-            and options.get("kwargs", {}).get(k) is not False
-            for k in (
-                "decomposition",
-                "decomposition_structure",
-                "ipopt_options",
-                "pounce_options",
-                "highs_options",
-                "iteration_callback",
-                "initial_point",
-            )
+            options.get(k)
+            for k in ("llm", "sensitivity", "partitions", "gauss_newton", "skip_convex_check")
         )
+        or options.get("tuning") is not None
+        or options.get("nlp_bb") is not None
+        or any(k != "max_nodes" for k in options.get("kwargs", {}))
     ):
         return started
     from discopt.solvers.dissection_layouts import analyze
 
-    state["analysis"] = analyze(
-        model, max(0.0, min(5.0, float(time_limit)) - (CLOCK() - before) - 0.05)
-    )
+    state["feature_limit"] = max(0.0, min(5.0, float(time_limit)))
+    state["analysis"] = analyze(model, max(0.0, state["feature_limit"] - (CLOCK() - before) - 0.05))
     state["analysis"].seconds = max(0.0, CLOCK() - before)
     state["started"] = started
     # Refused work is additive gate cost, not a reduction of ordinary route budgets.
@@ -131,7 +124,10 @@ def finish(model, result):
         from discopt.solvers._layout_proof import CAPTURE_WORK, MAX_WORK, Budget, Refuse
         from discopt.solvers.dissection_layouts import downward, fingerprint
 
-        check = Budget(CLOCK() + 0.05, min(CAPTURE_WORK, max(0, MAX_WORK - r.work)))
+        check = Budget(
+            CLOCK() + max(0.0, state.get("feature_limit", 5.0) - r.seconds),
+            min(CAPTURE_WORK, max(0, MAX_WORK - r.work)),
+        )
         signature = fingerprint(model, check)
         r.work += check.work
         if signature != r.signature:
