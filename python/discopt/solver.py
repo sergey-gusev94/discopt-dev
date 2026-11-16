@@ -37,6 +37,10 @@ from typing import (
     cast,
 )
 
+from discopt._boolean_availability import AVAILABLE as _BOOLEAN_AVAILABLE
+from discopt._boolean_entry import attempt as _try_boolean_entry, take_result as _take_boolean_result
+
+
 import numpy as np
 
 # ``flat_variable_bounds`` lives in a JAX-free helper module, so importing it
@@ -14657,6 +14661,8 @@ def solve_model(
     # preprocessing, and ``_remaining_budget()`` lets each preprocessing phase
     # clamp its own internal budget to the time actually left.
     _solve_t0 = time.perf_counter()
+    if _BOOLEAN_AVAILABLE and _try_boolean_entry(locals()):
+        return _take_boolean_result()
 
     def _remaining_budget() -> float:
         return max(0.0, float(time_limit) - (time.perf_counter() - _solve_t0))

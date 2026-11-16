@@ -27,6 +27,8 @@ solvers
 
 __version__ = "0.11.2.dev0"
 
+from . import _boolean_availability as _boolean_availability
+
 # Allow external distributions (e.g. the ``discopt-aggregation`` plugin) to
 # contribute submodules under the ``discopt`` namespace from a separate location
 # on ``sys.path``.  This extends the package's search path (so ``import

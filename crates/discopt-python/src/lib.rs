@@ -9,6 +9,7 @@
 use pyo3::prelude::*;
 
 mod batch;
+mod boolean_levels;
 mod bnb_bindings;
 mod convex_bindings;
 mod decomp_bindings;
@@ -27,6 +28,7 @@ fn version() -> &'static str {
 #[pymodule]
 fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
+    m.add_function(wrap_pyfunction!(boolean_levels::boolean_levels_solve, m)?)?;
     m.add_class::<batch::PyBatchDispatcher>()?;
     m.add_class::<bnb_bindings::PyTreeManager>()?;
     m.add_class::<expr_bindings::PyModelRepr>()?;
