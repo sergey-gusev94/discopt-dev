@@ -111,12 +111,12 @@ def capture(model):
     capacities, links, packs = proof
     for group in groups:
         s = group[0].service
-        require(s not in roles and float(vs[s].lb) >= 0 and objective.get((s,), 0) > 0,
+        require(vs[s].var_type == VarType.CONTINUOUS and s not in roles and float(vs[s].lb) >= 0 and objective.get((s,), 0) > 0,
                 'service ownership')
         roles.add(s)
         modes = []
         for m in group:
-            require(m.load not in roles and m.indicator not in roles and
+            require(vs[m.load].var_type == VarType.CONTINUOUS and m.load not in roles and m.indicator not in roles and
                     m.indicator in binary and float(vs[m.load].lb) == 0 and
                     objective.get((m.load,), 0) == 0, 'mode ownership')
             roles.update((m.load, m.indicator))

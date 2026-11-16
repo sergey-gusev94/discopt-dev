@@ -18,10 +18,10 @@ from discopt._rust import service_price
 pytestmark = pytest.mark.unit
 
 
-def station(opening=2, conditional=False, scale=1.):
+def station(opening=2, conditional=False, scale=1., integral=None):
     model = Model('station-contract')
-    s = model.continuous('s', lb=0)
-    ts = [model.continuous(f't{k}', lb=0, ub=1) for k in range(2)]
+    s = (model.integer if integral=='service' else model.continuous)('s', lb=0)
+    ts = [(model.integer if integral=='load' and k==0 else model.continuous)(f't{k}', lb=0, ub=2 if integral=='load' and k==0 else 1) for k in range(2)]
     ys = [model.binary(f'y{k}') for k in range(2)]
     z = model.binary('z')
     model.subject_to(scale*(z-1) == 0)
@@ -254,3 +254,8 @@ def test_cancelled_utilization_objective_refuses():
     s,t0,t1,y0,y1,z=m._variables
     m.minimize(s+2*y0+5*y1+1e10*t0-1e10*t0)
     assert feature.prepare(m) is None
+
+
+@pytest.mark.parametrize('role',['service','load'])
+def test_integral_recourse_is_outside_the_recognized_class(role):
+    assert feature.prepare(station(integral=role)) is None
