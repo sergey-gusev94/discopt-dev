@@ -447,10 +447,12 @@ def integer_support(constant, terms):
             [str(x.numerator*(den//x.denominator)) for x in terms])
 
 
-def paid_price(st, pi, anchors, end, nodes, counter=None):
+def paid_price(st, pi, anchors, end, nodes, counter=None, work=None):
+    if work is None:work=SetupWork(end)
     best = st.F*(st.lo-st.ds)-st.omega
     complete = True
     for k, m in enumerate(st.modes):
+        work.charge(64*len(pi))
         C = m.K*m.alpha
         order = sorted(range(len(pi)), key=lambda i: (st.a[i]-pi[i])/st.d[i])
         q = [st.a[i]-pi[i] for i in order]
@@ -480,6 +482,7 @@ def paid_price(st, pi, anchors, end, nodes, counter=None):
         leaf = (str(C.numerator*(den//C.denominator)),
                 str(m.R.numerator*(den//m.R.denominator)), str(costden),
                 scaled(base), scaled(floor), scaled(fc), list(map(scaled, q)))
+        work.charge(0)  # Do not start native work after support construction expires.
         num, denominator, visits, finished = _price(weights, str(cap.numerator*(den//cap.denominator)),
             supports, max(0., end-time.perf_counter()), max(0, 2000000-nodes), leaf)
         nodes += visits
@@ -507,8 +510,7 @@ def prepare(model, seconds=5.):
         lower = objective.get((), Q(0))+sum(pi)-objective_error
         complete = True
         for j, st in enumerate(stations):
-            work.charge(len(st.modes)*len(pi)*64)
-            bound, nodes, finished = paid_price(st, pi, {k: v for (jj, k), v in anchors.items() if jj == j}, end, nodes, counter)
+            bound, nodes, finished = paid_price(st, pi, {k: v for (jj, k), v in anchors.items() if jj == j}, end, nodes, counter, work)
             lower += bound
             complete &= finished
         require(time.perf_counter() < end, 'deadline')
