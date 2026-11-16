@@ -268,7 +268,9 @@ def test_pinned_baseline_refusing_frame_chain(mode, switch, tmp_path):
 
 @pytest.mark.parametrize("bound", [-9.999e19, 9.999e19])
 def test_default_or_unbounded_centre_box_refuses(bound):
-    m = layout_model()
+    # Hull caps keep the effective box finite. A big-M fixture would already
+    # refuse because widening its raw box breaks the redundancy check.
+    m = layout_model(True)
     v = m._variables[0]
     if bound < 0:
         v.lb = np.array(bound)
