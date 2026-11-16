@@ -195,3 +195,19 @@ def test_retained_span_can_exceed_conditioned_floor():
     g = ca.grid(s, work())
     assert ca.grid_certificate(s, g, work()).lower == 0
     assert ca.span_floor(s, g, work()) == 1
+
+
+@pytest.mark.parametrize("kwargs", [{"unknown_option": 1}, {"gap_tolerance": -1},
+    {"gap_tolerance": float("nan")}, {"max_nodes": 0}, {"solver": "pounce"}])
+def test_refusal_preserves_unvalidated_arguments(kwargs):
+    m = Model()
+    x, y = m.binary("x"), m.binary("y")
+    m.subject_to(x+y == 1)
+    m.minimize(x*y)
+    kwargs = dict(kwargs, time_limit=60)
+    original = dict(kwargs)
+    result, args, returned = ca.step(m, inspect.unwrap(Model.solve), (), kwargs)
+    assert result is None and returned is kwargs and args == ()
+    assert kwargs.keys() == original.keys()
+    assert all(kwargs[k] is original[k] for k in kwargs)
+    assert m not in ca._sessions

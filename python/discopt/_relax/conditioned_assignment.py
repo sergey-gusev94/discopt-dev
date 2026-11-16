@@ -179,7 +179,8 @@ def capture_rows(model, work):
 
 
 def gamma(k):
-    u = Q(k, 2**53)
+    # One full ulp covers every IEEE rounding direction for normal operations.
+    u = Q(k, 2**52)
     if u >= Q(1, 4):
         raise Refuse("evaluation range")
     return u/(1-u)
@@ -572,8 +573,24 @@ def step(model, fn, args, kwargs):
             raise Refuse("binary original bounds")
         import inspect
         bound = inspect.signature(fn).bind(model, *args, **kwargs)
+        provided = bound.arguments
+        allowed = {"self", "model", "time_limit", "threads", "gap_tolerance",
+                   "abs_gap_tolerance", "deterministic", "max_nodes", "kwargs"}
+        if set(provided)-allowed:
+            raise Refuse("explicit solve configuration")
+        extra = provided.get("kwargs", {})
+        if set(extra)-{"max_nodes", "deterministic"}:
+            raise Refuse("unvalidated solve option")
+        nodes = extra.get("max_nodes", provided.get("max_nodes", 1))
+        if type(nodes) is not int or nodes <= 0:
+            raise Refuse("node limit")
         bound.apply_defaults()
         options = bound.arguments
+        for key in ("gap_tolerance", "abs_gap_tolerance"):
+            tolerance = options.get(key)
+            if tolerance is not None and (type(tolerance) not in (int, float)
+                    or not math.isfinite(tolerance) or tolerance < 0):
+                raise Refuse("gap tolerance")
         limit = float(options.get("time_limit", 3600))
         if not math.isfinite(limit) or limit <= 0 or options.get("threads", 1) != 1:
             raise Refuse("solve allowance")
