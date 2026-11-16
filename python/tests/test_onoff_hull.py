@@ -384,7 +384,7 @@ def test_shared_expression_walks_have_bounded_work():
         node = ("+", node, node)
     budget = h.Budget(time.perf_counter() + 10)
     assert h.poly(node, budget=budget) == {(0,): Q(2**100)}
-    assert budget.visits < 500
+    assert budget.visits < 20 * 101
     assert h.support(node) == {0}
     affine_budget = h.Budget(time.perf_counter() + 10)
     assert h.affine_program(node, affine_budget)
@@ -438,3 +438,164 @@ def test_missing_incidence_does_not_conflate_same_name_columns():
     m._constraints[0].body = m._constraints[0].body + external
     with pytest.raises(h.Refusal, match="non-scalar variable"):
         certificate(m)
+
+
+def test_objective_caps_memoize_a_real_shared_objective_and_charge_the_caller():
+    m = model(unbounded=True)
+    z = next(v for v in m._variables if v.name == "z")
+    objective = z
+    for _ in range(24):
+        objective = objective + objective
+    m.minimize(objective)
+    c = certificate(m)
+    # Admission has already constructed this model before asking for caps.
+    h.transform(m, certificate=c)
+    c.budget = h.Budget(math.inf)
+    caps = h.objective_caps(c, 2**24)
+    zi = next(i for i, v in enumerate(c.variables) if v.name == "z")
+    assert caps[zi] >= 1
+    assert 24 <= c.budget.visits < 2000
+    for budget in (h.Budget(-math.inf), h.Budget(math.inf, h._MAX_VISITS)):
+        c.budget = budget
+        with pytest.raises(h.Refusal, match="recognition budget"):
+            h.objective_caps(c, 2**24)
+
+
+def test_objective_caps_affine_walk_uses_the_certificate_budget(monkeypatch):
+    m = model(unbounded=True)
+    v = {v.name: v for v in m._variables}
+    m.minimize(v["z"] + (v["x"] + v["w"]) ** 2)
+    c = certificate(m)
+    c.budget = h.Budget(math.inf)
+    seen = []
+    original = h.affine
+
+    def affine(e, budget=None):
+        seen.append(budget)
+        return original(e, budget)
+
+    monkeypatch.setattr(h, "affine", affine)
+    assert h.objective_caps(c, 1.0)
+    assert seen and all(b is c.budget for b in seen)
+
+
+def test_polynomial_division_refuses_before_integer_products_are_allocated():
+    class NoProduct(int):
+        def __floordiv__(self, other):
+            return NoProduct(int.__floordiv__(self, other))
+
+        def __mul__(self, other):
+            pytest.fail("oversized quotient reached integer-product allocation")
+
+    class Guarded(Q):
+        @property
+        def numerator(self):
+            return NoProduct(super().numerator)
+
+        @property
+        def denominator(self):
+            return NoProduct(super().denominator)
+
+    a = Q(2**3000 + 1, 2**3000 - 1)
+    expr = ("/", ("n", Guarded(a)), ("n", Guarded(1 / a)))
+    with pytest.raises(h.Refusal, match="exact arithmetic budget"):
+        h.poly(expr, budget=h.Budget(math.inf))
+    # Cross-cancellation must happen before those products too.
+    assert h.poly(("/", ("n", a), ("n", a)), budget=h.Budget(math.inf)) == {(): 1}
+
+
+@pytest.mark.parametrize("path", ["literal", "unchanged", "negative", "product"])
+def test_every_polynomial_path_enforces_coefficient_sizes(path):
+    huge = Q(2**4096)
+    with pytest.raises(h.Refusal, match="exact arithmetic budget"):
+        if path == "literal":
+            h.poly(("n", huge))
+        elif path == "unchanged":
+            h.add({(0,): huge}, {})
+        elif path == "negative":
+            h.poly(("neg", ("n", huge)))
+        else:
+            h.mul({(0,): Q(2**3000)}, {(0,): Q(2**3000)})
+
+
+def test_finite_near_one_divisions_refuse_outside_A_with_bounded_allocation(monkeypatch):
+    import tracemalloc
+
+    from discopt.modeling.core import Constant
+
+    m = Model()
+    m.binary("unused-selector")
+    x = m.continuous("x", lb=0, ub=2)
+    a = Constant(math.nextafter(1.0, 2.0))
+    for _ in range(15):
+        a = (Constant(1) / a) / a
+    m.subject_to(x / a <= 1)
+    m.minimize(x)  # No exactly-one/private-copy structure.
+    rows = tuple(m._constraints)
+    variables = tuple(m._variables)
+    objective = m._objective
+    entry = dict(time_limit=37.0, threads=1, gap_tolerance=0.003, kwargs={})
+    before = copy.deepcopy(entry)
+    budgets = []
+    original_budget = h.Budget
+
+    def budget(deadline):
+        out = original_budget(deadline)
+        budgets.append(out)
+        return out
+
+    monkeypatch.setattr(h, "Budget", budget)
+    tracemalloc.start()
+    try:
+        assert h.prepare(m, entry) is None
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 2_000_000
+    assert budgets and 0 < budgets[0].visits < 2000
+    assert entry == before
+    assert tuple(m._constraints) == rows and tuple(m._variables) == variables
+    assert m._objective is objective and not getattr(h._STATE, "active", False)
+
+
+def test_derivative_storage_is_reserved_before_gradient_propagation(monkeypatch):
+    monkeypatch.setattr(h, "_MAX_DERIVATIVE_ENTRIES", 2)
+    original = h.ivadd
+
+    def no_gradient_arithmetic(a, b):
+        if a == (Q(1), Q(1)) or b == (Q(1), Q(1)):
+            pytest.fail("derivative propagation ran before the storage reservation")
+        return original(a, b)
+
+    monkeypatch.setattr(h, "ivadd", no_gradient_arithmetic)
+    box = {0: (Q(-2), Q(2)), 1: (Q(-2), Q(2))}
+    with pytest.raises(h.Refusal, match="derivative storage budget"):
+        h.interval_ad(("+", ("v", 0), ("v", 1)), box, h.Budget(math.inf))
+
+
+def test_derivative_propagation_charges_entries_not_only_expression_nodes(monkeypatch):
+    monkeypatch.setattr(h, "_MAX_VISITS", 200)
+    node = ("v", 0)
+    for i in range(1, 20):
+        node = ("+", node, ("v", i))
+    box = {i: (Q(-2), Q(2)) for i in range(20)}
+    budget = h.Budget(math.inf)
+    with pytest.raises(h.Refusal, match="recognition budget"):
+        h.interval_ad(node, box, budget)
+    assert 200 < budget.visits <= 240
+
+
+def test_path_derivative_bound_preserves_cancellation_allowance():
+    x = ("v", 0)
+    _, grad, _, _ = h.interval_ad(("-", x, x), {0: (Q(-2), Q(2))}, h.Budget(math.inf))
+    assert h.ivabs(grad[0]) >= 2
+
+
+def test_interval_arithmetic_refuses_before_repeated_squares_grow_unbounded():
+    node = ("v", 0)
+    for _ in range(20):
+        node = ("**", node, ("n", Q(2)))
+    budget = h.Budget(math.inf)
+    with pytest.raises(h.Refusal, match="exact arithmetic budget"):
+        h.interval_ad(node, {0: (Q(2), Q(2))}, budget)
+    assert budget.visits < 500

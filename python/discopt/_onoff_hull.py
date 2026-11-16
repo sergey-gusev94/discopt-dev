@@ -24,6 +24,8 @@ FLAG = "DISCOPT_ONOFF_HULL"
 _STATE = threading.local()
 _MAX_VISITS = 250_000
 _GATE_SECONDS = 0.1
+_MAX_COEFFICIENT_BITS = 4096
+_MAX_DERIVATIVE_ENTRIES = 2_000_000
 
 
 class Refusal(Exception):
@@ -91,29 +93,117 @@ def support(e, budget=None):
     return out
 
 
-def add(p, r, factor=Q(1)):
+def _coefficient(value):
+    if (
+        not isinstance(value, (int, Q))
+        or max(value.numerator.bit_length(), value.denominator.bit_length()) > _MAX_COEFFICIENT_BITS
+    ):
+        raise Refusal("exact arithmetic budget")
+    return value
+
+
+def _product_bits(a, b):
+    if not a or not b:
+        return 0
+    if abs(a) == 1:
+        return b.bit_length()
+    if abs(b) == 1:
+        return a.bit_length()
+    return a.bit_length() + b.bit_length()
+
+
+def _check_product(a, b):
+    if _product_bits(a, b) > _MAX_COEFFICIENT_BITS:
+        raise Refusal("exact arithmetic budget")
+
+
+def _qmul(a, b, budget=None, *, divide=False):
+    if budget is not None:
+        budget.charge()
+    _coefficient(a)
+    _coefficient(b)
+    if divide and not b:
+        raise Refusal("zero denominator")
+    if not a or (not divide and not b):
+        return Q(0)
+    an, ad = a.numerator, a.denominator
+    bn, bd = b.numerator, b.denominator
+    if divide:
+        bn, bd = bd, bn
+        if bd < 0:
+            an, bd = -an, -bd
+    # Cancel before allocating products, then bound both integer allocations.
+    g = math.gcd(an, bd)
+    an, bd = an // g, bd // g
+    g = math.gcd(bn, ad)
+    bn, ad = bn // g, ad // g
+    _check_product(an, bn)
+    _check_product(ad, bd)
+    return Q(an * bn, ad * bd)
+
+
+def _qadd(a, b, budget=None):
+    if budget is not None:
+        budget.charge()
+    _coefficient(a)
+    _coefficient(b)
+    if not a:
+        return b
+    if not b:
+        return a
+    if a == -b:
+        return Q(0)
+    g = math.gcd(a.denominator, b.denominator)
+    af, bf = b.denominator // g, a.denominator // g
+    _check_product(a.numerator, af)
+    _check_product(b.numerator, bf)
+    _check_product(a.denominator, af)
+    if (a > 0) == (b > 0) and max(
+        _product_bits(a.numerator, af), _product_bits(b.numerator, bf)
+    ) + 1 > _MAX_COEFFICIENT_BITS:
+        raise Refusal("exact arithmetic budget")
+    return Q(a.numerator * af + b.numerator * bf, a.denominator * af)
+
+
+def _check_polynomial(p, budget):
+    if len(p) > 512:
+        raise Refusal("polynomial size")
+    for c in p.values():
+        if budget is not None:
+            budget.charge()
+        _coefficient(c)
+
+
+def add(p, r, factor=Q(1), budget=None):
+    _check_polynomial(p, budget)
+    _check_polynomial(r, budget)
+    _coefficient(factor)
     out = dict(p)
     for k, v in r.items():
-        out[k] = out.get(k, Q(0)) + factor * v
-        if not out[k]:
-            del out[k]
-        elif max(out[k].numerator.bit_length(), out[k].denominator.bit_length()) > 4096:
-            raise Refusal("exact arithmetic budget")
-    if len(out) > 512:
-        raise Refusal("polynomial size")
+        c = _qadd(out.get(k, Q(0)), _qmul(factor, v, budget), budget)
+        if not c:
+            out.pop(k, None)
+        else:
+            if k not in out and len(out) >= 512:
+                raise Refusal("polynomial size")
+            out[k] = c
     return out
 
 
-def mul(p, r):
+def mul(p, r, budget=None):
+    _check_polynomial(p, budget)
+    _check_polynomial(r, budget)
     if len(p) * len(r) > 4096:
         raise Refusal("polynomial work")
     out = {}
     for k, v in p.items():
         for other_key, w in r.items():
+            if budget is not None:
+                budget.charge()
             if len(k + other_key) > 2:
                 raise Refusal("polynomial degree")
             m = tuple(sorted(k + other_key))
-            out = add(out, {m: v * w})
+            out = add(out, {m: _qmul(v, w, budget)}, budget=budget)
     return out
 
 
@@ -126,37 +216,40 @@ def poly(e, fixed=None, budget=None):
         budget.charge()
         key = id(node)
         if key not in memo:
-            memo[key] = _polynomial(node, fixed, visit)
+            memo[key] = _polynomial(node, fixed, visit, budget)
         return memo[key]
 
     return visit(e)
 
 
-def _polynomial(e, fixed, visit):
+def _polynomial(e, fixed, visit, budget):
     fixed = fixed or {}
     if e[0] == "n":
+        _coefficient(e[1])
         return {(): e[1]} if e[1] else {}
     if e[0] == "v":
         if e[1] in fixed:
+            _coefficient(fixed[e[1]])
             return {(): fixed[e[1]]} if fixed[e[1]] else {}
         return {(e[1],): Q(1)}
     p = visit(e[1])
     if e[0] == "neg":
-        return {k: -v for k, v in p.items()}
+        return add({}, p, -1, budget)
     r = visit(e[2])
     if e[0] == "+":
-        return add(p, r)
+        return add(p, r, budget=budget)
     if e[0] == "-":
-        return add(p, r, -1)
+        return add(p, r, -1, budget)
     if e[0] == "*":
-        return mul(p, r)
+        return mul(p, r, budget)
     if e[0] == "/" and not (set(r) - {()}):
         d = r.get((), 0)
         if not d:
             raise Refusal("zero denominator")
-        return {k: v / d for k, v in p.items()}
+        budget.charge(len(p))
+        return {k: _qmul(v, d, budget, divide=True) for k, v in p.items()}
     if e[0] == "**" and r == {(): Q(2)}:
-        return mul(p, p)
+        return mul(p, p, budget)
     raise Refusal("not polynomial")
 
 
@@ -403,7 +496,7 @@ def capture(model, budget):
                     raise Refusal("nonconvex active row")
                 mapped = {}
                 for k, a in active.items():
-                    mapped = add(mapped, {tuple(sorted(cp[v][0] for v in k)): a})
+                    mapped = add(mapped, {tuple(sorted(cp[v][0] for v in k)): a}, budget=budget)
                 poly(trees[r], {v: Q(0) for v in supports[r]}, budget)  # original off domain
             except (Refusal, KeyError):
                 ok = False
@@ -450,11 +543,11 @@ def capture(model, budget):
 
 # Exact interval arithmetic, including symbolic first derivatives.
 def ivadd(a, b):
-    return a[0] + b[0], a[1] + b[1]
+    return _qadd(a[0], b[0]), _qadd(a[1], b[1])
 
 
 def ivmul(a, b):
-    p = [x * y for x in a for y in b]
+    p = [_qmul(x, y) for x in a for y in b]
     return min(p), max(p)
 
 
@@ -467,8 +560,10 @@ def ivneg(a):
 
 
 def up_grid(x):
-    q = Q(x) * 2**80
-    return Q(-(-q.numerator // q.denominator), 2**80)
+    q = _qmul(x, 2**80)
+    n = -(-q.numerator // q.denominator)
+    _coefficient(n)
+    return Q(n, 2**80)
 
 
 def grid_interval(a):
@@ -478,96 +573,106 @@ def grid_interval(a):
 def ivinv(a):
     if a[0] <= 0 <= a[1]:
         raise Refusal("interval domain")
-    return min(1 / a[0], 1 / a[1]), max(1 / a[0], 1 / a[1])
+    lo = _qmul(1, a[0], divide=True)
+    hi = _qmul(1, a[1], divide=True)
+    return min(lo, hi), max(lo, hi)
+
+
+def _qsum(*values):
+    out = Q(0)
+    for value in values:
+        out = _qadd(out, value)
+    return out
 
 
 def interval_ad(e, box, budget=None):
     memo = {}
     if budget is None:
         budget = Budget(time.perf_counter() + _GATE_SECONDS)
-    entries = [0]
+    entries = 0
+
+    def reserve(n):
+        nonlocal entries
+        # A union of two supports has at most their summed sizes. Reserving
+        # this upper bound avoids allocating a temporary union or signed map.
+        budget.charge(n)
+        if n > _MAX_DERIVATIVE_ENTRIES - entries:
+            raise Refusal("derivative storage budget")
+        entries += n
 
     def visit(node):
         budget.charge()
         key = id(node)
         if key not in memo:
-            memo[key] = _interval_ad(node, box, visit)
-            entries[0] += len(memo[key][1])
-            if entries[0] > 2_000_000:
-                raise Refusal("derivative storage budget")
+            memo[key] = _interval_ad(node, box, visit, reserve, budget)
         return memo[key]
 
     return visit(e)
 
 
-def _interval_ad(e, box, visit):
+def _interval_ad(e, box, visit, reserve, budget):
     t = e[0]
     if t == "n":
         return (e[1], e[1]), {}, Q(0), 1
     if t == "v":
+        reserve(1)
         if not all(math.isfinite(float(x)) for x in box[e[1]]):
             raise Refusal("unbounded acceptance context")
         return box[e[1]], {e[1]: (Q(1), Q(1))}, Q(0), 1
     a, g, err, n = visit(e[1])
     if t == "neg":
-        return ivneg(a), {i: ivneg(v) for i, v in g.items()}, err, n + 1
+        reserve(len(g))
+        d = {}
+        for i, v in g.items():
+            budget.charge()
+            d[i] = ivneg(v)
+        return ivneg(a), d, err, n + 1
     b, h, errb, m = visit(e[2])
+    if t not in ("+", "-", "*", "/") and not (t == "**" and e[2] == ("n", Q(2))):
+        raise Refusal("interval operator")
+    reserve(len(g) + len(h))
     eps = Q(1, 2**48)
     if t in ("+", "-"):
-        if t == "-":
-            b = ivneg(b)
-            h = {i: ivneg(v) for i, v in h.items()}
-        v = ivadd(a, b)
-        d = {i: ivadd(g.get(i, (Q(0), Q(0))), h.get(i, (Q(0), Q(0)))) for i in g.keys() | h.keys()}
-        er = err + errb + eps * (ivabs(a) + ivabs(b) + ivabs(v))
+        v = ivadd(a, ivneg(b) if t == "-" else b)
+        er = _qsum(err, errb, _qmul(eps, _qsum(ivabs(a), ivabs(b), ivabs(v))))
     elif t == "*":
         v = ivmul(a, b)
-        d = {
-            i: ivadd(ivmul(g.get(i, (Q(0), Q(0))), b), ivmul(h.get(i, (Q(0), Q(0))), a))
-            for i in g.keys() | h.keys()
-        }
-        er = err * ivabs(b) + errb * ivabs(a) + err * errb + eps * ivabs(v)
+        er = _qsum(
+            _qmul(err, ivabs(b)), _qmul(errb, ivabs(a)), _qmul(err, errb), _qmul(eps, ivabs(v))
+        )
     elif t == "/":
         inv = ivinv((b[0] - errb, b[1] + errb))
         v = ivmul(a, ivinv(b))
-        d = {
-            i: ivmul(
-                ivadd(ivmul(g.get(i, (Q(0), Q(0))), b), ivneg(ivmul(h.get(i, (Q(0), Q(0))), a))),
-                ivmul(ivinv(b), ivinv(b)),
-            )
-            for i in g.keys() | h.keys()
-        }
-        er = err * ivabs(inv) + ivabs(a) * errb * ivabs(inv) ** 2 + eps * (ivabs(v) + 1)
-    elif t == "**" and e[2] == ("n", Q(2)):
+        invmag = ivabs(inv)
+        inv2 = _qmul(invmag, invmag)
+        er = _qsum(
+            _qmul(err, invmag), _qmul(_qmul(ivabs(a), errb), inv2), _qmul(eps, _qadd(ivabs(v), 1))
+        )
+    else:
         v = ivmul(a, a)
-        d = {i: ivmul((Q(2), Q(2)), ivmul(a, z)) for i, z in g.items()}
-        er = 2 * ivabs(a) * err + err * err + eps * (ivabs(v) + 1)
-    else:
-        raise Refusal("interval operator")
-    # Absolute path derivatives, rather than a canceled derivative, also bound
-    # the floating Jacobian used for native row scaling. This is deliberately
-    # conservative at stationary points.
-    if t in ("+", "-"):
-        d = {
-            i: ivabs(g.get(i, (Q(0), Q(0)))) + ivabs(h.get(i, (Q(0), Q(0))))
-            for i in g.keys() | h.keys()
-        }
-    elif t == "*":
-        d = {
-            i: ivabs(g.get(i, (Q(0), Q(0)))) * (ivabs(b) + errb)
-            + ivabs(h.get(i, (Q(0), Q(0)))) * (ivabs(a) + err)
-            for i in g.keys() | h.keys()
-        }
-    elif t == "/":
-        d = {
-            i: ivabs(g.get(i, (Q(0), Q(0)))) * ivabs(inv)
-            + ivabs(h.get(i, (Q(0), Q(0)))) * (ivabs(a) + err) * ivabs(inv) ** 2
-            for i in g.keys() | h.keys()
-        }
-    else:
-        d = {i: 2 * (ivabs(a) + err) * ivabs(z) for i, z in g.items()}
-    d = {i: (-up_grid(z * (1 + eps)), up_grid(z * (1 + eps))) for i, z in d.items()}
-    return grid_interval(v), d, up_grid(er * (1 + eps) + Q(1, 2**800)), n + m + 1
+        er = _qsum(_qmul(_qmul(2, ivabs(a)), err), _qmul(err, err), _qmul(eps, _qadd(ivabs(v), 1)))
+    # Only absolute path derivatives are needed for native Jacobian scaling.
+    # Build the one reserved result map directly, without temporary unions,
+    # signed derivative maps, or a second rounding map.
+    d = {}
+    for child in (g, h):
+        for i in child:
+            budget.charge()
+            if i in d:
+                continue
+            gi = ivabs(g.get(i, (Q(0), Q(0))))
+            hi = ivabs(h.get(i, (Q(0), Q(0))))
+            if t in ("+", "-"):
+                z = _qadd(gi, hi)
+            elif t == "*":
+                z = _qadd(_qmul(gi, _qadd(ivabs(b), errb)), _qmul(hi, _qadd(ivabs(a), err)))
+            elif t == "/":
+                z = _qadd(_qmul(gi, invmag), _qmul(_qmul(hi, _qadd(ivabs(a), err)), inv2))
+            else:
+                z = _qmul(2, _qmul(_qadd(ivabs(a), err), gi))
+            bound = up_grid(_qmul(z, 1 + eps))
+            d[i] = (-bound, bound)
+    return grid_interval(v), d, up_grid(_qadd(_qmul(er, 1 + eps), Q(1, 2**800))), n + m + 1
 
 
 def bound_radius(b):
@@ -758,16 +863,16 @@ def compaction_rows(cert, relaxed, context=None):
             # Shadow uses the exact rounded selector: no second eta*M charge.
             row = dict(p)
             for y in block.ys:
-                row = add(row, {(y,): -(M.get(y, 0) + G[y])})
+                row = add(row, {(y,): -(M.get(y, 0) + G[y])}, budget=cert.budget)
             new.append((row, "<="))
         for x in block.aggregates.values():
             for sign in (-1, 1):
                 row = {(x,): Q(sign)}
                 for y in block.ys:
                     b = block.boxes[y][x][1 if sign == 1 else 0]
-                    row = add(row, {(y,): -sign * b})
+                    row = add(row, {(y,): -sign * b}, budget=cert.budget)
                 if relaxed:
-                    row = add(row, {(): -max(qs[y][x] for y in block.ys)})
+                    row = add(row, {(): -max(qs[y][x] for y in block.ys)}, budget=cert.budget)
                 new.append((row, "<="))
     return new, remove, copyset, box
 
@@ -917,45 +1022,60 @@ def checked(model, values):
 
 
 def objective_caps(cert, upper):
-    # Written sums of nonnegative squares and positively priced nonnegative
-    # columns give finite caps for otherwise unbounded objective carriers.
+    # Summaries retain multiplicity without expanding shared objective nodes.
+    # The occurrence count pays the original evaluator's arithmetic, even
+    # when the certificate computation visits each node only once.
+    budget = cert.budget
+    memo = {}
 
-    costs = {}
-    nodes = [0]
-
-    def visit(e, weight=Q(1)):
-        nodes[0] += 1
+    def visit(e):
+        budget.charge()
+        key = id(e)
+        if key in memo:
+            return memo[key]
         if e[0] == "+":
-            visit(e[1], weight)
-            visit(e[2], weight)
-            return
-        if e[0] == "n" and e[1] >= 0:
-            return
-        if e[0] == "v" and cert.bounds[e[1]][0] >= 0:
-            costs[e[1]] = costs.get(e[1], Q(0)) + weight
-            return
-        if e[0] == "*":
-            if e[1][0] == "n" and e[1][1] >= 0:
-                visit(e[2], weight * e[1][1])
-                return
-            if e[2][0] == "n" and e[2][1] >= 0:
-                visit(e[1], weight * e[2][1])
-                return
-        if e[0] == "**" and e[2] == ("n", Q(2)) and affine(e[1]) is not None:
-            return
-        raise Refusal("objective cost envelope")
+            left, n = visit(e[1])
+            right, m = visit(e[2])
+            count = n + m + 1
+            if (count + 1) * 1000 >= 2**40:
+                raise Refusal("objective arithmetic")
+            costs = add(left, right, budget=budget)
+        elif e[0] == "n" and e[1] >= 0:
+            _coefficient(e[1])
+            costs, count = {}, 1
+        elif e[0] == "v" and cert.bounds[e[1]][0] >= 0:
+            costs, count = {(e[1],): Q(1)}, 1
+        elif e[0] == "*" and e[1][0] == "n" and e[1][1] >= 0:
+            child, n = visit(e[2])
+            costs, count = add({}, child, e[1][1], budget), n + 1
+        elif e[0] == "*" and e[2][0] == "n" and e[2][1] >= 0:
+            child, n = visit(e[1])
+            costs, count = add({}, child, e[2][1], budget), n + 1
+        elif e[0] == "**" and e[2] == ("n", Q(2)) and affine(e[1], budget) is not None:
+            costs, count = {}, 1
+        else:
+            raise Refusal("objective cost envelope")
+        memo[key] = costs, count
+        return memo[key]
 
-    visit(cert.objective)
-    gamma = Q(nodes[0] + 1, 2**40)
+    costs, nodes = visit(cert.objective)
+    gamma = Q(nodes + 1, 2**40)
     if gamma >= Q(1, 1000):
         raise Refusal("objective arithmetic")
-    negative = sum(c * bound_radius(cert.bounds[i][0]) for i, c in costs.items())
-    caps = {
-        i: (dyadic(upper) + (1 + gamma) * negative + Q(1, 2**700)) / ((1 - gamma) * c)
-        for i, c in costs.items()
-        if c > 0 and cert.bounds[i][1] >= Q(1e19)
-    }
-    return {i: u + (Q(1, 100000) if i in cert.integral else 0) for i, u in caps.items()}
+    negative = Q(0)
+    for (i,), c in costs.items():
+        budget.charge()
+        negative = _qadd(negative, _qmul(c, bound_radius(cert.bounds[i][0]), budget), budget)
+    numerator = _qadd(
+        _qadd(dyadic(upper), _qmul(1 + gamma, negative, budget), budget), Q(1, 2**700), budget
+    )
+    caps = {}
+    for (i,), c in costs.items():
+        budget.charge()
+        if c > 0 and cert.bounds[i][1] >= Q(1e19):
+            u = _qmul(numerator, _qmul(1 - gamma, c, budget), budget, divide=True)
+            caps[i] = _qadd(u, Q(1, 100000) if i in cert.integral else Q(0), budget)
+    return caps
 
 
 def finish(out, values, objective, bound, relative, absolute):
