@@ -230,6 +230,21 @@ def test_vector_and_unbounded_models_refuse_before_scalar_conversion(monkeypatch
     assert kwargs == {"time_limit": 7.0}
 
 
+def test_indicator_and_disjunctive_rows_refuse_without_touching_budgets(monkeypatch):
+    monkeypatch.setenv("DISCOPT_EXCLUSIVE_REGION_POINTS", "1")
+    for disjunctive in [False, True]:
+        m = example()
+        x, z = m._variables[0], m._variables[2]
+        if disjunctive:
+            m.either_or([[x <= 4], [x >= 6]])
+        else:
+            m.if_then(z, [x <= 4])
+        kwargs = {"time_limit": 7.0, "max_nodes": 2}
+        before = dict(kwargs)
+        er.prepare(m, (), kwargs, "solve")
+        assert kwargs == before and id(m) not in getattr(er._local, "states", {})
+
+
 @pytest.mark.skipif(sys.version_info[:2] != (3, 12), reason="pinned CPython 3.12 frame contract")
 @pytest.mark.parametrize("startup", ["0", "1"])
 def test_import_lifecycle_and_baseline_entry_frame_fingerprints(startup):

@@ -480,7 +480,7 @@ class Source:
 
 
 def capture(model, budget):
-    from discopt.modeling.core import ObjectiveSense, VarType
+    from discopt.modeling.core import Constraint, ObjectiveSense, VarType
 
     variables = tuple(model._variables)
     if not variables or len(variables) > 20000 or len(model._constraints) > 20000:
@@ -491,6 +491,7 @@ def capture(model, budget):
         model._builder_linear_blocks
         or getattr(model, "_logical_constraints", [])
         or getattr(model, "_disjunctions", [])
+        or any(type(row) is not Constraint for row in model._constraints)
     ):
         raise Refusal("additional model semantics")
     if any(v.shape != () for v in variables):
