@@ -6,15 +6,18 @@ All structural equalities and polynomial coefficients use stored dyadics.
 """
 
 from __future__ import annotations
-from dataclasses import dataclass
-from fractions import Fraction as Q
+
+import ctypes
 import math
 import os
-import time
-import threading
-import ctypes
 import sys
+import threading
+import time
+from dataclasses import dataclass
+from fractions import Fraction as Q
+
 import numpy as np
+
 from discopt.validation import feasibility as _feasibility
 
 FLAG = "DISCOPT_ONOFF_HULL"
@@ -46,7 +49,7 @@ def dyadic(x):
 
 
 def ast(e, ids, budget, memo):
-    from discopt.modeling.core import Variable, Constant, BinaryOp, UnaryOp
+    from discopt.modeling.core import BinaryOp, Constant, UnaryOp, Variable
 
     key = id(e)
     if key in memo:
@@ -70,11 +73,13 @@ def ast(e, ids, budget, memo):
     return out
 
 
-def support(e):
+def support(e, budget=None):
     stack = [e]
     out = set()
     seen = set()
     while stack:
+        if budget is not None:
+            budget.charge()
         a = stack.pop()
         if id(a) in seen:
             continue
@@ -104,10 +109,10 @@ def mul(p, r):
         raise Refusal("polynomial work")
     out = {}
     for k, v in p.items():
-        for l, w in r.items():
-            if len(k + l) > 2:
+        for other_key, w in r.items():
+            if len(k + other_key) > 2:
                 raise Refusal("polynomial degree")
-            m = tuple(sorted(k + l))
+            m = tuple(sorted(k + other_key))
             out = add(out, {m: v * w})
     return out
 
@@ -164,8 +169,8 @@ def affine(e, budget=None):
 
 
 def intersect(box, bounds):
-    out = {i: (max(l, bounds[i][0]), min(u, bounds[i][1])) for i, (l, u) in box.items()}
-    if any(l > u for l, u in out.values()):
+    out = {i: (max(lo, bounds[i][0]), min(u, bounds[i][1])) for i, (lo, u) in box.items()}
+    if any(lo > u for lo, u in out.values()):
         raise Refusal("empty term box")
     return out
 
@@ -195,16 +200,18 @@ class Certificate:
     integral: set
 
 
-def has_perspective(e, y):
+def has_perspective(e, y, budget=None):
+    budget = budget or Budget(time.perf_counter() + _GATE_SECONDS)
     stack = [e]
     seen = set()
     while stack:
+        budget.charge()
         a = stack.pop()
         if id(a) in seen:
             continue
         seen.add(id(a))
         if a[0] == "/":
-            p = affine(a[2])
+            p = affine(a[2], budget)
             if p is not None and set(p) - {()} == {(y,)} and p.get((), 0) > 0 and p[(y,)] > 0:
                 return True
         if a[0] not in ("v", "n"):
@@ -213,16 +220,22 @@ def has_perspective(e, y):
 
 
 def capture(model, budget):
-    from discopt.modeling.core import VarType, ObjectiveSense, Constraint
+    from discopt.modeling.core import Constraint, ObjectiveSense, VarType
 
     budget.charge(len(model._variables))
     vs = list(model._variables)
-    if any(v.shape != () for v in vs):
-        raise Refusal("scalar columns required")
-    if not vs or not any(
-        v.var_type in (VarType.BINARY, VarType.INTEGER) and float(v.lb) == 0 and float(v.ub) == 1
-        for v in vs
-    ):
+    binary = set()
+    for i, v in enumerate(vs):
+        budget.charge()
+        if v.shape != ():
+            raise Refusal("scalar columns required")
+        if (
+            v.var_type in (VarType.BINARY, VarType.INTEGER)
+            and float(v.lb) == 0
+            and float(v.ub) == 1
+        ):
+            binary.add(i)
+    if not binary:
         raise Refusal("no binary variables")
     if (
         model._builder_linear_blocks
@@ -235,10 +248,11 @@ def capture(model, budget):
         raise Refusal("unsupported model ownership")
     if model._objective is None or model._objective.sense != ObjectiveSense.MINIMIZE:
         raise Refusal("objective sense")
-    if any(type(c) is not Constraint for c in model._constraints):
-        raise Refusal("non-algebraic constraint")
+    for c in model._constraints:
+        budget.charge()
+        if type(c) is not Constraint:
+            raise Refusal("non-algebraic constraint")
     ids = {}
-    binary = set()
     bounds = {}
     for i, v in enumerate(vs):
         # Large rejected models must not convert every column to rationals
@@ -246,8 +260,6 @@ def capture(model, budget):
         budget.charge()
         ids[id(v)] = i
         lo, hi = (float(np.asarray(b).item()) for b in (v.lb, v.ub))
-        if v.var_type in (VarType.BINARY, VarType.INTEGER) and lo == 0 and hi == 1:
-            binary.add(i)
         bounds[i] = tuple(dyadic(b) if math.isfinite(b) else b for b in (lo, hi))
     memo = {}
     trees = []
@@ -262,30 +274,33 @@ def capture(model, budget):
         trees.append(e)
         rows.append(affine(e, budget))
     obj = ast(model._objective.expression, ids, budget, memo)
-    objvars = support(obj)
-    partitions = {
-        r: frozenset(k[0] for k in p if k)
-        for r, p in enumerate(rows)
-        if p is not None
-        and model._constraints[r].sense == "=="
-        and p.get((), 0) == -1
-        and len(p) >= 3
-        and all(len(k) == 1 and k[0] in binary and v == 1 for k, v in p.items() if k)
-    }
+    objvars = support(obj, budget)
+    partitions = {}
+    for r, p in enumerate(rows):
+        budget.charge(1 + (len(p) if p is not None else 0))
+        if (
+            p is not None
+            and model._constraints[r].sense == "=="
+            and p.get((), 0) == -1
+            and len(p) >= 3
+            and all(len(k) == 1 and k[0] in binary and v == 1 for k, v in p.items() if k)
+        ):
+            partitions[r] = frozenset(k[0] for k in p if k)
     if not partitions:
         raise Refusal("no exactly-one partition")
     sides = {}
     for r, p in enumerate(rows):
+        budget.charge()
         if p is None or p.get((), 0) or len(p) != 2 or model._constraints[r].sense == "==":
             continue
         for k, a in p.items():
             if len(k) != 1 or k[0] in binary:
                 continue
-            others = [(l, b) for l, b in p.items() if l != k]
-            l, b = others[0]
-            if len(l) != 1 or l[0] not in binary:
+            others = [(other_key, b) for other_key, b in p.items() if other_key != k]
+            other_key, b = others[0]
+            if len(other_key) != 1 or other_key[0] not in binary:
                 continue
-            key = (k[0], l[0])
+            key = (k[0], other_key[0])
             s = sides.setdefault(key, [None, None, set()])
             ix = 1 if a > 0 else 0
             v = -b / a
@@ -294,6 +309,7 @@ def capture(model, budget):
     links = {}
     bycopy = {}
     for (v, y), s in sides.items():
+        budget.charge()
         if s[0] is None and bounds[v][0] == 0:
             s[0] = Q(0)
         if s[1] is None and bounds[v][1] == 0:
@@ -301,17 +317,21 @@ def capture(model, budget):
         if s[0] is not None and s[1] is not None and s[0] <= 0 <= s[1]:
             bycopy.setdefault(v, []).append((y, s))
     for v, opts in bycopy.items():
+        budget.charge()
         if len(opts) == 1:
             links[v] = (opts[0][0], *opts[0][1])
     ownerparts = {}
     for r, ys in partitions.items():
+        budget.charge(len(ys))
         for y in ys:
             ownerparts.setdefault(y, set()).add(r)
     groups = {}
     for r, p in enumerate(rows):
+        budget.charge()
         if p is None or p.get((), 0) or model._constraints[r].sense != "==" or len(p) < 3:
             continue
         for key, c in p.items():
+            budget.charge(len(p))
             if not key or len(key) != 1 or c not in (-1, 1):
                 continue
             x = key[0]
@@ -328,8 +348,9 @@ def capture(model, budget):
             groups.setdefault(pr, []).append((r, x, cp))
             break
     incidence = {i: set() for i in range(len(vs))}
-    supports = [support(e) for e in trees]
+    supports = [support(e, budget) for e in trees]
     for r, ss in enumerate(supports):
+        budget.charge(len(ss))
         for i in ss:
             incidence[i].add(r)
     blocks = []
@@ -339,6 +360,7 @@ def capture(model, budget):
         cp = {}
         ars = {}
         for r, x, cols in aggs:
+            budget.charge(len(cols))
             ars[r] = x
             for v in cols:
                 if v in cp:
@@ -359,6 +381,7 @@ def capture(model, budget):
         terms = []
         ok = True
         for r in trs:
+            budget.charge(len(supports[r]))
             owners = {cp[v][1] for v in supports[r] if v in cp}
             if len(owners) != 1 or model._constraints[r].sense == "==":
                 ok = False
@@ -371,7 +394,7 @@ def capture(model, budget):
                 if rows[r].get((), 0):
                     ok = False
                     break
-            elif not has_perspective(trees[r], y):
+            elif not has_perspective(trees[r], y, budget):
                 ok = False
                 break
             try:
@@ -391,12 +414,17 @@ def capture(model, budget):
         xs = set(ars.values())
         boxes = {}
         try:
+            budget.charge(len(cp))
+            choices = {(y, x): v for v, (x, y) in cp.items()}
             for y in partitions[pr]:
-                box = {x: (Q(0), Q(0)) for x in xs}
-                for v, (x, yy) in cp.items():
-                    if yy == y:
-                        _, l, u, _ = links[v]
-                        box[x] = (max(l, bounds[v][0]), min(u, bounds[v][1]))
+                box = {}
+                for x in xs:
+                    budget.charge()
+                    box[x] = (Q(0), Q(0))
+                    v = choices.get((y, x))
+                    if v is not None:
+                        _, lo, u, _ = links[v]
+                        box[x] = (max(lo, bounds[v][0]), min(u, bounds[v][1]))
                 boxes[y] = intersect(box, bounds)
         except Refusal:
             continue
@@ -453,9 +481,10 @@ def ivinv(a):
     return min(1 / a[0], 1 / a[1]), max(1 / a[0], 1 / a[1])
 
 
-def interval_ad(e, box):
+def interval_ad(e, box, budget=None):
     memo = {}
-    budget = Budget(time.perf_counter() + _GATE_SECONDS)
+    if budget is None:
+        budget = Budget(time.perf_counter() + _GATE_SECONDS)
     entries = [0]
 
     def visit(node):
@@ -545,21 +574,35 @@ def bound_radius(b):
     return max(Q(1, 10000), Q(1, 10**6) + Q(1, 10000) * abs(b))
 
 
-def affine_program(e):
+def affine_program(e, budget=None):
     """An affine evaluator program; no canceled nonlinear intermediates."""
-    if e[0] in ("v", "n"):
-        return True
-    if e[0] == "neg":
-        return affine_program(e[1])
-    if e[0] in ("+", "-"):
-        return affine_program(e[1]) and affine_program(e[2])
-    if e[0] == "*":
-        return (not support(e[1]) and affine_program(e[2])) or (
-            not support(e[2]) and affine_program(e[1])
-        )
-    if e[0] == "/":
-        return not support(e[2]) and affine_program(e[1])
-    return False
+    budget = budget or Budget(time.perf_counter() + _GATE_SECONDS)
+    memo = {}
+
+    def visit(node):
+        budget.charge()
+        key = id(node)
+        if key in memo:
+            return memo[key]
+        op = node[0]
+        if op in ("v", "n"):
+            result = True
+        elif op == "neg":
+            result = visit(node[1])
+        elif op in ("+", "-"):
+            result = visit(node[1]) and visit(node[2])
+        elif op == "*":
+            result = (not support(node[1], budget) and visit(node[2])) or (
+                not support(node[2], budget) and visit(node[1])
+            )
+        elif op == "/":
+            result = not support(node[2], budget) and visit(node[1])
+        else:
+            result = False
+        memo[key] = result
+        return result
+
+    return visit(e)
 
 
 def source_context(cert):
@@ -571,19 +614,21 @@ def source_context(cert):
     if (f.ABS_TOL, f.INT_TOL, f.BOUND_REL_TOL) != (1e-6, 1e-5, 1e-4):
         raise Refusal("acceptance constants changed")
     eta = Q(1, 100000)
-    box = {i: (l - bound_radius(l), u + bound_radius(u)) for i, (l, u) in cert.bounds.items()}
+    box = {i: (lo - bound_radius(lo), u + bound_radius(u)) for i, (lo, u) in cert.bounds.items()}
     for i in cert.integral - cert.binary:
         box[i] = (box[i][0] - eta, box[i][1] + eta)
     delta = {}
-    for v, (y, l, u, rs) in cert.links.items():
+    for v, (y, lo, u, rs) in cert.links.items():
         cert.budget.charge()
-        mag = max(abs(l), abs(u))
+        mag = max(abs(lo), abs(u))
         Y = 1 + eta
         pad = bound_radius(Q(0))
         for r in rs:
-            if not affine_program(cert.trees[r]):
+            if not affine_program(cert.trees[r], cert.budget):
                 raise Refusal("nonlinear link program")
-            _, grad, error, n = interval_ad(cert.trees[r], {v: (Q(-1), Q(1)), y: (-Y, Y)})
+            _, grad, error, n = interval_ad(
+                cert.trees[r], {v: (Q(-1), Q(1)), y: (-Y, Y)}, cert.budget
+            )
             factor = (1 + Q(n, 2**48)) / (1 - Q(n, 2**48))
             av = ivabs(grad[v]) * factor
             ay = ivabs(grad.get(y, (Q(0), Q(0)))) * factor
@@ -598,14 +643,14 @@ def source_context(cert):
             pad = max(pad, base / (a - slope))
         delta[v] = up_grid(pad)
         box[v] = (
-            max(box[v][0], min(Q(0), l) - eta * mag - delta[v]),
+            max(box[v][0], min(Q(0), lo) - eta * mag - delta[v]),
             min(box[v][1], max(Q(0), u) + eta * mag + delta[v]),
         )
     return eta, box, delta
 
 
-def row_allowance(e, box):
-    value, grad, err, n = interval_ad(e, box)
+def row_allowance(e, box, budget=None):
+    value, grad, err, n = interval_ad(e, box, budget)
     if n >= 2**40:
         raise Refusal("row arithmetic budget")
     factor = (1 + Q(n, 2**48)) / (1 - Q(n, 2**48))
@@ -618,13 +663,15 @@ def row_allowance(e, box):
     return up_grid(tolerance + err + emission), grad
 
 
-def quadratic_max(p, box):
+def quadratic_max(p, box, budget=None):
     total = p.get((), Q(0))
     for i in {k[0] for k in p if k}:
+        if budget is not None:
+            budget.charge()
         a = p.get((i, i), Q(0))
         b = p.get((i,), Q(0))
-        l, u = box[i]
-        total += max(a * l * l + b * l, a * u * u + b * u)
+        lo, u = box[i]
+        total += max(a * lo * lo + b * lo, a * u * u + b * u)
     return total
 
 
@@ -635,7 +682,7 @@ def compaction_rows(cert, relaxed, context=None):
     copyset = set()
     for block in cert.blocks:
         cert.budget.charge(len(block.terms))
-        part = row_allowance(cert.trees[block.partition], box)[0] if relaxed else Q(0)
+        part = row_allowance(cert.trees[block.partition], box, cert.budget)[0] if relaxed else Q(0)
         if len(block.ys) * eta + part >= 1:
             raise Refusal("partition rounding")
         remove |= set(block.aggregates) | block.links | {r for r, y, p in block.terms}
@@ -647,14 +694,14 @@ def compaction_rows(cert, relaxed, context=None):
             es[y] = {}
             for ar, x in block.aggregates.items():
                 cert.budget.charge()
-                ag, _ = row_allowance(cert.trees[ar], box)
+                ag, _ = row_allowance(cert.trees[ar], box, cert.budget)
                 e = ag
                 d = Q(0)
                 for v, (xx, yy) in block.copies.items():
                     if xx != x:
                         continue
-                    _, l, u, _ = cert.links[v]
-                    pad = eta * max(abs(l), abs(u)) + delta[v]
+                    _, lo, u, _ = cert.links[v]
+                    pad = eta * max(abs(lo), abs(u)) + delta[v]
                     if yy != y:
                         e += pad
                     else:
@@ -672,12 +719,12 @@ def compaction_rows(cert, relaxed, context=None):
                 )
         for r, k, p in block.terms:
             cert.budget.charge()
-            M = {y: quadratic_max(p, block.boxes[y]) for y in block.ys if y != k}
+            M = {y: quadratic_max(p, block.boxes[y], cert.budget) for y in block.ys if y != k}
             G = {y: Q(0) for y in block.ys}
             if relaxed:
                 for y in block.ys:
                     expanded = {
-                        i: (l - qs[y][i], u + qs[y][i]) for i, (l, u) in block.boxes[y].items()
+                        i: (lo - qs[y][i], u + qs[y][i]) for i, (lo, u) in block.boxes[y].items()
                     }
                     if y == k:
                         # Native source derivatives in the active sector only.
@@ -689,7 +736,7 @@ def compaction_rows(cert, relaxed, context=None):
                                     min(box[v][0], block.boxes[k][x][0] - qs[k][x]),
                                     max(box[v][1], block.boxes[k][x][1] + qs[k][x]),
                                 )
-                        nu, grad = row_allowance(cert.trees[r], sector)
+                        nu, grad = row_allowance(cert.trees[r], sector, cert.budget)
                         G[y] = (
                             nu
                             + sum(
@@ -702,11 +749,11 @@ def compaction_rows(cert, relaxed, context=None):
                     else:
                         G[y] = sum(
                             max(
-                                abs(2 * p.get((i, i), 0) * l + p.get((i,), 0)),
+                                abs(2 * p.get((i, i), 0) * lo + p.get((i,), 0)),
                                 abs(2 * p.get((i, i), 0) * u + p.get((i,), 0)),
                             )
                             * qs[y][i]
-                            for i, (l, u) in expanded.items()
+                            for i, (lo, u) in expanded.items()
                         )
             # Shadow uses the exact rounded selector: no second eta*M charge.
             row = dict(p)
@@ -725,27 +772,37 @@ def compaction_rows(cert, relaxed, context=None):
     return new, remove, copyset, box
 
 
-def build_expression(e, variables):
+def build_expression(e, variables, budget=None, memo=None):
     from discopt.modeling.core import Constant
 
+    memo = {} if memo is None else memo
+    if budget is not None:
+        budget.charge()
+    key = id(e)
+    if key in memo:
+        return memo[key]
     if e[0] == "n":
-        return Constant(float(e[1]))
-    if e[0] == "v":
-        return variables[e[1]]
-    a = build_expression(e[1], variables)
-    if e[0] == "neg":
-        return -a
-    b = build_expression(e[2], variables)
-    return {
-        "+": lambda: a + b,
-        "-": lambda: a - b,
-        "*": lambda: a * b,
-        "/": lambda: a / b,
-        "**": lambda: a**b,
-    }[e[0]]()
+        out = Constant(float(e[1]))
+    elif e[0] == "v":
+        out = variables[e[1]]
+    else:
+        a = build_expression(e[1], variables, budget, memo)
+        if e[0] == "neg":
+            out = -a
+        else:
+            b = build_expression(e[2], variables, budget, memo)
+            out = {
+                "+": lambda: a + b,
+                "-": lambda: a - b,
+                "*": lambda: a * b,
+                "/": lambda: a / b,
+                "**": lambda: a**b,
+            }[e[0]]()
+    memo[key] = out
+    return out
 
 
-def polynomial_expression(p, variables, box, outward=False):
+def polynomial_expression(p, variables, box, outward=False, budget=None):
     from discopt.modeling.core import Constant
 
     largest = max([Q(1)] + [abs(c) for c in p.values()])
@@ -755,6 +812,8 @@ def polynomial_expression(p, variables, box, outward=False):
     tree = ("n", Q(0))
     err = Q(0)
     for key, c in p.items():
+        if budget is not None:
+            budget.charge()
         value = float(c)
         weight = Q(1)
         term = Constant(value)
@@ -767,14 +826,14 @@ def polynomial_expression(p, variables, box, outward=False):
         expr = expr + term
         tree = ("+", tree, term_tree)
     if outward:
-        value, _, evaluation, _ = interval_ad(tree, box)
+        value, _, evaluation, _ = interval_ad(tree, box, budget)
         shift = (err + evaluation + Q(1, 2**48) * (ivabs(value) + 1)) / (1 - Q(1, 2**48))
         expr = expr - Constant(math.nextafter(float(up_grid(shift)), math.inf))
     return expr
 
 
 def transform(model, *, certificate, relaxed=False, upper_caps=None):
-    from discopt.modeling.core import Model, Constant, VarType
+    from discopt.modeling.core import Constant, Model, VarType
 
     cert = certificate
     context = source_context(cert) if relaxed else (Q(0), cert.bounds, {})
@@ -784,33 +843,36 @@ def transform(model, *, certificate, relaxed=False, upper_caps=None):
     new, remove, copies, box = compaction_rows(cert, relaxed, context)
     out = Model(name=model.name)
     mapping = {}
+    emission_memo = {}
     for i, v in enumerate(cert.variables):
+        cert.budget.charge()
         if i in copies:
             continue
-        l, u = cert.bounds[i]
+        lo, u = cert.bounds[i]
         if relaxed and i not in cert.binary:
-            l, u = box[i]
+            lo, u = box[i]
         if upper_caps and i in upper_caps:
             u = min(u, upper_caps[i])
         if v.var_type == VarType.BINARY:
             mapping[i] = out.binary(v.name)
-            mapping[i].lb = float(l)
+            mapping[i].lb = float(lo)
             mapping[i].ub = float(u)
         elif v.var_type == VarType.INTEGER:
-            mapping[i] = out.integer(v.name, lb=float(l), ub=float(u))
+            mapping[i] = out.integer(v.name, lb=float(lo), ub=float(u))
         else:
             mapping[i] = out.continuous(
                 v.name,
-                lb=math.nextafter(float(l), -math.inf) if relaxed else float(l),
+                lb=math.nextafter(float(lo), -math.inf) if relaxed else float(lo),
                 ub=math.nextafter(float(u), math.inf) if relaxed else float(u),
             )
     # Rebuild all remaining rows without changing their evaluator program.
     for r, c in enumerate(model._constraints):
+        cert.budget.charge()
         if r in remove:
             continue
-        e = build_expression(cert.trees[r], mapping)
+        e = build_expression(cert.trees[r], mapping, cert.budget, emission_memo)
         if relaxed:
-            nu, g = row_allowance(cert.trees[r], box)
+            nu, g = row_allowance(cert.trees[r], box, cert.budget)
             nu += sum(ivabs(g.get(i, (Q(0), Q(0)))) * Q(1, 100000) for i in cert.integral)
             if c.sense == "==":
                 out.subject_to(e <= math.nextafter(float(nu), math.inf))
@@ -819,8 +881,10 @@ def transform(model, *, certificate, relaxed=False, upper_caps=None):
             e = e - Constant(math.nextafter(float(nu), math.inf))
         out.subject_to(e == 0 if c.sense == "==" else e <= 0)
     for p, sense in new:
-        out.subject_to(polynomial_expression(p, mapping, box, outward=relaxed) <= 0)
-    out.minimize(build_expression(cert.objective, mapping))
+        out.subject_to(
+            polynomial_expression(p, mapping, box, outward=relaxed, budget=cert.budget) <= 0
+        )
+    out.minimize(build_expression(cert.objective, mapping, cert.budget, emission_memo))
     return out
 
 
@@ -840,7 +904,7 @@ def lift(cert, values):
 
 
 def checked(model, values):
-    from discopt.validation.feasibility import verify_point, snap_integers
+    from discopt.validation.feasibility import snap_integers, verify_point
 
     vec = np.array([float(np.asarray(values[v.name])) for v in model._variables])
     verdict = verify_point(model, vec, with_objective=True)
@@ -931,7 +995,8 @@ def finish(out, values, objective, bound, relative, absolute):
 def _marker(applicable, acted, seconds, reason=""):
     if os.environ.get("DISCOPT_FEATURE_MARKERS") == "1":
         print(
-            f"[feature] name=onoffhull applicable={int(applicable)} acted={int(acted)} seconds={seconds:.9f}",
+            f"[feature] name=onoffhull applicable={int(applicable)} "
+            f"acted={int(acted)} seconds={seconds:.9f}",
             flush=True,
         )
         if reason:
@@ -1042,7 +1107,7 @@ def prepare(model, entry):
             _, box, _ = source_context(cert)
             for i, u in caps.items():
                 box[i] = (box[i][0], min(box[i][1], u))
-            _, grad, err, _ = interval_ad(cert.objective, box)
+            _, grad, err, _ = interval_ad(cert.objective, box, cert.budget)
             err += sum(ivabs(grad.get(i, (Q(0), Q(0)))) * Q(1, 100000) for i in cert.integral)
             rb = shadow.solve(
                 time_limit=max(0.0, min(limit * 0.4, deadline - time.perf_counter())),

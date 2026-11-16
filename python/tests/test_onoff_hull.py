@@ -5,11 +5,12 @@ import math
 import time
 from fractions import Fraction as Q
 from types import SimpleNamespace
+
 import numpy as np
 import pytest
 from discopt import Model
-from discopt.modeling.core import SolveResult
 from discopt import _onoff_hull as h
+from discopt.modeling.core import SolveResult
 
 
 def model(*, integer=False, unbounded=False):
@@ -261,6 +262,7 @@ def test_interval_value_error_and_path_derivative_enclose_arithmetic():
 
 def test_refusal_does_not_spend_the_original_route_clock(monkeypatch):
     import sys
+
     from discopt.modeling import core
 
     class Captured(BaseException):
@@ -328,6 +330,43 @@ def test_column_conversion_checks_the_gate_deadline(monkeypatch):
     assert len(converted) == 6
 
 
+def test_column_preflight_checks_the_gate_deadline(monkeypatch):
+    from discopt.modeling.core import VarType
+
+    clock = [0.0]
+    seen = []
+
+    class Column:
+        var_type = VarType.BINARY
+        lb, ub = 0.0, 1.0
+
+        @property
+        def shape(self):
+            seen.append(self)
+            clock[0] += 1
+            return ()
+
+    m = model()
+    m._variables = [Column() for _ in range(100)]
+    monkeypatch.setattr(h, "time", SimpleNamespace(perf_counter=lambda: clock[0]))
+    with pytest.raises(h.Refusal, match="recognition budget"):
+        h.capture(m, h.Budget(5.0))
+    assert len(seen) == 6
+
+
+def test_constraint_preflight_stops_before_expression_work(monkeypatch):
+    m = model()
+    m._constraints = [m._constraints[0]] * 100
+    monkeypatch.setattr(h, "_MAX_VISITS", 60)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("expression work began after preflight exhausted its budget")
+
+    monkeypatch.setattr(h, "ast", unexpected)
+    with pytest.raises(h.Refusal, match="recognition budget"):
+        certificate(m)
+
+
 def test_deterministic_request_refuses_before_capture(monkeypatch):
     def unexpected(*args, **kwargs):
         pytest.fail("a deterministic request entered the wall-clock transformation")
@@ -347,3 +386,28 @@ def test_shared_expression_walks_have_bounded_work():
     assert h.poly(node, budget=budget) == {(0,): Q(2**100)}
     assert budget.visits < 500
     assert h.support(node) == {0}
+    affine_budget = h.Budget(time.perf_counter() + 10)
+    assert h.affine_program(node, affine_budget)
+    assert affine_budget.visits < 500
+    m = model()
+    x = m._variables[0]
+    emit_budget = h.Budget(time.perf_counter() + 10)
+    rebuilt = h.build_expression(node, {0: x}, emit_budget)
+    assert emit_budget.visits < 500
+    tree = h.ast(rebuilt, {id(x): 0}, h.Budget(time.perf_counter() + 10), {})
+    assert h.poly(tree) == {(0,): Q(2**100)}
+
+
+@pytest.mark.parametrize("walk", ["support", "affine", "emit"])
+def test_shared_walk_uses_the_callers_remaining_work(walk):
+    node = ("v", 0)
+    for _ in range(100):
+        node = ("+", node, node)
+    budget = h.Budget(time.perf_counter() + 10, visits=h._MAX_VISITS - 5)
+    with pytest.raises(h.Refusal, match="recognition budget"):
+        if walk == "support":
+            h.support(node, budget)
+        elif walk == "affine":
+            h.affine_program(node, budget)
+        else:
+            h.build_expression(node, {0: model()._variables[0]}, budget)
