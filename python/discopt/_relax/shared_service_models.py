@@ -239,11 +239,23 @@ def qualify(model, stations, items, objective, chosen, end):
     for st in stations:
         box[st.s] = Interval(floors[st.s], floors[st.s]+slack/st.F)
         for m in st.modes:
+            from discopt._relax.shared_service_tolerance import affine_magnitude, CHECK_EPS
+            columns = {id(v): j for j, v in enumerate(vs)}
+            link, con, _ = m.link
+            count = [0]
+            at, ay, constant = affine_magnitude(con.body, columns, m.t, m.y, count)
+            count_ops = 2*count[0]+4
+            gamma = count_ops*UNIT/(1-count_ops*UNIT)
+            rho = CHECK_EPS*(1+gamma)+gamma
+            a, b = link[(m.t,)], abs(link[(m.y,)])
+            require(a > rho*at, 'off-link envelope')
+            hi = (b*(1+dy)+CHECK_EPS+(2*count_ops+8)*TINY+
+                  rho*(ay*(1+dy)+constant))/(a-rho*at)
             lb, ub = float(vs[m.t].lb), float(vs[m.t].ub)
-            margin = Q(ABS_TOL)+Q(BOUND_REL_TOL)*abs(Q(ub)) if math.isfinite(ub) else None
-            require(margin is not None, 'finite utilization ceiling')
-            box[m.t] = Interval(Q(lb)-Q(ABS_TOL)-Q(BOUND_REL_TOL)*abs(Q(lb))-8*UNIT,
-                                Q(ub)+margin+8*UNIT*(1+abs(Q(ub))))
+            if math.isfinite(ub):
+                hi = min(hi, Q(ub)+Q(ABS_TOL)+Q(BOUND_REL_TOL)*abs(Q(ub))+
+                         8*UNIT*(1+abs(Q(ub))))
+            box[m.t] = Interval(Q(lb)-Q(ABS_TOL)-Q(BOUND_REL_TOL)*abs(Q(lb))-8*UNIT, hi)
     columns = {id(v): j for j, v in enumerate(vs)}
     work = [0]
     def allowance(con, local=None):
@@ -370,10 +382,20 @@ def paid_price(st, pi, anchors, end, nodes):
             a = m.b-st.omega+v-g*x
             supports.append(integer_support(a, [v+g*st.d[i] for i, v in zip(order, q)]))
         cap = C+m.R
-        den = math.lcm(cap.denominator, *(d.denominator for d in st.d))
+        den = math.lcm(C.denominator, m.R.denominator, *(d.denominator for d in st.d))
         weights = [str(st.d[i].numerator*(den//st.d[i].denominator)) for i in order]
+        base = m.b-st.omega-st.F*st.ds
+        floor = m.b-st.omega+st.F*(st.lo-st.ds)
+        fc = st.F*m.c
+        costden = math.lcm(base.denominator, floor.denominator, fc.denominator,
+                           *(v.denominator for v in q))
+        def scaled(v):
+            return str(v.numerator*(costden//v.denominator))
+        leaf = (str(C.numerator*(den//C.denominator)),
+                str(m.R.numerator*(den//m.R.denominator)), str(costden),
+                scaled(base), scaled(floor), scaled(fc), list(map(scaled, q)))
         num, denominator, visits, finished = _price(weights, str(cap.numerator*(den//cap.denominator)),
-            supports, max(0., end-time.perf_counter()), max(0, 2000000-nodes))
+            supports, max(0., end-time.perf_counter()), max(0, 2000000-nodes), leaf)
         nodes += visits
         best = min(best, Q(int(num), int(denominator)))
         complete &= finished

@@ -145,15 +145,17 @@ fn integer(s: &str) -> PyResult<BigInt> {
     }
     BigInt::from_str(s).map_err(|_| PyValueError::new_err("station integer"))
 }
-/// Bound the minimum of certified rational supports, including every open
+/// Bound a mode by exact leaf costs and certified supports, including every open
 /// frontier on interruption. All pruning comparisons use arbitrary integers.
 #[pyfunction]
+#[pyo3(signature = (weights, capacity, raw, seconds, limit, leaf=None))]
 pub fn service_price(
     weights: Vec<String>,
     capacity: String,
     raw: Vec<(String, String, Vec<String>)>,
     seconds: f64,
     limit: u64,
+    leaf: Option<(String, String, String, String, String, String, Vec<String>)>,
 ) -> PyResult<(String, String, u64, bool)> {
     let n = weights.len();
     if n == 0
@@ -200,7 +202,40 @@ pub fn service_price(
             suffix,
         });
     }
+    struct Leaf {
+        c: BigInt,
+        r: BigInt,
+        den: BigInt,
+        base: BigInt,
+        floor: BigInt,
+        fc: BigInt,
+        q: Vec<BigInt>,
+    }
+    let leaf = if let Some((c, r, den, base, floor, fc, q)) = leaf {
+        let v = Leaf {
+            c: integer(&c)?,
+            r: integer(&r)?,
+            den: integer(&den)?,
+            base: integer(&base)?,
+            floor: integer(&floor)?,
+            fc: integer(&fc)?,
+            q: q.iter().map(|s| integer(s)).collect::<PyResult<_>>()?,
+        };
+        if v.c <= BigInt::zero()
+            || v.r < BigInt::zero()
+            || &v.c + &v.r != capacity
+            || v.den <= BigInt::zero()
+            || v.fc <= BigInt::zero()
+            || v.q.len() != n
+        {
+            return Err(PyValueError::new_err("station leaf"));
+        }
+        Some(v)
+    } else {
+        None
+    };
     struct Search {
+        leaf: Option<Leaf>,
         weights: Vec<BigInt>,
         capacity: BigInt,
         s: Vec<Support>,
@@ -211,7 +246,13 @@ pub fn service_price(
         complete: bool,
     }
     impl Search {
-        fn visit(&mut self, k: usize, load: &BigInt, chosen: &mut [BigInt]) -> Option<Ratio> {
+        fn visit(
+            &mut self,
+            k: usize,
+            load: &BigInt,
+            chosen: &mut [BigInt],
+            cost: &BigInt,
+        ) -> Option<Ratio> {
             if load >= &self.capacity {
                 return None;
             }
@@ -235,17 +276,35 @@ pub fn service_price(
                 return Some(lower);
             }
             if k == self.weights.len() {
-                self.best = Some(lower.clone());
-                return Some(lower);
+                let value = if let Some(t) = &self.leaf {
+                    let x = (load - &t.r).max(BigInt::zero());
+                    let gap = &t.c - &x;
+                    let rational = &t.base * &gap + &t.fc * &x;
+                    Ratio {
+                        num: rational.max(&t.floor * &gap) + cost * &gap,
+                        den: &t.den * &gap,
+                    }
+                } else {
+                    lower
+                };
+                if self.best.as_ref().is_none_or(|b| value.less(b)) {
+                    self.best = Some(value.clone());
+                }
+                return Some(value);
             }
             for (h, t) in self.s.iter().enumerate() {
                 chosen[h] += &t.terms[k];
             }
-            let left = self.visit(k + 1, &(load + &self.weights[k]), chosen);
+            let nextcost = if let Some(t) = &self.leaf {
+                cost + &t.q[k]
+            } else {
+                cost.clone()
+            };
+            let left = self.visit(k + 1, &(load + &self.weights[k]), chosen, &nextcost);
             for (h, t) in self.s.iter().enumerate() {
                 chosen[h] -= &t.terms[k];
             }
-            let right = self.visit(k + 1, load, chosen);
+            let right = self.visit(k + 1, load, chosen, cost);
             match (left, right) {
                 (Some(a), Some(b)) => Some(if a.less(&b) { a } else { b }),
                 (a, b) => a.or(b),
@@ -254,6 +313,7 @@ pub fn service_price(
     }
     let count = supports.len();
     let mut s = Search {
+        leaf,
         weights,
         capacity,
         s: supports,
@@ -264,7 +324,12 @@ pub fn service_price(
         complete: true,
     };
     let bound = s
-        .visit(0, &BigInt::zero(), &mut vec![BigInt::zero(); count])
+        .visit(
+            0,
+            &BigInt::zero(),
+            &mut vec![BigInt::zero(); count],
+            &BigInt::zero(),
+        )
         .ok_or_else(|| PyValueError::new_err("empty station domain"))?;
     Ok((
         bound.num.to_string(),

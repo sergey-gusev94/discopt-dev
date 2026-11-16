@@ -1,0 +1,152 @@
+"""Paid station bounds, exact pricing and baseline frame/refusal contracts."""
+from fractions import Fraction as Q
+import itertools
+import json
+import os
+import subprocess
+import sys
+import time
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+from discopt.modeling.core import Model
+from discopt._relax import shared_service_models as feature
+from discopt._relax import shared_service_entry as entry
+from discopt._rust import service_price
+
+pytestmark = pytest.mark.unit
+
+
+def station(opening=2, conditional=False, scale=1.):
+    model = Model('station-contract')
+    s = model.continuous('s', lb=0)
+    ts = [model.continuous(f't{k}', lb=0, ub=1) for k in range(2)]
+    ys = [model.binary(f'y{k}') for k in range(2)]
+    z = model.binary('z')
+    model.subject_to(scale*(z-1) == 0)
+    model.subject_to(ys[0]+ys[1] <= 1)
+    model.subject_to(z-4*ts[0]-8*ts[1] == 0)
+    for t, y in zip(ts, ys):
+        model.subject_to(t-y <= 0)
+        model.subject_to(s*t+t-s*y <= 0 if conditional else t-s/(1+s) <= 0)
+    model.minimize(s+opening*ys[0]+(2*opening+1)*ys[1])
+    return model
+
+
+def test_native_float_proposals_have_no_certification_role():
+    # Independently enumerate the minimum of three rational supports. Their
+    # integer tree bound remains valid on every interrupted frontier.
+    d = [2, 3, 5, 7]
+    supports = [(Q(1, 3), [Q(-3, 7), Q(1, 5), Q(-2), Q(4)]),
+                (Q(-4), [Q(2), Q(-1), Q(1), Q(3, 2)]),
+                (Q(0), [Q(-1), Q(0), Q(-1), Q(0)])]
+    raw = [feature.integer_support(a, terms) for a, terms in supports]
+    values = []
+    for bits in itertools.product((0, 1), repeat=4):
+        if sum(x*y for x, y in zip(bits, d)) < 12:
+            values.append(max(a+sum(x*y for x, y in zip(bits, terms)) for a, terms in supports))
+    exact = min(values)
+    for budget in (0, 1, 5, 10000):
+        num, den, nodes, complete = service_price(list(map(str, d)), '12', raw, 1., budget)
+        lower = Q(int(num), int(den))
+        assert lower <= exact
+        if complete:
+            assert lower == exact
+    num, den, _, complete = service_price(list(map(str, d)), '12', raw, 0., 10000)
+    assert Q(int(num), int(den)) <= exact
+
+
+def test_recognizes_both_forms_and_preserves_cheaper_near_integral_fibers():
+    from discopt.validation.feasibility import check_constraints, check_variable_bounds
+    from discopt._tape_nlp_evaluator import make_evaluator
+    for conditional in (False, True):
+        for opening in (2**20, 2**30):
+            m = station(opening, conditional)
+            before = list(m._constraints)
+            row = feature.prepare(m)
+            assert row is not None
+            assert all(a is b for a, b in zip(before, m._constraints))
+            # Plain rows permit the exact recourse at a near-integral y. The
+            # conditional row is loosened by raising s slightly; both savings
+            # remain far larger than native roundoff.
+            y = 1-2**-21
+            s = 1/3 if not conditional else .25/(y-.25)
+            x = np.array([s, .25, 0., y, 0., 1.])
+            assert check_variable_bounds(m, x).ok
+            assert check_constraints(m, x, evaluator=make_evaluator(m)).ok
+            m._constraints.append(row)
+            assert check_constraints(m, x, evaluator=make_evaluator(m)).ok
+            exact = Q(opening)+Q(1, 3)
+            actual = Q(float(s))+Q(opening)*Q(y)
+            assert exact-actual > (Q(49, 100) if opening == 2**20 else Q(511))
+
+
+def test_small_assignment_scale_and_extra_coupling_refuse():
+    m = station(scale=1e-9)
+    assert feature.prepare(m) is None
+    m = station()
+    m.subject_to(m._variables[0] <= 5)
+    assert feature.prepare(m) is None
+
+
+def test_refusal_leaves_arguments_budget_and_model_untouched(monkeypatch):
+    import discopt.modeling.core as core
+    calls = []
+    def solve(model, time_limit=17., gap_tolerance=0.):
+        calls.append((time_limit, gap_tolerance, tuple(model._constraints)))
+        return SimpleNamespace()
+    monkeypatch.setattr(feature, 'prepare', lambda *a: None)
+    monkeypatch.setattr(core, '_SHARED_SERVICE_MODELS_ENABLED', False)
+    baseline = core._solve_leaves_model_unchanged(solve)
+    active = entry.enabled_solve(solve, baseline)
+    m = station()
+    rows = tuple(m._constraints)
+    active(m, 19., gap_tolerance=0.)
+    assert calls == [(19., 0., rows)]
+    assert tuple(m._constraints) == rows
+    for attr in ('co_nlocals', 'co_cellvars', 'co_stacksize'):
+        assert getattr(active.__code__, attr) == getattr(baseline.__code__, attr)
+
+
+def test_retained_action_charges_once_and_restores_rows(monkeypatch):
+    import discopt.modeling.core as core
+    m = station()
+    rows = tuple(m._constraints)
+    added = m._variables[0] >= 0
+    def solve(model, time_limit=17.):
+        assert len(model._constraints) == len(rows)+1
+        assert time_limit < 19.
+        return SimpleNamespace()
+    monkeypatch.setattr(feature, 'prepare', lambda *a: added)
+    monkeypatch.setattr(core, '_SHARED_SERVICE_MODELS_ENABLED', False)
+    baseline = core._solve_leaves_model_unchanged(solve)
+    entry.enabled_solve(solve, baseline)(m, time_limit=19.)
+    assert tuple(m._constraints) == rows
+
+
+def test_import_time_snapshot_and_baseline_entry_fingerprints(monkeypatch):
+    script = '''
+import json, os
+from discopt.modeling.core import Model
+from discopt.solver import solve_model
+
+def shape(f):
+ out=[]
+ while True:
+  c=f.__code__;out.append([c.co_nlocals,len(c.co_cellvars),len(c.co_freevars),c.co_stacksize])
+  if not hasattr(f,'__wrapped__'):return out
+  f=f.__wrapped__
+print(json.dumps([shape(Model.solve),shape(solve_model)]))
+'''
+    values=[]
+    for state in ('0', '1'):
+        env=dict(os.environ, DISCOPT_SHARED_SERVICE_MODELS=state)
+        p=subprocess.run([sys.executable,'-c',script],text=True,capture_output=True,env=env,check=True)
+        values.append(json.loads(p.stdout.strip().splitlines()[-1]))
+    assert values[0] == values[1]
+    # This test deliberately changes availability after import: dispatch keeps
+    # the original optional-backend snapshot, rather than probing each solve.
+    saved=entry.AVAILABLE
+    monkeypatch.setenv('DISCOPT_SHARED_SERVICE_MODELS', '0')
+    assert entry.AVAILABLE is saved
