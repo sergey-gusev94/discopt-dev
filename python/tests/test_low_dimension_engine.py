@@ -14,7 +14,8 @@ import discopt.modeling.core as core
 from discopt.solvers import lowdim
 
 
-def test_owner_frame_is_pinned_to_baseline():
+def test_owner_frame_is_pinned_to_baseline(monkeypatch):
+    monkeypatch.setattr(core, "_lowdim_try_solve", lowdim.try_solve, raising=False)
     code = core._solve_leaves_model_unchanged(lambda *a, **k: None).__code__
     assert code.co_varnames == (
         "model",
@@ -102,3 +103,8 @@ def test_native_objective_crossing_refuses(monkeypatch):
         feasibility, "verify_point", lambda *a, **k: feasibility.VerifyResult(True, -100.0)
     )
     assert lowdim.try_solve(model, (), {"time_limit": 60.0}) is None
+
+
+def test_off_import_does_not_load_proof_library():
+    command = "import os,sys; os.environ['DISCOPT_LOW_DIMENSION_ENGINE']='0'; import discopt.modeling.core; assert 'discopt.solvers.lowdim' not in sys.modules"
+    subprocess.run([sys.executable, "-c", command], check=True)

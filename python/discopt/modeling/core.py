@@ -6198,7 +6198,11 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
             _SOLVE_OWNED_MODELS.reset(token)
 
 
-from discopt.solvers.lowdim import AVAILABLE as _LOWDIM_AVAILABLE, try_solve as _lowdim_try_solve
+import os as _lowdim_os
+
+_LOWDIM_AVAILABLE = False
+if _lowdim_os.environ.get("DISCOPT_LOW_DIMENSION_ENGINE", "0") == "1":
+    from discopt.solvers.lowdim import AVAILABLE as _LOWDIM_AVAILABLE, try_solve as _lowdim_try_solve
 
 
 def _solve_leaves_model_unchanged(fn):
