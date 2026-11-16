@@ -107,9 +107,8 @@ def capture(model, work):
     from discopt.modeling.core import (
         Variable, Constant, BinaryOp, UnaryOp, SumOverExpression, ObjectiveSense,
     )
-    from discopt.validation.feasibility import has_declared_logic, BOUND_REL_TOL, ABS_TOL
     require(model._objective is not None and model._objective.sense == ObjectiveSense.MINIMIZE)
-    require(not has_declared_logic(model) and not model._num_builder_constraint_rows())
+    require(not model._num_builder_constraint_rows())
     vs = list(model._variables)
     require(0 < len(vs) <= 4096 and 0 < len(model._constraints) <= 20_000)
     lower, upper, binary = [], [], set()
@@ -122,6 +121,10 @@ def capture(model, work):
             require(l == 0 and u == 1)
             binary.add(j)
         lower.append(Q(l)); upper.append(Q(u))
+    # Most unrelated models fail the scalar finite-domain screen. Do not load
+    # the native validation stack for a refusal that needs none of its rules.
+    from discopt.validation.feasibility import has_declared_logic, BOUND_REL_TOL, ABS_TOL
+    require(not has_declared_logic(model))
     ids = {id(v): j for j, v in enumerate(vs)}
     mags = [positive_up(max(abs(float(l)), abs(float(u))) * (1+BOUND_REL_TOL) + ABS_TOL)
             for l, u in zip(lower, upper)]
@@ -804,8 +807,6 @@ class _Call:
 
 def _prepare(state):
     from discopt.modeling.core import SolveResult, _PREWORK
-    from discopt.validation.feasibility import verify_point
-    from discopt.solver import _resolve_abs_gap_tolerance
     call = state.signature.bind(*state.args, **state.kwargs)
     call.apply_defaults()
     a = call.arguments
@@ -824,7 +825,6 @@ def _prepare(state):
     except (TypeError, ValueError):
         return
     require(math.isfinite(limit) and limit > 0 and math.isfinite(relative) and relative >= 0, "budget")
-    absolute = _resolve_abs_gap_tolerance(a.get("abs_gap_tolerance"))
     model = state.model
     # A cheap bounded domain screen precedes polynomial capture.
     require(0 < len(model._variables) <= 4096 and 0 < len(model._constraints) <= 20_000)
@@ -832,6 +832,9 @@ def _prepare(state):
     work = Work(0.9*total_budget)
     data = capture(model, work)
     s = Structure(data, work)
+    from discopt.validation.feasibility import verify_point
+    from discopt.solver import _resolve_abs_gap_tolerance
+    absolute = _resolve_abs_gap_tolerance(a.get("abs_gap_tolerance"))
     state.applicable = True
     work.stage(50_000_000)
     capacity, error = s.allowance()
