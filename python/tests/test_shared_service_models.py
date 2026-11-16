@@ -200,3 +200,21 @@ import scipy.optimize
 assert not entry.AVAILABLE
 """
     subprocess.run([sys.executable,'-c',script],env=dict(os.environ,DISCOPT_SHARED_SERVICE_MODELS='0'),check=True,capture_output=True,text=True)
+
+
+def test_nested_models_do_not_reopen_feature_budget(monkeypatch):
+    import discopt.modeling.core as core
+    outer,inner=station(),station()
+    seen=[]
+    def refuse(model,*args):
+        seen.append(model)
+        return None
+    def solve(model,time_limit=17.):
+        if model is outer:
+            active(inner,time_limit=17.)
+        return SimpleNamespace()
+    monkeypatch.setattr(feature,'prepare',refuse)
+    monkeypatch.setattr(core,'_SHARED_SERVICE_MODELS_ENABLED',False)
+    active=entry.enabled_solve(solve,core._solve_leaves_model_unchanged(solve))
+    active(outer,time_limit=19.)
+    assert seen == [outer]

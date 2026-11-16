@@ -22,7 +22,7 @@ class _Call:
         self.context = core._solve_owns_model(model)
         self.owner = self.context.__enter__()
         try:
-            if self.owner:
+            if self.owner and len(core._SOLVE_OWNED_MODELS.get()) == 1:
                 bound = dispatch.signature.bind_partial(model, *args, **kwargs)
                 # User callbacks and alternate backends can change the model or
                 # bypass the constraint floor, so these routes refuse unchanged.
