@@ -296,8 +296,11 @@ def try_solve_levels(model, *, deadline, activity=None, max_action_seconds=300.0
         activity = {}
     started = time.perf_counter()
     try:
-        gate_seconds = min(0.6, 0.01 * max(0, deadline - started))
-        budget = _Budget(min(deadline, started + gate_seconds))
+        # Static admission uses the private integer-work and storage caps.
+        # The clock only aborts an unfinished attempt, with a tenth of the
+        # half-time allowance reserved for returning to the ordinary solve.
+        backstop = started + 0.9 * min(300.0, max(0.0, (deadline - started) / 2))
+        budget = _Budget(backstop)
         if not _algebraic_source(model, budget, max_rows=1):
             return None
         from discopt.validation.feasibility import verify_point
@@ -457,13 +460,11 @@ def try_solve_levels(model, *, deadline, activity=None, max_action_seconds=300.0
         activity["applicable"] = True
         from discopt._rust import boolean_levels_solve
 
-        remaining = deadline - time.perf_counter()
-        action_started = time.perf_counter()
-        action_seconds = min(300.0, max_action_seconds, remaining / 2)
+        action_seconds = min(max_action_seconds, max(0.0, backstop - time.perf_counter()))
         answer = boolean_levels_solve(integer_fields, integer_edges, first, second, action_seconds)
         if answer is None:
             return None
-        check_budget = _Budget(min(deadline, action_started + action_seconds))
+        check_budget = _Budget(backstop)
         if (
             not _algebraic_source(model, check_budget, max_rows=1)
             or model._objective.sense != objective_sense

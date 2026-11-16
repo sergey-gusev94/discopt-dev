@@ -122,25 +122,12 @@ fn filled<T: Copy>(n: usize, value: T) -> Option<Vec<T>> {
 struct Progress {
     began: Instant,
     seconds: f64,
-    total: u64,
-    checkpoint: u64,
-    completed: u64,
-    decided: bool,
 }
 impl Progress {
     fn check(&mut self) -> Option<()> {
         let elapsed = self.began.elapsed().as_secs_f64();
         if elapsed >= self.seconds {
             return None;
-        }
-        if !self.decided
-            && self.completed > 0
-            && (self.completed >= self.checkpoint || elapsed >= 0.02 * self.seconds)
-        {
-            self.decided = true;
-            if elapsed * (self.total as f64) / (self.completed as f64) > self.seconds {
-                return None;
-            }
         }
         Some(())
     }
@@ -242,7 +229,6 @@ fn run<T: Cost>(p: Pass<'_>, progress: &mut Progress) -> Option<(i64, Vec<u8>)> 
         let visits = pow(ext.len() - usize::from(p.flip))?;
         let oldmask = pow(previous)? - 1;
         let (mut gray, mut keep, mut leave) = (0u64, 0u64, 0u64);
-        let mut accounted = 0;
         for j in 0..visits {
             if j > 0 {
                 let changed = j.trailing_zeros() as usize;
@@ -251,8 +237,6 @@ fn run<T: Cost>(p: Pass<'_>, progress: &mut Progress) -> Option<(i64, Vec<u8>)> 
                 leave ^= leftbit[changed];
             }
             if j & 4095 == 0 {
-                progress.completed += j - accounted;
-                accounted = j;
                 progress.check()?;
             }
             let sign = if (gray >> previous) & 1 == 1 { 1 } else { -1 };
@@ -281,7 +265,6 @@ fn run<T: Cost>(p: Pass<'_>, progress: &mut Progress) -> Option<(i64, Vec<u8>)> 
                 }
             }
         }
-        progress.completed += visits - accounted;
         if p.recover {
             traces.push(Trace {
                 kept: kept.clone(),
@@ -418,15 +401,8 @@ pub fn solve(
         tracebound,
         width,
     };
-    let divisor = if flip { 2 } else { 1 };
-    let mut progress = Progress {
-        began,
-        seconds,
-        total: 2 * (first.trace + second.trace) / divisor,
-        checkpoint: (2 * first.trace / divisor / 50).max(1),
-        completed: 0,
-        decided: false,
-    };
+    // Integer work and memory determine admission; elapsed throughput does not.
+    let mut progress = Progress { began, seconds };
     let (value, point) = if e == 2 {
         run::<i16>(pass(orders[0], 1, false, true, l1), &mut progress)?
     } else {
@@ -500,6 +476,16 @@ mod tests {
                 assert_eq!(got.flip, trial % 2 == 0);
             }
         }
+    }
+    #[test]
+    fn clock_is_only_a_backstop() {
+        let mut clock = Progress {
+            began: Instant::now() - std::time::Duration::from_secs(30),
+            seconds: 300.0,
+        };
+        assert!(clock.check().is_some());
+        clock.seconds = 1.0;
+        assert!(clock.check().is_none());
     }
     #[test]
     fn refusal_contracts() {

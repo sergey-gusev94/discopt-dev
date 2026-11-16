@@ -212,3 +212,25 @@ else:
 """.replace("ROUTE", repr(route))
     env = dict(os.environ, DISCOPT_BOOLEAN_EXACT="1", DISCOPT_BOOLEAN_EXACT_LEVELS="1")
     subprocess.run([sys.executable, "-c", code], env=env, check=True, timeout=90)
+
+
+def test_level_gate_uses_work_caps_and_a_margin_backstop(monkeypatch):
+    # Advance the Python detector by a second: the previous 0.6 s gate would
+    # refuse. Static admission still reaches native work, with the remainder
+    # of the 90%-of-half allowance, rather than a throughput prediction.
+    now = [100.0]
+    monkeypatch.setattr(levels.time, "perf_counter", lambda: now[0])
+    real_orders = levels._orders
+
+    def slow_orders(*args):
+        now[0] += 1.0
+        return real_orders(*args)
+
+    monkeypatch.setattr(levels, "_orders", slow_orders)
+    import discopt._rust as native
+
+    calls = []
+    monkeypatch.setattr(native, "boolean_levels_solve", lambda *a: calls.append(a[-1]))
+    activity = {}
+    assert levels.try_solve_levels(layered(), deadline=160.0, activity=activity) is None
+    assert activity["applicable"] and calls == [26.0]
