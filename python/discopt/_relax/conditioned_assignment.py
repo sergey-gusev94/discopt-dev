@@ -700,7 +700,7 @@ def _finish(model, result, saved):
                             "completed": 0, "below_bound_incumbents": 0}
     result.solver_stats = stats
     upper = getattr(result, "objective", None)
-    if upper is not None and math.isfinite(upper) and lower > math.nextafter(upper, math.inf):
+    if upper is not None and math.isfinite(upper) and lower > upper:
         stats["onehotfloor"]["below_bound_incumbents"] = 1
         # The scalar never entered ordinary pruning. Withdraw this publication,
         # keep the native result, and require an original-model audit. No gain credit.

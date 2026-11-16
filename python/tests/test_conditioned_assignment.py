@@ -160,12 +160,22 @@ def test_bound_survives_none_native_and_contradiction_is_not_a_gain():
     ca.finish(m, r)
     assert r.bound is None
     assert r.solver_stats["onehotfloor"]["below_bound_incumbents"] == 1
-    # A single conversion ulp on a completed equality is not a contradiction.
-    ca._sessions[m] = (math.nextafter(1.0, math.inf), 0, c)
-    r = SolveResult(status="feasible", objective=1.0, bound=None, gap=1, bound_valid=False,
+
+
+@pytest.mark.parametrize("bound", [1.0, 1073741827.0, 1000000000003.0])
+def test_one_ulp_lower_incumbent_withdraws_scalar(bound):
+    from discopt.modeling.core import SolveResult
+    m = Model()
+    x = m.binary("x")
+    m.minimize(x)
+    upper = math.nextafter(bound, -math.inf)
+    ca._sessions[m] = (bound, 0, ca.Certificate(Q(3)))
+    r = SolveResult(status="feasible", objective=upper, bound=None, gap=1, bound_valid=False,
                     gap_certified=False, x={"x": np.asarray(1.0)}, _model=m)
     ca.finish(m, r)
-    assert r.solver_stats["onehotfloor"]["below_bound_incumbents"] == 0
+    assert r.bound is None and not r.bound_valid
+    assert r.solver_stats["onehotfloor"]["below_bound_incumbents"] == 1
+    assert m not in ca._sessions
 
 
 def test_native_complete_search_and_owner_cleanup(monkeypatch):
