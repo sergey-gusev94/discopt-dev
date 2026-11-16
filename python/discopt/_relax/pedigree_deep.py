@@ -46,6 +46,7 @@ MAX_BYTES = 128 * 1024**2
 # 256 bytes per entry covers tuples, coefficient floats and list over-allocation.
 MAX_PENDING_TERMS = 8192
 TRAVERSAL_RESERVE = 256 * MAX_PENDING_TERMS
+CLOCK_BACKSTOP = 120
 
 
 class PointRefusal(Refuse):
@@ -73,10 +74,11 @@ class Budget:
     def charge(self, n=1):
         self.work += n
         if self.work > 128_000_000 or time.perf_counter() > self.deadline:
-            raise Refuse(
+            reason = (
                 f"deep work or construction deadline: work={self.work}, visits={self.visits}, "
                 f"remaining={self.deadline - time.perf_counter():.3f}"
             )
+            raise Refuse(reason)
 
     def visit(self):
         self.visits += 1
@@ -114,6 +116,13 @@ def _multiply(a, b):
     return c
 
 
+def _coordinate(refs, variable, index):
+    try:
+        return refs[(id(variable), index)]
+    except KeyError as exc:
+        raise Refuse("missing variable incidence") from exc
+
+
 def terms(root, refs, budget):
     """Iterative scalar-term walk; no intermediate million-entry rational map."""
     if getattr(root, "shape", None) != ():
@@ -148,7 +157,7 @@ def terms(root, refs, budget):
             if isinstance(a, Constant):
                 coef = _multiply(coef, _scalar_float(a.value))
             elif isinstance(a, Variable) and getattr(a, "shape", None) == ():
-                factors.append(legacy.coordinate(refs, a, 0))
+                factors.append(_coordinate(refs, a, 0))
             elif (
                 isinstance(a, IndexExpression)
                 and isinstance(a.base, Variable)
@@ -158,7 +167,7 @@ def terms(root, refs, budget):
                 j = int(a.index)
                 if not -a.base.size <= j < a.base.size:
                     raise Refuse("index range")
-                factors.append(legacy.coordinate(refs, a.base, j % a.base.size))
+                factors.append(_coordinate(refs, a.base, j % a.base.size))
             elif isinstance(a, BinaryOp) and a.op == "*":
                 todo.extend((a.left, a.right))
             elif (
@@ -215,6 +224,46 @@ class Factor:
     height: list
     denominators: list
     units: list
+
+
+def _verify_factor(k, parents, scale_q, budget):
+    """Authorize every proposed factor entry independently of leaf search."""
+    n = len(k)
+    # B=2(I-P): check the full upper triangle, including zeros. Exact
+    # symmetry proves the lower triangle without repeating the arithmetic.
+    pa = np.array([ps[0] if ps else n for ps in parents])
+    pb = np.array([ps[1] if ps else n for ps in parents])
+    diagonal_q = []
+    suffix_width = np.cumsum([1 + len(ps) for ps in parents][::-1])[::-1]
+    for i, ps in enumerate(parents):
+        budget.charge((1 + len(ps)) * n + int(suffix_width[i]))
+        row = 2 * k[i].astype(np.int64)
+        for p in ps:
+            row -= k[p]
+        ext = np.append(row, 0)
+        checked = 2 * row[i:] - ext[pa[i:]] - ext[pb[i:]]
+        d = int(checked[0])
+        checked[0] = 0
+        if d <= 0 or np.any(checked):
+            raise Refuse("exact pedigree factor certificate")
+        diagonal_q.append(legacy.bounded(scale_q * d / (4 * GRID)))
+    return diagonal_q
+
+
+def _aggregate_weights(parents, order, budget):
+    n = len(parents)
+    budget.charge(n * n)
+    t = np.zeros((n, n), dtype=np.int32)
+    for i in order:
+        budget.charge(n)
+        t[i, i] = DEN
+        if parents[i]:
+            p, q = parents[i]
+            total = t[p].astype(np.int64) + t[q]
+            if np.any(total % 2) or np.max(total) > 2 * DEN:
+                raise Refuse("aggregate denominator ceiling")
+            t[i] += (total // 2).astype(np.int32)
+    return t
 
 
 def recognize(a, selected, budget):
@@ -306,36 +355,9 @@ def recognize(a, selected, budget):
     if len(deletion) != n:
         raise Refuse("no complete acyclic parent proposal")
     order = deletion[::-1]
-    # B=2(I-P): check the full upper triangle, including zeros. Exact
-    # symmetry proves the lower triangle without repeating the arithmetic.
-    pa = np.array([ps[0] if ps else n for ps in parents])
-    pb = np.array([ps[1] if ps else n for ps in parents])
-    diagonal_q = []
-    suffix_width = np.cumsum([1 + len(ps) for ps in parents][::-1])[::-1]
     scale_q = Q(scale)
-    for i, ps in enumerate(parents):
-        budget.charge((1 + len(ps)) * n + int(suffix_width[i]))
-        row = 2 * k[i].astype(np.int64)
-        for p in ps:
-            row -= k[p]
-        ext = np.append(row, 0)
-        checked = 2 * row[i:] - ext[pa[i:]] - ext[pb[i:]]
-        d = int(checked[0])
-        checked[0] = 0
-        if d <= 0 or np.any(checked):
-            raise Refuse("exact pedigree factor certificate")
-        diagonal_q.append(legacy.bounded(scale_q * d / (4 * GRID)))
-    budget.charge(n * n)
-    t = np.zeros((n, n), dtype=np.int32)
-    for i in order:
-        budget.charge(n)
-        t[i, i] = DEN
-        if parents[i]:
-            p, q = parents[i]
-            total = t[p].astype(np.int64) + t[q]
-            if np.any(total % 2) or np.max(total) > 2 * DEN:
-                raise Refuse("aggregate denominator ceiling")
-            t[i] += (total // 2).astype(np.int32)
+    diagonal_q = _verify_factor(k, parents, scale_q, budget)
+    t = _aggregate_weights(parents, order, budget)
     budget.charge(n * n)
     height = t[np.asarray(selected, dtype=bool)].sum(axis=0, dtype=np.int64)
     denominators, units = [], []
@@ -436,7 +458,7 @@ def _affine_guard(poly, side, sense, selected, visits):
 def plan(model, deadline):
     from .binary_multilinear_reform import _model_carries_unsupported_state
 
-    budget = Budget(min(deadline, time.perf_counter() + 15))
+    budget = Budget(min(deadline, time.perf_counter() + CLOCK_BACKSTOP))
     if not isinstance(model, legacy.Model):
         raise Refuse("deep model type")
     if len(model._constraints) > MAX_ROWS:
@@ -759,7 +781,7 @@ def prepare(signature, args, kwargs):
         return None, args, kwargs
     try:
         p = plan(model, deadline)
-        applicable = acted = True
+        applicable = True
         p.deep_budget.deadline = deadline
         mip_rounds = 0
         while True:
@@ -772,6 +794,7 @@ def prepare(signature, args, kwargs):
                     {k: v for k, v in options.items() if k != "max_nodes" or k in explicit},
                     deadline,
                 )
+                acted = result is not None
                 break
             except PointRefusal as failed:
                 if p.deep_rounds_left <= 0 or not price_point(p, failed.point, deadline):

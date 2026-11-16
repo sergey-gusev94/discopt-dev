@@ -4,10 +4,12 @@ import inspect
 import json
 import os
 import pickle
+import re
 import subprocess
 import sys
 import time
 import tracemalloc
+from types import SimpleNamespace
 from fractions import Fraction as Q
 from itertools import product
 
@@ -52,6 +54,187 @@ def model(side=3.0, fixed_objective=False):
         + (x[0] if fixed_objective else 0)
     )
     return m, selected
+
+
+@pytest.mark.parametrize("value,reason", [
+    (np.array([1.0]), "non-scalar literal"),
+    (object(), "numeric literal"),
+    (float("inf"), "nonfinite literal"),
+    (2.0**-300, "numeric literal bit ceiling"),
+])
+def test_literal_refusal_guards(value, reason):
+    with pytest.raises(Refuse, match=re.escape(reason)):
+        feature._scalar_float(value)
+
+
+def test_term_refusal_guards():
+    m = Model()
+    x = m.binary("x")
+    vector = m.binary("v", shape=(2,))
+    index = vector[0]
+    index.index = 99
+    refs = {(id(x), 0): 0, (id(vector), 0): 1, (id(vector), 1): 2}
+    for expression, reason in [
+        (vector, "non-scalar expression"),
+        (index, "index range"),
+        (feature.UnaryOp("sin", x), "unsupported scalar term"),
+        (x * x * x, "term degree"),
+        (2.0**-100 * x, "coefficient arithmetic range"),
+    ]:
+        with pytest.raises(Refuse, match=re.escape(reason)):
+            list(feature.terms(expression, refs, feature.Budget(time.perf_counter() + 10)))
+    with pytest.raises(Refuse, match="nonrepresentable combined coefficient"):
+        feature._multiply(.1, .1)
+    b = feature.Budget(time.perf_counter() + 10)
+    b.terms = 1_000_000
+    with pytest.raises(Refuse, match="deep term ceiling"):
+        list(feature.terms(x * x, refs, b))
+    b.visits = 8_000_000
+    with pytest.raises(Refuse, match="deep expression visits"):
+        b.visit()
+    b.work = 128_000_000
+    with pytest.raises(Refuse, match="deep work or construction deadline"):
+        b.charge()
+
+
+@pytest.mark.parametrize("change,reason", [
+    (lambda a: a.__setitem__((0, 0), 0), "nonnegative quadratic with explicit diagonals required"),
+    (lambda a: a.__setitem__((0, 1), -.25), "nonnegative quadratic with explicit diagonals required"),
+    (lambda a: a.__setitem__((0, 1), .25), "nonnegative quadratic with explicit diagonals required"),
+    (lambda a: a.__setitem__(([0, 1], [1, 0]), 2.0**100), "dyadic proposal range"),
+    (lambda a: a.__setitem__(([0, 1], [1, 0]), 1e9 / feature.GRID), "integer arithmetic range"),
+])
+def test_matrix_header_guards(change, reason):
+    a = np.array(matrix(), dtype=float)
+    change(a)
+    with pytest.raises(Refuse, match=re.escape(reason)):
+        feature.recognize(a, [True] * len(a), feature.Budget(time.perf_counter() + 10))
+
+
+def test_exact_factor_verification_is_independent_of_parent_search():
+    k = np.rint(np.array(matrix(), dtype=float) * feature.GRID).astype(np.int32)
+    with pytest.raises(Refuse, match="exact pedigree factor certificate"):
+        feature._verify_factor(k, [()] * len(k), Q(1), feature.Budget(time.perf_counter() + 10))
+    semidefinite = np.array([[4096, 0, 2048], [0, 4096, 2048], [2048, 2048, 2048]])
+    with pytest.raises(Refuse, match="exact pedigree factor certificate"):
+        feature._verify_factor(semidefinite, [(), (), (0, 1)], Q(1),
+                               feature.Budget(time.perf_counter() + 10))
+
+
+def test_lattice_and_perturbation_guards():
+    a = np.array(matrix(), dtype=float)
+    b = feature.Budget(time.perf_counter() + 10)
+    b.pairs = 2_000_000
+    with pytest.raises(Refuse, match="parent-pair ceiling"):
+        feature.recognize(a, [True] * len(a), b)
+    bad = a.copy()
+    bad[0, 1] = bad[1, 0] = .125
+    with pytest.raises(Refuse, match="no complete acyclic parent proposal"):
+        feature.recognize(bad, [True] * len(bad), feature.Budget(time.perf_counter() + 10))
+    parents = [(), ()] + [(0, i - 1) for i in range(2, 14)]
+    with pytest.raises(Refuse, match="aggregate denominator ceiling"):
+        feature._aggregate_weights(parents, list(range(14)), feature.Budget(time.perf_counter() + 10))
+    with pytest.raises(Refuse, match="perturbation arithmetic range"):
+        feature.recognize(a * 2.0**-150, [True] * len(a), feature.Budget(time.perf_counter() + 10))
+    a[0, 1] = a[1, 0] = 2.0**-200
+    with pytest.raises(Refuse, match="perturbation denominator range"):
+        feature.recognize(a, [True] * len(a), feature.Budget(time.perf_counter() + 10))
+
+
+def test_acceptance_profile_and_arithmetic_guards(monkeypatch):
+    from discopt.validation import feasibility
+
+    a = np.array(matrix(), dtype=float)
+    with pytest.raises(Refuse, match="evaluation arithmetic range"):
+        feature._positive_sum_upper([float("inf")])
+    with pytest.raises(Refuse, match="evaluator operation count"):
+        feature.acceptance_charge(a, [True] * len(a), 2**48, Q(3))
+    with pytest.raises(Refuse, match="deep affine integer grid"):
+        feature._affine_guard({(0,): Q(1, 2)}, Q(1), "<=", [True], 1)
+    monkeypatch.setattr(feasibility, "INT_TOL", 1e-4)
+    with pytest.raises(Refuse, match="unsupported declared acceptance profile"):
+        feature.acceptance_charge(a, [True] * len(a), 10, Q(3))
+
+
+@pytest.mark.parametrize("case,reason", [
+    ("type", "deep model type"),
+    ("variable", "deep variable type"),
+    ("state", "deep unsupported model state"),
+    ("objective", "deep objective required"),
+    ("nonlinear_objective", "deep linear objective required"),
+    ("row", "deep scalar algebraic rows required"),
+    ("second_quadratic", "one quadratic upper row required"),
+    ("mixed_quadratic", "pure quadratic row required"),
+    ("no_quadratic", "deep quadratic row required"),
+])
+def test_model_refusal_guards(case, reason):
+    m, _ = model()
+    if case == "type": m = object()
+    elif case == "variable": m._variables[0] = object()
+    elif case == "state": m._complementarities = [object()]
+    elif case == "objective": m._objective = None
+    elif case == "nonlinear_objective": m.minimize(m._variables[2] ** 2)
+    elif case == "row": m._constraints[0].rhs = np.array([3.0])
+    elif case == "second_quadratic": m._constraints.append(m._constraints[0])
+    elif case == "mixed_quadratic": m._constraints[0].body += m._variables[2]
+    elif case == "no_quadratic": m._constraints.pop(0)
+    with pytest.raises(Refuse, match=re.escape(reason)):
+        feature.plan(m, time.perf_counter() + 10)
+
+
+def test_variable_and_factor_storage_guards(monkeypatch):
+    m, _ = model()
+    monkeypatch.setattr(feature, "MAX_BYTES", feature.TRAVERSAL_RESERVE + 23)
+    with pytest.raises(Refuse, match="deep variable/storage ceiling"):
+        feature.plan(m, time.perf_counter() + 10)
+    with pytest.raises(Refuse, match="deep staged storage"):
+        feature.recognize(np.array(matrix(), dtype=float), [True] * 7,
+                          feature.Budget(time.perf_counter() + 10))
+
+
+@pytest.mark.parametrize("case,reason", [
+    ("version", "uncertified HiGHS cutoff adapter version"),
+    ("options", "deep LP options"),
+    ("nonzeros", "deep row/nonzero ceiling"),
+    ("coefficient", "deep LP row export"),
+    ("row", "deep LP row"),
+])
+def test_private_backend_refusal_guards(monkeypatch, case, reason):
+    import highspy
+
+    selected = [False, False, True, False, False, True, True]
+    f = feature.recognize(np.array(matrix(), dtype=float), selected,
+                          feature.Budget(time.perf_counter() + 10))
+    if case == "version": monkeypatch.setattr(highspy.Highs, "version", lambda self: "0")
+    elif case == "options":
+        monkeypatch.setattr(highspy.Highs, "setOptionValue", lambda *args: highspy.HighsStatus.kError)
+    elif case == "nonzeros": monkeypatch.setattr(feature, "MAX_NONZEROS", 0)
+    elif case == "coefficient": f.diagonal = [Q(1, 3)] * len(f.diagonal)
+    elif case == "row": monkeypatch.setattr(highspy.Highs, "addRow", lambda *args: highspy.HighsStatus.kError)
+    with pytest.raises(Refuse, match=re.escape(reason)):
+        feature.separate(f, selected, {}, [], Q(3), feature.Budget(time.perf_counter() + 10))
+
+
+def test_integer_pricing_lattice_and_clock_backstop():
+    m, selected = model()
+    started = time.perf_counter()
+    p = feature.plan(m, started + 600)
+    assert 100 < p.deep_budget.deadline - time.perf_counter() <= feature.CLOCK_BACKSTOP
+    for k in p.deep_pricing.y:
+        p.deep_pricing.factor.denominators[k] = 3
+    with pytest.raises(Refuse, match="integer pricing lattice"):
+        feature.price_point(p, [int(s) for s in selected], time.perf_counter() + 10)
+
+
+def test_legacy_incidence_fixes_are_gated_by_deep(monkeypatch):
+    foreign = Model().binary("foreign")
+    monkeypatch.setattr(_pedigree_features, "DEEP", False)
+    with pytest.raises(KeyError):
+        feature.legacy.coordinate({}, foreign, 0)
+    monkeypatch.setattr(_pedigree_features, "DEEP", True)
+    monkeypatch.setenv("DISCOPT_PEDIGREE_DEEP", "1")
+    with pytest.raises(Refuse, match="missing variable incidence"):
+        feature.legacy.coordinate({}, foreign, 0)
 
 
 def test_missing_incidence_and_duplicate_columns_refuse():
@@ -282,6 +465,36 @@ def test_failed_private_lp_consumes_a_shared_round(monkeypatch):
     p = feature.plan(m, time.perf_counter() + 10)
     assert p.deep_history == []
     assert p.deep_rounds_left == 31  # one failed LP plus at most 31 cold MILPs
+
+
+@pytest.mark.parametrize("publish", [False, True])
+def test_acted_marker_requires_a_published_result(monkeypatch, publish):
+    monkeypatch.setattr(_pedigree_features, "LEGACY", False)
+    monkeypatch.setattr(_pedigree_features, "DEEP", True)
+    monkeypatch.setenv("DISCOPT_PEDIGREE_DEEP", "1")
+    m, _ = model()
+    result = SimpleNamespace(solver_stats={})
+
+    def attempt(*args):
+        if publish:
+            return result
+        raise Refuse("admitted final-check refusal")
+
+    def ordinary(model, time_limit=17):
+        pass
+
+    markers = []
+    monkeypatch.setattr(feature.legacy, "attempt", attempt)
+    monkeypatch.setattr(feature, "_marker", lambda a, b, t: markers.append((a, b)))
+    args, kwargs = (m,), {"time_limit": 17}
+    returned, next_args, next_kwargs = feature.prepare(inspect.signature(ordinary), args, kwargs)
+    assert markers == [(True, publish)]
+    assert next_args is args
+    if publish:
+        assert returned is result and next_kwargs is kwargs
+    else:
+        assert returned is None and 0 < next_kwargs["time_limit"] < 17
+        assert kwargs == {"time_limit": 17}
 
 
 def test_original_final_point_and_returned_interval():

@@ -16,6 +16,8 @@ from fractions import Fraction as Q
 import numpy as np
 import scipy.sparse as sp
 
+from discopt import _pedigree_features
+
 from discopt.modeling.core import (
     BinaryOp,
     Constant,
@@ -89,7 +91,9 @@ def coordinate(refs, variable, index):
     try:
         return refs[(id(variable), index)]
     except KeyError as exc:
-        raise Refuse("missing variable incidence") from exc
+        if _pedigree_features.DEEP and os.environ.get("DISCOPT_PEDIGREE_DEEP", "0") == "1":
+            raise Refuse("missing variable incidence") from exc
+        raise
 
 
 def capture(root, refs, budget):
@@ -312,7 +316,11 @@ def plan(model, deadline):
             binary = v.var_type in (VarType.INTEGER, VarType.BINARY) and lb == 0 and u == 1
             if not binary and not lb == u == 0:
                 raise Refuse("requires binaries and fixed zeros")
-            if (id(v), j) in refs:
+            if (
+                (id(v), j) in refs
+                and _pedigree_features.DEEP
+                and os.environ.get("DISCOPT_PEDIGREE_DEEP", "0") == "1"
+            ):
                 raise Refuse("duplicate variable coordinate")
             refs[(id(v), j)] = len(lower)
             lower.append(lb)
@@ -434,6 +442,10 @@ def final_check(p, raw, reported, bound, g):
     return np.asarray(r, dtype=float), z, L, E
 
 
+def _cutoff_allowance(lowz, highz):
+    return up(exact(1e-6) + exact(16 * math.ulp(max(1.0, abs(float(lowz)), abs(float(highz))))))
+
+
 def attempt(model, p, options, deadline):
     """One cold HiGHS solve with an explicit continuous objective column.
 
@@ -515,8 +527,8 @@ def attempt(model, p, options, deadline):
             != highspy.HighsStatus.kOk
         ):
             raise Refuse("backend node limit")
-    g = up(exact(1e-6) + exact(16 * math.ulp(max(1.0, abs(float(lowz)), abs(float(highz))))))
     if p.packed_quadratic is not None:
+        g = _cutoff_allowance(lowz, highz)
         from .pedigree_deep import install_checked_gap_stop
         install_checked_gap_stop(h, p, options, g)
     if h.run() == highspy.HighsStatus.kError:
@@ -532,6 +544,8 @@ def attempt(model, p, options, deadline):
     info, sol = h.getInfo(), h.getSolution()
     if info.primal_solution_status != highspy.SolutionStatus.kSolutionStatusFeasible:
         raise Refuse("no final feasible backend incumbent")
+    if p.packed_quadratic is None:
+        g = _cutoff_allowance(lowz, highz)
     try:
         r, z, L, E = final_check(
             p,
