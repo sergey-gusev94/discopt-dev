@@ -1,0 +1,649 @@
+"""Certified two-generation square lifting and one fresh, checked MILP attempt.
+
+Off means no decorator, call frame or local is added to either solve entry point.
+The certificate uses exact stored doubles. Refusal never mutates the input model.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import sys
+import time
+from dataclasses import dataclass
+from fractions import Fraction as Q
+
+import numpy as np
+import scipy.sparse as sp
+
+from discopt.modeling.core import (
+    BinaryOp,
+    Constant,
+    IndexExpression,
+    Model,
+    ObjectiveSense,
+    SolveResult,
+    SumExpression,
+    UnaryOp,
+    Variable,
+    VarType,
+)
+
+
+class Refuse(Exception):
+    """Unproved structure, numerical contract or result provenance."""
+
+
+def bounded(x):
+    x = Q(x)
+    if max(x.numerator.bit_length(), x.denominator.bit_length()) > 256:
+        raise Refuse("coefficient size")
+    return x
+
+
+def exact(x):
+    if np.ndim(x) != 0:
+        raise Refuse("non-scalar constant or side")
+    try:
+        value = float(x)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise Refuse("unsupported numeric scalar") from exc
+    if not math.isfinite(value):
+        raise Refuse("nonfinite numeric scalar")
+    return bounded(value)
+
+
+def up(x):
+    v = float(x)
+    if not math.isfinite(v):
+        raise Refuse("nonfinite export")
+    return math.nextafter(v, math.inf) if Q(v) < x else v
+
+
+class Budget:
+    def __init__(self, deadline):
+        self.deadline = deadline
+        self.work = self.visits = self.terms = 0
+
+    def charge(self, n=1):
+        self.work += n
+        if self.work > 20_000_000 or time.perf_counter() > self.deadline:
+            raise Refuse("work or time budget")
+
+
+@dataclass
+class Plan:
+    rows: list
+    lower: list
+    upper: list
+    quadratic: dict
+    original_rows: list
+    objective: dict
+    maximize: bool
+    n: int
+    delta: Q
+
+
+def capture(root, refs, budget):
+    """Walk additive chains iteratively; retain squares, including fixed zeros.
+
+    Products may contain constants and up to two variable leaves. No binary
+    reduction or floating coefficient accumulation takes place here.
+    """
+    if getattr(root, "shape", None) != ():
+        raise Refuse("non-scalar expression")
+    result = {}
+    budget.magnitude = Q(0)
+    budget.repeated_linear = False
+    stack = [(root, Q(1))]
+    while stack:
+        budget.visits += 1
+        if budget.visits > 1_000_000:
+            raise Refuse("capture visits")
+        budget.charge()
+        node, coef = stack.pop()
+        if isinstance(node, BinaryOp) and node.op in ("+", "-"):
+            stack.append((node.left, coef))
+            stack.append((node.right, coef if node.op == "+" else -coef))
+            continue
+        if isinstance(node, UnaryOp) and node.op == "neg":
+            stack.append((node.operand, -coef))
+            continue
+        if isinstance(node, SumExpression) and getattr(node.operand, "shape", None) == ():
+            stack.append((node.operand, coef))
+            continue
+        if isinstance(node, BinaryOp) and node.op == "*":
+            if isinstance(node.left, Constant):
+                stack.append((node.right, bounded(coef * exact(node.left.value))))
+                continue
+            if isinstance(node.right, Constant):
+                stack.append((node.left, bounded(coef * exact(node.right.value))))
+                continue
+        todo, factors = [node], []
+        while todo:
+            budget.visits += 1
+            if budget.visits > 1_000_000:
+                raise Refuse("capture visits")
+            budget.charge()
+            a = todo.pop()
+            if isinstance(a, Constant):
+                coef = bounded(coef * exact(a.value))
+            elif isinstance(a, Variable) and getattr(a, "shape", None) == ():
+                factors.append(refs[(id(a), 0)])
+            elif (
+                isinstance(a, IndexExpression)
+                and isinstance(a.base, Variable)
+                and getattr(a, "shape", None) == ()
+                and len(a.base.shape) == 1
+                and isinstance(a.index, (int, np.integer))
+            ):
+                index = int(a.index)
+                if not -a.base.size <= index < a.base.size:
+                    raise Refuse("index out of bounds")
+                factors.append(refs[(id(a.base), index % a.base.size)])
+            elif isinstance(a, BinaryOp) and a.op == "*":
+                todo.extend((a.left, a.right))
+            elif (
+                isinstance(a, BinaryOp)
+                and a.op == "**"
+                and isinstance(a.right, Constant)
+                and exact(a.right.value) == 2
+            ):
+                todo.extend((a.left, a.left))
+            else:
+                raise Refuse("unsupported expression")
+            if len(factors) > 2 or len(todo) > 8:
+                raise Refuse("degree or product budget")
+        if coef:
+            budget.magnitude += abs(coef)
+            key = tuple(sorted(factors))
+            if len(key) == 1 and key in result:
+                budget.repeated_linear = True
+            result[key] = bounded(result.get(key, Q(0)) + coef)
+            budget.terms += len(key) == 2
+            if budget.terms > 100_000:
+                raise Refuse("quadratic terms")
+    return {k: v for k, v in result.items() if v}
+
+
+def facets(selectable, n):
+    if not selectable:
+        return [(0, 2 * t + 1, t * (t + 1)) for t in range(n)]
+    return (
+        [(4, 1, 0)]
+        + ([(4 * t + 2, 2 * t + 1, t * (t + 1)) for t in range(1, n + 1)] if n > 1 else [])
+        + [(4 * n + 4, 2 * n + 3, n * (n + 3))]
+    )
+
+
+def certificate(poly, selected, rhs, e, tau, beta, budget):
+    used = sorted({i for k in poly for i in k})
+    if any(len(k) != 2 for k in poly) or not used:
+        raise Refuse("pure quadratic row required")
+    scale = poly.get((used[0], used[0]), Q(0))
+    if scale <= 0 or any(poly.get((i, i)) != scale for i in used):
+        raise Refuse("common positive diagonal")
+    a = {i: {} for i in used}
+    for (i, j), c in poly.items():
+        z = c / scale * (4 if i == j else 2)
+        if z.denominator != 1 or not 0 < z <= 4:
+            raise Refuse("quarter grid")
+        a[i][j] = a[j][i] = int(z)
+    if not any(i != j for i, j in poly):
+        raise Refuse("diagonal only")
+    parents = {}
+    for i in used:
+        h = sorted(j for j, c in a[i].items() if i != j and c == 2)
+        found = []
+        for ip, p in enumerate(h):
+            for q in h[ip + 1 :]:
+                budget.charge()
+                if a[p].get(q, 0):
+                    continue
+                ok = True
+                for j in used:
+                    budget.charge()
+                    if j != i and 2 * a[i].get(j, 0) != a[p].get(j, 0) + a[q].get(j, 0):
+                        ok = False
+                        break
+                if ok:
+                    found.append((p, q))
+        if len(found) > 1:
+            raise Refuse("ambiguous parents")
+        parents[i] = found[0] if found else ()
+    kids = {f: [] for f in used if not parents[f]}
+    for i, ps in parents.items():
+        if any(parents[p] for p in ps):
+            raise Refuse("more than two generations")
+        if selected[i]:
+            for p in ps:
+                kids[p].append(i)
+    gram, parity = {}, {i: 0 for i in used}
+    for f, cs in kids.items():
+        es = ([(f, 2)] if selected[f] else []) + [(c, 1) for c in cs]
+        for i, ci in es:
+            parity[i] += ci
+        for pos, (i, ci) in enumerate(es):
+            for j, cj in es[pos:]:
+                budget.charge()
+                k = tuple(sorted((i, j)))
+                gram[k] = gram.get(k, 0) + ci * cj
+    for i in used:
+        if selected[i] and parents[i]:
+            gram[(i, i)] = gram.get((i, i), 0) + 2
+        if parity[i] % 2:
+            raise Refuse("column parity")
+    expected = {
+        (i, j): c for i in used if selected[i] for j, c in a[i].items() if j >= i and selected[j]
+    }
+    if gram != expected:
+        raise Refuse("Gram certificate")
+    b = rhs / scale
+    B = 2 * (2 * b).__floor__()
+    R = (
+        2 * e * sum(c for i in used for j, c in a[i].items() if selected[j])
+        + e * e * sum(c for row in a.values() for c in row.values())
+        + 4 * (tau + beta) / scale
+    )
+    if not R < B + 2 - 4 * b:
+        raise Refuse("original acceptance parity margin")
+    delta = Q(0)
+    rows, lo, hi, br = [], [], [], {}
+    for i in used:
+        if selected[i] and parents[i]:
+            br[i] = 2
+            delta += 2 * e
+    for f, cs in kids.items():
+        n = len(cs)
+        if not n:
+            if selected[f]:
+                br[f] = 4
+                delta += 4 * e
+            continue
+        if len(rows) + n + 3 > 6000 or (n + 2) ** 2 > 1_000_000:
+            raise Refuse("output budget")
+        s = len(selected) + len(lo)
+        br[s] = 1
+        fs = facets(selected[f], n)
+        delta += e * max(alpha + gamma * n for alpha, gamma, _ in fs)
+        lo.append(-up(max(Q(nu) + e * (alpha + gamma * n) for alpha, gamma, nu in fs)))
+        hi.append(
+            up(max(Q(alpha + gamma * n - nu) + e * (alpha + gamma * n) for alpha, gamma, nu in fs))
+        )
+        for alpha, gamma, nu in fs:
+            row = {c: Q(gamma) for c in cs}
+            if alpha:
+                row[f] = Q(alpha)
+            row[s] = Q(-1)
+            rows.append((row, Q(nu), "<="))
+    if delta >= 2:
+        raise Refuse("Delta")
+    rows.append((br, Q(B) + delta, "<="))
+    if len(rows) > 6000 or sum(len(row) for row, _, _ in rows) > 1_000_000:
+        raise Refuse("output budget")
+    return rows, lo, hi, delta
+
+
+def plan(model, deadline):
+    from .binary_multilinear_reform import _model_carries_unsupported_state
+
+    if _model_carries_unsupported_state(model) or getattr(model, "_complementarities", ()):
+        raise Refuse("unsupported model state")
+    budget = Budget(deadline)
+    total = 0
+    for v in model._variables:
+        budget.charge()
+        total += v.size
+        if total > 1_000_000:
+            raise Refuse("variable budget")
+    refs, lower, upper, selected = {}, [], [], []
+    for v in model._variables:
+        for j in range(v.size):
+            budget.charge()
+            lb, u = float(np.asarray(v.lb).flat[j]), float(np.asarray(v.ub).flat[j])
+            binary = v.var_type in (VarType.INTEGER, VarType.BINARY) and lb == 0 and u == 1
+            if not binary and not lb == u == 0:
+                raise Refuse("requires binaries and fixed zeros")
+            refs[(id(v), j)] = len(lower)
+            lower.append(lb)
+            upper.append(u)
+            selected.append(binary)
+    if model._objective is None:
+        raise Refuse("objective required")
+    obj = capture(model._objective.expression, refs, budget)
+    if any(len(k) > 1 for k in obj):
+        raise Refuse("linear objective required")
+    captured, quad = [], None
+    for c in model._constraints:
+        if getattr(c.body, "shape", None) != () or np.ndim(c.rhs) != 0:
+            raise Refuse("non-scalar constraint body or side")
+        p = capture(c.body, refs, budget)
+        if any(len(k) == 2 for k in p):
+            if quad is not None or c.sense != "<=":
+                raise Refuse("single upper quadratic row required")
+            quad = (
+                {k: v for k, v in p.items() if k},
+                exact(c.rhs) - p.get((), Q(0)),
+                exact(c.rhs),
+                budget.magnitude,
+            )
+        else:
+            # No unchecked affine premise: certify rounding for integer rows.
+            # Native verification snaps selections first; fixed continuous zeros
+            # can still move by ABS_TOL. At the rounded point the row residual
+            # is integral, so a total allowance below one cannot cross its grid.
+            if budget.repeated_linear:
+                raise Refuse("repeated linear column")
+            side = exact(c.rhs)
+            if any(v.denominator != 1 for v in p.values()) or side.denominator != 1:
+                raise Refuse("uncertified affine row grid")
+            magnitude = budget.magnitude * (1 + exact(1e-6))
+            if magnitude > 2**50:
+                raise Refuse("affine evaluation range")
+            fixed = sum(abs(v) * exact(1e-6) for k, v in p.items() if k and not selected[k[0]])
+            slack = exact(1e-6) * max(1, abs(side), magnitude)
+            error = Q(16 * budget.visits, 2**52) * magnitude + Q(4 * budget.visits, 2**100)
+            if fixed + slack + error >= 1:
+                raise Refuse("affine rounding margin")
+            captured.append((p, side, c.sense))
+    if quad is None:
+        raise Refuse("no quadratic row")
+    poly, rhs, raw_rhs, magnitude = quad
+    # verify_point snaps selections before evaluating original rows (#1380).
+    # Thus its 1e-5 integrality window is not a quadratic perturbation.
+    # Continuous fixed-zero coordinates retain the 1e-6 box allowance.
+    # Use e=1e-6 uniformly (conservative for snapped selections). The row
+    # allowance is ABS_TOL * max(1, |rhs|, max_j |J_j| |x_j|), not a sum.
+    e = exact(1e-6)
+    mag = magnitude * (1 + e) ** 2
+    gradients = {}
+    for (i, j), c in poly.items():
+        gradients[i] = gradients.get(i, Q(0)) + abs(c)
+        gradients[j] = gradients.get(j, Q(0)) + abs(c)
+    tau = exact(1e-6) * max(1, abs(raw_rhs), abs(rhs), max(gradients.values()) * (1 + e) ** 2)
+    beta = Q(16 * budget.visits, 2**52) * mag + Q(4 * budget.visits, 2**100)
+    rows, lo, hi, delta = certificate(poly, selected, rhs, e, tau, beta, budget)
+    rows.extend(
+        ({k[0]: v for k, v in p.items() if k}, side - p.get((), 0), sense)
+        for p, side, sense in captured
+    )
+    return Plan(
+        rows,
+        lower + lo,
+        upper + hi,
+        poly,
+        captured + [(poly, rhs, "<=")],
+        obj,
+        model._objective.sense == ObjectiveSense.MAXIMIZE,
+        len(lower),
+        delta,
+    )
+
+
+def evaluate(poly, r):
+    return sum((v * math.prod(r[i] for i in k) for k, v in poly.items()), Q(0))
+
+
+def final_check(p, raw, reported, bound, g):
+    """Only exact satisfaction passes; both a violation and ambiguity fall back.
+
+    raw is the *unmodified* final best incumbent from this fresh backend solve.
+    reported is its objective including offset, before snapping or repair.
+    """
+    if bound is None or not all(math.isfinite(x) for x in (reported, bound, g)):
+        raise Refuse("missing bound or cutoff allowance")
+    if abs(bound) >= 1e19 or abs(reported) >= 1e15:
+        raise Refuse("backend infinity sentinel or objective range")
+    if bound > reported + 1e-6 * max(1.0, abs(reported)):
+        raise Refuse("backend bound above incumbent")
+    if len(raw) != len(p.lower) + 1 or not np.isfinite(raw).all():
+        raise Refuse("missing final incumbent")
+    # The sole backend cost is 1 on the final, continuous objective column.
+    # No presolve, offset, repair, secondary solve or incumbent import is used.
+    if abs(float(raw[-1]) - reported) > 8 * math.ulp(max(1, abs(reported))):
+        raise Refuse("reported incumbent differs from cutoff incumbent")
+    r = [int(round(x)) if p.upper[i] else 0 for i, x in enumerate(raw[: p.n])]
+    if any(not p.lower[i] <= r[i] <= p.upper[i] for i in range(p.n)):
+        raise Refuse("original bound")
+    for poly, side, sense in p.original_rows:
+        v = evaluate(poly, r)
+        if (
+            (sense == "<=" and v > side)
+            or (sense == ">=" and v < side)
+            or (sense == "==" and v != side)
+        ):
+            raise Refuse("original row not exactly satisfied")
+    z = evaluate(p.objective, r) * (-1 if p.maximize else 1)
+    # The actual final discrepancy includes equality, export, evaluation and
+    # internal-vs-reported drift; add the readback equality-check allowance.
+    E = abs(z - exact(reported)) + exact(8 * math.ulp(max(1, abs(reported))))
+    L = min(exact(bound), z - E - exact(g))
+    return np.asarray(r, dtype=float), z, L, E
+
+
+def attempt(model, p, options, deadline):
+    """One cold HiGHS solve with an explicit continuous objective column.
+
+    Presolve and restarts are off: objective-integrality pruning and objective
+    offsets cannot change its space. All gap allowances are zero. In HiGHS
+    1.15.1 computeNewUpperLimit's continuous branch lowers the incumbent by
+    at most feastol or one ulp. This same threshold covers reduced-cost fixing,
+    objective propagation, cutoff conflicts and objective-limited LP solves.
+    """
+    import highspy
+
+    from discopt.solver import _unpack_solution
+    from discopt.solvers._gap import reported_gap
+    from discopt.solvers.lp_milp_highs import StdForm, _pass_model
+
+    h = highspy.Highs()
+    if h.version() != "1.15.1":
+        raise Refuse("uncertified HiGHS cutoff adapter version")
+    n = len(p.lower)
+    objective = {k[0]: v * (-1 if p.maximize else 1) for k, v in p.objective.items() if k}
+    const = p.objective.get((), Q(0)) * (-1 if p.maximize else 1)
+    # z - m*x = c, exactly stored; refuse nonrepresentable coefficients.
+    objrow = {i: -v for i, v in objective.items()}
+    objrow[n] = Q(1)
+    rows = p.rows + [(objrow, const, "==")]
+    lowz = const + sum(min(Q(0), v) for v in objective.values())
+    highz = const + sum(max(Q(0), v) for v in objective.values())
+    if max(abs(lowz), abs(highz)) >= 10**15:
+        raise Refuse("objective readback range")
+    rr, cc, dd, rl, ru = [], [], [], [], []
+    for row, rhs, sense in rows:
+        largest = max([abs(v) for v in row.values()] + [Q(1)])
+        scale = Q(1, 2 ** math.frexp(float(largest))[1])
+        for i, v in row.items():
+            val = float(v * scale)
+            if Q(val) != v * scale or abs(val) <= 1e-12:
+                raise Refuse("inexact or tiny row coefficient")
+            rr.append(len(rl))
+            cc.append(i)
+            dd.append(val)
+        side = rhs * scale
+        if sense == "==" and Q(float(side)) != side:
+            raise Refuse("inexact equality side")
+        rl.append(-math.inf if sense == "<=" else -up(-side))
+        ru.append(math.inf if sense == ">=" else up(side))
+    costs = np.zeros(n + 1)
+    costs[-1] = 1
+    sf = StdForm.from_arrays(
+        costs,
+        sp.csc_matrix((dd, (rr, cc)), shape=(len(rows), n + 1)),
+        np.zeros(len(rows)),
+        p.lower + [-up(-lowz)],
+        p.upper + [up(highz)],
+        int_idx=[i for i in range(p.n) if p.upper[i] == 1],
+    )
+    for k, v in [
+        ("output_flag", False),
+        ("threads", 1),
+        ("presolve", "off"),
+        ("mip_allow_restart", False),
+        ("mip_rel_gap", 0.0),
+        ("mip_abs_gap", 0.0),
+        ("mip_feasibility_tolerance", 1e-6),
+        ("random_seed", 0),
+        ("time_limit", max(0.0, deadline - time.perf_counter())),
+    ]:
+        if h.setOptionValue(k, v) != highspy.HighsStatus.kOk:
+            raise Refuse("backend option")
+    _, why = _pass_model(h, highspy, sf, True, row_bounds=(np.array(rl), np.array(ru)))
+    if why:
+        raise Refuse(why)
+    if "max_nodes" in options:
+        if (
+            h.setOptionValue("mip_max_nodes", min(int(options["max_nodes"]), 2**31 - 1))
+            != highspy.HighsStatus.kOk
+        ):
+            raise Refuse("backend node limit")
+    if h.run() == highspy.HighsStatus.kError:
+        raise Refuse("backend error")
+    if h.getModelStatus() not in (
+        highspy.HighsModelStatus.kOptimal,
+        highspy.HighsModelStatus.kTimeLimit,
+        highspy.HighsModelStatus.kIterationLimit,
+        highspy.HighsModelStatus.kSolutionLimit,
+        highspy.HighsModelStatus.kInterrupt,
+    ):
+        raise Refuse("backend did not produce an ordinary bounded search result")
+    info, sol = h.getInfo(), h.getSolution()
+    if info.primal_solution_status != highspy.SolutionStatus.kSolutionStatusFeasible:
+        raise Refuse("no final feasible backend incumbent")
+    g = up(exact(1e-6) + exact(16 * math.ulp(max(1.0, abs(float(lowz)), abs(float(highz))))))
+    r, z, L, E = final_check(
+        p,
+        np.asarray(sol.col_value),
+        float(info.objective_function_value),
+        float(info.mip_dual_bound),
+        g,
+    )
+    zf, lf = float(z), -up(-L)
+    gap = reported_gap(zf, lf)
+    absolute = options.get("abs_gap_tolerance")
+    absolute = 1e-6 if absolute is None else absolute
+    done = z - L <= exact(absolute) or gap <= options.get("gap_tolerance", 1e-4)
+    flip = -1 if p.maximize else 1
+    return SolveResult(
+        status="optimal" if done else "feasible",
+        objective=flip * zf,
+        bound=flip * lf,
+        gap=gap,
+        x=_unpack_solution(model, r),
+        gap_certified=done,
+        bound_valid=True,
+        bound_source="bnb_tree",
+        node_count=int(info.mip_node_count),
+        solver_stats={"pedigree/E_m": up(E), "pedigree/g": g, "pedigree/Delta": up(p.delta)},
+        algorithm_route="pedigree-lifting: final checked HiGHS MILP",
+        termination="gap"
+        if done
+        else (
+            "node_limit"
+            if h.getModelStatus() == highspy.HighsModelStatus.kIterationLimit
+            and "max_nodes" in options
+            and info.mip_node_count >= options["max_nodes"]
+            else stop_reason(h.getModelStatus())
+        ),
+    )
+
+
+def _possible_domains(model):
+    """Cheap necessary screen, before opening an attempted-solve budget."""
+    if not isinstance(model, Model):
+        return False
+    total = 0
+    for v in model._variables:
+        if not isinstance(v, Variable):
+            return False
+        total += v.size
+        if total > 1_000_000:
+            return False
+        lb, ub = np.asarray(v.lb), np.asarray(v.ub)
+        binary = v.var_type in (VarType.BINARY, VarType.INTEGER)
+        if not np.all((lb == 0) & ((ub == 0) | (binary & (ub == 1)))):
+            return False
+    return True
+
+
+def _marker(applicable, acted, elapsed):
+    # Keep machine-readable JSON stdout clean; the harness captures both streams.
+    if os.environ.get("DISCOPT_FEATURE_MARKERS", "0") != "1":
+        return
+    print(
+        f"[feature] name=pedigree-lifting applicable={int(applicable)} "
+        f"acted={int(acted)} seconds={elapsed:.9f}",
+        file=sys.stderr,
+    )
+
+
+def stop_reason(status):
+    """The backend stop reason is independent of the corrected gap."""
+    import highspy
+
+    return {
+        highspy.HighsModelStatus.kOptimal: "unresolved",
+        highspy.HighsModelStatus.kTimeLimit: "time_limit",
+        highspy.HighsModelStatus.kIterationLimit: "iteration_limit",
+        highspy.HighsModelStatus.kSolutionLimit: "solution_limit",
+        highspy.HighsModelStatus.kInterrupt: "interrupted",
+    }[status]
+
+
+def prepare(signature, args, kwargs):
+    """Return (result or None, args, kwargs), before the ordinary solve starts.
+
+    Called from an existing timing layer, never left on an ordinary solve's
+    stack. No model mutation, result/bound transfer or ordinary-solve call here.
+    """
+    t0 = time.perf_counter()
+    bound = signature.bind(*args, **kwargs)
+    # Keep explicit options separate: in particular, a default branch-and-bound
+    # node limit is not a request for the same number of HiGHS nodes.
+    explicit = dict(bound.arguments)
+    bound.apply_defaults()
+    opts = bound.arguments
+    model = opts["model"]
+    limit = float(opts.get("time_limit", 3600))
+    deadline = t0 + limit
+    applicable = acted = False
+    incompatible = (
+        "solver",
+        "warm_start",
+        "initial_point",
+        "lazy_constraints",
+        "incumbent_callback",
+        "node_callback",
+        "cut_callback",
+        "highs_options",
+        "decomposition",
+    )
+    if any(opts.get(k) is not None for k in incompatible) or not _possible_domains(model):
+        _marker(False, False, time.perf_counter() - t0)
+        return None, args, kwargs
+    try:
+        p = plan(model, deadline)
+        applicable = True
+        result = attempt(
+            model, p, {k: v for k, v in opts.items() if k != "max_nodes" or k in explicit}, deadline
+        )
+        acted = True
+    except Refuse as exc:
+        result = None
+        reason = str(exc)
+    elapsed = time.perf_counter() - t0
+    _marker(applicable, acted, elapsed)
+    if result is not None:
+        result.wall_time = elapsed
+        return result, args, kwargs
+    if os.environ.get("DISCOPT_FEATURE_MARKERS", "0") == "1":
+        print(f"[pedigree-lifting] refused: {reason}", file=sys.stderr)
+    if not applicable:
+        return None, args, kwargs
+    remaining = max(0.0, limit - elapsed)
+    if len(args) > 1:
+        args = (args[0], remaining, *args[2:])
+    else:
+        kwargs = {**kwargs, "time_limit": remaining}
+    return None, args, kwargs

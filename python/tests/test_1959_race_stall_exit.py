@@ -33,6 +33,12 @@ DATA = os.path.join(os.path.dirname(__file__), "data")
 STALL_ROUTE = "ended on the engine's stall"
 
 
+@pytest.fixture(autouse=True)
+def _no_finite_fibers(monkeypatch):
+    """finite-fibers would solve these small models before the route under test runs."""
+    monkeypatch.setenv("DISCOPT_FINITE_FIBERS", "0")
+
+
 def _nl(name):
     for d in ("minlplib", "minlplib_nl"):
         p = os.path.join(DATA, d, f"{name}.nl")

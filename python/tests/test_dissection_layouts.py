@@ -336,7 +336,9 @@ def test_pinned_baseline_frame_chain(tmp_path, startup, route):
     out = tmp_path / "frames.json"
     subprocess.run(
         [sys.executable, str(root / "_dissection_frame_probe.py"), route, str(out)],
-        env=dict(os.environ, DISCOPT_DISSECTION_LAYOUTS=startup),
+        env={**os.environ,
+             **dict.fromkeys(json.loads((root / "solve_frame_layout.json").read_text())["off_switches"], "0"),
+             "DISCOPT_DISSECTION_LAYOUTS": startup},
         check=True,
         timeout=60,
         capture_output=True,
