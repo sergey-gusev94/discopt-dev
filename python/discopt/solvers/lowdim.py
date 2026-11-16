@@ -5,11 +5,12 @@ The availability decision is an import-time snapshot, including the binary.
 """
 
 from __future__ import annotations
+
 import ctypes as C
 import math
 import os
-from pathlib import Path
 import time
+from pathlib import Path
 
 import numpy as np
 
@@ -58,11 +59,19 @@ class Output(C.Structure):
     ]
 
 
-_NODE_DTYPE = np.dtype(
-    [("op", np.intc), ("a", np.intc), ("b", np.intc), ("value", np.float64)], align=True
-)
-assert _NODE_DTYPE.itemsize == C.sizeof(Node)
-assert _NODE_DTYPE.fields["value"][1] == Node.value.offset
+class Packed(C.Structure):
+    _fields_ = [
+        ("op", C.POINTER(C.c_int)),
+        ("a", C.POINTER(C.c_int64)),
+        ("b", C.POINTER(C.c_int64)),
+        ("k", C.POINTER(C.c_double)),
+        ("args", C.POINTER(C.c_int64)),
+        ("ptr", C.POINTER(C.c_int64)),
+        ("nnode", C.c_int),
+        ("narg", C.c_int),
+        ("root", C.c_int),
+    ]
+
 
 _lib = None
 if AVAILABLE:
@@ -70,6 +79,8 @@ if AVAILABLE:
         _lib = C.CDLL(str(_NATIVE))
         _lib.ld_minimize.argtypes = [C.POINTER(Input), C.POINTER(Output)]
         _lib.ld_minimize.restype = C.c_int
+        _lib.ld_minimize_packed.argtypes = [C.POINTER(Packed), C.POINTER(Input), C.POINTER(Output)]
+        _lib.ld_minimize_packed.restype = C.c_int
         _lib.ld_version.restype = C.c_char_p
         AVAILABLE = _lib.ld_version() == b"lowdim-1"
     except (OSError, AttributeError):
@@ -113,88 +124,18 @@ def _capture(model, deadline):
     # Keep ordinary validation guarantees without the solve-time rewrite, which
     # must not run on a probe that may refuse.
     model.validate(for_solve=False)
-    nodes = []
-    ids = {}
-
-    def put(code, left=-1, right=-1, value=0.0):
-        if len(nodes) >= 50000 or (len(nodes) % 64 == 0 and time.monotonic() >= deadline):
+    if time.monotonic() >= deadline:
+        raise Decline()
+    arrays = (op, a, b, k, flat, ptr)
+    for array, dtype in zip(arrays, (np.int32, np.int64, np.int64, np.float64, np.int64, np.int64)):
+        if array.dtype != np.dtype(dtype) or not array.flags.c_contiguous:
             raise Decline()
-        nodes.append((code, left, right, value))
-        return len(nodes) - 1
-
-    def constant(x):
-        return put(0, value=float(x))
-
-    # Read only reachable nodes: unused array placeholders may be unsupported.
-    def read(at, depth=0):
-        at = int(at)
-        if at in ids:
-            return ids[at]
-        if depth > 128 or at < 0 or at >= len(op):
-            raise Decline()
-        code = int(op[at])
-        if code == 1:
-            out = constant(k[at])
-        elif code == 2:
-            out = put(1, value=float(k[at]))
-        elif code in (3, 4):
-            # The NL reader may encode a long sum as a binary chain. Rebalance
-            # its exact-real sum before applying the expression depth limit.
-            todo = [(at, 1)]
-            children = []
-            work = 0
-            while todo:
-                j, sign = todo.pop()
-                work += 1
-                if work > 200000 or (work % 64 == 0 and time.monotonic() >= deadline):
-                    raise Decline()
-                cj = int(op[j])
-                if cj in (3, 4):
-                    todo.append((int(a[j]), sign))
-                    todo.append((int(b[j]), sign if cj == 3 else -sign))
-                else:
-                    child = read(j, depth + 1)
-                    children.append(child if sign == 1 else put(3, constant(-1), child))
-            while len(children) > 1:
-                children = [
-                    children[i] if i + 1 == len(children) else put(2, children[i], children[i + 1])
-                    for i in range(0, len(children), 2)
-                ]
-            out = children[0]
-        elif code in (5, 6):
-            out = put(3 if code == 5 else 4, read(a[at], depth + 1), read(b[at], depth + 1))
-        elif code == 7:
-            exponent = int(b[at])
-            if int(op[exponent]) != 1:
-                raise Decline()
-            power = float(k[exponent])
-            out = put(
-                8 if power == 0.5 else 5, read(a[at], depth + 1), value=0 if power == 0.5 else power
-            )
-        elif code == 8:
-            out = put(3, constant(-1), read(a[at], depth + 1))
-        elif code == 10:
-            children = [read(j, depth + 1) for j in flat[int(ptr[at]) : int(ptr[at + 1])]]
-            if not children:
-                children = [constant(0)]
-            while len(children) > 1:
-                children = [
-                    children[i] if i + 1 == len(children) else put(2, children[i], children[i + 1])
-                    for i in range(0, len(children), 2)
-                ]
-            out = children[0]
-        elif code in (9, 20, 21, 24, 33, 34):
-            out = put({9: 9, 20: 6, 21: 7, 24: 8, 33: 10, 34: 9}[code], read(a[at], depth + 1))
-        else:
-            raise Decline()
-        ids[at] = out
-        return out
-
-    root = read(rep.objective_id())
+    if len(a) != len(op) or len(b) != len(op) or len(k) != len(op) or len(ptr) != len(op) + 1:
+        raise Decline()
     sense = 1 if rep.objective_sense == "minimize" else -1
-    if sense < 0:
-        root = put(3, constant(-1), root)
-    return nodes, root, lo, hi, sense
+    # The packed importer preserves and balances the exact-real scalar DAG.
+    # Objective sign conversion is applied there without another Python walk.
+    return arrays, int(rep.objective_id()), lo, hi, sense
 
 
 def try_solve(model, args, kwargs):
@@ -232,11 +173,22 @@ def try_solve(model, args, kwargs):
     admitted = False
     result = None
     try:
-        nodes, root, lo, hi, sense = _capture(model, start + 0.04)
+        arrays, root, lo, hi, sense = _capture(model, start + 0.04)
         n = len(lo)
         if not n or time.monotonic() - start >= 0.045:
             raise Decline()
-        tape = np.asarray(nodes, dtype=_NODE_DTYPE)
+        op, a, b, k, args_flat, ptr = arrays
+        packed = Packed(
+            op.ctypes.data_as(C.POINTER(C.c_int)),
+            a.ctypes.data_as(C.POINTER(C.c_int64)),
+            b.ctypes.data_as(C.POINTER(C.c_int64)),
+            k.ctypes.data_as(C.POINTER(C.c_double)),
+            args_flat.ctypes.data_as(C.POINTER(C.c_int64)),
+            ptr.ctypes.data_as(C.POINTER(C.c_int64)),
+            len(op),
+            len(args_flat),
+            root,
+        )
         # The accepted bound envelope includes verify_point's relative allowance.
         # No row premises or native transcendental error estimates are used.
         lower = (C.c_double * n)(
@@ -253,15 +205,15 @@ def try_solve(model, args, kwargs):
         if abs_gap < 0 or rel_gap < 0 or not math.isfinite(seconds):
             raise Decline()
         inp = Input(
-            tape.ctypes.data_as(C.POINTER(Node)),
-            len(nodes),
+            None,
+            0,
             n,
-            root,
+            sense,
             lower,
             upper,
             None,
             0,
-            seconds,
+            15 * max(0.0, min(4.0, seconds / 15) - 0.5),
             abs_gap / 2,
             rel_gap / 2,
             -math.inf,
@@ -269,13 +221,13 @@ def try_solve(model, args, kwargs):
         )
         out = Output()
         out.point = point
-        _lib.ld_minimize(C.byref(inp), C.byref(out))
+        _lib.ld_minimize_packed(C.byref(packed), C.byref(inp), C.byref(out))
         admitted = out.status != 0
         if out.status != 2 or any(not lo[i] <= point[i] <= hi[i] for i in range(n)):
             raise Decline()
-        from discopt.validation.feasibility import verify_point
         from discopt.modeling.core import SolveResult
         from discopt.solvers._gap import reported_gap
+        from discopt.validation.feasibility import verify_point
 
         verdict = verify_point(model, list(point), with_objective=True)
         if not verdict.ok or verdict.objective is None or not math.isfinite(verdict.objective):
@@ -330,7 +282,8 @@ def try_solve(model, args, kwargs):
     if admitted and result is None:
         kwargs["time_limit"] = max(0.001, float(kwargs.get("time_limit", 3600.0)) - elapsed)
     print(
-        f"[feature] name=low-dimension-engine applicable={int(admitted)} acted={int(result is not None)} seconds={elapsed:.9f}",
+        f"[feature] name=low-dimension-engine applicable={int(admitted)} "
+        f"acted={int(result is not None)} seconds={elapsed:.9f}",
         flush=True,
     )
     return result

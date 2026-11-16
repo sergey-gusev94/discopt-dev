@@ -1,17 +1,23 @@
 """Contracts of the shared proof route, including refusal and frame layout."""
 
-from contextlib import contextmanager
 import inspect
 import os
-from pathlib import Path
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 
-import pytest
 import discopt.modeling as dm
 import discopt.modeling.core as core
+import pytest
 from discopt.solvers import lowdim
+
+
+def test_enabled_build_has_packed_native_engine():
+    if os.environ.get("DISCOPT_LOW_DIMENSION_ENGINE") == "1":
+        assert lowdim.AVAILABLE, "enabled checks require the built proof library"
+        assert core._LOWDIM_AVAILABLE
+        assert lowdim._lib.ld_minimize_packed is not None
 
 
 def test_owner_frame_is_pinned_to_baseline(monkeypatch):
@@ -71,7 +77,11 @@ def test_import_time_availability_snapshot(monkeypatch):
     monkeypatch.setenv("DISCOPT_LOW_DIMENSION_ENGINE", "0" if before else "1")
     assert lowdim.AVAILABLE == before
     # Availability cannot be enabled by changing the environment after import.
-    command = "import os; os.environ['DISCOPT_LOW_DIMENSION_ENGINE']='0'; from discopt.solvers import lowdim; os.environ['DISCOPT_LOW_DIMENSION_ENGINE']='1'; assert not lowdim.AVAILABLE"
+    command = (
+        "import os; os.environ['DISCOPT_LOW_DIMENSION_ENGINE']='0'; "
+        "from discopt.solvers import lowdim; "
+        "os.environ['DISCOPT_LOW_DIMENSION_ENGINE']='1'; assert not lowdim.AVAILABLE"
+    )
     subprocess.run([sys.executable, "-c", command], check=True)
 
 
@@ -106,7 +116,10 @@ def test_native_objective_crossing_refuses(monkeypatch):
 
 
 def test_off_import_does_not_load_proof_library():
-    command = "import os,sys; os.environ['DISCOPT_LOW_DIMENSION_ENGINE']='0'; import discopt.modeling.core; assert 'discopt.solvers.lowdim' not in sys.modules"
+    command = (
+        "import os,sys; os.environ['DISCOPT_LOW_DIMENSION_ENGINE']='0'; "
+        "import discopt.modeling.core; assert 'discopt.solvers.lowdim' not in sys.modules"
+    )
     subprocess.run([sys.executable, "-c", command], check=True)
 
 
