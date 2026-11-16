@@ -6262,7 +6262,7 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
             _SOLVE_OWNED_MODELS.reset(token)
 
 
-_ONEHOT_TRANSPORT_ENABLED = __import__("os").environ.get("DISCOPT_ONEHOT_TRANSPORT_FLOOR", "0") == "1"
+_ONEHOT_TRANSPORT_ENABLED = __import__("os").environ.get("DISCOPT_ONEHOT_TRANSPORT_FLOOR", "1") == "1"
 
 
 def _onehot_transport_step(model, fn, args, kwargs):

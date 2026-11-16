@@ -205,7 +205,7 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 55 -->
+<!-- live-solver-math-gates: 54 -->
 
 _53 -> 54 (2026-11-14): `DISCOPT_FRUSTRATED_CYCLES` added default-OFF; kept OFF as a documented opt-in after the class C MINLP benchmark decision._
 
@@ -765,4 +765,4 @@ scoped [-1,1] policy before preprocessing. The frozen baseline is unchanged.
 
 | Flag | Scope | Evidence | Verdict |
 | --- | --- | --- | --- |
-| `DISCOPT_ONEHOT_TRANSPORT_FLOOR` | Exact conditioned assignment floors and checked DAG path certificates; paid scalar bounds on partial search | Mathematics and code panels clean; paired full-corpus decision has six exact completions and eleven materially better bounds, no loss | Default OFF in this integration commit; the decision's default flip is separate. |
+| `DISCOPT_ONEHOT_TRANSPORT_FLOOR` | Exact conditioned assignment floors and checked DAG path certificates; paid scalar bounds on partial search | Mathematics and code panels clean; paired full-corpus decision has six exact completions and eleven materially better bounds, no loss | **ON by default** after the class C decision. Opt out with `=0` before importing discopt. |
