@@ -276,6 +276,24 @@ def test_nested_subproblem_refuses_before_certificate_work(monkeypatch):
     assert kwargs == {"time_limit": 7.0}
 
 
+def test_custom_acceptance_options_refuse_before_certificate_work(monkeypatch):
+    monkeypatch.setenv("DISCOPT_EXCLUSIVE_REGION_POINTS", "1")
+
+    def unexpected(*a, **kw):
+        raise AssertionError("unsupported option reached certificate work")
+
+    monkeypatch.setattr(er, "certify", unexpected)
+    for extra in [
+        {"integer_tolerance": 0.1},
+        {"feasibility_tolerance": 0.1},
+        {"verify_incumbent": np.bool_(False)},
+    ]:
+        kwargs = {"time_limit": 7.0, **extra}
+        before = dict(kwargs)
+        er.prepare(example(), (), kwargs, "solve")
+        assert kwargs == before
+
+
 @pytest.mark.skipif(sys.version_info[:2] != (3, 12), reason="pinned CPython 3.12 frame contract")
 @pytest.mark.parametrize("startup", ["0", "1"])
 def test_import_lifecycle_and_baseline_entry_frame_fingerprints(startup):

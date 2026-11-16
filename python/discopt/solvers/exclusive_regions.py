@@ -1167,25 +1167,16 @@ def prepare(model, args, kwargs, entry_kind):
     if entry_kind != "solve" or args or len(_SOLVE_OWNED_MODELS.get()) > 1:
         marker(False, False, time.perf_counter() - start)
         return
-    excluded = [
-        "lazy_constraints",
-        "incumbent_callback",
-        "node_callback",
-        "cut_callback",
-        "initial_solution",
-        "warm_start",
-        "debug",
-        "tuning",
-        "decomposition",
-    ]
-    if (
-        any(kwargs.get(k) is not None for k in excluded)
-        or kwargs.get("stream")
-        or kwargs.get("llm")
-        or kwargs.get("sensitivity")
-        or kwargs.get("verify_incumbent") is False
-        or kwargs.get("solver") is not None
-    ):
+    allowed = {
+        "time_limit",
+        "threads",
+        "max_nodes",
+        "gap_tolerance",
+        "abs_gap_tolerance",
+        "deterministic",
+        "verify_incumbent",
+    }
+    if kwargs.keys() - allowed or kwargs.get("verify_incumbent", True) is not True:
         marker(False, False, time.perf_counter() - start)
         return
     limit = kwargs.get("time_limit", 3600.0)
