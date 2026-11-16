@@ -465,12 +465,12 @@ _SLICE_CATEGORY = {(p, s): c for p, s, c in KNOWN_SLICES}
 # (module-relative path, source line, category). See the module docstring.
 KNOWN: tuple[tuple[str, str, str], ...] = (
     # Deep-pedigree construction also has explicit term, pair, operation,
-    # row and nonzero ceilings. This 15 s safety cap can stop with any valid
-    # chord subset (or refuse); it never authorizes a certificate. The topic
-    # declares this remaining wall dependence as class C.
+    # row and nonzero ceilings as the primary limits. CLOCK_BACKSTOP is a
+    # 120 s safety stop, clipped to the caller's remaining time. It can stop
+    # with a valid subset or refuse; it never authorizes a certificate.
     (
         "_relax/pedigree_deep.py",
-        "budget = Budget(min(deadline, time.perf_counter() + 15))",
+        "budget = Budget(min(deadline, time.perf_counter() + CLOCK_BACKSTOP))",
         "residual",
     ),
     # #1624: the convex-route probe classifies under the caller's own deadline,
