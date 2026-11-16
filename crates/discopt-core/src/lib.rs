@@ -33,3 +33,6 @@ mod tests {
         assert_eq!(version(), "0.2.0");
     }
 }
+
+/// Proposal engine for independently certified fixed-separation layouts.
+pub mod rectangle_layouts;

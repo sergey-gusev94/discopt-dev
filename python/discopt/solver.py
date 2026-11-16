@@ -9,6 +9,8 @@ Connects:
 
 from __future__ import annotations
 
+from discopt._rectangle_layouts_entry import prepare as _rectangle_layouts_prepare
+
 import collections
 import contextlib
 import contextvars
@@ -15496,6 +15498,14 @@ def solve_model(
     # (``now - t_start > time_limit``) and the reported wall time include the
     # preprocessing, and ``_remaining_budget()`` lets each preprocessing phase
     # clamp its own internal budget to the time actually left.
+    # Complete optional preparation before ordinary clocks and recursion.
+    # Reuse an existing local: the baseline caller-frame layout is unchanged.
+    _spent = _rectangle_layouts_prepare(locals())
+    if isinstance(_spent, float):
+        time_limit = _spent
+        _ipx_entry_args["time_limit"] = _spent
+    elif _spent is not None:
+        return _spent
     if _frustrated_cycles.enabled():
         time_limit = _frustrated_cycles.prepare(model, time_limit, False, gap_tolerance, abs_gap_tolerance)
     _solve_t0 = _polar_solve_clock_start(model, "solve_model", time_limit)
