@@ -423,6 +423,16 @@ class Structure:
             if k:
                 other_delta = self.distance[c, 0][0]
                 require(d.upper[delta] == d.upper[other_delta])
+                for cc, kk, t in self.absolute:
+                    if (cc, kk) != (c, k):
+                        continue
+                    axis = self.y[k].index(self.absolute[cc, kk, t][0][1])
+                    matching = [tt for (ccc, kkk, tt), ars in self.absolute.items()
+                                if (ccc, kkk) == (c, 0) and ars[0][1] == self.y[0][axis]]
+                    require(len(matching) == 1 and d.upper[t] == d.upper[matching[0]])
+                if self.single:
+                    other_b = next(b for b in self.b[c] if self.cols[b][1] == 0)
+                    require(d.upper[o] == d.upper[self.costs[other_b][1]])
         require(all(d.lower[v] == 0 for v in d.objective))
 
     def weights(self, pattern, bits):
