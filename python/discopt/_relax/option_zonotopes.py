@@ -379,6 +379,11 @@ def enter(entry):
             remaining = max(0.0, float(entry["time_limit"]) - spent)
             fallback = dict(entry)
             fallback["time_limit"] = remaining
+            if "incumbent_time_extension" in fallback:
+                extension_spent = max(0.0, spent - float(entry["time_limit"]))
+                fallback["incumbent_time_extension"] = max(
+                    0.0, float(entry.get("incumbent_time_extension") or 0.0) - extension_spent
+                )
             extra = fallback.pop("kwargs", {})
             fallback.update(extra)
             guard = _ACTIVE.set(True)

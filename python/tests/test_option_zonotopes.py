@@ -301,7 +301,10 @@ def test_invalid_bound_state_is_preserved_and_preparation_charged_once(monkeypat
     assert model_fingerprint(m) == before
 
 
-def test_source_check_failure_falls_back_with_only_the_remaining_budget(monkeypatch):
+@pytest.mark.parametrize("primary,extension", [(60.0, 0.0), (1.0, 5.0)])
+def test_source_check_failure_falls_back_with_only_the_remaining_budget(
+    monkeypatch, primary, extension
+):
     from types import SimpleNamespace
 
     import discopt._relax.option_zonotopes as feature
@@ -332,9 +335,13 @@ def test_source_check_failure_falls_back_with_only_the_remaining_budget(monkeypa
     monkeypatch.setattr(feature, "prepare", prepared)
     monkeypatch.setattr(feature.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(solver, "solve_model", solve)
-    result = enter({"model": m, "time_limit": 60.0, "kwargs": {}})
+    result = enter(
+        {"model": m, "time_limit": primary, "incumbent_time_extension": extension, "kwargs": {}}
+    )
     assert len(calls) == 2 and calls[1]["model"] is m
-    assert calls[0]["time_limit"] == 59.75 and calls[1]["time_limit"] == 57.75
+    assert calls[0]["time_limit"] == primary - 0.25
+    assert calls[1]["time_limit"] == max(0.0, primary - 2.25)
+    assert calls[1]["incumbent_time_extension"] == max(0.0, extension - max(0.0, 2.25 - primary))
     assert result.bound is None and result.objective is None
     assert result.wall_time == 3.75 and not feature._ACTIVE.get()
 
