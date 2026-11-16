@@ -308,3 +308,22 @@ def test_weighted_private_block_with_signed_opening_fees():
     assert 0 < L <= float(min(values))
     # A negative fee uses the upper end of the open band, rather than 1-eta.
     assert p.fees[1] < -0.5 + 1e-5
+
+
+def test_lp_peak_storage_is_checked_before_proposal_allocation(monkeypatch):
+    m = dm.Model()
+    y = m.binary("y")
+    flows = [m.continuous(f"x{i}", lb=0) for i in range(50)]
+    for x in flows:
+        m.subject_to(x == 1)
+        m.subject_to(x - y <= 0)
+    m.minimize(sum(x * x for x in flows) + y)
+    plan = ap.recognize(m, time.perf_counter() + 5)
+    monkeypatch.setattr(ap, "MAX_BYTES", 100_000)
+
+    def forbidden(*args):
+        pytest.fail("LP construction ran beyond its private storage budget")
+
+    monkeypatch.setattr(ap, "_lp_point", forbidden)
+    cert = ap.root_bound(plan, 60)
+    assert cert.rounds == 1 and 50.9 < cert.bound <= 51

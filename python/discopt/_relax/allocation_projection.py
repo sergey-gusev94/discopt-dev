@@ -580,7 +580,13 @@ def root_bound(plan, time_limit, *, clock=time.perf_counter):
                 )
                 for k, beta in rows
             )
-            if stored_bytes > MAX_BYTES:
+            # The proposal builder uses dense rows before converting to CSR.
+            # Charge those arrays and conversion copies before allocating them;
+            # the sparse matrix's final nbytes alone does not bound that peak.
+            nrows = int(paid.cover) + len(paid.blocks) + len(bank)
+            ncols = len(paid.fees) + len(paid.blocks)
+            proposal_bytes = 32 * nrows * ncols + 128 * (nrows + ncols)
+            if stored_bytes + proposal_bytes > MAX_BYTES:
                 break
             point = _lp_point(paid, bank, budget.deadline)
             if point is None:
