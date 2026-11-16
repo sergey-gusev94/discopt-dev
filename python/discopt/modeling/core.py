@@ -6264,6 +6264,21 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
             _SOLVE_OWNED_MODELS.reset(token)
 
 
+_ONEHOT_TRANSPORT_ENABLED = __import__("os").environ.get("DISCOPT_ONEHOT_TRANSPORT_FLOOR", "1") == "1"
+
+
+def _onehot_transport_step(model, fn, args, kwargs):
+    import time
+    started = time.perf_counter()
+    from discopt._relax.conditioned_assignment import step
+    return step(model, fn, args, kwargs, entry_started=started)
+
+
+def _onehot_transport_finish(model, result):
+    from discopt._relax.conditioned_assignment import finish
+    finish(model, result)
+
+
 @_contextlib.contextmanager
 def _solve_entry_scope(fn, model):
     """Keep the existing ownership frame and scope a solve's independent bound.
@@ -6313,7 +6328,16 @@ def _solve_leaves_model_unchanged(fn):
             with _solve_owns_model(model) as owner:
                 if owner and _solve_features.enabled(_solve_features.STATION):
                     args, kwargs = _station_entry.step(model, fn, args, kwargs)
-                result = fn(model, *args, **kwargs)
+                if _ONEHOT_TRANSPORT_ENABLED and owner:
+                    result, args, kwargs = _onehot_transport_step(model, fn, args, kwargs)
+                else:
+                    result = None
+                try:
+                    if result is None:
+                        result = fn(model, *args, **kwargs)
+                finally:
+                    if _ONEHOT_TRANSPORT_ENABLED and owner:
+                        _onehot_transport_finish(model, result)
             if owner and getattr(result, "_problem_fingerprint", None) is not None:
                 from discopt._evaluator_cache import solution_state_fingerprint
 
@@ -6353,12 +6377,18 @@ def _solve_leaves_model_unchanged(fn):
                                 args = (allowance,) + args[1:]
                             else:
                                 kwargs = {**kwargs, "time_limit": allowance}
-            if owner and _TRIM_LOSS_CELLS and _solve_features.enabled(_solve_features.TRIM_LOSS):
-                result, args, kwargs = _trim_loss_step(model, fn, args, kwargs)
+            if _ONEHOT_TRANSPORT_ENABLED and owner:
+                result, args, kwargs = _onehot_transport_step(model, fn, args, kwargs)
             else:
                 result = None
-            if result is None:
-                result = fn(model, *args, **kwargs)
+            try:
+                if result is None and owner and _TRIM_LOSS_CELLS and _solve_features.enabled(_solve_features.TRIM_LOSS):
+                    result, args, kwargs = _trim_loss_step(model, fn, args, kwargs)
+                if result is None:
+                    result = fn(model, *args, **kwargs)
+            finally:
+                if _ONEHOT_TRANSPORT_ENABLED and owner:
+                    _onehot_transport_finish(model, result)
             if owner and _TRIM_LOSS_CELLS and _solve_features.enabled(_solve_features.TRIM_LOSS):
                 result = _trim_loss_finish(model, result)
             _retain_solve_entry_bound(fn, result)
