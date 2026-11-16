@@ -59,7 +59,7 @@ def step(model, fn, args, kwargs):
     started = time.perf_counter()
     from discopt._relax.shared_service_models import prepare
     remaining = max(0., min(2., seconds)-(time.perf_counter()-started))
-    row = prepare(model, remaining, started)
+    row = prepare(model, remaining)
     if row is None:
         return args, kwargs
     model._constraints.append(row)

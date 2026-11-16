@@ -249,7 +249,7 @@ def test_main_dispatcher_keeps_conditioned_lifecycle(monkeypatch, expanded, outc
     seen, sessions = [], set()
     clock = [100.]
     monkeypatch.setattr(time, 'perf_counter', lambda: clock[0])
-    def station_step(model, seconds, owner_started=None):
+    def station_step(model, seconds):
         clock[0] += .25
         seen.append('station')
         return retained
@@ -519,15 +519,29 @@ def test_discovery_deadline_and_missing_incidence_refuse():
     assert feature.prepare(m) is None
 
 
-def test_owner_marker_includes_import_time_without_double_charging(monkeypatch, capsys):
-    observed = []
-    monkeypatch.setattr(feature.time, 'perf_counter', lambda: 100.25)
+def test_marker_excludes_shared_import_but_deadline_counts_it(monkeypatch, capsys):
+    import builtins
+    observed, imports = [], []
+    clock = [100.]
+    m = station()
+    monkeypatch.setattr(feature.time, 'perf_counter', lambda: clock[0])
+    original_import = builtins.__import__
+    def imported(name, *args, **kwargs):
+        if name == 'discopt._relax.shared_service_models':
+            clock[0] += .25
+            imports.append(name)
+        return original_import(name, *args, **kwargs)
+    monkeypatch.setattr(builtins, '__import__', imported)
     def capture(model, work):
         observed.append(work.end)
+        clock[0] += .003
         raise feature.Refuse('test refusal')
     monkeypatch.setattr(feature, 'capture', capture)
-    assert feature.prepare(station(), 1.75, 100.) is None
+    def solve(model, time_limit=19.):
+        return time_limit
+    assert active_solve(solve, monkeypatch)(m, time_limit=19.) == 19.
+    assert imports == ['discopt._relax.shared_service_models']
     assert observed == [102.]
     marker = next(line for line in capsys.readouterr().err.splitlines()
                   if line.startswith('[feature] name=shared-service-models'))
-    assert float(marker.rsplit('seconds=', 1)[1]) == .25
+    assert float(marker.rsplit('seconds=', 1)[1]) == pytest.approx(.003)
