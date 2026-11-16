@@ -352,6 +352,11 @@ class Capture:
         if self.visits > 16384 or depth > 128:
             raise Refusal("expression budget")
 
+    def operation(self):
+        self.operations += 1
+        if self.operations > 65536:
+            raise Refusal("polynomial budget")
+
     def scalar(self, e):
         if type(e) is not self.Constant or e.value.shape != ():
             raise Refusal("non-scalar constant")
@@ -367,12 +372,17 @@ class Capture:
             value = self.scalar(e)
             return {(): value} if value else {}
         if type(e) is self.UnaryOp and e.op == 'neg':
-            return {k: -v for k, v in self.poly(e.operand, depth+1).items()}
+            out = self.poly(e.operand, depth+1)
+            for k in out:
+                self.operation()
+                out[k] = -out[k]
+            return out
         if type(e) is not self.BinaryOp:
             raise Refusal("not a polynomial")
         if e.op in ('+', '-'):
             out = self.poly(e.left, depth+1)
             for k, v in self.poly(e.right, depth+1).items():
+                self.operation()
                 out[k] = rational(out.get(k, F(0))+(v if e.op == '+' else -v))
             return {k: v for k, v in out.items() if v}
         if e.op == '**' and self.scalar(e.right) == 2:
@@ -384,9 +394,7 @@ class Capture:
         out = {}
         for ka, va in a.items():
             for kb, vb in b.items():
-                self.operations += 1
-                if self.operations > 65536:
-                    raise Refusal("polynomial budget")
+                self.operation()
                 key = tuple(sorted(ka+kb))
                 if len(key) > 2:
                     raise Refusal("polynomial degree")

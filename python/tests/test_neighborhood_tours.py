@@ -191,3 +191,24 @@ def test_jacobian_error_does_not_cancel_with_exact_polynomial_terms():
     cancelled = plain+1e12*p-1e12*p
     assert c.poly(plain) == c.poly(cancelled)
     assert c.row_band(cancelled, c.poly(cancelled)) > c.row_band(plain, c.poly(plain))
+
+
+def test_polynomial_budget_counts_repeated_large_negations():
+    m = Model()
+    p = [[m.continuous(f'p{i}_{k}', lb=-2, ub=30) for k in range(16)] for i in range(3)]
+    edges = [(0, 1), (0, 2), (1, 2)]
+    y = [m.binary(f'y{e}') for e in range(3)]
+    for i in range(3):
+        m.subject_to(sum((v-10*i)**2 for v in p[i]) <= 1)
+        m.subject_to(sum(y[e] for e, pair in enumerate(edges) if i in pair) == 2)
+    m.minimize(sum(y[e]*dm.sqrt(sum((p[i][k]-p[j][k])**2 for k in range(16)))
+                   for e, (i, j) in enumerate(edges)))
+    c = nt.Capture(m)
+    terms = [v for block in p for v in block]
+    while len(terms) > 1:
+        terms = [terms[k]+terms[k+1] if k+1 < len(terms) else terms[k] for k in range(0, len(terms), 2)]
+    expression = terms[0]**2
+    for _ in range(100):
+        expression = -expression
+    with pytest.raises(nt.Refusal, match='polynomial budget'):
+        c.poly(expression)
