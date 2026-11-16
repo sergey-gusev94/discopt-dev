@@ -230,6 +230,108 @@ def test_exact_witness_precedes_initial_solution_clamping(monkeypatch):
     finally:state.exit()
 
 
+def test_rational_coordinates_enclose_the_exact_optimum_through_public_solve():
+    """Nearby rational sums must be differenced before rounding to binary64."""
+    m = dm.Model()
+    gamma, ulp = 2.**50, 2.**-52
+    offsets = (.375*ulp, .625*ulp, 2*ulp)
+    y = [m.continuous(f'y{k}', lb=1, ub=2) for k in range(2)]
+    b = [[m.binary(f'b{c}_{k}') for k in range(2)] for c in range(3)]
+    vs = []
+    for c, offset in enumerate(offsets):
+        m.subject_to(sum(b[c]) == 1)
+        v = m.continuous(f'v{c}', lb=0, ub=gamma)
+        vs.append(v)
+        for k in range(2):
+            t = m.continuous(f't{c}_{k}', lb=0, ub=1)
+            d = m.continuous(f'd{c}_{k}', lb=0, ub=1)
+            o = m.continuous(f'o{c}_{k}', lb=0, ub=gamma)
+            # Keep the unit constant and the offset separate in the stored rows.
+            m.subject_to(t >= y[k]-1.-offset)
+            m.subject_to(t >= (1.-y[k])+offset)
+            m.subject_to(d == t)
+            m.subject_to(o >= gamma*b[c][k]*d)
+            m.subject_to(v >= o)
+    for k in range(2):
+        m.subject_to(sum(b[c][k] for c in range(3)) <= 3)
+    m.minimize(sum(vs))
+    s = recognize(m)
+    assert any(Q(float(a[0])) != a[0] for a in s.a)
+    # Three customers and two facilities: the closest pair determines the optimum.
+    optimum = min(abs(Q(a)-Q(b))*Q(gamma)
+                  for i, a in enumerate(offsets) for b in offsets[i+1:])
+    assert optimum == Q(1, 16)
+    s.work.stage(50_000_000)
+    capacity, _ = s.allowance()
+    _, member, loads, allowed = la.floor(s, capacity)
+    s.work.stage(500_000_000)
+    lower, _ = la.partition_search(s, member, loads, allowed, capacity)
+    assert 0 <= optimum-Q(lower) <= Q(1, 10**14)
+
+    # Independent optimum at the exact first and third customer locations.
+    ids = {v.name: j for j, v in enumerate(m._variables)}
+    point = [Q(0)]*len(ids)
+    locations = (Q(1)+Q(offsets[0]), Q(1)+Q(offsets[2]))
+    for k in range(2):
+        point[ids[f'y{k}']] = locations[k]
+    for c, offset in enumerate(offsets):
+        for k in range(2):
+            active = int(k == (0 if c < 2 else 1))
+            distance = abs(locations[k]-(Q(1)+Q(offset)))
+            point[ids[f'b{c}_{k}']] = Q(active)
+            point[ids[f't{c}_{k}']] = distance
+            point[ids[f'd{c}_{k}']] = distance
+            point[ids[f'o{c}_{k}']] = Q(gamma)*active*distance
+        point[ids[f'v{c}']] = max(point[ids[f'o{c}_{k}']] for k in range(2))
+    for row in s.data.rows:
+        activity = sum(co*math.prod(point[v] for v in mon) for mon, co in row.terms.items())
+        assert activity == row.rhs if row.eq else activity >= row.rhs
+    assert all(l <= value <= u for value, l, u in zip(point, s.data.lower, s.data.upper))
+    assert sum(point[ids[f'v{c}']] for c in range(3)) == optimum
+    from discopt.validation.feasibility import verify_point
+    verdict = verify_point(m, np.array(list(map(float, point))), with_objective=True)
+    assert verdict.ok and Q(verdict.objective) == optimum
+    result = m.solve(time_limit=5., threads=1)
+    assert result.status != 'error'
+    assert result.bound is None or Q(result.bound) <= optimum
+    assert not (result.status == 'optimal' and result.objective > float(optimum)+1e-9)
+
+
+@pytest.mark.parametrize('duplicate', [False, True], ids=['missing-axis', 'duplicate-axis'])
+def test_incomplete_coordinate_incidence_refuses_and_public_solve_falls_back(duplicate, capsys, monkeypatch):
+    m, (y, b, ts, ds, os_, vs) = example(points=(0., .5, 1.), weights=(1., 1., 1.))
+    s = recognize(m)
+    for k in range(2):
+        axis = y[k] if duplicate else m.continuous(f'extra_y{k}', lb=0, ub=1)
+        t = m.continuous(f'extra_t{k}', lb=0, ub=1)
+        m.subject_to(t >= axis)
+        m.subject_to(t >= -axis)
+        m._constraints[s.distance[0, k][1]] = ds[0][k] == ts[0][k]+t
+    with pytest.raises(la.Refuse, match='duplicate coordinate role' if duplicate else 'coordinate incidence'):
+        recognize(m)
+    monkeypatch.setenv('DISCOPT_FEATURE_MARKERS', '1')
+    monkeypatch.setattr(la, '_working_copy', lambda *_: pytest.fail('floor prepared after refusal'))
+    from discopt.modeling.core import _SOLVE_DEPTH
+    depth = _SOLVE_DEPTH.get()
+    result = m.solve(time_limit=5., threads=1)
+    assert _SOLVE_DEPTH.get() == depth
+    assert result.status == 'optimal' and abs(result.objective-.5) < 1e-6
+    assert 'location-allocation/lower' not in (result.solver_stats or {})
+    assert '[feature] name=location-allocation applicable=0 acted=0' in capsys.readouterr().err
+
+
+def test_unexpected_preparation_error_restores_solve_context_and_propagates(monkeypatch):
+    from discopt.modeling.core import _SOLVE_DEPTH
+    m, _ = example()
+    depth = _SOLVE_DEPTH.get()
+    def fail(_):
+        raise RuntimeError('unexpected preparation failure')
+    monkeypatch.setattr(la, '_prepare', fail)
+    with pytest.raises(RuntimeError, match='unexpected preparation failure'):
+        m.solve(time_limit=5., threads=1)
+    assert _SOLVE_DEPTH.get() == depth
+
+
 @pytest.mark.parametrize('route',['worker','inline'])
 @pytest.mark.parametrize('flag',['0','1'])
 def test_refusal_active_frames_equal_frozen_baseline(route,flag,tmp_path):

@@ -312,6 +312,7 @@ class Structure:
         require({v for v, r in self.links.values()} == set(d.objective))
         self.distance, self.absolute = {}, {}
         self.ysets = defaultdict(set)
+        axes = defaultdict(set)
         self.points = defaultdict(dict)
         self.gamma, self.weight = [None]*self.n, [None]*self.n
         for b, (cost, o, rest, gamma) in self.costs.items():
@@ -353,11 +354,15 @@ class Structure:
                     require((sign == -1 and point == d.lower[y]) or
                             (sign == 1 and point == d.upper[y]), "face")
                 else: require({ss for _, _, ss, _ in ars} == {-1, 1})
+                require(y not in self.points[c], "duplicate coordinate role")
                 self.absolute[c, k, t] = ars
                 self.ysets[k].add(y)
+                axes[c, k].add(y)
                 self.points[c][y] = point
                 for r, *_ in ars: self.take(r)
         self.m = len(self.ysets[0]); require(self.m > 0)
+        require(all(axes[c, k] == self.ysets[k]
+                    for c in range(self.n) for k in range(self.K)), "coordinate incidence")
         self.y = {}
         for k in range(self.K):
             require(len(self.ysets[k]) == self.m)
@@ -621,11 +626,14 @@ def _lower_array(a):
 def _costs(structure, member, weights):
     n, m = structure.n, structure.m
     structure.work.charge(m*n*n*(len(member)+1)+m*n*len(member)+2*m*len(member)+n)
-    aa = np.array([[float(x) for x in a] for a in structure.a])
     ww = np.array([down(x) for x in weights])
     value = np.zeros(len(member))
     for j in range(m):
-        dist = _lower_array(np.abs(aa[:, None, j]-aa[None, :, j]))
+        # Reconstructed coordinates are rational sums of stored constants.
+        # Rounding them separately can erase or enlarge a small separation.
+        dist = _normal_array(np.array([
+            [down(abs(a[j]-b[j])) for b in structure.a] for a in structure.a
+        ]))
         terms = _normal_array(ww[None, :]*dist)
         sums = _normal_array(np.einsum("sc,jc->sj", member, terms, optimize=False))
         value += np.min(sums, axis=1)
@@ -932,18 +940,24 @@ def enabled_solve(original):
 
         def enter(self, model, args, kwargs):
             state = _Call(model, args, kwargs, self.signature)
-            if AVAILABLE and os.environ.get(FLAG, "0") == "1" and not state.nested:
-                try:
-                    _prepare(state)
-                except (Refuse, MemoryError, RecursionError) as exc:
-                    state.reason = str(exc) or type(exc).__name__
-                    # Preparation has touched only private data. Arguments and
-                    # every ordinary route budget stay exactly as supplied.
-                    state.result = None
-                    state.bound = None
-                    state.elapsed = 0.0
-                state.gate_seconds = time.perf_counter()-state.started
-            return state
+            try:
+                if AVAILABLE and os.environ.get(FLAG, "0") == "1" and not state.nested:
+                    try:
+                        _prepare(state)
+                    except (Refuse, MemoryError, RecursionError) as exc:
+                        state.reason = str(exc) or type(exc).__name__
+                        # Preparation has touched only private data. Arguments and
+                        # every ordinary route budget stay exactly as supplied.
+                        state.result = None
+                        state.bound = None
+                        state.elapsed = 0.0
+                    state.gate_seconds = time.perf_counter()-state.started
+                return state
+            except BaseException:
+                # The wrapper's finally starts only after enter returns. Restore
+                # its context here, then expose unexpected preparation errors.
+                state.exit()
+                raise
 
     dispatch = Dispatch()
 
