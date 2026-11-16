@@ -59,6 +59,7 @@ from typing import (
 
 import numpy as np
 
+from discopt import _dissection_layouts_entry
 from discopt.constants import SENTINEL_THRESHOLD as _SENTINEL_THRESHOLD
 
 
@@ -6087,9 +6088,13 @@ def _counts_solve_depth(fn):
     @_functools.wraps(fn)
     def wrapper(self, *args, **kwargs):
         token = _SOLVE_DEPTH.set(_SOLVE_DEPTH.get() + 1)
+        if _dissection_layouts_entry.AVAILABLE:
+            _dissection_layouts_entry.begin(self)
         try:
             return fn(self, *args, **kwargs)
         finally:
+            if _dissection_layouts_entry.AVAILABLE:
+                _dissection_layouts_entry.end(self)
             _SOLVE_DEPTH.reset(token)
 
     return wrapper
@@ -6217,6 +6222,8 @@ def _solve_leaves_model_unchanged(fn):
             setattr(result, "_problem_fingerprint", solution_state_fingerprint(model))
         if owner:
             _attach_block_duals(model, result)
+            if _dissection_layouts_entry.AVAILABLE:
+                result = _dissection_layouts_entry.finish(model, result)
         return result
 
     return wrapper
@@ -10173,6 +10180,9 @@ class Model:
         from discopt.gdp.user_big_m import use_counts as _ubm_use_counts
 
         _ubm_snapshot = _ubm_use_counts(self)
+
+        if _dissection_layouts_entry.enabled():
+            _t_solve0 = _dissection_layouts_entry.prepare(self, _t_solve0, time_limit, locals())
 
         # --- #1537 C: exact recentring of large-offset variables (default ON; =0 opts out) ---
         # A box far from the origin is the same model in coordinates ``x = z + c``

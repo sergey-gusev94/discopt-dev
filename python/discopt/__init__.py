@@ -49,6 +49,8 @@ import logging as _logging
 import os as _os
 import sys as _sys
 
+from . import _dissection_layouts_entry as _dissection_layouts_entry
+
 if _os.environ.get("JAX_ENABLE_X64", "1") != "0":
     _os.environ.setdefault("JAX_ENABLE_X64", "1")
     # The env var only takes effect if jax has not been imported yet. If the
