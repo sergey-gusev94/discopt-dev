@@ -11,6 +11,8 @@ import os
 from pathlib import Path
 import time
 
+import numpy as np
+
 _NATIVE = Path(__file__).with_name("_lowdim_native.so")
 AVAILABLE = os.environ.get("DISCOPT_LOW_DIMENSION_ENGINE", "0") == "1" and _NATIVE.is_file()
 
@@ -55,6 +57,12 @@ class Output(C.Structure):
         ("point", C.POINTER(C.c_double)),
     ]
 
+
+_NODE_DTYPE = np.dtype(
+    [("op", np.intc), ("a", np.intc), ("b", np.intc), ("value", np.float64)], align=True
+)
+assert _NODE_DTYPE.itemsize == C.sizeof(Node)
+assert _NODE_DTYPE.fields["value"][1] == Node.value.offset
 
 _lib = None
 if AVAILABLE:
@@ -109,9 +117,9 @@ def _capture(model, deadline):
     ids = {}
 
     def put(code, left=-1, right=-1, value=0.0):
-        if len(nodes) >= 50000 or time.monotonic() >= deadline:
+        if len(nodes) >= 50000 or (len(nodes) % 64 == 0 and time.monotonic() >= deadline):
             raise Decline()
-        nodes.append(Node(code, left, right, value))
+        nodes.append((code, left, right, value))
         return len(nodes) - 1
 
     def constant(x):
@@ -138,7 +146,7 @@ def _capture(model, deadline):
             while todo:
                 j, sign = todo.pop()
                 work += 1
-                if work > 200000 or time.monotonic() >= deadline:
+                if work > 200000 or (work % 64 == 0 and time.monotonic() >= deadline):
                     raise Decline()
                 cj = int(op[j])
                 if cj in (3, 4):
@@ -225,7 +233,7 @@ def try_solve(model, args, kwargs):
         n = len(lo)
         if not n or time.monotonic() - start >= 0.045:
             raise Decline()
-        tape = (Node * len(nodes))(*nodes)
+        tape = np.asarray(nodes, dtype=_NODE_DTYPE)
         # The accepted bound envelope includes verify_point's relative allowance.
         # No row premises or native transcendental error estimates are used.
         lower = (C.c_double * n)(
@@ -242,7 +250,7 @@ def try_solve(model, args, kwargs):
         if abs_gap < 0 or rel_gap < 0 or not math.isfinite(seconds):
             raise Decline()
         inp = Input(
-            tape,
+            tape.ctypes.data_as(C.POINTER(Node)),
             len(nodes),
             n,
             root,
@@ -265,7 +273,6 @@ def try_solve(model, args, kwargs):
         from discopt.validation.feasibility import verify_point
         from discopt.modeling.core import SolveResult
         from discopt.solvers._gap import reported_gap
-        import numpy as np
 
         verdict = verify_point(model, list(point), with_objective=True)
         if not verdict.ok or verdict.objective is None or not math.isfinite(verdict.objective):
