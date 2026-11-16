@@ -113,6 +113,26 @@ def test_support_certificate_rejects_a_corrupted_inverse(monkeypatch):
         hull.support_dual(A, [Q(1), Q(0), Q(1), Q(0)], points, [Q(1), Q(1)], Work())
 
 
+@pytest.mark.parametrize("null", [False, True])
+def test_validator_boundary_uses_its_looser_bound_route(null):
+    from discopt.validation.feasibility import verify_point
+
+    m, *_ = model(scale=0.01, null=null)
+    cuts, details = prepare(m)
+    assert cuts and details
+    eps = 0.9999e-5
+    if null:
+        points = [np.array([-0.999e-6, 20.0 + 0.9999 * 0.002001, eps, 0.0])]
+    else:
+        x = 10.0 + 0.9999 * 0.001001
+        points = [np.array([x, x, 1 - eps, 0.0])]
+    for point in points:
+        assert verify_point(m, point).ok
+        assert all(
+            sum(Q(v) * Q(float(point[i])) for i, v in a.items()) <= Q(side) for a, side in cuts
+        )
+
+
 def test_expired_deadline_refuses_before_a_result():
     m, *_ = model(null=True)
     before = model_fingerprint(m)
@@ -166,6 +186,35 @@ def test_component_refusal_does_not_swallow_the_rational_bit_limit(monkeypatch):
     monkeypatch.setattr(hull, "polytope", exhausted)
     with pytest.raises(Refusal, match="rational bit limit"):
         prepare(m)
+
+
+def test_refused_model_is_not_prepared_again_and_cache_does_not_retain_it(monkeypatch):
+    import gc
+    import weakref
+
+    import discopt._relax.option_zonotopes as feature
+
+    m = model()[0]
+    before = model_fingerprint(m)
+    calls = 0
+
+    def refused(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        raise Refusal("no compact option")
+
+    monkeypatch.setenv("DISCOPT_OPTION_ZONOTOPES", "1")
+    monkeypatch.setattr(feature, "prepare", refused)
+    entry = {"model": m, "time_limit": 61.0, "incumbent_time_extension": 7.0}
+    saved = dict(entry)
+    assert enter(entry) is None and enter(entry) is None
+    assert calls == 1 and entry == saved and model_fingerprint(m) == before
+    ref = weakref.ref(m)
+    entry.clear()
+    saved.clear()
+    del m
+    gc.collect()
+    assert ref() is None
 
 
 def test_shared_capacity_and_nonlinear_psi_counterexample():

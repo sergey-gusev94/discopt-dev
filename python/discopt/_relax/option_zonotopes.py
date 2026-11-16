@@ -11,10 +11,15 @@ import os
 import time
 from contextvars import ContextVar
 from fractions import Fraction as Q
+from weakref import WeakSet
 
 from .option_hull import Refusal, Row, Work, components, discopt_certificate, rational
 
 _ACTIVE = ContextVar("option_zonotopes_active", default=False)
+# Cache only refusals, never cuts or successful certificates. A refusal is
+# conservative even if this live object is later edited; a new model gets a
+# fresh attempt. Weak references neither mutate nor retain caller models.
+_REFUSED = WeakSet()
 
 
 def _affine(expression, offsets, work):
@@ -311,8 +316,10 @@ def enter(entry):
     """Complete an admitted clone solve, or return None without input writes."""
     if _ACTIVE.get() or os.environ.get("DISCOPT_OPTION_ZONOTOPES", "0") != "1":
         return None
-    t = time.monotonic()
     model = entry["model"]
+    if model in _REFUSED:
+        return None
+    t = time.monotonic()
     blocked = (
         "lazy_constraints",
         "incumbent_callback",
@@ -333,14 +340,17 @@ def enter(entry):
     try:
         cuts, details = prepare(model, deadline=t + max(0.0, float(entry["time_limit"])))
         if not cuts:
+            _REFUSED.add(model)
             _marker(False, False, time.monotonic() - t)
             return None
         clone = _clone(model, cuts)
     except (Refusal, ValueError, TypeError, KeyError, MemoryError, RecursionError, OverflowError):
+        _REFUSED.add(model)
         _marker(False, False, time.monotonic() - t)
         return None
     seconds = time.monotonic() - t
     if seconds >= float(entry["time_limit"]):
+        _REFUSED.add(model)
         _marker(False, False, seconds)
         return None
     args = dict(entry)
