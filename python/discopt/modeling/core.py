@@ -6198,6 +6198,9 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
             _SOLVE_OWNED_MODELS.reset(token)
 
 
+from discopt.solvers.lowdim import AVAILABLE as _LOWDIM_AVAILABLE, try_solve as _lowdim_try_solve
+
+
 def _solve_leaves_model_unchanged(fn):
     """Run ``fn(model, ...)`` under :func:`_solve_owns_model` (#1610).
 
@@ -6210,7 +6213,9 @@ def _solve_leaves_model_unchanged(fn):
     @_functools.wraps(fn)
     def wrapper(model, *args, **kwargs):
         with _solve_owns_model(model) as owner:
-            result = fn(model, *args, **kwargs)
+            result = _lowdim_try_solve(model, args, kwargs) if _LOWDIM_AVAILABLE else None
+            if result is None:
+                result = fn(model, *args, **kwargs)
         if owner and getattr(result, "_problem_fingerprint", None) is not None:
             from discopt._evaluator_cache import solution_state_fingerprint
 
