@@ -2,6 +2,8 @@
 
 Nothing in this module depends on modeling classes or numerical packages. An
 initially disabled feature cannot be enabled by a later environment change.
+Enabled by default after the class G benchmark decision; set
+DISCOPT_RECTANGLE_LAYOUTS=0 before importing discopt to opt out.
 """
 
 import math
@@ -9,7 +11,7 @@ import os
 import sys
 import time
 
-AVAILABLE = os.environ.get("DISCOPT_RECTANGLE_LAYOUTS", "0") == "1"
+AVAILABLE = os.environ.get("DISCOPT_RECTANGLE_LAYOUTS", "1") == "1"
 
 
 def prepare(entry):
@@ -18,7 +20,7 @@ def prepare(entry):
     A structural refusal leaves the caller's budget untouched. An admitted
     attempt pays its elapsed time even if verification later refuses.
     """
-    if not AVAILABLE or os.environ.get("DISCOPT_RECTANGLE_LAYOUTS", "0") != "1":
+    if not AVAILABLE or os.environ.get("DISCOPT_RECTANGLE_LAYOUTS", "1") != "1":
         return None
     # These modules already own the solve contexts. Do not import the solver
     # merely to run a standalone gate or an import-availability check.
