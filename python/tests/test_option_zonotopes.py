@@ -103,6 +103,128 @@ def test_native_boundary_extrema_for_every_option_and_published_normal(null, sca
     assert seen == set(range(2 + null))
 
 
+@pytest.mark.parametrize("null", [False, True])
+@pytest.mark.parametrize("size", [1.0, 1e5])
+def test_exact_envelope_vertices_and_literal_rounding(null, size):
+    """Reconstruct the proof envelope, without a floating interior margin.
+
+    Each stage has its own contract: supports contain rational vertices,
+    stored coefficients represent those supports, and the final side contains
+    the literal evaluation interval. Thus a later reserve cannot mask a lost
+    earlier reserve. Large sides exercise the magnitude-dependent routes.
+    """
+    from dataclasses import replace
+    from math import inf, nextafter
+
+    from discopt._relax.option_hull import components, discopt_certificate, polytope, support_dual
+
+    m = dm.Model("exact envelope")
+    x = m.continuous("x", lb=0, ub=10 * size)
+    z = m.continuous("z", lb=0, ub=20 * size)
+    a, b = m.binary("a"), m.binary("b")
+    m.subject_to(a + b <= 1 if null else a + b == 1)
+    for y, slope in [(a, 1), (b, 2)]:
+        m.subject_to(z - slope * x + 40 * size * y <= 40 * size)
+        m.subject_to(slope * x - z + 40 * size * y <= 40 * size)
+    m.subject_to(x - 4 * size * a <= 3 * size)
+    rows, lb, ub, integer, _ = capture(m, Work())
+    comp = next(components(rows, lb, ub, integer, Work()))
+    w = Work(100_000_000)
+    eps, unit = Q(1e-5), Q(1, 2**53)
+    alpha, beta = [], []
+    # Independent statement of the native route union. Keep the individual
+    # terms: their use in a certificate, rather than their constants, is tested.
+    for side, C, row in zip(comp.b, comp.C, comp.source):
+        if row is None:
+            alpha.append(max(Q(1e-4), Q(1, 10**6) + abs(side) * Q(1e-4)))
+            beta.append(Q(1e-9) + Q(1, 2**51))
+        else:
+            ops = 4 * row.operations + 8
+            gamma = ops * unit / (1 - ops * unit)
+            alpha.append(
+                max(Q(1e-4), max(Q(1), abs(side)) / 10**6)
+                + eps * sum(map(abs, C))
+                + (Q(1, 10**6) + gamma)
+                * (
+                    row.constant_magnitude
+                    + (1 + eps) * sum(row.magnitude.get(i, 0) for i in comp.selectors)
+                )
+                + Q(ops, 2**1074)
+            )
+            beta.append(
+                (Q(1, 10**6) + gamma) * sum(row.magnitude.get(i, 0) for i in comp.variables)
+            )
+    opts = [[v - C[k] for v, C in zip(comp.b, comp.C)] for k in range(len(comp.selectors))]
+    if null:
+        opts.append(comp.b)
+    B, q = Q(0), Q(0)
+    for bb, points in zip(opts, comp.fullpoints):
+        for j in range(len(comp.variables)):
+            for sign in [-1, 1]:
+                n = [Q(sign if i == j else 0) for i in range(len(comp.variables))]
+                dual = support_dual(comp.A, bb, points, n, w)
+                B = max(B, sum(v * (bb[i] + alpha[i]) for i, v in dual))
+                q = max(q, sum(v * beta[i] for i, v in dual))
+    assert 0 < q < 1
+    radius = B / (1 - q)
+    delta = [a + b * radius for a, b in zip(alpha, beta)]
+    vertices = [polytope(comp.A, [b + d for b, d in zip(bb, delta)], 2, w)[0] for bb in opts]
+
+    def outward(value):
+        rounded = float(value)
+        return Q(nextafter(rounded, inf) if Q(rounded) < value else rounded)
+
+    support_round = difference_round = side_round = False
+    for normal in [(Q(1, 3), Q(1, 7)), (Q(-17, 13), Q(1, 11)), (Q(5, 19), Q(-7, 3))]:
+        # Isolate serialization from admission depth, whose tests use real
+        # comparison polytopes. Stored normals here are exactly representable.
+        normal = tuple(Q(float(v)) for v in normal)
+        testcomp = replace(comp, candidates=[normal], comparison=[tuple(10**9 * v for v in normal)])
+        cuts, detail = discopt_certificate(testcomp, Work())
+        assert len(cuts) == 1
+        assert abs(Q(detail["radius"]) - radius) <= Q(np.spacing(float(radius)))
+        coeff, side = cuts[0]
+        # Recover only the positive dyadic scale from the stored flow normal.
+        sc = Q(coeff[comp.variables[0]]) / normal[0]
+        h = []
+        for bb, points, corners in zip(opts, comp.fullpoints, vertices):
+            dual = support_dual(comp.A, bb, points, normal, w)
+            exact_support = sum(v * (bb[i] + delta[i]) for i, v in dual)
+            h.append(outward(exact_support))
+            support_round |= h[-1] != exact_support
+            assert all(sum(n * v for n, v in zip(normal, point)) <= h[-1] for point in corners)
+        ds = [outward(v) for v in h] if not null else [Q(float(v - h[-1])) for v in h[:-1]]
+        difference_round |= null and any(d != v - h[-1] for d, v in zip(ds, h))
+        base = (h[-1] if null else Q(0)) + eps * sum(map(abs, ds))
+        if null:
+            base += (1 + eps) * sum(abs(d - (v - h[-1])) for d, v in zip(ds, h))
+        expected = {i: n for i, n in zip(comp.variables, normal) if n}
+        expected.update({i: -v for i, v in zip(comp.selectors, ds) if v})
+        assert {i: Q(v) for i, v in coeff.items()} == {i: v * sc for i, v in expected.items()}
+        mag = (
+            sum(abs(v) * (radius if i in comp.variables else 1 + eps) for i, v in expected.items())
+            * sc
+        )
+        base *= sc
+        ops = 4 * len(expected) + 8
+        gamma = ops * unit / (1 - ops * unit)
+        required = base + (gamma * (mag + abs(base)) + Q(ops, 2**1074)) / (1 - gamma)
+        assert Q(side) >= required
+        side_round |= Q(side) != required
+        for k, corners in enumerate(vertices):
+            ys = [
+                Q(j == k) + (eps if coeff.get(i, 0) >= 0 else -eps)
+                for j, i in enumerate(comp.selectors)
+            ]
+            for point in corners:
+                activity = sum(Q(coeff.get(i, 0)) * v for i, v in zip(comp.variables, point))
+                activity += sum(Q(coeff.get(i, 0)) * v for i, v in zip(comp.selectors, ys))
+                assert activity <= Q(side)
+    assert support_round and side_round
+    if null:
+        assert difference_round
+
+
 def test_support_certificate_rejects_a_corrupted_inverse(monkeypatch):
     import discopt._relax.option_hull as hull
 
