@@ -35,7 +35,7 @@ struct Budget {
    double limit = .05, maximum = 4, initial = 1;
    Storage owned_storage;
    Storage *storage = &owned_storage;
-   std::uint64_t ops = 0, exact = 0, nextcheck = 0, cap = 200000;
+   std::uint64_t ops = 0, exact = 0, nextcheck = 0, cap = 400000;
    double elapsed() const { return std::chrono::duration<double>(Clock::now() - start).count(); }
    void tick(std::uint64_t n = 1) {
       if (n > cap - std::min(ops, cap))
