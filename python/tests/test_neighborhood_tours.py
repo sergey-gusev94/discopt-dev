@@ -20,6 +20,8 @@ def model(n=3, extra=None, reverse=False):
     edges = [(i, j) for i in range(n) for j in range(i+1, n)]
     if extra is not None:
         edges.append(extra)
+        if extra[0] != extra[1]:
+            edges.append((2, 3) if extra[0] < extra[1] else (3, 2))
     y = [m.binary(f'y{k}') for k in range(len(edges))]
     for i in range(n):
         m.subject_to((p[i]-10*i)**2 <= 1)
@@ -32,8 +34,16 @@ def model(n=3, extra=None, reverse=False):
 
 @pytest.mark.parametrize('edge', [(0, 1), (1, 0), (0, 0)])
 def test_simple_graph_gate_with_consistent_degree_rows(edge):
+    m = model(4, edge)
+    if edge[0] != edge[1]:
+        from discopt.validation.feasibility import verify_point
+        # Two parallel two-cycles are feasible at cost 32. A simple four-cycle
+        # has cost at least 56; enumerating only simple cycles would be wrong.
+        point = np.array([1., 9., 21., 29., 1., 0., 0., 0., 0., 1., 1., 1.])
+        checked = verify_point(m, point, with_objective=True)
+        assert checked.ok and checked.objective == 32
     with pytest.raises(nt.Refusal, match='parallel|self-loop|non-pair'):
-        nt.Capture(model(4, edge))
+        nt.Capture(m)
 
 
 def test_direction_and_private_region_contract():
