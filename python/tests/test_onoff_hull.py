@@ -321,7 +321,7 @@ def test_column_conversion_checks_the_gate_deadline(monkeypatch):
         clock[0] += 1
         return Q(value)
 
-    monkeypatch.setattr(h.time, "perf_counter", lambda: clock[0])
+    monkeypatch.setattr(h, "time", SimpleNamespace(perf_counter=lambda: clock[0]))
     monkeypatch.setattr(h, "dyadic", counted)
     with pytest.raises(h.Refusal, match="recognition budget"):
         h.capture(m, h.Budget(5.0))
