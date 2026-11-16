@@ -108,3 +108,14 @@ def test_native_objective_crossing_refuses(monkeypatch):
 def test_off_import_does_not_load_proof_library():
     command = "import os,sys; os.environ['DISCOPT_LOW_DIMENSION_ENGINE']='0'; import discopt.modeling.core; assert 'discopt.solvers.lowdim' not in sys.modules"
     subprocess.run([sys.executable, "-c", command], check=True)
+
+
+def test_special_options_and_unlowered_relations_are_not_bypassed():
+    model = dm.Model()
+    x = model.continuous("x", lb=-1, ub=1)
+    r = dm.sqrt(x * x)
+    model.minimize(-(1 + 2 * r + 1.25 * x * x) * dm.exp(-2 * r))
+    for kwargs in ({"unknown_option": True}, {"max_nodes": 0}, {"validate": True}):
+        before = dict(kwargs)
+        assert lowdim.try_solve(model, (), kwargs) is None
+        assert kwargs == before

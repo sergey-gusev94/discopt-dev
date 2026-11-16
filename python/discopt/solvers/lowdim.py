@@ -76,7 +76,12 @@ def _capture(model, deadline):
     """Fresh repr: never trust the cached repr of a mutable from_nl model."""
     from discopt._rust import model_to_repr
 
-    if model._constraints or model._objective is None:
+    if (
+        model._constraints
+        or model._objective is None
+        or model._complementarities
+        or model._if_else_auxes
+    ):
         raise Decline()
     count = 0
     for v in model._variables:
@@ -97,6 +102,9 @@ def _capture(model, deadline):
     )
     if len(op) > 50000 or not any(op == 20) or not has_root:
         raise Decline()
+    # Keep ordinary validation guarantees without the solve-time rewrite, which
+    # must not run on a probe that may refuse.
+    model.validate(for_solve=False)
     nodes = []
     ids = {}
 
@@ -185,6 +193,8 @@ def try_solve(model, args, kwargs):
     """Return a certified result or None, before ordinary recursive work starts."""
     if (
         not AVAILABLE
+        or set(kwargs)
+        - {"time_limit", "gap_tolerance", "abs_gap_tolerance", "threads", "deterministic"}
         or args
         or any(
             kwargs.get(key) is not None
@@ -294,6 +304,12 @@ def try_solve(model, args, kwargs):
         )
     except (Decline, ValueError, TypeError, OverflowError, AttributeError, RuntimeError):
         pass
+    if result is not None:
+        from discopt._evaluator_cache import solution_state_fingerprint
+
+        result._model = model
+        result._problem_fingerprint = solution_state_fingerprint(model)
+        model._last_solve_result = result
     elapsed = time.monotonic() - start
     # Refusals leave the caller's time_limit (including absence of the key)
     # untouched. An admitted incomplete proof is charged once.
