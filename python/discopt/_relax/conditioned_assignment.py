@@ -553,11 +553,11 @@ def weakened(s, certificate):
 _sessions = weakref.WeakKeyDictionary()
 
 
-def step(model, fn, args, kwargs):
+def step(model, fn, args, kwargs, *, entry_started=None):
     """Result/argument tuple for the existing owner; refused arguments alias input."""
     from discopt.modeling.core import ObjectiveSense
 
-    started = time.perf_counter()
+    started = time.perf_counter() if entry_started is None else entry_started
     applicable = acted = completed = False
     reason = "structure"
     certificate = None

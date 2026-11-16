@@ -6201,8 +6201,10 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
 _ONEHOT_TRANSPORT_ENABLED = __import__("os").environ.get("DISCOPT_ONEHOT_TRANSPORT_FLOOR", "0") == "1"
 
 def _onehot_transport_step(model, fn, args, kwargs):
+    import time
+    started = time.perf_counter()
     from discopt._relax.conditioned_assignment import step
-    return step(model, fn, args, kwargs)
+    return step(model, fn, args, kwargs, entry_started=started)
 
 def _onehot_transport_finish(model, result):
     from discopt._relax.conditioned_assignment import finish
