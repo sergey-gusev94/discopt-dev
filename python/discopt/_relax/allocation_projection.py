@@ -831,12 +831,12 @@ def retain_result(model, result):
     if os.environ.get("DISCOPT_FEATURE_MARKERS", "0") == "1":
         print(
             f"[allocationprojection-root] rounds={cert.rounds if cert else 0} "
-            f"bound={cert.bound if cert else None} reason={state.reason}",
+            f"bound={cert.bound if cert else None} cone_acted={int(state.old_acted)} reason={state.reason}",
             file=sys.stderr,
         )
         print(
             f"[feature] name=allocationprojection "
             f"applicable={int(state.applicable or state.old_acted)} "
-            f"acted={int(acted or state.old_acted)} seconds={state.gate_seconds:.9f}",
+            f"acted={int(acted)} seconds={state.gate_seconds:.9f}",
             file=sys.stderr,
         )

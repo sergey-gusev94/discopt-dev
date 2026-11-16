@@ -525,7 +525,9 @@ def test_refused_gate_polls_inside_polynomial_work(monkeypatch):
 def test_dominated_floor_reports_no_root_action(monkeypatch, capsys):
     m, *_ = family()
     setattr(
-        m, ap._PENDING, ap.SolveState(m, True, ap.Certificate(2, ap.signature(m), 0, 1), 0, True)
+        m,
+        ap._PENDING,
+        ap.SolveState(m, True, ap.Certificate(2, ap.signature(m), 0, 1), 0, True, True),
     )
     monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     ap.retain_result(m, SolveResult(status="feasible", objective=4, bound=3, bound_valid=True))
