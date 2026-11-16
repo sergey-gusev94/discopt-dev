@@ -48,12 +48,17 @@ class Mode:
 
 
 class Parser:
-    def __init__(self, model):
-        self.variables = model._variables
-        self.columns = {id(v): j for j, v in enumerate(self.variables)}
+    def __init__(self, model, work=None):
+        self.work = work
         self.visits = self.operations = 0
+        self.variables = model._variables
+        self.charge(len(self.variables))
+        self.columns = {id(v): j for j, v in enumerate(self.variables)}
+        if len(self.columns) != len(self.variables):raise Decline()
 
     def charge(self, count=1):
+        if self.work is not None:
+            self.work.charge(count)
         self.operations += count
         if self.operations > 200000:
             raise Budget()
@@ -89,6 +94,7 @@ class Parser:
             for k, a in p.items() if k))
 
     def expression(self, e, depth=0):
+        self.charge()
         self.visits += 1
         if self.visits > 100000:
             raise Budget()
@@ -126,11 +132,12 @@ class Parser:
         raise Decline()
 
 
-def _nonlinear_shape(expr, budget):
+def _nonlinear_shape(expr, budget, parser=None):
     """Node types only: look for scalar column interactions before rationals."""
     stack=[expr]; nonlinear=False;columns=set()
     while stack:
         e=stack.pop();budget[0]+=1
+        if parser is not None:parser.charge()
         if budget[0]>100000:raise Budget()
         if type(e) is Variable:columns.add(id(e))
         if nonlinear and len(columns)>3:return None
@@ -146,12 +153,16 @@ def _nonlinear_shape(expr, budget):
                 if value!=1:nonlinear=True
             stack.extend((e.left,e.right))
         elif type(e) is UnaryOp:stack.append(e.operand)
-        elif type(e) is SumOverExpression:stack.extend(e.terms)
+        elif type(e) is SumOverExpression:
+            if parser is not None:parser.charge(len(e.terms))
+            stack.extend(e.terms)
     return (True if 2<=len(columns)<=3 else None) if nonlinear else False
 
 
 def _discover(model, parser=None):
     vs=model._variables
+    if parser is None:parser=Parser(model)
+    parser.charge(len(vs))
     if model._parameters or any(v.shape!=() for v in vs):return [],[],None
     binary={j for j,v in enumerate(vs) if v.var_type in (VarType.BINARY,VarType.INTEGER)
             and 0<=float(v.lb)<=float(v.ub)<=1}
@@ -163,7 +174,7 @@ def _discover(model, parser=None):
         budget=[0]
         for con in model._constraints:
             if type(con) is not Constraint or con.rhs!=0:continue
-            shape=_nonlinear_shape(con.body,budget)
+            shape=_nonlinear_shape(con.body,budget,parser)
             if shape is not None:(candidates if shape else linear).append(con)
         for con in candidates:
             try:p,d=parser.expression(con.body)

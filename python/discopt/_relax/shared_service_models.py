@@ -65,7 +65,17 @@ class Station:
     omega: Q = Q(0)
 
 
-def capture(model):
+class SetupWork:
+    def __init__(self, end, limit=2000000):
+        self.end, self.limit, self.used = end, limit, 0
+
+    def charge(self, count=1):
+        require(0 <= count <= self.limit-self.used, 'setup budget')
+        self.used += count
+        require(time.perf_counter() < self.end, 'deadline')
+
+
+def capture(model, work=None):
     """Capacity-first recognition followed by complete row/column ownership."""
     from discopt.validation.feasibility import has_declared_logic
     require(not has_declared_logic(model), "declared logic")
@@ -74,7 +84,7 @@ def capture(model):
             'objective sense')
     require(not model._parameters and not model._builder_linear_blocks and
             all(v.shape == () for v in vs), 'source layout')
-    parser = Parser(model)
+    parser = Parser(model, work)
     groups, _, proof = _discover(model, parser=parser)
     require(groups and proof is not None, 'capacity structure')
     objective, den = parser.expression(model._objective.expression)
@@ -83,6 +93,7 @@ def capture(model):
               and float(v.lb) == 0 and float(v.ub) == 1}
     rows = []
     for con in model._constraints:
+        parser.charge()
         require(type(con) is Constraint and con.rhs == 0, 'source row')
         p, den = parser.expression(con.body)
         sense = getattr(con.sense, 'value', con.sense)
@@ -157,6 +168,7 @@ def capture(model):
                 loads.append((p, con))
         require(len(loads) == 1, 'station load')
         load, lc = loads[0]
+        parser.charge(3*len(items))
         z, d, a = [None]*len(items), [Q(0)]*len(items), [Q(0)]*len(items)
         for key, v in load.items():
             j = key[0]
@@ -366,9 +378,11 @@ def qualify(model, stations, items, objective, chosen, end):
     return upper, box, objective_error
 
 
-def numerical_prices(stations, n, chosen, end, nodes, counter=None):
+def numerical_prices(stations, n, chosen, end, nodes, counter=None, work=None):
     """Restricted LP and floating pricing propose item prices only."""
     import numpy as np
+    if work is None:work=SetupWork(end)
+    work.charge(len(stations)*(n+1))
     pool = {(j, k, tuple(sorted(subset))) for j, (k, subset) in enumerate(chosen)}
     for j, st in enumerate(stations):
         pool.add((j, -1, ()))
@@ -382,16 +396,26 @@ def numerical_prices(stations, n, chosen, end, nodes, counter=None):
     for _ in range(128):
         remaining = end-time.perf_counter()
         require(remaining > 0, 'deadline')
+        work.charge(len(pool)*(n+2))
         keys = sorted(pool)
         rows, cols = [], []
         for col, (j, k, subset) in enumerate(keys):
+            work.charge(2+len(subset))
             rows.append(n+j); cols.append(col)
             for i in subset:
                 rows.append(i); cols.append(col)
+        work.charge(len(rows))
         A = _csc_matrix((np.ones(len(rows)), (rows, cols)), shape=(n+len(stations), len(keys)))
+        costs=[]
+        for j,k,subset in keys:
+            work.charge(1+len(subset))
+            costs.append(float(cost(stations[j],k,subset)))
+        remaining=end-time.perf_counter()
+        require(remaining>0,'deadline')
         with warnings.catch_warnings():
             warnings.simplefilter('ignore')
-            result = _linprog([float(cost(stations[j], k, subset)) for j, k, subset in keys],
+            work.charge(len(keys))
+            result = _linprog(costs,
                               A_eq=A, b_eq=np.ones(n+len(stations)), bounds=(0, None),
                               method='highs-ds', options={'time_limit': remaining, 'threads': 1})
         require(result.success, 'proposal LP')
@@ -399,6 +423,7 @@ def numerical_prices(stations, n, chosen, end, nodes, counter=None):
         old = len(pool)
         for j, st in enumerate(stations):
             for k, m in enumerate(st.modes):
+                work.charge(24*n)
                 subset, visits = _propose(list(map(float, st.d)), [float(a)-p for a, p in zip(st.a, pi)],
                                          float(st.F*m.c), float(m.K*m.alpha), float(m.b),
                                          float(st.F*st.lo), max(0., end-time.perf_counter()), max(0, 1500000-nodes))
@@ -473,14 +498,16 @@ def prepare(model, seconds=5.):
     counter=[0]
     try:
         require(AVAILABLE, 'unavailable')
-        stations, items, objective, parser = capture(model)
+        work=SetupWork(end)
+        stations, items, objective, parser = capture(model, work)
         matched = True
         chosen = greedy(stations, len(items), end)
         upper, box, objective_error = qualify(model, stations, items, objective, chosen, end)
-        pi, anchors, nodes = numerical_prices(stations, len(items), chosen, end, nodes, counter)
+        pi, anchors, nodes = numerical_prices(stations, len(items), chosen, end, nodes, counter, work)
         lower = objective.get((), Q(0))+sum(pi)-objective_error
         complete = True
         for j, st in enumerate(stations):
+            work.charge(len(st.modes)*len(pi)*64)
             bound, nodes, finished = paid_price(st, pi, {k: v for (jj, k), v in anchors.items() if jj == j}, end, nodes, counter)
             lower += bound
             complete &= finished

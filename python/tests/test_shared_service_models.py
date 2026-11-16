@@ -86,7 +86,7 @@ def test_recognizes_both_forms_and_preserves_cheaper_near_integral_fibers(monkey
             # unit does not depend on HiGHS's process-global thread state
             # left by unrelated tests. Exact pricing must qualify even an
             # arbitrary price near the winning configuration's cost.
-            def prices(stations, n, chosen, end, nodes, counter=None):
+            def prices(stations, n, chosen, end, nodes, counter=None, work=None):
                 return [Q(opening)+Q(1, 3)], {}, nodes
             monkeypatch.setattr(feature, 'numerical_prices', prices)
             m = station(opening, conditional)
@@ -266,3 +266,20 @@ def test_cancelled_utilization_objective_refuses():
 @pytest.mark.parametrize('role',['service','load'])
 def test_integral_recourse_is_outside_the_recognized_class(role):
     assert feature.prepare(station(integral=role)) is None
+
+
+def test_setup_budget_precedes_lp_allocation(monkeypatch):
+    stations, items, _, _ = feature.capture(station())
+    chosen=feature.greedy(stations,len(items))
+    monkeypatch.setattr(feature, '_csc_matrix', lambda *a,**k: pytest.fail('LP allocation after exhausted budget'))
+    with pytest.raises(feature.Refuse,match='setup budget'):
+        feature.numerical_prices(stations,len(items),chosen,time.perf_counter()+5,0,work=feature.SetupWork(time.perf_counter()+5,0))
+
+
+def test_discovery_deadline_and_missing_incidence_refuse():
+    m=station()
+    with pytest.raises(feature.Refuse,match='deadline'):
+        feature.capture(m,feature.SetupWork(time.perf_counter()-1))
+    foreign=Model('foreign').continuous('foreign')
+    m.subject_to(foreign <= 1)
+    assert feature.prepare(m) is None

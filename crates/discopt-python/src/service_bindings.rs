@@ -32,6 +32,7 @@ pub fn service_propose(
     {
         return Err(PyValueError::new_err("station proposal inputs"));
     }
+    let end = Instant::now() + Duration::from_secs_f64(seconds.min(5.));
     struct Search {
         d: Vec<f64>,
         q: Vec<f64>,
@@ -86,6 +87,9 @@ pub fn service_propose(
     let mut a = Vec::new();
     let mut suffix = Vec::new();
     for h in 0..24 {
+        if Instant::now() >= end {
+            return Err(PyValueError::new_err("station setup deadline"));
+        }
         let x = c * (1. - 0.5_f64.powf(h as f64 / 4.));
         let (v, slope) = if f * x / (c - x) < floor {
             (floor, 0.)
@@ -117,7 +121,7 @@ pub fn service_propose(
         answer: Vec::new(),
         nodes: 0,
         limit,
-        end: Instant::now() + Duration::from_secs_f64(seconds.min(5.)),
+        end,
     };
     s.visit(0, 0., 0.);
     Ok((s.answer, s.nodes))
@@ -168,6 +172,7 @@ pub fn service_price(
     {
         return Err(PyValueError::new_err("station proof budget"));
     }
+    let end = Instant::now() + Duration::from_secs_f64(seconds.min(5.));
     let weights: Vec<_> = weights
         .iter()
         .map(|s| integer(s))
@@ -178,6 +183,9 @@ pub fn service_price(
     }
     let mut supports = Vec::new();
     for (constant, den, terms) in raw {
+        if Instant::now() >= end && seconds > 0. {
+            return Err(PyValueError::new_err("station proof setup deadline"));
+        }
         if terms.len() != n {
             return Err(PyValueError::new_err("station support dimensions"));
         }
@@ -323,7 +331,7 @@ pub fn service_price(
         best: None,
         nodes: 0,
         limit,
-        end: Instant::now() + Duration::from_secs_f64(seconds.min(5.)),
+        end,
         complete: true,
     };
     let bound = s
