@@ -771,7 +771,8 @@ class _Call:
                 require(verdict.ok, "ordinary result failed source check")
                 require(Q(float(result.objective))+Q(self.model_data.objective_error) >= Q(self.bound),
                         "incumbent below paid floor")
-            if result.bound is None or not math.isfinite(float(result.bound)) or result.bound < self.bound:
+            if (not result.bound_valid or result.bound is None
+                    or not math.isfinite(float(result.bound)) or result.bound < self.bound):
                 result.bound = self.bound
                 result.bound_valid = True
                 result.bound_source = "root_relaxation"

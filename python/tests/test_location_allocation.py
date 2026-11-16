@@ -160,6 +160,19 @@ def test_availability_is_a_startup_snapshot():
     subprocess.run([sys.executable,'-c',code],env=env,check=True,capture_output=True,text=True,timeout=30)
 
 
+def test_invalid_host_bound_is_replaced_by_certified_floor():
+    m,_=example()
+    state=la._Call(m,(),{},__import__('inspect').signature(dm.Model.solve))
+    try:
+        state.bound=.01
+        state.model_data=la.capture(m,la.Work(30))
+        state.result=dm.SolveResult(status='time_limit',bound=100.,bound_valid=False)
+        result=state.finish()
+        assert result.bound==.01 and result.bound_valid
+        assert result.root_bound==.01
+    finally:state.exit()
+
+
 def test_exact_witness_precedes_initial_solution_clamping(monkeypatch):
     m,_=example()
     state=la._Call(m,(),{'time_limit':60},__import__('inspect').signature(dm.Model.solve))
