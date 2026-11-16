@@ -212,3 +212,98 @@ def test_capture_reserves_vector_expansion_before_conversion(monkeypatch):
     monkeypatch.setattr(native, "model_to_repr", lambda *a: pytest.fail("unreserved expansion"))
     with pytest.raises(lowdim.Decline):
         lowdim._capture(model, time.monotonic() + 1)
+
+
+def test_unused_parameters_refuse_before_conversion(monkeypatch):
+    import numpy as np
+    import discopt._rust as native
+
+    model = dm.Model()
+    x = model.continuous("x", lb=-1, ub=1)
+    model.parameter("unused", np.zeros(1000000))
+    r = dm.sqrt(x * x)
+    model.minimize(-(1 + 2 * r + 1.25 * x * x) * dm.exp(-2 * r))
+    monkeypatch.setattr(native, "model_to_repr", lambda *a: pytest.fail("parameter conversion"))
+    options = {"time_limit": 60.0}
+    with pytest.raises(lowdim.Decline):
+        lowdim._capture(model, time.monotonic() + 1)
+    assert lowdim.try_solve(model, (), options) is None
+    assert options == {"time_limit": 60.0}
+
+
+def _radial_model():
+    model = dm.Model()
+    x = model.continuous("x", lb=-1, ub=1)
+    r = dm.sqrt(x * x)
+    model.minimize(-(1 + 2 * r + 1.25 * x * x) * dm.exp(-2 * r))
+    return model
+
+
+@pytest.mark.skipif(not lowdim.AVAILABLE, reason="requires enabled native proof library")
+def test_verify_point_rejection_blocks_result(monkeypatch):
+    from types import SimpleNamespace
+    from discopt.validation import feasibility
+
+    monkeypatch.setattr(
+        feasibility, "verify_point", lambda *a, **k: SimpleNamespace(ok=False, objective=-1.0)
+    )
+    assert lowdim.try_solve(_radial_model(), (), {"time_limit": 60.0}) is None
+
+
+@pytest.mark.skipif(not lowdim.AVAILABLE, reason="requires enabled native proof library")
+@pytest.mark.parametrize("fault", ["outside", "partial", "gap"])
+def test_native_output_must_be_complete_and_in_original_box(monkeypatch, fault):
+    import ctypes as C
+    from types import SimpleNamespace
+    from discopt.validation import feasibility
+
+    native = lowdim._lib.ld_minimize_packed
+
+    def altered(packed, inp, outptr):
+        native(packed, inp, outptr)
+        out = C.cast(outptr, C.POINTER(lowdim.Output)).contents
+        assert out.status == 2
+        if fault == "outside":
+            out.point[0] = 1.000001  # native-tolerated, outside the stored box
+        elif fault == "partial":
+            out.status = 1
+        else:
+            out.lower = -2.0
+
+    monkeypatch.setattr(lowdim._lib, "ld_minimize_packed", altered)
+    monkeypatch.setattr(
+        feasibility, "verify_point", lambda *a, **k: SimpleNamespace(ok=True, objective=-1.0)
+    )
+    assert lowdim.try_solve(_radial_model(), (), {"time_limit": 60.0}) is None
+
+
+@pytest.mark.skipif(not lowdim.AVAILABLE, reason="requires enabled native proof library")
+def test_widened_box_covers_native_accepted_boundary():
+    from discopt.validation.feasibility import verify_point
+
+    model = dm.Model()
+    x = model.continuous("x", lb=1, ub=2)
+    # Keep the structural radial gate, while the exact objective reduces to x.
+    model.minimize(x + 0.0 * dm.exp(dm.sqrt(x * x)))
+    result = lowdim.try_solve(
+        model, (), {"time_limit": 60.0, "abs_gap_tolerance": 3.0, "gap_tolerance": 0.0}
+    )
+    assert result is not None
+    accepted = 1 - 0.5 * (1e-6 + 1e-4)
+    verdict = verify_point(model, [accepted], with_objective=True)
+    assert verdict.ok and verdict.objective < 1
+    assert result.bound <= verdict.objective
+    returned = verify_point(model, [float(result.x["x"])], with_objective=True)
+    assert result.objective == returned.objective
+    assert result.node_count == 0
+    assert result.solver_stats["lowdim/cells"] >= 1
+
+
+def test_nested_solve_declines_before_capture(monkeypatch):
+    monkeypatch.setattr(lowdim, "AVAILABLE", True)
+    monkeypatch.setattr(lowdim, "_capture", lambda *a: pytest.fail("nested capture"))
+    token = core._SOLVE_DEPTH.set(2)
+    try:
+        assert lowdim.try_solve(_radial_model(), (), {"time_limit": 60.0}) is None
+    finally:
+        core._SOLVE_DEPTH.reset(token)

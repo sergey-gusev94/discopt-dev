@@ -17,6 +17,26 @@ mod lp_bindings;
 mod nl_bindings;
 mod spatial_bindings;
 
+extern "C" {
+    fn ld_minimize(input: *const std::ffi::c_void, output: *mut std::ffi::c_void) -> i32;
+    fn ld_minimize_packed(
+        packed: *const std::ffi::c_void,
+        input: *const std::ffi::c_void,
+        output: *mut std::ffi::c_void,
+    ) -> i32;
+    fn ld_version() -> *const std::ffi::c_char;
+}
+
+/// Entry points for the internal certified-box ctypes adapter.
+#[pyfunction]
+fn lowdim_api() -> (usize, usize, usize) {
+    (
+        ld_minimize as *const () as usize,
+        ld_minimize_packed as *const () as usize,
+        ld_version as *const () as usize,
+    )
+}
+
 /// Returns the discopt version.
 #[pyfunction]
 fn version() -> &'static str {
@@ -27,6 +47,7 @@ fn version() -> &'static str {
 #[pymodule]
 fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
+    m.add_function(wrap_pyfunction!(lowdim_api, m)?)?;
     m.add_class::<batch::PyBatchDispatcher>()?;
     m.add_class::<bnb_bindings::PyTreeManager>()?;
     m.add_class::<expr_bindings::PyModelRepr>()?;

@@ -11,20 +11,15 @@ import math
 import os
 import sys
 import time
-from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 
-_NATIVE = Path(__file__).with_name("_lowdim_native.so")
-AVAILABLE = os.environ.get("DISCOPT_LOW_DIMENSION_ENGINE", "0") == "1" and _NATIVE.is_file()
+AVAILABLE = os.environ.get("DISCOPT_LOW_DIMENSION_ENGINE", "0") == "1"
 
 
 class Node(C.Structure):
     _fields_ = [("op", C.c_int), ("a", C.c_int), ("b", C.c_int), ("value", C.c_double)]
-
-
-class Row(C.Structure):
-    _fields_ = [("root", C.c_int), ("lhs", C.c_double), ("rhs", C.c_double)]
 
 
 class Input(C.Structure):
@@ -35,8 +30,6 @@ class Input(C.Structure):
         ("objective", C.c_int),
         ("lo", C.POINTER(C.c_double)),
         ("hi", C.POINTER(C.c_double)),
-        ("rows", C.POINTER(Row)),
-        ("nrow", C.c_int),
         ("seconds", C.c_double),
         ("absolute_gap", C.c_double),
         ("relative_gap", C.c_double),
@@ -49,7 +42,6 @@ class Output(C.Structure):
     _fields_ = [
         ("status", C.c_int),
         ("dimension", C.c_int),
-        ("nonlinear_definitions", C.c_int),
         ("radial_terms", C.c_int),
         ("lower", C.c_double),
         ("upper", C.c_double),
@@ -77,14 +69,18 @@ class Packed(C.Structure):
 _lib = None
 if AVAILABLE:
     try:
-        _lib = C.CDLL(str(_NATIVE))
-        _lib.ld_minimize.argtypes = [C.POINTER(Input), C.POINTER(Output)]
-        _lib.ld_minimize.restype = C.c_int
-        _lib.ld_minimize_packed.argtypes = [C.POINTER(Packed), C.POINTER(Input), C.POINTER(Output)]
-        _lib.ld_minimize_packed.restype = C.c_int
-        _lib.ld_version.restype = C.c_char_p
-        AVAILABLE = _lib.ld_version() == b"lowdim-1"
-    except (OSError, AttributeError):
+        from discopt import _rust
+
+        minimize, packed, version = _rust.lowdim_api()
+        _lib = SimpleNamespace(
+            ld_minimize=C.CFUNCTYPE(C.c_int, C.POINTER(Input), C.POINTER(Output))(minimize),
+            ld_minimize_packed=C.CFUNCTYPE(
+                C.c_int, C.POINTER(Packed), C.POINTER(Input), C.POINTER(Output)
+            )(packed),
+            ld_version=C.CFUNCTYPE(C.c_char_p)(version),
+        )
+        AVAILABLE = _lib.ld_version() == b"lowdim-2"
+    except (ImportError, OSError, AttributeError):
         AVAILABLE = False
 
 
@@ -202,7 +198,8 @@ def _capture(model, deadline):
     from discopt._rust import model_to_repr
 
     if (
-        model._constraints
+        model._parameters
+        or model._constraints
         or model._objective is None
         or model._complementarities
         or model._if_else_auxes
@@ -329,8 +326,6 @@ def try_solve(model, args, kwargs):
             sense,
             lower,
             upper,
-            None,
-            0,
             15 * max(0.0, min(4.0, seconds / 15) - 0.5),
             abs_gap / 2,
             rel_gap / 2,
@@ -359,7 +354,7 @@ def try_solve(model, args, kwargs):
             )
             raise Decline()
         value = max(out.upper, sense * verdict.objective)
-        gap = reported_gap(value, out.lower, abs_tol=abs_gap)
+        gap = reported_gap(sense * verdict.objective, out.lower, abs_tol=abs_gap)
         from fractions import Fraction
 
         difference = Fraction(value) - Fraction(out.lower)
@@ -373,12 +368,12 @@ def try_solve(model, args, kwargs):
             offset += var.size
         result = SolveResult(
             status="optimal",
-            objective=sense * value,
+            objective=verdict.objective,
             bound=sense * out.lower,
             x=x,
             gap=gap,
             wall_time=time.monotonic() - start,
-            node_count=int(out.cells),
+            node_count=0,
             bound_valid=True,
             bound_source="bnb_tree",
             gap_certified=True,
@@ -386,6 +381,7 @@ def try_solve(model, args, kwargs):
             termination="certified_box_gap",
             solver_stats={
                 "lowdim/cells": out.cells,
+                "lowdim/certified_upper": out.upper,
                 "lowdim/operations": out.operations,
                 "lowdim/radial_terms": out.radial_terms,
             },

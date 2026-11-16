@@ -167,14 +167,12 @@ discopt-gams = "discopt.gams.link:main"
 discopt = "discopt.pyomo.solver"
 
 [tool.maturin]
-# The benchmark recipe compiles the canonical shared proof source here.
-
 manifest-path = "crates/discopt-python/Cargo.toml"
 python-source = "python"
 module-name = "discopt._rust"
 features = ["pyo3/extension-module"]
 include = [
-    "python/discopt/solvers/_lowdim_native.so",
+    "crates/discopt-python/lowdim/**",
     "LICENSE",
     "Cargo.toml",
     "Cargo.lock",
