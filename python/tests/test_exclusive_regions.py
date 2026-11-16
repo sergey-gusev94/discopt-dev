@@ -114,6 +114,25 @@ def test_changed_native_rounding_mode_refuses():
         assert library.fesetround(previous) == 0
 
 
+def test_native_binary64_tolerances_and_rounded_bound_endpoints_are_covered():
+    from discopt.validation import feasibility
+
+    assert er._BINARY_TOL >= Q.from_float(feasibility.INT_TOL)
+    for side in [0.0, 1.0, -1.0, 1e20, -1e20]:
+        native = 1e-6 + 1e-4 * abs(side)
+        allowance = er.bound_allowance(Q.from_float(side))
+        assert Q.from_float(side + native) - Q.from_float(side) <= allowance
+        assert Q.from_float(side) - Q.from_float(side - native) <= allowance
+
+
+def test_changed_native_verification_tolerances_refuse(monkeypatch):
+    from discopt.validation import feasibility
+
+    monkeypatch.setattr(feasibility, "INT_TOL", 0.1)
+    with pytest.raises(er.Refusal, match="verification tolerances"):
+        er.certify(example(), deadline=time.perf_counter() + 5)
+
+
 @pytest.mark.parametrize("work", [1, 8, 100, 10000])
 def test_interrupted_cover_bounds_every_completion(work):
     costs = [[Q(0) if a == b else Q((a - b) ** 2 + 1, 7) for b in range(6)] for a in range(6)]
@@ -164,7 +183,14 @@ def admitted(monkeypatch):
     m = example()
     certificate = er.certify(m, deadline=time.perf_counter() + 5)
     monkeypatch.setenv("DISCOPT_EXCLUSIVE_REGION_POINTS", "1")
-    er._local.states = {id(m): {"certificate": certificate, "published": None, "failed": False}}
+    er._local.states = {
+        id(m): {
+            "certificate": certificate,
+            "published": None,
+            "failed": False,
+            "verification_limit": 1.0,
+        }
+    }
     return m, certificate
 
 

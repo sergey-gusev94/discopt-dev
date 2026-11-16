@@ -176,7 +176,7 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 49 -->
+<!-- live-solver-math-gates: 51 -->
 
 _48 -> 49 (2026-11-01, #1917): `DISCOPT_OBBT_NS_STRICT` added default-OFF; §5 corpus panel run, kept OFF as a documented opt-out (row below)._
 
@@ -606,3 +606,10 @@ Two things are worth carrying forward:
    the caller "falls back to JAX"; it falls through to the tape. A docstring that
    describes a mechanism the tree does not ship is worse than a missing one — this
    audit's own `HEUR_ENTRY_SHARE` row was wrong *because* it trusted that docstring.
+
+## Exclusive-region certificates
+
+| Flag | Behavior | Evidence | Verdict |
+| --- | --- | --- | --- |
+| `DISCOPT_EXCLUSIVE_REGION_POINTS` | Paid pair/subset bounds and budgeted joint support refinement for exclusive ball assignments. Availability is fixed before import; refusal preserves ordinary arguments and entry frames. | Native checks and a full affected-set comparison; the corpus decision panel is still owed. | **Panel owed.** Keep default off until the minlp-bench correctness and gain decision. |
+| `DISCOPT_FEATURE_MARKERS` | Prints feature applicability, action and elapsed-time markers. | Instrumentation only: it changes no certificate, search decision or budget. | **Keep as a documented opt-out.** Output diagnostics are deliberately off by default; this is not a solver-math switch. |

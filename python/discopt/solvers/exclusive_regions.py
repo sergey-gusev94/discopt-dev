@@ -21,6 +21,12 @@ from itertools import combinations
 
 _MAX_BITS = 4096
 _SCALE = 1 << 40
+_BINARY_TOL = Q.from_float(1e-5)
+_ABS_TOL = Q.from_float(1e-6)
+_REL_TOL = Q.from_float(1e-4)
+_RAW_ROW_TOL = Q.from_float(1e-4)
+_ROUND = Q(1, 1 << 50)
+_TINY = Q(1, 1 << 1074)
 
 
 class Refusal(Exception):
@@ -51,6 +57,18 @@ def checked(q):
     if q.numerator.bit_length() + q.denominator.bit_length() > _MAX_BITS:
         raise Refusal("coefficient size")
     return q
+
+
+def bound_allowance(side):
+    """Cover native tolerance construction and the bound-residual subtraction."""
+    magnitude = abs(side)
+    threshold = (_ABS_TOL + _REL_TOL * magnitude) * (1 + _ROUND) ** 2
+    return (threshold + 2 * _ROUND * magnitude + 4 * _TINY) / (1 - _ROUND)
+
+
+def row_allowance(scale, error, derivative_error=Q(0)):
+    threshold = max(_RAW_ROW_TOL, _ABS_TOL * (scale + derivative_error))
+    return threshold * (1 + _ROUND) + error + _TINY
 
 
 def sqrt_upper(q):
@@ -905,7 +923,7 @@ def polynomial_allowance(poly, tree, box, budget):
             gradient[var] = gradient.get(var, Interval(Q(0), Q(0))) + term
     scale = max([Q(1)] + [(g * Interval(*box[j])).magnitude() for j, g in gradient.items()])
     error, derivative_error = floating_allowances(tree, box, budget)
-    return max(Q(1, 10000), (scale + derivative_error) / Q(1000000)) + error
+    return row_allowance(scale, error, derivative_error)
 
 
 @dataclass(frozen=True)
@@ -918,15 +936,11 @@ class Envelope:
 
 def envelope(source, budget):
     """Cover both original internal row gates and the snapped reporting gate."""
-    eta = Q(1, 100000)
-    abs_tol = Q(1, 1000000)
-    relative_bound = Q(1, 10000)
+    eta = _BINARY_TOL
     box = []
     binary = {z for line in source.grid for z in line}
     for i, (lo, hi) in enumerate(source.bounds):
-        box.append(
-            (lo - abs_tol - relative_bound * abs(lo), hi + abs_tol + relative_bound * abs(hi))
-        )
+        box.append((lo - bound_allowance(lo), hi + bound_allowance(hi)))
         if i in binary:
             box[-1] = (-eta, 1 + eta)
     allowances = []
@@ -990,10 +1004,7 @@ def envelope(source, budget):
                     ) + Interval(m.extra, m.extra)
                     scale_value = max(scale_value, m.scale * (derivative_y * y).magnitude())
                     err, derivative_error = floating_allowances(source.trees[row], sector, budget)
-                    max_row_nu = max(
-                        max_row_nu,
-                        max(Q(1, 10000), (scale_value + derivative_error) / Q(1000000)) + err,
-                    )
+                    max_row_nu = max(max_row_nu, row_allowance(scale_value, err, derivative_error))
                 allowances[row] = max_row_nu
                 t = Interval(m.alpha, m.alpha) + Interval(m.beta, m.beta) * Interval(
                     1 - eta, 1 + eta
@@ -1078,6 +1089,14 @@ def certify(model, *, deadline, joint=True):
     start = time.perf_counter()
     budget = Budget(deadline)
     source = capture(model, budget)
+    from discopt.validation import feasibility
+
+    if (
+        number(feasibility.ABS_TOL) != _ABS_TOL
+        or number(feasibility.INT_TOL) != _BINARY_TOL
+        or number(feasibility.BOUND_REL_TOL) != _REL_TOL
+    ):
+        raise Refusal("unsupported native verification tolerances")
     outer = envelope(source, budget)
     K = len(outer.balls)
     n = len(source.grid)
@@ -1221,17 +1240,15 @@ def _point_values(certificate, result):
     return values
 
 
-def original_envelope(certificate, result, *, deadline=None):
+def original_envelope(certificate, result, *, deadline):
     values = _point_values(certificate, result)
     if values is None:
         raise Refusal("missing original incumbent")
     source = certificate.source
-    eta = Q(1, 100000)
-    tol = Q(1, 1000000)
-    rel = Q(1, 10000)
+    eta = _BINARY_TOL
     binaries = {z for line in source.grid for z in line}
     for i, (x, (lo, hi)) in enumerate(zip(values, source.bounds)):
-        if not lo - tol - rel * abs(lo) <= x <= hi + tol + rel * abs(hi):
+        if not lo - bound_allowance(lo) <= x <= hi + bound_allowance(hi):
             raise Refusal("original incumbent bounds")
         if i in binaries and min(abs(x), abs(x - 1)) > eta:
             raise Refusal("original incumbent integrality")
@@ -1239,7 +1256,7 @@ def original_envelope(certificate, result, *, deadline=None):
     # incumbent may instead have been checked without snapping. Prove one
     # complete branch, never a per-row mixture of the two acceptance sets.
     snapped = [Q(1 if x > Q(1, 2) else 0) if i in binaries else x for i, x in enumerate(values)]
-    budget = Budget(deadline if deadline is not None else time.perf_counter() + 1.0)
+    budget = Budget(deadline)
     valid = False
     for candidate in [values, snapped]:
         point = tuple((x, x) for x in candidate)
@@ -1312,7 +1329,7 @@ def finish(model, result):
             return
         try:
             repriced = original_envelope(
-                certificate, result, deadline=started + state.get("verification_limit", 1.0)
+                certificate, result, deadline=started + state["verification_limit"]
             )
         except Refusal:
             _logger.error(
