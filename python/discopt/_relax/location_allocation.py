@@ -397,6 +397,7 @@ class Structure:
             require(base >= 0 and d.lower[w] <= base)
             self.base.append(base); self.wrows[w] = rr
         self.cover, self.implications, chain = [], [], []
+        self.cover_rows, self.implication_rows = [], []
         ys = {v for vs in self.y.values() for v in vs}
         for r, row in enumerate(rows):
             if r in self.used: continue
@@ -408,10 +409,13 @@ class Structure:
             else:
                 require(set(aa) <= d.binary)
                 self.z.update(aa)
-                if row.rhs == 1 and set(aa.values()) == {1}: self.cover.append(set(aa))
+                if row.rhs == 1 and set(aa.values()) == {1}:
+                    self.cover.append(set(aa))
+                    self.cover_rows.append(r)
                 else:
                     require(row.rhs == 0 and len(aa) == 2 and set(aa.values()) == {-1, 1})
                     self.implications.append((next(v for v in aa if aa[v] == -1), next(v for v in aa if aa[v] == 1)))
+                    self.implication_rows.append(r)
             self.take(r)
         require(not (self.z & ball))
         for z in self.z: self.role(z)
@@ -512,7 +516,8 @@ class Structure:
             eta.append(tau*scale + error)
         eps = Q(0)  # verify_point snaps binaries before evaluating rows.
         require(all(eta[r] < 1 for r in self.simplex))
-        require(all(tau*(1+4*len(rr)) < 1 for rr in self.cover))
+        require(all(eta[r]+len(rows[r].terms)*eps < 1 for r in self.cover_rows), "scenario band")
+        require(all(eta[r]+2*eps < 1 for r in self.implication_rows), "scenario band")
         total = sum(self.q)
         qb = max(self.Q+eta[r]+eps*total for r in self.capacity_rows)
         max_simplex = max(eta[r] for r in self.simplex)
@@ -882,6 +887,10 @@ def _prepare(state):
             # validate_initial_solution path and all clamping/snapping there.
             verdict = verify_point(model, point, with_objective=True)
             require(verdict.ok and verdict.objective is not None, "native witness")
+            # Feasibility is independent of objective precision: this exact,
+            # natively checked point remains a valid primal heuristic if the
+            # enclosure/guard fails. It fixes no variables and supplies no
+            # unpaid bound; the unchanged source solve checks it normally.
             candidate = point
             prior = getattr(model, "_last_solve_result", None)
             incumbent = getattr(prior, "objective", None)

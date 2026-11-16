@@ -115,6 +115,43 @@ def test_incumbent_below_enclosure_refuses():
     finally:state.exit()
 
 
+def test_incumbent_guard_uses_comparison_epsilon_instead_of_feasibility_tolerance():
+    from discopt.validation.feasibility import ABS_TOL
+    incumbent = 1.-1e-7
+    assert 1.-ABS_TOL < incumbent < 1.-1e-9
+    with pytest.raises(la.Refuse, match='incumbent'):
+        la.precision_certificate(1., Q(1), 1., incumbent, 1e-6, 1e-4)
+
+
+def test_large_objective_offset_does_not_turn_absolute_precision_into_relative_precision():
+    value = 2.**50+10.
+    lower = math.nextafter(value, -math.inf)
+    assert value-lower > 1e-9
+    with pytest.raises(la.Refuse, match='objective enclosure'):
+        la.precision_certificate(lower, Q(value), value, None, 1e-6, 1e-4)
+
+
+@pytest.mark.parametrize('kind', ['cover', 'implication'])
+def test_scenario_band_uses_the_captured_row_envelope(kind):
+    m, _ = example()
+    s = recognize(m)
+    z = m.binary('scenario')
+    other = m.binary('implied_scenario')
+    for c in range(s.n):
+        w = m.continuous(f'weight{c}', lb=1, ub=2)
+        m.subject_to(w-z == 1)
+        for b in s.b[c]:
+            cr, o, *_ = s.costs[b]
+            delta = s.distance[c, s.cols[b][1]][0]
+            m._constraints[cr] = s.data.variables[o] >= float(s.gamma[c])*w*s.data.variables[b]*s.data.variables[delta]
+    huge = 2.**50
+    m.subject_to(((z+huge)-huge >= 1) if kind == 'cover' else z >= 1)
+    m.subject_to((((other-z)+huge)-huge >= 0) if kind == 'implication' else other >= z)
+    s = recognize(m)
+    with pytest.raises(la.Refuse, match='scenario band'):
+        s.allowance()
+
+
 def test_binary_summed_costs_refuse_and_continuous_sum_is_admitted():
     with pytest.raises(la.Refuse,match='cost encoding'):
         recognize(example(single=True,summed=True)[0])
@@ -191,6 +228,7 @@ def test_deterministic_mode_refuses_without_spending_route_budget(mode,monkeypat
         if token is not None:reset_current(token)
 
 
+@pytest.mark.skipif(not la.AVAILABLE, reason='requires feature availability at import')
 def test_refusal_marker_reports_measured_time(capsys,monkeypatch):
     monkeypatch.setenv('DISCOPT_FEATURE_MARKERS','1')
     m=dm.Model()
@@ -230,6 +268,7 @@ def test_exact_witness_precedes_initial_solution_clamping(monkeypatch):
     finally:state.exit()
 
 
+@pytest.mark.skipif(not la.AVAILABLE, reason='requires feature availability at import')
 def test_rational_coordinates_enclose_the_exact_optimum_through_public_solve():
     """Nearby rational sums must be differenced before rounding to binary64."""
     m = dm.Model()
@@ -298,6 +337,7 @@ def test_rational_coordinates_enclose_the_exact_optimum_through_public_solve():
 
 
 @pytest.mark.parametrize('kind', ['missing-axis', 'duplicate-axis', 'different-customer-axes'])
+@pytest.mark.skipif(not la.AVAILABLE, reason='requires feature availability at import')
 def test_incomplete_coordinate_incidence_refuses_and_public_solve_falls_back(kind, capsys, monkeypatch):
     m, (y, b, ts, ds, os_, vs) = example(points=(0., .5, 1.), weights=(1., 1., 1.))
     s = recognize(m)
@@ -343,6 +383,7 @@ def test_incomplete_coordinate_incidence_refuses_and_public_solve_falls_back(kin
     assert f'[location-allocation] stop={reason}' in markers and 'internal-error' not in markers
 
 
+@pytest.mark.skipif(not la.AVAILABLE, reason='requires feature availability at import')
 def test_unexpected_preparation_error_refuses_and_restores_context_arguments_and_budget(monkeypatch, capsys):
     from discopt.modeling.core import _SOLVE_DEPTH, _PREWORK
     m, _ = example()
