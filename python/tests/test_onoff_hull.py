@@ -411,3 +411,30 @@ def test_shared_walk_uses_the_callers_remaining_work(walk):
             h.affine_program(node, budget)
         else:
             h.build_expression(node, {0: model()._variables[0]}, budget)
+
+
+@pytest.mark.parametrize("factor", [3, -3])
+def test_active_slice_keeps_enclosing_coefficient_and_sign(factor):
+    m = model()
+    v = {x.name: x for x in m._variables}
+    m._constraints = m._constraints[:-3] + m._constraints[-1:]
+    for suffix in ("0", "1"):
+        t = 0.5 + 0.5 * v["y" + suffix]
+        m.subject_to(factor * (v["v" + suffix] ** 2 + v["u" + suffix] ** 2) / t <= v["y" + suffix])
+    if factor < 0:
+        with pytest.raises(h.Refusal, match="no private hull"):
+            certificate(m)
+    else:
+        c = certificate(m)
+        assert all(
+            any(a == factor for k, a in p.items() if len(k) == 2) for _, _, p in c.blocks[0].terms
+        )
+
+
+def test_missing_incidence_does_not_conflate_same_name_columns():
+    m = model()
+    other = Model()
+    external = other.continuous("v0", lb=-2, ub=2)
+    m._constraints[0].body = m._constraints[0].body + external
+    with pytest.raises(h.Refusal, match="non-scalar variable"):
+        certificate(m)
