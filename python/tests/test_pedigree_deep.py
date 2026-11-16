@@ -65,6 +65,18 @@ def test_missing_incidence_and_duplicate_columns_refuse():
         feature.plan(m, time.perf_counter() + 10)
 
 
+def test_repeated_constants_and_objective_terms_refuse():
+    m, _ = model()
+    x = m._variables[2]
+    m.subject_to(x + (2.0**40 + m._variables[5] - 2.0**40) <= 1)
+    with pytest.raises(Refuse, match="repeated affine or constant"):
+        feature.plan(m, time.perf_counter() + 10)
+    m, _ = model()
+    m._objective.expression = m._objective.expression + m._variables[2]
+    with pytest.raises(Refuse, match="repeated objective"):
+        feature.plan(m, time.perf_counter() + 10)
+
+
 def test_enclosing_quadratic_sign_is_part_of_the_gate():
     m, _ = model()
     m._constraints[0].body = -m._constraints[0].body

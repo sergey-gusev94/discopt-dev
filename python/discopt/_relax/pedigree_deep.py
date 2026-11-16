@@ -466,7 +466,9 @@ def plan(model, deadline):
             raise Refuse("deep linear objective required")
         if key and not selected[key[0]]:
             raise Refuse("objective on a fixed coordinate")
-        objective[key] = legacy.bounded(objective.get(key, Q(0)) + Q(c))
+        if key in objective:
+            raise Refuse("repeated objective term")
+        objective[key] = legacy.bounded(Q(c))
     originals, affine = [], []
     affine_nonzeros = 0
 
@@ -501,8 +503,8 @@ def plan(model, deadline):
                     raise Refuse("positive unique quadratic terms required")
                 matrix[i, j] = matrix[j, i] = c if i == j else c / 2
             else:
-                if key and key in poly:
-                    raise Refuse("repeated affine column")
+                if key in poly:
+                    raise Refuse("repeated affine or constant term")
                 staging(len(poly) + int(key not in poly))
                 poly[key] = legacy.bounded(poly.get(key, Q(0)) + Q(c))
         side = exact(constraint.rhs)
