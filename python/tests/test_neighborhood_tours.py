@@ -20,9 +20,9 @@ def model(n=3, extra=None, reverse=False):
         edges.append(extra)
     y = [m.binary(f'y{k}') for k in range(len(edges))]
     for i in range(n):
-        m.add_constraint((p[i]-10*i)**2 <= 1)
+        m.subject_to((p[i]-10*i)**2 <= 1)
         # The parallel binary is deliberately included at BOTH endpoints.
-        m.add_constraint(sum(y[k] for k, (a, b) in enumerate(edges) if i in (a, b)) == 2)
+        m.subject_to(sum(y[k] for k, (a, b) in enumerate(edges) if i in (a, b)) == 2)
     m.minimize(sum(y[k]*dm.sqrt((p[b]-p[a])**2 if reverse else (p[a]-p[b])**2)
                    for k, (a, b) in enumerate(edges)))
     return m
@@ -101,7 +101,7 @@ assert not neighborhood_tours_enabled()
 
 def test_baseline_wrapper_frame_fingerprint():
     import discopt.modeling.core as core
-    wrapper = Model.solve.__code__
+    wrapper = Model.solve.__wrapped__.__code__
     assert wrapper.co_varnames == ('model', 'args', 'kwargs', 'owner', 'result', 'solution_state_fingerprint')
     assert (wrapper.co_stacksize, wrapper.co_freevars, wrapper.co_cellvars) == (7, ('fn',), ())
     assert '_tours' not in ' '.join(inspect.unwrap(Model.solve).__code__.co_varnames)
@@ -119,7 +119,6 @@ def test_interrupted_search_never_publishes_visited_leaf_minimum():
 
 
 def test_keep_incumbent_fallback_withholds_bound():
-    from discopt.modeling.core import Solution
     # The ordinary fallback's result must retain its independent provenance.
     m = model()
     proof = nt.Proof(35., .01, m, (), 1e-4, None, 1, 1, 1, True)

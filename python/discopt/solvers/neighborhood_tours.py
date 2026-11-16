@@ -1,8 +1,8 @@
 """Independent lower certificates for cycle covers through ellipsoids.
 
 The producer reads scalar source programs without modifying them. Native Rust
-proposes directions and certifies their supports with outward intervals. Only
-an admitted proof changes the ordinary solve's remaining time. Source validation
+proposes directions and certifies their supports with outward intervals. This
+bound-only producer never changes the ordinary solve's arguments. Source validation
 and the public result bound stay independent of the ordinary tree's proof.
 """
 from __future__ import annotations
@@ -410,7 +410,14 @@ def _marker(applicable, acted, seconds, reason):
 
 
 def prepare(model, fn, args, kwargs):
-    """Return the exact argument objects on refusal; charge admitted work once."""
+    """Keep native budgets unchanged, including on a later validation refusal.
+
+    This first version retains a bound after the ordinary solve; it does not
+    feed a cutoff into that solve. Its separately counted preprocessing is
+    capped at one second and one percent of the requested native time limit.
+    Reserving native time here would make a later keep-incumbent fallback
+    impossible to refund without replaying the solve.
+    """
     if not neighborhood_tours_enabled():
         return args, kwargs
     start = time.perf_counter()
@@ -448,7 +455,9 @@ def prepare(model, fn, args, kwargs):
         if type(evaluator).__name__ != 'TapeNLPEvaluator':
             raise Refusal('unsupported source evaluator')
         applicable = True
-        allowance = min(30.0, limit*.5)-(time.perf_counter()-start)
+        allowance = min(1.0, limit*.01)-(time.perf_counter()-start)
+        if allowance <= 0:
+            raise Refusal('preprocessing budget')
         lower, nodes, leaves, evaluations, complete = capture.bound(allowance)
         elapsed = time.perf_counter()-start
         proof = Proof(lower, elapsed, source, tuple(v.name for v in capture.variables),
@@ -457,11 +466,7 @@ def prepare(model, fn, args, kwargs):
         plans = dict(_PLANS.get() or {})
         plans[id(model)] = proof
         _PLANS.set(plans)
-        remaining = max(0.0, limit-elapsed)
-        # Both public signatures place time_limit immediately after the model.
-        if args:
-            return (remaining,)+args[1:], kwargs
-        return args, {**kwargs, 'time_limit': remaining}
+        return args, kwargs
     except (Refusal, MemoryError) as exc:
         _marker(applicable, False, time.perf_counter()-start, str(exc))
         return args, kwargs
@@ -506,9 +511,9 @@ def finish(model, result):
             if result.objective is not None and proof.lower > float(result.objective):
                 raise Refusal('incumbent below certificate')
         if result.bound is None or not result.bound_valid or proof.lower > result.bound:
-            result.set_bound(proof.lower, valid=True, source='neighborhood_tours')
-            if result.objective is not None:
-                result.gap = abs(result.objective-proof.lower)/max(1.0, abs(result.objective))
+            from discopt.solvers._gap import reported_gap
+            result._set_bound(proof.lower, valid=True, source='neighborhood_tours')
+            result.gap = reported_gap(result.objective, proof.lower, abs_tol=proof.absolute_gap)
             acted = True
         result.solver_stats = {**(result.solver_stats or {}), 'neighborhoodtours/lower': proof.lower,
                                'neighborhoodtours/nodes': proof.nodes, 'neighborhoodtours/leaves': proof.leaves,
