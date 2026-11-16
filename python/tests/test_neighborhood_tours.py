@@ -3,6 +3,8 @@ import inspect
 import os
 import subprocess
 import sys
+import json
+from pathlib import Path
 from fractions import Fraction as F
 
 import numpy as np
@@ -119,11 +121,63 @@ def test_interrupted_search_never_publishes_visited_leaf_minimum():
 
 
 def test_keep_incumbent_fallback_withholds_bound():
+    from discopt.modeling.core import SolveResult
     # The ordinary fallback's result must retain its independent provenance.
     m = model()
     proof = nt.Proof(35., .01, m, (), 1e-4, None, 1, 1, 1, True)
     nt._PLANS.set({id(m): proof})
     nt.refuse_incumbent_fallback()
     assert proof.refused == 'keep-the-incumbent fallback'
+    result = SolveResult(status='node_limit', bound=10., bound_valid=True, bound_source='root_relaxation')
+    nt.finish(m, result)
+    assert result.bound == 10 and result.bound_source == 'root_relaxation'
+    assert nt._PLANS.get() is None
+
+
+def test_bound_publication_uses_native_provenance_and_gap_formula():
+    from discopt.modeling.core import SolveResult
+    from discopt.solvers._gap import reported_gap
+    m = model()
+    nt._PLANS.set({id(m): nt.Proof(.25, .01, m, (), 1e-4, None, 1, 1, 1, True)})
+    result = SolveResult(status='node_limit', objective=.5, bound=.1, bound_valid=True, bound_source='root_relaxation')
+    nt.finish(m, result)
+    assert result.bound == .25 and result.bound_source == 'neighborhood_tours' and result.bound_valid
+    assert result.gap == reported_gap(.5, .25)
+    assert nt._PLANS.get() is None
+
+
+def test_admitted_plan_and_late_refusal_preserve_budgets(monkeypatch):
+    monkeypatch.setattr(nt, 'neighborhood_tours_enabled', lambda: True)
+    monkeypatch.setattr(nt, 'platform_contract', lambda: None)
+    monkeypatch.setattr(nt.Capture, 'bound', lambda *args: (35., 1, 1, 1, True))
+    m = model()
+    args, kwargs = (3600.,), {'max_nodes': 2}
+    got_args, got_kwargs = nt.prepare(m, ordinary, args, kwargs)
+    assert got_args is args and got_kwargs is kwargs
+    assert id(m) in nt._PLANS.get()
+    nt.refuse_incumbent_fallback()
     nt.abort(m)
     assert nt._PLANS.get() is None
+
+
+@pytest.mark.parametrize('route', ['inline', 'worker'])
+@pytest.mark.parametrize('switch', ['0', '1'])
+def test_pinned_baseline_active_frame_chain(route, switch, tmp_path):
+    here = Path(__file__).parent
+    output = tmp_path/'chain.json'
+    env = {**os.environ, 'DISCOPT_NEIGHBORHOOD_TOURS': switch,
+           'OMP_NUM_THREADS': '1', 'OPENBLAS_NUM_THREADS': '1', 'RAYON_NUM_THREADS': '1'}
+    subprocess.run([sys.executable, str(here/'_neighborhood_frame_probe.py'), route, str(output)],
+                   env=env, check=True, timeout=60)
+    expected = json.loads((here/'data/neighborhood_tours_frames.json').read_text())[route]
+    assert json.loads(output.read_text()) == expected
+
+
+def test_jacobian_error_does_not_cancel_with_exact_polynomial_terms():
+    m = model()
+    c = nt.Capture(m)
+    p = m._variables[0]
+    plain = (p-1)**2
+    cancelled = plain+1e12*p-1e12*p
+    assert c.poly(plain) == c.poly(cancelled)
+    assert c.row_band(cancelled, c.poly(cancelled)) > c.row_band(plain, c.poly(plain))

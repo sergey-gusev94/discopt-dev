@@ -29,6 +29,8 @@ class Refusal(Exception):
 _PLANS = ContextVar("neighborhood_tours_plans", default=None)
 _U = F(64, 2**53)
 _TINY = F(1, 2**1000)
+_ROW = F(1e-4)*(1+_U)
+_INTEGER = F(1e-5)*(1+_U)
 
 
 def rational(x):
@@ -43,7 +45,10 @@ def rational(x):
 
 def enclosure(q):
     q = rational(q)
-    v = float(q)
+    try:
+        v = float(q)
+    except (OverflowError, ValueError) as exc:
+        raise Refusal("nonfinite rational conversion") from exc
     if not math.isfinite(v):
         raise Refusal("nonfinite rational conversion")
     lo = hi = v
@@ -124,8 +129,8 @@ class Capture:
             lo, hi = rational(v.lb.item()), rational(v.ub.item())
             if max(abs(lo), abs(hi)) >= F(10**19):
                 raise Refusal("unbounded/sentinel box")
-            beta_lo = F(1, 10**6)+F(1, 10**4)*abs(lo)
-            beta_hi = F(1, 10**6)+F(1, 10**4)*abs(hi)
+            beta_lo = (F(1e-6)+F(1e-4)*abs(lo))*(1+_U)+_U*(1+abs(lo))
+            beta_hi = (F(1e-6)+F(1e-4)*abs(hi))*(1+_U)+_U*(1+abs(hi))
             self.boxes.append((lo-beta_lo, hi+beta_hi))
             if v.var_type in (VarType.BINARY, VarType.INTEGER) and lo == 0 and hi == 1:
                 self.binary.add(i)
@@ -145,7 +150,7 @@ class Capture:
             poly = self.poly(row.body)
             quadratic = any(len(key) == 2 for key in poly)
             if not quadratic:
-                linear.append((poly, row.sense, self.eval(row.body)[1]))
+                linear.append((poly, row.sense, self.eval(row.body)[1], self.row_band(row.body, poly)))
                 continue
             if row.sense != '<=':
                 raise Refusal("region side")
@@ -169,12 +174,7 @@ class Capture:
                 raise Refusal("region witness")
             # verify_point uses the min of a scale band and a distance cap;
             # every bound here is over its larger (relative) variable box.
-            gradients = [max(abs(2*alpha[i]*self.boxes[i][0]+beta.get(i, 0)),
-                             abs(2*alpha[i]*self.boxes[i][1]+beta.get(i, 0))) for i in block]
-            scale = sum(g*max(abs(self.boxes[i][0]), abs(self.boxes[i][1])) for i, g in zip(block, gradients))
-            verify_band = min(F(1, 10**6)*max(F(1), abs(constant), scale),
-                              F(1, 10**4)*sum(gradients)+max(F(1, 10**12), F(1, 10**9)*scale))
-            band = max(F(1, 10**4), verify_band)+self.eval(row.body)[1]
+            band = self.row_band(row.body, poly)+self.eval(row.body)[1]
             self.regions.append({'block': block, 'center': centers,
                                  'r2': [(rho+band)/alpha[i] for i in block]})
             for k, i in enumerate(block):
@@ -236,7 +236,7 @@ class Capture:
             r['r2'] = [r['r2'][k] for k in order]
         self.rows, self.lhs, self.rhs = [], [], []
         degrees = set()
-        for poly, sense, row_error in linear:
+        for poly, sense, row_error, band in linear:
             side = -poly.get((), F(0))
             coefficients = {key[0]: value for key, value in poly.items() if key}
             if not set(coefficients) <= set(self.binaries) or side.denominator != 1 or any(v.denominator != 1 for v in coefficients.values()):
@@ -244,8 +244,7 @@ class Capture:
             weight = sum(abs(v) for v in coefficients.values())
             # Covers targeted 1e-4, verify_point's scale band, its distance cap
             # and native row-evaluation rounding; no cap tightening is assumed.
-            band = max(F(1, 10**4), F(1, 10**6)*max(F(1), abs(side), weight*(1+F(1,10**5))))
-            if band+max(row_error, self.eval_from_poly_error(poly))+weight*F(1,10**5) >= 1:
+            if band+max(row_error, self.eval_from_poly_error(poly))+weight*_INTEGER >= 1:
                 raise Refusal("integer-row margin")
             matched = False
             if sense == '==' and side == 2 and all(v == 1 for v in coefficients.values()):
@@ -272,7 +271,79 @@ class Capture:
             diff = [abs(x-y)+rootup(ra)+rootup(rb) for x, y, ra, rb in zip(a['center'], b['center'], a['r2'], b['r2'])]
             self.sum_G += rootup(sum(x*x for x in diff))
         self.objective_error = self.eval(model._objective.expression)[1]
-        self.allowance = F(1, 10**5)*self.sum_G+self.objective_error
+        self.allowance = _INTEGER*self.sum_G+self.objective_error
+
+    def formal(self, e, depth=0):
+        """Absolute value/AD magnitudes and propagated primitive errors.
+
+        Keep the uncancelled magnitudes: exact polynomial cancellation does
+        not cancel native derivative error. Propagate the absolute underflow
+        floor through every product, including later large multipliers.
+        """
+        self.visit(depth)
+        if type(e) is self.Variable:
+            i = self.ids[id(e)]
+            return max(map(abs, self.boxes[i])), {i: F(1)}, F(0), {}, 1
+        if type(e) is self.Constant:
+            return abs(self.scalar(e)), {}, F(0), {}, 1
+        if type(e) is self.UnaryOp and e.op == 'neg':
+            a, ga, ea, ega, n = self.formal(e.operand, depth+1)
+            return a, ga, ea, ega, n+1
+        if type(e) is not self.BinaryOp:
+            raise Refusal('Jacobian program')
+        a, ga, ea, ega, na = self.formal(e.left, depth+1)
+        if e.op == '**' and self.scalar(e.right) == 2:
+            b, gb, eb, egb, nb = a, ga, ea, ega, na
+        else:
+            b, gb, eb, egb, nb = self.formal(e.right, depth+1)
+        keys = ga.keys() | gb.keys()
+        if e.op in ('+', '-'):
+            g = {i: rational(ga.get(i, 0)+gb.get(i, 0)) for i in keys}
+            eg = {i: error_up(ega.get(i, 0)+egb.get(i, 0)+_U*(g[i]+ega.get(i, 0)+egb.get(i, 0))+_TINY) for i in keys}
+            error = error_up(ea+eb+_U*(a+b+ea+eb)+_TINY)
+            return rational(a+b), g, error, eg, na+nb+1
+        if e.op == '*' or (e.op == '**' and self.scalar(e.right) == 2):
+            g, eg = {}, {}
+            for i in keys:
+                va, vb, da, db = ga.get(i, 0), gb.get(i, 0), ega.get(i, 0), egb.get(i, 0)
+                e1 = a*db+vb*ea+ea*db+_U*(a+ea)*(vb+db)+_TINY
+                e2 = b*da+va*eb+eb*da+_U*(b+eb)*(va+da)+_TINY
+                g[i] = rational(a*vb+b*va)
+                eg[i] = error_up(e1+e2+_U*(g[i]+e1+e2)+_TINY)
+            error = error_up(a*eb+b*ea+ea*eb+_U*(a+ea)*(b+eb)+_TINY)
+            return rational(a*b), g, error, eg, na+nb+1
+        raise Refusal('Jacobian operator')
+
+    def row_band(self, expression, poly):
+        magnitude, formal_gradient, value_error, gradient_error, nodes = self.formal(expression)
+        inflation = 16*nodes*_U
+        if inflation >= F(1, 4):
+            raise Refusal('Jacobian arithmetic budget')
+        derivatives = {}
+        for key, coefficient in poly.items():
+            for k, i in enumerate(key):
+                derivative = derivatives.setdefault(i, {})
+                rest = key[:k]+key[k+1:]
+                derivative[rest] = derivative.get(rest, F(0))+coefficient
+        gradients = {}
+        for i in derivatives.keys() | formal_gradient.keys():
+            lo = hi = derivatives.get(i, {}).get((), F(0))
+            for key, coefficient in derivatives.get(i, {}).items():
+                if key:
+                    a, b = self.boxes[key[0]]
+                    lo += min(coefficient*a, coefficient*b)
+                    hi += max(coefficient*a, coefficient*b)
+            # Covers AD accumulation order as well as a forward evaluation;
+            # every path has at most four primitive operations per reference.
+            error = 16*nodes*gradient_error.get(i, F(0))
+            gradients[i] = rational(max(abs(lo), abs(hi))+error)
+        scale = sum(g*max(map(abs, self.boxes[i])) for i, g in gradients.items())*(1+inflation)+_TINY
+        # rhs=0 in these normalized Constraint programs. |constant| is a
+        # conservative additional anchor for alternate evaluator row maps.
+        anchor = max(F(1), abs(poly.get((), F(0))))
+        scale_band = F(1e-6)*max(anchor, scale)
+        distance_band = F(1e-4)*sum(gradients.values())+max(F(1e-12), F(1e-9)*scale)
+        return rational(max(_ROW, min(scale_band, distance_band))*(1+inflation)+_TINY)
 
     def visit(self, depth=0):
         self.visits += 1
