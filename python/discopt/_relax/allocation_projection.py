@@ -194,8 +194,9 @@ def recognize(model, deadline):
             not isinstance(constraint, Constraint)
             or not isinstance(constraint.rhs, (int, float, np.floating, np.integer))
             or not math.isfinite(float(constraint.rhs))
+            or float(constraint.rhs) != 0
         ):
-            raise Refuse("row rhs")
+            raise Refuse("zero-sided scalar source row")
         p, ops = parse(constraint.body)
         p[()] = p.get((), Q(0)) - Q(float(constraint.rhs))
         p = {key: value for key, value in p.items() if value}

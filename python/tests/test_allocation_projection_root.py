@@ -327,3 +327,27 @@ def test_lp_peak_storage_is_checked_before_proposal_allocation(monkeypatch):
     monkeypatch.setattr(ap, "_lp_point", forbidden)
     cert = ap.root_bound(plan, 60)
     assert cert.rounds == 1 and 50.9 < cert.bound <= 51
+
+
+@pytest.mark.parametrize("row", ["demand", "link", "cone"])
+def test_nonzero_rhs_cannot_reinterpret_native_zero_sided_rows(row):
+    m, x, y, t = family(row != "link")
+    if row == "demand":
+        # Native evaluation checks the stored body against zero. Reinterpreting
+        # this metadata as x == 1 would exclude an accepted all-zero point.
+        m._constraints[0].body = x
+        m._constraints[0].rhs = 1.0
+        values = np.array([0, 0, 0])
+    elif row == "link":
+        m._constraints[1].rhs = 1.0
+        values = np.array([1, 1])
+    else:
+        m._constraints[2].rhs = 1.0
+        values = np.array([1, 1, 1])
+    ev = _make_evaluator(m)
+    cl, cu = _infer_constraint_bounds(m, ev)
+    assert _check_constraint_feasibility(ev, values, cl, cu)
+    if row == "demand":
+        assert ev.evaluate_objective(values) == 0
+    with pytest.raises(ap.Refuse, match="zero-sided"):
+        ap.recognize(m, time.perf_counter() + 5)
