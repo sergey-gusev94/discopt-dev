@@ -17,6 +17,7 @@ import math
 import os
 import platform
 import sys
+import struct
 import time
 
 from discopt._solve_features import neighborhood_tours_enabled
@@ -85,7 +86,8 @@ def platform_contract():
             raise Refusal("native arithmetic contract")
     except AttributeError as exc:
         raise Refusal("native arithmetic contract") from exc
-    if math.ldexp(1., -1022)*.5 != math.ldexp(1., -1023):
+    if (struct.pack("=d", sys.float_info.min*.5) != struct.pack("=Q", 0x0008000000000000)
+            or struct.pack("=d", struct.unpack("=d", struct.pack("=Q", 1))[0]*2.) != struct.pack("=Q", 2)):
         raise Refusal("gradual underflow")
     # glibc dbl-64/e_pow.c (2.34--2.39) bounds worst-case error by 0.54 ulp.
     # _U=64u plus an absolute floor covers powers 2 and 1/2, including tiny values.
@@ -570,6 +572,7 @@ def finish(model, result):
     try:
         if proof.refused:
             raise Refusal(proof.refused)
+        platform_contract()
         if result.status in ('infeasible', 'unbounded', 'error', 'local_optimal', 'local_infeasible', 'local_limit'):
             raise Refusal('unsupported native result')
         if result.x:

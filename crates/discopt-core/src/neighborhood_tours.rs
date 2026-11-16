@@ -5,6 +5,23 @@
 //! No incomplete minimum of visited leaves is returned as a global certificate.
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
+fn arithmetic_contract() -> bool {
+    #[link(name = "m")]
+    extern "C" {
+        fn fegetround() -> std::ffi::c_int;
+    }
+    let normal = std::hint::black_box(f64::MIN_POSITIVE);
+    let tiny = std::hint::black_box(f64::from_bits(1));
+    (unsafe { fegetround() == 0 })
+        && (normal * std::hint::black_box(0.5)).to_bits() == 0x0008_0000_0000_0000
+        && (tiny * std::hint::black_box(2.)).to_bits() == 2
+}
+#[cfg(not(target_os = "linux"))]
+fn arithmetic_contract() -> bool {
+    false
+}
+
 const INF: i64 = 1_i64 << 61;
 const DS: i64 = 1_i64 << 28;
 fn down(x: f64) -> f64 {
@@ -618,6 +635,9 @@ pub fn bound(
     maxnodes: u64,
     maxevals: u64,
 ) -> Result<Output, String> {
+    if !arithmetic_contract() {
+        return Err("floating arithmetic contract".into());
+    }
     if !(3..=32).contains(&n)
         || !(1..=16).contains(&d)
         || centers.len() != n * d
@@ -630,7 +650,7 @@ pub fn bound(
     {
         return Err("geometry/storage budget".into());
     }
-    // Producer checks the rounding mode and gradual-underflow platform contract.
+    // This kernel checks rounding/underflow; the producer also checks native libm.
     let c: Vec<I> = centers
         .into_iter()
         .map(|a| I { lo: a[0], hi: a[1] })
@@ -740,6 +760,27 @@ mod tests {
         let r = line(5, 0).unwrap();
         assert!(!r.complete && r.lower <= 76.0);
     }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    #[allow(deprecated)]
+    fn unsupported_arithmetic_refuses() {
+        extern "C" {
+            fn fegetround() -> std::ffi::c_int;
+            fn fesetround(mode: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        unsafe {
+            let saved = fegetround();
+            fesetround(0x800);
+            let rejected = !arithmetic_contract();
+            fesetround(saved);
+            assert!(rejected);
+            let csr = std::arch::x86_64::_mm_getcsr();
+            std::arch::x86_64::_mm_setcsr(csr | 0x8040);
+            let rejected = !arithmetic_contract();
+            std::arch::x86_64::_mm_setcsr(csr);
+            assert!(rejected);
+        }
+    }
     #[test]
     fn unit_and_root() {
         let q = quant(&[0.7071067811865476, 0.7071067811865476]).unwrap();
@@ -747,6 +788,8 @@ mod tests {
             q.iter().map(|x| (*x as i128) * (*x as i128)).sum::<i128>()
                 <= (DS as i128) * (DS as i128)
         );
+        assert!(rootup(-f64::from_bits(1)).is_err());
+        assert_eq!(rootup(0.).unwrap(), 0.);
         for x in [f64::from_bits(1), 1e-300, 1.0, 2.0, 1e300] {
             let r = rootup(x).unwrap();
             assert!(I::point(r).mul(I::point(r)).lo >= x);
