@@ -82,6 +82,23 @@ def test_coincident_centers_zero_radius_and_weight_rejection():
     assert root * root >= q and (root - Q(1, 1 << 128)) ** 2 <= q
 
 
+def test_derivative_rounding_and_objective_cancellation_are_paid():
+    # The mathematical derivative cancels; its floating evaluation still needs
+    # an error allowance. Exact renamed expressions may safely reuse it.
+    x = ("v", 0)
+    term = ("*", ("q", Q(1 << 40)), x)
+    tree = ("-", ("+", term, x), term)
+    value_error, derivative_error = er.floating_allowances(tree, [(Q(1), Q(2))], budget())
+    assert value_error > 0 and derivative_error > 0
+    m = example()
+    t = m._variables[-1]
+    m.minimize(((1e30 * t) + t) - 1e30 * t)
+    # Exact expansion recovers objective t. The stored floating expression has
+    # cancellation far larger than the geometric floor, so certification refuses.
+    with pytest.raises(er.Refusal, match="positive floor"):
+        er.certify(m, deadline=time.perf_counter() + 5)
+
+
 @pytest.mark.parametrize("work", [1, 8, 100, 10000])
 def test_interrupted_cover_bounds_every_completion(work):
     costs = [[Q(0) if a == b else Q((a - b) ** 2 + 1, 7) for b in range(6)] for a in range(6)]

@@ -31,6 +31,7 @@ class Budget:
         self.deadline = deadline
         self.limit = limit
         self.work = 0
+        self.floating_cache = {}
 
     def poll(self, amount=1):
         self.work += amount
@@ -467,6 +468,7 @@ class Source:
     trees: tuple
     rows: tuple
     objective: dict
+    objective_tree: tuple
     groups: tuple
     grid: tuple
     members: tuple
@@ -505,7 +507,8 @@ def capture(model, budget):
     ):
         raise Refusal("scalar binary grid required")
     parser = Parser(variables, budget)
-    objective = parser.poly(parser.capture(model._objective.expression))
+    objective_tree = parser.capture(model._objective.expression)
+    objective = parser.poly(objective_tree)
     if not affine(objective) or any(
         len(k) == 1 and (v <= 0 or k[0] in binaries) for k, v in objective.items()
     ):
@@ -673,6 +676,7 @@ def capture(model, budget):
         tuple(trees),
         tuple(rows),
         objective,
+        objective_tree,
         tuple(one + capacity),
         grid,
         tuple(members),
@@ -711,14 +715,14 @@ class Interval:
         return max(abs(self.lo), abs(self.hi))
 
 
-def evaluate_interval(tree, box, budget):
+def evaluate_interval(tree, box, budget, *, _cache=None):
     """Rational expression range and forward floating-evaluation allowance.
 
     Basic arithmetic uses a conservative binary64 roundoff factor; powers are
     restricted to integer squares and receive a larger allowance. No libm is
     used in the certificate or its square roots.
     """
-    cache = {}
+    cache = {} if _cache is None else _cache
     stack = [(tree, False)]
     u = Q(1, 1 << 50)
     tiny = Q(1, 1 << 1074)
@@ -786,6 +790,108 @@ def evaluate_interval(tree, box, budget):
     return cache[id(tree)]
 
 
+def floating_allowances(tree, box, budget):
+    """Forward value error and a weighted absolute AD error majorant.
+
+    The derivative norm is sum_j |dF/dx_j| sup|x_j| with cancellation removed.
+    Its error channel pays for primal value errors, derivative arithmetic, and
+    reverse accumulation. Only the error channel enlarges the sharper symbolic
+    Jacobian scale. This also covers cancellation in the stored derivative.
+    """
+    roles = {}
+    boxes = []
+
+    def canonical(t):
+        budget.poll()
+        if t[0] == "v":
+            if t[1] not in roles:
+                roles[t[1]] = len(roles)
+                boxes.append(box[t[1]])
+            return ("v", roles[t[1]])
+        if t[0] == "q":
+            return t
+        return (t[0], *(canonical(c) for c in t[1:]))
+
+    identity = canonical(tree), tuple(boxes)
+    if identity in budget.floating_cache:
+        return budget.floating_cache[identity]
+    if len(budget.floating_cache) >= 10000:
+        raise Refusal("floating enclosure storage")
+    values = {}
+    _, row_error = evaluate_interval(tree, box, budget, _cache=values)
+    derivatives = {}
+    stack = [(tree, False)]
+    u = Q(1, 1 << 50)
+    tiny = Q(1, 1 << 1074)
+    scale = 1 << 128
+    while stack:
+        t, ready = stack.pop()
+        key = id(t)
+        if key in derivatives:
+            continue
+        budget.poll()
+        if t[0] == "q":
+            d, error = Q(0), Q(0)
+        elif t[0] == "v":
+            d, error = Interval(*box[t[1]]).magnitude(), Q(0)
+        elif not ready:
+            stack.append((t, True))
+            stack.extend((c, False) for c in t[1:])
+            continue
+        else:
+            op = t[0]
+            a, ea = values[id(t[1])]
+            da, eda = derivatives[id(t[1])]
+            A = a.magnitude()
+            if op == "neg":
+                d, error = da, eda
+            elif op in ["+", "-", "sum"]:
+                d = sum(derivatives[id(c)][0] for c in t[1:])
+                error = sum(derivatives[id(c)][1] for c in t[1:])
+                error += 8 * u * (d + error) + tiny
+            elif op == "*":
+                b, eb = values[id(t[2])]
+                db, edb = derivatives[id(t[2])]
+                B = b.magnitude()
+                d = A * db + B * da
+                error = (A + ea) * edb + ea * db + (B + eb) * eda + eb * da
+                error += 8 * u * ((A + ea) * (db + edb) + (B + eb) * (da + eda)) + tiny
+            elif op == "/":
+                b, eb = values[id(t[2])]
+                db, edb = derivatives[id(t[2])]
+                m = min(abs(b.lo), abs(b.hi))
+                me = m - eb
+                if me <= 0:
+                    raise Refusal("derivative denominator rounding")
+                d = da / m + A * db / m**2
+                error = eda / me + da * eb / (m * me)
+                error += ((A + ea) * (db + edb) - A * db) / me**2
+                error += A * db * (1 / me**2 - 1 / m**2)
+                error += 8 * u * ((da + eda) / me + (A + ea) * (db + edb) / me**2) + tiny
+            elif op == "**" and t[2] == ("q", Q(2)):
+                d = 2 * A * da
+                error = 2 * (A * eda + ea * da + ea * eda)
+                error += 16 * u * (A + ea) * (da + eda) + tiny
+            else:
+                raise Refusal("unsupported derivative arithmetic")
+        derivatives[key] = (
+            checked(Q(math.ceil(d * scale), scale)),
+            checked(Q(math.ceil(error * scale), scale)),
+        )
+    d, error = derivatives[id(tree)]
+    # A reverse tape may sum the same derivative paths in a different order.
+    # 32 primitives per visited node cover its local partials, path products,
+    # accumulation and the verifier's final J_ij*x_j multiplication. The
+    # unsigned norm above dominates every path, including shared references.
+    count = 32 * (len(values) + budget.work)
+    gamma = count * u
+    if gamma >= Q(1, 4):
+        raise Refusal("derivative roundoff count")
+    result = row_error, checked(error + gamma * (d + error) / (1 - gamma))
+    budget.floating_cache[identity] = result
+    return result
+
+
 def polynomial_allowance(poly, tree, box, budget):
     gradient = {}
     for powers, coefficient in poly.items():
@@ -796,8 +902,8 @@ def polynomial_allowance(poly, tree, box, budget):
                     term = term * Interval(*box[other])
             gradient[var] = gradient.get(var, Interval(Q(0), Q(0))) + term
     scale = max([Q(1)] + [(g * Interval(*box[j])).magnitude() for j, g in gradient.items()])
-    _, error = evaluate_interval(tree, box, budget)
-    return max(Q(1, 10000), scale / Q(1000000)) + error
+    error, derivative_error = floating_allowances(tree, box, budget)
+    return max(Q(1, 10000), (scale + derivative_error) / Q(1000000)) + error
 
 
 @dataclass(frozen=True)
@@ -881,8 +987,11 @@ def envelope(source, budget):
                         - norm2
                     ) + Interval(m.extra, m.extra)
                     scale_value = max(scale_value, m.scale * (derivative_y * y).magnitude())
-                    _, err = evaluate_interval(source.trees[row], sector, budget)
-                    max_row_nu = max(max_row_nu, max(Q(1, 10000), scale_value / Q(1000000)) + err)
+                    err, derivative_error = floating_allowances(source.trees[row], sector, budget)
+                    max_row_nu = max(
+                        max_row_nu,
+                        max(Q(1, 10000), (scale_value + derivative_error) / Q(1000000)) + err,
+                    )
                 allowances[row] = max_row_nu
                 t = Interval(m.alpha, m.alpha) + Interval(m.beta, m.beta) * Interval(
                     1 - eta, 1 + eta
@@ -927,6 +1036,11 @@ def envelope(source, budget):
     loss = sum(
         w * max(allowances[i] / scale for i, scale in signs) for _, w, signs in source.carriers
     )
+    # The native objective can round below its exact affine value. Keep its
+    # stored expression, so large cancelled terms cannot disappear from this
+    # allowance when exact polynomial expansion combines coefficients.
+    _, objective_error = evaluate_interval(source.objective_tree, box, budget)
+    loss += objective_error
     return Envelope(tuple(balls), common_box, loss, tuple(allowances))
 
 
