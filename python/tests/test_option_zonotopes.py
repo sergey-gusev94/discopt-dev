@@ -1,0 +1,139 @@
+"""Exact projected hull, accepted-point containment and refusal contracts."""
+from fractions import Fraction as Q
+import importlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+import discopt.modeling as dm
+from discopt._relax.option_hull import Work, Refusal, components, discopt_certificate, rank
+from discopt._relax.option_zonotopes import capture, prepare, enter, _clone
+from discopt.transformations import model_fingerprint
+
+
+def model(*,shared=False,scale=1.):
+    m=dm.Model('choices')
+    x=m.continuous('x',lb=0,ub=10)
+    z=m.continuous('z',lb=0,ub=20)
+    y=[m.binary('a'),m.binary('b')]
+    m.subject_to(scale*(y[0]+y[1])==scale)
+    for yy,a in zip(y,[1.,2.]):
+        m.subject_to(z-a*x<=40*(1-yy))
+        m.subject_to(a*x-z<=40*(1-yy))
+    if shared:
+        w=m.continuous('w',lb=0,ub=10)
+        m.subject_to(x+w<=10)
+    m.maximize(z-x)
+    return m,x,z,y
+
+
+def test_exact_hull_and_native_accepted_point_containment():
+    m,x,z,y=model();before=model_fingerprint(m)
+    cuts,details=prepare(m)
+    assert cuts and details and model_fingerprint(m)==before
+    # Source accepts small integer/row residuals. Every added row must contain
+    # them exactly (not relying on the new row's own solver tolerance).
+    from discopt.warm_start import check_feasibility
+    for yy,zz in [([1.,0.],2.+5e-5),([0.,1.],4.+5e-5),([1.-1e-6,1e-6],2.+5e-5)]:
+        point=np.array([2.,zz,*yy])
+        assert check_feasibility(m,point)[0]
+        assert all(sum(Q(v)*Q(float(point[i])) for i,v in a.items())<=Q(b) for a,b in cuts)
+    # The fractional output-without-input point passes the source big-M model
+    # but is excluded by a certified coupling row.
+    bad=[0.,10.,.5,.5]
+    assert any(sum(v*bad[i] for i,v in a.items())>b+1e-3 for a,b in cuts)
+
+
+def test_shared_capacity_and_nonlinear_psi_counterexample():
+    # No nonlinear psi shortcut is implemented. The generic polytope path must
+    # recover the shared-capacity relation and exclude the exact counterexample.
+    m=dm.Model('shared');w=m.continuous('w',lb=0,ub=1)
+    u=m.continuous('u',lb=0,ub=1);v=m.continuous('v',lb=0,ub=1)
+    a=m.binary('a');b=m.binary('b');m.subject_to(a+b==1)
+    m.subject_to(v<=1-a);m.subject_to(u<=1-b)
+    m.subject_to(w+u<=1+(1-a));m.subject_to(w+v<=1+(1-b))
+    m.maximize(w+u+v)
+    cuts,_=prepare(m)
+    assert cuts
+    point=[.5,.5,.5,.5,.5]
+    assert Q(1,2)+max(Q(1,2),Q(1,2))==1  # erroneous norm test
+    assert Q(1,2)+Q(1,2)+Q(1,2)>1       # linear capacity functional
+    assert any(sum(z*point[i] for i,z in c.items())>s+1e-3 for c,s in cuts)
+
+
+def test_scaled_partition_refuses_ambiguous_acceptance():
+    m,*_=model(scale=1e-12)
+    cuts,_=prepare(m)
+    assert not cuts
+
+
+def test_clone_preserves_source_and_clears_source_records():
+    m,*_=model();m._source_nl_path='not-a-real-file';m._source_nl_sha256='old'
+    cuts,_=prepare(m);before=model_fingerprint(m)
+    c=_clone(m,cuts)
+    assert model_fingerprint(m)==before
+    assert m._source_nl_path=='not-a-real-file'
+    assert not hasattr(c,'_source_nl_path') and not hasattr(c,'_source_nl_sha256')
+    assert len(c._variables)==len(m._variables)
+    assert len(c._constraints)>len(m._constraints)
+
+
+def test_work_refusal_and_callback_refusal_leave_input_and_budgets(monkeypatch):
+    m,*_=model();before=model_fingerprint(m)
+    with pytest.raises(Refusal):prepare(m,work_limit=0)
+    assert model_fingerprint(m)==before
+    monkeypatch.setenv('DISCOPT_OPTION_ZONOTOPES','1')
+    d={'model':m,'time_limit':61.,'incumbent_time_extension':7.,'node_callback':lambda _:None}
+    saved=dict(d);assert enter(d) is None
+    assert d==saved and model_fingerprint(m)==before
+
+
+def test_scalar_menu_not_in_multidimensional_gate():
+    m=dm.Model();x=m.continuous('x',lb=0,ub=4)
+    y=[m.binary('a'),m.binary('b')];m.subject_to(sum(y)==1)
+    m.subject_to(x<=2*y[0]+4*y[1]);m.minimize(x)
+    assert not prepare(m)[0]
+
+
+def test_exact_arithmetic_rejects_singular_and_corrupt_claims():
+    from discopt._relax.option_hull import inverse,support_dual
+    w=Work();assert inverse([[Q(1),Q(2)],[Q(2),Q(4)]],w) is None
+    A=[[Q(1),Q(0)],[Q(-1),Q(0)],[Q(0),Q(1)],[Q(0),Q(-1)]]
+    b=[Q(1),Q(0),Q(1),Q(0)];p=[(Q(0),Q(0)),(Q(1),Q(0)),(Q(0),Q(1)),(Q(1),Q(1))]
+    n=[Q(1,3),Q(2,7)];lam=support_dual(A,b,p,n,w)
+    assert [sum(v*A[i][j] for i,v in lam) for j in range(2)]==n
+    broken=[(i,v+1) for i,v in lam]
+    assert [sum(v*A[i][j] for i,v in broken) for j in range(2)]!=n
+
+
+def test_solve_body_frame_layout_matches_pinned_baseline():
+    # No CPython-version-dependent numeric fixture: compare the actual pinned
+    # source's compiled bodies, including cell layout and maximum stack size.
+    import types
+    root=Path(__file__).resolve().parents[2]
+    base=subprocess.check_output(['git','show','a624e0f2:python/discopt/solver.py'],cwd=root,text=True)
+    current=(root/'python/discopt/solver.py').read_text()
+    def body(src):
+        code=compile(src,'solver.py','exec')
+        return next(c for c in code.co_consts if isinstance(c,types.CodeType) and c.co_name=='solve_model')
+    a,b=body(base),body(current)
+    for key in ['co_nlocals','co_cellvars','co_freevars','co_stacksize']:
+        assert getattr(a,key)==getattr(b,key),key
+    assert set(a.co_varnames)==set(b.co_varnames)
+
+
+def test_import_time_availability_snapshot():
+    script='''
+import os
+import discopt.solver as s
+assert not s._OPTION_ZONOTOPES_AVAILABLE
+os.environ['DISCOPT_OPTION_ZONOTOPES']='1'
+assert not s._OPTION_ZONOTOPES_AVAILABLE
+assert not hasattr(s,'_option_zonotopes_enter')
+'''
+    env=dict(os.environ,DISCOPT_OPTION_ZONOTOPES='0',OPENBLAS_NUM_THREADS='1',OMP_NUM_THREADS='1')
+    subprocess.run([sys.executable,'-c',script],env=env,check=True,timeout=30)

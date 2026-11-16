@@ -111,6 +111,12 @@ _R3A_BRANCH_COUNT_SINK: Optional[dict] = None
 # ``_solve_continuous`` so a pure LP/MILP/MIQP solve does not pull in the JAX-
 # backed NLPEvaluator that ``nlp_ipopt`` imports at module scope.
 
+# Snapshot before any solve: enabling an unavailable feature requires a new
+# process. No off-mode import, wrapper, or extra ordinary solve-frame local.
+_OPTION_ZONOTOPES_AVAILABLE = os.environ.get("DISCOPT_OPTION_ZONOTOPES", "0") == "1"
+if _OPTION_ZONOTOPES_AVAILABLE:
+    from discopt._relax.option_zonotopes import enter as _option_zonotopes_enter
+
 logger = logging.getLogger(__name__)
 
 
@@ -14646,6 +14652,12 @@ def solve_model(
         raise ValueError(f"root_cut_rounds must be >= 0, got {_root_cut_rounds}")
     if _root_cut_max < 1:
         raise ValueError(f"root_cut_max must be >= 1, got {_root_cut_max}")
+
+    if _OPTION_ZONOTOPES_AVAILABLE:
+        result = _option_zonotopes_enter(_ipx_entry_args)
+        if result is not None:
+            return result
+        del result
 
     # Anchor the whole-solve clock HERE, before any reformulation / presolve /
     # relaxation-build work — not at the B&B loop entry below. Preprocessing
