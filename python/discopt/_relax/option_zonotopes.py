@@ -6,11 +6,11 @@ entry dictionary, its budgets, the model, or its solution records.
 
 from __future__ import annotations
 
-from contextvars import ContextVar
-from fractions import Fraction as Q
 import math
 import os
 import time
+from contextvars import ContextVar
+from fractions import Fraction as Q
 
 from .option_hull import Refusal, Row, Work, components, discopt_certificate, rational
 
@@ -19,12 +19,12 @@ _ACTIVE = ContextVar("option_zonotopes_active", default=False)
 
 def _affine(expression, offsets, work):
     from discopt.modeling.core import (
-        Constant,
-        Variable,
-        IndexExpression,
         BinaryOp,
-        UnaryOp,
+        Constant,
+        IndexExpression,
         SumOverExpression,
+        UnaryOp,
+        Variable,
     )
 
     # A postorder walk avoids extra recursive frames on deep NL sums. The cache
@@ -146,6 +146,7 @@ def _affine(expression, offsets, work):
 def capture(model, work):
     """Read native model rows. Unsupported nonlinear rows are not premises."""
     import numpy as np
+
     from discopt.modeling.core import Constraint, VarType
 
     offsets = {}
@@ -223,16 +224,16 @@ def prepare(model, *, deadline=math.inf, work_limit=4_000_000):
         # A copied opaque evaluator may retain caller-owned mutable state.
         # Only admitted models pay for this bounded whole-expression walk.
         from discopt.modeling.core import (
-            Constant,
-            Variable,
-            Parameter,
-            IndexExpression,
             BinaryOp,
-            UnaryOp,
+            Constant,
             FunctionCall,
+            IndexExpression,
             MatMulExpression,
+            Parameter,
             SumExpression,
             SumOverExpression,
+            UnaryOp,
+            Variable,
         )
         from discopt.serialize import _children
 
@@ -300,7 +301,8 @@ def _clone(model, rows):
 def _marker(applicable, acted, seconds):
     if os.environ.get("DISCOPT_FEATURE_MARKERS", "0") == "1":
         print(
-            f"[feature] name=option-zonotopes applicable={int(applicable)} acted={int(acted)} seconds={max(0.0, seconds):.9f}",
+            f"[feature] name=option-zonotopes applicable={int(applicable)} "
+            f"acted={int(acted)} seconds={max(0.0, seconds):.9f}",
             flush=True,
         )
 
@@ -358,8 +360,9 @@ def enter(entry):
     # Same variable layout and source objective; unknown/incomplete results stay
     # unknown. No certificate is fabricated from a missing/invalid inner bound.
     if getattr(result, "x", None) is not None:
-        from discopt.validation.feasibility import verify_point
         import numpy as np
+
+        from discopt.validation.feasibility import verify_point
 
         flat = np.concatenate(
             [np.asarray(result.x[v.name], dtype=float).reshape(-1) for v in model._variables]

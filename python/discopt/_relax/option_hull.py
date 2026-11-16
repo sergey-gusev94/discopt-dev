@@ -6,11 +6,11 @@ model names have no role in authorizing rows. This module has no model side effe
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from fractions import Fraction as Q
 from itertools import combinations
-from math import comb, isfinite, nextafter, inf
-import time
+from math import comb, inf, isfinite, nextafter
 
 # Native _FEAS_SUM_FLOOR is twice binary64 epsilon: 4 times unit roundoff.
 _BOUND_SLOPE = Q(1e-9) + Q(1, 2**51)
@@ -339,7 +339,6 @@ def components(rows, lb, ub, integer, work):
             if len(B) > 8:
                 continue
             B = sorted(B)
-            bs = set(B)
             work.charge(sum(len(incidence[v]) for v in B))
             rr = sorted(set(j for v in B for j in incidence[v] if j in all_rows))
             A = []
@@ -436,9 +435,12 @@ def support_dual(A, b, points, n, work):
         lam = [dot(row, n, work) for row in inv]
         if min(lam) >= 0:
             # Independent identity, not reliance on the basis solver's result.
-            if any(sum(l * A[i][j] for l, i in zip(lam, ix)) != n[j] for j in range(m)):
+            if any(
+                sum(multiplier * A[i][j] for multiplier, i in zip(lam, ix)) != n[j]
+                for j in range(m)
+            ):
                 raise Refusal("dual identity")
-            return [(i, l) for i, l in zip(ix, lam) if l]
+            return [(i, multiplier) for i, multiplier in zip(ix, lam) if multiplier]
     raise Refusal("no exact support certificate")
 
 
@@ -476,8 +478,8 @@ def discopt_certificate(comp, work):
             for sign in [1, -1]:
                 nn = [Q(sign if i == j else 0) for i in range(n)]
                 lam = support_dual(comp.A, bb, points, nn, work)
-                B = max(B, sum(l * (bb[i] + alpha[i]) for i, l in lam))
-                q = max(q, sum(l * beta[i] for i, l in lam))
+                B = max(B, sum(multiplier * (bb[i] + alpha[i]) for i, multiplier in lam))
+                q = max(q, sum(multiplier * beta[i] for i, multiplier in lam))
     if q >= 1:
         raise Refusal("no enclosing box")
     radius = work.number(B / (1 - q))
@@ -513,7 +515,7 @@ def discopt_certificate(comp, work):
         hh = []
         for bb, points in zip(opts, comp.fullpoints):
             lam = support_dual(comp.A, bb, points, normal, work)
-            hh.append(Q(upper(sum(l * (bb[i] + delta[i]) for i, l in lam))))
+            hh.append(Q(upper(sum(multiplier * (bb[i] + delta[i]) for i, multiplier in lam))))
         allowance = eps * sum(abs(h) for h in hh)
         coeff = {i: v for i, v in zip(comp.variables, normal) if v}
         rhs = Q(0)

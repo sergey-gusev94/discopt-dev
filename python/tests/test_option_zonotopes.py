@@ -1,18 +1,16 @@
 """Exact projected hull, accepted-point containment and refusal contracts."""
 
-from fractions import Fraction as Q
-import importlib
-import json
 import os
-from pathlib import Path
 import subprocess
 import sys
+from fractions import Fraction as Q
+from pathlib import Path
 
+import discopt.modeling as dm
 import numpy as np
 import pytest
-import discopt.modeling as dm
-from discopt._relax.option_hull import Work, Refusal, components, discopt_certificate, rank
-from discopt._relax.option_zonotopes import capture, prepare, enter, _clone
+from discopt._relax.option_hull import Refusal, Work
+from discopt._relax.option_zonotopes import _clone, capture, enter, prepare
 from discopt.transformations import model_fingerprint
 
 
@@ -281,6 +279,7 @@ def test_cancelled_variable_is_not_a_constant_multiplier_or_hidden_premise():
 
 def test_invalid_bound_state_is_preserved_and_preparation_charged_once(monkeypatch):
     from types import SimpleNamespace
+
     import discopt.solver as solver
 
     m, *_ = model()
@@ -304,8 +303,9 @@ def test_invalid_bound_state_is_preserved_and_preparation_charged_once(monkeypat
 
 def test_source_check_failure_falls_back_with_only_the_remaining_budget(monkeypatch):
     from types import SimpleNamespace
-    import discopt.solver as solver
+
     import discopt._relax.option_zonotopes as feature
+    import discopt.solver as solver
 
     m, *_ = model()
     cuts, details = prepare(m)
