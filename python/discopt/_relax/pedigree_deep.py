@@ -422,10 +422,16 @@ def _affine_guard(poly, side, sense, selected, visits):
 
 
 def plan(model, deadline):
+    import highspy
+
     from .binary_multilinear_reform import _model_carries_unsupported_state
 
+    if highspy.Highs().version() != "1.15.1":
+        raise Refuse("uncertified HiGHS cutoff adapter version")
     if _model_carries_unsupported_state(model) or getattr(model, "_complementarities", ()):
         raise Refuse("deep unsupported model state")
+    if len(model._constraints) > MAX_ROWS:
+        raise Refuse("deep source row ceiling")
     budget = Budget(min(deadline, time.perf_counter() + 15))
     total = 0
     for v in model._variables:
@@ -455,6 +461,21 @@ def plan(model, deadline):
             raise Refuse("objective on a fixed coordinate")
         objective[key] = legacy.bounded(objective.get(key, Q(0)) + Q(c))
     originals, affine = [], []
+    affine_nonzeros = 0
+
+    def staging(extra=0):
+        # Includes both original-row dictionaries, bounded rational payloads,
+        # and room for every optional new row. Opaque backend memory is bounded
+        # separately by row/nonzero ceilings and the caller's process limit.
+        if (
+            affine_nonzeros + extra > MAX_NONZEROS
+            or total * total * 24
+            + budget.terms * 16
+            + 512 * (total + len(originals) + MAX_NEW_ROWS + affine_nonzeros + extra)
+            > MAX_BYTES
+        ):
+            raise Refuse("deep staged row/nonzero storage")
+
     a, theta, qvisits, raw_side, constant = None, None, 0, None, Q(0)
     for constraint in model._constraints:
         if np.ndim(constraint.rhs) != 0 or not hasattr(constraint, "body"):
@@ -474,6 +495,7 @@ def plan(model, deadline):
             else:
                 if key and key in poly:
                     raise Refuse("repeated affine column")
+                staging(len(poly) + int(key not in poly))
                 poly[key] = legacy.bounded(poly.get(key, Q(0)) + Q(c))
         side = exact(constraint.rhs)
         if matrix is not None:
@@ -483,12 +505,15 @@ def plan(model, deadline):
             raw_side = side
             a, theta, qvisits = matrix, side - constant, budget.visits - before
         else:
+            affine_nonzeros += len(poly)
+            staging()
             affine.append(
                 _affine_guard(poly, side, constraint.sense, selected, budget.visits - before)
             )
             originals.append((poly, side, constraint.sense))
     if a is None:
         raise Refuse("deep quadratic row required")
+    staging()
     factor = recognize(a, selected, budget)
     gamma = acceptance_charge(a, selected, qvisits, theta, raw_side, constant)
     normalized_objective = {

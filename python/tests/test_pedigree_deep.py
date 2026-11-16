@@ -119,6 +119,27 @@ def test_declared_near_tolerance_point_has_paid_extension():
         final_check(p, rounded + [0.0] * (len(p.lower) - p.n) + [-3.0], -3.0, -3.0, 1e-6)
 
 
+def test_permuted_certificate_and_rejecting_fingerprint_collision():
+    original = np.array([[float(v) for v in row] for row in matrix()])
+    permutation = [6, 1, 4, 0, 5, 2, 3]
+    selected = np.array([False, False, True, False, False, True, True])
+    a = original[np.ix_(permutation, permutation)]
+    f = feature.recognize(a, selected[permutation], feature.Budget(time.perf_counter() + 10))
+    for i in range(7):
+        for j in range(7):
+            assert sum(
+                f.diagonal[k] * Q(int(f.weights[i, k]) * int(f.weights[j, k]), feature.DEN**2)
+                for k in range(7)
+            ) == Q(float(a[i, j]))
+    # Fingerprint weights start 1,37. These two changes cancel in leaf 6's
+    # fingerprint, but not in the full row identity required for authorization.
+    bad = original.copy()
+    bad[6, 0] = bad[0, 6] = bad[6, 0] + 37 / feature.GRID
+    bad[6, 1] = bad[1, 6] = bad[6, 1] - 1 / feature.GRID
+    with pytest.raises(Refuse, match="parent|factor"):
+        feature.recognize(bad, selected, feature.Budget(time.perf_counter() + 10))
+
+
 def test_fixed_objective_and_affine_slack_refuse_without_budget_changes(monkeypatch):
     monkeypatch.setattr(_pedigree_features, "LEGACY", False)
     monkeypatch.setattr(_pedigree_features, "DEEP", True)
@@ -144,6 +165,19 @@ def test_mandatory_row_ceiling_is_atomic(monkeypatch):
     monkeypatch.setattr(feature, "MAX_NEW_ROWS", 2)
     before = (len(m._variables), len(m._constraints))
     with pytest.raises(Refuse, match="mandatory"):
+        feature.plan(m, time.perf_counter() + 10)
+    assert before == (len(m._variables), len(m._constraints))
+
+
+def test_source_rows_and_combined_staging_refuse_before_backend(monkeypatch):
+    m, _ = model()
+    before = (len(m._variables), len(m._constraints))
+    monkeypatch.setattr(feature, "MAX_ROWS", 1)
+    with pytest.raises(Refuse, match="source row ceiling"):
+        feature.plan(m, time.perf_counter() + 10)
+    monkeypatch.setattr(feature, "MAX_ROWS", 8192)
+    monkeypatch.setattr(feature, "MAX_BYTES", 2 * 1024**2)
+    with pytest.raises(Refuse, match="staged row/nonzero storage"):
         feature.plan(m, time.perf_counter() + 10)
     assert before == (len(m._variables), len(m._constraints))
 
