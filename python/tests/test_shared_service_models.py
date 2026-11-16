@@ -57,6 +57,25 @@ def test_native_float_proposals_have_no_certification_role():
     assert Q(int(num), int(den)) <= exact
 
 
+def test_paid_leaf_oracle_matches_independent_subsets():
+    mode = feature.Mode(0, 1, Q(12), Q(-2), Q(1), Q(1), Q(1), Q(1), (), (), R=Q(1,2))
+    st = feature.Station(0, Q(3), Q(0), float('inf'), list(range(4)),
+                         list(map(Q, [2,3,5,7])), list(map(Q,[1,2,1,3])), [mode], (), (),
+                         ds=Q(1,100), omega=Q(3,10))
+    pi = list(map(Q, [3,4,5,6]))
+    expected = st.F*(st.lo-st.ds)-st.omega
+    for bits in itertools.product((0,1), repeat=4):
+        D=sum(x*y for x,y in zip(bits,st.d))
+        shifted=max(Q(0),D-mode.R)
+        if shifted >= mode.K*mode.alpha:
+            continue
+        service=max(st.lo-st.ds, mode.c*shifted/(mode.K*mode.alpha-shifted)-st.ds)
+        value=mode.b-st.omega+st.F*service+sum(x*(a-p) for x,a,p in zip(bits,st.a,pi))
+        expected=min(expected,value)
+    value,nodes,complete=feature.paid_price(st,pi,{},time.perf_counter()+2,0)
+    assert complete and value == expected
+
+
 def test_recognizes_both_forms_and_preserves_cheaper_near_integral_fibers():
     from discopt.validation.feasibility import check_constraints, check_variable_bounds
     from discopt._tape_nlp_evaluator import make_evaluator

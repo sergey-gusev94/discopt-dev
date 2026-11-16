@@ -65,6 +65,8 @@ class Station:
 
 def capture(model):
     """Capacity-first recognition followed by complete row/column ownership."""
+    from discopt.validation.feasibility import has_declared_logic
+    require(not has_declared_logic(model), "declared logic")
     vs = model._variables
     require(model._objective is not None and model._objective.sense == ObjectiveSense.MINIMIZE,
             'objective sense')
@@ -347,7 +349,7 @@ def numerical_prices(stations, n, chosen, end, nodes):
                 if cost(st, k, subset) is not None:
                     pool.add((j, k, subset))
                     anchors[j, k] = sum((st.d[i] for i in subset), Q(0))
-        require(len(pool) < 100000, 'pattern storage')
+        require(len(pool) < 100000 and len(pool)*(1024+16*n) < 128*1024*1024, 'pattern storage')
         if len(pool) == old or nodes >= 1500000:
             break
     require(pi is not None, 'proposal prices')

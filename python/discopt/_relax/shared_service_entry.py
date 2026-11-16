@@ -1,6 +1,7 @@
 """Import-time activation and baseline-sized ownership frame for station bounds."""
 import functools
 import inspect
+import math
 import sys
 import time
 
@@ -28,7 +29,12 @@ class _Call:
                 admissible = not any(bound.arguments.get(k) for k in (
                     'lazy_constraints', 'incumbent_callback', 'node_callback', 'cut_callback', 'stream', 'solver', 'debug'))
                 seconds = bound.arguments.get('time_limit', 3600.)
-                if admissible and seconds is not None and seconds > 0:
+                try:
+                    admitted_time = float(seconds) if seconds is not None else 0.
+                    admissible = admissible and math.isfinite(admitted_time) and admitted_time > 0
+                except (TypeError, ValueError, OverflowError):
+                    admissible = False
+                if admissible:
                     start = time.perf_counter()
                     from discopt._relax.shared_service_models import prepare
                     row = prepare(model, min(5., float(seconds)))
