@@ -141,6 +141,7 @@ class Certificate:
     bounds: dict
     binary: set
     budget: Budget
+    integral: set
 
 def has_perspective(e, y):
     stack=[e]
@@ -222,7 +223,7 @@ def capture(model, budget):
             for v in cols:
                 if v in cp:raise Refusal("copy ownership")
                 cp[v]=(x,links[v][0])
-        if set(cp)&set(ars.values()) or set(cp)&used:continue
+        if len(set(ars.values()))!=len(ars) or set(cp)&set(ars.values()) or set(cp)&used:continue
         if any(v in objvars or vs[v].var_type!=VarType.CONTINUOUS or not bounds[v][0]<=0<=bounds[v][1] for v in cp):continue
         linkrows=set().union(*(links[v][3] for v in cp));special=set(ars)|linkrows|{pr}
         trs=set().union(*(incidence[v] for v in cp))-special;terms=[];ok=True
@@ -253,7 +254,7 @@ def capture(model, budget):
         except Refusal:continue
         used.update(cp);blocks.append(Block(pr,tuple(sorted(partitions[pr])),ars,cp,tuple(terms),linkrows,boxes))
     if not blocks:raise Refusal("no private hull block")
-    return Certificate(vs,rows,trees,obj,blocks,links,bounds,binary,budget)
+    return Certificate(vs,rows,trees,obj,blocks,links,bounds,binary,budget,{i for i,v in enumerate(vs) if v.var_type!=VarType.CONTINUOUS})
 
 # Exact interval arithmetic, including symbolic first derivatives.
 def ivadd(a,b):return a[0]+b[0],a[1]+b[1]
@@ -443,7 +444,7 @@ def transform(model, *, certificate, relaxed=False, upper_caps=None):
         e=build_expression(cert.trees[r],mapping)
         if relaxed:
             nu,g=row_allowance(cert.trees[r],box)
-            nu+=sum(ivabs(g.get(i,(Q(0),Q(0))))*Q(1,100000) for i in cert.binary)
+            nu+=sum(ivabs(g.get(i,(Q(0),Q(0))))*Q(1,100000) for i in cert.integral)
             if c.sense=="==":
                 out.subject_to(e<=math.nextafter(float(nu),math.inf));out.subject_to(-e<=math.nextafter(float(nu),math.inf));continue
             e=e-Constant(math.nextafter(float(nu),math.inf))
@@ -489,7 +490,23 @@ def objective_caps(cert, upper):
     if gamma>=Q(1,1000):raise Refusal("objective arithmetic")
     negative=sum(c*bound_radius(cert.bounds[i][0]) for i,c in costs.items())
     caps={i:(dyadic(upper)+(1+gamma)*negative+Q(1,2**700))/((1-gamma)*c) for i,c in costs.items() if c>0 and cert.bounds[i][1]>=Q(1e19)}
-    return caps
+    return {i:u+(Q(1,100000) if i in cert.integral else 0) for i,u in caps.items()}
+
+def finish(out, values, objective, bound, relative, absolute):
+    """Combine only original-checked points and independently valid bounds."""
+    if objective is not None and (out.objective is None or objective<out.objective):
+        out.objective=objective;out.x=values
+    if out.objective is not None:
+        if not out.bound_valid or out.bound is None or not math.isfinite(out.bound) or out.bound>out.objective:
+            out.bound=None;out.bound_valid=False
+        if bound is not None and bound<=out.objective and (out.bound is None or bound>out.bound):
+            out.bound=bound;out.bound_valid=True;out.bound_source='onoff-hull-shadow'
+        gap=math.inf if out.bound is None else max(0.,out.objective-out.bound)
+        out.gap=gap/max(abs(out.objective),abs(out.bound or 0.),1e-10)
+        out.gap_certified=out.bound_valid and (gap<=absolute or out.gap<=relative)
+        if out.gap_certified:out.status='optimal'
+        elif out.status in ('optimal','infeasible','unbounded','unknown'):out.status='feasible'
+    return out
 
 def _marker(applicable,acted,seconds,reason=""):
     if os.environ.get("DISCOPT_FEATURE_MARKERS")=="1":
@@ -498,14 +515,14 @@ def _marker(applicable,acted,seconds,reason=""):
 
 def prepare(model, entry):
     if getattr(_STATE,"active",False) or getattr(model,"_onoff_hull_inner",False):return None
-    start=time.perf_counter();applicable=False;acted=False
+    start=time.perf_counter();applicable=False;acted=False;values=None;obj=None;bound=None
     try:
         if (any(entry.get(k) for k in ("stream","llm","sensitivity","validate","gauss_newton","partitions","skip_convex_check"))
                 or entry.get("verify_incumbent") is False
                 or any(entry.get(k) is not None for k in ("solver","lazy_constraints","incumbent_callback","node_callback","cut_callback","debug","tuning","initial_solution","warm_start","nlp_bb"))):
             raise Refusal("unsupported solve options")
         kwargs=dict(entry.get("kwargs") or {})
-        if set(kwargs)-{"max_nodes"}:raise Refusal("unsupported solve options")
+        if kwargs:raise Refusal("unsupported solve options")
         budget=Budget(start+_GATE_SECONDS);cert=capture(model,budget)
         # All construction/certification before admission is bounded. Its own
         # fresh helpers return before the ordinary route on refusal.
@@ -517,7 +534,6 @@ def prepare(model, entry):
         if opts["time_limit"]<=0:raise Refusal("no admitted time")
         applicable=True;acted=True;_STATE.active=True
         r=proposal.solve(**opts)
-        values=None;obj=None
         if r.x:
             values=lift(cert,r.x)
             try:values,obj=checked(model,values)
@@ -538,7 +554,7 @@ def prepare(model, entry):
             _,box,_=source_context(cert)
             for i,u in caps.items():box[i]=(box[i][0],min(box[i][1],u))
             _,grad,err,_=interval_ad(cert.objective,box)
-            err+=sum(ivabs(grad.get(i,(Q(0),Q(0))))*Q(1,100000) for i in cert.binary)
+            err+=sum(ivabs(grad.get(i,(Q(0),Q(0))))*Q(1,100000) for i in cert.integral)
             rb=shadow.solve(time_limit=max(0.,min(limit*.4,deadline-time.perf_counter())),threads=opts["threads"],gap_tolerance=opts["gap_tolerance"],deterministic=opts["deterministic"],**kwargs)
             nodes+=rb.node_count
             if rb.bound_valid and rb.bound is not None and math.isfinite(rb.bound):bound=math.nextafter(rb.bound-float(err),-math.inf)
@@ -552,8 +568,7 @@ def prepare(model, entry):
         # Admission consumed time. The ordinary original solver continues with
         # a valid original warm start; it never sees the compact shadow's point.
         out=model.solve(time_limit=left,threads=opts["threads"],gap_tolerance=tol,abs_gap_tolerance=entry.get("abs_gap_tolerance"),deterministic=opts["deterministic"],initial_solution=None if values is None else {v:values[v.name] for v in model._variables},**kwargs)
-        if bound is not None and (out.objective is None or bound<=out.objective):
-            if not out.bound_valid or out.bound is None or bound>out.bound:out.bound=bound;out.bound_valid=True;out.bound_source="onoff-hull-shadow"
+        out=finish(out,values,obj,bound,tol,abstol)
         out.wall_time=time.perf_counter()-start;out.solver_stats=dict(out.solver_stats or {},onoffhull_nodes=nodes)
         _marker(True,True,out.wall_time);return out
     except (Refusal,RecursionError,ArithmeticError,ValueError,KeyError) as exc:
@@ -561,7 +576,11 @@ def prepare(model, entry):
         # After admission, finish the original model within the remaining time.
         if acted:
             _STATE.active=True
-            try:return model.solve(time_limit=max(0.,float(entry.get("time_limit",3600.))-(time.perf_counter()-start)),threads=entry.get("threads",1),gap_tolerance=entry.get("gap_tolerance",1e-4),abs_gap_tolerance=entry.get("abs_gap_tolerance"),deterministic=entry.get("deterministic",False),**dict(entry.get("kwargs") or {}))
+            try:
+                out=model.solve(time_limit=max(0.,float(entry.get("time_limit",3600.))-(time.perf_counter()-start)),threads=entry.get("threads",1),gap_tolerance=entry.get("gap_tolerance",1e-4),abs_gap_tolerance=entry.get("abs_gap_tolerance"),deterministic=entry.get("deterministic",False),initial_solution=None if values is None or obj is None else {v:values[v.name] for v in model._variables},**dict(entry.get("kwargs") or {}))
+                out=finish(out,values,obj,bound,float(entry.get("gap_tolerance",1e-4)),1e-6 if entry.get("abs_gap_tolerance") is None else float(entry['abs_gap_tolerance']))
+                out.wall_time=time.perf_counter()-start
+                return out
             finally:_STATE.active=False
         return None
     finally:
