@@ -1189,6 +1189,10 @@ class _PreparedSolve:
         self.closed = False
         self.charged = False
         self.elapsed = 0.0
+        from discopt import _dissection_layouts_entry
+
+        if _dissection_layouts_entry.AVAILABLE:
+            _dissection_layouts_entry.begin(args[0])
 
     def finish(self):
         from discopt.modeling.core import _PREWORK
@@ -1219,9 +1223,14 @@ class _PreparedSolve:
         return result
 
     def exit(self):
+        from discopt import _dissection_layouts_entry
         from discopt.modeling.core import _SOLVE_DEPTH
 
-        _SOLVE_DEPTH.reset(self.depth_token)
+        try:
+            if _dissection_layouts_entry.AVAILABLE:
+                _dissection_layouts_entry.end(self.args[0])
+        finally:
+            _SOLVE_DEPTH.reset(self.depth_token)
 
 
 def _prepare(state):

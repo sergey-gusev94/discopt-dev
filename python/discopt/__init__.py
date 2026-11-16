@@ -51,6 +51,7 @@ import sys as _sys
 
 # Freeze solve lifecycle availability before modeling or lazy solver imports.
 from discopt import _solve_features as _solve_features
+from . import _dissection_layouts_entry as _dissection_layouts_entry
 
 if _os.environ.get("JAX_ENABLE_X64", "1") != "0":
     _os.environ.setdefault("JAX_ENABLE_X64", "1")

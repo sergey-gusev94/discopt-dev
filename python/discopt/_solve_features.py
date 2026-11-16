@@ -16,8 +16,9 @@ FRUSTRATED = "DISCOPT_FRUSTRATED_CYCLES"
 COMPOSITE = "DISCOPT_COMPOSITE_ENVELOPES"
 FRACTIONAL = "DISCOPT_FRACTIONAL_HOMOGENIZATION"
 
-# Every feature serviced by core._solve_leaves_model_unchanged belongs here.
+# Features requiring the expanded core._solve_leaves_model_unchanged body.
 # Both body selection and its per-call consumers use these cached decisions.
+# Dissection layouts also uses the baseline body, with its own import snapshot.
 OWNERSHIP_FEATURES = (SHARED_SERVICE, TRIM_LOSS, NUCLEAR, CHORDAL, FRUSTRATED)
 
 
