@@ -261,7 +261,7 @@ def test_pinned_baseline_active_frame_chain(route, switch, probe_directory, tmp_
     subprocess.run(
         [
             sys.executable,
-            str(here / "_neighborhood_frame_probe.py"),
+            str(probe),
             route,
             str(output),
         ],
