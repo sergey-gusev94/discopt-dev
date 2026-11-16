@@ -201,6 +201,9 @@ def try_solve(model, args, kwargs):
     """Return a certified result or None, before ordinary recursive work starts."""
     if (
         not AVAILABLE
+        or type(kwargs.get("threads", 1)) is not int
+        or kwargs.get("threads", 1) != 1
+        or type(kwargs.get("deterministic", False)) is not bool
         or set(kwargs)
         - {"time_limit", "gap_tolerance", "abs_gap_tolerance", "threads", "deterministic"}
         or args
