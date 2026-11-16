@@ -6,6 +6,7 @@ never a certificate. Refusal changes no model, solve argument, or route budget.
 
 from __future__ import annotations
 
+import ctypes
 import heapq
 import logging
 import math
@@ -1067,6 +1068,13 @@ def certify(model, *, deadline, joint=True):
         or sys.float_info.rounds != 1
     ):
         raise Refusal("unverified floating evaluation platform")
+    # float_info.rounds describes interpreter startup, not a later fesetround.
+    # FE_TONEAREST is zero on the admitted x86_64 glibc platforms.
+    try:
+        if ctypes.CDLL(None).fegetround() != 0:
+            raise Refusal("non-nearest floating rounding")
+    except AttributeError:
+        raise Refusal("unavailable floating rounding check") from None
     start = time.perf_counter()
     budget = Budget(deadline)
     source = capture(model, budget)

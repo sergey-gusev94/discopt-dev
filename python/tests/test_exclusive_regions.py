@@ -99,6 +99,21 @@ def test_derivative_rounding_and_objective_cancellation_are_paid():
         er.certify(m, deadline=time.perf_counter() + 5)
 
 
+def test_changed_native_rounding_mode_refuses():
+    import ctypes
+
+    if sys.platform != "linux" or er.platform.machine() != "x86_64":
+        pytest.skip("admitted glibc floating environment")
+    library = ctypes.CDLL(None)
+    previous = library.fegetround()
+    try:
+        assert library.fesetround(0x400) == 0  # FE_DOWNWARD on admitted x86_64 glibc
+        with pytest.raises(er.Refusal, match="rounding"):
+            er.certify(example(), deadline=time.perf_counter() + 5)
+    finally:
+        assert library.fesetround(previous) == 0
+
+
 @pytest.mark.parametrize("work", [1, 8, 100, 10000])
 def test_interrupted_cover_bounds_every_completion(work):
     costs = [[Q(0) if a == b else Q((a - b) ** 2 + 1, 7) for b in range(6)] for a in range(6)]
