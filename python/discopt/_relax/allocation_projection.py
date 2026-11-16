@@ -691,7 +691,7 @@ def solve_scope(model):
 
 
 def pre_step(signature_, args, kwargs):
-    """Return identical arguments on refusal; charge only a completed floor."""
+    """Preserve arguments; the ordinary clock accounts for elapsed attempt work."""
     state = _ACTIVE.get()
     if state is None or state.attempted or not HIGHSPY_AVAILABLE:
         return args, kwargs

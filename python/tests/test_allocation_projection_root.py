@@ -633,3 +633,50 @@ else:raise AssertionError('native call boundary was never reached')
         timeout=30,
     )
     assert r.returncode == 0, r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("failure", [RuntimeError, np.linalg.LinAlgError])
+def test_unexpected_failure_before_first_proof_refuses(monkeypatch, failure):
+    import inspect
+
+    from discopt.solver import solve_model
+
+    m, *_ = family()
+    args, kwargs = (m,), {"time_limit": 60.0}
+
+    def broken(*args):
+        raise failure("untrusted numerical backend")
+
+    monkeypatch.setattr(ap, "pay", broken)
+    with ap.solve_scope(m):
+        a, k = ap.pre_step(inspect.signature(solve_model), args, kwargs)
+        assert a is args and k is kwargs
+        assert ap._ACTIVE.get().certificate is None
+    result = SolveResult(status="unknown", bound=None, bound_valid=False)
+    ap.retain_result(m, result)
+    assert result.bound is None and not result.bound_valid
+
+
+def test_expired_refusal_does_not_start_fresh_ordinary_budget(monkeypatch):
+    import inspect
+
+    from discopt._relax import allocation_dispatch as dispatch
+    from discopt.solver import solve_model
+
+    m, *_ = family()
+    ticks = [0.0]
+
+    def slow_refusal(*args):
+        ticks[0] = 2.0
+        raise ap.Refuse("expired gate")
+
+    monkeypatch.setattr(dispatch, "ROOT_ENABLED", True)
+    monkeypatch.setattr(dispatch, "root", ap, raising=False)
+    monkeypatch.setattr(ap.time, "perf_counter", lambda: ticks[0])
+    monkeypatch.setattr(ap, "recognize", slow_refusal)
+    args, kwargs = (m,), {"time_limit": 1.0}
+    with ap.solve_scope(m):
+        result, a, k = dispatch.prepare(inspect.signature(solve_model), args, kwargs)
+        assert a is args and k is kwargs
+        assert result.status == "time_limit"
+        assert result.bound is None and not result.bound_valid
