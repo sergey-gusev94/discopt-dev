@@ -574,9 +574,12 @@ def paid_price(st, pi, anchors, end, nodes, counter=None, work=None):
     return best, nodes, complete
 
 
-def prepare(model, seconds=2.):
-    start = time.perf_counter()
-    end = start+min(2., max(0., seconds))
+def prepare(model, seconds=2., owner_started=None):
+    entered = time.perf_counter()
+    # Include timed module imports in the owner marker without charging them
+    # twice against the remaining preparation deadline.
+    start = entered if owner_started is None else owner_started
+    end = entered+min(2., max(0., seconds))
     matched = acted = False
     nodes = 0
     reason = 'unavailable'

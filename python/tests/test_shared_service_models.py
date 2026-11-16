@@ -245,7 +245,7 @@ def test_main_dispatcher_keeps_station_and_parent_preparation(monkeypatch):
     seen = []
     clock = [100.]
     monkeypatch.setattr(time, 'perf_counter', lambda: clock[0])
-    def station_step(model, seconds):
+    def station_step(model, seconds, owner_started=None):
         clock[0] += .25
         seen.append('station')
         return retained
@@ -471,7 +471,7 @@ def test_owner_and_preparation_share_two_second_cap(monkeypatch):
         assert feature.prepare(station(), seconds) is None
     assert observed == [2., .25]
     seen = []
-    monkeypatch.setattr(feature, 'prepare', lambda model, seconds: seen.append(seconds))
+    monkeypatch.setattr(feature, 'prepare', lambda model, seconds, *args: seen.append(seconds))
     def solve(model, time_limit=17.):
         return SimpleNamespace(seconds=time_limit)
     active = active_solve(solve, monkeypatch)
@@ -487,3 +487,17 @@ def test_discovery_deadline_and_missing_incidence_refuse():
     foreign=Model('foreign').continuous('foreign')
     m.subject_to(foreign <= 1)
     assert feature.prepare(m) is None
+
+
+def test_owner_marker_includes_import_time_without_double_charging(monkeypatch, capsys):
+    observed = []
+    monkeypatch.setattr(feature.time, 'perf_counter', lambda: 100.25)
+    def capture(model, work):
+        observed.append(work.end)
+        raise feature.Refuse('test refusal')
+    monkeypatch.setattr(feature, 'capture', capture)
+    assert feature.prepare(station(), 1.75, 100.) is None
+    assert observed == [102.]
+    marker = next(line for line in capsys.readouterr().err.splitlines()
+                  if line.startswith('[feature] name=shared-service-models'))
+    assert float(marker.rsplit('seconds=', 1)[1]) == .25
