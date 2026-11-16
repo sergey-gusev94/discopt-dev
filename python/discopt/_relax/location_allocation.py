@@ -157,6 +157,7 @@ def capture(model, work):
             else:
                 raise Refuse("expression")
             if not ready:
+                work.charge(len(children))
                 stack.append((node, True))
                 stack.extend((c, False) for c in children if id(c) not in memo)
                 continue
@@ -244,6 +245,9 @@ class Structure:
                 self.b.append(sorted(row.a)); self.simplex.append(r); self.take(r)
         require(self.b)
         self.n, self.K = len(self.b), len(self.b[0])
+        # Necessary lower estimate for any coordinate table (m >= 1).
+        require(0 < self.n < 25 and self.K > 0
+                and self.n*self.n*(1 << self.n) < 50_000_000, "floor work")
         require(all(len(cs) == self.K for cs in self.b))
         ball = {v for cs in self.b for v in cs}
         require(len(ball) == self.n*self.K)
