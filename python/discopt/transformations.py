@@ -784,3 +784,8 @@ register(
     summary="Scholtes regularization f*g <= t of complementarity pairs= (not exact)",
 )
 del _alias, _method
+
+register(
+    "core.onoff_hull", "discopt._onoff_hull:transform", style="functional",
+    exact=False, summary="Private-copy hull compaction with certified relaxed bounds",
+)

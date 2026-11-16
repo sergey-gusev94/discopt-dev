@@ -10169,6 +10169,12 @@ class Model:
             kwargs.get("use_learned_relaxations", False),
         )
         self.validate()
+        # Import-selected preparation returns before the ordinary solve. Reuse
+        # the existing result local; do not grow baseline's hot call frames.
+        if _onoff_hull_step is not None:
+            result = _onoff_hull_step(self, locals())
+            if result is not None:
+                return result
         # #1775 G2.6: which user big-M disjunctions this solve's lowerings read.
         from discopt.gdp.user_big_m import use_counts as _ubm_use_counts
 
@@ -14733,3 +14739,10 @@ def from_description(
             print(f"LLM explanation: {content}")
 
     return builder.model
+
+
+# Availability is frozen when this module is imported. No wrapper or extra
+# active frame is installed on the ordinary solve path in either mode.
+_onoff_hull_step = None
+if __import__("os").environ.get("DISCOPT_ONOFF_HULL", "0") == "1":
+    from discopt._onoff_hull import prepare as _onoff_hull_step

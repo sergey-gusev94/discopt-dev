@@ -1,0 +1,246 @@
+{
+  "inline": [
+    {
+      "file": "solver.py",
+      "name": "_convexity_rewrites",
+      "locals": 11,
+      "cells": 0,
+      "free": 0,
+      "stack": 4
+    },
+    {
+      "file": "solver.py",
+      "name": "solve_model",
+      "locals": 995,
+      "cells": 58,
+      "free": 0,
+      "stack": 22
+    },
+    {
+      "file": "debug/__init__.py",
+      "name": "outermost_solve.<locals>.wrapper",
+      "locals": 3,
+      "cells": 0,
+      "free": 1,
+      "stack": 5
+    },
+    {
+      "file": "solver.py",
+      "name": "_scoped_strategy.<locals>.wrapper",
+      "locals": 10,
+      "cells": 0,
+      "free": 2,
+      "stack": 9
+    },
+    {
+      "file": "solver.py",
+      "name": "_scoped_highs_options.<locals>.wrapper",
+      "locals": 8,
+      "cells": 0,
+      "free": 1,
+      "stack": 5
+    },
+    {
+      "file": "solver.py",
+      "name": "_scoped_role1_deadline.<locals>.wrapper",
+      "locals": 3,
+      "cells": 0,
+      "free": 1,
+      "stack": 5
+    },
+    {
+      "file": "solver.py",
+      "name": "_scoped_determinism.<locals>.wrapper",
+      "locals": 3,
+      "cells": 0,
+      "free": 1,
+      "stack": 6
+    },
+    {
+      "file": "solver.py",
+      "name": "_scoped_tuning.<locals>.wrapper",
+      "locals": 5,
+      "cells": 0,
+      "free": 1,
+      "stack": 5
+    },
+    {
+      "file": "solver.py",
+      "name": "_scoped_deep_recursion.<locals>.wrapper",
+      "locals": 8,
+      "cells": 5,
+      "free": 1,
+      "stack": 8
+    },
+    {
+      "file": "solver.py",
+      "name": "_stamp_layer_timing.<locals>.wrapper",
+      "locals": 33,
+      "cells": 0,
+      "free": 1,
+      "stack": 7
+    },
+    {
+      "file": "solver.py",
+      "name": "_scoped_fallback_warnings.<locals>.wrapper",
+      "locals": 2,
+      "cells": 0,
+      "free": 1,
+      "stack": 5
+    },
+    {
+      "file": "solver.py",
+      "name": "_refusing_on_callback_failure.<locals>.wrapper",
+      "locals": 7,
+      "cells": 0,
+      "free": 2,
+      "stack": 6
+    },
+    {
+      "file": "modeling/core.py",
+      "name": "_solve_leaves_model_unchanged.<locals>.wrapper",
+      "locals": 6,
+      "cells": 0,
+      "free": 1,
+      "stack": 7
+    },
+    {
+      "file": "modeling/core.py",
+      "name": "Model.solve",
+      "locals": 144,
+      "cells": 20,
+      "free": 0,
+      "stack": 12
+    },
+    {
+      "file": "modeling/core.py",
+      "name": "_solve_leaves_model_unchanged.<locals>.wrapper",
+      "locals": 6,
+      "cells": 0,
+      "free": 1,
+      "stack": 7
+    },
+    {
+      "file": "modeling/core.py",
+      "name": "_counts_solve_depth.<locals>.wrapper",
+      "locals": 4,
+      "cells": 0,
+      "free": 1,
+      "stack": 5
+    },
+    {
+      "file": "<driver>",
+      "name": "<module>",
+      "locals": 0,
+      "cells": 0,
+      "free": 0,
+      "stack": 7
+    }
+  ],
+  "worker": [
+    {
+      "file": "solver.py",
+      "name": "_convexity_rewrites",
+      "locals": 11,
+      "cells": 0,
+      "free": 0,
+      "stack": 4
+    },
+    {
+      "file": "solver.py",
+      "name": "solve_model",
+      "locals": 995,
+      "cells": 58,
+      "free": 0,
+      "stack": 22
+    },
+    {
+      "file": "debug/__init__.py",
+      "name": "outermost_solve.<locals>.wrapper",
+      "locals": 3,
+      "cells": 0,
+      "free": 1,
+      "stack": 5
+    },
+    {
+      "file": "solver.py",
+      "name": "_scoped_strategy.<locals>.wrapper",
+      "locals": 10,
+      "cells": 0,
+      "free": 2,
+      "stack": 9
+    },
+    {
+      "file": "solver.py",
+      "name": "_scoped_highs_options.<locals>.wrapper",
+      "locals": 8,
+      "cells": 0,
+      "free": 1,
+      "stack": 5
+    },
+    {
+      "file": "solver.py",
+      "name": "_scoped_role1_deadline.<locals>.wrapper",
+      "locals": 3,
+      "cells": 0,
+      "free": 1,
+      "stack": 5
+    },
+    {
+      "file": "solver.py",
+      "name": "_scoped_determinism.<locals>.wrapper",
+      "locals": 3,
+      "cells": 0,
+      "free": 1,
+      "stack": 6
+    },
+    {
+      "file": "solver.py",
+      "name": "_scoped_tuning.<locals>.wrapper",
+      "locals": 5,
+      "cells": 0,
+      "free": 1,
+      "stack": 5
+    },
+    {
+      "file": "solver.py",
+      "name": "_scoped_deep_recursion.<locals>.wrapper.<locals>._run_and_capture",
+      "locals": 0,
+      "cells": 0,
+      "free": 6,
+      "stack": 5
+    },
+    {
+      "file": "_relax/convexity/rules.py",
+      "name": "_run_with_deep_recursion.<locals>._worker",
+      "locals": 2,
+      "cells": 0,
+      "free": 4,
+      "stack": 5
+    },
+    {
+      "file": "stdlib/threading.py",
+      "name": "Thread.run",
+      "locals": 1,
+      "cells": 0,
+      "free": 0,
+      "stack": 5
+    },
+    {
+      "file": "stdlib/threading.py",
+      "name": "Thread._bootstrap_inner",
+      "locals": 1,
+      "cells": 0,
+      "free": 0,
+      "stack": 6
+    },
+    {
+      "file": "stdlib/threading.py",
+      "name": "Thread._bootstrap",
+      "locals": 1,
+      "cells": 0,
+      "free": 0,
+      "stack": 4
+    }
+  ]
+}

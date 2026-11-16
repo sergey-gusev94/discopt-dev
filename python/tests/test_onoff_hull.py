@@ -1,0 +1,144 @@
+"""Contracts for source-preserving private-copy compaction."""
+import copy
+import math
+import time
+from fractions import Fraction as Q
+from types import SimpleNamespace
+import numpy as np
+import pytest
+from discopt import Model
+from discopt.modeling.core import SolveResult
+from discopt import _onoff_hull as h
+
+
+def model(*,integer=False,unbounded=False):
+    m=Model('two hull alternatives')
+    x=m.continuous('x',lb=-2,ub=2)
+    w=m.continuous('w',lb=-2,ub=2)
+    v0=m.continuous('v0',lb=-2,ub=2)
+    v1=m.continuous('v1',lb=-2,ub=2)
+    u0=m.continuous('u0',lb=-2,ub=2)
+    u1=m.continuous('u1',lb=-2,ub=2)
+    y0=m.integer('y0',lb=0,ub=1) if integer else m.binary('y0')
+    y1=m.integer('y1',lb=0,ub=1) if integer else m.binary('y1')
+    z=m.continuous('z',lb=0,ub=math.inf if unbounded else 4)
+    m.subject_to(y0+y1==1)
+    m.subject_to(x-v0-v1==0)
+    m.subject_to(w-u0-u1==0)
+    for v,y in [(v0,y0),(v1,y1),(u0,y0),(u1,y1)]:
+        m.subject_to(v<=2*y);m.subject_to(v>=-2*y)
+    m.subject_to(v0+u0>=.5*y0)
+    m.subject_to(v1+u1<=-.5*y1)
+    m.subject_to((x+w)*(x+w)<=z)
+    m.minimize(z)
+    return m
+
+
+def certificate(m):return h.capture(m,h.Budget(time.perf_counter()+10))
+def evaluate(p,values):
+    return sum(c*math.prod(values[i] for i in key) for key,c in p.items())
+
+@pytest.mark.parametrize('integer',[False,True])
+def test_private_block_and_exact_binary_lift(integer):
+    m=model(integer=integer);c=certificate(m)
+    assert len(c.blocks)==1
+    assert len(c.blocks[0].copies)==4
+    compact=h.transform(m,certificate=c)
+    assert len(compact._variables)==5
+    point={'x':np.asarray(.5),'w':np.asarray(0.),'y0':np.asarray(1.),'y1':np.asarray(0.),'z':np.asarray(.25)}
+    point=h.lift(c,point)
+    checked,obj=h.checked(m,point)
+    assert obj==.25 and float(checked['v0'])==.5 and float(checked['v1'])==0
+    for x,y in [(Q(1,2),0),(Q(-1,2),1)]:
+        rows,_,_,_=h.compaction_rows(c,False)
+        vals={i:Q(0) for i in range(len(c.variables))}
+        vals.update({i: x if v.name=='x' else Q(int(v.name==f'y{y}')) for i,v in enumerate(c.variables)})
+        assert all(evaluate(p,vals)<=0 for p,_ in rows)
+
+
+def test_near_tolerance_accepted_point_survives_shadow_rows():
+    m=model();c=certificate(m)
+    x=.5-4e-7
+    point={'x':x,'w':0.,'v0':x,'v1':0.,'u0':0.,'u1':0.,'y0':1.,'y1':0.,'z':x*x}
+    _,obj=h.checked(m,point)
+    assert obj<.25
+    rows,_,_,_=h.compaction_rows(c,True)
+    values={i:Q(point[v.name]) for i,v in enumerate(c.variables)}
+    assert all(evaluate(p,values)<=0 for p,_ in rows)
+    plain,_,_,_=h.compaction_rows(c,False)
+    assert any(evaluate(p,values)>0 for p,_ in plain)
+
+
+def test_shadow_point_is_not_an_original_proposal():
+    m=model()
+    with pytest.raises(h.Refusal,match='original proposal'):
+        h.checked(m,{'x':0.,'w':0.,'v0':0.,'v1':0.,'u0':0.,'u1':0.,'y0':1.,'y1':0.,'z':0.})
+
+
+def test_empty_intersection_and_objective_copies_refuse():
+    with pytest.raises(h.Refusal,match='empty term box'):
+        h.intersect({0:(Q(0),Q(1))},{0:(Q(2),Q(3))})
+    m=model();m.minimize(next(v for v in m._variables if v.name=='v0'))
+    with pytest.raises(h.Refusal,match='no private hull'):
+        certificate(m)
+
+
+def test_source_records_are_invalidated_and_input_is_unchanged():
+    from discopt.transformations import create_using,model_fingerprint
+    m=model();c=certificate(m)
+    m._source_nl='sentinel.nl';before=model_fingerprint(m)
+    compact=create_using('core.onoff_hull',m,certificate=c)
+    assert model_fingerprint(m)==before and m._source_nl=='sentinel.nl'
+    assert getattr(compact,'_source_nl',None) is None
+    assert all(v.name not in ('v0','v1') for v in compact._variables)
+
+
+def test_refusal_leaves_model_arguments_and_budget_unchanged(monkeypatch):
+    from discopt.transformations import model_fingerprint
+    m=Model();x=m.continuous('x',lb=0,ub=1);m.minimize(x*x)
+    opts={'time_limit':37.,'threads':1,'gap_tolerance':.003,'kwargs':{'max_nodes':19}}
+    saved=copy.deepcopy(opts);before=model_fingerprint(m)
+    assert h.prepare(m,opts) is None
+    assert opts==saved and model_fingerprint(m)==before
+    assert not getattr(h._STATE,'active',False)
+
+
+def test_loosened_shadow_does_not_supply_proposals_or_close_a_paid_gap(monkeypatch):
+    import discopt.transformations as transformations
+    m=model();calls=[]
+    good={'x':np.asarray(.5),'w':np.asarray(0.),'y0':np.asarray(1.),'y1':np.asarray(0.),'z':np.asarray(.25)}
+    bad={'x':np.asarray(0.),'w':np.asarray(0.),'y0':np.asarray(1.),'y1':np.asarray(0.),'z':np.asarray(0.)}
+    def create(name,source,**kw):
+        assert source is m
+        return SimpleNamespace(solve=lambda **opts:SolveResult(status='optimal',objective=0. if kw['relaxed'] else .25,bound=.24 if kw['relaxed'] else .25,bound_valid=True,x=bad if kw['relaxed'] else good,node_count=1))
+    def original(**kw):
+        calls.append(kw)
+        assert all(hasattr(v,'name') for v in kw['initial_solution'])
+        return SolveResult(status='time_limit',objective=.25,bound=.1,bound_valid=True,x=h.lift(certificate(m),good),node_count=1)
+    monkeypatch.setattr(transformations,'create_using',create)
+    monkeypatch.setattr(m,'solve',original)
+    out=h.prepare(m,{'time_limit':60.,'threads':1,'gap_tolerance':0.,'abs_gap_tolerance':0.,'kwargs':{}})
+    assert out.status=='time_limit' and out.objective==.25
+    assert calls and 0<=calls[0]['time_limit']<=60
+    assert float(out.x['x'])==.5 and out.bound<=.24
+
+
+def test_nonnegative_objective_caps_cover_native_bound_slack():
+    m=model(unbounded=True);c=certificate(m)
+    caps=h.objective_caps(c,1.)
+    zi=next(i for i,v in enumerate(c.variables) if v.name=='z')
+    assert caps[zi]>=1 and math.isfinite(float(caps[zi]))
+    assert h.up_grid(Q(1,3))>=Q(1,3)
+
+
+def test_interval_value_error_and_path_derivative_enclose_arithmetic():
+    x=('v',0);e=('/',('*',x,x),('+',('n',Q(1,1000)),('*',('n',Q(999,1000)),('v',1))))
+    box={0:(Q(-2),Q(2)),1:(Q(0),Q(1))}
+    v,g,err,_=h.interval_ad(e,box)
+    for a in [-2.,-.5,0.,.5,2.]:
+        for y in [0.,.25,1.]:
+            exact=Q(a)**2/(Q(1,1000)+Q(999,1000)*Q(y))
+            native=a*a/(.001+.999*y)
+            assert v[0]<=exact<=v[1]
+            assert abs(Q(native)-exact)<=err
+            assert abs(2*Q(a)/(Q(1,1000)+Q(999,1000)*Q(y)))<=h.ivabs(g[0])
