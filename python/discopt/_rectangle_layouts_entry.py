@@ -74,11 +74,14 @@ def prepare(entry):
             # check refuses. Build the selected native checker privately.
             if not tape_backend_requested():
                 return None
-            evaluator = try_build(entry["model"])
+            # Tape construction also memoizes a read-only Rust representation.
+            # Model.clone drops caches and preserves the stored algebra/order.
+            checked_model = entry["model"].clone()
+            evaluator = try_build(checked_model)
             if evaluator is None:
                 return None
             verdict = verify_point(
-                entry["model"], np.asarray(x), with_objective=True, evaluator=evaluator
+                checked_model, np.asarray(x), with_objective=True, evaluator=evaluator
             )
             budget.step()
             if not verdict.ok or verdict.objective is None:
