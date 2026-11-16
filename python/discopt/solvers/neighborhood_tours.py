@@ -800,12 +800,9 @@ def finish(model, result):
             )
             pending._set_bound(proof.lower, valid=True, source="neighborhood_tours")
             pending.gap = gap
+            acted = True
         pending.solver_stats = stats
         pending.wall_time = wall_time
-        acted = (
-            pending.bound_source == "neighborhood_tours"
-            and pending.bound != result.bound
-        )
         result.__dict__.update(pending.__dict__)
     except Exception as exc:
         reason = str(exc)
