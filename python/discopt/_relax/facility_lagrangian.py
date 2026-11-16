@@ -1223,9 +1223,8 @@ class _PreparedSolve:
         return result
 
     def exit(self):
-        from discopt.modeling.core import _SOLVE_DEPTH
-
         from discopt import _dissection_layouts_entry
+        from discopt.modeling.core import _SOLVE_DEPTH
 
         try:
             if _dissection_layouts_entry.AVAILABLE:

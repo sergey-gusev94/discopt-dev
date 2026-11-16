@@ -336,9 +336,13 @@ def test_pinned_baseline_frame_chain(tmp_path, startup, route):
     out = tmp_path / "frames.json"
     subprocess.run(
         [sys.executable, str(root / "_dissection_frame_probe.py"), route, str(out)],
-        env={**os.environ,
-             **dict.fromkeys(json.loads((root / "solve_frame_layout.json").read_text())["off_switches"], "0"),
-             "DISCOPT_DISSECTION_LAYOUTS": startup},
+        env={
+            **os.environ,
+            **dict.fromkeys(
+                json.loads((root / "solve_frame_layout.json").read_text())["off_switches"], "0"
+            ),
+            "DISCOPT_DISSECTION_LAYOUTS": startup,
+        },
         check=True,
         timeout=60,
         capture_output=True,
@@ -529,3 +533,40 @@ def test_only_higher_floor_is_published(monkeypatch, capsys, native_valid):
         assert "applicable=1 acted=1" in capsys.readouterr().out
     finally:
         entry._SCOPES.reset(token)
+
+
+@pytest.mark.parametrize("earlier", ["defaults", "off"])
+def test_default_on_scope_survives_main_dispatch(earlier):
+    root = Path(__file__).parent
+    env = {k: v for k, v in os.environ.items() if not k.startswith("DISCOPT_")}
+    if earlier == "off":
+        env.update(
+            dict.fromkeys(
+                json.loads((root / "solve_frame_layout.json").read_text())["off_switches"], "0"
+            )
+        )
+    env["PYTHONPATH"] = os.pathsep.join((str(root), env.get("PYTHONPATH", "")))
+    code = """
+from test_dissection_layouts import rooms
+from discopt import _dissection_layouts_entry as entry
+assert entry.AVAILABLE and entry.enabled()
+seen = {"prepare": 0, "finish": 0}
+prepare, finish = entry.prepare, entry.finish
+def observed_prepare(model, *args, **kwargs):
+    assert entry._current(model) is not None
+    seen["prepare"] += 1
+    return prepare(model, *args, **kwargs)
+def observed_finish(model, result):
+    assert entry._current(model) is not None
+    seen["finish"] += 1
+    return finish(model, result)
+entry.prepare, entry.finish = observed_prepare, observed_finish
+result = rooms()[0].solve(time_limit=30, threads=1, max_nodes=100)
+assert result.status != "error", result
+assert seen["prepare"] > 0 and seen["finish"] > 0, seen
+assert entry._SCOPES.get() == ()
+print(seen)
+"""
+    subprocess.run(
+        [sys.executable, "-c", code], env=env, check=True, capture_output=True, timeout=60
+    )
