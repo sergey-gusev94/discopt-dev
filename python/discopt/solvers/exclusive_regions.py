@@ -26,7 +26,9 @@ _ABS_TOL = Q.from_float(1e-6)
 _REL_TOL = Q.from_float(1e-4)
 _RAW_ROW_TOL = Q.from_float(1e-4)
 _ROUND = Q(1, 1 << 50)
-_TINY = Q(1, 1 << 1074)
+# Comparison enclosures use the same outward grid as the interval evaluator;
+# this is larger than the binary64 subnormal floor and keeps operands small.
+_TINY = Q(1, 1 << 128)
 
 
 class Refusal(Exception):
@@ -515,7 +517,13 @@ def capture(model, budget):
         raise Refusal("additional model semantics")
     if any(v.shape != () for v in variables):
         raise Refusal("scalar variables required")
-    bounds = tuple((number(v.lb), number(v.ub)) for v in variables)
+    if not any(v.var_type in [VarType.BINARY, VarType.INTEGER] for v in variables):
+        raise Refusal("binary grid required")
+    bounds = []
+    for v in variables:
+        budget.poll()
+        bounds.append((number(v.lb), number(v.ub)))
+    bounds = tuple(bounds)
     binaries = {
         i
         for i, v in enumerate(variables)
@@ -940,6 +948,7 @@ def envelope(source, budget):
     box = []
     binary = {z for line in source.grid for z in line}
     for i, (lo, hi) in enumerate(source.bounds):
+        budget.poll()
         box.append((lo - bound_allowance(lo), hi + bound_allowance(hi)))
         if i in binary:
             box[-1] = (-eta, 1 + eta)
