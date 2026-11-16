@@ -51,6 +51,9 @@ def positive_up(x):
 
 class Work:
     def __init__(self, seconds=5.0):
+        # Check the actual thread's rounding mode without changing caller state.
+        require(sys.float_info.radix == 2 and sys.float_info.mant_dig == 53
+                and 1.0 + _U == 1.0 and 1.0 - _U/2 == 1.0, "arithmetic mode")
         self.deadline = time.perf_counter() + seconds
         self.units = 0
         self.cap = 100_000

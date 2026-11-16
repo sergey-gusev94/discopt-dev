@@ -68,6 +68,38 @@ def test_float_minimum_with_inexact_products_and_exact_oracle():
     assert la.precision_certificate(minimum,value,native.objective,None,1e-6,1e-4) <= float(value)
 
 
+def test_zero_base_weight_refuses_paid_weight_certificate():
+    m,_=example()
+    s=recognize(m)
+    z=m.binary('scenario')
+    for c in range(s.n):
+        w=m.continuous(f'weight{c}',lb=0,ub=1)
+        m.subject_to(w >= z)
+        for b in s.b[c]:
+            cr,o,*_=s.costs[b]
+            delta=s.distance[c,s.cols[b][1]][0]
+            m._constraints[cr]=s.data.variables[o] >= float(s.gamma[c])*w*s.data.variables[b]*s.data.variables[delta]
+    m.subject_to(z >= 1)
+    s=recognize(m)
+    with pytest.raises(la.Refuse,match='weight floor'):
+        s.allowance()
+
+
+def test_non_nearest_arithmetic_refuses_without_changing_mode():
+    import ctypes
+    lib=ctypes.CDLL(None)
+    if not hasattr(lib,'fegetround') or not sys.platform.startswith('linux'):
+        pytest.skip('native fenv unavailable')
+    before=lib.fegetround()
+    try:
+        assert lib.fesetround(0x400)==0  # FE_DOWNWARD on the benchmark x86_64 platform.
+        with pytest.raises(la.Refuse,match='arithmetic mode'):
+            la.Work()
+        assert lib.fegetround()==0x400
+    finally:
+        lib.fesetround(before)
+
+
 def test_incumbent_below_enclosure_refuses():
     with pytest.raises(la.Refuse,match='incumbent'):
         la.precision_certificate(1.,Q(1),1.,.9999,1e-6,1e-4)
