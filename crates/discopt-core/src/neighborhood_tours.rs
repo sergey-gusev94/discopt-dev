@@ -796,6 +796,28 @@ mod tests {
         }
     }
     #[test]
+    fn disconnected_cover_is_not_replaced_by_a_hamiltonian_tour() {
+        let edges = (0..6)
+            .flat_map(|i| (i + 1..6).map(move |j| [i, j]))
+            .collect();
+        let centers = (0..6).map(|i| [if i < 3 { 0. } else { 100. }; 2]).collect();
+        let proof = bound(
+            6,
+            1,
+            centers,
+            vec![[1.; 2]; 6],
+            edges,
+            vec![],
+            vec![],
+            vec![],
+            5.,
+            1 << 24,
+            1 << 22,
+        )
+        .unwrap();
+        assert!(proof.complete && proof.lower <= 0. && proof.lower > -1e-9);
+    }
+    #[test]
     fn exhaustive_sparse_signed_cycle_covers() {
         let positions: [f64; 6] = [0., 1., 3., 100., 104., 109.];
         let mut edges: Vec<[usize; 2]> = (0..6)

@@ -585,9 +585,10 @@ def finish(model, result):
             if result.objective is not None and proof.lower > float(result.objective):
                 raise Refusal('incumbent below certificate')
         if result.bound is None or not result.bound_valid or proof.lower > result.bound:
-            from discopt.solvers._gap import reported_gap
+            from discopt.solvers._gap import reported_gap, GAP_ABS_TOL
             result._set_bound(proof.lower, valid=True, source='neighborhood_tours')
-            result.gap = reported_gap(result.objective, proof.lower, abs_tol=proof.absolute_gap)
+            result.gap = reported_gap(result.objective, proof.lower,
+                                      abs_tol=GAP_ABS_TOL if proof.absolute_gap is None else proof.absolute_gap)
             acted = True
         result.solver_stats = {**(result.solver_stats or {}), 'neighborhoodtours/lower': proof.lower,
                                'neighborhoodtours/nodes': proof.nodes, 'neighborhoodtours/leaves': proof.leaves,

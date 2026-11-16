@@ -160,6 +160,16 @@ def test_admitted_plan_and_late_refusal_preserve_budgets(monkeypatch):
     assert nt._PLANS.get() is None
 
 
+def test_bound_publication_retains_default_absolute_gap_near_zero():
+    from discopt.modeling.core import SolveResult
+    m = model()
+    nt._PLANS.set({id(m): nt.Proof(0., .01, m, (), 1e-4, None, 1, 1, 1, True)})
+    result = SolveResult(status='optimal', objective=5e-7, bound=-1e-7,
+                         bound_valid=True, bound_source='root_relaxation', gap=0.)
+    nt.finish(m, result)
+    assert result.bound == 0 and result.gap == 0 and result.status == 'optimal'
+
+
 @pytest.mark.parametrize('route', ['inline', 'worker'])
 @pytest.mark.parametrize('switch', ['0', '1'])
 def test_pinned_baseline_active_frame_chain(route, switch, tmp_path):
