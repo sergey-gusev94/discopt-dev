@@ -427,20 +427,22 @@ def _affine_guard(poly, side, sense, selected, visits):
 
 
 def plan(model, deadline):
-    import highspy
-
     from .binary_multilinear_reform import _model_carries_unsupported_state
 
-    if highspy.Highs().version() != "1.15.1":
-        raise Refuse("uncertified HiGHS cutoff adapter version")
-    if _model_carries_unsupported_state(model) or getattr(model, "_complementarities", ()):
-        raise Refuse("deep unsupported model state")
+    budget = Budget(min(deadline, time.perf_counter() + 15))
+    if not isinstance(model, legacy.Model):
+        raise Refuse("deep model type")
     if len(model._constraints) > MAX_ROWS:
         raise Refuse("deep source row ceiling")
-    budget = Budget(min(deadline, time.perf_counter() + 15))
+    # The shared state predicate scans this already bounded row list.
+    budget.charge(len(model._constraints) + 1)
+    if _model_carries_unsupported_state(model) or getattr(model, "_complementarities", ()):
+        raise Refuse("deep unsupported model state")
     total = 0
     for v in model._variables:
         budget.charge()
+        if not isinstance(v, Variable):
+            raise Refuse("deep variable type")
         total += v.size
         if total > 1_000_000 or total * total * 24 > MAX_BYTES:
             raise Refuse("deep variable/storage ceiling")
@@ -564,7 +566,10 @@ def separate(factor, selected, objective, affine, side, budget):
     """Build sparse definitions and freeze a quota-bounded root chord subset."""
     import highspy
 
+    budget.charge()
     h = highspy.Highs()
+    if h.version() != "1.15.1":
+        raise Refuse("uncertified HiGHS cutoff adapter version")
     for key, value in [
         ("output_flag", False),
         ("threads", 1),
@@ -742,7 +747,7 @@ def prepare(signature, args, kwargs):
         "decomposition",
     )
     applicable = acted = False
-    if any(options.get(k) is not None for k in incompatible) or not legacy._possible_domains(model):
+    if any(options.get(k) is not None for k in incompatible):
         _marker(False, False, time.perf_counter() - started)
         return None, args, kwargs
     try:

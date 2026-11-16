@@ -449,6 +449,8 @@ def attempt(model, p, options, deadline):
     from discopt.solvers._gap import reported_gap
     from discopt.solvers.lp_milp_highs import StdForm, _pass_model
 
+    if p.packed_quadratic is not None:
+        p.deep_budget.charge()
     h = highspy.Highs()
     if h.version() != "1.15.1":
         raise Refuse("uncertified HiGHS cutoff adapter version")

@@ -65,6 +65,21 @@ def test_missing_incidence_and_duplicate_columns_refuse():
         feature.plan(m, time.perf_counter() + 10)
 
 
+def test_domain_refusal_precedes_backend_allocation(monkeypatch):
+    import highspy
+
+    m = Model()
+    x = m.continuous("x", lb=0, ub=1)
+    m.minimize(x)
+
+    def forbidden():
+        pytest.fail("backend allocated before domain admission")
+
+    monkeypatch.setattr(highspy, "Highs", forbidden)
+    with pytest.raises(Refuse, match="deep domains"):
+        feature.plan(m, time.perf_counter() + 10)
+
+
 def test_repeated_constants_and_objective_terms_refuse():
     m, _ = model()
     x = m._variables[2]
