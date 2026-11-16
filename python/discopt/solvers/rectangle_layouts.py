@@ -89,7 +89,8 @@ class Layout:
         require(not model._builder_linear_blocks)
         require(all(type(c) is Constraint for c in model._constraints))
         require(model._objective is not None and model._objective.sense == ObjectiveSense.MINIMIZE)
-        require(all(type(v) is Variable and v.size == 1 for v in variables))
+        require(all(type(v) is Variable and v.shape == () for v in variables))
+        require(all(getattr(v.lb, "ndim", 0) == getattr(v.ub, "ndim", 0) == 0 for v in variables))
         self.variables = tuple(variables)
         self.bounds = [(float(v.lb), float(v.ub)) for v in variables]
         require(

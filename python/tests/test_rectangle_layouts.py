@@ -71,6 +71,15 @@ def test_deep_reader_sum_is_bounded_without_recursive_parsing():
     assert p.constant == 7 and p.n == 4
 
 
+def test_single_element_vector_refuses_before_bound_conversion():
+    m = Model()
+    x = m.continuous("one_element_array", shape=(1,), lb=0, ub=1)
+    m.binary("selector")
+    m.minimize(x[0]*x[0])
+    with pytest.raises(Refusal):
+        Layout(m, Budget())
+
+
 def test_hull_implied_caps_and_ownership():
     p = Layout(layout_model(True), Budget())
     assert p.hi == [8.0] * 4
