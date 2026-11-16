@@ -546,7 +546,7 @@ def assignment_grid(model, binaries, parser):
     budget = parser.budget
     old_limit, old_deadline = budget.limit, budget.deadline
     budget.limit = min(old_limit, budget.work + 100_000)
-    budget.deadline = min(old_deadline, time.perf_counter() + 0.05)
+    budget.deadline = min(old_deadline, time.perf_counter() + 0.25)
     binary_cache, degree_cache = {}, {}
 
     def binary_only(e, depth=0):
