@@ -759,6 +759,7 @@ class _Call:
         self.applicable = False
         self.acted = False
         self.elapsed = 0.0
+        self.gate_seconds = 0.0
         self.reason = "screen"
 
     def exit(self):
@@ -800,7 +801,7 @@ class _Call:
             self.model._last_solve_result = result
         if os.environ.get("DISCOPT_FEATURE_MARKERS") == "1":
             print(f"[feature] name=location-allocation applicable={int(self.applicable)} "
-                  f"acted={int(self.acted)} seconds={self.elapsed:.9f}", file=sys.stderr)
+                  f"acted={int(self.acted)} seconds={self.gate_seconds:.9f}", file=sys.stderr)
             print(f"[location-allocation] stop={self.reason}", file=sys.stderr)
         return result
 
@@ -938,6 +939,7 @@ def enabled_solve(original):
                     state.result = None
                     state.bound = None
                     state.elapsed = 0.0
+                state.gate_seconds = time.perf_counter()-state.started
             return state
 
     dispatch = Dispatch()

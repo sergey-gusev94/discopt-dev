@@ -170,6 +170,19 @@ def test_availability_is_a_startup_snapshot():
     subprocess.run([sys.executable,'-c',code],env=env,check=True,capture_output=True,text=True,timeout=30)
 
 
+def test_refusal_marker_reports_measured_time(capsys,monkeypatch):
+    monkeypatch.setenv('DISCOPT_FEATURE_MARKERS','1')
+    m=dm.Model()
+    x=m.continuous('x',lb=0,ub=1)
+    m.subject_to(x>=0)
+    m.minimize(x)
+    result=m.solve(time_limit=10,threads=1)
+    assert result.status=='optimal'
+    import re
+    markers=re.findall(r'^\[feature\] name=location-allocation applicable=0 acted=0 seconds=([0-9.]+)$',capsys.readouterr().err,re.M)
+    assert markers and max(map(float,markers))>0
+
+
 def test_invalid_host_bound_is_replaced_by_certified_floor():
     m,_=example()
     state=la._Call(m,(),{},__import__('inspect').signature(dm.Model.solve))
