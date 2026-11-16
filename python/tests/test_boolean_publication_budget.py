@@ -56,6 +56,13 @@ def test_legacy_row_validation_reserves_work_before_visiting(monkeypatch):
     assert rows.visits == 0
 
 
+def test_variable_declarations_reserve_work_before_capture(monkeypatch):
+    m = layered()
+    budget = exact._Budget(work=exact._MAX_WORK)
+    with pytest.raises(exact._Decline, match="work limit"):
+        exact._Source(m, budget)
+
+
 def test_snapshot_storage_is_reserved_before_bound_copy():
     class Bounds(np.ndarray):
         def tobytes(self, *a, **k):

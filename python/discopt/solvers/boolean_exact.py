@@ -142,7 +142,12 @@ class _Source:
         self.fixed: dict[int, int] = {}
         self.variables = []
         self.auxiliary: int | None = None
+        limit = _MAX_VARIABLES if max_variables is None else max_variables
         for variable in model._variables:
+            budget.charge()
+            if variable.size > limit - len(self.variables):
+                raise _Decline("variable limit")
+            budget.charge(variable.size)
             lo = np.asarray(variable.lb).reshape(-1)
             hi = np.asarray(variable.ub).reshape(-1)
             for element in range(variable.size):
