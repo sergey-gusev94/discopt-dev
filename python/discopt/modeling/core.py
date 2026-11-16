@@ -62,6 +62,10 @@ import numpy as np
 
 from discopt import _dissection_layouts_entry, _solve_features
 from discopt._relax import frustrated_cycles_entry as _frustrated_cycles
+from discopt._solve_features import NEIGHBORHOOD_TOURS_AVAILABLE as _TOURS_AVAILABLE
+if _TOURS_AVAILABLE:
+    from discopt.solvers.neighborhood_tours import prepare as _tours_prepare, finish as _tours_finish, abort as _tours_abort
+
 from discopt.constants import SENTINEL_THRESHOLD as _SENTINEL_THRESHOLD
 
 # Select at import time. The ordinary solve has the same locals and call depth
@@ -4598,7 +4602,7 @@ _NON_GAP_CERTIFICATE_STATUSES = frozenset({"infeasible"})
 #: ``"exact_search"`` is a completed exact finite-domain proof whose attainer
 #: passes the original model verifier.
 BOUND_SOURCES = frozenset(
-    {"bnb_tree", "convex_proof", "exact_model", "root_relaxation", "lp_dual", "external_solver", "exact_search", "trim_loss_cells"}
+    {"bnb_tree", "convex_proof", "exact_model", "root_relaxation", "lp_dual", "external_solver", "exact_search", "trim_loss_cells", "neighborhood_tours"}
 )
 
 #: Statuses that make no claim about the GLOBAL problem (#1148). Imported from
@@ -6237,6 +6241,10 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
     try:
         with model.saved_bounds(vars_entry):
             yield True
+    except BaseException:
+        if _TOURS_AVAILABLE:
+            _tours_abort(model)
+        raise
     finally:
         try:
             grew = len(model._variables) != len(vars_entry) or any(
@@ -6324,6 +6332,8 @@ def _solve_leaves_model_unchanged(fn):
         @_functools.wraps(fn)
         def wrapper(model, *args, **kwargs):
             with _solve_owns_model(model) as owner:
+                if owner and _TOURS_AVAILABLE:
+                    args, kwargs = _tours_prepare(model, fn, args, kwargs)
                 if _ONEHOT_TRANSPORT_ENABLED and owner:
                     result, args, kwargs = _onehot_transport_step(model, fn, args, kwargs)
                 else:
@@ -6334,6 +6344,8 @@ def _solve_leaves_model_unchanged(fn):
                 finally:
                     if _ONEHOT_TRANSPORT_ENABLED and owner:
                         _onehot_transport_finish(model, result)
+            if owner and _TOURS_AVAILABLE:
+                _tours_finish(model, result)
             if owner and getattr(result, "_problem_fingerprint", None) is not None:
                 from discopt._evaluator_cache import solution_state_fingerprint
 
@@ -6349,6 +6361,8 @@ def _solve_leaves_model_unchanged(fn):
     @_functools.wraps(fn)
     def wrapper(model, *args, **kwargs):
         with _solve_entry_scope(fn, model) as owner:
+            if owner and _TOURS_AVAILABLE:
+                args, kwargs = _tours_prepare(model, fn, args, kwargs)
             if owner and _solve_features.enabled(_solve_features.SHARED_SERVICE):
                 import inspect
                 from discopt._relax.shared_service import prepare
@@ -6386,6 +6400,9 @@ def _solve_leaves_model_unchanged(fn):
             if owner and _TRIM_LOSS_CELLS and _solve_features.enabled(_solve_features.TRIM_LOSS):
                 result = _trim_loss_finish(model, result)
             _retain_solve_entry_bound(fn, result)
+        if owner and _TOURS_AVAILABLE:
+            _tours_finish(model, result)
+
         if owner and getattr(result, "_problem_fingerprint", None) is not None:
             from discopt._evaluator_cache import solution_state_fingerprint
 

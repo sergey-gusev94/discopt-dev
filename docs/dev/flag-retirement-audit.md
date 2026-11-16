@@ -767,3 +767,9 @@ scoped [-1,1] policy before preprocessing. The frozen baseline is unchanged.
 | Flag | Scope | Evidence | Verdict |
 | --- | --- | --- | --- |
 | `DISCOPT_ONEHOT_TRANSPORT_FLOOR` | Exact conditioned assignment floors and checked DAG path certificates; paid scalar bounds on partial search | Mathematics and code panels clean; paired full-corpus decision has six exact completions and eleven materially better bounds, no loss | **ON by default** after the class C decision. Opt out with `=0` before importing discopt. |
+
+## Neighborhood-tour certificates
+
+| Flag | Scope | Evidence | Verdict |
+| --- | --- | --- | --- |
+| `DISCOPT_NEIGHBORHOOD_TOURS` | Independent, tolerance-paid neighborhood support and cycle-cover certificates. | The full-set decision run improves all four unfinished affected models without a lost finish or material worsening on A. | **ON by default** after the class G decision: four materially better unfinished bounds, no affected loss, outside ratio 1.000 and gate cost 0.0076%. Opt out with `=0` before import; arguments and native route budgets are unchanged. |

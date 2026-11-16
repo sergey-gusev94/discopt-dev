@@ -73,6 +73,10 @@ from discopt.debug import carry_solve_depth as _debug_carry_solve_depth
 from discopt.debug import instruments_this_solve as _debug_instruments_this_solve
 from discopt.debug import outermost_solve as _debug_outermost_solve
 from discopt.debug import solve_depth as _debug_solve_depth
+from discopt._solve_features import NEIGHBORHOOD_TOURS_AVAILABLE as _TOURS_AVAILABLE
+if _TOURS_AVAILABLE:
+    from discopt.solvers.neighborhood_tours import refuse_incumbent_fallback as _tours_refuse_fallback
+
 from discopt.modeling.core import (
     _PREWORK,
     Constant,
@@ -24851,6 +24855,8 @@ def solve_model(
                     evaluator, np.array(sol_array), cl_list, cu_list
                 )
         except Exception as _pf_exc:  # noqa: BLE001 - see below
+            if _TOURS_AVAILABLE:
+                _tours_refuse_fallback()
             # If the original-model re-check cannot be built, be conservative and
             # do NOT discard the incumbent (never risk a false infeasible).
             # #1520: kept (the evaluator build runs user expressions), now visible.

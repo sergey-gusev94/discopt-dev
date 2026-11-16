@@ -1,6 +1,7 @@
 """Contracts of the exclusive shared-service separator."""
 import math
 from fractions import Fraction as Q
+from types import SimpleNamespace
 import numpy as np
 import pytest
 from discopt import Model
@@ -289,11 +290,12 @@ def test_array_power_prefilter_refuses_without_exact_parsing(monkeypatch):
 def test_matching_refusal_preserves_the_owner_budget(monkeypatch):
     from discopt.modeling import core
     from discopt._relax import shared_service as ss
-    # The two-tick clock measures this separator alone, not other proof gates.
+    # Isolate the separator clock: patching time.perf_counter globally also
+    # consumes ticks in other default-on proof gates.
     monkeypatch.setattr(core, '_TRIM_LOSS_CELLS', False)
     monkeypatch.setenv('DISCOPT_SHARED_SERVICE_PERSPECTIVE','1')
     monkeypatch.setattr(ss,'prepare',lambda m:ss.PreparedRows(matched=True))
-    ticks=iter([10.,12.]);monkeypatch.setattr(core._time,'perf_counter',lambda:next(ticks))
+    ticks=iter([10.,12.]);monkeypatch.setattr(core, '_time', SimpleNamespace(perf_counter=lambda:next(ticks)))
     @core._solve_leaves_model_unchanged
     def capture(m,time_limit=7):return time_limit
     assert capture(Model())==7
@@ -369,7 +371,8 @@ def test_accepted_owner_deducts_preparation_and_preserves_other_arguments(monkey
     from discopt._relax import shared_service as ss
     from discopt.modeling import core
 
-    # The two-tick clock measures this separator alone, not other proof gates.
+    # Isolate the separator clock: patching time.perf_counter globally also
+    # consumes ticks in other default-on proof gates.
     monkeypatch.setattr(core, '_TRIM_LOSS_CELLS', False)
     monkeypatch.setenv('DISCOPT_SHARED_SERVICE_PERSPECTIVE', '1')
     m = Model()
@@ -377,7 +380,7 @@ def test_accepted_owner_deducts_preparation_and_preserves_other_arguments(monkey
     row = x <= 1
     monkeypatch.setattr(ss, 'prepare', lambda m: ss.PreparedRows([row], matched=True))
     ticks = iter([100.0, 102.0])
-    monkeypatch.setattr(core._time, 'perf_counter', lambda: next(ticks))
+    monkeypatch.setattr(core, '_time', SimpleNamespace(perf_counter=lambda: next(ticks)))
     seen = []
 
     def signature(m, time_limit=10, extra=None, *, option=None):
