@@ -327,12 +327,12 @@ def analyze(model, seconds=5.0, limit=MAX_WORK):
     report = Analysis()
     budget = Budget(started + max(0.0, min(5.0, seconds)), limit)
     try:
-        absolute, relative, eta = tolerances()
         budget.limit = min(limit, CAPTURE_WORK)
         source = capture(model, budget)
         budget.limit = limit
         if budget.work > CAPTURE_WORK:
             raise Refuse("capture work")
+        absolute, relative, eta = tolerances()
         env = envelope(source, eta, budget)
         report.applicable = True
         report.signature = fingerprint(model, budget)
