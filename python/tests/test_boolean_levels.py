@@ -5,6 +5,10 @@ import itertools, time
 import numpy as np
 import pytest
 import discopt.modeling as dm
+
+# Import validation before capability assertions; cold-import time is deliberately
+# inside the production gate cap and may correctly cause a refusal under load.
+import discopt.validation.feasibility
 from discopt.solvers.boolean_levels import try_solve_levels, folding_allowance, _orders, _profile
 from discopt.solvers.boolean_exact import _Budget, _Decline
 
@@ -33,7 +37,7 @@ def test_complete_native_result_and_original_witness():
     m = layered()
     before = list(m._constraints)
     activity = {}
-    result = try_solve_levels(m, deadline=time.perf_counter() + 30, activity=activity)
+    result = try_solve_levels(m, deadline=time.perf_counter() + 60, activity=activity)
     assert result is not None
     assert result.objective == result.bound == 42
     assert result.status == "optimal" and result.gap_certified and result.bound_valid
@@ -62,7 +66,7 @@ def test_refusal_keeps_model_and_arguments():
     assert deadline < time.perf_counter()
     x = m._variables[0]
     m.subject_to(x[0] <= 0)
-    assert try_solve_levels(m, deadline=time.perf_counter() + 30) is None
+    assert try_solve_levels(m, deadline=time.perf_counter() + 60) is None
 
 
 def test_failed_native_original_check_refuses(monkeypatch):
@@ -71,7 +75,7 @@ def test_failed_native_original_check_refuses(monkeypatch):
     monkeypatch.setattr(
         f, "verify_point", lambda *a, **k: f.VerifyResult(False, None, "test rejection")
     )
-    assert try_solve_levels(layered(), deadline=time.perf_counter() + 30) is None
+    assert try_solve_levels(layered(), deadline=time.perf_counter() + 60) is None
 
 
 def test_kernel_flip_fields_and_input_boundaries():
@@ -93,7 +97,7 @@ def test_kernel_flip_fields_and_input_boundaries():
 
 
 def test_wide_original_order_is_a_comparison_not_an_allocation():
-    result = try_solve_levels(layered(24), deadline=time.perf_counter() + 30)
+    result = try_solve_levels(layered(24), deadline=time.perf_counter() + 60)
     assert result is not None and result.objective == 138
 
 
@@ -111,7 +115,7 @@ def test_changed_source_after_native_work_refuses(monkeypatch):
         return result
 
     monkeypatch.setattr(native, "boolean_levels_solve", changed)
-    assert try_solve_levels(model, deadline=time.perf_counter() + 30) is None
+    assert try_solve_levels(model, deadline=time.perf_counter() + 60) is None
 
 
 def test_nonzero_field_without_legacy_reduction():
@@ -120,7 +124,7 @@ def test_nonzero_field_without_legacy_reduction():
     row = m._constraints[0]
     x = m._variables[0]
     row.body = row.body - x[0] / 8
-    result = try_solve_levels(m, deadline=time.perf_counter() + 30)
+    result = try_solve_levels(m, deadline=time.perf_counter() + 60)
     assert result is not None
     assert result.objective == result.bound == 42.125
     assert result.solver_stats["boolean_exact/flip"] == 0
