@@ -14663,6 +14663,7 @@ def solve_model(
     _spent = _rectangle_layouts_prepare(locals())
     if isinstance(_spent, float):
         time_limit = _spent
+        _ipx_entry_args["time_limit"] = _spent
     elif _spent is not None:
         return _spent
     _solve_t0 = time.perf_counter()

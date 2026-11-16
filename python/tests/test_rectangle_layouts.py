@@ -313,7 +313,8 @@ def test_remaining_time_is_used_by_ordinary_solve(monkeypatch):
     def clock():
         frame = sys._getframe(1)
         if frame.f_code.co_name == "solve_model" and frame.f_locals.get("_spent") == 37.5:
-            observed.append(frame.f_locals["time_limit"])
+            observed.append((frame.f_locals["time_limit"],
+                             frame.f_locals["_ipx_entry_args"]["time_limit"]))
             raise Captured()
         return original_clock()
 
@@ -321,7 +322,7 @@ def test_remaining_time_is_used_by_ordinary_solve(monkeypatch):
     monkeypatch.setattr(solver.time, "perf_counter", clock)
     with pytest.raises(Captured):
         inspect.unwrap(solver.solve_model)(layout_model(), time_limit=60.0)
-    assert observed == [37.5]
+    assert observed == [(37.5, 37.5)]
 
 
 def test_nested_solves_skip_gate(monkeypatch):
