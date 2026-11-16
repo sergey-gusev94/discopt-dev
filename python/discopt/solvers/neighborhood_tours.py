@@ -100,7 +100,6 @@ class Proof:
     seconds: float
     source: object
     variable_names: tuple
-    gap: float
     absolute_gap: float | None
     nodes: int
     leaves: int
@@ -542,7 +541,7 @@ def prepare(model, fn, args, kwargs):
         lower, nodes, leaves, evaluations, complete = capture.bound(allowance)
         elapsed = time.perf_counter()-start
         proof = Proof(lower, elapsed, source, tuple(v.name for v in capture.variables),
-                      float(opts.get('gap_tolerance', 1e-4)), opts.get('abs_gap_tolerance'),
+                      opts.get('abs_gap_tolerance'),
                       nodes, leaves, evaluations, complete)
         plans = dict(_PLANS.get() or {})
         plans[id(model)] = proof

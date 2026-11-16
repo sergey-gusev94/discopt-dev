@@ -124,7 +124,7 @@ def test_keep_incumbent_fallback_withholds_bound():
     from discopt.modeling.core import SolveResult
     # The ordinary fallback's result must retain its independent provenance.
     m = model()
-    proof = nt.Proof(35., .01, m, (), 1e-4, None, 1, 1, 1, True)
+    proof = nt.Proof(35., .01, m, (), None, 1, 1, 1, True)
     nt._PLANS.set({id(m): proof})
     nt.refuse_incumbent_fallback()
     assert proof.refused == 'keep-the-incumbent fallback'
@@ -138,7 +138,7 @@ def test_bound_publication_uses_native_provenance_and_gap_formula():
     from discopt.modeling.core import SolveResult
     from discopt.solvers._gap import reported_gap
     m = model()
-    nt._PLANS.set({id(m): nt.Proof(.25, .01, m, (), 1e-4, None, 1, 1, 1, True)})
+    nt._PLANS.set({id(m): nt.Proof(.25, .01, m, (), None, 1, 1, 1, True)})
     result = SolveResult(status='node_limit', objective=.5, bound=.1, bound_valid=True, bound_source='root_relaxation')
     nt.finish(m, result)
     assert result.bound == .25 and result.bound_source == 'neighborhood_tours' and result.bound_valid
@@ -163,7 +163,7 @@ def test_admitted_plan_and_late_refusal_preserve_budgets(monkeypatch):
 def test_bound_publication_retains_default_absolute_gap_near_zero():
     from discopt.modeling.core import SolveResult
     m = model()
-    nt._PLANS.set({id(m): nt.Proof(0., .01, m, (), 1e-4, None, 1, 1, 1, True)})
+    nt._PLANS.set({id(m): nt.Proof(0., .01, m, (), None, 1, 1, 1, True)})
     result = SolveResult(status='optimal', objective=5e-7, bound=-1e-7,
                          bound_valid=True, bound_source='root_relaxation', gap=0.)
     nt.finish(m, result)
