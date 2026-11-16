@@ -150,14 +150,15 @@ def _nonlinear_shape(expr, budget):
     return (True if 2<=len(columns)<=3 else None) if nonlinear else False
 
 
-def _discover(model):
+def _discover(model, parser=None):
     vs=model._variables
     if model._parameters or any(v.shape!=() for v in vs):return [],[],None
     binary={j for j,v in enumerate(vs) if v.var_type in (VarType.BINARY,VarType.INTEGER)
             and 0<=float(v.lb)<=float(v.ub)<=1}
     if len(binary)<2:return [],[],None
     nonneg={j for j,v in enumerate(vs) if float(v.lb)>=0}
-    parser=Parser(model);candidates=[];linear=[];affine=[];potential=[]
+    if parser is None:parser=Parser(model)
+    candidates=[];linear=[];affine=[];potential=[]
     try:
         budget=[0]
         for con in model._constraints:

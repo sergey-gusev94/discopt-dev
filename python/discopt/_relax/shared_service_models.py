@@ -72,9 +72,9 @@ def capture(model):
             'objective sense')
     require(not model._parameters and not model._builder_linear_blocks and
             all(v.shape == () for v in vs), 'source layout')
-    groups, _, proof = _discover(model)
-    require(groups and proof is not None, 'capacity structure')
     parser = Parser(model)
+    groups, _, proof = _discover(model, parser=parser)
+    require(groups and proof is not None, 'capacity structure')
     objective, den = parser.expression(model._objective.expression)
     require(den == {(): Q(1)} and all(len(k) <= 1 for k in objective), 'linear objective')
     binary = {j for j, v in enumerate(vs) if v.var_type in (VarType.BINARY, VarType.INTEGER)
@@ -144,6 +144,7 @@ def capture(model):
         ts = {m.t for m in modes}
         loads = []
         for p, con, sense in affine:
+            parser.charge(1+len(p))
             sign = -1 if sense == '>=' else 1
             p = {k: sign*a for k, a in p.items()}
             if p.get((), 0) != 0:
@@ -188,13 +189,14 @@ def cost(st, mode, chosen):
     return m.b + a + st.F*service
 
 
-def greedy(stations, n):
+def greedy(stations, n, end=None):
     chosen = [(-1, []) for _ in stations]
     for i in sorted(range(n), key=lambda i: stations[0].d[i], reverse=True):
         choices = []
         for j, st in enumerate(stations):
             old, subset = chosen[j]
             for k in range(len(st.modes)):
+                require(end is None or time.perf_counter() < end, 'deadline')
                 v = cost(st, k, subset+[i])
                 if v is not None:
                     choices.append((v-cost(st, old, subset), j, k))
@@ -316,6 +318,7 @@ def numerical_prices(stations, n, chosen, end, nodes):
     for j, st in enumerate(stations):
         pool.add((j, -1, ()))
         for i in range(n):
+            require(time.perf_counter() < end, 'deadline')
             for k in range(len(st.modes)):
                 if cost(st, k, [i]) is not None:
                     pool.add((j, k, (i,)))
@@ -414,7 +417,7 @@ def prepare(model, seconds=5.):
         require(AVAILABLE, 'unavailable')
         stations, items, objective, parser = capture(model)
         matched = True
-        chosen = greedy(stations, len(items))
+        chosen = greedy(stations, len(items), end)
         upper, box, objective_error = qualify(model, stations, items, objective, chosen, end)
         pi, anchors, nodes = numerical_prices(stations, len(items), chosen, end, nodes)
         lower = objective.get((), Q(0))+sum(pi)-objective_error
