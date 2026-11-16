@@ -603,5 +603,6 @@ def search(env, budget):
         (1 - reserve) * (geometric - env.distance_loss)
         - 2 * reserve * env.distance_loss
         - Q(1, 1 << 1000)
+        - Q(1, 10**8)  # Strictly separate a paid floor from the 1e-9 exception.
     )
     return paid, calls, len(queue)

@@ -151,8 +151,6 @@ def finish(model, result):
         new_root = (
             lower if root is None or (math.isfinite(float(root)) and float(root) < lower) else root
         )
-        if new_bound == bound and new_root == root:
-            raise Refuse("no stronger reported bound")
         from discopt.solvers._gap import reported_gap
 
         new_gap = reported_gap(result.objective, new_bound)
