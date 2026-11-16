@@ -213,6 +213,10 @@ def try_solve(model, args, kwargs):
         or any(kwargs.get(key, False) for key in ("llm", "sensitivity", "stream", "gauss_newton"))
     ):
         return None
+    from discopt.modeling.core import _SOLVE_DEPTH
+
+    if _SOLVE_DEPTH.get() > 1:
+        return None
     start = time.monotonic()
     admitted = False
     result = None
