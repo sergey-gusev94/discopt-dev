@@ -4,7 +4,8 @@
 
 Set `DISCOPT_NUCLEAR_ROOT_BOUNDS`, `DISCOPT_SHARED_SERVICE_PERSPECTIVE`,
 `DISCOPT_FRUSTRATED_CYCLES`, `DISCOPT_TRIM_LOSS_CELLS`, `DISCOPT_CHORDAL_SHOR`,
-`DISCOPT_COMPOSITE_ENVELOPES` and `DISCOPT_FRACTIONAL_HOMOGENIZATION` before the
+`DISCOPT_COMPOSITE_ENVELOPES`, `DISCOPT_FRACTIONAL_HOMOGENIZATION` and
+`DISCOPT_SHARED_SERVICE_MODELS` before the
 first `import discopt`. Their shared availability snapshot lives in
 [`_solve_features.py`](../../python/discopt/_solve_features.py). A startup-off
 feature stays off for the whole process; enabling it requires a fresh process.
@@ -759,3 +760,16 @@ scoped [-1,1] policy before preprocessing. The frozen baseline is unchanged.
 | Flag | Evidence | Verdict |
 | --- | --- | --- |
 | `DISCOPT_DISSECTION_LAYOUTS` | Class C paired full-corpus decision: 36 materially better unfinished bounds across fo, m, no and o layouts, none worse, no clear loss; outside ratio 1.001 and gate cost 0.0231%. The gate covers 41 layouts, including 34 with positive slack. | **ON by default.** A bounded tolerance-paid floor preserves original point checks and publishes only above the native bound. Opt out with `=0` before import. |
+
+## Station-pattern progress
+
+`DISCOPT_SHARED_SERVICE_MODELS` uses the existing ownership dispatcher in both
+body layouts. It runs before the default-on perspective step, without replacing
+that step or other main lifecycles. Refusals preserve arguments and budgets.
+Backend availability is snapshotted without importing the backend; actual imports
+occur inside timed preparation. Setup and proposal LP iterations share a fixed
+work allowance, and owner/preparation share a two-second clock cap.
+
+| Flag | Mechanism | Evidence | Verdict |
+| --- | --- | --- | --- |
+| `DISCOPT_SHARED_SERVICE_MODELS` | Paid station-pattern floors; source rows and integer coordinates remain. | Exact pricing, acceptance-envelope, refusal and frame regressions; panels and main-based corpus checks pending. | **Panel owed; default OFF.** |

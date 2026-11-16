@@ -101,6 +101,7 @@ from discopt.solvers import (
 from discopt.solvers import _gap as _gap_mod
 from discopt.solvers._pounce_report import report_in_model_sense as _report_in_model_sense
 from discopt.validation.feasibility import (
+    INTERNAL_ROW_ABS_TOL,
     SMALL_ROW_ABS_FLOOR as _validation_small_row_abs_floor,
 )
 from discopt.validation.feasibility import feasible_distance_cap as _feas_distance_cap
@@ -5389,7 +5390,7 @@ def _round_incumbent_integers(
     cl_list=None,
     cu_list=None,
     integrality_tol=1e-5,
-    feas_tol=1e-4,
+    feas_tol=INTERNAL_ROW_ABS_TOL,
 ):
     """Snap near-integral discrete coordinates of a reported incumbent to exact
     integers, verifying the rounded point stays feasible.

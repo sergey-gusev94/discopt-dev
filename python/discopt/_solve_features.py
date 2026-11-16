@@ -9,6 +9,7 @@ import os
 from types import MappingProxyType
 
 SHARED_SERVICE = "DISCOPT_SHARED_SERVICE_PERSPECTIVE"
+STATION = "DISCOPT_SHARED_SERVICE_MODELS"
 TRIM_LOSS = "DISCOPT_TRIM_LOSS_CELLS"
 NUCLEAR = "DISCOPT_NUCLEAR_ROOT_BOUNDS"
 CHORDAL = "DISCOPT_CHORDAL_SHOR"
@@ -25,6 +26,7 @@ OWNERSHIP_FEATURES = (SHARED_SERVICE, TRIM_LOSS, NUCLEAR, CHORDAL, FRUSTRATED)
 # Keep constant-named reads visible to the solver-math flag audit. Each reader
 # owns both its startup and per-call parsing rule.
 _READERS = {
+    STATION: lambda: os.environ.get(STATION, "0") == "1",
     SHARED_SERVICE: lambda: os.environ.get(SHARED_SERVICE, "1") == "1",
     TRIM_LOSS: lambda: os.environ.get(TRIM_LOSS, "1") == "1",
     NUCLEAR: lambda: os.environ.get(NUCLEAR, "1") == "1",
@@ -39,7 +41,7 @@ _READERS = {
 
 AVAILABLE = MappingProxyType({
     switch: _READERS[switch]()
-    for switch in OWNERSHIP_FEATURES + (COMPOSITE, FRACTIONAL)
+    for switch in OWNERSHIP_FEATURES + (COMPOSITE, FRACTIONAL, STATION)
 })
 OWNERSHIP_INSTALLED = any(AVAILABLE[switch] for switch in OWNERSHIP_FEATURES)
 

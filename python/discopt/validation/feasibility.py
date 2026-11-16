@@ -131,6 +131,8 @@ logger = logging.getLogger(__name__)
 #: Absolute feasibility tolerance, and the *relative* coefficient in the
 #: scale-keyed form above. Deliberately not ``rel_tol`` — see the module note.
 ABS_TOL = 1e-6
+#: Absolute row tolerance of the ordinary solver check, before its distance cap.
+INTERNAL_ROW_ABS_TOL = 1e-4
 #: Integrality tolerance for INTEGER/BINARY variables.
 INT_TOL = 1e-5
 #: Legacy relative coefficient, used ONLY for the variable-bound test, where it

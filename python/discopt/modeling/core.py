@@ -61,6 +61,8 @@ from typing import (
 import numpy as np
 
 from discopt import _dissection_layouts_entry, _solve_features
+if _solve_features.AVAILABLE[_solve_features.STATION]:
+    from discopt._relax import shared_service_entry as _station_entry
 from discopt._relax import frustrated_cycles_entry as _frustrated_cycles
 from discopt.constants import SENTINEL_THRESHOLD as _SENTINEL_THRESHOLD
 
@@ -6309,6 +6311,8 @@ def _solve_leaves_model_unchanged(fn):
         @_functools.wraps(fn)
         def wrapper(model, *args, **kwargs):
             with _solve_owns_model(model) as owner:
+                if owner and _solve_features.enabled(_solve_features.STATION):
+                    args, kwargs = _station_entry.step(model, fn, args, kwargs)
                 result = fn(model, *args, **kwargs)
             if owner and getattr(result, "_problem_fingerprint", None) is not None:
                 from discopt._evaluator_cache import solution_state_fingerprint
@@ -6325,6 +6329,8 @@ def _solve_leaves_model_unchanged(fn):
     @_functools.wraps(fn)
     def wrapper(model, *args, **kwargs):
         with _solve_entry_scope(fn, model) as owner:
+            if owner and _solve_features.enabled(_solve_features.STATION):
+                args, kwargs = _station_entry.step(model, fn, args, kwargs)
             if owner and _solve_features.enabled(_solve_features.SHARED_SERVICE):
                 import inspect
                 from discopt._relax.shared_service import prepare

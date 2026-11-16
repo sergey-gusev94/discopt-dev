@@ -16,6 +16,8 @@ num-rational = "0.4"
 discopt-core = { path = "../discopt-core" }
 pyo3.workspace = true
 numpy.workspace = true
+num-bigint = "0.4"
+num-traits = "0.2"
 
 [features]
 # Build the extension with the core's rayon-parallel MILP B&B node loop. On by
