@@ -7,6 +7,7 @@ import pickle
 import subprocess
 import sys
 import time
+import tracemalloc
 from fractions import Fraction as Q
 from itertools import product
 
@@ -231,10 +232,46 @@ def test_source_rows_and_combined_staging_refuse_before_backend(monkeypatch):
     with pytest.raises(Refuse, match="source row ceiling"):
         feature.plan(m, time.perf_counter() + 10)
     monkeypatch.setattr(feature, "MAX_ROWS", 8192)
-    monkeypatch.setattr(feature, "MAX_BYTES", 2 * 1024**2)
+    monkeypatch.setattr(feature, "MAX_BYTES", 4 * 1024**2)
     with pytest.raises(Refuse, match="staged row/nonzero storage"):
         feature.plan(m, time.perf_counter() + 10)
     assert before == (len(m._variables), len(m._constraints))
+
+
+def test_nested_sum_refuses_with_bounded_storage_and_untouched_arguments(monkeypatch):
+    from discopt._relax.binary_multilinear_reform import _model_carries_unsupported_state
+
+    m = Model()
+    x = m.binary("x")
+    m.minimize(x)
+    root = x
+    leaf = feature.Constant(1.0)
+    for _ in range(2 * feature.MAX_PENDING_TERMS):
+        root = feature.BinaryOp("-", leaf, root)
+    m.subject_to(root <= 0)
+    body = m._constraints[0].body
+    _model_carries_unsupported_state(m)  # exclude one-time imports from storage
+    tracemalloc.start()
+    try:
+        with pytest.raises(Refuse, match="pending expression stack"):
+            feature.plan(m, time.perf_counter() + 10)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < feature.TRAVERSAL_RESERVE
+
+    def ordinary(model, time_limit=17):
+        pass
+
+    monkeypatch.setattr(_pedigree_features, "LEGACY", False)
+    monkeypatch.setattr(_pedigree_features, "DEEP", True)
+    monkeypatch.setenv("DISCOPT_PEDIGREE_DEEP", "1")
+    args, kwargs = (m,), {"time_limit": 17}
+    result, next_args, next_kwargs = feature.prepare(inspect.signature(ordinary), args, kwargs)
+    assert result is None and next_args is args and next_kwargs is kwargs
+    assert kwargs == {"time_limit": 17}
+    assert len(m._variables) == len(m._constraints) == 1
+    assert m._variables[0] is x and m._constraints[0].body is body
 
 
 def test_failed_private_lp_consumes_a_shared_round(monkeypatch):

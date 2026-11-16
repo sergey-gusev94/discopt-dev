@@ -41,6 +41,11 @@ MAX_NEW_ROWS = 6000
 MAX_ROWS = 8192
 MAX_NONZEROS = 1_000_000
 MAX_BYTES = 128 * 1024**2
+# Bound pending traversal entries before allocating them. The reservation is
+# part of every staged-storage check, including while a generator is suspended.
+# 256 bytes per entry covers tuples, coefficient floats and list over-allocation.
+MAX_PENDING_TERMS = 8192
+TRAVERSAL_RESERVE = 256 * MAX_PENDING_TERMS
 
 
 class PointRefusal(Refuse):
@@ -118,6 +123,8 @@ def terms(root, refs, budget):
         node, coef = stack.pop()
         budget.visit()
         if isinstance(node, BinaryOp) and node.op in ("+", "-"):
+            if len(stack) + 2 > MAX_PENDING_TERMS:
+                raise Refuse("deep pending expression stack")
             stack.append((node.left, coef))
             stack.append((node.right, coef if node.op == "+" else -coef))
             continue
@@ -213,7 +220,7 @@ class Factor:
 def recognize(a, selected, budget):
     """Propose by bounded leaf peeling; authorize only by a full exact identity."""
     n = len(a)
-    if n == 0 or n * n * 24 + 16 * budget.terms > MAX_BYTES:
+    if n == 0 or TRAVERSAL_RESERVE + n * n * 24 + 16 * budget.terms > MAX_BYTES:
         raise Refuse("deep staged storage")
     budget.charge(2 * n * n)
     diagonal = np.diag(a)
@@ -441,7 +448,7 @@ def plan(model, deadline):
         if not isinstance(v, Variable):
             raise Refuse("deep variable type")
         total += v.size
-        if total > 1_000_000 or total * total * 24 > MAX_BYTES:
+        if total > 1_000_000 or TRAVERSAL_RESERVE + total * total * 24 > MAX_BYTES:
             raise Refuse("deep variable/storage ceiling")
         for j in range(v.size):
             budget.charge()
@@ -479,7 +486,8 @@ def plan(model, deadline):
         # separately by row/nonzero ceilings and the caller's process limit.
         if (
             affine_nonzeros + extra > MAX_NONZEROS
-            or total * total * 24
+            or TRAVERSAL_RESERVE
+            + total * total * 24
             + budget.terms * 16
             + 512 * (total + len(originals) + MAX_NEW_ROWS + affine_nonzeros + extra)
             > MAX_BYTES
