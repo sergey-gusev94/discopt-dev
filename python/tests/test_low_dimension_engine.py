@@ -54,7 +54,7 @@ def test_refusal_leaves_budgets_and_model_untouched():
     model = dm.Model()
     x = model.continuous("x", lb=0, ub=1)
     model.minimize(x * x)
-    model.add_constraint(x >= 0.2)
+    model.subject_to(x >= 0.2)
     original = (tuple(model._variables), tuple(model._constraints), model._objective)
     for kw in ({}, {"time_limit": 123.0, "gap_tolerance": 1e-4}):
         before = dict(kw)
