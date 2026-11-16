@@ -236,3 +236,53 @@ def test_interval_value_error_and_path_derivative_enclose_arithmetic():
             assert v[0] <= exact <= v[1]
             assert abs(Q(native) - exact) <= err
             assert abs(2 * Q(a) / (Q(1, 1000) + Q(999, 1000) * Q(y))) <= h.ivabs(g[0])
+
+
+def test_refusal_does_not_spend_the_original_route_clock(monkeypatch):
+    import sys
+    from discopt.modeling import core
+
+    class Captured(BaseException):
+        pass
+
+    clock = [100.0]
+    seen = []
+    m = Model()
+    x = m.continuous("x", lb=0, ub=1)
+    m.minimize(x * x)
+
+    def declined(source, entry):
+        assert source is m and entry["time_limit"] == 37
+        clock[0] += 17
+        return None
+
+    def observe(frame, event, arg):
+        if event == "call" and frame.f_code.co_name == "use_counts":
+            parent = frame.f_back
+            if parent.f_code.co_qualname == "Model.solve":
+                seen.append(
+                    (
+                        parent.f_locals["_t_solve0"],
+                        parent.f_locals["time_limit"],
+                        parent.f_locals["kwargs"],
+                    )
+                )
+                raise Captured()
+
+    monkeypatch.setattr(core, "_time", SimpleNamespace(perf_counter=lambda: clock[0]))
+    monkeypatch.setattr(core, "_onoff_hull_step", declined)
+    sys.setprofile(observe)
+    try:
+        with pytest.raises(Captured):
+            m.solve(time_limit=37, max_nodes=19)
+    finally:
+        sys.setprofile(None)
+    assert seen == [(117.0, 37, {"max_nodes": 19})]
+
+
+def test_array_columns_refuse_before_scalar_bound_conversion():
+    m = Model()
+    b = m.binary("b", shape=(3,))
+    m.minimize(b.sum())
+    with pytest.raises(h.Refusal, match="scalar columns"):
+        certificate(m)

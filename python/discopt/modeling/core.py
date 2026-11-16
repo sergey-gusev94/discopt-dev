@@ -10172,9 +10172,11 @@ class Model:
         # Import-selected preparation returns before the ordinary solve. Reuse
         # the existing result local; do not grow baseline's hot call frames.
         if _onoff_hull_step is not None:
-            result = _onoff_hull_step(self, locals())
-            if result is not None:
-                return result
+            result = (_time.perf_counter(), _onoff_hull_step(self, locals()))
+            if result[1] is not None:
+                return result[1]
+            # A declined gate leaves the baseline's route budgets intact.
+            _t_solve0 += _time.perf_counter() - result[0]
         # #1775 G2.6: which user big-M disjunctions this solve's lowerings read.
         from discopt.gdp.user_big_m import use_counts as _ubm_use_counts
 

@@ -195,6 +195,8 @@ def capture(model, budget):
 
     budget.charge(len(model._variables))
     vs = list(model._variables)
+    if any(v.shape != () for v in vs):
+        raise Refusal("scalar columns required")
     if not vs or not any(
         v.var_type in (VarType.BINARY, VarType.INTEGER) and float(v.lb) == 0 and float(v.ub) == 1
         for v in vs
@@ -213,8 +215,6 @@ def capture(model, budget):
         raise Refusal("objective sense")
     if any(type(c) is not Constraint for c in model._constraints):
         raise Refusal("non-algebraic constraint")
-    if any(v.shape != () for v in vs):
-        raise Refusal("scalar columns required")
     ids = {id(v): i for i, v in enumerate(vs)}
     binary = {
         i
