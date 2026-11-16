@@ -262,7 +262,11 @@ def try_solve(model, args, kwargs):
             raise Decline()
         value = max(out.upper, sense * verdict.objective)
         gap = reported_gap(value, out.lower, abs_tol=abs_gap)
-        if value - out.lower > abs_gap and gap > rel_gap:
+        from fractions import Fraction
+
+        difference = Fraction(value) - Fraction(out.lower)
+        magnitude = max(abs(Fraction(value)), abs(Fraction(out.lower)), Fraction(1e-10))
+        if difference > Fraction(abs_gap) and difference > Fraction(rel_gap) * magnitude:
             raise Decline()
         x = {}
         offset = 0
