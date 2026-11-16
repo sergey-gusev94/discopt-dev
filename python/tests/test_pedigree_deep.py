@@ -237,3 +237,24 @@ print(json.dumps({"step":solver._pedigree_step is not None,"frames":out}))
     env["DISCOPT_PEDIGREE_DEEP"] = "1"
     on = json.loads(subprocess.check_output([sys.executable, "-c", code], env=env, text=True))
     assert on["step"] and on["frames"] == off["frames"]
+    # Baseline CPython 3.12 footprint, including every wrapper and the worker.
+    # Comparing on/off alone would miss cumulative frame growth across merges.
+    assert [(r[0], r[1], len(r[3]), len(r[4])) for r in on["frames"]] == [
+        (4, 5, 0, 1),
+        (6, 7, 0, 1),
+        (144, 12, 20, 0),
+        (6, 7, 0, 1),
+        (7, 6, 0, 2),
+        (2, 5, 0, 1),
+        (33, 7, 0, 1),
+        (8, 8, 5, 1),
+        (5, 5, 0, 1),
+        (3, 6, 0, 1),
+        (3, 5, 0, 1),
+        (8, 5, 0, 1),
+        (10, 9, 0, 2),
+        (3, 5, 0, 1),
+        (995, 22, 58, 0),
+        (33, 7, 0, 1),
+        (0, 0, 0, 0),
+    ]

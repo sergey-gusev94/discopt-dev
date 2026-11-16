@@ -606,3 +606,10 @@ Two things are worth carrying forward:
    the caller "falls back to JAX"; it falls through to the tape. A docstring that
    describes a mechanism the tree does not ship is worse than a missing one — this
    audit's own `HEUR_ENTRY_SHARE` row was wrong *because* it trusted that docstring.
+
+## MINLP-bench pedigree revision
+
+| Flag | State | Evidence and scope |
+| --- | --- | --- |
+| `DISCOPT_PEDIGREE_LIFTING` | Kept as a documented opt-out | The merged MINLP-bench two-generation feature is included on this baseline-based revision branch. Its independent default remains off here; the candidate explicitly enables it. The existing decision and affected eight models are retained in minlp-bench's pedigree-lifting chapter. |
+| `DISCOPT_PEDIGREE_DEEP` | Panel owed, never run | Default off while the deep-pedigree extension undergoes the MINLP-bench code panel and decision run. It accepts a complete dyadic factor certificate for rounded coefficients, pays the original evaluator envelope and returns only through the exact original-row final checker. Failed points refine bounded private chords or fall back. No general root-bound or cut-pool switch is enabled. |
