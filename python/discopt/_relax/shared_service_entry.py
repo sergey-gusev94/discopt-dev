@@ -48,8 +48,8 @@ class _Call:
 
     def finish(self, result):
         from discopt.modeling import core
-        self.context.__exit__(None, None, None)
-        self.context = None
+        context, self.context = self.context, None
+        context.__exit__(None, None, None)
         if self.owner and getattr(result, '_problem_fingerprint', None) is not None:
             from discopt._evaluator_cache import solution_state_fingerprint
             result._problem_fingerprint = solution_state_fingerprint(self.model)
@@ -59,8 +59,8 @@ class _Call:
 
     def exit(self):
         if self.context is not None:
-            self.context.__exit__(*sys.exc_info())
-            self.context = None
+            context, self.context = self.context, None
+            context.__exit__(*sys.exc_info())
 
 
 class _Dispatch:

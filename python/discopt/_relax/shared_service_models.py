@@ -447,7 +447,7 @@ def prepare(model, seconds=5.):
         acted = True
         reason = f'paid_bound={float(lower):.12g} complete={int(complete)}'
         return row
-    except (Refuse, Decline, ArithmeticError, ValueError, KeyError, TypeError, AttributeError) as exc:
+    except Exception as exc:  # A private backend failure must leave the ordinary solve intact.
         reason = str(exc) or type(exc).__name__
         return None
     finally:

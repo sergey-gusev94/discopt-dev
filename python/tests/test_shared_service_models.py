@@ -176,3 +176,27 @@ print(json.dumps([shape(Model.solve),shape(solve_model)]))
     saved=entry.AVAILABLE
     monkeypatch.setenv('DISCOPT_SHARED_SERVICE_MODELS', '0')
     assert entry.AVAILABLE is saved
+
+
+def test_backend_failure_refuses_and_original_rows_survive(monkeypatch):
+    m=station()
+    rows=tuple(m._constraints)
+    def fail(*args):
+        raise RuntimeError('private backend failed')
+    monkeypatch.setattr(feature,'capture',fail)
+    assert feature.prepare(m) is None
+    assert tuple(m._constraints)==rows
+
+
+def test_availability_is_snapshotted_before_later_imports():
+    script="""
+import sys
+import discopt
+sys.modules['scipy.optimize']=None
+from discopt._relax import shared_service_entry as entry
+assert not entry.AVAILABLE
+sys.modules.pop('scipy.optimize')
+import scipy.optimize
+assert not entry.AVAILABLE
+"""
+    subprocess.run([sys.executable,'-c',script],env=dict(os.environ,DISCOPT_SHARED_SERVICE_MODELS='0'),check=True,capture_output=True,text=True)
