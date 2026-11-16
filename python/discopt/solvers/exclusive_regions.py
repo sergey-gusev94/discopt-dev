@@ -1154,7 +1154,9 @@ def prepare(model, args, kwargs, entry_kind):
     if os.environ.get("DISCOPT_EXCLUSIVE_REGION_POINTS", "0") != "1":
         return
     start = time.perf_counter()
-    if entry_kind != "solve" or args:
+    from discopt.modeling.core import _SOLVE_OWNED_MODELS
+
+    if entry_kind != "solve" or args or len(_SOLVE_OWNED_MODELS.get()) > 1:
         marker(False, False, time.perf_counter() - start)
         return
     excluded = [
