@@ -1013,12 +1013,16 @@ def _solve(model, solve_started, time_limit, gap_tolerance, abs_gap_tolerance, a
 
         flat = np.asarray([float(x) for x in point])
         check = verify_point(model, flat, with_objective=True)
-        if not check.ok:
+        if not check.ok or check.objective is None or not math.isfinite(check.objective):
             return None
-        if not math.isclose(check.objective, float(sign * value), rel_tol=1e-9, abs_tol=1e-9):
-            return None
-        objective = _outward(sign * value, upwards=(sign > 0))
+        objective = float(check.objective)
         bound = _outward(sign * value, upwards=(sign < 0))
+        # The complete-proof exception uses an absolute epsilon in objective units,
+        # including outward bound transport, never a relative or ulp allowance.
+        epsilon = Fraction(1, 10**9)
+        native = sign * Fraction(objective)
+        if abs(native - value) > epsilon or abs(native - sign * Fraction(bound)) > epsilon:
+            return None
         gap = reported_gap(objective, bound, abs_tol=abs_gap_tolerance)
         if gap is None or abs(objective - bound) > abs_gap_tolerance and gap > gap_tolerance:
             return None

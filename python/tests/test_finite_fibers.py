@@ -701,3 +701,50 @@ def test_no_marker_line_with_the_switch_off(monkeypatch, capfd):
     monkeypatch.setenv("DISCOPT_FINITE_FIBERS", "0")
     _marker_model().solve(time_limit=10)
     assert "name=finite-fibers" not in capfd.readouterr().out
+
+
+@pytest.mark.parametrize("maximize", [False, True])
+@pytest.mark.parametrize("tight", [False, True])
+def test_native_witness_cancellation_refuses_public_start(monkeypatch, capfd, maximize, tight):
+    import numpy as np
+    from discopt.validation.feasibility import verify_point
+
+    monkeypatch.setenv("DISCOPT_FINITE_FIBERS", "1")
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS", "0")
+    m = dm.Model()
+    x = m.integer("x", lb=1, ub=2)
+    large = 2.0 ** (26 if tight else 54)
+    middle = (2.0**-30) * x * x if tight else x * x
+    expression = (10 if tight else 1e12) - ((large * x) * x + middle - large * (x * x))
+    (m.maximize if maximize else m.minimize)(-expression if maximize else expression)
+    certificate = proof(m)
+    assert certificate is not None and certificate[2] == (F(2),)
+    native = verify_point(m, np.array([2.0]), with_objective=True)
+    assert native.ok
+    error = certificate[0] * F(native.objective) - certificate[1]
+    assert error == (F(1, 2**28) if tight else F(4))
+    assert error > F(1, 10**9)
+    result = m.solve(time_limit=10, threads=1, initial_solution={x: 2.0},
+                     gap_tolerance=0 if tight else 1e-4,
+                     abs_gap_tolerance=1e-9 if tight else 1e-6)
+    assert not str(result.algorithm_route).startswith("finite-fibers")
+    captured = capfd.readouterr()
+    assert "name=finite-fibers applicable=1 acted=0" in captured.out + captured.err
+
+
+@pytest.mark.parametrize("maximize", [False, True])
+def test_native_witness_objective_is_reported(maximize):
+    import numpy as np
+    from discopt.validation.feasibility import verify_point
+
+    m = dm.Model()
+    x = m.integer("x", lb=1, ub=2)
+    expression = (x / 3.0) ** 2
+    (m.maximize if maximize else m.minimize)(-expression if maximize else expression)
+    native = verify_point(m, np.array([1.0]), with_objective=True)
+    assert native.ok
+    result = solve(m, solve_started=time.perf_counter(), time_limit=10,
+                   gap_tolerance=1e-4, abs_gap_tolerance=1e-6)
+    assert result is not None
+    assert result.objective == native.objective
