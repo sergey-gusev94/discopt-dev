@@ -355,7 +355,7 @@ def _scan() -> dict[tuple[str, str], int]:
 KNOWN: tuple[tuple[str, str, int, str], ...] = (
     (
         "_relax/allocation_projection.py",
-        "budget = Budget(start + time_limit / 15)",
+        "budget = Budget(start + (time_limit if deterministic else time_limit / 15))",
         1,
         "counted",  # at most 32 rounds and 40 million certificate units
     ),

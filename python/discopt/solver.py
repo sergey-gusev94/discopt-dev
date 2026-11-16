@@ -4658,8 +4658,7 @@ def _check_constraint_feasibility(evaluator, x, cl_list, cu_list, tol=_SOURCE_RO
         feasible-distance cap.
     """
     if os.environ.get("DISCOPT_ROTATED_CONE_ORACLE", "1").lower() in {"1", "true", "yes", "on"}:
-        source = getattr(evaluator, "_rotated_cone_source", None)
-        if source is not None and not source.check(x):
+        if not _cone_source_check(evaluator, x):
             return False
     if evaluator.n_constraints == 0:
         return True
@@ -13621,6 +13620,8 @@ def _stamp_layer_timing(fn: _F) -> _F:
             return result
         spent = _timing.since(before)
         wall = result.wall_time if result.wall_time else elapsed
+        if _ROOT_ENABLED and not _gap_depth and fn.__name__ == "solve_model":
+            wall = _allocation_report_wall(result, elapsed)
 
         # Clamp the measured native time to the wall it was measured inside.
         #
@@ -14680,7 +14681,7 @@ def solve_model(
     # (``now - t_start > time_limit``) and the reported wall time include the
     # preprocessing, and ``_remaining_budget()`` lets each preprocessing phase
     # clamp its own internal budget to the time actually left.
-    _solve_t0 = time.perf_counter()
+    _solve_t0 = _allocation_anchor(time.perf_counter(), model)
 
     def _remaining_budget() -> float:
         return max(0.0, float(time_limit) - (time.perf_counter() - _solve_t0))
@@ -15340,6 +15341,12 @@ def solve_model(
         record_squared_soc_rows(_soc_caller_model, _soc_rows)
         _carry_solve_clocks(_soc_caller_model, model)
         logger.debug("rewrote %d squared-form cone row(s) to norm form", len(_soc_rows))
+
+    if _CONE_ENABLED:
+        _soc_rows = _try_rotated_cone_entry(locals())
+        if _soc_rows is not None:
+            return _soc_rows
+        del _soc_rows
 
     # --- #1059: auto-route a convexity-certified MINLP to the MIP-NLP family ---
     # Only when the caller expressed no preference -- neither an explicit
@@ -30310,7 +30317,7 @@ def _solve_batch_pounce(
         IPOPT_LOCALLY_INFEASIBLE,
         _infer_constraint_bounds,
     )
-    from discopt.solvers.nlp_pounce import _make_pounce_callbacks
+    from discopt.solvers.nlp_pounce import _make_pounce_callbacks as _IpoptCallbacks
 
     n_batch = len(batch_ids)
     m = evaluator.n_constraints
@@ -30429,7 +30436,7 @@ def _solve_batch_pounce(
                 # never share mutable Python state. The JAX evaluator is
                 # pure/reentrant.
                 proxy = _BoundOverrideEvaluator(evaluator, node_lb, node_ub)
-                callbacks = _make_pounce_callbacks(proxy)
+                callbacks = _IpoptCallbacks(proxy)
                 problems.append(
                     pounce.Problem(
                         n=n_vars,
@@ -41166,3 +41173,107 @@ def _cone_attempt_options(proxy, options):
     options["max_wall_time"] = min(options["max_wall_time"], remaining)
     proxy._rotated_cone_deadline = min(deadline, time.perf_counter()+options["max_wall_time"])
     return options
+
+
+def _try_rotated_cone_entry(entry):
+    """Complete this optional stage before the ordinary caller resumes."""
+    _deadline_exhausted = entry['_deadline_exhausted']
+    _solve_t0 = entry['_solve_t0']
+    _solver = entry['_solver']
+    abs_gap_tol = entry['abs_gap_tol']
+    batch_size = entry['batch_size']
+    cut_callback = entry['cut_callback']
+    cuts = entry['cuts']
+    cutting_planes = entry['cutting_planes']
+    decomposition = entry['decomposition']
+    decomposition_structure = entry['decomposition_structure']
+    eigenvalue_root_bound = entry['eigenvalue_root_bound']
+    gap_tolerance = entry['gap_tolerance']
+    highs_options = entry['highs_options']
+    in_tree_presolve_stride = entry['in_tree_presolve_stride']
+    incumbent_callback = entry['incumbent_callback']
+    incumbent_time_extension = entry['incumbent_time_extension']
+    initial_point = entry['initial_point']
+    ipopt_options = entry['ipopt_options']
+    lagrangian_bound = entry['lagrangian_bound']
+    lazy_constraints = entry['lazy_constraints']
+    max_nodes = entry['max_nodes']
+    mccormick_bounds = entry['mccormick_bounds']
+    model = entry['model']
+    nlp_bb = entry['nlp_bb']
+    nlp_solver = entry['nlp_solver']
+    node_callback = entry['node_callback']
+    pounce_options = entry['pounce_options']
+    pounce_scaling = entry['pounce_scaling']
+    presolve = entry['presolve']
+    presolve_polynomial = entry['presolve_polynomial']
+    presolve_reverse_ad = entry['presolve_reverse_ad']
+    psd_cuts = entry['psd_cuts']
+    record_decomposition = entry['record_decomposition']
+    rlt = entry['rlt']
+    rlt_cuts = entry['rlt_cuts']
+    root_cut_max = entry['root_cut_max']
+    root_cut_rounds = entry['root_cut_rounds']
+    sparse = entry['sparse']
+    strategy = entry['strategy']
+    subnlp_backend = entry['subnlp_backend']
+    subnlp_enabled = entry['subnlp_enabled']
+    subnlp_frequency = entry['subnlp_frequency']
+    subnlp_max_calls = entry['subnlp_max_calls']
+    subnlp_options = entry['subnlp_options']
+    time_limit = entry['time_limit']
+    warm_start = entry['warm_start']
+
+    # Rotated-cone convex oracle: opt-in, original-source checks before every
+    # tree entry. It uses NLP-BB's existing KKT/abstention and safe-bound contract.
+    if os.environ.get("DISCOPT_ROTATED_CONE_ORACLE", "1").lower() in {"1", "true", "yes", "on"}:
+        from discopt._relax.rotated_cone import prepare as _prepare_rotated_cones
+        if (_solver is None and nlp_bb is None and decomposition is None
+                and decomposition_structure is None and not record_decomposition
+                and not lagrangian_bound and warm_start is None
+                and ipopt_options is None and pounce_options is None and sparse is None
+                and pounce_scaling is None and highs_options is None
+                and in_tree_presolve_stride == 1
+                and not cutting_planes and not psd_cuts and not rlt_cuts
+                and rlt == "auto" and cuts == "auto" and mccormick_bounds == "auto"
+                and presolve and not presolve_polynomial and not presolve_reverse_ad
+                and not eigenvalue_root_bound and subnlp_enabled
+                and subnlp_backend == "auto" and subnlp_frequency == 20
+                and subnlp_max_calls == 200 and subnlp_options is None
+                and root_cut_rounds is None and root_cut_max is None
+                and lazy_constraints is None
+                and incumbent_callback is None and cut_callback is None
+                and node_callback is None and nlp_solver == "pounce"
+                and os.environ.get("DISCOPT_NLP_EVAL", "tape") == "tape"
+                and not _native_nlp_enabled({})
+                and _convex_stall_abstain_enabled() and _convex_node_safe_bound_enabled()):
+            _cone_model = _prepare_rotated_cones(model, deadline=_deadline_exhausted, report=not _ROOT_ENABLED)
+            if _cone_model is not model:
+                _allocation_cone_acted()
+                _carry_solve_clocks(model, _cone_model)
+                _declare_route(
+                    "nlp-bb: discopt nonlinear branch and bound (rotated-cone convex oracle)"
+                )
+                _cone_result = _solve_nlp_bb(
+                    _cone_model, time_limit, gap_tolerance, batch_size, strategy,
+                    max_nodes, _solve_t0, nlp_solver,
+                    initial_point=initial_point,
+                    in_tree_presolve_stride=in_tree_presolve_stride,
+                    rens_enabled=False, _lns_enabled=False,
+                    precomputed_is_convex=True,
+                    incumbent_time_extension=incumbent_time_extension,
+                    abs_gap_tol=abs_gap_tol,
+                )
+                return _cone_model._rotated_cone_source.finalize(
+                    _cone_result, gap_tolerance, abs_gap_tol
+                )
+    return None
+
+
+
+def _cone_source_check(evaluator, x):
+    source = getattr(evaluator, "_rotated_cone_source", None)
+    return source is None or source.check(x)
+
+_ROOT_ENABLED = os.environ.get("DISCOPT_ALLOCATION_PROJECTION_MASTER", "0").lower() in {"1","true","yes","on"}
+from discopt._relax.allocation_dispatch import anchor as _allocation_anchor, report_wall as _allocation_report_wall, cone_acted as _allocation_cone_acted

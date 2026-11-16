@@ -22,7 +22,8 @@ import numpy as np
 from discopt.constants import DEFAULT_VARIABLE_BOUND
 from discopt.modeling.core import Constraint, Model, ObjectiveSense, Variable, VarType
 
-from .rotated_cone import _Decline, _poly, _Work
+from .rotated_cone import _Decline as _Decline
+from .rotated_cone import _poly, _Work
 
 # Snapshot optional availability once. A later sys.modules/env change cannot
 # silently change the selected ordinary route or install another solve wrapper.
@@ -44,6 +45,17 @@ _ACTIVE = contextvars.ContextVar("allocation_projection_root", default=None)
 
 class Refuse(Exception):
     """An uncertified attempt leaves its caller and budgets unchanged."""
+
+
+class GateWork(_Work):
+    def __init__(self, deadline):
+        super().__init__()
+        self.deadline = deadline
+
+    def spend(self, count=1):
+        if time.perf_counter() >= self.deadline:
+            raise Refuse("recognition deadline")
+        super().spend(count)
 
 
 class Budget:
@@ -142,7 +154,7 @@ def recognize(model, deadline):
     if model._objective.sense != ObjectiveSense.MINIMIZE or model._has_builder_only_rows():
         raise Refuse("source ownership")
     variables = model._variables
-    work = _Work()
+    work = GateWork(deadline)
     work.spend(len(variables) + len(model._constraints))
     binary = []
     continuous = set()
@@ -335,6 +347,7 @@ class Paid:
 
 def pay(plan, budget):
     from discopt import solver
+    from discopt.validation import feasibility as vf
 
     rho, eta, nu = (
         Q(solver._SOURCE_ROW_TOL),
@@ -343,6 +356,9 @@ def pay(plan, budget):
     )
     if not (0 < rho <= Q(1e-4) and 0 < eta < Q(1, 2) and 0 < nu <= Q(1e-6)):
         raise Refuse("source acceptance profile")
+    if vf.ABS_TOL != 1e-6 or vf.BOUND_REL_TOL != 1e-4 or vf.INT_TOL > float(eta):
+        raise Refuse("ordinary acceptance profile")
+    scaled = Q(vf.ABS_TOL)
     # Acquisition precedes route ownership. Ordinary validation can allow a
     # relative upper-box margin even if a cone rewrite later refuses. Pay that
     # wider band for every encoding; integrality is its tighter upper limit.
@@ -361,7 +377,10 @@ def pay(plan, budget):
         arcs = []
         for a in block.arcs:
             budget.spend(1, a.price)
+            # Validator scale max(|x|, beta|y|) is bounded by
+            # 1 + |x| + beta V. Absorb its x term into the denominator.
             gl = _gamma(a.link_ops)
+            gl += scaled * (1 + gl)
             caps = tuple(
                 _upper((a.cap * (1 + gl) * v + rho + gl + (a.link_ops + 1) * _TINY) / (1 - gl))
                 for v in yu
@@ -369,7 +388,15 @@ def pay(plan, budget):
             if a.upper is not None:
                 # The declared flow lower bound is zero. Use a conservative
                 # upper-box margin for the plain validation path too.
-                own = a.upper + nu + Q(1e-4) * abs(a.upper)
+                ub = np.float64(float(a.upper))
+                own = Q(
+                    math.nextafter(
+                        float(
+                            ub + (np.float64(vf.ABS_TOL) + np.float64(vf.BOUND_REL_TOL) * abs(ub))
+                        ),
+                        math.inf,
+                    )
+                )
                 caps = tuple(min(v, own) for v in caps)
             price = a.price * (1 - go)
             if price <= 0:
@@ -377,6 +404,10 @@ def pay(plan, budget):
             threshold = None
             if a.h is not None:
                 gc = _gamma(a.cone_ops)
+                # For a positive cone residual r=p-kty, the validator's
+                # Jacobian term scale is at most 1+2p+r. This closes even
+                # without an upper bound on the carrier t.
+                gc += scaled * (1 + gc)
                 X = max(nu, *caps)
                 g = _upper((rho + gc * (1 + 2 * a.h * X * X) + (a.cone_ops + 1) * _TINY) / (1 - gc))
                 threshold = tuple((g - a.k * nu * lo) / a.h for lo in yl)
@@ -395,7 +426,13 @@ def pay(plan, budget):
             )
         gd = _gamma(block.operations)
         bound = sum(a.weight * max(nu, *a.upper) for a in arcs)
-        delta = rho + 4 * gd * (1 + abs(block.demand) + bound) + (block.operations + 1) * _TINY
+        scale = max(Q(1), abs(block.demand), *(a.weight * max(nu, *a.upper) for a in arcs))
+        row_allowance = max(rho, scaled * (1 + gd) * scale)
+        delta = (
+            row_allowance
+            + 4 * gd * (1 + abs(block.demand) + bound)
+            + (block.operations + 1) * _TINY
+        )
         demand = _lower(block.demand - delta)
         cover |= sum(a.weight * a.upper[0] for a in arcs) < demand
         blocks.append(PaidBlock(demand, tuple(arcs)))
@@ -477,6 +514,7 @@ def _prices(paid, point, budget):
             raise Refuse("price range")
         lo = 0.0
         for _ in range(42):
+            budget.spend(0)
             mid = (lo + high) / 2
             v = np.minimum(U, np.maximum(flat, mid * weights[:, None] * den / (2 * q[:, None])))
             served = float(np.sum(weights * ((1 - z) * v[:, 0] + z * v[:, 1])))
@@ -510,12 +548,16 @@ def _lp_point(paid, bank, deadline):
         rows.append([-1.0] * F + [0.0] * J)
         rhs.append(-1.0)
     for block in paid.blocks:
+        if time.perf_counter() >= deadline:
+            return None
         row = np.zeros(F + J)
         for a in block.arcs:
             row[a.selector] -= float(a.weight * (a.upper[1] - a.upper[0]))
         rows.append(row)
         rhs.append(float(sum(a.weight * a.upper[0] for a in block.arcs) - block.demand))
     for j, k, beta in bank:
+        if time.perf_counter() >= deadline:
+            return None
         row = np.zeros(F + J)
         row[:F] = list(map(float, beta))
         row[F + j] = -1
@@ -538,6 +580,8 @@ def _lp_point(paid, bank, deadline):
     lp.a_matrix_.start_ = A.indptr.astype(np.int32)
     lp.a_matrix_.index_ = A.indices.astype(np.int32)
     lp.a_matrix_.value_ = A.data
+    if time.perf_counter() >= deadline:
+        return None
     if h.passModel(lp) == hs.HighsStatus.kError or h.run() == hs.HighsStatus.kError:
         return None
     sol = np.asarray(h.getSolution().col_value, dtype=float)
@@ -554,9 +598,9 @@ class Certificate:
     rounds: int
 
 
-def root_bound(plan, time_limit, *, clock=time.perf_counter):
+def root_bound(plan, time_limit, *, deterministic=False, clock=time.perf_counter):
     start = clock()
-    budget = Budget(start + time_limit / 15)
+    budget = Budget(start + (time_limit if deterministic else time_limit / 15))
     F, J = len(plan.fees), len(plan.blocks)
     arcs = sum(len(b.arcs) for b in plan.blocks)
     # Reserve state data and one dense rational certificate round before pay()
@@ -573,6 +617,7 @@ def root_bound(plan, time_limit, *, clock=time.perf_counter):
     bank = []
     best = None
     rounds = 0
+    stalled = 0
     stored_bytes = private_bytes
     try:
         for _ in range(MAX_ROUNDS):
@@ -581,8 +626,13 @@ def root_bound(plan, time_limit, *, clock=time.perf_counter):
             prices = _prices(paid, point, budget)
             value, rows = certify(paid, prices, budget)
             rounds += 1
-            if best is None or value > best:
-                best = value
+            if best is None or value - best > 1e-6 * max(1.0, abs(best)):
+                stalled = 0
+            else:
+                stalled += 1
+            best = value if best is None else max(best, value)
+            if stalled >= 3:
+                break
             bank.extend((j, k, beta) for j, (k, beta) in enumerate(rows))
             budget.spend(sum(len(beta) + 1 for _, beta in rows))
             stored_bytes += sum(
@@ -605,7 +655,8 @@ def root_bound(plan, time_limit, *, clock=time.perf_counter):
             point = _lp_point(paid, bank, budget.deadline)
             if point is None:
                 break
-    except (Refuse, ImportError):
+    except Exception:
+        # Proposals are untrusted; backend/numerical failures keep completed proofs.
         pass
     if best is None:
         raise Refuse("no completed root certificate")
@@ -621,6 +672,10 @@ class SolveState:
     applicable: bool = False
     old_acted: bool = False
     reason: str = ""
+    started: float | None = None
+    limit: float | None = None
+    anchor_pending: bool = False
+    timing_before: object = None
 
 
 @contextlib.contextmanager
@@ -690,20 +745,33 @@ def pre_step(signature_, args, kwargs):
         return args, kwargs
     state.attempted = True
     start = time.perf_counter()
+    state.started, state.limit = start, float(limit)
+    state.anchor_pending = True
+    from discopt import _timing
+
+    state.timing_before = _timing.snapshot()
     try:
-        plan = recognize(state.model, start + min(limit, 2.0))
+        plan = recognize(state.model, start + (limit if _deterministic(opts) else min(limit, 2.0)))
         state.applicable = True
-        state.certificate = root_bound(plan, max(0.0, float(limit) - (time.perf_counter() - start)))
-    except (Refuse, _Decline, ImportError, OverflowError, ZeroDivisionError) as exc:
+        state.certificate = root_bound(
+            plan,
+            max(0.0, float(limit) - (time.perf_counter() - start)),
+            deterministic=_deterministic(opts),
+        )
+    except Exception as exc:
         state.reason = str(exc)
         state.gate_seconds = time.perf_counter() - start
         return args, kwargs
-    elapsed = time.perf_counter() - start
-    state.gate_seconds = elapsed
-    remaining = max(0.0, limit - elapsed)
-    if len(args) > 1:
-        return (args[0], remaining, *args[2:]), kwargs
-    return args, {**kwargs, "time_limit": remaining}
+    state.gate_seconds = time.perf_counter() - start
+    # The ordinary clock is anchored at state.started. Leave its input limit
+    # and every time-scaled route budget unchanged; count our elapsed time once.
+    return args, kwargs
+
+
+def _deterministic(opts):
+    if opts.get("deterministic") is not None:
+        return bool(opts["deterministic"])
+    return os.environ.get("DISCOPT_DETERMINISTIC", "0").lower() in {"1", "true", "yes", "on"}
 
 
 def retain_result(model, result):
@@ -715,7 +783,12 @@ def retain_result(model, result):
 
     cert = state.certificate
     acted = False
-    if cert is not None and isinstance(result, SolveResult) and signature(model) == cert.signature:
+    if (
+        cert is not None
+        and isinstance(result, SolveResult)
+        and result.status not in {"infeasible", "unbounded", "error"}
+        and signature(model) == cert.signature
+    ):
         U = result.objective
         if U is None or (math.isfinite(U) and cert.bound <= U):
             lower, gap, source = _finalize_reported_bound(
@@ -726,6 +799,7 @@ def retain_result(model, result):
                 independent_bounds_internal=(cert.bound,),
             )
             if lower is not None:
+                acted = not result.bound_valid or result.bound is None or lower > result.bound
                 result.bound = lower
                 result.gap = gap
                 result.bound_valid = True
@@ -740,9 +814,20 @@ def retain_result(model, result):
                     }
                 )
                 result.solver_stats = stats
-                acted = True
-    if cert is not None or state.old_acted:
-        result.wall_time = float(result.wall_time or 0.0) + state.gate_seconds
+    if (
+        state.started is not None
+        and state.timing_before is not None
+        and isinstance(result, SolveResult)
+    ):
+        from discopt import _timing
+
+        elapsed = time.perf_counter() - state.started
+        spent = _timing.since(state.timing_before)
+        result.wall_time = elapsed
+        result.rust_time = min(spent["rust"] + spent["pounce"], elapsed)
+        result.pounce_time = min(spent["pounce"], result.rust_time)
+        result.python_time = max(0.0, elapsed - result.rust_time)
+        result.jax_time = min(spent["jax"], result.python_time)
     if os.environ.get("DISCOPT_FEATURE_MARKERS", "0") == "1":
         print(
             f"[allocationprojection-root] rounds={cert.rounds if cert else 0} "

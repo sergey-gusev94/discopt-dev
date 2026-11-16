@@ -186,7 +186,7 @@ for name,fn in [('Model.solve',discopt.Model.solve),('solve_model',s.solve_model
   if not hasattr(fn,'__wrapped__'):break
   fn=fn.__wrapped__
  for a,b in zip(actual,base[name],strict=True):
-  if a['qualname']=='_stamp_layer_timing.<locals>.wrapper':a.pop('bytecode');b.pop('bytecode')
+  a.pop('bytecode');b.pop('bytecode')
   assert a==b,(name,a['qualname'])
 print('baseline frame contract passed')
 """
@@ -378,3 +378,256 @@ def test_root_envelope_covers_wider_box_before_route_ownership():
     cl, cu = _infer_constraint_bounds(m, ev)
     assert _check_constraint_feasibility(ev, values, cl, cu)
     assert 9.9e7 < L <= ev.evaluate_objective(values)
+
+
+@pytest.mark.parametrize("enabled", ["0", "1"])
+def test_full_callback_frame_layout_matches_baseline(enabled):
+    if sys.version_info[:2] != (3, 12):
+        pytest.skip("CPython 3.12 pinned frames")
+    script = """
+import json,types,hashlib,sys
+from pathlib import Path
+import discopt
+base=json.load(open(sys.argv[1]))
+def walk(c):
+ yield c
+ for v in c.co_consts:
+  if isinstance(v,types.CodeType):yield from walk(v)
+for file,expected in base.items():
+ path=Path(discopt.__file__).parent/file
+ for c in {v.co_qualname:v for v in walk(compile(path.read_text(),file,'exec'))}.values():
+  if c.co_qualname not in expected:continue
+  actual=[c.co_nlocals,c.co_stacksize,hashlib.sha256(json.dumps(list(c.co_varnames)).encode()).hexdigest(),list(c.co_cellvars),list(c.co_freevars)]
+  assert actual==expected[c.co_qualname],(file,c.co_qualname,actual,expected[c.co_qualname])
+"""
+    env = {
+        **os.environ,
+        "DISCOPT_ALLOCATION_PROJECTION_MASTER": enabled,
+        "DISCOPT_ROTATED_CONE_ORACLE": enabled,
+    }
+    r = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            script,
+            str(Path(__file__).with_name("allocation_projection_callback_frames.json")),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("encoding", ["large_demand", "weighted_pair", "scaled_cone"])
+def test_paid_rows_cover_verify_point_acceptance(encoding):
+    from discopt.validation.feasibility import verify_point
+
+    m = dm.Model()
+    if encoding == "weighted_pair":
+        x, u = m.continuous("x", lb=0), m.continuous("u", lb=0)
+        y, z = m.binary("y"), m.binary("z")
+        m.subject_to(1000 * x + 1000 * u == 1000)
+        m.subject_to(x - y <= 0)
+        m.subject_to(u - z <= 0)
+        m.minimize(1000 * x * x + 1000 * u * u + y + z)
+        values = np.array([(1 - 4.9e-7) / 2] * 2 + [1, 1])
+        prices = [1.0]
+    else:
+        x = m.continuous("x", lb=0)
+        y = m.binary("y")
+        if encoding == "large_demand":
+            m.subject_to(10 * x == 1000)
+            m.subject_to(x - 200 * y <= 0)
+            m.minimize(x * x)
+            values = np.array([(1000 - 9e-4) / 10, 1])
+            prices = [20.0]
+        else:
+            t = m.continuous("t", lb=0)
+            m.subject_to(x == 1)
+            m.subject_to(x - y <= 0)
+            m.subject_to(1e4 * x * x - t * y <= 0)
+            m.minimize(t + y)
+            values = np.array([1, 1, 1e4 - 0.009])
+            prices = [2e4]
+    ev = _make_evaluator(m)
+    assert verify_point(m, values, evaluator=ev).ok
+    P = paid(m)
+    L, _ = ap.certify(P, prices, ap.Budget(time.perf_counter() + 5))
+    assert L <= ev.evaluate_objective(values)
+
+
+@pytest.mark.parametrize("status", ["infeasible", "unbounded", "error"])
+def test_no_floor_on_nonbounding_status(status):
+    m, *_ = family()
+    setattr(m, ap._PENDING, ap.SolveState(m, True, ap.Certificate(2, ap.signature(m), 0, 1)))
+    r = SolveResult(status=status, bound=None, bound_valid=False)
+    ap.retain_result(m, r)
+    assert r.bound is None and not r.bound_valid
+
+
+def test_backend_exception_keeps_completed_certificate(monkeypatch):
+    m, *_ = family()
+    plan = ap.recognize(m, time.perf_counter() + 5)
+
+    def broken(*args):
+        raise RuntimeError("HiGHS backend failure")
+
+    monkeypatch.setattr(ap, "_lp_point", broken)
+    c = ap.root_bound(plan, 60)
+    assert c.rounds == 1 and c.bound > 2.9
+
+
+def test_stall_stops_counted_rounds(monkeypatch):
+    m, *_ = family()
+    plan = ap.recognize(m, time.perf_counter() + 5)
+    monkeypatch.setattr(ap, "_lp_point", lambda *args: np.ones(1))
+    c = ap.root_bound(plan, 60, deterministic=True)
+    assert c.rounds == 4
+
+
+def test_admission_preserves_limit_and_backdates_ordinary_clock():
+    import inspect
+
+    from discopt._relax.allocation_dispatch import anchor
+    from discopt.solver import solve_model
+
+    m, *_ = family()
+    args = (m,)
+    kwargs = {"time_limit": 60.0}
+    with ap.solve_scope(m):
+        a, k = ap.pre_step(inspect.signature(solve_model), args, kwargs)
+        assert a is args and k is kwargs
+        state = ap._ACTIVE.get()
+        assert state.certificate is not None
+        assert anchor(time.perf_counter(), m) == state.started
+    ap.retain_result(m, SolveResult(status="unknown"))
+
+
+def test_refused_gate_polls_inside_polynomial_work(monkeypatch):
+    m = dm.Model()
+    y = m.binary("y")
+    x = [m.continuous(f"x{i}", lb=0) for i in range(30)]
+    m.minimize(sum(v * v for v in x) + y)
+    ticks = []
+
+    def clock():
+        ticks.append(1)
+        return len(ticks)
+
+    monkeypatch.setattr(ap.time, "perf_counter", clock)
+    with pytest.raises(ap.Refuse, match="deadline"):
+        ap.recognize(m, 100)
+    assert len(ticks) <= 101
+
+
+def test_dominated_floor_reports_no_root_action(monkeypatch, capsys):
+    m, *_ = family()
+    setattr(
+        m, ap._PENDING, ap.SolveState(m, True, ap.Certificate(2, ap.signature(m), 0, 1), 0, True)
+    )
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    ap.retain_result(m, SolveResult(status="feasible", objective=4, bound=3, bound_valid=True))
+    assert "acted=0" in capsys.readouterr().err
+
+
+def test_admitted_allocation_timing_buckets_partition_wall():
+    # A subprocess owns the import-time switch selection.
+    script = """
+from discopt import Model
+m=Model();x=m.continuous('x',lb=0);y=m.binary('y')
+m.subject_to(x==1);m.subject_to(x-y<=0);m.minimize(2*x*x+y)
+r=m.solve(time_limit=2,threads=1,max_nodes=1)
+assert abs(r.wall_time-r.rust_time-r.python_time)<1e-8,(r.wall_time,r.rust_time,r.python_time)
+"""
+    env = {
+        **os.environ,
+        "DISCOPT_ALLOCATION_PROJECTION_MASTER": "1",
+        "DISCOPT_ROTATED_CONE_ORACLE": "0",
+    }
+    r = subprocess.run(
+        [sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=30
+    )
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_box_cap_encloses_native_binary64_rounding():
+    from discopt.validation.feasibility import check_variable_bounds
+
+    m = dm.Model()
+    x = m.continuous("x", lb=0, ub=0.1)
+    u = m.continuous("u", lb=0, ub=0.2)
+    y = m.binary("y")
+    z = m.binary("z")
+    m.subject_to(x + u == 0.2)
+    m.subject_to(x - y <= 0)
+    m.subject_to(u - z <= 0)
+    m.minimize(x * x + u * u + y + z)
+    cap = float(np.float64(0.1) + (np.float64(1e-6) + np.float64(1e-4) * np.float64(0.1)))
+    assert check_variable_bounds(m, np.array([cap, 0.2 - cap, 1, 1])).ok
+    assert paid(m).blocks[0].arcs[0].upper[1] >= ap.Q(cap)
+
+
+def test_deterministic_round_count_ignores_component_clock(monkeypatch):
+    m, *_ = family()
+    plan = ap.recognize(m, time.perf_counter() + 5)
+    monkeypatch.setattr(ap, "_lp_point", lambda *args: np.ones(1))
+    tick = [0]
+
+    def clock():
+        tick[0] += 0.03
+        return 1_000_000 + tick[0]
+
+    monkeypatch.setattr(ap.time, "perf_counter", clock)
+    d = ap.root_bound(plan, 60, deterministic=True, clock=clock)
+    tick[0] = 0
+    w = ap.root_bound(plan, 60, deterministic=False, clock=clock)
+    assert d.rounds == 4 and w.rounds < d.rounds
+
+
+@pytest.mark.parametrize("enabled", ["0", "1"])
+def test_live_pounce_callback_chain_is_baseline(enabled):
+    script = """
+import inspect,json,sys,hashlib
+import numpy as np
+from discopt import Model
+from discopt.solver import _make_evaluator
+import discopt.solvers.nlp_pounce as n
+base=json.load(open(sys.argv[1]))['solvers/nlp_pounce.py']
+m=Model();x=m.continuous('x',lb=-2,ub=2);m.minimize(x*x)
+class Stop(BaseException):pass
+def capture(*a,**k):
+ f=inspect.currentframe().f_back;names=[]
+ while f:
+  c=f.f_code
+  if c.co_filename.endswith('/nlp_pounce.py'):
+   v=[c.co_nlocals,c.co_stacksize,hashlib.sha256(json.dumps(list(c.co_varnames)).encode()).hexdigest(),list(c.co_cellvars),list(c.co_freevars)]
+   assert v==base[c.co_qualname],c.co_qualname
+   names.append(c.co_qualname)
+  f=f.f_back
+ assert names==['solve_nlp.<locals>._solve_with','solve_nlp'],names
+ raise Stop
+n._run_solve=capture
+try:n.solve_nlp(_make_evaluator(m),np.array([1.]))
+except Stop:pass
+else:raise AssertionError('native call boundary was never reached')
+"""
+    env = {
+        **os.environ,
+        "DISCOPT_ALLOCATION_PROJECTION_MASTER": enabled,
+        "DISCOPT_ROTATED_CONE_ORACLE": enabled,
+    }
+    r = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            script,
+            str(Path(__file__).with_name("allocation_projection_callback_frames.json")),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert r.returncode == 0, r.stdout + r.stderr
