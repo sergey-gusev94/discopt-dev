@@ -133,6 +133,26 @@ def test_validator_boundary_uses_its_looser_bound_route(null):
         )
 
 
+def test_integrality_payment_on_a_shared_box_facet():
+    from discopt.validation.feasibility import verify_point
+
+    m = dm.Model("box and triangle")
+    x = m.continuous("x", lb=0, ub=10)
+    z = m.continuous("z", lb=0, ub=10)
+    a, b = m.binary("a"), m.binary("b")
+    m.subject_to(0.01 * (a + b) == 0.01)
+    m.subject_to(x + z + 40 * a <= 60)  # first option is the whole box
+    m.subject_to(x + z + 40 * b <= 50)  # second option is a triangle
+    m.maximize(x + z)
+    cuts, details = prepare(m)
+    assert cuts and details
+    point = np.array([10.0 + 0.9999 * 0.001001, 0.0, 1.0 - 0.9999e-5, 0.0])
+    assert verify_point(m, point).ok
+    assert all(
+        sum(Q(v) * Q(float(point[i])) for i, v in row.items()) <= Q(side) for row, side in cuts
+    )
+
+
 def test_expired_deadline_refuses_before_a_result():
     m, *_ = model(null=True)
     before = model_fingerprint(m)
