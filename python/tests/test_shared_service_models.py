@@ -25,6 +25,7 @@ def active_solve(fn, monkeypatch, enabled=True):
     monkeypatch.setattr(_solve_features, 'enabled', lambda switch: enabled and switch == _solve_features.STATION)
     monkeypatch.setattr(_solve_features, 'AVAILABLE', {switch: False for switch in _solve_features.AVAILABLE})
     monkeypatch.setattr(core._dissection_layouts_entry, 'AVAILABLE', False)
+    monkeypatch.setattr(core, '_ONEHOT_TRANSPORT_ENABLED', False)
     return core._solve_leaves_model_unchanged(fn)
 
 
@@ -235,14 +236,17 @@ def test_retained_action_charges_once_and_restores_rows(monkeypatch):
     assert tuple(m._constraints) == rows
 
 
-def test_main_dispatcher_keeps_station_and_parent_preparation(monkeypatch):
+@pytest.mark.parametrize('expanded', [False, True])
+@pytest.mark.parametrize('outcome', ['ordinary', 'complete', 'error'])
+def test_main_dispatcher_keeps_conditioned_lifecycle(monkeypatch, expanded, outcome):
     from discopt import _solve_features
     from discopt.modeling import core
     from discopt._relax import shared_service
     m = station()
     rows = tuple(m._constraints)
     retained = m._variables[0] >= 0
-    seen = []
+    result = SimpleNamespace()
+    seen, sessions = [], set()
     clock = [100.]
     monkeypatch.setattr(time, 'perf_counter', lambda: clock[0])
     def station_step(model, seconds, owner_started=None):
@@ -254,20 +258,44 @@ def test_main_dispatcher_keeps_station_and_parent_preparation(monkeypatch):
         clock[0] += .5
         seen.append('parent')
         return [retained]
+    def conditioned_step(model, fn, args, kwargs):
+        assert len(model._constraints) == len(rows)+1+int(expanded)
+        assert model not in sessions
+        sessions.add(model)
+        seen.append('conditioned')
+        return (result if outcome == 'complete' else None), args, kwargs
+    def conditioned_finish(model, finished):
+        assert model in sessions
+        sessions.remove(model)
+        assert finished is (None if outcome == 'error' else result)
+        assert len(model._constraints) == len(rows)+1+int(expanded)
+        seen.append('finish')
     def solve(model, time_limit=17.):
-        assert time_limit == 18.25
-        assert len(model._constraints) == len(rows)+2
+        assert time_limit == 19.-.25-(.5 if expanded else 0.)
+        assert len(model._constraints) == len(rows)+1+int(expanded)
         seen.append('solve')
-        return SimpleNamespace()
+        if outcome == 'error':
+            raise RuntimeError('ordinary solve failed')
+        return result
     monkeypatch.setattr(feature, 'prepare', station_step)
     monkeypatch.setattr(shared_service, 'prepare', parent_step)
     monkeypatch.setattr(core, '_station_entry', entry, raising=False)
+    monkeypatch.setattr(core, '_ONEHOT_TRANSPORT_ENABLED', True)
+    monkeypatch.setattr(core, '_onehot_transport_step', conditioned_step)
+    monkeypatch.setattr(core, '_onehot_transport_finish', conditioned_finish)
     monkeypatch.setattr(core._dissection_layouts_entry, 'AVAILABLE', False)
+    monkeypatch.setattr(_solve_features, 'OWNERSHIP_INSTALLED', expanded)
     monkeypatch.setattr(_solve_features, 'AVAILABLE', {switch: False for switch in _solve_features.AVAILABLE})
     monkeypatch.setattr(_solve_features, 'enabled', lambda switch: switch in (_solve_features.STATION, _solve_features.SHARED_SERVICE))
-    core._solve_leaves_model_unchanged(solve)(m, time_limit=19.)
-    assert seen == ['station', 'parent', 'solve']
-    assert tuple(m._constraints) == rows
+    wrapped = core._solve_leaves_model_unchanged(solve)
+    if outcome == 'error':
+        with pytest.raises(RuntimeError, match='ordinary solve failed'):
+            wrapped(m, time_limit=19.)
+    else:
+        assert wrapped(m, time_limit=19.) is result
+    assert seen == (['station']+(['parent'] if expanded else [])+['conditioned']+
+                    ([] if outcome == 'complete' else ['solve'])+['finish'])
+    assert not sessions and tuple(m._constraints) == rows
 
 
 def test_import_time_snapshot_and_baseline_entry_fingerprints(monkeypatch):
@@ -286,7 +314,8 @@ print(json.dumps([shape(Model.solve),shape(solve_model)]))
 '''
     switches = ('DISCOPT_SHARED_SERVICE_PERSPECTIVE', 'DISCOPT_TRIM_LOSS_CELLS',
                 'DISCOPT_NUCLEAR_ROOT_BOUNDS', 'DISCOPT_CHORDAL_SHOR', 'DISCOPT_FRUSTRATED_CYCLES',
-                'DISCOPT_COMPOSITE_ENVELOPES', 'DISCOPT_FRACTIONAL_HOMOGENIZATION', 'DISCOPT_DISSECTION_LAYOUTS')
+                'DISCOPT_COMPOSITE_ENVELOPES', 'DISCOPT_FRACTIONAL_HOMOGENIZATION', 'DISCOPT_DISSECTION_LAYOUTS',
+                'DISCOPT_ONEHOT_TRANSPORT_FLOOR')
     for defaults in (True, False):
         values = []
         for state in ('0', '1'):
@@ -338,7 +367,8 @@ assert seen == [], seen
     disabled = {name: '0' for name in (
         'DISCOPT_SHARED_SERVICE_PERSPECTIVE', 'DISCOPT_TRIM_LOSS_CELLS',
         'DISCOPT_NUCLEAR_ROOT_BOUNDS', 'DISCOPT_CHORDAL_SHOR', 'DISCOPT_FRUSTRATED_CYCLES',
-        'DISCOPT_COMPOSITE_ENVELOPES', 'DISCOPT_FRACTIONAL_HOMOGENIZATION', 'DISCOPT_DISSECTION_LAYOUTS')}
+        'DISCOPT_COMPOSITE_ENVELOPES', 'DISCOPT_FRACTIONAL_HOMOGENIZATION', 'DISCOPT_DISSECTION_LAYOUTS',
+                'DISCOPT_ONEHOT_TRANSPORT_FLOOR')}
     for state in ('0', '1'):
         subprocess.run([sys.executable, '-c', script], env=dict(os.environ, **disabled,
                        DISCOPT_SHARED_SERVICE_MODELS=state), check=True, capture_output=True, text=True)
