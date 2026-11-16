@@ -95,16 +95,22 @@ class Decline(Exception):
 class _CaptureBudget:
     """Logical visits, references and reserved allocations; shared wall ceiling."""
 
+    __slots__ = ("deadline", "work", "nextcheck")
+
     def __init__(self, deadline):
         self.deadline = deadline
         self.work = 0
+        self.nextcheck = 0
 
     def charge(self, amount=1):
-        if amount < 0 or amount > 500000 - self.work:
+        work = self.work + amount
+        if amount < 0 or work > 500000:
             raise Decline()
-        self.work += amount
-        if time.monotonic() >= self.deadline:
-            raise Decline()
+        self.work = work
+        if work >= self.nextcheck:
+            self.nextcheck = work + 64
+            if time.monotonic() >= self.deadline:
+                raise Decline()
 
 
 def _preflight(model, budget):
