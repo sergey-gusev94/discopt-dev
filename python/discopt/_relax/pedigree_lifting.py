@@ -85,6 +85,13 @@ class Plan:
     packed_quadratic: object = None
 
 
+def coordinate(refs, variable, index):
+    try:
+        return refs[(id(variable), index)]
+    except KeyError as exc:
+        raise Refuse("missing variable incidence") from exc
+
+
 def capture(root, refs, budget):
     """Walk additive chains iteratively; retain squares, including fixed zeros.
 
@@ -130,7 +137,7 @@ def capture(root, refs, budget):
             if isinstance(a, Constant):
                 coef = bounded(coef * exact(a.value))
             elif isinstance(a, Variable) and getattr(a, "shape", None) == ():
-                factors.append(refs[(id(a), 0)])
+                factors.append(coordinate(refs, a, 0))
             elif (
                 isinstance(a, IndexExpression)
                 and isinstance(a.base, Variable)
@@ -141,7 +148,7 @@ def capture(root, refs, budget):
                 index = int(a.index)
                 if not -a.base.size <= index < a.base.size:
                     raise Refuse("index out of bounds")
-                factors.append(refs[(id(a.base), index % a.base.size)])
+                factors.append(coordinate(refs, a.base, index % a.base.size))
             elif isinstance(a, BinaryOp) and a.op == "*":
                 todo.extend((a.left, a.right))
             elif (
@@ -305,6 +312,8 @@ def plan(model, deadline):
             binary = v.var_type in (VarType.INTEGER, VarType.BINARY) and lb == 0 and u == 1
             if not binary and not lb == u == 0:
                 raise Refuse("requires binaries and fixed zeros")
+            if (id(v), j) in refs:
+                raise Refuse("duplicate variable coordinate")
             refs[(id(v), j)] = len(lower)
             lower.append(lb)
             upper.append(u)
@@ -456,6 +465,8 @@ def attempt(model, p, options, deadline):
         raise Refuse("objective readback range")
     rr, cc, dd, rl, ru = [], [], [], [], []
     for row, rhs, sense in rows:
+        if p.packed_quadratic is not None:
+            p.deep_budget.charge(4 * len(row) + 1)
         largest = max([abs(v) for v in row.values()] + [Q(1)])
         scale = Q(1, 2 ** math.frexp(float(largest))[1])
         for i, v in row.items():

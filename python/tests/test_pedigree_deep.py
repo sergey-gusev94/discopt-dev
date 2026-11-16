@@ -3,6 +3,7 @@
 import inspect
 import json
 import os
+import pickle
 import subprocess
 import sys
 import time
@@ -52,6 +53,25 @@ def model(side=3.0, fixed_objective=False):
     return m, selected
 
 
+def test_missing_incidence_and_duplicate_columns_refuse():
+    m, _ = model()
+    foreign = Model().binary("foreign")
+    m.subject_to(foreign <= 1)
+    with pytest.raises(Refuse, match="missing variable incidence"):
+        feature.plan(m, time.perf_counter() + 10)
+    m, _ = model()
+    m._variables.append(m._variables[0])
+    with pytest.raises(Refuse, match="duplicate variable coordinate"):
+        feature.plan(m, time.perf_counter() + 10)
+
+
+def test_enclosing_quadratic_sign_is_part_of_the_gate():
+    m, _ = model()
+    m._constraints[0].body = -m._constraints[0].body
+    with pytest.raises(Refuse, match="positive unique quadratic"):
+        feature.plan(m, time.perf_counter() + 10)
+
+
 @pytest.mark.parametrize("scale", [Q(1, 8), Q(1), Q(7)])
 def test_exact_factor_lattice_and_signed_rounding(scale):
     exact_a = matrix()
@@ -92,29 +112,37 @@ def test_declared_near_tolerance_point_has_paid_extension():
     x = np.zeros(7)
     x[2] = 1 - 0.8e-5  # verifier snaps BEFORE evaluating the quadratic/cardinality
     x[0] = -0.75e-6  # continuous fixed zero is not snapped
-    assert verify_point(m, x, with_objective=True).ok
+    checked = verify_point(m, x, with_objective=True)
+    assert checked.ok and checked.objective == -3.0
     p = feature.plan(m, time.perf_counter() + 10)
     rounded = [0, 0, 1, 0, 0, 0, 0]
     assert not p.packed_quadratic.feasible(rounded)
     assert p.deep_gamma >= Q(0.5e-6)
-    # The paid lattice MILP must still admit an extension of the restored point.
-    import highspy
-
-    h = highspy.Highs()
-    h.setOptionValue("output_flag", False)
-    h.setOptionValue("threads", 1)
-    for i, (lo, hi) in enumerate(zip(p.lower, p.upper)):
-        h.addVar(rounded[i] if i < p.n else lo, rounded[i] if i < p.n else hi)
-    for row, side, sense in p.rows:
-        h.addRow(
-            -highspy.kHighsInf if sense == "<=" else float(side),
-            highspy.kHighsInf if sense == ">=" else float(side),
-            len(row),
-            np.array(list(row), np.int32),
-            np.array([float(v) for v in row.values()]),
-        )
-    h.run()
-    assert h.getModelStatus() == highspy.HighsModelStatus.kOptimal
+    # A fresh process isolates this LP proof from other tests' HiGHS thread
+    # schedulers. The feature itself never resets another user's scheduler.
+    code = """
+import pickle,sys,numpy as np,highspy
+p,rounded=pickle.load(sys.stdin.buffer)
+h=highspy.Highs()
+h.setOptionValue("output_flag",False)
+h.setOptionValue("threads",1)
+h.setOptionValue("time_limit",5.)
+for i,(lo,hi) in enumerate(zip(p.lower,p.upper)):
+ h.addVar(rounded[i] if i<p.n else lo,rounded[i] if i<p.n else hi)
+for row,side,sense in p.rows:
+ h.addRow(-highspy.kHighsInf if sense=="<=" else float(side),
+          highspy.kHighsInf if sense==">=" else float(side),len(row),
+          np.array(list(row),np.int32),np.array([float(v) for v in row.values()]))
+h.run()
+assert h.getModelStatus()==highspy.HighsModelStatus.kOptimal,h.getModelStatus()
+"""
+    subprocess.run(
+        [sys.executable, "-c", code],
+        input=pickle.dumps((p, rounded)),
+        env=dict(os.environ, OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1"),
+        timeout=20,
+        check=True,
+    )
     with pytest.raises(Refuse, match="quadratic"):
         final_check(p, rounded + [0.0] * (len(p.lower) - p.n) + [-3.0], -3.0, -3.0, 1e-6)
 
@@ -180,6 +208,16 @@ def test_source_rows_and_combined_staging_refuse_before_backend(monkeypatch):
     with pytest.raises(Refuse, match="staged row/nonzero storage"):
         feature.plan(m, time.perf_counter() + 10)
     assert before == (len(m._variables), len(m._constraints))
+
+
+def test_failed_private_lp_consumes_a_shared_round(monkeypatch):
+    import highspy
+
+    m, _ = model()
+    monkeypatch.setattr(highspy.Highs, "run", lambda self: highspy.HighsStatus.kError)
+    p = feature.plan(m, time.perf_counter() + 10)
+    assert p.deep_history == []
+    assert p.deep_rounds_left == 31  # one failed LP plus at most 31 cold MILPs
 
 
 def test_original_final_point_and_returned_interval():

@@ -67,7 +67,7 @@ class Budget:
 
     def charge(self, n=1):
         self.work += n
-        if self.work > 64_000_000 or time.perf_counter() > self.deadline:
+        if self.work > 128_000_000 or time.perf_counter() > self.deadline:
             raise Refuse(
                 f"deep work or construction deadline: work={self.work}, visits={self.visits}, "
                 f"remaining={self.deadline - time.perf_counter():.3f}"
@@ -141,7 +141,7 @@ def terms(root, refs, budget):
             if isinstance(a, Constant):
                 coef = _multiply(coef, _scalar_float(a.value))
             elif isinstance(a, Variable) and getattr(a, "shape", None) == ():
-                factors.append(refs[(id(a), 0)])
+                factors.append(legacy.coordinate(refs, a, 0))
             elif (
                 isinstance(a, IndexExpression)
                 and isinstance(a.base, Variable)
@@ -151,7 +151,7 @@ def terms(root, refs, budget):
                 j = int(a.index)
                 if not -a.base.size <= j < a.base.size:
                     raise Refuse("index range")
-                factors.append(refs[(id(a.base), j % a.base.size)])
+                factors.append(legacy.coordinate(refs, a.base, j % a.base.size))
             elif isinstance(a, BinaryOp) and a.op == "*":
                 todo.extend((a.left, a.right))
             elif (
@@ -215,6 +215,7 @@ def recognize(a, selected, budget):
     n = len(a)
     if n == 0 or n * n * 24 + 16 * budget.terms > MAX_BYTES:
         raise Refuse("deep staged storage")
+    budget.charge(2 * n * n)
     diagonal = np.diag(a)
     if (
         not np.array_equal(a, a.T)
@@ -236,11 +237,12 @@ def recognize(a, selected, budget):
         raise Refuse("integer arithmetic range")
     weights = np.array([pow(37, j, prime) for j in range(n)], dtype=np.int64)
     hashes = (k @ weights) % prime
-    candidates = [
-        np.flatnonzero((2 * k[i].astype(np.int64) >= np.diag(k)) & (np.arange(n) != i)).tolist()
-        for i in range(n)
-    ]
-    budget.charge(3 * n * n)
+    candidates = []
+    for i in range(n):
+        budget.charge(n)
+        candidates.append(
+            np.flatnonzero((2 * k[i].astype(np.int64) >= np.diag(k)) & (np.arange(n) != i)).tolist()
+        )
     alive = np.ones(n, dtype=bool)
     queue = deque(range(n))
     queued = set(range(n))
@@ -251,10 +253,10 @@ def recognize(a, selected, budget):
         if not alive[i]:
             continue
         budget.charge(n)
-        remaining = np.flatnonzero(alive)
+        active_ids = np.flatnonzero(alive)
         h = [v for v in candidates[i] if alive[v]]
         found = None
-        if k[i, i] == GRID and np.count_nonzero(k[i, remaining]) == 1:
+        if k[i, i] == GRID and np.count_nonzero(k[i, active_ids]) == 1:
             found = ()
         else:
             for ip, p in enumerate(h):
@@ -273,11 +275,11 @@ def recognize(a, selected, budget):
                         - residual * int(weights[i])
                     ) % prime:
                         continue
-                    budget.charge(len(remaining))
+                    budget.charge(len(active_ids))
                     difference = (
-                        2 * k[i, remaining].astype(np.int64) - k[p, remaining] - k[q, remaining]
+                        2 * k[i, active_ids].astype(np.int64) - k[p, active_ids] - k[q, active_ids]
                     )
-                    if np.any(difference[remaining != i]):
+                    if np.any(difference[active_ids != i]):
                         continue
                     found = (p, q)
                     break
@@ -316,6 +318,7 @@ def recognize(a, selected, budget):
         if d <= 0 or np.any(checked):
             raise Refuse("exact pedigree factor certificate")
         diagonal_q.append(legacy.bounded(scale_q * d / (4 * GRID)))
+    budget.charge(n * n)
     t = np.zeros((n, n), dtype=np.int32)
     for i in order:
         budget.charge(n)
@@ -326,9 +329,11 @@ def recognize(a, selected, budget):
             if np.any(total % 2) or np.max(total) > 2 * DEN:
                 raise Refuse("aggregate denominator ceiling")
             t[i] += (total // 2).astype(np.int32)
+    budget.charge(n * n)
     height = t[np.asarray(selected, dtype=bool)].sum(axis=0, dtype=np.int64)
     denominators, units = [], []
     for j in range(n):
+        budget.charge(n)
         entries = t[np.asarray(selected, dtype=bool), j]
         gcd = math.gcd(DEN, int(np.gcd.reduce(entries, initial=0)))
         denominators.append(DEN // gcd)
@@ -447,6 +452,8 @@ def plan(model, deadline):
             binary = v.var_type in (VarType.BINARY, VarType.INTEGER) and lo == 0 and hi == 1
             if not binary and not lo == hi == 0:
                 raise Refuse("deep domains")
+            if (id(v), j) in refs:
+                raise Refuse("duplicate variable coordinate")
             refs[(id(v), j)] = len(lower)
             lower.append(lo)
             upper.append(hi)
@@ -487,6 +494,7 @@ def plan(model, deadline):
                 if matrix is None:
                     if a is not None or constraint.sense != "<=":
                         raise Refuse("one quadratic upper row required")
+                    budget.charge(total * total)
                     matrix = np.zeros((total, total))
                 i, j = key
                 if c < 0 or matrix[i, j] != 0:
@@ -515,6 +523,7 @@ def plan(model, deadline):
         raise Refuse("deep quadratic row required")
     staging()
     factor = recognize(a, selected, budget)
+    budget.charge(3 * total * total)
     gamma = acceptance_charge(a, selected, qvisits, theta, raw_side, constant)
     normalized_objective = {
         key: value * (-1 if model._objective.sense == ObjectiveSense.MAXIMIZE else 1)
@@ -535,12 +544,16 @@ def plan(model, deadline):
         Q(0),
         Quadratic(a, theta),
     )
+    p.deep_budget = budget
     p.deep_gamma = gamma
     p.deep_epsilon = factor.epsilon_minus
     p.deep_history = history
     p.deep_pricing = pricing
     p.deep_copied_rows = len(affine)
-    p.deep_rounds_left = 32 - len(history)
+    # History contains optimal LPs only. Reserve one slot for a final failed
+    # private LP; the cold loop always permits its first MILP, including after
+    # 31 successful root solves. Either path uses at most 32 solves in total.
+    p.deep_rounds_left = 31 - len(history)
     factor.weights = np.empty((0, 0), dtype=np.int32)
     return p
 
@@ -570,6 +583,7 @@ def separate(factor, selected, objective, affine, side, budget):
             children[p].append(c)
 
     def variable(lo, hi):
+        budget.charge()
         column = n + len(lower)
         lower.append(-up(-lo))
         upper.append(up(hi))
@@ -585,10 +599,13 @@ def separate(factor, selected, objective, affine, side, budget):
     if mandatory > MAX_NEW_ROWS or mandatory + original_count > MAX_ROWS:
         raise Refuse("mandatory deep rows exceed ceiling")
     for i in range(n):
+        budget.charge()
         h.addVar(0, 1 if selected[i] else 0)
     for lo, hi in zip(lower, upper):
+        budget.charge()
         h.addVar(lo, hi)
     for key, value in objective.items():
+        budget.charge()
         if key:
             h.changeColCost(key[0], float(value))
 
@@ -662,6 +679,7 @@ def separate(factor, selected, objective, affine, side, budget):
         x = h.getSolution().col_value
         proposals = []
         for k in active:
+            budget.charge()
             d = factor.denominators[k]
             end = int(factor.height[k] * d)
             j = max(0, min(end - 1, math.floor(d * x[yi[k]])))
@@ -728,6 +746,7 @@ def prepare(signature, args, kwargs):
     try:
         p = plan(model, deadline)
         applicable = acted = True
+        p.deep_budget.deadline = deadline
         mip_rounds = 0
         while True:
             p.deep_rounds_left -= 1
@@ -777,6 +796,8 @@ def price_point(p, point, deadline):
     This refines the same relaxed side, without a second primal model or an
     imported incumbent/cutoff. A full-envelope point that fails still falls back.
     """
+    p.deep_budget.deadline = deadline
+    p.deep_budget.charge(p.n + sum(len(ps) for ps in p.deep_pricing.factor.parents))
     pricing = p.deep_pricing
     f = pricing.factor
     n = p.n
@@ -786,6 +807,7 @@ def price_point(p, point, deadline):
             y[parent] += y[c] / 2
     proposals = []
     for k in pricing.y:
+        p.deep_budget.charge(1 + len(pricing.retained[k]))
         d = f.denominators[k]
         z = y[k] * d
         if z.denominator != 1:
@@ -802,6 +824,7 @@ def price_point(p, point, deadline):
         )
         if envelope < square and j not in pricing.retained[k]:
             proposals.append((square - envelope, k, j))
+    p.deep_budget.charge(len(p.rows))
     nonzeros = sum(len(row) for row, _, _ in p.rows) + sum(bool(key) for key in p.objective) + 1
     added = 0
     for _, k, j in sorted(proposals, reverse=True):
