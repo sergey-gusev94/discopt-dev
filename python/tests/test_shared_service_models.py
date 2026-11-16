@@ -55,6 +55,7 @@ def test_native_float_proposals_have_no_certification_role():
             assert lower == exact
     num, den, _, complete = service_price(list(map(str, d)), '12', raw, 0., 10000)
     assert Q(int(num), int(den)) <= exact
+    assert not complete  # zero deadline is checked at the root, before pruning
 
 
 def test_paid_leaf_oracle_matches_independent_subsets():

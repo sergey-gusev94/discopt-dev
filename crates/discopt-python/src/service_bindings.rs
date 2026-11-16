@@ -53,7 +53,7 @@ pub fn service_propose(
     impl Search {
         fn visit(&mut self, k: usize, load: f64, cost: f64) {
             self.nodes += 1;
-            if self.nodes > self.limit || ((self.nodes & 127) == 0 && Instant::now() >= self.end) {
+            if self.nodes > self.limit || (Instant::now() >= self.end) {
                 return;
             }
             if load >= self.c {
@@ -268,11 +268,14 @@ pub fn service_price(
             }
             let lower = lower.unwrap();
             self.nodes += 1;
-            if self.best.as_ref().is_some_and(|b| !lower.less(b)) {
+            // Every visited node checks the budget, including pruned nodes.
+            // Checking only every 128th unpruned node can miss the deadline
+            // indefinitely on a regularly pruned binary tree.
+            if self.nodes > self.limit || Instant::now() >= self.end {
+                self.complete = false;
                 return Some(lower);
             }
-            if self.nodes > self.limit || ((self.nodes & 127) == 0 && Instant::now() >= self.end) {
-                self.complete = false;
+            if self.best.as_ref().is_some_and(|b| !lower.less(b)) {
                 return Some(lower);
             }
             if k == self.weights.len() {

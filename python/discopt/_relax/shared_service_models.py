@@ -362,7 +362,7 @@ def qualify(model, stations, items, objective, chosen, end):
     return upper, box, objective_error
 
 
-def numerical_prices(stations, n, chosen, end, nodes):
+def numerical_prices(stations, n, chosen, end, nodes, counter=None):
     """Restricted LP and floating pricing propose item prices only."""
     import numpy as np
     pool = {(j, k, tuple(sorted(subset))) for j, (k, subset) in enumerate(chosen)}
@@ -399,6 +399,7 @@ def numerical_prices(stations, n, chosen, end, nodes):
                                          float(st.F*m.c), float(m.K*m.alpha), float(m.b),
                                          float(st.F*st.lo), max(0., end-time.perf_counter()), max(0, 1500000-nodes))
                 nodes += visits
+                if counter is not None:counter[0]=nodes
                 subset = tuple(sorted(subset))
                 if cost(st, k, subset) is not None:
                     pool.add((j, k, subset))
@@ -417,7 +418,7 @@ def integer_support(constant, terms):
             [str(x.numerator*(den//x.denominator)) for x in terms])
 
 
-def paid_price(st, pi, anchors, end, nodes):
+def paid_price(st, pi, anchors, end, nodes, counter=None):
     best = st.F*(st.lo-st.ds)-st.omega
     complete = True
     for k, m in enumerate(st.modes):
@@ -453,6 +454,7 @@ def paid_price(st, pi, anchors, end, nodes):
         num, denominator, visits, finished = _price(weights, str(cap.numerator*(den//cap.denominator)),
             supports, max(0., end-time.perf_counter()), max(0, 2000000-nodes), leaf)
         nodes += visits
+        if counter is not None:counter[0]=nodes
         best = min(best, Q(int(num), int(denominator)))
         complete &= finished
     return best, nodes, complete
@@ -464,17 +466,18 @@ def prepare(model, seconds=5.):
     matched = acted = False
     nodes = 0
     reason = 'unavailable'
+    counter=[0]
     try:
         require(AVAILABLE, 'unavailable')
         stations, items, objective, parser = capture(model)
         matched = True
         chosen = greedy(stations, len(items), end)
         upper, box, objective_error = qualify(model, stations, items, objective, chosen, end)
-        pi, anchors, nodes = numerical_prices(stations, len(items), chosen, end, nodes)
+        pi, anchors, nodes = numerical_prices(stations, len(items), chosen, end, nodes, counter)
         lower = objective.get((), Q(0))+sum(pi)-objective_error
         complete = True
         for j, st in enumerate(stations):
-            bound, nodes, finished = paid_price(st, pi, {k: v for (jj, k), v in anchors.items() if jj == j}, end, nodes)
+            bound, nodes, finished = paid_price(st, pi, {k: v for (jj, k), v in anchors.items() if jj == j}, end, nodes, counter)
             lower += bound
             complete &= finished
         require(time.perf_counter() < end, 'deadline')
@@ -510,6 +513,7 @@ def prepare(model, seconds=5.):
         reason = str(exc) or type(exc).__name__
         return None
     finally:
+        nodes=max(nodes,counter[0])
         elapsed = time.perf_counter()-start
         print(f'[feature] name=shared-service-models applicable={int(matched)} acted={int(acted)} seconds={elapsed:.9f}', file=sys.stderr)
         print(f'[shared-service-models] nodes={nodes} {reason}', file=sys.stderr)
