@@ -279,6 +279,8 @@ def components(rows, lb, ub, integer, work):
                     and len(set(rows[j].a.values()))==1]
         positive=next(r for r in group_rows if next(iter(r.a.values()))>0 and r.b==next(iter(r.a.values())))
         eq=any(r.b==-positive.b and r.a=={v:-a for v,a in positive.a.items()} for r in group_rows)
+        if not eq and len(G)==32:
+            continue  # The null alternative counts toward the 32-option cap.
 
         work.charge()
         gs=set(G)

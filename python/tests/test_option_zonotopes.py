@@ -137,3 +137,40 @@ assert not hasattr(s,'_option_zonotopes_enter')
 '''
     env=dict(os.environ,DISCOPT_OPTION_ZONOTOPES='0',OPENBLAS_NUM_THREADS='1',OMP_NUM_THREADS='1')
     subprocess.run([sys.executable,'-c',script],env=env,check=True,timeout=30)
+
+
+@pytest.mark.parametrize('points',[
+    [[(Q(0),Q(0),Q(0))],[(Q(1),Q(0),Q(0))]],
+    [[(Q(0),Q(0),Q(0)),(Q(1),Q(0),Q(0))],
+     [(Q(0),Q(0),Q(0)),(Q(-1),Q(0),Q(0))]],
+    [[(Q(0),Q(0),Q(0)),(Q(1),Q(0),Q(0)),(Q(0),Q(1),Q(0))],
+     [(Q(0),Q(0),Q(0)),(Q(0),Q(0),Q(1))]],
+])
+def test_three_dimensional_finite_rows_match_disaggregated_support(points):
+    from discopt._relax.option_hull import normals
+    from scipy.optimize import linprog
+    dirs=normals(points,3,Work())
+    assert dirs
+    for weights in [(1.,0.),(0.,1.),(.25,.75),(.5,.5)]:
+        # Independent convex-combination formulation with one column per
+        # option vertex; no projected geometry is used by the oracle.
+        columns=[p for pts in points for p in pts]
+        eq=np.zeros((2,len(columns)));offset=0
+        for k,pts in enumerate(points):
+            eq[k,offset:offset+len(pts)]=1;offset+=len(pts)
+        for n in dirs:
+            c=[-float(sum(a*b for a,b in zip(n,p))) for p in columns]
+            result=linprog(c,A_eq=eq,b_eq=weights,bounds=(0,None),method='highs')
+            expected=sum(w*float(max(sum(a*b for a,b in zip(n,p)) for p in pts))
+                         for w,pts in zip(weights,points))
+            assert result.success and -result.fun==pytest.approx(expected,abs=1e-9)
+
+
+def test_opaque_evaluator_refuses_before_cloning():
+    m,x,*_=model()
+    opaque=dm.custom(lambda x:x,name='caller-owned')
+    m.maximize(opaque(x))
+    before=model_fingerprint(m)
+    with pytest.raises(Refusal,match='opaque evaluator'):
+        prepare(m)
+    assert model_fingerprint(m)==before

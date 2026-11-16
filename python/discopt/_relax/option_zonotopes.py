@@ -131,6 +131,27 @@ def prepare(model, *, deadline=math.inf, work_limit=2_000_000):
         if len(result)+len(cuts)>4096:
             raise Refusal('output budget')
         result.extend(cuts);details.append(detail)
+    if result:
+        # A copied opaque evaluator may retain caller-owned mutable state.
+        # Only admitted models pay for this bounded whole-expression walk.
+        from discopt.modeling.core import (Constant, Variable, Parameter,
+            IndexExpression, BinaryOp, UnaryOp, FunctionCall, MatMulExpression,
+            SumExpression, SumOverExpression)
+        from discopt.serialize import _children
+        known=(Constant,Variable,Parameter,IndexExpression,BinaryOp,UnaryOp,
+               FunctionCall,MatMulExpression,SumExpression,SumOverExpression)
+        stack=[c.body for c in model._constraints]
+        if model._objective is not None:
+            stack.append(model._objective.expression)
+        seen=set()
+        while stack:
+            node=stack.pop();work.charge()
+            if id(node) in seen:
+                continue
+            seen.add(id(node))
+            if type(node) not in known:
+                raise Refusal('opaque evaluator')
+            stack.extend(_children(node))
     return result,details
 
 
