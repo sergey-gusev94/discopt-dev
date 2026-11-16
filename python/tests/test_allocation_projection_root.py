@@ -487,12 +487,14 @@ def test_stall_stops_counted_rounds(monkeypatch):
     assert c.rounds == 4
 
 
-def test_admission_preserves_limit_and_backdates_ordinary_clock():
+def test_admission_preserves_limit_and_backdates_ordinary_clock(monkeypatch):
     import inspect
 
-    from discopt._relax.allocation_dispatch import anchor
+    from discopt._relax import allocation_dispatch as dispatch
     from discopt.solver import solve_model
 
+    monkeypatch.setattr(dispatch, "ROOT_ENABLED", True)
+    monkeypatch.setattr(dispatch, "root", ap, raising=False)
     m, *_ = family()
     args = (m,)
     kwargs = {"time_limit": 60.0}
@@ -501,7 +503,7 @@ def test_admission_preserves_limit_and_backdates_ordinary_clock():
         assert a is args and k is kwargs
         state = ap._ACTIVE.get()
         assert state.certificate is not None
-        assert anchor(time.perf_counter(), m) == state.started
+        assert dispatch.anchor(time.perf_counter(), m) == state.started
     ap.retain_result(m, SolveResult(status="unknown"))
 
 
