@@ -1,4 +1,4 @@
-"""Exact original-model assignment/path certificates. Optional, default off.
+"""Exact original-model assignment/path certificates.
 
 The entry helper returns before ordinary solving. Refusal owns no solver
 arguments, budget or persistent model mutation. Only admitted certificates are
