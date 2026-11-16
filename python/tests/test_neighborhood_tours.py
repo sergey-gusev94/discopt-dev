@@ -109,6 +109,20 @@ def test_refusal_retains_argument_objects_and_model(monkeypatch, args, kwargs):
     assert nt._PLANS.get() is None
 
 
+def test_default_on_can_be_disabled_and_reenabled():
+    env = {k: v for k, v in os.environ.items() if not k.startswith("DISCOPT_")}
+    env.update(OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", RAYON_NUM_THREADS="1")
+    script = """import os
+from discopt._solve_features import NEIGHBORHOOD_TOURS_AVAILABLE, neighborhood_tours_enabled
+assert NEIGHBORHOOD_TOURS_AVAILABLE and neighborhood_tours_enabled()
+os.environ['DISCOPT_NEIGHBORHOOD_TOURS'] = '0'
+assert not neighborhood_tours_enabled()
+os.environ['DISCOPT_NEIGHBORHOOD_TOURS'] = '1'
+assert neighborhood_tours_enabled()
+"""
+    subprocess.run([sys.executable, "-c", script], env=env, check=True, timeout=30)
+
+
 def test_startup_availability_snapshot():
     script = """import os
 from discopt._solve_features import neighborhood_tours_enabled
