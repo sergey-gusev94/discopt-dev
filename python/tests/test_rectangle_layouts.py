@@ -172,7 +172,8 @@ def test_late_refusal_does_not_create_or_reorder_native_cache(monkeypatch, exist
     args = dict(model=m, time_limit=60.0, gap_tolerance=1e-4, kwargs={})
     saved = dict(args)
     monkeypatch.setattr(solver, "_gap_values_converged", lambda *args: False)
-    assert entry.prepare(args) is None
+    remaining = entry.prepare(args)
+    assert isinstance(remaining, float) and 0 <= remaining < 60
     assert args == saved and m.__dict__ == before
     assert list(getattr(m, "_tape_evaluator_cache", {}).items()) == order
 
@@ -263,3 +264,84 @@ def test_pinned_baseline_refusing_frame_chain(mode, switch, tmp_path):
         elif row["file"].endswith("/threading.py"):
             row["file"] = "stdlib/threading.py"
     assert actual == fixture["worker" if mode == "worker" else "inline_off"]
+
+
+@pytest.mark.parametrize("bound", [-9.999e19, 9.999e19])
+def test_default_or_unbounded_centre_box_refuses(bound):
+    m = layout_model()
+    v = m._variables[0]
+    if bound < 0:
+        v.lb = np.array(bound)
+    else:
+        v.ub = np.array(bound)
+    with pytest.raises(Refusal):
+        Layout(m, Budget())
+
+
+def test_admitted_failure_pays_elapsed_time_and_unexpected_exception(monkeypatch):
+    import discopt._rectangle_layouts_entry as entry
+    import discopt.solvers.rectangle_layouts as layout
+
+    monkeypatch.setattr(entry, "AVAILABLE", True)
+    monkeypatch.setenv("DISCOPT_RECTANGLE_LAYOUTS", "1")
+    clock = [100.0]
+    monkeypatch.setattr(entry.time, "perf_counter", lambda: clock[0])
+
+    def fail(*args):
+        clock[0] += 0.25
+        raise KeyError("unrecognized proposal")
+
+    monkeypatch.setattr(layout, "search", fail)
+    args = dict(model=layout_model(), time_limit=60.0, gap_tolerance=1e-4, kwargs={})
+    assert entry.prepare(args) == 59.75
+    assert args["time_limit"] == 60.0
+    args["time_limit"] = 0.1
+    assert entry.prepare(args) == 0.0
+
+
+def test_remaining_time_is_used_by_ordinary_solve(monkeypatch):
+    import inspect
+
+    import discopt.solver as solver
+
+    class Captured(BaseException):
+        pass
+
+    original_clock = solver.time.perf_counter
+    observed = []
+
+    def clock():
+        frame = sys._getframe(1)
+        if frame.f_code.co_name == "solve_model" and frame.f_locals.get("_spent") == 37.5:
+            observed.append(frame.f_locals["time_limit"])
+            raise Captured()
+        return original_clock()
+
+    monkeypatch.setattr(solver, "_rectangle_layouts_prepare", lambda args: 37.5)
+    monkeypatch.setattr(solver.time, "perf_counter", clock)
+    with pytest.raises(Captured):
+        inspect.unwrap(solver.solve_model)(layout_model(), time_limit=60.0)
+    assert observed == [37.5]
+
+
+def test_nested_solves_skip_gate(monkeypatch):
+    import discopt._rectangle_layouts_entry as entry
+    import discopt.debug as debug
+    import discopt.solver as solver
+
+    monkeypatch.setattr(entry, "AVAILABLE", True)
+    monkeypatch.setenv("DISCOPT_RECTANGLE_LAYOUTS", "1")
+    args = dict(model=layout_model(), time_limit=60.0, gap_tolerance=1e-4, kwargs={})
+    monkeypatch.setattr(debug._TLS, "depth", 2, raising=False)
+    assert entry.prepare(args) is None
+    monkeypatch.setattr(debug._TLS, "depth", 1)
+    token = solver._IPX_CHEAP_FIRST_IN_PROBE.set(True)
+    try:
+        assert entry.prepare(args) is None
+    finally:
+        solver._IPX_CHEAP_FIRST_IN_PROBE.reset(token)
+    token = solver._IPX_RACE_ARM.set("role1")
+    try:
+        assert entry.prepare(args) is None
+    finally:
+        solver._IPX_RACE_ARM.reset(token)

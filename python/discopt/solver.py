@@ -14661,7 +14661,9 @@ def solve_model(
     # Complete optional preparation before ordinary clocks and recursion.
     # Reuse an existing local: the baseline caller-frame layout is unchanged.
     _spent = _rectangle_layouts_prepare(locals())
-    if _spent is not None:
+    if isinstance(_spent, float):
+        time_limit = _spent
+    elif _spent is not None:
         return _spent
     _solve_t0 = time.perf_counter()
 

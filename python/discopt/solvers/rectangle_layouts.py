@@ -266,7 +266,8 @@ class Layout:
         self.hi = []
         for v in self.centers:
             lo, hi = self.bounds[v]
-            require(math.isfinite(lo) and math.isfinite(hi))
+            number(lo)
+            number(hi)
             if caps[v]:
                 lo = max(lo, 0.0)
                 hi = min(hi, *(exact_float(x) for x in caps[v]))
