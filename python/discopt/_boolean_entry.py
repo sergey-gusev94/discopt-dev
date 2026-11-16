@@ -2,6 +2,7 @@
 
 import time
 from contextvars import ContextVar
+
 from discopt import _boolean_availability as availability
 from discopt._feature_markers import feature_marker
 
@@ -19,6 +20,9 @@ def attempt(entry):
         return False
     started = time.perf_counter()
     activity = {}
+    level_activity = {}
+    level_started = None
+    level_acted = False
     result = None
     try:
         if (
@@ -62,14 +66,26 @@ def attempt(entry):
             activity=activity,
         )
         if result is None and availability.levels_enabled():
+            level_started = time.perf_counter()
             from discopt.solvers.boolean_levels import try_solve_levels
 
-            result = try_solve_levels(entry["model"], deadline=stop, activity=activity)
+            result = try_solve_levels(entry["model"], deadline=stop, activity=level_activity)
+            level_acted = result is not None
+            activity["applicable"] = activity.get("applicable", False) or level_activity.get(
+                "applicable", False
+            )
         if result is not None:
             result.wall_time = time.perf_counter() - entry["_solve_t0"]
             _result.set(result)
         return result is not None
     finally:
+        level_seconds = 0.0 if level_started is None else time.perf_counter() - level_started
+        feature_marker(
+            "boolean-levels",
+            applicable=level_activity.get("applicable", False),
+            acted=level_acted,
+            seconds=level_seconds,
+        )
         feature_marker(
             "boolean-exact",
             applicable=activity.get("applicable", False),

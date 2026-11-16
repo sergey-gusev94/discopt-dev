@@ -159,3 +159,42 @@ def test_changed_objective_metadata_after_native_work_refuses(monkeypatch, chang
     monkeypatch.setattr(native, "boolean_levels_solve", changed)
     assert try_solve_levels(model, deadline=time.perf_counter() + 60) is None
     assert changed_metadata == [change]
+
+
+def test_public_level_marker_excludes_legacy_activity():
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    code = f"""
+import sys
+sys.path.insert(0, {str(Path(__file__).parent)!r})
+import discopt.modeling as dm
+from test_boolean_levels import layered
+m = dm.Model()
+x = m.binary("x", shape=(3,))
+m.minimize(x[0]*x[1]-x[0]-x[1]+2*x[2])
+assert m.solve(time_limit=60, threads=1).algorithm_route == "exact-boolean"
+r = layered(180).solve(time_limit=60, threads=1)
+assert r.algorithm_route == "exact-boolean-levels"
+assert r.objective == r.bound == 1074
+"""
+    env = dict(
+        os.environ,
+        DISCOPT_BOOLEAN_EXACT="1",
+        DISCOPT_BOOLEAN_EXACT_LEVELS="1",
+        DISCOPT_FEATURE_MARKERS="1",
+    )
+    run = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=90,
+    )
+    lines = [s for s in run.stdout.splitlines() if s.startswith("[feature] name=boolean-levels ")]
+    assert len(lines) == 2
+    assert "applicable=0 acted=0 seconds=0.000000" in lines[0]
+    assert "applicable=1 acted=1 seconds=" in lines[1]
