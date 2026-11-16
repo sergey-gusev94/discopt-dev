@@ -18,7 +18,14 @@ _ACTIVE = ContextVar("option_zonotopes_active", default=False)
 
 
 def _affine(expression, offsets, work):
-    from discopt.modeling.core import Constant, Variable, IndexExpression, BinaryOp, UnaryOp
+    from discopt.modeling.core import (
+        Constant,
+        Variable,
+        IndexExpression,
+        BinaryOp,
+        UnaryOp,
+        SumOverExpression,
+    )
 
     # A postorder walk avoids extra recursive frames on deep NL sums. The cache
     # belongs to this row; every visited reference and merge is budgeted.
@@ -58,11 +65,19 @@ def _affine(expression, offsets, work):
                 raise Refusal("unknown variable index") from None
             memo[id(e)] = ({i: Q(1)}, Q(0), {i: Q(1)}, Q(0), 1)
             continue
-        children = (
-            [e.operand]
-            if typ is UnaryOp and e.op == "neg"
-            else ([e.left, e.right] if typ is BinaryOp and e.op in ["+", "-", "*", "/"] else None)
-        )
+        if typ is SumOverExpression:
+            if len(e.terms) > 262144:
+                raise Refusal("capture references")
+            work.charge(len(e.terms))
+            children = list(e.terms)
+        else:
+            children = (
+                [e.operand]
+                if typ is UnaryOp and e.op == "neg"
+                else (
+                    [e.left, e.right] if typ is BinaryOp and e.op in ["+", "-", "*", "/"] else None
+                )
+            )
         if children is None:
             raise Refusal("nonaffine or unsupported expression")
         if not done:
@@ -70,6 +85,23 @@ def _affine(expression, offsets, work):
             stack.extend((c, False) for c in reversed(children))
             continue
         values = [memo[id(c)] for c in children]
+        if typ is SumOverExpression:
+            aa = {}
+            mm = {}
+            b = Q(0)
+            cmag = Q(0)
+            operations = max(0, len(values) - 1)
+            for a, c, mag, cm, n in values:
+                work.charge(len(a) + len(mag) + 1)
+                for i, v in a.items():
+                    aa[i] = work.number(aa.get(i, Q(0)) + v)
+                for i, v in mag.items():
+                    mm[i] = work.number(mm.get(i, Q(0)) + v)
+                b = work.number(b + c)
+                cmag = work.number(cmag + cm)
+                operations += n
+            memo[id(e)] = ({i: v for i, v in aa.items() if v}, b, mm, cmag, operations)
+            continue
         if len(values) == 1:
             a, b, mag, c, n = values[0]
             memo[id(e)] = ({i: -v for i, v in a.items()}, -b, mag, c, n + 1)
@@ -228,7 +260,14 @@ def prepare(model, *, deadline=math.inf, work_limit=4_000_000):
             seen.add(id(node))
             if type(node) not in known:
                 raise Refusal("opaque evaluator")
-            stack.extend(_children(node))
+            if type(node) in (SumOverExpression, FunctionCall):
+                children = node.terms if type(node) is SumOverExpression else node.args
+                if len(children) > 262144:
+                    raise Refusal("capture references")
+                work.charge(len(children))
+                stack.extend(children)
+            else:
+                stack.extend(_children(node))
     return result, details
 
 

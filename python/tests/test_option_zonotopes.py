@@ -368,3 +368,14 @@ def test_sos_constraints_refuse_without_reading_an_algebraic_body(monkeypatch):
     saved = dict(entry)
     assert enter(entry) is None and entry == saved
     assert model_fingerprint(m) == before
+
+
+def test_native_canonical_sum_rows_preserve_hull_detection():
+    from discopt.modeling.core import SumOverExpression
+
+    m, *_ = model()
+    for con in m._constraints:
+        con.body = SumOverExpression([con.body])
+    before = model_fingerprint(m)
+    cuts, details = prepare(m)
+    assert cuts and details and model_fingerprint(m) == before
