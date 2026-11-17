@@ -121,3 +121,18 @@ def test_early_certificate_preserves_public_declaration_validation(monkeypatch):
     assert levels.try_solve_levels(model, deadline=entry.time.perf_counter() + 60) is None
     with pytest.raises(ValueError, match="Duplicate variable name"):
         model.solve(time_limit=60, threads=1)
+
+
+def test_level_action_uses_the_remaining_outer_deadline(monkeypatch):
+    import discopt.modeling.core as core
+
+    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT", "1")
+    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT_LEVELS", "1")
+    monkeypatch.setattr(entry.time, "perf_counter", lambda: 100.0)
+    monkeypatch.setattr(core, "_polar_current_deadline", lambda: 130.0)
+    calls = []
+    monkeypatch.setattr(levels, "try_solve_levels", lambda *a, **k: calls.append(k["deadline"]))
+    options = dict(model=layered(), time_limit=60)
+    assert entry.attempt(options) is None and calls == [130.0]
+    assert options["time_limit"] == 60
+    entry.clock_start(options["model"], 100)

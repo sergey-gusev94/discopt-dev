@@ -19,7 +19,7 @@ def levels_enabled():
 
 def attempt(entry):
     """Return a complete result or None; keep all state out of solve frames."""
-    from discopt.modeling.core import _SOLVE_DEPTH
+    from discopt.modeling.core import _SOLVE_DEPTH, _polar_current_deadline
 
     public = "self" in entry
     # A public Model.solve already tried the caller's source. Its worker copies
@@ -52,7 +52,11 @@ def attempt(entry):
             return None
         from discopt.solvers.boolean_levels import try_solve_levels
 
-        result = try_solve_levels(model, deadline=started + float(entry["time_limit"]), activity=activity)
+        deadline = started + float(entry["time_limit"])
+        outer_deadline = _polar_current_deadline()
+        if outer_deadline is not None:
+            deadline = min(deadline, outer_deadline)
+        result = try_solve_levels(model, deadline=deadline, activity=activity)
         if result is not None:
             result.wall_time = time.perf_counter() - started
         return result
