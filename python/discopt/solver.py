@@ -15505,10 +15505,10 @@ def solve_model(
     # clamp its own internal budget to the time actually left.
     # Complete optional preparation before ordinary clocks and recursion.
     # Reuse an existing local: the baseline caller-frame layout is unchanged.
-    result = _boolean_levels_entry.attempt(locals())
-    if result is not None:
-        return result
-    del result
+    _spent = _boolean_levels_entry.attempt(locals())
+    if _spent is not None:
+        return _spent
+    del _spent
     _spent = _rectangle_layouts_prepare(locals())
     if isinstance(_spent, float):
         time_limit = _spent

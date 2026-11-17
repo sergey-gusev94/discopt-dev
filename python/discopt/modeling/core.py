@@ -10377,10 +10377,10 @@ class Model:
         TypeError
             If *initial_solution* contains non-Variable keys.
         """
-        result = _boolean_levels_entry.attempt(locals())
-        if result is not None:
-            return result
-        del result
+        _t_solve0 = _boolean_levels_entry.attempt(locals())
+        if _t_solve0 is not None:
+            return _t_solve0
+        del _t_solve0
         if _frustrated_cycles.enabled() and not stream:
             time_limit = _frustrated_cycles.prepare(self, time_limit, True, gap_tolerance, abs_gap_tolerance)
 
