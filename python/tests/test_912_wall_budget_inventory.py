@@ -502,6 +502,10 @@ _SLICE_CATEGORY = {(p, s): c for p, s, c in KNOWN_SLICES}
 
 # (module-relative path, source line, category). See the module docstring.
 KNOWN: tuple[tuple[str, str, str], ...] = (
+    # Counted construction is primary; this 120 s cap is a safety backstop.
+    ("_relax/pedigree_deep.py",
+     "budget = Budget(min(deadline, time.perf_counter() + CLOCK_BACKSTOP))",
+     "residual"),
     # Exact cell search has a separate 1e10 scalar-work limit. This protective
     # remaining-time share can retain only a completed, independently verified
     # frontier certificate; the benchmark decision enables the feature.
@@ -1039,8 +1043,9 @@ def test_residual_count_is_visible():
     # 37 -> 38: frustrated-cycle root separation keeps its role-2 clock.
     # 38 -> 40: two polls of the trim-loss protective time share.
     # 40 -> 41: chordal Shor adds its shared five-second safety cap.
-    assert len(residual) == 41, (
-        f"the #912 residual inventory changed ({len(residual)} entries, expected 41). "
+    # 41 -> 42: optional deep-pedigree construction safety backstop.
+    assert len(residual) == 42, (
+        f"the #912 residual inventory changed ({len(residual)} entries, expected 42). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "
         "backlog — see the module docstring for the evidence and the condition that "

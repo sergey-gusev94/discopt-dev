@@ -16,6 +16,8 @@ from fractions import Fraction as Q
 import numpy as np
 import scipy.sparse as sp
 
+from discopt import _pedigree_features
+
 from discopt.modeling.core import (
     BinaryOp,
     Constant,
@@ -82,6 +84,16 @@ class Plan:
     maximize: bool
     n: int
     delta: Q
+    packed_quadratic: object = None
+
+
+def coordinate(refs, variable, index):
+    try:
+        return refs[(id(variable), index)]
+    except KeyError as exc:
+        if _pedigree_features.DEEP and os.environ.get("DISCOPT_PEDIGREE_DEEP", "0") == "1":
+            raise Refuse("missing variable incidence") from exc
+        raise
 
 
 def capture(root, refs, budget):
@@ -129,7 +141,7 @@ def capture(root, refs, budget):
             if isinstance(a, Constant):
                 coef = bounded(coef * exact(a.value))
             elif isinstance(a, Variable) and getattr(a, "shape", None) == ():
-                factors.append(refs[(id(a), 0)])
+                factors.append(coordinate(refs, a, 0))
             elif (
                 isinstance(a, IndexExpression)
                 and isinstance(a.base, Variable)
@@ -140,7 +152,7 @@ def capture(root, refs, budget):
                 index = int(a.index)
                 if not -a.base.size <= index < a.base.size:
                     raise Refuse("index out of bounds")
-                factors.append(refs[(id(a.base), index % a.base.size)])
+                factors.append(coordinate(refs, a.base, index % a.base.size))
             elif isinstance(a, BinaryOp) and a.op == "*":
                 todo.extend((a.left, a.right))
             elif (
@@ -304,6 +316,12 @@ def plan(model, deadline):
             binary = v.var_type in (VarType.INTEGER, VarType.BINARY) and lb == 0 and u == 1
             if not binary and not lb == u == 0:
                 raise Refuse("requires binaries and fixed zeros")
+            if (
+                (id(v), j) in refs
+                and _pedigree_features.DEEP
+                and os.environ.get("DISCOPT_PEDIGREE_DEEP", "0") == "1"
+            ):
+                raise Refuse("duplicate variable coordinate")
             refs[(id(v), j)] = len(lower)
             lower.append(lb)
             upper.append(u)
@@ -413,12 +431,19 @@ def final_check(p, raw, reported, bound, g):
             or (sense == "==" and v != side)
         ):
             raise Refuse("original row not exactly satisfied")
+    if p.packed_quadratic is not None and not p.packed_quadratic.feasible(r):
+        from .pedigree_deep import PointRefusal
+        raise PointRefusal(r, p.packed_quadratic.value(r))
     z = evaluate(p.objective, r) * (-1 if p.maximize else 1)
     # The actual final discrepancy includes equality, export, evaluation and
     # internal-vs-reported drift; add the readback equality-check allowance.
     E = abs(z - exact(reported)) + exact(8 * math.ulp(max(1, abs(reported))))
     L = min(exact(bound), z - E - exact(g))
     return np.asarray(r, dtype=float), z, L, E
+
+
+def _cutoff_allowance(lowz, highz):
+    return up(exact(1e-6) + exact(16 * math.ulp(max(1.0, abs(float(lowz)), abs(float(highz))))))
 
 
 def attempt(model, p, options, deadline):
@@ -436,6 +461,8 @@ def attempt(model, p, options, deadline):
     from discopt.solvers._gap import reported_gap
     from discopt.solvers.lp_milp_highs import StdForm, _pass_model
 
+    if p.packed_quadratic is not None:
+        p.deep_budget.charge()
     h = highspy.Highs()
     if h.version() != "1.15.1":
         raise Refuse("uncertified HiGHS cutoff adapter version")
@@ -452,6 +479,8 @@ def attempt(model, p, options, deadline):
         raise Refuse("objective readback range")
     rr, cc, dd, rl, ru = [], [], [], [], []
     for row, rhs, sense in rows:
+        if p.packed_quadratic is not None:
+            p.deep_budget.charge(4 * len(row) + 1)
         largest = max([abs(v) for v in row.values()] + [Q(1)])
         scale = Q(1, 2 ** math.frexp(float(largest))[1])
         for i, v in row.items():
@@ -498,6 +527,10 @@ def attempt(model, p, options, deadline):
             != highspy.HighsStatus.kOk
         ):
             raise Refuse("backend node limit")
+    if p.packed_quadratic is not None:
+        g = _cutoff_allowance(lowz, highz)
+        from .pedigree_deep import install_checked_gap_stop
+        install_checked_gap_stop(h, p, options, g)
     if h.run() == highspy.HighsStatus.kError:
         raise Refuse("backend error")
     if h.getModelStatus() not in (
@@ -511,14 +544,20 @@ def attempt(model, p, options, deadline):
     info, sol = h.getInfo(), h.getSolution()
     if info.primal_solution_status != highspy.SolutionStatus.kSolutionStatusFeasible:
         raise Refuse("no final feasible backend incumbent")
-    g = up(exact(1e-6) + exact(16 * math.ulp(max(1.0, abs(float(lowz)), abs(float(highz))))))
-    r, z, L, E = final_check(
-        p,
-        np.asarray(sol.col_value),
-        float(info.objective_function_value),
-        float(info.mip_dual_bound),
-        g,
-    )
+    if p.packed_quadratic is None:
+        g = _cutoff_allowance(lowz, highz)
+    try:
+        r, z, L, E = final_check(
+            p,
+            np.asarray(sol.col_value),
+            float(info.objective_function_value),
+            float(info.mip_dual_bound),
+            g,
+        )
+    except Refuse:
+        if p.packed_quadratic is not None:
+            h.clear()  # release a failed cold solve before a pricing round
+        raise
     zf, lf = float(z), -up(-L)
     gap = reported_gap(zf, lf)
     absolute = options.get("abs_gap_tolerance")
