@@ -779,10 +779,11 @@ scoped [-1,1] policy before preprocessing. The frozen baseline is unchanged.
 `DISCOPT_ALLOCATION_PROJECTION_MASTER` is a default-off measured revision of
 allocation projection. It supplies a paid, independently certified root bound
 for private quadratic allocation and preserves the ordinary solver's status.
-It is retained for the local and side-by-side progress evaluation; it is not a
-default-on claim. It will be decided under the benchmark protocol after its
-code review and measurement. The existing cone feature remains independent.
+The benchmark decision is off, available: five larger unfinished squfl models
+have materially better bounds at 600 seconds, but finished-model time ratios
+are 1.087 at 60 seconds and 1.040 at 600 seconds. Enable it selectively when
+bound progress is useful. The existing default-on cone feature is independent.
 
 | Gate | Scope | Evidence | Verdict |
 | --- | --- | --- | --- |
-| `DISCOPT_ALLOCATION_PROJECTION_MASTER` | Independent tolerance-paid root floor for private positive quadratic allocation | Certificate, accepted-point, baseline-frame and refusal checks; side-by-side measurement pending | **Panel owed; measured revision, default off.** |
+| `DISCOPT_ALLOCATION_PROJECTION_MASTER` | Independent tolerance-paid root floor for private positive quadratic allocation | Certificate, accepted-point, frame and main-reference off checks; five materially better unfinished bounds at 600 seconds, with finished-model overhead | **Off, available; default off.** |

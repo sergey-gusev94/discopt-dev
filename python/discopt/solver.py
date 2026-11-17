@@ -42112,7 +42112,7 @@ def _cone_usable(result, evaluator):
             and result.x is not None and np.all(np.isfinite(result.x)))
 
 def _cone_attempt_options(proxy, options):
-    deadline = getattr(proxy, "_rotated_cone_deadline", None) if _CONE_ENABLED else None
+    deadline = getattr(proxy._evaluator, "_rotated_cone_deadline", None) if _CONE_ENABLED else None
     if not isinstance(deadline, (int, float)):
         return options
     remaining = deadline - time.perf_counter()

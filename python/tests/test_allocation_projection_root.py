@@ -737,3 +737,31 @@ assert abs(r.wall_time-r.rust_time-r.python_time)<1e-8
         [sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=30
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_cone_polish_uses_outer_deadline_after_first_attempt(monkeypatch):
+    from types import SimpleNamespace
+
+    import discopt.solver as solver
+    import discopt.solvers.nlp_pounce as pounce
+    from discopt.solvers import NLPResult, SolveStatus
+
+    now, grants = [0.0], []
+    monkeypatch.setattr(solver, "_CONE_ENABLED", True)
+    monkeypatch.setattr(solver.time, "perf_counter", lambda: now[0])
+
+    def solve(evaluator, start, **kwargs):
+        grants.append(kwargs["options"]["max_wall_time"])
+        if len(grants) == 1:
+            now[0] = 0.2
+            return NLPResult(status=SolveStatus.ITERATION_LIMIT, x=start, objective=1.0)
+        return NLPResult(status=SolveStatus.OPTIMAL, x=start, objective=1.0)
+
+    monkeypatch.setattr(pounce, "solve_nlp", solve)
+    result = solver._solve_node_nlp_pounce(
+        SimpleNamespace(_rotated_cone_deadline=100.0),
+        np.array([0.0]), np.array([-1.0]), np.array([1.0]), None,
+        {"max_wall_time": 1.0}, convex=True,
+    )
+    assert grants == [1.0, 1.0]
+    assert result.status == SolveStatus.OPTIMAL
