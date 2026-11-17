@@ -91,6 +91,73 @@ def test_complete_level_result_precedes_cycle_preparation(monkeypatch):
     assert result.objective == result.bound == 1074
 
 
+
+@pytest.mark.parametrize("route", ["direct", "public"])
+def test_level_refusal_resumes_cycles_before_inherited_completion(route):
+    import json
+    import os
+    from pathlib import Path
+    import subprocess
+    import sys
+
+    # Select startup features before import, isolating the two real Boolean
+    # routes while retaining main's enabled cycle-preparation entry.
+    fixture = json.loads((Path(__file__).parent / "solve_frame_layout.json").read_text())
+    env = {k: v for k, v in os.environ.items() if not k.startswith("DISCOPT_")}
+    env.update({switch: "0" for switch in fixture["off_switches"]})
+    env.update(
+        DISCOPT_BOOLEAN_EXACT="1", DISCOPT_BOOLEAN_EXACT_LEVELS="1",
+        DISCOPT_FRUSTRATED_CYCLES="1", DISCOPT_RECTANGLE_LAYOUTS="0",
+        DISCOPT_DISSECTION_LAYOUTS="0", DISCOPT_FEATURE_MARKERS="0",
+        OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1",
+        RAYON_NUM_THREADS="1",
+    )
+    subprocess.run([sys.executable, "-c", r"""
+import sys
+import discopt.modeling as dm
+import discopt.solver as solver
+from discopt._relax import frustrated_cycles_entry as cycles
+from discopt.solvers import boolean_levels as levels
+
+events = []
+real_levels = levels.try_solve_levels
+real_inherited = solver._try_boolean_entry
+
+def record_levels(*args, **kwargs):
+    result = real_levels(*args, **kwargs)
+    assert result is None, result
+    events.append("levels-refused")
+    return result
+
+def record_preparation(model, time_limit, *args, **kwargs):
+    # Observe placement, leaving the preparation's caller budget unchanged.
+    events.append("cycles-prepared")
+    return time_limit
+
+def record_inherited(options):
+    result = real_inherited(options)
+    assert result is not None, events
+    events.append("inherited-completed")
+    return result
+
+levels.try_solve_levels = record_levels
+cycles.prepare = record_preparation
+solver._try_boolean_entry = record_inherited
+assert cycles.enabled()
+model = dm.Model()
+x = model.binary("x", shape=(2,))
+model.minimize(x[0] * x[1] - x[0] - x[1])
+result = (solver.solve_model if sys.argv[1] == "direct" else dm.Model.solve)(
+    model, time_limit=60, threads=1)
+assert result.status == "optimal", result
+assert result.algorithm_route == "exact-boolean", result.algorithm_route
+assert result.objective == result.bound == -1
+assert events[0] == "levels-refused", events
+assert events[-1] == "inherited-completed", events
+assert events[1:-1] and set(events[1:-1]) == {"cycles-prepared"}, events
+""", route], env=env, check=True, capture_output=True, text=True, timeout=90)
+
+
 def test_shared_validation_import_is_not_incremental_marker_time(monkeypatch):
     monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT", "1")
     monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT_LEVELS", "1")
