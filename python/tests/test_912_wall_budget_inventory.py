@@ -1140,9 +1140,10 @@ def test_carved_slice_residual_count_is_visible():
     # its half-remaining subexpression; neither changes ordinary route budgets.
     # 11 -> 12: the optional conic producer spends part of that same capped
     # chordal Shor grant, with no second grant for fallback or exact checking.
-    assert len(residual) == 14, (
+    # 14 -> 15: the complete-only level attempt has a capped abort backstop.
+    assert len(residual) == 15, (
         f"the carved-slice residual inventory changed ({len(residual)} entries, "
-        "expected 14). If you routed one through _role2_*, drop it from "
+        "expected 15). If you routed one through _role2_*, drop it from "
         "KNOWN_SLICES and lower this number; if you added one, route it "
         "instead.\n" + "\n".join(f"  {p}: {s}" for p, s in residual)
     )
