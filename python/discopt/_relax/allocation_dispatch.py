@@ -43,7 +43,10 @@ def anchor(now, model):
             and state.anchor_pending
         ):
             state.anchor_pending = False
-            return state.started
+            # Other main pre-steps may already deduct their own time from
+            # time_limit. Charge only allocation work missing from this clock;
+            # an earlier clock owner may already include part or all of it.
+            return now - min(state.gate_seconds, max(0.0, now - state.started))
     return now
 
 

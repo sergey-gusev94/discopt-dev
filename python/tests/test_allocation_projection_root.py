@@ -508,7 +508,9 @@ def test_admission_preserves_limit_and_backdates_ordinary_clock(monkeypatch):
         assert a is args and k is kwargs
         state = ap._ACTIVE.get()
         assert state.certificate is not None
-        assert dispatch.anchor(time.perf_counter(), m) == state.started
+        now = time.perf_counter()
+        assert dispatch.anchor(now, m) == now - state.gate_seconds
+        assert dispatch.anchor(now, m) == now
     ap.retain_result(m, SolveResult(status="unknown"))
 
 
@@ -765,3 +767,33 @@ def test_cone_polish_uses_outer_deadline_after_first_attempt(monkeypatch):
     )
     assert grants == [1.0, 1.0]
     assert result.status == SolveStatus.OPTIMAL
+
+
+@pytest.mark.parametrize("ordinary_clock,expected", [(17.0, 15.0), (11.0, 10.0), (8.0, 8.0)])
+def test_anchor_charges_only_allocation_work_missing_from_main_clock(
+    monkeypatch, ordinary_clock, expected
+):
+    from discopt._relax import allocation_dispatch as dispatch
+
+    m, *_ = family()
+    monkeypatch.setattr(dispatch, "ROOT_ENABLED", True)
+    monkeypatch.setattr(dispatch, "root", ap, raising=False)
+    with ap.solve_scope(m):
+        state = ap._ACTIVE.get()
+        state.started, state.gate_seconds, state.anchor_pending = 10.0, 2.0, True
+        assert dispatch.anchor(ordinary_clock, m) == expected
+        assert dispatch.anchor(ordinary_clock, m) == ordinary_clock
+
+
+def test_zero_cost_refusal_preserves_another_prestep_time_deduction(monkeypatch):
+    from discopt._relax import allocation_dispatch as dispatch
+
+    m, *_ = family()
+    monkeypatch.setattr(dispatch, "ROOT_ENABLED", True)
+    monkeypatch.setattr(dispatch, "root", ap, raising=False)
+    with ap.solve_scope(m):
+        state = ap._ACTIVE.get()
+        state.started, state.gate_seconds, state.anchor_pending = 0.0, 0.0, True
+        # Another pre-step spent three seconds and returned time_limit=7.
+        start = dispatch.anchor(3.0, m)
+        assert 7.0 - (3.0 - start) == 7.0
