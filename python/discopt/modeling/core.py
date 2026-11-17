@@ -61,6 +61,7 @@ from typing import (
 import numpy as np
 
 from discopt import _dissection_layouts_entry, _solve_features
+from discopt import _boolean_levels_entry
 from discopt._relax import frustrated_cycles_entry as _frustrated_cycles
 from discopt._solve_features import NEIGHBORHOOD_TOURS_AVAILABLE as _TOURS_AVAILABLE
 if _TOURS_AVAILABLE:
@@ -10376,12 +10377,18 @@ class Model:
         TypeError
             If *initial_solution* contains non-Variable keys.
         """
+        result = _boolean_levels_entry.attempt(locals())
+        if result is not None:
+            return result
+        del result
         if _frustrated_cycles.enabled() and not stream:
             time_limit = _frustrated_cycles.prepare(self, time_limit, True, gap_tolerance, abs_gap_tolerance)
 
         # Entry clock: includes an enabled polar gate before this body. The #844
         # fallback caps its budget at what is left of the requested time_limit.
-        _t_solve0 = _polar_solve_clock_start(self, "solve", time_limit)
+        _t_solve0 = _boolean_levels_entry.clock_start(
+            self, _polar_solve_clock_start(self, "solve", time_limit)
+        )
         # Count either gate's prework once. A polar entry clock may already
         # include the trim-loss attempt; otherwise its elapsed time is charged
         # here, before ordinary routing and the #844 fallback use the budget.

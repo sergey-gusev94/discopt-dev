@@ -358,6 +358,8 @@ def _scan_carved_slice() -> set[tuple[str, str]]:
 # time that gates nothing. (The gate it feeds, when there is one, is recorded
 # separately in ``KNOWN`` under its own category.)
 KNOWN_SLICES: tuple[tuple[str, str, str], ...] = (
+    # Counted admission; the capped abort can still decide whether DP completes.
+    ("solvers/boolean_levels.py", "min(max_action_seconds, max(0.0, backstop - time.perf_counter()))", "residual"),
     # The optional IPM receives part of the same capped feature grant, leaving
     # room for local fallback and exact checking. It never receives a new grant.
     (

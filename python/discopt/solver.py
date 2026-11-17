@@ -46,6 +46,7 @@ import numpy as np
 # nonlinear bound tightening) are imported lazily at their nonlinear-path call
 # sites, so a pure LP/MILP/MIQP solve never pays JAX/XLA cold-start.
 from discopt import _solve_features
+from discopt import _boolean_levels_entry
 from discopt._feature_markers import feature_marker
 from discopt import _timing
 from discopt._relax import _fallback
@@ -15504,6 +15505,10 @@ def solve_model(
     # clamp its own internal budget to the time actually left.
     # Complete optional preparation before ordinary clocks and recursion.
     # Reuse an existing local: the baseline caller-frame layout is unchanged.
+    result = _boolean_levels_entry.attempt(locals())
+    if result is not None:
+        return result
+    del result
     _spent = _rectangle_layouts_prepare(locals())
     if isinstance(_spent, float):
         time_limit = _spent
@@ -15512,7 +15517,9 @@ def solve_model(
         return _spent
     if _frustrated_cycles.enabled():
         time_limit = _frustrated_cycles.prepare(model, time_limit, False, gap_tolerance, abs_gap_tolerance)
-    _solve_t0 = _polar_solve_clock_start(model, "solve_model", time_limit)
+    _solve_t0 = _boolean_levels_entry.clock_start(
+        model, _polar_solve_clock_start(model, "solve_model", time_limit)
+    )
     if _PARTITION_PATTERNS:
         _solve_t0 = min(_solve_t0,_partition_clock_start(model))
     _prepare_composite_entry(locals())
