@@ -48,6 +48,12 @@ LIFT_DECLINED = {"nvs02": 3, "nvs14": 3, "prob03": 5}
 LIFT_REQUIRED = {"ex1264": 8.6, "ex1265": 10.3}
 
 
+@pytest.fixture(autouse=True)
+def _no_finite_fibers(monkeypatch):
+    """finite-fibers would solve these small models before the route under test runs."""
+    monkeypatch.setenv("DISCOPT_FINITE_FIBERS", "0")
+
+
 def _path(name):
     for d in CORPORA:
         p = os.path.join(d, f"{name}.nl")

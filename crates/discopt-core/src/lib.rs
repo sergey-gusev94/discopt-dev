@@ -13,10 +13,12 @@ pub mod lp;
 pub mod nl_parser;
 pub mod nl_writer;
 pub mod numeric;
+pub mod neighborhood_tours;
 pub mod parallel;
 pub mod presolve;
 pub mod profile;
 pub mod term_classifier;
+pub mod trim_loss_cells;
 
 /// Returns the version string.
 pub fn version() -> &'static str {
@@ -32,3 +34,6 @@ mod tests {
         assert_eq!(version(), "0.2.0");
     }
 }
+
+/// Proposal engine for independently certified fixed-separation layouts.
+pub mod rectangle_layouts;

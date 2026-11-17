@@ -1,0 +1,477 @@
+"""Certificate, numerical boundary, result provenance and import-time off contract."""
+
+import functools
+import inspect
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import tracemalloc
+from fractions import Fraction as Q
+
+import numpy as np
+import pytest
+from discopt import Model
+from discopt._relax.pedigree_lifting import (
+    Refuse,
+    facets,
+    final_check,
+    plan,
+    prepare,
+)
+
+
+def _run_step(original, *args, **kwargs):
+    result, args, kwargs = prepare(inspect.signature(original), args, kwargs)
+    return original(*args, **kwargs) if result is None else result
+
+
+def family():
+    m = Model()
+    x = [m.binary(f"x{i}") for i in range(3)]
+    m.minimize(-x[0] + x[1])
+    m.subject_to(x[0] ** 2 + x[1] ** 2 + x[2] ** 2 + x[0] * x[2] + x[1] * x[2] <= 1)
+    m.subject_to(x[0] + x[1] + x[2] == 1)
+    return m
+
+
+def test_joint_hull_at_all_integer_states():
+    for n in range(1, 9):
+        for selected in (False, True):
+            fs = facets(selected, n)
+            for x in range(2 if selected else 1):
+                for k in range(n + 1):
+                    assert max(a * x + b * k - c for a, b, c in fs) == (2 * x + k) ** 2
+
+
+def test_near_tolerance_extension_and_exact_projection():
+    p = plan(family(), time.perf_counter() + 10)
+    assert float(p.delta) == pytest.approx(28e-6)
+    y = [Q(1) + Q(1, 10**6), -Q(1, 10**6), Q(0)]
+    # Choose epigraph minima for both founders; all exported rows hold exactly.
+    ext = y + [max(a * y[f] + b * y[2] - c for a, b, c in facets(True, 1)) for f in range(2)]
+    for row, side, _ in p.rows[:5]:
+        assert sum(v * ext[i] for i, v in row.items()) <= side
+    assert sum(v * ext[i] for i, v in p.rows[4][0].items()) <= p.rows[4][1]
+
+
+def test_refusals():
+    m = family()
+    # A side arbitrarily below the next lattice level cannot be certified.
+    m._constraints[0].body = m._constraints[0].body + 1e-11
+    with pytest.raises(Refuse, match="parity margin"):
+        plan(m, time.perf_counter() + 10)
+    m = family()
+    m._constraints[0].body = m._constraints[0].body + 0.01 * m._variables[0] * m._variables[1]
+    with pytest.raises(Refuse, match="quarter grid"):
+        plan(m, time.perf_counter() + 10)
+    with pytest.raises(Refuse, match="budget"):
+        plan(family(), time.perf_counter() - 1)
+
+
+@pytest.mark.parametrize("drift", [-2e-7, 2e-7])
+@pytest.mark.parametrize("maximize", [False, True])
+def test_final_bound_uses_actual_drift_both_senses(drift, maximize):
+    p = plan(family(), time.perf_counter() + 10)
+    p.maximize = maximize
+    z = 1.0 if maximize else -1.0
+    raw = np.array([1.0, 0.0, 0.0, 4.0, 0.0, z + drift])
+    r, obj, lower, error = final_check(p, raw, z + drift, z - 0.1, 1e-6)
+    assert obj == Q(z)
+    assert lower <= obj - error - Q(1e-6)
+    assert list(r) == [1, 0, 0]
+    # Earlier invalid incumbents are irrelevant to this pure final-state check.
+    bad = raw.copy()
+    bad[:3] = [1, 1, 1]
+    with pytest.raises(Refuse, match="original row"):
+        final_check(p, bad, z + drift, z - 0.1, 1e-6)
+    assert final_check(p, raw, z + drift, z - 0.1, 1e-6)[1] == obj
+
+
+@pytest.mark.parametrize("maximize", [False, True])
+@pytest.mark.parametrize("suboptimal", [False, True])
+def test_corrected_minimum_retains_both_bounds(maximize, suboptimal):
+    from discopt.solvers._gap import reported_gap
+
+    m = family()
+    x0, x1, _ = m._variables
+    if maximize:
+        m.maximize(1000 + x0 - x1)
+    else:
+        m.minimize(-1000 - x0 + x1)
+    p = plan(m, time.perf_counter() + 10)
+    # The child-only incumbent is feasible but one unit worse than the optimum.
+    raw = np.array([0, 0, 1, 1, 1, -1000.0] if suboptimal else [1, 0, 0, 4, 0, -1001.0])
+    backend_bound = -1001.0
+    _, z, lower, error = final_check(p, raw, raw[-1], backend_bound, 1e-6)
+    if suboptimal:
+        assert z == -1000
+        assert lower == Q(-1001)  # The backend bound, below the charged incumbent.
+        assert reported_gap(float(z), float(lower)) > 1e-4
+        assert z - lower > Q(1e-6)
+    else:
+        assert z == -1001
+        assert lower == z - error - Q(1e-6) < Q(backend_bound)
+
+
+def test_missing_bound_wrong_incumbent_and_uncertain_original_refuse():
+    p = plan(family(), time.perf_counter() + 10)
+    raw = np.array([1.0, 0.0, 0.0, 4.0, 0.0, -1.0])
+    with pytest.raises(Refuse):
+        final_check(p, raw, -1, None, 1e-6)
+    with pytest.raises(Refuse, match="cutoff incumbent"):
+        final_check(p, raw, -2, -3, 1e-6)
+    with pytest.raises(Refuse, match="sentinel"):
+        final_check(p, raw, -1, 1e20, 1e-6)
+    with pytest.raises(Refuse, match="above incumbent"):
+        final_check(p, raw, -1, 0, 1e-6)
+    p.original_rows.append(({(0,): Q(1)}, Q(1) - Q(1, 10**12), "<="))
+    with pytest.raises(Refuse, match="exactly"):
+        final_check(p, raw, -1, -2, 1e-6)
+
+
+def test_remaining_time_fallback_and_no_mutation(monkeypatch):
+    import discopt._relax.pedigree_lifting as feature
+
+    m = family()
+    constraints, variables = list(m._constraints), list(m._variables)
+    received = []
+
+    def original(model, time_limit=10.0):
+        received.append(time_limit)
+        return "fallback"
+
+    def fail(*args):
+        time.sleep(0.01)
+        raise Refuse("invalid final rounding")
+
+    monkeypatch.setattr(feature, "attempt", fail)
+    assert _run_step(original, m, time_limit=10) == "fallback"
+    assert 0 < received[0] < 9.995
+    assert all(a is b for a, b in zip(m._constraints, constraints))
+    assert all(a is b for a, b in zip(m._variables, variables))
+
+
+def _fresh_attempt(options, conflict=False):
+    # HiGHS owns one process-wide thread scheduler. The adapter requests one
+    # thread and refuses an incompatible existing scheduler, without resetting
+    # other users' state. Test the fresh solve in its promised fresh context.
+    script = (
+        "import json,time,highspy\n"
+        "from discopt import Model\n"
+        "from discopt._relax.pedigree_lifting import plan,attempt,Refuse\n"
+        + inspect.getsource(family)
+        + "\nm=family();t=time.perf_counter();p=plan(m,t+10)\n"
+    )
+    if conflict:
+        script += (
+            "h=highspy.Highs();h.setOptionValue('output_flag',False);"
+            "h.setOptionValue('threads',2);h.addVar(0,1);h.run()\n"
+        )
+    script += (
+        "try:\n"
+        f" r=attempt(m,p,{options!r},t+10)\n"
+        " print(json.dumps(dict(status=r.status,objective=r.objective,bound=r.bound,"
+        "gap=r.gap,certified=r.gap_certified)))\n"
+        "except Refuse as exc:\n"
+        " print(json.dumps(dict(refused=str(exc))))\n"
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", script], text=True, capture_output=True, check=True, timeout=30
+    )
+    return json.loads(out.stdout.splitlines()[-1])
+
+
+def test_live_fresh_backend_checked_result():
+    import highspy
+
+    if highspy.Highs().version() != "1.15.1":
+        pytest.skip("version-specific cutoff adapter")
+    r = _fresh_attempt({})
+    assert r["objective"] == -1
+    assert r["bound"] <= -1
+    assert r["status"] in ("optimal", "feasible")
+
+
+def test_zero_requested_gap_is_not_replaced_by_default():
+    import highspy
+
+    if highspy.Highs().version() != "1.15.1":
+        pytest.skip("version-specific cutoff adapter")
+    r = _fresh_attempt({"gap_tolerance": 0.0, "abs_gap_tolerance": 0.0})
+    assert r["status"] == "feasible"
+    assert r["gap"] > 0
+    assert not r["certified"]
+
+
+def test_incompatible_backend_scheduler_refuses_without_resetting_it():
+    import highspy
+
+    if highspy.Highs().version() != "1.15.1":
+        pytest.skip("version-specific cutoff adapter")
+    assert _fresh_attempt({}, conflict=True) == {"refused": "backend error"}
+
+
+def test_remaining_affine_rows_have_an_independent_rounding_contract():
+    m = family()
+    m.subject_to(0.1 * m._variables[0] <= 1)
+    with pytest.raises(Refuse, match="affine row grid"):
+        plan(m, time.perf_counter() + 10)
+    m = family()
+    x = m._variables[0]
+    m.subject_to(2**60 * x + x - 2**60 * x <= 0)
+    with pytest.raises(Refuse, match="repeated linear column"):
+        plan(m, time.perf_counter() + 10)
+
+
+def test_variable_budget_refuses_before_building_capture_tables():
+    m = Model()
+    m.binary("many", shape=(1_000_001,))
+    tracing = tracemalloc.is_tracing()
+    if not tracing:
+        tracemalloc.start()
+    initial, _ = tracemalloc.get_traced_memory()
+    tracemalloc.reset_peak()
+    try:
+        with pytest.raises(Refuse, match="variable budget"):
+            plan(m, time.perf_counter() + 10)
+        _, peak = tracemalloc.get_traced_memory()
+        assert peak - initial < 1_000_000
+    finally:
+        if not tracing:
+            tracemalloc.stop()
+
+
+def test_attempt_fallback_preserves_keyword_scopes(monkeypatch):
+    import discopt._relax.pedigree_lifting as feature
+
+    seen = []
+
+    def body(model, time_limit=10.0, deterministic=False):
+        return "ordinary"
+
+    @functools.wraps(body)
+    def original(*args, **kwargs):
+        seen.append((args, kwargs))
+        return body(*args, **kwargs)
+
+    def fail(*args):
+        raise Refuse("final incumbent refused")
+
+    monkeypatch.setattr(feature, "attempt", fail)
+    m = family()
+    assert _run_step(original, m, time_limit=10.0, deterministic=True) == "ordinary"
+    args, kw = seen[0]
+    assert len(args) == 1 and args[0] is m
+    assert kw["deterministic"] is True
+    assert 0 < kw["time_limit"] < 10
+
+
+def test_fast_refusal_keeps_budget_and_json_stdout_clean(capsys, monkeypatch):
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    seen = []
+
+    def original(model, time_limit=20.0, deterministic=False):
+        seen.append((time_limit, deterministic))
+        return "ordinary"
+
+    m = Model()
+    m.continuous("x", lb=0, ub=1)
+    assert _run_step(original, m, time_limit=20.0, deterministic=True) == "ordinary"
+    assert seen == [(20.0, True)]
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert re.fullmatch(
+        r"\[feature\] name=pedigree-lifting applicable=0 acted=0 seconds=[0-9.]+\n", output.err
+    )
+
+
+@pytest.mark.parametrize("positional", [False, True])
+def test_full_recognition_refusal_preserves_original_arguments(positional):
+    # The binary-domain screen passes; a quadratic objective refuses the
+    # pedigree formulation before a plan or backend solve is admitted.
+    m = Model()
+    x, y = m.binary("x"), m.binary("y")
+    m.subject_to(x + y <= 1)
+    m.minimize(x * y)
+
+    def ordinary(model, time_limit=20.0, deterministic=False):
+        pass
+
+    args = (m, 20.0) if positional else (m,)
+    kwargs = {"deterministic": True} if positional else {"time_limit": 20.0, "deterministic": True}
+    result, forwarded_args, forwarded_kwargs = prepare(inspect.signature(ordinary), args, kwargs)
+    assert result is None
+    assert forwarded_args is args and forwarded_kwargs is kwargs
+
+
+@pytest.mark.parametrize("kind", ["slice", "constant", "power", "rhs", "body"])
+def test_non_scalar_capture_refuses_without_typeerror(kind):
+    from discopt._relax.pedigree_lifting import Budget, capture
+
+    m = family()
+    if kind == "slice":
+        X = m.binary("X", shape=(3, 2))
+        with pytest.raises(Refuse, match="scalar"):
+            capture(X[0], {}, Budget(time.perf_counter() + 10))
+        m._constraints[0].body = X[0] ** 2 + X[1] ** 2 + X[2] ** 2 + X[0] * X[2] + X[1] * X[2]
+    elif kind == "constant":
+        from discopt.modeling.core import Constant
+
+        with pytest.raises(Refuse, match="scalar"):
+            capture(Constant(np.array([1.0])), {}, Budget(time.perf_counter() + 10))
+        return
+    elif kind == "power":
+        m._constraints[0].body = m._variables[0] ** np.array([2.0])
+    elif kind == "rhs":
+        m._constraints[0].rhs = np.array([1.0])
+    else:
+        m._constraints[0].body = m.binary("y", shape=(1,))
+    with pytest.raises(Refuse, match="scalar"):
+        plan(m, time.perf_counter() + 10)
+    assert _run_step(lambda model, time_limit=10: "ordinary", m) == "ordinary"
+
+
+def test_negative_scalar_index_has_its_actual_column():
+    from discopt._relax.pedigree_lifting import Budget, capture
+
+    m = Model()
+    x = m.binary("x", shape=(3,))
+    assert capture(x[-1], {(id(x), j): j for j in range(3)}, Budget(time.perf_counter() + 10)) == {
+        (2,): Q(1)
+    }
+
+
+def test_backend_stop_reasons_are_not_all_time_limits():
+    import highspy
+    from discopt._relax.pedigree_lifting import stop_reason
+
+    for status, reason in (
+        ("kOptimal", "unresolved"),
+        ("kTimeLimit", "time_limit"),
+        ("kIterationLimit", "iteration_limit"),
+        ("kSolutionLimit", "solution_limit"),
+        ("kInterrupt", "interrupted"),
+    ):
+        assert stop_reason(getattr(highspy.HighsModelStatus, status)) == reason
+
+
+def test_near_zero_optimum_is_unresolved_after_cutoff_charge():
+    # Exhausting the uncorrected tree does not close the charged zero-objective
+    # interval. The stop label must not invent a time limit.
+    script = """
+import os, json
+os.environ["DISCOPT_PEDIGREE_LIFTING"]="1"
+from discopt import Model
+m=Model(); x=[m.binary('x'+str(i)) for i in range(3)]
+m.minimize(0*x[0]); m.subject_to(x[0]**2+x[1]**2+x[2]**2+x[0]*x[2]+x[1]*x[2]<=1)
+r=m.solve(time_limit=10)
+print(json.dumps([r.status,r.termination,r.gap_certified,r.objective,r.bound]))
+"""
+    out = subprocess.run(
+        [sys.executable, "-c", script], text=True, capture_output=True, check=True, timeout=30
+    )
+    r = json.loads(out.stdout.splitlines()[-1])
+    assert r[:4] == ["feasible", "unresolved", False, 0.0]
+    assert r[4] < -1e-6
+
+
+@pytest.mark.parametrize("kind", ["slice"])
+def test_non_scalar_switch_on_falls_back_to_same_answer(kind):
+    script = """
+import json, numpy as np
+from discopt import Model
+m=Model()
+if KIND == 'slice':
+    X=m.binary('X',shape=(3,2)); y=m.binary('y')
+    m.subject_to(X[0]**2+X[1]**2+X[2]**2+X[0]*X[2]+X[1]*X[2]<=1)
+    m.subject_to(y-X[2]<=0); m.minimize(-y)
+else:
+    x=m.binary('x',shape=(2,)); m.minimize(-x[0])
+    m.subject_to(x[0]**np.array([2.])+x[1]**2<=1)
+r=m.solve(time_limit=20,threads=1,deterministic=True)
+print(json.dumps([r.status,r.objective,r.bound]))
+""".replace("KIND", repr(kind))
+    results = []
+    for switch in ("0", "1"):
+        out = subprocess.run(
+            [sys.executable, "-c", script],
+            env={**os.environ, "DISCOPT_PEDIGREE_LIFTING": switch},
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=40,
+        )
+        results.append(json.loads(out.stdout.splitlines()[-1]))
+        if switch == "1":
+            assert "acted=1" not in out.stderr
+    assert results[0] == results[1]
+    assert results[1][0:2] == ["optimal", -1.0]
+
+
+def test_unknown_static_shape_refuses_before_the_ordinary_route():
+    import discopt.modeling as dm
+
+    m = Model()
+    x = m.binary("x", shape=(3,))
+    m.minimize(dm.sum(x))
+    m.subject_to(dm.sum(x) >= 1)
+    with pytest.raises(Refuse, match="scalar"):
+        plan(m, time.perf_counter() + 10)
+    assert _run_step(lambda model, time_limit=10: "ordinary", m) == "ordinary"
+
+
+def test_pre_step_does_not_intercept_other_timing_layer_callables(monkeypatch):
+    import discopt.solver as solver
+    from discopt.modeling.core import SolveResult
+
+    def unexpected(*args):
+        pytest.fail("pedigree pre-step intercepted a different callable")
+
+    expected = SolveResult(status="feasible", objective=-1, bound=-2)
+
+    def fake(model):
+        return expected
+
+    monkeypatch.setattr(solver, "_pedigree_step", unexpected)
+    assert solver._stamp_layer_timing(fake)(family()) is expected
+
+
+@pytest.mark.parametrize("inner_raises", [False, True])
+def test_refused_attempt_is_not_repeated_in_nested_solves(monkeypatch, inner_raises):
+    import discopt._relax.pedigree_lifting as feature
+    import discopt.solver as solver
+    from discopt.modeling.core import SolveResult
+
+    attempts = []
+
+    def refuse(*args):
+        attempts.append(1)
+        raise Refuse("controlled refusal")
+
+    monkeypatch.setattr(feature, "attempt", refuse)
+    monkeypatch.setattr(
+        solver, "_pedigree_step", functools.partial(prepare, inspect.signature(solver.solve_model))
+    )
+
+    def solve_model(model, time_limit=10, nested=False):
+        solver._GAP_TOLERANCES.append((1e-4, 1e-6))
+        if not nested:
+            wrapped(model, nested=True)
+            wrapped(model, nested=True)
+        elif inner_raises:
+            raise RuntimeError("inner solve")
+        return SolveResult(status="feasible", objective=-1, bound=-2)
+
+    wrapped = solver._stamp_layer_timing(solve_model)
+    assert not solver._GAP_TOLERANCES
+    for expected in (1, 2):
+        if inner_raises:
+            with pytest.raises(RuntimeError, match="inner solve"):
+                wrapped(family())
+        else:
+            wrapped(family())
+        assert len(attempts) == expected
+        assert not solver._GAP_TOLERANCES
