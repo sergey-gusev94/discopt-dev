@@ -178,7 +178,7 @@ def test_public_cube_null_cancellation_refuses_false_certificate(route):
     code = r"""
 import discopt.modeling as dm
 import discopt.solver as solver
-import discopt._boolean_entry as entry
+import discopt._boolean_levels_entry as entry
 import discopt.solvers.boolean_exact as exact
 import discopt.solvers.boolean_levels as levels
 m = dm.Model()
@@ -197,12 +197,15 @@ assert levels.try_solve_levels(m, deadline=time.perf_counter()+60, activity=acti
 assert activity.get("applicable"), "cancellation probe must reach the level kernel"
 if ROUTE == "levels":
     exact.try_solve_boolean = lambda *a, **k: None
-original = solver._try_boolean_entry
+original = entry.attempt if ROUTE == "levels" else solver._try_boolean_entry
 class Refused(Exception): pass
 def checked(args):
     assert not original(args)
     raise Refused
-solver._try_boolean_entry = checked
+if ROUTE == "levels":
+    entry.attempt = checked
+else:
+    solver._try_boolean_entry = checked
 try:
     m.solve(time_limit=60, threads=1)
 except Refused:
@@ -210,7 +213,12 @@ except Refused:
 else:
     raise AssertionError("public entry did not run")
 """.replace("ROUTE", repr(route))
-    env = dict(os.environ, DISCOPT_BOOLEAN_EXACT="1", DISCOPT_BOOLEAN_EXACT_LEVELS="1")
+    env = dict(os.environ, DISCOPT_BOOLEAN_EXACT="1", DISCOPT_BOOLEAN_EXACT_LEVELS=str(int(route == "levels")))
+    # Isolate the inherited public entry from main's other default-on proofs.
+    for name in ("INTEGER_QUADRATIC", "GRID_COUNTS", "REFLECTION_RESCUE", "DIAGONAL_ATTAINMENT",
+                 "FINITE_FIBERS", "NUCLEAR_ROOT_BOUNDS", "BINARY_ALIASES", "COMPOSITE_ENVELOPES",
+                 "TERM_CONVEXITY", "LOG_SPACE_MONOMIALS", "TRIM_LOSS_CELLS"):
+        env["DISCOPT_" + name] = "0"
     subprocess.run([sys.executable, "-c", code], env=env, check=True, timeout=90)
 
 
