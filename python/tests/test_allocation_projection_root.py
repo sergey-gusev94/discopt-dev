@@ -1,6 +1,6 @@
 """Private allocation root certificates and pinned ordinary-frame contract.
 
-The integration pins main bd52b030's entry chain and its changed frame layouts.
+The integration pins current main's entry chain and its changed frame layouts.
 Previously reviewed cone helper/callback layouts stay pinned to frozen baseline;
 only frames whose layout exactly matches main replace the earlier expectation.
 """
