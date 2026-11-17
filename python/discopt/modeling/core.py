@@ -6276,7 +6276,7 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
 # Freeze availability before any solve starts. The disabled path imports no
 # feature code. Preparation and publication return before recursive work.
 _EXCLUSIVE_REGION_POINTS_AVAILABLE = (
-    __import__("os").environ.get("DISCOPT_EXCLUSIVE_REGION_POINTS", "0") == "1"
+    __import__("os").environ.get("DISCOPT_EXCLUSIVE_REGION_POINTS", "1") == "1"
 )
 if _EXCLUSIVE_REGION_POINTS_AVAILABLE:
     from discopt.solvers.exclusive_regions import (

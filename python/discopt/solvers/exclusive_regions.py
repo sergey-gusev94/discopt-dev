@@ -1348,7 +1348,7 @@ def marker(applicable, acted, seconds):
 
 
 def prepare(model, args, kwargs, entry_kind):
-    if os.environ.get("DISCOPT_EXCLUSIVE_REGION_POINTS", "0") != "1":
+    if os.environ.get("DISCOPT_EXCLUSIVE_REGION_POINTS", "1") != "1":
         return
     start = time.perf_counter()
     from discopt.modeling.core import _SOLVE_OWNED_MODELS

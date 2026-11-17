@@ -908,7 +908,7 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "residual",
     ),
     # Exclusive-region recognition has a deterministic 100000-work screen cap.
-    # This default-off feature retains a 0.25 s safety backstop with measured
+    # The feature retains a 0.25 s safety backstop with measured
     # load margin; it can still refuse under exceptional scheduling delays.
     (
         "solvers/exclusive_regions.py",
