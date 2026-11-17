@@ -1226,7 +1226,7 @@ class Certificate:
     envelope: Envelope
 
 
-def certify(model, *, deadline, joint=True):
+def certify(model, *, deadline, joint=True, _shared_import_seconds=None):
     """Return a completed lower-bound certificate or refuse without mutation."""
     # The premise-error contract covers IEEE binary64 arithmetic and the
     # documented <1 ulp pow implementation on the benchmark's two glibc builds:
@@ -1249,8 +1249,16 @@ def certify(model, *, deadline, joint=True):
     start = time.perf_counter()
     budget = Budget(deadline)
     source = capture(model, budget)
+    capture_seconds = time.perf_counter() - start
+    import_started = time.perf_counter()
     from discopt.validation import feasibility
 
+    # Ordinary search imports this same verifier (including scipy.optimize via
+    # validation.__init__). Exclude that shared cost from activity, including
+    # refusals after capture, while leaving the entry-based deadline unchanged.
+    start = time.perf_counter()
+    if _shared_import_seconds is not None:
+        _shared_import_seconds[0] += start - import_started
     if (
         number(feasibility.ABS_TOL) != _ABS_TOL
         or number(feasibility.INT_TOL) != _BINARY_TOL
@@ -1319,7 +1327,9 @@ def certify(model, *, deadline, joint=True):
 
         stronger = subset_floor(costs, n, budget, refine=refine)
         floor = max(floor, stronger.bound + constant - outer.epigraph_loss)
-    return Certificate(down(floor), cheap_value, time.perf_counter() - start, source, outer)
+    return Certificate(
+        down(floor), cheap_value, capture_seconds + time.perf_counter() - start, source, outer
+    )
 
 
 # State exists only for an admitted outer Model.solve. Preparation helpers return
@@ -1362,11 +1372,14 @@ def prepare(model, args, kwargs, entry_kind):
     if not isinstance(limit, (float, int)) or not math.isfinite(limit) or limit <= 0:
         marker(False, False, time.perf_counter() - start)
         return
+    shared_import_seconds = [0.0]
     try:
         route_budget = min(5.0, 0.1 * limit)
-        certificate = certify(model, deadline=start + 0.8 * route_budget)
+        certificate = certify(
+            model, deadline=start + 0.8 * route_budget, _shared_import_seconds=shared_import_seconds
+        )
     except (Refusal, MemoryError, OverflowError, ZeroDivisionError):
-        marker(False, False, time.perf_counter() - start)
+        marker(False, False, time.perf_counter() - start - shared_import_seconds[0])
         return
     states = getattr(_local, "states", None)
     if states is None:

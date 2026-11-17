@@ -645,6 +645,56 @@ def test_native_optimal_result_is_preserved(monkeypatch, old):
     er.cleanup(m)
 
 
+@pytest.mark.parametrize("refuse", [False, True])
+def test_shared_verifier_import_is_not_feature_time_but_keeps_entry_deadline(monkeypatch, refuse):
+    import builtins
+    from types import SimpleNamespace
+
+    model = example()
+    clock = [100.0]
+    monkeypatch.setattr(er, "time", SimpleNamespace(perf_counter=lambda: clock[0]))
+    real_import = builtins.__import__
+
+    def importing(name, *args, **kwargs):
+        result = real_import(name, *args, **kwargs)
+        if name == "discopt.validation":
+            clock[0] += 0.4
+        return result
+
+    monkeypatch.setattr(builtins, "__import__", importing)
+    capture, envelope = er.capture, er.envelope
+
+    def captured(model, budget):
+        assert budget.deadline == 104.0
+        clock[0] += 0.125
+        return capture(model, budget)
+
+    def enclosed(source, budget):
+        assert budget.deadline == 104.0
+        clock[0] += 0.25
+        if refuse:
+            raise er.Refusal("after shared import")
+        return envelope(source, budget)
+
+    monkeypatch.setattr(er, "capture", captured)
+    monkeypatch.setattr(er, "envelope", enclosed)
+    markers = []
+    monkeypatch.setattr(er, "marker", lambda applicable, acted, seconds: markers.append(seconds))
+    monkeypatch.setenv("DISCOPT_EXCLUSIVE_REGION_POINTS", "1")
+    kwargs = {"time_limit": 60.0}
+    try:
+        er.prepare(model, (), kwargs, "solve")
+        if refuse:
+            assert kwargs == {"time_limit": 60.0}
+        else:
+            assert kwargs["time_limit"] == pytest.approx(59.225)
+            result = SolveResult(status="node_limit", objective=None, bound=None)
+            er.finish(model, result)
+        assert markers == pytest.approx([0.375])
+    finally:
+        er.cleanup(model)
+
+
 def test_unused_return_verification_budget_is_not_charged(monkeypatch):
     m = example()
     c = er.certify(m, deadline=time.perf_counter() + 5)
