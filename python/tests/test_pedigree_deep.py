@@ -497,6 +497,35 @@ def test_acted_marker_requires_a_published_result(monkeypatch, publish):
         assert kwargs == {"time_limit": 17}
 
 
+def test_domain_refusal_does_not_charge_shared_setup(monkeypatch):
+    import builtins
+
+    monkeypatch.setattr(_pedigree_features, "LEGACY", True)
+    monkeypatch.setattr(_pedigree_features, "DEEP", True)
+    monkeypatch.setenv("DISCOPT_PEDIGREE_LIFTING", "1")
+    monkeypatch.setenv("DISCOPT_PEDIGREE_DEEP", "1")
+    m = Model()
+    x = m.continuous("x", lb=0, ub=1)
+    m.minimize(x)
+    original_import = builtins.__import__
+
+    def checked_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "binary_multilinear_reform" and globals.get("__name__") == feature.__name__:
+            pytest.fail("domain refusal imported shared ordinary-solve setup")
+        return original_import(name, globals, locals, fromlist, level)
+
+    def ordinary(model, time_limit=17):
+        pass
+
+    markers = []
+    monkeypatch.setattr(builtins, "__import__", checked_import)
+    monkeypatch.setattr(feature, "_marker", lambda a, b, t: markers.append((a, b)))
+    args, kwargs = (m,), {"time_limit": 17}
+    result, next_args, next_kwargs = feature.prepare(inspect.signature(ordinary), args, kwargs)
+    assert result is None and next_args is args and next_kwargs is kwargs
+    assert kwargs == {"time_limit": 17} and markers == [(False, False)]
+
+
 def test_original_final_point_and_returned_interval():
     m, _ = model()
     p = feature.plan(m, time.perf_counter() + 10)

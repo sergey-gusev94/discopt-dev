@@ -456,8 +456,6 @@ def _affine_guard(poly, side, sense, selected, visits):
 
 
 def plan(model, deadline):
-    from .binary_multilinear_reform import _model_carries_unsupported_state
-
     budget = Budget(min(deadline, time.perf_counter() + CLOCK_BACKSTOP))
     if not isinstance(model, legacy.Model):
         raise Refuse("deep model type")
@@ -484,6 +482,10 @@ def plan(model, deadline):
             lower.append(lo)
             upper.append(hi)
             selected.append(binary)
+    # Legacy loads this shared module for domain-admissible models. Refuse
+    # other domains before importing setup that ordinary solving also pays.
+    from .binary_multilinear_reform import _model_carries_unsupported_state
+
     # The shared state predicate scans this already bounded row list.
     budget.charge(len(model._constraints) + 1)
     if _model_carries_unsupported_state(model) or getattr(model, "_complementarities", ()):
