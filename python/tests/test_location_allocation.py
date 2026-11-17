@@ -242,6 +242,52 @@ def test_refusal_marker_reports_measured_time(capsys,monkeypatch):
     assert markers and max(map(float,markers))>0
 
 
+@pytest.mark.parametrize('import_seconds', [.25, 2.])
+def test_marker_excludes_shared_import_but_entry_deadline_counts_it(monkeypatch, capsys, import_seconds):
+    import builtins
+    from discopt.modeling.core import _PREWORK, _SOLVE_DEPTH
+    m, _ = example()
+    depth = _SOLVE_DEPTH.get()
+    clock, imports, deadlines = [100.], [], []
+    monkeypatch.setattr(la, 'AVAILABLE', True)
+    monkeypatch.setenv(la.FLAG, '1')
+    monkeypatch.setenv('DISCOPT_FEATURE_MARKERS', '1')
+    monkeypatch.setattr(_PREWORK, 'seconds', .125, raising=False)
+    monkeypatch.setattr(la.time, 'perf_counter', lambda: clock[0])
+    original_import = builtins.__import__
+    def imported(name, *args, **kwargs):
+        if name == 'discopt.validation.feasibility' and not imports:
+            clock[0] += import_seconds
+            imports.append(name)
+        return original_import(name, *args, **kwargs)
+    monkeypatch.setattr(builtins, '__import__', imported)
+    def capture(model, work):
+        assert model is m
+        deadlines.append(work.deadline)
+        clock[0] += .003
+        raise la.Refuse('test refusal')
+    monkeypatch.setattr(la, 'capture', capture)
+    wrapped = la.enabled_solve(dm.Model.solve)
+    dispatch = next(cell.cell_contents for cell in wrapped.__closure__
+                    if hasattr(cell.cell_contents, 'inner'))
+    ordinary = dm.SolveResult(status='time_limit')
+    def fallback(model, **kwargs):
+        assert model is m and kwargs == {'time_limit': 20., 'threads': 1}
+        assert _PREWORK.seconds == .125 and _SOLVE_DEPTH.get() == depth+1
+        return ordinary
+    monkeypatch.setattr(dispatch, 'inner', fallback)
+    assert wrapped(m, time_limit=20., threads=1) is ordinary
+    assert _SOLVE_DEPTH.get() == depth
+    assert imports == ['discopt.validation.feasibility']
+    assert deadlines == ([101.8] if import_seconds < 1.8 else [])
+    text = capsys.readouterr().err
+    marker = next(line for line in text.splitlines()
+                  if line.startswith('[feature] name=location-allocation'))
+    assert 'applicable=0 acted=0' in marker
+    assert float(marker.rsplit('seconds=', 1)[1]) == pytest.approx(.003 if deadlines else 0.)
+    assert f"stop={'test refusal' if deadlines else 'deadline'}" in text
+
+
 def test_invalid_host_bound_is_replaced_by_certified_floor():
     m,_=example()
     state=la._Call(m,(),{},__import__('inspect').signature(dm.Model.solve))

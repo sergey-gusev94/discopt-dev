@@ -768,6 +768,7 @@ class _Call:
         from discopt.modeling.core import _SOLVE_DEPTH
         self.args, self.kwargs = (model,)+args, kwargs
         self.started = time.perf_counter()
+        self.gate_started = self.started
         self.nested = _SOLVE_DEPTH.get() > 0
         self.depth = _SOLVE_DEPTH.set(_SOLVE_DEPTH.get()+1)
         self.model, self.signature = model, signature
@@ -862,10 +863,17 @@ def _prepare(state):
     # A cheap bounded domain screen precedes polynomial capture.
     require(0 < len(model._variables) <= 4096 and 0 < len(model._constraints) <= 20_000)
     total_budget = min(5.0, limit/10)
+    # The ordinary solve also imports this verifier (and scipy.optimize via
+    # validation's package initializer). Count only work after that shared
+    # import in the activity marker; deadlines and route budgets still include
+    # all time since solve entry, including the import.
+    from discopt.validation.feasibility import verify_point
+    state.gate_started = time.perf_counter()
     work = Work(0.9*total_budget)
+    work.deadline = state.started + 0.9*total_budget
+    work.charge(0)
     data = capture(model, work)
     s = Structure(data, work)
-    from discopt.validation.feasibility import verify_point
     from discopt.solver import _resolve_abs_gap_tolerance
     absolute = _resolve_abs_gap_tolerance(a.get("abs_gap_tolerance"))
     state.applicable = True
@@ -959,7 +967,7 @@ def enabled_solve(original):
                         state.exact = False
                         state.args, state.kwargs = (model,)+args, kwargs
                         _PREWORK.seconds = prework
-                    state.gate_seconds = time.perf_counter()-state.started
+                    state.gate_seconds = time.perf_counter()-state.gate_started
                 return state
             except BaseException:
                 # The wrapper's finally starts only after enter returns. Restore
