@@ -504,6 +504,10 @@ def try_solve_levels(model, *, deadline, activity=None, max_action_seconds=300.0
         ):
             raise _Decline("source changed during native work")
         flat = np.array([_float_exact(v) for v in values])
+        # This entry precedes Model.solve's normal validation. Preserve its
+        # declaration contract (including unique names before packing x).
+        # Failed declarations refuse here and raise on the ordinary path.
+        model.validate()
         shared_started = time.perf_counter()
         from discopt.validation.feasibility import verify_point
 

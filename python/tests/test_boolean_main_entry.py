@@ -111,3 +111,13 @@ def test_shared_validation_import_is_not_incremental_marker_time(monkeypatch):
     assert markers[0]["seconds"] == pytest.approx(0.005)
     # The absolute solve deadline still pays all real elapsed time once.
     assert entry.clock_start(options["model"], clock[0]) == 100
+
+
+def test_early_certificate_preserves_public_declaration_validation(monkeypatch):
+    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT", "1")
+    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT_LEVELS", "1")
+    model = layered(180)
+    model._variables[1].name = model._variables[0].name
+    assert levels.try_solve_levels(model, deadline=entry.time.perf_counter() + 60) is None
+    with pytest.raises(ValueError, match="Duplicate variable name"):
+        model.solve(time_limit=60, threads=1)
