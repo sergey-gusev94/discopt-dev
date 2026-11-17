@@ -14,7 +14,7 @@ def master_enabled():
 
 
 def levels_enabled():
-    return os.environ.get("DISCOPT_BOOLEAN_EXACT_LEVELS", "0").strip().lower() in ("1", "true", "yes", "on")
+    return os.environ.get("DISCOPT_BOOLEAN_EXACT_LEVELS", "1").strip().lower() in ("1", "true", "yes", "on")
 
 
 def attempt(entry):

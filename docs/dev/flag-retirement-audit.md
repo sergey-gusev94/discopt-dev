@@ -205,7 +205,7 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 55 -->
+<!-- live-solver-math-gates: 54 -->
 
 _53 -> 54 (2026-11-14): `DISCOPT_FRUSTRATED_CYCLES` added default-OFF; kept OFF as a documented opt-in after the class C MINLP benchmark decision._
 
@@ -774,4 +774,4 @@ scoped [-1,1] policy before preprocessing. The frozen baseline is unchanged.
 | --- | --- | --- | --- |
 | `DISCOPT_NEIGHBORHOOD_TOURS` | Independent, tolerance-paid neighborhood support and cycle-cover certificates. | The full-set decision run improves all four unfinished affected models without a lost finish or material worsening on A. | **ON by default** after the class G decision: four materially better unfinished bounds, no affected loss, outside ratio 1.000 and gate cost 0.0076%. Opt out with `=0` before import; arguments and native route budgets are unchanged. |
 
-| `DISCOPT_BOOLEAN_EXACT_LEVELS` | Complete exact DP on verified thin levels in a full Boolean quadratic objective; per-solve opt-in while semantic main adaptation is measured. | The incremental decision is on: ten clear sporttournament finishes, no losses. The main-based integration comparison is pending; feature/publication, resource and frame tests accompany it. | Kept as a documented opt-in until main adaptation passes its measurement, then enable by default under the protocol. |
+| `DISCOPT_BOOLEAN_EXACT_LEVELS` | Complete exact DP on verified thin levels in a full Boolean quadratic objective. Default ON; `=0` opts out per solve. | The incremental decision is on: ten clear sporttournament finishes, no losses. Feature/publication, resource and frame tests accompany semantic main adaptation, which is measured before merging. | Graduated after the incremental decision; main integration still requires its separate comparison. |

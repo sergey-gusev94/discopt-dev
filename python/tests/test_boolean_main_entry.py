@@ -23,16 +23,19 @@ def test_switches_are_read_after_import(monkeypatch, master, enabled):
     entry.clock_start(options["model"], 0)
 
 
-def test_default_master_is_on_and_levels_are_off(monkeypatch):
+def test_defaults_are_on_and_explicit_opt_outs_are_dynamic(monkeypatch):
     monkeypatch.delenv("DISCOPT_BOOLEAN_EXACT", raising=False)
     monkeypatch.delenv("DISCOPT_BOOLEAN_EXACT_LEVELS", raising=False)
-    monkeypatch.setattr(levels, "try_solve_levels", lambda *a, **k: pytest.fail("default level route"))
-    assert entry.attempt(dict(model=layered(), time_limit=60)) is None
-    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT_LEVELS", "1")
     calls = []
     monkeypatch.setattr(levels, "try_solve_levels", lambda *a, **k: calls.append(True))
-    assert entry.attempt(dict(model=layered(), time_limit=60)) is None
-    assert calls == [True]
+    options = dict(model=layered(), time_limit=60)
+    assert entry.attempt(options) is None and calls == [True]
+    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT_LEVELS", "0")
+    assert entry.attempt(options) is None and calls == [True]
+    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT_LEVELS", "1")
+    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT", "0")
+    assert entry.attempt(options) is None and calls == [True]
+    entry.clock_start(options["model"], 0)
 
 
 def test_refusal_preserves_arguments_and_debits_only_its_own_clock(monkeypatch):
