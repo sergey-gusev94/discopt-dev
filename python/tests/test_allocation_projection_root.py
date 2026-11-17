@@ -1,4 +1,9 @@
-"""Private allocation root certificates and baseline entry-frame contract."""
+"""Private allocation root certificates and pinned ordinary-frame contract.
+
+The integration pins main bd52b030's entry chain and its changed frame layouts.
+Previously reviewed cone helper/callback layouts stay pinned to frozen baseline;
+only frames whose layout exactly matches main replace the earlier expectation.
+"""
 
 import os
 import subprocess
@@ -173,7 +178,7 @@ def test_incumbent_conflict_drops_floor():
 
 
 @pytest.mark.parametrize("enabled", ["0", "1"])
-def test_entry_frames_equal_frozen_baseline(enabled):
+def test_entry_frames_equal_integration_reference(enabled):
     if sys.version_info[:2] != (3, 12):
         pytest.skip("CPython 3.12 pinned frames")
     script = """
@@ -381,7 +386,7 @@ def test_root_envelope_covers_wider_box_before_route_ownership():
 
 
 @pytest.mark.parametrize("enabled", ["0", "1"])
-def test_full_callback_frame_layout_matches_baseline(enabled):
+def test_full_callback_frame_layout_matches_integration_reference(enabled):
     if sys.version_info[:2] != (3, 12):
         pytest.skip("CPython 3.12 pinned frames")
     script = """

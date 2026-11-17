@@ -23,6 +23,12 @@ from discopt._relax.problem_classifier import dense_Q, extract_qp_data
 TOL = 1e-6
 
 
+@pytest.fixture(autouse=True)
+def _no_finite_fibers(monkeypatch):
+    """finite-fibers would solve these small models before the route under test runs."""
+    monkeypatch.setenv("DISCOPT_FINITE_FIBERS", "0")
+
+
 def _certified_at(r, opt):
     tol = TOL * max(1.0, abs(opt))
     assert r.status == "optimal", (r.status, r.objective, r.bound)
@@ -85,6 +91,8 @@ def shift_spy(monkeypatch):
     would see an unshifted model and this file would test nothing. The recentred
     arm is covered by test_1543_real_instance_shift.py and test_1537_recentre.py."""
     monkeypatch.setenv("DISCOPT_RECENTRE", "0")
+    # integer-quadratic would solve this model before the route under test runs.
+    monkeypatch.setenv("DISCOPT_INTEGER_QUADRATIC", "0")
     calls = {"applied": 0}
     real = solver_mod._miqp_origin_shift
 

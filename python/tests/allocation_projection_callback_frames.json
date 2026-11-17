@@ -218,9 +218,9 @@
       []
     ],
     "_native_kernel_bypass_reasons": [
-      10,
+      11,
       3,
-      "facacc459810ca937e8a591ef9401628c3b33144720a1e3224a6f6362a4f898d",
+      "f3c23d8dcfad3237cb080d79a853891d28c101c604fa45d7799c71b59c5f13e0",
       [],
       []
     ],
@@ -1911,9 +1911,9 @@
       []
     ],
     "_classify_model_convexity": [
-      13,
+      14,
       6,
-      "fda8fb6db592d48923fa65643409c909a9c6ffd8bbba21ea6932d7b0b39a36be",
+      "4fa498530af1a6662d107912d4b5584e493abfbf610356f5775e0090fbff8ebb",
       [],
       []
     ],
@@ -2681,7 +2681,7 @@
     "solve_model": [
       995,
       22,
-      "b075072e44dd4ded1dd37f1d100a4ac862902e0c80a4fec8bda86dba706e199d",
+      "79f19b2234ea48b8debbc45a0ca28597c01cf02a547ad3dbeec5f89e4d8ec586",
       [
         "model",
         "time_limit",
@@ -2746,7 +2746,7 @@
     ],
     "solve_model.<locals>._remaining_budget": [
       0,
-      6,
+      8,
       "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
       [],
       [
@@ -3483,9 +3483,9 @@
       []
     ],
     "_solve_continuous": [
-      77,
+      82,
       17,
-      "ef2bcb0a1ecc5dcc02f7f51395f5c74f71cfd52efd07b744ff619d5f9a255ca5",
+      "98f22411fbeb8dc7c8503f21f4ce5ccb6ce4d448d274636eb283ee80009b350e",
       [
         "model",
         "evaluator",
@@ -3552,7 +3552,7 @@
     ],
     "_solve_pounce_route": [
       47,
-      15,
+      17,
       "58141e978c324c781cc89ec83115326493fe156bd3249279ffeeb79f79ea27a7",
       [
         "time_limit",
@@ -3985,29 +3985,29 @@
     ],
     "_solve_lp_simplex": [
       7,
-      9,
+      11,
       "59cde220821a104fecd74c9a2be1ff6bb55681d2eeac3dbbaa4469b42ce2e885",
       [],
       []
     ],
     "_solve_lp_pounce": [
       11,
-      10,
+      12,
       "3ac280673b473b59c239f3e5df6c48f358989975111f1dc20863ed4d8b0ee602",
       [],
       []
     ],
     "_solve_lp_gurobi": [
       11,
-      11,
+      13,
       "3aeefd3ad9f4d3587f541292308fc8182aae47005544284e3f9b8037784c7185",
       [],
       []
     ],
     "_solve_lp_matrix": [
-      48,
+      49,
       13,
-      "f5ec5ca904db1e36d4e77a986c7bdcfb267b4455953efca5c826448227ba0c36",
+      "cc96fa0940b58a609c57abec26ec4472f38a69a5b4a86abadcbb4fc73cfd5f39",
       [],
       []
     ],
@@ -4089,7 +4089,7 @@
     ],
     "_solve_qp_pounce": [
       10,
-      9,
+      11,
       "ac1c9c62f886f1db879cc27f60490d949f020b6a20faa6c83c0dc5cc83b96135",
       [],
       []
@@ -4103,7 +4103,7 @@
     ],
     "_solve_qp_gurobi": [
       10,
-      9,
+      11,
       "28250b3a1c13c2a0e8645ce66316c23fa7e948c06fea5f60e5b200baadc13040",
       [],
       []
@@ -4124,7 +4124,7 @@
     ],
     "_solve_qcp_gurobi": [
       31,
-      15,
+      16,
       "137f3bb335deab861cb311fcf651eaa49a2bdb99590de52fa057191594200325",
       [],
       []
@@ -4398,9 +4398,9 @@
       []
     ],
     "_solve_qp_matrix": [
-      94,
+      95,
       17,
-      "e737ba1f138de7f03f13d9147b77124972b13d4dea5f64e96c89eeb325301e91",
+      "278d6c36375f083fb66c98baccbb5fe40e275ffb3116d20ad916b0322f59a3a7",
       [
         "want"
       ],
@@ -5054,9 +5054,9 @@
       []
     ],
     "_solve_milp_simplex": [
-      77,
+      78,
       25,
-      "037dd453edfd4f4c5a76d688d6a51342cf2b70ea76a3ec52cf7f348ada0932e0",
+      "683f287f67e4dd4702d6c9ecdbd3c2652364932fafb85744ab7ce2bafcadbd6d",
       [
         "_A_eq_m",
         "_A_ub_m",
@@ -7088,9 +7088,9 @@
       []
     ],
     "carry_validation_guards": [
+      8,
       7,
-      7,
-      "0bbe2093af52245dca999dc9e034b6c4e8feea6be6660ba173d7ee272af6d8ac",
+      "a9ec008751dc5c8a9156a2f01a92a75e6c82788ce4f483b2ad913262f8a0363c",
       [],
       []
     ],
@@ -7180,18 +7180,18 @@
       []
     ],
     "_solve_leaves_model_unchanged": [
-      2,
       3,
-      "ec5635c8cb001e0dbb0bbbb5b7dbac68ce1dfe16181485776f0f31d11646bd6e",
+      3,
+      "1f8156a549569a861700b8a3bbba1ac71186f00431e2c4951a871efe7032cef3",
       [
         "fn"
       ],
       []
     ],
     "_solve_leaves_model_unchanged.<locals>.wrapper": [
-      6,
+      13,
       7,
-      "6fa719d5150bfaf8ea24153322c79ca0d4f86240e12efbed4c0324d337a9568b",
+      "1dfa1e7ff946fc5fea6b9c70b821d175e8267f2ec6323f964ead6e380f363590",
       [],
       [
         "fn"
@@ -7942,7 +7942,7 @@
     "Model.solve": [
       144,
       12,
-      "d9fb13299567e0e4f7a18f5bdab393c489d1f82de5d947997547226eceb6d7b5",
+      "a8157ab4fcdd45b0aa1a64cad9f1b24553948f7488e38ef0a8225ae5e8b8820e",
       [
         "self",
         "time_limit",
@@ -9258,23 +9258,23 @@
       []
     ],
     "_solve_row_equilibrated": [
-      18,
-      8,
-      "94ec6f9a39828328eaf3885f7cfe73172144bf611fad3a1318d643fba56dd897",
+      20,
+      9,
+      "ffb3050ebff7ca9a45b9aee636c2b902e43e4eeb60604d9cc10bc986b2052afd",
       [],
       []
     ],
     "_simplex_dual": [
-      24,
+      25,
       13,
-      "b87371f18b77ed917cb70d4cc2b30826e8f1321dd4a13472c018468d55b90ce2",
+      "120210bb8c5f895a3fb386d3a69624304ade2115b2983ae0b8c8e5cfa60214ab",
       [],
       []
     ],
     "_lp_dual": [
-      21,
+      23,
       10,
-      "f5a7291a02ae3543e44177c31f2bc0272fbee3f08d5b5ae5e7e2362ebf914a67",
+      "b2f4030a710d08ad80bd762b616c8dbd39da8bcd09587a449c65faf2ef2737c3",
       [],
       []
     ],
@@ -9286,9 +9286,9 @@
       []
     ],
     "_safe_bound": [
-      46,
+      47,
       13,
-      "71165f1a4590f91aa9f2b2480b3cd1a2e4018973a647e8eff277e0af85f3a934",
+      "7b67ddafe7fac7b5b48f3f4c81697411841f6e8703b8ac04cb0d8247a401f60f",
       [],
       []
     ]

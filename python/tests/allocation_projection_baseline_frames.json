@@ -1,7 +1,7 @@
 {
   "Model.solve": [
     {
-      "qualname": "_counts_solve_depth.<locals>.wrapper",
+      "qualname": "enabled_solve.<locals>.wrapper",
       "nlocals": 4,
       "stacksize": 5,
       "varnames": [
@@ -12,19 +12,44 @@
       ],
       "cellvars": [],
       "freevars": [
-        "fn"
+        "dispatch"
       ],
-      "bytecode": "c4435b444ca38cda725ee0556939a260133e04382fe55bbdc1697efd83ccf217"
+      "bytecode": "438be927aa2bda83dd3c057699a5226c65cb85ce09d1ccbf27e638c8df30ccea"
+    },
+    {
+      "qualname": "owner_wrapper.<locals>.wrapper",
+      "nlocals": 4,
+      "stacksize": 6,
+      "varnames": [
+        "model",
+        "args",
+        "kwargs",
+        "result"
+      ],
+      "cellvars": [],
+      "freevars": [
+        "_SOLVE_OWNED_MODELS",
+        "fn",
+        "signature"
+      ],
+      "bytecode": "d160285062537845fa7fff3abf5255458e17f671077fda37f81168f478967502"
     },
     {
       "qualname": "_solve_leaves_model_unchanged.<locals>.wrapper",
-      "nlocals": 6,
-      "stacksize": 7,
+      "nlocals": 13,
+      "stacksize": 8,
       "varnames": [
         "model",
         "args",
         "kwargs",
         "owner",
+        "inspect",
+        "prepare",
+        "bound",
+        "allowance",
+        "limit",
+        "started",
+        "rows",
         "result",
         "solution_state_fingerprint"
       ],
@@ -32,7 +57,7 @@
       "freevars": [
         "fn"
       ],
-      "bytecode": "299e43023612fc345f60a6b2c3624cf0d04763269674af32085fb3dd6185ea00"
+      "bytecode": "f2c591e02c174317b3636a120eb53d62f5615195215524335792b3abbde8ec52"
     },
     {
       "qualname": "Model.solve",
@@ -65,6 +90,7 @@
         "debug",
         "kwargs",
         "_refuse_retired_relaxation_options",
+        "result",
         "_ubm_use_counts",
         "_ubm_snapshot",
         "_recentre",
@@ -75,7 +101,6 @@
         "exc",
         "_logging",
         "_unrecentred",
-        "result",
         "solution_state_fingerprint",
         "_exp_exc",
         "examine",
@@ -207,19 +232,60 @@
         "jax_fallback_evaluator"
       ],
       "freevars": [],
-      "bytecode": "4de396c1ad07a13aec487e903271744b28381669d9cbf57fc82bfe00c3380db3"
+      "bytecode": "1822e7efed7838c4a320840fd6aa7d909741a703b6472871eb2067c19ae62379"
     }
   ],
   "solve_model": [
     {
+      "qualname": "_scoped_composite_envelopes.<locals>.wrapped",
+      "nlocals": 4,
+      "stacksize": 6,
+      "varnames": [
+        "model",
+        "args",
+        "kwargs",
+        "solve_scope"
+      ],
+      "cellvars": [],
+      "freevars": [
+        "fn"
+      ],
+      "bytecode": "f9aad275ffa250745302f249449b6c1f8f462a137fc189be2de95a56ce4047e2"
+    },
+    {
+      "qualname": "owner_wrapper.<locals>.wrapper",
+      "nlocals": 4,
+      "stacksize": 6,
+      "varnames": [
+        "model",
+        "args",
+        "kwargs",
+        "result"
+      ],
+      "cellvars": [],
+      "freevars": [
+        "_SOLVE_OWNED_MODELS",
+        "fn",
+        "signature"
+      ],
+      "bytecode": "d160285062537845fa7fff3abf5255458e17f671077fda37f81168f478967502"
+    },
+    {
       "qualname": "_solve_leaves_model_unchanged.<locals>.wrapper",
-      "nlocals": 6,
-      "stacksize": 7,
+      "nlocals": 13,
+      "stacksize": 8,
       "varnames": [
         "model",
         "args",
         "kwargs",
         "owner",
+        "inspect",
+        "prepare",
+        "bound",
+        "allowance",
+        "limit",
+        "started",
+        "rows",
         "result",
         "solution_state_fingerprint"
       ],
@@ -227,7 +293,23 @@
       "freevars": [
         "fn"
       ],
-      "bytecode": "299e43023612fc345f60a6b2c3624cf0d04763269674af32085fb3dd6185ea00"
+      "bytecode": "f2c591e02c174317b3636a120eb53d62f5615195215524335792b3abbde8ec52"
+    },
+    {
+      "qualname": "_fractional_homogenization.<locals>.wrapped",
+      "nlocals": 4,
+      "stacksize": 6,
+      "varnames": [
+        "model",
+        "args",
+        "kwargs",
+        "solve_with_fractional"
+      ],
+      "cellvars": [],
+      "freevars": [
+        "solve"
+      ],
+      "bytecode": "275e870e83f51b49ede0c17ec6e57a0b37f28f203d3357e9d034460591320117"
     },
     {
       "qualname": "_refusing_on_callback_failure.<locals>.wrapper",
@@ -306,7 +388,7 @@
       "freevars": [
         "fn"
       ],
-      "bytecode": "322a61dc94a41b60cc2ec4e44a19fb0c148a8b2b552912332150a19e28a89bde"
+      "bytecode": "2dd46e69033003f43a07a0dcff958cf4e43de22195c4cadf7de18fb7e3d5d81c"
     },
     {
       "qualname": "_scoped_deep_recursion.<locals>.wrapper",
@@ -332,7 +414,7 @@
       "freevars": [
         "fn"
       ],
-      "bytecode": "ed4837b7c0e594a0fb431bbeb56981d830d89160d60ad9258da31b024aca1bb9"
+      "bytecode": "93cdb3bb393c788d7fb6ceeb8522523346f26a7d96db9fa8c24a3899f3a8479a"
     },
     {
       "qualname": "_scoped_tuning.<locals>.wrapper",
@@ -505,6 +587,8 @@
         "pounce_scaling",
         "incumbent_time_extension",
         "kwargs",
+        "result",
+        "_soc_caller_model",
         "_ipx_race_lift_slice",
         "refresh_lowering_bounds",
         "require_all_relations_lowered",
@@ -521,6 +605,7 @@
         "_valid_mccormick_bounds",
         "_root_cut_rounds",
         "_root_cut_max",
+        "_spent",
         "_deadline_exhausted",
         "presolve_deadline_enabled",
         "_budget_spent_result",
@@ -551,7 +636,6 @@
         "_feasibility_callbacks",
         "_nbt_budget_s",
         "_declared_tightening",
-        "_spent",
         "nonlinear_infeasibility",
         "name",
         "differs",
@@ -560,7 +644,6 @@
         "record_squared_soc_rows",
         "rewrite_squared_soc_rows",
         "_presolve_deadline",
-        "_soc_caller_model",
         "_soc_rows",
         "_auto_route_reason",
         "_caller_set",
@@ -621,7 +704,6 @@
         "classify_gp",
         "solve_gp",
         "_note_ignored_gp",
-        "result",
         "classify_signomial_global",
         "solve_signomial_global",
         "sgo_result",
@@ -1501,7 +1583,7 @@
         "ub"
       ],
       "freevars": [],
-      "bytecode": "f754a5b0194e68a422f6ae3231f13f72d6492b5d500983a98e56912420272133"
+      "bytecode": "b83781b6235eb7096915b6ac84350d680d978c48e8f60d1014a24faf45913fe3"
     }
   ]
 }
