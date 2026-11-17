@@ -59,6 +59,7 @@ import numpy as np
 import scipy.sparse as sp
 
 from discopt._relax._numeric import FLOAT_EPS, ROUNDOFF_OPS
+from discopt._relax.allocation_dispatch import ROOT_ENABLED as _ALLOCATION_MASTER
 
 logger = logging.getLogger(__name__)
 
@@ -651,7 +652,7 @@ def _cone_safe_bound(evaluator, x, node_lb, node_ub, cl, cu, deadline, budget):
         s_hi,
         grad,
         **({} if cone_deadline is None else {"deadline": cone_deadline}),
-        **({"single_thread": True} if getattr(evaluator, "_allocation_cone_bound", False) else {}),
+        **({"single_thread": True} if _ALLOCATION_MASTER and getattr(evaluator, "_allocation_cone_bound", False) else {}),
     )
     if y is None:
         return None, why

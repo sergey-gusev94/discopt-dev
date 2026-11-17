@@ -797,3 +797,38 @@ def test_zero_cost_refusal_preserves_another_prestep_time_deduction(monkeypatch)
         # Another pre-step spent three seconds and returned time_limit=7.
         start = dispatch.anchor(3.0, m)
         assert 7.0 - (3.0 - start) == 7.0
+
+
+@pytest.mark.parametrize("master", [False, True])
+def test_cone_bound_keeps_main_highs_threads_when_master_off(monkeypatch, master):
+    pytest.importorskip("highspy")
+    import discopt.solvers.convex_node_bound as bounds
+    import discopt.solvers.lp_milp_highs as lp
+    from discopt._relax.rotated_cone import prepare
+
+    m, *_ = family(True)
+    cone = prepare(m)
+    evaluator = _make_evaluator(cone)._rotated_cone_bound_evaluator
+    monkeypatch.setattr(bounds, "_ALLOCATION_MASTER", master)
+    observed = []
+
+    class Captured(BaseException):
+        pass
+
+    def capture(highspy, options):
+        observed.extend(options)
+        raise Captured
+
+    monkeypatch.setattr(lp, "_new_highs", capture)
+    with pytest.raises(Captured):
+        bounds.convex_node_safe_bound(
+            evaluator, np.array([1.0, 1.0, 1.0]),
+            np.array([0.0, 0.0, 0.0]), np.array([1.0, 1.0, 10.0]),
+            *_infer_constraint_bounds(cone, evaluator),
+        )
+    options = dict(observed)
+    assert options["presolve"] == "off"
+    if master:
+        assert options["threads"] == 1 and options["parallel"] == "off"
+    else:
+        assert "threads" not in options and "parallel" not in options
