@@ -717,6 +717,9 @@ def certify(q, b, c, sides, weights, m, d, w):
 class Certificate:
     lower: F | None = None
     exact_lower: F | None = None
+    # Cutoff of the last completed round, and the cutoff it started with.
+    cutoff: F | None = None
+    round_cutoff: F | None = None
     winner: list | None = None
     value: F | None = None
     counters: dict = field(
@@ -998,7 +1001,12 @@ class Engine:
                         raise Refuse("proof leaf storage")
                     survivors.append((value, x.copy(), exact))
                     if exact and value < final_T:
-                        final_T = F(iv.enc(value)[1])
+                        # The outward enclosure of the value can lie above the
+                        # cutoff. Never raise it: prefixes pruned under the
+                        # current cutoff stay pruned.
+                        upper = F(iv.enc(value)[1])
+                        w.charge(upper, final_T)
+                        final_T = min(final_T, upper)
                         radius = iv.enc(C("-", C("+", final_T, delta), phi))
                     return
                 center = mh[i]
@@ -1047,6 +1055,7 @@ class Engine:
 
             walk(0, (0.0, 0.0))
             self.result.counters["completed"] += 1
+            self.result.cutoff, self.result.round_cutoff = final_T, T
             relevant = [(v, x, ex) for v, x, ex in survivors if v < final_T + delta]
             V = min((v for v, _, _ in relevant), default=None)
             self.result.lower = min(final_T, V - delta) if V is not None else final_T
