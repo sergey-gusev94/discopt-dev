@@ -275,10 +275,9 @@ def test_accepted_point_is_the_snapped_claim():
     raw[1] -= 2**-21
     checked = verify_point(m, raw, with_objective=True)
     assert checked.ok and checked.objective == 1e6
-    assert a.bound <= checked.objective
-    # The scaled continuation row also admits the raw, pre-snap objective,
-    # whose loss is about 0.477 despite the snapped claim's tiny delta_f.
-    assert F(1e6) * F(float(raw[1])) >= F(a.cut)
+    # The published bound also pays the raw, pre-snap objective, whose loss is
+    # about 0.477 despite the snapped claim's tiny delta_f.
+    assert a.bound <= checked.objective and a.bound <= 1e6 * float(raw[1])
 
 
 def test_large_tolerance_amplification_refuses():
@@ -421,8 +420,9 @@ def test_native_gap_refuses_direct_return_when_tighter_than_allowance():
     result, args, kwargs = step(
         m, signature, (), {"time_limit": 60, "gap_tolerance": 0, "abs_gap_tolerance": 1e-30}
     )
-    assert result is None and len(m._constraints) == 11
-    a, gap, absolute = m._trim_loss_pending
+    # Continuation adds no row to the model.
+    assert result is None and len(m._constraints) == 10
+    a, gap, absolute, _ = m._trim_loss_pending
     assert not _closed(a.upper, a.bound, gap, absolute)
     assert verify_point(m, [float(v) for v in a.point]).ok
     assert 0 <= kwargs.get("time_limit", args[0] if args else 0) < 60
@@ -626,9 +626,8 @@ def test_interrupted_certificate_cannot_cross_a_later_refusal():
     signature = lambda self, time_limit=60, gap_tolerance=0, abs_gap_tolerance=1e-30: None
     result, _, _ = step(m, signature, (), {"gap_tolerance": 0, "abs_gap_tolerance": 1e-30})
     assert result is None and "_trim_loss_pending" in m.__dict__
-    # Interruption skips finish. The ownership boundary restores the temporary
-    # row; a caller may then change the model before the next solve.
-    m._constraints.pop()
+    # Interruption skips finish; a caller may then change the model before the
+    # next solve.
     m.minimize(0)
     m._trim_loss_prework = 100
     ordinary = SolveResult(
@@ -1073,3 +1072,54 @@ def test_sol1_fractional_bound_keeps_an_accepted_cost_one_point():
 def test_enormous_time_limit_refuses_without_a_rust_panic():
     result, _, _ = step(direct(), lambda self, time_limit=60: None, (), {"time_limit": 1e20})
     assert result is None
+
+
+def test_finish_checks_the_incumbent_on_the_declared_model():
+    # Continuation through step and finish. The ordinary solve may append an
+    # auxiliary column; the return check uses the declared snapshot.
+    from discopt.solvers.trim_loss_cells import finish
+
+    m = direct()
+    m._last_solve_result = SimpleNamespace(objective=2.0)
+    signature = lambda self, time_limit=60, gap_tolerance=0, abs_gap_tolerance=1e-30: None
+    result, _, _ = step(m, signature, (), {"gap_tolerance": 0, "abs_gap_tolerance": 1e-30})
+    assert result is None
+    a = m._trim_loss_pending[0]
+    point = {v.name: np.asarray(float(x)) for v, x in zip(a.source.variables, a.point)}
+    m.continuous("aux", lb=0, ub=1)
+    ordinary = SolveResult(
+        status="time_limit", objective=3.0, x=point, bound=2.5, bound_valid=True,
+        bound_source="bnb_tree", gap_certified=False,
+    )
+    merged = finish(m, ordinary)
+    assert merged.bound == a.bound and merged.bound_source == "trim_loss_cells"
+    assert "trim_loss_cells/refused" not in (merged.solver_stats or {})
+
+
+def test_inherited_tree_bound_is_compared_with_the_verified_price():
+    # Reviewer's case: a setup fee of -1e8 at activation 0.999995. The verifier
+    # prices the snapped point at -99999999; the raw point is priced 500 higher.
+    # A tree bound at the raw price is above the verified price and is not kept.
+    from discopt._tape_nlp_evaluator import make_evaluator
+    from discopt.validation.feasibility import verify_point
+
+    m = direct(caps=(1,), fees=(-1e8,), demand=(1, 1), weights=(1, 1), lower=1, width=2)
+    a = attempt(m, 60)
+    y = [v.name for v in a.source.variables].index("y0")
+    raw = np.array([float(v) for v in a.point])
+    raw[y] = 0.999995
+    checked = verify_point(m, raw, with_objective=True)
+    priced = float(make_evaluator(m).evaluate_objective(raw))
+    assert checked.ok and checked.objective < priced - 400
+    a.point, a.upper = None, None
+    r = SolveResult(
+        status="time_limit",
+        objective=priced,
+        x={v.name: np.asarray(x) for v, x in zip(a.source.variables, raw)},
+        bound=priced,
+        bound_valid=True,
+        bound_source="bnb_tree",
+        gap_certified=False,
+    )
+    r = merge_bound(r, a, 1e-4, None, m)
+    assert r.bound == a.bound <= checked.objective and r.bound_source == "trim_loss_cells"

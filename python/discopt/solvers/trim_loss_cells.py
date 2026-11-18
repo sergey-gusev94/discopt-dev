@@ -855,8 +855,8 @@ class Certificate:
 
     verify_point judges rows and the objective after integer snapping. Integer
     source coordinates therefore have zero claim radius. Continuous definitions
-    keep their native row allowance. A safe continuation row additionally covers
-    raw pre-snap integer coordinates; that allowance is separate from delta_f.
+    keep their native row allowance. The published bound additionally pays
+    raw_shift for the objective at raw pre-snap integer coordinates.
     """
 
     def __init__(self, d):
@@ -1031,7 +1031,6 @@ class Attempt:
     upper: float | None
     verdicts: list
     outcome: str
-    cut: float = -math.inf
     exact: F | None = None
     native: float | None = None
 
@@ -1242,8 +1241,6 @@ def attempt(model, remaining, start=None):
     # The published bound also pays raw_shift: a stored point keeps its
     # unsnapped integers, and the native objective is priced there.
     paid = down(z - certificate.delta - certificate.raw_shift)
-    # The continuation row keeps its own derivation and value.
-    cut = down(F(down(z - certificate.delta)) - certificate.raw_shift - certificate.row_error)
     point = None
     upper = None
     native_price = None
@@ -1261,9 +1258,7 @@ def attempt(model, remaining, start=None):
         upper = up(max(z, F(float(native.objective))))
         native_price = float(native.objective)
     b.charge()
-    return Attempt(
-        s, d, certificate, paid, point, upper, verdicts, outcome, cut, z, native_price
-    )
+    return Attempt(s, d, certificate, paid, point, upper, verdicts, outcome, z, native_price)
 
 
 def _x(model, point):
@@ -1358,7 +1353,7 @@ def _refuse_merge(result, reason):
     return result
 
 
-def merge_bound(result, a, gap_tolerance, abs_gap_tolerance, model):
+def merge_bound(result, a, gap_tolerance, abs_gap_tolerance, model, declared=None):
     """Keep the independent certificate without certifying an invalid tree."""
     # An objective without its complete point is not an upper certificate.
     # Our own checked witness is independent.
@@ -1372,18 +1367,27 @@ def merge_bound(result, a, gap_tolerance, abs_gap_tolerance, model):
     ):
         upper = None
         result.objective = None
+    lowest = None
     if upper is not None:
         # The paid bound covers the verifier route, so the incumbent is judged
-        # there, here, with its objective. An incumbent below the bound is a
-        # failure of the certificate's allowances: refuse and report it.
+        # there, here, on the declared model, with its objective. The returned
+        # and the verified prices are both compared. An incumbent below the bound
+        # is a failure of the certificate's allowances: refuse and report it.
         from discopt.validation.feasibility import verify_point
 
         flat = np.asarray([float(np.asarray(point[v.name])) for v in a.source.variables])
-        checked = verify_point(model, flat, with_objective=True)
-        if not checked.ok or checked.objective is None:
-            return _refuse_merge(result, "incumbent fails the original-model check")
-        if min(F(float(upper)), F(float(checked.objective))) < F(a.bound):
+        evaluator, variables = declared if declared is not None else (None, None)
+        checked = verify_point(
+            model, flat, with_objective=True, evaluator=evaluator, variables=variables
+        )
+        prices = [F(float(upper))]
+        if checked.ok and checked.objective is not None:
+            prices.append(F(float(checked.objective)))
+        lowest = min(prices)
+        if lowest < F(a.bound):
             return _refuse_merge(result, "incumbent below the certified bound")
+        if len(prices) == 1:
+            return _refuse_merge(result, "incumbent fails the original-model check")
     bound = a.bound
     old = getattr(result, "bound", None)
     if (
@@ -1391,7 +1395,7 @@ def merge_bound(result, a, gap_tolerance, abs_gap_tolerance, model):
         and old is not None
         and math.isfinite(float(old))
         and old > bound
-        and (upper is None or old <= upper)
+        and (lowest is None or F(float(old)) <= lowest)
         and (a.upper is None or old <= a.upper)
     ):
         bound = float(old)
@@ -1492,18 +1496,17 @@ def step(model, fn, args, kwargs):
             result = _direct(model, a, start, pair)
             acted = 1
         else:
-            safe = a.cut
-            scale = math.ldexp(
-                1.0,
-                -max(0, math.frexp(max([abs(float(v)) for v in a.source.obj.values()] + [1.0]))[1]),
-            )
-            model._constraints.append(
-                model._objective.expression * scale >= down(F(safe) * F(scale))
-            )
+            # No row is added: the paid bound covers only the verifier route, so
+            # it is used only at return, beside an incumbent checked there on the
+            # declared model snapshotted now.
+            from discopt._tape_nlp_evaluator import make_evaluator
+            from discopt.validation.feasibility import declared_variables
+
             if a.point is not None:
                 for v, value in zip(model._variables, a.point):
                     v.value = float(value)
-            model._trim_loss_pending = (a, gap, absolute)
+            declared = (make_evaluator(model), declared_variables(model))
+            model._trim_loss_pending = (a, gap, absolute, declared)
             acted = 1
     elapsed = time.perf_counter() - start
     if result is None and a is not None and fn.__name__ == "solve":
@@ -1527,5 +1530,5 @@ def finish(model, result):
     pending = model.__dict__.pop("_trim_loss_pending", None)
     if pending is None:
         return result
-    a, gap, absolute = pending
-    return merge_bound(result, a, gap, absolute, model)
+    a, gap, absolute, declared = pending
+    return merge_bound(result, a, gap, absolute, model, declared)
