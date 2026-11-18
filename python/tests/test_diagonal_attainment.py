@@ -17,7 +17,7 @@ from discopt._relax.diagonal_attainment import (
     _Intervals,
     prove_diagonal_attainment,
 )
-from discopt.validation.feasibility import VerifyResult, verify_point
+from discopt.validation.feasibility import verify_point
 
 
 def _model(n=2, lo=1, hi=4):
@@ -103,19 +103,21 @@ def test_source_and_domain_changes_refuse(change):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("bounds", [(1.000001, 3), (1, 2.999999), (10000, 10010)])
-def test_integer_accepted_outside_a_bound_refuses(bounds):
-    # Discopt accepts x = 1 for lb = 1.000001 (and x = 3 for ub = 2.999999), so the
-    # domain 2..3 would certify 39.75 although (1, 1) is accepted at value 19. At
+@pytest.mark.parametrize(
+    "lb,ub,sign,outside", [(1.000001, 3, 1, 1), (1, 2.999999, -1, 3), (10000, 10010, 1, 9999)]
+)
+def test_integer_accepted_outside_a_bound_refuses(lb, ub, sign, outside):
+    # Discopt accepts x = 1 for lb = 1.000001 and x = 3 for ub = 2.999999. At
     # |bound| = 10000 the verifier accepts 9999: its allowance is 1e-6 + 1e-4 * 10000.
+    # Each outside diagonal point beats every diagonal point inside the bounds.
     model = dm.Model("tolerated_domain")
-    x0 = model.integer("x0", lb=bounds[0], ub=bounds[1])
-    x1 = model.integer("x1", lb=bounds[0], ub=bounds[1])
-    model.minimize(10 * x0 + 10 * x1 - (x0 * x1) ** -1)
+    x0 = model.integer("x0", lb=lb, ub=ub)
+    x1 = model.integer("x1", lb=lb, ub=ub)
+    model.minimize(sign * (10 * x0 + 10 * x1) - (x0 * x1) ** -1)
     assert _prove(model) is None
-    if bounds[0] == 1.000001:
-        accepted = verify_point(model, np.array([1.0, 1.0]), with_objective=True)
-        assert accepted and accepted.objective == pytest.approx(19)
+    accepted = verify_point(model, np.array([outside, outside], float), with_objective=True)
+    inside = range(math.ceil(lb), math.floor(ub) + 1)
+    assert accepted and accepted.objective < min(sign * 20 * v - v**-2 for v in inside)
 
 
 @pytest.mark.unit
@@ -149,17 +151,20 @@ def test_outward_pair_wider_than_the_closing_gap_refuses():
     model.minimize(1e3 + (x - 2) ** 4 + (y - 2) ** 4 - (x * y) ** 0.5)
     result = _prove(model)
     assert result is not None and 0 <= result.upper - result.lower <= 1e-9
-    assert prove_diagonal_attainment(
-        model, deadline=time.perf_counter() + 10, abs_gap_tolerance=0.0
-    ) is None or result.upper == result.lower
+    # 998 is enclosed strictly, so its outward pair is apart: no zero-gap close.
+    deadline = time.perf_counter() + 10
+    assert prove_diagonal_attainment(model, deadline=deadline, abs_gap_tolerance=0.0) is None
+    assert prove_diagonal_attainment(model, deadline=deadline, abs_gap_tolerance=math.inf)
 
 
 @pytest.mark.unit
-def test_witness_failing_the_native_check_refuses(monkeypatch):
-    model, _ = _model()
-    monkeypatch.setattr(
-        "discopt._relax.diagonal_attainment.verify_point", lambda *a, **k: VerifyResult(False)
-    )
+def test_native_objective_beating_the_bound_refuses():
+    # The enclosure is exact, but the native evaluator rounds 1e16 + 21 - 1e16 to
+    # 20: it accepts (1, 1) at 2000000019, 1 below the exact optimum.
+    model, (x, y) = _model(lo=1, hi=3)
+    model.minimize(1e16 + 10 * x + 10 * y + 1 - 1e16 - (x * y) ** -1 + 2e9)
+    accepted = verify_point(model, np.array([1.0, 1.0]), with_objective=True)
+    assert accepted and accepted.objective == 2_000_000_019
     assert _prove(model) is None
 
 

@@ -15,8 +15,9 @@ The bound is exact, not weakened by a tolerance allowance, so it is published
 only as a proved optimum. The integer domain is the one Discopt accepts: when the
 bound tolerance or integer rounding would admit an integer outside
 ``ceil(lb)..floor(ub)``, the method declines. The diagonal witness must pass the
-native check of the original model, and the outward-rounded objective and bound
-must differ by at most ``min(abs_gap_tolerance, 1e-9)``, compared exactly. A wider
+native check of the original model, and the outward-rounded objective and bound,
+and the native objective at the witness and the bound, must differ by at most
+``min(abs_gap_tolerance, 1e-9)``, compared exactly. A wider
 pair declines: no other bound is published. The method runs before any search,
 so no incumbent exists that could beat the bound.
 """
@@ -54,7 +55,7 @@ from discopt.solvers._gap import BOUND_INF
 from discopt.validation.feasibility import ABS_TOL, BOUND_REL_TOL, INT_TOL, verify_point
 
 #: The largest objective gap a proved optimum may close with (PROTOCOL.md).
-_CLOSING_GAP = Fraction(1e-9)
+_CLOSING_GAP = Fraction(1, 10**9)
 
 
 class _Decline(Exception):
@@ -394,11 +395,16 @@ def prove_diagonal_attainment(model, *, deadline, abs_gap_tolerance, admitted=No
             return None
         lower = _float_outward(enclosure[0], lower=True)
         upper = _float_outward(enclosure[1], lower=False)
-        closing = min(Fraction(max(0.0, float(abs_gap_tolerance))), _CLOSING_GAP)
+        tolerance = float(abs_gap_tolerance)
+        closing = _CLOSING_GAP if tolerance >= 1e-9 else Fraction(max(0.0, tolerance))
         if Fraction(upper) - Fraction(lower) > closing:
             return None
-        witness = np.full(len(model._variables), float(winner))
-        if not verify_point(model, witness):
+        # The native evaluator rounds the source expression, so its value at
+        # the witness must also lie within the closing gap of the bound.
+        witness = verify_point(
+            model, np.full(len(model._variables), float(winner)), with_objective=True
+        )
+        if not witness or abs(Fraction(witness.objective) - Fraction(lower)) > closing:
             return None
         if time.perf_counter() >= deadline:
             return None
