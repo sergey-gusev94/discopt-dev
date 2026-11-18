@@ -131,6 +131,45 @@ def test_empty_master_and_source_precision_refuse():
     assert p.terms[(0,)] == 1 and p.magnitude == 9
 
 
+def test_premise_pays_matrix_row_tolerance():
+    # Discopt's matrix-form row check accepts 1e-6 + 1e-9*sum|a_j x_j|, which
+    # exceeds the tree's absolute 1e-4 once the row activity is above about 1e5.
+    # Put the source evaluation error eta where only the larger tolerance
+    # leaves no room below the integer gap of one: the row must refuse.
+    m = Model()
+    x, y = m.binary("x"), m.binary("y")
+    m.subject_to(99988*x+y <= 99988)
+    m.minimize(x*y)
+    delta = Q(1, 100000)
+    norm = 99989
+    matrix = Q(1e-6)+Q(1e-9)*norm*(1+delta)
+    assert matrix > Q(1e-4)
+    body = m._constraints[0].body
+    walk = work()
+    p = ca.polynomial(body, {id(x): 0, id(y): 1}, walk, linear=True)
+
+    def eta(visits):
+        return ca.gamma(p.operations+visits+4)*p.magnitude*(1+delta)
+
+    # Smallest visit count whose eta reaches the larger tolerance's margin.
+    margin = 1-delta*norm-matrix
+    lo, hi = 0, 1
+    while eta(hi) < margin:
+        hi *= 2
+    while lo < hi:
+        mid = (lo+hi)//2
+        lo, hi = (mid+1, hi) if eta(mid) < margin else (lo, mid)
+    assert Q(1e-4)+eta(lo)+delta*norm < 1  # the tree tolerance alone would admit the row
+    assert ca.premise_allowance({0: 99988, 1: 1}, 99988, 99988, delta)+eta(lo) >= 1
+    w = work()
+    w.visits = lo-walk.visits
+    with pytest.raises(ca.Refuse, match="premise rounding guard"):
+        ca.capture_rows(m, w)
+    w = work()
+    w.visits = lo-walk.visits-10**4
+    assert len(ca.capture_rows(m, w).rows) == 1
+
+
 def test_near_binary_allowance_and_directed_rounding():
     s = source(2, [], [7, -4], [[0, 13], [13, 0]])
     s.objective = ca.Polynomial({(0,): 7, (1,): -4, (0, 1): 13}, 24, 10)
