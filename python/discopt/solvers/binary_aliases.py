@@ -181,14 +181,15 @@ def _polynomial(
     over expanded products of ``|coefficient| * max(1, degree)``. At any point of
     the [0, 1] cube it bounds the terms' total magnitude and ``|J x|``. ``size``
     gets the number of nodes the expansion visits, which is at least the number of
-    summed products and the operations along any path of the source, and the sum of
-    the products' ``|coefficient|``, in binary64.
+    summed products and the operations along any path of the source, the sum of
+    the products' ``|coefficient|``, and the same sum weighted as ``raw`` is, both in
+    binary64.
     """
     # Distribute using an explicit work stack, rather than copying a growing
     # polynomial for every prefix of the long sums reconstructed from .nl.
     out: Poly = {}
     scale = Fraction(0)
-    visits, magnitude = 0, 0.0
+    visits, magnitude, weighted = 0, 0.0, 0.0
     pending = [(Fraction(1), (), (root,), 0)]
     while pending:
         coefficient, indices, factors, degree = pending.pop()
@@ -228,6 +229,7 @@ def _polynomial(
         _add(out, indices, coefficient, budget)
         if size is not None:
             magnitude += abs(float(coefficient))
+            weighted += abs(float(coefficient)) * max(1, degree)
         if raw is not None:
             if degree > 64:
                 raise _Refusal("source degree")
@@ -235,7 +237,7 @@ def _polynomial(
     if raw is not None:
         raw.append(scale)
     if size is not None:
-        size.append((visits, magnitude))
+        size.append((visits, magnitude, weighted))
     return out
 
 
@@ -340,21 +342,23 @@ def _margin(scale: Fraction, budget: _Budget) -> Fraction:
     return budget.number(_MARGIN_FACTOR * (tolerance + 2 * _INTEGRALITY_TOLERANCE * scale))
 
 
-def _dominance_shift(scale: Fraction, size: tuple[int, float]) -> Fraction:
+def _dominance_shift(size: tuple[int, float, float]) -> Fraction:
     """How far below a binary point the solver may price an accepted point near it.
 
-    ``scale`` is the objective's scale from :func:`_polynomial` before ``x*x ==
-    x`` and cancellation. A coordinate within the integrality tolerance moves
-    the objective by at most ``2 * eps * scale`` (see :func:`_margin`). Native
-    evaluation errs by at most ``operations * 2**-52 * magnitude`` at a binary
-    point, and the near point's products exceed it by a factor below 1.001.
-    Doubling the sum covers the error at both points.
+    ``size`` is the objective's from :func:`_polynomial`. Its weighted sum is the
+    objective's scale before ``x*x == x`` and cancellation; a coordinate within
+    the integrality tolerance moves the objective by at most ``2 * eps * scale``
+    (see :func:`_margin`). Native evaluation errs by at most ``operations *
+    2**-52 * magnitude`` at a binary point, and the near point's products exceed
+    it by a factor below 1.001. Doubling the sum covers the error at both points
+    and the binary64 rounding of the two sums.
     """
-    rounding = Fraction(size[0]) * Fraction(size[1]) / 2**52
-    return 2 * (2 * _INTEGRALITY_TOLERANCE * scale + rounding)
+    operations, magnitude, scale = size
+    rounding = Fraction(operations) * Fraction(magnitude) / 2**52
+    return 2 * (2 * _INTEGRALITY_TOLERANCE * Fraction(scale) + rounding)
 
 
-def _objective_bands(size: tuple[int, float], objective: Poly, quotient: Poly) -> tuple:
+def _objective_bands(size: tuple[int, float, float], objective: Poly, quotient: Poly) -> tuple:
     """Two bands for a binary64 objective value at a binary point, exact as Fractions.
 
     Rounding: evaluating an expression of at most ``n`` operations along any path,
@@ -685,9 +689,8 @@ def _prepare(
         raise _Refusal("unsupported row")
     roots = [model._objective.expression] + [row.body for row in constraints]
     _validate_sources(roots, owned, budget)
-    objective_size: list[tuple[int, float]] = []
-    objective_scale: list[Fraction] = []
-    objective = _polynomial(roots[0], owned, budget, objective_scale, objective_size)
+    objective_size: list[tuple[int, float, float]] = []
+    objective = _polynomial(roots[0], owned, budget, size=objective_size)
     scales: list[Fraction] = []
     rows = [(_polynomial(row.body, owned, budget, scales), row.sense) for row in constraints]
     if admitted is not None:
@@ -705,7 +708,7 @@ def _prepare(
             len(variables),
             fixed,
             budget,
-            _dominance_shift(objective_scale[0], objective_size[0]),
+            _dominance_shift(objective_size[0]),
         )
     relations = [relation for relation in proposed if aliases.add(relation)]
     if not relations:
