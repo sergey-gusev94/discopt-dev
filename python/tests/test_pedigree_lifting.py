@@ -657,7 +657,11 @@ def test_completion_uses_the_host_gap_test_on_the_published_pair():
     assert r.gap_certified == (r.status == "optimal")
 
 
-def test_invalid_absolute_gap_tolerance_reaches_the_host_validator():
+@pytest.mark.parametrize(
+    "tolerances",
+    ["gap_tolerance=0, abs_gap_tolerance=float('inf')", "gap_tolerance=float('inf')"],
+)
+def test_invalid_gap_tolerance_reaches_the_host_validator(tolerances):
     script = """
 from discopt import Model
 m=Model(); x=[m.binary('x'+str(i)) for i in range(3)]
@@ -665,10 +669,10 @@ m.minimize(10**14-x[0]+x[1])
 m.subject_to(x[0]**2+x[1]**2+x[2]**2+x[0]*x[2]+x[1]*x[2]<=1)
 m.subject_to(x[0]+x[1]+x[2]==1)
 try:
-    m.solve(time_limit=5, gap_tolerance=0, abs_gap_tolerance=float('inf'))
+    m.solve(time_limit=5, TOLERANCES)
 except ValueError:
     print('rejected')
-"""
+""".replace("TOLERANCES", tolerances)
     out = subprocess.run(
         [sys.executable, "-c", script],
         text=True,

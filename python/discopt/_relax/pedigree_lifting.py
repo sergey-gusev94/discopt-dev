@@ -711,17 +711,19 @@ def prepare(signature, args, kwargs):
         "highs_options",
         "decomposition",
     )
-    from discopt.solver import _resolve_abs_gap_tolerance
-
-    try:
-        # An invalid tolerance is left to the ordinary solve, which raises.
-        # Resolve once, to builtin floats; attempt() sees only these values.
-        absolute = float(_resolve_abs_gap_tolerance(opts.get("abs_gap_tolerance")))
-        relative = float(opts.get("gap_tolerance", 1e-4))
-    except (TypeError, ValueError):
+    if any(opts.get(k) is not None for k in incompatible) or not _possible_domains(model):
         _marker(False, False, time.perf_counter() - t0)
         return None, args, kwargs
-    if any(opts.get(k) is not None for k in incompatible) or not _possible_domains(model):
+    from discopt.solver import _resolve_abs_gap_tolerance, _validate_solve_budgets
+
+    try:
+        # Resolve once, to builtin floats, with the host's own validators;
+        # attempt() sees only these values. An invalid value is left to the
+        # ordinary solve, which rejects it.
+        absolute = float(_resolve_abs_gap_tolerance(opts.get("abs_gap_tolerance")))
+        relative = float(opts.get("gap_tolerance", 1e-4))
+        _validate_solve_budgets(relative, limit)
+    except (TypeError, ValueError):
         _marker(False, False, time.perf_counter() - t0)
         return None, args, kwargs
     try:
