@@ -1568,7 +1568,10 @@ def step(model, fn, args, kwargs):
             _report_crossing("known point below the certified bound")
             a = None
     if a is not None:
-        pair = _exact_pair(a, absolute, known)
+        from discopt.solvers._publication import recentred
+
+        # Inside a recentred twin's solve only the paid pair may be published.
+        pair = None if recentred(model) else _exact_pair(a, absolute, known)
         if pair is None or not _closed(pair[1], pair[0], gap, absolute):
             pair = None if a.upper is None else (a.bound, a.upper)
         if pair is not None and _closed(pair[1], pair[0], gap, absolute):

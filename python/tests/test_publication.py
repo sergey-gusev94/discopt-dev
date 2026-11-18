@@ -283,6 +283,7 @@ def test_a_recentred_solve_publishes_no_bound_above_the_original_price(
     x = m.integer("x", lb=c, ub=c + 3)
     m.minimize(64 * (0.1 * x - 0.1 * c - 0.075) ** 2 + 100)
     result = m.solve(time_limit=30)
+    assert result.solver_stats["recentre/variables_moved"] >= 1
     assert not str(result.algorithm_route).startswith(("integer-quadratic", "finite-fibers"))
     assert result.status == "optimal" and result.bound_valid
     checked = verify_point(m, np.asarray([float(result.x["x"])]), with_objective=True)

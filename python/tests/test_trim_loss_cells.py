@@ -1186,3 +1186,14 @@ def test_earlier_point_below_the_paid_bound_queues_nothing():
     assert result is None and "_trim_loss_pending" not in m.__dict__
     ordinary = SolveResult(status="time_limit", objective=None, bound=None, bound_valid=False)
     assert finish(m, ordinary) is ordinary and ordinary.bound is None
+
+
+def test_a_recentred_twin_publishes_only_the_paid_pair():
+    # Shift 500 moves the integer levels, so the solve runs on the recentred
+    # twin. Its exact optimum 2.1 holds for the twin's exact points, not the
+    # original model's, so only the paid bound may be published.
+    m, _, _ = levels(500)
+    result = m.solve(time_limit=30)
+    assert result.solver_stats["recentre/variables_moved"] >= 1
+    assert result.algorithm_route == "trim_loss_cells"
+    assert result.bound < 2.1 - 1e-6
