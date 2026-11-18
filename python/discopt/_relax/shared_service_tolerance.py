@@ -1,4 +1,11 @@
-"""Outward certificates for the source verifier's tolerance-relaxed block.
+"""Outward certificates for the tolerance-relaxed block of every source route.
+
+Two routes accept a source point: the original-model verifier, with a row
+allowance of ABS_TOL*max(1, |J_j x_j|), and the search tree, with an absolute
+_SOURCE_ROW_TOL that it can apply before rounding integers. Each row allowance
+here is the larger of the two plus the evaluation error. Bounds and integrality
+are the same on both routes (_SOURCE_BOX_TOL <= ABS_TOL, _TREE_INTEGRALITY_TOL
+== INT_TOL).
 
 Interval endpoints and evaluation errors are outward binary64 enclosures.
 Source identities, projections and final sides use exact rationals. Only
@@ -10,10 +17,14 @@ import math
 import sys
 from discopt.modeling.core import Variable, Constant, UnaryOp, BinaryOp, SumOverExpression
 from discopt.validation.feasibility import ABS_TOL, INT_TOL, BOUND_REL_TOL
+from discopt.solver import _SOURCE_BOX_TOL, _SOURCE_ROW_TOL, _TREE_INTEGRALITY_TOL
 
 U = Q(2)**-52
 TINY = Q(2)**-1074
 CHECK_EPS = Q(ABS_TOL)*(1+U)**3
+# The tree compares the computed violation with this binary64 value exactly.
+TREE_EPS = Q(_SOURCE_ROW_TOL)
+ROUTES_COVERED = _SOURCE_BOX_TOL <= ABS_TOL and _TREE_INTEGRALITY_TOL <= INT_TOL
 
 class Refuse(Exception):
     pass
@@ -139,10 +150,12 @@ def expression(expr, columns, box, count=None):
 
 
 def tolerance(jet,box):
-    # The distance cap only reduces this allowance. Derivative intervals include
+    # The larger of the verifier's scaled and the tree's absolute threshold.
+    # The distance caps only reduce either. Derivative intervals include
     # floating AD operations; using the larger scale is conservative.
     scale=max([1.0]+[mul_up(v.mag(),box[j].mag()) for j,v in jet.grad.items()])
-    return Q(add_up(mul_up(outward(CHECK_EPS,True),scale),jet.error,3*float(TINY)))
+    threshold=max(mul_up(outward(CHECK_EPS,True),scale),outward(TREE_EPS,True))
+    return Q(add_up(threshold,jet.error,3*float(TINY)))
 
 
 def polynomial(p,box):
@@ -194,6 +207,7 @@ def affine_magnitude(expr,columns,load,indicator,count=None):
 def qualify(model,group,capacities,links,packing,work=None):
     """Return (off-load error, active support error) for each mode, or refuse."""
     if work is None:work=[0]
+    if not ROUTES_COVERED:raise Refuse()
     def evaluate(expr,columns,box):
         count=[0];jet=expression(expr,columns,box,count)
         work[0]+=count[0]
@@ -217,7 +231,9 @@ def qualify(model,group,capacities,links,packing,work=None):
         rho=CHECK_EPS*(1+gamma)+gamma
         a=link[(m.load,)];b=abs(link[(m.indicator,)])
         if a<=rho*at:raise Refuse()
-        hi=(b*(1+dy)+abs(link.get((),0))+CHECK_EPS+(2*n+8)*TINY+rho*(ay*(1+dy)+constant))/(a-rho*at)
+        # max(CHECK_EPS, TREE_EPS) pays the absolute part of both routes; rho
+        # pays the verifier's scaled part and the evaluation error.
+        hi=(b*(1+dy)+abs(link.get((),0))+max(CHECK_EPS,TREE_EPS)+(2*n+8)*TINY+rho*(ay*(1+dy)+constant))/(a-rho*at)
         lb=Q(float(vs[m.load].lb));margin=Q(ABS_TOL)+Q(BOUND_REL_TOL)*abs(lb)
         lo=lb-margin-8*U*(abs(lb)+margin)-8*TINY
         if m.load in box:hi=min(hi,Q(box[m.load].hi))

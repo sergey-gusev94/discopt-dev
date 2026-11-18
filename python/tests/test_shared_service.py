@@ -187,6 +187,38 @@ def test_source_tolerance_points_survive_actual_verifier(case):
     assert verify_point(m,point).ok
 
 
+@pytest.mark.parametrize('case',['off','capacity','packing'])
+def test_source_points_the_tree_row_check_accepts_survive(case):
+    """The tree accepts an absolute 1e-4 row violation, unrounded; the verifier does not.
+
+    off: the link t0 <= y0 is violated by 9e-5 with y0 = 0. capacity: the
+    capacity row is violated by 9e-5 with y0 = 1. packing: at scale 1e-5 the
+    absolute allowance admits two selectors, so the separator must refuse.
+    """
+    from discopt._tape_nlp_evaluator import make_evaluator
+    from discopt.solver import _check_constraint_feasibility
+    from discopt.validation.feasibility import verify_point
+    m=Model();s=m.continuous('service',lb=0)
+    t=[m.continuous(f't{i}',lb=0,ub=1) for i in range(2)]
+    y=[m.binary(f'y{i}') for i in range(2)]
+    for i in range(2):
+        m.subject_to(t[i]<=y[i])
+        m.subject_to(s*t[i]+t[i]*y[i]-s*y[i]<=0)
+    scale=1e-5 if case=='packing' else 1.0
+    m.subject_to(scale*sum(y)<=scale);m.minimize(s)
+    rows=prepare(m,rounds=16)
+    if case=='packing':
+        assert not rows
+        return
+    point=np.asarray({'off':[0,9e-5,0,0,0],'capacity':[0,9e-5,0,1,0]}[case],dtype=float)
+    n=len(m._constraints)
+    assert not verify_point(m,point).ok
+    assert _check_constraint_feasibility(make_evaluator(m),point,[-1e20]*n,[0.0]*n)
+    assert rows
+    m._constraints.extend(rows)
+    assert np.all(make_evaluator(m).evaluate_constraints(point)[n:]<0)
+
+
 def test_refuses_two_selection_packing_and_negative_bounds():
     m,s,t,y=model();m._constraints[-2]=sum(y)<=2
     assert not discover(m)[0]
