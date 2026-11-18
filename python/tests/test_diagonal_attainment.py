@@ -250,6 +250,23 @@ def test_quotient_allowance_is_independent_of_ambient_decimal_traps():
 
 
 @pytest.mark.unit
+def test_sum_merged_across_a_constant_product_refuses():
+    # The evaluator drops the * 1 and merges the inner sum into the outer one,
+    # losing its small terms at (2, 2).
+    model, (x, y) = _model(lo=1, hi=2)
+    small = 2.0**-36 * (x + y)
+    for _ in range(8):
+        small = small + small
+    big = 2.0**17 * (x * y)
+    model.minimize(
+        (big + small * 1 - big) - 2.0**-28 * (x + y) + 2.0**-32 * (x * x + y * y)
+        - 2.0**-40 * (x * y) ** -1
+    )
+    assert verify_point(model, np.array([2.0, 2.0]), with_objective=True).objective < -1e-8
+    assert _prove(model) is None
+
+
+@pytest.mark.unit
 def test_only_the_tape_evaluator_is_trusted(monkeypatch):
     # JAX on CPU flushes subnormals, which the error bound does not cover.
     model, _ = _model()

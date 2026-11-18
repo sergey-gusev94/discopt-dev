@@ -423,28 +423,42 @@ def _native_error(nodes, root, domain, arithmetic, deadline):
             else:
                 right = values[key[2]]
                 v = arithmetic.add(values[key[1]], arithmetic.neg(right) if op == "-" else right)
-            # The evaluator may flatten and reorder sums: bound the maximal sum
-            # as n terms in any order, n - 1 roundings each at most u times the
-            # sum of the term magnitudes.
+            # The evaluator may flatten and reorder sums, also across a product
+            # with a constant, which it may distribute or drop (``* 1``): bound
+            # the maximal sum as n terms in any order, n - 1 roundings each at
+            # most u times the sum of the scaled term magnitudes, plus one
+            # rounding for each constant product a term passes.
             terms, e, size = 0, Decimal(0), Decimal(0)
-            todo = [key[1]] if op == "neg" else list(key[1]) if op == "sum" else [key[1], key[2]]
+            start = [key[1]] if op == "neg" else list(key[1]) if op == "sum" else [key[1], key[2]]
+            todo = [(child, Decimal(1)) for child in start]
             while todo:
                 if time.perf_counter() >= deadline:
                     raise _Decline
-                child = todo.pop()
-                child_op = nodes[child][0][0]
+                child, scale = todo.pop()
+                child_key = nodes[child][0]
+                child_op = child_key[0]
                 if child_op in _ADDITIVE:
-                    child_key = nodes[child][0]
                     if child_op == "neg":
-                        todo.append(child_key[1])
+                        todo.append((child_key[1], scale))
                     elif child_op == "sum":
-                        todo.extend(child_key[1])
+                        todo.extend((grandchild, scale) for grandchild in child_key[1])
                     else:
-                        todo.extend((child_key[1], child_key[2]))
+                        todo.extend(((child_key[1], scale), (child_key[2], scale)))
                     continue
+                if child_op == "*" and "c" in (nodes[child_key[1]][0][0], nodes[child_key[2]][0][0]):
+                    constant, other = (
+                        (child_key[1], child_key[2])
+                        if nodes[child_key[1]][0][0] == "c"
+                        else (child_key[2], child_key[1])
+                    )
+                    factor = Decimal.from_float(nodes[constant][0][1]).copy_abs()
+                    if nodes[other][0][0] in _ADDITIVE or nodes[other][0][0] == "*":
+                        terms += 1  # the constant product's own rounding
+                        todo.append((other, up.multiply(scale, factor)))
+                        continue
                 terms += 1
-                e = up.add(e, errors[child])
-                size = up.add(size, mag(values[child]))
+                e = up.add(e, up.multiply(scale, errors[child]))
+                size = up.add(size, up.multiply(scale, mag(values[child])))
             e = up.add(e, up.multiply(terms, up.add(up.multiply(_UNIT, up.add(size, e)), _TINY)))
         else:
             a, ea = values[key[1]], errors[key[1]]
