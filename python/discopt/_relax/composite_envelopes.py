@@ -1096,15 +1096,16 @@ def _evaluation_platform(model=None):
         raise Refuse("denormals-are-zero")
     if _bits(normal * 0.5) != b"\x00" * 6 + b"\x08\x00":
         raise Refuse("flush-to-zero")
-    from discopt._tape_nlp_evaluator import TapeNLPEvaluator, make_evaluator
+    from discopt._tape_nlp_evaluator import cached_tape_evaluator, tape_backend_requested
 
     if model is not None:
-        # The evaluator that prices verified points must be the native tape.
+        # The evaluator that prices verified points (make_evaluator) must be the
+        # native tape: requested, and able to represent this model.
         try:
-            native = make_evaluator(model)
+            native = tape_backend_requested() and cached_tape_evaluator(model) is not None
         except Exception:
-            raise Refuse("no native objective evaluator") from None
-        if not isinstance(native, TapeNLPEvaluator):
+            native = False
+        if not native:
             raise Refuse("objective evaluator outside the premise")
 
 
