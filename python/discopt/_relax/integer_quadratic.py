@@ -299,25 +299,79 @@ _SMALL = Fraction(1, 2**1000)
 @functools.lru_cache(maxsize=1)
 def _libm_host():
     """(glibc version, machine, fegetround) of this process, or None."""
-    import ctypes
-    import platform
-
     try:
+        import ctypes
+        import platform
+
         native = ctypes.CDLL(None)
         native.gnu_get_libc_version.restype = ctypes.c_char_p
         native.fegetround.restype = ctypes.c_int
         return native.gnu_get_libc_version().decode("ascii"), platform.machine(), native.fegetround
-    except (AttributeError, OSError, UnicodeError):
+    except (AttributeError, ImportError, OSError, UnicodeError):
         return None
 
 
+@functools.lru_cache(maxsize=1)
+def _libm_provider():
+    """True when exp, log and pow resolve to glibc's ``libm.so.6`` in this process,
+    as they do for the tape; a preloaded replacement resolves elsewhere."""
+    try:
+        import ctypes
+        import os
+
+        class _Info(ctypes.Structure):
+            _fields_ = [
+                ("fname", ctypes.c_char_p),
+                ("fbase", ctypes.c_void_p),
+                ("sname", ctypes.c_char_p),
+                ("saddr", ctypes.c_void_p),
+            ]
+
+        native = ctypes.CDLL(None)
+        native.dladdr.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Info)]
+        for name in ("exp", "log", "pow"):
+            info = _Info()
+            address = ctypes.cast(getattr(native, name), ctypes.c_void_p).value
+            if not native.dladdr(address, ctypes.byref(info)) or info.fname is None:
+                return False
+            if os.path.basename(info.fname.decode()) != "libm.so.6":
+                return False
+        return True
+    except (AttributeError, ImportError, OSError, UnicodeError, ValueError):
+        return False
+
+
+def _float_environment(one=1.0, quarter=2.0**-54, three=3 * 2.0**-54, tiny=2.0**-1022, least=5e-324):
+    """Round-to-nearest with gradual underflow in this thread's SSE unit.
+
+    glibc's ``fegetround`` reads the x87 control word only; these operations run
+    in the SSE unit the tape uses (arguments keep them out of constant folding).
+    """
+    up = 1.0000000000000002
+    return (
+        one + quarter == one
+        and one + three == up
+        and -one - quarter == -one
+        and -one - three == -up
+        and tiny * 0.5 != 0.0  # no flush-to-zero
+        and least + 0.0 != 0.0  # no denormals-are-zero
+    )
+
+
 def _libm_premise():
-    """True on a host the 4-ulp premise names, in round-to-nearest mode."""
+    """True on a host the 4-ulp premise names, with glibc's libm, round-to-nearest
+    and gradual underflow."""
     host = _libm_host()
-    return host is not None and (host[0], host[1]) in _LIBM_HOSTS and host[2]() == 0
+    return (
+        host is not None
+        and (host[0], host[1]) in _LIBM_HOSTS
+        and host[2]() == 0
+        and _libm_provider()
+        and _float_environment()
+    )
 
 
-def _native_error(expression, bounds, variables, work):
+def _native_error(expression, bounds, variables, work, libm=None):
     """Upper bound on |native - exact| of ``expression`` at every point of the box.
 
     The evaluator may reorder, flatten, regroup and simplify sums and products,
@@ -331,7 +385,8 @@ def _native_error(expression, bounds, variables, work):
     the 4-ulp host premise). Guards rule out overflow and gradual
     underflow in any regrouping: every product or sum of a subset of a node's
     parts stays within [2**-1000, 2**500] in magnitude unless it is exactly zero.
-    Divisors and exponents must be literals.
+    Divisors and exponents must be literals. A list given as libm is
+    appended to when the bound relies on the libm premise.
     """
     from discopt.modeling.core import (
         BinaryOp,
@@ -409,6 +464,8 @@ def _native_error(expression, bounds, variables, work):
             elif not _libm_premise():
                 raise _Decline
             else:
+                if libm is not None:
+                    libm.append(True)
                 # x**2 is x * x: each term passes the base's operations twice,
                 # plus up to four roundings of a pow call.
                 k = int(power)
@@ -683,9 +740,10 @@ def _try_solve(model, time_limit, gap_tolerance, abs_gap_tolerance, admitted):
         # box. A point whose exact value is above value + coarse is natively above
         # value, so only the sublevel box below that level needs the finer bound.
         expression = model._objective.expression
-        coarse = _native_error(expression, bounds, model._variables, work)
+        libm = []
+        coarse = _native_error(expression, bounds, model._variables, work, libm)
         near = _sublevel_box(polynomial, bounds, value + coarse, work)
-        error = _native_error(expression, near, model._variables, work)
+        error = _native_error(expression, near, model._variables, work, libm)
         objective = _rounded(sign * value, upward=sign == 1)
         bound = _rounded(sign * (value - error), upward=sign == -1)
         if max(abs(objective), abs(bound)) >= BOUND_INF:
@@ -717,6 +775,10 @@ def _try_solve(model, time_limit, gap_tolerance, abs_gap_tolerance, admitted):
         if not witness or any(
             abs(Fraction(witness.objective) - Fraction(end)) > closing for end in (objective, bound)
         ):
+            raise _Decline
+        # The floating-point environment may have changed while the tape was
+        # built and evaluated: the premise must still hold afterwards.
+        if libm and not _libm_premise():
             raise _Decline
         work.check()
     except (_Decline, OverflowError, ValueError, ZeroDivisionError):

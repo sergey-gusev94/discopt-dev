@@ -1,5 +1,7 @@
 """Exact root enumeration must agree with exhaustive finite-domain optimization."""
 
+import contextlib
+import importlib
 import math
 import random
 import re
@@ -501,23 +503,73 @@ def test_an_empty_sum_is_zero():
     assert result is not None and result.objective == 0
 
 
+def _premise_model():
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=5)
+    model.minimize((x - 2.625) ** 2)  # a power, so the premise is needed
+    return model
+
+
+def test_a_model_without_powers_needs_no_premise(monkeypatch):
+    monkeypatch.setattr(_FEATURE, "_libm_host", lambda: None)
+    model = dm.Model()
+    y = model.integer("y", lb=0, ub=5)
+    model.minimize(y * y - 5 * y)
+    assert _solve(model) is not None
+
+
+_FEATURE = importlib.import_module("discopt._relax.integer_quadratic")
+
+
+@contextlib.contextmanager
+def _flush_to_zero():
+    """Set FTZ and DAZ in this thread's MXCSR through glibc's fenv_t, then restore."""
+    import ctypes
+
+    libc = ctypes.CDLL(None)
+    saved = ctypes.create_string_buffer(32)  # x86_64 fenv_t; __mxcsr at byte 28
+    if libc.fegetenv(saved) != 0:
+        pytest.skip("no fegetenv")
+    changed = ctypes.create_string_buffer(saved.raw, 32)
+    mxcsr = ctypes.c_uint32.from_buffer(changed, 28)
+    mxcsr.value |= 0x8040
+    libc.fesetenv(changed)
+    try:
+        yield
+    finally:
+        libc.fesetenv(saved)
+
+
 @pytest.mark.parametrize(
     "host", [("2.17", "x86_64", 0), ("2.39", "aarch64", 0), ("2.39", "x86_64", 0x400), None]
 )
-def test_libm_premise_is_checked_on_the_host(monkeypatch, host):
-    import discopt._relax.integer_quadratic as feature
-
-    model = dm.Model()
-    x = model.integer("x", lb=0, ub=5)
-    model.minimize((x - 2.625) ** 2)
-    assert _solve(model) is not None or not feature._libm_premise()
+def test_libm_premise_refuses_other_hosts(monkeypatch, host):
     fake = None if host is None else (host[0], host[1], lambda: host[2])
-    monkeypatch.setattr(feature, "_libm_host", lambda: fake)
-    assert _solve(model) is None
-    other = dm.Model()
-    y = other.integer("y", lb=0, ub=5)
-    other.minimize(y * y - 5 * y)  # no power: no premise needed
-    assert _solve(other) is not None
+    monkeypatch.setattr(_FEATURE, "_libm_host", lambda: fake)
+    assert _solve(_premise_model()) is None
+
+
+def test_libm_premise_accepts_a_named_host(monkeypatch):
+    if not (_FEATURE._libm_provider() and _FEATURE._float_environment()):
+        pytest.skip("this host does not run glibc's libm in round-to-nearest")
+    monkeypatch.setattr(_FEATURE, "_libm_host", lambda: ("2.34", "x86_64", lambda: 0))
+    assert _solve(_premise_model()) is not None
+
+
+def test_libm_premise_refuses_another_libm_provider(monkeypatch):
+    monkeypatch.setattr(_FEATURE, "_libm_provider", lambda: False)
+    assert _solve(_premise_model()) is None
+
+
+def test_libm_premise_refuses_flush_to_zero():
+    import platform
+
+    if platform.machine() != "x86_64" or not _FEATURE._libm_premise():
+        pytest.skip("needs an x86_64 host that meets the premise")
+    with _flush_to_zero():
+        assert not _FEATURE._float_environment()
+        assert _solve(_premise_model()) is None
+    assert _FEATURE._float_environment()
 
 
 def test_only_the_tape_evaluator_is_trusted(monkeypatch):
