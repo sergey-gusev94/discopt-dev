@@ -697,3 +697,15 @@ def test_underflow_scaled_by_later_constants_refuses():
     # pedigree-deep's float capture is tested in test_pedigree_deep.py.
     with pytest.raises(Refuse, match="coefficient size"):
         plan(m, time.perf_counter() + 10)
+
+
+def test_objective_product_of_two_subexpressions_refuses():
+    from discopt.modeling.core import Constant
+
+    # (x2*2^-160)*(2^80*2^80): the right factor restores what an underflow on
+    # the left would lose, so its weight cannot be bounded node by node.
+    m = family()
+    x0, x1, x2 = m._variables
+    m.minimize(-x0 + x1 + (x2 * 2.0**-160) * (Constant(2.0**80) * 2.0**80))
+    with pytest.raises(Refuse, match="objective expression form"):
+        plan(m, time.perf_counter() + 10)

@@ -792,10 +792,6 @@ def prepare(signature, args, kwargs):
     try:
         p = plan(model, deadline)
         resolved = legacy.resolved_options(options, explicit, limit)
-        if resolved is None:
-            # An invalid tolerance is left to the ordinary solve, which rejects it.
-            _marker(False, False, time.perf_counter() - started)
-            return None, args, kwargs
         applicable = True
         p.deep_budget.deadline = deadline
         mip_rounds = 0
@@ -832,6 +828,7 @@ def prepare(signature, args, kwargs):
         return result, args, kwargs
     if not applicable:
         return None, args, kwargs
+    args, kwargs = legacy.resolved_arguments(signature, args, kwargs, resolved)
     remaining = max(0.0, limit - elapsed)
     if len(args) > 1:
         args = (args[0], remaining, *args[2:])

@@ -100,8 +100,8 @@ def evaluation_weight(root, limit=1_000_000):
 
     A native evaluation computes each node and then multiplies it by the
     constants above it, so an absolute loss at the node is scaled by that
-    product. Nodes other than sums, negations and constant products are
-    counted as leaves. Computed in binary64 with every operation rounded up;
+    product. Variables, indexed variables and constants are leaves; any other
+    form refuses. Computed in binary64 with every operation rounded up;
     an overflow refuses."""
 
     def inc(x):
@@ -126,6 +126,10 @@ def evaluation_weight(root, limit=1_000_000):
             stack.append((node.right, inc(factor * abs(float(exact(node.left.value))))))
         elif isinstance(node, BinaryOp) and node.op == "*" and isinstance(node.right, Constant):
             stack.append((node.left, inc(factor * abs(float(exact(node.right.value))))))
+        elif not isinstance(node, (Variable, Constant, IndexExpression)):
+            # A product of two subexpressions scales each side's losses by the
+            # other side's value; linear objectives need no such form.
+            raise Refuse("objective expression form")
     return Q(total)
 
 
@@ -773,21 +777,32 @@ def stop_reason(status):
 
 def resolved_options(opts, explicit, limit):
     """attempt() options with both gap tolerances resolved once, to builtin
-    floats, by the host's own validators; None if the host rejects them.
+    floats, by the host's own validators, which raise as the ordinary solve
+    would for an invalid value.
 
     Called only after a model is admitted. An explicit node limit is kept; the
     ordinary solver's default node count is not transferable."""
     from discopt.solver import _resolve_abs_gap_tolerance, _validate_solve_budgets
 
-    try:
-        absolute = float(_resolve_abs_gap_tolerance(opts.get("abs_gap_tolerance")))
-        relative = float(opts.get("gap_tolerance", 1e-4))
-        _validate_solve_budgets(relative, limit)
-    except (TypeError, ValueError):
-        return None
+    absolute = float(_resolve_abs_gap_tolerance(opts.get("abs_gap_tolerance")))
+    relative = float(opts.get("gap_tolerance", 1e-4))
+    _validate_solve_budgets(relative, limit)
     options = {k: v for k, v in opts.items() if k != "max_nodes" or k in explicit}
     options.update(abs_gap_tolerance=absolute, gap_tolerance=relative)
     return options
+
+
+def resolved_arguments(signature, args, kwargs, options):
+    """args and kwargs with the resolved tolerances in place of the caller's
+    values, so a fall-through solve sees exactly what the feature validated."""
+    names = list(signature.parameters)
+    for name in ("abs_gap_tolerance", "gap_tolerance"):
+        if name in kwargs:
+            kwargs = {**kwargs, name: options[name]}
+        elif name in names and names.index(name) < len(args):
+            i = names.index(name)
+            args = (*args[:i], options[name], *args[i + 1 :])
+    return args, kwargs
 
 
 def prepare(signature, args, kwargs):
@@ -824,10 +839,6 @@ def prepare(signature, args, kwargs):
     try:
         p = plan(model, deadline)
         options = resolved_options(opts, explicit, limit)
-        if options is None:
-            # An invalid tolerance is left to the ordinary solve, which rejects it.
-            _marker(False, False, time.perf_counter() - t0)
-            return None, args, kwargs
         applicable = True
         result = attempt(model, p, options, deadline)
         acted = True
@@ -846,6 +857,7 @@ def prepare(signature, args, kwargs):
         print(f"[pedigree-lifting] refused: {reason}", file=sys.stderr)
     if not applicable:
         return None, args, kwargs
+    args, kwargs = resolved_arguments(signature, args, kwargs, options)
     remaining = max(0.0, limit - elapsed)
     if len(args) > 1:
         args = (args[0], remaining, *args[2:])
