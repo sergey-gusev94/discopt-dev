@@ -185,7 +185,11 @@ def test_an_unreadable_last_solve_point_beats_any_bound():
     first = m.solve(time_limit=20, threads=1)
     first.x = {"x": np.asarray(10**400), "y": np.asarray(0.0)}
     assert start_points(None, None, m) == [None]
-    assert starts_beat(m, start_points(None, None, m), -1e300)
+    # Priced as NaN, the marker would pass a constant objective's bound.
+    constant = dm.Model()
+    constant.integer("z", lb=0, ub=3)
+    constant.minimize(0 * constant._variables[0])
+    assert starts_beat(constant, [None], 0.0)
 
 
 def test_grid_counts_and_finite_fibers_take_start_points_through_the_solver():

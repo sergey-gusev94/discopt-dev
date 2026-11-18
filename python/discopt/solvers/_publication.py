@@ -176,8 +176,11 @@ def start_points(initial_point=None, warm_start=None, model=None) -> list:
 def _start_beats(model, point, bound, epsilon, maximize, evaluator) -> bool:
     """Whether ``point`` may price below ``bound - epsilon`` (above, if maximizing).
 
-    ``bound`` and ``epsilon`` are exact.
+    ``bound`` and ``epsilon`` are exact. None, a point that could not be read,
+    beats every bound.
     """
+    if point is None:
+        return True
     try:
         from discopt.validation.feasibility import snap_integers
 
