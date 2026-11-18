@@ -35,6 +35,12 @@ _EPS = np.finfo(float).eps
 #: (``solver._SOURCE_ROW_TOL``); the verifier accepts 1e-6 times the row scale.
 #: Every row allowance below pays both, so it covers both acceptance routes.
 _TREE_ROW_TOL = Q(1, 10_000)
+#: The NLP branch and bound's exit check also accepts a row violated by
+#: 1e-6 + 1e-9 * sum_j |J_j x_j| (``solver._NLPBB_EXIT_RTOL``).
+_EXIT_RTOL = Q(1, 10**9)
+#: With at most this many columns in a row, 1e-9 * sum_j |J_j x_j| is at most
+#: the verifier's 1e-6 * max_j |J_j x_j|, which is already paid.
+_EXIT_COLUMNS = 1000
 _TINY = float(np.nextafter(0.0, 1.0))
 _VISITS = 8_000_000
 _NONZEROS = 2_000_000
@@ -788,7 +794,7 @@ def _propagate(p):
         changed = False
         for r in p.rows:
             p.work.tick(len(r.a))
-            tau = Q(ABS_TOL) + (1 + Q(ABS_TOL)) * r.gamma
+            tau = Q(ABS_TOL) + _EXIT_RTOL + (1 + Q(ABS_TOL)) * r.gamma
             terms = {}
             missing = 0
             total = Q(0)
@@ -1050,6 +1056,8 @@ def build_relaxation(p):
         total = _interval_dot(weights, mags[ix])[1]
         debt = math.nextafter(ABS_TOL * scale, math.inf)
         debt = math.nextafter(debt + float(_TREE_ROW_TOL), math.inf)
+        exit_term = math.nextafter(float(_EXIT_RTOL) * total, math.inf)
+        debt = math.nextafter(debt + math.nextafter(exit_term, math.inf), math.inf)
         debt = math.nextafter(
             debt
             + math.nextafter(
@@ -1119,6 +1127,8 @@ def _carrier_correct(p, b):
         gradient[n] = gradient.get(n, Q(0)) + w * mags[n]
         nmag += w * max(mags[n], 2 * beta * max(Q(0), -p.lo[t]))
     gradmax = max([Q(0), *gradient.values()])
+    if len(set(p.numerator) | set(p.denominator)) + 1 > _EXIT_COLUMNS:
+        raise Refuse("carrier row exit allowance")
     # The carrier row's absolute search allowance moves the carrier by at most
     # _TREE_ROW_TOL over its coefficient, which is at least dl (product) or
     # carrier_scale (quotient).
@@ -1341,12 +1351,12 @@ def _solve_with_fractional(solve, model, args, kwargs):
                 "bound_source": "root_relaxation",
             }
             if res.objective is not None and math.isfinite(res.objective):
+                from discopt.solver import _gap_values_converged
+
                 incumbent = sign * res.objective
-                distance = max(0.0, incumbent - out.bound)
                 values["gap"] = reported_gap(incumbent, out.bound)
-                if res.x is not None and (
-                    distance <= absolute
-                    or distance <= gap * max(abs(incumbent), abs(out.bound), 1e-10)
+                if res.x is not None and _gap_values_converged(
+                    incumbent, out.bound, gap, absolute
                 ):
                     values.update(status="optimal", gap_certified=True)
                     out.closed_by = "bound_native_incumbent"

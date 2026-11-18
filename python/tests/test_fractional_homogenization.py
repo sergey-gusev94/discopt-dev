@@ -796,6 +796,13 @@ def test_recognition_without_bound_preserves_native_call(monkeypatch):
 
 def _search_route_model(kind):
     m = dm.Model()
+    if kind == "quotient-only":
+        # No premise row: only the carrier correction pays the carrier row.
+        y = m.continuous("y", lb=1, ub=2)
+        z = m.continuous("z", lb=-1e9, ub=1e9)
+        m.subject_to(2 / (1 + 1e-6 * y) - z <= 0)
+        m.minimize(1e8 * z)
+        return m, [2.0, 2 / (1 + 2e-6) - 9e-5]
     if kind.startswith("max"):
         # Without an upper bound on x, its box comes from propagating x <= 1.
         x = m.continuous("x", lb=0, ub=math.inf if kind == "max-unbounded" else 3)
@@ -823,7 +830,9 @@ def _search_route_model(kind):
     return m, point
 
 
-@pytest.mark.parametrize("kind", ["direct", "quotient", "product", "both", "max", "max-unbounded"])
+@pytest.mark.parametrize(
+    "kind", ["direct", "quotient", "quotient-only", "product", "both", "max", "max-unbounded"]
+)
 def test_premises_pay_the_search_routes_absolute_row_allowance(kind):
     from discopt.solver import (
         _check_constraint_feasibility,
