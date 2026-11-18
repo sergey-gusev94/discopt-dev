@@ -729,3 +729,65 @@ def test_a_wrapped_solve_keeps_the_ordinary_route():
         return None
 
     assert default_route({"model": None, "batch_size": 16, "kwargs": {}}, wrapper) is False
+
+
+def test_the_models_last_solve_is_a_known_point():
+    """A saved point priced below the optimum refuses the proved optimum."""
+    from discopt._evaluator_cache import solution_state_fingerprint
+    from discopt.modeling.core import SolveResult
+
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=2)
+    y = model.integer("y", lb=0, ub=2)
+    model.minimize((x - 0.25) ** 2 + (y - 1) ** 2)
+    first = _answer(model)
+    assert first is not None and first.objective == pytest.approx(0.0625)
+
+    def saved(point):
+        result = SolveResult(status="feasible", objective=0.0, x=point)
+        result._problem_fingerprint = solution_state_fingerprint(model)
+        model._last_solve_result = result
+
+    # The certified point itself does not refuse.
+    saved({"x": np.asarray(0.0), "y": np.asarray(1.0)})
+    assert _answer(model) is not None
+    # (0.25, 1) is not integral but is priced 0, below the optimum 0.0625.
+    saved({"x": np.asarray(0.25), "y": np.asarray(1.0)})
+    assert _answer(model) is None
+    # Unreadable saved points refuse too.
+    saved({"x": np.asarray(10**400), "y": np.asarray(1.0)})
+    assert _answer(model) is None
+    # A changed model drops the saved point.
+    y.ub = 3
+    assert _answer(model) is not None
+
+
+def test_the_last_solve_reaches_the_guard_through_model_solve(monkeypatch):
+    monkeypatch.setenv("DISCOPT_INTEGER_QUADRATIC", "1")
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=2)
+    model.minimize((x - 0.25) ** 2)
+    first = model.solve(time_limit=30)
+    assert first.algorithm_route == "integer-quadratic"
+    first.x = {"x": np.asarray(0.25)}  # priced 0, below the optimum 0.0625
+    assert model.solve(time_limit=30).algorithm_route != "integer-quadratic"
+
+
+@pytest.mark.parametrize("sense", ["minimize", "maximize"])
+def test_a_refused_attempt_leaves_a_fresh_model_unchanged(sense):
+    from discopt._evaluator_cache import solution_state_fingerprint
+    from discopt.modeling.core import SolveResult
+
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=2)
+    sign = 1 if sense == "minimize" else -1
+    getattr(model, sense)(sign * (x - 0.25) ** 2)
+    # Priced 0, better than the optimum 0.0625 (-0.0625 when maximizing).
+    saved = SolveResult(status="feasible", objective=0.0, x={"x": np.asarray(0.25)})
+    saved._problem_fingerprint = solution_state_fingerprint(model)
+    model._last_solve_result = saved
+    before = set(vars(model))
+    assert _answer(model) is None
+    assert set(vars(model)) == before
+    saved.x = {"x": np.asarray(0.0)}
+    assert _answer(model) is not None
