@@ -277,8 +277,7 @@ def test_accepted_point_is_the_snapped_claim():
     assert a.bound <= checked.objective
     # The scaled continuation row also admits the raw, pre-snap objective,
     # whose loss is about 0.477 despite the snapped claim's tiny delta_f.
-    row = F(a.bound) - a.certificate.raw_shift - a.certificate.row_error
-    assert F(1e6) * F(float(raw[1])) >= row
+    assert F(1e6) * F(float(raw[1])) >= F(a.cut)
 
 
 def test_large_tolerance_amplification_refuses():
@@ -292,7 +291,8 @@ def test_large_tolerance_amplification_refuses():
 
 
 def test_gap_uses_actual_pair_and_contradicted_tree_bound_is_not_promoted():
-    a = attempt(direct(), 60)
+    m = direct()
+    a = attempt(m, 60)
     a.bound = down(F(3) - F(1, 1000))
     a.upper = 3.0
     assert _closed(3, a.bound, 1e-3, 1e-9)
@@ -300,13 +300,14 @@ def test_gap_uses_actual_pair_and_contradicted_tree_bound_is_not_promoted():
     r = SolveResult(
         status="time_limit", objective=None, bound=100, bound_valid=False, gap_certified=False
     )
-    r = merge_bound(r, a, 1e-5, 1e-9)
+    r = merge_bound(r, a, 1e-5, 1e-9, m)
     assert r.bound == a.bound and r.bound_valid and r.bound_source == "trim_loss_cells"
     assert not r.gap_certified and r.gap > 0
 
 
 def test_unaccompanied_objective_and_refuted_tree_bound_are_not_certificates():
-    a = attempt(direct(), 60)
+    m = direct()
+    a = attempt(m, 60)
     a.bound = down(F(3) - F(1, 1000))
     a.upper = 3.0
     r = SolveResult(
@@ -317,7 +318,7 @@ def test_unaccompanied_objective_and_refuted_tree_bound_are_not_certificates():
         bound_source="bnb_tree",
         gap_certified=False,
     )
-    r = merge_bound(r, a, 1e-5, 1e-9)
+    r = merge_bound(r, a, 1e-5, 1e-9, m)
     assert r.objective == 3 and r.x
     assert r.bound == a.bound and r.bound_source == "trim_loss_cells"
     assert not r.gap_certified and r.gap > 0
@@ -733,7 +734,8 @@ def test_native_search_cost_and_native_point_verdict_are_checked(monkeypatch):
 
 
 def test_witness_free_merge_rejects_an_ordinary_bound_above_its_checked_upper():
-    a = attempt(direct(), 60)
+    m = direct()
+    a = attempt(m, 60)
     point = {v.name: float(x) for v, x in zip(a.source.variables, a.point)}
     a.bound, a.point, a.upper = 1.0, None, None
     r = SolveResult(
@@ -745,13 +747,14 @@ def test_witness_free_merge_rejects_an_ordinary_bound_above_its_checked_upper():
         bound_source="bnb_tree",
         gap_certified=False,
     )
-    r = merge_bound(r, a, 0, 0)
+    r = merge_bound(r, a, 0, 0, m)
     assert r.bound == 1 and r.objective == 3 and r.bound_source == "trim_loss_cells"
     assert r.bound_valid and not r.gap_certified
 
 
 def test_partial_ordinary_point_cannot_supply_an_upper_certificate():
-    a = attempt(direct(), 60)
+    m = direct()
+    a = attempt(m, 60)
     a.bound, a.upper = down(F(3) - F(1, 1000)), 3.0
     r = SolveResult(
         status="time_limit",
@@ -761,7 +764,7 @@ def test_partial_ordinary_point_cannot_supply_an_upper_certificate():
         bound_valid=False,
         gap_certified=False,
     )
-    r = merge_bound(r, a, 0, 0)
+    r = merge_bound(r, a, 0, 0, m)
     assert r.objective == 3 and len(r.x) == len(a.source.variables)
     assert r.bound_valid and not r.gap_certified
 
@@ -855,10 +858,29 @@ def test_row_margin_refuses_at_its_own_guard():
 
 
 def test_invalid_ordinary_frontier_bound_never_acquires_validity():
-    a = attempt(direct(), 60)
+    m = direct()
+    a = attempt(m, 60)
+    point = {v.name: np.asarray(float(x)) for v, x in zip(a.source.variables, a.point)}
     a.point = None
     a.upper = None
     a.bound = 1.0
+    r = SolveResult(
+        status="time_limit",
+        objective=3,
+        x=point,
+        bound=2,
+        bound_valid=False,
+        bound_source="bnb_tree",
+        gap_certified=False,
+    )
+    r = merge_bound(r, a, 1e-6, 1e-9, m)
+    assert r.bound == 1 and r.bound_valid and r.bound_source == "trim_loss_cells"
+    assert not r.gap_certified
+
+
+def test_merge_refuses_beside_an_incumbent_that_fails_the_original_check():
+    m = direct()
+    a = attempt(m, 60)
     r = SolveResult(
         status="time_limit",
         objective=3,
@@ -868,9 +890,58 @@ def test_invalid_ordinary_frontier_bound_never_acquires_validity():
         bound_source="bnb_tree",
         gap_certified=False,
     )
-    r = merge_bound(r, a, 1e-6, 1e-9)
-    assert r.bound == 1 and r.bound_valid and r.bound_source == "trim_loss_cells"
-    assert not r.gap_certified
+    r = merge_bound(r, a, 1e-6, 1e-9, m)
+    assert r.bound == 2 and not r.bound_valid and r.bound_source == "bnb_tree"
+    assert r.solver_stats["trim_loss_cells/refused"] == "incumbent fails the original-model check"
+
+
+def test_merge_refuses_and_reports_an_incumbent_below_the_bound():
+    # A certificate whose allowances were short: the checked incumbent at 3
+    # lies below its bound. The bound is withheld, never capped at 3.
+    m = direct()
+    a = attempt(m, 60)
+    point = {v.name: np.asarray(float(x)) for v, x in zip(a.source.variables, a.point)}
+    a.bound, a.point, a.upper = 3.5, None, None
+    r = SolveResult(
+        status="optimal",
+        objective=3.0,
+        x=point,
+        bound=3.0,
+        bound_valid=True,
+        bound_source="bnb_tree",
+        gap_certified=True,
+    )
+    r = merge_bound(r, a, 1e-4, 1e-6, m)
+    assert r.bound == 3.0 and r.bound_source == "bnb_tree"
+    assert r.solver_stats["trim_loss_cells/refused"] == "incumbent below the certified bound"
+
+
+def _setup_fee_model():
+    # Reviewer's direct fixture: setup fees 1e8 and demands (1, 1).
+    return direct(caps=(1,), fees=(1e8,), demand=(1, 1), weights=(1, 1), lower=1, width=2)
+
+
+def test_published_bound_pays_the_raw_integer_objective():
+    from discopt._tape_nlp_evaluator import make_evaluator
+    from discopt.validation.feasibility import verify_point
+
+    m = _setup_fee_model()
+    a = attempt(m, 60)
+    assert a.point is not None
+    y = [v.name for v in a.source.variables].index("y0")
+    assert float(a.point[y]) == 1.0
+    raw = np.array([float(v) for v in a.point])
+    raw[y] = 0.999995
+    # The verifier accepts the stored point, which keeps y unsnapped. The tree
+    # prices that point about 500 below the certified exact optimum.
+    assert verify_point(m, raw).ok
+    priced = float(make_evaluator(m).evaluate_objective(raw))
+    assert priced < float(a.upper) - 400
+    assert a.bound <= priced
+    signature = lambda self, time_limit=60, gap_tolerance=1e-4, abs_gap_tolerance=None: None
+    result, _, _ = step(m, signature, (), {"time_limit": 60})
+    assert result is not None and result.status == "optimal"
+    assert result.bound == a.bound <= priced
 
 
 def test_prepaid_scan_polls_deadline_and_propagates_cancellation(monkeypatch):

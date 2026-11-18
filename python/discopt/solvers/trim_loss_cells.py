@@ -1031,6 +1031,7 @@ class Attempt:
     upper: float | None
     verdicts: list
     outcome: str
+    cut: float = -math.inf
 
 
 def _verification_budget(source):
@@ -1236,7 +1237,11 @@ def attempt(model, remaining, start=None):
     if outcome.startswith("refused") or not n:
         raise Refusal(outcome)
     z = F(int(n), int(den))
-    safe = down(z - certificate.delta)
+    # The published bound also pays raw_shift: a stored point keeps its
+    # unsnapped integers, and the native objective is priced there.
+    paid = down(z - certificate.delta - certificate.raw_shift)
+    # The continuation row keeps its own derivation and value.
+    cut = down(F(down(z - certificate.delta)) - certificate.raw_shift - certificate.row_error)
     point = None
     upper = None
     if outcome == "witness":
@@ -1252,7 +1257,7 @@ def attempt(model, remaining, start=None):
             raise Refusal("native objective error")
         upper = up(max(z, F(float(native.objective))))
     b.charge()
-    return Attempt(s, d, certificate, safe, point, upper, verdicts, outcome)
+    return Attempt(s, d, certificate, paid, point, upper, verdicts, outcome, cut)
 
 
 def _x(model, point):
@@ -1298,11 +1303,21 @@ def _direct(model, a, start):
     return result
 
 
-def merge_bound(result, a, gap_tolerance, abs_gap_tolerance):
+def _refuse_merge(result, reason):
+    """Publish nothing from the certificate; report why on the result."""
+    import logging
+
+    logging.getLogger(__name__).warning("trim-loss-cells bound withheld: %s", reason)
+    if result.solver_stats is None:
+        result.solver_stats = {}
+    result.solver_stats["trim_loss_cells/refused"] = reason
+    return result
+
+
+def merge_bound(result, a, gap_tolerance, abs_gap_tolerance, model):
     """Keep the independent certificate without certifying an invalid tree."""
-    # Ordinary results reach this boundary after the ordinary solver's
-    # original-model point check. An objective without its complete point is
-    # not an upper certificate. Our own checked witness is independent.
+    # An objective without its complete point is not an upper certificate.
+    # Our own checked witness is independent.
     upper = getattr(result, "objective", None)
     point = getattr(result, "x", None)
     if (
@@ -1313,6 +1328,18 @@ def merge_bound(result, a, gap_tolerance, abs_gap_tolerance):
     ):
         upper = None
         result.objective = None
+    if upper is not None:
+        # The paid bound covers the verifier route, so the incumbent is judged
+        # there, here, with its objective. An incumbent below the bound is a
+        # failure of the certificate's allowances: refuse and report it.
+        from discopt.validation.feasibility import verify_point
+
+        flat = np.asarray([float(np.asarray(point[v.name])) for v in a.source.variables])
+        checked = verify_point(model, flat, with_objective=True)
+        if not checked.ok or checked.objective is None:
+            return _refuse_merge(result, "incumbent fails the original-model check")
+        if min(F(float(upper)), F(float(checked.objective))) < F(a.bound):
+            return _refuse_merge(result, "incumbent below the certified bound")
     bound = a.bound
     old = getattr(result, "bound", None)
     if (
@@ -1417,7 +1444,7 @@ def step(model, fn, args, kwargs):
             result = _direct(model, a, start)
             acted = 1
         else:
-            safe = down(F(a.bound) - a.certificate.raw_shift - a.certificate.row_error)
+            safe = a.cut
             scale = math.ldexp(
                 1.0,
                 -max(0, math.frexp(max([abs(float(v)) for v in a.source.obj.values()] + [1.0]))[1]),
@@ -1453,4 +1480,4 @@ def finish(model, result):
     if pending is None:
         return result
     a, gap, absolute = pending
-    return merge_bound(result, a, gap, absolute)
+    return merge_bound(result, a, gap, absolute, model)
