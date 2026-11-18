@@ -6,6 +6,8 @@
 
 #![deny(missing_docs)]
 
+mod boolean_levels;
+
 use pyo3::prelude::*;
 
 mod batch;
@@ -32,6 +34,7 @@ fn version() -> &'static str {
 /// The discopt Rust extension module.
 #[pymodule]
 fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(boolean_levels::boolean_levels_solve, m)?)?;
     m.add_function(wrap_pyfunction!(version, m)?)?;
     m.add_function(wrap_pyfunction!(trim_loss_bindings::trim_loss_search, m)?)?;
     m.add_function(wrap_pyfunction!(frustrated_cycles::frustrated_cycle_pack, m)?)?;
