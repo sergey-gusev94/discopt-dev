@@ -1398,6 +1398,11 @@ def merge_bound(result, a, gap_tolerance, abs_gap_tolerance, model, declared=Non
         or not isinstance(point, dict)
         or any(v.name not in point for v in a.source.variables)
     ):
+        # A bound used only at return covers the point the solve returns, so
+        # it needs one: with no returned point and no checked witness of our
+        # own, nothing is published and the ordinary result is left as it is.
+        if a.upper is None:
+            return _refuse_merge(result, "no point returned")
         upper = None
         result.objective = None
     # Earlier points' prices, checked at entry, also cap an inherited bound.
