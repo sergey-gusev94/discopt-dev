@@ -284,23 +284,25 @@ def _capture(model, work):
 
 #: Unit roundoff of binary64.
 _UNIT = Fraction(1, 2**53)
-#: Largest absolute error of one rounding into the subnormal range.
-_UNDERFLOW = Fraction(1, 2**1074)
-#: Magnitude limits that keep every value and reciprocal far from overflow.
+#: Magnitude limits that keep every regrouped intermediate normal and finite.
 _HUGE = Fraction(2**500)
-_SMALL = Fraction(1, 2**500)
+_SMALL = Fraction(1, 2**1000)
 
 
 def _native_error(expression, bounds, variables, work):
     """Upper bound on |native - exact| of ``expression`` at every point of the box.
 
-    Forward error analysis of binary64 evaluation of the original expression:
-    each node carries a bound on its magnitude and on the error of its native
-    value. The evaluator may flatten and reorder sums, so every maximal sum is
-    bounded as one sum of its terms in any order. A square may be a product or a
-    ``pow`` call, so it is charged four roundings, and a quotient two. Each
-    rounding also pays the absolute error of gradual underflow. Divisors and
-    exponents must be literals, and magnitudes stay within 2**500.
+    The evaluator may reorder, flatten, regroup and simplify sums and products,
+    so the bound does not follow the source tree. Any evaluation of the
+    expression by + and * rounds each term of its expanded form at most once per
+    operation it passes, so the error is at most gamma_K times the expression
+    evaluated in absolute values (Higham, Accuracy and Stability, 3.1). K is twice
+    the number of operations of the expression tree, counting a shared node once
+    per use, which leaves room for regrouping; a quotient counts as two
+    operations and a square as four. Guards rule out overflow and gradual
+    underflow in any regrouping: every product or sum of a subset of a node's
+    parts stays within [2**-1000, 2**500] in magnitude unless it is exactly zero.
+    Divisors and exponents must be literals.
     """
     from discopt.modeling.core import (
         BinaryOp,
@@ -312,37 +314,12 @@ def _native_error(expression, bounds, variables, work):
     )
 
     index = {id(variable): i for i, variable in enumerate(variables)}
+    one = Fraction(1)
+    # Per node: (absolute value, operations, largest and smallest nonzero
+    # magnitude of any regrouped partial result, and for a sum the smallest
+    # nonzero magnitude of its terms).
     cache = {}
     stack = [(expression, False)]
-
-    def rounded(size, propagated, roundings=1):
-        return propagated + roundings * (_UNIT * (size + propagated) + _UNDERFLOW)
-
-    def additive(node):
-        kind = type(node)
-        return kind in (UnaryOp, SumExpression, SumOverExpression) or (
-            kind is BinaryOp and node.op in ("+", "-")
-        )
-
-    def flattened(node):
-        terms, todo = [], [node]
-        while todo:
-            work.check()
-            item = todo.pop()
-            if not additive(item):
-                terms.append(cache[id(item)])
-            elif type(item) is BinaryOp:
-                todo.extend((item.left, item.right))
-            elif type(item) is SumOverExpression:
-                todo.extend(item.terms)
-            else:
-                todo.append(item.operand)
-        size = sum((term[0] for term in terms), Fraction(0))
-        error = sum((term[1] for term in terms), Fraction(0))
-        # n terms take n - 1 roundings in any order, each at most u times a
-        # partial sum, which is at most the sum of the term magnitudes.
-        return size, rounded(size, error, len(terms))
-
     while stack:
         node, ready = stack.pop()
         if id(node) in cache:
@@ -363,40 +340,52 @@ def _native_error(expression, bounds, variables, work):
             continue
         if kind is Variable:
             lo, hi = bounds[index[id(node)]]
-            result = (Fraction(max(abs(lo), abs(hi))), Fraction(0))
+            size = Fraction(max(abs(lo), abs(hi)))
+            # A nonzero integer has magnitude at least one.
+            result = (size, 0, max(one, size), one, one)
         elif kind is Constant:
-            result = (abs(_scalar(node.value)), Fraction(0))
-        elif additive(node):
-            result = flattened(node)
-        elif node.op in ("/", "**") and type(node.right) is not Constant:
+            size = abs(_scalar(node.value))
+            low = min(one, size) if size else one
+            result = (size, 0, max(one, size), low, low)
+        elif kind in (UnaryOp, SumExpression, SumOverExpression) or node.op in ("+", "-"):
+            parts = [cache[id(child)] for child in children]
+            # A nonzero partial sum of binary64 terms of magnitude at least L is
+            # a multiple of ulp(L) >= L * 2**-53, in any order or grouping of
+            # the whole flattened sum.
+            terms = min(part[4] for part in parts)
+            result = (
+                sum((part[0] for part in parts), Fraction(0)),
+                sum(part[1] for part in parts) + len(parts) - 1,
+                sum((part[2] for part in parts), Fraction(0)),
+                terms * _UNIT,
+                terms,
+            )
+        elif node.op == "*":
+            a, b = cache[id(node.left)], cache[id(node.right)]
+            low = a[3] * b[3]
+            result = (a[0] * b[0], a[1] + b[1] + 1, a[2] * b[2], low, low)
+        elif type(node.right) is not Constant:
             raise _Decline
-        else:
-            (size_a, error_a), (size_b, error_b) = cache[id(node.left)], cache[id(node.right)]
-            if node.op == "*":
-                size = size_a * size_b
-                propagated = size_a * error_b + size_b * error_a + error_a * error_b
-                result = (size, rounded(size, propagated))
-            elif node.op == "/":
-                # A literal divisor: size_b is its exact magnitude, error_b zero.
-                # The quotient may be lowered as a product with a reciprocal.
-                if size_b < _SMALL:
-                    raise _Decline
-                result = (size_a / size_b, rounded(size_a / size_b, error_a / size_b, 2))
-            else:  # "**" with exponent 0, 1 or 2
-                power = _scalar(node.right.value)
-                if power == 0:
-                    result = (Fraction(1), Fraction(0))
-                elif power == 1:
-                    result = (size_a, error_a)
-                else:
-                    size = size_a * size_a
-                    result = (size, rounded(size, 2 * size_a * error_a + error_a**2, 4))
-        # Values stay far from overflow, so the analysis covers every rounding.
-        if result[0] + result[1] > _HUGE:
+        elif node.op == "/":
+            a, c = cache[id(node.left)], abs(_scalar(node.right.value))
+            low = a[3] * min(one, 1 / c)
+            result = (a[0] / c, a[1] + 2, a[2] * max(one, 1 / c), low, low)
+        else:  # "**" with literal exponent 0, 1 or 2
+            a, power = cache[id(node.left)], _scalar(node.right.value)
+            if power == 0:
+                result = (one, 0, one, one, one)
+            else:
+                k = int(power)
+                result = (a[0] ** k, a[1] + 4, a[2] ** k, a[3] ** k, a[3] ** k)
+        if result[2] > _HUGE or result[3] < _SMALL:
             raise _Decline
-        work.check(*result)
+        work.check(result[0], result[2], result[3])
         cache[id(node)] = result
-    return cache[id(expression)][1]
+    size, operations = cache[id(expression)][:2]
+    k = 2 * operations
+    if k * _UNIT >= 1:
+        raise _Decline
+    return k * _UNIT / (1 - k * _UNIT) * size
 
 
 def _evaluate(polynomial, point, work):

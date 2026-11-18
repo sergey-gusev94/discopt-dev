@@ -430,6 +430,34 @@ def test_native_error_bound_cases_refuse(objective, ub, accepted_x):
     assert _solve(model) is None
 
 
+def test_tape_simplification_across_expression_boundaries_refuses():
+    """The evaluator drops the * 1 and merges the inner sum into the outer one,
+    losing the small terms; the verifier accepts x = 1 at -3.5e-9."""
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=2)
+    small = 2.0**-36 * x
+    for _ in range(8):
+        small = small + small
+    big = 2.0**17 * (x * x)
+    model.minimize((big + small * 1 - big) - 2.0**-28 * x + 2.0**-32 * (x * x))
+    assert verify_point(model, np.array([1.0]), with_objective=True).objective < -1e-9
+    assert _solve(model) is None
+
+
+def test_many_separately_built_sums_are_bounded_in_linear_work():
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=2)
+    parts = []
+    for _ in range(35):
+        term = 2.0**-30 * x
+        for _ in range(54):
+            term = term + 2.0**-30 * x
+        parts.append(0.5 * term)
+    model.minimize(x * x + dm.sum(parts))
+    result = _solve(model)
+    assert result is not None and result.objective == 0
+
+
 def test_only_the_tape_evaluator_is_trusted(monkeypatch):
     """JAX on CPU flushes subnormals, which the error bound does not cover."""
     import discopt._tape_nlp_evaluator as tape
