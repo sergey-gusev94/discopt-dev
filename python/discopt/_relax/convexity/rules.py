@@ -2029,7 +2029,7 @@ def _classify_model_inner(
     import time as _time
 
     cache: dict = {}
-    if _termwise and os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "1").lower() in {"1", "true", "yes", "on"}:
+    if _termwise and os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "0").lower() in {"1", "true", "yes", "on"}:
         from .termwise import prepare
 
         state = prepare(model, deadline)
