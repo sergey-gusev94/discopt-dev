@@ -386,11 +386,40 @@ def _native_error(nodes, root, domain, arithmetic, deadline):
     node carries an enclosure of its exact value over the box and a bound on the
     error of its native value. Every maximal sum is bounded in any order, since
     the evaluator may flatten it. A power may be evaluated as repeated products
-    or as ``exp(p * log(x))``; the bound covers both.
+    or as ``exp(p * log(x))``; the bound covers both. The evaluator may also fold
+    constant factors in another order, also into the terms of a sum: any product
+    of the constants met along a path must stay within [2**-500, 2**500].
     """
     up = arithmetic.up
     box = (Decimal(domain[0]), Decimal(domain[1]))
     values, errors = [], []
+    # Smallest and largest product of a subset of the constant factors that
+    # multiply a node's terms, which the evaluator may fold in any order.
+    folds = []
+
+    def fold(key):
+        op = key[0]
+        one = Decimal(1)
+        if op == "c":
+            size = Decimal.from_float(key[1]).copy_abs()
+            return (min(one, size), max(one, size)) if size else (one, one)
+        if op == "v" or op in ("log", "exp", "**"):
+            return one, one  # a variable or an opaque function value
+        if op in _ADDITIVE:
+            children = [key[1]] if op == "neg" else key[1] if op == "sum" else [key[1], key[2]]
+            return min(folds[c][0] for c in children), max(folds[c][1] for c in children)
+        (low_a, high_a), (low_b, high_b) = folds[key[1]], folds[key[2]]
+        if op == "*":
+            return arithmetic.down.multiply(low_a, low_b), up.multiply(high_a, high_b)
+        if nodes[key[2]][0][0] == "c":  # a quotient by a constant
+            divisor = Decimal.from_float(nodes[key[2]][0][1]).copy_abs()
+            if divisor == 0:
+                raise _Decline
+            return (
+                arithmetic.down.multiply(low_a, min(one, arithmetic.down.divide(1, divisor))),
+                up.multiply(high_a, max(one, up.divide(1, divisor))),
+            )
+        return low_a, high_a  # the divisor's own constants fold inside it
 
     def mag(v):
         return max(v[0].copy_abs(), v[1].copy_abs())
@@ -406,6 +435,9 @@ def _native_error(nodes, root, domain, arithmetic, deadline):
 
     for key, _, _ in nodes:
         if time.perf_counter() >= deadline:
+            raise _Decline
+        folds.append(fold(key))
+        if folds[-1][0] < _SMALL or folds[-1][1] > _HUGE:
             raise _Decline
         op = key[0]
         if op == "c":

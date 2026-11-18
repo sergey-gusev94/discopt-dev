@@ -308,6 +308,22 @@ def test_underflow_inside_a_scaled_sum_refuses(monkeypatch):
 
 
 @pytest.mark.unit
+def test_constants_folded_in_another_order_refuse():
+    # The evaluator folds 2**-1074 * 0.5 first, which underflows to zero before
+    # the product with 2**498 * (z - 1).
+    model, (x, y) = _model(lo=1, hi=2)
+    a, t, c, d = 2.0**498, 2.0**-1074, 2.0**-578, 2.0**-581
+
+    def f(z):
+        return t * (0.5 * (a * (z - 1)))
+
+    model.minimize(f(x) + f(y) - c * x - c * y - d * (x * y) ** -1)
+    assert prove_diagonal_attainment(
+        model, deadline=time.perf_counter() + 10, abs_gap_tolerance=2.0**-600
+    ) is None
+
+
+@pytest.mark.unit
 def test_only_the_tape_evaluator_is_trusted(monkeypatch):
     # JAX on CPU flushes subnormals, which the error bound does not cover.
     import discopt._relax.diagonal_attainment as feature
