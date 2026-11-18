@@ -679,6 +679,12 @@ Two things are worth carrying forward:
    describes a mechanism the tree does not ship is worse than a missing one — this
    audit's own `HEUR_ENTRY_SHARE` row was wrong *because* it trusted that docstring.
 
+
+## Location-allocation certificate evaluation
+
+| Flag | Mechanism and evidence | Measurement | Verdict |
+|---|---|---|---|
+| `DISCOPT_LOCATION_ALLOCATION` | Certified rectilinear cluster/partition bounds and shared exact-optimum publication. | The legacy full-set and outside investigation support on; semantic publication integration is measured separately against main. | **ON in the adapted candidate**, pending its main-as-base comparison. Opt out with `=0` before import. |
 ## Mixing delivery bounds
 
 `DISCOPT_MIX_FIX` is on by default after the class C MINLP benchmark decision,
