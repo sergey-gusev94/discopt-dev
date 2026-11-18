@@ -921,6 +921,36 @@ def test_merge_refuses_and_reports_an_incumbent_below_the_bound():
     assert r.solver_stats["trim_loss_cells/refused"] == "incumbent below the certified bound"
 
 
+@pytest.mark.parametrize(
+    "objective, returned", [(None, "none"), (2.0, "partial"), (None, "complete")]
+)
+def test_merge_refuses_without_a_returned_point_or_witness(objective, returned):
+    # A bound used only at return covers the priced point the solve returns.
+    # With no complete priced point and no witness of its own, the merge
+    # publishes nothing and leaves the ordinary result as it is.
+    m = direct()
+    a = attempt(m, 60)
+    a.bound, a.point, a.upper, a.native = 1.0, None, None, None
+    x = {
+        "none": None,
+        "partial": {a.source.variables[0].name: 0.0},
+        "complete": {v.name: 0.0 for v in a.source.variables},
+    }[returned]
+    r = SolveResult(
+        status="time_limit",
+        objective=objective,
+        x=x,
+        bound=0.5,
+        bound_valid=True,
+        bound_source="bnb_tree",
+        gap_certified=False,
+    )
+    r = merge_bound(r, a, 1e-4, 1e-6, m)
+    assert r.bound == 0.5 and r.bound_valid and r.bound_source == "bnb_tree"
+    assert r.objective == objective and r.x == x and r.status == "time_limit"
+    assert r.solver_stats["trim_loss_cells/refused"] == "no complete priced point returned"
+
+
 def _setup_fee_model():
     # Reviewer's direct fixture: setup fees 1e8 and demands (1, 1).
     return direct(caps=(1,), fees=(1e8,), demand=(1, 1), weights=(1, 1), lower=1, width=2)
