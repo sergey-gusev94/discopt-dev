@@ -603,8 +603,10 @@ def attempt(model, p, options, deadline):
     if min(flip * float(verdict.objective), zf) < lf:
         raise Refuse("contract failure: returned point below the paid bound")
     gap = reported_gap(zf, lf)
-    absolute = options.get("abs_gap_tolerance")
-    absolute = 1e-6 if absolute is None else absolute
+    # The host's validator, which prepare() already applied (None: default).
+    from discopt.solver import _resolve_abs_gap_tolerance
+
+    absolute = _resolve_abs_gap_tolerance(options.get("abs_gap_tolerance"))
     # Decide completion with the host's own gap test on the published pair:
     # the outward export can widen the internal gap z - L.
     from discopt.solver import _gap_values_converged
@@ -709,6 +711,14 @@ def prepare(signature, args, kwargs):
         "highs_options",
         "decomposition",
     )
+    from discopt.solver import _resolve_abs_gap_tolerance
+
+    try:
+        # An invalid tolerance is left to the ordinary solve, which raises.
+        _resolve_abs_gap_tolerance(opts.get("abs_gap_tolerance"))
+    except (TypeError, ValueError):
+        _marker(False, False, time.perf_counter() - t0)
+        return None, args, kwargs
     if any(opts.get(k) is not None for k in incompatible) or not _possible_domains(model):
         _marker(False, False, time.perf_counter() - t0)
         return None, args, kwargs
