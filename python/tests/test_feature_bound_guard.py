@@ -230,3 +230,33 @@ def test_a_solve_nested_in_a_direct_call_leaves_its_record_open(monkeypatch):
     result = solve_model(m, time_limit=10)
     assert result.solver_stats["certificate/feature_bound_crossing"] == "late-hook"
     assert _publication._feature_bounds().get() is None
+
+
+def test_the_verifier_price_replaces_an_unchecked_reported_price(record):
+    m = dm.Model()
+    z = m.binary("z")
+    m.subject_to(1e8 * z <= 0)
+    m.minimize(-z)
+    _publication.record_feature_bound("floor", -2e-12, m)
+    # The reported -5e-6 is the raw price; the verifier prices the point at 0.
+    result = SolveResult(status="optimal", objective=-5e-6, bound=-2e-12, x={"z": np.array(5e-6)})
+    assert _publication.check_feature_bounds(m, result) == []
+
+
+def test_a_closed_record_is_not_checked(record):
+    m = _model()
+    _publication.record_feature_bound("floor", 0.5, m)
+    _publication._feature_bounds().get().open = False
+    result = SolveResult(status="optimal", objective=0.0, bound=0.5, x=None)
+    assert _publication.check_feature_bounds(m, result) == []
+
+
+def test_the_digest_tells_summation_axes_apart():
+    def build(axis):
+        m = dm.Model()
+        x = m.continuous("x", shape=(2, 2), lb=0, ub=1)
+        m.subject_to(x.sum(axis=axis) >= np.array([1.0, 0.0]))
+        m.minimize(x[0, 1])
+        return m
+
+    assert _publication.problem_digest(build(0)) != _publication.problem_digest(build(1))

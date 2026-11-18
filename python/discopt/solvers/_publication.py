@@ -351,6 +351,7 @@ def problem_digest(model):
                     getattr(e, "op", None),
                     getattr(e, "func_name", None),
                     repr(getattr(e, "index", None)),
+                    repr(getattr(e, "axis", None)),
                 )
             hashes[key] = hash((own, tuple(hashes[id(c)] for c in children)))
         return hashes[id(root)]
@@ -429,12 +430,12 @@ def close_feature_bounds(model=None) -> None:
 
 
 def _checked_price(model, result):
-    """The final incumbent's value: the lesser (greater, for a maximization) of the
-    reported objective and its price at the original model's verifier."""
+    """The final incumbent's value: its price at the original model's verifier,
+    or the reported objective when the point cannot be checked."""
     from discopt.modeling.core import ObjectiveSense
 
     maximize = model._objective.sense == ObjectiveSense.MAXIMIZE
-    values = [Fraction(float(result.objective))]
+    values = []
     if isinstance(getattr(result, "x", None), dict):
         try:
             from discopt.validation.feasibility import verify_point
@@ -446,7 +447,9 @@ def _checked_price(model, result):
                 values.append(Fraction(float(checked.objective)))
         except Exception:  # noqa: BLE001 - the reported value is then the only one
             pass
-    return (max if maximize else min)(values), maximize
+    if not values:
+        values.append(Fraction(float(result.objective)))
+    return values[0], maximize
 
 
 def check_feature_bounds(model, result) -> list:
@@ -464,7 +467,9 @@ def check_feature_bounds(model, result) -> list:
     from discopt.modeling.core import SolveResult
 
     record = _feature_bounds().get()
-    if record is None or not record.items or not isinstance(result, SolveResult):
+    if record is None or not record.open or not record.items:
+        return []
+    if not isinstance(result, SolveResult):
         return []
     if model._objective is None:
         return []

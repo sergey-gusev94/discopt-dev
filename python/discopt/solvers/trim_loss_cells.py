@@ -1341,7 +1341,7 @@ def merge_bound(result, a, gap_tolerance, abs_gap_tolerance, model=None):
         from discopt.solvers._publication import _checked_price
 
         limit = min(limit, _checked_price(model, result)[0])
-    if source == "trim_loss_cells" and limit is not None and F(bound) > limit:
+    if limit is not None and F(bound) > limit:
         # A bound above the checked incumbent contradicts its allowances: it is
         # refused, never capped or read as a closed gap. An earlier bound the
         # incumbent does not refute stays.

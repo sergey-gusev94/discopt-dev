@@ -326,15 +326,22 @@ def complete(model, result):
         installed = result.status != "infeasible" and (
             native is None or not math.isfinite(native) or certificate.bound > native
         )
-        if installed and internal is not None and math.isfinite(internal):
+        if internal is not None and math.isfinite(internal):
             # A certificate above the incumbent's checked price contradicts its
-            # allowances: it is refused, never capped at the incumbent.
+            # allowances: it is refused, never capped at the incumbent, and a
+            # published bound that crosses the price (the tree may return the
+            # seeded certificate) is withdrawn.
             from discopt.solvers._publication import _checked_price
 
-            price, _ = _checked_price(model, result)
-            if certificate.bound > sign * float(price):
+            price = sign * float(_checked_price(model, result)[0])
+            if certificate.bound > price:
                 installed = False
                 state.crossed = True
+                if native is not None and native > price:
+                    result._set_bound(None, valid=False)
+                    result.gap = None
+                if result.root_bound is not None and sign * float(result.root_bound) > price:
+                    result.root_bound = result.root_gap = None
         if installed:
             value = certificate.bound
             result.bound = sign * value
