@@ -284,15 +284,19 @@ def _capture(model, work):
 
 #: Unit roundoff of binary64.
 _UNIT = Fraction(1, 2**53)
+#: Largest absolute error of one rounding into the subnormal range.
+_UNDERFLOW = Fraction(1, 2**1074)
 
 
 def _native_error(expression, bounds, variables, work):
     """Upper bound on |native - exact| of ``expression`` at every point of the box.
 
-    Forward error analysis of binary64 evaluation of the original expression, in
-    any operation order: each node carries a bound on its magnitude and on the
-    error of its native value. A square may be a product or a ``pow`` call, so it
-    is charged four roundings.
+    Forward error analysis of binary64 evaluation of the original expression:
+    each node carries a bound on its magnitude and on the error of its native
+    value. The evaluator may flatten and reorder sums, so every maximal sum is
+    bounded as one sum of its terms in any order. A square may be a product or a
+    ``pow`` call, so it is charged four roundings. Each rounding also pays the
+    absolute error of gradual underflow. Divisors and exponents must be literals.
     """
     from discopt.modeling.core import (
         BinaryOp,
@@ -308,13 +312,32 @@ def _native_error(expression, bounds, variables, work):
     stack = [(expression, False)]
 
     def rounded(size, propagated, roundings=1):
-        return propagated + roundings * _UNIT * (size + propagated)
+        return propagated + roundings * (_UNIT * (size + propagated) + _UNDERFLOW)
 
-    def total(children):
-        size = sum((cache[id(child)][0] for child in children), Fraction(0))
-        error = sum((cache[id(child)][1] for child in children), Fraction(0))
-        # n terms take n - 1 roundings, each at most u times the partial sum.
-        return size, rounded(size, error, len(children))
+    def additive(node):
+        kind = type(node)
+        return kind in (UnaryOp, SumExpression, SumOverExpression) or (
+            kind is BinaryOp and node.op in ("+", "-")
+        )
+
+    def flattened(node):
+        terms, todo = [], [node]
+        while todo:
+            work.check()
+            item = todo.pop()
+            if not additive(item):
+                terms.append(cache[id(item)])
+            elif type(item) is BinaryOp:
+                todo.extend((item.left, item.right))
+            elif type(item) is SumOverExpression:
+                todo.extend(item.terms)
+            else:
+                todo.append(item.operand)
+        size = sum((term[0] for term in terms), Fraction(0))
+        error = sum((term[1] for term in terms), Fraction(0))
+        # n terms take n - 1 roundings in any order, each at most u times a
+        # partial sum, which is at most the sum of the term magnitudes.
+        return size, rounded(size, error, len(terms))
 
     while stack:
         node, ready = stack.pop()
@@ -339,10 +362,10 @@ def _native_error(expression, bounds, variables, work):
             result = (Fraction(max(abs(lo), abs(hi))), Fraction(0))
         elif kind is Constant:
             result = (abs(_scalar(node.value)), Fraction(0))
-        elif kind is UnaryOp:
-            result = cache[id(node.operand)]
-        elif kind in (SumExpression, SumOverExpression) or node.op in ("+", "-"):
-            result = total(children)
+        elif additive(node):
+            result = flattened(node)
+        elif node.op in ("/", "**") and type(node.right) is not Constant:
+            raise _Decline
         else:
             (size_a, error_a), (size_b, error_b) = cache[id(node.left)], cache[id(node.right)]
             if node.op == "*":
@@ -350,7 +373,7 @@ def _native_error(expression, bounds, variables, work):
                 propagated = size_a * error_b + size_b * error_a + error_a * error_b
                 result = (size, rounded(size, propagated))
             elif node.op == "/":
-                # _polynomial admits only a nonzero constant divisor.
+                # A literal divisor: size_b is its exact magnitude, error_b zero.
                 result = (size_a / size_b, rounded(size_a / size_b, error_a / size_b))
             else:  # "**" with exponent 0, 1 or 2
                 power = _scalar(node.right.value)
@@ -607,7 +630,7 @@ def _try_solve(model, time_limit, gap_tolerance, abs_gap_tolerance, admitted):
 
     from discopt.modeling.core import SolveResult
     from discopt.solvers._gap import BOUND_INF, reported_gap
-    from discopt._tape_nlp_evaluator import make_evaluator
+    from discopt._tape_nlp_evaluator import TapeNLPEvaluator, make_evaluator
     from discopt.validation.feasibility import verify_point
 
     started = time.perf_counter()
@@ -641,6 +664,10 @@ def _try_solve(model, time_limit, gap_tolerance, abs_gap_tolerance, admitted):
             evaluator = make_evaluator(model)
         except ImportError:  # for example JAX selected but missing
             raise _Decline from None
+        # The error bound assumes binary64 with gradual underflow; JAX on CPU
+        # flushes subnormals to zero.
+        if type(evaluator) is not TapeNLPEvaluator:
+            raise _Decline
         # The exact row screen reads simplified coefficients, while the native
         # evaluator rounds the original expression. A point it excluded that
         # would improve the result must also fail the native check.

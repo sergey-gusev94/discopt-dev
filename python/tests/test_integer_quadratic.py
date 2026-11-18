@@ -401,6 +401,46 @@ def test_rounding_at_a_pruned_point_refuses():
     assert _solve(model) is None
 
 
+def _flattened_sum_model(x):
+    small = 2.0**-36 * x
+    for _ in range(7):
+        small = small + small
+    return (2.0**17 * x + small - 2.0**17 * x) - 2.0**-29 * x + 2.0**-32 * (x * x)
+
+
+@pytest.mark.parametrize(
+    "objective,ub,accepted_x",
+    [
+        # A divisor that is exactly 2 but natively 1 at x = 1.
+        (lambda x: x * x - (4 * x) / (((2.0**60 + x) - 2.0**60) - x + 2) + 2 * x, 1, 1),
+        # The evaluator flattens this sum and loses the small terms at x = 1.
+        (_flattened_sum_model, 2, 1),
+        # A nonliteral exponent must decline, not crash.
+        (lambda x: x ** (x - x + 2), 2, None),
+    ],
+    ids=["nonliteral-divisor", "flattened-sum", "nonliteral-exponent"],
+)
+def test_native_error_bound_cases_refuse(objective, ub, accepted_x):
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=ub)
+    model.minimize(objective(x))
+    if accepted_x is not None:
+        accepted = verify_point(model, np.array([float(accepted_x)]), with_objective=True)
+        assert accepted and accepted.objective < -1e-9
+    assert _solve(model) is None
+
+
+def test_only_the_tape_evaluator_is_trusted(monkeypatch):
+    """JAX on CPU flushes subnormals, which the error bound does not cover."""
+    import discopt._tape_nlp_evaluator as tape
+
+    monkeypatch.setattr(tape, "make_evaluator", lambda model: object())
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=2)
+    model.minimize(x * x)
+    assert _solve(model) is None
+
+
 def test_unavailable_evaluator_declines(monkeypatch):
     from discopt._optional_jax import MissingJaxError
 
