@@ -1053,6 +1053,7 @@ def _objective_support(model, state, point, work):
 def _accepted_linear_rows(model, state, work):
     """Outer rows for native accepted residuals, with evaluation error included."""
     from discopt.validation.feasibility import (
+        ABS_TOL,
         CANCELLATION_RTOL,
         FEASIBLE_DISTANCE_TOL,
         SMALL_ROW_ABS_FLOOR,
@@ -1071,6 +1072,9 @@ def _accepted_linear_rows(model, state, work):
         norm = max((abs(v) for k, v in poly.items() if k), default=Q(0))
         norm += gamma * max((v for k, v in magnitude.items() if k), default=Q(0))
         allowance = Q(FEASIBLE_DISTANCE_TOL) * norm + Q(SMALL_ROW_ABS_FLOOR)
+        # Without a finite Jacobian scale the checks fall back to absolute
+        # tests: 1e-4 in the search, ABS_TOL * max(1, |rhs|) in the verifier.
+        allowance += Q(1, 10_000) + Q(ABS_TOL) * (1 + abs(_finite(source.rhs)))
         # Each underflow/FTZ error is <= 2^-1022, and any later
         # amplification is <= 2^200 under the scalar-path checks above.
         allowance += count * Q(1, 2**800)
@@ -1158,6 +1162,12 @@ _HUGE = Q(2**500)
 
 
 def _nearest_rounding():
+    """Round-to-nearest in the x87 control word (glibc's ``fegetround``).
+
+    Premise, not checked: the SSE control register (MXCSR) is also at its
+    default, round-to-nearest without flush-to-zero or denormals-are-zero, as
+    Python and NumPy leave it.
+    """
     import ctypes
     import platform
 

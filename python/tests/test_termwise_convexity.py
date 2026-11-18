@@ -202,9 +202,14 @@ def test_accepted_bound_and_singleton_row_slack_are_in_every_support_box():
     assert plane >= value
     from discopt._relax.convexity.termwise import verified_bound
 
+    from discopt._relax.convexity import termwise
+
     bound = verified_bound(m, point, time.perf_counter() + 5)
-    assert bound is not None
-    assert Q(bound) <= -Q(100_000_000) * value
+    if termwise._libm_premise():
+        assert bound is not None
+        assert Q(bound) <= -Q(100_000_000) * value
+    else:
+        assert bound is None  # the log premise refuses off the audited platforms
     # Keeping the t<=1 premise exact would overstate the bound by about 50
     # at this accepted point, even after widening x's declared upper bound.
     work = Budget(time.perf_counter() + 5)
@@ -572,3 +577,29 @@ def test_log_of_a_wide_positive_argument_charges_its_relative_error(monkeypatch)
     monkeypatch.setattr(termwise, "_objective_error", lambda *args: Q(0))
     uncharged = verified_bound(m, point, time.perf_counter() + 5)
     assert bound is not None and uncharged - 1e-9 <= bound <= uncharged
+
+
+@pytest.mark.parametrize("sense", ["min", "max"])
+def test_rows_pay_the_absolute_fallback_without_a_jacobian_scale(sense):
+    import numpy as np
+    from discopt.validation.feasibility import verify_point
+
+    m = dm.Model()
+    t = m.continuous("t", lb=0.5, ub=2)
+    x = m.continuous("x", lb=1, ub=2)
+    a = m.continuous("a", lb=0, ub=np.inf)
+    b = m.continuous("b", lb=0, ub=np.inf)
+    c = 2.0**30
+    m.subject_to(c * (a - b) + c * (a - b) + 1e-8 <= 0)
+    m.subject_to(1e-7 * (t - 1) <= 0)
+    (m.minimize(10 - dm.log(t * x)) if sense == "min" else m.maximize(dm.log(t * x) - 10))
+    # The Jacobian scale overflows, so the verifier tests the rows absolutely.
+    point = np.array([2.0, 2.0, 1e299, 1e299])
+    accepted = verify_point(m, point, with_objective=True)
+    assert accepted.ok
+    # Any bound from the convexity proof covers the point; the ordinary
+    # search's own bound is outside this feature.
+    result = m.solve(time_limit=8, threads=1, deterministic=True)
+    if result.bound_source == "convex_proof":
+        sign = 1 if sense == "min" else -1
+        assert sign * result.bound <= sign * accepted.objective
