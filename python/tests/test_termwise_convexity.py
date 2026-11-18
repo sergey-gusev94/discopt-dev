@@ -552,3 +552,23 @@ def test_a_bound_above_the_incumbent_is_withdrawn_before_the_gap_test(monkeypatc
     result = m.solve(time_limit=10, threads=1, deterministic=True)
     assert calls
     assert not (result.bound_valid and result.bound is not None and result.bound > result.objective)
+
+
+def test_log_of_a_wide_positive_argument_charges_its_relative_error(monkeypatch):
+    from discopt._relax.convexity import termwise
+    from discopt._relax.convexity.termwise import verified_bound
+
+    if not termwise._libm_premise():
+        pytest.skip("log premise holds only on the audited platforms")
+    m = dm.Model()
+    t = m.continuous("t", lb=1e-3, ub=1e6)
+    x = m.continuous("x", lb=1e-3, ub=1e6)
+    # The argument spans 60 binades; its absolute error at the top exceeds
+    # its least value, so only the relative error bounds the log.
+    m.minimize(-dm.log(t * x))
+    assert prepare(m).acted
+    point = [1e6, 1e6]
+    bound = verified_bound(m, point, time.perf_counter() + 5)
+    monkeypatch.setattr(termwise, "_objective_error", lambda *args: Q(0))
+    uncharged = verified_bound(m, point, time.perf_counter() + 5)
+    assert bound is not None and uncharged - 1e-9 <= bound <= uncharged

@@ -1145,7 +1145,8 @@ def _outer_box(rows, source, work):
     return box
 
 
-#: Largest relative error of one native binary64 operation in any rounding mode.
+#: Largest relative error of one native binary64 operation (twice the unit
+#: roundoff of round-to-nearest, which is checked).
 _UNIT = Q(1, 2**52)
 #: Premise, not a proof: the native ``log`` (glibc 2.34 or 2.39 on x86_64, whose
 #: dbl-64/e_log.c documents 0.52 ulp) is within 4 ulps.
@@ -1156,37 +1157,45 @@ _TINY = Q(1, 2**1022)
 _HUGE = Q(2**500)
 
 
-def _libm_premise():
+def _nearest_rounding():
     import ctypes
     import platform
 
-    if platform.machine() != "x86_64" or platform.libc_ver() not in (
-        ("glibc", "2.34"),
-        ("glibc", "2.39"),
-    ):
+    if platform.machine() != "x86_64" or platform.system() != "Linux":
         return False
     try:
-        # FE_TONEAREST is zero on x86_64 glibc; the log premise is for it.
+        # FE_TONEAREST is zero on x86_64 glibc.
         return ctypes.CDLL(None).fegetround() == 0
     except (AttributeError, OSError):
         return False
 
 
+def _libm_premise():
+    import platform
+
+    return _nearest_rounding() and platform.libc_ver() in (("glibc", "2.34"), ("glibc", "2.39"))
+
+
 def _objective_error(model, indices, box, work):
     """Upper bound on |native - exact| of the stored objective at every point of ``box``.
 
-    Forward error analysis of binary64 evaluation: each node carries an
-    enclosure of its exact value over ``box`` and a bound on the error of its
-    native value. Each operation errs by at most ``_UNIT`` relative plus
+    Forward error analysis of binary64 evaluation under round-to-nearest: each
+    node carries an enclosure of its exact value over ``box``, a bound on the
+    absolute error of its native value and, where one holds, a bound on its
+    relative error. Each operation errs by at most ``_UNIT`` relative plus
     ``_TINY`` absolute. The tape folds constant factors and constant divisors
     into one coefficient, outside in, and multiplies each summand by it; a
     maximal sum may be added in any order. So a cluster of sums, negations and
     constant factors or divisors is bounded as a sum of all its terms, with one
     rounding per term and per folded constant, and every folded coefficient
     must stay zero or within ``[1 / _HUGE, _HUGE]`` so that folding neither
-    underflows nor overflows. Supported: scalar constants and variables, ``+``,
+    underflows nor overflows. A relative bound holds for constants, variables,
+    products and quotients of nodes that have one, and sums whose terms all
+    have one and the same sign over the box; it lets ``log`` charge its
+    argument's relative error, which stays small where the argument ranges
+    over many binades. Supported: scalar constants and variables, ``+``,
     ``-``, negation, ``*``, ``/`` and ``log``; anything else refuses. The
-    evaluator must be the native tape.
+    evaluator must be the native tape, and the rounding mode is checked.
     """
     from discopt._tape_nlp_evaluator import TapeNLPEvaluator, make_evaluator
 
@@ -1196,17 +1205,29 @@ def _objective_error(model, indices, box, work):
         raise Refuse("objective evaluator") from None
     if type(evaluator) is not TapeNLPEvaluator:
         raise Refuse("objective evaluator")
+    if not _nearest_rounding():
+        raise Refuse("objective rounding mode")
     memo = {}
     premise = []
 
     def magnitude(v):
         return max(abs(v.lo), abs(v.hi))
 
-    def checked(v, e):
+    def least(v):
+        return Q(0) if v.lo <= 0 <= v.hi else min(abs(v.lo), abs(v.hi))
+
+    def checked(v, e, r=None):
+        if r is not None:
+            low = least(v)
+            if not low or r >= Q(1, 2):
+                r = None
+            else:
+                r = _up(r)
+                e = min(e, r * magnitude(v))
         e = _up(e)
         if magnitude(v) + e > _HUGE:
             raise Refuse("objective evaluation range")
-        return v, e
+        return v, e, r
 
     def scalar_constant(node):
         return isinstance(node, Constant) and node.value.ndim == 0
@@ -1231,7 +1252,8 @@ def _objective_error(model, indices, box, work):
 
     def cluster(root):
         value = Enclosure.point(Q(0))
-        error = size = Q(0)
+        error = size = worst = Q(0)
+        signs = set()
         rounds = 0
         stack = [(root, Q(1))]
         while stack:
@@ -1259,16 +1281,32 @@ def _objective_error(model, indices, box, work):
                 rounds += 1  # the coefficient's own rounding
                 stack.append((other, scale))
                 continue
-            v, e = evaluate(node)
+            v, e, r = evaluate(node)
             rounds += 1
-            factor = abs(scale)
-            value = value + Enclosure.point(scale) * v
-            error = work.number(error + factor * e)
-            size = work.number(size + factor * magnitude(v))
+            if not scale:
+                continue
+            term = Enclosure.point(scale) * v
+            value = value + term
+            error = work.number(error + abs(scale) * e)
+            size = work.number(size + abs(scale) * magnitude(v))
             if size > _HUGE:
                 raise Refuse("objective evaluation range")
-        error = error + rounds * (_UNIT * (size + error) + _TINY)
-        return checked(value, error)
+            if r is None or term.lo <= 0 <= term.hi:
+                signs.add(None)
+            else:
+                signs.add(term.lo > 0)
+                worst = max(worst, r)
+        # Any order of rounds additions and products errs by at most
+        # gamma = rounds * u / (1 - rounds * u) times the terms' magnitudes.
+        if rounds * _UNIT >= Q(1, 2):
+            raise Refuse("objective sum length")
+        gamma = rounds * _UNIT / (1 - rounds * _UNIT)
+        e = error + gamma * (size + error) + rounds * _TINY
+        relative = None
+        if len(signs) == 1 and None not in signs and least(value):
+            # Same-sign terms: their magnitudes sum to the value's.
+            relative = worst + gamma * (1 + worst) + rounds * _TINY / least(value)
+        return checked(value, e, relative)
 
     def evaluate(node):
         key = id(node)
@@ -1276,40 +1314,58 @@ def _objective_error(model, indices, box, work):
             return memo[key]
         work.charge()
         if scalar_constant(node):
-            result = Enclosure.point(_finite(node.value)), Q(0)
+            result = checked(Enclosure.point(_finite(node.value)), Q(0), Q(0))
         elif isinstance(node, Variable) and node.size == 1:
             lo, hi = box.get(indices.get(id(node)), (None, None))
             if lo is None or hi is None:
                 raise Refuse("unbounded objective column")
-            result = checked(Enclosure(lo, hi), Q(0))
+            result = checked(Enclosure(lo, hi), Q(0), Q(0))
         elif foldable(node):
             result = cluster(node)
         elif isinstance(node, BinaryOp) and node.op in {"*", "/"}:
-            (a, ea), (b, eb) = evaluate(node.left), evaluate(node.right)
+            (a, ea, ra), (b, eb, rb) = evaluate(node.left), evaluate(node.right)
             if node.op == "*":
                 v = a * b
                 spread = magnitude(a) * eb + magnitude(b) * ea + ea * eb
                 e = spread + _UNIT * (magnitude(v) + spread) + _TINY
+                r = None
+                if ra is not None and rb is not None and least(v):
+                    r = (1 + ra) * (1 + rb) * (1 + _UNIT) - 1 + _TINY / least(v)
             else:
-                low = min(abs(b.lo), abs(b.hi))
-                if b.lo <= 0 <= b.hi or low - eb <= 1 / _HUGE:
+                low = least(b)
+                if not low or low - eb <= 1 / _HUGE:
                     raise Refuse("objective quotient range")
                 v = a * b.reciprocal()
-                spread = (ea * magnitude(b) + magnitude(a) * eb) / (low * (low - eb))
+                # |a'/b' - a/b| <= (|a' - a| + |a/b| |b' - b|) / |b'|.
+                spread = (ea + magnitude(v) * eb) / (low - eb)
                 # A quotient may be lowered as a product with a reciprocal.
                 e = spread + 2 * (_UNIT * (magnitude(v) + spread) + _TINY)
-            result = checked(v, e)
+                r = None
+                if ra is not None and rb is not None and least(v):
+                    r = (1 + ra) * (1 + _UNIT) ** 2 / (1 - rb) - 1 + 2 * _TINY / least(v)
+            result = checked(v, e, r)
         elif isinstance(node, FunctionCall) and node.func_name == "log" and len(node.args) == 1:
-            a, ea = evaluate(node.args[0])
-            if a.lo - ea <= 1 / _HUGE:
+            a, ea, ra = evaluate(node.args[0])
+            if a.lo <= 0:
+                raise Refuse("objective logarithm domain")
+            # |log(native) - log(exact)|: by the absolute error over the
+            # least argument, or by log(1 + rel) for a relative error rel.
+            bounds = []
+            if a.lo - ea > 1 / _HUGE:
+                bounds.append(ea / (a.lo - ea))
+            if ra is not None:
+                bounds.append(ra / (1 - ra))
+            if not bounds:
                 raise Refuse("objective logarithm domain")
             if not premise:
                 premise.append(_libm_premise())
             if not premise[0]:
                 raise Refuse("objective logarithm premise")
             v = _log_enclosure(a, work)
-            spread = ea / (a.lo - ea)
-            result = checked(v, spread + _LIBM * (magnitude(v) + spread) + 4 * _TINY)
+            spread = min(bounds)
+            e = spread + _LIBM * (magnitude(v) + spread) + 4 * _TINY
+            r = e / least(v) if least(v) else None
+            result = checked(v, e, r)
         else:
             raise Refuse("objective operation")
         memo[key] = result
