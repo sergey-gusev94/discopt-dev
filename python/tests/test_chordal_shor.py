@@ -4,6 +4,7 @@ import math
 from fractions import Fraction as Q
 
 import discopt.modeling as dm
+from discopt.modeling.core import Constant
 import numpy as np
 import pytest
 from discopt._relax._chordal_shor_accept import accepted_domain
@@ -370,7 +371,9 @@ def _accepted_objective(m, point):
     return result.objective
 
 
-@pytest.mark.parametrize("case", ["objective-rounding", "binary64-bound-end"])
+@pytest.mark.parametrize(
+    "case", ["objective-rounding", "binary64-bound-end", "flattened-objective", "flattened-row"]
+)
 def test_certificate_covers_native_rounding_of_accepted_points(case):
     """Native rounding of the objective (case 1) and of the verifier's bound end
     (case 2) let an accepted point beat a certificate of the exact objective."""
@@ -383,6 +386,21 @@ def test_certificate_covers_native_rounding_of_accepted_points(case):
     if case == "objective-rounding":
         big = 2.0**32
         m.minimize((big * big - (big + y) * (big - y)) - y * y + 1e6)  # exactly 1e6
+    elif case.startswith("flattened"):
+        # The tape flattens A + (t + (t + ...)) and loses every t, which a
+        # per-node rounding bound in the original grouping does not see.
+        big = 2.0**40
+        t = Constant(0.49 * math.ulp(big))
+        z = m.continuous("z", lb=0, ub=1)
+        point["z"] = 0.0
+        tail = z if case == "flattened-objective" else t
+        for _ in range(8):
+            tail = t + tail
+        if case == "flattened-objective":
+            m.minimize(big + tail)
+        else:
+            m.subject_to((big + tail) - big <= z)
+            m.minimize(z)
     else:
         lb = -281474976710938.0
         x = m.continuous("x", lb=lb, ub=0)
@@ -393,6 +411,35 @@ def test_certificate_covers_native_rounding_of_accepted_points(case):
     try:
         state = _STATES.get()[id(m)]
         assert state.certificate.bound <= accepted
+    finally:
+        abandon(m)
+
+
+def test_unavailable_witness_evaluator_is_no_witness(monkeypatch):
+    from discopt._optional_jax import MissingJaxError
+    from discopt._relax import _chordal_shor_hooks as hooks
+
+    def missing(model):
+        raise MissingJaxError("jax")
+
+    monkeypatch.setattr("discopt._tape_nlp_evaluator.make_evaluator", missing)
+    m, point = network()
+    assert not hooks.witness(m, point)
+
+
+def test_refused_objective_payment_keeps_the_local_contradiction(monkeypatch):
+    """Without a Clarabel proposal, the local route proves infeasibility even
+    when the objective payment refuses (a nonliteral divisor)."""
+    from discopt._relax import _chordal_shor_hooks as hooks
+    from discopt._relax import _chordal_shor_ipm as ipm
+
+    monkeypatch.setattr(ipm, "propose", lambda *args, **kwargs: None)
+    monkeypatch.setattr(ipm, "available", lambda: False)
+    m, _ = network(0.05)
+    m.minimize(m._variables[0] / (Constant(1) + Constant(1)))
+    _, _, result = hooks.prepare(m, (), {"time_limit": 60})
+    try:
+        assert result is not None and result.status == "infeasible"
     finally:
         abandon(m)
 
@@ -414,9 +461,11 @@ def test_unavailable_evaluator_refuses_before_native_validation(monkeypatch):
         abandon(m)
 
 
-@pytest.mark.parametrize("lb", [-4.0, -2.0, 0.5, 3.0, -1e-3])
+@pytest.mark.parametrize("lb", [-4.0, -2.0, 0.5, 3.0, -1e-3, 1.0001000100010001e-6])
 def test_accepted_box_contains_the_verifiers_binary64_bound_test(lb):
-    """For lb = -4 the verifier's float threshold lies 9.6e-17 below the exact one."""
+    """For lb = -4 the verifier's float threshold lies 9.6e-17 below the exact one;
+    for lb = 1.0001000100010001e-6 the exact end is positive but the verifier
+    accepts zero."""
     from discopt.validation.feasibility import ABS_TOL, BOUND_REL_TOL
 
     m, _ = network()

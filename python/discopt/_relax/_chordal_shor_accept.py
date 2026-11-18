@@ -27,7 +27,6 @@ _GLIBC_SCALAR_ULPS = {"2.34": 1, "2.39": 1}
 _TRIG = Q(4, 1 << 52)
 _ATOL = Q(1, 10000)
 _RTOL = Q(1001, 1_000_000_000)  # encloses all supported row scale predicates
-_BOX_PAD = Q(1, 1 << 48)
 
 
 def trig_ulp_limit(version, machine):
@@ -114,6 +113,21 @@ def majorants(expr, index, bounds, budget, unknown=None):
     def rnd(b):
         return _sum(_scale(b, _RND), tiny)
 
+    # The tape may flatten and reorder a tree of + and -, so a maximal sum is
+    # kept as an aggregate of its terms and charged, where it is used, n
+    # roundings each at most the rounding of the sum of the term magnitudes.
+    def get(node):
+        entry = memo[id(node)]
+        if entry[0] != "sum":
+            return entry
+        _, count, v, e, d = entry
+        rv, rd = _scale(rnd(v), count), _scale(rnd(d), count)
+        return _sum(v, rv), _sum(e, rv), _sum(d, rd)
+
+    def terms(node):
+        entry = memo[id(node)]
+        return entry[1:] if entry[0] == "sum" else (1, *entry)
+
     while todo:
         node, ready = todo.pop()
         if id(node) in memo:
@@ -146,10 +160,20 @@ def majorants(expr, index, bounds, budget, unknown=None):
             todo.append((node, True))
             todo.extend((c, False) for c in children)
             continue
-        a, ea, da = memo[id(children[0])]
         if isinstance(node, UnaryOp) and node.op == "neg":
-            value = (a, ea, da)
-        elif isinstance(node, FunctionCall) and node.func_name in ("sin", "cos"):
+            memo[id(node)] = memo[id(children[0])]
+            continue
+        if isinstance(node, BinaryOp) and node.op in ("+", "-"):
+            (n1, v1, e1, d1), (n2, v2, e2, d2) = terms(children[0]), terms(children[1])
+            entry = ("sum", n1 + n2, _sum(v1, v2), _sum(e1, e2), _sum(d1, d2))
+            for pair in entry[2:]:
+                budget.charge(2)
+                if any(not math.isfinite(float(x)) or x < 0 for x in pair):
+                    raise Refusal("acceptance overflow")
+            memo[id(node)] = entry
+            continue
+        a, ea, da = get(children[0])
+        if isinstance(node, FunctionCall) and node.func_name in ("sin", "cos"):
             if not trig_premise():
                 raise Refusal("native trig premise")
             value = (
@@ -167,17 +191,11 @@ def majorants(expr, index, bounds, budget, unknown=None):
                 b, eb, db = a, ea, da
                 op = "*"
             elif isinstance(node, BinaryOp):
-                b, eb, db = memo[id(children[1])]
+                b, eb, db = get(children[1])
                 op = node.op
             else:
                 raise Refusal("acceptance operation")
-            if op in ("+", "-"):
-                v = _sum(a, b)
-                e = _sum(_sum(ea, eb), rnd(v))
-                d = _sum(da, db)
-                d = _sum(d, rnd(d))
-                v = _sum(v, rnd(v))
-            elif op == "*":
+            if op == "*":
                 v = _product(a, b)
                 # a,b already enclose real and native values, so this bound
                 # includes the child cross-error without subtractive cancellation.
@@ -204,7 +222,7 @@ def majorants(expr, index, bounds, budget, unknown=None):
             if any(not math.isfinite(float(x)) or x < 0 for x in pair):
                 raise Refusal("acceptance overflow")
         memo[id(node)] = value
-    b, e, d = memo[id(expr)]
+    b, e, d = get(expr)
     # Native reverse accumulation plus scale-predicate arithmetic: <= 8e6
     # nonnegative elementary operations, gamma < 1/2 in binary64.
     coordinate_sum = 0.0
@@ -300,12 +318,14 @@ def accepted_domain(model, problem, budget):
         hi = float(np.asarray(v.ub).reshape(()))
         low = Q(lo) - Q(1, 1_000_000) - Q(1, 10000) * abs(Q(lo)) if math.isfinite(lo) else lo
         high = Q(hi) + Q(1, 1_000_000) + Q(1, 10000) * abs(Q(hi)) if math.isfinite(hi) else hi
-        # The verifier computes these ends in binary64, a few ulps from the exact
-        # values; 2**-48 of the end covers that rounding.
+        # The verifier compares with ends computed in binary64, which can lie
+        # outside the exact ones: take whichever is wider, exactly.
         if math.isfinite(lo):
-            low -= abs(low) * _BOX_PAD
+            f = np.float64(lo)
+            low = min(low, Q(float(f - (verifier.ABS_TOL + verifier.BOUND_REL_TOL * abs(f)))))
         if math.isfinite(hi):
-            high += abs(high) * _BOX_PAD
+            f = np.float64(hi)
+            high = max(high, Q(float(f + (verifier.ABS_TOL + verifier.BOUND_REL_TOL * abs(f)))))
         bounds.append((low, high))
     # Singleton rows: |a*x| <= |b|+epsilon(|x|). The two finite sides are
     # derived separately; neither assumes a candidate bound on x.

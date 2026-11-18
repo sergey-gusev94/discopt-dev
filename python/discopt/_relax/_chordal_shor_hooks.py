@@ -90,7 +90,11 @@ def witness(model, point):
     from discopt._tape_nlp_evaluator import make_evaluator
     from discopt.validation.feasibility import verify_point
 
-    return bool(verify_point(model, x, evaluator=make_evaluator(model)).ok)
+    try:
+        evaluator = make_evaluator(model)
+    except ImportError:  # for example JAX selected but missing: no witness
+        return False
+    return bool(verify_point(model, x, evaluator=evaluator).ok)
 
 
 def prepare(model, args, kwargs):
@@ -181,18 +185,25 @@ def prepare(model, args, kwargs):
         if certificate is None and infeasible is None:
             try:
                 local = local_proposal(model, problem, budget)
-                if local is not None:
-                    ll, dd, point = local
+            except (Refusal, ValueError, ArithmeticError, RuntimeError):
+                local = None
+            if local is not None:
+                ll, dd, point = local
+                # A refused objective payment must not skip the contradiction.
+                try:
                     certificate = _pay_objective_error(
                         model, check(problem, ll, dd, budget, **accepted), domain, budget
                     )
+                except (Refusal, ValueError, ArithmeticError, RuntimeError):
+                    pass
+                try:
                     has_witness = has_witness or witness(model, point)
                     if not has_witness and can_infeasible:
                         infeasible = _contradiction(
                             model, problem, (ll, dd), domain, budget, witnesses, point
                         )
-            except (Refusal, ValueError, ArithmeticError, RuntimeError):
-                pass
+                except (Refusal, ValueError, ArithmeticError, RuntimeError):
+                    pass
     spent = time.monotonic() - started
     if time.monotonic() >= budget.end:
         # A completed certificate may survive a later refused attempt, provided
