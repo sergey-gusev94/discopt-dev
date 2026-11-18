@@ -267,7 +267,7 @@ def test_marker_excludes_shared_import_but_entry_deadline_counts_it(monkeypatch,
         clock[0] += .003
         raise la.Refuse('test refusal')
     monkeypatch.setattr(la, 'capture', capture)
-    def solve(model, time_limit=20., threads=1):
+    def solve(model, time_limit=20., threads=1, gap_tolerance=1e-4):
         pass
     ordinary = dm.SolveResult(status='time_limit')
     monkeypatch.setattr(la, 'AVAILABLE', True)
