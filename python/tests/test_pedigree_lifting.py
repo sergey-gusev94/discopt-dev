@@ -758,3 +758,16 @@ def test_jax_switched_to_64_bit_after_import_still_refuses(monkeypatch):
     monkeypatch.setitem(sys.modules, "jax", jax)
     with pytest.raises(Refuse, match="binary64"):
         binary64_evaluation()
+
+
+def test_previously_cached_evaluator_refuses():
+    from collections import OrderedDict
+
+    from discopt._relax.pedigree_lifting import attempt
+
+    # Its build precision cannot be read back, so the feature does not rely on it.
+    m = family()
+    p = plan(m, time.perf_counter() + 10)
+    m._nlp_evaluator_cache = OrderedDict(previous=object())
+    with pytest.raises(Refuse, match="unverified precision"):
+        attempt(m, p, {}, time.perf_counter() + 10)

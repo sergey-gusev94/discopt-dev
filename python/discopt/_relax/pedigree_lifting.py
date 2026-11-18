@@ -579,7 +579,7 @@ def attempt(model, p, options, deadline):
 
     if p.packed_quadratic is not None:
         p.deep_budget.charge()
-    binary64_evaluation()
+    binary64_evaluation(model)
     h = highspy.Highs()
     if h.version() != "1.15.1":
         raise Refuse("uncertified HiGHS cutoff adapter version")
@@ -773,20 +773,26 @@ def stop_reason(status):
     }[status]
 
 
-def binary64_evaluation():
+def binary64_evaluation(model=None):
     """Refuse unless the host's evaluators work in binary64.
 
     Every allowance here assumes binary64. Discopt sets JAX_ENABLE_X64=1 unless
     the caller set it, and JAX reads 1, true, yes, on, t and y (any case, no
     surrounding spaces) as 64-bit. Both that setting and, once JAX is loaded,
     its live configuration must be 64-bit: an evaluator built while JAX ran in
-    float32 keeps float32 constants after 64-bit mode is switched on later."""
+    float32 keeps float32 constants after 64-bit mode is switched on later.
+    With ``model``, also refuse a JAX evaluator already cached on it."""
     value = os.environ.get("JAX_ENABLE_X64", "1").lower()
     if value not in ("1", "true", "yes", "on", "t", "y"):
         raise Refuse("evaluator is not binary64")
     jax = sys.modules.get("jax")
     if jax is not None and not bool(jax.config.jax_enable_x64):
         raise Refuse("evaluator is not binary64")
+    # A JAX evaluator already cached on the model may have been built while
+    # JAX ran in float32 (its precision cannot be read back). Evaluators built
+    # during this attempt follow the 64-bit setting checked above.
+    if model is not None and getattr(model, "_nlp_evaluator_cache", None):
+        raise Refuse("cached evaluator of unverified precision")
 
 
 def resolved_options(opts, explicit, limit):
