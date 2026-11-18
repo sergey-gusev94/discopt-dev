@@ -535,3 +535,112 @@ def test_empty_builder_blocks_obey_the_metadata_cap(monkeypatch):
         pytest.fail("oversized builder metadata reached materialization")
     monkeypatch.setattr(m, "_builder_linear_constraints", forbidden)
     assert augment(m) is m
+
+
+def _identity_lift(augmented, physical, chosen=None):
+    """The lift u = log(x) with every integer table at the nearest integer.
+
+    ``chosen`` gives the selected entry of a decoder table or a bit's value.
+    """
+    chosen = chosen or {}
+    n = len(physical)
+    point = np.zeros(sum(v.size for v in augmented._variables))
+    point[:n] = physical
+    offset = n
+    for v in augmented._variables[n:]:
+        if v.name.startswith("_logspace_u_"):
+            point[offset] = math.log(physical[int(v.name.removeprefix("_logspace_u_"))])
+        elif v.name.startswith("_logspace_integer_"):
+            j = int(v.name.removeprefix("_logspace_integer_"))
+            point[offset + round(physical[j]) - 1] = 1  # the tables start at 1 here
+        elif v.name.startswith("_logspace_weights_"):
+            point[offset + chosen[v.name]] = 1
+        elif v.name.startswith("_logspace_bit_"):
+            point[offset] = chosen[v.name]
+        else:
+            pytest.fail(v.name)
+        offset += v.size
+    return point
+
+
+def _added_row_residuals(source, augmented, point):
+    from discopt._tape_nlp_evaluator import make_evaluator
+
+    values = make_evaluator(augmented).evaluate_constraints(point)
+    rows = augmented._constraints
+    out = [v if c.sense == "<=" else -v if c.sense == ">=" else abs(v) for c, v in zip(rows, values)]
+    return np.array(out[len(source._constraints) :])
+
+
+@pytest.mark.parametrize("curved_z", [False, True])
+def test_lifted_rows_contain_points_the_tree_row_check_accepts(curved_z):
+    """The tree accepts an absolute 1e-4 row violation without rounding first.
+
+    x = y = 1 violates x^2*y <= z (or <= z^1.5) by 9e-5. The original-model
+    verifier rejects it, but the tree's row check keeps it, so every lifted row
+    must hold exactly at its identity lift.
+    """
+    from discopt.solver import _check_constraint_feasibility
+    from discopt._tape_nlp_evaluator import make_evaluator
+    from discopt.validation.feasibility import verify_point
+
+    m = dm.Model()
+    x = m.integer("x", lb=1, ub=2)
+    y = m.integer("y", lb=1, ub=2)
+    z = m.continuous("z", lb=0.1 if not curved_z else 1, ub=4)
+    m.subject_to(x**2 * y <= (z**1.5 if curved_z else z))
+    m.minimize(z + x + y)
+    a = augment(m)
+    assert a is not m
+    zval = (1 - 9e-5) ** (2 / 3) if curved_z else 1 - 9e-5
+    physical = np.array([1.0, 1.0, zval])
+    assert not verify_point(m, physical).ok
+    assert _check_constraint_feasibility(make_evaluator(m), physical, [-1e20], [0.0])
+    residuals = _added_row_residuals(m, a, _identity_lift(a, physical))
+    assert residuals.size and np.all(residuals <= 0)
+
+
+def test_decoder_tables_contain_points_the_tree_row_check_accepts():
+    """A binary decoder row t == 1 + b1 + 2*b2 violated by 9e-5 passes the tree."""
+    from discopt.solver import _check_constraint_feasibility
+    from discopt._tape_nlp_evaluator import make_evaluator
+    from discopt.validation.feasibility import verify_point
+
+    m = dm.Model()
+    t = m.continuous("t", lb=1, ub=4)
+    b1 = m.binary("b1")
+    b2 = m.binary("b2")
+    x = m.integer("x", lb=1, ub=3)
+    m.subject_to(t == 1 + b1 + 2 * b2)
+    m.subject_to(x * t**0.5 >= 2)
+    m.minimize(x + t)
+    a = augment(m)
+    assert a is not m and _Plan(m).codes
+    physical = np.array([2 + 9e-5, 1.0, 0.0, 2.0])
+    assert not verify_point(m, physical).ok
+    assert _check_constraint_feasibility(make_evaluator(m), physical, [0.0, -1e20], [0.0, 0.0])
+    # Table entry 2 is the code (b1, b2) = (1, 0), value 2.
+    chosen = {"_logspace_weights_0": 2, "_logspace_bit_1": 1.0, "_logspace_bit_2": 0.0}
+    residuals = _added_row_residuals(m, a, _identity_lift(a, physical, chosen))
+    assert residuals.size and np.all(residuals <= 0)
+
+
+def test_failed_source_projection_withdraws_the_bound(monkeypatch):
+    from discopt.gp.logspace import solve_augmented
+    from discopt.modeling.core import SolveResult
+    import discopt.solver as solver
+
+    m = dm.Model()
+    x = m.integer("x", lb=1, ub=5)
+    y = m.integer("y", lb=1, ub=5)
+    m.subject_to(x * y >= 3.5)
+    m.subject_to(x**0.5 * y**0.5 >= 1.8)
+    m.minimize(3 * x + 2 * y)
+    # (1, 3) is accepted by the augmented search here but fails x*y >= 3.5.
+    r = SolveResult(
+        status="optimal", objective=9.0, bound=9.0, x={"x": 1.0, "y": 3.0}, bound_valid=True
+    )
+    monkeypatch.setattr(solver, "solve_model", lambda augmented, **options: r)
+    out = solve_augmented(m, {"model": m, "time_limit": 1.0, "kwargs": {}})
+    assert out.status == "no_feasible_point" and out.x is None
+    assert out.bound is None and not out.bound_valid and not out.gap_certified

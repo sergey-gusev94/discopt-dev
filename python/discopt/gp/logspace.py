@@ -2,6 +2,17 @@
 
 No isolated optimization or manual bound transfer. Every added row has the identity
 lift u=log(x); nonmonotone integer counts use finite interpretation/log tubes.
+
+Transport. The augmented model keeps the source variables, bounds, rows and
+objective expression, and adds columns and rows only. Every point that a source
+acceptance route keeps (the verifier, or the tree's absolute row check) lies in
+the widened box, is within INT_TOL of an integer in each integer column, and
+satisfies each source row within rowtau + tau*max|J_j x_j| plus evaluation
+error. Its lift (u = log x, the table entry of its rounded integer or decoded
+code, the bit copies) satisfies every added row and bound exactly. So the added
+rows exclude no accepted source point, and the augmented search's bound, in the
+same objective units, covers whatever the ordinary search's bound covers. The
+returned point is checked on the source model; if it fails, nothing is kept.
 """
 
 from __future__ import annotations
@@ -189,10 +200,20 @@ class _Plan:
             len(k) > 1 for p in [self.objective] + [r for r, e in self.rows] for k in p
         ):
             raise Refusal()
-        # Match the ordinary source checker, including its Jacobian row scale.
+        # Cover every route that accepts a source point. The original-model
+        # verifier allows a row violation of ABS_TOL*max(1, |b|, max|J_j x_j|);
+        # the search tree allows an absolute _SOURCE_ROW_TOL and does not round
+        # integers first. Their union is within rowtau + tau*max|J_j x_j|, and
+        # eps carries the evaluation error. Bounds and integrality are checked
+        # alike on both routes (_SOURCE_BOX_TOL <= ABS_TOL, _TREE_INTEGRALITY_TOL
+        # == INT_TOL).
         from discopt.validation.feasibility import ABS_TOL, INT_TOL, BOUND_REL_TOL
+        from discopt.solver import _SOURCE_BOX_TOL, _SOURCE_ROW_TOL, _TREE_INTEGRALITY_TOL
 
+        if _SOURCE_BOX_TOL > ABS_TOL or _TREE_INTEGRALITY_TOL > INT_TOL:
+            raise Refusal()
         self.tau = Q(ABS_TOL)
+        self.rowtau = max(Q(_SOURCE_ROW_TOL), self.tau)
         self.inttau = Q(INT_TOL)
         self.boundtau = Q(BOUND_REL_TOL)
         self.eps = Q(self.visits + 8 * len(self.scalar) + 8 * len(self.rows) + 1) * Q(2) ** -40
@@ -223,12 +244,12 @@ class _Plan:
                     i = a[0][0]
                     j = b[0][0]
                     if self.low[i] > 0:
+                        # ca*x_i - cb*x_j <= rowtau + (eps + tau)*(|ca*x_i| + |cb*x_j|).
+                        num = (1 - self.eps - self.tau) * ca * Q(self.low[i]) - self.rowtau
+                        rel = self.eps + self.tau
                         self.low[j] = max(
                             self.low[j],
-                            _direct(
-                                ((1 - self.eps - self.tau) * ca * Q(self.low[i]) - self.tau)
-                                / ((1 + self.eps + self.tau) * cb)
-                            ),
+                            _direct(num / ((1 + rel if num >= 0 else 1 - rel) * cb)),
                         )
         occ = {j: 0 for j in range(len(self.scalar))}
         for p, eq in self.rows:
@@ -257,7 +278,9 @@ class _Plan:
             # accepted-row error instead of treating the decoder as exact.
             scale = abs(offset) + (1 + self.inttau) * sum(abs(w) for w in weights)
             beta = self.eps + self.tau
-            radius = (self.tau * max(Q(1), abs(p.get((), Q(0)))) / abs(cj) + 2 * beta * scale) / (
+            radius = (
+                (self.rowtau + self.tau * abs(p.get((), Q(0)))) / abs(cj) + 2 * beta * scale
+            ) / (
                 1 - beta
             ) + self.inttau * sum(abs(w) for w in weights)
             values = []
@@ -306,7 +329,7 @@ class _Plan:
             (kk, cc) = neg[0]
             alpha = max(Q(1), *(abs(a) for j, a in kk))
             beta = self.eps + self.tau * alpha
-            rhs = ((1 - beta) * pos[0][1] - self.tau) / (1 + beta)
+            rhs = ((1 - beta) * pos[0][1] - self.rowtau) / (1 + beta)
             if rhs <= 0 or any(a <= 0 or not math.isfinite(self.high[j]) for j, a in kk):
                 continue
             for j, a in kk:
@@ -631,12 +654,12 @@ class _Plan:
                         else:
                             terms.append(dm.exp(self.aff(k, c * (1 - beta) * scale, u)))
                     for j, c in physical:
-                        if self.low[j] < 0 and (c >= 0 or (1 - beta) * lower <= self.tau):
+                        if self.low[j] < 0 and (c >= 0 or (1 - beta) * lower <= self.rowtau):
                             raise Refusal()
                         terms.append(
                             _direct(c * (1 - beta if c > 0 else 1 + beta) * scale) * self.scalar[j]
                         )
-                    m.subject_to(sum(terms) <= _direct(self.tau * scale, True))
+                    m.subject_to(sum(terms) <= _direct(self.rowtau * scale, True))
                     added += 1
                     continue
                 if physical or len(neg) != 1 or not pos:
@@ -650,10 +673,10 @@ class _Plan:
                 beta = self.eps + self.tau * alpha
                 if beta >= Q(1, 2):
                     raise Refusal()
-                d = max(mb, ((1 - beta) * pb - self.tau) / (1 + beta))
+                d = max(mb, ((1 - beta) * pb - self.rowtau) / (1 + beta))
                 if d <= 0:
                     continue
-                eta = _log((1 + beta) / (1 - beta) + self.tau / ((1 - beta) * d), True)
+                eta = _log((1 + beta) / (1 - beta) + self.rowtau / ((1 - beta) * d), True)
                 terms = []
                 for k, c in pos:
                     diff = dict(k)
@@ -899,7 +922,10 @@ def solve_augmented(model, namespace, *, time_limit=None, model_entry=False):
         flat = np.concatenate([np.asarray(result.x[v.name]).reshape(-1) for v in model._variables])
         ok, obj = _native_kernel_verify_point(model, flat)
         if not ok:
-            # Do not publish an incumbent or an optimal verdict that failed the source.
+            # Do not publish an incumbent or an optimal verdict that failed the
+            # source. The bound goes too: the augmented search pruned against
+            # this incumbent within its gap tolerance, so without it the bound
+            # is no longer supported.
             from dataclasses import replace
 
             result = replace(
@@ -907,6 +933,9 @@ def solve_augmented(model, namespace, *, time_limit=None, model_entry=False):
                 status="no_feasible_point",
                 x=None,
                 objective=None,
+                bound=None,
+                bound_valid=False,
+                bound_source=None,
                 gap=None,
                 gap_certified=False,
             )
