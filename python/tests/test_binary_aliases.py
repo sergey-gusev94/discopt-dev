@@ -1701,9 +1701,22 @@ def test_the_reported_root_bound_is_paid_too(monkeypatch, past):
     result = _attempt(_entry(original, time_limit=1), solve)
     # Kept or dropped, the main bound never leaves the root bound unpaid.
     assert result.root_bound == _paid(original, -0.5)
+    # SolveResult's root-gap formula: |objective - root_bound| / max(1, |objective|).
     assert result.root_gap == pytest.approx(
-        abs(result.objective - result.root_bound) / abs(result.root_bound)
+        abs(result.objective - result.root_bound) / max(1.0, abs(result.objective))
     )
+
+
+def test_a_root_bound_past_the_incumbent_is_dropped():
+    original = _endpoint_model()
+
+    def solve(**options):
+        result = _result({"x": 0, "y": 0}, objective=0.0, bound=0.0)
+        result.root_bound = 1.0
+        return result
+
+    result = _attempt(_entry(original), solve, 1e-3)
+    assert result.objective == 0 and result.root_bound is None and result.root_gap is None
 
 
 def test_an_endpoint_row_with_values_inside_its_margin_withholds_the_bound():

@@ -1027,7 +1027,7 @@ def _pay_bound(result: SolveResult, plan: Plan, original: Model, tolerances: tup
         result._set_bound(bound, valid=bound is not None, source=result.bound_source)
     else:
         result._set_bound(None, valid=False)
-    _pay_root_bound(result, paid)
+    _pay_root_bound(result, paid, _is_maximize(original))
     result.gap = reported_gap(result.objective, result.bound)
     if result.gap_certified:
         closed = result.objective is not None and result.bound is not None
@@ -1040,13 +1040,22 @@ def _pay_bound(result: SolveResult, plan: Plan, original: Model, tolerances: tup
                 result.status = "feasible" if result.objective is not None else "unknown"
 
 
-def _pay_root_bound(result: SolveResult, paid) -> None:
-    """Pay the private root bound, which the result also reports, and its gap."""
-    from discopt.solvers._gap import reported_gap
+def _pay_root_bound(result: SolveResult, paid, maximize: bool) -> None:
+    """Pay the private root bound, which the result also reports, and its gap.
 
-    if result.root_bound is not None:
-        result.root_bound = paid(result.root_bound)
-        result.root_gap = reported_gap(result.objective, result.root_bound)
+    A root bound past the incumbent is the private search's error: it is
+    dropped before the payment could hide it, as the main bound is.
+    """
+    root = result.root_bound
+    if root is not None and result.objective is not None and _past(
+        root, float(result.objective), maximize
+    ):
+        root = None
+    result.root_bound = None if root is None else paid(root)
+    result.root_gap = None
+    if result.root_bound is not None and result.objective is not None:
+        objective = float(result.objective)
+        result.root_gap = abs(objective - result.root_bound) / max(1.0, abs(objective))
 
 
 def _restate(
@@ -1089,7 +1098,7 @@ def _restate(
     # dropped before, not after, the payment could hide it.
     if bound is None:
         result._set_bound(None, valid=False)
-        _pay_root_bound(result, _payer(plan, original))
+        _pay_root_bound(result, _payer(plan, original), _is_maximize(original))
     else:
         result.gap_certified = False
         _pay_bound(result, plan, original, tolerances)
