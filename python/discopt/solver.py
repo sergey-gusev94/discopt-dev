@@ -14185,7 +14185,10 @@ def _prepare_nuclear_entry(entry):
             _nuclear_index, _nuclear_upper = _nuclear_match
             _nuclear_var = model._variables[_nuclear_index]
             if float(_nuclear_var.lb) <= _nuclear_upper:
+                from discopt.solvers._publication import record_feature_bound
+
                 _publish_nuclear_bound(-_nuclear_upper)
+                record_feature_bound("nuclear-root-bounds", -_nuclear_upper, model)
             if float(_nuclear_var.lb) <= _nuclear_upper < float(_nuclear_var.ub):
                 try:
                     _nuclear_model = model.clone()
@@ -14724,12 +14727,12 @@ def _seed_composite_root(entry):
 
 
 def _termwise_proof_acted(model):
-    return (os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "1").lower() in {"1", "true", "yes", "on"}
+    return (os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "0").lower() in {"1", "true", "yes", "on"}
             and getattr(getattr(model, "_termwise_proofs", None), "acted", False))
 
 
 def _termwise_spatial_recheck(model):
-    if os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "1").lower() in {"1", "true", "yes", "on"}:
+    if os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "0").lower() in {"1", "true", "yes", "on"}:
         state = getattr(model, "_termwise_proofs", None)
         return state is not None and state.acted
     return False
@@ -28133,7 +28136,7 @@ def _solve_continuous(
     # A context-restricted exact proof is not an unrestricted boolean. Do not
     # publish the native KKT-based bound from a point outside its recorded box.
     _termwise_bound_valid = False
-    if os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "1").lower() in {"1", "true", "yes", "on"} and certify_convex:
+    if os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "0").lower() in {"1", "true", "yes", "on"} and certify_convex:
         _tw_state = getattr(model, "_termwise_proofs", None)
         if _tw_state is not None and _tw_state.acted:
             from discopt._relax.convexity.termwise import verified_bound
@@ -28154,6 +28157,9 @@ def _solve_continuous(
             else:
                 _c_bound = _tw_sign*_tw_bound
                 _termwise_bound_valid = True
+                from discopt.solvers._publication import record_feature_bound
+
+                record_feature_bound("termwise-convexity", _c_bound, model)
                 _c_gap = (_relative_gap_from_objective_bound(obj_val, _c_bound)
                           if obj_val is not None else None)
                 _gap_certified = (obj_val is not None and

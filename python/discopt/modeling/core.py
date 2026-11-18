@@ -6148,6 +6148,12 @@ _SOLVE_DEPTH: _contextvars.ContextVar[int] = _contextvars.ContextVar(
 )
 
 
+def _close_feature_bounds(model):
+    from discopt.solvers import _publication
+
+    _publication.close_feature_bounds(model)
+
+
 def _counts_solve_depth(fn):
     """Track ``Model.solve`` nesting so a pass meant for the caller's own model
     (recentring) can tell the user's top-level call from the solver's sub-solves."""
@@ -6160,6 +6166,8 @@ def _counts_solve_depth(fn):
         try:
             return fn(self, *args, **kwargs)
         finally:
+            if _SOLVE_DEPTH.get() == 1:
+                _close_feature_bounds(self)
             if _dissection_layouts_entry.AVAILABLE:
                 _dissection_layouts_entry.end(self)
             _SOLVE_DEPTH.reset(token)
@@ -6226,6 +6234,11 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
         yield False
         return
     token = _SOLVE_OWNED_MODELS.set(owned | {id(model)})
+    if _SOLVE_DEPTH.get() <= 1:
+        # The outermost solve records the feature bounds its owner exits check.
+        from discopt.solvers import _publication
+
+        _publication.open_feature_bounds(model)
     vars_entry = list(model._variables)
     _lbs = [np.asarray(v.lb, dtype=np.float64).ravel() for v in vars_entry]
     _ubs = [np.asarray(v.ub, dtype=np.float64).ravel() for v in vars_entry]
@@ -6248,6 +6261,12 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
     except BaseException:
         if _TOURS_AVAILABLE:
             _tours_abort(model)
+        if _SOLVE_DEPTH.get() == 0:
+            # A direct solve_model call closes its record here on an exception;
+            # Model.solve's outermost exit closes its own.
+            from discopt.solvers import _publication
+
+            _publication.close_feature_bounds(model)
         raise
     finally:
         try:
@@ -6379,6 +6398,7 @@ def _solve_leaves_model_unchanged(fn):
                 _attach_block_duals(model, result)
                 if _dissection_layouts_entry.AVAILABLE:
                     result = _dissection_layouts_entry.finish(model, result)
+                _check_feature_bounds(model, result)
             return result
 
         return wrapper
@@ -6444,6 +6464,7 @@ def _solve_leaves_model_unchanged(fn):
             _attach_block_duals(model, result)
             if _dissection_layouts_entry.AVAILABLE:
                 result = _dissection_layouts_entry.finish(model, result)
+            _check_feature_bounds(model, result)
         return result
 
     # Preserve the ownership frame's capacity in both switch modes. CPython's
@@ -6455,6 +6476,13 @@ def _solve_leaves_model_unchanged(fn):
         from discopt._relax._chordal_shor_hooks import owner_wrapper
         return owner_wrapper(wrapper)
     return wrapper
+
+
+def _check_feature_bounds(model: "Model", result) -> None:
+    """Every feature bound of this problem against its final incumbent (owner exit)."""
+    from discopt.solvers import _publication
+
+    _publication.finish_owner(model, result, _SOLVE_DEPTH.get())
 
 
 def _attach_block_duals(model: "Model", result: "SolveResult") -> None:

@@ -185,10 +185,13 @@ def _capture(model, deadline):
         "_gdp_factory_disjuncts",
         "_atan2_preconditions",
         "_piecewise_domains",
-        "_recentre_inner",
     ):
         if getattr(model, name, None):
             raise _Decline
+    from discopt.solvers._publication import recentred
+
+    if recentred(model):
+        raise _Decline
     for name in ("_builder", "_builder_linear_objective", "_builder_quadratic_objective"):
         if getattr(model, name, None) is not None:
             raise _Decline

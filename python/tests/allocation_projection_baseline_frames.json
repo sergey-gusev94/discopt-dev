@@ -57,7 +57,7 @@
       "freevars": [
         "fn"
       ],
-      "bytecode": "8c181fb10e5b637d13eacf6bf0aeb590dae94f3139e4d3d2aff92a4cc36d63df"
+      "bytecode": "62652240e81b3bc1d79dff64b9df25a364ce6d63c317f8a8dcf5b037c928a989"
     },
     {
       "qualname": "Model.solve",
@@ -293,7 +293,7 @@
       "freevars": [
         "fn"
       ],
-      "bytecode": "8c181fb10e5b637d13eacf6bf0aeb590dae94f3139e4d3d2aff92a4cc36d63df"
+      "bytecode": "62652240e81b3bc1d79dff64b9df25a364ce6d63c317f8a8dcf5b037c928a989"
     },
     {
       "qualname": "_fractional_homogenization.<locals>.wrapped",

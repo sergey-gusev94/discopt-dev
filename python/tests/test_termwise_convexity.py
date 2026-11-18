@@ -24,6 +24,12 @@ from discopt._relax.convexity.termwise import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _switch_on(monkeypatch):
+    # The feature is off by default; its tests run it on unless they say otherwise.
+    monkeypatch.setenv("DISCOPT_TERMWISE_CONVEXITY", "1")
+
+
 def cert(expr, model):
     state = prepare(model, time.perf_counter() + 5)
     assert state is not None
@@ -57,7 +63,6 @@ def test_zero_slopes_and_half_infinite_quadratics():
 
 
 def test_context_bound_does_not_mutate_model_or_use_sign_lps(monkeypatch):
-    monkeypatch.setenv("DISCOPT_TERMWISE_CONVEXITY", "1")
     m = dm.Model()
     t = m.continuous(name="t", lb=0)
     x = m.continuous(name="x", lb=0.1, ub=2)
@@ -131,10 +136,9 @@ def test_domain_rejection_and_budget_atomicity():
     assert state is None
 
 
-def test_partial_consumer_keeps_residual_and_projects_only_anchor(monkeypatch):
+def test_partial_consumer_keeps_residual_and_projects_only_anchor():
     from discopt._relax.uniform_relax import build_uniform_relaxation
 
-    monkeypatch.setenv("DISCOPT_TERMWISE_CONVEXITY", "1")
     m = dm.Model()
     t = m.continuous("t", lb=1, ub=2)
     x = m.continuous("x", lb=1, ub=2)
@@ -153,10 +157,14 @@ def test_partial_consumer_keeps_residual_and_projects_only_anchor(monkeypatch):
     assert not objective  # the sine residual prevents complete convexity
 
 
-def test_switch_off_does_not_prepare_context(monkeypatch):
+@pytest.mark.parametrize("switch", [None, "0"])
+def test_switch_off_does_not_prepare_context(monkeypatch, switch):
     import discopt._relax.convexity.termwise as tw
 
-    monkeypatch.setenv("DISCOPT_TERMWISE_CONVEXITY", "0")
+    if switch is None:  # the default is off
+        monkeypatch.delenv("DISCOPT_TERMWISE_CONVEXITY")
+    else:
+        monkeypatch.setenv("DISCOPT_TERMWISE_CONVEXITY", switch)
 
     def forbidden(*args, **kwargs):
         raise AssertionError("default-off path reached the provider")
@@ -269,7 +277,6 @@ def test_retained_zero_dependency_is_in_the_proof_box():
 
 
 def test_new_blocks_do_not_promote_residuals_via_interval_ad(monkeypatch):
-    monkeypatch.setenv("DISCOPT_TERMWISE_CONVEXITY", "1")
     import discopt._relax.convexity.certificate as certificate
 
     def forbidden(*args, **kwargs):
@@ -297,8 +304,7 @@ def test_vector_premise_refuses_the_scalar_bound_without_crashing():
     assert verified_bound(m, [1.5, 1.5], time.perf_counter() + 1) is None
 
 
-def test_bare_boolean_consumers_can_keep_the_baseline_verdict(monkeypatch):
-    monkeypatch.setenv("DISCOPT_TERMWISE_CONVEXITY", "1")
+def test_bare_boolean_consumers_can_keep_the_baseline_verdict():
     m = dm.Model()
     t = m.continuous("t", lb=1, ub=2)
     x = m.continuous("x", lb=1, ub=2)
@@ -312,7 +318,6 @@ def test_bare_boolean_consumers_can_keep_the_baseline_verdict(monkeypatch):
 
 
 def test_large_verified_range_does_not_use_native_gradient_enclosures(monkeypatch):
-    monkeypatch.setenv("DISCOPT_TERMWISE_CONVEXITY", "1")
     from discopt._relax import uniform_relax as ur
     from discopt._relax.canonical_expr import canonicalize
     from discopt._relax.model_utils import flat_variable_bounds
@@ -333,8 +338,7 @@ def test_large_verified_range_does_not_use_native_gradient_enclosures(monkeypatc
     assert builder._try_convex_lift(canonicalize(m).objective) is None
 
 
-def test_serialization_rebuilds_proofs_in_the_new_model(monkeypatch):
-    monkeypatch.setenv("DISCOPT_TERMWISE_CONVEXITY", "1")
+def test_serialization_rebuilds_proofs_in_the_new_model():
     from discopt.serialize import dumps, loads
 
     m = dm.Model()
@@ -369,7 +373,6 @@ def test_affine_underflow_refuses_bound_and_full_solve_does_not_publish_it(monke
     import numpy as np
     from discopt.validation.feasibility import verify_point
     from discopt._relax.convexity.termwise import verified_bound
-    monkeypatch.setenv("DISCOPT_TERMWISE_CONVEXITY", "1")
     monkeypatch.setenv("DISCOPT_NLP_EVAL", "jax")
     m = dm.Model()
     t = m.continuous("t", lb=0.5, ub=2)
@@ -386,7 +389,6 @@ def test_affine_underflow_refuses_bound_and_full_solve_does_not_publish_it(monke
 
 @pytest.mark.parametrize("nonlinear", [False, True])
 def test_uncertified_termwise_nlp_falls_back_to_spatial_search(monkeypatch, nonlinear):
-    monkeypatch.setenv("DISCOPT_TERMWISE_CONVEXITY", "1")
     m = dm.Model()
     t = m.continuous("t", lb=0.5, ub=3)
     x = m.continuous("x", lb=0.5, ub=3)

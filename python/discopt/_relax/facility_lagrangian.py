@@ -1673,8 +1673,15 @@ class _PreparedSolve:
         acted = self.closed
         if not self.closed:
             if self.bound is not None and _retainable(result, self.bound):
+                from discopt._relax import binary64
+
                 started = time.perf_counter()
-                refusal = _incumbent_refusal(self.args[0], result, self.bound)
+                # Again after the recheck, which may be what loads JAX.
+                refusal = (
+                    binary64.problem()
+                    or _incumbent_refusal(self.args[0], result, self.bound)
+                    or binary64.problem(self.args[0])
+                )
                 self.elapsed += time.perf_counter() - started
                 if refusal is None:
                     acted = retain_bound(result, self.bound)
@@ -1711,6 +1718,10 @@ class _PreparedSolve:
         from discopt.modeling.core import _SOLVE_DEPTH
 
         try:
+            if not self.nested:
+                from discopt.solvers._publication import close_feature_bounds
+
+                close_feature_bounds(self.args[0])
             if _dissection_layouts_entry.AVAILABLE:
                 _dissection_layouts_entry.end(self.args[0])
         finally:
@@ -1734,9 +1745,12 @@ def _exact_optimum(structure, patterns, bound, call, absolute, start):
     from discopt.modeling.core import SolveResult
     from discopt.solver import _gap_values_converged
     from discopt.solvers._gap import reported_gap
+    from discopt.solvers._publication import recentred
     from discopt.validation.feasibility import verify_point
 
     model = call.arguments["self"]
+    if recentred(model):
+        return None
     rel = float(call.arguments.get("gap_tolerance", 1e-4))
     epsilon = min(Q(absolute), Q(1, 10**9))
     point, interval, submitted = structure.witness(patterns)
@@ -1747,6 +1761,10 @@ def _exact_optimum(structure, patterns, bound, call, absolute, start):
     structure.work.charge()
     if not (verdict.ok and verdict.objective is not None and math.isfinite(verdict.objective)):
         return None
+    from discopt._relax import binary64
+
+    if binary64.problem(model) is not None:
+        return None  # again: the check may have loaded JAX
     # Independently check that native objective evaluation agrees with the
     # captured original expression.
     magnitude = sum(
@@ -1846,6 +1864,12 @@ def _prepare(state):
     stats = {"stop": "structure"}
     result = None
     try:
+        from discopt._relax import binary64
+
+        # Every allowance and enclosure comparison assumes binary64 evaluation.
+        reason = binary64.problem(model)
+        if reason is not None:
+            raise Refuse(reason)
         structure = Structure(capture(model, work), work)
         applicable = True
         prices = [0.0] * structure.K

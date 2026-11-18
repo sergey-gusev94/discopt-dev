@@ -1345,6 +1345,8 @@ def finish(model,result,raw=False):
         acted=bool(getattr(data,'seeded',False) or data.rows>0)
         if floor>current:
             result._set_bound(sign*floor,valid=True,source="root_relaxation")
+            from discopt.solvers._publication import record_feature_bound
+            record_feature_bound("frustrated-cycles",sign*floor,model)
             acted=True
             if result.objective is not None:
                 from discopt.solvers._gap import reported_gap

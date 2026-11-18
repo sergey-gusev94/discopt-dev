@@ -181,23 +181,30 @@ def _polynomial(
     over expanded products of ``|coefficient| * max(1, degree)``. At any point of
     the [0, 1] cube it bounds the terms' total magnitude and ``|J x|``. ``size``
     gets the number of nodes the expansion visits, which is at least the number of
-    summed products and the operations along any path of the source, and the sum of
-    the products' ``|coefficient|``, in binary64.
+    summed products and the operations along any path of the source, the sum of
+    the products' ``|coefficient|``, and the same sum weighted by degree (so a
+    constant counts zero), both in binary64. With ``size``, the expansion refuses
+    unless the sum over products of their constants of magnitude above 1 stays
+    below 2**500: on the cube that bounds the magnitude of every intermediate
+    value of the stored expression, however its products are ordered, so native
+    evaluation neither overflows nor amplifies an underflow beyond 2**500.
     """
     # Distribute using an explicit work stack, rather than copying a growing
     # polynomial for every prefix of the long sums reconstructed from .nl.
     out: Poly = {}
     scale = Fraction(0)
-    visits, magnitude = 0, 0.0
-    pending = [(Fraction(1), (), (root,), 0)]
+    visits, magnitude, weighted, large = 0, 0.0, 0.0, 0.0
+    pending = [(Fraction(1), (), (root,), 0, 1.0)]
     while pending:
-        coefficient, indices, factors, degree = pending.pop()
+        coefficient, indices, factors, degree, big = pending.pop()
         while factors:
             budget.tick()
             visits += 1
             node, factors = factors[-1], factors[:-1]
             if type(node) is Constant:
-                coefficient = budget.number(coefficient * _scalar(node.value))
+                value = _scalar(node.value)
+                coefficient = budget.number(coefficient * value)
+                big *= max(1.0, abs(float(value)))
             elif type(node) is Variable:
                 degree += 1
                 indices = tuple(sorted(set((*indices, owned[id(node)]))))
@@ -215,27 +222,35 @@ def _polynomial(
                         indices,
                         factors + (node.right,),
                         degree,
+                        big,
                     )
                 )
                 factors += (node.left,)
             elif node.op == "*":
                 factors += (node.left, node.right)
             elif node.op == "/":
-                coefficient = budget.number(coefficient / _scalar(node.right.value))
+                value = _scalar(node.right.value)
+                coefficient = budget.number(coefficient / value)
+                big *= max(1.0, 1.0 / abs(float(value))) if value else math.inf
                 factors += (node.left,)
             else:  # validated integer power, including the already-validated x**0
                 factors += (node.left,) * int(_scalar(node.right.value))
+        # Every movement bound here, including the objective's, assumes degree <= 64.
+        if degree > 64:
+            raise _Refusal("source degree")
         _add(out, indices, coefficient, budget)
         if size is not None:
             magnitude += abs(float(coefficient))
+            weighted += abs(float(coefficient)) * degree
+            large += big
+            if not large <= 2.0**500:
+                raise _Refusal("source evaluation range")
         if raw is not None:
-            if degree > 64:
-                raise _Refusal("source degree")
             scale = budget.number(scale + abs(coefficient) * max(1, degree))
     if raw is not None:
         raw.append(scale)
     if size is not None:
-        size.append((visits, magnitude))
+        size.append((visits, magnitude, weighted))
     return out
 
 
@@ -340,7 +355,51 @@ def _margin(scale: Fraction, budget: _Budget) -> Fraction:
     return budget.number(_MARGIN_FACTOR * (tolerance + 2 * _INTEGRALITY_TOLERANCE * scale))
 
 
-def _objective_bands(size: tuple[int, float], objective: Poly, quotient: Poly) -> tuple:
+def _lattice_step(poly: Poly) -> Fraction:
+    """The least nonzero |value| of ``poly`` at a binary point can be no smaller."""
+    terms = [value for value in poly.values() if value]
+    if not terms:
+        return Fraction(0)
+    denominator = math.lcm(*(value.denominator for value in terms))
+    return Fraction(
+        math.gcd(*(int(value * denominator) for value in terms)), denominator
+    )
+
+
+def _rows_exact_at_bits(rows, margins) -> bool:
+    """Whether every binary point within its margin of a row satisfies it exactly.
+
+    A rounded accepted point misses each row by at most its margin. When the
+    row's values at binary points are multiples of a step above that margin,
+    the miss is zero, so the point lies in the private model's exact feasible
+    set, which the private search bounds.
+    """
+    return all(_lattice_step(poly) > margin for (poly, _), margin in zip(rows, margins))
+
+
+def _dominance_shift(size: tuple[int, float, float]) -> Fraction:
+    """How far below a binary point the solver may price an accepted point near it.
+
+    ``size`` is the objective's from :func:`_polynomial`. Its degree-weighted sum
+    is taken before ``x*x == x`` and cancellation; a coordinate within the
+    integrality tolerance moves a product of degree ``d <= 64`` by at most
+    ``d * eps * (1 + eps)**(d - 1) <= 2 * d * eps`` times its coefficient, so the
+    objective by at most ``2 * eps`` times that sum. Constants do not move.
+    Native evaluation errs by at most ``operations * 2**-52 * magnitude`` at a
+    binary point, and the near point's products exceed
+    it by a factor below 1.001. Doubling the sum covers that error at both
+    points, priced with the source objective, and the binary64 rounding of the
+    two sums. How the private model prices the kept point belongs to the
+    transfer of its results, not to this reduction.
+    """
+    operations, magnitude, scale = size
+    # Each operation's underflow, at most 2**-1022 even flushed to zero, grows
+    # by at most 2**500 (see :func:`_polynomial`).
+    rounding = Fraction(operations) * (Fraction(magnitude) / 2**52 + Fraction(1, 2**522))
+    return 2 * (2 * _INTEGRALITY_TOLERANCE * Fraction(scale) + rounding)
+
+
+def _objective_bands(size: tuple[int, float, float], objective: Poly, quotient: Poly) -> tuple:
     """Two bands for a binary64 objective value at a binary point, exact as Fractions.
 
     Rounding: evaluating an expression of at most ``n`` operations along any path,
@@ -415,6 +474,7 @@ def _strict_relations(
     n: int,
     fixed: dict[int, int],
     budget,
+    shift: Fraction = Fraction(0),
 ) -> list[tuple[int, int | None, int]]:
     """Return chronological original-coordinate identities for cube minimizers.
 
@@ -428,6 +488,11 @@ def _strict_relations(
     Strict field or bond dominance gives a strictly improving single-spin
     flip at every violating point.  Each reduction therefore retains every
     minimizer.  Sparse substitutions preserve that claim inductively.
+
+    A reduction is made only when the flip improves ``F`` by more than
+    ``shift``. A point the solver accepts near a removed binary point prices
+    at most ``shift`` below it (see :func:`_dominance_shift`), so it is no
+    better than the kept point the flips reach.
     """
     # All dominance tests are homogeneous. A common positive exact scale lets
     # the hot sparse kernel use integers instead of allocating a Fraction for
@@ -439,6 +504,9 @@ def _strict_relations(
             scale = math.lcm(scale, value.denominator)
             budget.number(scale)
     zero = 0
+    # A margin m in these integer units (``scale`` times 4F's coefficients)
+    # is an improvement of F by m / (2 * scale).
+    need = 2 * scale * shift
 
     def checked(value: int) -> int:
         budget.number(value)
@@ -495,7 +563,7 @@ def _strict_relations(
         if i not in field:
             continue
         hi = field[i]
-        if abs(hi) > radius[i]:
+        if abs(hi) - radius[i] > need:
             # z_i = -sign(H_i).  Constants need not be accumulated because
             # the caller reconstructs the original objective quotient.
             spin = -1 if hi > 0 else 1
@@ -525,7 +593,7 @@ def _strict_relations(
         if best_j is None:
             continue
         remainder = checked(radius[i] - best_abs)
-        if best_abs <= checked(abs(hi) + remainder):
+        if best_abs - checked(abs(hi) + remainder) <= need:
             continue
 
         j = best_j
@@ -576,6 +644,13 @@ class Plan:
     objective_rounding: Fraction
     #: The objective error above which no solver tolerance explains a reported value.
     objective_margin: Fraction
+    #: How far below a binary point an accepted point near it may price
+    #: (:func:`_dominance_shift`); a transferred bound pays it.
+    objective_shift: Fraction = Fraction(0)
+    #: Whether the private search's bounds cover every binary point an accepted
+    #: point rounds to: always for a strict cube, and for endpoint rows only when
+    #: each row's lattice step exceeds its margin (:func:`_rows_exact_at_bits`).
+    transfers_bounds: bool = True
 
 
 def _exact_float(value: Fraction) -> float:
@@ -662,13 +737,14 @@ def _prepare(
         raise _Refusal("unsupported row")
     roots = [model._objective.expression] + [row.body for row in constraints]
     _validate_sources(roots, owned, budget)
-    objective_size: list[tuple[int, float]] = []
+    objective_size: list[tuple[int, float, float]] = []
     objective = _polynomial(roots[0], owned, budget, size=objective_size)
     scales: list[Fraction] = []
     rows = [(_polynomial(row.body, owned, budget, scales), row.sense) for row in constraints]
     if admitted is not None:
         admitted.append(True)
     aliases = _Aliases(len(variables), fixed)
+    shift = _dominance_shift(objective_size[0])
     if rows:
         kind = "endpoint"
         proposed = _endpoint_relations(rows, scales, fixed, budget)
@@ -677,7 +753,11 @@ def _prepare(
         cube_objective = _quotient(objective, aliases, budget) if fixed else objective
         sign = -1 if model._objective.sense == ObjectiveSense.MAXIMIZE else 1
         proposed = _strict_relations(
-            {k: sign * v for k, v in cube_objective.items()}, len(variables), fixed, budget
+            {k: sign * v for k, v in cube_objective.items()},
+            len(variables),
+            fixed,
+            budget,
+            shift,
         )
     relations = [relation for relation in proposed if aliases.add(relation)]
     if not relations:
@@ -726,6 +806,8 @@ def _prepare(
         fixed,
         margins,
         *_objective_bands(objective_size[0], objective, quotient),
+        shift,
+        kind == "strict" or _rows_exact_at_bits(rows, margins),
     )
 
 
@@ -837,10 +919,14 @@ def _verdict(plan: Plan, original: Model, result: SolveResult) -> _Judgement:
     if status == "infeasible" and (result.objective is not None or result.x is not None):
         return _Judgement("reject", "infeasible incumbent")
     if result.objective is None and result.x is None:
-        # An endpoint quotient is infeasible exactly when the original is, and a
-        # budget exit claims nothing beyond its bound. Any other exit without a
-        # point leaves the original unsolved, and the fallback runs.
-        if status == "infeasible" or status in ("time_limit", "node_limit"):
+        # A budget exit claims nothing beyond its bound, which is paid. The
+        # private model's infeasibility carries no certificate over the
+        # original's acceptance relaxation, so the ordinary solve decides.
+        # Any other exit without a point leaves the original unsolved, and the
+        # fallback runs.
+        if status == "infeasible":
+            return _Judgement("refuse", "infeasibility is not transferred")
+        if status in ("time_limit", "node_limit"):
             return _Judgement("accept")
         if status in ("optimal", "feasible", "local_optimal"):
             return _Judgement("reject", "missing incumbent")
@@ -901,15 +987,90 @@ def _clear_private_state(result: SolveResult) -> None:
     result.infeasibility_certificate = None
 
 
+def _payer(plan: Plan, original: Model):
+    """The payment of :func:`_pay_bound` as a function of a bound, rounded outward."""
+    maximize = _is_maximize(original)
+    payment = plan.objective_shift + plan.objective_rounding
+
+    def paid(value):
+        if not plan.transfers_bounds:
+            return None  # the private bounds do not cover every rounded point
+        if value is None or not math.isfinite(float(value)):
+            return None
+        exact = Fraction(float(value)) + (payment if maximize else -payment)
+        out = float(exact)
+        if math.isfinite(out) and maximize and Fraction(out) < exact:
+            out = math.nextafter(out, math.inf)
+        if math.isfinite(out) and not maximize and Fraction(out) > exact:
+            out = math.nextafter(out, -math.inf)
+        return out if math.isfinite(out) else None
+
+    return paid
+
+
+def _pay_bound(result: SolveResult, plan: Plan, original: Model, tolerances: tuple) -> None:
+    """Lower (raise, for a maximization) the transferred bound by what it does not cover.
+
+    The private search bounds the quotient at its own points. A point the
+    original accepts near a binary point may price up to ``plan.objective_shift``
+    below it, kept or removed, and the private search's own pricing errs by up to
+    ``plan.objective_rounding``. The paid bound is rounded outward, and the
+    certificate is decided again at the caller's tolerances.
+    """
+    from discopt.solver import _gap_criterion
+    from discopt.solvers._gap import reported_gap
+
+    paid = _payer(plan, original)
+
+    if result.bound_valid and result.bound is not None:
+        bound = paid(result.bound)
+        result._set_bound(bound, valid=bound is not None, source=result.bound_source)
+    else:
+        result._set_bound(None, valid=False)
+    _pay_root_bound(result, paid, _is_maximize(original))
+    result.gap = reported_gap(result.objective, result.bound)
+    if result.gap_certified:
+        closed = result.objective is not None and result.bound is not None
+        if closed:
+            low, high = sorted((float(result.objective), float(result.bound)))
+            closed = _gap_criterion(high, low, *tolerances) is not None
+        if not closed:
+            result.gap_certified = False
+            if result.status == "optimal":
+                result.status = "feasible" if result.objective is not None else "unknown"
+
+
+def _pay_root_bound(result: SolveResult, paid, maximize: bool) -> None:
+    """Pay the private root bound, which the result also reports, and its gap.
+
+    A root bound past the incumbent is the private search's error: it is
+    dropped before the payment could hide it, as the main bound is.
+    """
+    root = result.root_bound
+    if root is not None and result.objective is not None and _past(
+        root, float(result.objective), maximize
+    ):
+        root = None
+    result.root_bound = None if root is None else paid(root)
+    result.root_gap = None
+    if result.root_bound is not None and result.objective is not None:
+        objective = float(result.objective)
+        result.root_gap = abs(objective - result.root_bound) / max(1.0, abs(objective))
+
+
 def _restate(
-    transformed: SolveResult, original: Model, judgement: _Judgement, tolerances: tuple
+    transformed: SolveResult,
+    original: Model,
+    judgement: _Judgement,
+    tolerances: tuple,
+    plan: Plan,
 ) -> SolveResult:
     """The transformed result, keeping only what the judgement trusts.
 
     The point stays when the original's verifier accepted it, with the original
-    objective. The bound stays on a refusal: the transformed model has the
-    original's optimal value (module docstring). The certificate is decided again
-    on the restated pair, at the caller's tolerances.
+    objective. The bound stays on a refusal, paid (:func:`_pay_bound`): the
+    transformed model has the original's optimal value (module docstring). The
+    certificate is decided again on the restated pair, at the caller's tolerances.
     """
     from discopt.solver import _gap_criterion
     from discopt.solvers._gap import reported_gap
@@ -933,8 +1094,15 @@ def _restate(
         or (result.objective is not None and _past(bound, result.objective, maximize))
     ):
         bound = None
+    # A bound past the incumbent is an error of the private search: it is
+    # dropped before, not after, the payment could hide it.
     if bound is None:
         result._set_bound(None, valid=False)
+        _pay_root_bound(result, _payer(plan, original), _is_maximize(original))
+    else:
+        result.gap_certified = False
+        _pay_bound(result, plan, original, tolerances)
+        bound = result.bound if result.bound_valid else None
     result.gap = reported_gap(result.objective, bound)
     result.gap_certified = False
     # Uncertified, it takes the status of how the attempt ends (``_finish``).
@@ -1111,18 +1279,25 @@ def solve_with_binary_aliases(entry: dict, solve, abs_gap_tolerance: float) -> S
         judging = time.perf_counter()
         judgement = _judge(plan, original, transformed)
         if judgement.outcome == "accept":
-            gate_seconds += time.perf_counter() - judging
             _clear_private_state(transformed)
+            certified = transformed.gap_certified
+            _pay_bound(transformed, plan, original, tolerances)
             phases = [_counters(transformed)]
-            return _finish(transformed, started, phases, stats, original, changed=True)
-        stats[_PREFIX + ("rejected" if judgement.outcome == "reject" else "refused")] = (
-            judgement.reason
-        )
-        if isinstance(transformed, SolveResult):
-            phases = [_counters(transformed)]
-            kept = _restate(transformed, original, judgement, tolerances)
+            if transformed.gap_certified or not certified:
+                gate_seconds += time.perf_counter() - judging
+                return _finish(transformed, started, phases, stats, original, changed=True)
+            # The paid bound no longer closes the gap: search on, as on a refusal.
+            stats[_PREFIX + "refused"] = "paid bound does not close the gap"
+            kept = transformed
         else:
-            phases, kept = [], SolveResult("unknown", gap_certified=False)
+            stats[_PREFIX + ("rejected" if judgement.outcome == "reject" else "refused")] = (
+                judgement.reason
+            )
+            if isinstance(transformed, SolveResult):
+                phases = [_counters(transformed)]
+                kept = _restate(transformed, original, judgement, tolerances, plan)
+            else:
+                phases, kept = [], SolveResult("unknown", gap_certified=False)
         gate_seconds += time.perf_counter() - judging
         if kept.gap_certified:
             return _finish(kept, started, phases, stats, original, changed=True)

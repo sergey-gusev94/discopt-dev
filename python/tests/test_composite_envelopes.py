@@ -444,3 +444,272 @@ def test_late_enable_cannot_enter_any_composite_consumer(entry, order, startup):
     # than successful scalar returns, including every solver consumer and the
     # uniform-relaxation state_for path.
     probe("off", _solve_features.COMPOSITE, entry, order, startup)
+
+
+def _accepted_by_bounds(m, p):
+    from discopt.validation.feasibility import check_variable_bounds
+
+    return check_variable_bounds(m, np.asarray(p, dtype=np.float64)).ok
+
+
+def test_scalar_range_covers_relative_bound_allowance():
+    # Reviewer's case: the verifier accepts x = 1.00035, 5e-5 above the bound,
+    # where the objective is about 30% below the endpoint value.
+    m = Model()
+    x = m.continuous("x", lb=1.0002, ub=1.0003)
+    m.minimize((1e11 * (x - 1)) * dm.exp(-1e4 * (x - 1)))
+    a = _get_analysis_cache(m)
+    p = 1.00035
+    assert _accepted_by_bounds(m, [p])
+    lower, _ = ce.scalar_range(a.dag.objective, [1.0002], [1.0003], a)
+    assert lower <= 1e11 * (p - 1) * math.exp(-1e4 * (p - 1))
+
+
+def _steep_radial_model():
+    m = Model()
+    x = m.continuous("x", lb=1.0, ub=1.001)
+    r = dm.sqrt(x**2)
+    m.minimize(1e8 * ((1 + 10 * r) * dm.exp(-10 * r)))
+    return m
+
+
+def _native_objective(m, p):
+    from discopt.validation.feasibility import verify_point
+
+    checked = verify_point(m, np.asarray(p, dtype=np.float64), with_objective=True)
+    assert checked.ok
+    return checked.objective
+
+
+def test_radial_root_covers_relative_bound_allowance():
+    m = _steep_radial_model()
+    p = 1.001 + 1e-6 + 1e-4 * 1.001 - 1e-12
+    assert _accepted_by_bounds(m, [p])
+    with ce.solve_scope():
+        ce.prepare_radial(m)
+        certificate = ce.root_certificate(m, [1.0], [1.001])
+        assert certificate is not None and ce._STATE.get().radial_cache
+    # Before the fix the 1e-6 box gave a root bound about 40 above this point.
+    assert certificate.lower <= _native_objective(m, [p])
+
+
+def test_radial_root_pays_native_objective_evaluation():
+    # (2^52 + K) - 2^52 cancels exactly in the literal capture, but native
+    # evaluation rounds 2^52 + K to 2^52, so the accepted point x = 2 has value 0
+    # while the real minimum of K = (1 + r) exp(-r) over [1, 2] is about 0.406.
+    m = Model()
+    x = m.continuous("x", lb=1.0, ub=2.0)
+    r = dm.sqrt(x**2)
+    m.minimize((2.0**52 + (1 + r) * dm.exp(-r)) - 2.0**52)
+    with ce.solve_scope():
+        ce.prepare_radial(m)
+        certificate = ce.root_certificate(m, [1.0], [2.0])
+        assert certificate is not None
+    assert _native_objective(m, [2.0]) == 0.0
+    assert certificate.lower <= 0.0
+    # The feature still acts. The charge is gamma_N times the 2^53 magnitude
+    # of the cancelling sum, with N bounding the tape's possible operations.
+    assert certificate.lower >= -1000
+
+
+def test_radial_root_refuses_amplified_underflow():
+    # Reviewer's case, rescaled to stay in range: the partial product
+    # 1e-160 * 1e-163 is subnormal, about 1% off, and the later factors 1e150
+    # and 1e140 scale that error with the value.
+    m = Model()
+    x = m.continuous("x", lb=1.0, ub=1.001)
+    r = dm.sqrt(x**2)
+    m.minimize(1e150 * (1e140 * (1e-160 * (1e-163 * (1 + 10 * r)))) * dm.exp(-10 * r))
+    with ce.solve_scope():
+        ce.prepare_radial(m)
+        certificate = ce.root_certificate(m, [1.0], [1.001])
+    # Constants this far from 1 exceed the scale the error bound admits.
+    assert certificate is None
+
+
+def test_evaluation_error_covers_sampled_native_values():
+    # Compare native binary64 values with 80-digit values at sampled points.
+    m = _radial_model()
+    state = ce.Budget()
+    radial = ce.capture_radial(m, state)
+    radial.box = tuple((ce._accepted(lo, -1), ce._accepted(hi, 1)) for lo, hi in radial.box)
+    err = ce.evaluation_error(m, radial, state)
+    from discopt._tape_nlp_evaluator import make_evaluator
+
+    evaluator = make_evaluator(m)
+    ctx = Context(prec=80)
+
+    def kernel(q):
+        r = ctx.sqrt(q)
+        return ctx.multiply(
+            ctx.add(ctx.add(1, ctx.multiply(2, r)), ctx.multiply(Decimal(".75"), q)),
+            ctx.exp(ctx.multiply(-2, r)),
+        )
+
+    rng = np.random.default_rng(0)
+    for x, y in rng.uniform(-2, 2, size=(50, 2)):
+        xx, yy = Decimal.from_float(float(x)), Decimal.from_float(float(y))
+        q = ctx.add(
+            ctx.power(ctx.subtract(xx, Decimal(".25")), 2),
+            ctx.multiply(2, ctx.power(ctx.add(yy, Decimal(".5")), 2)),
+        )
+        q2 = ctx.add(q, ctx.power(ctx.add(xx, Decimal(1)), 2))
+        true = ctx.subtract(kernel(q), ctx.multiply(Decimal.from_float(0.3), kernel(q2)))
+        native = Decimal.from_float(float(evaluator.evaluate_objective(np.array([x, y]))))
+        assert abs(native - true) <= err
+
+
+def test_partial_product_overflow_refuses_the_radial_route():
+    # 1e200 * 1e200 overflows in left-to-right order although the full product
+    # is finite; the error bound refuses rather than assume an order.
+    m = Model()
+    x = m.continuous("x", lb=1.0, ub=1.001)
+    r = dm.sqrt(x**2)
+    m.minimize(1e-300 * (1e200 * (1e200 * (1 + 10 * r))) * dm.exp(-10 * r))
+    state = ce.Budget()
+    radial = ce.capture_radial(m, state)
+    with pytest.raises(ce.Refuse, match="overflow|scale"):
+        ce.evaluation_error(m, radial, state)
+
+
+def _radial_refuses(objective, lb, ub):
+    m = Model()
+    x = m.continuous("x", lb=lb, ub=ub)
+    r = dm.sqrt(x**2) if lb >= 1 else dm.sqrt((x / 65536) ** 2)
+    m.minimize(objective(x, r))
+    with ce.solve_scope():
+        ce.prepare_radial(m)
+        return ce.root_certificate(m, [lb], [ub]) is None
+
+
+def test_folded_constants_and_reciprocal_overflow_refuse():
+    # Reviewer's cases: the tape may fold 2e-100 * 1e-224 to zero, and
+    # 1/1e-310 overflows although (1e-300 x) / 1e-310 is finite.
+    assert _radial_refuses(
+        lambda x, r: 2e-100 * (1e-224 * x + 1e-290) + 1e-320 * ((1 + r) * dm.exp(-r)),
+        65536.0, 65537.0,
+    )
+    assert _radial_refuses(
+        lambda x, r: (1e-300 * x) / 1e-310 + (1 + 10 * r) * dm.exp(-10 * r), 1.0, 1.001
+    )
+
+
+def test_reuse_compares_the_accepted_box_of_every_input():
+    # Reviewer's case: widening x to 1.00108 must not reuse the certificate for
+    # [1, 1.001], and widening a cancelled column y must not either.
+    m = _steep_radial_model()
+    with ce.solve_scope():
+        ce.prepare_radial(m)
+        certificate = ce.root_certificate(m, [1.0], [1.001])
+        assert certificate is not None and certificate.contains([1.0], [1.001])
+        assert not certificate.contains([1.0], [1.00108])
+        m._variables[0].ub = 1.00108
+        ce.prepare_radial(m)
+        again = ce.root_certificate(m, [1.0], [1.00108])
+        assert again is None or again.lower <= _native_objective(m, [1.001181108])
+    m = Model()
+    x = m.continuous("x", lb=1.0, ub=2.0)
+    y = m.continuous("y", lb=0.0, ub=0.0)
+    r = dm.sqrt(x**2)
+    m.minimize((2.0**52 * y + (1 + r) * dm.exp(-r)) - 2.0**52 * y)
+    with ce.solve_scope():
+        ce.prepare_radial(m)
+        certificate = ce.root_certificate(m, [1.0, 0.0], [2.0, 0.0])
+        assert certificate is not None
+        assert not certificate.contains([1.0, 0.0], [2.0, 1.0])
+        y.ub = 1.0
+        ce.prepare_radial(m)
+        again = ce.root_certificate(m, [1.0, 0.0], [2.0, 1.0])
+        assert again is None or again.lower <= _native_objective(m, [2.0, 1.0])
+
+
+def test_radial_root_pays_tape_distribution_of_constant_scales():
+    # Reviewer's case: the tape distributes 0.5 over the 32-term sum and adds
+    # each 0.25 to 2^52 separately, so the native value at x = .5 is A + 1
+    # while the literal real value is A + 8 + K.
+    A = 2.0**52
+    m = Model()
+    x = m.continuous("x", lb=0.5, ub=0.500001)
+    r = dm.sqrt((1 + 1e-4 * x) ** 2)
+    m.minimize(A + 0.5 * sum([x] * 32) + (1 + r) * dm.exp(-r))
+    with ce.solve_scope():
+        ce.prepare_radial(m)
+        certificate = ce.root_certificate(m, [0.5], [0.500001])
+    assert certificate is not None
+    assert certificate.lower <= _native_objective(m, [0.5])
+
+
+def test_radial_premise_is_rechecked_before_reuse():
+    # Reviewer's case: a row the tape cannot compile, added after capture,
+    # moves pricing to another evaluator; the certificate is no longer used.
+    m = _steep_radial_model()
+    with ce.solve_scope():
+        ce.prepare_radial(m)
+        assert ce.root_certificate(m, [1.0], [1.001]) is not None
+        assert ce.keep_literal_objective(m)
+        x = m._variables[0]
+        m.subject_to(dm.custom(lambda v: v)(x) <= 2)
+        assert ce.root_certificate(m, [1.0], [1.001]) is None
+        assert not ce.keep_literal_objective(m)
+
+
+def test_radial_root_pays_expanded_shared_sums():
+    # Reviewer's case: t = x doubled 11 times by t = t + t is 28 distinct
+    # nodes but 2048 additions once the tape expands it.
+    A = 2.0**52
+    m = Model()
+    x = m.continuous("x", lb=0.5, ub=0.500001)
+    r = dm.sqrt((1 + 1e-4 * x) ** 2)
+    t = x
+    for _ in range(11):
+        t = t + t
+    m.minimize(A + 0.5 * t + (1 + r) * dm.exp(-r))
+    with ce.solve_scope():
+        ce.prepare_radial(m)
+        certificate = ce.root_certificate(m, [0.5], [0.500001])
+    assert certificate is None or certificate.lower <= _native_objective(m, [0.5])
+
+
+def test_weighted_square_underflow_is_paid():
+    # Reviewer's case: y^2 underflows to zero before the weight 1e40.
+    m = Model()
+    x = m.continuous("x", lb=0.0, ub=1e-7)
+    y = (1e-154 + 1e-156 * x) - (1e-154 - 1.5e-162)
+    r = dm.sqrt(1e40 * y**2)
+    m.minimize(-((1 + 1e142 * r) * dm.exp(-1e142 * r)))
+    with ce.solve_scope():
+        ce.prepare_radial(m)
+        certificate = ce.root_certificate(m, [0.0], [1e-7])
+    assert certificate is None or certificate.lower <= _native_objective(m, [0.0])
+
+
+def test_containment_refuses_unrepresentable_widening():
+    m = _steep_radial_model()
+    with ce.solve_scope():
+        ce.prepare_radial(m)
+        certificate = ce.root_certificate(m, [1.0], [1.001])
+    assert not certificate.contains([1.0], [1.7976931348623157e308])
+
+
+def test_kernel_centre_in_the_box_keeps_the_charge_small():
+    # The radius sqrt(sum d_i y_i^2) is charged by Minkowski's inequality, not
+    # sqrt(e), so a centre inside the box does not dominate the bound.
+    m = _radial_model()
+    state = ce.Budget()
+    radial = ce.capture_radial(m, state)
+    radial.box = tuple((ce._accepted(lo, -1), ce._accepted(hi, 1)) for lo, hi in radial.box)
+    assert ce.evaluation_error(m, radial, state) < 1e-8
+
+
+def test_square_underflow_between_constant_factors_is_paid():
+    # Reviewer's case: 1e-20 * y^2 underflows and the factor 1e20 then scales
+    # its rounding error, although the combined weight is about one.
+    m = Model()
+    x = m.continuous("x", lb=0.0, ub=1e-7)
+    y = 1e-153 + 1e-155 * x
+    r = dm.sqrt(1e20 * (1e-20 * y**2))
+    m.minimize(-((1 + 1e153 * r) * dm.exp(-1e153 * r)))
+    with ce.solve_scope():
+        ce.prepare_radial(m)
+        certificate = ce.root_certificate(m, [0.0], [1e-7])
+    assert certificate is None or certificate.lower <= _native_objective(m, [0.0])

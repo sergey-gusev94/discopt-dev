@@ -28,6 +28,7 @@ from discopt.modeling.core import (
     Variable,
     VarType,
 )
+from discopt.solvers import _publication
 from discopt.validation.feasibility import ABS_TOL, BOUND_REL_TOL, INT_TOL
 
 _EPS = np.finfo(float).eps
@@ -1391,6 +1392,9 @@ def _solve_with_fractional(solve, model, args, kwargs):
                     values.update(status="optimal", gap_certified=True)
                     out.closed_by = "bound_native_incumbent"
             res = result_with(res, **values)
+            # A module attribute, not an import here: this frame's locals are
+            # part of the recorded solve-frame layout.
+            _publication.record_feature_bound("fractional-homogenization", sign * out.bound, model)
             if out.closed_by == "bound_native_incumbent":
                 res._judged_gap_tolerances = (gap, absolute)
             acted = True
