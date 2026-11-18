@@ -70,6 +70,7 @@ class Budget:
     def __init__(self, deadline):
         self.deadline = deadline
         self.visits = self.terms = self.work = self.pairs = 0
+        self.weight = Q(0)  # underflow scaling of the last terms() walk, upward
 
     def charge(self, n=1):
         self.work += n
@@ -128,9 +129,14 @@ def terms(root, refs, budget):
     if getattr(root, "shape", None) != ():
         raise Refuse("non-scalar expression")
     stack = [(root, 1.0)]
+    # Underflow scaling, as in legacy.capture; float products of constants may
+    # round down, so each factor is counted twice.
+    weight, operations = 0.0, 0
     while stack:
         node, coef = stack.pop()
         budget.visit()
+        weight += 2 * abs(coef)
+        operations += 1
         if isinstance(node, BinaryOp) and node.op in ("+", "-"):
             if len(stack) + 2 > MAX_PENDING_TERMS:
                 raise Refuse("deep pending expression stack")
@@ -151,10 +157,13 @@ def terms(root, refs, budget):
                 stack.append((node.left, _multiply(coef, _scalar_float(node.right.value))))
                 continue
         todo, factors = [node], []
+        scale, count = 2 * abs(coef), 0
         while todo:
             a = todo.pop()
             budget.visit()
+            count += 1
             if isinstance(a, Constant):
+                scale *= max(1.0, abs(_scalar_float(a.value)))
                 coef = _multiply(coef, _scalar_float(a.value))
             elif isinstance(a, Variable) and getattr(a, "shape", None) == ():
                 factors.append(_coordinate(refs, a, 0))
@@ -181,6 +190,8 @@ def terms(root, refs, budget):
                 raise Refuse("unsupported scalar term")
             if len(factors) > 2 or len(todo) > 8:
                 raise Refuse("term degree")
+        weight += count * scale * 2.0 ** len(factors)
+        operations += count + 4
         if coef:
             if not math.isfinite(coef) or not 2.0**-80 <= abs(coef) <= 2.0**40:
                 raise Refuse("coefficient arithmetic range")
@@ -190,6 +201,7 @@ def terms(root, refs, budget):
                 if budget.terms > 1_000_000:
                     raise Refuse("deep term ceiling")
             yield key, coef
+    budget.weight = legacy.weight_bound(weight, operations)
 
 
 @dataclass
@@ -407,7 +419,7 @@ def _positive_sum_upper(values):
 def acceptance_charge(a, selected, visits, side, raw_side=None, constant=Q(0), weight=Q(0)):
     """Declared verifier: binaries snap before evaluation; fixed zeros do not.
 
-    ``weight`` (legacy.evaluation_weight of the row body) scales the absolute
+    ``weight`` (the row's underflow scaling, accumulated by terms()) scales the absolute
     2^-1022 an operation may lose to underflow, including flush-to-zero."""
     from discopt.validation import feasibility
 
@@ -443,7 +455,7 @@ def acceptance_charge(a, selected, visits, side, raw_side=None, constant=Q(0), w
 def _affine_guard(poly, side, sense, selected, visits, weight=Q(0)):
     """Prove the copied row exact at restored selections by an integer margin.
 
-    ``weight`` (legacy.evaluation_weight of the row body) scales the absolute
+    ``weight`` (the row's underflow scaling, accumulated by terms()) scales the absolute
     2^-1022 an operation may lose to underflow, including flush-to-zero."""
     if side.denominator != 1 or any(v.denominator != 1 for v in poly.values()):
         raise Refuse("deep affine integer grid")
@@ -519,6 +531,7 @@ def plan(model, deadline):
     # native evaluation's magnitude (legacy.paid charges its error).
     objective_magnitude = sum((abs(v) for v in objective.values()), Q(0))
     objective_visits = budget.visits - visits
+    objective_weight = budget.weight
     originals, affine = [], []
     affine_nonzeros = 0
 
@@ -566,7 +579,7 @@ def plan(model, deadline):
             constant = poly.get((), Q(0))
             raw_side = side
             a, theta, qvisits = matrix, side - constant, budget.visits - before
-            qweight = legacy.evaluation_weight(constraint.body)
+            qweight = budget.weight
         else:
             affine_nonzeros += len(poly)
             staging()
@@ -577,7 +590,7 @@ def plan(model, deadline):
                     constraint.sense,
                     selected,
                     budget.visits - before,
-                    legacy.evaluation_weight(constraint.body),
+                    budget.weight,
                 )
             )
             originals.append((poly, side, constraint.sense))
@@ -607,7 +620,7 @@ def plan(model, deadline):
         Quadratic(a, theta),
         objective_magnitude,
         objective_visits,
-        legacy.evaluation_weight(model._objective.expression),
+        objective_weight,
     )
     p.deep_budget = budget
     p.deep_gamma = gamma

@@ -89,91 +89,20 @@ class Plan:
     # that bound its native evaluation's operation count.
     objective_magnitude: Q = Q(0)
     objective_visits: int = 0
-    # Sum over the objective's expression nodes of |constants applied after
-    # the node| (evaluation_weight), which scales underflow losses.
+    # Upward bound on the sum over the objective's expression nodes of the
+    # factor by which later operations scale a node's loss (see capture).
     objective_weight: Q = Q(0)
 
 
-def _children(node):
-    if isinstance(node, BinaryOp) and node.op in ("+", "-", "*"):
-        return (node.left, node.right)
-    if isinstance(node, BinaryOp) and node.op == "**":
-        if isinstance(node.right, Constant) and np.ndim(node.right.value) == 0:
-            if float(node.right.value) == 2:
-                return (node.left,)
-    elif isinstance(node, UnaryOp) and node.op == "neg":
-        return (node.operand,)
-    elif isinstance(node, SumExpression) and getattr(node.operand, "shape", None) == ():
-        return (node.operand,)
-    elif isinstance(node, (Variable, Constant, IndexExpression)):
-        return ()
-    raise Refuse("expression form for evaluation error")
+def weight_bound(total, operations):
+    """Upward bound from a binary64 sum and products of nonnegative values.
 
-
-def evaluation_weight(root, limit=1_000_000):
-    """Upper bound on the sum over nodes of the factor by which a native
-    evaluation scales an absolute loss at the node.
-
-    A node's value is multiplied, on its way to the root, by the values it
-    is multiplied with: constants, other subexpressions, or (in a square) its
-    own value. With every variable in [-2, 2] (binaries and fixed zeros within
-    their allowances), a bound M on each subexpression's magnitude gives that
-    factor: f(child of l*r) = f*M(other side), f(base of b**2) = f*(2M(b)+1).
-    Computed in binary64 with every operation rounded up; an unknown form or
-    an overflow refuses."""
-
-    def inc(x):
-        return math.nextafter(x, math.inf)
-
-    magnitude, stack, visits = {}, [(root, False)], 0
-    while stack:
-        node, ready = stack.pop()
-        visits += 1
-        if visits > limit:
-            raise Refuse("evaluation weight visits")
-        if id(node) in magnitude:
-            continue
-        kids = _children(node)
-        if not ready:
-            stack.append((node, True))
-            stack.extend((k, False) for k in kids if id(k) not in magnitude)
-            continue
-        m = [magnitude[id(k)] for k in kids]
-        if isinstance(node, Constant):
-            if np.ndim(node.value) != 0:
-                raise Refuse("non-scalar constant")
-            value = abs(float(node.value))
-        elif isinstance(node, (Variable, IndexExpression)):
-            value = 2.0
-        elif isinstance(node, BinaryOp) and node.op in ("+", "-"):
-            value = inc(m[0] + m[1])
-        elif isinstance(node, BinaryOp) and node.op == "*":
-            value = inc(m[0] * m[1])
-        elif isinstance(node, BinaryOp):
-            value = inc(m[0] * m[0])
-        else:
-            value = m[0]
-        if not math.isfinite(value):
-            raise Refuse("evaluation weight range")
-        magnitude[id(node)] = value
-    total, stack = 0.0, [(root, 1.0)]
-    while stack:
-        node, factor = stack.pop()
-        visits += 1
-        if visits > limit:
-            raise Refuse("evaluation weight visits")
-        total = inc(total + factor)
-        if not math.isfinite(total):
-            raise Refuse("evaluation weight range")
-        if isinstance(node, BinaryOp) and node.op == "*":
-            left, right = magnitude[id(node.left)], magnitude[id(node.right)]
-            stack.extend(((node.left, inc(factor * right)), (node.right, inc(factor * left))))
-        elif isinstance(node, BinaryOp) and node.op == "**":
-            base = magnitude[id(node.left)]
-            stack.append((node.left, inc(factor * inc(inc(2 * base) + 1))))
-        else:
-            stack.extend((k, factor) for k in _children(node))
-    return Q(total)
+    Each of the ``operations`` rounds by a factor of at most 1 + 2^-53, so
+    scaling by 1 + (operations + 4)*2^-52 covers their product."""
+    bound = math.nextafter(total * (1 + (operations + 4) * 2.0**-52), math.inf)
+    if not math.isfinite(bound):
+        raise Refuse("evaluation weight range")
+    return Q(bound)
 
 
 def coordinate(refs, variable, index):
@@ -196,6 +125,11 @@ def capture(root, refs, budget):
     result = {}
     budget.magnitude = Q(0)
     budget.repeated_linear = False
+    # Underflow: a native evaluation may lose an absolute 2^-1022 (also under
+    # flush-to-zero) at any node, scaled by what later multiplies that node.
+    # Above monomials that is the node's constant factor; inside a monomial it
+    # is bounded by the monomial's leaves. budget.weight bounds their sum.
+    weight, operations = 0.0, 0
     stack = [(root, Q(1))]
     while stack:
         budget.visits += 1
@@ -203,6 +137,8 @@ def capture(root, refs, budget):
             raise Refuse("capture visits")
         budget.charge()
         node, coef = stack.pop()
+        weight += abs(float(coef))
+        operations += 1
         if isinstance(node, BinaryOp) and node.op in ("+", "-"):
             stack.append((node.left, coef))
             stack.append((node.right, coef if node.op == "+" else -coef))
@@ -221,14 +157,18 @@ def capture(root, refs, budget):
                 stack.append((node.left, bounded(coef * exact(node.right.value))))
                 continue
         todo, factors = [node], []
+        scale, count = abs(float(coef)), 0
         while todo:
             budget.visits += 1
             if budget.visits > 1_000_000:
                 raise Refuse("capture visits")
             budget.charge()
             a = todo.pop()
+            count += 1
             if isinstance(a, Constant):
-                coef = bounded(coef * exact(a.value))
+                value = exact(a.value)
+                coef = bounded(coef * value)
+                scale *= max(1.0, abs(float(value)))
             elif isinstance(a, Variable) and getattr(a, "shape", None) == ():
                 factors.append(coordinate(refs, a, 0))
             elif (
@@ -255,6 +195,10 @@ def capture(root, refs, budget):
                 raise Refuse("unsupported expression")
             if len(factors) > 2 or len(todo) > 8:
                 raise Refuse("degree or product budget")
+        # Inside a monomial a node's loss is scaled by at most the outer factor
+        # times the product of max(1, |leaf|) over its leaves (variables <= 2).
+        weight += count * scale * 2.0 ** len(factors)
+        operations += count + 4
         if coef:
             budget.magnitude += abs(coef)
             key = tuple(sorted(factors))
@@ -264,6 +208,7 @@ def capture(root, refs, budget):
             budget.terms += len(key) == 2
             if budget.terms > 100_000:
                 raise Refuse("quadratic terms")
+    budget.weight = weight_bound(weight, operations)
     return {k: v for k, v in result.items() if v}
 
 
@@ -421,6 +366,7 @@ def plan(model, deadline):
     if any(len(k) > 1 for k in obj):
         raise Refuse("linear objective required")
     objective_magnitude, objective_visits = budget.magnitude, budget.visits
+    objective_weight = budget.weight
     captured, quad = [], None
     for c in model._constraints:
         if getattr(c.body, "shape", None) != () or np.ndim(c.rhs) != 0:
@@ -487,7 +433,7 @@ def plan(model, deadline):
         delta,
         objective_magnitude=objective_magnitude,
         objective_visits=objective_visits,
-        objective_weight=evaluation_weight(model._objective.expression),
+        objective_weight=objective_weight,
     )
 
 
