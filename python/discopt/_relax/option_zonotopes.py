@@ -145,7 +145,11 @@ def _affine(expression, offsets, work, limits=None):
             big = work.number(ba * max(Q(1), abs(d)))
             if small < Q(1, 2**900) or big > 2**900:
                 raise Refusal("scalar product range")
-            if limits is not None:
+            # A contraction of one finite input cannot overflow, even when
+            # its declared bound is infinite. Keep the range guard for nested
+            # products and sums: those can overflow before later cancellation.
+            contraction = na == 1 and len(ma) == 1 and not ca and abs(d) <= 1
+            if limits is not None and not contraction:
                 if any(limits[i] is None for i in ma):
                     raise Refusal("unbounded product operand")
                 peak = (ca + sum(v * limits[i] for i, v in ma.items())) * abs(d) / small

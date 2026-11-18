@@ -880,3 +880,46 @@ def test_inapplicable_models_do_not_import_the_ordinary_solve_backend(monkeypatc
         raise AssertionError("shared backend import charged to a refused gate")
     monkeypatch.setattr(tape, "tape_backend_requested", extra_import)
     assert prepare(m) == ([], [])
+
+
+@pytest.mark.parametrize("factor", [0.2, -0.85, 1.0, -1.0])
+def test_single_input_contraction_needs_no_declared_upper_bound(factor):
+    from discopt._relax.option_zonotopes import _affine
+    m = dm.Model()
+    x = m.continuous("unbounded", lb=0)
+    exact = _affine(factor*x, {id(x): 0}, Work(), limits=[None])
+    assert exact[0] == {0: Q(factor)}
+    for v in [0.0, np.nextafter(0.0, 1.0), 1.0, np.finfo(float).max]:
+        value = float(factor*v)
+        assert np.isfinite(value)
+        error = abs(Q(value)-Q(factor)*Q(v))
+        assert error <= Q(16, 2**53)*abs(Q(factor)*Q(v)) + exact[5]
+    with pytest.raises(Refusal, match="unbounded product operand"):
+        _affine(2*x, {id(x): 0}, Work(), limits=[None])
+    with pytest.raises(Refusal, match="unbounded product operand"):
+        _affine((x+1)*0.5, {id(x): 0}, Work(), limits=[None])
+    with pytest.raises(Refusal, match="unbounded product operand"):
+        _affine((x*0.5)*2, {id(x): 0}, Work(), limits=[None])
+
+
+def test_choice_hull_with_row_bounded_contracted_inputs():
+    from discopt.warm_start import check_feasibility
+    m = dm.Model()
+    x = m.continuous("x", lb=0)
+    z = m.continuous("z", lb=0)
+    a,b = m.binary("a"),m.binary("b")
+    m.subject_to(a+b == 1)
+    m.subject_to(x <= 10)
+    m.subject_to(z <= 20)
+    for y,slope in [(a,0.5),(b,0.75)]:
+        m.subject_to(z-slope*x <= 40*(1-y))
+        m.subject_to(slope*x-z <= 40*(1-y))
+    m.maximize(z)
+    cuts,details = prepare(m)
+    assert cuts and details
+    p=np.array([0.0,10.0,0.5,0.5])
+    assert any(sum(v*p[i] for i,v in c.items()) > side+1e-3 for c,side in cuts)
+    for slope,ys in [(0.5,[1.0,0.0]),(0.75,[0.0,1.0])]:
+        p=np.array([2.0,2*slope+5e-5,*ys])
+        assert check_feasibility(m,p)[0]
+        assert all(sum(Q(v)*Q(float(p[i])) for i,v in c.items()) <= Q(side) for c,side in cuts)
