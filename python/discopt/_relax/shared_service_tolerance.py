@@ -160,14 +160,20 @@ def expression(expr, columns, box, count=None):
         leaves=[]
         _leaves(expr,1,leaves,count)
         jets=[expression(e,columns,box,count) if sign>0 else -expression(e,columns,box,count) for sign,e in leaves]
-        value=ZERO;grads={};magnitude=0.0;error=0.0
+        value=ZERO;grads={};gmag={};magnitude=0.0;error=0.0
         for jet in jets:
             value=value+jet.value
-            for j,g in jet.grad.items():grads[j]=(grads.get(j,ZERO)+g).rounded()
+            for j,g in jet.grad.items():
+                grads[j]=(grads.get(j,ZERO)+g).rounded()
+                gmag[j]=add_up(gmag.get(j,0.0),g.mag())
             magnitude=add_up(magnitude,jet.value.mag(),jet.error)
             error=add_up(error,jet.error)
         m=len(jets)
         gamma=outward((m-1)*U/(1-(m-1)*U),True) if m>1 else 0.0
+        # The derivative sums in the same chosen order; widen them alike.
+        for j,g in grads.items():
+            w=add_up(mul_up(gamma,gmag[j]),m*float(TINY))
+            grads[j]=Interval(directed(g.lo-w,False),directed(g.hi+w,True))
         return Jet(value,Q(add_up(error,mul_up(gamma,magnitude),m*float(TINY))),grads)
     if type(expr) is not BinaryOp: raise Refuse()
     a=expression(expr.left,columns,box,count)

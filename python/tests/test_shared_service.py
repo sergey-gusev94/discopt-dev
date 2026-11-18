@@ -280,6 +280,18 @@ def test_packing_premise_pays_any_summation_order():
     assert np.all(make_evaluator(m).evaluate_constraints(point)[n:]<=0)
 
 
+def test_derivative_enclosure_pays_any_summation_order():
+    from discopt._relax.shared_service_tolerance import Interval, expression
+    m=Model();y0=m.binary('y0');y1=m.binary('y1')
+    M,d=2.0**40,15/131072
+    R=-M*y0
+    for _ in range(40):R=R-d*y0
+    jet=expression(M*y0+R+(40*d)*y0+(y0+y1),{id(y0):0,id(y1):1},
+                   {0:Interval(Q(0),Q(1)),1:Interval(Q(0),Q(1))})
+    # CPU JAX returns this derivative at y0 = 1; the exact one is 1.
+    assert jet.grad[0].lo<=1.00457763671875<=jet.grad[0].hi
+
+
 def test_refuses_two_selection_packing_and_negative_bounds():
     m,s,t,y=model();m._constraints[-2]=sum(y)<=2
     assert not discover(m)[0]
