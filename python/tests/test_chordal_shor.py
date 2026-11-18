@@ -372,7 +372,14 @@ def _accepted_objective(m, point):
 
 
 @pytest.mark.parametrize(
-    "case", ["objective-rounding", "binary64-bound-end", "flattened-objective", "flattened-row"]
+    "case",
+    [
+        "objective-rounding",
+        "binary64-bound-end",
+        "flattened-objective",
+        "flattened-row",
+        "literal-division",
+    ],
 )
 def test_certificate_covers_native_rounding_of_accepted_points(case):
     """Native rounding of the objective (case 1) and of the verifier's bound end
@@ -386,6 +393,12 @@ def test_certificate_covers_native_rounding_of_accepted_points(case):
     if case == "objective-rounding":
         big = 2.0**32
         m.minimize((big * big - (big + y) * (big - y)) - y * y + 1e6)  # exactly 1e6
+    elif case == "literal-division":
+        # Division by a literal is a product with a rounded reciprocal.
+        objective = Constant(2.0**49) + 0 * y
+        for _ in range(4):
+            objective = objective / 0.9158607412824431
+        m.minimize(objective)
     elif case.startswith("flattened"):
         # The tape flattens A + (t + (t + ...)) and loses every t, which a
         # per-node rounding bound in the original grouping does not see.
@@ -413,6 +426,19 @@ def test_certificate_covers_native_rounding_of_accepted_points(case):
         assert state.certificate.bound <= accepted
     finally:
         abandon(m)
+
+
+def test_bound_end_overflow_refuses_without_raising():
+    import sys
+    import warnings
+
+    m, _ = network()
+    m.continuous("big", lb=0, ub=sys.float_info.max)
+    p = recognize(m, Budget())
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(Refusal):
+            accepted_domain(m, p, Budget())
 
 
 def test_unavailable_witness_evaluator_is_no_witness(monkeypatch):

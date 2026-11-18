@@ -209,11 +209,12 @@ def majorants(expr, index, bounds, budget, unknown=None):
                 divisor = abs(rational(float(node.right.value)))
                 if not divisor:
                     raise Refusal("zero divisor")
+                # The tape multiplies by a rounded reciprocal: two roundings.
                 v = _scale(a, 1 / divisor)
-                e = _sum(_scale(ea, 1 / divisor), rnd(v))
+                e = _sum(_scale(ea, 1 / divisor), _scale(rnd(v), 2))
                 d = _scale(da, 1 / divisor)
-                d = _sum(d, rnd(d))
-                v = _sum(v, rnd(v))
+                d = _sum(d, _scale(rnd(d), 2))
+                v = _sum(v, _scale(rnd(v), 2))
             else:
                 raise Refusal("acceptance operator")
             value = (v, e, d)
@@ -320,12 +321,17 @@ def accepted_domain(model, problem, budget):
         high = Q(hi) + Q(1, 1_000_000) + Q(1, 10000) * abs(Q(hi)) if math.isfinite(hi) else hi
         # The verifier compares with ends computed in binary64, which can lie
         # outside the exact ones: take whichever is wider, exactly.
+        # Python floats round like the verifier's NumPy float64 operations.
         if math.isfinite(lo):
-            f = np.float64(lo)
-            low = min(low, Q(float(f - (verifier.ABS_TOL + verifier.BOUND_REL_TOL * abs(f)))))
+            end = lo - (verifier.ABS_TOL + verifier.BOUND_REL_TOL * abs(lo))
+            if not math.isfinite(end):
+                raise Refusal("acceptance bound overflow")
+            low = min(low, Q(end))
         if math.isfinite(hi):
-            f = np.float64(hi)
-            high = max(high, Q(float(f + (verifier.ABS_TOL + verifier.BOUND_REL_TOL * abs(f)))))
+            end = hi + (verifier.ABS_TOL + verifier.BOUND_REL_TOL * abs(hi))
+            if not math.isfinite(end):
+                raise Refusal("acceptance bound overflow")
+            high = max(high, Q(end))
         bounds.append((low, high))
     # Singleton rows: |a*x| <= |b|+epsilon(|x|). The two finite sides are
     # derived separately; neither assumes a candidate bound on x.
