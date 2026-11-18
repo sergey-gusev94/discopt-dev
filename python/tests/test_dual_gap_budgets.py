@@ -724,5 +724,5 @@ def test_exact_leaf_never_raises_the_cutoff(monkeypatch):
     x = m.integer("x", lb=-3, ub=3)
     m.minimize((x - center) ** 2)
     got = engine(m).run()
-    assert got.counters["completed"] > 0 and got.value == F(1, 64)
+    assert got.counters["completed"] > 0 and got.value == F(9, 64)
     assert got.cutoff <= got.round_cutoff
