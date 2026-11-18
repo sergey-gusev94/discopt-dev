@@ -742,6 +742,7 @@ class Radial:
     layout: tuple = ()
     expression: object = None
     error: object = None
+    inputs: tuple = ()
 
 
 def capture_radial(model, state):
@@ -1014,9 +1015,23 @@ class RootCertificate:
     columns: tuple
     box: tuple
     leaves: int
+    inputs: tuple = ()
 
     def contains(self, lb, ub):
-        return all(lower <= lb[j] <= ub[j] <= u for j, (lower, u) in zip(self.columns, self.box))
+        """Whether every input's accepted box lies inside the one certified."""
+        return _accepted_inside(self.inputs, lb, ub)
+
+
+def _accepted_inside(inputs, lb, ub):
+    if not inputs:
+        return False
+    try:
+        return all(
+            lb[j] <= ub[j] and lower <= _accepted(lb[j], -1) and _accepted(ub[j], 1) <= u
+            for j, (lower, u) in inputs
+        )
+    except Refuse:
+        return False
 
 
 # Native objective evaluation. The tape evaluates the literal objective in
@@ -1029,6 +1044,7 @@ _U = _UP.power(Decimal(2), -53)
 _TINY = _UP.power(Decimal(2), -1074)
 _LIBM = _UP.multiply(8, _U)
 _HUGE = Decimal.from_float(1e300)
+_SCALE = _UP.power(Decimal(2), 700)
 
 
 def _evaluation_platform():
@@ -1051,6 +1067,10 @@ def _evaluation_platform():
         or (info.radix, info.mant_dig) != (2, 53)
     ):
         raise Refuse("unverified objective evaluation platform")
+    # Gradual underflow: neither flush-to-zero nor denormals-are-zero.
+    smallest, normal = math.ldexp(1.0, -1074), math.ldexp(1.0, -1022)
+    if smallest * 1.0 != smallest or normal * 0.5 != math.ldexp(1.0, -1023):
+        raise Refuse("no gradual underflow")
 
 
 def _gamma(k):
@@ -1075,11 +1095,21 @@ def evaluation_error(model, radial, state):
     _evaluation_platform()
     if any(int(v.size) != 1 for v in model._variables):
         raise Refuse("array variables in objective evaluation")
+    # The premise is the tape's binary64 evaluation, which the verifier uses.
+    from discopt._tape_nlp_evaluator import TapeNLPEvaluator, make_evaluator
+
+    try:
+        native = make_evaluator(model)
+    except Exception:
+        raise Refuse("no native objective evaluator") from None
+    if not isinstance(native, TapeNLPEvaluator):
+        raise Refuse("objective evaluator outside the premise")
     from discopt._relax.model_utils import flat_variable_bounds
 
     lb, ub = flat_variable_bounds(model)
     box = {j: b for j, b in zip(radial.columns, radial.box)}
-    memo = {}
+    memo, scale = {}, {}
+    tiny = _TINY
 
     def leaves(x, kind):
         # Flatten nested sums (with signs) or products into one n-ary operation.
@@ -1123,7 +1153,7 @@ def evaluation_error(model, radial, state):
             ops = len(terms) - 1
             if total > _HUGE:
                 raise Refuse("partial sum overflow")
-            err = _UP.add(err, _UP.add(_UP.multiply(_gamma(ops), total), _UP.multiply(ops, _TINY)))
+            err = _UP.add(err, _UP.add(_UP.multiply(_gamma(ops), total), _UP.multiply(ops, tiny)))
         elif x.kind == "*":
             factors = leaves(x, "*")
             value, exact, rounded, carry = iv(1), Decimal(1), Decimal(1), Decimal(1)
@@ -1140,7 +1170,7 @@ def evaluation_error(model, radial, state):
                 raise Refuse("partial product overflow")
             # An underflow term of one multiplication is scaled by the factors
             # multiplied after it, in whatever order; carry bounds that scale.
-            amplified = _UP.multiply(_UP.multiply(ops, _TINY), carry)
+            amplified = _UP.multiply(_UP.multiply(ops, tiny), carry)
             err = _UP.subtract(
                 _UP.multiply(_UP.add(1, _gamma(ops)), _UP.add(rounded, amplified)), exact
             )
@@ -1149,6 +1179,8 @@ def evaluation_error(model, radial, state):
             least = min(b.lo.copy_abs(), b.hi.copy_abs())
             if b.lo <= 0 <= b.hi or least <= eb:
                 raise Refuse("unresolved evaluation denominator")
+            if _UP.divide(1, _DN.subtract(least, eb)) > _HUGE:
+                raise Refuse("reciprocal overflow")
             value = a / b
             below = _DN.subtract(least, eb)
             # The tape may evaluate a / b as a * (1 / b): two roundings, 3u.
@@ -1157,7 +1189,7 @@ def evaluation_error(model, radial, state):
                 _UP.add(
                     _UP.divide(_UP.multiply(_UP.multiply(3, _U), _UP.add(_magnitude(a), ea)),
                                below),
-                    _UP.multiply(2, _TINY),
+                    _UP.multiply(2, tiny),
                 ),
             )
         elif x.kind == "**" and x.children[1].kind == "const" and x.children[1].value == 2:
@@ -1165,7 +1197,7 @@ def evaluation_error(model, radial, state):
             value, m = a.square(), _magnitude(a)
             rounded = _UP.multiply(_UP.add(m, e), _UP.add(m, e))
             err = _UP.add(
-                _UP.subtract(_UP.multiply(_UP.add(1, _LIBM), rounded), _DN.multiply(m, m)), _TINY
+                _UP.subtract(_UP.multiply(_UP.add(1, _LIBM), rounded), _DN.multiply(m, m)), tiny
             )
         elif x.kind == "sqrt" or (
             x.kind == "**"
@@ -1180,7 +1212,7 @@ def evaluation_error(model, radial, state):
                 root = _NEAR.next_minus(_NEAR.sqrt(low))
                 spread = min(spread, _UP.divide(e, _DN.multiply(2, root)))
             top = _NEAR.next_plus(_NEAR.sqrt(_UP.add(a.hi, e)))
-            err = _UP.add(spread, _UP.add(_UP.multiply(_LIBM, top), _TINY))
+            err = _UP.add(spread, _UP.add(_UP.multiply(_LIBM, top), tiny))
         elif x.kind == "exp":
             a, e = walk(x.children[0])
             value = a.exp()
@@ -1188,7 +1220,7 @@ def evaluation_error(model, radial, state):
             grow = _UP.subtract(_NEAR.next_plus(_NEAR.exp(e)), 1)
             spread = _UP.multiply(top, grow)
             err = _UP.add(
-                spread, _UP.add(_UP.multiply(_LIBM, _UP.add(top, spread)), _UP.multiply(8, _TINY))
+                spread, _UP.add(_UP.multiply(_LIBM, _UP.add(top, spread)), _UP.multiply(8, tiny))
             )
         else:
             raise Refuse("unsupported objective evaluation")
@@ -1196,10 +1228,35 @@ def evaluation_error(model, radial, state):
             raise Refuse("nonfinite objective evaluation")
         if _UP.add(_magnitude(value), err) > _HUGE:
             raise Refuse("objective evaluation overflow")
+        # The tape may fold and distribute constants inside sums and products,
+        # adding operations, and possibly underflows, that the literal tree does
+        # not show. Folding cannot cross exp, sqrt or a power. An error injected
+        # inside a term or factor is later scaled by at most the magnitudes of
+        # that term's leaves (constants with their reciprocals): k below.
+        # Each node pays (children + 1) such injections.
+        folds = len(x.children) + 1
+        if x.kind == "const":
+            m = _magnitude(value)
+            k = max(m, _UP.divide(1, m)) if m else Decimal(1)
+        elif x.kind == "*":
+            k, folds = Decimal(1), len(factors) + 1
+            for n, _ in factors:
+                k = _UP.multiply(k, scale[n.identity])
+        elif x.kind in ("+", "-", "neg"):
+            k, folds = max(scale[n.identity] for n, _ in terms), len(terms) + 1
+        elif x.kind == "/":
+            k = _UP.multiply(scale[x.children[0].identity], scale[x.children[1].identity])
+        else:
+            k = max(Decimal(1), _UP.add(_magnitude(value), err))
+        if k > _SCALE:
+            raise Refuse("evaluation scale")
+        err = _UP.add(err, _UP.multiply(_UP.multiply(folds, _TINY), k))
         memo[x.identity] = value, err
+        scale[x.identity] = k
         return value, err
 
     _, err = walk(radial.expression)
+    radial.inputs = tuple(sorted(box.items()))
     return err
 
 
@@ -1208,7 +1265,7 @@ def _root(heap, radial):
     if radial.error is None:
         raise Refuse("unpaid objective evaluation")
     lower = (iv(heap[0][0]) - IV(radial.error, radial.error)).floats()[0]
-    return RootCertificate(lower, radial.columns, radial.box, len(heap))
+    return RootCertificate(lower, radial.columns, radial.box, len(heap), radial.inputs)
 
 
 def prepare_radial(model, deadline=None, *, solve_seconds=None):
@@ -1236,12 +1293,15 @@ def prepare_radial(model, deadline=None, *, solve_seconds=None):
             if (
                 captured.sense is model._objective.sense
                 and captured.layout == layout
-                and all(
-                    lower <= _accepted(lb[j], -1) and _accepted(ub[j], 1) <= upper
-                    for j, (lower, upper) in zip(captured.columns, captured.box)
-                )
+                and _accepted_inside(captured.inputs, lb, ub)
             ):
                 return
+            # A stale capture, its progress and its certificate are discarded
+            # before recapture, so a failed recapture leaves none of them.
+            key = id(model._objective.expression)
+            state.radial_cache.pop(key, None)
+            state.radial_progress.pop(key, None)
+            state.radial_finished.discard(key)
         state.check()
         radial = capture_radial(model, state)
         seconds = state.radial_seconds if state.radial_seconds is not None else 60
