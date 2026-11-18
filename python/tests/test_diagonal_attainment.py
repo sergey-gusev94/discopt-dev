@@ -194,6 +194,29 @@ def test_published_objective_far_from_the_native_witness_value_refuses():
 
 
 @pytest.mark.unit
+def test_flattened_sum_rounding_refuses():
+    # Cancellation in 1e16 + s - 1e16 lets the verifier accept (2, 3) below the
+    # exact optimum at (2, 2).
+    model, (x, y) = _model(lo=2, hi=3)
+    s = x + y
+    model.minimize(
+        (1e16 + s - 1e16) - s + 0.125 * (x - 2) ** 2 + 0.125 * (y - 2) ** 2
+        - 0.125 * (x * y) ** -1
+    )
+    assert _prove(model) is None
+
+
+@pytest.mark.unit
+def test_only_the_tape_evaluator_is_trusted(monkeypatch):
+    # JAX on CPU flushes subnormals, which the error bound does not cover.
+    model, _ = _model()
+    monkeypatch.setattr(
+        "discopt._relax.diagonal_attainment.make_evaluator", lambda model: object()
+    )
+    assert _prove(model) is None
+
+
+@pytest.mark.unit
 def test_native_error_bound_encloses_the_evaluation_at_every_point():
     model, variables = _model(n=3)
     deadline = time.perf_counter() + 10

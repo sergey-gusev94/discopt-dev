@@ -54,6 +54,7 @@ from discopt.modeling.core import (
     Variable,
     VarType,
 )
+from discopt._tape_nlp_evaluator import TapeNLPEvaluator, make_evaluator
 from discopt.solvers._gap import BOUND_INF
 from discopt.validation.feasibility import ABS_TOL, BOUND_REL_TOL, INT_TOL, verify_point
 
@@ -366,6 +367,10 @@ def _evaluate(nodes, root, value, arithmetic, deadline):
 _UNIT = Decimal.from_float(2.0**-53)
 #: Premise, not a proof: the native log, exp and pow are within 4 ulps.
 _LIBM = Decimal.from_float(2.0**-51)
+#: Largest absolute error of one rounding into the subnormal range.
+_TINY = Decimal.from_float(2.0**-1074)
+#: Node kinds the evaluator may merge into one flattened sum.
+_ADDITIVE = ("+", "-", "sum", "neg")
 #: Larger magnitudes may overflow natively.
 _HUGE = Decimal.from_float(2.0**1000)
 
@@ -373,10 +378,11 @@ _HUGE = Decimal.from_float(2.0**1000)
 def _native_error(nodes, root, domain, arithmetic, deadline):
     """Upper bound on |native - exact| of the objective at every point of the box.
 
-    Forward error analysis of binary64 evaluation in any operation order: each
+    Forward error analysis of binary64 evaluation with gradual underflow: each
     node carries an enclosure of its exact value over the box and a bound on the
-    error of its native value. A power may be evaluated as repeated products or
-    as ``exp(p * log(x))``; the bound covers both.
+    error of its native value. Every maximal sum is bounded in any order, since
+    the evaluator may flatten it. A power may be evaluated as repeated products
+    or as ``exp(p * log(x))``; the bound covers both.
     """
     up = arithmetic.up
     box = (Decimal(domain[0]), Decimal(domain[1]))
@@ -386,8 +392,11 @@ def _native_error(nodes, root, domain, arithmetic, deadline):
         return max(v[0].copy_abs(), v[1].copy_abs())
 
     def rounded(v, propagated, relative):
-        # The native result is the propagated value rounded once more.
-        return up.add(propagated, up.multiply(relative, up.add(mag(v), propagated)))
+        # The native result is the propagated value rounded once more; a
+        # rounding into the subnormal range adds an absolute error.
+        return up.add(
+            up.add(propagated, up.multiply(relative, up.add(mag(v), propagated))), _TINY
+        )
 
     for key, _, _ in nodes:
         if time.perf_counter() >= deadline:
@@ -398,18 +407,39 @@ def _native_error(nodes, root, domain, arithmetic, deadline):
             v, e = (d, d), Decimal(0)
         elif op == "v":
             v, e = box, Decimal(0)
-        elif op == "neg":
-            v, e = arithmetic.neg(values[key[1]]), errors[key[1]]
-        elif op in ("+", "-", "sum"):
-            children = key[1] if op == "sum" else (key[1], key[2])
-            v, e, size = (Decimal(0), Decimal(0)), Decimal(0), Decimal(0)
-            for position, child in enumerate(children):
-                term = values[child]
-                v = arithmetic.add(v, arithmetic.neg(term) if op == "-" and position else term)
+        elif op in _ADDITIVE:
+            if op == "neg":
+                v = arithmetic.neg(values[key[1]])
+            elif op == "sum":
+                v = (Decimal(0), Decimal(0))
+                for child in key[1]:
+                    v = arithmetic.add(v, values[child])
+            else:
+                right = values[key[2]]
+                v = arithmetic.add(values[key[1]], arithmetic.neg(right) if op == "-" else right)
+            # The evaluator may flatten and reorder sums: bound the maximal sum
+            # as n terms in any order, n - 1 roundings each at most u times the
+            # sum of the term magnitudes.
+            terms, e, size = 0, Decimal(0), Decimal(0)
+            todo = [key[1]] if op == "neg" else list(key[1]) if op == "sum" else [key[1], key[2]]
+            while todo:
+                if time.perf_counter() >= deadline:
+                    raise _Decline
+                child = todo.pop()
+                child_op = nodes[child][0][0]
+                if child_op in _ADDITIVE:
+                    child_key = nodes[child][0]
+                    if child_op == "neg":
+                        todo.append(child_key[1])
+                    elif child_op == "sum":
+                        todo.extend(child_key[1])
+                    else:
+                        todo.extend((child_key[1], child_key[2]))
+                    continue
+                terms += 1
                 e = up.add(e, errors[child])
-                size = up.add(size, mag(term))
-            # n terms take n - 1 roundings, each at most u times the partial sum.
-            e = up.add(e, up.multiply(up.multiply(len(children), _UNIT), up.add(size, e)))
+                size = up.add(size, mag(values[child]))
+            e = up.add(e, up.multiply(terms, up.add(up.multiply(_UNIT, up.add(size, e)), _TINY)))
         else:
             a, ea = values[key[1]], errors[key[1]]
             widened = (arithmetic.down.subtract(a[0], ea), up.add(a[1], ea))
@@ -503,8 +533,19 @@ def prove_diagonal_attainment(model, *, deadline, abs_gap_tolerance, admitted=No
             return None
         # The native value at the witness must lie within the closing gap of the
         # published bound and objective too.
+        # The error bound assumes binary64 with gradual underflow; JAX on CPU
+        # flushes subnormals to zero.
+        try:
+            evaluator = make_evaluator(model)
+        except ImportError:  # for example JAX selected but missing
+            return None
+        if type(evaluator) is not TapeNLPEvaluator:
+            return None
         witness = verify_point(
-            model, np.full(len(model._variables), float(winner)), with_objective=True
+            model,
+            np.full(len(model._variables), float(winner)),
+            with_objective=True,
+            evaluator=evaluator,
         )
         if not witness or any(
             abs(Fraction(witness.objective) - Fraction(end)) > closing for end in (lower, upper)
