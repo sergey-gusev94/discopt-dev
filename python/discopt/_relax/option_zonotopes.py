@@ -38,7 +38,6 @@ def _affine(expression, offsets, work, limits=None, side=None):
     # belongs to this row; every visited reference and merge is budgeted.
     stack = [(expression, False)]
     memo = {}
-    pending = set()
     edges = {}
     eta = Q(1, 2**1074)
     inflate = 1 + Q(1, 2**53)
@@ -158,9 +157,7 @@ def _affine(expression, offsets, work, limits=None, side=None):
                         pass  # Standalone expression, with no row premise.
                     elif side is None or na != 1 or len(ma) != 1 or ca:
                         raise Refusal("unbounded product operand")
-                    else:
-                        pending.update(ma)
-                elif not contraction:
+                else:
                     peak = (ca + sum(v * limits[i] for i, v in ma.items())) * abs(d) / small
                     if peak > 2**1000:
                         raise Refusal("product operand range")
@@ -195,7 +192,15 @@ def _affine(expression, offsets, work, limits=None, side=None):
     # roundings on every absolute error, regardless of the sum order.
     n = 4 * result[4] + 8
     result[5] = error_bound(result[5] / (1 - n * Q(1, 2**53)))
-    if pending:
+    if limits is not None and side is not None:
+        unknown = {i for i in result[2] if limits[i] is None}
+        if not unknown:
+            peak = result[3] + sum(v * limits[i] for i, v in result[2].items())
+            if peak > 2**1000:
+                raise Refusal("row operand range")
+            return tuple(result)
+        if len(unknown) > 2:
+            raise Refusal("unbounded scaled row")
         # Count literal occurrences, including shared-DAG references. Exact
         # coefficient collection alone cannot distinguish x from .6*x+.4*x;
         # the latter can have extra rounding/overflow before collection.
@@ -204,11 +209,15 @@ def _affine(expression, offsets, work, limits=None, side=None):
         while todo:
             work.charge()
             node = todo.pop()
+            if not unknown.intersection(memo[id(node)][2]):
+                continue
             if id(node) in edges:
                 todo.extend(edges[id(node)])
             else:
-                for i in memo[id(node)][0]:
+                for i in unknown.intersection(memo[id(node)][0]):
                     occurrences[i] = occurrences.get(i, 0) + 1
+                    if occurrences[i] > 1:
+                        raise Refusal("unbounded scaled row")
         _check_unbounded_row(result, side, limits, occurrences, work)
     return tuple(result)
 

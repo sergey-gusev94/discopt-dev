@@ -905,8 +905,8 @@ def test_single_input_contraction_needs_no_declared_upper_bound(factor):
 def test_choice_hull_with_row_bounded_contracted_inputs():
     from discopt.warm_start import check_feasibility
     m = dm.Model()
-    x = m.continuous("x", lb=0)
-    z = m.continuous("z", lb=0)
+    x = m.continuous("x", lb=0, ub=np.inf)
+    z = m.continuous("z", lb=0, ub=np.inf)
     a,b = m.binary("a"),m.binary("b")
     m.subject_to(a+b == 1)
     m.subject_to(x <= 10)
@@ -1000,3 +1000,12 @@ def test_contracted_inputs_still_require_a_safe_whole_row():
     # overflow, and any signed overflow in their sum has the exact sign.
     row = _affine(0.6*x-0.9*y, offsets, Work(), limits, side=Q(0))
     assert row[0] == {0: Q(0.6), 1: -Q(0.9)}
+    # Unit coefficients need the same summation check even without products.
+    with pytest.raises(Refusal, match="unbounded scaled row"):
+        _affine(-x-y+z+w, offsets, Work(), limits, side=Q(1))
+    # A finite declared bound near MAX does not prevent sum overflow.
+    huge = [Q(float(np.finfo(float).max))] * 4
+    with pytest.raises(Refusal, match="product operand range"):
+        _affine(-0.75*x-0.75*y+0.75*z+0.75*w, offsets, Work(), huge, side=Q(0))
+    with pytest.raises(Refusal, match="row operand range"):
+        _affine(-x-y+z+w, offsets, Work(), huge, side=Q(1))
