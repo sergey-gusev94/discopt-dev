@@ -1388,8 +1388,11 @@ def _refuse_merge(result, reason):
 
 def merge_bound(result, a, gap_tolerance, abs_gap_tolerance, model, declared=None, known=()):
     """Keep the independent certificate without certifying an invalid tree."""
-    # An objective without its complete point is not an upper certificate.
-    # Our own checked witness is independent.
+    # An objective without its complete point is not an upper certificate;
+    # our own checked witness is independent. The bound is used only at
+    # return and covers the priced point the solve returns, so without such a
+    # point and without a witness nothing is published and the ordinary
+    # result is left as it is.
     upper = getattr(result, "objective", None)
     point = getattr(result, "x", None)
     if (
@@ -1398,11 +1401,8 @@ def merge_bound(result, a, gap_tolerance, abs_gap_tolerance, model, declared=Non
         or not isinstance(point, dict)
         or any(v.name not in point for v in a.source.variables)
     ):
-        # A bound used only at return covers the point the solve returns, so
-        # it needs one: with no returned point and no checked witness of our
-        # own, nothing is published and the ordinary result is left as it is.
         if a.upper is None:
-            return _refuse_merge(result, "no point returned")
+            return _refuse_merge(result, "no complete priced point returned")
         upper = None
         result.objective = None
     # Earlier points' prices, checked at entry, also cap an inherited bound.

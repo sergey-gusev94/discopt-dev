@@ -921,15 +921,21 @@ def test_merge_refuses_and_reports_an_incumbent_below_the_bound():
     assert r.solver_stats["trim_loss_cells/refused"] == "incumbent below the certified bound"
 
 
-@pytest.mark.parametrize("objective, partial", [(None, False), (2.0, True)])
-def test_merge_refuses_without_a_returned_point_or_witness(objective, partial):
-    # A bound used only at return covers the returned point. With no complete
-    # returned point and no witness of its own, the merge publishes nothing and
-    # leaves the ordinary result as it is.
+@pytest.mark.parametrize(
+    "objective, returned", [(None, "none"), (2.0, "partial"), (None, "complete")]
+)
+def test_merge_refuses_without_a_returned_point_or_witness(objective, returned):
+    # A bound used only at return covers the priced point the solve returns.
+    # With no complete priced point and no witness of its own, the merge
+    # publishes nothing and leaves the ordinary result as it is.
     m = direct()
     a = attempt(m, 60)
     a.bound, a.point, a.upper, a.native = 1.0, None, None, None
-    x = {a.source.variables[0].name: 0.0} if partial else None
+    x = {
+        "none": None,
+        "partial": {a.source.variables[0].name: 0.0},
+        "complete": {v.name: 0.0 for v in a.source.variables},
+    }[returned]
     r = SolveResult(
         status="time_limit",
         objective=objective,
@@ -942,7 +948,7 @@ def test_merge_refuses_without_a_returned_point_or_witness(objective, partial):
     r = merge_bound(r, a, 1e-4, 1e-6, m)
     assert r.bound == 0.5 and r.bound_valid and r.bound_source == "bnb_tree"
     assert r.objective == objective and r.x == x and r.status == "time_limit"
-    assert r.solver_stats["trim_loss_cells/refused"] == "no point returned"
+    assert r.solver_stats["trim_loss_cells/refused"] == "no complete priced point returned"
 
 
 def _setup_fee_model():
