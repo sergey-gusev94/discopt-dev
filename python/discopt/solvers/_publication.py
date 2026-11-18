@@ -277,3 +277,77 @@ def _exact_optimum(
     ):
         return None
     return objective, published
+
+
+# --- The final check of feature bounds -------------------------------------------
+#
+# A feature that installs a paid bound on a result compares it with the incumbents
+# it can see at that moment. ``Model.solve`` may still merge a fallback, adopt a
+# repaired point or reprice the incumbent afterwards. Every feature bound installed
+# during a solve is therefore recorded here and compared, strictly, with the final
+# incumbent once the outermost ``Model.solve`` has assembled its result.
+
+_FEATURE_BOUNDS = None
+
+
+def _feature_bounds():
+    global _FEATURE_BOUNDS
+    if _FEATURE_BOUNDS is None:
+        from contextvars import ContextVar
+
+        _FEATURE_BOUNDS = ContextVar("discopt_feature_bounds", default=None)
+    return _FEATURE_BOUNDS
+
+
+def record_feature_bound(name, bound) -> None:
+    """Record that feature ``name`` installed ``bound`` (model units) on a result."""
+    bounds = _feature_bounds().get()
+    if bounds is not None and bound is not None and math.isfinite(float(bound)):
+        bounds.append((name, float(bound)))
+
+
+def open_feature_bounds() -> None:
+    """Start the record of the outermost solve (its earlier record is discarded)."""
+    _feature_bounds().set([])
+
+
+def close_feature_bounds(model, result) -> None:
+    """Compare the outermost solve's recorded bounds with its final result; end the record."""
+    var = _feature_bounds()
+    bounds = var.get()
+    var.set(None)
+    if bounds:
+        withhold_crossed_feature_bounds(model, result, bounds)
+
+
+def withhold_crossed_feature_bounds(model, result, bounds) -> list:
+    """Withdraw the result's bound and certificate if a feature bound crosses its incumbent.
+
+    A paid bound above an incumbent value (below it, for a maximization) shows an
+    error in its allowances, by any amount: no slack, never a cap. The result
+    keeps its incumbent, and ``solver_stats`` names the features. Returns them.
+    """
+    from discopt.modeling.core import ObjectiveSense
+
+    objective = getattr(result, "objective", None)
+    if objective is None or not math.isfinite(float(objective)) or model._objective is None:
+        return []
+    maximize = model._objective.sense == ObjectiveSense.MAXIMIZE
+    value = Fraction(float(objective))
+    crossed = sorted(
+        {
+            name
+            for name, bound in bounds
+            if (Fraction(bound) < value if maximize else Fraction(bound) > value)
+        }
+    )
+    if not crossed:
+        return []
+    result._set_bound(None, valid=False)
+    result.gap = None
+    result.gap_certified = False
+    if result.status == "optimal":
+        result.status = "feasible"
+    result.solver_stats = dict(result.solver_stats or {})
+    result.solver_stats["certificate/feature_bound_crossing"] = ",".join(crossed)
+    return crossed

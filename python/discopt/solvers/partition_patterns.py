@@ -1144,7 +1144,10 @@ def finish(result, args, kwargs):
         or result.bound is None
         or cert.sign * value > cert.sign * result.bound
     ):
+        from discopt.solvers._publication import record_feature_bound
+
         result._set_bound(value, valid=True, source="root_relaxation")
+        record_feature_bound("partition-patterns", value)
     result.solver_stats = dict(result.solver_stats or {})
     result.solver_stats["partitionpatterns/root_seeds"] = max(
         state.get("seeded", 0), result.solver_stats.get("partitionpatterns/root_seeds", 0)

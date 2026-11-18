@@ -28154,6 +28154,9 @@ def _solve_continuous(
             else:
                 _c_bound = _tw_sign*_tw_bound
                 _termwise_bound_valid = True
+                from discopt.solvers._publication import record_feature_bound
+
+                record_feature_bound("termwise-convexity", _c_bound)
                 _c_gap = (_relative_gap_from_objective_bound(obj_val, _c_bound)
                           if obj_val is not None else None)
                 _gap_certified = (obj_val is not None and

@@ -802,7 +802,10 @@ def finish(model, result):
                     GAP_ABS_TOL if proof.absolute_gap is None else proof.absolute_gap
                 ),
             )
+            from discopt.solvers._publication import record_feature_bound
+
             pending._set_bound(proof.lower, valid=True, source="neighborhood_tours")
+            record_feature_bound("neighborhood-tours", proof.lower)
             pending.gap = gap
             acted = True
         pending.solver_stats = stats

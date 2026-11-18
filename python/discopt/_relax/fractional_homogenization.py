@@ -1391,6 +1391,9 @@ def _solve_with_fractional(solve, model, args, kwargs):
                     values.update(status="optimal", gap_certified=True)
                     out.closed_by = "bound_native_incumbent"
             res = result_with(res, **values)
+            from discopt.solvers._publication import record_feature_bound
+
+            record_feature_bound("fractional-homogenization", sign * out.bound)
             if out.closed_by == "bound_native_incumbent":
                 res._judged_gap_tolerances = (gap, absolute)
             acted = True

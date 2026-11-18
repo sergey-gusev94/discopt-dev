@@ -1336,7 +1336,10 @@ def merge_bound(result, a, gap_tolerance, abs_gap_tolerance):
         }
         if result.status == "infeasible":
             result.status = "feasible"
+    from discopt.solvers._publication import record_feature_bound
+
     result._set_bound(bound, valid=True, source=source)
+    record_feature_bound("trim-loss-cells", bound)
     result.gap = _gap(upper, bound)
     result.gap_certified = _closed(upper, bound, gap_tolerance, abs_gap_tolerance)
     if result.gap_certified:

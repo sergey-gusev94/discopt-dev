@@ -6148,6 +6148,22 @@ _SOLVE_DEPTH: _contextvars.ContextVar[int] = _contextvars.ContextVar(
 )
 
 
+def _open_feature_bounds():
+    """Start recording feature bounds in the outermost ``Model.solve``."""
+    if _SOLVE_DEPTH.get() == 1:
+        from discopt.solvers import _publication
+
+        _publication.open_feature_bounds()
+
+
+def _close_feature_bounds(model, result):
+    """Compare them with its final incumbent (:mod:`discopt.solvers._publication`)."""
+    if _SOLVE_DEPTH.get() == 1 and isinstance(result, SolveResult):
+        from discopt.solvers import _publication
+
+        _publication.close_feature_bounds(model, result)
+
+
 def _counts_solve_depth(fn):
     """Track ``Model.solve`` nesting so a pass meant for the caller's own model
     (recentring) can tell the user's top-level call from the solver's sub-solves."""
@@ -10409,6 +10425,7 @@ class Model:
         TypeError
             If *initial_solution* contains non-Variable keys.
         """
+        _open_feature_bounds()
         _t_solve0 = _boolean_levels_entry.attempt(locals())
         if _t_solve0 is not None:
             return _t_solve0
@@ -10565,6 +10582,7 @@ class Model:
                 # describe the recentred model).
                 if result.objective is not None and result.x is not None:
                     self._reconcile_objective_with_model(result)
+                _close_feature_bounds(self, result)
                 if result.x is not None:
                     from discopt._evaluator_cache import solution_state_fingerprint
 
@@ -12336,6 +12354,8 @@ class Model:
             and result.x is not None
         ):
             self._reconcile_objective_with_model(result)
+        # Every feature bound installed during this solve, against the final incumbent.
+        _close_feature_bounds(self, result)
 
         # --- #1313: remember the point this model was solved to ---------------- #
         # ``Model.sensitivity()`` runs its own local NLP, whose starting point

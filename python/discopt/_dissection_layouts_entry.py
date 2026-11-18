@@ -188,7 +188,10 @@ def finish(model, result):
         wall_time = max(float(result.wall_time or 0.0), CLOCK() - state["started"])
         # All fallible derivation precedes publication. A later instrumentation
         # failure cannot turn a published valid floor into a reported refusal.
+        from discopt.solvers._publication import record_feature_bound
+
         result._set_bound(new_bound, valid=True, source="root_relaxation")
+        record_feature_bound("dissection-layouts", new_bound)
         acted = True
         result.root_bound = new_root
         result.gap = new_gap

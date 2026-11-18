@@ -1527,7 +1527,10 @@ def finish(model, result):
         and math.isfinite(float(old))
         and old >= certificate.floor
     ):
+        from discopt.solvers._publication import record_feature_bound
+
         result._set_bound(certificate.floor, valid=True, source="exclusive_region_certificate")
+        record_feature_bound("exclusive-region-points", certificate.floor)
         if objective is None:
             result.gap = None
             result.gap_certified = False

@@ -585,6 +585,9 @@ class SourceGuard:
                     result.gap_certified = False
                     result.termination = "source_bound_conflict"
                 else:
+                    from discopt.solvers._publication import record_feature_bound
+
+                    record_feature_bound("allocation-projection", bound)
                     result.gap = max(
                         0.0, (self.best_objective - bound) / max(1.0, abs(self.best_objective))
                     )
