@@ -43,6 +43,7 @@
         "args",
         "kwargs",
         "owner",
+        "result",
         "inspect",
         "prepare",
         "bound",
@@ -50,7 +51,6 @@
         "limit",
         "started",
         "rows",
-        "result",
         "solution_state_fingerprint"
       ],
       "cellvars": [],
@@ -279,6 +279,7 @@
         "args",
         "kwargs",
         "owner",
+        "result",
         "inspect",
         "prepare",
         "bound",
@@ -286,7 +287,6 @@
         "limit",
         "started",
         "rows",
-        "result",
         "solution_state_fingerprint"
       ],
       "cellvars": [],
