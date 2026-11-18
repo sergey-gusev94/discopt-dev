@@ -23,7 +23,10 @@ original model. The outward-rounded objective and bound, and the native
 objective at the witness and the bound, must differ by at most
 ``min(abs_gap_tolerance, 1e-9)``, compared exactly. A wider
 pair declines: no other bound is published. The method runs before any search,
-so no incumbent exists that could beat the bound.
+so the only possible incumbents are the known points: the caller's start points
+and the point of the model's last solve. The method declines if one of them
+prices below the published objective, which is at least the exact optimum, by
+more than that gap, whether or not it is feasible.
 """
 
 from __future__ import annotations
@@ -690,14 +693,26 @@ def _float_outward(value, *, lower):
     return result
 
 
-def prove_diagonal_attainment(model, *, deadline, abs_gap_tolerance, admitted=None):
+def prove_diagonal_attainment(model, *, deadline, abs_gap_tolerance, admitted=None, starts=()):
     """Return a publishable unique-attainment proof, or None without model mutation.
 
-    The caller supplies a complete-solve deadline and its absolute gap tolerance.
+    The caller supplies a complete-solve deadline, its absolute gap tolerance and
+    the solve's known points (``_publication.start_points``) as ``starts``.
     The fixed source/domain caps also bound this optional method independently of
     the caller's time limit. A list given as ``admitted`` is appended to once the
     source is captured, which the solver's marker line reports as applicable.
+    A refusal removes the evaluator caches the native checks attached to ``model``.
     """
+    from discopt.solvers._publication import _drop_new_caches
+
+    before = set(vars(model))
+    proved = _prove(model, deadline, abs_gap_tolerance, admitted, starts)
+    if proved is None:
+        _drop_new_caches(model, before)
+    return proved
+
+
+def _prove(model, deadline, abs_gap_tolerance, admitted, starts):
     try:
         nodes, root, domain, exponents = _capture(model, deadline)
         if admitted is not None:
@@ -739,6 +754,12 @@ def prove_diagonal_attainment(model, *, deadline, abs_gap_tolerance, admitted=No
         if not witness or any(
             abs(Fraction(witness.objective) - Fraction(end)) > closing for end in (lower, upper)
         ):
+            return None
+        from discopt.solvers._publication import starts_beat
+
+        # ``upper`` is at least the exact optimum, so a point below the optimum
+        # minus the closing gap is below ``upper`` minus it too.
+        if starts_beat(model, list(starts), upper, epsilon=closing, evaluator=evaluator):
             return None
         # The floating-point environment may have changed while the tape was
         # built and evaluated: the premise must still hold afterwards.

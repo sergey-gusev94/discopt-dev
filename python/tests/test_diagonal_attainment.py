@@ -598,3 +598,43 @@ def test_no_marker_line_with_the_switch_off(monkeypatch, capfd):
     model, _ = _model()
     model.solve(time_limit=10, max_nodes=2)
     assert "[feature]" not in capfd.readouterr().out
+
+
+@pytest.mark.unit
+def test_known_points_below_the_bound_refuse():
+    # (2.5, 2.5) is not integral but is priced -2.375, below the optimum -2: as a
+    # possible incumbent it refuses the proved optimum; the optimum itself does not.
+    model, _ = _model()
+    deadline = time.perf_counter() + 10
+    proved = prove_diagonal_attainment(model, deadline=deadline, abs_gap_tolerance=1e-6)
+    assert proved is not None
+    # (2, 2 + 2e-9) is priced about 1e-9 below the exact optimum -2: below the
+    # optimum minus the closing gap, though not below the weakened bound minus it.
+    near = [2.0, 2.0 + 2.0002e-9]
+    for start, refused in (([2.5, 2.5], True), ([2.0, 2.0], False), (None, True), (near, True)):
+        before = set(vars(model))
+        result = prove_diagonal_attainment(
+            model, deadline=deadline, abs_gap_tolerance=1e-6, starts=[start]
+        )
+        assert (result is None) is refused
+        if refused:
+            assert set(vars(model)) == before
+
+
+@pytest.mark.unit
+def test_solver_passes_start_points_and_the_last_solve(monkeypatch):
+    from discopt.solver import solve_model
+
+    monkeypatch.setenv("DISCOPT_DIAGONAL_ATTAINMENT", "1")
+    model, variables = _model()
+    route = "diagonal_attainment"
+    assert solve_model(model, time_limit=20).algorithm_route == route
+    cheap = np.array([2.5, 2.5])
+    assert solve_model(model, time_limit=20, initial_point=cheap).algorithm_route != route
+    warm = {"x": cheap}
+    assert solve_model(model, time_limit=20, warm_start=warm).algorithm_route != route
+    # The model's last solve is a known point while the model is unchanged.
+    first = model.solve(time_limit=20, threads=1)
+    assert first.algorithm_route == route
+    first.x = {v.name: np.asarray(2.5) for v in variables}
+    assert model.solve(time_limit=20, threads=1).algorithm_route != route

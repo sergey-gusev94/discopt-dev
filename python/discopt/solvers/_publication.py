@@ -145,20 +145,23 @@ def start_points(initial_point=None, warm_start=None, model=None) -> list:
     """The possible incumbents before any search of ``model``.
 
     The start points a solve was given and, when ``model`` is passed, the point
-    of its last successful solve if the model has not changed since.
+    of its last successful solve if the model has not changed since. A saved
+    point that cannot be read is listed as None, which counts as beating any bound.
     """
     points = []
     previous = getattr(model, "_last_solve_result", None) if model is not None else None
     if previous is not None and getattr(previous, "x", None) is not None:
         from discopt._evaluator_cache import solution_state_fingerprint
 
-        if getattr(previous, "_problem_fingerprint", None) == solution_state_fingerprint(model):
-            try:
+        try:
+            if getattr(previous, "_problem_fingerprint", None) == solution_state_fingerprint(
+                model
+            ):
                 from discopt.warm_start import primal_point_from_result
 
                 points.append(primal_point_from_result(model, previous, clamp=False))
-            except ValueError:
-                points.append(None)
+        except Exception:  # noqa: BLE001 - an unreadable point may be an incumbent
+            points.append(None)
     if initial_point is not None:
         points.append(initial_point)
     if isinstance(warm_start, dict):
@@ -173,8 +176,11 @@ def start_points(initial_point=None, warm_start=None, model=None) -> list:
 def _start_beats(model, point, bound, epsilon, maximize, evaluator) -> bool:
     """Whether ``point`` may price below ``bound - epsilon`` (above, if maximizing).
 
-    ``bound`` and ``epsilon`` are exact.
+    ``bound`` and ``epsilon`` are exact. None, a point that could not be read,
+    beats every bound.
     """
+    if point is None:
+        return True
     try:
         from discopt.validation.feasibility import snap_integers
 
@@ -213,7 +219,8 @@ def starts_beat(model, starts, bound, *, epsilon=0, evaluator=None) -> bool:
     """Whether a known point may price below ``bound - epsilon`` (above, if maximizing).
 
     A paid bound (``epsilon`` 0) is refused when it exceeds any incumbent, so a
-    point that cannot be priced counts as beating it.
+    point that cannot be priced counts as beating it. A ``Fraction`` bound is
+    compared exactly; any other bound is read as binary64.
     """
     from discopt.modeling.core import ObjectiveSense
 
@@ -222,10 +229,11 @@ def starts_beat(model, starts, bound, *, epsilon=0, evaluator=None) -> bool:
     before = set(vars(model))
     maximize = model._objective.sense == ObjectiveSense.MAXIMIZE
     try:
+        bound = bound if isinstance(bound, Fraction) else Fraction(float(bound))
         if evaluator is None:
             evaluator = _model_evaluator(model)
         beats = any(
-            _start_beats(model, p, Fraction(float(bound)), Fraction(epsilon), maximize, evaluator)
+            _start_beats(model, p, bound, Fraction(epsilon), maximize, evaluator)
             for p in starts
         )
     except Exception:  # noqa: BLE001 - an unpriced point may be an incumbent

@@ -1069,3 +1069,43 @@ def test_partially_imported_jax_refuses_instead_of_raising(monkeypatch):
     assert binary64.problem() == "evaluator precision unknown"
     result = _stubbed(public_exact_model())
     assert result.bound is None
+
+
+def _saved_solve(m, x):
+    """Make ``x`` (values by name) the point of ``m``'s last solve."""
+    from discopt._evaluator_cache import solution_state_fingerprint
+    from discopt.modeling.core import SolveResult
+
+    saved = SolveResult(status="feasible", objective=0.0, x=x)
+    saved._problem_fingerprint = solution_state_fingerprint(m)
+    m._last_solve_result = saved
+
+
+def test_last_solve_below_the_certificate_refuses_the_exact_optimum():
+    import numpy as np
+
+    m = public_exact_model()
+    first = _stubbed(m)
+    assert first.algorithm_route == "facility-lagrangian certificate"
+    assert first.objective == pytest.approx(1 + math.sqrt(2))
+    # The certified point itself, saved by the first solve, does not refuse.
+    assert _stubbed(m).algorithm_route == "facility-lagrangian certificate"
+    # A saved point priced 0, below the optimum, is a possible incumbent.
+    _saved_solve(m, {v.name: np.asarray(0.0) for v in m._variables})
+    assert _stubbed(m).algorithm_route != "facility-lagrangian certificate"
+
+
+def test_last_solve_below_the_paid_bound_refuses_it(monkeypatch, capsys):
+    import discopt._relax.facility_lagrangian as facility
+
+    m = _one_item_core(lambda dm, s: dm.sqrt(s))
+    monkeypatch.setattr(facility.PaidProfile, "certify", lambda self, prices: Q(1))
+    monkeypatch.setattr(
+        facility, "master", lambda st, work: (st.certify([0.0]), [0.0], None, {"stop": "test"})
+    )
+    assert _stubbed(m).bound == 1.0
+    # Infeasible, priced 0: below the paid bound.
+    _saved_solve(m, {"y": 0.0, "z": 0.0, "s": 0.0})
+    capsys.readouterr()
+    assert _stubbed(m).bound is None
+    assert "refused=known point below paid bound" in capsys.readouterr().err
