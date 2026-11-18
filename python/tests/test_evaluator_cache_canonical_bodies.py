@@ -49,7 +49,23 @@ def test_a_body_replaced_in_place_rebuilds_the_evaluator():
 
 
 @pytest.mark.unit
-def test_an_unchanged_model_keeps_its_evaluator():
+def test_a_canonical_model_keeps_its_evaluator_across_solves():
     m = _cancelling_model()
     m._canonicalize_like_terms()
-    assert make_evaluator(m) is make_evaluator(m)
+    first = make_evaluator(m)
+    m._canonicalize_like_terms()  # what every later solve does: no rewrite
+    assert make_evaluator(m) is first
+
+
+@pytest.mark.unit
+def test_a_nested_row_body_is_part_of_the_key():
+    m = dm.Model("nested")
+    x = m.continuous("x", lb=0, ub=4)
+    z = m.binary("z")
+    m.if_then(z, [x >= 1])
+    m.minimize(x)
+    fp = evaluator_fingerprint(m)
+    inner = next(c for c in m._constraints if hasattr(c, "constraint")).constraint
+    inner = inner[0] if isinstance(inner, (list, tuple)) else inner
+    inner.body = inner.body + 0
+    assert evaluator_fingerprint(m) != fp

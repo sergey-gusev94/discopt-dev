@@ -90,16 +90,16 @@ def evaluator_fingerprint(model: "Model") -> Fingerprint:
     parameters — as a :class:`Fingerprint`, which pins those objects so an
     ``id()`` in it can never be recycled onto a different object (#1329) —
     plus the Gauss-Newton flag — but NOT mutable variable bounds or
-    ``Parameter.value``.
+    ``Parameter.value``. Two models with the same fingerprint can therefore share
+    one compiled evaluator across bound changes (every B&B node) and parameter
+    re-binds.
 
     It also captures, and pins, the objective's expression and every row body.
     Solve-time canonicalization (#2090) replaces a body in place, on the same
     ``Objective`` or ``Constraint`` holder, by its exact canonical form. A key of
     holders alone then serves a tape compiled from the replaced expression: an
     evaluator cached before the solve (by ``verify_point``, say) keeps evaluating
-    the binary64-rounded form the rewrite exists to remove. Two models with the same fingerprint can therefore share
-    one compiled evaluator across bound changes (every B&B node) and parameter
-    re-binds.
+    the binary64-rounded form the rewrite exists to remove.
 
     **``Parameter.value`` is excluded on purpose, and that is a live hazard for
     any value-baking backend.** The JAX evaluator reads parameter values on every
@@ -144,20 +144,20 @@ def _row_bodies(items) -> list:
     ``Constraint``'s ``body``, an indicator's inner row, a disjunction's disjuncts,
     and lists or tuples of those. Other items have no body that it rewrites.
     """
+    from discopt.modeling.core import Constraint, _DisjunctiveConstraint, _IndicatorConstraint
+
     bodies = []
     stack = list(items)
     while stack:
         item = stack.pop()
-        if isinstance(item, (list, tuple)):
+        if isinstance(item, Constraint):
+            bodies.append(item.body)
+        elif isinstance(item, _IndicatorConstraint):
+            stack.append(item.constraint)
+        elif isinstance(item, _DisjunctiveConstraint):
+            stack.append(item.disjuncts)
+        elif isinstance(item, (list, tuple)):
             stack.extend(item)
-            continue
-        body = getattr(item, "body", None)
-        if body is not None:
-            bodies.append(body)
-        for attr in ("constraint", "disjuncts"):
-            inner = getattr(item, attr, None)
-            if inner is not None:
-                stack.append(inner)
     return bodies
 
 
