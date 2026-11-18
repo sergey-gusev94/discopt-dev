@@ -200,9 +200,8 @@ def test_accepted_bound_and_singleton_row_slack_are_in_every_support_box():
     value = _log_point(Q(float(point[0])) * Q(float(point[1])), Budget(time.perf_counter() + 5)).hi
     plane = sum(Q(a) * Q(float(point[j])) for j, a in slopes.items()) + Q(intercept)
     assert plane >= value
-    from discopt._relax.convexity.termwise import verified_bound
-
     from discopt._relax.convexity import termwise
+    from discopt._relax.convexity.termwise import verified_bound
 
     bound = verified_bound(m, point, time.perf_counter() + 5)
     if termwise._libm_premise():
