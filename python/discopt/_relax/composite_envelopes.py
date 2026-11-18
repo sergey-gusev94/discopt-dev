@@ -1138,8 +1138,7 @@ def evaluation_error(model, radial, state):
     tiny = _TINY
     # The tape may reassociate sums, split summands and distribute constant
     # factors over sums. Under those rewrites the magnitudes below do not
-    # change, but the operation count can: at most n (d + 1) for n expanded
-    # nodes at depth at most d.
+    # change, but the operation count can grow; it is bounded per node below.
     # Every n-ary sum and product is charged gamma for that count.
     # The tape may also expand shared subexpressions, so the count is over the
     # expanded tree: occurrences, not distinct nodes.
@@ -1159,9 +1158,12 @@ def evaluation_error(model, radial, state):
             raise Refuse("expanded objective size")
         occurrences[n.identity] = count, depth
     # Distributing constant factors adds at most one operation per ancestor
-    # level for each expanded node.
-    count, depth = occurrences[radial.expression.identity]
-    rewritten = count * (depth + 1)
+    # level for each expanded node, so a subtree of n expanded nodes costs at
+    # most n (D + 1) operations, D the depth of the whole objective.
+    levels = occurrences[radial.expression.identity][1] + 1
+
+    def rewritten(node):
+        return occurrences[node.identity][0] * levels
 
     def leaves(x, kind):
         # Flatten nested sums (with signs) or products into one n-ary operation.
@@ -1222,8 +1224,8 @@ def evaluation_error(model, radial, state):
             under = _UP.add(
                 under, _UP.multiply(weight, max(Decimal(1), _UP.multiply(m, m)))
             )
-        rel = _UP.add(_gamma(rewritten), _UP.multiply(2, _LIBM))
-        under = _UP.multiply(_UP.multiply(under, rewritten), _TINY)
+        rel = _UP.add(_gamma(rewritten(q)), _UP.multiply(2, _LIBM))
+        under = _UP.multiply(_UP.multiply(under, rewritten(q)), _TINY)
         return _UP.add(
             _UP.add(_NEAR.next_plus(_NEAR.sqrt(errors)), _NEAR.next_plus(_NEAR.sqrt(under))),
             _UP.multiply(rel, _NEAR.next_plus(_NEAR.sqrt(sizes))),
@@ -1254,7 +1256,7 @@ def evaluation_error(model, radial, state):
             if total > _HUGE:
                 raise Refuse("partial sum overflow")
             err = _UP.add(
-                err, _UP.add(_UP.multiply(_gamma(rewritten), total), _UP.multiply(ops, tiny))
+                err, _UP.add(_UP.multiply(_gamma(rewritten(x)), total), _UP.multiply(ops, tiny))
             )
         elif x.kind == "*":
             factors = leaves(x, "*")
@@ -1274,7 +1276,7 @@ def evaluation_error(model, radial, state):
             # multiplied after it, in whatever order; carry bounds that scale.
             amplified = _UP.multiply(_UP.multiply(ops, tiny), carry)
             err = _UP.subtract(
-                _UP.multiply(_UP.add(1, _gamma(rewritten)), _UP.add(rounded, amplified)), exact
+                _UP.multiply(_UP.add(1, _gamma(rewritten(x))), _UP.add(rounded, amplified)), exact
             )
         elif x.kind == "/":
             (a, ea), (b, eb) = walk(x.children[0]), walk(x.children[1])
@@ -1354,7 +1356,7 @@ def evaluation_error(model, radial, state):
             k = max(Decimal(1), _UP.add(_magnitude(value), err))
         if k > _SCALE:
             raise Refuse("evaluation scale")
-        err = _UP.add(err, _UP.multiply(_UP.multiply(rewritten, _TINY), k))
+        err = _UP.add(err, _UP.multiply(_UP.multiply(rewritten(x), _TINY), k))
         memo[x.identity] = value, err
         scale[x.identity] = k
         return value, err
