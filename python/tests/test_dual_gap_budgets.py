@@ -704,3 +704,25 @@ def test_native_price_below_the_rounded_optimum_lowers_the_bound():
     assert result is not None and result.bound == result.objective
     assert result.objective < _rounded(exact, -math.inf)
     assert exact - F(result.objective) <= F(1, 10**9)
+
+
+def test_exact_leaf_never_raises_the_cutoff(monkeypatch):
+    """An exact leaf below the cutoff shrinks it, but the outward enclosure of
+    its value can lie above the cutoff; the search never raises it."""
+    import discopt._relax.dual_gap_budgets as module
+
+    center = 0.375
+    values = {(F(i) - F(center)) ** 2 for i in range(-3, 4)}
+    original = module.Interval.enc
+
+    def widened(self, q):
+        lo, hi = original(self, q)
+        return (lo, hi + 0.5) if q in values else (lo, hi)
+
+    monkeypatch.setattr(module.Interval, "enc", widened)
+    m = Model()
+    x = m.integer("x", lb=-3, ub=3)
+    m.minimize((x - center) ** 2)
+    got = engine(m).run()
+    assert got.counters["completed"] > 0 and got.value == F(1, 64)
+    assert got.cutoff <= got.round_cutoff
