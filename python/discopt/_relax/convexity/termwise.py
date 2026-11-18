@@ -1252,6 +1252,68 @@ def _libm_premise():
     return _nearest_rounding() and platform.libc_ver() in (("glibc", "2.34"), ("glibc", "2.39"))
 
 
+def _split(interval):
+    """Two closed halves of ``interval``; geometric when it is positive."""
+    lo, hi = interval
+    middle = (lo + hi) / 2
+    if lo > 0:
+        guess = Q(math.sqrt(float(lo)) * math.sqrt(float(hi)))
+        if lo < guess < hi:
+            middle = guess
+    return (lo, middle), (middle, hi)
+
+
+def _binades(interval):
+    lo, hi = interval
+    return math.log(float(hi) / float(lo)) if lo > 0 else math.inf
+
+
+def _refined_argument(piece, whole, first, work):
+    """Hull, largest spread and pieces of a log argument over a cover of ``whole``.
+
+    ``piece(narrowed)`` returns the argument's enclosure and its log spread (or
+    None, no bound) over the box ``narrowed``; ``first`` is that pair over
+    ``whole``. The worst piece is split first, at most into ``_PIECES``
+    pieces, along the column (widest in binades first) whose two halves have
+    the smaller worst spread; a column whose halves both meet
+    ``_SPREAD_TARGET`` is taken at once. Each split replaces a box by two
+    closed halves, so the pieces always cover ``whole``, and the hull of their
+    enclosures and the largest of their spreads hold at every point of it.
+    """
+    if any(lo is None or hi is None for lo, hi in whole.values()):
+        raise Refuse("unbounded objective column")
+    unbounded = _HUGE * _HUGE
+
+    def entry(narrowed, enclosure, spread):
+        return (unbounded if spread is None else spread, narrowed, enclosure)
+
+    pieces = [entry(whole, *first)]
+    while len(pieces) < _PIECES:
+        worst = max(range(len(pieces)), key=lambda i: pieces[i][0])
+        if pieces[worst][0] <= _SPREAD_TARGET:
+            break
+        narrowed = pieces[worst][1]
+        best = None
+        for j in sorted(narrowed, key=lambda j: -_binades(narrowed[j])):
+            work.charge()
+            if narrowed[j][0] == narrowed[j][1]:
+                continue
+            halves = [entry(sub, *piece(sub)) for sub in
+                      ({**narrowed, j: half} for half in _split(narrowed[j]))]
+            if best is None or max(h[0] for h in halves) < max(h[0] for h in best):
+                best = halves
+            if max(h[0] for h in best) <= _SPREAD_TARGET:
+                break
+        if best is None:
+            break
+        pieces[worst:worst + 1] = best
+    spread = max(p[0] for p in pieces)
+    if spread >= unbounded:
+        raise Refuse("objective logarithm domain")
+    hull = Enclosure(min(p[2].lo for p in pieces), max(p[2].hi for p in pieces))
+    return hull, spread, pieces
+
+
 def _objective_error(model, indices, box, work):
     """Upper bound on |native - exact| of the stored objective at every point of ``box``.
 
@@ -1472,76 +1534,30 @@ def _objective_error(model, indices, box, work):
                 stack.extend(node.args)
         return found
 
-    def split(interval):
-        """Two closed halves; geometric for a positive interval."""
-        lo, hi = interval
-        middle = (lo + hi) / 2
-        if lo > 0:
-            guess = Q(math.sqrt(float(lo)) * math.sqrt(float(hi)))
-            if lo < guess < hi:
-                middle = guess
-        return (lo, middle), (middle, hi)
-
-    def width(interval):
-        """How far apart the endpoints are: binades for a positive interval."""
-        lo, hi = interval
-        return math.log(float(hi) / float(lo)) if lo > 0 else math.inf
-
     def logarithm_argument(arg, frame):
         """Enclosure of ``arg`` and the spread its log pays, over the frame's box.
 
-        A spread above ``_SPREAD_TARGET`` (interval dependency usually makes
-        the least argument far too small) is refined: the box of the argument's
-        own columns is split, worst piece first, into at most ``_PIECES``
-        pieces. The pieces cover the box, so the hull of their enclosures and
-        the largest of their spreads hold at every point of it.
+        A spread above ``_SPREAD_TARGET`` (interval dependency often makes the
+        least argument far too small) is refined over pieces of the box of the
+        argument's own columns; nested logs inside a piece are not refined again.
         """
         a, ea, ra = evaluate(arg, frame)
         spread = log_spread(a, ea, ra)
-        if frame[0] or (spread is not None and spread <= _SPREAD_TARGET):
-            if spread is None:
-                raise Refuse("objective logarithm domain")
+        if spread is not None and spread <= _SPREAD_TARGET:
             return a, spread
-        cols = sorted(columns(arg))
+        cols = columns(arg) if not frame[0] else ()
         if not cols or len(cols) > _SPLIT_COLUMNS:
             if spread is None:
                 raise Refuse("objective logarithm domain")
             return a, spread
-        whole = {j: box.get(j, (None, None)) for j in cols}
-        if any(lo is None or hi is None for lo, hi in whole.values()):
-            raise Refuse("unbounded objective column")
-        infinite = _HUGE * _HUGE
-        pieces = [(infinite if spread is None else spread, whole, a)]
-        while len(pieces) < _PIECES:
-            worst = max(range(len(pieces)), key=lambda i: pieces[i][0])
-            if pieces[worst][0] <= _SPREAD_TARGET:
-                break
-            piece = pieces.pop(worst)
-            narrowed = piece[1]
-            best = None
-            for j in sorted(cols, key=lambda j: -width(narrowed[j])):
-                if narrowed[j][0] == narrowed[j][1]:
-                    continue
-                halves = []
-                for half in split(narrowed[j]):
-                    sub = {**narrowed, j: half}
-                    h, eh, rh = evaluate(arg, (sub, {}))
-                    s = log_spread(h, eh, rh)
-                    halves.append((infinite if s is None else s, sub, h))
-                if best is None or max(halves)[0] < max(best)[0]:
-                    best = halves
-                if max(best)[0] <= _SPREAD_TARGET:
-                    break
-            if best is None:
-                pieces.append(piece)
-                break
-            pieces.extend(best)
-        spread = max(p[0] for p in pieces)
-        if spread >= infinite:
-            raise Refuse("objective logarithm domain")
-        lo = min(p[2].lo for p in pieces)
-        hi = max(p[2].hi for p in pieces)
-        return Enclosure(lo, hi), spread
+
+        def piece(narrowed):
+            h, eh, rh = evaluate(arg, (narrowed, {}))
+            return h, log_spread(h, eh, rh)
+
+        whole = {j: box.get(j, (None, None)) for j in sorted(cols)}
+        hull, spread, _ = _refined_argument(piece, whole, (a, spread), work)
+        return hull, spread
 
     try:
         return evaluate(model._objective.expression, ({}, {}))[1]

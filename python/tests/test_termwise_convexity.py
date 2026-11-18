@@ -604,3 +604,194 @@ def test_rows_pay_the_absolute_fallback_without_a_jacobian_scale(sense):
     if result.bound_source == "convex_proof":
         sign = 1 if sense == "min" else -1
         assert sign * result.bound <= sign * accepted.objective
+
+
+def _reference_log(q):
+    from decimal import Decimal, localcontext
+
+    with localcontext() as context:
+        context.prec = 200
+        return Decimal(q.numerator).ln() - Decimal(q.denominator).ln()
+
+
+def _decimal(q):
+    from decimal import Decimal, localcontext
+
+    with localcontext() as context:
+        context.prec = 200
+        return Decimal(q.numerator) / Decimal(q.denominator)
+
+
+@pytest.mark.parametrize(
+    "q",
+    [
+        Q(1), Q(2), Q(1, 2), Q(3), Q(1, 3), Q(5, 3), Q(5, 3) * 2**40, Q(3, 5) / 2**40,
+        Q(2**53 + 1, 2**53), Q(2**53 - 1, 2**53), Q(2**64 + 1, 2**64 - 1),
+        Q(2**64 - 1, 2**64 + 1), Q(2**200 + 1, 2**200),
+        Q(1, 2**1074), Q(2**52 - 1, 2**1074), Q(1, 2**1022), Q(1, 2**5000),
+        Q(2**1024 - 2**971), Q(2**5000), Q(2**5000 - 1), Q(10**300), Q(1, 10**300),
+        Q(2**61 - 1, 2**60), Q(2**60 + 1, 2**60),
+    ],
+)
+def test_coarse_log_contains_the_exact_logarithm(q):
+    from discopt._relax.convexity.termwise import _COARSE_BITS, _coarse_log
+
+    enclosed = _coarse_log(q, Budget(time.perf_counter() + 5))
+    exact = _reference_log(q)
+    assert _decimal(enclosed.lo) <= exact <= _decimal(enclosed.hi)
+    # Each fixed-point step loses at most one unit, ln 2 included once per binade.
+    binades = abs(q.numerator.bit_length() - q.denominator.bit_length()) + 1
+    assert enclosed.hi - enclosed.lo <= Q(64 + 64 * binades, 2**_COARSE_BITS)
+    if q == 1:
+        assert enclosed.lo == enclosed.hi == 0
+
+
+def test_coarse_log_contains_the_exact_logarithm_on_random_rationals():
+    import random
+
+    from discopt._relax.convexity.termwise import _coarse_log
+
+    rng = random.Random(7)
+    work = Budget(time.perf_counter() + 30)
+    for _ in range(500):
+        q = Q(rng.randrange(1, 2**rng.randrange(1, 300)), rng.randrange(1, 2**rng.randrange(1, 300)))
+        enclosed = _coarse_log(q, work)
+        assert _decimal(enclosed.lo) <= _reference_log(q) <= _decimal(enclosed.hi)
+    with pytest.raises(Refuse):
+        _coarse_log(Q(0), work)
+
+
+def _volume(box):
+    volume = Q(1)
+    for lo, hi in box.values():
+        volume *= hi - lo
+    return volume
+
+
+def test_refined_pieces_cover_the_box_and_carry_the_hull_and_the_worst_spread():
+    from discopt._relax.convexity.termwise import Enclosure, _PIECES, _refined_argument
+
+    whole = {3: (Q(1, 1000), Q(1000)), 8: (Q(1), Q(2))}
+    seen = []
+
+    def piece(narrowed):
+        seen.append(narrowed)
+        (lo, hi), (c, d) = narrowed[3], narrowed[8]
+        # Loose unless column 3 spans less than a factor of 40.
+        spread = Q(1, 10**12) * (hi / lo) if hi / lo < 40 else Q(1, 10) / lo
+        return Enclosure(lo * c, hi * d), spread
+
+    first = piece(whole)
+    hull, spread, pieces = _refined_argument(piece, whole, first, Budget(time.perf_counter() + 5))
+    assert 1 < len(pieces) <= _PIECES
+    for _, narrowed, _ in pieces:
+        assert narrowed.keys() == whole.keys()
+        assert all(whole[j][0] <= lo <= hi <= whole[j][1] for j, (lo, hi) in narrowed.items())
+    # Contained pieces whose volumes add up to the whole tile it; check the
+    # corners and split points too, which only closed halves cover.
+    assert sum(_volume(p[1]) for p in pieces) == _volume(whole)
+    points = {(p[1][3][k], p[1][8][m]) for p in pieces for k in (0, 1) for m in (0, 1)}
+    for x, y in points:
+        assert any(p[1][3][0] <= x <= p[1][3][1] and p[1][8][0] <= y <= p[1][8][1] for p in pieces)
+    assert all(all(whole[j][0] <= lo <= hi <= whole[j][1] for j, (lo, hi) in b.items()) for b in seen)
+    assert spread == max(p[0] for p in pieces)
+    assert hull == Enclosure(min(p[2].lo for p in pieces), max(p[2].hi for p in pieces))
+    assert spread < first[1]
+
+
+def test_refinement_that_cannot_reach_the_target_stays_sound_or_refuses():
+    from discopt._relax.convexity.termwise import Enclosure, _PIECES, _refined_argument
+
+    whole = {0: (Q(1), Q(4)), 1: (Q(-1), Q(1))}
+    # Never reaches the target: the worst spread over the cover is returned.
+    hull, spread, pieces = _refined_argument(
+        lambda b: (Enclosure(b[0][0], b[0][1]), Q(1, 3)), whole,
+        (Enclosure(Q(1), Q(4)), Q(1, 3)), Budget(time.perf_counter() + 5),
+    )
+    assert spread == Q(1, 3) and len(pieces) == _PIECES and hull == Enclosure(Q(1), Q(4))
+    # A piece without any bound refuses the charge instead of dropping it.
+    with pytest.raises(Refuse, match="logarithm domain"):
+        _refined_argument(
+            lambda b: (Enclosure(Q(1), Q(4)), None if b[0][0] == 1 else Q(0)), whole,
+            (Enclosure(Q(1), Q(4)), None), Budget(time.perf_counter() + 5),
+        )
+    with pytest.raises(Refuse, match="unbounded"):
+        _refined_argument(lambda b: None, {0: (None, Q(1))}, (Enclosure(Q(0), Q(1)), None),
+                          Budget(time.perf_counter() + 5))
+
+
+def _arki_term(extra_columns=0):
+    m = dm.Model()
+    x = m.continuous("x", lb=4.9e-5, ub=100)
+    y = m.continuous("y", lb=0.025, ub=100)
+    others = [m.continuous(f"z{k}", lb=0, ub=1) for k in range(extra_columns)]
+    argument = 0.77 * x * (3115.6 + y) / (1.33375e-05 + x) - y + 100
+    for z in others:
+        argument = argument + 1e-3 * z
+    m.minimize(-dm.log(argument))
+    variables = [x, y, *others]
+    indices = {id(v): j for j, v in enumerate(variables)}
+    box = {j: (Q(float(v.lb)), Q(float(v.ub))) for j, v in enumerate(variables)}
+    return m, indices, box
+
+
+def test_the_refined_charge_bounds_the_native_error_of_a_dependent_log_argument(monkeypatch):
+    import random
+
+    import numpy as np
+    from discopt._relax.convexity import termwise
+    from discopt._tape_nlp_evaluator import make_evaluator
+
+    if not termwise._libm_premise():
+        pytest.skip("log premise holds only on the audited platforms")
+    m, indices, box = _arki_term()
+    charge = termwise._objective_error(m, indices, box, Budget(time.perf_counter() + 10))
+    monkeypatch.setattr(termwise, "_PIECES", 1)
+    loose = termwise._objective_error(m, indices, box, Budget(time.perf_counter() + 10))
+    # Interval dependency puts the least argument near 0.0015 over the whole
+    # box; its true least value is about 1900.
+    assert charge < Q(1, 10**8) < Q(1, 10**5) < loose
+    evaluator = make_evaluator(m)
+    rng = random.Random(3)
+    xs = [4.9e-5 * (100 / 4.9e-5) ** (k / 12) for k in range(13)] + [rng.uniform(4.9e-5, 100) for _ in range(20)]
+    ys = [0.025, 1.0, 50.0, 100.0] + [rng.uniform(0.025, 100) for _ in range(5)]
+    for px in xs:
+        for py in ys:
+            qx, qy = Q(min(max(px, 4.9e-5), 100)), Q(py)
+            argument = (Q(0.77) * qx * (Q(3115.6) + qy) / (Q(1.33375e-05) + qx) - qy + 100)
+            native = evaluator.evaluate_objective(np.array([float(qx), float(qy)]))
+            assert abs(_decimal(Q(native)) + _reference_log(argument)) <= _decimal(charge)
+
+
+def test_a_log_argument_with_too_many_columns_keeps_the_whole_box_charge(monkeypatch):
+    from discopt._relax.convexity import termwise
+
+    if not termwise._libm_premise():
+        pytest.skip("log premise holds only on the audited platforms")
+    m, indices, box = _arki_term(extra_columns=termwise._SPLIT_COLUMNS - 1)
+    charge = termwise._objective_error(m, indices, box, Budget(time.perf_counter() + 10))
+    monkeypatch.setattr(termwise, "_PIECES", 1)
+    assert charge == termwise._objective_error(m, indices, box, Budget(time.perf_counter() + 10))
+    assert charge > termwise._SPREAD_TARGET
+
+
+def test_the_verified_bound_runs_on_a_fresh_thread_with_the_callers_recursion_limit(monkeypatch):
+    import sys
+    import threading
+
+    from discopt._relax.convexity import termwise
+
+    m = dm.Model()
+    t = m.continuous("t", lb=1, ub=2)
+    x = m.continuous("x", lb=1, ub=2)
+    m.minimize(10 - dm.log(t * x))
+    assert prepare(m).acted
+    calls = []
+    monkeypatch.setattr(
+        termwise, "_verified_bound",
+        lambda *args: calls.append((threading.get_ident(), sys.getrecursionlimit())) or 1.5,
+    )
+    limit = sys.getrecursionlimit()
+    assert termwise.verified_bound(m, [2.0, 2.0], time.perf_counter() + 5) == 1.5
+    assert calls[0][0] != threading.get_ident() and calls[0][1] > limit
+    assert sys.getrecursionlimit() == limit
