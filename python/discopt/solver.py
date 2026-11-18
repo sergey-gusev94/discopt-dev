@@ -46,6 +46,7 @@ import numpy as np
 # nonlinear bound tightening) are imported lazily at their nonlinear-path call
 # sites, so a pure LP/MILP/MIQP solve never pays JAX/XLA cold-start.
 from discopt import _solve_features
+from discopt import _boolean_levels_entry
 from discopt._feature_markers import feature_marker
 from discopt import _timing
 from discopt._relax import _fallback
@@ -14133,6 +14134,7 @@ def _prepare_nuclear_entry(entry):
     node_callback = entry['node_callback']
     time_limit = entry['time_limit']
     warm_start = entry['warm_start']
+    initial_point = entry['initial_point']
 
     if _solve_features.enabled(_solve_features.NUCLEAR):
         _nuclear_started = time.perf_counter()
@@ -14153,7 +14155,17 @@ def _prepare_nuclear_entry(entry):
             _nuclear_match = eigenvalue_bound(
                 model, deadline=_nuclear_started + float(time_limit)
             )
+        _nuclear_crossed = False
         if _nuclear_match is not None:
+            from discopt.solvers._publication import start_points, starts_beat
+
+            # Compare the possible incumbents before search (the caller's start
+            # point, the model's last solve) with the bound before tightening
+            # or publishing.
+            _nuclear_crossed = starts_beat(
+                model, start_points(initial_point, None, model), -_nuclear_match[1]
+            )
+        if _nuclear_match is not None and not _nuclear_crossed:
             _nuclear_index, _nuclear_upper = _nuclear_match
             _nuclear_var = model._variables[_nuclear_index]
             if float(_nuclear_var.lb) <= _nuclear_upper:
@@ -14334,12 +14346,16 @@ def _try_finite_proof_entries(entry):
             and highs_options is None
             and ipopt_options is None
         ):
+            from discopt.solvers._publication import start_points
             from discopt.solvers.grid_counts import solve_grid_counts
 
             _grid_result = solve_grid_counts(
                 model,
                 started=_solve_t0,
                 deadline=min(_solve_t0 + float(time_limit), time.perf_counter() + 1.0),
+                gap_tolerance=gap_tolerance,
+                abs_gap_tolerance=abs_gap_tol,
+                starts=start_points(initial_point, warm_start, model),
             )
             if _grid_result is not None:
                 return _grid_result
@@ -14401,6 +14417,7 @@ def _try_finite_proof_entries(entry):
             and pounce_scaling is None
             and not _EXPLICIT_TUNING.get()
         ):
+            from discopt.solvers._publication import start_points
             from discopt.solvers.reflection_rescue import try_reflection_rescue
 
             _reflection_deadline = _role2_deadline(time.perf_counter() + 8.0)
@@ -14410,6 +14427,9 @@ def _try_finite_proof_entries(entry):
                     _solve_t0 + float(time_limit),
                     _reflection_deadline if _reflection_deadline is not None else math.inf,
                 ),
+                gap_tolerance=gap_tolerance,
+                abs_gap_tolerance=abs_gap_tol,
+                starts=start_points(None, None, model),
             )
             if _reflection_result is not None:
                 return _reflection_result
@@ -14442,11 +14462,10 @@ def _try_finite_proof_entries(entry):
             _diagonal = prove_diagonal_attainment(
                 model,
                 deadline=min(model._solve_deadline, _role2_deadline(time.perf_counter() + 0.1)),
+                abs_gap_tolerance=abs_gap_tol,
                 admitted=_diagonal_admitted,
             )
-            _diagonal_acted = _diagonal is not None and _gap_values_converged(
-                _diagonal.upper, _diagonal.lower, gap_tolerance, abs_gap_tol
-            )
+            _diagonal_acted = _diagonal is not None
             feature_marker(
                 "diagonal-attainment",
                 applicable=_diagonal_admitted,
@@ -14485,11 +14504,13 @@ def _try_finite_proof_entries(entry):
             and decomposition is None and nlp_bb is not True
             and milp_backend is None and not _tree_opts and not kwargs
         ):
+            from discopt.solvers._publication import start_points
             from discopt.solvers.finite_fibers import solve as _solve_finite_fibers
 
             _finite_result = _solve_finite_fibers(
                 model, solve_started=_solve_t0, time_limit=time_limit,
                 gap_tolerance=gap_tolerance, abs_gap_tolerance=abs_gap_tol,
+                starts=start_points(initial_point, warm_start, model),
             )
             if _finite_result is not None:
                 return _finite_result
@@ -14585,8 +14606,11 @@ def _try_rotated_cone_entry(entry):
                     incumbent_time_extension=incumbent_time_extension,
                     abs_gap_tol=abs_gap_tol,
                 )
+                from discopt.solvers._publication import start_points
+
                 return _cone_model._rotated_cone_source.finalize(
-                    _cone_result, gap_tolerance, abs_gap_tol
+                    _cone_result, gap_tolerance, abs_gap_tol,
+                    model=model, known=start_points(None, None, model),
                 )
     return None
 
@@ -14595,6 +14619,8 @@ def _try_boolean_entry(entry):
     """Complete this optional stage before the ordinary caller resumes."""
     _feasibility_callbacks = entry['_feasibility_callbacks']
     _has_bb_callbacks = entry['_has_bb_callbacks']
+    abs_gap_tol = entry['abs_gap_tol']
+    gap_tolerance = entry['gap_tolerance']
     _solve_t0 = entry['_solve_t0']
     _solver = entry['_solver']
     branching_rule = entry['branching_rule']
@@ -14628,6 +14654,7 @@ def _try_boolean_entry(entry):
             and not kwargs
             and gdp_method == "big-m"
         ):
+            from discopt.solvers._publication import start_points
             from discopt.solvers.boolean_exact import try_solve_boolean
 
             _boolean_result = try_solve_boolean(
@@ -14636,6 +14663,9 @@ def _try_boolean_entry(entry):
                     _solve_t0 + float(time_limit),
                     time.perf_counter() + min(0.5, 0.05 * float(time_limit)),
                 ),
+                gap_tolerance=gap_tolerance,
+                abs_gap_tolerance=abs_gap_tol,
+                starts=start_points(entry['initial_point'], entry['warm_start'], model),
             )
             if _boolean_result is not None:
                 _boolean_result.wall_time = time.perf_counter() - _solve_t0
@@ -15489,6 +15519,10 @@ def solve_model(
     # clamp its own internal budget to the time actually left.
     # Complete optional preparation before ordinary clocks and recursion.
     # Reuse an existing local: the baseline caller-frame layout is unchanged.
+    _spent = _boolean_levels_entry.attempt(locals())
+    if _spent is not None:
+        return _spent
+    del _spent
     _spent = _rectangle_layouts_prepare(locals())
     if isinstance(_spent, float):
         time_limit = _spent
@@ -15497,7 +15531,9 @@ def solve_model(
         return _spent
     if _frustrated_cycles.enabled():
         time_limit = _frustrated_cycles.prepare(model, time_limit, False, gap_tolerance, abs_gap_tolerance)
-    _solve_t0 = _allocation_anchor(_polar_solve_clock_start(model, "solve_model", time_limit), model)
+    _solve_t0 = _allocation_clock_start(
+        model, _polar_solve_clock_start(model, "solve_model", time_limit)
+    )
     if _PARTITION_PATTERNS:
         _solve_t0 = min(_solve_t0,_partition_clock_start(model))
     _prepare_composite_entry(locals())
@@ -28090,13 +28126,18 @@ def _solve_continuous(
 
             _tw_bound = (verified_bound(model, nlp_result.x, t_start+time_limit)
                          if nlp_result.x is not None else None)
+            _tw_sign = -1 if model._objective.sense == ObjectiveSense.MAXIMIZE else 1
+            # A paid bound above the incumbent contradicts its allowances; the
+            # gap test would read the inverted pair as closed. Withdraw it.
+            if (_tw_bound is not None and obj_val is not None
+                    and not _tw_bound <= _tw_sign * obj_val):
+                _tw_bound = None
             if _tw_bound is None:
                 _c_bound = _c_gap = None
                 _gap_certified = False
                 if status == "optimal":
                     status = "feasible" if x_dict is not None else "unknown"
             else:
-                _tw_sign = -1 if model._objective.sense == ObjectiveSense.MAXIMIZE else 1
                 _c_bound = _tw_sign*_tw_bound
                 _termwise_bound_valid = True
                 _c_gap = (_relative_gap_from_objective_bound(obj_val, _c_bound)
@@ -40002,8 +40043,6 @@ def _solve_milp_bb(
     tree.initialize()
     if _frustrated_cycles.enabled():
         _frustrated_cycles.seed(tree, model)
-    if _PARTITION_PATTERNS:
-        _partition_seed_tree(tree, model)
     # #1535: integer columns and probe count for a caller-chosen branching rule.
     _branch_int_cols = np.array(
         [j for off, sz in zip(int_offsets, int_sizes) for j in range(off, off + int(sz))],
@@ -40061,6 +40100,9 @@ def _solve_milp_bb(
     if _root_incumbent is not None:
         _z_inc, _x_inc = _root_incumbent
         tree.inject_incumbent(np.asarray(_x_inc[:n_vars], dtype=np.float64).copy(), float(_z_inc))
+    # After the incumbents known at the root, which the seed compares with.
+    if _PARTITION_PATTERNS:
+        _partition_seed_tree(tree, model)
 
     # Opt-in Lagrangian node-bound hook: dualize coupling constraints and combine
     # a valid per-node dual lower bound with the LP relaxation bound (max() never
@@ -42073,10 +42115,12 @@ def _add_cut_witness(witnesses: list, x) -> None:
 _mixfix_prepare = _mixfix_prepare_native = None
 if os.environ.get("DISCOPT_MIX_FIX", "1") == "1":
     from discopt.solvers.mix_fix import prepare as _mixfix_prepare, prepare_native as _mixfix_prepare_native
-# Bind the pre-step at import time; it never wraps an entry point.
+# The existing returning pre-step keeps its position and ordinary frame slots.
+# Availability is fixed at the first package import; legacy remains default-on.
+from discopt import _pedigree_features
 _pedigree_step = None
-if os.environ.get("DISCOPT_PEDIGREE_LIFTING", "1") == "1":
-    from discopt._relax.pedigree_lifting import prepare as _pedigree_prepare
+if _pedigree_features.LEGACY or _pedigree_features.DEEP:
+    from discopt._relax.pedigree_deep import prepare as _pedigree_prepare
 
     _pedigree_step = functools.partial(_pedigree_prepare, inspect.signature(solve_model))
 
@@ -42129,4 +42173,4 @@ def _cone_source_check(evaluator, x):
     return source is None or source.check(x)
 
 _ROOT_ENABLED = os.environ.get("DISCOPT_ALLOCATION_PROJECTION_MASTER", "0").lower() in {"1","true","yes","on"}
-from discopt._relax.allocation_dispatch import anchor as _allocation_anchor, report_wall as _allocation_report_wall, cone_acted as _allocation_cone_acted
+from discopt._relax.allocation_dispatch import clock_start as _allocation_clock_start, report_wall as _allocation_report_wall, cone_acted as _allocation_cone_acted

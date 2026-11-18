@@ -144,11 +144,9 @@ class Plan:
 
 def signature(model):
     """Source identity after the solve owner has restored its source model."""
-    return (
-        id(model._objective),
-        tuple((id(v), v.var_type, float(v.lb), float(v.ub)) for v in model._variables),
-        tuple((id(c), id(c.body), c.sense, float(c.rhs)) for c in model._constraints),
-    )
+    from discopt._evaluator_cache import solution_state_fingerprint
+
+    return solution_state_fingerprint(model)
 
 
 def recognize(model, deadline):
@@ -361,6 +359,10 @@ def pay(plan, budget):
         raise Refuse("source acceptance profile")
     if vf.ABS_TOL != 1e-6 or vf.BOUND_REL_TOL != 1e-4 or vf.INT_TOL > float(eta):
         raise Refuse("ordinary acceptance profile")
+    from discopt._relax.integer_quadratic import _libm_premise
+
+    if not _libm_premise():
+        raise Refuse("native binary64 environment")
     scaled = Q(vf.ABS_TOL)
     # Acquisition precedes route ownership. Ordinary validation can allow a
     # relative upper-box margin even if a cone rewrite later refuses. Pay that
@@ -372,7 +374,15 @@ def pay(plan, budget):
     phi1 = tuple(min(f * yl[1], f * yu[1]) for f in plan.fees)
     magnitude = abs(plan.constant) + sum(abs(f) * max(abs(yl[0]), abs(yu[1])) for f in plan.fees)
     magnitude += 2 * nu * sum(a.price for b in plan.blocks for a in b.arcs if a.h is not None)
-    constant = plan.constant - go * magnitude - (plan.objective_ops + 1) * _TINY + sum(phi0)
+    # A canonical term has at most one nonunit constant and two variables.
+    # Underflow before a later multiplication pays that multiplication too.
+    X = max(Q(1), *(a.cap * 2 + 1 for b in plan.blocks for a in b.arcs))
+    A = max(Q(1), abs(plan.constant), *(abs(f) for f in plan.fees),
+            *(a.price for b in plan.blocks for a in b.arcs))
+    objective_underflow = 16 * (plan.objective_ops + 1) * _TINY * A * X * X
+    carriers = sum(a.h is not None for b in plan.blocks for a in b.arcs)
+    constant = (plan.constant - go * magnitude - objective_underflow * (1 + 2 * nu * carriers)
+                + sum(phi0))
     blocks = []
     cover = False
     for block in plan.blocks:
@@ -385,7 +395,8 @@ def pay(plan, budget):
             gl = _gamma(a.link_ops)
             gl += scaled * (1 + gl)
             caps = tuple(
-                _upper((a.cap * (1 + gl) * v + rho + gl + (a.link_ops + 1) * _TINY) / (1 - gl))
+                _upper((a.cap * (1 + gl) * v + rho + gl
+                        + 16 * (a.link_ops + 1) * _TINY * max(Q(1), a.cap) * 2) / (1 - gl))
                 for v in yu
             )
             if a.upper is not None:
@@ -405,36 +416,48 @@ def pay(plan, budget):
             if price <= 0:
                 raise Refuse("objective slope")
             threshold = None
+            selector_upper = yu
             if a.h is not None:
+                price -= objective_underflow
+                if price <= 0:
+                    raise Refuse("underflow dominates carrier price")
                 gc = _gamma(a.cone_ops)
-                # For a positive cone residual r=p-kty, the validator's
-                # Jacobian term scale is at most 1+2p+r. This closes even
-                # without an upper bound on the carrier t.
                 gc += scaled * (1 + gc)
-                X = max(nu, *caps)
-                g = _upper((rho + gc * (1 + 2 * a.h * X * X) + (a.cone_ops + 1) * _TINY) / (1 - gc))
-                threshold = tuple((g - a.k * nu * lo) / a.h for lo in yl)
-                # coefficient of x² before division by the selector band
-                price = price * a.h / a.k
+                if 2 * gc >= 1:
+                    raise Refuse("cone evaluation envelope")
+                X = max(Q(1), nu, *caps)
+                # E bounds the constant and |t| coefficients of native
+                # underflow error, including AD scale computation. T=t+nu>=0.
+                E = 16 * (a.cone_ops + 1) * _TINY * max(Q(1), a.h, a.k) * X * X
+                selector_upper = tuple(_upper(v * (1 + gc) + E / a.k) for v in yu)
+                threshold = tuple(
+                    _upper((rho + gc + E + nu * (gc * a.k * v + E - a.k * lo))
+                           / ((1 - 2 * gc) * a.h))
+                    for lo, v in zip(yl, yu)
+                )
+                price = price * (1 - 2 * gc) * a.h / a.k
             arcs.append(
                 StateArc(
                     a.selector,
                     a.weight,
                     price,
                     caps,
-                    yu,
+                    selector_upper,
                     threshold,
-                    a.price * (1 - go) * nu if a.h is not None else Q(0),
+                    (a.price * (1 - go) - objective_underflow) * nu if a.h is not None else Q(0),
                 )
             )
         gd = _gamma(block.operations)
         bound = sum(a.weight * max(nu, *a.upper) for a in arcs)
         scale = max(Q(1), abs(block.demand), *(a.weight * max(nu, *a.upper) for a in arcs))
-        row_allowance = max(rho, scaled * (1 + gd) * scale)
+        row_allowance = max(rho, scaled * (1 + gd) * scale,
+                            Q(1e-6) + Q(1e-9) * (1 + gd) * bound)
         delta = (
             row_allowance
             + 4 * gd * (1 + abs(block.demand) + bound)
-            + (block.operations + 1) * _TINY
+            + 16 * (block.operations + 1) * _TINY
+            * max(Q(1), *(a.weight for a in arcs))
+            * max(Q(1), *(max(nu, *a.upper) for a in arcs))
         )
         demand = _lower(block.demand - delta)
         cover |= sum(a.weight * a.upper[0] for a in arcs) < demand
@@ -680,11 +703,20 @@ class SolveState:
     started: float | None = None
     limit: float | None = None
     anchor_pending: bool = False
+    known: list = field(default_factory=list)
+    guard_ready: bool = True
 
 
 @contextlib.contextmanager
 def solve_scope(model):
     state = SolveState(model)
+    from discopt.solvers._publication import start_points
+
+    try:
+        state.known = start_points(model=model)
+    except Exception as exc:
+        state.guard_ready = False
+        state.reason = f"known-point snapshot: {exc}"
     token = _ACTIVE.set(state)
     try:
         yield
@@ -697,13 +729,16 @@ def solve_scope(model):
 def pre_step(signature_, args, kwargs):
     """Preserve arguments; the ordinary clock accounts for elapsed attempt work."""
     state = _ACTIVE.get()
-    if state is None or state.attempted or not HIGHSPY_AVAILABLE:
+    if state is None or state.attempted or not state.guard_ready or not HIGHSPY_AVAILABLE:
         return args, kwargs
     bound = signature_.bind(*args, **kwargs)
     bound.apply_defaults()
     opts = bound.arguments
     if opts["model"] is not state.model:
         return args, kwargs
+    from discopt.solvers._publication import start_points
+
+    state.known.extend(start_points(opts.get("initial_point"), opts.get("warm_start")))
     incompatible = (
         "solver",
         "warm_start",
@@ -764,8 +799,8 @@ def pre_step(signature_, args, kwargs):
         state.gate_seconds = time.perf_counter() - start
         return args, kwargs
     state.gate_seconds = time.perf_counter() - start
-    # The ordinary clock is anchored at state.started. Leave its input limit
-    # and every time-scaled route budget unchanged; count our elapsed time once.
+    # The ordinary clock charges only this attempt's elapsed work, preserving
+    # earlier clock owners and other preparations' time_limit deductions.
     return args, kwargs
 
 
@@ -784,14 +819,29 @@ def retain_result(model, result):
 
     cert = state.certificate
     acted = False
+    from discopt.solvers._publication import start_points, starts_beat
+
+    known = list(state.known)
+    try:
+        known.extend(start_points(model=model))
+        if isinstance(result, SolveResult) and result.x is not None:
+            from discopt.warm_start import primal_point_from_result
+
+            known.append(primal_point_from_result(model, result, clamp=False))
+    except Exception as exc:
+        state.guard_ready = False
+        state.reason = f"publication point: {exc}"
     if (
         cert is not None
+        and state.guard_ready
         and isinstance(result, SolveResult)
         and result.status not in {"infeasible", "unbounded", "error"}
         and signature(model) == cert.signature
     ):
         U = result.objective
-        if U is None or (math.isfinite(U) and cert.bound <= U):
+        if (U is None or (math.isfinite(U) and Q(cert.bound) <= Q(U))) and not starts_beat(
+            model, known, cert.bound
+        ):
             lower, gap, source = _finalize_reported_bound(
                 tree_bound_internal=result.bound,
                 tree_bound_valid=result.bound_valid,
@@ -799,11 +849,11 @@ def retain_result(model, result):
                 obj_val=U,
                 independent_bounds_internal=(cert.bound,),
             )
-            if lower is not None:
+            if (lower is not None and signature(model) == cert.signature
+                    and not starts_beat(model, known, cert.bound)):
                 acted = not result.bound_valid or result.bound is None or lower > result.bound
-                result.bound = lower
+                result._set_bound(lower, valid=True)
                 result.gap = gap
-                result.bound_valid = True
                 if source == "root_relaxation":
                     result.bound_source = "root_relaxation"
                 stats = dict(result.solver_stats or {})

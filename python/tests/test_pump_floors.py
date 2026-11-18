@@ -227,10 +227,15 @@ def test_model_solve_entry_frames_unchanged():
     # step calls add no solve-frame locals, with either switch value. Compare
     # with the integration target, which includes earlier enabled features.
     import ast
-    import subprocess
+    import hashlib
+    import json
+    import sys
     from pathlib import Path
 
+    if sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12):
+        pytest.skip("the pinned frame contract is for CPython 3.12")
     root = Path(__file__).resolve().parents[2]
+    fixture = json.loads((Path(__file__).parent / "solve_frame_layout.json").read_text())
 
     def locals_in(source, name):
         tree = ast.parse(source)
@@ -241,15 +246,15 @@ def test_model_solve_entry_frames_unchanged():
         )
         code = compile(ast.Module(body=[node], type_ignores=[]), "<frame audit>", "exec")
         fn = next(c for c in code.co_consts if hasattr(c, "co_varnames"))
-        return fn.co_varnames, fn.co_cellvars
+        layout = (fn.co_varnames, fn.co_cellvars, fn.co_stacksize)
+        return hashlib.sha256(json.dumps(layout).encode()).hexdigest()
 
     for path, name in [
         ("python/discopt/modeling/core.py", "solve"),
         ("python/discopt/solver.py", "solve_model"),
         ("python/discopt/modeling/_recentre.py", "solve_recentred"),
     ]:
-        base = subprocess.check_output(["git", "show", f"origin/main:{path}"], cwd=root, text=True)
-        assert locals_in(base, name) == locals_in((root / path).read_text(), name)
+        assert locals_in((root / path).read_text(), name) == fixture["locals_fingerprints"][path]
 
 
 def test_incomplete_station_refuses_only_station_family():
@@ -567,35 +572,37 @@ def test_recentred_tight_optimal_point_satisfies_every_translated_row():
     )
 
 
-def test_unset_switch_recentres_and_verifies_like_explicit_on(monkeypatch):
+def test_unset_switch_is_off(monkeypatch):
+    from discopt.modeling._recentre import _prepare_pump_floors, recentre
+
+    monkeypatch.delenv("DISCOPT_PUMP_FLOORS", raising=False)
+    model = tight_station_model(scale=1e6)
+    rc = recentre(model)
+    assert rc is not None
+    _prepare_pump_floors(model, rc, {"time_limit": 30})
+    assert not getattr(rc.model, "_pump_floor_rows", ())
+
+
+def test_explicit_switch_recentres_and_verifies(monkeypatch):
     from discopt.modeling._recentre import (
         _prepare_pump_floors,
         _verify_pump_source,
         recentre,
     )
 
-    rows = []
-    for switch in (None, "1"):
-        with monkeypatch.context() as patch:
-            if switch is None:
-                patch.delenv("DISCOPT_PUMP_FLOORS", raising=False)
-            else:
-                patch.setenv("DISCOPT_PUMP_FLOORS", switch)
-            model = tight_station_model(scale=1e6)
-            point = tight_values(model, scale=1e6)
-            rc = recentre(model)
-            assert rc is not None
-            _prepare_pump_floors(model, rc, {"time_limit": 30})
-            assert len(rc.model._pump_floor_rows) == 11
-            rows.append(rc.model._pump_floor_rows)
+    monkeypatch.setenv("DISCOPT_PUMP_FLOORS", "1")
+    model = tight_station_model(scale=1e6)
+    point = tight_values(model, scale=1e6)
+    rc = recentre(model)
+    assert rc is not None
+    _prepare_pump_floors(model, rc, {"time_limit": 30})
+    assert len(rc.model._pump_floor_rows) == 11
 
-            # A later bound rewrite must not replace the original snapshot
-            # used to verify the point mapped back from recentred coordinates.
-            model._variables[0].lb = 0.75
-            assert not verify_point(model, point).ok
-            assert _verify_pump_source(model, point).ok
-
-    assert rows[0] == rows[1]
+    # A later bound rewrite must not replace the original snapshot
+    # used to verify the point mapped back from recentred coordinates.
+    model._variables[0].lb = 0.75
+    assert not verify_point(model, point).ok
+    assert _verify_pump_source(model, point).ok
 
 
 def test_libm_versions_are_explicit_and_runtime_checked(monkeypatch):

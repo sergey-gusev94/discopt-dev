@@ -74,3 +74,10 @@ def cone_evaluator(model):
     evaluator._rotated_cone_bound_evaluator = model._rotated_cone_bound_evaluator
     evaluator._rotated_cone_bound_evaluator._allocation_cone_bound = True
     return evaluator
+
+
+def clock_start(model, original):
+    """Compose main's Boolean clock with the allocation-owned work charge."""
+    from discopt import _boolean_levels_entry
+
+    return anchor(_boolean_levels_entry.clock_start(model, original), model)

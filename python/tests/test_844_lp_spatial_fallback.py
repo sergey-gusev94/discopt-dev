@@ -177,10 +177,14 @@ def test_fallback_budget_never_runs_past_the_callers_time_limit(fb, monkeypatch)
     real_solve_model = solver_mod.solve_model
     t_limit = 6.0  # reserve 2.1 s (> the 1.0 s gate), primary share 3.9 s
     t_start = [0.0]
+    # Test the granted deadline deterministically. Unrelated optional gates
+    # can refund their own refusal time; wall-clock jitter is not this contract.
+    clock = [100.0]
+    monkeypatch.setattr(time, "perf_counter", lambda: clock[0])
 
     def overrunning_primary(*args, **kwargs):
         r = real_solve_model(*args, **kwargs)
-        time.sleep(max(0.0, t_start[0] + 5.0 - time.perf_counter()))  # 1.1 s past share
+        clock[0] = max(clock[0], t_start[0] + 5.0)  # 1.1 s past share
         return dataclasses.replace(r, objective=None, x=None, status="time_limit")
 
     granted = []
@@ -191,15 +195,13 @@ def test_fallback_budget_never_runs_past_the_callers_time_limit(fb, monkeypatch)
 
     monkeypatch.setattr(solver_mod, "solve_model", overrunning_primary)
     monkeypatch.setattr(lsb, "solve_lp_spatial_bb", recording_engine)
-    # Build before reading the clock: the solve's own clock starts at its entry, so
-    # a model built inside the timed window shifts the grant later by the build
-    # time -- up to 1.4 ms measured under coverage, past the 1 ms tolerance.
+    # Build before the caller's clock starts; model construction is not solve time.
     model = _pure_integer_min()
     t_start[0] = time.perf_counter()
     model.solve(time_limit=t_limit)
     assert len(granted) == 1, "the fallback never ran: the probe measured nothing"
     budget, at = granted[0]
-    assert at + budget <= t_start[0] + t_limit + 1e-3
+    assert at + budget <= t_start[0] + t_limit
 
 
 def test_engine_budget_clock_starts_at_entry(monkeypatch):

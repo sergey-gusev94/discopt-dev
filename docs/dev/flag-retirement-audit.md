@@ -207,6 +207,8 @@ in the audit.
 
 <!-- live-solver-math-gates: 55 -->
 
+_54 -> 55 (2026-11-18): `DISCOPT_PUMP_FLOORS` returned to default-OFF pending a fix (its rows do not yet cover the lifted and recentred search routes); opt in with `=1`._
+
 _53 -> 54 (2026-11-14): `DISCOPT_FRUSTRATED_CYCLES` added default-OFF; kept OFF as a documented opt-in after the class C MINLP benchmark decision._
 
 _53 -> 54 -> 53 (2026-11-14): `DISCOPT_TRIM_LOSS_CELLS` added default-OFF, then enabled after the class C MINLP benchmark decision; its main comparison precedes the merge, and `=0` opts out._
@@ -690,7 +692,7 @@ Opt out with `DISCOPT_MIX_FIX=0`.
 
 | Flag | State | Reason and owner |
 | --- | --- | --- |
-| `DISCOPT_PUMP_FLOORS` | **ON by default** | Certified affinity-law pump and station-friction rows, on by default after the class C MINLP benchmark decision: five materially better unfinished models, finished-pair time ratio 0.877 and outside ratio 1.000, with no clear loss. Opt out with `=0`. |
+| `DISCOPT_PUMP_FLOORS` | **OFF by default** | Certified affinity-law pump and station-friction rows. Enabled after the class C MINLP benchmark decision, then switched off pending a fix: the rows do not yet cover the search tree's checks of the factorable-lifted model or of the recentred model. Opt in with `=1`. |
 
 | Gate | Structural class and evidence | Panel | Verdict |
 | --- | --- | --- | --- |
@@ -787,3 +789,20 @@ bound progress is useful. The existing default-on cone feature is independent.
 | Gate | Scope | Evidence | Verdict |
 | --- | --- | --- | --- |
 | `DISCOPT_ALLOCATION_PROJECTION_MASTER` | Independent tolerance-paid root floor for private positive quadratic allocation | Certificate, accepted-point, frame and main-reference off checks; five materially better unfinished bounds at 600 seconds, with finished-model overhead | **Off, available; default off.** |
+## Exact Boolean levels
+
+| Flag | Behavior | Evidence | Verdict |
+| --- | --- | --- | --- |
+| `DISCOPT_BOOLEAN_EXACT_LEVELS` | Complete exact DP on verified thin levels in a full Boolean quadratic objective. Default ON; `=0` opts out per solve. | The incremental decision is on: ten clear sporttournament finishes, no losses. Feature/publication, resource and frame tests accompany semantic main adaptation, which is measured before merging. | Graduated after the incremental decision; main integration still requires its separate comparison. |
+## Exclusive-region certificates
+
+| Flag | Behavior | Evidence | Verdict |
+| --- | --- | --- | --- |
+| `DISCOPT_EXCLUSIVE_REGION_POINTS` | Paid pair/subset bounds and budgeted joint support refinement for exclusive ball assignments. Availability is fixed before import; refusal preserves ordinary arguments and entry frames. | The 60 s full-set run improves all 24 unfinished p_ball bounds, without harm; outside ratio 1.001 and measured gate cost, followed by a 600 s clay0205m ratio of 0.998. | **ON by default** after the class C decision; opt out with `=0` before import. Reconsider if longer hull runs show no completions or if the periodic main comparison establishes cost or outside regressions. |
+| `DISCOPT_FEATURE_MARKERS` | Prints feature applicability, action and elapsed-time markers. | Instrumentation only: it changes no certificate, search decision or budget. | **Keep as a documented opt-out.** Output diagnostics are deliberately off by default; this is not a solver-math switch. |
+
+## Rounded deep-pedigree extension
+
+| Flag | State | Evidence and scope |
+| --- | --- | --- |
+| `DISCOPT_PEDIGREE_DEEP` | **ON by default** after the main-integration decision; opt out with `=0` before import. | The full 60-second main comparison gives two clear pedigree completion gains with no harm and outside ratio 0.999. Legacy lifting and all other main defaults are preserved. Complete exact factor certificates, paid evaluator allowances and the original final checker remain required. |

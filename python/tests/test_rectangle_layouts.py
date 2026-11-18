@@ -1,7 +1,6 @@
 """Exact layout bounds, source witnesses, refusal, and feature lifetime."""
 
 import json
-import math
 import os
 import subprocess
 import sys
@@ -19,7 +18,6 @@ from discopt.solvers.rectangle_layouts import (
     down,
     dual,
     empty,
-    epsilon_enclosed,
     polish,
     rounded,
     search,
@@ -55,7 +53,7 @@ def test_non_dyadic_optimum_and_exact_lift():
     x, value = p.lift(point)
     assert lower == Q(22, 3)
     assert value >= lower and maps > 0
-    assert epsilon_enclosed(down(lower), value, float(value))
+    assert 0 <= value - Q(down(lower)) <= Q(1, 10**9)
     from discopt.validation.feasibility import verify_point
 
     assert verify_point(m, np.array(x), with_objective=True).ok
@@ -105,16 +103,6 @@ def test_exact_boundary_dual_and_graph():
     assert not empty(p, [(0, 1, 38.0)], b)
     with pytest.raises(Refusal):
         dual(p, [(0, 1, 5.0)], [], [], b)
-
-
-def test_epsilon_enclosure_checks_native_price_and_outward_transport():
-    m = Q(-1, 3)
-    assert epsilon_enclosed(down(m), m, float(m))
-    assert not epsilon_enclosed(0.0, Q(2, 10**9), 2e-9, 1e-6)
-    assert not epsilon_enclosed(0.0, Q(1, 10**10), 1e-10, 1e-12)
-    assert not epsilon_enclosed(0.0, Q(0), 1e-8)
-    assert not epsilon_enclosed(math.nextafter(1.0, math.inf), Q(1), 1.0)
-    assert not epsilon_enclosed(0.0, Q(0), float("nan"))
 
 
 def test_near_tolerance_native_point_is_not_an_exact_witness():

@@ -5,6 +5,8 @@
 
 #![deny(missing_docs)]
 
+pub mod boolean_levels;
+
 pub mod bnb;
 pub mod decomp;
 pub mod expand;

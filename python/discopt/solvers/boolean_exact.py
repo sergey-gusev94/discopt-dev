@@ -59,9 +59,33 @@ class _Budget:
         self.work += amount
         if self.work > _MAX_WORK:
             raise _Decline("work limit")
-        if self.work % 256 < amount and self.deadline is not None:
+        # A zero charge polls the deadline at an explicit loop boundary.
+        if (amount == 0 or self.work % 256 < amount) and self.deadline is not None:
             if time.perf_counter() >= self.deadline:
                 raise _Decline("deadline")
+
+
+def _algebraic_source(model, budget, *, max_rows=None):
+    count = len(model._constraints)
+    if max_rows is not None and count > max_rows:
+        return False
+    budget.charge(0)
+    # Count iteration and row predicates before entering either scan. This also
+    # refuses enormous row lists without touching a row or allocating a snapshot.
+    budget.charge(2 * count)
+    if (
+        model._objective is None
+        or getattr(model, "_builder_linear_blocks", None)
+        or model._builder_linear_objective is not None
+        or model._builder_quadratic_objective is not None
+        or model._complementarities
+    ):
+        return False
+    for row in model._constraints:
+        budget.charge()
+        if type(row) is not Constraint or row.rhs != 0:
+            return False
+    return True
 
 
 def _rational(value: float) -> Fraction:
@@ -94,18 +118,23 @@ def _add(poly: dict, mask: int, value) -> None:
 
 
 class _Source:
-    def __init__(self, model: Model, budget: _Budget):
+    def __init__(self, model: Model, budget: _Budget, *, max_variables=None):
         self.budget = budget
         self.columns: dict[tuple[int, int], int] = {}
         self.fixed: dict[int, int] = {}
         self.variables = []
         self.auxiliary: int | None = None
+        limit = _MAX_VARIABLES if max_variables is None else max_variables
         for variable in model._variables:
+            budget.charge()
+            if variable.size > limit - len(self.variables):
+                raise _Decline("variable limit")
+            budget.charge(variable.size)
             lo = np.asarray(variable.lb).reshape(-1)
             hi = np.asarray(variable.ub).reshape(-1)
             for element in range(variable.size):
                 index = len(self.variables)
-                if index >= _MAX_VARIABLES:
+                if index >= (_MAX_VARIABLES if max_variables is None else max_variables):
                     raise _Decline("variable limit")
                 self.columns[id(variable), element] = index
                 self.variables.append((variable, element))
@@ -282,6 +311,23 @@ def _substitute(poly: dict[int, int], index: int, other: int | None, value: int)
     return result
 
 
+def _quadratic_choice(field, edges):
+    chosen = None
+    for index in sorted(edges):
+        h = field.get(index, 0)
+        radius = sum(abs(c) for c in edges[index].values())
+        if abs(h) > radius:
+            chosen = index, None, int(h < 0)
+            break
+        for other, coefficient in sorted(edges[index].items()):
+            if abs(coefficient) > abs(h) + radius - abs(coefficient):
+                chosen = index, other, int(coefficient > 0)
+                break
+        if chosen is not None:
+            break
+    return chosen
+
+
 def _quadratic_reduce(poly: dict[int, int], budget: _Budget):
     trace = []
     if any(mask.bit_count() > 2 for mask in poly):
@@ -303,19 +349,7 @@ def _quadratic_reduce(poly: dict[int, int], budget: _Budget):
                 field[second] = field.get(second, 0) + coefficient
                 edges.setdefault(first, {})[second] = coefficient
                 edges.setdefault(second, {})[first] = coefficient
-        chosen = None
-        for index in sorted(edges):
-            h = field.get(index, 0)
-            radius = sum(abs(c) for c in edges[index].values())
-            if abs(h) > radius:
-                chosen = index, None, int(h < 0)
-                break
-            for other, coefficient in sorted(edges[index].items()):
-                if abs(coefficient) > abs(h) + radius - abs(coefficient):
-                    chosen = index, other, int(coefficient > 0)
-                    break
-            if chosen is not None:
-                break
+        chosen = _quadratic_choice(field, edges)
         if chosen is None:
             return poly, trace
         index, other, value = chosen
@@ -469,9 +503,20 @@ def _float_exact(value: Fraction) -> float:
     return result
 
 
-def try_solve_boolean(model: Model, *, deadline: float | None = None) -> SolveResult | None:
+def try_solve_boolean(
+    model: Model,
+    *,
+    deadline: float | None = None,
+    emit_marker=True,
+    activity=None,
+    gap_tolerance: float = 1e-4,
+    abs_gap_tolerance: float | None = None,
+    starts=(),
+) -> SolveResult | None:
     """Try a complete source-checked Boolean solve without changing ``model``.
 
+    The caller's gap tolerances and start points decide publication as a
+    proved optimum (:func:`discopt.solvers._publication.exact_optimum`).
     Prints the feature's marker line: applicable means the source was admitted,
     acted means a verified result is returned.
     """
@@ -479,19 +524,29 @@ def try_solve_boolean(model: Model, *, deadline: float | None = None) -> SolveRe
     admitted: list[bool] = []
     result = None
     try:
-        result = _try_solve_boolean(model, deadline, admitted)
+        result = _try_solve_boolean(
+            model, deadline, admitted, gap_tolerance, abs_gap_tolerance, starts
+        )
         return result
     finally:
-        feature_marker(
-            "boolean-exact",
-            applicable=admitted,
-            acted=result is not None,
-            seconds=time.perf_counter() - started,
-        )
+        if activity is not None:
+            activity["applicable"] = bool(admitted) or activity.get("applicable", False)
+        if emit_marker:
+            feature_marker(
+                "boolean-exact",
+                applicable=admitted,
+                acted=result is not None,
+                seconds=time.perf_counter() - started,
+            )
 
 
 def _try_solve_boolean(
-    model: Model, deadline: float | None, admitted: list[bool]
+    model: Model,
+    deadline: float | None,
+    admitted: list[bool],
+    gap_tolerance: float,
+    abs_gap_tolerance: float | None,
+    starts,
 ) -> SolveResult | None:
     """The attempt itself. Appends to ``admitted`` once the source is captured.
 
@@ -503,20 +558,10 @@ def _try_solve_boolean(
     started = time.perf_counter()
     if deadline is not None and started >= deadline:
         return None
-    from discopt.validation.feasibility import has_declared_logic
-
-    if (
-        model._objective is None
-        or model._num_builder_constraint_rows()
-        or model._builder_linear_objective is not None
-        or model._builder_quadratic_objective is not None
-        or model._complementarities
-        or has_declared_logic(model)
-        or any(type(row) is not Constraint or row.rhs != 0 for row in model._constraints)
-    ):
-        return None
     budget = _Budget(deadline)
     try:
+        if not _algebraic_source(model, budget):
+            return None
         source = _Source(model, budget)
         objective = source.polynomial(model._objective.expression)
         rows = [(source.polynomial(row.body), row.sense) for row in model._constraints]
@@ -602,28 +647,30 @@ def _try_solve_boolean(
                 [_float_exact(v) for v in values[offset : offset + variable.size]]
             ).reshape(variable.shape)
             offset += variable.size
-        from discopt.validation.feasibility import verify_point
+        from discopt.solvers._gap import reported_gap
+        from discopt.solvers._publication import exact_optimum
 
-        native = verify_point(
-            model, np.array([_float_exact(v) for v in values]), with_objective=True
+        published = exact_optimum(
+            model,
+            [_float_exact(v) for v in values],
+            objective_float,
+            gap_tolerance=gap_tolerance,
+            abs_gap_tolerance=abs_gap_tolerance,
+            starts=starts,
         )
-        if not native.ok or native.objective is None or not math.isfinite(native.objective):
-            raise _Decline("native original-model witness check")
-        # Compare in minimized objective units, without relative tolerance or
-        # binary64 subtraction. _float_exact already checked bound transport.
-        # A value below the bound by more than epsilon is incompatible too.
-        difference = sign * (Fraction(native.objective) - objective_value)
-        if abs(difference) > Fraction(1, 10**9):
-            raise _Decline("native objective differs from exact minimum")
+        if published is None:
+            raise _Decline("publication as a proved optimum")
+        witness_objective, bound = published
+        gap = reported_gap(witness_objective, bound)
         if deadline is not None and time.perf_counter() >= deadline:
             return None
         stats["boolean_exact/activated"] = 1
         stats["boolean_exact/terms"] = len(scaled)
         return SolveResult(
             status="optimal",
-            objective=native.objective,
-            bound=objective_float,
-            gap=0.0,
+            objective=witness_objective,
+            bound=bound,
+            gap=gap,
             x=packed,
             wall_time=time.perf_counter() - started,
             node_count=0,
