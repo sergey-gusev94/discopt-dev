@@ -1867,6 +1867,8 @@ def test_switched_supports_keep_a_slightly_negative_accepted_switch(monkeypatch)
         assert cuts
         for row, side in cuts:
             assert sum(F(c) * F(point[j]) for j, c in row.items()) <= F(side)
+        # Here both switched squares are the feature's own columns.
+        assert rel.model._bounds[u][0] <= point[u] and rel.model._bounds[v][0] <= point[v]
 
 
 def test_switch_without_a_declared_nonnegative_bound_refuses(monkeypatch):
