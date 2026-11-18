@@ -292,6 +292,18 @@ def test_derivative_enclosure_pays_any_summation_order():
     assert jet.grad[0].lo<=1.00457763671875<=jet.grad[0].hi
 
 
+def test_constant_chains_that_fold_out_of_range_refuse():
+    # Each constant is in range, but the tape folds the run into one
+    # coefficient, 0.99*2**-1075, which rounds to zero.
+    m,s,t,y=model(4,c=1.0,alpha=1.0)
+    x=m.continuous('x',lb=2.0**1023,ub=2.0**1023)
+    term=x
+    for _ in range(10):term=term*2.0**-100
+    term=term*(0.99*2.0**-75)
+    m._constraints[-2]=2.0**-14*(y[0]+y[1])+term<=2.2069e-5
+    assert not prepare(m,rounds=1)
+
+
 def test_jax_evaluator_refuses(monkeypatch):
     # The JAX evaluator flushes subnormals and orders derivative products
     # differently from the enclosed evaluation.

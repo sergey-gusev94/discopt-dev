@@ -142,6 +142,20 @@ def _leaves(expr,sign,out,count):
     else:out.append((sign,expr))
 
 
+def _constant_product(expr,count):
+    """Exact product of the constant factors of a product/quotient chain."""
+    count[0]+=1
+    if count[0]>256:raise Refuse()
+    if type(expr) is Constant and expr.value.shape==():return Q(float(expr.value))
+    if type(expr) is BinaryOp and expr.op=='*':
+        return _constant_product(expr.left,count)*_constant_product(expr.right,count)
+    if type(expr) is BinaryOp and expr.op=='/' and type(expr.right) is Constant:
+        c=Q(float(expr.right.value))
+        if not c:raise Refuse()
+        return _constant_product(expr.left,count)/c
+    return Q(1)
+
+
 def expression(expr, columns, box, count=None):
     if count is None: count=[0]
     count[0]+=1
@@ -179,6 +193,11 @@ def expression(expr, columns, box, count=None):
             grads[j]=Interval(directed(g.lo-w,False),directed(g.hi+w,True))
         return Jet(value,Q(add_up(error,mul_up(gamma,magnitude),m*float(TINY))),grads)
     if type(expr) is not BinaryOp: raise Refuse()
+    if expr.op in ('*','/'):
+        # The tape may fold a run of constant factors into one coefficient;
+        # keep the exact product of the chain's constants in the normal range.
+        product=_constant_product(expr,[0])
+        if product and not Q(2)**-500<=abs(product)<=Q(2)**500:raise Refuse()
     a=expression(expr.left,columns,box,count)
     if expr.op=='**':
         if type(expr.right) is not Constant: raise Refuse()
