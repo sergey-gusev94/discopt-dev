@@ -444,3 +444,68 @@ def test_late_enable_cannot_enter_any_composite_consumer(entry, order, startup):
     # than successful scalar returns, including every solver consumer and the
     # uniform-relaxation state_for path.
     probe("off", _solve_features.COMPOSITE, entry, order, startup)
+
+
+def _accepted_by_bounds(m, p):
+    from discopt.validation.feasibility import check_variable_bounds
+
+    return check_variable_bounds(m, np.asarray(p, dtype=np.float64)).ok
+
+
+def test_scalar_range_covers_relative_bound_allowance():
+    # Reviewer's case: the verifier accepts x = 1.00035, 5e-5 above the bound,
+    # where the objective is about 30% below the endpoint value.
+    m = Model()
+    x = m.continuous("x", lb=1.0002, ub=1.0003)
+    m.minimize((1e11 * (x - 1)) * dm.exp(-1e4 * (x - 1)))
+    a = _get_analysis_cache(m)
+    p = 1.00035
+    assert _accepted_by_bounds(m, [p])
+    lower, _ = ce.scalar_range(a.dag.objective, [1.0002], [1.0003], a)
+    assert lower <= 1e11 * (p - 1) * math.exp(-1e4 * (p - 1))
+
+
+def _steep_radial_model():
+    m = Model()
+    x = m.continuous("x", lb=1.0, ub=1.001)
+    r = dm.sqrt(x**2)
+    m.minimize(1e8 * ((1 + 10 * r) * dm.exp(-10 * r)))
+    return m
+
+
+def _native_objective(m, p):
+    from discopt.validation.feasibility import verify_point
+
+    checked = verify_point(m, np.asarray(p, dtype=np.float64), with_objective=True)
+    assert checked.ok
+    return checked.objective
+
+
+def test_radial_root_covers_relative_bound_allowance():
+    m = _steep_radial_model()
+    p = 1.001 + 1e-6 + 1e-4 * 1.001 - 1e-12
+    assert _accepted_by_bounds(m, [p])
+    with ce.solve_scope():
+        ce.prepare_radial(m)
+        certificate = ce.root_certificate(m, [1.0], [1.001])
+        assert certificate is not None and ce._STATE.get().radial_cache
+    # Before the fix the 1e-6 box gave a root bound about 40 above this point.
+    assert certificate.lower <= _native_objective(m, [p])
+
+
+def test_radial_root_pays_native_objective_evaluation():
+    # (2^52 + K) - 2^52 cancels exactly in the literal capture, but native
+    # evaluation rounds 2^52 + K to 2^52, so the accepted point x = 2 has value 0
+    # while the real minimum of K = (1 + r) exp(-r) over [1, 2] is about 0.406.
+    m = Model()
+    x = m.continuous("x", lb=1.0, ub=2.0)
+    r = dm.sqrt(x**2)
+    m.minimize((2.0**52 + (1 + r) * dm.exp(-r)) - 2.0**52)
+    with ce.solve_scope():
+        ce.prepare_radial(m)
+        certificate = ce.root_certificate(m, [1.0], [2.0])
+        assert certificate is not None
+    assert _native_objective(m, [2.0]) == 0.0
+    assert certificate.lower <= 0.0
+    # The feature still acts: the paid bound stays within the evaluation error.
+    assert certificate.lower >= 0.406 - 8
