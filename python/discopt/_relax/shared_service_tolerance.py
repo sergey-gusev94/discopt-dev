@@ -128,11 +128,13 @@ def expression(expr, columns, box, count=None):
     if count is None: count=[0]
     count[0]+=1
     if count[0]>256: raise Refuse()
+    # An evaluator that flushes subnormal operands to zero changes a leaf by
+    # less than TINY; later operations propagate that input error.
     if type(expr) is Variable and id(expr) in columns:
         j=columns[id(expr)]
-        return Jet(box[j],Q(0),{j:ONE})
+        return Jet(box[j],TINY,{j:ONE})
     if type(expr) is Constant and expr.value.shape==():
-        v=Q(float(expr.value));return Jet(Interval(v,v),Q(0),{})
+        v=Q(float(expr.value));return Jet(Interval(v,v),TINY if 0<abs(v)<TINY else Q(0),{})
     if type(expr) is UnaryOp and expr.op=='neg': return -expression(expr.operand,columns,box,count)
     if type(expr) is SumOverExpression:
         v=Jet(ZERO,Q(0),{})

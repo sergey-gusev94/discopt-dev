@@ -253,6 +253,18 @@ def test_link_constants_that_can_pass_through_subnormals_refuse():
     assert not prepare(m,rounds=1)
 
 
+def test_packing_with_subnormal_operands_keeps_flushed_points():
+    from discopt._tape_nlp_evaluator import make_evaluator
+    m,s,t,y=model(4,c=1.0,alpha=1.0)
+    # Exactly y0 + y1 <= 1; flushing 2**-1030 to zero makes it 0 <= 2**-10.
+    m._constraints[-2]=((2.0**1020)*(y[0]+y[1]))*2.0**-1030<=2.0**-10
+    rows=prepare(m,rounds=16)
+    point=np.asarray([.5,.33,.33,1,1],dtype=float)
+    n=len(m._constraints)
+    m._constraints.extend(rows)
+    assert np.all(make_evaluator(m).evaluate_constraints(point)[n:]<=0)
+
+
 def test_refuses_two_selection_packing_and_negative_bounds():
     m,s,t,y=model();m._constraints[-2]=sum(y)<=2
     assert not discover(m)[0]
