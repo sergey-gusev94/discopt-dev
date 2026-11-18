@@ -925,7 +925,6 @@ def _setup_fee_model():
 
 
 def test_published_bound_pays_the_raw_integer_objective():
-    from discopt._evaluator_cache import solution_state_fingerprint
     from discopt._tape_nlp_evaluator import make_evaluator
     from discopt.validation.feasibility import verify_point
 
@@ -945,11 +944,9 @@ def test_published_bound_pays_the_raw_integer_objective():
     # An earlier result holding that point, priced there, makes the exact
     # exception refuse; the direct return then publishes the paid bound.
     signature = lambda self, time_limit=60, gap_tolerance=1e-4, abs_gap_tolerance=None: None
-    old = SimpleNamespace(
+    m._last_solve_result = SimpleNamespace(
         objective=priced, x={v.name: float(x) for v, x in zip(a.source.variables, raw)}
     )
-    old._problem_fingerprint = solution_state_fingerprint(m)
-    m._last_solve_result = old
     result, _, _ = step(m, signature, (), {"time_limit": 60})
     assert result is not None and result.status == "optimal"
     assert result.bound == a.bound <= priced
@@ -983,8 +980,6 @@ def test_exact_return_reverifies_an_earlier_point_of_the_model():
     # Reviewer's case: objective x - 1e8 y. The earlier point has x 2^-21 below
     # its exact value; the verifier accepts it 4.8e-7 below the exact optimum,
     # so the exception refuses and the paid bound is published instead.
-    from discopt._evaluator_cache import solution_state_fingerprint
-
     m = linear_image()
     m.minimize(m._variables[3] - 1e8 * m._variables[0])
     a = attempt(m, 60)
@@ -992,18 +987,16 @@ def test_exact_return_reverifies_an_earlier_point_of_the_model():
     names = [v.name for v in a.source.variables]
     point = dict(zip(names, (0.999995, 1.0, 0.0, 2 - 2**-21, 2.0)))
     old = SimpleNamespace(objective=None, x=point)
-    old._problem_fingerprint = solution_state_fingerprint(m)
     m._last_solve_result = old
     signature = lambda self, time_limit=60, gap_tolerance=1e-4, abs_gap_tolerance=None: None
     result, _, _ = step(m, signature, (), {"time_limit": 60})
     assert result is not None and result.bound == a.bound < -99999998 - 1e-6
-    # A point the verifier rejects is ignored only if it is from an earlier
-    # model state; for this state it is unchecked, so neither direct pair is
+    # A point the verifier rejects is unchecked, so neither direct pair is
     # published and the solve continues.
     old.x = {name: 0.0 for name in names}
     result, _, _ = step(m, signature, (), {"time_limit": 60})
     assert result is None and "_trim_loss_pending" in m.__dict__
-    old._problem_fingerprint = "earlier"
+    m._last_solve_result = None
     result, _, _ = step(m, signature, (), {"time_limit": 60})
     assert result is not None and result.bound == result.objective == -99999998
 

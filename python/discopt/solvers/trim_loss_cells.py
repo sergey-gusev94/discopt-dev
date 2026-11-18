@@ -1295,36 +1295,31 @@ def _floor(q):
 def _known_prices(model, variables):
     """Prices of the model's earlier solved point: [] if none, None if unchecked.
 
-    The point is verified on the current model; its verified price and, for the
-    current model state, its returned price are both kept. A point of this
-    state (same solution-state fingerprint, or none recorded) that cannot be
-    verified is an incumbent no covered route checked: None. A failing point
-    from an earlier state of the model is stale and ignored.
+    Both the returned price and, when the point is present, its verified price
+    on the current model are kept. A point that cannot be verified is an
+    incumbent no covered route checked: None. No attempt is made to tell a
+    stale result from a current one; a stale price can only cause a refusal.
     """
     from discopt.validation.feasibility import verify_point
 
     old = getattr(model, "_last_solve_result", None)
     if old is None:
         return []
-    current = getattr(old, "_problem_fingerprint", None)
-    if current is not None:
-        from discopt._evaluator_cache import solution_state_fingerprint
-
-        current = current == solution_state_fingerprint(model)
-    x = getattr(old, "x", None)
-    checked = None
-    if isinstance(x, dict):
-        try:
-            flat = np.asarray([float(np.asarray(x[v.name])) for v in variables])
-            checked = verify_point(model, flat, with_objective=True)
-        except (KeyError, TypeError, ValueError):
-            checked = None
-    if checked is None or not checked.ok or checked.objective is None:
-        return [] if current is False else None
-    prices = [F(float(checked.objective))]
+    prices = []
     returned = getattr(old, "objective", None)
-    if current is not False and returned is not None and math.isfinite(float(returned)):
+    if returned is not None and math.isfinite(float(returned)):
         prices.append(F(float(returned)))
+    x = getattr(old, "x", None)
+    if x is None:
+        return prices
+    try:
+        flat = np.asarray([float(np.asarray(x[v.name])) for v in variables])
+        checked = verify_point(model, flat, with_objective=True)
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not checked.ok or checked.objective is None or not math.isfinite(checked.objective):
+        return None
+    prices.append(F(float(checked.objective)))
     return prices
 
 
