@@ -3,9 +3,9 @@
 Two routes accept a source point: the original-model verifier, with a row
 allowance of ABS_TOL*max(1, |J_j x_j|), and the search tree, with an absolute
 _SOURCE_ROW_TOL that it can apply before rounding integers. Each row allowance
-here is the larger of the two plus the evaluation error. Bounds and integrality
-are the same on both routes (_SOURCE_BOX_TOL <= ABS_TOL, _TREE_INTEGRALITY_TOL
-== INT_TOL).
+here is the larger of the two plus the evaluation error. The verifier's bound
+and integrality margins also cover the tree's (_SOURCE_BOX_TOL <= ABS_TOL,
+_TREE_INTEGRALITY_TOL <= INT_TOL).
 
 Interval endpoints and evaluation errors are outward binary64 enclosures.
 Source identities, projections and final sides use exact rationals. Only

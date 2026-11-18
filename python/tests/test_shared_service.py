@@ -187,13 +187,25 @@ def test_source_tolerance_points_survive_actual_verifier(case):
     assert verify_point(m,point).ok
 
 
-@pytest.mark.parametrize('case',['off','capacity','packing'])
+def _tree_points(case):
+    if case=='off':return [0,9e-5,0,0,0]
+    if case=='capacity':return [0,9e-5,0,1,0]
+    # Box, integrality and row allowances together: service below zero,
+    # unrounded indicators, and loads 9.9e-5 above their links.
+    s,y=-9e-7,(9e-6,9e-6) if case=='off-extreme' else (1-9e-6,9e-6)
+    t=[y[0]+9.9e-5,y[1]+9.9e-5]
+    if case=='capacity-extreme':t[0]=(9.9e-5+s*y[0])/(s+y[0])
+    return [s,*t,*y]
+
+
+@pytest.mark.parametrize('case',['off','capacity','off-extreme','capacity-extreme','packing'])
 def test_source_points_the_tree_row_check_accepts_survive(case):
     """The tree accepts an absolute 1e-4 row violation, unrounded; the verifier does not.
 
     off: the link t0 <= y0 is violated by 9e-5 with y0 = 0. capacity: the
-    capacity row is violated by 9e-5 with y0 = 1. packing: at scale 1e-5 the
-    absolute allowance admits two selectors, so the separator must refuse.
+    capacity row is violated by 9e-5 with y0 = 1. The extreme cases add the
+    box and integrality allowances. packing: at scale 1e-5 the absolute
+    allowance admits two selectors, so the separator must refuse.
     """
     from discopt._tape_nlp_evaluator import make_evaluator
     from discopt.solver import _check_constraint_feasibility
@@ -210,7 +222,7 @@ def test_source_points_the_tree_row_check_accepts_survive(case):
     if case=='packing':
         assert not rows
         return
-    point=np.asarray({'off':[0,9e-5,0,0,0],'capacity':[0,9e-5,0,1,0]}[case],dtype=float)
+    point=np.asarray(_tree_points(case),dtype=float)
     n=len(m._constraints)
     assert not verify_point(m,point).ok
     assert _check_constraint_feasibility(make_evaluator(m),point,[-1e20]*n,[0.0]*n)
