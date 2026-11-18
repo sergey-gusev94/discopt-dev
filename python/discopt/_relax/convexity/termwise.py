@@ -1178,15 +1178,23 @@ def _objective_error(model, indices, box, work):
     Forward error analysis of binary64 evaluation: each node carries an
     enclosure of its exact value over ``box`` and a bound on the error of its
     native value. Each operation errs by at most ``_UNIT`` relative plus
-    ``_TINY`` absolute. A maximal sum may be evaluated in any order and may
-    pass through products with a constant, so it is bounded as a sum of all
-    its terms with one rounding per term and per constant product. Supported:
-    scalar constants and variables, ``+``, ``-``, negation, ``*``, ``/`` and
-    ``log``; anything else refuses.
+    ``_TINY`` absolute. The tape folds constant factors and constant divisors
+    into one coefficient, outside in, and multiplies each summand by it; a
+    maximal sum may be added in any order. So a cluster of sums, negations and
+    constant factors or divisors is bounded as a sum of all its terms, with one
+    rounding per term and per folded constant, and every folded coefficient
+    must stay zero or within ``[1 / _HUGE, _HUGE]`` so that folding neither
+    underflows nor overflows. Supported: scalar constants and variables, ``+``,
+    ``-``, negation, ``*``, ``/`` and ``log``; anything else refuses. The
+    evaluator must be the native tape.
     """
-    from discopt._tape_nlp_evaluator import tape_backend_requested
+    from discopt._tape_nlp_evaluator import TapeNLPEvaluator, make_evaluator
 
-    if not tape_backend_requested():
+    try:
+        evaluator = make_evaluator(model)
+    except ImportError:
+        raise Refuse("objective evaluator") from None
+    if type(evaluator) is not TapeNLPEvaluator:
         raise Refuse("objective evaluator")
     memo = {}
     premise = []
@@ -1200,13 +1208,26 @@ def _objective_error(model, indices, box, work):
             raise Refuse("objective evaluation range")
         return v, e
 
-    def additive(node):
-        return (isinstance(node, BinaryOp) and node.op in {"+", "-"}) or (
-            isinstance(node, UnaryOp) and node.op == "neg"
-        )
-
     def scalar_constant(node):
         return isinstance(node, Constant) and node.value.ndim == 0
+
+    def constant_factor(node):
+        """``(factor, other, divides)`` for a product with or quotient by a constant."""
+        if isinstance(node, BinaryOp) and node.op == "*":
+            if scalar_constant(node.left):
+                return node.left, node.right, False
+            if scalar_constant(node.right):
+                return node.right, node.left, False
+        if isinstance(node, BinaryOp) and node.op == "/" and scalar_constant(node.right):
+            return node.right, node.left, True
+        return None
+
+    def foldable(node):
+        return (
+            (isinstance(node, BinaryOp) and node.op in {"+", "-"})
+            or (isinstance(node, UnaryOp) and node.op == "neg")
+            or constant_factor(node) is not None
+        )
 
     def cluster(root):
         value = Enclosure.point(Q(0))
@@ -1223,21 +1244,29 @@ def _objective_error(model, indices, box, work):
                 stack.append((node.left, scale))
                 stack.append((node.right, scale if node.op == "+" else -scale))
                 continue
-            if isinstance(node, BinaryOp) and node.op == "*":
-                pair = (node.left, node.right) if scalar_constant(node.left) else (
-                    (node.right, node.left) if scalar_constant(node.right) else None
-                )
-                if pair is not None and additive(pair[1]):
-                    rounds += 1  # the constant product's own rounding
-                    stack.append((pair[1], work.number(scale * _finite(pair[0].value))))
-                    continue
+            folded = constant_factor(node)
+            if folded is not None:
+                factor, other, divides = folded
+                c = _finite(factor.value)
+                if divides:
+                    if not c:
+                        raise Refuse("objective division by zero")
+                    scale = work.number(scale / c)
+                else:
+                    scale = work.number(scale * c)
+                if scale and not 1 / _HUGE <= abs(scale) <= _HUGE:
+                    raise Refuse("folded objective coefficient range")
+                rounds += 1  # the coefficient's own rounding
+                stack.append((other, scale))
+                continue
             v, e = evaluate(node)
             rounds += 1
             factor = abs(scale)
-            term = Enclosure.point(scale) * v
-            value = value + term
+            value = value + Enclosure.point(scale) * v
             error = work.number(error + factor * e)
             size = work.number(size + factor * magnitude(v))
+            if size > _HUGE:
+                raise Refuse("objective evaluation range")
         error = error + rounds * (_UNIT * (size + error) + _TINY)
         return checked(value, error)
 
@@ -1253,7 +1282,7 @@ def _objective_error(model, indices, box, work):
             if lo is None or hi is None:
                 raise Refuse("unbounded objective column")
             result = checked(Enclosure(lo, hi), Q(0))
-        elif additive(node):
+        elif foldable(node):
             result = cluster(node)
         elif isinstance(node, BinaryOp) and node.op in {"*", "/"}:
             (a, ea), (b, eb) = evaluate(node.left), evaluate(node.right)

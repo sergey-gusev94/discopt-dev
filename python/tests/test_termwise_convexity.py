@@ -503,6 +503,53 @@ def test_verified_bound_pays_the_native_objective_evaluation_error(monkeypatch):
     # Without cancellation the charge is at rounding scale.
     m = build(lambda t, x: 10 - dm.log(t * x))
     bound = verified_bound(m, [2.0, 2.0], time.perf_counter() + 5)
+    if not termwise._libm_premise():
+        assert bound is None  # the log premise refuses off the audited platforms
+        return
     monkeypatch.setattr(termwise, "_objective_error", lambda *args: Q(0))
     uncharged = verified_bound(m, [2.0, 2.0], time.perf_counter() + 5)
     assert bound is not None and uncharged - 1e-12 <= bound < uncharged
+
+
+@pytest.mark.parametrize("sense", ["min", "max"])
+@pytest.mark.parametrize("exponents", [(400, 400, 383, -600, -600), (-600, -600, 600, 600)])
+def test_a_folded_coefficient_out_of_range_refuses(sense, exponents):
+    import numpy as np
+    from discopt._relax.convexity.termwise import verified_bound
+
+    m = dm.Model()
+    t = m.continuous("t", lb=1, ub=2)
+    x = m.continuous("x", lb=1, ub=2)
+    y = m.continuous("y", lb=1, ub=2)
+    e = 10 - dm.log(t * x)
+    # The tape folds the factors outside in: 2**-600 * 2**-600 underflows (or,
+    # in the second case, a later factor overflows) although every node value
+    # of the stored expression is in range.
+    for k in exponents:
+        e = (2.0**k * e) + 0
+    (m.minimize(e + y) if sense == "min" else m.maximize(-(e + y)))
+    assert prepare(m).acted
+    assert verified_bound(m, [2.0, 2.0, 1.0], time.perf_counter() + 5) is None
+    # The public solve then falls back to the ordinary search, whose bound is
+    # its own; none comes from the convexity proof.
+    result = m.solve(time_limit=5, threads=1, deterministic=True)
+    assert result.bound_source != "convex_proof"
+
+
+def test_a_bound_above_the_incumbent_is_withdrawn_before_the_gap_test(monkeypatch):
+    from discopt._relax.convexity import termwise
+
+    m = dm.Model()
+    t = m.continuous("t", lb=1, ub=2)
+    x = m.continuous("x", lb=1, ub=2)
+    m.minimize(10 - dm.log(t * x))
+    calls = []
+
+    def above(model, point, deadline):
+        calls.append(point)
+        return 100.0
+
+    monkeypatch.setattr(termwise, "verified_bound", above)
+    result = m.solve(time_limit=10, threads=1, deterministic=True)
+    assert calls
+    assert not (result.bound_valid and result.bound is not None and result.bound > result.objective)
