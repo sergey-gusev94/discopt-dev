@@ -286,6 +286,9 @@ def _capture(model, work):
 _UNIT = Fraction(1, 2**53)
 #: Largest absolute error of one rounding into the subnormal range.
 _UNDERFLOW = Fraction(1, 2**1074)
+#: Magnitude limits that keep every value and reciprocal far from overflow.
+_HUGE = Fraction(2**500)
+_SMALL = Fraction(1, 2**500)
 
 
 def _native_error(expression, bounds, variables, work):
@@ -295,8 +298,9 @@ def _native_error(expression, bounds, variables, work):
     each node carries a bound on its magnitude and on the error of its native
     value. The evaluator may flatten and reorder sums, so every maximal sum is
     bounded as one sum of its terms in any order. A square may be a product or a
-    ``pow`` call, so it is charged four roundings. Each rounding also pays the
-    absolute error of gradual underflow. Divisors and exponents must be literals.
+    ``pow`` call, so it is charged four roundings, and a quotient two. Each
+    rounding also pays the absolute error of gradual underflow. Divisors and
+    exponents must be literals, and magnitudes stay within 2**500.
     """
     from discopt.modeling.core import (
         BinaryOp,
@@ -374,7 +378,10 @@ def _native_error(expression, bounds, variables, work):
                 result = (size, rounded(size, propagated))
             elif node.op == "/":
                 # A literal divisor: size_b is its exact magnitude, error_b zero.
-                result = (size_a / size_b, rounded(size_a / size_b, error_a / size_b))
+                # The quotient may be lowered as a product with a reciprocal.
+                if size_b < _SMALL:
+                    raise _Decline
+                result = (size_a / size_b, rounded(size_a / size_b, error_a / size_b, 2))
             else:  # "**" with exponent 0, 1 or 2
                 power = _scalar(node.right.value)
                 if power == 0:
@@ -384,6 +391,9 @@ def _native_error(expression, bounds, variables, work):
                 else:
                     size = size_a * size_a
                     result = (size, rounded(size, 2 * size_a * error_a + error_a**2, 4))
+        # Values stay far from overflow, so the analysis covers every rounding.
+        if result[0] + result[1] > _HUGE:
+            raise _Decline
         work.check(*result)
         cache[id(node)] = result
     return cache[id(expression)][1]
