@@ -353,6 +353,8 @@ def _scan() -> dict[tuple[str, str], int]:
 # ``counted`` the wall figure is a secondary bound; a deterministic count is the
 #             real one.
 KNOWN: tuple[tuple[str, str, int, str], ...] = (
+    # The complete-only level backstop is capped at 270 seconds.
+    ("solvers/boolean_levels.py", "backstop = started + 0.9 * min(300.0, max(0.0, (deadline - started) / 2))", 1, "derived"),
     # The caller supplies at most 5 seconds TOTAL, including recognition,
     # optional IPM, local fallback and checking. This derived share is <=2.75 s.
     (

@@ -227,10 +227,15 @@ def test_model_solve_entry_frames_unchanged():
     # step calls add no solve-frame locals, with either switch value. Compare
     # with the integration target, which includes earlier enabled features.
     import ast
-    import subprocess
+    import hashlib
+    import json
+    import sys
     from pathlib import Path
 
+    if sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12):
+        pytest.skip("the pinned frame contract is for CPython 3.12")
     root = Path(__file__).resolve().parents[2]
+    fixture = json.loads((Path(__file__).parent / "solve_frame_layout.json").read_text())
 
     def locals_in(source, name):
         tree = ast.parse(source)
@@ -241,15 +246,15 @@ def test_model_solve_entry_frames_unchanged():
         )
         code = compile(ast.Module(body=[node], type_ignores=[]), "<frame audit>", "exec")
         fn = next(c for c in code.co_consts if hasattr(c, "co_varnames"))
-        return fn.co_varnames, fn.co_cellvars
+        layout = (fn.co_varnames, fn.co_cellvars, fn.co_stacksize)
+        return hashlib.sha256(json.dumps(layout).encode()).hexdigest()
 
     for path, name in [
         ("python/discopt/modeling/core.py", "solve"),
         ("python/discopt/solver.py", "solve_model"),
         ("python/discopt/modeling/_recentre.py", "solve_recentred"),
     ]:
-        base = subprocess.check_output(["git", "show", f"origin/main:{path}"], cwd=root, text=True)
-        assert locals_in(base, name) == locals_in((root / path).read_text(), name)
+        assert locals_in((root / path).read_text(), name) == fixture["locals_fingerprints"][path]
 
 
 def test_incomplete_station_refuses_only_station_family():
