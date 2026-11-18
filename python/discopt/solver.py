@@ -14727,12 +14727,12 @@ def _seed_composite_root(entry):
 
 
 def _termwise_proof_acted(model):
-    return (os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "0").lower() in {"1", "true", "yes", "on"}
+    return (os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "1").lower() in {"1", "true", "yes", "on"}
             and getattr(getattr(model, "_termwise_proofs", None), "acted", False))
 
 
 def _termwise_spatial_recheck(model):
-    if os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "0").lower() in {"1", "true", "yes", "on"}:
+    if os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "1").lower() in {"1", "true", "yes", "on"}:
         state = getattr(model, "_termwise_proofs", None)
         return state is not None and state.acted
     return False
@@ -28136,7 +28136,7 @@ def _solve_continuous(
     # A context-restricted exact proof is not an unrestricted boolean. Do not
     # publish the native KKT-based bound from a point outside its recorded box.
     _termwise_bound_valid = False
-    if os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "0").lower() in {"1", "true", "yes", "on"} and certify_convex:
+    if os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "1").lower() in {"1", "true", "yes", "on"} and certify_convex:
         _tw_state = getattr(model, "_termwise_proofs", None)
         if _tw_state is not None and _tw_state.acted:
             from discopt._relax.convexity.termwise import verified_bound
