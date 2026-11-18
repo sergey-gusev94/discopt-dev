@@ -183,22 +183,28 @@ def _polynomial(
     gets the number of nodes the expansion visits, which is at least the number of
     summed products and the operations along any path of the source, the sum of
     the products' ``|coefficient|``, and the same sum weighted by degree (so a
-    constant counts zero), both in binary64.
+    constant counts zero), both in binary64. With ``size``, the expansion refuses
+    unless the sum over products of their constants of magnitude above 1 stays
+    below 2**500: on the cube that bounds the magnitude of every intermediate
+    value of the stored expression, however its products are ordered, so native
+    evaluation neither overflows nor amplifies an underflow beyond 2**500.
     """
     # Distribute using an explicit work stack, rather than copying a growing
     # polynomial for every prefix of the long sums reconstructed from .nl.
     out: Poly = {}
     scale = Fraction(0)
-    visits, magnitude, weighted = 0, 0.0, 0.0
-    pending = [(Fraction(1), (), (root,), 0)]
+    visits, magnitude, weighted, large = 0, 0.0, 0.0, 0.0
+    pending = [(Fraction(1), (), (root,), 0, 1.0)]
     while pending:
-        coefficient, indices, factors, degree = pending.pop()
+        coefficient, indices, factors, degree, big = pending.pop()
         while factors:
             budget.tick()
             visits += 1
             node, factors = factors[-1], factors[:-1]
             if type(node) is Constant:
-                coefficient = budget.number(coefficient * _scalar(node.value))
+                value = _scalar(node.value)
+                coefficient = budget.number(coefficient * value)
+                big *= max(1.0, abs(float(value)))
             elif type(node) is Variable:
                 degree += 1
                 indices = tuple(sorted(set((*indices, owned[id(node)]))))
@@ -216,13 +222,16 @@ def _polynomial(
                         indices,
                         factors + (node.right,),
                         degree,
+                        big,
                     )
                 )
                 factors += (node.left,)
             elif node.op == "*":
                 factors += (node.left, node.right)
             elif node.op == "/":
-                coefficient = budget.number(coefficient / _scalar(node.right.value))
+                value = _scalar(node.right.value)
+                coefficient = budget.number(coefficient / value)
+                big *= max(1.0, 1.0 / abs(float(value))) if value else math.inf
                 factors += (node.left,)
             else:  # validated integer power, including the already-validated x**0
                 factors += (node.left,) * int(_scalar(node.right.value))
@@ -233,6 +242,9 @@ def _polynomial(
         if size is not None:
             magnitude += abs(float(coefficient))
             weighted += abs(float(coefficient)) * degree
+            large += big
+            if not large <= 2.0**500:
+                raise _Refusal("source evaluation range")
         if raw is not None:
             scale = budget.number(scale + abs(coefficient) * max(1, degree))
     if raw is not None:
@@ -343,6 +355,28 @@ def _margin(scale: Fraction, budget: _Budget) -> Fraction:
     return budget.number(_MARGIN_FACTOR * (tolerance + 2 * _INTEGRALITY_TOLERANCE * scale))
 
 
+def _lattice_step(poly: Poly) -> Fraction:
+    """The least nonzero |value| of ``poly`` at a binary point can be no smaller."""
+    terms = [value for value in poly.values() if value]
+    if not terms:
+        return Fraction(0)
+    denominator = math.lcm(*(value.denominator for value in terms))
+    return Fraction(
+        math.gcd(*(int(value * denominator) for value in terms)), denominator
+    )
+
+
+def _rows_exact_at_bits(rows, margins) -> bool:
+    """Whether every binary point within its margin of a row satisfies it exactly.
+
+    A rounded accepted point misses each row by at most its margin. When the
+    row's values at binary points are multiples of a step above that margin,
+    the miss is zero, so the point lies in the private model's exact feasible
+    set, which the private search bounds.
+    """
+    return all(_lattice_step(poly) > margin for (poly, _), margin in zip(rows, margins))
+
+
 def _dominance_shift(size: tuple[int, float, float]) -> Fraction:
     """How far below a binary point the solver may price an accepted point near it.
 
@@ -359,7 +393,9 @@ def _dominance_shift(size: tuple[int, float, float]) -> Fraction:
     transfer of its results, not to this reduction.
     """
     operations, magnitude, scale = size
-    rounding = Fraction(operations) * Fraction(magnitude) / 2**52
+    # Each operation's underflow, at most 2**-1022 even flushed to zero, grows
+    # by at most 2**500 (see :func:`_polynomial`).
+    rounding = Fraction(operations) * (Fraction(magnitude) / 2**52 + Fraction(1, 2**522))
     return 2 * (2 * _INTEGRALITY_TOLERANCE * Fraction(scale) + rounding)
 
 
@@ -611,6 +647,10 @@ class Plan:
     #: How far below a binary point an accepted point near it may price
     #: (:func:`_dominance_shift`); a transferred bound pays it.
     objective_shift: Fraction = Fraction(0)
+    #: Whether the private search's bounds cover every binary point an accepted
+    #: point rounds to: always for a strict cube, and for endpoint rows only when
+    #: each row's lattice step exceeds its margin (:func:`_rows_exact_at_bits`).
+    transfers_bounds: bool = True
 
 
 def _exact_float(value: Fraction) -> float:
@@ -767,6 +807,7 @@ def _prepare(
         margins,
         *_objective_bands(objective_size[0], objective, quotient),
         shift,
+        kind == "strict" or _rows_exact_at_bits(rows, margins),
     )
 
 
@@ -952,6 +993,8 @@ def _payer(plan: Plan, original: Model):
     payment = plan.objective_shift + plan.objective_rounding
 
     def paid(value):
+        if not plan.transfers_bounds:
+            return None  # the private bounds do not cover every rounded point
         if value is None or not math.isfinite(float(value)):
             return None
         exact = Fraction(float(value)) + (payment if maximize else -payment)
@@ -982,6 +1025,8 @@ def _pay_bound(result: SolveResult, plan: Plan, original: Model, tolerances: tup
     if result.bound_valid and result.bound is not None:
         bound = paid(result.bound)
         result._set_bound(bound, valid=bound is not None, source=result.bound_source)
+    else:
+        result._set_bound(None, valid=False)
     _pay_root_bound(result, paid)
     result.gap = reported_gap(result.objective, result.bound)
     if result.gap_certified:

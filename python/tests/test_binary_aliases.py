@@ -1335,7 +1335,9 @@ def test_a_row_missed_inside_the_margin_is_judged_by_the_original_verifier(monke
     assert (judgement.outcome, judgement.reason) == ("refuse", "original feasibility")
     result = _attempt(_entry(original, time_limit=1), solve)
     assert result.objective is None and result.x is None
-    assert result.status == "time_limit" and result.bound == _paid(original, -0.5)
+    # z <= 0.99985 has values off its lattice within the margin: no bound transfers.
+    assert not plan.transfers_bounds
+    assert result.status == "time_limit" and result.bound is None
 
 
 @pytest.mark.parametrize("past", [0.2, 1e-15])
@@ -1702,3 +1704,51 @@ def test_the_reported_root_bound_is_paid_too(monkeypatch, past):
     assert result.root_gap == pytest.approx(
         abs(result.objective - result.root_bound) / abs(result.root_bound)
     )
+
+
+def test_an_endpoint_row_with_values_inside_its_margin_withholds_the_bound():
+    from discopt.validation.feasibility import verify_point
+
+    # The review's model: (1, 1, 0) misses the second row by 5e-5, inside the
+    # tolerances, and prices at -1; the private optimum 0 excludes it.
+    model = dm.Model()
+    x, y, z = model.binary("x"), model.binary("y"), model.binary("z")
+    model.subject_to(x == y)
+    model.subject_to(1e6 * (x + y) <= 2e6 - 5e-5)
+    model.subject_to(z <= 0.5)
+    model.minimize(-y - 10 * z)
+    accepted = verify_point(model, np.array([1.0, 1.0, 0.0]), with_objective=True)
+    assert accepted.ok and accepted.objective == -1
+    plan = aliases.prepare(model)
+    assert plan is not None and plan.kind == "endpoint" and not plan.transfers_bounds
+
+    def solve(**options):
+        if options["model"] is not model:
+            return _result({"x": 0, "y": 0, "z": 0}, objective=0.0, bound=0.0)
+        return _result(status="time_limit", objective=None, bound=None)
+
+    result = _attempt(_entry(model), solve, 1e-3)
+    assert result.bound is None or result.bound <= accepted.objective
+    assert not result.gap_certified
+    # Integer rows keep the transfer.
+    assert aliases.prepare(_endpoint_model()).transfers_bounds
+
+
+def test_a_root_only_bound_is_paid_at_a_budget_exit():
+    original = _endpoint_model()
+
+    def solve(**options):
+        result = _result(status="unknown", objective=None, bound=None, nodes=10)
+        result.root_bound = -1.0
+        return result
+
+    result = _attempt(_entry(original, max_nodes=10), solve)
+    assert result.root_bound == _paid(original, -1.0)
+
+
+def test_a_source_whose_intermediates_leave_the_safe_range_refuses():
+    model = dm.Model()
+    x = model.binary("x")
+    s = 2.0**511 * x + 2.0**511 * x + 2.0**511 * x
+    model.minimize(-0.0625 * ((s * s) * 2.0**-511))
+    assert aliases.prepare(model) is None
