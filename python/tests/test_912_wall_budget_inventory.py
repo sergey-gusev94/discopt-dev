@@ -909,6 +909,14 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "None if math.isinf(left) else time.perf_counter() + 0.5 * left",
         "residual",
     ),
+    # Exclusive-region recognition has a deterministic 100000-work screen cap.
+    # The feature retains a 0.25 s safety backstop with measured
+    # load margin; it can still refuse under exceptional scheduling delays.
+    (
+        "solvers/exclusive_regions.py",
+        "budget.deadline = min(old_deadline, time.perf_counter() + 0.25)",
+        "residual",
+    ),
     # Optional exact proofs that run before the ordinary solve. The clock decides
     # whether a proof finishes or refuses, so machine speed can change the route,
     # though not the answer: a refusal keeps nothing and the ordinary solve goes on.
@@ -1041,8 +1049,9 @@ def test_residual_count_is_visible():
     # 37 -> 38: frustrated-cycle root separation keeps its role-2 clock.
     # 38 -> 40: two polls of the trim-loss protective time share.
     # 40 -> 41: chordal Shor adds its shared five-second safety cap.
-    assert len(residual) == 41, (
-        f"the #912 residual inventory changed ({len(residual)} entries, expected 41). "
+    # 41 -> 42: the exclusive-region screen safety backstop.
+    assert len(residual) == 42, (
+        f"the #912 residual inventory changed ({len(residual)} entries, expected 42). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "
         "backlog — see the module docstring for the evidence and the condition that "

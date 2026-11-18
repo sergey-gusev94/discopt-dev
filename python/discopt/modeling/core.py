@@ -4592,6 +4592,8 @@ _NON_GAP_CERTIFICATE_STATUSES = frozenset({"infeasible"})
 #:   incumbent is simultaneously a valid lower bound.
 #: * ``"root_relaxation"`` -- a rigorous bound proved on the root box alone,
 #:   used when the tree's own bound had to be discarded as tainted.
+#: * ``"exclusive_region_certificate"`` -- a checked geometric and assignment
+#:   lower-bound certificate, independent of the ordinary search frontier.
 #: * ``"lp_dual"`` -- a dual-feasible point of an LP relaxation (weak duality).
 #: * ``"exact_search"`` -- a completed exact finite-domain optimization, with
 #:   an attaining point verified against the original model.
@@ -4603,7 +4605,7 @@ _NON_GAP_CERTIFICATE_STATUSES = frozenset({"infeasible"})
 #: ``"exact_search"`` is a completed exact finite-domain proof whose attainer
 #: passes the original model verifier.
 BOUND_SOURCES = frozenset(
-    {"bnb_tree", "convex_proof", "exact_model", "root_relaxation", "lp_dual", "external_solver", "exact_search", "trim_loss_cells", "neighborhood_tours"}
+    {"bnb_tree", "convex_proof", "exact_model", "root_relaxation", "lp_dual", "external_solver", "exact_search", "trim_loss_cells", "neighborhood_tours", "exclusive_region_certificate"}
 )
 
 #: Statuses that make no claim about the GLOBAL problem (#1148). Imported from
@@ -5030,6 +5032,7 @@ class SolveResult:
         Where a valid bound came from — one of
         :data:`~discopt.modeling.core.BOUND_SOURCES` (``"bnb_tree"``,
         ``"convex_proof"``, ``"root_relaxation"``, ``"lp_dual"``,
+        ``"exclusive_region_certificate"``,
         ``"exact_search"`` for a complete exact finite-domain search, and
         ``"external_solver"`` for an unproved bound from ``solver="scip"``) — or ``None``
         when there is no bound, or when the producer asserted validity without
@@ -6271,6 +6274,19 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
             _SOLVE_OWNED_MODELS.reset(token)
 
 
+# Freeze availability before any solve starts. The disabled path imports no
+# feature code. Preparation and publication return before recursive work.
+_EXCLUSIVE_REGION_POINTS_AVAILABLE = (
+    __import__("os").environ.get("DISCOPT_EXCLUSIVE_REGION_POINTS", "1") == "1"
+)
+if _EXCLUSIVE_REGION_POINTS_AVAILABLE:
+    from discopt.solvers.exclusive_regions import (
+        prepare as _exclusive_regions_prepare,
+        finish as _exclusive_regions_finish,
+        cleanup as _exclusive_regions_cleanup,
+    )
+
+
 _ONEHOT_TRANSPORT_ENABLED = __import__("os").environ.get("DISCOPT_ONEHOT_TRANSPORT_FLOOR", "1") == "1"
 
 
@@ -6333,18 +6349,26 @@ def _solve_leaves_model_unchanged(fn):
         @_functools.wraps(fn)
         def wrapper(model, *args, **kwargs):
             with _solve_owns_model(model) as owner:
-                if owner and _TOURS_AVAILABLE:
-                    args, kwargs = _tours_prepare(model, fn, args, kwargs)
-                if _ONEHOT_TRANSPORT_ENABLED and owner:
-                    result, args, kwargs = _onehot_transport_step(model, fn, args, kwargs)
-                else:
-                    result = None
                 try:
-                    if result is None:
-                        result = fn(model, *args, **kwargs)
-                finally:
+                    if owner and _EXCLUSIVE_REGION_POINTS_AVAILABLE:
+                        _exclusive_regions_prepare(model, args, kwargs, fn.__name__)
+                    if owner and _TOURS_AVAILABLE:
+                        args, kwargs = _tours_prepare(model, fn, args, kwargs)
                     if _ONEHOT_TRANSPORT_ENABLED and owner:
-                        _onehot_transport_finish(model, result)
+                        result, args, kwargs = _onehot_transport_step(model, fn, args, kwargs)
+                    else:
+                        result = None
+                    try:
+                        if result is None:
+                            result = fn(model, *args, **kwargs)
+                    finally:
+                        if _ONEHOT_TRANSPORT_ENABLED and owner:
+                            _onehot_transport_finish(model, result)
+                    if owner and _EXCLUSIVE_REGION_POINTS_AVAILABLE:
+                        _exclusive_regions_finish(model, result)
+                finally:
+                    if owner and _EXCLUSIVE_REGION_POINTS_AVAILABLE:
+                        _exclusive_regions_cleanup(model)
             if owner and _TOURS_AVAILABLE:
                 _tours_finish(model, result)
             if owner and getattr(result, "_problem_fingerprint", None) is not None:
@@ -6362,45 +6386,53 @@ def _solve_leaves_model_unchanged(fn):
     @_functools.wraps(fn)
     def wrapper(model, *args, **kwargs):
         with _solve_entry_scope(fn, model) as owner:
-            if owner and _TOURS_AVAILABLE:
-                args, kwargs = _tours_prepare(model, fn, args, kwargs)
-            if owner and _solve_features.enabled(_solve_features.SHARED_SERVICE):
-                import inspect
-                from discopt._relax.shared_service import prepare
-
-                bound = inspect.signature(fn).bind(model, *args, **kwargs)
-                bound.apply_defaults()
-                allowance = bound.arguments.get("time_limit")
-                limit = float(allowance) if allowance is not None else None
-                if limit is None or limit > 0:
-                    started = _time.perf_counter()
-                    rows = prepare(model)
-                    if rows:
-                        model._constraints.extend(rows)
-                        if limit is not None:
-                            allowance = limit - (_time.perf_counter() - started)
-                            # Both solve entries take time_limit immediately after
-                            # the model. Keep all other arguments in their original
-                            # form so ordinary option validators still see them.
-                            if args:
-                                args = (allowance,) + args[1:]
-                            else:
-                                kwargs = {**kwargs, "time_limit": allowance}
-            if _ONEHOT_TRANSPORT_ENABLED and owner:
-                result, args, kwargs = _onehot_transport_step(model, fn, args, kwargs)
-            else:
-                result = None
             try:
-                if result is None and owner and _TRIM_LOSS_CELLS and _solve_features.enabled(_solve_features.TRIM_LOSS):
-                    result, args, kwargs = _trim_loss_step(model, fn, args, kwargs)
-                if result is None:
-                    result = fn(model, *args, **kwargs)
-            finally:
+                if owner and _EXCLUSIVE_REGION_POINTS_AVAILABLE:
+                    _exclusive_regions_prepare(model, args, kwargs, fn.__name__)
+                if owner and _TOURS_AVAILABLE:
+                    args, kwargs = _tours_prepare(model, fn, args, kwargs)
+                if owner and _solve_features.enabled(_solve_features.SHARED_SERVICE):
+                    import inspect
+                    from discopt._relax.shared_service import prepare
+
+                    bound = inspect.signature(fn).bind(model, *args, **kwargs)
+                    bound.apply_defaults()
+                    allowance = bound.arguments.get("time_limit")
+                    limit = float(allowance) if allowance is not None else None
+                    if limit is None or limit > 0:
+                        started = _time.perf_counter()
+                        rows = prepare(model)
+                        if rows:
+                            model._constraints.extend(rows)
+                            if limit is not None:
+                                allowance = limit - (_time.perf_counter() - started)
+                                # Both solve entries take time_limit immediately after
+                                # the model. Keep all other arguments in their original
+                                # form so ordinary option validators still see them.
+                                if args:
+                                    args = (allowance,) + args[1:]
+                                else:
+                                    kwargs = {**kwargs, "time_limit": allowance}
                 if _ONEHOT_TRANSPORT_ENABLED and owner:
-                    _onehot_transport_finish(model, result)
-            if owner and _TRIM_LOSS_CELLS and _solve_features.enabled(_solve_features.TRIM_LOSS):
-                result = _trim_loss_finish(model, result)
-            _retain_solve_entry_bound(fn, result)
+                    result, args, kwargs = _onehot_transport_step(model, fn, args, kwargs)
+                else:
+                    result = None
+                try:
+                    if result is None and owner and _TRIM_LOSS_CELLS and _solve_features.enabled(_solve_features.TRIM_LOSS):
+                        result, args, kwargs = _trim_loss_step(model, fn, args, kwargs)
+                    if result is None:
+                        result = fn(model, *args, **kwargs)
+                finally:
+                    if _ONEHOT_TRANSPORT_ENABLED and owner:
+                        _onehot_transport_finish(model, result)
+                if owner and _TRIM_LOSS_CELLS and _solve_features.enabled(_solve_features.TRIM_LOSS):
+                    result = _trim_loss_finish(model, result)
+                _retain_solve_entry_bound(fn, result)
+                if owner and _EXCLUSIVE_REGION_POINTS_AVAILABLE:
+                    _exclusive_regions_finish(model, result)
+            finally:
+                if owner and _EXCLUSIVE_REGION_POINTS_AVAILABLE:
+                    _exclusive_regions_cleanup(model)
         if owner and _TOURS_AVAILABLE:
             _tours_finish(model, result)
 
