@@ -46,6 +46,7 @@ from discopt.modeling.core import (
     Variable,
     VarType,
 )
+from discopt.validation.feasibility import ABS_TOL, BOUND_REL_TOL, INT_TOL
 
 #: Share of ``max(1, |rhs|, max|J x|)`` that ``_check_constraint_feasibility`` accepts.
 _POINT_TOLERANCE = Fraction(1, 10_000)
@@ -387,10 +388,26 @@ def _row_possible(poly, sense, box, budget):
     return miss <= _margin(poly, magnitudes, budget)
 
 
+def _bound_allowance(bound):
+    """How far outside ``bound`` Discopt may still accept an integer.
+
+    The larger of the search's allowance (:data:`_BOUND_MARGIN`) and the
+    verifier's, ``ABS_TOL + BOUND_REL_TOL * |bound|`` plus the integrality
+    tolerance. The added ``INT_TOL`` also covers the verifier's binary64
+    rounding of ``bound -/+ allowance`` while ``|bound| < 1e4``; at larger
+    magnitudes the allowance exceeds 1 and every bound refuses.
+    """
+    verifier = Fraction(ABS_TOL) + Fraction(BOUND_REL_TOL) * abs(Fraction(bound))
+    verifier += Fraction(INT_TOL)
+    return max(_BOUND_MARGIN, verifier)
+
+
 def _integer_range(lo, hi):
     """The integers in a box, refusing if one just outside could still be accepted."""
     lower, upper = math.ceil(lo), math.floor(hi)
-    if Fraction(lo) - (lower - 1) <= _BOUND_MARGIN or (upper + 1) - Fraction(hi) <= _BOUND_MARGIN:
+    if Fraction(lo) - (lower - 1) <= _bound_allowance(lo) or (upper + 1) - Fraction(
+        hi
+    ) <= _bound_allowance(hi):
         raise _Decline("integer bound inside the solver tolerance")
     return lower, upper
 
@@ -969,8 +986,11 @@ def _outward(value, upwards):
     return encoded
 
 
-def solve(model, *, solve_started, time_limit, gap_tolerance, abs_gap_tolerance):
+def solve(model, *, solve_started, time_limit, gap_tolerance, abs_gap_tolerance, starts=()):
     """Run the optional proof and verify its representable original point.
+
+    The caller's gap tolerances and start points decide publication as a
+    proved optimum (:func:`discopt.solvers._publication.exact_optimum`).
 
     Reports the feature's marker line: applicable means the source was captured,
     acted means a result is returned.
@@ -980,7 +1000,7 @@ def solve(model, *, solve_started, time_limit, gap_tolerance, abs_gap_tolerance)
     result = None
     try:
         result = _solve(
-            model, solve_started, time_limit, gap_tolerance, abs_gap_tolerance, admitted
+            model, solve_started, time_limit, gap_tolerance, abs_gap_tolerance, admitted, starts
         )
         return result
     finally:
@@ -992,7 +1012,7 @@ def solve(model, *, solve_started, time_limit, gap_tolerance, abs_gap_tolerance)
         )
 
 
-def _solve(model, solve_started, time_limit, gap_tolerance, abs_gap_tolerance, admitted):
+def _solve(model, solve_started, time_limit, gap_tolerance, abs_gap_tolerance, admitted, starts):
     """The attempt itself. ``admitted`` is passed on to :func:`prove`."""
     allowance = min(2.0, max(0.0, float(time_limit) - (time.perf_counter() - solve_started)))
     if allowance <= 0:
@@ -1009,22 +1029,23 @@ def _solve(model, solve_started, time_limit, gap_tolerance, abs_gap_tolerance, a
         import numpy as np
 
         from discopt.solvers._gap import reported_gap
-        from discopt.validation.feasibility import verify_point
+        from discopt.solvers._publication import exact_optimum
 
         flat = np.asarray([float(x) for x in point])
-        check = verify_point(model, flat, with_objective=True)
-        if not check.ok or check.objective is None or not math.isfinite(check.objective):
+        published = exact_optimum(
+            model,
+            flat,
+            _outward(sign * value, upwards=(sign < 0)),
+            gap_tolerance=gap_tolerance,
+            abs_gap_tolerance=abs_gap_tolerance,
+            exact=sign * value,
+            starts=starts,
+        )
+        if published is None:
             return None
-        objective = float(check.objective)
-        bound = _outward(sign * value, upwards=(sign < 0))
-        # The complete-proof exception uses an absolute epsilon in objective units,
-        # including outward bound transport, never a relative or ulp allowance.
-        epsilon = Fraction(1, 10**9)
-        native = sign * Fraction(objective)
-        if abs(native - value) > epsilon or abs(native - sign * Fraction(bound)) > epsilon:
-            return None
+        objective, bound = published
         gap = reported_gap(objective, bound, abs_tol=abs_gap_tolerance)
-        if gap is None or abs(objective - bound) > abs_gap_tolerance and gap > gap_tolerance:
+        if gap is None:
             return None
         wall = time.perf_counter() - solve_started
         if wall >= time_limit:

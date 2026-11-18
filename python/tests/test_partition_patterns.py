@@ -712,3 +712,24 @@ print(json.dumps(dict(status=r.status, objective=r.objective, bound=r.bound)))
             assert "applicable=0 acted=0 seconds=" in run.stdout
             assert "reason=row side" in run.stdout
     assert records == [dict(status="optimal", objective=1.0, bound=1.0)] * 2
+
+
+@pytest.mark.parametrize(
+    "incumbent, seeded", [(None, True), (6.0, True), (5.0, True), (4.0, False)]
+)
+def test_seeding_compares_the_bound_with_the_trees_incumbent(monkeypatch, incumbent, seeded):
+    import types
+
+    import discopt.solvers.partition_patterns as feature
+
+    monkeypatch.setattr(feature, "_mapped_bound", lambda model, state: 5.0)
+    model = types.SimpleNamespace()
+    model.__dict__[feature._BINDING] = {}
+    seeds = []
+    tree = types.SimpleNamespace(
+        incumbent=lambda: None if incumbent is None else (None, incumbent),
+        seed_root_bound=seeds.append,
+    )
+    feature.seed_tree(tree, model)
+    assert seeds == ([5.0] if seeded else [])
+    assert (feature._BINDING in model.__dict__) == seeded

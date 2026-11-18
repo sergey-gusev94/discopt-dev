@@ -14150,6 +14150,7 @@ def _prepare_nuclear_entry(entry):
     node_callback = entry['node_callback']
     time_limit = entry['time_limit']
     warm_start = entry['warm_start']
+    initial_point = entry['initial_point']
 
     if _solve_features.enabled(_solve_features.NUCLEAR):
         _nuclear_started = time.perf_counter()
@@ -14170,7 +14171,14 @@ def _prepare_nuclear_entry(entry):
             _nuclear_match = eigenvalue_bound(
                 model, deadline=_nuclear_started + float(time_limit)
             )
-        if _nuclear_match is not None:
+        _nuclear_crossed = False
+        if _nuclear_match is not None and initial_point is not None:
+            from discopt.solvers._publication import starts_beat
+
+            # Compare the caller's start point, the only possible incumbent
+            # before search, with the bound before tightening or publishing.
+            _nuclear_crossed = starts_beat(model, [initial_point], -_nuclear_match[1])
+        if _nuclear_match is not None and not _nuclear_crossed:
             _nuclear_index, _nuclear_upper = _nuclear_match
             _nuclear_var = model._variables[_nuclear_index]
             if float(_nuclear_var.lb) <= _nuclear_upper:
@@ -14351,12 +14359,16 @@ def _try_finite_proof_entries(entry):
             and highs_options is None
             and ipopt_options is None
         ):
+            from discopt.solvers._publication import start_points
             from discopt.solvers.grid_counts import solve_grid_counts
 
             _grid_result = solve_grid_counts(
                 model,
                 started=_solve_t0,
                 deadline=min(_solve_t0 + float(time_limit), time.perf_counter() + 1.0),
+                gap_tolerance=gap_tolerance,
+                abs_gap_tolerance=abs_gap_tol,
+                starts=start_points(initial_point, warm_start),
             )
             if _grid_result is not None:
                 return _grid_result
@@ -14427,6 +14439,8 @@ def _try_finite_proof_entries(entry):
                     _solve_t0 + float(time_limit),
                     _reflection_deadline if _reflection_deadline is not None else math.inf,
                 ),
+                gap_tolerance=gap_tolerance,
+                abs_gap_tolerance=abs_gap_tol,
             )
             if _reflection_result is not None:
                 return _reflection_result
@@ -14502,11 +14516,13 @@ def _try_finite_proof_entries(entry):
             and decomposition is None and nlp_bb is not True
             and milp_backend is None and not _tree_opts and not kwargs
         ):
+            from discopt.solvers._publication import start_points
             from discopt.solvers.finite_fibers import solve as _solve_finite_fibers
 
             _finite_result = _solve_finite_fibers(
                 model, solve_started=_solve_t0, time_limit=time_limit,
                 gap_tolerance=gap_tolerance, abs_gap_tolerance=abs_gap_tol,
+                starts=start_points(initial_point, warm_start),
             )
             if _finite_result is not None:
                 return _finite_result
@@ -14611,6 +14627,8 @@ def _try_boolean_entry(entry):
     """Complete this optional stage before the ordinary caller resumes."""
     _feasibility_callbacks = entry['_feasibility_callbacks']
     _has_bb_callbacks = entry['_has_bb_callbacks']
+    abs_gap_tol = entry['abs_gap_tol']
+    gap_tolerance = entry['gap_tolerance']
     _solve_t0 = entry['_solve_t0']
     _solver = entry['_solver']
     branching_rule = entry['branching_rule']
@@ -14644,6 +14662,7 @@ def _try_boolean_entry(entry):
             and not kwargs
             and gdp_method == "big-m"
         ):
+            from discopt.solvers._publication import start_points
             from discopt.solvers.boolean_exact import try_solve_boolean
 
             _boolean_result = try_solve_boolean(
@@ -14652,6 +14671,9 @@ def _try_boolean_entry(entry):
                     _solve_t0 + float(time_limit),
                     time.perf_counter() + min(0.5, 0.05 * float(time_limit)),
                 ),
+                gap_tolerance=gap_tolerance,
+                abs_gap_tolerance=abs_gap_tol,
+                starts=start_points(entry['initial_point'], entry['warm_start']),
             )
             if _boolean_result is not None:
                 _boolean_result.wall_time = time.perf_counter() - _solve_t0

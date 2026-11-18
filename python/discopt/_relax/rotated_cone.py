@@ -566,7 +566,9 @@ class SourceGuard:
                 result.gap_certified = False
             else:
                 allowance = max(absolute, relative * max(1.0, abs(self.best_objective)))
-                if bound > self.best_objective + allowance:
+                # A paid bound above a source-checked incumbent contradicts its
+                # allowances: drop and report it, never keep it within a gap.
+                if bound > self.best_objective:
                     result.bound = None
                     result.bound_valid = False
                     result.gap = None

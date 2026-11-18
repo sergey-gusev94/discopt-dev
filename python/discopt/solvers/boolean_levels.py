@@ -31,7 +31,6 @@ from discopt.solvers.boolean_exact import (
     _check_bits,
     _Decline,
     _float_exact,
-    _native_objective,
     _quadratic_choice,
     _rational,
     _Source,
@@ -288,8 +287,21 @@ def _exact_tree(source, root, values, budget):
     return cache[id(root)]
 
 
-def try_solve_levels(model, *, deadline, activity=None, max_action_seconds=300.0):
-    """Return only a source-checked complete result; no partial publication."""
+def try_solve_levels(
+    model,
+    *,
+    deadline,
+    activity=None,
+    max_action_seconds=300.0,
+    gap_tolerance=1e-4,
+    abs_gap_tolerance=None,
+):
+    """Return only a source-checked complete result; no partial publication.
+
+    The caller's gap tolerances decide publication as a proved optimum
+    (:func:`discopt.solvers._publication.exact_optimum`). The caller admits no
+    start point, so no incumbent exists.
+    """
     if len(model._constraints) > 1:
         return None
     if activity is None:
@@ -509,13 +521,24 @@ def try_solve_levels(model, *, deadline, activity=None, max_action_seconds=300.0
         # Failed declarations refuse here and raise on the ordinary path.
         model.validate()
         shared_started = time.perf_counter()
-        from discopt.validation.feasibility import verify_point
+        # Ordinary solving imports both modules the publication check uses.
+        import discopt.solver  # noqa: F401
+        import discopt.validation.feasibility  # noqa: F401
+        from discopt.solvers._gap import reported_gap
+        from discopt.solvers._publication import exact_optimum
 
         activity["shared_import_seconds"] = time.perf_counter() - shared_started
-        native = verify_point(model, flat, with_objective=True)
-        if not native.ok:
-            raise _Decline("native original check")
-        witness_objective, gap = _native_objective(native.objective, minimum, sign)
+        published = exact_optimum(
+            model,
+            flat,
+            sign * minimum_float,
+            gap_tolerance=gap_tolerance,
+            abs_gap_tolerance=abs_gap_tolerance,
+        )
+        if published is None:
+            raise _Decline("publication as a proved optimum")
+        witness_objective, bound = published
+        gap = reported_gap(witness_objective, bound)
         if time.perf_counter() >= check_budget.deadline:
             raise _Decline("check deadline")
         packed = {}
@@ -528,7 +551,7 @@ def try_solve_levels(model, *, deadline, activity=None, max_action_seconds=300.0
         return SolveResult(
             status="optimal",
             objective=witness_objective,
-            bound=sign * minimum_float,
+            bound=bound,
             gap=gap,
             x=packed,
             wall_time=time.perf_counter() - started,

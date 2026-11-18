@@ -10,6 +10,7 @@ from fractions import Fraction as F
 from itertools import product
 
 import discopt.modeling as dm
+import numpy as np
 import pytest
 from discopt.solvers.finite_fibers import (
     _Budget,
@@ -442,13 +443,37 @@ def test_a_bound_just_past_an_integer_refuses(ub):
     assert proof(model) is None
 
 
-def test_a_large_exact_integer_bound_does_not_refuse():
+def test_an_exact_integer_bound_does_not_refuse_below_the_verifier_allowance():
     model = dm.Model()
-    x = model.integer("x", lb=-500_000, ub=500_000)
+    x = model.integer("x", lb=-5_000, ub=5_000)
     model.minimize((x - 2) ** 2)
     answer = proof(model)
     assert answer is not None
     assert answer[1] == 0
+
+
+@pytest.mark.parametrize("lb, ub", [(100.001, 110), (0, 500_000)], ids=["near", "large"])
+def test_an_integer_the_verifiers_bound_allowance_admits_refuses(lb, ub):
+    """The verifier accepts x = 100 under lb = 100.001, and x = 500_001 under ub = 500_000."""
+    from discopt.validation.feasibility import check_variable_bounds
+
+    model = dm.Model()
+    x = model.integer("x", lb=lb, ub=ub)
+    model.minimize((x - 2) ** 2)
+    outside = math.floor(lb) if lb != math.floor(lb) else ub + 1
+    assert check_variable_bounds(model, np.array([float(outside)])).ok
+    assert proof(model) is None
+
+
+def test_the_callers_tolerance_and_start_points_decide_publication():
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=10)
+    model.minimize((x - 2.4) ** 2)
+    options = dict(solve_started=time.perf_counter(), time_limit=10, gap_tolerance=1e-4)
+    assert solve(model, abs_gap_tolerance=1e-6, **options) is not None
+    # A fractional start point prices below the integer optimum.
+    assert solve(model, abs_gap_tolerance=1e-6, starts=[np.array([2.4])], **options) is None
+    assert solve(model, abs_gap_tolerance=1e-6, starts=[np.array([3.0])], **options) is not None
 
 
 def _row(values):

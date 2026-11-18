@@ -535,7 +535,22 @@ def integers(poly, n, denominator):
     return constant, a, q
 
 
-def attempt(model, seconds, *, stats=None, scan_only=False, search_limit=200_000_000):
+def attempt(
+    model,
+    seconds,
+    *,
+    stats=None,
+    scan_only=False,
+    search_limit=200_000_000,
+    gap_tolerance=1e-4,
+    abs_gap_tolerance=None,
+):
+    """A proved optimum, a bound certificate, or a refusal.
+
+    The caller's gap tolerances decide publication as a proved optimum
+    (:func:`discopt.solvers._publication.exact_optimum`). The caller admits no
+    start point, so no incumbent exists.
+    """
     if stats is None:
         stats = {}
     from discopt._rust import PartitionPool
@@ -784,21 +799,29 @@ def attempt(model, seconds, *, stats=None, scan_only=False, search_limit=200_000
     exact_obj = sum(c * math.prod(values[v] for v in m) for m, c in source_obj.items())
     if exact_obj != kappa + Q(bound, denominator * 65536):
         raise Refusal("objective identity")
-    from discopt.validation.feasibility import verify_point
+    from discopt.solvers._gap import reported_gap
+    from discopt.solvers._publication import exact_optimum
 
-    flat = np.array([float(v) for v in values])
-    if not verify_point(model, flat, with_objective=True).ok:
-        raise Refusal("native verification")
     value = float(sign * exact_obj)
     if Q(value) != sign * exact_obj:
         raise Refusal("nonrepresentable objective")
+    published = exact_optimum(
+        model,
+        [float(v) for v in values],
+        value,
+        gap_tolerance=gap_tolerance,
+        abs_gap_tolerance=abs_gap_tolerance,
+    )
+    if published is None:
+        raise Refusal("publication as a proved optimum")
+    objective, bound = published
     if time.perf_counter() >= budget.deadline:
         raise Refusal("verification deadline")
     return SolveResult(
         status="optimal",
-        objective=value,
-        bound=value,
-        gap=0.0,
+        objective=objective,
+        bound=bound,
+        gap=reported_gap(objective, bound),
         x={v.name: np.array(float(x)).reshape(v.shape) for v, x in zip(variables, values)},
         wall_time=time.perf_counter() - budget.start,
         node_count=0,
@@ -1022,7 +1045,14 @@ def enter(entry):
             or not entry.get("presolve", True)
         ):
             raise Refusal("unsupported options")
-        result = attempt(model, float(entry["time_limit"]), stats=state, search_limit=_SEARCH_LIMIT)
+        result = attempt(
+            model,
+            float(entry["time_limit"]),
+            stats=state,
+            search_limit=_SEARCH_LIMIT,
+            gap_tolerance=entry.get("gap_tolerance", 1e-4),
+            abs_gap_tolerance=entry.get("abs_gap_tolerance"),
+        )
         if isinstance(result, BoundCertificate):
             state.update(
                 safe=transported_bound(model, result),
@@ -1064,6 +1094,13 @@ def seed_tree(tree, model):
     try:
         value = _mapped_bound(model, state)
     except (Refusal, ValueError, OverflowError):
+        return
+    # Compare with any incumbent the tree already holds, in its minimization
+    # units, before the bound can prune. A crossing withdraws the certificate.
+    incumbent = tree.incumbent()
+    if incumbent is not None and not float(incumbent[1]) >= value:
+        model.__dict__.pop(_BINDING, None)
+        state["reason"] = "bound exceeds incumbent before seeding"
         return
     tree.seed_root_bound(value)
     state["seeded"] = state.get("seeded", 0) + 1

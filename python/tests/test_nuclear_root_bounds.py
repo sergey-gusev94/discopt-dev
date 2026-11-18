@@ -1093,3 +1093,14 @@ def test_unpublishable_proposal_preserves_time_limit(monkeypatch):
     monkeypatch.setattr(feature, "_recognize", unusable)
     monkeypatch.setattr(solver, "_solve_pounce_route", native)
     solver.solve_model(model, solver="pounce", time_limit=original)
+
+
+@pytest.mark.integration
+def test_a_start_point_beyond_the_bound_refuses_before_tightening(monkeypatch, capfd):
+    model, lam = _reload_model()
+    upper = _bound(model)[1]
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    monkeypatch.setenv("DISCOPT_NUCLEAR_ROOT_BOUNDS", "1")
+    result = model.solve(time_limit=5, max_nodes=1, initial_solution={lam: upper + 1.0})
+    assert "[feature] name=nuclear-root-bounds applicable=1 acted=0 " in capfd.readouterr().out
+    assert result.bound is None or result.bound < -upper
