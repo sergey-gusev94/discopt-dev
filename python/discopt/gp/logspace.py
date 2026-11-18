@@ -297,8 +297,8 @@ class _Plan:
                     math.isfinite(self.high[target]) and v - radius > self.high[target]
                 ):
                     continue
-                if max(v - radius, Q(self.low[target])) <= 0:
-                    raise Refusal()
+                # The tube's lower end is cut by the target's final positive
+                # lower bound in build(); every logged column needs one.
                 values.append((v, code))
             if not values or len(values) > 256:
                 raise Refusal()
@@ -773,11 +773,12 @@ class _Plan:
                 lower = c * (1 + objective_margin if c < 0 else 1 - objective_margin) / 4
                 if c > 0 and _nonlinear(k):
                     # At the rounded lift of integer columns, x_hat/x lies in
-                    # [1 - iota/(1 - iota), 1/(1 - iota)] and x_hat**a <= x**a / (1 - 2*iota)**|a|.
-                    power = math.ceil(
-                        sum(abs(a) for j, a in k if self.types[j] != VarType.CONTINUOUS)
-                    )
-                    lower *= (1 - 2 * self.inttau) ** power
+                    # [1 - iota/(1 - iota), 1/(1 - iota)], so x_hat**a <= x**a / (1 - 2*iota)**|a|,
+                    # and (1 - 2*iota)**P >= 1 - 2*iota*P.
+                    power = sum(abs(a) for j, a in k if self.types[j] != VarType.CONTINUOUS)
+                    if 2 * self.inttau * power >= Q(1, 2):
+                        raise Refusal()
+                    lower *= 1 - 2 * self.inttau * power
                 terms = negative if c < 0 else positive
                 if not k:
                     terms.append(_direct(lower))

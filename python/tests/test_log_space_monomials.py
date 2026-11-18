@@ -650,6 +650,12 @@ def _snapping_model(case):
         m.subject_to(x**0.5 * z <= 3)
         m.minimize(x + z)
         return m, [1 - 9.9e-6, 1.0]
+    if case == "objective":
+        x = m.integer("x", lb=1, ub=3)
+        y = m.continuous("y", lb=1, ub=2)
+        m.subject_to(x**2 * y >= 3.5)
+        m.minimize(x**3 * y)
+        return m, [2 - 9e-6, 1.0]
     x = m.integer("x", lb=1, ub=3)
     y = m.integer("y", lb=1, ub=2)
     m.subject_to(x**50 * y >= 2**50)
@@ -657,7 +663,7 @@ def _snapping_model(case):
     return m, [2 - 9e-6, 1.0]
 
 
-@pytest.mark.parametrize("case", ["carrier", "positivity", "power"])
+@pytest.mark.parametrize("case", ["carrier", "positivity", "power", "objective"])
 def test_lift_contains_points_the_verifier_accepts_after_rounding(case):
     """The verifier checks rows at the rounded copy but keeps the unrounded point."""
     from discopt.validation.feasibility import verify_point
@@ -695,6 +701,27 @@ def test_decoder_tube_is_cut_by_the_positive_target_box():
     m.subject_to(x * t**0.5 >= 0.001)
     m.minimize(x + t)
     assert augment(m) is not m and _Plan(m).codes
+
+
+def test_decoder_target_may_get_its_positive_floor_later():
+    m = dm.Model()
+    t = m.continuous("t", lb=-math.inf, ub=4)
+    b = m.binary("b")
+    x = m.integer("x", lb=1, ub=3)
+    m.subject_to(t == 1 + b)
+    m.subject_to(t**0.5 >= 1)
+    m.subject_to(x * t**0.5 >= 0.9)
+    m.minimize(x + t)
+    assert augment(m) is not m and _Plan(m).codes
+
+
+def test_huge_integer_exponent_in_the_objective_refuses_quickly():
+    m = dm.Model()
+    x = m.integer("x", lb=1.00010101, ub=2)
+    y = m.continuous("y", lb=1, ub=2)
+    m.subject_to(x * y >= 1.5)
+    m.minimize(x**10000000000 * y)
+    assert augment(m) is m
 
 
 def test_failed_source_projection_withdraws_the_bound(monkeypatch):
