@@ -813,6 +813,7 @@ def test_a_positive_bound_below_binary64_still_splits():
 
 
 def test_the_verified_bound_runs_on_a_fresh_thread_off_the_main_thread(monkeypatch):
+    import _thread
     import contextvars
     import threading
 
@@ -824,51 +825,53 @@ def test_the_verified_bound_runs_on_a_fresh_thread_off_the_main_thread(monkeypat
     m.minimize(10 - dm.log(t * x))
     assert prepare(m).acted
     marker = contextvars.ContextVar("marker")
-    calls, results = [], []
-    monkeypatch.setattr(
-        termwise, "_verified_bound",
-        lambda *args: calls.append((threading.current_thread(), marker.get())) or 1.5,
-    )
+    calls = []
 
-    def caller(record=True):
-        marker.set("caller")
-        try:
-            results.append(termwise.verified_bound(m, [2.0, 2.0], time.perf_counter() + 5))
-        except BaseException as exc:  # noqa: BLE001
-            results.append(exc)
-        if record:
-            results.append(threading.current_thread())
+    def route(*args):
+        time.sleep(0.05)  # the caller must wait for the route to end
+        calls.append((threading.get_ident(), marker.get()))
+        return 1.5
 
-    # Off the main thread: a fresh thread, in a copy of the caller's context.
-    worker = threading.Thread(target=caller)
-    worker.start()
-    worker.join()
-    assert results[0] == 1.5 and calls[-1][1] == "caller"
-    assert calls[-1][0] not in (worker, threading.main_thread())
+    def from_thread():
+        results = []
+
+        def caller():
+            marker.set("caller")
+            try:
+                results.append(termwise.verified_bound(m, [2.0, 2.0], time.perf_counter() + 5))
+            except BaseException as exc:  # noqa: BLE001
+                results.append(exc)
+            results.append((threading.get_ident(), len(calls)))
+
+        worker = threading.Thread(target=caller)
+        worker.start()
+        worker.join()
+        return results
+
+    monkeypatch.setattr(termwise, "_verified_bound", route)
+    # Off the main thread: a fresh thread, in a copy of the caller's context,
+    # and the caller returns only after the route has ended.
+    value, (ident, seen) = from_thread()
+    assert value == 1.5 and seen == 1 and calls[-1][1] == "caller" and calls[-1][0] != ident
     # On the main thread, where interrupts arrive: inline, as before.
     if threading.current_thread() is threading.main_thread():
-        caller(record=False)
-        assert calls[-1][0] is threading.main_thread()
+        marker.set("caller")
+        assert termwise.verified_bound(m, [2.0, 2.0], time.perf_counter() + 5) == 1.5
+        assert calls[-1][0] == threading.get_ident()
 
     # No thread to spare: inline on the caller's thread.
-    def no_thread(self):
+    def no_thread(*args):
         raise RuntimeError("can't start new thread")
 
-    start, go = threading.Thread.start, threading.Event()
-    worker = threading.Thread(target=lambda: (go.wait(5), caller()))
-    worker.start()
-    monkeypatch.setattr(threading.Thread, "start", no_thread)
-    go.set()
-    worker.join()
-    monkeypatch.setattr(threading.Thread, "start", start)
-    assert calls[-1][0] is worker
+    monkeypatch.setattr(_thread, "start_new_thread", no_thread)
+    value, (ident, seen) = from_thread()
+    assert value == 1.5 and calls[-1][0] == ident
+    monkeypatch.undo()
     # Errors from the route reach the caller.
     monkeypatch.setattr(termwise, "_verified_bound", lambda *args: 1 / 0)
-    results.clear()
-    worker = threading.Thread(target=caller)
-    worker.start()
-    worker.join()
-    assert isinstance(results[0], ZeroDivisionError)
+    monkeypatch.setenv("DISCOPT_TERMWISE_CONVEXITY", "1")
+    assert isinstance(from_thread()[0], ZeroDivisionError)
+
 
 @pytest.mark.parametrize("shape", ["arki", "disjoint"])
 def test_each_piece_encloses_the_argument_over_its_own_box(monkeypatch, shape):

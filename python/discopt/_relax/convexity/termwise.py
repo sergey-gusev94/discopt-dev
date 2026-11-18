@@ -1620,9 +1620,13 @@ def _on_fresh_thread(fn):
 
     The route reads the model, so the caller must not unwind while it runs.
     Signal handlers, ``KeyboardInterrupt`` included, run only on the main
-    thread, so off it a plain join cannot be interrupted; on the main thread,
-    or if no thread starts, ``fn`` runs here as before.
+    thread (``threading.main_thread()``, which is right whenever ``threading``
+    was first imported there), so on it ``fn`` runs here as before. Off it, the
+    thread is started and awaited with the C-level primitives: the start either
+    creates the thread or raises, in which case ``fn`` runs here, and the wait
+    is one blocking lock acquisition that no handler can interrupt.
     """
+    import _thread
     import contextvars
     import threading
 
@@ -1630,19 +1634,22 @@ def _on_fresh_thread(fn):
         return fn()
     context = contextvars.copy_context()
     outcome = {}
+    done = _thread.allocate_lock()
+    done.acquire()
 
     def run():
         try:
             outcome["value"] = context.run(fn)
         except BaseException as exc:  # noqa: BLE001 - re-raised on the caller's thread
             outcome["error"] = exc
+        finally:
+            done.release()
 
-    thread = threading.Thread(target=run, name="termwise-bound", daemon=True)
     try:
-        thread.start()
+        _thread.start_new_thread(run, ())
     except RuntimeError:
         return fn()
-    thread.join()
+    done.acquire()
     if "error" in outcome:
         raise outcome["error"]
     return outcome["value"]
