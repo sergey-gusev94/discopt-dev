@@ -182,6 +182,18 @@ def test_native_rounding_at_another_point_refuses():
 
 
 @pytest.mark.unit
+def test_published_objective_far_from_the_native_witness_value_refuses():
+    # Near 6e6 the native value at (3, 3) is one ulp below the bound and the
+    # published objective one ulp above it: 1.86e-9 apart.
+    model, (x, y) = _model(lo=2, hi=3)
+    model.minimize(
+        6e6 + 7e-10 * (1e16 + 10 * x + 10 * y + 1 - 1e16) - (x * y) ** -1
+        + (x - 3) ** 2 + (y - 3) ** 2
+    )
+    assert _prove(model) is None
+
+
+@pytest.mark.unit
 def test_native_error_bound_encloses_the_evaluation_at_every_point():
     model, variables = _model(n=3)
     deadline = time.perf_counter() + 10

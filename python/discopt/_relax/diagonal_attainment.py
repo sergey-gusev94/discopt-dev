@@ -501,11 +501,14 @@ def prove_diagonal_attainment(model, *, deadline, abs_gap_tolerance, admitted=No
         closing = _CLOSING_GAP if tolerance >= 1e-9 else Fraction(max(0.0, tolerance))
         if Fraction(upper) - Fraction(lower) > closing:
             return None
-        # The native value at the witness must lie within the closing gap too.
+        # The native value at the witness must lie within the closing gap of the
+        # published bound and objective too.
         witness = verify_point(
             model, np.full(len(model._variables), float(winner)), with_objective=True
         )
-        if not witness or abs(Fraction(witness.objective) - Fraction(lower)) > closing:
+        if not witness or any(
+            abs(Fraction(witness.objective) - Fraction(end)) > closing for end in (lower, upper)
+        ):
             return None
         if time.perf_counter() >= deadline:
             return None
