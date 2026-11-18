@@ -94,6 +94,13 @@ def evaluator_fingerprint(model: "Model") -> Fingerprint:
     one compiled evaluator across bound changes (every B&B node) and parameter
     re-binds.
 
+    It also captures, and pins, the objective's expression and every row body.
+    Solve-time canonicalization (#2090) replaces a body in place, on the same
+    ``Objective`` or ``Constraint`` holder, by its exact canonical form. A key of
+    holders alone then serves a tape compiled from the replaced expression: an
+    evaluator cached before the solve (by ``verify_point``, say) keeps evaluating
+    the binary64-rounded form the rewrite exists to remove.
+
     **``Parameter.value`` is excluded on purpose, and that is a live hazard for
     any value-baking backend.** The JAX evaluator reads parameter values on every
     call, so a re-bind needs no rebuild. A tape bakes them in as constants, so a
@@ -109,6 +116,7 @@ def evaluator_fingerprint(model: "Model") -> Fingerprint:
     block_arrays = tuple(A for A, _x, _sense, _b, _name in _blocks)
     variables = tuple(model._variables)
     parameters = tuple(model._parameters)
+    expressions = (getattr(objective, "expression", None), *_row_bodies(constraints))
     key = (
         id(objective),
         tuple(id(c) for c in constraints),
@@ -120,10 +128,42 @@ def evaluator_fingerprint(model: "Model") -> Fingerprint:
         tuple(id(v) for v in variables),
         tuple(id(p) for p in parameters),
         bool(getattr(model, "_gauss_newton_hessian", False)),
+        tuple(id(e) for e in expressions),
     )
     # Every object whose id() is in `key` is pinned, so no id in it can be
     # recycled onto a different object while this fingerprint lives (#1329).
-    return Fingerprint(key, (objective, constraints, block_arrays, variables, parameters))
+    return Fingerprint(
+        key, (objective, constraints, block_arrays, variables, parameters, expressions)
+    )
+
+
+def _row_bodies(items) -> list:
+    """The body of every row in ``items``, nested rows included.
+
+    Mirrors ``_exact_polynomial.canonicalize_rows_in``, which rewrites these: a
+    ``Constraint``'s ``body``, an indicator's inner row, a disjunction's disjuncts,
+    and lists or tuples of those. Other items have no body that it rewrites.
+    """
+    from discopt.modeling.core import Constraint, _DisjunctiveConstraint, _IndicatorConstraint
+
+    bodies = []
+    stack = []
+    for item in items:  # the common case: a plain row, read without dispatch
+        if type(item) is Constraint:
+            bodies.append(item.body)
+        else:
+            stack.append(item)
+    while stack:
+        item = stack.pop()
+        if isinstance(item, Constraint):
+            bodies.append(item.body)
+        elif isinstance(item, _IndicatorConstraint):
+            stack.append(item.constraint)
+        elif isinstance(item, _DisjunctiveConstraint):
+            stack.append(item.disjuncts)
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
+    return bodies
 
 
 def solution_state_fingerprint(model: "Model") -> tuple:

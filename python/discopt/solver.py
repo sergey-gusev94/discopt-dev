@@ -42146,10 +42146,12 @@ def _add_cut_witness(witnesses: list, x) -> None:
 _mixfix_prepare = _mixfix_prepare_native = None
 if os.environ.get("DISCOPT_MIX_FIX", "1") == "1":
     from discopt.solvers.mix_fix import prepare as _mixfix_prepare, prepare_native as _mixfix_prepare_native
-# Bind the pre-step at import time; it never wraps an entry point.
+# The existing returning pre-step keeps its position and ordinary frame slots.
+# Availability is fixed at the first package import; legacy remains default-on.
+from discopt import _pedigree_features
 _pedigree_step = None
-if os.environ.get("DISCOPT_PEDIGREE_LIFTING", "1") == "1":
-    from discopt._relax.pedigree_lifting import prepare as _pedigree_prepare
+if _pedigree_features.LEGACY or _pedigree_features.DEEP:
+    from discopt._relax.pedigree_deep import prepare as _pedigree_prepare
 
     _pedigree_step = functools.partial(_pedigree_prepare, inspect.signature(solve_model))
 
