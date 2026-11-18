@@ -1499,15 +1499,21 @@ def step(model, fn, args, kwargs):
             # No row is added: the paid bound covers only the verifier route, so
             # it is used only at return, beside an incumbent checked there on the
             # declared model snapshotted now.
-            from discopt._tape_nlp_evaluator import make_evaluator
-            from discopt.validation.feasibility import declared_variables
+            try:
+                from discopt._tape_nlp_evaluator import make_evaluator
+                from discopt.validation.feasibility import declared_variables
 
-            if a.point is not None:
-                for v, value in zip(model._variables, a.point):
-                    v.value = float(value)
-            declared = (make_evaluator(model), declared_variables(model))
-            model._trim_loss_pending = (a, gap, absolute, declared)
-            acted = 1
+                declared = (make_evaluator(model), declared_variables(model))
+            except Exception as reason:
+                declared = None
+                if os.environ.get("DISCOPT_FEATURE_MARKERS", "0") == "1":
+                    print("[trim-loss-cells] refusal=" + str(reason), file=sys.stderr)
+            if declared is not None:
+                if a.point is not None:
+                    for v, value in zip(model._variables, a.point):
+                        v.value = float(value)
+                model._trim_loss_pending = (a, gap, absolute, declared)
+                acted = 1
     elapsed = time.perf_counter() - start
     if result is None and a is not None and fn.__name__ == "solve":
         model._trim_loss_prework = elapsed
