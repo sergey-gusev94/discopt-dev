@@ -672,7 +672,7 @@ def _prepare_pump_floors(outer, rc, args):
     import os
     import time
 
-    if os.environ.get("DISCOPT_PUMP_FLOORS", "1") == "1":
+    if os.environ.get("DISCOPT_PUMP_FLOORS", "0") == "1":
         from discopt._relax.pump_floors import prepare_recentred
 
         started = time.perf_counter()
@@ -688,7 +688,7 @@ def _verify_pump_source(outer, flat):
 
     snapshot = (
         getattr(outer, "_pump_floor_verification", None)
-        if os.environ.get("DISCOPT_PUMP_FLOORS", "1") == "1"
+        if os.environ.get("DISCOPT_PUMP_FLOORS", "0") == "1"
         else None
     )
     if snapshot is None:

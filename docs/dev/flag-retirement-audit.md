@@ -205,7 +205,9 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 54 -->
+<!-- live-solver-math-gates: 55 -->
+
+_54 -> 55 (2026-11-18): `DISCOPT_PUMP_FLOORS` returned to default-OFF pending a fix (its rows do not yet cover the lifted and recentred search routes); opt in with `=1`._
 
 _53 -> 54 (2026-11-14): `DISCOPT_FRUSTRATED_CYCLES` added default-OFF; kept OFF as a documented opt-in after the class C MINLP benchmark decision._
 
@@ -690,7 +692,7 @@ Opt out with `DISCOPT_MIX_FIX=0`.
 
 | Flag | State | Reason and owner |
 | --- | --- | --- |
-| `DISCOPT_PUMP_FLOORS` | **ON by default** | Certified affinity-law pump and station-friction rows, on by default after the class C MINLP benchmark decision: five materially better unfinished models, finished-pair time ratio 0.877 and outside ratio 1.000, with no clear loss. Opt out with `=0`. |
+| `DISCOPT_PUMP_FLOORS` | **OFF by default** | Certified affinity-law pump and station-friction rows. Enabled after the class C MINLP benchmark decision, then switched off pending a fix: the rows do not yet cover the search tree's checks of the factorable-lifted model or of the recentred model. Opt in with `=1`. |
 
 | Gate | Structural class and evidence | Panel | Verdict |
 | --- | --- | --- | --- |
