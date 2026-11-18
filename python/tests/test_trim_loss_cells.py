@@ -925,6 +925,7 @@ def _setup_fee_model():
 
 
 def test_published_bound_pays_the_raw_integer_objective():
+    from discopt._evaluator_cache import solution_state_fingerprint
     from discopt._tape_nlp_evaluator import make_evaluator
     from discopt.validation.feasibility import verify_point
 
@@ -941,10 +942,14 @@ def test_published_bound_pays_the_raw_integer_objective():
     priced = float(make_evaluator(m).evaluate_objective(raw))
     assert priced < float(a.upper) - 400
     assert a.bound <= priced
-    # The direct return publishes this paid bound when the exact-optimum
-    # exception refuses, here because of an earlier result below z.
+    # An earlier result holding that point, priced there, makes the exact
+    # exception refuse; the direct return then publishes the paid bound.
     signature = lambda self, time_limit=60, gap_tolerance=1e-4, abs_gap_tolerance=None: None
-    m._last_solve_result = SimpleNamespace(objective=float(a.exact) - 1)
+    old = SimpleNamespace(
+        objective=priced, x={v.name: float(x) for v, x in zip(a.source.variables, raw)}
+    )
+    old._problem_fingerprint = solution_state_fingerprint(m)
+    m._last_solve_result = old
     result, _, _ = step(m, signature, (), {"time_limit": 60})
     assert result is not None and result.status == "optimal"
     assert result.bound == a.bound <= priced
@@ -965,10 +970,56 @@ def test_direct_exact_optimum_refuses_beyond_epsilon(monkeypatch):
     m = _setup_fee_model()
     a = attempt(m, 60)
     a.native = float(a.exact) + 1.5e-8
-    assert _exact_pair(m, a, None) is None
+    assert _exact_pair(a, None, []) is None
     a.native = float(a.exact)
-    assert _exact_pair(m, a, None) == (1e8 + 1, 1e8 + 1)
-    assert _exact_pair(m, a, 1e-30) == (1e8 + 1, 1e8 + 1)
+    assert _exact_pair(a, None, []) == (1e8 + 1, 1e8 + 1)
+    assert _exact_pair(a, 1e-30, []) == (1e8 + 1, 1e8 + 1)
+    # A known price below z - epsilon, or an unchecked known point, refuses.
+    assert _exact_pair(a, None, [F(1e8 + 1) - F(2, 10**9)]) is None
+    assert _exact_pair(a, None, None) is None
+
+
+def test_exact_return_reverifies_an_earlier_point_of_the_model():
+    # Reviewer's case: objective x - 1e8 y. The earlier point has x 2^-21 below
+    # its exact value; the verifier accepts it 4.8e-7 below the exact optimum,
+    # so the exception refuses and the paid bound is published instead.
+    from discopt._evaluator_cache import solution_state_fingerprint
+
+    m = linear_image()
+    m.minimize(m._variables[3] - 1e8 * m._variables[0])
+    a = attempt(m, 60)
+    assert a.exact == -99999998
+    names = [v.name for v in a.source.variables]
+    point = dict(zip(names, (0.999995, 1.0, 0.0, 2 - 2**-21, 2.0)))
+    old = SimpleNamespace(objective=None, x=point)
+    old._problem_fingerprint = solution_state_fingerprint(m)
+    m._last_solve_result = old
+    signature = lambda self, time_limit=60, gap_tolerance=1e-4, abs_gap_tolerance=None: None
+    result, _, _ = step(m, signature, (), {"time_limit": 60})
+    assert result is not None and result.bound == a.bound < -99999998 - 1e-6
+    # A point the verifier rejects is ignored only if it is from an earlier
+    # model state; for this state it is unchecked, so neither direct pair is
+    # published and the solve continues.
+    old.x = {name: 0.0 for name in names}
+    result, _, _ = step(m, signature, (), {"time_limit": 60})
+    assert result is None and "_trim_loss_pending" in m.__dict__
+    old._problem_fingerprint = "earlier"
+    result, _, _ = step(m, signature, (), {"time_limit": 60})
+    assert result is not None and result.bound == result.objective == -99999998
+
+
+def test_inherited_tree_bound_is_compared_with_the_witness_price():
+    # Reviewer's case: a valid-marked tree bound at the witness's rounded-up
+    # upper lies one ulp above its native price and is not kept.
+    m = _setup_fee_model()
+    a = attempt(m, 60)
+    assert a.upper > a.native
+    r = SolveResult(
+        status="time_limit", objective=None, bound=a.upper, bound_valid=True,
+        bound_source="bnb_tree", gap_certified=False,
+    )
+    r = merge_bound(r, a, 0, 1e-30, m)
+    assert r.bound == a.bound and r.bound_source == "trim_loss_cells"
 
 
 def test_prepaid_scan_polls_deadline_and_propagates_cancellation(monkeypatch):

@@ -1292,26 +1292,60 @@ def _floor(q):
     return value
 
 
-def _exact_pair(model, a, abs_gap_tolerance):
+def _known_prices(model, variables):
+    """Prices of the model's earlier solved point: [] if none, None if unchecked.
+
+    The point is verified on the current model; its verified price and, for the
+    current model state, its returned price are both kept. A point of this
+    state (same solution-state fingerprint, or none recorded) that cannot be
+    verified is an incumbent no covered route checked: None. A failing point
+    from an earlier state of the model is stale and ignored.
+    """
+    from discopt.validation.feasibility import verify_point
+
+    old = getattr(model, "_last_solve_result", None)
+    if old is None:
+        return []
+    current = getattr(old, "_problem_fingerprint", None)
+    if current is not None:
+        from discopt._evaluator_cache import solution_state_fingerprint
+
+        current = current == solution_state_fingerprint(model)
+    x = getattr(old, "x", None)
+    checked = None
+    if isinstance(x, dict):
+        try:
+            flat = np.asarray([float(np.asarray(x[v.name])) for v in variables])
+            checked = verify_point(model, flat, with_objective=True)
+        except (KeyError, TypeError, ValueError):
+            checked = None
+    if checked is None or not checked.ok or checked.objective is None:
+        return [] if current is False else None
+    prices = [F(float(checked.objective))]
+    returned = getattr(old, "objective", None)
+    if current is not False and returned is not None and math.isfinite(float(returned)):
+        prices.append(F(float(returned)))
+    return prices
+
+
+def _exact_pair(a, abs_gap_tolerance, known):
     """The exact-optimum exception's (bound, objective), or None.
 
     The search proves z for every exactly feasible point. The witness is
     exactly feasible with value z and passed the native check with price v.
     Publish v and the largest binary64 at most z (or v if lower) only when
     both lie within epsilon = min(absolute gap tolerance, 1e-9) of z, compared
-    exactly, and no earlier result on the model lies below z - epsilon. The
-    entry gate admits no initial point or warm start.
+    exactly, and every known price lies at or above z - epsilon. The entry
+    gate admits no initial point or warm start.
     """
-    if a.point is None or a.exact is None or a.native is None:
+    if a.point is None or a.exact is None or a.native is None or known is None:
         return None
     z, v = a.exact, a.native
     absolute = 1e-6 if abs_gap_tolerance is None else float(abs_gap_tolerance)
     epsilon = min(F(absolute), F(1, 10**9))
     if not math.isfinite(v) or abs(F(v) - z) > epsilon:
         return None
-    old = getattr(model, "_last_solve_result", None)
-    known = getattr(old, "objective", None)
-    if known is not None and math.isfinite(float(known)) and F(float(known)) < z - epsilon:
+    if any(price < z - epsilon for price in known):
         return None
     lower = min(_floor(z), v)
     if F(v) - F(lower) > epsilon:
@@ -1342,11 +1376,15 @@ def _direct(model, a, start, pair):
     return result
 
 
-def _refuse_merge(result, reason):
-    """Publish nothing from the certificate; report why on the result."""
+def _report_crossing(reason):
     import logging
 
     logging.getLogger(__name__).warning("trim-loss-cells bound withheld: %s", reason)
+
+
+def _refuse_merge(result, reason):
+    """Publish nothing from the certificate; report why on the result."""
+    _report_crossing(reason)
     if result.solver_stats is None:
         result.solver_stats = {}
     result.solver_stats["trim_loss_cells/refused"] = reason
@@ -1397,6 +1435,7 @@ def merge_bound(result, a, gap_tolerance, abs_gap_tolerance, model, declared=Non
         and old > bound
         and (lowest is None or F(float(old)) <= lowest)
         and (a.upper is None or old <= a.upper)
+        and (a.native is None or F(float(old)) <= F(a.native))
     ):
         bound = float(old)
         source = result.bound_source
@@ -1488,11 +1527,18 @@ def step(model, fn, args, kwargs):
             if os.environ.get("DISCOPT_FEATURE_MARKERS", "0") == "1":
                 print("[trim-loss-cells] refusal=" + str(reason), file=sys.stderr)
     if a is not None:
-        # The exact-optimum exception first; otherwise the paid bound.
-        pair = _exact_pair(model, a, absolute)
+        # The exact-optimum exception first; otherwise the paid bound. Both
+        # are compared with the prices of any earlier point of the model.
+        known = _known_prices(model, a.source.variables)
+        pair = _exact_pair(a, absolute, known)
         if pair is None or not _closed(pair[1], pair[0], gap, absolute):
-            pair = (a.bound, a.upper)
-        if _closed(pair[1], pair[0], gap, absolute):
+            pair = None
+            if known is not None and a.upper is not None:
+                if any(price < F(a.bound) for price in known):
+                    _report_crossing("known point below the certified bound")
+                else:
+                    pair = (a.bound, a.upper)
+        if pair is not None and _closed(pair[1], pair[0], gap, absolute):
             result = _direct(model, a, start, pair)
             acted = 1
         else:
