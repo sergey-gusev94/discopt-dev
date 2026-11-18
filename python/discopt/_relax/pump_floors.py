@@ -365,6 +365,13 @@ class Capture:
                         self.defs[v] = ({(u,): -row.p[(u,)] / a}, row, abs(a))
         self.bands = {}
         self.delta = Q(1e-5)
+        # The search tree's row check: an absolute threshold, with integers
+        # within _TREE_INTEGRALITY_TOL and not snapped first. The bands pay it.
+        from discopt.solver import _SOURCE_BOX_TOL, _SOURCE_ROW_TOL, _TREE_INTEGRALITY_TOL
+
+        if _TREE_INTEGRALITY_TOL > self.delta or _SOURCE_BOX_TOL > 1e-6:
+            raise Refusal("tree tolerances")
+        self.tree_row = Q(_SOURCE_ROW_TOL)
 
     def resolve_lifts(self):
         # Resolve initially free lift bounds through their own native checks.
@@ -509,7 +516,11 @@ class Capture:
         side_scale = max(
             abs(row.side), abs(row.native_side) if row.native_side is not None else Q(0)
         )
-        bound = plus((Q(1e-6) * (1 + side_scale), Q(0)), e)
+        # The verifier accepts 1e-6*max(1, |side|, Jacobian terms) at the
+        # snapped point; the search tree accepts an absolute tree_row at the
+        # stored point. Pay the larger threshold; e, D and S follow.
+        threshold = max(Q(1e-6) * (1 + side_scale), self.tree_row)
+        bound = plus((threshold, Q(0)), e)
         bound = plus(bound, scale(D, 2 * Q(1e-6)))
         bound = plus(bound, scale(S, 2 * Q(1e-5)))
         budget.pay(values=bound)

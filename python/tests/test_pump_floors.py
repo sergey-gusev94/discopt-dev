@@ -543,14 +543,41 @@ def test_opus2_head_side_accepted_probe_refuses(inequality):
 
 
 def test_station_witness_needs_its_acceptance_allowance():
+    # The station family refuses here; see the tree-route test below.
     m = tight_station_model(base=1000, resistance=1e6, qu=0.005, total_lower=0)
     x = tight_values(m, q=0.005, base=1000, resistance=1e6, loss=0.0000991)
-    rows = assert_stored_rows(m, x)
-    assert len(rows) == 11
+    rows = assert_stored_rows(m, x, expected_stations=0)
+    assert len(rows) == 2
     assert (
         sum(x[i] for i, v in enumerate(m._variables) if v.name.startswith("P"))
         < 1000 * 0.01 + 1e6 * 0.01**3
     )
+
+
+def test_rows_contain_points_the_tree_row_check_accepts():
+    """The tree accepts an absolute 1e-4 row violation; the verifier does not.
+
+    V == X**2 violated by 9e-5 lowers the loss L = 1e6*V by 90 and the total
+    power from 11 to 10.1. Every derived row must keep that point.
+    """
+    import math
+
+    from discopt.solver import _check_constraint_feasibility
+
+    m = tight_station_model(base=1000, resistance=1e6, qu=0.005, total_lower=0)
+    q, X = 0.005, 0.01
+    V = X * X - 9e-5
+    D = 1e6 * V + 1000
+    vals = dict(q0=q, q1=q, w=math.sqrt(D + q * q), H0=D, H1=D, D=D, L=1e6 * V, V=V)
+    vals.update(T=1000, X=X, P0=q * D, P1=q * D)
+    x = np.array([vals[v.name] for v in m._variables])
+    cap, e, variables = capture(m)
+    assert not verify_point(m, x, evaluator=e, variables=variables).ok
+    lower = [0.0 if c.sense == "==" else -1e20 for c in m._constraints]
+    assert _check_constraint_feasibility(e, x, lower, [0.0] * len(m._constraints))
+    rows, counts = derive(cap)
+    assert counts["pumps"] == 2 and rows
+    assert all(sum(Q(a) * Q(float(x[j])) for j, a in row) >= Q(side) for row, side in rows)
 
 
 def test_recentred_tight_optimal_point_satisfies_every_translated_row():
