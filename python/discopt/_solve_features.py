@@ -16,11 +16,12 @@ FRUSTRATED = "DISCOPT_FRUSTRATED_CYCLES"
 COMPOSITE = "DISCOPT_COMPOSITE_ENVELOPES"
 FRACTIONAL = "DISCOPT_FRACTIONAL_HOMOGENIZATION"
 OPTION = "DISCOPT_OPTION_ZONOTOPES"
+LOWDIM = "DISCOPT_LOW_DIMENSION_ENGINE"
 
 # Features requiring the expanded core._solve_leaves_model_unchanged body.
 # Both body selection and its per-call consumers use these cached decisions.
 # Dissection layouts also uses the baseline body, with its own import snapshot.
-OWNERSHIP_FEATURES = (SHARED_SERVICE, TRIM_LOSS, NUCLEAR, CHORDAL, FRUSTRATED)
+OWNERSHIP_FEATURES = (SHARED_SERVICE, TRIM_LOSS, NUCLEAR, CHORDAL, FRUSTRATED, LOWDIM)
 
 
 # Keep constant-named reads visible to the solver-math flag audit. Each reader
@@ -34,6 +35,7 @@ _READERS = {
         "1", "true", "yes", "on",
     },
     COMPOSITE: lambda: os.environ.get(COMPOSITE, "1") == "1",
+    LOWDIM: lambda: os.environ.get(LOWDIM, "1") == "1",
     OPTION: lambda: os.environ.get(OPTION, "1") == "1",
     FRACTIONAL: lambda: os.environ.get(FRACTIONAL, "1") == "1",
 }

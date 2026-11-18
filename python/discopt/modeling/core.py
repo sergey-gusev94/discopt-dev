@@ -6295,6 +6295,12 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
             _SOLVE_OWNED_MODELS.reset(token)
 
 
+# The box engine is unavailable for this process when off at import.
+_LOWDIM_AVAILABLE = _solve_features.AVAILABLE[_solve_features.LOWDIM]
+if _LOWDIM_AVAILABLE:
+    from discopt.solvers.lowdim import AVAILABLE as _LOWDIM_AVAILABLE, try_solve as _lowdim_try_solve
+
+
 # Freeze availability before any solve starts. The disabled path imports no
 # feature code. Preparation and publication return before recursive work.
 _EXCLUSIVE_REGION_POINTS_AVAILABLE = (
@@ -6421,10 +6427,13 @@ def _solve_leaves_model_unchanged(fn):
     def wrapper(model, *args, **kwargs):
         with _solve_entry_scope(fn, model) as owner:
             try:
-                if owner and _LOCATION_ALLOCATION_AVAILABLE:
+                result = (
+                    _lowdim_try_solve(model, args, kwargs)
+                    if owner and _LOWDIM_AVAILABLE and _solve_features.enabled(_solve_features.LOWDIM)
+                    else None
+                )
+                if result is None and owner and _LOCATION_ALLOCATION_AVAILABLE:
                     result, args, kwargs = _location_allocation_step(model, fn, args, kwargs)
-                else:
-                    result = None
                 if result is None and owner and _EXCLUSIVE_REGION_POINTS_AVAILABLE:
                     _exclusive_regions_prepare(model, args, kwargs, fn.__name__)
                 if result is None and owner and _TOURS_AVAILABLE:

@@ -824,3 +824,10 @@ bound progress is useful. The existing default-on cone feature is independent.
 | Flag | State | Evidence and scope |
 | --- | --- | --- |
 | `DISCOPT_PEDIGREE_DEEP` | **ON by default** after the main-integration decision; opt out with `=0` before import. | The full 60-second main comparison gives two clear pedigree completion gains with no harm and outside ratio 0.999. Legacy lifting and all other main defaults are preserved. Complete exact factor certificates, paid evaluator allowances and the original final checker remain required. |
+
+
+## Certified low-dimensional box engine
+
+| Flag | Mechanism and evidence | Measurement | Verdict |
+|---|---|---|---|
+| `DISCOPT_LOW_DIMENSION_ENGINE` | Row-free box proof with at most three continuous coordinates; shared exact-optimum publication, known-point checks and final bound guard; refuses inside recentred twins. | The baseline comparison gives six clear reduced-kriging gains; the publication adaptation changes the precision and requires a main-based comparison. | Default ON after the baseline decision; the semantic publication adaptation awaits its main-based comparison and the coordinator's merge. |

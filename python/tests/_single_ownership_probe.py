@@ -24,7 +24,11 @@ for fn in (core.Model.solve, solver.solve_model):
     assert (fn.__code__.co_nlocals, fn.__code__.co_stacksize) == (13, 8), feature
 
 options = dict(time_limit=30, threads=1, deterministic=True, max_nodes=100)
-if feature == 'DISCOPT_NUCLEAR_ROOT_BOUNDS':
+if feature == 'DISCOPT_LOW_DIMENSION_ENGINE':
+    from test_low_dimension_engine import _radial_model
+    model = _radial_model()
+    options = dict(time_limit=30, threads=1)
+elif feature == 'DISCOPT_NUCLEAR_ROOT_BOUNDS':
     from test_nuclear_root_bounds import _reload_model
     from discopt._relax import nuclear_root_bounds as nuclear
     model, carrier = _reload_model()
@@ -99,7 +103,11 @@ else:
 output = io.StringIO()
 with contextlib.redirect_stdout(output):
     result = model.solve(**options) if entry == 'model' else solver.solve_model(model, **options)
-if feature == 'DISCOPT_NUCLEAR_ROOT_BOUNDS':
+if feature == 'DISCOPT_LOW_DIMENSION_ENGINE':
+    assert result.status == 'optimal' and result.bound_valid
+    assert result.algorithm_route == 'certified_low_dimension'
+    assert abs(result.objective - result.bound) <= 1e-9
+elif feature == 'DISCOPT_NUCLEAR_ROOT_BOUNDS':
     assert matches and matches[0] is not None
     assert budgets == [18.], budgets
     assert result.bound_valid and result.bound >= -matches[0][1]

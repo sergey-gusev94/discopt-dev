@@ -177,6 +177,7 @@ python-source = "python"
 module-name = "discopt._rust"
 features = ["pyo3/extension-module"]
 include = [
+    "crates/discopt-python/lowdim/**",
     "LICENSE",
     "Cargo.toml",
     "Cargo.lock",

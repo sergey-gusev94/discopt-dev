@@ -504,6 +504,8 @@ _SLICE_CATEGORY = {(p, s): c for p, s, c in KNOWN_SLICES}
 
 # (module-relative path, source line, category). See the module docstring.
 KNOWN: tuple[tuple[str, str, str], ...] = (
+    # Counted box capture and proof, with a hard wall-clock safety backstop.
+    ("solvers/lowdim.py", "if not n or time.monotonic() - start >= 0.045:", "residual"),
     # Location-allocation's opt-in certificate cap is also bounded by 50M/500M
     # operation counts. It can change which complete certificate is available,
     # so these remain role 2. The entire feature refuses before Work is created
@@ -1070,8 +1072,8 @@ def test_residual_count_is_visible():
     # 41 -> 42: the exclusive-region screen safety backstop.
     # 42 -> 43: optional deep-pedigree construction safety backstop.
     # 43 -> 45: location-allocation counted certificate deadlines.
-    assert len(residual) == 45, (
-        f"the #912 residual inventory changed ({len(residual)} entries, expected 45). "
+    assert len(residual) == 46, (
+        f"the #912 residual inventory changed ({len(residual)} entries, expected 46). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "
         "backlog — see the module docstring for the evidence and the condition that "
