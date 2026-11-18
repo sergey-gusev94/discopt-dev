@@ -205,13 +205,13 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 55 -->
+<!-- live-solver-math-gates: 54 -->
 
-_54 -> 55: `DISCOPT_OPTION_ZONOTOPES` adds containing hull rows for affine alternatives; default OFF until the main comparison._
+_54 -> 55 -> 54: `DISCOPT_OPTION_ZONOTOPES` adds containing hull rows for affine alternatives, then enables the candidate for a paired main comparison; `=0` opts out._
 
 | Gate | Verdict | Evidence |
 | --- | --- | --- |
-| `DISCOPT_OPTION_ZONOTOPES` | Default OFF, documented opt-in | Exact support certificates cover verifier and in-tree acceptance allowances; main comparison pending. |
+| `DISCOPT_OPTION_ZONOTOPES` | Default ON candidate, documented opt-out | Exact support certificates cover verifier and in-tree acceptance allowances; main comparison pending. |
 
 _53 -> 54 (2026-11-14): `DISCOPT_FRUSTRATED_CYCLES` added default-OFF; kept OFF as a documented opt-in after the class C MINLP benchmark decision._
 

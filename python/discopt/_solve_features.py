@@ -34,7 +34,7 @@ _READERS = {
         "1", "true", "yes", "on",
     },
     COMPOSITE: lambda: os.environ.get(COMPOSITE, "1") == "1",
-    OPTION: lambda: os.environ.get(OPTION, "0") == "1",
+    OPTION: lambda: os.environ.get(OPTION, "1") == "1",
     FRACTIONAL: lambda: os.environ.get(FRACTIONAL, "1") == "1",
 }
 
