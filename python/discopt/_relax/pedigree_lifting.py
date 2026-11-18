@@ -583,6 +583,7 @@ def attempt(model, p, options, deadline):
 
     if p.packed_quadratic is not None:
         p.deep_budget.charge()
+    binary64_evaluation()
     h = highspy.Highs()
     if h.version() != "1.15.1":
         raise Refuse("uncertified HiGHS cutoff adapter version")
@@ -775,6 +776,19 @@ def stop_reason(status):
     }[status]
 
 
+def binary64_evaluation():
+    """Refuse unless the host's evaluators work in binary64.
+
+    Every allowance here assumes binary64. Discopt enables JAX's 64-bit mode
+    unless JAX_ENABLE_X64=0, and then evaluates in float32."""
+    jax = sys.modules.get("jax")
+    if jax is not None:
+        if not bool(jax.config.jax_enable_x64):
+            raise Refuse("evaluator is not binary64")
+    elif os.environ.get("JAX_ENABLE_X64", "1") == "0":
+        raise Refuse("evaluator is not binary64")
+
+
 def resolved_options(opts, explicit, limit):
     """attempt() options with both gap tolerances resolved once, to builtin
     floats, by the host's own validators, which raise as the ordinary solve
@@ -797,9 +811,13 @@ def resolved_arguments(signature, args, kwargs, options):
     values, so a fall-through solve sees exactly what the feature validated."""
     names = list(signature.parameters)
     for name in ("abs_gap_tolerance", "gap_tolerance"):
+        if name in kwargs and kwargs[name] is None:
+            continue  # None keeps each route's own default
         if name in kwargs:
             kwargs = {**kwargs, name: options[name]}
-        elif name in names and names.index(name) < len(args):
+        elif (
+            name in names and names.index(name) < len(args) and args[names.index(name)] is not None
+        ):
             i = names.index(name)
             args = (*args[:i], options[name], *args[i + 1 :])
     return args, kwargs

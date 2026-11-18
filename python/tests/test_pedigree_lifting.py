@@ -709,3 +709,29 @@ def test_objective_product_of_two_subexpressions_refuses():
     m.minimize(-x0 + x1 + (x2 * 2.0**-160) * (Constant(2.0**80) * 2.0**80))
     with pytest.raises(Refuse, match="objective expression form"):
         plan(m, time.perf_counter() + 10)
+
+
+def test_float32_evaluation_refuses(monkeypatch):
+    from types import SimpleNamespace
+
+    from discopt._relax.pedigree_lifting import attempt
+
+    m = family()
+    p = plan(m, time.perf_counter() + 10)
+    jax = SimpleNamespace(config=SimpleNamespace(jax_enable_x64=False))
+    monkeypatch.setitem(sys.modules, "jax", jax)
+    with pytest.raises(Refuse, match="binary64"):
+        attempt(m, p, {}, time.perf_counter() + 10)
+
+
+def test_fallback_keeps_a_default_absolute_tolerance():
+    from discopt._relax.pedigree_lifting import resolved_arguments
+
+    def ordinary(model, time_limit=1, gap_tolerance=1e-4, abs_gap_tolerance=None):
+        pass
+
+    options = {"abs_gap_tolerance": 1e-6, "gap_tolerance": 0.01}
+    args, kwargs = resolved_arguments(
+        inspect.signature(ordinary), (None,), {"abs_gap_tolerance": None}, options
+    )
+    assert kwargs["abs_gap_tolerance"] is None and "gap_tolerance" not in kwargs

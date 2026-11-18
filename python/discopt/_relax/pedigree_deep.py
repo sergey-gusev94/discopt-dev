@@ -435,8 +435,11 @@ def acceptance_charge(a, selected, visits, side, raw_side=None, constant=Q(0)):
     return legacy.bounded(tau + beta + 2 * e * sf + e * e * ff)
 
 
-def _affine_guard(poly, side, sense, selected, visits):
-    """Prove the copied row exact at restored selections by an integer margin."""
+def _affine_guard(poly, side, sense, selected, visits, weight=Q(0)):
+    """Prove the copied row exact at restored selections by an integer margin.
+
+    ``weight`` (legacy.evaluation_weight of the row body) scales the absolute
+    2^-1022 an operation may lose to underflow, including flush-to-zero."""
     if side.denominator != 1 or any(v.denominator != 1 for v in poly.values()):
         raise Refuse("deep affine integer grid")
     e = Q(1e-6)
@@ -449,7 +452,12 @@ def _affine_guard(poly, side, sense, selected, visits):
     nu = Q(16 * visits + 16, 2**53)
     if (
         nu >= Q(1, 2)
-        or fixed + tau + nu / (1 - nu) * (magnitude + abs(side)) + Q(4 * visits + 16, 2**100) >= 1
+        or fixed
+        + tau
+        + nu / (1 - nu) * (magnitude + abs(side))
+        + Q(4 * visits + 16, 2**100)
+        + 4 * Q(1, 2**1022) * weight
+        >= 1
     ):
         raise Refuse("deep affine acceptance margin")
     return ({key[0]: value for key, value in poly.items() if key}, side - poly.get((), 0), sense)
@@ -556,7 +564,14 @@ def plan(model, deadline):
             affine_nonzeros += len(poly)
             staging()
             affine.append(
-                _affine_guard(poly, side, constraint.sense, selected, budget.visits - before)
+                _affine_guard(
+                    poly,
+                    side,
+                    constraint.sense,
+                    selected,
+                    budget.visits - before,
+                    legacy.evaluation_weight(constraint.body),
+                )
             )
             originals.append((poly, side, constraint.sense))
     if a is None:

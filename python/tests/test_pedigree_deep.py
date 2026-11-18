@@ -740,3 +740,30 @@ def test_underflow_scaled_by_later_constants_is_paid():
     p = feature.plan(m, time.perf_counter() + 10)
     value, _ = paid(p, Q(-1))
     assert value <= Q(-3, 2)
+
+
+def test_affine_row_underflow_refuses():
+    # T + x5 == 0 with T = x2 scaled down past 2^-1022 and back: evaluated
+    # inner first, a flush-to-zero evaluator loses x2 and accepts x2 = 1.
+    a = matrix()
+    m = Model()
+    selected = [False, False, True, False, False, True, True]
+    x = [
+        m.binary(f"original_{i}") if s else m.continuous(f"original_{i}", lb=0, ub=0)
+        for i, s in enumerate(selected)
+    ]
+    q = sum(float(a[i][i]) * x[i] ** 2 for i in range(len(x)))
+    q += sum(
+        float(2 * a[i][j]) * x[i] * x[j]
+        for i in range(len(x))
+        for j in range(i + 1, len(x))
+        if a[i][j]
+    )
+    m.subject_to(q <= 5.0)
+    t = x[2]
+    for e in [-170] * 6 + [-3] + [170] * 6 + [3]:
+        t = t * 2.0**e
+    m.subject_to(t + x[5] == 0)
+    m.minimize(-1 - x[2])
+    with pytest.raises(Refuse, match="affine acceptance margin"):
+        feature.plan(m, time.perf_counter() + 10)
