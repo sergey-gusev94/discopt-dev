@@ -400,14 +400,15 @@ def paid(p, lower):
     within the bound allowance beta = ABS_TOL + BOUND_REL_TOL*|b| of its
     bounds (|b| = 0 for x' = 0 and fixed columns); its rows hold exactly at x'
     (the certificate's parity and affine rounding margins), so f(x') >= lower.
-    For c >= 0, c*x >= (1 - iota)*c*x' - beta*c; for c < 0,
-    c*x >= (1 + iota)*c*x' - beta*|c|. With f(x') - const = P + N >= Lambda
-    = lower - const, P in [0, pos] and N in [-neg, 0]:
-        (1 - iota)*P + (1 + iota)*N >= max((1 - iota)*Lambda - 2*iota*neg,
-                                           (1 + iota)*Lambda - 2*iota*pos),
-    and f(x) >= const + that - beta*(pos + neg + fixed) - (native evaluation
-    error of f at x). Returns (paid bound, the allowance), never above
-    ``lower``."""
+    For c >= 0, c*x >= (1 - iota)*c*x' - beta*c (only the lower bound limits
+    x below 0); for c < 0, c*x >= c*x' - iota*|c| (x may lie iota above 0 or
+    1). With f(x') - const = P + N = S >= Lambda = lower - const, P in
+    [0, pos], N in [-neg, 0] and so P <= S + neg:
+        (1 - iota)*P + N - iota*neg >= Lambda - iota*min(pos, max(0, Lambda + neg))
+                                       - iota*neg,
+    since the left side is S - iota*P, nondecreasing in S. Then
+    f(x) >= const + that - beta*(pos + fixed) - (native evaluation error of f
+    at x). Returns (paid bound, the allowance), never above ``lower``."""
     from discopt.validation.feasibility import ABS_TOL, INT_TOL
 
     slack = 1 + Q(1, 2**40)
@@ -434,8 +435,8 @@ def paid(p, lower):
     # order is within gamma_count of the exact sum.
     error = count * u / (1 - count * u) * p.objective_magnitude * (1 + iota)
     span = lower - const
-    moved = max((1 - iota) * span - 2 * iota * neg, (1 + iota) * span - 2 * iota * pos)
-    value = min(const + moved - beta * (pos + neg + fixed) - error, lower)
+    moved = span - iota * min(pos, max(Q(0), span + neg)) - iota * neg
+    value = min(const + moved - beta * (pos + fixed) - error, lower)
     return value, lower - value
 
 
@@ -583,6 +584,8 @@ def attempt(model, p, options, deadline):
         g,
     )
     zf, lf = float(z), -up(-L)
+    if abs(lf) >= 1e15:
+        raise Refuse("paid bound outside the result's objective range")
     # Use at return (numerical-safety chapter): the bound is installed only in
     # this returned result and never prunes, so it covers the points the
     # original-model verifier accepts. Run that check on the returned point
@@ -716,7 +719,10 @@ def prepare(signature, args, kwargs):
     if result is not None:
         result.wall_time = elapsed
         return result, args, kwargs
-    if os.environ.get("DISCOPT_FEATURE_MARKERS", "0") == "1":
+    if os.environ.get("DISCOPT_FEATURE_MARKERS", "0") == "1" or reason.startswith(
+        "contract failure"
+    ):
+        # A contract failure is reported whether or not markers are on.
         print(f"[pedigree-lifting] refused: {reason}", file=sys.stderr)
     if not applicable:
         return None, args, kwargs

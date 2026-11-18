@@ -577,3 +577,59 @@ def test_returned_point_must_pass_the_original_check(monkeypatch):
     )
     with pytest.raises(Refuse, match="original-model check"):
         attempt(m, p, {}, time.perf_counter() + 10)
+
+
+@pytest.mark.parametrize("maximize", [False, True])
+@pytest.mark.parametrize("costs", [(-3, 2, 5), (-(10**8) - 1, -(10**8), 0), (7, 1, 4)])
+def test_paid_bound_lies_below_every_corner_of_the_accepted_box(costs, maximize):
+    import itertools
+
+    from discopt._relax.pedigree_lifting import paid
+
+    p = plan(family(), time.perf_counter() + 10)
+    p.maximize = maximize
+    p.objective = {(i,): Q(c) for i, c in enumerate(costs)}
+    p.objective[()] = Q(11)
+    p.objective_visits = 16
+    p.objective_magnitude = sum(abs(v) for v in p.objective.values())
+    flip = -1 if maximize else 1
+
+    def f(x):
+        return flip * (p.objective[()] + sum(Q(c) * x[i] for i, c in enumerate(costs)))
+
+    lower = min(f(r) for r in itertools.product((0, 1), repeat=3))
+    value, allowance = paid(p, lower)
+    assert value <= lower and allowance >= 0
+    # Accepted moves: down to -1e-6 (bound) or up to 9.9e-6 around 0, and
+    # within 9.9e-6 (integrality) around 1.
+    near = {0: (Q(-1, 10**6), Q(99, 10**7)), 1: (1 - Q(99, 10**7), 1 + Q(99, 10**7))}
+    for r in itertools.product((0, 1), repeat=3):
+        for x in itertools.product(*(near[v] for v in r)):
+            assert value <= f(x)
+
+
+def test_native_cancellation_in_the_objective_is_paid():
+    from discopt._relax.pedigree_lifting import paid
+
+    # a*x + x - a*x with a = 2**54 evaluates to 0 at x = 1; its exact value is 1.
+    m = family()
+    x0 = m._variables[0]
+    m.minimize(2**54 * x0 + x0 - 2**54 * x0)
+    p = plan(m, time.perf_counter() + 10)
+    value, _ = paid(p, Q(1))
+    assert value <= 0
+
+
+def test_unrepresentable_paid_bound_refuses():
+    import highspy
+    from discopt._relax.pedigree_lifting import attempt
+
+    if highspy.Highs().version() != "1.15.1":
+        pytest.skip("version-specific cutoff adapter")
+    # The uncancelled magnitude 2**121 makes the evaluation payment about 1e22.
+    m = family()
+    x0 = m._variables[0]
+    m.minimize(2**120 * x0 - 2**120 * x0 - x0)
+    p = plan(m, time.perf_counter() + 10)
+    with pytest.raises(Refuse, match="objective range"):
+        attempt(m, p, {}, time.perf_counter() + 10)
