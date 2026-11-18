@@ -200,6 +200,23 @@ def test_near_binary_allowance_and_directed_rounding():
     assert Q(ca.down(large)) <= large
 
 
+def test_objective_allowance_uses_binary64_integrality(monkeypatch):
+    # The routes accept an integrality distance up to the double 1e-5, which is
+    # 8.2e-22 above 1/100000; the objective allowance must use the double.
+    # Compare the exact value before rounding to binary64, which would hide it.
+    assert ca.INTEGRALITY == Q(1e-5) > Q(1, 100000)
+    monkeypatch.setattr(ca, "down", lambda x: x)
+    s = source(2, [], [7, -4], [[0, 13], [13, 0]])
+    s.objective = ca.Polynomial({(0,): 7, (1,): -4, (0, 1): 13}, 24, 10)
+
+    def exact(delta):
+        error = ca.gamma(10+8)*24*(1+delta)**2
+        return Q(16)-delta*11-(2*delta+delta*delta)*13-error
+
+    lower = ca.weakened(s, ca.Certificate(Q(16)))
+    assert lower == exact(Q(1e-5)) != exact(Q(1, 100000))
+
+
 def test_bound_survives_none_native_and_contradiction_is_not_a_gain():
     from discopt.modeling.core import SolveResult
     m = Model()
