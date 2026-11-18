@@ -24,7 +24,7 @@ _ACTIVE = ContextVar("option_zonotopes_active", default=False)
 _REFUSED = WeakSet()
 
 
-def _affine(expression, offsets, work):
+def _affine(expression, offsets, work, limits=None):
     from discopt.modeling.core import (
         BinaryOp,
         Constant,
@@ -54,13 +54,13 @@ def _affine(expression, offsets, work):
             if e.value.size != 1:
                 raise Refusal("array affine expression")
             x = rational(e.value.item())
-            memo[id(e)] = ({}, x, {}, abs(x), 1, Q(0))
+            memo[id(e)] = ({}, x, {}, abs(x), 1, Q(0), Q(1), Q(1))
             continue
         if typ is Variable:
             if e.size != 1:
                 raise Refusal("array variable without scalar index")
             i = offsets[id(e)]
-            memo[id(e)] = ({i: Q(1)}, Q(0), {i: Q(1)}, Q(0), 1, Q(0))
+            memo[id(e)] = ({i: Q(1)}, Q(0), {i: Q(1)}, Q(0), 1, Q(0), Q(1), Q(1))
             continue
         if typ is IndexExpression and type(e.base) is Variable:
             import numpy as np
@@ -76,7 +76,7 @@ def _affine(expression, offsets, work):
                 i = offsets[id(var)] + int(np.ravel_multi_index(index, var.shape))
             except (IndexError, ValueError, KeyError, TypeError):
                 raise Refusal("unknown variable index") from None
-            memo[id(e)] = ({i: Q(1)}, Q(0), {i: Q(1)}, Q(0), 1, Q(0))
+            memo[id(e)] = ({i: Q(1)}, Q(0), {i: Q(1)}, Q(0), 1, Q(0), Q(1), Q(1))
             continue
         if typ is SumOverExpression:
             if len(e.terms) > 262144:
@@ -105,7 +105,7 @@ def _affine(expression, offsets, work):
             cmag = Q(0)
             operations = max(0, len(values) - 1)
             underflow = Q(0)
-            for a, c, mag, cm, n, error in values:
+            for a, c, mag, cm, n, error, _, _ in values:
                 work.charge(len(a) + len(mag) + 1)
                 for i, v in a.items():
                     aa[i] = work.number(aa.get(i, Q(0)) + v)
@@ -115,18 +115,20 @@ def _affine(expression, offsets, work):
                 cmag = work.number(cmag + cm)
                 operations += n
                 underflow = error_bound((underflow + error) * inflate + eta)
-            memo[id(e)] = ({i: v for i, v in aa.items() if v}, b, mm, cmag, operations, underflow)
+            memo[id(e)] = ({i: v for i, v in aa.items() if v}, b, mm, cmag, operations, underflow,
+                           min(v[6] for v in values) if values else Q(1),
+                           max(v[7] for v in values) if values else Q(1))
             continue
         if len(values) == 1:
-            a, b, mag, c, n, error = values[0]
-            memo[id(e)] = ({i: -v for i, v in a.items()}, -b, mag, c, n + 1, error)
+            a, b, mag, c, n, error, small, big = values[0]
+            memo[id(e)] = ({i: -v for i, v in a.items()}, -b, mag, c, n + 1, error, small, big)
             continue
-        a, b, ma, ca, na, ea = values[0]
-        c, d, mc, cc, nc, ec = values[1]
+        a, b, ma, ca, na, ea, sa, ba = values[0]
+        c, d, mc, cc, nc, ec, sc, bc = values[1]
         work.charge(len(a) + len(c) + len(ma) + len(mc))
         if e.op in ["*", "/"]:
             if e.op == "*" and not a:
-                a, b, c, d, ma, mc, ca, cc, na, nc, ea, ec = c, d, a, b, mc, ma, cc, ca, nc, na, ec, ea
+                a, b, c, d, ma, mc, ca, cc, na, nc, ea, ec, sa, sc, ba, bc = c, d, a, b, mc, ma, cc, ca, nc, na, ec, ea, sc, sa, bc, ba
             if c or mc or (e.op == "/" and not d):
                 raise Refusal("nonlinear multiplication or division")
             if e.op == "/":
@@ -137,6 +139,18 @@ def _affine(expression, offsets, work):
             # operand. Admit literal scalar factors only.
             if nc != 1 or ec:
                 raise Refusal("computed scalar multiplier")
+            # Tape constant folding may reassociate products. Bound every
+            # partial product in any order, not just the written AST order.
+            small = work.number(sa * min(Q(1), abs(d)))
+            big = work.number(ba * max(Q(1), abs(d)))
+            if small < Q(1, 2**900) or big > 2**900:
+                raise Refusal("scalar product range")
+            if limits is not None:
+                if any(limits[i] is None for i in ma):
+                    raise Refusal("unbounded product operand")
+                peak = (ca + sum(v * limits[i] for i, v in ma.items())) * abs(d) / small
+                if peak > 2**1000:
+                    raise Refusal("product operand range")
             memo[id(e)] = (
                 {i: work.number(v * d) for i, v in a.items()},
                 work.number(b * d),
@@ -144,6 +158,7 @@ def _affine(expression, offsets, work):
                 work.number(ca * cc),
                 na + nc + 1,
                 error_bound(ea * abs(d) * inflate + eta),
+                small, big,
             )
         else:
             sign = 1 if e.op == "+" else -1
@@ -160,8 +175,14 @@ def _affine(expression, offsets, work):
                 ca + cc,
                 na + nc + 1,
                 error_bound((ea + ec) * inflate + eta),
+                min(sa, sc), max(ba, bc),
             )
-    return memo[id(expression)]
+    result = list(memo[id(expression)])
+    # Tape sums may be balanced instead of left-to-right. Pay up to N later
+    # roundings on every absolute error, regardless of the sum order.
+    n = 4 * result[4] + 8
+    result[5] = error_bound(result[5] / (1 - n * Q(1, 2**53)))
+    return tuple(result)
 
 
 def capture(model, work):
@@ -189,6 +210,16 @@ def capture(model, work):
             columns.append(var if var.size == 1 else var[np.unravel_index(j, var.shape)])
     if sum(i in integer and lb[i] == 0 and ub[i] == 1 for i in range(len(lb))) < 2:
         return [], lb, ub, integer, columns
+    # A checked declared box is independent of the prospective cut premises.
+    # Use its widest native bound allowance to rule out tape reassociation
+    # overflow before relying on the affine row as a certificate premise.
+    from .option_hull import _BOUND_SLOPE
+    limits = [
+        work.number((max(abs(lo), abs(hi)) + max(Q(1e-4), Q(1, 10**6)
+                     + max(abs(lo), abs(hi)) * Q(1e-4))) / (1 - _BOUND_SLOPE))
+        if lo is not None and hi is not None else None
+        for lo, hi in zip(lb, ub)
+    ]
     blocks = getattr(model, "_builder_linear_blocks", ())
     if len(model._constraints) + sum(A.shape[0] for A, *_ in blocks) > 32768:
         raise Refusal("row capture budget")
@@ -202,7 +233,7 @@ def capture(model, work):
         if not isinstance(con, Constraint):
             raise Refusal("unsupported constraint kind")
         try:
-            a, c, mag, cmag, operations, underflow = _affine(con.body, offsets, work)
+            a, c, mag, cmag, operations, underflow, _, _ = _affine(con.body, offsets, work, limits)
         except Refusal as exc:
             if str(exc) in ["work/deadline", "rational bit limit"]:
                 raise

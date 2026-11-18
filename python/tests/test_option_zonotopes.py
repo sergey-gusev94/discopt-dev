@@ -741,8 +741,12 @@ def test_amplified_underflow_is_paid_before_publication(monkeypatch):
         con.body = (((con.body * 1e-300) * 1e-100) * 1e300) * 1e100
     m._canonicalize_like_terms()
     offsets = {id(v): i for i, v in enumerate(m._variables)}
-    *_, error = _affine(m._constraints[1].body, offsets, Work())
-    assert error > 10**75
+    with pytest.raises(Refusal, match="scalar product range"):
+        _affine(m._constraints[1].body, offsets, Work())
+    # The retained arithmetic path still propagates ordinary underflow rather
+    # than relying on the extreme-chain refusal for its error calculation.
+    expr = (m._variables[0] * 1e-200) * 1e100
+    assert _affine(expr, offsets, Work())[5] >= Q(1, 2**1074) * Q(1e100)
     # This native route accepts the point that the old cuts excluded.
     monkeypatch.setenv("DISCOPT_NLP_EVAL", "jax")
     monkeypatch.setenv("JAX_DISABLE_JIT", "1")
@@ -849,3 +853,19 @@ def test_tape_request_cannot_silently_fall_back_to_jax(monkeypatch, unavailable)
     assert set(vars(m)) == before_keys and model_fingerprint(m) == before
     entry = {"model": m, "time_limit": 10.0, "incumbent_time_extension": 3.0}
     assert enter(entry) is None and entry["time_limit"] == 10.0
+
+
+def test_tape_reassociated_overflow_chain_cannot_publish_excluding_cuts():
+    from discopt.validation.feasibility import verify_point
+
+    m, *_ = model()
+    for con in m._constraints[1:]:
+        con.body = (((con.body * 1e200) * 1e200) * 1e-300) * 1e-100
+    m._canonicalize_like_terms()
+    point = np.array([0.0, 10.0, 1.0, 0.0])
+    # The native tape folds constants in an order producing zero. Written-order
+    # overflow would reject this point, which is why checking only that order
+    # cannot authorize a cut.
+    assert verify_point(m, point).ok
+    cuts, _ = prepare(m)
+    assert all(sum(Q(v)*Q(float(point[i])) for i,v in c.items()) <= Q(b) for c,b in cuts)
