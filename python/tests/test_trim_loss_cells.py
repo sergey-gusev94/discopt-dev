@@ -25,6 +25,7 @@ from discopt.solvers.trim_loss_cells import (
     merge_bound,
     step,
     _closed,
+    _exact_pair,
     _verification_budget,
 )
 
@@ -414,6 +415,8 @@ def test_native_gap_refuses_direct_return_when_tighter_than_allowance():
     from discopt.validation.feasibility import verify_point
 
     m = direct()
+    # An earlier result below z makes the exact-optimum exception refuse.
+    m._last_solve_result = SimpleNamespace(objective=2.0)
     signature = lambda self, time_limit=60, gap_tolerance=0, abs_gap_tolerance=1e-30: None
     result, args, kwargs = step(
         m, signature, (), {"time_limit": 60, "gap_tolerance": 0, "abs_gap_tolerance": 1e-30}
@@ -619,6 +622,7 @@ def test_interrupted_certificate_cannot_cross_a_later_refusal():
     from discopt.solvers.trim_loss_cells import finish
 
     m = direct()
+    m._last_solve_result = SimpleNamespace(objective=2.0)
     signature = lambda self, time_limit=60, gap_tolerance=0, abs_gap_tolerance=1e-30: None
     result, _, _ = step(m, signature, (), {"gap_tolerance": 0, "abs_gap_tolerance": 1e-30})
     assert result is None and "_trim_loss_pending" in m.__dict__
@@ -938,10 +942,34 @@ def test_published_bound_pays_the_raw_integer_objective():
     priced = float(make_evaluator(m).evaluate_objective(raw))
     assert priced < float(a.upper) - 400
     assert a.bound <= priced
+    # The direct return publishes this paid bound when the exact-optimum
+    # exception refuses, here because of an earlier result below z.
     signature = lambda self, time_limit=60, gap_tolerance=1e-4, abs_gap_tolerance=None: None
+    m._last_solve_result = SimpleNamespace(objective=float(a.exact) - 1)
     result, _, _ = step(m, signature, (), {"time_limit": 60})
     assert result is not None and result.status == "optimal"
     assert result.bound == a.bound <= priced
+
+
+def test_direct_exact_optimum_publishes_the_native_price_within_epsilon():
+    m = _setup_fee_model()
+    signature = lambda self, time_limit=60, gap_tolerance=1e-4, abs_gap_tolerance=None: None
+    result, _, _ = step(m, signature, (), {"time_limit": 60})
+    assert result is not None and result.status == "optimal"
+    # z = 1e8 + 1 is a binary64 number and the witness is priced exactly there.
+    assert result.objective == result.bound == 1e8 + 1
+
+
+def test_direct_exact_optimum_refuses_beyond_epsilon(monkeypatch):
+    # A native price 1e-8 from z is outside epsilon = 1e-9: the exception
+    # refuses and the paid bound, with its raw-integer payment, is published.
+    m = _setup_fee_model()
+    a = attempt(m, 60)
+    a.native = float(a.exact) + 1.5e-8
+    assert _exact_pair(m, a, None) is None
+    a.native = float(a.exact)
+    assert _exact_pair(m, a, None) == (1e8 + 1, 1e8 + 1)
+    assert _exact_pair(m, a, 1e-30) == (1e8 + 1, 1e8 + 1)
 
 
 def test_prepaid_scan_polls_deadline_and_propagates_cancellation(monkeypatch):

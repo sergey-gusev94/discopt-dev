@@ -1032,6 +1032,8 @@ class Attempt:
     verdicts: list
     outcome: str
     cut: float = -math.inf
+    exact: F | None = None
+    native: float | None = None
 
 
 def _verification_budget(source):
@@ -1244,6 +1246,7 @@ def attempt(model, remaining, start=None):
     cut = down(F(down(z - certificate.delta)) - certificate.raw_shift - certificate.row_error)
     point = None
     upper = None
+    native_price = None
     if outcome == "witness":
         point = d.lift(columns)
         exact = s.check(point)
@@ -1256,8 +1259,11 @@ def attempt(model, remaining, start=None):
         if abs(F(float(native.objective)) - z) > certificate.row_error:
             raise Refusal("native objective error")
         upper = up(max(z, F(float(native.objective))))
+        native_price = float(native.objective)
     b.charge()
-    return Attempt(s, d, certificate, paid, point, upper, verdicts, outcome, cut)
+    return Attempt(
+        s, d, certificate, paid, point, upper, verdicts, outcome, cut, z, native_price
+    )
 
 
 def _x(model, point):
@@ -1281,14 +1287,52 @@ def _gap(upper, bound):
     return None if upper is None else max(0.0, upper - bound) / max(abs(upper), abs(bound), 1e-10)
 
 
-def _direct(model, a, start):
+def _floor(q):
+    """The largest binary64 at most ``q``."""
+    value = float(q)
+    while F(value) > q:
+        value = math.nextafter(value, -math.inf)
+    if not math.isfinite(value):
+        raise Refusal("bound conversion")
+    return value
+
+
+def _exact_pair(model, a, abs_gap_tolerance):
+    """The exact-optimum exception's (bound, objective), or None.
+
+    The search proves z for every exactly feasible point. The witness is
+    exactly feasible with value z and passed the native check with price v.
+    Publish v and the largest binary64 at most z (or v if lower) only when
+    both lie within epsilon = min(absolute gap tolerance, 1e-9) of z, compared
+    exactly, and no earlier result on the model lies below z - epsilon. The
+    entry gate admits no initial point or warm start.
+    """
+    if a.point is None or a.exact is None or a.native is None:
+        return None
+    z, v = a.exact, a.native
+    absolute = 1e-6 if abs_gap_tolerance is None else float(abs_gap_tolerance)
+    epsilon = min(F(absolute), F(1, 10**9))
+    if not math.isfinite(v) or abs(F(v) - z) > epsilon:
+        return None
+    old = getattr(model, "_last_solve_result", None)
+    known = getattr(old, "objective", None)
+    if known is not None and math.isfinite(float(known)) and F(float(known)) < z - epsilon:
+        return None
+    lower = min(_floor(z), v)
+    if F(v) - F(lower) > epsilon:
+        return None
+    return lower, v
+
+
+def _direct(model, a, start, pair):
     from discopt.modeling.core import SolveResult
 
+    bound, upper = pair
     result = SolveResult(
         status="optimal",
-        objective=a.upper,
-        bound=a.bound,
-        gap=_gap(a.upper, a.bound),
+        objective=upper,
+        bound=bound,
+        gap=_gap(upper, bound),
         x=_x(model, a.point),
         wall_time=time.perf_counter() - start,
         node_count=0,
@@ -1440,8 +1484,12 @@ def step(model, fn, args, kwargs):
             if os.environ.get("DISCOPT_FEATURE_MARKERS", "0") == "1":
                 print("[trim-loss-cells] refusal=" + str(reason), file=sys.stderr)
     if a is not None:
-        if _closed(a.upper, a.bound, gap, absolute):
-            result = _direct(model, a, start)
+        # The exact-optimum exception first; otherwise the paid bound.
+        pair = _exact_pair(model, a, absolute)
+        if pair is None or not _closed(pair[1], pair[0], gap, absolute):
+            pair = (a.bound, a.upper)
+        if _closed(pair[1], pair[0], gap, absolute):
+            result = _direct(model, a, start, pair)
             acted = 1
         else:
             safe = a.cut
