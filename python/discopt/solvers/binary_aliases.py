@@ -350,8 +350,9 @@ def _dominance_shift(size: tuple[int, float, float]) -> Fraction:
     is taken before ``x*x == x`` and cancellation; a coordinate within the
     integrality tolerance moves a product of degree ``d <= 64`` by at most
     ``d * eps * (1 + eps)**(d - 1) <= 2 * d * eps`` times its coefficient, so the
-    objective by at most ``2 * eps`` times that sum. Constants do not move. Native evaluation errs by at most ``operations *
-    2**-52 * magnitude`` at a binary point, and the near point's products exceed
+    objective by at most ``2 * eps`` times that sum. Constants do not move.
+    Native evaluation errs by at most ``operations * 2**-52 * magnitude`` at a
+    binary point, and the near point's products exceed
     it by a factor below 1.001. Doubling the sum covers that error at both
     points, priced with the source objective, and the binary64 rounding of the
     two sums. How the private model prices the kept point belongs to the
