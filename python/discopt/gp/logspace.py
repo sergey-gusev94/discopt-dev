@@ -773,8 +773,9 @@ class _Plan:
                 lower = c * (1 + objective_margin if c < 0 else 1 - objective_margin) / 4
                 if c > 0 and _nonlinear(k):
                     # At the rounded lift of integer columns, x_hat/x lies in
-                    # [1 - iota/(1 - iota), 1/(1 - iota)], so x_hat**a <= x**a / (1 - 2*iota)**|a|,
-                    # and (1 - 2*iota)**P >= 1 - 2*iota*P.
+                    # [1 - y, 1/(1 - y)] with y = iota/(1 - iota), so the term at x_hat
+                    # is at most (1 - y)**-P times its value at x. For every P >= 0,
+                    # (1 - y)**P >= 1 - P*y/(1 - y) >= 1 - 2*iota*P.
                     power = sum(abs(a) for j, a in k if self.types[j] != VarType.CONTINUOUS)
                     if 2 * self.inttau * power >= Q(1, 2):
                         raise Refusal()
