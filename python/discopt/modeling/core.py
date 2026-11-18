@@ -6246,6 +6246,8 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
         with model.saved_bounds(vars_entry):
             yield True
     except BaseException:
+        if _LOCATION_ALLOCATION_AVAILABLE:
+            _location_allocation_abort(model)
         if _TOURS_AVAILABLE:
             _tours_abort(model)
         raise
@@ -6376,10 +6378,6 @@ def _solve_leaves_model_unchanged(fn):
                             _onehot_transport_finish(model, result)
                     if owner and _EXCLUSIVE_REGION_POINTS_AVAILABLE:
                         _exclusive_regions_finish(model, result)
-                except BaseException:
-                    if owner and _LOCATION_ALLOCATION_AVAILABLE:
-                        _location_allocation_abort(model)
-                    raise
                 finally:
                     if owner and _EXCLUSIVE_REGION_POINTS_AVAILABLE:
                         _exclusive_regions_cleanup(model)
@@ -6448,10 +6446,6 @@ def _solve_leaves_model_unchanged(fn):
                 _retain_solve_entry_bound(fn, result)
                 if owner and _EXCLUSIVE_REGION_POINTS_AVAILABLE:
                     _exclusive_regions_finish(model, result)
-            except BaseException:
-                if owner and _LOCATION_ALLOCATION_AVAILABLE:
-                    _location_allocation_abort(model)
-                raise
             finally:
                 if owner and _EXCLUSIVE_REGION_POINTS_AVAILABLE:
                     _exclusive_regions_cleanup(model)
