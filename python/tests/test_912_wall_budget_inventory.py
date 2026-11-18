@@ -504,13 +504,6 @@ _SLICE_CATEGORY = {(p, s): c for p, s, c in KNOWN_SLICES}
 
 # (module-relative path, source line, category). See the module docstring.
 KNOWN: tuple[tuple[str, str, str], ...] = (
-    # Owned cone callbacks spend the caller's current NLP allowance; no new
-    # component work slice is created here.
-    (
-        "solver.py",
-        'proxy._rotated_cone_deadline = min(deadline, time.perf_counter()+options["max_wall_time"])',
-        "contract",
-    ),
     # Counted construction is primary; this 120 s cap is a safety backstop.
     ("_relax/pedigree_deep.py",
      "budget = Budget(min(deadline, time.perf_counter() + CLOCK_BACKSTOP))",
@@ -565,6 +558,15 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
     ("_relax/nuclear_certificate.py",
      "stop = min(self.work.deadline, _role2_deadline_inf(time.perf_counter() + 1.0))",
      "residual"),
+    # Enforce the cone NLP attempt's existing max_wall_time contract inside
+    # native callbacks, bounded by the caller's absolute solve deadline. This
+    # allocates no new slice: solver_tuning.SolverTuning.deterministic already
+    # records the POUNCE min(30.0, caller_limit) stall backstop as role 1.
+    (
+        "solver.py",
+        'cone_deadline, time.perf_counter()+attempt_opts["max_wall_time"]',
+        "contract",
+    ),
     ("_relax/convexity/termwise.py", "work = work or Budget(time.perf_counter() + 0.2)", "residual"),
     # Exact-block providers have deterministic operation ceilings as well as
     # short wall caps. A timeout only withdraws a proof, plane, range, or bound.

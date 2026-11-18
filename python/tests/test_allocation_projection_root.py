@@ -1016,3 +1016,16 @@ def test_publication_refuses_changed_row_or_variable_domain(change):
     result = SolveResult(status="time_limit", objective=3.0, bound=1.0, bound_valid=True)
     ap.retain_result(m, result)
     assert result.bound == 1.0
+
+
+@pytest.mark.parametrize("tree_bound", [2.0, 2.5])
+def test_non_improving_floor_preserves_main_result(tree_bound):
+    m, *_ = family()
+    setattr(m, ap._PENDING, ap.SolveState(
+        m, certificate=ap.Certificate(2.0, ap.signature(m), 0, 1)))
+    result = SolveResult(status="feasible", objective=3.0, bound=tree_bound,
+                         bound_valid=True, bound_source="bnb_tree", gap=0.25,
+                         solver_stats={"ordinary": 1})
+    before = vars(result).copy()
+    ap.retain_result(m, result)
+    assert vars(result) == before

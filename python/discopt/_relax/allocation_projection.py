@@ -872,13 +872,12 @@ def retain_result(model, result):
                 obj_val=U,
                 independent_bounds_internal=(cert.bound,),
             )
-            if (lower is not None and signature(model) == cert.signature
+            if (lower is not None and source == "root_relaxation"
+                    and signature(model) == cert.signature
                     and _native_environment() and not starts_beat(model, known, cert.bound)):
                 acted = not result.bound_valid or result.bound is None or lower > result.bound
-                result._set_bound(lower, valid=True)
+                result._set_bound(lower, valid=True, source="root_relaxation")
                 result.gap = gap
-                if source == "root_relaxation":
-                    result.bound_source = "root_relaxation"
                 stats = dict(result.solver_stats or {})
                 stats.update(
                     {
