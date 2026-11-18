@@ -1155,8 +1155,10 @@ _UNIT = Q(1, 2**52)
 #: Premise, not a proof: the native ``log`` (glibc 2.34 or 2.39 on x86_64, whose
 #: dbl-64/e_log.c documents 0.52 ulp) is within 4 ulps.
 _LIBM = Q(1, 2**50)
-#: Largest absolute error of one operation from gradual underflow or flush to zero.
-_TINY = Q(1, 2**1022)
+#: Absolute error charged per operation for gradual underflow or flush to zero:
+#: at most 2**-1022, times up to 2**500 for a constant the tape later applies to
+#: it as written inside a tape, rather than folds.
+_TINY = Q(1, 2**522)
 #: Values and errors stay below this, so no native operation overflows.
 _HUGE = Q(2**500)
 
