@@ -15,14 +15,16 @@ _TRUE = ("1", "true", "yes", "on", "t", "y")
 def problem(model=None):
     """Why evaluation may not be binary64, or None.
 
-    Discopt sets JAX_ENABLE_X64=1 unless the caller set it. Both that setting
+    Discopt sets JAX_ENABLE_X64=1 at import unless the caller set it; a
+    missing setting therefore means it was removed, and JAX then reads float32.
+    Both that setting
     and, once JAX is loaded, its live configuration must be 64-bit: an
     evaluator built while JAX ran in float32 keeps float32 constants after
     64-bit mode is switched on later. With ``model``, a JAX evaluator already
     cached on it also counts, since its build precision cannot be read back;
     evaluators built afterwards follow the setting checked here. Premise: no
     other thread changes JAX's process-global precision during a solve."""
-    if os.environ.get("JAX_ENABLE_X64", "1").lower() not in _TRUE:
+    if os.environ.get("JAX_ENABLE_X64", "").lower() not in _TRUE:
         return "evaluator is not binary64"
     jax = sys.modules.get("jax")
     if jax is not None and not bool(jax.config.jax_enable_x64):

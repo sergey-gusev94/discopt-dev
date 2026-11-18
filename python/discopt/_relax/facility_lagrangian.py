@@ -1676,7 +1676,12 @@ class _PreparedSolve:
                 from discopt._relax import binary64
 
                 started = time.perf_counter()
-                refusal = binary64.problem() or _incumbent_refusal(self.args[0], result, self.bound)
+                # Again after the recheck, which may be what loads JAX.
+                refusal = (
+                    binary64.problem()
+                    or _incumbent_refusal(self.args[0], result, self.bound)
+                    or binary64.problem()
+                )
                 self.elapsed += time.perf_counter() - started
                 if refusal is None:
                     acted = retain_bound(result, self.bound)
