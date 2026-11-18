@@ -324,6 +324,20 @@ def test_constants_folded_in_another_order_refuse():
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    "host", [("2.17", "x86_64", 0), ("2.39", "aarch64", 0), ("2.39", "x86_64", 0x400), None]
+)
+def test_libm_premise_is_checked_on_the_host(monkeypatch, host):
+    import discopt._relax.diagonal_attainment as feature
+
+    model, _ = _model()  # (x - 2)**4 and a fractional power need the premise
+    assert _prove(model) is not None or not feature._libm_premise()
+    fake = None if host is None else (host[0], host[1], lambda: host[2])
+    monkeypatch.setattr(feature, "_libm_host", lambda: fake)
+    assert _prove(model) is None
+
+
+@pytest.mark.unit
 def test_only_the_tape_evaluator_is_trusted(monkeypatch):
     # JAX on CPU flushes subnormals, which the error bound does not cover.
     import discopt._relax.diagonal_attainment as feature

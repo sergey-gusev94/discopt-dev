@@ -17,7 +17,8 @@ bound tolerance or integer rounding would admit an integer outside
 ``ceil(lb)..floor(ub)``, the method declines. The bound is lowered by a forward
 bound on the native evaluator's rounding error over the box, so it also covers
 the native objective at every accepted point (premise: native log, exp and pow
-are within 4 ulps). The diagonal witness must pass the native check of the
+are within 4 ulps, checked at run time against the glibc versions whose tables
+support it). The diagonal witness must pass the native check of the
 original model. The outward-rounded objective and bound, and the native
 objective at the witness and the bound, must differ by at most
 ``min(abs_gap_tolerance, 1e-9)``, compared exactly. A wider
@@ -27,6 +28,7 @@ so no incumbent exists that could beat the bound.
 
 from __future__ import annotations
 
+import functools
 import math
 import time
 from collections import Counter
@@ -365,9 +367,13 @@ def _evaluate(nodes, root, value, arithmetic, deadline):
 
 #: Unit roundoff of binary64 (exact, independent of the ambient context).
 _UNIT = Decimal.from_float(2.0**-53)
-#: Premise, not a proof: the native log, exp and pow are within 4 ulps, which is
-#: a relative error of at most 4 * 2**-52 anywhere in a binade.
+#: Host premise, checked at run time by :func:`_libm_premise`: the native log,
+#: exp and pow are within 4 ulps, a relative error of at most 4 * 2**-52 anywhere
+#: in a binade. That is four times the 1-ulp maximum that the x86_64
+#: ``libm-test-ulps`` tables of glibc release/2.34/master and release/2.39/master
+#: list for double exp, log and pow. Any other host refuses.
 _LIBM = Decimal.from_float(2.0**-50)
+_LIBM_HOSTS = frozenset({("2.34", "x86_64"), ("2.39", "x86_64")})
 #: Largest absolute error of one rounding into the subnormal range.
 _TINY = Decimal.from_float(2.0**-1074)
 #: Node kinds the evaluator may merge into one flattened sum.
@@ -377,6 +383,27 @@ _ADDITIVE = ("+", "-", "sum", "neg")
 #: evaluator can neither overflow nor lose more than the charged underflow.
 _HUGE = Decimal.from_float(2.0**500)
 _SMALL = Decimal.from_float(2.0**-500)
+
+
+@functools.lru_cache(maxsize=1)
+def _libm_host():
+    """(glibc version, machine, fegetround) of this process, or None."""
+    import ctypes
+    import platform
+
+    try:
+        native = ctypes.CDLL(None)
+        native.gnu_get_libc_version.restype = ctypes.c_char_p
+        native.fegetround.restype = ctypes.c_int
+        return native.gnu_get_libc_version().decode("ascii"), platform.machine(), native.fegetround
+    except (AttributeError, OSError, UnicodeError):
+        return None
+
+
+def _libm_premise():
+    """True on a host the 4-ulp premise names, in round-to-nearest mode."""
+    host = _libm_host()
+    return host is not None and (host[0], host[1]) in _LIBM_HOSTS and host[2]() == 0
 
 
 def _native_error(nodes, root, domain, arithmetic, deadline):
@@ -440,6 +467,8 @@ def _native_error(nodes, root, domain, arithmetic, deadline):
         if folds[-1][0] < _SMALL or folds[-1][1] > _HUGE:
             raise _Decline
         op = key[0]
+        if op in ("log", "exp", "**") and not _libm_premise():
+            raise _Decline
         if op == "c":
             d = Decimal.from_float(key[1])
             v, e = (d, d), Decimal(0)
