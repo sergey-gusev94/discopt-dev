@@ -792,3 +792,47 @@ def test_recognition_without_bound_preserves_native_call(monkeypatch):
         return native_result
 
     assert fh.solve_with_fractional(native, model, (), options) is native_result
+
+
+def test_premises_pay_the_search_routes_absolute_row_allowance():
+    from discopt.solver import (
+        _check_constraint_feasibility,
+        _infer_constraint_bounds,
+        _make_evaluator,
+    )
+
+    m = dm.Model()
+    x = m.continuous("x", lb=0, ub=3)
+    y = m.continuous("y", lb=1, ub=2)
+    m.subject_to(x >= 1)
+    m.minimize(1e8 * (x + 1) / (1 + 1e-6 * y))
+    # The search accepts this point: its row misses by 9e-5 < 1e-4.
+    point = np.array([0.99991, 2.0])
+    evaluator = _make_evaluator(m)
+    lower, upper = _infer_constraint_bounds(m)
+    assert _check_constraint_feasibility(evaluator, point, lower, upper)
+    value = float(evaluator.evaluate_objective(point))
+    a = fh.attempt(m, 10)
+    assert a.bound is not None and a.bound <= value
+
+
+def test_any_incumbent_below_the_bound_refuses_it_without_slack(monkeypatch):
+    from discopt.modeling.core import SolveResult
+
+    def native(
+        model,
+        time_limit=10,
+        gap_tolerance=1e-4,
+        abs_gap_tolerance=None,
+        threads=1,
+        deterministic=True,
+        max_nodes=5,
+    ):
+        return SolveResult(status="feasible", objective=-3.0 - 1e-12, bound=None, x=None)
+
+    monkeypatch.setattr(
+        fh, "attempt", lambda *args: fh.Attempt(applicable=True, bound=-3.0, root_bound=-3.0)
+    )
+    out = fh.solve_with_fractional(native, ratio_model(), (), {})
+    assert out.bound is None or out.bound <= -3.0 - 1e-12
+    assert out.solver_stats["fractional/refusal"] == "feature bound crosses native incumbent"
