@@ -109,6 +109,11 @@ class Input:
     linear: dict
     roots: dict
     constant: Q = Q(0)
+    # Per stored row: (|declared side|, |captured constant offset|). None means
+    # synthetic data whose stored side is the declared side.
+    anchors: list | None = None
+    # Expression nodes of the objective, which bound its native evaluation error.
+    objective_nodes: int | None = None
 
 
 def capture(model, work):
@@ -140,6 +145,7 @@ def capture(model, work):
         while pending:
             node, factor = pending.pop()
             count += 1
+            nodes[0] += 1
             work.charge()
             require(count <= 100_000)
             work.exact(factor)
@@ -187,9 +193,12 @@ def capture(model, work):
                 raise Refuse("expression")
         return linear, roots, constant
 
+    nodes = [0]
     costs, roots, constant = expression(model._objective.expression, True)
+    objective_nodes = nodes[0]
     require(roots)
     rows = []
+    anchors = []
     entries = 0
     for con in model._constraints:
         a, rr, offset = expression(con.body)
@@ -199,6 +208,7 @@ def capture(model, work):
         side = Q(rhs) - offset
         require(abs(side) < Q(float(SENTINEL_THRESHOLD)))
         rows.append(row(a, con.sense, side))
+        anchors.append((abs(Q(rhs)), abs(offset)))
         entries += len(a)
         require(entries <= 1_000_000)
     lower, upper, binary = [], [], set()
@@ -212,7 +222,7 @@ def capture(model, work):
             binary.add(k)
         else:
             require(v.var_type == VarType.CONTINUOUS)
-    return Input(lower, upper, binary, rows, costs, roots, constant)
+    return Input(lower, upper, binary, rows, costs, roots, constant, anchors, objective_nodes)
 
 
 @dataclass
@@ -333,6 +343,7 @@ class Structure:
                 attributes.append(matches[0])
         require(not attributes or len(attributes) == self.K)
         self.items = [a for a, _ in self.work.walk(attributes)]
+        self.attribute_rows = [i for _, i in self.work.walk(attributes)]
         for a, i in self.work.walk(attributes):
             self.role(a)
             require(d.roots[a][0] >= 0 and d.lower[a] >= -d.roots[a][1])
@@ -461,6 +472,8 @@ class Structure:
                         aggregate_candidates.append((s, a, ri, "product"))
             require(len(aggregate_candidates) == 1)
             s, aggregate, ri, kind = aggregate_candidates[0]
+            aggregate_row = (ri, self.coefficients(d.rows[ri])[s])
+            lead_row = None
             self.used.add(ri)
             self.role(s, 0)
             require(self.linear(s) == 0)
@@ -501,6 +514,7 @@ class Structure:
                     ):
                         require(not lead)
                         lead = {x: a[x] for x in self.work.walk(suppliers)}
+                        lead_row = ri
                         self.used.add(ri)
                 require(lead and all(T >= 0 for T in self.work.walk(lead.values())))
                 for x in self.work.walk(suppliers):
@@ -623,6 +637,7 @@ class Structure:
                     if PP == P:
                         require(d.upper[w] >= effective and d.upper[wp] >= effective)
             options = []
+            opens = []
             for x in self.work.walk(suppliers):
                 supplier_cost = self.linear(x) if x is not None else Q(0)
                 if x is not None and not self.allowed(x, 1):
@@ -634,6 +649,7 @@ class Structure:
                     continue
                 if not self.allowed(y, 1):
                     continue
+                opens.append((x, f + supplier_cost))
                 T = lead[x]
                 if ell is None:
                     ends = [(Q(0), Q(1))]
@@ -702,6 +718,14 @@ class Structure:
             block = Block(y, z, s, ell, net, options, product_list, flows, ands, closed)
             block.travel = travel
             block.suppliers = suppliers
+            # Recognized data for the paid bound (PaidProfile).
+            block.kind, block.sigma, block.lead = kind, weights, lead
+            block.aggregate_row, block.lead_row, block.opens = aggregate_row, lead_row, opens
+            block.linear_alpha = {
+                (x, k): basecost[k] + transport[x, k]
+                for x, _ in self.work.walk(opens)
+                for k in self.work.walk(z)
+            }
             self.blocks.append(block)
         # Check the shared attribute rows including every facility's contribution.
         for k, (a, ri) in self.work.walk(enumerate(attributes)):
@@ -737,11 +761,25 @@ class Structure:
 
     def price(self, b, o, prices):
         q, eps = self.data.roots[b.aggregate]
+        return self.price_lower(
+            b,
+            o.fixed,
+            {k: lo for k, (lo, _) in o.alpha.items()},
+            o.weights,
+            lambda u: q * root_box(eps + u)[0],
+            prices,
+        )
+
+    def price_lower(self, b, fixed, alpha, weights, G, prices):
+        """Least lower-evaluated prefix value of fixed + alpha(S) + G(weights(S)).
+
+        G is a lower enclosure of a finite, concave, nondecreasing function on
+        [0, inf) and the weights are nonnegative, so a prefix minimizes."""
         forced = {k for k, v in self.work.walk(b.z.items()) if not self.allowed(v, 0)}
-        aa = {k: o.alpha[k][0] - prices[k] for k in self.work.walk(o.alpha)}
+        aa = {k: alpha[k] - prices[k] for k in self.work.walk(alpha)}
 
         def compare(k, other):
-            bk, bl = o.weights[k], o.weights[other]
+            bk, bl = weights[k], weights[other]
             if not bk or not bl:
                 return (bk > 0) - (bl > 0) if bk != bl else k - other
             cross = self.work.exact(aa[k] * bl - aa[other] * bk)
@@ -751,17 +789,17 @@ class Structure:
             (k for k in self.work.walk(aa) if aa[k] < 0 and k not in forced),
             key=functools.cmp_to_key(compare),
         )
-        av = o.fixed + sum((aa[k] for k in self.work.walk(forced)), Q(0))
-        bv = sum((o.weights[k] for k in self.work.walk(forced)), Q(0))
-        best = av + q * root_box(eps + bv)[0]
+        av = fixed + sum((aa[k] for k in self.work.walk(forced)), Q(0))
+        bv = sum((weights[k] for k in self.work.walk(forced)), Q(0))
+        best = av + G(bv)
         selected = tuple(sorted(forced))
         chosen = set(forced)
         for k in self.work.walk(order):
             self.work.charge()
             av = self.work.exact(av + aa[k])
-            bv = self.work.exact(bv + o.weights[k])
+            bv = self.work.exact(bv + weights[k])
             chosen.add(k)
-            value = av + q * root_box(eps + bv)[0]
+            value = av + G(bv)
             if value < best:
                 best, selected = value, tuple(sorted(chosen))
         return best, selected
@@ -828,6 +866,351 @@ class Structure:
         # The original exact witness establishes feasibility; the host checks its
         # rounded representation separately using its ordinary acceptance rule.
         return point, exact, objective(rounded)
+
+
+_U = Q(1, 2**53)
+_SLACK = 1 + Q(1, 2**40)
+_TINY = Q(1, 2**1074)
+
+
+@functools.lru_cache(maxsize=256)
+def _gamma(n):
+    require(n * _U < Q(1, 8))
+    return n * _U / (1 - n * _U)
+
+
+def _ceil(x):
+    """The least binary64 value at least x, as an exact short rational."""
+    return Q(up(x))
+
+
+def _lattice(values):
+    """Largest delta with every value an integer multiple of delta."""
+    values = [v for v in values if v]
+    common = math.lcm(*(v.denominator for v in values))
+    return Q(math.gcd(*(v.numerator * (common // v.denominator) for v in values)), common)
+
+
+def _concave_root(q, eta, delta, weights, floor):
+    """Lower enclosure of a concave nondecreasing G on [0, inf) with
+    G(u) <= q*sqrt(max(0, eta - delta + u)) at every subset sum u of
+    ``weights``; ``floor`` is a lower bound of the cost at every point.
+
+    With d = delta - eta > 0, G is sqrt(u - d) from x0 on. Below x0 it is the
+    line from (0, 0) to (x0, sqrt(x0 - d)) when the least positive weight w
+    satisfies w >= 2d (x0 = w: no subset sum lies in (0, w), and the slope
+    sqrt(x0 - d)/x0 >= 1/(2 sqrt(x0 - d)) keeps G concave), and otherwise the
+    chord through (d, 0) and (2d, sqrt(d)) extended linearly (x0 = 2d)."""
+    shift = eta - delta
+    if shift >= 0:
+        return lambda u: q * root_box(shift + u)[0]
+    positive = [w for w in weights if w > 0]
+    if not positive:
+        return lambda u: floor
+    d = _ceil(-shift)
+    x0 = min(positive)
+    if x0 >= 2 * d:
+        r = root_box(x0 - d)[0]
+
+        def G(u):
+            return q * (root_box(u - d)[0] if u >= x0 else u * r / x0)
+
+        return G
+    r = root_box(d)[0]
+    require(r > 0)
+
+    def G(u):
+        if u >= 2 * d:
+            return q * root_box(u - d)[0]
+        return q * (r + (u - 2 * d) / r)
+
+    return G
+
+
+class PaidProfile:
+    """A Lagrangian lower model that holds at every point the host accepts.
+
+    It covers the acceptance routes stated in the numerical-safety chapter:
+    the original-model verifier (bounds within 1e-6 + 1e-4|b|, integrality
+    within 1e-5, rows at the integer-rounded copy within
+    1e-6*max(1, |b|, max_j |a_j x_j|)), the search tree's absolute row check
+    (1e-4) and the matrix check (1e-6 + 1e-9*sum_j |a_j x_j|). Every allowance
+    is a bound over the declared box expanded by its bound allowance.
+
+    Let x be accepted and round its binaries. Every stored row whose variables
+    are all binary keeps a positive rounding margin, so the rounded binaries
+    satisfy the assignment, link and supplier rows exactly and form one pattern
+    per facility, each item assigned once. The item multipliers therefore
+    cancel exactly; no assignment-row allowance is paid. What the accepted
+    point can gain against the exact pattern cost is paid as follows.
+
+    - Linear costs: a variable at the rounded value 0 with a nonnegative cost
+      loses at most its bound allowance (in ``penalty``); the larger loss at
+      value 1 (1e-5 for a binary, the AND-row allowance for an AND variable) is
+      paid in the price of the opening, supplier or item that sets it. A
+      negative cost pays its whole deviation in ``penalty``.
+    - Service time ell is clamped into its declared interval. Items pay the
+      lower bound's allowance (their cost increases with ell), the aggregate
+      the upper bound's (its argument T - ell decreases).
+    - Item attributes: the attribute, product and integrality allowances lower
+      a_k by at most delta_k below ell + t_jk. sqrt(A) - sqrt(max(0, A - delta))
+      <= min(sqrt(delta), delta/sqrt(A0)) for A >= A0, a constant in
+      ``penalty``.
+    - Aggregate: s >= sigma(S)(T - ell - rho) - delta0 from the aggregate,
+      lead and product rows, and s >= -beta(0) from its bound. On
+      [ell_lo, top], top = min(ell_hi, T - rho), the price at ell_lo uses the
+      concave minorant of the shifted root (``_concave_root``) with weights
+      sigma_k(T - ell_lo - rho) >= 0. If eta >= delta0 the shifted root is
+      concave in ell and top is priced the same way. Otherwise the bound is
+      concave until the argument reaches the kink delta0 - eta and 0 after it,
+      so the second price is 0 with items at the earliest such point. Beyond
+      T - rho the floor sqrt(max(0, eta - beta(0))) applies, with items at
+      max(ell_lo, T - rho); item costs only increase with ell.
+    - The native objective's evaluation error, gamma_n times its magnitude
+      over the box.
+
+    The flow encoding, unbounded or sentinel bounds and any unrecognized cost
+    refuse: the profile then publishes nothing."""
+
+    def __init__(self, s):
+        from discopt.constants import SENTINEL_THRESHOLD
+        from discopt.solver import _SOURCE_ROW_TOL
+        from discopt.validation.feasibility import ABS_TOL, BOUND_REL_TOL, INT_TOL
+
+        d, work = s.data, s.work
+        self.s = s
+        iota = Q(INT_TOL) * _SLACK
+        sentinel = Q(float(SENTINEL_THRESHOLD))
+
+        def beta(b):
+            return _ceil((Q(ABS_TOL) + Q(BOUND_REL_TOL) * abs(b)) * _SLACK + _TINY)
+
+        betas = {}
+
+        def bound_allowance(b):
+            if b not in betas:
+                betas[b] = beta(b)
+            return betas[b]
+
+        box = []
+        for lo, hi in work.walk(zip(d.lower, d.upper)):
+            require(lo != -math.inf and hi != math.inf)
+            require(abs(lo) < sentinel and abs(hi) < sentinel)
+            box.append(max(abs(lo) + bound_allowance(lo), abs(hi) + bound_allowance(hi)))
+        for v in work.walk(d.binary):
+            lo, hi = d.lower[v], d.upper[v]
+            for value in (0, 1):
+                # Pricing forbids the values outside the declared bounds; the
+                # host also accepts values within the bound allowance.
+                accepted = lo - beta(lo) - iota <= value <= hi + beta(hi) + iota
+                require(accepted == s.allowed(v, value))
+        anchors = d.anchors or [(abs(r.rhs), Q(0)) for r in d.rows]
+        require(len(anchors) == len(d.rows))
+        # Row allowances are upper bounds computed in binary64 with every
+        # result rounded up: each operand is nonnegative, each product is moved
+        # one ulp up and each sum is a correctly rounded fsum moved one ulp up.
+        ceiling = [up(x) for x in work.walk(box)]
+        integer = [k in d.binary for k in range(len(box))]
+
+        def inc(x):
+            return math.nextafter(x, math.inf)
+
+        rounded = {}
+
+        def cup(x):
+            # Stored coefficients and sides repeat; convert each value once.
+            if x not in rounded:
+                rounded[x] = up(x)
+            return rounded[x]
+
+        tree, absolute = up(Q(_SOURCE_ROW_TOL)), up(Q(ABS_TOL))
+        matrix_abs, matrix_rel, int_tol = up(Q(1e-6)), up(Q(1e-9)), up(iota)
+        widen = up(_SLACK)
+        eps = []
+        for r, (side, offset) in work.walk(zip(d.rows, anchors)):
+            work.charge(len(r.terms))
+            coefficients = [cup(abs(c)) for _, c in r.terms]
+            mags = [inc(c * ceiling[k]) for (k, _), c in zip(r.terms, coefficients)]
+            total = inc(math.fsum(mags))
+            scale = max([1.0, cup(side), cup(abs(r.rhs))] + mags)
+            # The allowance holds at the point with its binaries rounded: the
+            # verifier checks rows there, and the tree and matrix checks see the
+            # unrounded binaries, which move the row by at most `integral`.
+            integral = inc(
+                int_tol
+                * inc(math.fsum(c for (k, _), c in zip(r.terms, coefficients) if integer[k]))
+            )
+            threshold = max(
+                inc(absolute * scale),
+                inc(tree + integral),
+                inc(inc(matrix_abs + inc(matrix_rel * total)) + integral),
+            )
+            magnitude = inc(math.fsum([total, cup(side), cup(offset)]))
+            rounding = inc(cup(_gamma(2 * len(r.terms) + 8)) * magnitude)
+            e = inc(inc(threshold * widen) + rounding)
+            require(math.isfinite(e))
+            e = Q(e)
+            if r.terms and all(integer[k] for k, _ in r.terms):
+                # Lemma (rounding): the rounded binaries satisfy this row exactly.
+                require(e < _lattice([c for _, c in r.terms] + [r.rhs]))
+            eps.append(e)
+
+        def slack(P, zz, products):
+            w, wp, M = next((w, wp, M) for PP, z, w, wp, M in products if (PP, z) == (P, zz))
+            t1 = s.index[row({w: 1, wp: 1, P: -1}, "==", 0)]
+            t3 = s.index[row({wp: 1, zz: M}, "<=", M)]
+            # w >= P - wp - eps(t1) and wp <= M(1 - z) + eps(t3) = eps(t3) at z = 1.
+            return eps[t1] + eps[t3]
+
+        penalty = Q(0)
+        zero = beta(Q(0))
+        # Supplier-item AND variables v = x*z at the rounded binaries. The AND
+        # rows bound |v - x*z| by their allowance (by iota if v is a rounded
+        # binary). A nonnegative cost can lose more than v's bound allowance
+        # only on a selected pair (x = z = 1); that part, ``selected``, is paid
+        # in the item price of the pair and the rest in ``deviation``.
+        deviation, selected = {}, {}
+        for b in work.walk(s.blocks):
+            for v, x, k in work.walk(b.ands):
+                zz = b.z[k]
+                rows = (
+                    row({v: 1, x: -1}, "<=", 0),
+                    row({v: 1, zz: -1}, "<=", 0),
+                    row({x: 1, zz: 1, v: -1}, "<=", 1),
+                )
+                spread = max(eps[s.index[r]] for r in rows)
+                c = d.linear.get(v, Q(0))
+                if c >= 0:
+                    deviation[v] = zero
+                    drop = iota if v in d.binary else eps[s.index[rows[2]]]
+                    selected[x, k] = c * max(Q(0), drop - zero)
+                else:
+                    deviation[v] = iota + spread
+
+        def extra(v):
+            # A binary at 0 with a nonnegative cost loses at most its bound
+            # allowance (``deviation``); at 1 it loses up to iota.
+            c = d.linear.get(v, Q(0))
+            return c * (iota - zero) if c > 0 else Q(0)
+
+        self.blocks = []
+        for b in work.walk(s.blocks):
+            q, eta = d.roots[b.aggregate]
+            ri, cs = b.aggregate_row
+            require(cs != 0)
+            agg = eps[ri] / abs(cs)
+            total = sum(b.sigma.values(), Q(0))
+            floor = q * root_box(max(Q(0), eta - zero))[0]
+            options = []
+            if b.kind == "core":
+                delta0 = agg
+                for o in work.walk(b.options):
+                    alpha = {k: lo - extra(b.z[k]) for k, (lo, _) in o.alpha.items()}
+                    G = _concave_root(q, eta, delta0, o.weights.values(), floor)
+                    options.append((o.fixed - extra(b.y), alpha, dict(o.weights), G))
+            elif b.kind == "product":
+                delta0 = agg + zero * total
+                lo_ell, hi_ell = d.lower[b.ell], d.upper[b.ell]
+                lead = eps[b.lead_row]
+                product = max(
+                    (slack(b.net, zz, b.products) for zz in work.walk(b.z.values())),
+                    default=Q(0),
+                )
+                # ell exceeds its upper bound by at most beta(hi_ell), lowering T - ell.
+                rho = _ceil(lead + product + beta(hi_ell))
+                kink = _ceil(delta0 - eta) if delta0 > eta else None
+                positive = [
+                    b.sigma[k] for k, zz in b.z.items() if s.allowed(zz, 1) and b.sigma[k] > 0
+                ]
+                for x, fixed in work.walk(b.opens):
+                    fixed -= extra(b.y) + extra(x)
+                    T = b.lead[x]
+                    top = min(hi_ell, T - rho)
+                    # (endpoint, aggregate price): "root" prices the shifted root
+                    # at the endpoint's weights, "zero" and "floor" a constant.
+                    ends = []
+                    if lo_ell <= top:
+                        ends.append((lo_ell, "root"))
+                        if kink is None:
+                            # The shifted root is concave in ell on [lo, top].
+                            ends.append((top, "root"))
+                        elif positive:
+                            # Below its kink, where sigma(S)(T - ell - rho) < kink,
+                            # the aggregate bound is 0 and items only increase. That
+                            # point is at least T - rho - kink/min(sigma) for every
+                            # S with sigma(S) > 0; before it the bound is concave.
+                            split = T - rho - kink / min(positive)
+                            ends.append((max(lo_ell, min(top, split)), "zero"))
+                    if lo_ell > top or T - rho < hi_ell:
+                        ends.append((max(lo_ell, T - rho), "floor"))
+                    for e, aggregate in work.walk(ends):
+                        alpha = {}
+                        for k, zz in work.walk(b.z.items()):
+                            if s.allowed(zz, 1):
+                                cc, eta_k = d.roots[s.items[k]]
+                                item = cc * root_box(eta_k + e + b.travel[k])[0]
+                                pair = b.linear_alpha[x, k] - selected.get((x, k), 0)
+                                alpha[k] = pair - extra(zz) + item
+                        if aggregate == "root":
+                            weights = {k: b.sigma[k] * (T - e - rho) for k in alpha}
+                            G = _concave_root(q, eta, delta0, weights.values(), floor)
+                        else:
+                            weights = {k: Q(0) for k in alpha}
+                            value = floor if aggregate == "floor" else Q(0)
+                            G = lambda u, value=value: value  # noqa: E731
+                        options.append((fixed, alpha, weights, G))
+            else:
+                raise Refuse("paid-encoding")
+            forced = {k for k, v in b.z.items() if not s.allowed(v, 0)}
+            require(all(forced <= set(alpha) for _, alpha, _, _ in options))
+            closed = floor if b.closed is not None else None
+            require(options or closed is not None)
+            self.blocks.append((b, closed, options))
+        for k, a in work.walk(enumerate(s.items)):
+            cc, eta = d.roots[a]
+            owners = [b for b in s.blocks if k in b.z]
+            spread = (len(owners) - 1) * zero + eps[s.attribute_rows[k]]
+            worst = Q(0)
+            for b in work.walk(owners):
+                lo_ell = d.lower[b.ell]
+                # ell lies at most beta(lo_ell) below its clamped value.
+                delta = _ceil(spread + slack(b.ell, b.z[k], b.products) + beta(lo_ell))
+                loss = root_box(delta)[1]
+                low = root_box(eta + lo_ell + b.travel[k])[0]
+                if low > 0:
+                    loss = min(loss, delta / low)
+                worst = max(worst, loss)
+            penalty += cc * worst
+        for v, c in work.walk(d.linear.items()):
+            if v in deviation:
+                penalty += abs(c) * deviation[v]
+            elif v in d.binary:
+                penalty += c * zero if c > 0 else -c * iota
+            else:
+                require(not c)
+        magnitude = abs(d.constant) + sum(
+            (abs(c) * box[v] for v, c in work.walk(d.linear.items())), Q(0)
+        )
+        magnitude += sum(
+            (q * root_box(eta + box[v])[1] for v, (q, eta) in work.walk(d.roots.items())),
+            Q(0),
+        )
+        nodes = d.objective_nodes or 4 * (len(d.linear) + 2 * len(d.roots) + 1)
+        penalty += _gamma(2 * nodes + 16) * magnitude
+        self.penalty = _ceil(penalty)
+
+    def certify(self, prices):
+        s = self.s
+        prices = [Q(float(v)) for v in s.work.walk(prices)]
+        total = s.data.constant - self.penalty + sum(prices)
+        for b, closed, options in s.work.walk(self.blocks):
+            choices = [] if closed is None else [closed]
+            choices.extend(
+                s.price_lower(b, fixed, alpha, weights, G, prices)[0]
+                for fixed, alpha, weights, G in s.work.walk(options)
+            )
+            total = s.work.exact(total + min(choices))
+        return total
 
 
 def master(structure, work):
@@ -1084,6 +1467,32 @@ def master(structure, work):
     )
 
 
+def _incumbent_refusal(model, result, bound):
+    """Why ``bound`` may not be published next to the host's incumbent, or None.
+
+    The incumbent is rechecked by the native original-model verifier, a route
+    the paid bound covers. An incumbent below the bound after that check is a
+    contract failure and is reported, never hidden by capping the bound."""
+    if result.objective is None:
+        return None
+    import numpy as np
+
+    from discopt.validation.feasibility import verify_point
+
+    try:
+        point = np.array(
+            [np.asarray(result.x[v.name], dtype=float).item() for v in model._variables]
+        )
+    except (KeyError, TypeError, ValueError):
+        return "unchecked-incumbent"
+    verdict = verify_point(model, point, with_objective=True)
+    if not verdict.ok or verdict.objective is None:
+        return "incumbent-fails-recheck"
+    if min(float(verdict.objective), float(result.objective)) < bound:
+        return "contract-failure: incumbent below paid bound"
+    return None
+
+
 def retain_bound(result, bound):
     """Publish an independent proof without inventing an incumbent or a tree."""
     if result.status not in (
@@ -1184,7 +1593,8 @@ class _PreparedSolve:
         self.call = None
         self.limit = None
         self.result = None
-        self.bound = None
+        self.exact = None  # exact-point certificate; published only as an exact optimum
+        self.bound = None  # paid bound, published after an ordinary search
         self.applicable = False
         self.closed = False
         self.charged = False
@@ -1201,7 +1611,11 @@ class _PreparedSolve:
         acted = self.closed
         if not self.closed:
             if self.bound is not None:
-                acted = retain_bound(result, down(self.bound))
+                refusal = _incumbent_refusal(self.args[0], result, down(self.bound))
+                if refusal is None:
+                    acted = retain_bound(result, down(self.bound))
+                else:
+                    print(f"[facility-lagrangian] refused={refusal}", file=sys.stderr)
             if hasattr(result, "wall_time"):
                 result.wall_time += self.elapsed
             if hasattr(result, "python_time"):
@@ -1211,10 +1625,12 @@ class _PreparedSolve:
         else:
             result.wall_time = result.python_time = self.elapsed
             _PREWORK.seconds = self.elapsed
-        if self.bound is not None:
+        if self.exact is not None:
             if result.solver_stats is None:
                 result.solver_stats = {}
-            result.solver_stats["facility-lagrangian/lower"] = down(self.bound)
+            result.solver_stats["facility-lagrangian/exact_lower"] = down(self.exact)
+            if self.bound is not None:
+                result.solver_stats["facility-lagrangian/lower"] = down(self.bound)
         print(
             f"[feature] name=facility-lagrangian applicable={int(self.applicable)} "
             f"acted={int(acted)} seconds={self.elapsed:.9f}",
@@ -1231,6 +1647,82 @@ class _PreparedSolve:
                 _dissection_layouts_entry.end(self.args[0])
         finally:
             _SOLVE_DEPTH.reset(self.depth_token)
+
+
+def _exact_optimum(structure, patterns, bound, call, absolute, start):
+    """The exact-optimum exception of the numerical-safety chapter, or None.
+
+    1. ``bound`` is the exact Lagrangian certificate for exactly feasible points.
+    2. The witness satisfies every stored row and bound exactly, and its
+       binary64 rounding passes the native original-model verifier.
+    3. The native objective v of the stored witness, the exact witness value
+       and the published bound lie within min(absolute gap tolerance, 1e-9) of
+       the certificate, compared in exact arithmetic.
+    4. The published pair passes the host's own gap test.
+    5. The route runs before any search and refuses initial points and warm
+       starts, so the host holds no incumbent that could lie below it."""
+    import numpy as np
+
+    from discopt.modeling.core import SolveResult
+    from discopt.solver import _gap_values_converged
+    from discopt.solvers._gap import reported_gap
+    from discopt.validation.feasibility import verify_point
+
+    model = call.arguments["self"]
+    rel = float(call.arguments.get("gap_tolerance", 1e-4))
+    epsilon = min(Q(absolute), Q(1, 10**9))
+    point, interval, submitted = structure.witness(patterns)
+    if max(interval[1], submitted[1]) - bound > epsilon:
+        return None
+    model.validate()
+    verdict = verify_point(model, np.array(list(map(float, point))), with_objective=True)
+    structure.work.charge()
+    if not (verdict.ok and verdict.objective is not None and math.isfinite(verdict.objective)):
+        return None
+    # Independently check that native objective evaluation agrees with the
+    # captured original expression.
+    magnitude = sum(
+        (abs(c * Q(float(point[k]))) for k, c in structure.data.linear.items()),
+        Q(0),
+    )
+    magnitude += sum(
+        (q * root_box(eps + Q(float(point[k])))[1] for k, (q, eps) in structure.data.roots.items()),
+        Q(0),
+    )
+    rounding = Q(100_000, 2**52) * max(Q(1), magnitude)
+    native = Q(float(verdict.objective))
+    require(submitted[0] - rounding <= native <= submitted[1] + rounding)
+    objective = float(verdict.objective)
+    lower = min(down(bound), objective)
+    upper = max(interval[1], submitted[1], native)
+    if upper - Q(lower) > epsilon or native < bound - epsilon:
+        return None
+    if not _gap_values_converged(objective, lower, rel, absolute):
+        return None
+    result = SolveResult(
+        status="optimal",
+        termination="optimal",
+        algorithm_route="facility-lagrangian certificate",
+        objective=objective,
+        bound=lower,
+        bound_valid=True,
+        bound_source="root_relaxation",
+        gap_certified=True,
+        gap=reported_gap(objective, lower),
+        root_bound=lower,
+        x={v.name: np.asarray(float(point[k])) for k, v in enumerate(model._variables)},
+        node_count=0,
+        wall_time=time.perf_counter() - start,
+        solver_stats={"facility-lagrangian/certified_gap": up(upper - Q(lower))},
+    )
+    result._model = model
+    result._solve_options = dict(call.arguments)
+    result._solve_options.pop("self", None)
+    from discopt._evaluator_cache import solution_state_fingerprint
+
+    result._problem_fingerprint = solution_state_fingerprint(model)
+    model._last_solve_result = result
+    return result
 
 
 def _prepare(state):
@@ -1281,6 +1773,7 @@ def _prepare(state):
     master_seconds = 0.0
     master_started = None
     bound = None
+    paid = None
     prices = None
     stats = {"stop": "structure"}
     result = None
@@ -1299,84 +1792,20 @@ def _prepare(state):
         bound = max(bound, best)
         if patterns is not None:
             try:
-                point, interval, submitted = structure.witness(patterns)
-                gap = max(interval[1], submitted[1]) - bound
-                rel = float(call.arguments.get("gap_tolerance", 1e-4))
-                # Only a closing witness is eligible for native submission.
-                if gap <= absolute or gap <= Q(rel) * max(
-                    abs(interval[1]), abs(bound), Q(1, 10**10)
-                ):
-                    import numpy as np
-
-                    from discopt.modeling.core import SolveResult
-                    from discopt.solvers._gap import reported_gap
-                    from discopt.validation.feasibility import verify_point
-
-                    model.validate()
-                    verdict = verify_point(
-                        model, np.array(list(map(float, point))), with_objective=True
-                    )
-                    work.charge()
-                    if (
-                        verdict.ok
-                        and verdict.objective is not None
-                        and math.isfinite(verdict.objective)
-                    ):
-                        # Independently check that native objective evaluation
-                        # agrees with the captured original expression.
-                        magnitude = sum(
-                            (abs(c * Q(float(point[k]))) for k, c in structure.data.linear.items()),
-                            Q(0),
-                        )
-                        magnitude += sum(
-                            (
-                                q * root_box(eps + Q(float(point[k])))[1]
-                                for k, (q, eps) in structure.data.roots.items()
-                            ),
-                            Q(0),
-                        )
-                        rounding = Q(100_000, 2**52) * max(Q(1), magnitude)
-                        native = Q(float(verdict.objective))
-                        require(submitted[0] - rounding <= native <= submitted[1] + rounding)
-                        upper = max(interval[1], submitted[1], native)
-                        native_distance = max(interval[0] - native, submitted[0] - native, Q(0))
-                        require(
-                            native_distance <= absolute
-                            or native_distance <= Q(rel) * max(abs(upper), abs(bound), Q(1, 10**10))
-                        )
-                        require(
-                            upper - bound <= absolute
-                            or upper - bound <= Q(rel) * max(abs(upper), abs(bound), Q(1, 10**10))
-                        )
-                        lower = min(down(bound), float(verdict.objective))
-                        result = SolveResult(
-                            status="optimal",
-                            termination="optimal",
-                            algorithm_route="facility-lagrangian certificate",
-                            objective=float(verdict.objective),
-                            bound=lower,
-                            bound_valid=True,
-                            bound_source="root_relaxation",
-                            gap_certified=True,
-                            gap=reported_gap(float(verdict.objective), lower),
-                            root_bound=lower,
-                            x={
-                                v.name: np.asarray(float(point[k]))
-                                for k, v in enumerate(model._variables)
-                            },
-                            node_count=0,
-                            wall_time=time.perf_counter() - start,
-                            solver_stats={"facility-lagrangian/certified_gap": up(upper - bound)},
-                        )
-                        result._model = model
-                        result._solve_options = dict(call.arguments)
-                        result._solve_options.pop("self", None)
-                        from discopt._evaluator_cache import solution_state_fingerprint
-
-                        result._problem_fingerprint = solution_state_fingerprint(model)
-                        model._last_solve_result = result
+                result = _exact_optimum(structure, patterns, bound, call, absolute, start)
+                if result is None:
+                    stats["witness"] = "not-exact"
             except Refuse:
                 stats["witness"] = "refused"
+        if result is None:
+            # Without the exact-optimum exception only a paid bound is published.
+            try:
+                profile = PaidProfile(structure)
+                paid = max(profile.certify([0.0] * structure.K), profile.certify(prices))
+                _real(paid)
+            except Refuse as exc:
+                stats["paid"] = str(exc)
+                paid = None
     except Refuse as exc:
         stats["stop"] = str(exc)
     except MemoryError:
@@ -1384,11 +1813,13 @@ def _prepare(state):
         stats["stop"] = "memory"
     if master_started is not None:
         master_seconds = time.perf_counter() - master_started
-    state.bound, state.result, state.applicable = bound, result, applicable
+    state.exact, state.bound, state.result, state.applicable = bound, paid, result, applicable
     if bound is not None:
         print(f"[facility-lagrangian] master_seconds={master_seconds:.9f}", file=sys.stderr)
+        published = None if paid is None else down(paid)
         print(
-            f"[facility-lagrangian] lower={down(bound)!r} prices={prices!r} stop={stats!r}",
+            f"[facility-lagrangian] lower={published!r} exact={down(bound)!r} "
+            f"prices={prices!r} stop={stats!r}",
             file=sys.stderr,
         )
 
@@ -1422,7 +1853,7 @@ def enabled_solve(original):
                     _prepare(state)
                 state.elapsed = time.perf_counter() - state.started
                 state.closed = state.result is not None
-                if state.limit is not None and state.bound is not None and not state.closed:
+                if state.limit is not None and state.exact is not None and not state.closed:
                     state.charged = True
                     state.call.arguments["time_limit"] = max(0.0, state.limit - state.elapsed)
                     state.args, state.kwargs = state.call.args, state.call.kwargs
