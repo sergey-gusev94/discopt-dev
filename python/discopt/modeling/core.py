@@ -10696,6 +10696,8 @@ class Model:
                 and initial_solution is None and warm_start is None and tuning is None
                 and not skip_convex_check and nlp_bb is None and not validate
                 and threads == 1 and not gauss_newton and verify_incumbent
+                # A recentred twin's exact optimum is not the original model's.
+                and not getattr(self, "_recentre_inner", False)
                 and all(k == "max_nodes" for k in kwargs)
                 and ("max_nodes" not in kwargs or isinstance(kwargs["max_nodes"], int)
                      and kwargs["max_nodes"] > 0),
