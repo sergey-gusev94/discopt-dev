@@ -34,7 +34,8 @@ def test_a_crossing_feature_bound_withdraws_what_rests_on_it(record, sense):
     assert result.bound is None and not result.bound_valid and result.bound_source is None
     assert result.root_bound is None and result.status == "feasible"
     assert result.solver_stats["certificate/feature_bound_crossing"] == "bad"
-    # An independent bound below the crossing value stays; the crossing is reported.
+    # An independent bound that the incumbent does not refute stays; the
+    # crossing is reported.
     kept = SolveResult(status="optimal", objective=sign * 1.0, bound=sign * 1.0, x=None)
     assert _publication.check_feature_bounds(m, kept) == ["bad"]
     assert kept.bound == sign * 1.0 and kept.status == "optimal"
@@ -114,3 +115,54 @@ def test_a_failed_solve_closes_the_record():
     with pytest.raises(ValueError):
         m.solve(time_limit=float("nan"))
     assert _publication._feature_bounds().get() is None
+
+
+def test_a_published_bound_carried_from_another_representation_is_checked(record):
+    m, other = _model(), _model(lb=5.0)
+    # Recorded for a transformed model, published on this one unchanged.
+    crossing = float(np.nextafter(0.0, 1.0))
+    _publication.record_feature_bound("transferred", crossing, other)
+    result = SolveResult(status="optimal", objective=0.0, bound=crossing, x={"x": np.array(0.0)})
+    assert _publication.check_feature_bounds(m, result) == ["transferred"]
+    assert result.bound is None
+
+
+def test_a_weaker_published_bound_that_still_crosses_is_withdrawn(record):
+    m = _model(lb=1.0)
+    one_up, two_up = np.nextafter(1.0, 2.0), np.nextafter(np.nextafter(1.0, 2.0), 2.0)
+    _publication.record_feature_bound("floor", float(two_up), m)
+    result = SolveResult(
+        status="optimal", objective=1.0, bound=float(one_up), x={"x": np.array(1.0)}
+    )
+    result.root_bound = float(one_up)
+    assert _publication.check_feature_bounds(m, result) == ["floor"]
+    assert result.bound is None and result.root_bound is None
+
+
+def test_models_with_builder_rows_are_compared_only_with_themselves(record):
+    m, other = _model(), _model()
+    other._builder_linear_blocks.append(object())
+    assert _publication.problem_digest(m) == _publication.problem_digest(m.clone())
+    assert _publication.problem_digest(other) != _publication.problem_digest(m)
+
+
+def test_an_unchecked_raw_price_does_not_refute_a_bound(record):
+    m = dm.Model()
+    z = m.binary("z")
+    m.subject_to(1e8 * z <= 0)
+    m.minimize(-z)
+    _publication.record_feature_bound("floor", -2e-12, m)
+    # Snapped, z = 0 verifies at price 0; the raw point misses its row by 500.
+    result = SolveResult(status="optimal", objective=0.0, bound=-2e-12, x={"z": np.array(5e-6)})
+    assert _publication.check_feature_bounds(m, result) == []
+    assert result.bound == -2e-12
+
+
+def test_a_closed_record_ignores_a_copied_context():
+    import contextvars
+
+    _publication.open_feature_bounds()
+    copied = contextvars.copy_context()
+    _publication.close_feature_bounds()
+    copied.run(_publication.record_feature_bound, "late", 1.0, _model())
+    assert copied.run(lambda: _publication._feature_bounds().get().items) == []

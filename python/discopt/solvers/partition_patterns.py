@@ -1110,7 +1110,12 @@ def seed_tree(tree, model):
         model.__dict__.pop(_BINDING, None)
         state["reason"] = "bound exceeds incumbent before seeding"
         return
+    from discopt.solvers._publication import record_feature_bound
+
     tree.seed_root_bound(value)
+    # Seeds are in minimization units; the record is in the model's.
+    if state.get("certificate") is not None:
+        record_feature_bound("partition-patterns", state["certificate"].sign * value, model)
     state["seeded"] = state.get("seeded", 0) + 1
 
 

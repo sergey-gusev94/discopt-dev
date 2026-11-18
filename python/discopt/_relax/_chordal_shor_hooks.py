@@ -327,9 +327,12 @@ def complete(model, result):
             native is None or not math.isfinite(native) or certificate.bound > native
         )
         if installed and internal is not None and math.isfinite(internal):
-            # A certificate above the incumbent contradicts its allowances: it is
-            # refused, never capped at the incumbent.
-            if certificate.bound > internal:
+            # A certificate above the incumbent's checked price contradicts its
+            # allowances: it is refused, never capped at the incumbent.
+            from discopt.solvers._publication import _checked_price
+
+            price, _ = _checked_price(model, result)
+            if certificate.bound > sign * float(price):
                 installed = False
                 state.crossed = True
         if installed:

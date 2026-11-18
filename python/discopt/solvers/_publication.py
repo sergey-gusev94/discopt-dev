@@ -301,12 +301,31 @@ def _feature_bounds():
     return _FEATURE_BOUNDS
 
 
+#: Model attributes that carry rows, objectives or values outside the expression
+#: DAG. A model with any of them is compared only with itself.
+_SIDE_SEMANTICS = (
+    "_parameters",
+    "_builder",
+    "_builder_linear_blocks",
+    "_builder_linear_objective",
+    "_builder_quadratic_objective",
+    "_complementarities",
+    "_gdp_factory_disjunctions",
+    "_gdp_factory_disjuncts",
+    "_piecewise_domains",
+)
+
+
 def problem_digest(model):
     """A structural digest of ``model``'s objective, rows and variable boxes.
 
     Equal for a copy of the same problem, different for a transformed or
-    restricted one (another objective, an added row or a tightened box).
+    restricted one (another objective, an added row or a tightened box). A model
+    with rows, objectives or parameters outside its expressions gets a digest
+    of its own identity.
     """
+    if any(getattr(model, name, None) for name in _SIDE_SEMANTICS):
+        return ("identity", id(model))
     hashes: dict[int, int] = {}
 
     def node_hash(root):
@@ -339,13 +358,9 @@ def problem_digest(model):
     rows = []
     for c in model._constraints:
         body = getattr(c, "body", None)
-        rows.append(
-            (
-                None if body is None else node_hash(body),
-                getattr(c, "sense", None),
-                repr(getattr(c, "rhs", None)),
-            )
-        )
+        if body is None:
+            return ("identity", id(model))  # a nonalgebraic row
+        rows.append((node_hash(body), getattr(c, "sense", None), repr(getattr(c, "rhs", None))))
     boxes = tuple(
         (
             np.asarray(v.lb, dtype=float).tobytes(),
@@ -359,46 +374,57 @@ def problem_digest(model):
     return hash((head, tuple(rows), boxes))
 
 
+class _Record:
+    """The feature bounds of one outermost solve; closed when that solve exits."""
+
+    def __init__(self):
+        self.open = True
+        self.items = []  # (name, bound, model)
+
+
 def record_feature_bound(name, bound, model) -> None:
-    """Record that feature ``name`` installed ``bound`` (model units) for ``model``."""
-    bounds = _feature_bounds().get()
-    if bounds is None or bound is None or not math.isfinite(float(bound)):
+    """Record that feature ``name`` installed ``bound`` (model units) for ``model``.
+
+    The problem is identified when the record is checked, after the solve has
+    restored any rows it added.
+    """
+    record = _feature_bounds().get()
+    if record is None or not record.open or bound is None or not math.isfinite(float(bound)):
         return
-    try:
-        digest = problem_digest(model)
-    except Exception:  # noqa: BLE001 - an unreadable model cannot be compared
-        return
-    bounds.append((name, float(bound), digest))
+    record.items.append((name, float(bound), model))
 
 
 def open_feature_bounds() -> None:
     """Start the record of an outermost solve, discarding any earlier one."""
-    _feature_bounds().set([])
+    _feature_bounds().set(_Record())
 
 
 def close_feature_bounds() -> None:
-    """End the record (at the outermost exit, also on an exception)."""
-    _feature_bounds().set(None)
+    """End the record (at the outermost exit, also on an exception), also for
+    contexts copied from the solve."""
+    var = _feature_bounds()
+    record = var.get()
+    if record is not None:
+        record.open = False
+    var.set(None)
 
 
 def _checked_price(model, result):
     """The final incumbent's value: the lesser (greater, for a maximization) of the
-    reported objective and the native price at its point, raw and integer-rounded."""
+    reported objective and its price at the original model's verifier."""
     from discopt.modeling.core import ObjectiveSense
 
     maximize = model._objective.sense == ObjectiveSense.MAXIMIZE
     values = [Fraction(float(result.objective))]
     if isinstance(getattr(result, "x", None), dict):
         try:
-            from discopt.validation.feasibility import snap_integers
+            from discopt.validation.feasibility import verify_point
             from discopt.warm_start import primal_point_from_result
 
-            evaluator = _model_evaluator(model)
             x = primal_point_from_result(model, result, clamp=False)
-            for point in (x, snap_integers(model, x)):
-                price = float(evaluator.evaluate_objective(point))
-                if math.isfinite(price):
-                    values.append(Fraction(-price if maximize else price))
+            checked = verify_point(model, x, with_objective=True, evaluator=_model_evaluator(model))
+            if checked.ok and checked.objective is not None and math.isfinite(checked.objective):
+                values.append(Fraction(float(checked.objective)))
         except Exception:  # noqa: BLE001 - the reported value is then the only one
             pass
     return (max if maximize else min)(values), maximize
@@ -407,53 +433,66 @@ def _checked_price(model, result):
 def check_feature_bounds(model, result) -> list:
     """Withdraw what a feature bound crossing the final incumbent of ``model`` supports.
 
-    A paid bound above the incumbent's value (below it, for a maximization)
-    shows an error in its allowances, by any amount: no slack, never a cap.
-    The published bound and root bound are withdrawn when they are at least the
-    lowest crossing feature bound, since they are or may rest on it; a lower,
-    independent bound stays. The incumbent stays, and ``solver_stats`` names the
-    features. Returns their names.
+    A paid bound above the incumbent's checked value (below it, for a
+    maximization) shows an error in its allowances, by any amount: no slack,
+    never a cap. A feature bound counts if it was recorded for this problem, or
+    if the result publishes its value (a bound carried from another
+    representation, such as a recentred or log-space model). On any crossing,
+    a published or root bound that itself crosses the checked value is
+    withdrawn; an independent bound that does not stays. The incumbent stays,
+    and ``solver_stats`` names the features. Returns their names.
     """
     from discopt.modeling.core import SolveResult
 
-    bounds = _feature_bounds().get()
-    if not bounds or not isinstance(result, SolveResult) or model._objective is None:
+    record = _feature_bounds().get()
+    if record is None or not record.items or not isinstance(result, SolveResult):
+        return []
+    if model._objective is None:
         return []
     objective = getattr(result, "objective", None)
     if objective is None or not math.isfinite(float(objective)):
         return []
     try:
         digest = problem_digest(model)
-    except Exception:  # noqa: BLE001
+        digests: dict[int, object] = {}
+        published = {
+            float(v)
+            for v in (result.bound if result.bound_valid else None, result.root_bound)
+            if v is not None and math.isfinite(float(v))
+        }
+        mine = []
+        for name, bound, owner in record.items:
+            if bound in published:
+                mine.append((name, bound))
+                continue
+            if id(owner) not in digests:
+                digests[id(owner)] = problem_digest(owner)
+            if digests[id(owner)] == digest:
+                mine.append((name, bound))
+    except Exception:  # noqa: BLE001 - an unreadable model cannot be compared
         return []
-    mine = [(name, bound) for name, bound, d in bounds if d == digest]
     if not mine:
         return []
     price, maximize = _checked_price(model, result)
 
     def past(bound):
-        return Fraction(bound) < price if maximize else Fraction(bound) > price
+        if bound is None or not math.isfinite(float(bound)):
+            return False
+        value = Fraction(float(bound))
+        return value < price if maximize else value > price
 
-    crossed = [(name, bound) for name, bound in mine if past(bound)]
+    crossed = sorted({name for name, bound in mine if past(bound)})
     if not crossed:
         return []
-    lowest = (max if maximize else min)(Fraction(bound) for _, bound in crossed)
-
-    def rests_on_crossed(value):
-        if value is None or not math.isfinite(float(value)):
-            return False
-        return Fraction(float(value)) <= lowest if maximize else Fraction(float(value)) >= lowest
-
-    if result.bound_valid and rests_on_crossed(result.bound):
+    if result.bound_valid and past(result.bound):
         result._set_bound(None, valid=False)
         result.gap = None
         result.gap_certified = False
         if result.status == "optimal":
             result.status = "feasible"
-    if rests_on_crossed(getattr(result, "root_bound", None)):
+    if past(getattr(result, "root_bound", None)):
         result.root_bound = None
         result.root_gap = None
-    names = sorted({name for name, _ in crossed})
     result.solver_stats = dict(result.solver_stats or {})
-    result.solver_stats["certificate/feature_bound_crossing"] = ",".join(names)
-    return names
+    result.solver_stats["certificate/feature_bound_crossing"] = ",".join(crossed)
+    return crossed

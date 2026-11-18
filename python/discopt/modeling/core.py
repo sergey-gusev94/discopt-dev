@@ -6166,10 +6166,10 @@ def _counts_solve_depth(fn):
         try:
             return fn(self, *args, **kwargs)
         finally:
-            if _dissection_layouts_entry.AVAILABLE:
-                _dissection_layouts_entry.end(self)
             if _SOLVE_DEPTH.get() == 1:
                 _close_feature_bounds()
+            if _dissection_layouts_entry.AVAILABLE:
+                _dissection_layouts_entry.end(self)
             _SOLVE_DEPTH.reset(token)
 
     return wrapper
@@ -6234,6 +6234,11 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
         yield False
         return
     token = _SOLVE_OWNED_MODELS.set(owned | {id(model)})
+    if _SOLVE_DEPTH.get() == 1:
+        # The outermost solve records the feature bounds its owner exits check.
+        from discopt.solvers import _publication
+
+        _publication.open_feature_bounds()
     vars_entry = list(model._variables)
     _lbs = [np.asarray(v.lb, dtype=np.float64).ravel() for v in vars_entry]
     _ubs = [np.asarray(v.ub, dtype=np.float64).ravel() for v in vars_entry]
@@ -6319,10 +6324,6 @@ def _solve_entry_scope(fn, model):
     Model.solve also uses this wrapper, but only solve_model owns the certificate.
     """
     with _solve_owns_model(model) as owner:
-        if owner and _SOLVE_DEPTH.get() == 1:
-            from discopt.solvers import _publication
-
-            _publication.open_feature_bounds()
         frustrated = _frustrated_cycles.enabled()
         if frustrated:
             _frustrated_cycles.begin(model)

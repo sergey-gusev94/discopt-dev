@@ -1336,11 +1336,27 @@ def merge_bound(result, a, gap_tolerance, abs_gap_tolerance, model=None):
         }
         if result.status == "infeasible":
             result.status = "feasible"
-    if upper is not None and F(bound) > F(float(upper)):
+    limit = None if upper is None else F(float(upper))
+    if limit is not None and model is not None and isinstance(result.x, dict):
+        from discopt.solvers._publication import _checked_price
+
+        limit = min(limit, _checked_price(model, result)[0])
+    if source == "trim_loss_cells" and limit is not None and F(bound) > limit:
         # A bound above the checked incumbent contradicts its allowances: it is
-        # refused, never capped or read as a closed gap.
-        result._set_bound(None, valid=False)
-        result.gap, result.gap_certified = None, False
+        # refused, never capped or read as a closed gap. An earlier bound the
+        # incumbent does not refute stays.
+        old_valid = (
+            getattr(result, "bound_valid", False)
+            and old is not None
+            and math.isfinite(float(old))
+            and F(float(old)) <= limit
+        )
+        if not old_valid:
+            result._set_bound(None, valid=False)
+        if result.root_bound is not None and F(float(result.root_bound)) > limit:
+            result.root_bound = result.root_gap = None
+        result.gap = _gap(upper, result.bound) if old_valid else None
+        result.gap_certified = False
         if result.status == "optimal":
             result.status = "feasible"
         result.solver_stats = dict(result.solver_stats or {})
