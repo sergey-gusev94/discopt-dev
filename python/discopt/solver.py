@@ -28140,13 +28140,18 @@ def _solve_continuous(
 
             _tw_bound = (verified_bound(model, nlp_result.x, t_start+time_limit)
                          if nlp_result.x is not None else None)
+            _tw_sign = -1 if model._objective.sense == ObjectiveSense.MAXIMIZE else 1
+            # A paid bound above the incumbent contradicts its allowances; the
+            # gap test would read the inverted pair as closed. Withdraw it.
+            if (_tw_bound is not None and obj_val is not None
+                    and not _tw_bound <= _tw_sign * obj_val):
+                _tw_bound = None
             if _tw_bound is None:
                 _c_bound = _c_gap = None
                 _gap_certified = False
                 if status == "optimal":
                     status = "feasible" if x_dict is not None else "unknown"
             else:
-                _tw_sign = -1 if model._objective.sense == ObjectiveSense.MAXIMIZE else 1
                 _c_bound = _tw_sign*_tw_bound
                 _termwise_bound_valid = True
                 _c_gap = (_relative_gap_from_objective_bound(obj_val, _c_bound)

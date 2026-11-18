@@ -200,11 +200,15 @@ def test_accepted_bound_and_singleton_row_slack_are_in_every_support_box():
     value = _log_point(Q(float(point[0])) * Q(float(point[1])), Budget(time.perf_counter() + 5)).hi
     plane = sum(Q(a) * Q(float(point[j])) for j, a in slopes.items()) + Q(intercept)
     assert plane >= value
+    from discopt._relax.convexity import termwise
     from discopt._relax.convexity.termwise import verified_bound
 
     bound = verified_bound(m, point, time.perf_counter() + 5)
-    assert bound is not None
-    assert Q(bound) <= -Q(100_000_000) * value
+    if termwise._libm_premise():
+        assert bound is not None
+        assert Q(bound) <= -Q(100_000_000) * value
+    else:
+        assert bound is None  # the log premise refuses off the audited platforms
     # Keeping the t<=1 premise exact would overstate the bound by about 50
     # at this accepted point, even after widening x's declared upper bound.
     work = Budget(time.perf_counter() + 5)
@@ -478,3 +482,123 @@ def test_outer_box_charges_missing_entries_before_accumulating():
         _outer_box([({j: Q(1) for j in range(20)}, Q(1))],
                    Source({j: (None, None) for j in range(20)}), work)
     assert 0 < len(reads) < 20
+
+
+def test_verified_bound_pays_the_native_objective_evaluation_error(monkeypatch):
+    import numpy as np
+    from discopt._relax.convexity import termwise
+    from discopt._relax.convexity.termwise import verified_bound
+    from discopt.validation.feasibility import verify_point
+
+    def build(objective):
+        m = dm.Model()
+        t = m.continuous("t", lb=1, ub=2)
+        x = m.continuous("x", lb=1, ub=2)
+        m.minimize(objective(t, x))
+        assert prepare(m).acted
+        return m
+
+    # Exactly, the objective is 10 - log(t x) >= 8.61; binary64 loses it in 2**60.
+    m = build(lambda t, x: (2**60 + (10 - dm.log(t * x))) - 2**60)
+    native = verify_point(m, np.array([2.0, 2.0]), with_objective=True)
+    assert native.ok and native.objective == 0
+    bound = verified_bound(m, [2.0, 2.0], time.perf_counter() + 5)
+    assert bound is None or bound <= native.objective
+    # Without cancellation the charge is at rounding scale.
+    m = build(lambda t, x: 10 - dm.log(t * x))
+    bound = verified_bound(m, [2.0, 2.0], time.perf_counter() + 5)
+    if not termwise._libm_premise():
+        assert bound is None  # the log premise refuses off the audited platforms
+        return
+    monkeypatch.setattr(termwise, "_objective_error", lambda *args: Q(0))
+    uncharged = verified_bound(m, [2.0, 2.0], time.perf_counter() + 5)
+    assert bound is not None and uncharged - 1e-12 <= bound < uncharged
+
+
+@pytest.mark.parametrize("sense", ["min", "max"])
+@pytest.mark.parametrize("exponents", [(400, 400, 383, -600, -600), (-600, -600, 600, 600)])
+def test_a_folded_coefficient_out_of_range_refuses(sense, exponents):
+    from discopt._relax.convexity.termwise import verified_bound
+
+    m = dm.Model()
+    t = m.continuous("t", lb=1, ub=2)
+    x = m.continuous("x", lb=1, ub=2)
+    y = m.continuous("y", lb=1, ub=2)
+    e = 10 - dm.log(t * x)
+    # The tape folds the factors outside in: 2**-600 * 2**-600 underflows (or,
+    # in the second case, a later factor overflows) although every node value
+    # of the stored expression is in range.
+    for k in exponents:
+        e = (2.0**k * e) + 0
+    (m.minimize(e + y) if sense == "min" else m.maximize(-(e + y)))
+    assert prepare(m).acted
+    assert verified_bound(m, [2.0, 2.0, 1.0], time.perf_counter() + 5) is None
+    # The public solve then falls back to the ordinary search, whose bound is
+    # its own; none comes from the convexity proof.
+    result = m.solve(time_limit=5, threads=1, deterministic=True)
+    assert result.bound_source != "convex_proof"
+
+
+def test_a_bound_above_the_incumbent_is_withdrawn_before_the_gap_test(monkeypatch):
+    from discopt._relax.convexity import termwise
+
+    m = dm.Model()
+    t = m.continuous("t", lb=1, ub=2)
+    x = m.continuous("x", lb=1, ub=2)
+    m.minimize(10 - dm.log(t * x))
+    calls = []
+
+    def above(model, point, deadline):
+        calls.append(point)
+        return 100.0
+
+    monkeypatch.setattr(termwise, "verified_bound", above)
+    result = m.solve(time_limit=10, threads=1, deterministic=True)
+    assert calls
+    assert not (result.bound_valid and result.bound is not None and result.bound > result.objective)
+
+
+def test_log_of_a_wide_positive_argument_charges_its_relative_error(monkeypatch):
+    from discopt._relax.convexity import termwise
+    from discopt._relax.convexity.termwise import verified_bound
+
+    if not termwise._libm_premise():
+        pytest.skip("log premise holds only on the audited platforms")
+    m = dm.Model()
+    t = m.continuous("t", lb=1e-3, ub=1e6)
+    x = m.continuous("x", lb=1e-3, ub=1e6)
+    # The argument spans 60 binades; its absolute error at the top exceeds
+    # its least value, so only the relative error bounds the log.
+    m.minimize(-dm.log(t * x))
+    assert prepare(m).acted
+    point = [1e6, 1e6]
+    bound = verified_bound(m, point, time.perf_counter() + 5)
+    monkeypatch.setattr(termwise, "_objective_error", lambda *args: Q(0))
+    uncharged = verified_bound(m, point, time.perf_counter() + 5)
+    assert bound is not None and uncharged - 1e-9 <= bound <= uncharged
+
+
+@pytest.mark.parametrize("sense", ["min", "max"])
+def test_rows_pay_the_absolute_fallback_without_a_jacobian_scale(sense):
+    import numpy as np
+    from discopt.validation.feasibility import verify_point
+
+    m = dm.Model()
+    t = m.continuous("t", lb=0.5, ub=2)
+    x = m.continuous("x", lb=1, ub=2)
+    a = m.continuous("a", lb=0, ub=np.inf)
+    b = m.continuous("b", lb=0, ub=np.inf)
+    c = 2.0**30
+    m.subject_to(c * (a - b) + c * (a - b) + 1e-8 <= 0)
+    m.subject_to(1e-7 * (t - 1) <= 0)
+    (m.minimize(10 - dm.log(t * x)) if sense == "min" else m.maximize(dm.log(t * x) - 10))
+    # The Jacobian scale overflows, so the verifier tests the rows absolutely.
+    point = np.array([2.0, 2.0, 1e299, 1e299])
+    accepted = verify_point(m, point, with_objective=True)
+    assert accepted.ok
+    # Any bound from the convexity proof covers the point; the ordinary
+    # search's own bound is outside this feature.
+    result = m.solve(time_limit=8, threads=1, deterministic=True)
+    if result.bound_source == "convex_proof":
+        sign = 1 if sense == "min" else -1
+        assert sign * result.bound <= sign * accepted.objective

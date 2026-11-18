@@ -1053,6 +1053,7 @@ def _objective_support(model, state, point, work):
 def _accepted_linear_rows(model, state, work):
     """Outer rows for native accepted residuals, with evaluation error included."""
     from discopt.validation.feasibility import (
+        ABS_TOL,
         CANCELLATION_RTOL,
         FEASIBLE_DISTANCE_TOL,
         SMALL_ROW_ABS_FLOOR,
@@ -1071,6 +1072,9 @@ def _accepted_linear_rows(model, state, work):
         norm = max((abs(v) for k, v in poly.items() if k), default=Q(0))
         norm += gamma * max((v for k, v in magnitude.items() if k), default=Q(0))
         allowance = Q(FEASIBLE_DISTANCE_TOL) * norm + Q(SMALL_ROW_ABS_FLOOR)
+        # Without a finite Jacobian scale the checks fall back to absolute
+        # tests: 1e-4 in the search, ABS_TOL * max(1, |rhs|) in the verifier.
+        allowance += Q(1, 10_000) + Q(ABS_TOL) * (1 + abs(_finite(source.rhs)))
         # Each underflow/FTZ error is <= 2^-1022, and any later
         # amplification is <= 2^200 under the scalar-path checks above.
         allowance += count * Q(1, 2**800)
@@ -1143,6 +1147,246 @@ def _outer_box(rows, source, work):
         if not changed:
             break
     return box
+
+
+#: Largest relative error of one native binary64 operation (twice the unit
+#: roundoff of round-to-nearest, which is checked).
+_UNIT = Q(1, 2**52)
+#: Premise, not a proof: the native ``log`` (glibc 2.34 or 2.39 on x86_64, whose
+#: dbl-64/e_log.c documents 0.52 ulp) is within 4 ulps.
+_LIBM = Q(1, 2**50)
+#: Absolute error charged per operation for gradual underflow or flush to zero:
+#: at most 2**-1022, times up to 2**500 for a constant the tape later applies to
+#: it as written inside a tape, rather than folds.
+_TINY = Q(1, 2**522)
+#: Values and errors stay below this, so no native operation overflows.
+_HUGE = Q(2**500)
+
+
+def _nearest_rounding():
+    """Round-to-nearest in the x87 control word (glibc's ``fegetround``).
+
+    Premise, not checked: the SSE control register (MXCSR) is also at its
+    default, round-to-nearest without flush-to-zero or denormals-are-zero, as
+    Python and NumPy leave it.
+    """
+    import ctypes
+    import platform
+
+    if platform.machine() != "x86_64" or platform.system() != "Linux":
+        return False
+    try:
+        # FE_TONEAREST is zero on x86_64 glibc.
+        return ctypes.CDLL(None).fegetround() == 0
+    except (AttributeError, OSError):
+        return False
+
+
+def _libm_premise():
+    import platform
+
+    return _nearest_rounding() and platform.libc_ver() in (("glibc", "2.34"), ("glibc", "2.39"))
+
+
+def _objective_error(model, indices, box, work):
+    """Upper bound on |native - exact| of the stored objective at every point of ``box``.
+
+    Forward error analysis of binary64 evaluation under round-to-nearest: each
+    node carries an enclosure of its exact value over ``box``, a bound on the
+    absolute error of its native value and, where one holds, a bound on its
+    relative error. Each operation errs by at most ``_UNIT`` relative plus
+    ``_TINY`` absolute. The tape folds constant factors and constant divisors
+    into one coefficient, outside in, and multiplies each summand by it; a
+    maximal sum may be added in any order. So a cluster of sums, negations and
+    constant factors or divisors is bounded as a sum of all its terms, with one
+    rounding per term and per folded constant, and every folded coefficient
+    must stay zero or within ``[1 / _HUGE, _HUGE]`` so that folding neither
+    underflows nor overflows. A relative bound holds for constants, variables,
+    products and quotients of nodes that have one, and sums whose terms all
+    have one and the same sign over the box; it lets ``log`` charge its
+    argument's relative error, which stays small where the argument ranges
+    over many binades. Supported: scalar constants and variables, ``+``,
+    ``-``, negation, ``*``, ``/`` and ``log``; anything else refuses. The
+    evaluator must be the native tape, and the rounding mode is checked.
+    """
+    from discopt._tape_nlp_evaluator import TapeNLPEvaluator, make_evaluator
+
+    try:
+        evaluator = make_evaluator(model)
+    except ImportError:
+        raise Refuse("objective evaluator") from None
+    if type(evaluator) is not TapeNLPEvaluator:
+        raise Refuse("objective evaluator")
+    if not _nearest_rounding():
+        raise Refuse("objective rounding mode")
+    memo = {}
+    premise = []
+
+    def magnitude(v):
+        return max(abs(v.lo), abs(v.hi))
+
+    def least(v):
+        return Q(0) if v.lo <= 0 <= v.hi else min(abs(v.lo), abs(v.hi))
+
+    def checked(v, e, r=None):
+        if r is not None:
+            low = least(v)
+            if not low or r >= Q(1, 2):
+                r = None
+            else:
+                r = _up(r)
+                e = min(e, r * magnitude(v))
+        e = _up(e)
+        if magnitude(v) + e > _HUGE:
+            raise Refuse("objective evaluation range")
+        return v, e, r
+
+    def scalar_constant(node):
+        return isinstance(node, Constant) and node.value.ndim == 0
+
+    def constant_factor(node):
+        """``(factor, other, divides)`` for a product with or quotient by a constant."""
+        if isinstance(node, BinaryOp) and node.op == "*":
+            if scalar_constant(node.left):
+                return node.left, node.right, False
+            if scalar_constant(node.right):
+                return node.right, node.left, False
+        if isinstance(node, BinaryOp) and node.op == "/" and scalar_constant(node.right):
+            return node.right, node.left, True
+        return None
+
+    def foldable(node):
+        return (
+            (isinstance(node, BinaryOp) and node.op in {"+", "-"})
+            or (isinstance(node, UnaryOp) and node.op == "neg")
+            or constant_factor(node) is not None
+        )
+
+    def cluster(root):
+        value = Enclosure.point(Q(0))
+        error = size = worst = Q(0)
+        signs = set()
+        rounds = 0
+        stack = [(root, Q(1))]
+        while stack:
+            work.charge()
+            node, scale = stack.pop()
+            if isinstance(node, UnaryOp) and node.op == "neg":
+                stack.append((node.operand, -scale))
+                continue
+            if isinstance(node, BinaryOp) and node.op in {"+", "-"}:
+                stack.append((node.left, scale))
+                stack.append((node.right, scale if node.op == "+" else -scale))
+                continue
+            folded = constant_factor(node)
+            if folded is not None:
+                factor, other, divides = folded
+                c = _finite(factor.value)
+                if divides:
+                    if not c:
+                        raise Refuse("objective division by zero")
+                    scale = work.number(scale / c)
+                else:
+                    scale = work.number(scale * c)
+                if scale and not 1 / _HUGE <= abs(scale) <= _HUGE:
+                    raise Refuse("folded objective coefficient range")
+                rounds += 1  # the coefficient's own rounding
+                stack.append((other, scale))
+                continue
+            v, e, r = evaluate(node)
+            rounds += 1
+            if not scale:
+                continue
+            term = Enclosure.point(scale) * v
+            value = value + term
+            error = work.number(error + abs(scale) * e)
+            size = work.number(size + abs(scale) * magnitude(v))
+            if size > _HUGE:
+                raise Refuse("objective evaluation range")
+            if r is None or term.lo <= 0 <= term.hi:
+                signs.add(None)
+            else:
+                signs.add(term.lo > 0)
+                worst = max(worst, r)
+        # Any order of rounds additions and products errs by at most
+        # gamma = rounds * u / (1 - rounds * u) times the terms' magnitudes.
+        if rounds * _UNIT >= Q(1, 2):
+            raise Refuse("objective sum length")
+        gamma = rounds * _UNIT / (1 - rounds * _UNIT)
+        e = error + gamma * (size + error) + rounds * _TINY
+        relative = None
+        if len(signs) == 1 and None not in signs and least(value):
+            # Same-sign terms: their magnitudes sum to the value's.
+            relative = worst + gamma * (1 + worst) + rounds * _TINY / least(value)
+        return checked(value, e, relative)
+
+    def evaluate(node):
+        key = id(node)
+        if key in memo:
+            return memo[key]
+        work.charge()
+        if scalar_constant(node):
+            result = checked(Enclosure.point(_finite(node.value)), Q(0), Q(0))
+        elif isinstance(node, Variable) and node.size == 1:
+            lo, hi = box.get(indices.get(id(node)), (None, None))
+            if lo is None or hi is None:
+                raise Refuse("unbounded objective column")
+            result = checked(Enclosure(lo, hi), Q(0), Q(0))
+        elif foldable(node):
+            result = cluster(node)
+        elif isinstance(node, BinaryOp) and node.op in {"*", "/"}:
+            (a, ea, ra), (b, eb, rb) = evaluate(node.left), evaluate(node.right)
+            if node.op == "*":
+                v = a * b
+                spread = magnitude(a) * eb + magnitude(b) * ea + ea * eb
+                e = spread + _UNIT * (magnitude(v) + spread) + _TINY
+                r = None
+                if ra is not None and rb is not None and least(v):
+                    r = (1 + ra) * (1 + rb) * (1 + _UNIT) - 1 + _TINY / least(v)
+            else:
+                low = least(b)
+                if not low or low - eb <= 1 / _HUGE:
+                    raise Refuse("objective quotient range")
+                v = a * b.reciprocal()
+                # |a'/b' - a/b| <= (|a' - a| + |a/b| |b' - b|) / |b'|.
+                spread = (ea + magnitude(v) * eb) / (low - eb)
+                # A quotient may be lowered as a product with a reciprocal.
+                e = spread + 2 * (_UNIT * (magnitude(v) + spread) + _TINY)
+                r = None
+                if ra is not None and rb is not None and least(v):
+                    r = (1 + ra) * (1 + _UNIT) ** 2 / (1 - rb) - 1 + 2 * _TINY / least(v)
+            result = checked(v, e, r)
+        elif isinstance(node, FunctionCall) and node.func_name == "log" and len(node.args) == 1:
+            a, ea, ra = evaluate(node.args[0])
+            if a.lo <= 0:
+                raise Refuse("objective logarithm domain")
+            # |log(native) - log(exact)|: by the absolute error over the
+            # least argument, or by log(1 + rel) for a relative error rel.
+            bounds = []
+            if a.lo - ea > 1 / _HUGE:
+                bounds.append(ea / (a.lo - ea))
+            if ra is not None:
+                bounds.append(ra / (1 - ra))
+            if not bounds:
+                raise Refuse("objective logarithm domain")
+            if not premise:
+                premise.append(_libm_premise())
+            if not premise[0]:
+                raise Refuse("objective logarithm premise")
+            v = _log_enclosure(a, work)
+            spread = min(bounds)
+            e = spread + _LIBM * (magnitude(v) + spread) + 4 * _TINY
+            r = e / least(v) if least(v) else None
+            result = checked(v, e, r)
+        else:
+            raise Refuse("objective operation")
+        memo[key] = result
+        return result
+
+    try:
+        return evaluate(model._objective.expression)[1]
+    except RecursionError:
+        raise Refuse("objective depth") from None
 
 
 def verified_bound(model, point, deadline):
@@ -1218,6 +1462,9 @@ def verified_bound(model, point, deadline):
             if endpoint is None:
                 raise Refuse("unbounded verified linear support")
             bound = work.number(bound + value * endpoint)
+        # The support bounds the exact objective; accepted points are priced
+        # natively, so pay the evaluation error over the containing box.
+        bound = work.number(bound - _objective_error(model, state.indices, box, work))
         return _float_down(bound)
     except (Refuse, OverflowError, ValueError):
         return None
