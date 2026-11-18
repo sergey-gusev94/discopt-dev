@@ -8,6 +8,7 @@ import time
 from decimal import Context, Decimal, localcontext
 
 import discopt.modeling as dm
+import numpy as np
 import pytest
 from discopt import SolverTuning
 from discopt._relax.diagonal_attainment import (
@@ -16,6 +17,7 @@ from discopt._relax.diagonal_attainment import (
     _Intervals,
     prove_diagonal_attainment,
 )
+from discopt.validation.feasibility import VerifyResult, verify_point
 
 
 def _model(n=2, lo=1, hi=4):
@@ -29,7 +31,9 @@ def _model(n=2, lo=1, hi=4):
 
 
 def _prove(model):
-    return prove_diagonal_attainment(model, deadline=time.perf_counter() + 10)
+    return prove_diagonal_attainment(
+        model, deadline=time.perf_counter() + 10, abs_gap_tolerance=1e-6
+    )
 
 
 @pytest.mark.unit
@@ -99,6 +103,67 @@ def test_source_and_domain_changes_refuse(change):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("bounds", [(1.000001, 3), (1, 2.999999), (10000, 10010)])
+def test_integer_accepted_outside_a_bound_refuses(bounds):
+    # Discopt accepts x = 1 for lb = 1.000001 (and x = 3 for ub = 2.999999), so the
+    # domain 2..3 would certify 39.75 although (1, 1) is accepted at value 19. At
+    # |bound| = 10000 the verifier accepts 9999: its allowance is 1e-6 + 1e-4 * 10000.
+    model = dm.Model("tolerated_domain")
+    x0 = model.integer("x0", lb=bounds[0], ub=bounds[1])
+    x1 = model.integer("x1", lb=bounds[0], ub=bounds[1])
+    model.minimize(10 * x0 + 10 * x1 - (x0 * x1) ** -1)
+    assert _prove(model) is None
+    if bounds[0] == 1.000001:
+        accepted = verify_point(model, np.array([1.0, 1.0]), with_objective=True)
+        assert accepted and accepted.objective == pytest.approx(19)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("offset", [0.0, 1e8])
+def test_solve_does_not_publish_an_exact_bound_beaten_by_an_accepted_point(monkeypatch, offset):
+    # Regression: lb = 1.000001 certified (2, 2) although Discopt accepts (1, 1) at
+    # 19; near 1e8 the published pair was two ulps, about 3e-8, wide.
+    monkeypatch.setenv("DISCOPT_DIAGONAL_ATTAINMENT", "1")
+    model = dm.Model("tolerated_domain_solve")
+    lb = 1.000001 if offset == 0 else 1
+    x0, x1 = (model.integer(f"x{i}", lb=lb, ub=3) for i in range(2))
+    model.minimize(offset + 10 * x0 + 10 * x1 - (x0 * x1) ** -0.5)
+    result = model.solve(time_limit=60, max_nodes=50)
+    assert result.algorithm_route != "diagonal_attainment"
+
+
+@pytest.mark.unit
+def test_bound_without_a_tolerated_integer_still_proves():
+    model, _ = _model(lo=0.5, hi=4.4)
+    result = _prove(model)
+    assert result is not None and result.domain_size == 4
+
+
+@pytest.mark.unit
+def test_outward_pair_wider_than_the_closing_gap_refuses():
+    # Near 1e8 the outward-rounded pair is two ulps, about 3e-8, apart: more than
+    # the 1e-9 a proved optimum may close with.
+    model, (x, y) = _model()
+    model.minimize(1e8 + (x - 2) ** 4 + (y - 2) ** 4 - (x * y) ** 0.5)
+    assert _prove(model) is None
+    model.minimize(1e3 + (x - 2) ** 4 + (y - 2) ** 4 - (x * y) ** 0.5)
+    result = _prove(model)
+    assert result is not None and 0 <= result.upper - result.lower <= 1e-9
+    assert prove_diagonal_attainment(
+        model, deadline=time.perf_counter() + 10, abs_gap_tolerance=0.0
+    ) is None or result.upper == result.lower
+
+
+@pytest.mark.unit
+def test_witness_failing_the_native_check_refuses(monkeypatch):
+    model, _ = _model()
+    monkeypatch.setattr(
+        "discopt._relax.diagonal_attainment.verify_point", lambda *a, **k: VerifyResult(False)
+    )
+    assert _prove(model) is None
+
+
+@pytest.mark.unit
 def test_zero_weight_does_not_hide_undefined_logarithm():
     model, (x, y) = _model(lo=1, hi=3)
     model.minimize(0 * dm.log(x - 1) + 0 * dm.log(y - 1) - (x * y) ** 0.5)
@@ -131,7 +196,8 @@ def test_outward_rounding_cannot_step_into_public_sentinel_range(sign):
 @pytest.mark.unit
 def test_expired_deadline_and_oversized_domain_decline():
     model, _ = _model()
-    assert prove_diagonal_attainment(model, deadline=time.perf_counter() - 1) is None
+    expired = time.perf_counter() - 1
+    assert prove_diagonal_attainment(model, deadline=expired, abs_gap_tolerance=1e-6) is None
     model, _ = _model(hi=100)
     assert _prove(model) is None
 

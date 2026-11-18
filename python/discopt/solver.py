@@ -14458,11 +14458,10 @@ def _try_finite_proof_entries(entry):
             _diagonal = prove_diagonal_attainment(
                 model,
                 deadline=min(model._solve_deadline, _role2_deadline(time.perf_counter() + 0.1)),
+                abs_gap_tolerance=abs_gap_tol,
                 admitted=_diagonal_admitted,
             )
-            _diagonal_acted = _diagonal is not None and _gap_values_converged(
-                _diagonal.upper, _diagonal.lower, gap_tolerance, abs_gap_tol
-            )
+            _diagonal_acted = _diagonal is not None
             feature_marker(
                 "diagonal-attainment",
                 applicable=_diagonal_admitted,

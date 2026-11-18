@@ -10,6 +10,15 @@ Decimal's correctly rounded ``ln`` and ``exp`` are widened by one decimal
 ulp. All other arithmetic uses directed contexts; source float constants are
 converted exactly. Overlapping intervals, unsupported expressions and budget
 exhaustion decline without changing the model.
+
+The bound is exact, not weakened by a tolerance allowance, so it is published
+only as a proved optimum. The integer domain is the one Discopt accepts: when the
+bound tolerance or integer rounding would admit an integer outside
+``ceil(lb)..floor(ub)``, the method declines. The diagonal witness must pass the
+native check of the original model, and the outward-rounded objective and bound
+must differ by at most ``min(abs_gap_tolerance, 1e-9)``, compared exactly. A wider
+pair declines: no other bound is published. The method runs before any search,
+so no incumbent exists that could beat the bound.
 """
 
 from __future__ import annotations
@@ -28,6 +37,8 @@ from decimal import (
 )
 from fractions import Fraction
 
+import numpy as np
+
 from discopt.modeling.core import (
     BinaryOp,
     Constant,
@@ -40,6 +51,10 @@ from discopt.modeling.core import (
     VarType,
 )
 from discopt.solvers._gap import BOUND_INF
+from discopt.validation.feasibility import ABS_TOL, BOUND_REL_TOL, INT_TOL, verify_point
+
+#: The largest objective gap a proved optimum may close with (PROTOCOL.md).
+_CLOSING_GAP = Fraction(1e-9)
 
 
 class _Decline(Exception):
@@ -135,6 +150,16 @@ def _finite_float(value):
     return value
 
 
+def _bound_margin(bound):
+    """How far outside ``bound`` Discopt may still accept an integer.
+
+    The verifier allows ``ABS_TOL + BOUND_REL_TOL * |bound|`` and the search rounds
+    integer bounds with ``INT_TOL``. The sum exceeds the larger allowance by at
+    least 1e-6, far above the verifier's float rounding for ``|bound| <= 1e6``.
+    """
+    return Fraction(ABS_TOL) + Fraction(BOUND_REL_TOL) * abs(Fraction(bound)) + Fraction(INT_TOL)
+
+
 def _capture(model, deadline):
     if (
         type(model) is not Model
@@ -171,8 +196,13 @@ def _capture(model, deadline):
     for v in variables:
         if type(v) is not Variable or v.shape != () or v.var_type is not VarType.INTEGER:
             raise _Decline
-        lo, hi = math.ceil(_finite_float(v.lb)), math.floor(_finite_float(v.ub))
+        lb, ub = _finite_float(v.lb), _finite_float(v.ub)
+        lo, hi = math.ceil(lb), math.floor(ub)
         if not 1 <= lo <= hi <= 10**6 or hi - lo >= 64:
+            raise _Decline
+        # An integer just outside a bound may still be one Discopt accepts.
+        below, above = Fraction(lb) - (lo - 1), (hi + 1) - Fraction(ub)
+        if below <= _bound_margin(lb) or above <= _bound_margin(ub):
             raise _Decline
         if domain is not None and domain != (lo, hi):
             raise _Decline
@@ -340,13 +370,13 @@ def _float_outward(value, *, lower):
     return result
 
 
-def prove_diagonal_attainment(model, *, deadline, admitted=None):
-    """Return a strict unique-attainment proof, or None without model mutation.
+def prove_diagonal_attainment(model, *, deadline, abs_gap_tolerance, admitted=None):
+    """Return a publishable unique-attainment proof, or None without model mutation.
 
-    The caller supplies a complete-solve deadline. The fixed source/domain caps
-    also bound this optional method independently of the caller's time limit.
-    A list given as ``admitted`` is appended to once the source is captured, which
-    the solver's marker line reports as applicable.
+    The caller supplies a complete-solve deadline and its absolute gap tolerance.
+    The fixed source/domain caps also bound this optional method independently of
+    the caller's time limit. A list given as ``admitted`` is appended to once the
+    source is captured, which the solver's marker line reports as applicable.
     """
     try:
         nodes, root, domain, exponents = _capture(model, deadline)
@@ -362,12 +392,20 @@ def prove_diagonal_attainment(model, *, deadline, admitted=None):
         winner, enclosure = min(values, key=lambda item: item[1][1])
         if any(v != winner and enclosure[1] >= interval[0] for v, interval in values):
             return None
+        lower = _float_outward(enclosure[0], lower=True)
+        upper = _float_outward(enclosure[1], lower=False)
+        closing = min(Fraction(max(0.0, float(abs_gap_tolerance))), _CLOSING_GAP)
+        if Fraction(upper) - Fraction(lower) > closing:
+            return None
+        witness = np.full(len(model._variables), float(winner))
+        if not verify_point(model, witness):
+            return None
         if time.perf_counter() >= deadline:
             return None
         return DiagonalAttainment(
             value=winner,
-            lower=_float_outward(enclosure[0], lower=True),
-            upper=_float_outward(enclosure[1], lower=False),
+            lower=lower,
+            upper=upper,
             domain_size=len(values),
             source_exponents=exponents,
         )
