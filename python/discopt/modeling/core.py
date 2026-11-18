@@ -6287,7 +6287,7 @@ if _EXCLUSIVE_REGION_POINTS_AVAILABLE:
     )
 
 
-_LOCATION_ALLOCATION_AVAILABLE = __import__("os").environ.get("DISCOPT_LOCATION_ALLOCATION", "0") == "1"
+_LOCATION_ALLOCATION_AVAILABLE = __import__("os").environ.get("DISCOPT_LOCATION_ALLOCATION", "1") == "1"
 if _LOCATION_ALLOCATION_AVAILABLE:
     from discopt._relax.location_allocation import (
         step as _location_allocation_step, finish as _location_allocation_finish,

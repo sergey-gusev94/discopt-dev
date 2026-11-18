@@ -17,7 +17,7 @@ import time
 import numpy as np
 
 FLAG = "DISCOPT_LOCATION_ALLOCATION"
-AVAILABLE = os.environ.get(FLAG, "0") == "1"
+AVAILABLE = os.environ.get(FLAG, "1") == "1"
 _U = 2.0 ** -53
 _TINY = sys.float_info.min
 _TREE_ABS_TOL = Q(1, 10_000)
@@ -974,7 +974,7 @@ def _prepare(state):
 def step(model, fn, args, kwargs):
     """Prepare in the existing owner frame; leave no extra live solve frame."""
     from discopt.modeling.core import _PREWORK, _SOLVE_DEPTH
-    if (not AVAILABLE or os.environ.get(FLAG, "0") != "1"
+    if (not AVAILABLE or os.environ.get(FLAG, "1") != "1"
             or fn.__name__ != "solve" or _SOLVE_DEPTH.get() > 1):
         return None, args, kwargs
     state = _Call(model, args, kwargs, inspect.signature(fn))

@@ -683,7 +683,7 @@ Two things are worth carrying forward:
 
 | Flag | Mechanism and evidence | Measurement | Verdict |
 |---|---|---|---|
-| `DISCOPT_LOCATION_ALLOCATION` | Complete rectilinear location-allocation recognition, tolerance-paid cluster/partition bounds and exact stored-witness completion within objective-comparison precision. Refusals preserve source models, route budgets and baseline live frames; caller, ambient and environment deterministic modes refuse before optional work. See [solver PR #73](https://github.com/sergey-gusev94/discopt-dev/pull/73) and [the method](https://github.com/sergey-gusev94/minlp-bench/pull/314). | Local 60-second on/off check: 18 models, no wrong result, 8 optimal on versus 2 off. Cold full-set screen: 1,609 imports, exactly 18 admissions; 113.47 seconds outside A including native validation imports. One split case loses an incumbent despite its stronger bound. | **Panel pending; keep default OFF for controlled evaluation.** This is not a graduation or default recommendation. The code panel and server decision run remain due. |
+| `DISCOPT_LOCATION_ALLOCATION` | Certified rectilinear cluster/partition bounds and shared exact-optimum publication. | The legacy full-set and outside investigation support on; semantic publication integration is measured separately against main. | **ON in the adapted candidate**, pending its main-as-base comparison. Opt out with `=0` before import. |
 ## Mixing delivery bounds
 
 `DISCOPT_MIX_FIX` is on by default after the class C MINLP benchmark decision,
