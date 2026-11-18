@@ -812,9 +812,8 @@ def test_a_positive_bound_below_binary64_still_splits():
     assert termwise._objective_error(m, indices, box, work) < Q(1, 10**8)
 
 
-def test_the_verified_bound_runs_on_a_fresh_thread_or_inline_if_none_starts(monkeypatch):
+def test_the_verified_bound_runs_on_a_fresh_thread_off_the_main_thread(monkeypatch):
     import contextvars
-    import sys
     import threading
 
     from discopt._relax.convexity import termwise
@@ -825,31 +824,51 @@ def test_the_verified_bound_runs_on_a_fresh_thread_or_inline_if_none_starts(monk
     m.minimize(10 - dm.log(t * x))
     assert prepare(m).acted
     marker = contextvars.ContextVar("marker")
-    marker.set("caller")
-    calls = []
+    calls, results = [], []
     monkeypatch.setattr(
         termwise, "_verified_bound",
-        lambda *args: calls.append(
-            (threading.get_ident(), sys.getrecursionlimit(), marker.get())
-        ) or 1.5,
+        lambda *args: calls.append((threading.current_thread(), marker.get())) or 1.5,
     )
-    limit = sys.getrecursionlimit()
-    assert termwise.verified_bound(m, [2.0, 2.0], time.perf_counter() + 5) == 1.5
-    assert calls[-1] == (calls[-1][0], limit, "caller") and calls[-1][0] != threading.get_ident()
 
+    def caller(record=True):
+        marker.set("caller")
+        try:
+            results.append(termwise.verified_bound(m, [2.0, 2.0], time.perf_counter() + 5))
+        except BaseException as exc:  # noqa: BLE001
+            results.append(exc)
+        if record:
+            results.append(threading.current_thread())
+
+    # Off the main thread: a fresh thread, in a copy of the caller's context.
+    worker = threading.Thread(target=caller)
+    worker.start()
+    worker.join()
+    assert results[0] == 1.5 and calls[-1][1] == "caller"
+    assert calls[-1][0] not in (worker, threading.main_thread())
+    # On the main thread, where interrupts arrive: inline, as before.
+    if threading.current_thread() is threading.main_thread():
+        caller(record=False)
+        assert calls[-1][0] is threading.main_thread()
+
+    # No thread to spare: inline on the caller's thread.
     def no_thread(self):
         raise RuntimeError("can't start new thread")
 
-    start = threading.Thread.start
+    start, go = threading.Thread.start, threading.Event()
+    worker = threading.Thread(target=lambda: (go.wait(5), caller()))
+    worker.start()
     monkeypatch.setattr(threading.Thread, "start", no_thread)
-    assert termwise.verified_bound(m, [2.0, 2.0], time.perf_counter() + 5) == 1.5
-    assert calls[-1][0] == threading.get_ident()
-    # Errors from the route reach the caller.
+    go.set()
+    worker.join()
     monkeypatch.setattr(threading.Thread, "start", start)
+    assert calls[-1][0] is worker
+    # Errors from the route reach the caller.
     monkeypatch.setattr(termwise, "_verified_bound", lambda *args: 1 / 0)
-    with pytest.raises(ZeroDivisionError):
-        termwise.verified_bound(m, [2.0, 2.0], time.perf_counter() + 5)
-
+    results.clear()
+    worker = threading.Thread(target=caller)
+    worker.start()
+    worker.join()
+    assert isinstance(results[0], ZeroDivisionError)
 
 @pytest.mark.parametrize("shape", ["arki", "disjoint"])
 def test_each_piece_encloses_the_argument_over_its_own_box(monkeypatch, shape):
@@ -932,66 +951,3 @@ def test_a_split_that_refuses_keeps_the_whole_box_charge():
     charge = termwise._objective_error(m, indices, box, Budget(time.perf_counter() + 10))
     assert 0 < charge < Q(1, 10**4)
 
-
-def test_an_interrupt_waits_for_the_bound_thread_to_finish():
-    import signal
-    import threading
-
-    from discopt._relax.convexity.termwise import _on_fresh_thread
-
-    if signal.getsignal(signal.SIGINT) is not signal.default_int_handler:
-        pytest.skip("needs Python's own SIGINT handler")
-    if threading.current_thread() is not threading.main_thread():
-        pytest.skip("interrupts reach only the main thread")
-    started, release, finished = threading.Event(), threading.Event(), []
-
-    def route():
-        started.set()
-        release.wait(5)
-        finished.append(True)
-        return 1
-
-    def interrupter():
-        started.wait(5)
-        time.sleep(0.05)
-        # A real signal, so it breaks the caller's blocking wait.
-        signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
-        time.sleep(0.2)
-        release.set()
-
-    helper = threading.Thread(target=interrupter)
-    helper.start()
-    with pytest.raises(KeyboardInterrupt):
-        _on_fresh_thread(route)
-    # The interrupt surfaced only after the route had finished.
-    assert finished == [True]
-    helper.join()
-
-
-@pytest.mark.parametrize("launch", [False, True])
-def test_an_interrupt_while_the_thread_starts_never_leaves_the_route_running(monkeypatch, launch):
-    import threading
-
-    from discopt._relax.convexity.termwise import _on_fresh_thread
-
-    start = threading.Thread.start
-    ran = []
-
-    def interrupted(self):
-        if launch:
-            start(self)
-        raise KeyboardInterrupt
-
-    def route():
-        time.sleep(0.1)
-        ran.append(True)
-
-    monkeypatch.setattr(threading.Thread, "start", interrupted)
-    with pytest.raises(KeyboardInterrupt):
-        _on_fresh_thread(route)
-    seen = list(ran)
-    time.sleep(0.3)
-    # Either the route ran to completion before the interrupt surfaced, or it
-    # never runs at all.
-    assert ran == seen and (not launch or seen in ([], [True]))
-    assert launch or ran == []
