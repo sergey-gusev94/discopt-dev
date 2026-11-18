@@ -946,6 +946,25 @@ def _clear_private_state(result: SolveResult) -> None:
     result.infeasibility_certificate = None
 
 
+def _payer(plan: Plan, original: Model):
+    """The payment of :func:`_pay_bound` as a function of a bound, rounded outward."""
+    maximize = _is_maximize(original)
+    payment = plan.objective_shift + plan.objective_rounding
+
+    def paid(value):
+        if value is None or not math.isfinite(float(value)):
+            return None
+        exact = Fraction(float(value)) + (payment if maximize else -payment)
+        out = float(exact)
+        if math.isfinite(out) and maximize and Fraction(out) < exact:
+            out = math.nextafter(out, math.inf)
+        if math.isfinite(out) and not maximize and Fraction(out) > exact:
+            out = math.nextafter(out, -math.inf)
+        return out if math.isfinite(out) else None
+
+    return paid
+
+
 def _pay_bound(result: SolveResult, plan: Plan, original: Model, tolerances: tuple) -> None:
     """Lower (raise, for a maximization) the transferred bound by what it does not cover.
 
@@ -958,27 +977,12 @@ def _pay_bound(result: SolveResult, plan: Plan, original: Model, tolerances: tup
     from discopt.solver import _gap_criterion
     from discopt.solvers._gap import reported_gap
 
-    maximize = _is_maximize(original)
-    payment = plan.objective_shift + plan.objective_rounding
-
-    def paid(value):
-        if value is None or not math.isfinite(float(value)):
-            return None
-        exact = Fraction(float(value)) + (payment if maximize else -payment)
-        out = float(exact)
-        if not math.isfinite(out):
-            return None
-        if maximize and Fraction(out) < exact:
-            out = math.nextafter(out, math.inf)
-        if not maximize and Fraction(out) > exact:
-            out = math.nextafter(out, -math.inf)
-        return out
+    paid = _payer(plan, original)
 
     if result.bound_valid and result.bound is not None:
         bound = paid(result.bound)
         result._set_bound(bound, valid=bound is not None, source=result.bound_source)
-    if result.root_bound is not None:
-        result.root_bound = paid(result.root_bound)
+    _pay_root_bound(result, paid)
     result.gap = reported_gap(result.objective, result.bound)
     if result.gap_certified:
         closed = result.objective is not None and result.bound is not None
@@ -989,6 +993,15 @@ def _pay_bound(result: SolveResult, plan: Plan, original: Model, tolerances: tup
             result.gap_certified = False
             if result.status == "optimal":
                 result.status = "feasible" if result.objective is not None else "unknown"
+
+
+def _pay_root_bound(result: SolveResult, paid) -> None:
+    """Pay the private root bound, which the result also reports, and its gap."""
+    from discopt.solvers._gap import reported_gap
+
+    if result.root_bound is not None:
+        result.root_bound = paid(result.root_bound)
+        result.root_gap = reported_gap(result.objective, result.root_bound)
 
 
 def _restate(
@@ -1031,6 +1044,7 @@ def _restate(
     # dropped before, not after, the payment could hide it.
     if bound is None:
         result._set_bound(None, valid=False)
+        _pay_root_bound(result, _payer(plan, original))
     else:
         result.gap_certified = False
         _pay_bound(result, plan, original, tolerances)
@@ -1211,12 +1225,12 @@ def solve_with_binary_aliases(entry: dict, solve, abs_gap_tolerance: float) -> S
         judging = time.perf_counter()
         judgement = _judge(plan, original, transformed)
         if judgement.outcome == "accept":
-            gate_seconds += time.perf_counter() - judging
             _clear_private_state(transformed)
             certified = transformed.gap_certified
             _pay_bound(transformed, plan, original, tolerances)
             phases = [_counters(transformed)]
             if transformed.gap_certified or not certified:
+                gate_seconds += time.perf_counter() - judging
                 return _finish(transformed, started, phases, stats, original, changed=True)
             # The paid bound no longer closes the gap: search on, as on a refusal.
             stats[_PREFIX + "refused"] = "paid bound does not close the gap"

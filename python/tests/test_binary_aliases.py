@@ -1681,3 +1681,24 @@ def test_private_infeasibility_falls_back_to_the_ordinary_solve(monkeypatch):
     model.subject_to(1e6 * (x + y) >= 2e6 + 5e-5)
     model.minimize(x - y)
     assert verify_point(model, np.array([1.0, 1.0]), with_objective=True).ok
+
+
+@pytest.mark.parametrize("past", [None, 0.2])
+def test_the_reported_root_bound_is_paid_too(monkeypatch, past):
+    original = _decimal_model()
+    clock = [0.0]
+    monkeypatch.setattr(aliases.time, "perf_counter", lambda: clock[0])
+
+    def solve(model, **options):
+        clock[0] = 2.0
+        bound = -0.5 if past is None else -0.3 + past
+        result = _result(_DECIMAL_OPTIMUM, status="feasible", objective=-0.1 - 0.2, bound=bound)
+        result.root_bound = -0.5
+        return result
+
+    result = _attempt(_entry(original, time_limit=1), solve)
+    # Kept or dropped, the main bound never leaves the root bound unpaid.
+    assert result.root_bound == _paid(original, -0.5)
+    assert result.root_gap == pytest.approx(
+        abs(result.objective - result.root_bound) / abs(result.root_bound)
+    )
