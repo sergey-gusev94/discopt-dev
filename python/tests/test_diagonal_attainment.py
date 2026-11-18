@@ -269,10 +269,23 @@ def test_sum_merged_across_a_constant_product_refuses():
 @pytest.mark.unit
 def test_only_the_tape_evaluator_is_trusted(monkeypatch):
     # JAX on CPU flushes subnormals, which the error bound does not cover.
+    import discopt._relax.diagonal_attainment as feature
+
+    real = feature.make_evaluator
+
+    class Wrapped:  # evaluates correctly, but is not the tape evaluator
+        def __init__(self, model):
+            self._inner = real(model)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
     model, _ = _model()
-    monkeypatch.setattr(
-        "discopt._relax.diagonal_attainment.make_evaluator", lambda model: object()
-    )
+    monkeypatch.setattr(feature, "TapeNLPEvaluator", Wrapped)
+    monkeypatch.setattr(feature, "make_evaluator", Wrapped)
+    assert _prove(model) is not None  # the wrapper itself works
+    monkeypatch.undo()
+    monkeypatch.setattr(feature, "make_evaluator", Wrapped)
     assert _prove(model) is None
 
 
