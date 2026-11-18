@@ -1055,8 +1055,15 @@ def enter(entry):
             abs_gap_tolerance=entry.get("abs_gap_tolerance"),
         )
         if isinstance(result, BoundCertificate):
+            from discopt.solvers._publication import start_points, starts_beat
+
+            safe = transported_bound(model, result)
+            # The entry admits no start point; the model's last solve, if any,
+            # is the only incumbent before search. Compare before binding.
+            if starts_beat(model, start_points(None, None, model), result.sign * safe):
+                raise Refusal("known point below the bound")
             state.update(
-                safe=transported_bound(model, result),
+                safe=safe,
                 certificate=result,
                 fingerprint=_fingerprint(model),
                 outcome=result.origin,

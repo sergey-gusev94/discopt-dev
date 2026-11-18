@@ -733,3 +733,23 @@ def test_seeding_compares_the_bound_with_the_trees_incumbent(monkeypatch, incumb
     feature.seed_tree(tree, model)
     assert seeds == ([5.0] if seeded else [])
     assert (feature._BINDING in model.__dict__) == seeded
+
+
+def test_a_saved_point_below_the_partial_bound_refuses_before_binding(monkeypatch):
+    import discopt.modeling as dm
+    import discopt.solver as solver
+    import discopt.solvers.partition_patterns as feature
+
+    if not solver._PARTITION_PATTERNS:
+        pytest.skip("requires the import-time feature switch")
+    m = dm.Model()
+    x = [m.binary("x" + str(i)) for i in range(3)]
+    m.subject_to(sum(x) == 1)
+    m.minimize(x[0] + 2 * x[1] + 3 * x[2])
+    first = m.solve(time_limit=20, threads=1, milp_backend="native", max_nodes=10)
+    assert first.objective == 1
+    monkeypatch.setattr(feature, "_SEARCH_LIMIT", 0)
+    monkeypatch.setattr(feature, "transported_bound", lambda model, certificate: 1.5)
+    again = m.solve(time_limit=20, threads=1, milp_backend="native", max_nodes=10)
+    assert not (again.solver_stats or {}).get("partitionpatterns/root_seeds")
+    assert again.bound is None or again.bound <= 1

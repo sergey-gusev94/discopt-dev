@@ -533,6 +533,7 @@ def test_bound_above_the_checked_incumbent_is_dropped_and_reported():
     source.remember(point, 0.0)
     # Within the ordinary gap allowance of the incumbent, but above it.
     crossed = SolveResult(status="optimal", objective=0.0, bound=5e-7, x=None)
+    crossed._set_bound(5e-7, valid=True, source="bnb_tree")
     crossed = source.finalize(crossed, 1e-4, 1e-6)
     assert crossed.bound is None and not crossed.bound_valid and crossed.bound_source is None
     assert crossed.status == "feasible" and crossed.termination == "source_bound_conflict"

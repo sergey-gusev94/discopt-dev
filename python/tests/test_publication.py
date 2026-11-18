@@ -205,3 +205,47 @@ def test_the_callers_absolute_tolerance_reaches_boolean_exact(monkeypatch):
     assert solve_model(m, time_limit=20).algorithm_route == "exact-boolean"
     result = solve_model(m, time_limit=20, abs_gap_tolerance=1e-10)
     assert result.algorithm_route != "exact-boolean"
+
+
+def test_a_refusal_leaves_the_models_caches_as_they_were():
+    m = dm.Model()
+    z = m.binary("z")
+    m.minimize(z)
+    before = set(vars(m))
+    assert exact_optimum(m, np.zeros(1), 1.0, gap_tolerance=1e-4, abs_gap_tolerance=None) is None
+    assert set(vars(m)) == before
+    assert starts_beat(m, [np.array([-1.0])], 0.0)
+    assert set(vars(m)) == before
+
+
+def test_grid_counts_takes_start_points_through_the_solver(monkeypatch):
+    import sys
+    from pathlib import Path
+
+    from discopt.solver import solve_model
+
+    sys.path.insert(0, str(Path(__file__).parent))
+    from test_grid_counts import assignment_grid
+
+    # Binary aliases would transform this all-binary grid before the route under test.
+    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "0")
+    m, _ = assignment_grid()
+    first = solve_model(m, time_limit=20)
+    assert str(first.algorithm_route).startswith("grid-counts")
+    from discopt._tape_nlp_evaluator import make_evaluator
+
+    witness = np.concatenate([np.ravel(first.x[v.name]) for v in m._variables])
+    price = make_evaluator(m.clone()).evaluate_objective
+    cheaper = None
+    for j in range(len(witness)):
+        for value in (-1.0, 2.0):
+            start = witness.copy()
+            start[j] = value
+            if price(start) < first.objective - 1e-6:
+                cheaper = start
+                break
+        if cheaper is not None:
+            break
+    assert cheaper is not None
+    again = solve_model(m, time_limit=20, initial_point=cheaper)
+    assert not str(again.algorithm_route).startswith("grid-counts")

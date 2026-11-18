@@ -21,8 +21,8 @@ whether or not it is feasible, so no acceptance route needs to be named: it is
 priced natively at the point as given and at its integer rounding, and the
 attempt refuses if either value beats the bound, or if the point cannot be
 priced. Native evaluation uses the model's own evaluator, the one the solver
-itself prices with; building it is the only state a refusal leaves behind, as
-the ordinary solve builds the same one.
+itself prices with; on a refusal, the caches building it attached to the model
+are removed again.
 """
 
 from __future__ import annotations
@@ -161,6 +161,12 @@ def _start_beats(model, point, bound, epsilon, maximize, evaluator) -> bool:
     return False
 
 
+def _drop_new_caches(model, before):
+    """Remove what native evaluation attached to ``model`` since ``before``."""
+    for key in set(vars(model)) - before:
+        del vars(model)[key]
+
+
 def _model_evaluator(model):
     """The native evaluator the solver prices ``model`` with."""
     from discopt._tape_nlp_evaluator import make_evaluator
@@ -178,19 +184,36 @@ def starts_beat(model, starts, bound, *, epsilon=0, evaluator=None) -> bool:
 
     if not starts:
         return False
+    before = set(vars(model))
     maximize = model._objective.sense == ObjectiveSense.MAXIMIZE
     try:
         if evaluator is None:
             evaluator = _model_evaluator(model)
+        beats = any(
+            _start_beats(model, p, Fraction(float(bound)), Fraction(epsilon), maximize, evaluator)
+            for p in starts
+        )
     except Exception:  # noqa: BLE001 - an unpriced point may be an incumbent
-        return True
-    return any(
-        _start_beats(model, p, Fraction(float(bound)), Fraction(epsilon), maximize, evaluator)
-        for p in starts
-    )
+        beats = True
+    if beats:
+        _drop_new_caches(model, before)
+    return beats
 
 
-def exact_optimum(
+def exact_optimum(model, x, bound, **options):
+    """Return ``(objective, bound)`` to publish as a proved optimum, or None.
+
+    See :func:`_exact_optimum`. A refusal removes the caches its native checks
+    attached to ``model``.
+    """
+    before = set(vars(model))
+    published = _exact_optimum(model, x, bound, **options)
+    if published is None:
+        _drop_new_caches(model, before)
+    return published
+
+
+def _exact_optimum(
     model,
     x,
     bound,
