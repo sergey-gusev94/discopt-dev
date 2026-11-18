@@ -228,7 +228,6 @@ def _check_environment():
     """Premises of the binary64 error bound; do not change the caller's mode."""
     import ctypes
     import platform
-    import struct
     import sys
 
     if sys.platform != "linux" or platform.machine() not in ("x86_64", "AMD64"):
@@ -240,13 +239,30 @@ def _check_environment():
     info = sys.float_info
     if (info.radix, info.mant_dig, info.max_exp) != (2, 53, 1024) or rounding != 0:
         raise Refusal("unsupported binary64 or rounding mode")
+    if not _gradual_underflow():
+        raise Refusal("nonstandard subnormal mode")
+    from discopt._tape_nlp_evaluator import tape_backend_requested
+    if (os.environ.get("DISCOPT_NLP_EVAL", "tape").strip().lower() != "tape"
+            or not tape_backend_requested()):
+        raise Refusal("unsupported evaluator")
+
+
+def _gradual_underflow():
+    import struct
+
     # Byte comparison is essential: DAZ can make subnormal == 0 true.
     expected = b"\x01" + b"\x00" * 7
     tiny = struct.unpack("<d", expected)[0]
-    if struct.pack("<d", tiny * 1.0) != expected:
-        raise Refusal("nonstandard subnormal mode")
-    if os.environ.get("DISCOPT_NLP_EVAL", "tape").strip().lower() != "tape":
-        raise Refusal("unsupported evaluator")
+    return struct.pack("<d", tiny * 1.0) == expected
+
+
+def _check_tape(model):
+    # Non-cached construction leaves source caches untouched. An available
+    # POUNCE can still decline this particular model and fall back to JAX.
+    from discopt._tape_nlp_evaluator import try_build
+
+    if try_build(model) is None:
+        raise Refusal("unsupported evaluator model")
 
 
 def prepare(model, *, deadline=math.inf, work_limit=4_000_000):
@@ -316,6 +332,10 @@ def prepare(model, *, deadline=math.inf, work_limit=4_000_000):
                 stack.extend(children)
             else:
                 stack.extend(_children(node))
+    if result:
+        work.charge()
+        _check_tape(model)
+        work.charge()
     return result, details
 
 
@@ -386,6 +406,7 @@ def enter(entry):
             _marker(False, False, time.monotonic() - t)
             return None
         clone = _clone(model, cuts)
+        _check_tape(clone)
     except (Refusal, ValueError, TypeError, KeyError, MemoryError, RecursionError, OverflowError):
         _REFUSED.add(model)
         _marker(False, False, time.monotonic() - t)

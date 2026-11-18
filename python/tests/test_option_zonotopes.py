@@ -774,9 +774,7 @@ def test_rounding_environment_refusal_precedes_capture(monkeypatch):
     finally:
         libc.fesetround(original)
     assert model_fingerprint(m) == before
-    import struct
-    pack = struct.pack
-    monkeypatch.setattr(struct, "pack", lambda fmt, x: bytes(8) if fmt == "<d" else pack(fmt, x))
+    monkeypatch.setattr(feature, "_gradual_underflow", lambda: False)
     with pytest.raises(Refusal, match="subnormal mode"):
         prepare(m)
 
@@ -831,3 +829,23 @@ def test_main_entry_order_and_budget_transport(monkeypatch):
     monkeypatch.setattr(solver, "_option_zonotopes_enter", option, raising=False)
     assert solver.solve_model(m, time_limit=20.0, incumbent_time_extension=3.0) is expected
     assert calls == ["partition", "aliases", "option"]
+
+
+@pytest.mark.parametrize("unavailable", [True, False])
+def test_tape_request_cannot_silently_fall_back_to_jax(monkeypatch, unavailable):
+    import discopt._tape_nlp_evaluator as tape
+    import discopt._relax.option_zonotopes as feature
+
+    m = model()[0]
+    before = model_fingerprint(m)
+    before_keys = set(vars(m))
+    monkeypatch.setenv("DISCOPT_NLP_EVAL", "tape")
+    if unavailable:
+        monkeypatch.setattr(tape, "_POUNCE_USABLE", False)
+    else:
+        monkeypatch.setattr(tape, "try_build", lambda _: None)
+    with pytest.raises(Refusal, match="unsupported evaluator"):
+        prepare(m)
+    assert set(vars(m)) == before_keys and model_fingerprint(m) == before
+    entry = {"model": m, "time_limit": 10.0, "incumbent_time_extension": 3.0}
+    assert enter(entry) is None and entry["time_limit"] == 10.0
