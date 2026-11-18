@@ -662,3 +662,21 @@ def test_successful_public_solve_inside_handled_exception_is_published(capsys,mo
     text=capsys.readouterr().err
     assert '[feature] name=location-allocation applicable=1 acted=1' in text
     assert 'ordinary solve raised' not in text
+
+
+@pytest.mark.parametrize('positional_time', [False, True])
+def test_paid_preparation_changes_only_time_in_the_callers_argument_form(positional_time):
+    m, _ = example(single=False, summed=True)
+    args = (60.,) if positional_time else ()
+    kwargs = {'threads':1} if positional_time else {'threads':1,'time_limit':60.}
+    state=la._Call(m,args,kwargs,__import__('inspect').signature(dm.Model.solve))
+    try:
+        la._prepare(state)
+        assert state.bound is not None and state.result is None
+        assert state.args[0] is m
+        assert set(state.kwargs)==set(kwargs)
+        assert state.kwargs['threads']==1
+        assert len(state.args)==1+len(args)
+        remaining = state.args[1] if positional_time else state.kwargs['time_limit']
+        assert 0 < remaining <= 60.
+    finally:state.exit()

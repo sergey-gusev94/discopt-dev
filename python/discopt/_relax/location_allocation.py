@@ -859,6 +859,17 @@ class _Call:
         return result
 
 
+def _set_argument(state, name, value):
+    """Change one option in its original positional/keyword form."""
+    position = list(state.signature.parameters).index(name)
+    if position < len(state.args):
+        args = list(state.args)
+        args[position] = value
+        state.args = tuple(args)
+    else:
+        state.kwargs = {**state.kwargs, name:value}
+
+
 def _prepare(state):
     from discopt.modeling.core import SolveResult, _PREWORK
     call = state.signature.bind(*state.args, **state.kwargs)
@@ -961,13 +972,13 @@ def _prepare(state):
         # A paid floor is reported after the ordinary solve. Adding a row
         # perturbs primal search without a measured dual benefit in this host.
         if candidate is not None:
-            a["initial_solution"] = {v: float(candidate[j]) for j, v in enumerate(data.variables)}
+            _set_argument(state, "initial_solution",
+                          {v: float(candidate[j]) for j, v in enumerate(data.variables)})
         require(time.perf_counter()-state.started <= total_budget, "publication deadline")
         state.bound = paid
     state.model_data = data
     state.elapsed = time.perf_counter()-state.started
-    a["time_limit"] = max(0.0, limit-state.elapsed)
-    state.args, state.kwargs = call.args, call.kwargs
+    _set_argument(state, "time_limit", max(0.0, limit-state.elapsed))
     _PREWORK.seconds = 0.0
 
 
