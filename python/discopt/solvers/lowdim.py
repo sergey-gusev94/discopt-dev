@@ -281,10 +281,18 @@ def try_solve(model, args, kwargs):
     if kwargs.get("deterministic", False) or _env_flag("DISCOPT_DETERMINISTIC", default=False):
         return None
     from discopt.modeling.core import _SOLVE_DEPTH
-
     from discopt.solvers import _publication
 
     if _SOLVE_DEPTH.get() > 1 or _publication.recentred(model):
+        return None
+    warm_start = kwargs.get("warm_start")
+    if warm_start is not None and not isinstance(warm_start, dict):
+        return None
+    try:
+        epsilon = _publication.closing_epsilon(kwargs.get("abs_gap_tolerance"))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if epsilon == 0:
         return None
     start = time.monotonic()
     admitted = False
@@ -306,19 +314,15 @@ def try_solve(model, args, kwargs):
             len(args_flat),
             root,
         )
-        # The accepted bound envelope includes verify_point's relative allowance.
-        # No row premises or native transcendental error estimates are used.
-        lower = (C.c_double * n)(
-            *(math.nextafter(x - (2 * (1e-6 + 1e-4 * abs(x)) + 1e-12), -math.inf) for x in lo)
-        )
-        upper = (C.c_double * n)(
-            *(math.nextafter(x + (2 * (1e-6 + 1e-4 * abs(x)) + 1e-12), math.inf) for x in hi)
-        )
+        # The exact-optimum exception proves the stored model, so the proof
+        # box is its exact declared box. Native-tolerated points outside it
+        # enter only through the shared known-point publication check.
+        lower = (C.c_double * n)(*lo)
+        upper = (C.c_double * n)(*hi)
         point = (C.c_double * n)()
         abs_gap = kwargs.get("abs_gap_tolerance")
         abs_gap = 1e-6 if abs_gap is None else float(abs_gap)
         rel_gap = float(kwargs.get("gap_tolerance", 1e-4))
-        epsilon = _publication.closing_epsilon(abs_gap)
         seconds = float(kwargs.get("time_limit", 3600.0))
         if abs_gap < 0 or rel_gap < 0 or not math.isfinite(seconds):
             raise Decline()
@@ -345,8 +349,8 @@ def try_solve(model, args, kwargs):
         from discopt.solvers._gap import reported_gap
         from fractions import Fraction
 
-        # The widened box is a conservative proof domain. It does not pay a
-        # bound on native objective evaluation: publish only via the shared
+        # A bound on exact feasible points does not pay a bound on native
+        # objective evaluation: publish only via the shared
         # exact-optimum exception, never the former requested-gap return.
         if Fraction(out.upper) - Fraction(out.lower) > epsilon:
             raise Decline()
@@ -381,7 +385,7 @@ def try_solve(model, args, kwargs):
             bound_source="bnb_tree",
             gap_certified=True,
             algorithm_route="certified_low_dimension",
-            termination="certified_box_gap",
+            termination="objective_comparison_precision",
             solver_stats={
                 "lowdim/cells": out.cells,
                 "lowdim/certified_upper": out.upper,
