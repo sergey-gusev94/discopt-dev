@@ -580,7 +580,7 @@ def test_returned_point_must_pass_the_original_check(monkeypatch):
 
 
 @pytest.mark.parametrize("maximize", [False, True])
-@pytest.mark.parametrize("costs", [(-3, 2, 5), (-(10**8) - 1, -(10**8), 0), (7, 1, 4)])
+@pytest.mark.parametrize("costs", [(-3, 2, 5), (-(10**8) - 1, -(10**8), 0), (7, 1, 4), (-5, -2, 3)])
 def test_paid_bound_lies_below_every_corner_of_the_accepted_box(costs, maximize):
     import itertools
 
@@ -597,15 +597,19 @@ def test_paid_bound_lies_below_every_corner_of_the_accepted_box(costs, maximize)
     def f(x):
         return flip * (p.objective[()] + sum(Q(c) * x[i] for i, c in enumerate(costs)))
 
-    lower = min(f(r) for r in itertools.product((0, 1), repeat=3))
-    value, allowance = paid(p, lower)
-    assert value <= lower and allowance >= 0
+    corners = list(itertools.product((0, 1), repeat=3))
     # Accepted moves: down to -1e-6 (bound) or up to 9.9e-6 around 0, and
     # within 9.9e-6 (integrality) around 1.
     near = {0: (Q(-1, 10**6), Q(99, 10**7)), 1: (1 - Q(99, 10**7), 1 + Q(99, 10**7))}
-    for r in itertools.product((0, 1), repeat=3):
-        for x in itertools.product(*(near[v] for v in r)):
-            assert value <= f(x)
+    # Rows may exclude corners: take each corner value as the bound and check
+    # the accepted points around every corner that the bound admits.
+    for lower in {f(r) for r in corners}:
+        value, allowance = paid(p, lower)
+        assert value <= lower and allowance >= 0
+        for r in corners:
+            if f(r) >= lower:
+                for x in itertools.product(*(near[v] for v in r)):
+                    assert value <= f(x)
 
 
 def test_native_cancellation_in_the_objective_is_paid():
