@@ -460,12 +460,25 @@ def test_many_separately_built_sums_are_bounded_in_linear_work():
 
 def test_only_the_tape_evaluator_is_trusted(monkeypatch):
     """JAX on CPU flushes subnormals, which the error bound does not cover."""
-    import discopt._tape_nlp_evaluator as tape
+    import discopt._relax.integer_quadratic as feature
 
-    monkeypatch.setattr(tape, "make_evaluator", lambda model: object())
+    real = feature.make_evaluator
+
+    class Wrapped:  # evaluates correctly, but is not the tape evaluator
+        def __init__(self, model):
+            self._inner = real(model)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
     model = dm.Model()
     x = model.integer("x", lb=0, ub=2)
     model.minimize(x * x)
+    monkeypatch.setattr(feature, "TapeNLPEvaluator", Wrapped)
+    monkeypatch.setattr(feature, "make_evaluator", Wrapped)
+    assert _solve(model) is not None  # the wrapper itself works
+    monkeypatch.undo()
+    monkeypatch.setattr(feature, "make_evaluator", Wrapped)
     assert _solve(model) is None
 
 
@@ -475,7 +488,7 @@ def test_unavailable_evaluator_declines(monkeypatch):
     def missing(model):
         raise MissingJaxError("jax")
 
-    monkeypatch.setattr("discopt._tape_nlp_evaluator.make_evaluator", missing)
+    monkeypatch.setattr("discopt._relax.integer_quadratic.make_evaluator", missing)
     model = dm.Model()
     x = model.integer("x", lb=0, ub=2)
     model.minimize(x * x)

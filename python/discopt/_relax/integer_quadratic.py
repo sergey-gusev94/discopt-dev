@@ -29,6 +29,7 @@ from fractions import Fraction
 from itertools import product
 
 from discopt._feature_markers import feature_marker
+from discopt._tape_nlp_evaluator import TapeNLPEvaluator, make_evaluator
 from discopt.validation.feasibility import ABS_TOL, BOUND_REL_TOL, INT_TOL
 
 #: Share of ``max(1, |rhs|, max|J x|)`` that ``_check_constraint_feasibility`` accepts.
@@ -629,7 +630,6 @@ def _try_solve(model, time_limit, gap_tolerance, abs_gap_tolerance, admitted):
 
     from discopt.modeling.core import SolveResult
     from discopt.solvers._gap import BOUND_INF, reported_gap
-    from discopt._tape_nlp_evaluator import TapeNLPEvaluator, make_evaluator
     from discopt.validation.feasibility import verify_point
 
     started = time.perf_counter()
