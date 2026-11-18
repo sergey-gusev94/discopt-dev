@@ -467,7 +467,11 @@ def _native_error(nodes, root, domain, arithmetic, deadline):
                 if other is not None and (
                     nodes[other][0][0] in _ADDITIVE or nodes[other][0][0] in ("*", "/")
                 ):
-                    terms += roundings  # the constant operation's own roundings
+                    # The constant operation's own roundings: relative ones are
+                    # counted as terms; an underflow happens before the factors
+                    # outside it, so its absolute error is scaled by them.
+                    terms += roundings
+                    e = up.add(e, up.multiply(scale, up.multiply(roundings, _TINY)))
                     todo.append((other, up.multiply(scale, factor)))
                     continue
                 terms += 1

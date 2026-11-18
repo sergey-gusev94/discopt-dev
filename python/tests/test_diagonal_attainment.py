@@ -291,6 +291,23 @@ def test_sum_distributed_by_a_constant_factor_refuses(divide):
 
 
 @pytest.mark.unit
+def test_underflow_inside_a_scaled_sum_refuses(monkeypatch):
+    # At z = 2 half a subnormal rounds to zero before the products with 2**499,
+    # 2**499 and 2**76 + z; the verifier accepts (2, 2) 0.73 below the bound.
+    monkeypatch.setenv("DISCOPT_DIAGONAL_ATTAINMENT", "1")
+    a, b, t = 2.0**499, 2.0**76, 2.0**-1074
+    model, (x, y) = _model(lo=1, hi=2)
+
+    def f(z):
+        return (((((3 - z) * 0.5 * t) * a) * a) + 0) * (b + z)
+
+    model.minimize(1e5 + f(x) + f(y) + 0.625 * x + 0.625 * y - 0.03125 * (x * y) ** -1)
+    assert _prove(model) is None
+    result = model.solve(time_limit=60, max_nodes=50)
+    assert result.algorithm_route != "diagonal_attainment"
+
+
+@pytest.mark.unit
 def test_only_the_tape_evaluator_is_trusted(monkeypatch):
     # JAX on CPU flushes subnormals, which the error bound does not cover.
     import discopt._relax.diagonal_attainment as feature
