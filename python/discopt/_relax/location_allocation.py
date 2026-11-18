@@ -1009,11 +1009,10 @@ def finish(model, result):
 
 
 def abort(model):
-    """Discard private state if the ordinary solve raises."""
-    if sys.exc_info()[0] is not None:
-        state = vars(model).pop('_location_allocation_pending_cache', None)
-        if state is not None:
-            state.bound = None
-            state.reason = "ordinary solve raised"
-            state.result = None
-            state.finish()
+    """Discard private state when an exception escapes this solve invocation."""
+    state = vars(model).pop('_location_allocation_pending_cache', None)
+    if state is not None:
+        state.bound = None
+        state.reason = "ordinary solve raised"
+        state.result = None
+        state.finish()

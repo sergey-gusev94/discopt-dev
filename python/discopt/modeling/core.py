@@ -6376,11 +6376,13 @@ def _solve_leaves_model_unchanged(fn):
                             _onehot_transport_finish(model, result)
                     if owner and _EXCLUSIVE_REGION_POINTS_AVAILABLE:
                         _exclusive_regions_finish(model, result)
+                except BaseException:
+                    if owner and _LOCATION_ALLOCATION_AVAILABLE:
+                        _location_allocation_abort(model)
+                    raise
                 finally:
                     if owner and _EXCLUSIVE_REGION_POINTS_AVAILABLE:
                         _exclusive_regions_cleanup(model)
-                    if owner and _LOCATION_ALLOCATION_AVAILABLE:
-                        _location_allocation_abort(model)
             if owner and _LOCATION_ALLOCATION_AVAILABLE:
                 result = _location_allocation_finish(model, result)
             if owner and _TOURS_AVAILABLE:
@@ -6446,11 +6448,13 @@ def _solve_leaves_model_unchanged(fn):
                 _retain_solve_entry_bound(fn, result)
                 if owner and _EXCLUSIVE_REGION_POINTS_AVAILABLE:
                     _exclusive_regions_finish(model, result)
+            except BaseException:
+                if owner and _LOCATION_ALLOCATION_AVAILABLE:
+                    _location_allocation_abort(model)
+                raise
             finally:
                 if owner and _EXCLUSIVE_REGION_POINTS_AVAILABLE:
                     _exclusive_regions_cleanup(model)
-                if owner and _LOCATION_ALLOCATION_AVAILABLE:
-                    _location_allocation_abort(model)
         if owner and _LOCATION_ALLOCATION_AVAILABLE:
             result = _location_allocation_finish(model, result)
         if owner and _TOURS_AVAILABLE:

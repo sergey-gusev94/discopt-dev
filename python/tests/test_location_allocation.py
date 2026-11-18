@@ -646,3 +646,19 @@ def test_pending_preparation_is_not_copied_into_cloned_models(monkeypatch):
     assert m._location_allocation_pending_cache is state
     assert la.finish(m, dm.SolveResult(status='time_limit')).status=='time_limit'
     assert not hasattr(m, '_location_allocation_pending_cache')
+
+
+@pytest.mark.skipif(not la.AVAILABLE, reason='requires startup availability')
+def test_successful_public_solve_inside_handled_exception_is_published(capsys,monkeypatch):
+    m, _ = example()
+    monkeypatch.setenv('DISCOPT_FEATURE_MARKERS','1')
+    try:
+        raise ValueError('already handled by the caller')
+    except ValueError:
+        result=m.solve(time_limit=60.,threads=1)
+    assert result.status=='optimal'
+    assert 'objective-comparison precision' in result.algorithm_route
+    assert not hasattr(m,'_location_allocation_pending_cache')
+    text=capsys.readouterr().err
+    assert '[feature] name=location-allocation applicable=1 acted=1' in text
+    assert 'ordinary solve raised' not in text
