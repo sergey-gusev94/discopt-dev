@@ -379,6 +379,7 @@ def _accepted_objective(m, point):
         "flattened-objective",
         "flattened-row",
         "literal-division",
+        "subnormal-reciprocal",
     ],
 )
 def test_certificate_covers_native_rounding_of_accepted_points(case):
@@ -393,6 +394,11 @@ def test_certificate_covers_native_rounding_of_accepted_points(case):
     if case == "objective-rounding":
         big = 2.0**32
         m.minimize((big * big - (big + y) * (big - y)) - y * y + 1e6)  # exactly 1e6
+    elif case == "subnormal-reciprocal":
+        # 1 / d is subnormal: rounding it costs far more than a relative ulp.
+        n = float.fromhex("0x1.d87b8a8ed904fp+1022")
+        d = float.fromhex("0x1.fffff1179dd76p+1023")
+        m.minimize((Constant(n) / d) * 2.0**60)
     elif case == "literal-division":
         # Division by a literal is a product with a rounded reciprocal.
         objective = Constant(2.0**49)
@@ -422,8 +428,11 @@ def test_certificate_covers_native_rounding_of_accepted_points(case):
     accepted = _accepted_objective(m, point)
     hooks.prepare(m, (), {"time_limit": 60})
     try:
-        state = _STATES.get()[id(m)]
-        assert state.certificate.bound <= accepted
+        state = _STATES.get().get(id(m))
+        if case == "subnormal-reciprocal":  # refusing is the fix here
+            assert state is None
+        else:
+            assert state.certificate.bound <= accepted
     finally:
         abandon(m)
 

@@ -209,6 +209,10 @@ def majorants(expr, index, bounds, budget, unknown=None):
                 divisor = abs(rational(float(node.right.value)))
                 if not divisor:
                     raise Refusal("zero divisor")
+                # The reciprocal must be a normal binary64 number for the two
+                # relative roundings below to cover it.
+                if not Q(1, 1 << 1000) <= divisor <= Q(1 << 1000):
+                    raise Refusal("acceptance divisor range")
                 # The tape multiplies by a rounded reciprocal: two roundings.
                 v = _scale(a, 1 / divisor)
                 e = _sum(_scale(ea, 1 / divisor), _scale(rnd(v), 2))
