@@ -1120,6 +1120,12 @@ def _magnitude(a):
     return max(a.lo.copy_abs(), a.hi.copy_abs())
 
 
+def _spread(a):
+    """max(|c|, 1/|c|) over a nonzero constant's enclosure, rounded outward."""
+    least = min(a.lo.copy_abs(), a.hi.copy_abs())
+    return max(_magnitude(a), _UP.divide(1, least))
+
+
 def evaluation_error(model, radial, state):
     """An upper bound on |native value - real value| of the literal objective.
 
@@ -1209,8 +1215,7 @@ def evaluation_error(model, radial, state):
                 if f is not squared[0]:
                     d *= f.value
                     if f.value:
-                        m = _magnitude(IV.point(f.value))
-                        weight = _UP.multiply(weight, max(m, _UP.divide(1, m)))
+                        weight = _UP.multiply(weight, _spread(IV.point(f.value)))
             if d < 0:
                 return None
             parts.append((IV.point(d).hi, weight, squared[0].children[0]))
@@ -1346,8 +1351,7 @@ def evaluation_error(model, radial, state):
         # that term's leaves (constants with their reciprocals): k below.
         # Each node pays one such injection per possible tape operation.
         if x.kind == "const":
-            m = _magnitude(value)
-            k = max(m, _UP.divide(1, m)) if m else Decimal(1)
+            k = _spread(value) if x.value else Decimal(1)
         elif x.kind == "*":
             k = Decimal(1)
             for n, _ in factors:
