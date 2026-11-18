@@ -149,7 +149,7 @@ def test_exact_envelope_vertices_and_literal_rounding(null, size):
                     row.constant_magnitude
                     + (1 + eps) * sum(row.magnitude.get(i, 0) for i in comp.selectors)
                 )
-                + Q(ops, 2**1074)
+                + row.underflow + Q(ops, 2**1074)
             )
             beta.append(
                 (Q(1, 10**6) + gamma) * sum(row.magnitude.get(i, 0) for i in comp.variables)
@@ -496,6 +496,8 @@ def test_solve_body_frame_layout_matches_pinned_baseline():
 def test_import_time_availability_snapshot():
     script = """
 import os
+import discopt
+os.environ['DISCOPT_OPTION_ZONOTOPES']='1'
 import discopt.solver as s
 assert not s._OPTION_ZONOTOPES_AVAILABLE
 os.environ['DISCOPT_OPTION_ZONOTOPES']='1'
@@ -726,3 +728,106 @@ def test_native_canonical_sum_rows_preserve_hull_detection():
     before = model_fingerprint(m)
     cuts, details = prepare(m)
     assert cuts and details and model_fingerprint(m) == before
+
+
+def test_amplified_underflow_is_paid_before_publication(monkeypatch):
+    from discopt._relax.option_zonotopes import _affine
+    from discopt.validation.feasibility import verify_point
+
+    m, *_ = model()
+    for con in m._constraints[1:]:
+        # Preserve the exact stored row but lose its floating activity before
+        # the final two factors amplify the lost intermediate value.
+        con.body = (((con.body * 1e-300) * 1e-100) * 1e300) * 1e100
+    m._canonicalize_like_terms()
+    offsets = {id(v): i for i, v in enumerate(m._variables)}
+    *_, error = _affine(m._constraints[1].body, offsets, Work())
+    assert error > 10**75
+    # This native route accepts the point that the old cuts excluded.
+    monkeypatch.setenv("DISCOPT_NLP_EVAL", "jax")
+    monkeypatch.setenv("JAX_DISABLE_JIT", "1")
+    point = np.array([0.0, 10.0, 1.0, 0.0])
+    assert verify_point(m, point).ok
+    with pytest.raises(Refusal, match="unsupported evaluator"):
+        prepare(m)
+    # Under the supported route, either the amplified allowance contains the
+    # point or the numerically shallow component refuses; no unsafe old row.
+    monkeypatch.setenv("DISCOPT_NLP_EVAL", "tape")
+    cuts, _ = prepare(m)
+    assert all(sum(Q(v)*Q(float(point[i])) for i,v in c.items()) <= Q(b) for c,b in cuts)
+
+
+def test_rounding_environment_refusal_precedes_capture(monkeypatch):
+    import ctypes
+    import discopt._relax.option_zonotopes as feature
+
+    libc = ctypes.CDLL(None)
+    original = libc.fegetround()
+    m = model()[0]
+    before = model_fingerprint(m)
+    # Linux/x86 FE_UPWARD. The guard must observe rather than change the mode.
+    try:
+        assert libc.fesetround(0x800) == 0
+        with pytest.raises(Refusal, match="rounding mode"):
+            prepare(m)
+        assert libc.fegetround() == 0x800
+    finally:
+        libc.fesetround(original)
+    assert model_fingerprint(m) == before
+    import struct
+    pack = struct.pack
+    monkeypatch.setattr(struct, "pack", lambda fmt, x: bytes(8) if fmt == "<d" else pack(fmt, x))
+    with pytest.raises(Refusal, match="subnormal mode"):
+        prepare(m)
+
+
+def test_in_tree_absolute_row_boundary_is_in_the_cut_envelope():
+    # Native checks plus exact envelope vertices protect the absolute route,
+    # even when the verifier would reject the unrounded row residual.
+    from discopt._tape_nlp_evaluator import make_evaluator
+    from discopt.solver import _check_constraint_feasibility
+    from discopt.validation.feasibility import verify_point
+
+    m, *_ = model()
+    point = np.array([2.0, 2.0 + 0.9999e-4, 1.0, 0.0])
+    ev = make_evaluator(m)
+    lo, hi = [], []
+    for start, end, con in ev.constraint_row_map():
+        sense = con.sense.value
+        lo.extend([float(con.rhs) if sense in ("==", ">=") else -np.inf] * (end-start))
+        hi.extend([float(con.rhs) if sense in ("==", "<=") else np.inf] * (end-start))
+    assert _check_constraint_feasibility(ev, point, lo, hi)
+    assert not verify_point(m, point).ok
+    cuts, details = prepare(m)
+    assert cuts and details
+    assert all(sum(Q(v)*Q(float(point[i])) for i,v in c.items()) <= Q(b) for c,b in cuts)
+
+
+def test_main_entry_order_and_budget_transport(monkeypatch):
+    # Stop after the option gate: no native solve and no timing-dependent test.
+    import discopt.solver as solver
+    from types import SimpleNamespace
+
+    m = model()[0]
+    calls = []
+    expected = SimpleNamespace()
+    monkeypatch.setattr(solver, "_PARTITION_PATTERNS", True)
+    monkeypatch.setattr(solver, "_OPTION_ZONOTOPES_AVAILABLE", True)
+    monkeypatch.setattr(solver, "_binary_aliases_requested", lambda: True)
+    def earlier(name, remaining):
+        def run(entry, *args):
+            calls.append(name)
+            entry["time_limit"] = remaining
+            return None
+        return run
+    monkeypatch.setattr(solver, "_partition_enter", earlier("partition", 17.0))
+    monkeypatch.setattr(solver, "_solve_with_binary_aliases", earlier("aliases", 13.0))
+    def option(entry):
+        calls.append("option")
+        assert entry["time_limit"] == 13.0
+        assert entry["incumbent_time_extension"] == 3.0
+        assert entry["model"] is m
+        return expected
+    monkeypatch.setattr(solver, "_option_zonotopes_enter", option, raising=False)
+    assert solver.solve_model(m, time_limit=20.0, incumbent_time_extension=3.0) is expected
+    assert calls == ["partition", "aliases", "option"]

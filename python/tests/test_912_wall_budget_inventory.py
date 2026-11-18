@@ -358,6 +358,22 @@ def _scan_carved_slice() -> set[tuple[str, str]]:
 # time that gates nothing. (The gate it feeds, when there is one, is recorded
 # separately in ``KNOWN`` under its own category.)
 KNOWN_SLICES: tuple[tuple[str, str, str], ...] = (
+    # Counted admission; the capped abort can still decide whether DP completes.
+    ("solvers/boolean_levels.py", "min(max_action_seconds, max(0.0, backstop - time.perf_counter()))", "residual"),
+    # The optional IPM receives part of the same capped feature grant, leaving
+    # room for local fallback and exact checking. It never receives a new grant.
+    (
+        "_relax/_chordal_shor_ipm.py",
+        "(budget.end - time.monotonic()) * 0.55",
+        "residual",
+    ),
+    # Both entry clocks count already-spent gate work against the same caller
+    # deadline; choosing the earlier start allocates no extra time slice.
+    (
+        "modeling/core.py",
+        "min(_t_solve0, _time.perf_counter() - self.__dict__.pop('_trim_loss_prework'))",
+        "contract",
+    ),
     # Caps one piece LP of the integer-ratio dive by what is left of the dive's
     # own deadline. That deadline is already ``_role2``-suppressed at its origin
     # (``mccormick_lp``, recorded in KNOWN), so under the flag it is ``None`` and
@@ -456,6 +472,30 @@ KNOWN_SLICES: tuple[tuple[str, str, str], ...] = (
         "min(float(local_refine_time_limit), max(0.0, deadline - time.perf_counter()))",
         "residual",
     ),
+    # The finite-fibers proof's clock: at most 2 s of what is left. It refuses when
+    # the clock ends, and the ordinary solve goes on. It stays on the clock under
+    # ``deterministic``.
+    (
+        "solvers/finite_fibers.py",
+        "min(2.0, max(0.0, float(time_limit) - (time.perf_counter() - solve_started)))",
+        "residual",
+    ),
+    # Neighborhood tours has deterministic node/evaluation limits. These two
+    # AST expressions form one large, logged wall safety backstop for its
+    # independent result-bound producer. They never carve or change the native
+    # solve's time_limit or route grants. Still residual: if the backstop hits,
+    # the optional bound can weaken or be withheld, so it must remain visible.
+    (
+        "solvers/neighborhood_tours.py",
+        "max(0.0, limit - (time.perf_counter() - start)) * 0.5",
+        "residual",
+    ),
+    (
+        "solvers/neighborhood_tours.py",
+        "min(30.0, max(0.0, limit - (time.perf_counter() - start)) * 0.5)",
+        "residual",
+    ),
+
 )
 
 _KNOWN_SLICE_KEYS = {(p, s) for p, s, _ in KNOWN_SLICES}
@@ -464,6 +504,81 @@ _SLICE_CATEGORY = {(p, s): c for p, s, c in KNOWN_SLICES}
 
 # (module-relative path, source line, category). See the module docstring.
 KNOWN: tuple[tuple[str, str, str], ...] = (
+    # Exact cell search has a separate 1e10 scalar-work limit. This protective
+    # remaining-time share can retain only a completed, independently verified
+    # frontier certificate; the benchmark decision enables the feature.
+    (
+        "solvers/trim_loss_cells.py",
+        "if self.work > 10_000_000_000 or time.perf_counter() - self.start >= self.share:",
+        "residual",
+    ),
+    # The same protective share, polled inside prepaid candidate scans. The
+    # independent deterministic scalar-work cap and publication contract above
+    # are unchanged; prepayment alone cannot observe deadline exhaustion.
+    (
+        "solvers/trim_loss_cells.py",
+        "if time.perf_counter() - self.start >= self.share:",
+        "residual",
+    ),
+    # Frustrated-cycle preparation spends the caller's remaining solve budget.
+    ("_relax/frustrated_cycles.py", "whole_deadline=time.perf_counter()+remaining", "contract"),
+    # The optional adopted-root LP loop spends at most 10% in timed mode;
+    # deterministic mode neutralizes this slice and retains fixed work caps.
+    ("_relax/frustrated_cycles.py", "deadline=_role2_deadline(time.perf_counter()+budget)", "residual"),
+    # Optional exact proof: counted enumeration/search plus a shared 30 s cap.
+    # Its LP proposals get at most 7.5 s and the remaining proof is independently
+    # recertified. On interruption only a checked bound can survive.
+    (
+        "solvers/partition_patterns.py",
+        "proposal_until = time.perf_counter() + proposal_seconds",
+        "residual",
+    ),
+    # Facility pricing: deterministic visits, columns, iterations
+    # and exact-arithmetic caps govern ordinary work. These clocks are the
+    # explicitly reviewed safety limits for proposals and weak progress; they
+    # can change which certified price is retained on slow/large models, so
+    # they are residual, not the caller's contract. Final exact checking has
+    # its reserved share; no incomplete price is ever published as a proof.
+    (
+        "_relax/facility_lagrangian.py",
+        "work.deadline = time.perf_counter() + proposal_seconds",
+        "residual",
+    ),
+    (
+        "_relax/facility_lagrangian.py",
+        "weak_deadline = min(work.deadline, time.perf_counter() + 2.0)",
+        "residual",
+    ),
+    # Revised nuclear proposals use role 2; deterministic mode keeps only the
+    # caller deadline and counted LP/proposal limits.
+    ("_relax/nuclear_certificate.py",
+     "stop = min(self.work.deadline, _role2_deadline_inf(time.perf_counter() + 1.0))",
+     "residual"),
+    # Enforce the cone NLP attempt's existing max_wall_time contract inside
+    # native callbacks, bounded by the caller's absolute solve deadline. This
+    # allocates no new slice: solver_tuning.SolverTuning.deterministic already
+    # records the POUNCE min(30.0, caller_limit) stall backstop as role 1.
+    (
+        "solver.py",
+        'cone_deadline, time.perf_counter()+attempt_opts["max_wall_time"]',
+        "contract",
+    ),
+    ("_relax/convexity/termwise.py", "work = work or Budget(time.perf_counter() + 0.2)", "residual"),
+    # Exact-block providers have deterministic operation ceilings as well as
+    # short wall caps. A timeout only withdraws a proof, plane, range, or bound.
+    # These four caps withdraw only termwise proofs when their budgets expire.
+    ("_relax/convexity/termwise.py", "work = Budget(time.perf_counter() + 0.2)", "residual"),
+    ("_relax/convexity/termwise.py", "work = Budget(time.perf_counter() + 0.05)", "residual"),
+    ("_relax/convexity/termwise.py", "proof.expression, state.indices, inputs, Budget(time.perf_counter() + 0.2)", "residual"),
+    ("_relax/convexity/termwise.py", "work = Budget(min(time.perf_counter() + 30, deadline))", "residual"),
+    ("solver.py", "_tw_bound = (verified_bound(model, nlp_result.x, t_start+time_limit)", "contract"),
+    # The original caller's full time limit, never a component-local work gate.
+    ("_relax/dual_gap_budgets.py",
+     "if time.perf_counter() - started >= time_limit:", "contract"),
+    # Chordal Shor's two-million-operation exact checker also has the approved
+    # common <=5 s wall cap. Proposal availability can vary with machine speed;
+    # correctness depends only on the exact checker, not on producer status.
+    ("_relax/chordal_shor.py", "self.end = time.monotonic() + max(0.0, seconds)", "residual"),
     # #1624: the convex-route probe classifies under the caller's own deadline,
     # so classification stops when the caller's time_limit is spent -- the
     # ``contract`` role. The probe's work is bounded by its own budget, not this.
@@ -794,6 +909,43 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "None if math.isinf(left) else time.perf_counter() + 0.5 * left",
         "residual",
     ),
+    # Exclusive-region recognition has a deterministic 100000-work screen cap.
+    # The feature retains a 0.25 s safety backstop with measured
+    # load margin; it can still refuse under exceptional scheduling delays.
+    (
+        "solvers/exclusive_regions.py",
+        "budget.deadline = min(old_deadline, time.perf_counter() + 0.25)",
+        "residual",
+    ),
+    # Optional exact proofs that run before the ordinary solve. The clock decides
+    # whether a proof finishes or refuses, so machine speed can change the route,
+    # though not the answer: a refusal keeps nothing and the ordinary solve goes on.
+    # Not converted. The first two stay on the clock under ``deterministic``.
+    (
+        "solver.py",
+        "deadline=min(_solve_t0 + float(time_limit), time.perf_counter() + 1.0),",
+        "residual",
+    ),
+    (
+        "solver.py",
+        "time.perf_counter() + min(0.5, 0.05 * float(time_limit)),",
+        "residual",
+    ),
+    (
+        "solver.py",
+        "_reflection_deadline = _role2_deadline(time.perf_counter() + 8.0)",
+        "residual",
+    ),
+    (
+        "solver.py",
+        "deadline=min(model._solve_deadline, _role2_deadline(time.perf_counter() + 0.1)),",
+        "residual",
+    ),
+    (
+        "solvers/finite_fibers.py",
+        "answer = prove(model, deadline=time.perf_counter() + allowance, admitted=admitted)",
+        "residual",
+    ),
 )
 
 _KNOWN_KEYS = {(p, s) for p, s, _ in KNOWN}
@@ -886,8 +1038,20 @@ def test_residual_count_is_visible():
     # panel). A wall-clock observation by design -- it races two exact formulations
     # because no structural predictor survived -- and off under ``deterministic``;
     # see its KNOWN entry.
-    assert len(residual) == 23, (
-        f"the #912 residual inventory changed ({len(residual)} entries, expected 23). "
+    # 23 -> 27: the clocks of four optional exact proofs (grid-counts, boolean-exact,
+    # reflection-rescue, diagonal-attainment); see their KNOWN entries.
+    # 27 -> 28: the finite-fibers proof's clock, also an optional exact proof.
+    # 28 -> 33: five exact-block proof consumer clocks, listed above.
+    # 34 -> 36: facility pricing proposal and weak-progress safety caps.
+    # 36 -> 37: the bounded partition-pattern proposal.
+    # 37 -> 37: dual-gap budgets add only the caller deadline (contract),
+    # with deterministic work limits rather than another residual clock.
+    # 37 -> 38: frustrated-cycle root separation keeps its role-2 clock.
+    # 38 -> 40: two polls of the trim-loss protective time share.
+    # 40 -> 41: chordal Shor adds its shared five-second safety cap.
+    # 41 -> 42: the exclusive-region screen safety backstop.
+    assert len(residual) == 42, (
+        f"the #912 residual inventory changed ({len(residual)} entries, expected 42). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "
         "backlog — see the module docstring for the evidence and the condition that "
@@ -969,7 +1133,7 @@ def test_local_branching_slices_stay_routed():
 def test_carved_slice_residual_count_is_visible():
     """Publish the carved-slice residual count, as ``KNOWN``'s count is published.
 
-    10, not 12: the two ``* 1000.0`` entries are unit conversions
+    12, not 14: the two ``* 1000.0`` entries are unit conversions
     (``measurement`` / ``contract``), not budgets. The count started at 13 and
     dropped to 12 when #1187's RENS slice was routed through ``_role2_slice`` —
     which is what lowering this number is supposed to mean. It did **not** drop to
@@ -978,11 +1142,17 @@ def test_carved_slice_residual_count_is_visible():
     12 -> 10 (#1917): the two local-branching sub-MIP slices, spatial and NLP-BB,
     routed through ``_role2_slice`` after GDPlib ``positioning`` showed them
     deciding the tree of a certifying ``deterministic`` solve.
+    10 -> 11: the finite-fibers proof's 2 s clock.
     """
     residual = sorted(k for k, c in _SLICE_CATEGORY.items() if c == "residual")
-    assert len(residual) == 10, (
+    # 12 -> 14: the neighborhood-tour producer has one logged safety cap and
+    # its half-remaining subexpression; neither changes ordinary route budgets.
+    # 11 -> 12: the optional conic producer spends part of that same capped
+    # chordal Shor grant, with no second grant for fallback or exact checking.
+    # 14 -> 15: the complete-only level attempt has a capped abort backstop.
+    assert len(residual) == 15, (
         f"the carved-slice residual inventory changed ({len(residual)} entries, "
-        "expected 10). If you routed one through _role2_*, drop it from "
+        "expected 15). If you routed one through _role2_*, drop it from "
         "KNOWN_SLICES and lower this number; if you added one, route it "
         "instead.\n" + "\n".join(f"  {p}: {s}" for p, s in residual)
     )
@@ -1032,8 +1202,10 @@ def test_1116_wrapped_gates_stay_wrapped():
         "— this probe has stopped measuring (rule 6)"
     )
     # 11 -> 12: LOA's convexity-certification slice (#1775 G4.1).
-    assert len(wrapped) == 12, (
-        f"the #1116 role-2 suppression count changed ({len(wrapped)} gates, expected 12).\n"
+    # 12 -> 14: the reflection-rescue and diagonal-attainment hooks' clocks.
+    # 15 -> 16: frustrated-cycle separation is wrapped from introduction.
+    assert len(wrapped) == 16, (
+        f"the #1116 role-2 suppression count changed ({len(wrapped)} gates, expected 16).\n"
         + "\n".join(f"  {p}: {s}" for p, s in sorted(wrapped))
     )
     for path, line in wrapped:

@@ -141,6 +141,7 @@ def solve_lp(
     time_limit: Optional[float] = None,
     warm_basis: Optional[object] = None,  # accepted for compatibility; ignored
     max_iter: Optional[int] = None,
+    verify_failures: bool = True,
     **_kwargs: Any,
 ) -> LPResult:
     """Solve ``min c^T x  s.t.  A_ub x <= b_ub, A_eq x == b_eq, bounds`` exactly.
@@ -169,6 +170,12 @@ def solve_lp(
     wrong bound). This lets a caller bound the rare cold-stall on a wide,
     ill-conditioned LP (the F3 multilinear vertex-hull LP: ``2^n`` λ columns)
     without waiting for the 100 000-pivot default.
+
+    ``verify_failures=False`` returns non-optimal proposals immediately, without
+    auxiliary infeasibility LPs or ray verification. It also selects one cold
+    Rust attempt with a shared pivot counter across both phases and cleanup,
+    and no retries: executed and returned pivots never exceed ``max_iter``
+    (zero overrun). Ordinary callers retain their existing recovery by default.
 
     The variable box comes **only** from ``bounds``. An unrecognized keyword
     raises :class:`TypeError` rather than being swallowed by ``**_kwargs`` — see
@@ -226,6 +233,8 @@ def solve_lp(
     ub_std = np.concatenate([ub, np.full(m_ub, _LP_INF), np.zeros(m_eq)])
 
     _warm_kw: dict[str, Any] = {}
+    if not verify_failures:
+        _warm_kw["strict_pivot_budget"] = True
     if max_iter is not None:
         _warm_kw["max_iter"] = int(max_iter)
     # #1925: the budget reaches the simplex (``SimplexOptions::deadline``, polled
@@ -272,6 +281,8 @@ def solve_lp(
         # the pivot cap says it was the deadline (decided on the pivot count, not
         # by reading the clock again -- #912).
         st = SolveStatus.TIME_LIMIT
+    if st != SolveStatus.OPTIMAL and not verify_failures:
+        return LPResult(status=st, iterations=int(iters))
     if status == "numerical" and m > 0:
         # #1618 A-15: the Rust simplex exits ``numerical`` on some plainly infeasible
         # LPs (``x0 + x1 <= 1``, ``x0 + x1 >= 3`` over ``x >= 0`` -- one pivot, then

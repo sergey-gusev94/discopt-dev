@@ -13,7 +13,9 @@ from contextvars import ContextVar
 from fractions import Fraction as Q
 from weakref import WeakSet
 
-from .option_hull import Refusal, Row, Work, components, discopt_certificate, rational
+from .option_hull import Refusal, Row, Work, components, discopt_certificate, rational, upper
+
+from discopt._solve_features import OPTION, enabled
 
 _ACTIVE = ContextVar("option_zonotopes_active", default=False)
 # Cache only refusals, never cuts or successful certificates. A refusal is
@@ -36,6 +38,12 @@ def _affine(expression, offsets, work):
     # belongs to this row; every visited reference and merge is budgeted.
     stack = [(expression, False)]
     memo = {}
+    eta = Q(1, 2**1074)
+    inflate = 1 + Q(1, 2**53)
+    def error_bound(value):
+        # Outward dyadic compression keeps repeated (1+u) products bounded.
+        return work.number(Q(upper(value)))
+
     while stack:
         e, done = stack.pop()
         work.charge()
@@ -46,13 +54,13 @@ def _affine(expression, offsets, work):
             if e.value.size != 1:
                 raise Refusal("array affine expression")
             x = rational(e.value.item())
-            memo[id(e)] = ({}, x, {}, abs(x), 1)
+            memo[id(e)] = ({}, x, {}, abs(x), 1, Q(0))
             continue
         if typ is Variable:
             if e.size != 1:
                 raise Refusal("array variable without scalar index")
             i = offsets[id(e)]
-            memo[id(e)] = ({i: Q(1)}, Q(0), {i: Q(1)}, Q(0), 1)
+            memo[id(e)] = ({i: Q(1)}, Q(0), {i: Q(1)}, Q(0), 1, Q(0))
             continue
         if typ is IndexExpression and type(e.base) is Variable:
             import numpy as np
@@ -68,7 +76,7 @@ def _affine(expression, offsets, work):
                 i = offsets[id(var)] + int(np.ravel_multi_index(index, var.shape))
             except (IndexError, ValueError, KeyError, TypeError):
                 raise Refusal("unknown variable index") from None
-            memo[id(e)] = ({i: Q(1)}, Q(0), {i: Q(1)}, Q(0), 1)
+            memo[id(e)] = ({i: Q(1)}, Q(0), {i: Q(1)}, Q(0), 1, Q(0))
             continue
         if typ is SumOverExpression:
             if len(e.terms) > 262144:
@@ -96,7 +104,8 @@ def _affine(expression, offsets, work):
             b = Q(0)
             cmag = Q(0)
             operations = max(0, len(values) - 1)
-            for a, c, mag, cm, n in values:
+            underflow = Q(0)
+            for a, c, mag, cm, n, error in values:
                 work.charge(len(a) + len(mag) + 1)
                 for i, v in a.items():
                     aa[i] = work.number(aa.get(i, Q(0)) + v)
@@ -105,30 +114,36 @@ def _affine(expression, offsets, work):
                 b = work.number(b + c)
                 cmag = work.number(cmag + cm)
                 operations += n
-            memo[id(e)] = ({i: v for i, v in aa.items() if v}, b, mm, cmag, operations)
+                underflow = error_bound((underflow + error) * inflate + eta)
+            memo[id(e)] = ({i: v for i, v in aa.items() if v}, b, mm, cmag, operations, underflow)
             continue
         if len(values) == 1:
-            a, b, mag, c, n = values[0]
-            memo[id(e)] = ({i: -v for i, v in a.items()}, -b, mag, c, n + 1)
+            a, b, mag, c, n, error = values[0]
+            memo[id(e)] = ({i: -v for i, v in a.items()}, -b, mag, c, n + 1, error)
             continue
-        a, b, ma, ca, na = values[0]
-        c, d, mc, cc, nc = values[1]
+        a, b, ma, ca, na, ea = values[0]
+        c, d, mc, cc, nc, ec = values[1]
         work.charge(len(a) + len(c) + len(ma) + len(mc))
         if e.op in ["*", "/"]:
             if e.op == "*" and not a:
-                a, b, c, d, ma, mc, ca, cc, na, nc = c, d, a, b, mc, ma, cc, ca, nc, na
+                a, b, c, d, ma, mc, ca, cc, na, nc, ea, ec = c, d, a, b, mc, ma, cc, ca, nc, na, ec, ea
             if c or mc or (e.op == "/" and not d):
                 raise Refusal("nonlinear multiplication or division")
             if e.op == "/":
                 # Literal division has reciprocal rounding as well as product
                 # error. Refuse it rather than silently certify a multiplication.
                 raise Refusal("division expression")
+            # A computed scalar has its own error multiplied by an unbounded
+            # operand. Admit literal scalar factors only.
+            if nc != 1 or ec:
+                raise Refusal("computed scalar multiplier")
             memo[id(e)] = (
                 {i: work.number(v * d) for i, v in a.items()},
                 work.number(b * d),
                 {i: work.number(v * cc) for i, v in ma.items()},
                 work.number(ca * cc),
                 na + nc + 1,
+                error_bound(ea * abs(d) * inflate + eta),
             )
         else:
             sign = 1 if e.op == "+" else -1
@@ -144,6 +159,7 @@ def _affine(expression, offsets, work):
                 mm,
                 ca + cc,
                 na + nc + 1,
+                error_bound((ea + ec) * inflate + eta),
             )
     return memo[id(expression)]
 
@@ -186,7 +202,7 @@ def capture(model, work):
         if not isinstance(con, Constraint):
             raise Refusal("unsupported constraint kind")
         try:
-            a, c, mag, cmag, operations = _affine(con.body, offsets, work)
+            a, c, mag, cmag, operations, underflow = _affine(con.body, offsets, work)
         except Refusal as exc:
             if str(exc) in ["work/deadline", "rational bit limit"]:
                 raise
@@ -204,12 +220,38 @@ def capture(model, work):
         for sign in (
             [1, -1] if sense == "==" else [1] if sense == "<=" else [-1] if sense == ">=" else []
         ):
-            rows.append(Row({i: sign * v for i, v in a.items()}, sign * rhs, mag, cmag, operations))
+            rows.append(Row({i: sign * v for i, v in a.items()}, sign * rhs, mag, cmag, operations, underflow))
     return rows, lb, ub, integer, columns
+
+
+def _check_environment():
+    """Premises of the binary64 error bound; do not change the caller's mode."""
+    import ctypes
+    import platform
+    import struct
+    import sys
+
+    if sys.platform != "linux" or platform.machine() not in ("x86_64", "AMD64"):
+        raise Refusal("unsupported arithmetic platform")
+    try:
+        rounding = ctypes.CDLL(None).fegetround()
+    except (AttributeError, OSError) as exc:
+        raise Refusal("unknown rounding mode") from exc
+    info = sys.float_info
+    if (info.radix, info.mant_dig, info.max_exp) != (2, 53, 1024) or rounding != 0:
+        raise Refusal("unsupported binary64 or rounding mode")
+    # Byte comparison is essential: DAZ can make subnormal == 0 true.
+    expected = b"\x01" + b"\x00" * 7
+    tiny = struct.unpack("<d", expected)[0]
+    if struct.pack("<d", tiny * 1.0) != expected:
+        raise Refusal("nonstandard subnormal mode")
+    if os.environ.get("DISCOPT_NLP_EVAL", "tape").strip().lower() != "tape":
+        raise Refusal("unsupported evaluator")
 
 
 def prepare(model, *, deadline=math.inf, work_limit=4_000_000):
     """Return containing rows and counters; caller-owned state is read-only."""
+    _check_environment()
     work = Work(work_limit, deadline)
     rows, lb, ub, integer, _ = capture(model, work)
     result = []
@@ -314,7 +356,7 @@ def _marker(applicable, acted, seconds):
 
 def enter(entry):
     """Complete an admitted clone solve, or return None without input writes."""
-    if _ACTIVE.get() or os.environ.get("DISCOPT_OPTION_ZONOTOPES", "0") != "1":
+    if _ACTIVE.get() or not enabled(OPTION):
         return None
     model = entry["model"]
     if model in _REFUSED:

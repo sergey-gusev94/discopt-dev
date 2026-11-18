@@ -240,6 +240,8 @@ class Row:
     magnitude: dict[int, Q]
     constant_magnitude: Q = Q(0)
     operations: int = 1
+    # Absolute underflow error, propagated through the literal AST.
+    underflow: Q = Q(0)
 
 
 @dataclass
@@ -472,7 +474,7 @@ def discopt_certificate(comp, work):
                 max(rational(1e-4), max(1, abs(side)) / 10**6)
                 + eps * sum(abs(v) for v in cc)
                 + (Q(1, 10**6) + gamma) * fixed
-                + Q(ops, 2**1074)
+                + row.underflow + Q(ops, 2**1074)
             )
             beta.append((Q(1, 10**6) + gamma) * magx)
     opts = [[v - cc[k] for v, cc in zip(comp.b, comp.C)] for k in range(len(comp.selectors))]
@@ -502,7 +504,7 @@ def discopt_certificate(comp, work):
             (
                 max(rational(1e-4), max(1, abs(row.b)) / 10**6)
                 + (Q(1, 10**6) + gamma) * literal
-                + Q(ops, 2**1074)
+                + row.underflow + Q(ops, 2**1074)
             )
             / a,
         )
