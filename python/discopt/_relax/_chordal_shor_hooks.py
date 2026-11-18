@@ -139,47 +139,46 @@ def prepare(model, args, kwargs):
         getattr(getattr(model, "_last_solve_result", None), "x", None),
     ]
     has_witness = any(witness(model, value) for value in witnesses)
+    # Every published bound covers the points Discopt accepts: the objective
+    # certificate, like the infeasibility proof, is checked on the accepted
+    # bounds and norm ranges and pays each row's allowance. If the accepted
+    # domain refuses, no bound is published.
     try:
-        proposal = propose(problem, budget)
-        if proposal is not None:
-            certificate = check(problem, *proposal, budget)
+        from ._chordal_shor_accept import accepted_domain
+
+        domain = accepted_domain(model, problem, budget)
     except (Refusal, ValueError, ArithmeticError, RuntimeError):
-        pass
-    domain = None
-    if not has_witness and can_infeasible and available():
+        domain = None
+    if domain is not None:
+        accepted = {"bounds": domain[0], "norms": domain[1], "allowances": domain[2]}
         try:
-            from ._chordal_shor_accept import accepted_domain
-
-            domain = accepted_domain(model, problem, budget)
-            ray = propose(
-                problem,
-                budget,
-                elastic=True,
-                bounds=domain[0],
-                norms=domain[1],
-                allowances=domain[2],
-            )
-            if ray is not None:
-                infeasible = _contradiction(model, problem, ray, domain, budget, witnesses, point)
+            proposal = propose(problem, budget)
+            if proposal is not None:
+                certificate = check(problem, *proposal, budget, **accepted)
         except (Refusal, ValueError, ArithmeticError, RuntimeError):
             pass
-    if certificate is None and infeasible is None:
-        try:
-            local = local_proposal(model, problem, budget)
-            if local is not None:
-                ll, dd, point = local
-                certificate = check(problem, ll, dd, budget)
-                has_witness = has_witness or witness(model, point)
-                if not has_witness and can_infeasible:
-                    from ._chordal_shor_accept import accepted_domain
-
-                    if domain is None:
-                        domain = accepted_domain(model, problem, budget)
+        if not has_witness and can_infeasible and available():
+            try:
+                ray = propose(problem, budget, elastic=True, **accepted)
+                if ray is not None:
                     infeasible = _contradiction(
-                        model, problem, (ll, dd), domain, budget, witnesses, point
+                        model, problem, ray, domain, budget, witnesses, point
                     )
-        except (Refusal, ValueError, ArithmeticError, RuntimeError):
-            pass
+            except (Refusal, ValueError, ArithmeticError, RuntimeError):
+                pass
+        if certificate is None and infeasible is None:
+            try:
+                local = local_proposal(model, problem, budget)
+                if local is not None:
+                    ll, dd, point = local
+                    certificate = check(problem, ll, dd, budget, **accepted)
+                    has_witness = has_witness or witness(model, point)
+                    if not has_witness and can_infeasible:
+                        infeasible = _contradiction(
+                            model, problem, (ll, dd), domain, budget, witnesses, point
+                        )
+            except (Refusal, ValueError, ArithmeticError, RuntimeError):
+                pass
     spent = time.monotonic() - started
     if time.monotonic() >= budget.end:
         # A completed certificate may survive a later refused attempt, provided

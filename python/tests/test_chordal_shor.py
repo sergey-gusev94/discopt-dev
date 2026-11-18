@@ -338,6 +338,47 @@ def test_scaled_norm_does_not_exclude_native_boundary_witness():
     assert norms[0][1] >= Q(1.05)
 
 
+def test_objective_certificate_covers_points_discopt_accepts():
+    """Regression: on exact domains the root bound was -2000000.0000093, while the
+    verifier accepts a point at -2000001.47 (rows and bounds within tolerance)."""
+    pytest.importorskip("clarabel")
+    from discopt._relax import _chordal_shor_hooks as hooks
+    from discopt.validation.feasibility import verify_point
+
+    m, _ = network()
+    m.minimize(1e6 * m._variables[0])
+    e, g = math.sqrt(1 + 4.9e-7), 2 * (1 + 4.9e-7)
+    point = {"y": -e * g, "e": -e, "f": 0.0, "g": g, "h": 0.0}
+    accepted = verify_point(
+        m, np.array([point[v.name] for v in m._variables]), with_objective=True
+    )
+    assert accepted and accepted.objective < -2_000_001
+    _, _, result = hooks.prepare(m, (), {"time_limit": 60})
+    state = _STATES.get()[id(m)]
+    try:
+        assert result is None and state.certificate is not None
+        assert state.certificate.bound <= accepted.objective
+        assert state.certificate.allowance > 0
+    finally:
+        abandon(m)
+
+
+def test_no_objective_bound_when_the_accepted_domain_refuses(monkeypatch):
+    from discopt._relax import _chordal_shor_accept as accept
+    from discopt._relax import _chordal_shor_hooks as hooks
+
+    def refuse(*args):
+        raise Refusal("acceptance domain not bounded")
+
+    monkeypatch.setattr(accept, "accepted_domain", refuse)
+    m, _ = network()
+    _, _, result = hooks.prepare(m, (), {"time_limit": 60})
+    try:
+        assert result is None and id(m) not in _STATES.get()
+    finally:
+        abandon(m)
+
+
 def test_near_tolerance_incumbent_clears_certification():
     m = dm.Model()
     x = m.continuous("x", lb=0, ub=2)
