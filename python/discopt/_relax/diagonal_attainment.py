@@ -14,9 +14,12 @@ exhaustion decline without changing the model.
 The bound is exact, not weakened by a tolerance allowance, so it is published
 only as a proved optimum. The integer domain is the one Discopt accepts: when the
 bound tolerance or integer rounding would admit an integer outside
-``ceil(lb)..floor(ub)``, the method declines. The diagonal witness must pass the
-native check of the original model, and the outward-rounded objective and bound,
-and the native objective at the witness and the bound, must differ by at most
+``ceil(lb)..floor(ub)``, the method declines. The bound is lowered by a forward
+bound on the native evaluator's rounding error over the box, so it also covers
+the native objective at every accepted point (premise: native log, exp and pow
+are within 4 ulps). The diagonal witness must pass the native check of the
+original model. The outward-rounded objective and bound, and the native
+objective at the witness and the bound, must differ by at most
 ``min(abs_gap_tolerance, 1e-9)``, compared exactly. A wider
 pair declines: no other bound is published. The method runs before any search,
 so no incumbent exists that could beat the bound.
@@ -359,6 +362,103 @@ def _evaluate(nodes, root, value, arithmetic, deadline):
     return values[root]
 
 
+#: Unit roundoff of binary64 (exact, independent of the ambient context).
+_UNIT = Decimal.from_float(2.0**-53)
+#: Premise, not a proof: the native log, exp and pow are within 4 ulps.
+_LIBM = Decimal.from_float(2.0**-51)
+#: Larger magnitudes may overflow natively.
+_HUGE = Decimal.from_float(2.0**1000)
+
+
+def _native_error(nodes, root, domain, arithmetic, deadline):
+    """Upper bound on |native - exact| of the objective at every point of the box.
+
+    Forward error analysis of binary64 evaluation in any operation order: each
+    node carries an enclosure of its exact value over the box and a bound on the
+    error of its native value. A power may be evaluated as repeated products or
+    as ``exp(p * log(x))``; the bound covers both.
+    """
+    up = arithmetic.up
+    box = (Decimal(domain[0]), Decimal(domain[1]))
+    values, errors = [], []
+
+    def mag(v):
+        return max(v[0].copy_abs(), v[1].copy_abs())
+
+    def rounded(v, propagated, relative):
+        # The native result is the propagated value rounded once more.
+        return up.add(propagated, up.multiply(relative, up.add(mag(v), propagated)))
+
+    for key, _, _ in nodes:
+        if time.perf_counter() >= deadline:
+            raise _Decline
+        op = key[0]
+        if op == "c":
+            d = Decimal.from_float(key[1])
+            v, e = (d, d), Decimal(0)
+        elif op == "v":
+            v, e = box, Decimal(0)
+        elif op == "neg":
+            v, e = arithmetic.neg(values[key[1]]), errors[key[1]]
+        elif op in ("+", "-", "sum"):
+            children = key[1] if op == "sum" else (key[1], key[2])
+            v, e, size = (Decimal(0), Decimal(0)), Decimal(0), Decimal(0)
+            for position, child in enumerate(children):
+                term = values[child]
+                v = arithmetic.add(v, arithmetic.neg(term) if op == "-" and position else term)
+                e = up.add(e, errors[child])
+                size = up.add(size, mag(term))
+            # n terms take n - 1 roundings, each at most u times the partial sum.
+            e = up.add(e, up.multiply(up.multiply(len(children), _UNIT), up.add(size, e)))
+        else:
+            a, ea = values[key[1]], errors[key[1]]
+            widened = (arithmetic.down.subtract(a[0], ea), up.add(a[1], ea))
+            if op == "*":
+                b, eb = values[key[2]], errors[key[2]]
+                v = arithmetic.mul(a, b)
+                propagated = up.add(
+                    up.add(up.multiply(mag(a), eb), up.multiply(mag(b), ea)), up.multiply(ea, eb)
+                )
+                e = rounded(v, propagated, _UNIT)
+            elif op == "/":
+                b, eb = values[key[2]], errors[key[2]]
+                v = arithmetic.div(a, b)
+                low = min(b[0].copy_abs(), b[1].copy_abs())
+                if low <= eb:
+                    raise _Decline
+                numerator = up.add(up.multiply(ea, mag(b)), up.multiply(mag(a), eb))
+                margin = arithmetic.down.subtract(low, eb)
+                propagated = up.divide(numerator, arithmetic.down.multiply(low, margin))
+                e = rounded(v, propagated, _UNIT)
+            elif op == "log":
+                v = arithmetic.log(a)
+                if a[0] <= ea:
+                    raise _Decline
+                e = rounded(v, up.divide(ea, arithmetic.down.subtract(a[0], ea)), _LIBM)
+            elif op == "exp":
+                v = arithmetic.exp(a)
+                # |exp(a') - exp(a)| <= exp(max(a, a')) * |a' - a|.
+                e = rounded(v, up.multiply(arithmetic.exp(widened)[1], ea), _LIBM)
+            else:  # "**" with a constant exponent
+                p = Decimal.from_float(nodes[key[2]][0][1])
+                v = arithmetic.power(a, p)
+                if p == 0:
+                    e = Decimal(0)
+                else:
+                    below = arithmetic.near.subtract(p, 1)
+                    slope = up.multiply(p.copy_abs(), mag(arithmetic.power(widened, below)))
+                    logs = Decimal(1)
+                    if widened[0] > 0:
+                        logs = up.add(logs, mag(arithmetic.log(widened)))
+                    relative = up.multiply(_LIBM, up.add(1, up.multiply(p.copy_abs(), logs)))
+                    e = rounded(v, up.multiply(slope, ea), relative)
+        if mag(v) >= _HUGE or not e.is_finite():
+            raise _Decline
+        values.append(v)
+        errors.append(e)
+    return errors[root]
+
+
 def _float_outward(value, *, lower):
     result = float(value)
     if not math.isfinite(result):
@@ -393,14 +493,15 @@ def prove_diagonal_attainment(model, *, deadline, abs_gap_tolerance, admitted=No
         winner, enclosure = min(values, key=lambda item: item[1][1])
         if any(v != winner and enclosure[1] >= interval[0] for v, interval in values):
             return None
-        lower = _float_outward(enclosure[0], lower=True)
+        # The bound covers the native value at every accepted point of the box.
+        error = _native_error(nodes, root, domain, arithmetic, deadline)
+        lower = _float_outward(arithmetic.down.subtract(enclosure[0], error), lower=True)
         upper = _float_outward(enclosure[1], lower=False)
         tolerance = float(abs_gap_tolerance)
         closing = _CLOSING_GAP if tolerance >= 1e-9 else Fraction(max(0.0, tolerance))
         if Fraction(upper) - Fraction(lower) > closing:
             return None
-        # The native evaluator rounds the source expression, so its value at
-        # the witness must also lie within the closing gap of the bound.
+        # The native value at the witness must lie within the closing gap too.
         witness = verify_point(
             model, np.full(len(model._variables), float(winner)), with_objective=True
         )

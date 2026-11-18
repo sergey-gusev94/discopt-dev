@@ -15,6 +15,7 @@ from discopt._relax.diagonal_attainment import (
     _capture,
     _evaluate,
     _Intervals,
+    _native_error,
     prove_diagonal_attainment,
 )
 from discopt.validation.feasibility import verify_point
@@ -166,6 +167,32 @@ def test_native_objective_beating_the_bound_refuses():
     accepted = verify_point(model, np.array([1.0, 1.0]), with_objective=True)
     assert accepted and accepted.objective == 2_000_000_019
     assert _prove(model) is None
+
+
+@pytest.mark.unit
+def test_native_rounding_at_another_point_refuses():
+    # The witness (2, 2) evaluates exactly, but 2**53 + x + y - 2**53 rounds at
+    # (1, 1), which the verifier accepts at 100003, 0.75 below the exact optimum.
+    model, (x, y) = _model(lo=1, hi=3)
+    big = 2.0**53
+    model.minimize(big + x + y - big + 2 * (x - 2) ** 2 + 2 * (y - 2) ** 2 - (x * y) ** -1 + 1e5)
+    accepted = verify_point(model, np.array([1.0, 1.0]), with_objective=True)
+    assert accepted and accepted.objective == 100003
+    assert _prove(model) is None
+
+
+@pytest.mark.unit
+def test_native_error_bound_encloses_the_evaluation_at_every_point():
+    model, variables = _model(n=3)
+    deadline = time.perf_counter() + 10
+    nodes, root, domain, _ = _capture(model, deadline)
+    error = _native_error(nodes, root, domain, _Intervals(), deadline)
+    assert 0 < error < Decimal("1e-12")
+    for value in range(domain[0], domain[1] + 1):
+        point = np.full(3, float(value))
+        native = Decimal.from_float(verify_point(model, point, with_objective=True).objective)
+        lower, upper = _evaluate(nodes, root, value, _Intervals(), deadline)
+        assert lower - error <= native <= upper + error
 
 
 @pytest.mark.unit
