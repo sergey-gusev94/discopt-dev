@@ -699,3 +699,17 @@ def test_kernel_centre_in_the_box_keeps_the_charge_small():
     radial = ce.capture_radial(m, state)
     radial.box = tuple((ce._accepted(lo, -1), ce._accepted(hi, 1)) for lo, hi in radial.box)
     assert ce.evaluation_error(m, radial, state) < 1e-8
+
+
+def test_square_underflow_between_constant_factors_is_paid():
+    # Reviewer's case: 1e-20 * y^2 underflows and the factor 1e20 then scales
+    # its rounding error, although the combined weight is about one.
+    m = Model()
+    x = m.continuous("x", lb=0.0, ub=1e-7)
+    y = 1e-153 + 1e-155 * x
+    r = dm.sqrt(1e20 * (1e-20 * y**2))
+    m.minimize(-((1 + 1e153 * r) * dm.exp(-1e153 * r)))
+    with ce.solve_scope():
+        ce.prepare_radial(m)
+        certificate = ce.root_certificate(m, [0.0], [1e-7])
+    assert certificate is None or certificate.lower <= _native_objective(m, [0.0])

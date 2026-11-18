@@ -1203,24 +1203,27 @@ def evaluation_error(model, radial, state):
             ]
             if len(squared) != 1 or any(f.kind != "const" for f in factors if f is not squared[0]):
                 return None
-            d = Fraction(1)
+            d, weight = Fraction(1), Decimal(1)
             for f in factors:
                 if f is not squared[0]:
                     d *= f.value
+                    if f.value:
+                        m = _magnitude(IV.point(f.value))
+                        weight = _UP.multiply(weight, max(m, _UP.divide(1, m)))
             if d < 0:
                 return None
-            parts.append((IV.point(d).hi, squared[0].children[0]))
+            parts.append((IV.point(d).hi, weight, squared[0].children[0]))
         if not parts:
             return None
         errors, sizes, under = Decimal(0), Decimal(0), Decimal(0)
-        for d, base in parts:
+        for d, weight, base in parts:
             a, e = walk(base)
             m = _UP.add(_magnitude(a), e)
             errors = _UP.add(errors, _UP.multiply(d, _UP.multiply(e, e)))
             sizes = _UP.add(sizes, _UP.multiply(d, _UP.multiply(m, m)))
-            # An underflowed square or product is later scaled by d and its
-            # reciprocal folds: at most max(d, 1/d) * max(1, m^2) per injection.
-            weight = max(d, _UP.divide(1, d)) if d else Decimal(1)
+            # An underflowed square or partial product is later scaled by the
+            # remaining constant factors, in any order: at most the product of
+            # max(|c|, 1/|c|) over them, times max(1, m^2), per injection.
             under = _UP.add(
                 under, _UP.multiply(weight, max(Decimal(1), _UP.multiply(m, m)))
             )
