@@ -46,6 +46,7 @@ import numpy as np
 # nonlinear bound tightening) are imported lazily at their nonlinear-path call
 # sites, so a pure LP/MILP/MIQP solve never pays JAX/XLA cold-start.
 from discopt import _solve_features
+from discopt import _boolean_levels_entry
 from discopt._feature_markers import feature_marker
 from discopt import _timing
 from discopt._relax import _fallback
@@ -15503,6 +15504,10 @@ def solve_model(
     # clamp its own internal budget to the time actually left.
     # Complete optional preparation before ordinary clocks and recursion.
     # Reuse an existing local: the baseline caller-frame layout is unchanged.
+    _spent = _boolean_levels_entry.attempt(locals())
+    if _spent is not None:
+        return _spent
+    del _spent
     _spent = _rectangle_layouts_prepare(locals())
     if isinstance(_spent, float):
         time_limit = _spent
@@ -15511,7 +15516,9 @@ def solve_model(
         return _spent
     if _frustrated_cycles.enabled():
         time_limit = _frustrated_cycles.prepare(model, time_limit, False, gap_tolerance, abs_gap_tolerance)
-    _solve_t0 = _polar_solve_clock_start(model, "solve_model", time_limit)
+    _solve_t0 = _boolean_levels_entry.clock_start(
+        model, _polar_solve_clock_start(model, "solve_model", time_limit)
+    )
     if _PARTITION_PATTERNS:
         _solve_t0 = min(_solve_t0,_partition_clock_start(model))
     _prepare_composite_entry(locals())
@@ -42107,10 +42114,12 @@ def _add_cut_witness(witnesses: list, x) -> None:
 _mixfix_prepare = _mixfix_prepare_native = None
 if os.environ.get("DISCOPT_MIX_FIX", "1") == "1":
     from discopt.solvers.mix_fix import prepare as _mixfix_prepare, prepare_native as _mixfix_prepare_native
-# Bind the pre-step at import time; it never wraps an entry point.
+# The existing returning pre-step keeps its position and ordinary frame slots.
+# Availability is fixed at the first package import; legacy remains default-on.
+from discopt import _pedigree_features
 _pedigree_step = None
-if os.environ.get("DISCOPT_PEDIGREE_LIFTING", "1") == "1":
-    from discopt._relax.pedigree_lifting import prepare as _pedigree_prepare
+if _pedigree_features.LEGACY or _pedigree_features.DEEP:
+    from discopt._relax.pedigree_deep import prepare as _pedigree_prepare
 
     _pedigree_step = functools.partial(_pedigree_prepare, inspect.signature(solve_model))
 

@@ -358,6 +358,8 @@ def _scan_carved_slice() -> set[tuple[str, str]]:
 # time that gates nothing. (The gate it feeds, when there is one, is recorded
 # separately in ``KNOWN`` under its own category.)
 KNOWN_SLICES: tuple[tuple[str, str, str], ...] = (
+    # Counted admission; the capped abort can still decide whether DP completes.
+    ("solvers/boolean_levels.py", "min(max_action_seconds, max(0.0, backstop - time.perf_counter()))", "residual"),
     # The optional IPM receives part of the same capped feature grant, leaving
     # room for local fallback and exact checking. It never receives a new grant.
     (
@@ -502,6 +504,10 @@ _SLICE_CATEGORY = {(p, s): c for p, s, c in KNOWN_SLICES}
 
 # (module-relative path, source line, category). See the module docstring.
 KNOWN: tuple[tuple[str, str, str], ...] = (
+    # Counted construction is primary; this 120 s cap is a safety backstop.
+    ("_relax/pedigree_deep.py",
+     "budget = Budget(min(deadline, time.perf_counter() + CLOCK_BACKSTOP))",
+     "residual"),
     # Exact cell search has a separate 1e10 scalar-work limit. This protective
     # remaining-time share can retain only a completed, independently verified
     # frontier certificate; the benchmark decision enables the feature.
@@ -1048,8 +1054,9 @@ def test_residual_count_is_visible():
     # 38 -> 40: two polls of the trim-loss protective time share.
     # 40 -> 41: chordal Shor adds its shared five-second safety cap.
     # 41 -> 42: the exclusive-region screen safety backstop.
-    assert len(residual) == 42, (
-        f"the #912 residual inventory changed ({len(residual)} entries, expected 42). "
+    # 42 -> 43: optional deep-pedigree construction safety backstop.
+    assert len(residual) == 43, (
+        f"the #912 residual inventory changed ({len(residual)} entries, expected 43). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "
         "backlog — see the module docstring for the evidence and the condition that "
@@ -1147,9 +1154,10 @@ def test_carved_slice_residual_count_is_visible():
     # its half-remaining subexpression; neither changes ordinary route budgets.
     # 11 -> 12: the optional conic producer spends part of that same capped
     # chordal Shor grant, with no second grant for fallback or exact checking.
-    assert len(residual) == 14, (
+    # 14 -> 15: the complete-only level attempt has a capped abort backstop.
+    assert len(residual) == 15, (
         f"the carved-slice residual inventory changed ({len(residual)} entries, "
-        "expected 14). If you routed one through _role2_*, drop it from "
+        "expected 15). If you routed one through _role2_*, drop it from "
         "KNOWN_SLICES and lower this number; if you added one, route it "
         "instead.\n" + "\n".join(f"  {p}: {s}" for p, s in residual)
     )

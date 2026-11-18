@@ -604,9 +604,17 @@ for fn in [Model.solve,solve_model]:
 print(json.dumps([core._EXCLUSIVE_REGION_POINTS_AVAILABLE,
                   'discopt.solvers.exclusive_regions' in sys.modules,chains]))
 """
+    # This assertion pins the baseline startup path. Select it explicitly;
+    # unrelated default-on features choose a different ownership wrapper.
+    from pathlib import Path
+
+    fixture = json.loads((Path(__file__).parent / "solve_frame_layout.json").read_text())
+    env = {k: v for k, v in os.environ.items() if not k.startswith("DISCOPT_")}
+    env.update({switch: "0" for switch in fixture["off_switches"]})
+    env["DISCOPT_EXCLUSIVE_REGION_POINTS"] = startup
     result = subprocess.run(
         [sys.executable, "-c", code],
-        env={**os.environ, "DISCOPT_EXCLUSIVE_REGION_POINTS": startup},
+        env=env,
         capture_output=True,
         text=True,
         timeout=20,
