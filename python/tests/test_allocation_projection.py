@@ -541,3 +541,18 @@ def test_bound_above_the_checked_incumbent_is_dropped_and_reported():
     closed = source.finalize(SolveResult(status="optimal", objective=0.0, bound=0.0, x=None),
                              1e-4, 1e-6)
     assert closed.bound == 0.0 and closed.status == "optimal"
+
+
+def test_a_known_point_below_the_bound_drops_it():
+    from discopt.modeling.core import SolveResult
+
+    m, *_ = model()
+    n = prepare(m)
+    source = n._rotated_cone_source
+    point = np.zeros(sum(size for _, size in source.layout))
+    source.remember(point, 0.0)
+    result = SolveResult(status="optimal", objective=0.0, bound=0.0, x=None)
+    # The model's last solve priced below the bound: t = -1 gives -1.
+    known = [np.array([0.0, -1.0, 0.0])]
+    result = source.finalize(result, 1e-4, 1e-6, model=m, known=known)
+    assert result.bound is None and result.termination == "source_bound_conflict"

@@ -542,7 +542,14 @@ class SourceGuard:
             self.best_x = np.asarray(x, dtype=float).copy()
             self.best_objective = float(objective)
 
-    def finalize(self, result, relative, absolute):
+    def finalize(self, result, relative, absolute, model=None, known=()):
+        """Publish the checked incumbent and the paid bound, or withdraw the bound.
+
+        ``known`` are points of ``model`` known before the solve (its last
+        solve), which the bound must not exceed either.
+        """
+        from discopt.solvers._publication import starts_beat
+
         # Postsolve polishing is not a cutoff, but it still cannot replace a
         # verified incumbent by a source-invalid point or a shadow objective.
         if result.x:
@@ -568,7 +575,10 @@ class SourceGuard:
                 allowance = max(absolute, relative * max(1.0, abs(self.best_objective)))
                 # A paid bound above a source-checked incumbent contradicts its
                 # allowances: drop and report it, never keep it within a gap.
-                if bound > self.best_objective:
+                if bound > self.best_objective or (
+                    model is not None
+                    and starts_beat(model, known, bound, evaluator=self.evaluator)
+                ):
                     result._set_bound(None, valid=False)
                     result.gap = None
                     result.status = "feasible"

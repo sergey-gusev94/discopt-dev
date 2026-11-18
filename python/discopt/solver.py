@@ -14622,8 +14622,11 @@ def _try_rotated_cone_entry(entry):
                     incumbent_time_extension=incumbent_time_extension,
                     abs_gap_tol=abs_gap_tol,
                 )
+                from discopt.solvers._publication import start_points
+
                 return _cone_model._rotated_cone_source.finalize(
-                    _cone_result, gap_tolerance, abs_gap_tol
+                    _cone_result, gap_tolerance, abs_gap_tol,
+                    model=model, known=start_points(None, None, model),
                 )
     return None
 
