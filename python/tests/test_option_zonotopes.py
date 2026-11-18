@@ -923,3 +923,57 @@ def test_choice_hull_with_row_bounded_contracted_inputs():
         p=np.array([2.0,2*slope+5e-5,*ys])
         assert check_feasibility(m,p)[0]
         assert all(sum(Q(v)*Q(float(p[i])) for i,v in c.items()) <= Q(side) for c,side in cuts)
+
+
+def test_two_input_scaling_rows_keep_unbounded_flow_relations():
+    from discopt._relax.option_zonotopes import _affine
+    from discopt._tape_nlp_evaluator import make_evaluator
+    from discopt.solver import _check_constraint_feasibility
+
+    m=dm.Model()
+    x=m.continuous("x",lb=0)
+    z=m.continuous("z",lb=0)
+    w=m.continuous("w",lb=0)
+    offsets={id(x):0,id(z):1,id(w):2}
+    limits=[None,None,None]
+    row=_affine(z-2*x,offsets,Work(),limits,side=Q(0))
+    assert row[0] == {1:Q(1),0:Q(-2)}
+    # Negative overflow can be accepted by the in-tree upper-side check.
+    # For the admitted two-input row, the exact inequality is already true.
+    m.subject_to(z-2*x <= 0)
+    m.minimize(z)
+    ev=make_evaluator(m)
+    point=np.array([np.finfo(float).max,np.finfo(float).max,0.0])
+    assert not np.isfinite(ev.evaluate_constraints(point)[0])
+    assert Q(point[1])-2*Q(point[0]) <= 0
+    # This tape version yields NaN and refuses it. The route itself can accept
+    # -inf, so the arithmetic proof also pays that less restrictive case.
+    from types import SimpleNamespace
+    negative_overflow = SimpleNamespace(n_constraints=1,
+        evaluate_constraints=lambda _: np.array([-np.inf]))
+    with np.errstate(invalid="ignore"):
+        assert _check_constraint_feasibility(negative_overflow,point,[-np.inf],[0.0])
+    finite_point=np.array([1.0,1.0,0.0])
+    assert _check_constraint_feasibility(ev,finite_point,[-np.inf],[0.0])
+    # Three unbounded contributions could hide a positive exact residual
+    # behind a negative overflowing product, so those rows remain refused.
+    with pytest.raises(Refusal,match="unbounded scaled row"):
+        _affine(z-2*x+w,offsets,Work(),limits,side=Q(0))
+    with pytest.raises(Refusal,match="unbounded scaled row"):
+        _affine(2*z-2*x,offsets,Work(),limits,side=Q(0))
+    with pytest.raises(Refusal,match="unbounded scaled row"):
+        _affine(z-2*x,offsets,Work(),limits,side=Q(2**901))
+    with pytest.raises(Refusal,match="unbounded product operand"):
+        _affine((x+z)*0.5,offsets,Work(),limits,side=Q(0))
+
+
+def test_full_choice_hull_with_row_bounded_expanding_input():
+    m,x,z,y=model()
+    x.ub=np.array(np.inf)
+    z.ub=np.array(np.inf)
+    m.subject_to(x <= 10)
+    m.subject_to(z <= 20)
+    cuts,details=prepare(m)
+    assert cuts and details
+    p=[0.0,10.0,0.5,0.5]
+    assert any(sum(v*p[i] for i,v in a.items()) > b+1e-3 for a,b in cuts)

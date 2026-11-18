@@ -24,7 +24,7 @@ _ACTIVE = ContextVar("option_zonotopes_active", default=False)
 _REFUSED = WeakSet()
 
 
-def _affine(expression, offsets, work, limits=None):
+def _affine(expression, offsets, work, limits=None, side=None):
     from discopt.modeling.core import (
         BinaryOp,
         Constant,
@@ -38,6 +38,7 @@ def _affine(expression, offsets, work, limits=None):
     # belongs to this row; every visited reference and merge is budgeted.
     stack = [(expression, False)]
     memo = {}
+    pending = set()
     eta = Q(1, 2**1074)
     inflate = 1 + Q(1, 2**53)
     def error_bound(value):
@@ -151,10 +152,13 @@ def _affine(expression, offsets, work, limits=None):
             contraction = na == 1 and len(ma) == 1 and not ca and abs(d) <= 1
             if limits is not None and not contraction:
                 if any(limits[i] is None for i in ma):
-                    raise Refusal("unbounded product operand")
-                peak = (ca + sum(v * limits[i] for i, v in ma.items())) * abs(d) / small
-                if peak > 2**1000:
-                    raise Refusal("product operand range")
+                    if side is None or na != 1 or len(ma) != 1 or ca:
+                        raise Refusal("unbounded product operand")
+                    pending.update(ma)
+                else:
+                    peak = (ca + sum(v * limits[i] for i, v in ma.items())) * abs(d) / small
+                    if peak > 2**1000:
+                        raise Refusal("product operand range")
             memo[id(e)] = (
                 {i: work.number(v * d) for i, v in a.items()},
                 work.number(b * d),
@@ -186,7 +190,34 @@ def _affine(expression, offsets, work, limits=None):
     # roundings on every absolute error, regardless of the sum order.
     n = 4 * result[4] + 8
     result[5] = error_bound(result[5] / (1 - n * Q(1, 2**53)))
+    if pending:
+        _check_unbounded_row(result, side, limits, pending, work)
     return tuple(result)
+
+
+def _check_unbounded_row(parsed, side, limits, pending, work):
+    """Allow one expanding leaf beside at most one nonexpanding input.
+
+    Finite results use the ordinary activity allowance. Only one variable
+    product can overflow. If it overflows negatively, its exact magnitude is
+    at least MAX_FLOAT + half an ulp; the other unbounded contribution is at
+    most MAX_FLOAT. The bounded remainder and row side are below 2**900,
+    much smaller than half an ulp at MAX_FLOAT (2**970), so an accepted -inf
+    upper activity already satisfies the exact upper row. Positive overflow
+    rejects that upper side. No inf-inf cancellation is possible.
+    """
+    a, c, mag, cmag = parsed[:4]
+    work.charge(len(a) + len(mag) + 1)
+    unknown = {i for i in mag if limits[i] is None}
+    if len(pending) != 1 or not 1 <= len(unknown) <= 2:
+        raise Refusal("unbounded scaled row")
+    if any(mag[i] != abs(a.get(i, 0)) for i in unknown):
+        raise Refusal("unbounded scaled row")
+    if any(abs(a[i]) > 1 for i in unknown - pending):
+        raise Refusal("unbounded scaled row")
+    remainder = abs(side - c) + cmag + sum(v * limits[i] for i, v in mag.items() if i not in unknown)
+    if remainder > 2**900:
+        raise Refusal("unbounded scaled row")
 
 
 def capture(model, work):
@@ -237,7 +268,7 @@ def capture(model, work):
         if not isinstance(con, Constraint):
             raise Refusal("unsupported constraint kind")
         try:
-            a, c, mag, cmag, operations, underflow, _, _ = _affine(con.body, offsets, work, limits)
+            a, c, mag, cmag, operations, underflow, _, _ = _affine(con.body, offsets, work, limits, rational(con.rhs))
         except Refusal as exc:
             if str(exc) in ["work/deadline", "rational bit limit"]:
                 raise
