@@ -715,7 +715,9 @@ def prepare(signature, args, kwargs):
 
     try:
         # An invalid tolerance is left to the ordinary solve, which raises.
-        _resolve_abs_gap_tolerance(opts.get("abs_gap_tolerance"))
+        # Resolve once, to builtin floats; attempt() sees only these values.
+        absolute = float(_resolve_abs_gap_tolerance(opts.get("abs_gap_tolerance")))
+        relative = float(opts.get("gap_tolerance", 1e-4))
     except (TypeError, ValueError):
         _marker(False, False, time.perf_counter() - t0)
         return None, args, kwargs
@@ -725,9 +727,9 @@ def prepare(signature, args, kwargs):
     try:
         p = plan(model, deadline)
         applicable = True
-        result = attempt(
-            model, p, {k: v for k, v in opts.items() if k != "max_nodes" or k in explicit}, deadline
-        )
+        options = {k: v for k, v in opts.items() if k != "max_nodes" or k in explicit}
+        options.update(abs_gap_tolerance=absolute, gap_tolerance=relative)
+        result = attempt(model, p, options, deadline)
         acted = True
     except Refuse as exc:
         result = None
