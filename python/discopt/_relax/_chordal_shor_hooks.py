@@ -19,7 +19,15 @@ import numpy as np
 
 from discopt import _solve_features
 
-from .chordal_shor import Budget, Refusal, check, local_proposal, recognize
+from .chordal_shor import (
+    Budget,
+    Certificate,
+    Refusal,
+    check,
+    downward,
+    local_proposal,
+    recognize,
+)
 
 _STATES = contextvars.ContextVar("discopt_chordal_shor_states", default={})
 
@@ -147,14 +155,18 @@ def prepare(model, args, kwargs):
         from ._chordal_shor_accept import accepted_domain
 
         domain = accepted_domain(model, problem, budget)
-    except (Refusal, ValueError, ArithmeticError, RuntimeError):
+    except (Refusal, ValueError, ArithmeticError, RuntimeError, ImportError):
+        # ImportError: the evaluator is unavailable (for example JAX is missing);
+        # the native solve then reports it with its own option validation.
         domain = None
     if domain is not None:
         accepted = {"bounds": domain[0], "norms": domain[1], "allowances": domain[2]}
         try:
             proposal = propose(problem, budget)
             if proposal is not None:
-                certificate = check(problem, *proposal, budget, **accepted)
+                certificate = _pay_objective_error(
+                    model, check(problem, *proposal, budget, **accepted), domain, budget
+                )
         except (Refusal, ValueError, ArithmeticError, RuntimeError):
             pass
         if not has_witness and can_infeasible and available():
@@ -171,7 +183,9 @@ def prepare(model, args, kwargs):
                 local = local_proposal(model, problem, budget)
                 if local is not None:
                     ll, dd, point = local
-                    certificate = check(problem, ll, dd, budget, **accepted)
+                    certificate = _pay_objective_error(
+                        model, check(problem, ll, dd, budget, **accepted), domain, budget
+                    )
                     has_witness = has_witness or witness(model, point)
                     if not has_witness and can_infeasible:
                         infeasible = _contradiction(
@@ -220,6 +234,17 @@ def prepare(model, args, kwargs):
     )
     _STATES.set({**_STATES.get(), id(model): state})
     return args, kwargs, None
+
+
+def _pay_objective_error(model, certificate, domain, budget):
+    """The certificate bounds the exact objective; the verifier reports a binary64
+    evaluation of it. Pay the evaluation error on the accepted bounds."""
+    from ._chordal_shor_accept import majorants
+
+    index = {id(v): i for i, v in enumerate(model._variables)}
+    _, error, _ = majorants(model._objective.expression, index, domain[0], budget)
+    exact = certificate.exact - error[1]
+    return Certificate(downward(exact), exact, allowance=certificate.allowance + error[1])
 
 
 def _contradiction(model, problem, ray, domain, budget, witnesses, point):

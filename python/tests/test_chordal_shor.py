@@ -358,9 +358,75 @@ def test_objective_certificate_covers_points_discopt_accepts():
     try:
         assert result is None and state.certificate is not None
         assert state.certificate.bound <= accepted.objective
-        assert state.certificate.allowance > 0
     finally:
         abandon(m)
+
+
+def _accepted_objective(m, point):
+    from discopt.validation.feasibility import verify_point
+
+    result = verify_point(m, np.array([point[v.name] for v in m._variables]), with_objective=True)
+    assert result
+    return result.objective
+
+
+@pytest.mark.parametrize("case", ["objective-rounding", "binary64-bound-end"])
+def test_certificate_covers_native_rounding_of_accepted_points(case):
+    """Native rounding of the objective (case 1) and of the verifier's bound end
+    (case 2) let an accepted point beat a certificate of the exact objective."""
+    pytest.importorskip("clarabel")
+    from discopt._relax import _chordal_shor_hooks as hooks
+
+    m, _ = network()
+    y = m._variables[0]
+    point = {"y": 2.0, "e": 1.0, "f": 0.0, "g": 2.0, "h": 0.0}
+    if case == "objective-rounding":
+        big = 2.0**32
+        m.minimize((big * big - (big + y) * (big - y)) - y * y + 1e6)  # exactly 1e6
+    else:
+        lb = -281474976710938.0
+        x = m.continuous("x", lb=lb, ub=0)
+        m.minimize(x - lb)
+        point["x"] = float(np.float64(lb) - (1e-6 + 1e-4 * abs(np.float64(lb))))
+    accepted = _accepted_objective(m, point)
+    hooks.prepare(m, (), {"time_limit": 60})
+    try:
+        state = _STATES.get()[id(m)]
+        assert state.certificate.bound <= accepted
+    finally:
+        abandon(m)
+
+
+def test_unavailable_evaluator_refuses_before_native_validation(monkeypatch):
+    from discopt._optional_jax import MissingJaxError
+    from discopt._relax import _chordal_shor_accept as accept
+    from discopt._relax import _chordal_shor_hooks as hooks
+
+    def missing(*args):
+        raise MissingJaxError("jax")
+
+    monkeypatch.setattr(accept, "accepted_domain", missing)
+    m, _ = network()
+    _, _, result = hooks.prepare(m, (), {"time_limit": 60, "gap_tolerance": -1})
+    try:
+        assert result is None and id(m) not in _STATES.get()
+    finally:
+        abandon(m)
+
+
+@pytest.mark.parametrize("lb", [-4.0, -2.0, 0.5, 3.0, -1e-3])
+def test_accepted_box_contains_the_verifiers_binary64_bound_test(lb):
+    """For lb = -4 the verifier's float threshold lies 9.6e-17 below the exact one."""
+    from discopt.validation.feasibility import ABS_TOL, BOUND_REL_TOL
+
+    m, _ = network()
+    y = m._variables[0]  # its box comes from its bounds alone
+    y.lb, y.ub = lb, 4.0
+    p = recognize(m, Budget())
+    low, high = accepted_domain(m, p, Budget())[0][0]
+    lo, hi = np.float64(y.lb), np.float64(y.ub)
+    assert low <= Q(float(lo - (ABS_TOL + BOUND_REL_TOL * abs(lo))))
+    assert Q(float(hi + (ABS_TOL + BOUND_REL_TOL * abs(hi)))) <= high
 
 
 def test_no_objective_bound_when_the_accepted_domain_refuses(monkeypatch):

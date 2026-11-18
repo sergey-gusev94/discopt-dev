@@ -27,6 +27,7 @@ _GLIBC_SCALAR_ULPS = {"2.34": 1, "2.39": 1}
 _TRIG = Q(4, 1 << 52)
 _ATOL = Q(1, 10000)
 _RTOL = Q(1001, 1_000_000_000)  # encloses all supported row scale predicates
+_BOX_PAD = Q(1, 1 << 48)
 
 
 def trig_ulp_limit(version, machine):
@@ -299,6 +300,12 @@ def accepted_domain(model, problem, budget):
         hi = float(np.asarray(v.ub).reshape(()))
         low = Q(lo) - Q(1, 1_000_000) - Q(1, 10000) * abs(Q(lo)) if math.isfinite(lo) else lo
         high = Q(hi) + Q(1, 1_000_000) + Q(1, 10000) * abs(Q(hi)) if math.isfinite(hi) else hi
+        # The verifier computes these ends in binary64, a few ulps from the exact
+        # values; 2**-48 of the end covers that rounding.
+        if math.isfinite(lo):
+            low -= abs(low) * _BOX_PAD
+        if math.isfinite(hi):
+            high += abs(high) * _BOX_PAD
         bounds.append((low, high))
     # Singleton rows: |a*x| <= |b|+epsilon(|x|). The two finite sides are
     # derived separately; neither assumes a candidate bound on x.
