@@ -1680,7 +1680,7 @@ class _PreparedSolve:
                 refusal = (
                     binary64.problem()
                     or _incumbent_refusal(self.args[0], result, self.bound)
-                    or binary64.problem()
+                    or binary64.problem(self.args[0])
                 )
                 self.elapsed += time.perf_counter() - started
                 if refusal is None:
@@ -1756,7 +1756,7 @@ def _exact_optimum(structure, patterns, bound, call, absolute, start):
         return None
     from discopt._relax import binary64
 
-    if binary64.problem() is not None:
+    if binary64.problem(model) is not None:
         return None  # again: the check may have loaded JAX
     # Independently check that native objective evaluation agrees with the
     # captured original expression.

@@ -20,9 +20,9 @@ def problem(model=None):
     Both that setting
     and, once JAX is loaded, its live configuration must be 64-bit: an
     evaluator built while JAX ran in float32 keeps float32 constants after
-    64-bit mode is switched on later. With ``model``, a JAX evaluator already
-    cached on it also counts, since its build precision cannot be read back;
-    evaluators built afterwards follow the setting checked here. Premise: no
+    64-bit mode is switched on later. With ``model``, any JAX evaluator cached
+    on it also counts, since its build precision cannot be read back: callers
+    check before they start and again just before they publish. Premise: no
     other thread changes JAX's process-global precision during a solve."""
     if os.environ.get("JAX_ENABLE_X64", "").lower() not in _TRUE:
         return "evaluator is not binary64"

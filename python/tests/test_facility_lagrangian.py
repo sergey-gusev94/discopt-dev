@@ -1020,3 +1020,39 @@ def test_jax_loaded_in_float32_by_the_witness_check_refuses(monkeypatch):
     monkeypatch.delitem(sys.modules, "jax", raising=False)
     monkeypatch.setattr(feasibility, "verify_point", verify_loading_jax)
     assert _stubbed(public_exact_model()).algorithm_route != "facility-lagrangian certificate"
+
+
+def test_jax_evaluator_cached_during_the_solve_refuses(monkeypatch, capsys):
+    from collections import OrderedDict
+
+    import discopt._relax.facility_lagrangian as facility
+    from discopt.modeling.core import SolveResult, _counts_solve_depth
+    from discopt.validation import feasibility
+
+    # Its build precision cannot be read back (it may have been built in a
+    # temporary float32 context), so publication refuses with one cached.
+    verify = feasibility.verify_point
+
+    def verify_caching(model, *args, **kwargs):
+        verdict = verify(model, *args, **kwargs)
+        model._nlp_evaluator_cache = OrderedDict(built=object())
+        return verdict
+
+    monkeypatch.setattr(feasibility, "verify_point", verify_caching)
+    assert _stubbed(public_exact_model()).algorithm_route != "facility-lagrangian certificate"
+
+    def recheck(model, result, bound):
+        model._nlp_evaluator_cache = OrderedDict(built=object())
+
+    monkeypatch.setattr(facility, "_incumbent_refusal", recheck)
+    monkeypatch.setattr(
+        facility, "master", lambda st, work: (st.certify([0.0]), [0.0], None, {"stop": "test"})
+    )
+    m = _one_item_core(lambda dm, s: dm.sqrt(s))
+
+    def host(self, time_limit=60, gap_tolerance=1e-4, **kwargs):
+        return SolveResult(status="time_limit")
+
+    result = facility.enabled_solve(_counts_solve_depth(host)).__get__(m, type(m))()
+    assert result.bound is None
+    assert "refused=cached evaluator of unverified precision" in capsys.readouterr().err

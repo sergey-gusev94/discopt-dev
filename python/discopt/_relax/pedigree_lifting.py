@@ -689,7 +689,7 @@ def attempt(model, p, options, deadline):
     verdict = verify_point(model, r, with_objective=True)
     if not verdict.ok or verdict.objective is None or not math.isfinite(verdict.objective):
         raise Refuse("returned point fails the original-model check")
-    binary64_evaluation()  # again: the check may have loaded JAX
+    binary64_evaluation(model)  # again: the check may have loaded or built one
     if min(flip * float(verdict.objective), zf) < lf:
         raise Refuse("contract failure: returned point below the paid bound")
     gap = reported_gap(zf, lf)
