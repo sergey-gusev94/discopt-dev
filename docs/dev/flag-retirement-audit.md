@@ -773,3 +773,10 @@ scoped [-1,1] policy before preprocessing. The frozen baseline is unchanged.
 | Flag | Scope | Evidence | Verdict |
 | --- | --- | --- | --- |
 | `DISCOPT_NEIGHBORHOOD_TOURS` | Independent, tolerance-paid neighborhood support and cycle-cover certificates. | The full-set decision run improves all four unfinished affected models without a lost finish or material worsening on A. | **ON by default** after the class G decision: four materially better unfinished bounds, no affected loss, outside ratio 1.000 and gate cost 0.0076%. Opt out with `=0` before import; arguments and native route budgets are unchanged. |
+
+## Exclusive-region certificates
+
+| Flag | Behavior | Evidence | Verdict |
+| --- | --- | --- | --- |
+| `DISCOPT_EXCLUSIVE_REGION_POINTS` | Paid pair/subset bounds and budgeted joint support refinement for exclusive ball assignments. Availability is fixed before import; refusal preserves ordinary arguments and entry frames. | The 60 s full-set run improves all 24 unfinished p_ball bounds, without harm; outside ratio 1.001 and measured gate cost, followed by a 600 s clay0205m ratio of 0.998. | **ON by default** after the class C decision; opt out with `=0` before import. Reconsider if longer hull runs show no completions or if the periodic main comparison establishes cost or outside regressions. |
+| `DISCOPT_FEATURE_MARKERS` | Prints feature applicability, action and elapsed-time markers. | Instrumentation only: it changes no certificate, search decision or budget. | **Keep as a documented opt-out.** Output diagnostics are deliberately off by default; this is not a solver-math switch. |
