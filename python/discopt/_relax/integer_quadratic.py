@@ -22,9 +22,8 @@ native objective at that point and the bound, must differ by at most
 outward pair of doubles is wider, the attempt refuses and publishes no bound. The
 method runs before any search, and the default-route gate refuses start points
 and warm starts, so the only possible incumbent is the point of the model's last
-solve. The attempt refuses if that point prices beyond the published objective
-(at least as good as the exact optimum) by more than the closing gap, whether or
-not it is feasible.
+solve. The attempt refuses if that point prices better than the exact optimum by
+more than the closing gap, whether or not it is feasible.
 """
 
 import functools
@@ -807,12 +806,12 @@ def _try_solve(model, time_limit, gap_tolerance, abs_gap_tolerance, admitted):
             abs(Fraction(witness.objective) - Fraction(end)) > closing for end in (objective, bound)
         ):
             raise _Decline
-        # The model's last solve is a possible incumbent. ``objective`` is at
-        # least as good as the exact optimum, so a point beyond the optimum by
-        # more than the closing gap is beyond ``objective`` by more than it too.
+        # The model's last solve is a possible incumbent, compared with the exact
+        # optimum in model units. The witness lies within the closing gap of
+        # both published values, which enclose the optimum, so it never refuses.
         from discopt.solvers._publication import start_points, starts_beat
 
-        if starts_beat(model, start_points(model=model), objective, epsilon=closing,
+        if starts_beat(model, start_points(model=model), sign * value, epsilon=closing,
                        evaluator=evaluator):
             raise _Decline
         # The floating-point environment may have changed while the tape was
