@@ -938,21 +938,20 @@ def test_two_input_scaling_rows_keep_unbounded_flow_relations():
     limits=[None,None,None]
     row=_affine(z-2*x,offsets,Work(),limits,side=Q(0))
     assert row[0] == {1:Q(1),0:Q(-2)}
-    # Negative overflow can be accepted by the in-tree upper-side check.
-    # For the admitted two-input row, the exact inequality is already true.
+    # Negative overflow is already exact for the admitted two-input row, even
+    # on matrix routes that can accept a signed infinite upper activity.
     m.subject_to(z-2*x <= 0)
     m.minimize(z)
     ev=make_evaluator(m)
     point=np.array([np.finfo(float).max,np.finfo(float).max,0.0])
     assert not np.isfinite(ev.evaluate_constraints(point)[0])
     assert Q(point[1])-2*Q(point[0]) <= 0
-    # This tape version yields NaN and refuses it. The route itself can accept
-    # -inf, so the arithmetic proof also pays that less restrictive case.
+    # The in-tree route refuses non-finite activities before the fallback.
     from types import SimpleNamespace
     negative_overflow = SimpleNamespace(n_constraints=1,
         evaluate_constraints=lambda _: np.array([-np.inf]))
     with np.errstate(invalid="ignore"):
-        assert _check_constraint_feasibility(negative_overflow,point,[-np.inf],[0.0])
+        assert not _check_constraint_feasibility(negative_overflow,point,[-np.inf],[0.0])
     finite_point=np.array([1.0,1.0,0.0])
     assert _check_constraint_feasibility(ev,finite_point,[-np.inf],[0.0])
     # Three unbounded contributions could hide a positive exact residual

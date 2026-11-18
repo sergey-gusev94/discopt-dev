@@ -4711,6 +4711,10 @@ def _check_constraint_feasibility(evaluator, x, cl_list, cu_list, tol=_SOURCE_RO
     n_check = min(len(cons), len(cl))
     if n_check == 0:
         return True
+    # Non-finite activities must not reach the gradient-error fallback, which
+    # is valid only after finite residuals have passed the absolute test.
+    if not np.all(np.isfinite(cons[:n_check])):
+        return False
     viol = np.maximum(np.maximum(cons[:n_check] - cu[:n_check], cl[:n_check] - cons[:n_check]), 0.0)
     max_viol = float(np.max(viol))
     if max_viol > tol:
