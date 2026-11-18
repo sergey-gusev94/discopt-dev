@@ -1569,3 +1569,25 @@ def test_strict_dominance_must_exceed_the_objective_integrality_shift():
     model.minimize(10 * x + 1e4 * x * y)
     plan = aliases.prepare(model)
     assert plan is not None and plan.kind == "strict"
+
+
+def test_strict_reductions_are_exact_at_the_shift_on_both_paths():
+    budget = aliases._Budget(time.perf_counter(), 60.0)
+    # Bond: F = 5x + 5y - 10xy; a misaligned point is worse by exactly 5.
+    bond = {(0,): Fraction(5), (1,): Fraction(5), (0, 1): Fraction(-10)}
+    assert aliases._strict_relations(bond, 2, {}, budget, Fraction(5) - Fraction(1, 10**9))
+    assert not aliases._strict_relations(bond, 2, {}, budget, Fraction(5))
+    # Field with a fractional scale: F = x/3 + 1e4 xy improves by exactly 1/3.
+    field = {(0,): Fraction(1, 3), (0, 1): Fraction(10_000)}
+    assert aliases._strict_relations(field, 2, {}, budget, Fraction(1, 3) - Fraction(1, 10**12))
+    assert not aliases._strict_relations(field, 2, {}, budget, Fraction(1, 3))
+
+
+def test_objective_degree_above_the_movement_bound_refuses():
+    model = dm.Model()
+    x = model.binary("x")
+    t = x
+    for _ in range(7):
+        t = t * t  # degree 128, equal to x on the cube
+    model.minimize(-t + 26 * x)
+    assert aliases.prepare(model) is None

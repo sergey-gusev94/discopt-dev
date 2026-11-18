@@ -226,13 +226,14 @@ def _polynomial(
                 factors += (node.left,)
             else:  # validated integer power, including the already-validated x**0
                 factors += (node.left,) * int(_scalar(node.right.value))
+        # Every movement bound here, including the objective's, assumes degree <= 64.
+        if degree > 64:
+            raise _Refusal("source degree")
         _add(out, indices, coefficient, budget)
         if size is not None:
             magnitude += abs(float(coefficient))
             weighted += abs(float(coefficient)) * max(1, degree)
         if raw is not None:
-            if degree > 64:
-                raise _Refusal("source degree")
             scale = budget.number(scale + abs(coefficient) * max(1, degree))
     if raw is not None:
         raw.append(scale)
@@ -350,8 +351,10 @@ def _dominance_shift(size: tuple[int, float, float]) -> Fraction:
     the integrality tolerance moves the objective by at most ``2 * eps * scale``
     (see :func:`_margin`). Native evaluation errs by at most ``operations *
     2**-52 * magnitude`` at a binary point, and the near point's products exceed
-    it by a factor below 1.001. Doubling the sum covers the error at both points
-    and the binary64 rounding of the two sums.
+    it by a factor below 1.001. Doubling the sum covers that error at both
+    points, priced with the source objective, and the binary64 rounding of the
+    two sums. How the private model prices the kept point belongs to the
+    transfer of its results, not to this reduction.
     """
     operations, magnitude, scale = size
     rounding = Fraction(operations) * Fraction(magnitude) / 2**52
