@@ -207,6 +207,26 @@ def test_flattened_sum_rounding_refuses():
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("case", ["underflow", "lowered-power"])
+def test_values_near_the_binary64_range_limits_refuse(case):
+    # Underflow: a lost half-subnormal is amplified by (2**537 + z)**2 to about
+    # 0.5. Lowered power: (a z)**-2 is evaluated as 1 / (a z)**2, which overflows.
+    model, (x, y) = _model(lo=1, hi=2)
+    if case == "underflow":
+        a, c = 2.0**537, 0.625
+
+        def f(z):
+            return (((3 - z) * 0.5 * 2.0**-1074) * (a + z)) * (a + z)
+    else:
+        a, c = 2.0**511, 0.875
+
+        def f(z):
+            return (((a * z) ** -2) * (a + z)) * (a + z)
+    model.minimize(1e5 + f(x) + f(y) + c * x + c * y - 0.03125 * (x * y) ** -1)
+    assert _prove(model) is None
+
+
+@pytest.mark.unit
 def test_only_the_tape_evaluator_is_trusted(monkeypatch):
     # JAX on CPU flushes subnormals, which the error bound does not cover.
     model, _ = _model()

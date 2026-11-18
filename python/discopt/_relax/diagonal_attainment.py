@@ -365,14 +365,18 @@ def _evaluate(nodes, root, value, arithmetic, deadline):
 
 #: Unit roundoff of binary64 (exact, independent of the ambient context).
 _UNIT = Decimal.from_float(2.0**-53)
-#: Premise, not a proof: the native log, exp and pow are within 4 ulps.
-_LIBM = Decimal.from_float(2.0**-51)
+#: Premise, not a proof: the native log, exp and pow are within 4 ulps, which is
+#: a relative error of at most 4 * 2**-52 anywhere in a binade.
+_LIBM = Decimal.from_float(2.0**-50)
 #: Largest absolute error of one rounding into the subnormal range.
 _TINY = Decimal.from_float(2.0**-1074)
 #: Node kinds the evaluator may merge into one flattened sum.
 _ADDITIVE = ("+", "-", "sum", "neg")
-#: Larger magnitudes may overflow natively.
-_HUGE = Decimal.from_float(2.0**1000)
+#: Every value, and every intermediate of a lowered power or division, stays
+#: within [2**-500, 2**500] in magnitude or the method declines, so the
+#: evaluator can neither overflow nor lose more than the charged underflow.
+_HUGE = Decimal.from_float(2.0**500)
+_SMALL = Decimal.from_float(2.0**-500)
 
 
 def _native_error(nodes, root, domain, arithmetic, deadline):
@@ -454,12 +458,13 @@ def _native_error(nodes, root, domain, arithmetic, deadline):
                 b, eb = values[key[2]], errors[key[2]]
                 v = arithmetic.div(a, b)
                 low = min(b[0].copy_abs(), b[1].copy_abs())
-                if low <= eb:
+                if b[0] <= 0 <= b[1] or low <= eb or arithmetic.down.subtract(low, eb) < _SMALL:
                     raise _Decline
                 numerator = up.add(up.multiply(ea, mag(b)), up.multiply(mag(a), eb))
                 margin = arithmetic.down.subtract(low, eb)
                 propagated = up.divide(numerator, arithmetic.down.multiply(low, margin))
-                e = rounded(v, propagated, _UNIT)
+                # A quotient may be lowered as a product with a reciprocal.
+                e = rounded(v, propagated, 2 * _UNIT)
             elif op == "log":
                 v = arithmetic.log(a)
                 if a[0] <= ea:
@@ -472,6 +477,18 @@ def _native_error(nodes, root, domain, arithmetic, deadline):
             else:  # "**" with a constant exponent
                 p = Decimal.from_float(nodes[key[2]][0][1])
                 v = arithmetic.power(a, p)
+                if p == p.to_integral_value():
+                    # Repeated products, then a reciprocal for p < 0: the
+                    # intermediate |base|**|p| must stay in range too.
+                    k = int(p.copy_abs())
+                    if up.power(mag(widened), k) > _HUGE:
+                        raise _Decline
+                    if p < 0:
+                        if widened[0] <= 0 <= widened[1]:
+                            raise _Decline
+                        least = min(widened[0].copy_abs(), widened[1].copy_abs())
+                        if arithmetic.down.power(least, k) < _SMALL:
+                            raise _Decline
                 if p == 0:
                     e = Decimal(0)
                 else:
@@ -482,7 +499,7 @@ def _native_error(nodes, root, domain, arithmetic, deadline):
                         logs = up.add(logs, mag(arithmetic.log(widened)))
                     relative = up.multiply(_LIBM, up.add(1, up.multiply(p.copy_abs(), logs)))
                     e = rounded(v, up.multiply(slope, ea), relative)
-        if mag(v) >= _HUGE or not e.is_finite():
+        if not e.is_finite() or up.add(mag(v), e) > _HUGE:
             raise _Decline
         values.append(v)
         errors.append(e)
