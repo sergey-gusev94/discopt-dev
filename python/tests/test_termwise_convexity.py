@@ -828,7 +828,7 @@ def test_the_verified_bound_runs_on_a_fresh_thread_off_the_main_thread(monkeypat
     calls = []
 
     def route(*args):
-        time.sleep(0.05)  # the caller must wait for the route to end
+        time.sleep(0.3)  # the caller must wait for the route to end
         calls.append((threading.get_ident(), marker.get()))
         return 1.5
 
