@@ -892,3 +892,29 @@ def test_allowance_beyond_binary64_refuses(steps):
     m = _one_item_core(lambda dm, s: big * (scale * (tiny * (tiny * dm.sqrt(s)))) - 10)
     result = _stubbed(m)
     assert result.bound is None or (math.isfinite(result.bound) and result.bound <= -10)
+
+
+@pytest.mark.parametrize("switch", ["DISCOPT_POLAR_PAIR_CONES", "DISCOPT_POLAR_SHARING"])
+def test_polar_switches_at_import_keep_solve_working(switch):
+    import os
+    import subprocess
+    import sys
+
+    # With polar-pair's switches on at import, Model.solve is polar's scope
+    # wrapper. The feature replaces the depth wrapper under it.
+    code = f"""import runpy
+import discopt.modeling as dm
+from discopt.modeling.core import Model
+assert getattr(Model.solve, '_polar_scoped', False)
+m = dm.Model(); x = m.continuous('x', lb=0, ub=1); m.minimize(x)
+assert m.solve(time_limit=5).status == 'optimal'
+ns = runpy.run_path({__file__!r})
+r = ns['public_exact_model']().solve(time_limit=10, threads=1)
+assert r.algorithm_route == 'facility-lagrangian certificate', r
+"""
+    subprocess.run(
+        [sys.executable, "-c", code],
+        env={**os.environ, "DISCOPT_FACILITY_LAGRANGIAN": "1", switch: "1"},
+        check=True,
+        timeout=120,
+    )

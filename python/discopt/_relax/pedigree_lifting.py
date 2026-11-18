@@ -85,6 +85,30 @@ class Plan:
     n: int
     delta: Q
     packed_quadratic: object = None
+    # Sum of |coefficient| over the objective's captured terms, and the visits
+    # that bound its native evaluation's operation count.
+    objective_magnitude: Q = Q(0)
+    objective_visits: int = 0
+    # Upward bound on the sum over the objective's expression nodes of the
+    # factor by which later operations scale a node's loss (see capture).
+    objective_weight: Q = Q(0)
+
+
+def weight_bound(total, operations):
+    """Upward bound from a binary64 sum and products of nonnegative values.
+
+    Each of the ``operations`` rounds by a factor of at most 1 + 2^-53, or,
+    in the subnormal range, by an absolute 2^-1075 that later factors of at
+    least one may scale (each monomial multiplies its tiny outer factor last,
+    so at most by the monomial's own, separately counted, operations). Scaling
+    by 1 + (operations + 4)*2^-52 and adding (operations + 4)*2^-1073 covers
+    both."""
+    margin = operations + 4
+    bound = math.nextafter(total * (1 + margin * 2.0**-52), math.inf)
+    bound = math.nextafter(bound + margin * 2.0**-1073, math.inf)
+    if not math.isfinite(bound):
+        raise Refuse("evaluation weight range")
+    return Q(bound)
 
 
 def coordinate(refs, variable, index):
@@ -107,6 +131,11 @@ def capture(root, refs, budget):
     result = {}
     budget.magnitude = Q(0)
     budget.repeated_linear = False
+    # Underflow: a native evaluation may lose an absolute 2^-1022 (also under
+    # flush-to-zero) at any node, scaled by what later multiplies that node.
+    # Above monomials that is the node's constant factor; inside a monomial it
+    # is bounded by the monomial's leaves. budget.weight bounds their sum.
+    weight, operations = 0.0, 0
     stack = [(root, Q(1))]
     while stack:
         budget.visits += 1
@@ -114,6 +143,8 @@ def capture(root, refs, budget):
             raise Refuse("capture visits")
         budget.charge()
         node, coef = stack.pop()
+        weight += abs(float(coef))
+        operations += 1
         if isinstance(node, BinaryOp) and node.op in ("+", "-"):
             stack.append((node.left, coef))
             stack.append((node.right, coef if node.op == "+" else -coef))
@@ -132,14 +163,18 @@ def capture(root, refs, budget):
                 stack.append((node.left, bounded(coef * exact(node.right.value))))
                 continue
         todo, factors = [node], []
+        outer, product, count = abs(float(coef)), 1.0, 0
         while todo:
             budget.visits += 1
             if budget.visits > 1_000_000:
                 raise Refuse("capture visits")
             budget.charge()
             a = todo.pop()
+            count += 1
             if isinstance(a, Constant):
-                coef = bounded(coef * exact(a.value))
+                value = exact(a.value)
+                coef = bounded(coef * value)
+                product *= max(1.0, abs(float(value)))
             elif isinstance(a, Variable) and getattr(a, "shape", None) == ():
                 factors.append(coordinate(refs, a, 0))
             elif (
@@ -166,6 +201,11 @@ def capture(root, refs, budget):
                 raise Refuse("unsupported expression")
             if len(factors) > 2 or len(todo) > 8:
                 raise Refuse("degree or product budget")
+        # Inside a monomial a node's loss is scaled by at most the outer factor
+        # times the product of max(1, |leaf|) over its leaves (variables <= 2).
+        # Factors of at least one first; the possibly tiny outer factor last.
+        weight += count * 2.0 ** len(factors) * product * outer
+        operations += count + 4
         if coef:
             budget.magnitude += abs(coef)
             key = tuple(sorted(factors))
@@ -175,6 +215,7 @@ def capture(root, refs, budget):
             budget.terms += len(key) == 2
             if budget.terms > 100_000:
                 raise Refuse("quadratic terms")
+    budget.weight = weight_bound(weight, operations)
     return {k: v for k, v in result.items() if v}
 
 
@@ -331,6 +372,8 @@ def plan(model, deadline):
     obj = capture(model._objective.expression, refs, budget)
     if any(len(k) > 1 for k in obj):
         raise Refuse("linear objective required")
+    objective_magnitude, objective_visits = budget.magnitude, budget.visits
+    objective_weight = budget.weight
     captured, quad = [], None
     for c in model._constraints:
         if getattr(c.body, "shape", None) != () or np.ndim(c.rhs) != 0:
@@ -395,11 +438,75 @@ def plan(model, deadline):
         model._objective.sense == ObjectiveSense.MAXIMIZE,
         len(lower),
         delta,
+        objective_magnitude=objective_magnitude,
+        objective_visits=objective_visits,
+        objective_weight=objective_weight,
     )
 
 
 def evaluate(poly, r):
     return sum((v * math.prod(r[i] for i in k) for k, v in poly.items()), Q(0))
+
+
+def _paid_terms(p):
+    """The parts of paid() that depend on the plan only."""
+    from discopt.validation.feasibility import ABS_TOL, INT_TOL
+
+    slack = 1 + Q(1, 2**40)
+    iota = exact(INT_TOL) * slack
+    beta = exact(ABS_TOL) * slack + Q(1, 2**1074)
+    flip = -1 if p.maximize else 1
+    pos = neg = fixed = Q(0)
+    for k, v in p.objective.items():
+        if not k:
+            continue
+        c = v * flip
+        if not p.upper[k[0]]:
+            fixed += abs(c)
+        elif c > 0:
+            pos += c
+        else:
+            neg -= c
+    const = p.objective.get((), Q(0)) * flip
+    u = Q(1, 2**53)
+    count = 2 * p.objective_visits + 16
+    if count * u >= Q(1, 8):
+        raise Refuse("objective evaluation count")
+    # Each term is |c|*|x| <= |c|*(1 + iota); a sum of computed terms in any
+    # order is within gamma_count of the exact sum.
+    error = count * u / (1 - count * u) * p.objective_magnitude * (1 + iota)
+    # Underflow: each operation may also lose an absolute amount below the
+    # smallest normal 2^-1022 (also under flush-to-zero), which the constants
+    # applied after it scale; objective_weight sums those scales over the
+    # expression's nodes. An operand flushed to zero is below 2^-1022 times a
+    # factor at most 1 + iota.
+    error += 4 * Q(1, 2**1022) * max(p.objective_weight, Q(count))
+    return const, pos, neg, iota, beta, fixed, error
+
+
+def paid(p, lower):
+    """Transport an exact-point bound to every point the host accepts.
+
+    ``lower`` bounds the minimization objective at every exactly feasible
+    rounded point x' (binaries in {0, 1}, fixed columns at 0). A point x the
+    host accepts has its binaries within iota = INT_TOL of x' and every column
+    within the bound allowance beta = ABS_TOL + BOUND_REL_TOL*|b| of its
+    bounds (|b| = 0 for x' = 0 and fixed columns); its rows hold exactly at x'
+    (the certificate's parity and affine rounding margins), so f(x') >= lower.
+    For c >= 0, c*x >= (1 - iota)*c*x' - beta*c (only the lower bound limits
+    x below 0); for c < 0, c*x >= c*x' - iota*|c| (x may lie iota above 0 or
+    1). With f(x') - const = P + N = S >= Lambda = lower - const, P in
+    [0, pos], N in [-neg, 0] and so P <= S + neg:
+        (1 - iota)*P + N - iota*neg >= Lambda - iota*min(pos, max(0, Lambda + neg))
+                                       - iota*neg,
+    since the left side is S - iota*P, nondecreasing in S. Then
+    f(x) >= const + that - beta*(pos + fixed) - (native evaluation error of f
+    at x). Returns (paid bound, the allowance), never above ``lower``."""
+    const, pos, neg, iota, beta, fixed, error = _paid_terms(p)
+    span = lower - const
+    moved = span - iota * min(pos, max(Q(0), span + neg)) - iota * neg
+    value = min(const + moved - beta * (pos + fixed) - error, lower)
+    return value, lower - value
 
 
 def final_check(p, raw, reported, bound, g):
@@ -412,8 +519,10 @@ def final_check(p, raw, reported, bound, g):
         raise Refuse("missing bound or cutoff allowance")
     if abs(bound) >= 1e19 or abs(reported) >= 1e15:
         raise Refuse("backend infinity sentinel or objective range")
-    if bound > reported + 1e-6 * max(1.0, abs(reported)):
-        raise Refuse("backend bound above incumbent")
+    if bound > reported:
+        # Under the HiGHS premise its dual bound never exceeds its incumbent.
+        # A crossing is a contract failure: refuse and report, never cap.
+        raise Refuse(f"contract failure: backend bound {bound!r} above incumbent {reported!r}")
     if len(raw) != len(p.lower) + 1 or not np.isfinite(raw).all():
         raise Refuse("missing final incumbent")
     # The sole backend cost is 1 on the final, continuous objective column.
@@ -433,13 +542,20 @@ def final_check(p, raw, reported, bound, g):
             raise Refuse("original row not exactly satisfied")
     if p.packed_quadratic is not None and not p.packed_quadratic.feasible(r):
         from .pedigree_deep import PointRefusal
+
         raise PointRefusal(r, p.packed_quadratic.value(r))
     z = evaluate(p.objective, r) * (-1 if p.maximize else 1)
     # The actual final discrepancy includes equality, export, evaluation and
     # internal-vs-reported drift; add the readback equality-check allowance.
     E = abs(z - exact(reported)) + exact(8 * math.ulp(max(1, abs(reported))))
-    L = min(exact(bound), z - E - exact(g))
-    return np.asarray(r, dtype=float), z, L, E
+    # HiGHS prunes a node once its bound reaches the incumbent less its cutoff
+    # allowance g, so the search proves the smaller of its open-node bound and
+    # that pruning threshold, transported to exact objective units.
+    threshold = min(exact(bound), z - E - exact(g))
+    L, A = paid(p, threshold)
+    if L > z:
+        raise Refuse("contract failure: paid bound above the checked incumbent")
+    return np.asarray(r, dtype=float), z, L, E, A
 
 
 def _cutoff_allowance(lowz, highz):
@@ -463,6 +579,7 @@ def attempt(model, p, options, deadline):
 
     if p.packed_quadratic is not None:
         p.deep_budget.charge()
+    binary64_evaluation(model)
     h = highspy.Highs()
     if h.version() != "1.15.1":
         raise Refuse("uncertified HiGHS cutoff adapter version")
@@ -530,6 +647,7 @@ def attempt(model, p, options, deadline):
     if p.packed_quadratic is not None:
         g = _cutoff_allowance(lowz, highz)
         from .pedigree_deep import install_checked_gap_stop
+
         install_checked_gap_stop(h, p, options, g)
     if h.run() == highspy.HighsStatus.kError:
         raise Refuse("backend error")
@@ -547,7 +665,7 @@ def attempt(model, p, options, deadline):
     if p.packed_quadratic is None:
         g = _cutoff_allowance(lowz, highz)
     try:
-        r, z, L, E = final_check(
+        r, z, L, E, A = final_check(
             p,
             np.asarray(sol.col_value),
             float(info.objective_function_value),
@@ -559,11 +677,31 @@ def attempt(model, p, options, deadline):
             h.clear()  # release a failed cold solve before a pricing round
         raise
     zf, lf = float(z), -up(-L)
-    gap = reported_gap(zf, lf)
-    absolute = options.get("abs_gap_tolerance")
-    absolute = 1e-6 if absolute is None else absolute
-    done = z - L <= exact(absolute) or gap <= options.get("gap_tolerance", 1e-4)
+    if abs(lf) >= 1e15:
+        raise Refuse("paid bound outside the result's objective range")
+    # Use at return (numerical-safety chapter): the bound is installed only in
+    # this returned result and never prunes, so it covers the points the
+    # original-model verifier accepts. Run that check on the returned point
+    # and compare its native and published values with the bound.
+    from discopt.validation.feasibility import verify_point
+
     flip = -1 if p.maximize else 1
+    verdict = verify_point(model, r, with_objective=True)
+    if not verdict.ok or verdict.objective is None or not math.isfinite(verdict.objective):
+        raise Refuse("returned point fails the original-model check")
+    binary64_evaluation()  # again: the check may have loaded JAX
+    if min(flip * float(verdict.objective), zf) < lf:
+        raise Refuse("contract failure: returned point below the paid bound")
+    gap = reported_gap(zf, lf)
+    # The host's validator, which prepare() already applied (None: default).
+    from discopt.solver import _resolve_abs_gap_tolerance
+
+    absolute = _resolve_abs_gap_tolerance(options.get("abs_gap_tolerance"))
+    # Decide completion with the host's own gap test on the published pair:
+    # the outward export can widen the internal gap z - L.
+    from discopt.solver import _gap_values_converged
+
+    done = _gap_values_converged(zf, lf, float(options.get("gap_tolerance", 1e-4)), absolute)
     from discopt.solvers._publication import record_feature_bound
 
     record_feature_bound("pedigree-lifting", flip * lf, model)
@@ -577,7 +715,12 @@ def attempt(model, p, options, deadline):
         bound_valid=True,
         bound_source="bnb_tree",
         node_count=int(info.mip_node_count),
-        solver_stats={"pedigree/E_m": up(E), "pedigree/g": g, "pedigree/Delta": up(p.delta)},
+        solver_stats={
+            "pedigree/E_m": up(E),
+            "pedigree/g": g,
+            "pedigree/Delta": up(p.delta),
+            "pedigree/allowance": up(A),
+        },
         algorithm_route="pedigree-lifting: final checked HiGHS MILP",
         termination="gap"
         if done
@@ -633,6 +776,62 @@ def stop_reason(status):
     }[status]
 
 
+def binary64_evaluation(model=None):
+    """Refuse unless the host's evaluators work in binary64.
+
+    Every allowance here assumes binary64. Discopt sets JAX_ENABLE_X64=1 unless
+    the caller set it, and JAX reads 1, true, yes, on, t and y (any case, no
+    surrounding spaces) as 64-bit. Both that setting and, once JAX is loaded,
+    its live configuration must be 64-bit: an evaluator built while JAX ran in
+    float32 keeps float32 constants after 64-bit mode is switched on later.
+    With ``model``, also refuse a JAX evaluator already cached on it."""
+    value = os.environ.get("JAX_ENABLE_X64", "1").lower()
+    if value not in ("1", "true", "yes", "on", "t", "y"):
+        raise Refuse("evaluator is not binary64")
+    jax = sys.modules.get("jax")
+    if jax is not None and not bool(jax.config.jax_enable_x64):
+        raise Refuse("evaluator is not binary64")
+    # A JAX evaluator already cached on the model may have been built while
+    # JAX ran in float32 (its precision cannot be read back). Evaluators built
+    # during this attempt follow the 64-bit setting checked above.
+    if model is not None and getattr(model, "_nlp_evaluator_cache", None):
+        raise Refuse("cached evaluator of unverified precision")
+
+
+def resolved_options(opts, explicit, limit):
+    """attempt() options with both gap tolerances resolved once, to builtin
+    floats, by the host's own validators, which raise as the ordinary solve
+    would for an invalid value.
+
+    Called only after a model is admitted. An explicit node limit is kept; the
+    ordinary solver's default node count is not transferable."""
+    from discopt.solver import _resolve_abs_gap_tolerance, _validate_solve_budgets
+
+    absolute = float(_resolve_abs_gap_tolerance(opts.get("abs_gap_tolerance")))
+    relative = float(opts.get("gap_tolerance", 1e-4))
+    _validate_solve_budgets(relative, limit)
+    options = {k: v for k, v in opts.items() if k != "max_nodes" or k in explicit}
+    options.update(abs_gap_tolerance=absolute, gap_tolerance=relative)
+    return options
+
+
+def resolved_arguments(signature, args, kwargs, options):
+    """args and kwargs with the resolved tolerances in place of the caller's
+    values, so a fall-through solve sees exactly what the feature validated."""
+    names = list(signature.parameters)
+    for name in ("abs_gap_tolerance", "gap_tolerance"):
+        if name in kwargs and kwargs[name] is None:
+            continue  # None keeps each route's own default
+        if name in kwargs:
+            kwargs = {**kwargs, name: options[name]}
+        elif (
+            name in names and names.index(name) < len(args) and args[names.index(name)] is not None
+        ):
+            i = names.index(name)
+            args = (*args[:i], options[name], *args[i + 1 :])
+    return args, kwargs
+
+
 def prepare(signature, args, kwargs):
     """Return (result or None, args, kwargs), before the ordinary solve starts.
 
@@ -666,10 +865,9 @@ def prepare(signature, args, kwargs):
         return None, args, kwargs
     try:
         p = plan(model, deadline)
+        options = resolved_options(opts, explicit, limit)
         applicable = True
-        result = attempt(
-            model, p, {k: v for k, v in opts.items() if k != "max_nodes" or k in explicit}, deadline
-        )
+        result = attempt(model, p, options, deadline)
         acted = True
     except Refuse as exc:
         result = None
@@ -679,10 +877,14 @@ def prepare(signature, args, kwargs):
     if result is not None:
         result.wall_time = elapsed
         return result, args, kwargs
-    if os.environ.get("DISCOPT_FEATURE_MARKERS", "0") == "1":
+    if os.environ.get("DISCOPT_FEATURE_MARKERS", "0") == "1" or reason.startswith(
+        "contract failure"
+    ):
+        # A contract failure is reported whether or not markers are on.
         print(f"[pedigree-lifting] refused: {reason}", file=sys.stderr)
     if not applicable:
         return None, args, kwargs
+    args, kwargs = resolved_arguments(signature, args, kwargs, options)
     remaining = max(0.0, limit - elapsed)
     if len(args) > 1:
         args = (args[0], remaining, *args[2:])
