@@ -512,12 +512,13 @@ def test_radial_root_pays_native_objective_evaluation():
 
 
 def test_radial_root_pays_underflow_amplified_by_later_factors():
-    # Reviewer's case: the partial product 1e-160 * 1e-163 * (1 + 10 r) is
-    # subnormal, and the later factors 1e299 and 1e28 scale its rounding error.
+    # Reviewer's case, rescaled to stay in range: the partial product
+    # 1e-160 * 1e-163 is subnormal, about 1% off, and the later factors 1e150
+    # and 1e140 scale that error with the value.
     m = Model()
     x = m.continuous("x", lb=1.0, ub=1.001)
     r = dm.sqrt(x**2)
-    m.minimize(1e28 * (1e299 * (1e-160 * (1e-163 * (1 + 10 * r)))) * dm.exp(-10 * r))
+    m.minimize(1e150 * (1e140 * (1e-160 * (1e-163 * (1 + 10 * r)))) * dm.exp(-10 * r))
     with ce.solve_scope():
         ce.prepare_radial(m)
         certificate = ce.root_certificate(m, [1.0], [1.001])
@@ -556,3 +557,16 @@ def test_evaluation_error_covers_sampled_native_values():
         true = ctx.subtract(kernel(q), ctx.multiply(Decimal.from_float(0.3), kernel(q2)))
         native = Decimal.from_float(float(evaluator.evaluate_objective(np.array([x, y]))))
         assert abs(native - true) <= err
+
+
+def test_partial_product_overflow_refuses_the_radial_route():
+    # 1e200 * 1e200 overflows in left-to-right order although the full product
+    # is finite; the error bound refuses rather than assume an order.
+    m = Model()
+    x = m.continuous("x", lb=1.0, ub=1.001)
+    r = dm.sqrt(x**2)
+    m.minimize(1e-300 * (1e200 * (1e200 * (1 + 10 * r))) * dm.exp(-10 * r))
+    state = ce.Budget()
+    radial = ce.capture_radial(m, state)
+    with pytest.raises(ce.Refuse, match="overflow"):
+        ce.evaluation_error(m, radial, state)

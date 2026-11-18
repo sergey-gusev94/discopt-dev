@@ -1028,6 +1028,7 @@ class RootCertificate:
 _U = _UP.power(Decimal(2), -53)
 _TINY = _UP.power(Decimal(2), -1074)
 _LIBM = _UP.multiply(8, _U)
+_HUGE = Decimal.from_float(1e300)
 
 
 def _evaluation_platform():
@@ -1120,6 +1121,8 @@ def evaluation_error(model, radial, state):
                 err = _UP.add(err, e)
                 total = _UP.add(total, _UP.add(_magnitude(a), e))
             ops = len(terms) - 1
+            if total > _HUGE:
+                raise Refuse("partial sum overflow")
             err = _UP.add(err, _UP.add(_UP.multiply(_gamma(ops), total), _UP.multiply(ops, _TINY)))
         elif x.kind == "*":
             factors = leaves(x, "*")
@@ -1132,6 +1135,9 @@ def evaluation_error(model, radial, state):
                 rounded = _UP.multiply(rounded, _UP.add(m, e))
                 carry = _UP.multiply(carry, max(Decimal(1), _UP.add(m, e)))
             ops = len(factors) - 1
+            # No partial product, in any order, may leave the finite range.
+            if carry > _HUGE:
+                raise Refuse("partial product overflow")
             # An underflow term of one multiplication is scaled by the factors
             # multiplied after it, in whatever order; carry bounds that scale.
             amplified = _UP.multiply(_UP.multiply(ops, _TINY), carry)
@@ -1188,7 +1194,7 @@ def evaluation_error(model, radial, state):
             raise Refuse("unsupported objective evaluation")
         if not (value.lo.is_finite() and value.hi.is_finite() and err.is_finite()):
             raise Refuse("nonfinite objective evaluation")
-        if _UP.add(_magnitude(value), err) > Decimal.from_float(1e300):
+        if _UP.add(_magnitude(value), err) > _HUGE:
             raise Refuse("objective evaluation overflow")
         memo[x.identity] = value, err
         return value, err
