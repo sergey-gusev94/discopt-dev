@@ -152,7 +152,10 @@ def expression(expr, columns, box, count=None):
         j=columns[id(expr)]
         return Jet(box[j],TINY,{j:ONE})
     if type(expr) is Constant and expr.value.shape==():
-        v=Q(float(expr.value));return Jet(Interval(v,v),TINY if 0<abs(v)<TINY else Q(0),{})
+        v=Q(float(expr.value))
+        # As for off links: no constant chain can reach the subnormal range.
+        if v and not 1/SPAN<=abs(v)<=SPAN:raise Refuse()
+        return Jet(Interval(v,v),Q(0),{})
     if _additive(expr):
         # The tape lowers a whole additive subtree to one n-ary sum, whose
         # order it may choose. Any order of m terms errs by at most
@@ -253,6 +256,11 @@ def qualify(model,group,capacities,links,packing,work=None):
     """Return (off-load error, active support error) for each mode, or refuse."""
     if work is None:work=[0]
     if not ROUTES_COVERED:raise Refuse()
+    # The error model is for the tape evaluator, which keeps gradual underflow
+    # and differentiates in the order enclosed here. The JAX evaluator flushes
+    # subnormals and associates derivative products differently.
+    from discopt._tape_nlp_evaluator import tape_backend_requested, try_build
+    if not tape_backend_requested() or try_build(model) is None:raise Refuse()
     def evaluate(expr,columns,box):
         count=[0];jet=expression(expr,columns,box,count)
         work[0]+=count[0]

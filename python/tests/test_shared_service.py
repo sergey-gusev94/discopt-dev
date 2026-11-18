@@ -292,6 +292,16 @@ def test_derivative_enclosure_pays_any_summation_order():
     assert jet.grad[0].lo<=1.00457763671875<=jet.grad[0].hi
 
 
+def test_jax_evaluator_refuses(monkeypatch):
+    # The JAX evaluator flushes subnormals and orders derivative products
+    # differently from the enclosed evaluation.
+    m,*_=model()
+    assert prepare(m,rounds=1)
+    monkeypatch.setenv('DISCOPT_NLP_EVAL','jax')
+    m,*_=model()
+    assert not prepare(m,rounds=1)
+
+
 def test_refuses_two_selection_packing_and_negative_bounds():
     m,s,t,y=model();m._constraints[-2]=sum(y)<=2
     assert not discover(m)[0]
