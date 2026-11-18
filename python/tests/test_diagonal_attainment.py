@@ -1,6 +1,7 @@
 """Finite exchangeable objectives: exact-source admission and solver publication."""
 
 import inspect
+from fractions import Fraction
 import itertools
 import math
 import re
@@ -263,6 +264,29 @@ def test_sum_merged_across_a_constant_product_refuses():
         - 2.0**-40 * (x * y) ** -1
     )
     assert verify_point(model, np.array([2.0, 2.0]), with_objective=True).objective < -1e-8
+    assert _prove(model) is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("divide", [False, True])
+def test_sum_distributed_by_a_constant_factor_refuses(divide):
+    # The evaluator distributes S / 2 (and 0.5 * S) over the terms of S, which
+    # then meet C in one flattened sum and are rounded away at (3, 3): the
+    # verifier accepts it 2e-9 below the exact optimum at (2, 2).
+    model, (x, y) = _model(lo=2, hi=3)
+    big, tiny, weight = 1.5 * 2.0**18, 0.98 * 2.0**-34, 2.0**-10
+    shift = float((Fraction(1, 10**12) - 40 * Fraction(tiny) - Fraction(weight) * 5 / 36) / 2)
+
+    def spread(z):
+        total = tiny * (z - 2) ** 2
+        for j in range(2, 41):
+            total = total + tiny * (z - 2) ** (2 * j)
+        return total / 2.0 if divide else 0.5 * total
+
+    model.minimize(
+        big + spread(x) + spread(y) + shift * (x - 2) ** 2 + shift * (y - 2) ** 2
+        - weight * (x * y) ** -1
+    )
     assert _prove(model) is None
 
 

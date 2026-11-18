@@ -424,7 +424,7 @@ def _native_error(nodes, root, domain, arithmetic, deadline):
                 right = values[key[2]]
                 v = arithmetic.add(values[key[1]], arithmetic.neg(right) if op == "-" else right)
             # The evaluator may flatten and reorder sums, also across a product
-            # with a constant, which it may distribute or drop (``* 1``): bound
+            # or quotient with a constant, which it may distribute or drop: bound
             # the maximal sum as n terms in any order, n - 1 roundings each at
             # most u times the sum of the scaled term magnitudes, plus one
             # rounding for each constant product a term passes.
@@ -452,10 +452,24 @@ def _native_error(nodes, root, domain, arithmetic, deadline):
                         else (child_key[2], child_key[1])
                     )
                     factor = Decimal.from_float(nodes[constant][0][1]).copy_abs()
-                    if nodes[other][0][0] in _ADDITIVE or nodes[other][0][0] == "*":
-                        terms += 1  # the constant product's own rounding
-                        todo.append((other, up.multiply(scale, factor)))
-                        continue
+                    roundings = 1
+                elif child_op == "/" and nodes[child_key[2]][0][0] == "c":
+                    # A quotient by a constant is distributed as a product with
+                    # its rounded reciprocal: two roundings.
+                    other = child_key[1]
+                    divisor = Decimal.from_float(nodes[child_key[2]][0][1]).copy_abs()
+                    if divisor == 0:
+                        raise _Decline
+                    factor = up.divide(1, divisor)
+                    roundings = 2
+                else:
+                    other = None
+                if other is not None and (
+                    nodes[other][0][0] in _ADDITIVE or nodes[other][0][0] in ("*", "/")
+                ):
+                    terms += roundings  # the constant operation's own roundings
+                    todo.append((other, up.multiply(scale, factor)))
+                    continue
                 terms += 1
                 e = up.add(e, up.multiply(scale, errors[child]))
                 size = up.add(size, up.multiply(scale, mag(values[child])))
