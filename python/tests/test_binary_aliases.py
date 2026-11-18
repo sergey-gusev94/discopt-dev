@@ -23,6 +23,12 @@ from discopt.modeling.core import (
 from discopt.solvers import binary_aliases as aliases
 
 
+@pytest.fixture(autouse=True)
+def _switch_on(monkeypatch):
+    # The feature is off by default; its tests run it on unless they say otherwise.
+    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "1")
+
+
 def _value(expression, values):
     """Independent exact evaluation of the small polynomial test models."""
     if isinstance(expression, Constant):
@@ -306,7 +312,6 @@ def test_a_decimal_side_row_within_tolerance_does_not_reject_the_point():
 
 @pytest.mark.parametrize("kind", ["endpoint", "rejected", "no_relation", "unsupported"])
 def test_marker_line_reports_the_attempt_once(monkeypatch, capfd, kind):
-    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "1")
     monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS", "0")
     if kind in ("endpoint", "rejected"):
@@ -333,19 +338,19 @@ def test_marker_line_reports_the_attempt_once(monkeypatch, capfd, kind):
     assert lines[0].startswith(f"[feature] name=binary-aliases {expected} seconds=")
 
 
-def test_no_marker_line_with_the_switch_off(monkeypatch, capfd):
-    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "0")
+def _switch_off(monkeypatch, switch):
+    if switch is None:  # the default is off
+        monkeypatch.delenv("DISCOPT_BINARY_ALIASES")
+    else:
+        monkeypatch.setenv("DISCOPT_BINARY_ALIASES", switch)
+
+
+@pytest.mark.parametrize("switch", [None, "0"])
+def test_no_marker_line_with_the_switch_off(monkeypatch, capfd, switch):
+    _switch_off(monkeypatch, switch)
     monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     _endpoint_model().solve(time_limit=30, threads=1)
     assert "name=binary-aliases" not in capfd.readouterr().out
-
-
-def test_aliases_are_on_by_default(monkeypatch, capfd):
-    monkeypatch.delenv("DISCOPT_BINARY_ALIASES", raising=False)
-    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
-    monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS", "0")
-    _endpoint_model().solve(time_limit=30, threads=1)
-    assert "[feature] name=binary-aliases applicable=1 acted=1 " in capfd.readouterr().out
 
 
 @pytest.mark.parametrize("hidden", ["zero_log", "power_zero", "zero_division", "foreign", "cycle"])
@@ -745,10 +750,11 @@ def test_unbounded_exit_is_refused_on_finite_binary_domains():
     assert _verdict(aliases.prepare(original), original, result) is not None
 
 
-def test_switch_off_neither_imports_the_feature_nor_reads_the_solve_depth(monkeypatch):
+@pytest.mark.parametrize("switch", [None, "0"])
+def test_switch_off_neither_imports_the_feature_nor_reads_the_solve_depth(monkeypatch, switch):
     import discopt.solver as solver
 
-    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "0")
+    _switch_off(monkeypatch, switch)
     monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS", "0")
     original_import = builtins.__import__
 
@@ -904,7 +910,6 @@ def test_only_the_outermost_untuned_solve_prepares(monkeypatch):
     import discopt.solver as solver
     from discopt import debug, solver_tuning
 
-    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "1")
     monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS", "0")
     prepare, prepared = aliases._prepare, []
 
@@ -1358,7 +1363,6 @@ def test_bound_past_the_kept_incumbent_is_dropped(monkeypatch, past):
 def test_rounded_objective_is_published_with_the_original_objective(monkeypatch):
     import discopt.solver as solver
 
-    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "1")
     monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS", "0")
     model = _decimal_model()
     # The paid bound closes a 1e-3 absolute gap, so no fallback runs.
@@ -1387,7 +1391,6 @@ def test_merged_result_passes_the_published_certificate_check(monkeypatch):
     # a relative gap of 1.1; the kept 1.4 is better, but its gap is 2.4 / 1.4.
     import discopt.solver as solver
 
-    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "1")
     rounded = float(np.nextafter(1.4, 2.0))
 
     def call(solve, entry, started, **changes):
@@ -1413,7 +1416,6 @@ def test_environment_switch_uses_native_consumer_and_original_public_objective(
     import discopt.solver as solver
     from discopt._evaluator_cache import solution_state_fingerprint
 
-    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "1")
     monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS", "0")
     if kind == "endpoint":
         model, expected = _endpoint_model(), 0
@@ -1461,7 +1463,6 @@ def test_unexpected_preparation_error_leaves_the_ordinary_solve(monkeypatch, cap
         assert _attempt(entry, _no_solve) is None
     assert "preparation failed" in caplog.text
     assert entry == unchanged
-    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "1")
     monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS", "0")
     result = solver.solve_model(_endpoint_model(), time_limit=30, threads=1, max_nodes=100)
     assert result.status == "optimal" and result.objective == 0
@@ -1473,7 +1474,6 @@ def test_a_nested_solve_moved_to_the_deep_recursion_worker_stays_nested(monkeypa
     import discopt.solver as solver
     from discopt import debug
 
-    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "1")
     monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS", "0")
     # Every model counts as deep, so each outer solve moves to the worker thread.
     monkeypatch.setattr(solver, "_DEEP_SOLVE_DEPTH_GATE", -1)
@@ -1533,7 +1533,6 @@ def test_merged_pair_never_publishes_a_bound_past_its_incumbent(monkeypatch):
     # -0.29999999999999905 against the kept incumbent -0.30000000000000004.
     import discopt.solver as solver
 
-    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "1")
 
     def call(solve, entry, started, **changes):
         if "model" in changes:

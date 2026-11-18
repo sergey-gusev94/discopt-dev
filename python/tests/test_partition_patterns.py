@@ -356,6 +356,7 @@ def test_main_alias_recursion_preserves_consumed_root_bound(monkeypatch):
     # The explicit backend keyword disables aliases. Select the actual native
     # backend through its default resolver to exercise alias recursion and a real tree.
     monkeypatch.setattr(solver, "_lp_milp_backend", lambda: "native")
+    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "1")
     monkeypatch.setenv("DISCOPT_INTEGER_QUADRATIC", "0")
     monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT", "0")
     m = dm.Model()

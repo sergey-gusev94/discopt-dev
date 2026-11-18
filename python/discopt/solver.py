@@ -13663,19 +13663,17 @@ def _stamp_layer_timing(fn: _F) -> _F:
             # #1682: every convexity charge accepted during THIS call is recorded
             # here and subtracted from the published bound below.
             with convexity_charge_scope() as _charge_scope:
-                # Reuse existing locals: the pre-step returns before fn starts,
-                # preserving the ordinary callback stack in both switch modes.
-                # The enclosing ordinary solve already made its one attempt.
-                if (
-                    _pedigree_step is None
-                    or _gap_depth
-                    or getattr(fn, "__name__", None) != "solve_model"
-                ):
-                    result = fn(*args, **kwargs)
+                if _allocation_step is None or _gap_depth or fn.__name__ != "solve_model":
+                    result = None
                 else:
-                    result, args, kwargs = _pedigree_step(args, kwargs)
-                    if result is None:
+                    result, args, kwargs = _allocation_step(args, kwargs)
+                if result is None:
+                    if _pedigree_step is None or _gap_depth or fn.__name__ != "solve_model":
                         result = fn(*args, **kwargs)
+                    else:
+                        result, args, kwargs = _pedigree_step(args, kwargs)
+                        if result is None:
+                            result = fn(*args, **kwargs)
         finally:
             if _PARTITION_PATTERNS and sys.exc_info()[0] is not None:
                 _partition_abort(args,kwargs)
@@ -13733,6 +13731,8 @@ def _stamp_layer_timing(fn: _F) -> _F:
             result = _partition_finish(result,args,kwargs)
         spent = _timing.since(before)
         wall = result.wall_time if result.wall_time else elapsed
+        if _ROOT_ENABLED and not _gap_depth and fn.__name__ == "solve_model":
+            wall = _allocation_report_wall(result, elapsed)
 
         # Clamp the measured native time to the wall it was measured inside.
         #
@@ -14608,8 +14608,9 @@ def _try_rotated_cone_entry(entry):
                 and os.environ.get("DISCOPT_NLP_EVAL", "tape") == "tape"
                 and not _native_nlp_enabled({})
                 and _convex_stall_abstain_enabled() and _convex_node_safe_bound_enabled()):
-            _cone_model = _prepare_rotated_cones(model, deadline=_deadline_exhausted)
+            _cone_model = _prepare_rotated_cones(model, deadline=_deadline_exhausted, report=not _ROOT_ENABLED)
             if _cone_model is not model:
+                _allocation_cone_acted()
                 _carry_solve_clocks(model, _cone_model)
                 _declare_route(
                     "nlp-bb: discopt nonlinear branch and bound (rotated-cone convex oracle)"
@@ -14751,8 +14752,8 @@ def _refine_composite_root(model, lb, ub, tree, deadline):
 
 
 def _binary_aliases_switch() -> bool:
-    """``DISCOPT_BINARY_ALIASES``, default on."""
-    flag = os.environ.get("DISCOPT_BINARY_ALIASES", "1").strip().lower()
+    """``DISCOPT_BINARY_ALIASES``, default off."""
+    flag = os.environ.get("DISCOPT_BINARY_ALIASES", "0").strip().lower()
     return flag not in ("", "0", "false", "off", "no")
 
 
@@ -15549,7 +15550,7 @@ def solve_model(
         return _spent
     if _frustrated_cycles.enabled():
         time_limit = _frustrated_cycles.prepare(model, time_limit, False, gap_tolerance, abs_gap_tolerance)
-    _solve_t0 = _boolean_levels_entry.clock_start(
+    _solve_t0 = _allocation_clock_start(
         model, _polar_solve_clock_start(model, "solve_model", time_limit)
     )
     if _PARTITION_PATTERNS:
@@ -42170,3 +42171,16 @@ if _pedigree_features.LEGACY or _pedigree_features.DEEP:
 if os.environ.get("DISCOPT_PACKING_FLOORS") == "1":
     from discopt._relax.packing_floors import before_declared_tightening
     _declared_box_tightening = before_declared_tightening(_declared_box_tightening)
+
+
+# Import-time master selection; ordinary entry points and callback frames stay main's.
+from discopt._relax.allocation_dispatch import (
+    ROOT_ENABLED as _ROOT_ENABLED,
+    clock_start as _allocation_clock_start,
+    cone_acted as _allocation_cone_acted,
+    report_wall as _allocation_report_wall,
+)
+_allocation_step = None
+if _ROOT_ENABLED:
+    from discopt._relax.allocation_dispatch import prepare as _allocation_prepare
+    _allocation_step = functools.partial(_allocation_prepare, inspect.signature(solve_model))
