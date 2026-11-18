@@ -608,11 +608,17 @@ def test_known_points_below_the_bound_refuse():
     deadline = time.perf_counter() + 10
     proved = prove_diagonal_attainment(model, deadline=deadline, abs_gap_tolerance=1e-6)
     assert proved is not None
-    for start, refused in (([2.5, 2.5], True), ([2.0, 2.0], False), (None, True)):
+    # (2, 2 + 2e-9) is priced about 1e-9 below the exact optimum -2: below the
+    # optimum minus the closing gap, though not below the weakened bound minus it.
+    near = [2.0, 2.0 + 2.0002e-9]
+    for start, refused in (([2.5, 2.5], True), ([2.0, 2.0], False), (None, True), (near, True)):
+        before = set(vars(model))
         result = prove_diagonal_attainment(
             model, deadline=deadline, abs_gap_tolerance=1e-6, starts=[start]
         )
         assert (result is None) is refused
+        if refused:
+            assert set(vars(model)) == before
 
 
 @pytest.mark.unit

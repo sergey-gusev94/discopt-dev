@@ -25,7 +25,8 @@ objective at the witness and the bound, must differ by at most
 pair declines: no other bound is published. The method runs before any search,
 so the only possible incumbents are the known points: the caller's start points
 and the point of the model's last solve. The method declines if one of them
-prices below the bound by more than that gap, whether or not it is feasible.
+prices below the published objective, which is at least the exact optimum, by
+more than that gap, whether or not it is feasible.
 """
 
 from __future__ import annotations
@@ -700,7 +701,18 @@ def prove_diagonal_attainment(model, *, deadline, abs_gap_tolerance, admitted=No
     The fixed source/domain caps also bound this optional method independently of
     the caller's time limit. A list given as ``admitted`` is appended to once the
     source is captured, which the solver's marker line reports as applicable.
+    A refusal removes the evaluator caches the native checks attached to ``model``.
     """
+    from discopt.solvers._publication import _drop_new_caches
+
+    before = set(vars(model))
+    proved = _prove(model, deadline, abs_gap_tolerance, admitted, starts)
+    if proved is None:
+        _drop_new_caches(model, before)
+    return proved
+
+
+def _prove(model, deadline, abs_gap_tolerance, admitted, starts):
     try:
         nodes, root, domain, exponents = _capture(model, deadline)
         if admitted is not None:
@@ -745,7 +757,9 @@ def prove_diagonal_attainment(model, *, deadline, abs_gap_tolerance, admitted=No
             return None
         from discopt.solvers._publication import starts_beat
 
-        if starts_beat(model, list(starts), lower, epsilon=closing, evaluator=evaluator):
+        # ``upper`` is at least the exact optimum, so a point below the optimum
+        # minus the closing gap is below ``upper`` minus it too.
+        if starts_beat(model, list(starts), upper, epsilon=closing, evaluator=evaluator):
             return None
         # The floating-point environment may have changed while the tape was
         # built and evaluated: the premise must still hold afterwards.

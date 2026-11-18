@@ -1550,14 +1550,27 @@ def _incumbent_refusal(model, result, bound):
     return None
 
 
-def _known_refusal(model, known, bound):
-    """Why ``bound`` may not be published next to a known point, or None.
+def _known_beats(model, known, bound, epsilon=0):
+    """Whether a known point may price below ``bound - epsilon``.
 
     The point of the model's last solve, read before the ordinary search replaced
-    it, is a possible incumbent whether or not it is feasible."""
-    from discopt.solvers._publication import starts_beat
+    it, is a possible incumbent whether or not it is feasible. Pricing it may build
+    an evaluator, possibly a JAX one that the binary64 checks refuse; whatever it
+    attached to the model is removed again."""
+    from discopt.solvers._publication import _drop_new_caches, starts_beat
 
-    if starts_beat(model, known, bound):
+    if not known:
+        return False
+    before = set(vars(model))
+    try:
+        return starts_beat(model, known, bound, epsilon=epsilon)
+    finally:
+        _drop_new_caches(model, before)
+
+
+def _known_refusal(model, known, bound):
+    """Why ``bound`` may not be published next to a known point, or None."""
+    if _known_beats(model, known, bound):
         return "known point below paid bound"
     return None
 
@@ -1777,9 +1790,7 @@ def _exact_optimum(structure, patterns, bound, call, absolute, start, known):
     structure.work.charge()
     if not (verdict.ok and verdict.objective is not None and math.isfinite(verdict.objective)):
         return None
-    from discopt.solvers._publication import starts_beat
-
-    if starts_beat(model, known, bound, epsilon=epsilon):
+    if _known_beats(model, known, bound, epsilon):
         return None
     from discopt._relax import binary64
 
@@ -1877,10 +1888,7 @@ def _prepare(state):
 
     # Initial points and warm starts are refused above; the last solve's point
     # remains, and the ordinary search replaces it.
-    try:
-        state.known = start_points(model=model)
-    except Exception:  # noqa: BLE001 - unknown incumbents refuse the feature
-        return
+    state.known = start_points(model=model)
     start = state.started
     work = Work(start + min(10.0, 0.2 * max(0.0, limit)))
     applicable = False

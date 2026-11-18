@@ -180,6 +180,14 @@ def test_the_models_last_solve_is_a_known_point():
     assert start_points(None, None, m) == []
 
 
+def test_an_unreadable_last_solve_point_beats_any_bound():
+    m, x, y = _square_model()
+    first = m.solve(time_limit=20, threads=1)
+    first.x = {"x": np.asarray(10**400), "y": np.asarray(0.0)}
+    assert start_points(None, None, m) == [None]
+    assert starts_beat(m, start_points(None, None, m), -1e300)
+
+
 def test_grid_counts_and_finite_fibers_take_start_points_through_the_solver():
     from discopt.solver import solve_model
 
