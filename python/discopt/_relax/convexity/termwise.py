@@ -761,6 +761,64 @@ def _log_enclosure(value, work):
     return Enclosure(lower.lo, upper.hi)
 
 
+#: Bits of the integer fixed point of the coarse logarithm below.
+_COARSE_BITS = 64
+_COARSE_LOG_TWO = None
+
+
+def _coarse_series(numerator, denominator, up):
+    """Directed fixed-point bound on ``2 atanh(z)``, ``z = numerator / denominator``
+    in ``[0, 1/3]``: every step rounds down, or up when ``up``, and the upper bound
+    adds the tail, at most ``2 z^(2J+1) / ((2J+1)(1 - z^2)) <= (9/4) z^(2J+1) / (2J+1)``."""
+    scale = 1 << _COARSE_BITS
+
+    def divide(a, b):
+        return -(-a // b) if up else a // b
+
+    z = divide(numerator * scale, denominator)
+    square = divide(z * z, scale)
+    power, total = z, 0
+    for j in range(22):
+        total += divide(2 * power, 2 * j + 1)
+        power = divide(power * square, scale)
+    if up:
+        total += divide(9 * power, 4 * 45)
+    return total
+
+
+def _coarse_log(value, work):
+    """Enclosure of ``log(value)`` to about 2**-58, in integer fixed point.
+
+    It gives the error analysis the magnitudes it needs at a small fraction of
+    the cost of ``_log_point``; nothing else depends on its precision.
+    """
+    global _COARSE_LOG_TWO
+    work.charge()
+    if value <= 0:
+        raise Refuse("log point domain")
+    if _COARSE_LOG_TWO is None:
+        _COARSE_LOG_TWO = (_coarse_series(1, 3, False), _coarse_series(1, 3, True))
+    n, d = value.numerator, value.denominator
+    k = n.bit_length() - d.bit_length()
+    if k >= 0:
+        d <<= k
+    else:
+        n <<= -k
+    if n < d:
+        k -= 1
+        n <<= 1
+    elif n >= 2 * d:
+        k += 1
+        d <<= 1
+    # value = 2**k * n / d with 1 <= n / d < 2, and log(n / d) = 2 atanh((n - d) / (n + d)).
+    low, high = _COARSE_LOG_TWO if k >= 0 else _COARSE_LOG_TWO[::-1]
+    scale = 1 << _COARSE_BITS
+    return Enclosure(
+        Q(_coarse_series(n - d, n + d, False) + k * low, scale),
+        Q(_coarse_series(n - d, n + d, True) + k * high, scale),
+    )
+
+
 def _key(expr, work=None):
     count = 0
 
@@ -1161,6 +1219,11 @@ _LIBM = Q(1, 2**50)
 _TINY = Q(1, 2**522)
 #: Values and errors stay below this, so no native operation overflows.
 _HUGE = Q(2**500)
+#: A log argument's spread above this is refined over at most ``_PIECES``
+#: pieces of the box of its own columns, if it has at most ``_SPLIT_COLUMNS``.
+_SPREAD_TARGET = Q(1, 2**26)
+_PIECES = 4
+_SPLIT_COLUMNS = 4
 
 
 def _nearest_rounding():
@@ -1219,7 +1282,6 @@ def _objective_error(model, indices, box, work):
         raise Refuse("objective evaluator")
     if not _nearest_rounding():
         raise Refuse("objective rounding mode")
-    memo = {}
     premise = []
 
     def magnitude(v):
@@ -1262,7 +1324,7 @@ def _objective_error(model, indices, box, work):
             or constant_factor(node) is not None
         )
 
-    def cluster(root):
+    def cluster(root, frame):
         value = Enclosure.point(Q(0))
         error = size = worst = Q(0)
         signs = set()
@@ -1293,7 +1355,7 @@ def _objective_error(model, indices, box, work):
                 rounds += 1  # the coefficient's own rounding
                 stack.append((other, scale))
                 continue
-            v, e, r = evaluate(node)
+            v, e, r = evaluate(node, frame)
             rounds += 1
             if not scale:
                 continue
@@ -1320,7 +1382,10 @@ def _objective_error(model, indices, box, work):
             relative = worst + gamma * (1 + worst) + rounds * _TINY / least(value)
         return checked(value, e, relative)
 
-    def evaluate(node):
+    def evaluate(node, frame):
+        """``(enclosure, absolute error, relative error or None)`` of ``node`` over
+        ``box`` with the columns in ``frame[0]`` narrowed; ``frame[1]`` memoizes."""
+        overrides, memo = frame
         key = id(node)
         if key in memo:
             return memo[key]
@@ -1328,14 +1393,15 @@ def _objective_error(model, indices, box, work):
         if scalar_constant(node):
             result = checked(Enclosure.point(_finite(node.value)), Q(0), Q(0))
         elif isinstance(node, Variable) and node.size == 1:
-            lo, hi = box.get(indices.get(id(node)), (None, None))
+            j = indices.get(id(node))
+            lo, hi = overrides[j] if j in overrides else box.get(j, (None, None))
             if lo is None or hi is None:
                 raise Refuse("unbounded objective column")
             result = checked(Enclosure(lo, hi), Q(0), Q(0))
         elif foldable(node):
-            result = cluster(node)
+            result = cluster(node, frame)
         elif isinstance(node, BinaryOp) and node.op in {"*", "/"}:
-            (a, ea, ra), (b, eb, rb) = evaluate(node.left), evaluate(node.right)
+            (a, ea, ra), (b, eb, rb) = evaluate(node.left, frame), evaluate(node.right, frame)
             if node.op == "*":
                 v = a * b
                 spread = magnitude(a) * eb + magnitude(b) * ea + ea * eb
@@ -1357,24 +1423,13 @@ def _objective_error(model, indices, box, work):
                     r = (1 + ra) * (1 + _UNIT) ** 2 / (1 - rb) - 1 + 2 * _TINY / least(v)
             result = checked(v, e, r)
         elif isinstance(node, FunctionCall) and node.func_name == "log" and len(node.args) == 1:
-            a, ea, ra = evaluate(node.args[0])
-            if a.lo <= 0:
-                raise Refuse("objective logarithm domain")
-            # |log(native) - log(exact)|: by the absolute error over the
-            # least argument, or by log(1 + rel) for a relative error rel.
-            bounds = []
-            if a.lo - ea > 1 / _HUGE:
-                bounds.append(ea / (a.lo - ea))
-            if ra is not None:
-                bounds.append(ra / (1 - ra))
-            if not bounds:
-                raise Refuse("objective logarithm domain")
+            a, spread = logarithm_argument(node.args[0], frame)
             if not premise:
                 premise.append(_libm_premise())
             if not premise[0]:
                 raise Refuse("objective logarithm premise")
-            v = _log_enclosure(a, work)
-            spread = min(bounds)
+            v = _coarse_log(a.lo, work)
+            v = Enclosure(v.lo, _coarse_log(a.hi, work).hi)
             e = spread + _LIBM * (magnitude(v) + spread) + 4 * _TINY
             r = e / least(v) if least(v) else None
             result = checked(v, e, r)
@@ -1383,8 +1438,110 @@ def _objective_error(model, indices, box, work):
         memo[key] = result
         return result
 
+    def log_spread(a, ea, ra):
+        """Bound on ``|log(native argument) - log(exact argument)|``, or None."""
+        if a.lo <= 0:
+            raise Refuse("objective logarithm domain")
+        # By the absolute error over the least argument, or by
+        # log(1 + rel) for a relative error rel.
+        bounds = []
+        if a.lo - ea > 1 / _HUGE:
+            bounds.append(ea / (a.lo - ea))
+        if ra is not None:
+            bounds.append(ra / (1 - ra))
+        return min(bounds) if bounds else None
+
+    def columns(node):
+        found, stack, seen = set(), [node], set()
+        while stack:
+            work.charge()
+            node = stack.pop()
+            if id(node) in seen:
+                continue
+            seen.add(id(node))
+            if isinstance(node, Variable):
+                found.add(indices.get(id(node)))
+            elif isinstance(node, BinaryOp):
+                stack.extend((node.left, node.right))
+            elif isinstance(node, UnaryOp):
+                stack.append(node.operand)
+            elif isinstance(node, FunctionCall):
+                stack.extend(node.args)
+        return found
+
+    def split(interval):
+        """Two closed halves; geometric for a positive interval."""
+        lo, hi = interval
+        middle = (lo + hi) / 2
+        if lo > 0:
+            guess = Q(math.sqrt(float(lo)) * math.sqrt(float(hi)))
+            if lo < guess < hi:
+                middle = guess
+        return (lo, middle), (middle, hi)
+
+    def width(interval):
+        """How far apart the endpoints are: binades for a positive interval."""
+        lo, hi = interval
+        return math.log(float(hi) / float(lo)) if lo > 0 else math.inf
+
+    def logarithm_argument(arg, frame):
+        """Enclosure of ``arg`` and the spread its log pays, over the frame's box.
+
+        A spread above ``_SPREAD_TARGET`` (interval dependency usually makes
+        the least argument far too small) is refined: the box of the argument's
+        own columns is split, worst piece first, into at most ``_PIECES``
+        pieces. The pieces cover the box, so the hull of their enclosures and
+        the largest of their spreads hold at every point of it.
+        """
+        a, ea, ra = evaluate(arg, frame)
+        spread = log_spread(a, ea, ra)
+        if frame[0] or (spread is not None and spread <= _SPREAD_TARGET):
+            if spread is None:
+                raise Refuse("objective logarithm domain")
+            return a, spread
+        cols = sorted(columns(arg))
+        if not cols or len(cols) > _SPLIT_COLUMNS:
+            if spread is None:
+                raise Refuse("objective logarithm domain")
+            return a, spread
+        whole = {j: box.get(j, (None, None)) for j in cols}
+        if any(lo is None or hi is None for lo, hi in whole.values()):
+            raise Refuse("unbounded objective column")
+        infinite = _HUGE * _HUGE
+        pieces = [(infinite if spread is None else spread, whole, a)]
+        while len(pieces) < _PIECES:
+            worst = max(range(len(pieces)), key=lambda i: pieces[i][0])
+            if pieces[worst][0] <= _SPREAD_TARGET:
+                break
+            piece = pieces.pop(worst)
+            narrowed = piece[1]
+            best = None
+            for j in sorted(cols, key=lambda j: -width(narrowed[j])):
+                if narrowed[j][0] == narrowed[j][1]:
+                    continue
+                halves = []
+                for half in split(narrowed[j]):
+                    sub = {**narrowed, j: half}
+                    h, eh, rh = evaluate(arg, (sub, {}))
+                    s = log_spread(h, eh, rh)
+                    halves.append((infinite if s is None else s, sub, h))
+                if best is None or max(halves)[0] < max(best)[0]:
+                    best = halves
+                if max(best)[0] <= _SPREAD_TARGET:
+                    break
+            if best is None:
+                pieces.append(piece)
+                break
+            pieces.extend(best)
+        spread = max(p[0] for p in pieces)
+        if spread >= infinite:
+            raise Refuse("objective logarithm domain")
+        lo = min(p[2].lo for p in pieces)
+        hi = max(p[2].hi for p in pieces)
+        return Enclosure(lo, hi), spread
+
     try:
-        return evaluate(model._objective.expression)[1]
+        return evaluate(model._objective.expression, ({}, {}))[1]
     except RecursionError:
         raise Refuse("objective depth") from None
 
