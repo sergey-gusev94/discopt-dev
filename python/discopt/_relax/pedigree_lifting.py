@@ -583,11 +583,22 @@ def attempt(model, p, options, deadline):
         g,
     )
     zf, lf = float(z), -up(-L)
+    # Use at return (numerical-safety chapter): the bound is installed only in
+    # this returned result and never prunes, so it covers the points the
+    # original-model verifier accepts. Run that check on the returned point
+    # and compare its native and published values with the bound.
+    from discopt.validation.feasibility import verify_point
+
+    flip = -1 if p.maximize else 1
+    verdict = verify_point(model, r, with_objective=True)
+    if not verdict.ok or verdict.objective is None or not math.isfinite(verdict.objective):
+        raise Refuse("returned point fails the original-model check")
+    if min(flip * float(verdict.objective), zf) < lf:
+        raise Refuse("contract failure: returned point below the paid bound")
     gap = reported_gap(zf, lf)
     absolute = options.get("abs_gap_tolerance")
     absolute = 1e-6 if absolute is None else absolute
     done = z - L <= exact(absolute) or gap <= options.get("gap_tolerance", 1e-4)
-    flip = -1 if p.maximize else 1
     return SolveResult(
         status="optimal" if done else "feasible",
         objective=flip * zf,

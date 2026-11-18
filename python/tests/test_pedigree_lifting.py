@@ -545,3 +545,35 @@ def test_backend_crossing_refuses_without_slack():
     with pytest.raises(Refuse, match="contract failure"):
         final_check(p, raw, -1.0, -1.0 + 1e-12, 1e-6)
     assert final_check(p, raw, -1.0, -1.0, 1e-6)[2] < -1
+
+
+def test_other_highs_version_refuses(monkeypatch):
+    import highspy
+    from discopt._relax.pedigree_lifting import attempt
+
+    class Other(highspy.Highs):
+        def version(self):
+            return "1.16.0"
+
+    monkeypatch.setattr(highspy, "Highs", Other)
+    m = family()
+    p = plan(m, time.perf_counter() + 10)
+    with pytest.raises(Refuse, match="HiGHS cutoff adapter version"):
+        attempt(m, p, {}, time.perf_counter() + 10)
+
+
+def test_returned_point_must_pass_the_original_check(monkeypatch):
+    import highspy
+    from discopt._relax.pedigree_lifting import attempt
+    from discopt.validation import feasibility
+
+    if highspy.Highs().version() != "1.15.1":
+        pytest.skip("version-specific cutoff adapter")
+    m = family()
+    p = plan(m, time.perf_counter() + 10)
+    assert attempt(m, p, {}, time.perf_counter() + 10).status == "optimal"
+    monkeypatch.setattr(
+        feasibility, "verify_point", lambda *a, **k: feasibility.VerifyResult(False, None, "x")
+    )
+    with pytest.raises(Refuse, match="original-model check"):
+        attempt(m, p, {}, time.perf_counter() + 10)
