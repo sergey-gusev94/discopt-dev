@@ -6,16 +6,24 @@
 
 #![deny(missing_docs)]
 
+mod boolean_levels;
+
 use pyo3::prelude::*;
 
 mod batch;
 mod bnb_bindings;
 mod convex_bindings;
 mod decomp_bindings;
+mod dual_gap_bindings;
 mod expr_bindings;
+mod frustrated_cycles;
 mod lp_bindings;
 mod nl_bindings;
+mod partition_bindings;
+mod neighborhood_tours_bindings;
 mod spatial_bindings;
+mod trim_loss_bindings;
+mod rectangle_bindings;
 
 /// Returns the discopt version.
 #[pyfunction]
@@ -26,7 +34,15 @@ fn version() -> &'static str {
 /// The discopt Rust extension module.
 #[pymodule]
 fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(boolean_levels::boolean_levels_solve, m)?)?;
     m.add_function(wrap_pyfunction!(version, m)?)?;
+    m.add_function(wrap_pyfunction!(trim_loss_bindings::trim_loss_search, m)?)?;
+    m.add_function(wrap_pyfunction!(frustrated_cycles::frustrated_cycle_pack, m)?)?;
+    m.add_function(wrap_pyfunction!(frustrated_cycles::frustrated_cycle_separate, m)?)?;
+    m.add_class::<partition_bindings::PartitionPool>()?;
+    m.add_function(wrap_pyfunction!(dual_gap_bindings::dual_gap_preview, m)?)?;
+    m.add_function(wrap_pyfunction!(rectangle_bindings::rectangle_layout_proposal_py, m)?)?;
+    m.add_function(wrap_pyfunction!(neighborhood_tours_bindings::neighborhood_tours_bound, m)?)?;
     m.add_class::<batch::PyBatchDispatcher>()?;
     m.add_class::<bnb_bindings::PyTreeManager>()?;
     m.add_class::<expr_bindings::PyModelRepr>()?;
