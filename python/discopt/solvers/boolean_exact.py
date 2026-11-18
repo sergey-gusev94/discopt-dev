@@ -44,7 +44,6 @@ _MAX_WORK = 2_000_000
 _MAX_FRONTIER = 16
 _MAX_CELLS = 300_000
 _MAX_SOURCE_PENDING = 80_000
-_OBJECTIVE_EPS = Fraction(1, 10**9)
 
 
 class _Decline(Exception):
@@ -87,23 +86,6 @@ def _algebraic_source(model, budget, *, max_rows=None):
         if type(row) is not Constraint or row.rhs != 0:
             return False
     return True
-
-
-def _native_objective(value, minimum, sign):
-    """Check binary64 native value against an exactly transported minimum.
-
-    Both coordinates and the published bound must already have passed
-    _float_exact. Fraction converts the native binary64 value without rounding;
-    there is no relative or ulp allowance in this absolute comparison.
-    """
-    if value is None:
-        raise _Decline("missing native witness objective")
-    native = _rational(value)
-    discrepancy = sign * native - minimum
-    # The lower side is the incumbent guard, applied to the new witness too.
-    if abs(discrepancy) > _OBJECTIVE_EPS:
-        raise _Decline("native witness objective exceeds absolute epsilon")
-    return float(native), float(abs(discrepancy) / max(Fraction(1), abs(native)))
 
 
 def _rational(value: float) -> Fraction:
@@ -522,10 +504,19 @@ def _float_exact(value: Fraction) -> float:
 
 
 def try_solve_boolean(
-    model: Model, *, deadline: float | None = None, emit_marker=True, activity=None
+    model: Model,
+    *,
+    deadline: float | None = None,
+    emit_marker=True,
+    activity=None,
+    gap_tolerance: float = 1e-4,
+    abs_gap_tolerance: float | None = None,
+    starts=(),
 ) -> SolveResult | None:
     """Try a complete source-checked Boolean solve without changing ``model``.
 
+    The caller's gap tolerances and start points decide publication as a
+    proved optimum (:func:`discopt.solvers._publication.exact_optimum`).
     Prints the feature's marker line: applicable means the source was admitted,
     acted means a verified result is returned.
     """
@@ -533,7 +524,9 @@ def try_solve_boolean(
     admitted: list[bool] = []
     result = None
     try:
-        result = _try_solve_boolean(model, deadline, admitted)
+        result = _try_solve_boolean(
+            model, deadline, admitted, gap_tolerance, abs_gap_tolerance, starts
+        )
         return result
     finally:
         if activity is not None:
@@ -548,7 +541,12 @@ def try_solve_boolean(
 
 
 def _try_solve_boolean(
-    model: Model, deadline: float | None, admitted: list[bool]
+    model: Model,
+    deadline: float | None,
+    admitted: list[bool],
+    gap_tolerance: float,
+    abs_gap_tolerance: float | None,
+    starts,
 ) -> SolveResult | None:
     """The attempt itself. Appends to ``admitted`` once the source is captured.
 
@@ -649,14 +647,21 @@ def _try_solve_boolean(
                 [_float_exact(v) for v in values[offset : offset + variable.size]]
             ).reshape(variable.shape)
             offset += variable.size
-        from discopt.validation.feasibility import verify_point
+        from discopt.solvers._gap import reported_gap
+        from discopt.solvers._publication import exact_optimum
 
-        native = verify_point(
-            model, np.array([_float_exact(v) for v in values]), with_objective=True
+        published = exact_optimum(
+            model,
+            [_float_exact(v) for v in values],
+            objective_float,
+            gap_tolerance=gap_tolerance,
+            abs_gap_tolerance=abs_gap_tolerance,
+            starts=starts,
         )
-        if not native.ok:
-            raise _Decline("native original-model witness check")
-        witness_objective, gap = _native_objective(native.objective, sign * objective_value, sign)
+        if published is None:
+            raise _Decline("publication as a proved optimum")
+        witness_objective, bound = published
+        gap = reported_gap(witness_objective, bound)
         if deadline is not None and time.perf_counter() >= deadline:
             return None
         stats["boolean_exact/activated"] = 1
@@ -664,7 +669,7 @@ def _try_solve_boolean(
         return SolveResult(
             status="optimal",
             objective=witness_objective,
-            bound=objective_float,
+            bound=bound,
             gap=gap,
             x=packed,
             wall_time=time.perf_counter() - started,
