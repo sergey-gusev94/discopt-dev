@@ -6287,6 +6287,14 @@ if _EXCLUSIVE_REGION_POINTS_AVAILABLE:
     )
 
 
+_LOCATION_ALLOCATION_AVAILABLE = __import__("os").environ.get("DISCOPT_LOCATION_ALLOCATION", "0") == "1"
+if _LOCATION_ALLOCATION_AVAILABLE:
+    from discopt._relax.location_allocation import (
+        step as _location_allocation_step, finish as _location_allocation_finish,
+        abort as _location_allocation_abort,
+    )
+
+
 _ONEHOT_TRANSPORT_ENABLED = __import__("os").environ.get("DISCOPT_ONEHOT_TRANSPORT_FLOOR", "1") == "1"
 
 
@@ -6350,14 +6358,16 @@ def _solve_leaves_model_unchanged(fn):
         def wrapper(model, *args, **kwargs):
             with _solve_owns_model(model) as owner:
                 try:
-                    if owner and _EXCLUSIVE_REGION_POINTS_AVAILABLE:
-                        _exclusive_regions_prepare(model, args, kwargs, fn.__name__)
-                    if owner and _TOURS_AVAILABLE:
-                        args, kwargs = _tours_prepare(model, fn, args, kwargs)
-                    if _ONEHOT_TRANSPORT_ENABLED and owner:
-                        result, args, kwargs = _onehot_transport_step(model, fn, args, kwargs)
+                    if owner and _LOCATION_ALLOCATION_AVAILABLE:
+                        result, args, kwargs = _location_allocation_step(model, fn, args, kwargs)
                     else:
                         result = None
+                    if result is None and owner and _EXCLUSIVE_REGION_POINTS_AVAILABLE:
+                        _exclusive_regions_prepare(model, args, kwargs, fn.__name__)
+                    if result is None and owner and _TOURS_AVAILABLE:
+                        args, kwargs = _tours_prepare(model, fn, args, kwargs)
+                    if result is None and _ONEHOT_TRANSPORT_ENABLED and owner:
+                        result, args, kwargs = _onehot_transport_step(model, fn, args, kwargs)
                     try:
                         if result is None:
                             result = fn(model, *args, **kwargs)
@@ -6369,6 +6379,10 @@ def _solve_leaves_model_unchanged(fn):
                 finally:
                     if owner and _EXCLUSIVE_REGION_POINTS_AVAILABLE:
                         _exclusive_regions_cleanup(model)
+                    if owner and _LOCATION_ALLOCATION_AVAILABLE:
+                        _location_allocation_abort(model)
+            if owner and _LOCATION_ALLOCATION_AVAILABLE:
+                result = _location_allocation_finish(model, result)
             if owner and _TOURS_AVAILABLE:
                 _tours_finish(model, result)
             if owner and getattr(result, "_problem_fingerprint", None) is not None:
@@ -6387,11 +6401,15 @@ def _solve_leaves_model_unchanged(fn):
     def wrapper(model, *args, **kwargs):
         with _solve_entry_scope(fn, model) as owner:
             try:
-                if owner and _EXCLUSIVE_REGION_POINTS_AVAILABLE:
+                if owner and _LOCATION_ALLOCATION_AVAILABLE:
+                    result, args, kwargs = _location_allocation_step(model, fn, args, kwargs)
+                else:
+                    result = None
+                if result is None and owner and _EXCLUSIVE_REGION_POINTS_AVAILABLE:
                     _exclusive_regions_prepare(model, args, kwargs, fn.__name__)
-                if owner and _TOURS_AVAILABLE:
+                if result is None and owner and _TOURS_AVAILABLE:
                     args, kwargs = _tours_prepare(model, fn, args, kwargs)
-                if owner and _solve_features.enabled(_solve_features.SHARED_SERVICE):
+                if result is None and owner and _solve_features.enabled(_solve_features.SHARED_SERVICE):
                     import inspect
                     from discopt._relax.shared_service import prepare
 
@@ -6413,10 +6431,8 @@ def _solve_leaves_model_unchanged(fn):
                                     args = (allowance,) + args[1:]
                                 else:
                                     kwargs = {**kwargs, "time_limit": allowance}
-                if _ONEHOT_TRANSPORT_ENABLED and owner:
+                if result is None and _ONEHOT_TRANSPORT_ENABLED and owner:
                     result, args, kwargs = _onehot_transport_step(model, fn, args, kwargs)
-                else:
-                    result = None
                 try:
                     if result is None and owner and _TRIM_LOSS_CELLS and _solve_features.enabled(_solve_features.TRIM_LOSS):
                         result, args, kwargs = _trim_loss_step(model, fn, args, kwargs)
@@ -6433,6 +6449,10 @@ def _solve_leaves_model_unchanged(fn):
             finally:
                 if owner and _EXCLUSIVE_REGION_POINTS_AVAILABLE:
                     _exclusive_regions_cleanup(model)
+                if owner and _LOCATION_ALLOCATION_AVAILABLE:
+                    _location_allocation_abort(model)
+        if owner and _LOCATION_ALLOCATION_AVAILABLE:
+            result = _location_allocation_finish(model, result)
         if owner and _TOURS_AVAILABLE:
             _tours_finish(model, result)
 

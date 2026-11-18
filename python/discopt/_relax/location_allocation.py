@@ -8,7 +8,6 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 from fractions import Fraction as Q
-import functools
 import inspect
 import math
 import os
@@ -21,6 +20,7 @@ FLAG = "DISCOPT_LOCATION_ALLOCATION"
 AVAILABLE = os.environ.get(FLAG, "0") == "1"
 _U = 2.0 ** -53
 _TINY = sys.float_info.min
+_TREE_ABS_TOL = Q(1, 10_000)
 
 
 class Refuse(Exception):
@@ -126,7 +126,7 @@ def capture(model, work):
     # the native validation stack for a refusal that needs none of its rules.
     from discopt.validation.feasibility import BOUND_REL_TOL, ABS_TOL
     ids = {id(v): j for j, v in enumerate(vs)}
-    mags = [positive_up(max(abs(float(l)), abs(float(u))) * (1+BOUND_REL_TOL) + ABS_TOL)
+    mags = [positive_up(max(abs(float(l)), abs(float(u))) * (1+BOUND_REL_TOL) + max(ABS_TOL, float(_TREE_ABS_TOL)))
             for l, u in zip(lower, upper)]
     memo = {}
 
@@ -499,22 +499,35 @@ class Structure:
         return sorted(leaves), bits
 
     def allowance(self):
-        """Upper envelopes for the actual original verifier, before mutation."""
+        """Cover original verification, the unsnapped tree and linear checks."""
         from discopt.validation import feasibility as native
         tau, rel = Q(native.ABS_TOL), Q(native.BOUND_REL_TOL)
         d, rows = self.data, self.rows
-        bt = lambda x: tau + rel*abs(x)
+        bt = lambda x: max(tau + rel*abs(x), _TREE_ABS_TOL)
         lower = [l-bt(l) for l in d.lower]
         upper = [u+bt(u) for u in d.upper]
         eta = []
+        eps = Q(native.INT_TOL)
+        magnitudes = [max(abs(l), abs(u)) for l, u in zip(lower, upper)]
         for row in rows:
             # For a degree<=3 program, |J_j*x_j| <= 3 times the
             # unreduced absolute-expression majorant. Factor four includes
             # the bounded native AD rounding (capture has <=100k visits).
             error = Q(row.error) + Q(1, 10**300)
             scale = max(Q(1), abs(row.rhs), 4*Q(row.magnitude))
-            eta.append(tau*scale + error)
-        eps = Q(0)  # verify_point snaps binaries before evaluating rows.
+            # verify_point evaluates a snapped copy but may retain unsnapped
+            # values. Bound its displacement by the derivative of each stored
+            # monomial over the expanded box. The tree checks the unsnapped
+            # point with an absolute 1e-4 row threshold. The linear-matrix
+            # threshold is dominated by the verifier term-scale envelope.
+            shift = Q(0)
+            for mon, coefficient in row.terms.items():
+                self.work.charge(1+len(mon))
+                for j, v in enumerate(mon):
+                    if v in d.binary:
+                        shift += abs(coefficient)*eps*math.prod(
+                            magnitudes[w] for k, w in enumerate(mon) if k != j)
+            eta.append(max(tau*scale + shift, _TREE_ABS_TOL) + error)
         require(all(eta[r] < 1 for r in self.simplex))
         require(all(eta[r]+len(rows[r].terms)*eps < 1 for r in self.cover_rows), "scenario band")
         require(all(eta[r]+2*eps < 1 for r in self.implication_rows), "scenario band")
@@ -782,6 +795,7 @@ class _Call:
         self.gate_seconds = 0.0
         self.reason = "screen"
         self.exact = False
+        self.starts = []
 
     def exit(self):
         from discopt.modeling.core import _SOLVE_DEPTH
@@ -795,13 +809,21 @@ class _Call:
             # contradicts our certificate checks, return that ordinary result
             # unchanged and withdraw only this feature's bound.
             try:
-                if result.x is not None and result.objective is not None:
-                    from discopt.validation.feasibility import verify_point
-                    point = np.array([float(np.asarray(result.x[v.name])) for v in self.model._variables])
-                    verdict = verify_point(self.model, point, with_objective=True)
-                    require(verdict.ok, "post-solve-source-check")
-                    require(Q(float(result.objective))+Q(self.model_data.objective_error) >= Q(self.bound),
-                            "post-solve-incumbent-below-floor")
+                require(result.x is not None and result.objective is not None,
+                        "post-solve-no-point")
+                from discopt.validation.feasibility import verify_point
+                from discopt.solvers._publication import starts_beat
+                point = np.array([float(np.asarray(result.x[v.name])) for v in self.model._variables])
+                verdict = verify_point(self.model, point, with_objective=True)
+                require(verdict.ok and verdict.objective is not None, "post-solve-source-check")
+                # A bound used only at return still refuses every crossing,
+                # against both the published value and native source pricing.
+                require(math.isfinite(float(result.objective)) and math.isfinite(float(verdict.objective))
+                        and Q(float(result.objective)) >= Q(self.bound)
+                        and Q(float(verdict.objective)) >= Q(self.bound),
+                        "post-solve-incumbent-below-floor")
+                require(not starts_beat(self.model, self.starts, self.bound),
+                        "post-solve-known-point-below-floor")
             except Refuse as exc:
                 self.bound = None
                 self.reason = str(exc)
@@ -876,6 +898,8 @@ def _prepare(state):
     s = Structure(data, work)
     from discopt.solver import _resolve_abs_gap_tolerance
     absolute = _resolve_abs_gap_tolerance(a.get("abs_gap_tolerance"))
+    from discopt.solvers import _publication
+    state.starts = _publication.start_points(model=model)
     state.applicable = True
     work.stage(50_000_000)
     capacity, error = s.allowance()
@@ -904,13 +928,19 @@ def _prepare(state):
             incumbent = getattr(prior, "objective", None)
             transported = precision_certificate(bound, exact_value, verdict.objective,
                                                  incumbent, absolute, relative)
+            published = _publication.exact_optimum(
+                model, point, transported, gap_tolerance=relative,
+                abs_gap_tolerance=absolute, starts=state.starts,
+            )
+            require(published is not None, "exact publication or known-point guard")
             work.charge()
-            certificate = (transported, point, float(verdict.objective))
+            certificate = (published[1], point, published[0])
         except Refuse as exc:
             state.reason = str(exc)
     prior = getattr(model, "_last_solve_result", None)
     if getattr(prior, "objective", None) is not None:
-        require(Q(float(prior.objective))+Q(data.objective_error) >= Q(paid), "incumbent below paid floor")
+        require(Q(float(prior.objective)) >= Q(paid), "incumbent below paid floor")
+    require(not _publication.starts_beat(model, state.starts, paid), "known point below paid floor")
     if certificate is not None:
         bound, point, objective = certificate
         from discopt.solvers._gap import reported_gap
@@ -941,57 +971,48 @@ def _prepare(state):
 
 
 
-def enabled_solve(original):
-    """Replace only the baseline depth wrapper, preserving its active frame."""
-    class Dispatch:
-        def __init__(self):
-            self.inner = original.__wrapped__
-            self.signature = inspect.signature(original)
-
-        def enter(self, model, args, kwargs):
-            from discopt.modeling.core import _PREWORK
-            state = _Call(model, args, kwargs, self.signature)
-            prework = getattr(_PREWORK, 'seconds', 0.0)
-            try:
-                if AVAILABLE and os.environ.get(FLAG, "0") == "1" and not state.nested:
-                    try:
-                        _prepare(state)
-                    except Exception as exc:
-                        state.reason = (str(exc) or type(exc).__name__) if isinstance(
-                            exc, (Refuse, MemoryError, RecursionError)) else 'internal-error'
-                        # Preparation has touched only private data. Arguments and
-                        # every ordinary route budget stay exactly as supplied.
-                        state.result = None
-                        state.bound = None
-                        state.elapsed = 0.0
-                        state.exact = False
-                        state.args, state.kwargs = (model,)+args, kwargs
-                        _PREWORK.seconds = prework
-                    state.gate_seconds = time.perf_counter()-state.gate_started
-                return state
-            except BaseException:
-                # The wrapper's finally starts only after enter returns. Restore
-                # its context here, then expose unexpected preparation errors.
-                state.exit()
-                raise
-
-    dispatch = Dispatch()
-
-    @functools.wraps(original)
-    def wrapper(self, *args, **kwargs):
-        token = dispatch.enter(self, args, kwargs)
+def step(model, fn, args, kwargs):
+    """Prepare in the existing owner frame; leave no extra live solve frame."""
+    from discopt.modeling.core import _PREWORK, _SOLVE_DEPTH
+    if (not AVAILABLE or os.environ.get(FLAG, "0") != "1"
+            or fn.__name__ != "solve" or _SOLVE_DEPTH.get() > 1):
+        return None, args, kwargs
+    state = _Call(model, args, kwargs, inspect.signature(fn))
+    prework = getattr(_PREWORK, 'seconds', 0.0)
+    try:
         try:
-            if token.result is None:
-                token.result = dispatch.inner(*token.args, **token.kwargs)
-            return token.finish()
-        finally:
-            token.exit()
+            _prepare(state)
+        except Exception as exc:
+            state.reason = (str(exc) or type(exc).__name__) if isinstance(
+                exc, (Refuse, MemoryError, RecursionError)) else 'internal-error'
+            state.result = None
+            state.bound = None
+            state.elapsed = 0.0
+            state.exact = False
+            state.args, state.kwargs = (model,)+args, kwargs
+            _PREWORK.seconds = prework
+        state.gate_seconds = time.perf_counter()-state.gate_started
+    finally:
+        state.exit()
+    model._location_allocation_pending = state
+    return state.result, state.args[1:], state.kwargs
 
-    before, after = original.__code__, wrapper.__code__
-    assert (after.co_nlocals, len(after.co_cellvars), len(after.co_freevars)) == (
-        before.co_nlocals, len(before.co_cellvars), len(before.co_freevars))
-    assert after.co_stacksize <= before.co_stacksize
-    wrapper.__code__ = after.replace(co_stacksize=before.co_stacksize,
-                                    co_filename=before.co_filename, co_qualname=before.co_qualname)
-    wrapper.__wrapped__ = original.__wrapped__
-    return wrapper
+
+def finish(model, result):
+    """Publish after the owner restored the caller's model."""
+    state = vars(model).pop('_location_allocation_pending', None)
+    if state is None:
+        return result
+    state.result = result
+    return state.finish()
+
+
+def abort(model):
+    """Discard private state if the ordinary solve raises."""
+    if sys.exc_info()[0] is not None:
+        state = vars(model).pop('_location_allocation_pending', None)
+        if state is not None:
+            state.bound = None
+            state.reason = "ordinary solve raised"
+            state.result = None
+            state.finish()

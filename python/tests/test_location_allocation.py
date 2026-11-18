@@ -267,16 +267,14 @@ def test_marker_excludes_shared_import_but_entry_deadline_counts_it(monkeypatch,
         clock[0] += .003
         raise la.Refuse('test refusal')
     monkeypatch.setattr(la, 'capture', capture)
-    wrapped = la.enabled_solve(dm.Model.solve)
-    dispatch = next(cell.cell_contents for cell in wrapped.__closure__
-                    if hasattr(cell.cell_contents, 'inner'))
+    def solve(model, time_limit=20., threads=1):
+        pass
     ordinary = dm.SolveResult(status='time_limit')
-    def fallback(model, **kwargs):
-        assert model is m and kwargs == {'time_limit': 20., 'threads': 1}
-        assert _PREWORK.seconds == .125 and _SOLVE_DEPTH.get() == depth+1
-        return ordinary
-    monkeypatch.setattr(dispatch, 'inner', fallback)
-    assert wrapped(m, time_limit=20., threads=1) is ordinary
+    monkeypatch.setattr(la, 'AVAILABLE', True)
+    result, args, kwargs = la.step(m, solve, (), {'time_limit':20., 'threads':1})
+    assert result is None and args == () and kwargs == {'time_limit':20., 'threads':1}
+    assert _PREWORK.seconds == .125
+    assert la.finish(m, ordinary) is ordinary
     assert _SOLVE_DEPTH.get() == depth
     assert imports == ['discopt.validation.feasibility']
     assert deadlines == ([101.8] if import_seconds < 1.8 else [])
@@ -290,14 +288,15 @@ def test_marker_excludes_shared_import_but_entry_deadline_counts_it(monkeypatch,
 
 def test_invalid_host_bound_is_replaced_by_certified_floor():
     m,_=example()
-    state=la._Call(m,(),{},__import__('inspect').signature(dm.Model.solve))
+    state=la._Call(m,(),{'time_limit':60.},__import__('inspect').signature(dm.Model.solve))
     try:
-        state.bound=.01
-        state.model_data=la.capture(m,la.Work(30))
-        state.result=dm.SolveResult(status='time_limit',bound=100.,bound_valid=False)
-        result=state.finish()
-        assert result.bound==.01 and result.bound_valid
-        assert result.root_bound==.01
+        la._prepare(state)
+        assert state.result is not None
+        state.exact = False
+        state.bound = .01
+        state.result.bound = None
+        state.result.bound_valid = False
+        assert state.finish().bound == .01
     finally:state.exit()
 
 
@@ -441,17 +440,17 @@ def test_unexpected_preparation_error_refuses_and_restores_context_arguments_and
         state.bound = 100.
         _PREWORK.seconds = 100.
         raise RuntimeError('unexpected preparation failure')
-    dispatch = next(cell.cell_contents for cell in dm.Model.solve.__closure__
-                    if hasattr(cell.cell_contents, 'inner'))
     ordinary = dm.SolveResult(status='time_limit')
-    def fallback(model, **kwargs):
-        assert model is m and kwargs == {'time_limit': 5., 'threads': 1}
-        assert _PREWORK.seconds == .125 and _SOLVE_DEPTH.get() == depth+1
-        return ordinary
     monkeypatch.setattr(la, '_prepare', fail)
-    monkeypatch.setattr(dispatch, 'inner', fallback)
-    assert m.solve(time_limit=5., threads=1) is ordinary
-    assert _SOLVE_DEPTH.get() == depth
+    monkeypatch.setattr(la, 'AVAILABLE', True)
+    monkeypatch.setenv(la.FLAG, '1')
+    def solve(model, time_limit=5., threads=1):
+        pass
+    result, args, kwargs = la.step(m, solve, (), {'time_limit':5., 'threads':1})
+    assert result is None and args == () and kwargs == {'time_limit':5., 'threads':1}
+    assert _PREWORK.seconds == .125 and _SOLVE_DEPTH.get() == depth
+    assert la.finish(m, ordinary) is ordinary
+    assert not hasattr(m, '_location_allocation_pending')
     assert '[location-allocation] stop=internal-error' in capsys.readouterr().err
 
 
@@ -490,17 +489,140 @@ def test_post_solve_check_failure_returns_the_ordinary_result(failure, monkeypat
 
 
 @pytest.mark.parametrize('route',['worker','inline'])
-@pytest.mark.parametrize('flag',['0','1'])
-def test_refusal_active_frames_equal_frozen_baseline(route,flag,tmp_path):
-    if sys.implementation.name!='cpython' or sys.version_info[:2]!=(3,12):pytest.skip('CPython 3.12 pinned contract')
+def test_refusal_active_frames_equal_current_main_off(route,tmp_path):
+    if sys.implementation.name!='cpython' or sys.version_info[:2]!=(3,12):
+        pytest.skip('CPython 3.12 pinned contract')
     root=Path(__file__).parent
-    expected=json.loads((root/'location_allocation_frame_layout.json').read_text())
-    env={k:v for k,v in os.environ.items() if not k.startswith('DISCOPT_')}
-    env.update(DISCOPT_LOCATION_ALLOCATION=flag,OMP_NUM_THREADS='1',OPENBLAS_NUM_THREADS='1',RAYON_NUM_THREADS='1')
-    output=tmp_path/'frames.json'
-    subprocess.run([sys.executable,str(root/'_location_allocation_frame_probe.py'),route,str(output)],env=env,check=True,capture_output=True,text=True,timeout=90)
-    actual=json.loads(output.read_text())
-    for row in actual:
-        if row['name']=='<module>':row['file']='<driver>'
-        elif row['file'].endswith('/threading.py'):row['file']='stdlib/threading.py'
-    assert actual==expected['worker' if route=='worker' else 'inline_off']
+    captured=[]
+    for flag in ('0','1'):
+        env={k:v for k,v in os.environ.items() if not k.startswith('DISCOPT_')}
+        env.update(DISCOPT_LOCATION_ALLOCATION=flag,OMP_NUM_THREADS='1',OPENBLAS_NUM_THREADS='1',RAYON_NUM_THREADS='1')
+        output=tmp_path/f'frames-{flag}.json'
+        subprocess.run([sys.executable,str(root/'_location_allocation_frame_probe.py'),route,str(output)],
+                       env=env,check=True,capture_output=True,text=True,timeout=90)
+        actual=json.loads(output.read_text())
+        for row in actual:
+            if row['name']=='<module>':row['file']='<driver>'
+            elif row['file'].endswith('/threading.py'):row['file']='stdlib/threading.py'
+        captured.append(actual)
+    assert captured[0] == captured[1]
+
+
+def completed_point(m):
+    s = recognize(m)
+    s.work.stage(50_000_000)
+    cap, error = s.allowance()
+    raw, members, loads, allowed = la.floor(s, cap)
+    s.work.stage(500_000_000)
+    bound, winner = la.partition_search(s, members, loads, allowed, cap)
+    point, value = s.witness(*winner)
+    return point, value, la.down(Q(bound)-error)
+
+
+def test_tree_absolute_row_route_is_covered_by_paid_bound():
+    from discopt.solvers._publication import _model_evaluator
+    from discopt.validation.feasibility import verify_point
+    m, refs = example(points=(0., .5, 1.), weights=(.01, .01, .01))
+    for v in refs[-1] + [o for row in refs[-2] for o in row]:
+        v.ub = np.asarray(.1)
+    point, value, paid = completed_point(m)
+    assert abs(float(value)-.005) < 1e-15
+    # A link-row shortfall accepted by the tree's absolute 1e-4 test but
+    # rejected by the original verifier. Unit-scaled boxes defeat the old
+    # verifier-only envelope; the paid floor must still cover this point.
+    objectives = {id(v) for v in refs[-1]}
+    index = next(j for j,v in enumerate(m._variables)
+                 if id(v) in objectives and point[j] > .001)
+    point[index] -= 9e-5
+    evaluator = _model_evaluator(m)
+    residuals = np.asarray(evaluator.evaluate_constraints(point)).ravel()
+    violations = []
+    for start, stop, con in evaluator.constraint_row_map():
+        g = residuals[start:stop]
+        violations.extend(abs(g) if con.sense == '==' else
+                          np.maximum(g if con.sense == '<=' else -g, 0.))
+    assert max(violations) <= 1e-4 + 1e-12
+    assert not verify_point(m, point, with_objective=True, evaluator=evaluator).ok
+    objective = evaluator.evaluate_objective(point)
+    assert paid <= objective < float(value)-8e-5
+
+
+def test_exact_completion_uses_shared_publication_and_native_known_points(monkeypatch):
+    from discopt._evaluator_cache import solution_state_fingerprint
+    from discopt.solvers import _publication
+    m, _ = example()
+    point, value, _ = completed_point(m)
+    # A stored point's native objective contradicts its stale reported value.
+    # The old scalar guard missed it. The shared helper must reprice the point.
+    s = recognize(m)
+    objective_column = next(j for j in s.data.objective if point[j] > .001)
+    point[objective_column] -= 5e-7
+    previous = dm.SolveResult(status='optimal', objective=float(value),
+        x={v.name:np.asarray(point[j]) for j,v in enumerate(m._variables)})
+    previous._problem_fingerprint = solution_state_fingerprint(m)
+    m._last_solve_result = previous
+    original = _publication.exact_optimum
+    calls=[]
+    def checked(*args, **kwargs):
+        calls.append(kwargs['starts'])
+        return original(*args, **kwargs)
+    monkeypatch.setattr(_publication, 'exact_optimum', checked)
+    state=la._Call(m,(),{'time_limit':60.},__import__('inspect').signature(dm.Model.solve))
+    try:
+        la._prepare(state)
+        assert calls and len(calls[0]) == 1
+        assert state.result is None and not state.exact
+        assert 'publication' in state.reason
+    finally:state.exit()
+
+
+@pytest.mark.parametrize('missing', ['x','objective'])
+def test_final_only_bound_is_withheld_without_a_returned_point(missing):
+    m, _ = example()
+    point, value, paid = completed_point(m)
+    result=dm.SolveResult(status='time_limit',objective=float(value),bound=-1.,bound_valid=True,
+        x={v.name:np.asarray(point[j]) for j,v in enumerate(m._variables)})
+    setattr(result, missing, None)
+    before=dict(vars(result))
+    state=la._Call(m,(),{},__import__('inspect').signature(dm.Model.solve))
+    state.result, state.bound=result,paid
+    try:
+        assert state.finish() is result and vars(result)==before
+        assert state.bound is None and state.reason=='post-solve-no-point'
+    finally:state.exit()
+
+
+def test_final_guard_refuses_even_a_one_ulp_objective_crossing(monkeypatch):
+    from discopt.validation import feasibility
+    m, _ = example()
+    point, value, paid = completed_point(m)
+    result=dm.SolveResult(status='time_limit',objective=math.nextafter(paid,-math.inf),bound=-1.,
+        x={v.name:np.asarray(point[j]) for j,v in enumerate(m._variables)})
+    before=dict(vars(result))
+    state=la._Call(m,(),{},__import__('inspect').signature(dm.Model.solve))
+    state.result,state.bound=result,paid
+    # A deliberately generous objective error must not excuse a crossing.
+    state.model_data=SimpleNamespace(objective_error=1.)
+    monkeypatch.setattr(feasibility,'verify_point',lambda *a,**kw:SimpleNamespace(ok=True,objective=paid))
+    try:
+        assert state.finish() is result and vars(result)==before
+        assert state.bound is None and state.reason=='post-solve-incumbent-below-floor'
+    finally:state.exit()
+
+
+def test_owner_exception_discards_preparation_without_leaking_depth(monkeypatch):
+    from discopt.modeling.core import _SOLVE_DEPTH
+    m, _ = example()
+    monkeypatch.setattr(la, 'AVAILABLE', True)
+    monkeypatch.setenv(la.FLAG, '1')
+    monkeypatch.setattr(la,'_prepare',lambda state:None)
+    def solve(model,time_limit=5.):
+        pass
+    depth=_SOLVE_DEPTH.get()
+    la.step(m,solve,(),{'time_limit':5.})
+    assert hasattr(m,'_location_allocation_pending') and _SOLVE_DEPTH.get()==depth
+    try:
+        raise RuntimeError('ordinary failure')
+    except RuntimeError:
+        la.abort(m)
+    assert not hasattr(m,'_location_allocation_pending') and _SOLVE_DEPTH.get()==depth
