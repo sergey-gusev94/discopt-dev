@@ -171,39 +171,43 @@ def capture_rows(model, work):
         # Every accepted point must round to a binary point that satisfies the
         # row exactly: the largest row tolerance of any acceptance route, plus
         # source evaluation error, stays below the integer gap of one.
-        delta = Q(1, 100000)
+        delta = INTEGRALITY
         eta = gamma(p.operations+work.visits+4)*p.magnitude*(1+delta)
-        if premise_allowance(coefficients, row.rhs, side, delta)+eta >= 1:
+        if premise_allowance(coefficients, integer(row.rhs), delta)+eta >= 1:
             raise Refuse("premise rounding guard")
         rows.append((coefficients, lower, upper))
     return Source(list(vs), rows)
 
 
-# Exact values of the binary64 row tolerances of Discopt's acceptance routes.
+# Exact values of the binary64 tolerances of Discopt's acceptance routes.
+INTEGRALITY = Q(1e-5)         # tree and verifier integrality distance
 _TREE_ROW_TOL = Q(1e-4)       # search tree: absolute, at the unrounded point
 _MATRIX_ROW_TOL = Q(1e-6)     # matrix-form and heuristic checks: 1e-6 + 1e-9*sum|a_j x_j|
 _MATRIX_ROW_RTOL = Q(1e-9)
 _VERIFIER_ROW_TOL = Q(1e-6)   # verifier: 1e-6*max(1, |rhs|, max|a_j x_j|), at the snapped point
-# A threshold computed in binary64 from these constants can exceed its exact value
-# by a few units in the last place.
+# The final multiplication and addition of a computed threshold round up by at
+# most one unit in the last place each.
 _THRESHOLD_ROUNDING = 1+Q(1, 2**50)
 
 
-def premise_allowance(coefficients, rhs, side, delta):
+def premise_allowance(coefficients, rhs, delta):
     """Largest residual an accepted point can carry into the rounded row.
 
     Routes that check the unrounded point accept the tree's absolute tolerance or
     the matrix-form tolerance, and rounding a coordinate by at most ``delta``
     moves the row by ``delta*||a||_1``. The verifier checks the snapped point, so
     its tolerance enters without the rounding term. ``|x_j| <= 1+delta`` bounds the
-    row scales of accepted binary coordinates.
+    row scales of accepted binary coordinates; the computed matrix-form row scale
+    carries the summation error of its terms. The verifier's anchor uses the
+    constraint's stored right-hand side, and its point is snapped, so ``|x_j| <= 1``.
     """
     norm = sum(abs(a) for a in coefficients.values())
     largest = max((abs(a) for a in coefficients.values()), default=0)
     reach = 1+delta
-    matrix = (_MATRIX_ROW_TOL+_MATRIX_ROW_RTOL*norm*reach)*_THRESHOLD_ROUNDING
+    scale = norm*reach*(1+gamma(len(coefficients)+2))
+    matrix = (_MATRIX_ROW_TOL+_MATRIX_ROW_RTOL*scale)*_THRESHOLD_ROUNDING
     unrounded = max(_TREE_ROW_TOL, matrix)+delta*norm
-    anchor = max(Q(1), abs(integer(rhs)), abs(Q(side)), largest*reach)
+    anchor = max(Q(1), abs(Q(rhs)), Q(largest))
     snapped = _VERIFIER_ROW_TOL*anchor*_THRESHOLD_ROUNDING
     return max(unrounded, snapped)
 
@@ -572,7 +576,7 @@ def down(x):
 
 
 def weakened(s, certificate):
-    delta = Q(1, 100000)
+    delta = INTEGRALITY
     perturbation = delta*sum(map(abs, s.linear))
     perturbation += (2*delta+delta*delta)*sum(abs(s.pair[i][j]) for i in range(len(s.linear))
                                            for j in range(i+1, len(s.linear)))

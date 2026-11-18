@@ -140,27 +140,24 @@ def test_premise_pays_matrix_row_tolerance():
     x, y = m.binary("x"), m.binary("y")
     m.subject_to(99988*x+y <= 99988)
     m.minimize(x*y)
-    delta = Q(1, 100000)
-    norm = 99989
-    matrix = Q(1e-6)+Q(1e-9)*norm*(1+delta)
-    assert matrix > Q(1e-4)
-    body = m._constraints[0].body
+    delta = ca.INTEGRALITY
+    allowance = ca.premise_allowance({0: 99988, 1: 1}, 0, delta)
+    assert allowance-delta*99989 > Q(1e-4)
     walk = work()
-    p = ca.polynomial(body, {id(x): 0, id(y): 1}, walk, linear=True)
+    p = ca.polynomial(m._constraints[0].body, {id(x): 0, id(y): 1}, walk, linear=True)
 
     def eta(visits):
         return ca.gamma(p.operations+visits+4)*p.magnitude*(1+delta)
 
-    # Smallest visit count whose eta reaches the larger tolerance's margin.
-    margin = 1-delta*norm-matrix
+    # Smallest visit count whose eta uses up the margin left by the allowance.
     lo, hi = 0, 1
-    while eta(hi) < margin:
+    while eta(hi)+allowance < 1:
         hi *= 2
     while lo < hi:
         mid = (lo+hi)//2
-        lo, hi = (mid+1, hi) if eta(mid) < margin else (lo, mid)
-    assert Q(1e-4)+eta(lo)+delta*norm < 1  # the tree tolerance alone would admit the row
-    assert ca.premise_allowance({0: 99988, 1: 1}, 99988, 99988, delta)+eta(lo) >= 1
+        lo, hi = (mid+1, hi) if eta(mid)+allowance < 1 else (lo, mid)
+    # The tree's absolute tolerance alone would admit the row there.
+    assert Q(1, 10000)+eta(lo)+Q(1, 100000)*99989 < 1
     w = work()
     w.visits = lo-walk.visits
     with pytest.raises(ca.Refuse, match="premise rounding guard"):
@@ -168,6 +165,28 @@ def test_premise_pays_matrix_row_tolerance():
     w = work()
     w.visits = lo-walk.visits-10**4
     assert len(ca.capture_rows(m, w).rows) == 1
+
+
+def test_premise_pays_verifier_row_tolerance():
+    # The verifier checks the snapped point against 1e-6*max(1, |rhs|, ...), so a
+    # stored right-hand side of 1e6 lets it accept an integer violation of one.
+    delta = ca.INTEGRALITY
+    assert ca.premise_allowance({0: 1, 1: 1}, 10**6, delta) >= 1
+    assert ca.premise_allowance({0: 1, 1: 1}, 0, delta) < Q(1, 1000)
+
+
+def test_premise_tolerances_match_discopt():
+    from discopt import solver
+    from discopt._relax import primal_heuristics
+    from discopt.validation import feasibility
+
+    assert ca._TREE_ROW_TOL == Q(solver._SOURCE_ROW_TOL)
+    assert ca.INTEGRALITY == Q(solver._TREE_INTEGRALITY_TOL) == Q(feasibility.INT_TOL)
+    assert ca._VERIFIER_ROW_TOL == Q(feasibility.ABS_TOL)
+    for check in (solver._matrix_solution_feasible, primal_heuristics._check_constraint_feasibility):
+        parameters = inspect.signature(check).parameters
+        assert Q(parameters["tol"].default) == ca._MATRIX_ROW_TOL
+        assert Q(parameters["rtol"].default) == ca._MATRIX_ROW_RTOL
 
 
 def test_near_binary_allowance_and_directed_rounding():
