@@ -295,8 +295,15 @@ def test_array_bounds_rebuilt_by_numpy_unpickling_are_refrozen():
 
 
 def _stamp_of(m):
-    attrs, _, _ = m.__getstate__()
-    return attrs["_pickle_format"]
+    import discopt.modeling.core as core
+
+    scopes = getattr(core._PICKLE_SCOPES, "open", 0)
+    try:
+        attrs, _, _ = m.__getstate__()
+        return attrs["_pickle_format"]
+    finally:
+        # Inspecting state bypasses the pickler that normally closes its scope.
+        core._PICKLE_SCOPES.open = scopes
 
 
 def test_pickle_carries_a_format_stamp():

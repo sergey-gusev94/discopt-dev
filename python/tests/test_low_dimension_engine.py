@@ -20,41 +20,37 @@ def test_enabled_build_has_packed_native_engine():
         assert lowdim._lib.ld_minimize_packed is not None
 
 
-def test_owner_frame_is_pinned_to_baseline(monkeypatch):
+def test_owner_frame_matches_main_after_a_refusal(monkeypatch):
+    from discopt import _solve_features
+
     monkeypatch.setattr(core, "_lowdim_try_solve", lowdim.try_solve, raising=False)
+    monkeypatch.setattr(core, "_LOWDIM_AVAILABLE", True)
+    monkeypatch.setattr(_solve_features, "OWNERSHIP_INSTALLED", True)
     code = core._solve_leaves_model_unchanged(lambda *a, **k: None).__code__
-    assert code.co_varnames == (
-        "model",
-        "args",
-        "kwargs",
-        "owner",
-        "result",
-        "solution_state_fingerprint",
+    assert (code.co_nlocals, code.co_cellvars, code.co_freevars, code.co_stacksize) == (
+        13, (), ("fn",), 8
     )
-    assert code.co_cellvars == ()
-    assert code.co_freevars == ("fn",)
-    assert code.co_stacksize == 7
 
-    # Body and worker are unchanged; no helper remains on the ordinary stack.
     @contextmanager
-    def owner(model):
-        yield False
+    def scope(fn, model):
+        yield True
 
-    original = core._solve_owns_model
-    original_enabled = core._LOWDIM_AVAILABLE
-    try:
-        core._solve_owns_model = owner
-        core._LOWDIM_AVAILABLE = True
-        fn = core._solve_leaves_model_unchanged(lambda model: [f.function for f in inspect.stack()])
-        model = dm.Model()
-        x = model.continuous("x", lb=-1, ub=1)
-        model.minimize(x * x)  # structural refusal
-        chain = fn(model)
-        assert "try_solve" not in chain and "_capture" not in chain
-        assert chain[:2] == ["<lambda>", "wrapper"]
-    finally:
-        core._solve_owns_model = original
-        core._LOWDIM_AVAILABLE = original_enabled
+    monkeypatch.setattr(core, "_solve_entry_scope", scope)
+    monkeypatch.setattr(core, "_LOCATION_ALLOCATION_AVAILABLE", False)
+    monkeypatch.setattr(core, "_EXCLUSIVE_REGION_POINTS_AVAILABLE", False)
+    monkeypatch.setattr(core, "_TOURS_AVAILABLE", False)
+    monkeypatch.setattr(core, "_ONEHOT_TRANSPORT_ENABLED", False)
+    monkeypatch.setattr(_solve_features, "enabled", lambda switch: switch == _solve_features.LOWDIM)
+    monkeypatch.setattr(core, "_attach_block_duals", lambda *a: None)
+    monkeypatch.setattr(core, "_check_feature_bounds", lambda *a: None)
+    monkeypatch.setattr(core._dissection_layouts_entry, "AVAILABLE", False)
+    fn = core._solve_leaves_model_unchanged(lambda model: [f.function for f in inspect.stack()])
+    model = dm.Model()
+    x = model.continuous("x", lb=-1, ub=1)
+    model.minimize(x * x)
+    chain = fn(model)
+    assert "try_solve" not in chain and "_capture" not in chain
+    assert chain[:2] == ["<lambda>", "wrapper"]
 
 
 def test_refusal_leaves_budgets_and_model_untouched():
@@ -290,15 +286,12 @@ def test_widened_box_covers_native_accepted_boundary(side):
     result = lowdim.try_solve(
         model, (), {"time_limit": 60.0, "abs_gap_tolerance": 3.0, "gap_tolerance": 0.0}
     )
-    assert result is not None
+    # The widened box has a better exact point outside the stored box. An
+    # ordinary requested-gap closure cannot use the exact-optimum exception.
+    assert result is None
     accepted = 2 + 0.5 * (1e-6 + 2e-4) if upper else 1 - 0.5 * (1e-6 + 1e-4)
     verdict = verify_point(model, [accepted], with_objective=True)
     assert verdict.ok and verdict.objective < (-2 if upper else 1)
-    assert result.bound <= verdict.objective
-    returned = verify_point(model, [float(result.x["x"])], with_objective=True)
-    assert result.objective == returned.objective
-    assert result.node_count == 0
-    assert result.solver_stats["lowdim/cells"] >= 1
 
 
 def test_nested_solve_declines_before_capture(monkeypatch):
@@ -309,3 +302,104 @@ def test_nested_solve_declines_before_capture(monkeypatch):
         assert lowdim.try_solve(_radial_model(), (), {"time_limit": 60.0}) is None
     finally:
         core._SOLVE_DEPTH.reset(token)
+
+
+# Fault-injected engine outputs isolate publication from the box proof. The
+# original model's native evaluator still prices witnesses and known points.
+def _proposed_result(monkeypatch, coordinate, lower, upper=None):
+    import ctypes as C
+
+    def proposed(packed, inp, output):
+        request = C.cast(inp, C.POINTER(lowdim.Input)).contents
+        assert request.relative_gap == 0.0
+        assert request.absolute_gap <= 5e-10
+        result = C.cast(output, C.POINTER(lowdim.Output)).contents
+        result.status = 2
+        result.lower = lower
+        result.upper = lower if upper is None else upper
+        result.point[0] = coordinate
+
+    monkeypatch.setattr(lowdim._lib, "ld_minimize_packed", proposed)
+
+
+@pytest.mark.skipif(not lowdim.AVAILABLE, reason="requires enabled native proof library")
+@pytest.mark.parametrize("maximize", [False, True])
+@pytest.mark.parametrize("source", ["initial", "warm", "last"])
+def test_known_point_between_bound_minus_feastol_and_epsilon_refuses(monkeypatch, maximize, source):
+    import numpy as np
+    from discopt._evaluator_cache import solution_state_fingerprint
+    from discopt.validation.feasibility import verify_point
+
+    model = _radial_model()
+    if maximize:
+        model.maximize(-model._objective.expression)
+    native = verify_point(model, [1e-4], with_objective=True).objective
+    best = verify_point(model, [0.0], with_objective=True).objective
+    assert 1e-9 < abs(native - best) < 1e-6
+    _proposed_result(monkeypatch, 1e-4, -native if maximize else native)
+    options = {"time_limit": 60.0}
+    previous = None
+    if source == "initial":
+        options["initial_point"] = [0.0]
+    elif source == "warm":
+        options["warm_start"] = {"x": [0.0]}
+    else:
+        previous = core.SolveResult(status="optimal", objective=best, x={"x": np.asarray(0.0)})
+        previous._problem_fingerprint = solution_state_fingerprint(model)
+        model._last_solve_result = previous
+    assert lowdim.try_solve(model, (), options) is None
+    if previous is not None:
+        assert model._last_solve_result is previous
+
+
+@pytest.mark.skipif(not lowdim.AVAILABLE, reason="requires enabled native proof library")
+@pytest.mark.parametrize("maximize", [False, True])
+def test_large_offset_native_objective_must_meet_absolute_closing_cap(monkeypatch, maximize):
+    import math
+    from discopt.validation.feasibility import verify_point
+
+    model = _radial_model()
+    expression = 1e8 + model._objective.expression
+    (model.maximize if maximize else model.minimize)(-expression if maximize else expression)
+    native = verify_point(model, [0.0], with_objective=True).objective
+    internal = -native if maximize else native
+    _proposed_result(monkeypatch, 0.0, math.nextafter(internal, -math.inf))
+    assert lowdim.try_solve(model, (), {"time_limit": 60.0}) is None
+
+
+@pytest.mark.skipif(not lowdim.AVAILABLE, reason="requires enabled native proof library")
+def test_shared_publication_gate_is_required(monkeypatch):
+    from discopt.solvers import _publication
+
+    monkeypatch.setattr(_publication, "exact_optimum", lambda *a, **k: None)
+    assert lowdim.try_solve(_radial_model(), (), {"time_limit": 60.0}) is None
+
+
+def test_recentred_twin_refuses_before_capture(monkeypatch):
+    from discopt.solvers import _publication
+
+    monkeypatch.setattr(lowdim, "AVAILABLE", True)
+    monkeypatch.setattr(lowdim, "_capture", lambda *a: pytest.fail("recentred capture"))
+    with _publication.recentred_inner():
+        options = {"time_limit": 123.0}
+        assert lowdim.try_solve(_radial_model(), (), options) is None
+        assert options == {"time_limit": 123.0}
+
+
+@pytest.mark.skipif(not lowdim.AVAILABLE, reason="requires enabled native proof library")
+def test_result_registers_bound_for_final_incumbent_guard():
+    from discopt.solvers import _publication
+
+    model = _radial_model()
+    _publication.open_feature_bounds(model)
+    try:
+        result = lowdim.try_solve(model, (), {"time_limit": 60.0})
+        assert result is not None
+        # A later publication hook reprices the incumbent below this bound.
+        result.objective = result.bound - 2e-9
+        crossed = _publication.check_feature_bounds(model, result)
+        assert crossed == ["low-dimension-engine"]
+        assert not result.bound_valid and not result.gap_certified
+        assert result.status == "feasible"
+    finally:
+        _publication.close_feature_bounds(model)

@@ -11,6 +11,8 @@ name = "_rust"
 crate-type = ["cdylib"]
 
 [dependencies]
+num-bigint = "0.4"
+num-rational = "0.4"
 discopt-core = { path = "../discopt-core" }
 pyo3.workspace = true
 numpy.workspace = true

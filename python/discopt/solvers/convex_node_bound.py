@@ -52,12 +52,14 @@ module exists to remove -- not an interval-arithmetic proof.
 from __future__ import annotations
 
 import logging
+import time
 from typing import Optional
 
 import numpy as np
 import scipy.sparse as sp
 
 from discopt._relax._numeric import FLOAT_EPS, ROUNDOFF_OPS
+from discopt._relax.allocation_dispatch import ROOT_ENABLED as _ALLOCATION_MASTER
 
 logger = logging.getLogger(__name__)
 
@@ -129,7 +131,7 @@ def _as_csr(J, m: int, n: int) -> sp.csr_matrix:
     return out
 
 
-def _solve_row_equilibrated(highspy, new_highs, J, xl, xu, s_lo, s_hi, grad):
+def _solve_row_equilibrated(highspy, new_highs, J, xl, xu, s_lo, s_hi, grad, deadline=None):
     """Solve ``min gradᵀx  s.t.  s_lo <= J x <= s_hi, xl <= x <= xu`` with each row
     divided by its largest coefficient; returns ``(highs, scale, status_name)``.
 
@@ -160,14 +162,19 @@ def _solve_row_equilibrated(highspy, new_highs, J, xl, xu, s_lo, s_hi, grad):
     lp.a_matrix_.start_ = Js.indptr.astype(np.int32)
     lp.a_matrix_.index_ = Js.indices.astype(np.int32)
     lp.a_matrix_.value_ = Js.data
-    h = new_highs(highspy, [("presolve", "off")])
+    if deadline is not None and time.perf_counter() >= deadline:
+        return None, scale, "deadline"
+    options = [("presolve", "off")]
+    if deadline is not None:
+        options.append(("time_limit", max(1e-6, deadline - time.perf_counter())))
+    h = new_highs(highspy, options)
     if h.passModel(lp) == highspy.HighsStatus.kError:
         return h, scale, "refused by HiGHS passModel"
     h.run()
     return h, scale, _status_name(h)
 
 
-def _simplex_dual(J, xl, xu, s_lo, s_hi, grad):
+def _simplex_dual(J, xl, xu, s_lo, s_hi, grad, deadline=None):
     """The row dual of the linearised LP from the in-house Rust simplex, in the
     slack-form convention of :func:`_lp_dual`; ``(y, value)`` or ``(None, reason)``.
 
@@ -192,6 +199,8 @@ def _simplex_dual(J, xl, xu, s_lo, s_hi, grad):
     iu, idn, ie = np.flatnonzero(up), np.flatnonzero(dn), np.flatnonzero(eq)
     A_ub = sp.vstack([Jr[iu], -Jr[idn]], format="csr")
     b_ub = np.r_[s_hi[iu], -s_lo[idn]]
+    if deadline is not None and time.perf_counter() >= deadline:
+        return None, "deadline"
     res = solve_lp(
         np.asarray(grad, dtype=np.float64),
         A_ub=A_ub if b_ub.size else None,
@@ -199,6 +208,7 @@ def _simplex_dual(J, xl, xu, s_lo, s_hi, grad):
         A_eq=Jr[ie] if ie.size else None,
         b_eq=s_lo[ie] if ie.size else None,
         bounds=list(zip(xl, xu)),
+        **({} if deadline is None else {"time_limit": max(0.0, deadline - time.perf_counter())}),
     )
     if res.status != SolveStatus.OPTIMAL or res.objective is None or res.dual_values is None:
         return None, f"Rust simplex {res.status.value}"
@@ -212,7 +222,7 @@ def _simplex_dual(J, xl, xu, s_lo, s_hi, grad):
     return y, float(res.objective)
 
 
-def _lp_dual(sf, J, xl, xu, s_lo, s_hi, grad):
+def _lp_dual(sf, J, xl, xu, s_lo, s_hi, grad, deadline=None):
     """A candidate row dual of the linearised node LP: ``(y, value, "")`` or
     ``(None, None, reason)``.
 
@@ -238,7 +248,16 @@ def _lp_dual(sf, J, xl, xu, s_lo, s_hi, grad):
         highspy = None
         reasons.append("highspy is not installed")
     if highspy is not None:
-        h = _new_highs(highspy, [("presolve", "off")])
+        if deadline is not None and time.perf_counter() >= deadline:
+            return None, None, "deadline"
+        options = [("presolve", "off")]
+        # Only the master starts HiGHS with a one-thread scheduler. Main's
+        # cone-only calls retain their original options when the master is off.
+        if _ALLOCATION_MASTER and deadline is not None:
+            options.extend([("threads", 1), ("parallel", "off")])
+        if deadline is not None:
+            options.append(("time_limit", max(1e-6, deadline - time.perf_counter())))
+        h = _new_highs(highspy, options)
         st, why = _pass_model(h, highspy, sf, integer=False)
         if st == highspy.HighsStatus.kError:
             reasons.append(f"HiGHS refused the LP ({why})")
@@ -249,12 +268,24 @@ def _lp_dual(sf, J, xl, xu, s_lo, s_hi, grad):
                 y = np.asarray(h.getSolution().row_dual, dtype=np.float64)
                 return y, float(h.getInfo().objective_function_value), ""
             reasons.append(f"HiGHS {name}")
-        h, scale, name = _solve_row_equilibrated(highspy, _new_highs, J, xl, xu, s_lo, s_hi, grad)
+        h, scale, name = _solve_row_equilibrated(
+            highspy,
+            _new_highs,
+            J,
+            xl,
+            xu,
+            s_lo,
+            s_hi,
+            grad,
+            **({} if deadline is None else {"deadline": deadline}),
+        )
         if name == "kOptimal":
             y = np.asarray(h.getSolution().row_dual, dtype=np.float64) / scale
             return y, float(h.getInfo().objective_function_value), ""
         reasons.append(f"row-equilibrated HiGHS {name}")
-    y, val = _simplex_dual(J, xl, xu, s_lo, s_hi, grad)
+    y, val = _simplex_dual(
+        J, xl, xu, s_lo, s_hi, grad, **({} if deadline is None else {"deadline": deadline})
+    )
     if y is not None:
         return y, val, ""
     reasons.append(str(val))
@@ -294,6 +325,13 @@ def convex_node_safe_bound(
 def _safe_bound(evaluator, x, node_lb, node_ub, cl, cu, deadline, budget):
     from discopt.solvers.lp_milp_highs import CERT_ABS, CERT_REL, INF, StdForm, certify_lp_dual
 
+    # The owned cone route supplies an absolute clock for every LP source.
+    # Other routes retain their existing call/options unchanged.
+    cone_deadline = getattr(evaluator, "_rotated_cone_deadline", None)
+    if not isinstance(cone_deadline, (int, float)):
+        cone_deadline = None
+    if cone_deadline is not None and time.perf_counter() >= cone_deadline:
+        return None, "deadline"
     lo = np.asarray(node_lb, dtype=np.float64).ravel()
     hi = np.asarray(node_ub, dtype=np.float64).ravel()
     n = lo.shape[0]
@@ -352,7 +390,16 @@ def _safe_bound(evaluator, x, node_lb, node_ub, cl, cu, deadline, budget):
         np.r_[grad, np.zeros(m)], A, np.zeros(m), np.r_[xl, s_lo], np.r_[xu, s_hi], obj_const
     )
 
-    y, lp_val, why = _lp_dual(sf, J, xl, xu, s_lo, s_hi, grad)
+    y, lp_val, why = _lp_dual(
+        sf,
+        J,
+        xl,
+        xu,
+        s_lo,
+        s_hi,
+        grad,
+        **({} if cone_deadline is None else {"deadline": cone_deadline}),
+    )
     if y is None:
         return None, why
     if y.shape != (sf.m,) or not np.all(np.isfinite(y)):

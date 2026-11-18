@@ -1,0 +1,568 @@
+"""Checks a complete-result feature runs before it publishes.
+
+A feature that proves the optimum of the stored model may publish its bound
+without paying the solver's tolerance allowances only as a proved optimum
+(the numerical-safety rules, "Optimum within objective-comparison precision").
+:func:`exact_optimum` runs the checks that rule asks of the result:
+
+* the witness passes the native check of the original model, with its objective
+  (``verify_point(..., with_objective=True)``);
+* the native objective ``v`` of the witness and the published bound ``m`` satisfy
+  ``|v - m| <= min(abs_gap_tolerance, 1e-9)``, compared exactly;
+* no known point lies more than that below ``m`` (above it, for a
+  maximization);
+* the published pair passes the solver's gap test;
+* the attempt is not part of a recentred twin's solve (:func:`recentred`).
+
+The features run before any search, so the only possible incumbents are the
+caller's start points (``initial_point``, and the point in ``warm_start``) and
+the point of the model's last successful solve, while the model is unchanged
+since (:func:`start_points`). Such a point is treated as a possible incumbent
+whether or not it is feasible, so no acceptance route needs to be named: it is
+priced natively at the point as given and at its integer rounding, and the
+attempt refuses if either value beats the bound, or if the point cannot be
+priced. Native evaluation uses the model's own evaluator, the one the solver
+itself prices with; on a refusal, the caches building it attached to the model
+are removed again.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+from contextlib import contextmanager
+from contextvars import ContextVar
+from fractions import Fraction
+
+import numpy as np
+
+_logger = logging.getLogger(__name__)
+
+#: The exception's cap on the closing gap, in objective units.
+CLOSING_CAP = Fraction(1, 10**9)
+
+
+# --- Recentred inner solves -------------------------------------------------------
+#
+# ``Model.solve`` may solve a recentred twin of the caller's model
+# (``modeling/_recentre.py``) and map its result back. The twin folds the shifted
+# constants in binary64, so it is not exactly the same function: a certificate
+# for the exactly feasible points of the twin is not one for the original model,
+# and the twin's evaluator prices a witness differently from the original's. No
+# proved optimum is therefore published from inside the twin's solve, including
+# from any model the solver derives from the twin there. The ordinary routes of
+# the twin's solve are unchanged.
+
+_RECENTRED_INNER: ContextVar = ContextVar("discopt_recentred_inner", default=False)
+
+
+@contextmanager
+def recentred_inner():
+    """Mark the code inside as part of a recentred twin's solve."""
+    token = _RECENTRED_INNER.set(True)
+    try:
+        yield
+    finally:
+        _RECENTRED_INNER.reset(token)
+
+
+def recentred(model=None) -> bool:
+    """Whether a solve of ``model`` here is part of a recentred twin's solve."""
+    return bool(_RECENTRED_INNER.get()) or bool(getattr(model, "_recentre_inner", False))
+
+
+#: Largest objective-plus-row tree, counted with every shared subexpression
+#: repeated, that the native check is asked to evaluate.
+TREE_LIMIT = 1 << 20
+
+
+def _children(e):
+    from discopt.modeling.core import (
+        BinaryOp,
+        FunctionCall,
+        IndexExpression,
+        MatMulExpression,
+        SumExpression,
+        SumOverExpression,
+        UnaryOp,
+    )
+
+    if isinstance(e, (BinaryOp, MatMulExpression)):
+        return (e.left, e.right)
+    if isinstance(e, UnaryOp):
+        return (e.operand,)
+    if isinstance(e, FunctionCall):
+        return tuple(e.args)
+    if isinstance(e, SumExpression):
+        return (e.operand,)
+    if isinstance(e, SumOverExpression):
+        return tuple(e.terms)
+    if isinstance(e, IndexExpression):
+        return (e.base,)
+    return getattr(e, "args", None) or ()
+
+
+def _within_tree_limit(model) -> bool:
+    """Whether the stored expressions, with shared nodes repeated, fit :data:`TREE_LIMIT`.
+
+    The count is linear in the distinct nodes, so a DAG whose paths explode is
+    refused before native evaluation can expand it.
+    """
+    roots = [model._objective.expression]
+    roots += [c.body for c in model._constraints if getattr(c, "body", None) is not None]
+    sizes: dict[int, int] = {}
+    total = 0
+    for root in roots:
+        stack = [(root, False)]
+        while stack:
+            e, done = stack.pop()
+            key = id(e)
+            if key in sizes:
+                continue
+            children = _children(e)
+            if not done:
+                stack.append((e, True))
+                stack.extend((c, False) for c in children if id(c) not in sizes)
+                continue
+            sizes[key] = min(TREE_LIMIT + 1, 1 + sum(sizes[id(c)] for c in children))
+        total += sizes[id(root)]
+        if total > TREE_LIMIT:
+            return False
+    return True
+
+
+def closing_epsilon(abs_gap_tolerance) -> Fraction:
+    """``min(abs_gap_tolerance, 1e-9)`` exactly, from the caller's tolerance.
+
+    ``None`` is the solver's default absolute gap tolerance.
+    """
+    from discopt.solver import _resolve_abs_gap_tolerance
+
+    return min(Fraction(_resolve_abs_gap_tolerance(abs_gap_tolerance)), CLOSING_CAP)
+
+
+def start_points(initial_point=None, warm_start=None, model=None) -> list:
+    """The possible incumbents before any search of ``model``.
+
+    The start points a solve was given and, when ``model`` is passed, the point
+    of its last successful solve if the model has not changed since. A saved
+    point that cannot be read is listed as None, which counts as beating any bound.
+    """
+    points = []
+    previous = getattr(model, "_last_solve_result", None) if model is not None else None
+    if previous is not None and getattr(previous, "x", None) is not None:
+        from discopt._evaluator_cache import solution_state_fingerprint
+
+        try:
+            if getattr(previous, "_problem_fingerprint", None) == solution_state_fingerprint(
+                model
+            ):
+                from discopt.warm_start import primal_point_from_result
+
+                points.append(primal_point_from_result(model, previous, clamp=False))
+        except Exception:  # noqa: BLE001 - an unreadable point may be an incumbent
+            points.append(None)
+    if initial_point is not None:
+        points.append(initial_point)
+    if isinstance(warm_start, dict):
+        if warm_start.get("x") is not None:
+            points.append(warm_start["x"])
+    elif warm_start is not None:
+        # A form this module cannot read may still carry a point.
+        points.append(None)
+    return points
+
+
+def _start_beats(model, point, bound, epsilon, maximize, evaluator) -> bool:
+    """Whether ``point`` may price below ``bound - epsilon`` (above, if maximizing).
+
+    ``bound`` and ``epsilon`` are exact. None, a point that could not be read,
+    beats every bound.
+    """
+    if point is None:
+        return True
+    try:
+        from discopt.validation.feasibility import snap_integers
+
+        if evaluator is None:
+            evaluator = _model_evaluator(model)
+        x = np.asarray(point, dtype=np.float64).ravel()
+        values = [evaluator.evaluate_objective(x)]
+        values.append(evaluator.evaluate_objective(snap_integers(model, x)))
+    except Exception:  # noqa: BLE001 - an unpriced point may be an incumbent
+        return True
+    for value in values:
+        value = float(value)
+        if not math.isfinite(value):
+            return True
+        # ``evaluate_objective`` minimizes the negation of a maximization.
+        difference = Fraction(-value if maximize else value) - bound
+        if difference > epsilon if maximize else difference < -epsilon:
+            return True
+    return False
+
+
+def _drop_new_caches(model, before):
+    """Remove what native evaluation attached to ``model`` since ``before``."""
+    for key in set(vars(model)) - before:
+        del vars(model)[key]
+
+
+def _model_evaluator(model):
+    """The native evaluator the solver prices ``model`` with."""
+    from discopt._tape_nlp_evaluator import make_evaluator
+
+    return make_evaluator(model)
+
+
+def starts_beat(model, starts, bound, *, epsilon=0, evaluator=None) -> bool:
+    """Whether a known point may price below ``bound - epsilon`` (above, if maximizing).
+
+    A paid bound (``epsilon`` 0) is refused when it exceeds any incumbent, so a
+    point that cannot be priced counts as beating it. A ``Fraction`` bound is
+    compared exactly; any other bound is read as binary64.
+    """
+    from discopt.modeling.core import ObjectiveSense
+
+    if not starts:
+        return False
+    before = set(vars(model))
+    maximize = model._objective.sense == ObjectiveSense.MAXIMIZE
+    try:
+        bound = bound if isinstance(bound, Fraction) else Fraction(float(bound))
+        if evaluator is None:
+            evaluator = _model_evaluator(model)
+        beats = any(
+            _start_beats(model, p, bound, Fraction(epsilon), maximize, evaluator)
+            for p in starts
+        )
+    except Exception:  # noqa: BLE001 - an unpriced point may be an incumbent
+        beats = True
+    if beats:
+        _drop_new_caches(model, before)
+    return beats
+
+
+def exact_optimum(model, x, bound, **options):
+    """Return ``(objective, bound)`` to publish as a proved optimum, or None.
+
+    See :func:`_exact_optimum`. A refusal removes the caches its native checks
+    attached to ``model``. Inside a recentred twin's solve it always refuses
+    (:func:`recentred`).
+    """
+    if recentred(model):
+        return None
+    before = set(vars(model))
+    published = _exact_optimum(model, x, bound, **options)
+    if published is None:
+        _drop_new_caches(model, before)
+    return published
+
+
+def _exact_optimum(
+    model,
+    x,
+    bound,
+    *,
+    gap_tolerance,
+    abs_gap_tolerance,
+    exact=None,
+    starts=(),
+    evaluator=None,
+):
+    """Return ``(objective, bound)`` to publish as a proved optimum, or None.
+
+    ``x`` is the stored witness, flat over ``model._variables``. ``bound`` is the
+    binary64 bound in model units, already rounded outward from the proved value
+    (down for a minimization, up for a maximization). ``exact`` is the proved
+    value itself, in model units, when it differs from ``bound``: the witness
+    must then lie within the closing gap of both, and start points are compared
+    with ``exact``. The returned objective is
+    the witness's native objective; the returned bound is ``bound``, moved onto
+    the objective when native pricing lies a few units in the last place on its
+    far side, so the pair is ordered. ``evaluator`` is the native evaluator of
+    ``model`` to use; None selects the default one.
+    """
+    from discopt.modeling.core import ObjectiveSense
+    from discopt.solvers._gap import BOUND_INF
+    from discopt.validation.feasibility import verify_point
+
+    bound = float(bound)
+    if not math.isfinite(bound) or abs(bound) >= BOUND_INF:
+        return None
+    epsilon = closing_epsilon(abs_gap_tolerance)
+    if not _within_tree_limit(model):
+        return None
+    if evaluator is None:
+        try:
+            evaluator = _model_evaluator(model)
+        except Exception:  # noqa: BLE001 - no native check, no publication
+            return None
+    check = verify_point(
+        model, np.asarray(x, dtype=np.float64), with_objective=True, evaluator=evaluator
+    )
+    if not check.ok or check.objective is None or not math.isfinite(check.objective):
+        return None
+    objective = float(check.objective)
+    if abs(objective) >= BOUND_INF:
+        return None
+    maximize = model._objective.sense == ObjectiveSense.MAXIMIZE
+    reference = Fraction(bound) if exact is None else Fraction(exact)
+    if Fraction(bound) < reference if maximize else Fraction(bound) > reference:
+        return None  # not rounded outward
+    if any(abs(Fraction(objective) - end) > epsilon for end in (Fraction(bound), reference)):
+        return None
+    if any(_start_beats(model, p, reference, epsilon, maximize, evaluator) for p in starts):
+        return None
+    published = max(bound, objective) if maximize else min(bound, objective)
+    from discopt.solver import _gap_values_converged, _resolve_abs_gap_tolerance
+
+    upper, lower = (published, objective) if maximize else (objective, published)
+    if not _gap_values_converged(
+        upper, lower, float(gap_tolerance), _resolve_abs_gap_tolerance(abs_gap_tolerance)
+    ):
+        return None
+    return objective, published
+
+
+# --- The final check of feature bounds -------------------------------------------
+#
+# A feature that installs a paid bound on a result compares it with the incumbents
+# it can see at that moment. ``Model.solve`` may still merge a fallback, adopt a
+# repaired point or reprice the incumbent afterwards, and other publication hooks
+# run after it. Every feature bound installed during the outermost solve is
+# therefore recorded with a digest of the problem it bounds, and each model's
+# outermost solve exit compares the records for its problem, strictly, with its
+# final incumbent at its checked native price.
+
+_FEATURE_BOUNDS = None
+
+
+def _feature_bounds():
+    global _FEATURE_BOUNDS
+    if _FEATURE_BOUNDS is None:
+        from contextvars import ContextVar
+
+        _FEATURE_BOUNDS = ContextVar("discopt_feature_bounds", default=None)
+    return _FEATURE_BOUNDS
+
+
+#: Model attributes that carry rows, objectives or values outside the expression
+#: DAG. A model with any of them is compared only with itself.
+_SIDE_SEMANTICS = (
+    "_parameters",
+    "_builder",
+    "_builder_linear_blocks",
+    "_builder_linear_objective",
+    "_builder_quadratic_objective",
+    "_complementarities",
+    "_gdp_factory_disjunctions",
+    "_gdp_factory_disjuncts",
+    "_piecewise_domains",
+)
+
+
+def problem_digest(model):
+    """A structural digest of ``model``'s objective, rows and variable boxes.
+
+    Equal for a copy of the same problem, different for a transformed or
+    restricted one (another objective, an added row or a tightened box). A model
+    with rows, objectives or parameters outside its expressions gets a digest
+    of its own identity.
+    """
+    if any(getattr(model, name, None) for name in _SIDE_SEMANTICS):
+        return ("identity", id(model))
+    hashes: dict[int, int] = {}
+
+    def node_hash(root):
+        stack = [(root, False)]
+        while stack:
+            e, done = stack.pop()
+            key = id(e)
+            if key in hashes:
+                continue
+            children = _children(e)
+            if not done:
+                stack.append((e, True))
+                stack.extend((c, False) for c in children if id(c) not in hashes)
+                continue
+            if hasattr(e, "_index") and type(e).__name__ == "Variable":
+                own = ("v", e._index, tuple(getattr(e, "shape", ())))
+            elif type(e).__name__ == "Constant":
+                value = np.asarray(e.value)
+                own = ("c", value.shape, value.tobytes())
+            else:
+                own = (
+                    type(e).__name__,
+                    getattr(e, "op", None),
+                    getattr(e, "func_name", None),
+                    repr(getattr(e, "index", None)),
+                    repr(getattr(e, "axis", None)),
+                )
+            hashes[key] = hash((own, tuple(hashes[id(c)] for c in children)))
+        return hashes[id(root)]
+
+    rows = []
+    for c in model._constraints:
+        body = getattr(c, "body", None)
+        if body is None:
+            return ("identity", id(model))  # a nonalgebraic row
+        rows.append((node_hash(body), getattr(c, "sense", None), repr(getattr(c, "rhs", None))))
+    boxes = tuple(
+        (
+            np.asarray(v.lb, dtype=float).tobytes(),
+            np.asarray(v.ub, dtype=float).tobytes(),
+            str(v.var_type),
+        )
+        for v in model._variables
+    )
+    objective = model._objective
+    head = None if objective is None else (node_hash(objective.expression), str(objective.sense))
+    return hash((head, tuple(rows), boxes))
+
+
+class _Record:
+    """The feature bounds of one outermost solve; closed when that solve exits."""
+
+    def __init__(self, opener):
+        self.open = True
+        self.opener = opener  # id of the model whose entry opened it
+        self.items = []  # (name, bound, model)
+
+
+def record_feature_bound(name, bound, model) -> None:
+    """Record that feature ``name`` installed ``bound`` (model units) for ``model``.
+
+    The problem is identified when the record is checked, after the solve has
+    restored any rows it added.
+    """
+    record = _feature_bounds().get()
+    if record is None or not record.open or bound is None or not math.isfinite(float(bound)):
+        return
+    record.items.append((name, float(bound), model))
+
+
+def open_feature_bounds(model) -> None:
+    """Start the record of an outermost solve, unless one is open.
+
+    A solve nested in another (of a clone, a sub-problem, or another model)
+    keeps the open record, so the caller's records survive it. Every record is
+    closed by the exit of the entry that opened it, also on an exception.
+    """
+    record = _feature_bounds().get()
+    if record is None or not record.open:
+        _feature_bounds().set(_Record(id(model)))
+
+
+def finish_owner(model, result, depth) -> None:
+    """At an owner's exit: check its problem's records; close a record this
+    entry opened outside any ``Model.solve`` (a direct ``solve_model`` call)."""
+    check_feature_bounds(model, result)
+    if depth == 0:
+        close_feature_bounds(model)
+
+
+def close_feature_bounds(model=None) -> None:
+    """End the record (at the outermost exit, also on an exception), also for
+    contexts copied from the solve. With ``model``, only the record its own
+    entry opened: a solve nested in another's leaves that one open."""
+    var = _feature_bounds()
+    record = var.get()
+    if record is not None and model is not None and record.opener != id(model):
+        return
+    if record is not None:
+        record.open = False
+    var.set(None)
+
+
+def _checked_price(model, result):
+    """The final incumbent's value: its price at the original model's verifier,
+    or the reported objective when the point cannot be checked."""
+    from discopt.modeling.core import ObjectiveSense
+
+    maximize = model._objective.sense == ObjectiveSense.MAXIMIZE
+    values = []
+    if isinstance(getattr(result, "x", None), dict):
+        try:
+            from discopt.validation.feasibility import verify_point
+            from discopt.warm_start import primal_point_from_result
+
+            x = primal_point_from_result(model, result, clamp=False)
+            checked = verify_point(model, x, with_objective=True, evaluator=_model_evaluator(model))
+            if checked.ok and checked.objective is not None and math.isfinite(checked.objective):
+                values.append(Fraction(float(checked.objective)))
+        except Exception as exc:  # noqa: BLE001 - the reported value is then the only one
+            _logger.debug("final incumbent check skipped: %s: %s", type(exc).__name__, exc)
+    if not values:
+        values.append(Fraction(float(result.objective)))
+    return values[0], maximize
+
+
+def check_feature_bounds(model, result) -> list:
+    """Withdraw what a feature bound crossing the final incumbent of ``model`` supports.
+
+    A paid bound above the incumbent's checked value (below it, for a
+    maximization) shows an error in its allowances, by any amount: no slack,
+    never a cap. A feature bound counts if it was recorded for this problem, or
+    if the result publishes its value (a bound carried from another
+    representation, such as a recentred or log-space model). On any crossing,
+    a published or root bound that itself crosses the checked value is
+    withdrawn; an independent bound that does not stays. The incumbent stays,
+    and ``solver_stats`` names the features. Returns their names.
+    """
+    from discopt.modeling.core import SolveResult
+
+    record = _feature_bounds().get()
+    if record is None or not record.open or not record.items:
+        return []
+    if not isinstance(result, SolveResult):
+        return []
+    if model._objective is None:
+        return []
+    objective = getattr(result, "objective", None)
+    if objective is None or not math.isfinite(float(objective)):
+        return []
+    try:
+        digest = problem_digest(model)
+        digests: dict[int, object] = {}
+        published = {
+            float(v)
+            for v in (result.bound if result.bound_valid else None, result.root_bound)
+            if v is not None and math.isfinite(float(v))
+        }
+        mine = []
+        for name, bound, owner in record.items:
+            if bound in published:
+                mine.append((name, bound))
+                continue
+            if id(owner) not in digests:
+                digests[id(owner)] = problem_digest(owner)
+            if digests[id(owner)] == digest:
+                mine.append((name, bound))
+    except Exception:  # noqa: BLE001 - an unreadable model cannot be compared
+        return []
+    if not mine:
+        return []
+    price, maximize = _checked_price(model, result)
+
+    def past(bound):
+        if bound is None or not math.isfinite(float(bound)):
+            return False
+        value = Fraction(float(bound))
+        return value < price if maximize else value > price
+
+    crossed = sorted({name for name, bound in mine if past(bound)})
+    if not crossed:
+        return []
+    if result.bound_valid and past(result.bound):
+        result._set_bound(None, valid=False)
+        result.gap = None
+        result.gap_certified = False
+        if result.status == "optimal":
+            result.status = "feasible"
+    if past(getattr(result, "root_bound", None)):
+        result.root_bound = None
+        result.root_gap = None
+    result.solver_stats = dict(result.solver_stats or {})
+    result.solver_stats["certificate/feature_bound_crossing"] = ",".join(crossed)
+    return crossed

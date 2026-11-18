@@ -255,13 +255,13 @@ def try_solve(model, args, kwargs):
         or kwargs.get("threads", 1) != 1
         or type(kwargs.get("deterministic", False)) is not bool
         or set(kwargs)
-        - {"time_limit", "gap_tolerance", "abs_gap_tolerance", "threads", "deterministic"}
+        - {"time_limit", "gap_tolerance", "abs_gap_tolerance", "threads", "deterministic",
+           "initial_point", "warm_start"}
         or args
         or any(
             kwargs.get(key) is not None
             for key in (
                 "solver",
-                "warm_start",
                 "initial_solution",
                 "lazy_constraints",
                 "incumbent_callback",
@@ -282,7 +282,9 @@ def try_solve(model, args, kwargs):
         return None
     from discopt.modeling.core import _SOLVE_DEPTH
 
-    if _SOLVE_DEPTH.get() > 1:
+    from discopt.solvers import _publication
+
+    if _SOLVE_DEPTH.get() > 1 or _publication.recentred(model):
         return None
     start = time.monotonic()
     admitted = False
@@ -316,6 +318,7 @@ def try_solve(model, args, kwargs):
         abs_gap = kwargs.get("abs_gap_tolerance")
         abs_gap = 1e-6 if abs_gap is None else float(abs_gap)
         rel_gap = float(kwargs.get("gap_tolerance", 1e-4))
+        epsilon = _publication.closing_epsilon(abs_gap)
         seconds = float(kwargs.get("time_limit", 3600.0))
         if abs_gap < 0 or rel_gap < 0 or not math.isfinite(seconds):
             raise Decline()
@@ -327,8 +330,8 @@ def try_solve(model, args, kwargs):
             lower,
             upper,
             15 * max(0.0, min(4.0, seconds / 15) - 0.5),
-            abs_gap / 2,
-            rel_gap / 2,
+            float(epsilon) / 2,
+            0.0,
             -math.inf,
             time.monotonic() - start,
         )
@@ -340,27 +343,27 @@ def try_solve(model, args, kwargs):
             raise Decline()
         from discopt.modeling.core import SolveResult
         from discopt.solvers._gap import reported_gap
-        from discopt.validation.feasibility import verify_point
-
-        verdict = verify_point(model, list(point), with_objective=True)
-        if not verdict.ok or verdict.objective is None or not math.isfinite(verdict.objective):
-            raise Decline()
-        # An unexpected crossing is a failed check, never a zero-gap clamp.
-        if sense * verdict.objective < out.lower:
-            print(
-                "lowdim: certificate check failed: objective below bound",
-                file=sys.stderr,
-                flush=True,
-            )
-            raise Decline()
-        value = max(out.upper, sense * verdict.objective)
-        gap = reported_gap(sense * verdict.objective, out.lower, abs_tol=abs_gap)
         from fractions import Fraction
 
-        difference = Fraction(value) - Fraction(out.lower)
-        magnitude = max(abs(Fraction(value)), abs(Fraction(out.lower)), Fraction(1e-10))
-        if difference > Fraction(abs_gap) and difference > Fraction(rel_gap) * magnitude:
+        # The widened box is a conservative proof domain. It does not pay a
+        # bound on native objective evaluation: publish only via the shared
+        # exact-optimum exception, never the former requested-gap return.
+        if Fraction(out.upper) - Fraction(out.lower) > epsilon:
             raise Decline()
+        published = _publication.exact_optimum(
+            model,
+            list(point),
+            sense * out.lower,
+            gap_tolerance=rel_gap,
+            abs_gap_tolerance=abs_gap,
+            starts=_publication.start_points(
+                kwargs.get("initial_point"), kwargs.get("warm_start"), model=model
+            ),
+        )
+        if published is None:
+            raise Decline()
+        objective, bound = published
+        gap = reported_gap(sense * objective, sense * bound, abs_tol=abs_gap)
         x = {}
         offset = 0
         for var in model._variables:
@@ -368,8 +371,8 @@ def try_solve(model, args, kwargs):
             offset += var.size
         result = SolveResult(
             status="optimal",
-            objective=verdict.objective,
-            bound=sense * out.lower,
+            objective=objective,
+            bound=bound,
             x=x,
             gap=gap,
             wall_time=time.monotonic() - start,
@@ -400,6 +403,7 @@ def try_solve(model, args, kwargs):
     if result is not None:
         from discopt._evaluator_cache import solution_state_fingerprint
 
+        _publication.record_feature_bound("low-dimension-engine", result.bound, model)
         result._model = model
         result._problem_fingerprint = solution_state_fingerprint(model)
         model._last_solve_result = result
