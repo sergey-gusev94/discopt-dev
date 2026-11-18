@@ -1,5 +1,7 @@
 """Exact root enumeration must agree with exhaustive finite-domain optimization."""
 
+import contextlib
+import importlib
 import math
 import random
 import re
@@ -8,6 +10,7 @@ from fractions import Fraction
 from itertools import product
 
 import discopt.modeling as dm
+import numpy as np
 import pytest
 from discopt._relax.integer_quadratic import (
     _capture,
@@ -15,9 +18,11 @@ from discopt._relax.integer_quadratic import (
     _evaluate,
     _feasible,
     _minimize,
+    _native_error,
     _Work,
     try_solve,
 )
+from discopt.validation.feasibility import verify_point
 
 
 def _answer(model, **options):
@@ -157,6 +162,7 @@ def test_nonrepresentable_objective_uses_outward_bounds_and_honors_zero_gap():
     assert result is not None
     assert Fraction(result.bound) <= exact <= Fraction(result.objective)
     assert _answer(model, relative=0, absolute=0) is None
+    assert _answer(model, relative=1e-4, absolute=0) is None
 
 
 def test_operation_and_time_limits_publish_no_partial_proof():
@@ -311,15 +317,332 @@ def test_the_margin_grows_with_the_row_scale():
 
 
 @pytest.mark.parametrize(
-    "lb,ub",
-    [(0, 0.3 / 0.1), (0.3 / 0.1 - 3 + 1e-15, 5), (0.1 + 0.2 - 0.3, 5)],
+    "lb,ub,center",
+    [(0, 0.3 / 0.1, 2.625), (0.3 / 0.1 - 3 + 1e-15, 5, 0.25), (0.1 + 0.2 - 0.3, 5, 0.25)],
     ids=["ub-below-integer", "lb-above-zero", "lb-rounding-noise"],
 )
-def test_a_bound_just_past_an_integer_refuses(lb, ub):
+def test_an_optimum_on_an_accepted_integer_outside_a_bound_refuses(lb, ub, center):
     """0.3 / 0.1 is stored as 2.9999999999999996, whose exact floor is 2."""
     model = dm.Model()
     x = model.integer("x", lb=lb, ub=ub)
+    model.minimize((x - center) ** 2)
+    assert _solve(model) is None
+
+
+@pytest.mark.parametrize("lb,ub", [(0.3 / 0.1 - 3 + 1e-15, 5), (0, 4.9999999)])
+def test_an_accepted_integer_outside_a_bound_that_is_not_optimal_is_covered(lb, ub):
+    model = dm.Model()
+    x = model.integer("x", lb=lb, ub=ub)
     model.minimize((x - 2.625) ** 2)
+    result = _solve(model)
+    assert result is not None and result.objective == pytest.approx(0.140625)
+
+
+@pytest.mark.parametrize(
+    "lb,ub,target,accepted_x", [(10000.01, 10002, 10000, 10000), (10000, 10005, 9000, 9999)]
+)
+def test_the_bound_allowance_scales_with_the_bound(lb, ub, target, accepted_x):
+    """Regression: the verifier allows 1e-6 + 1e-4 * |b| outside a bound, so it
+    accepts x = 10000 for lb = 10000.01 at objective 0, where the fixed 2.2e-4
+    margin certified 1, and x = 9999 for lb = 10000, where 1e6 was certified."""
+    model = dm.Model()
+    x = model.integer("x", lb=lb, ub=ub)
+    model.minimize((x - target) ** 2)
+    accepted = verify_point(model, np.array([float(accepted_x)]), with_objective=True)
+    assert accepted and accepted.objective < (math.ceil(lb) - target) ** 2
+    assert _solve(model) is None
+
+
+def test_a_row_excluded_exactly_but_accepted_natively_refuses():
+    """Native evaluation rounds 2**60 + 4097 to 2**60 + 4096, so the verifier
+    accepts x = 4097 (an accepted integer above ub) at 0.0625, below 0.5625."""
+    from discopt.modeling.core import Constant
+
+    big = float(2**60)
+    model = dm.Model()
+    x = model.integer("x", lb=4095, ub=4096.99)
+    model.subject_to((big + x) ** 2 <= Constant(big + 4096) ** 2)
+    model.minimize((x - 4096.75) ** 2)
+    accepted = verify_point(model, np.array([4097.0]), with_objective=True)
+    assert accepted and accepted.objective == 0.0625
+    assert _solve(model) is None
+
+
+def test_an_outward_pair_wider_than_the_closing_gap_refuses():
+    """Near 1e8 one ulp is 1.5e-8, more than the 1e-9 a proved optimum may close with."""
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=5)
+    model.minimize(1e8 + 0.1 * (x - 2) ** 2 + 0.3)
+    assert _solve(model) is None
+    model.minimize(1e2 + 0.1 * (x - 2) ** 2 + 0.3)
+    result = _solve(model)
+    assert result is not None and 0 < result.objective - result.bound <= 1e-9
+
+
+def test_native_rounding_at_another_point_refuses():
+    """The exact optimum is 0 at x = 2, evaluated exactly. At x = 1, 2**53 + 1
+    rounds to 2**53, so the verifier accepts x = 1 at -2."""
+    big = 2.0**53
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=4)
+    model.minimize((x - 2) ** 2 + 2 * ((big + x) - big - x))
+    accepted = verify_point(model, np.array([1.0]), with_objective=True)
+    assert accepted and accepted.objective == -2
+    assert verify_point(model, np.array([2.0]), with_objective=True).objective == 0
+    assert _solve(model) is None
+
+
+def test_rounding_at_a_pruned_point_refuses():
+    """Exactly x*x, so x = 1 is pruned; natively 2**60 + 1 rounds and the verifier
+    accepts x = 1 at -1, below the certified 0."""
+    big = float(2**60)
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=2)
+    model.minimize(x * x + (2 * x) * (((big + x) - big) - x))
+    assert verify_point(model, np.array([1.0]), with_objective=True).objective == -1
+    assert _solve(model) is None
+
+
+def _flattened_sum_model(x):
+    small = 2.0**-36 * x
+    for _ in range(7):
+        small = small + small
+    return (2.0**17 * x + small - 2.0**17 * x) - 2.0**-29 * x + 2.0**-32 * (x * x)
+
+
+@pytest.mark.parametrize(
+    "objective,ub,accepted_x",
+    [
+        # A divisor that is exactly 2 but natively 1 at x = 1.
+        (lambda x: x * x - (4 * x) / (((2.0**60 + x) - 2.0**60) - x + 2) + 2 * x, 1, 1),
+        # The evaluator flattens this sum and loses the small terms at x = 1.
+        (_flattened_sum_model, 2, 1),
+        # A nonliteral exponent must decline, not crash.
+        (lambda x: x ** (x - x + 2), 2, None),
+    ],
+    ids=["nonliteral-divisor", "flattened-sum", "nonliteral-exponent"],
+)
+def test_native_error_bound_cases_refuse(objective, ub, accepted_x):
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=ub)
+    model.minimize(objective(x))
+    if accepted_x is not None:
+        accepted = verify_point(model, np.array([float(accepted_x)]), with_objective=True)
+        assert accepted and accepted.objective < -1e-9
+    assert _solve(model) is None
+
+
+def test_tape_simplification_across_expression_boundaries_refuses():
+    """The evaluator drops the * 1 and merges the inner sum into the outer one,
+    losing the small terms; the verifier accepts x = 1 at -3.5e-9."""
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=2)
+    small = 2.0**-36 * x
+    for _ in range(8):
+        small = small + small
+    big = 2.0**17 * (x * x)
+    model.minimize((big + small * 1 - big) - 2.0**-28 * x + 2.0**-32 * (x * x))
+    assert verify_point(model, np.array([1.0]), with_objective=True).objective < -1e-9
+    assert _solve(model) is None
+
+
+def test_many_separately_built_sums_are_bounded_in_linear_work():
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=2)
+    parts = []
+    for _ in range(35):
+        term = 2.0**-30 * x
+        for _ in range(54):
+            term = term + 2.0**-30 * x
+        parts.append(0.5 * term)
+    model.minimize(x * x + dm.sum(parts))
+    result = _solve(model)
+    assert result is not None and result.objective == 0
+
+
+def _nested_squares(x):
+    tiny = 2.0**-53
+    base = 1 - 1001 * tiny
+    step = 1 - base
+    total = base + step * x
+    for _ in range(1000):
+        total = total + tiny  # each is a tie lost to rounding at x = 1
+    total = total - step * x
+    return 2048 * ((total**2) ** 2) ** 2 + 2.0**-40 * (x * x)
+
+
+def _repeated_square(x):
+    from discopt.modeling.core import Constant
+
+    divisor = 49 / 32
+    value = (Constant(1.0) / divisor) * divisor
+    for _ in range(9):
+        value = value**2
+    return 2.0**15 * (value - 1) * x + 2.0**-37 * (x * x)
+
+
+@pytest.mark.parametrize("objective", [_nested_squares, _repeated_square])
+def test_a_square_doubles_its_bases_rounding(objective):
+    """Squaring doubles the base's rounding depth; charging four roundings per
+    square let the verifier accept x = 1 more than 1e-9 below the bound."""
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=1)
+    model.minimize(objective(x))
+    result = _answer(model, absolute=1e-9)
+    if result is not None:
+        accepted = verify_point(model, np.array([1.0]), with_objective=True)
+        assert accepted.objective >= result.bound - 1e-9
+    assert result is None
+
+
+def test_an_empty_sum_is_zero():
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=2)
+    model.minimize(x * x + dm.sum([]))
+    result = _solve(model)
+    assert result is not None and result.objective == 0
+
+
+def _premise_model():
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=5)
+    model.minimize((x - 2.625) ** 2)  # a power, so the premise is needed
+    return model
+
+
+def test_a_model_without_powers_needs_no_premise(monkeypatch):
+    monkeypatch.setattr(_FEATURE, "_libm_host", lambda: None)
+    model = dm.Model()
+    y = model.integer("y", lb=0, ub=5)
+    model.minimize(y * y - 5 * y)
+    assert _solve(model) is not None
+
+
+_FEATURE = importlib.import_module("discopt._relax.integer_quadratic")
+
+
+@contextlib.contextmanager
+def _mxcsr(set_bits=0, clear_bits=0):
+    """Change this thread's MXCSR through glibc's x86_64 fenv_t, then restore."""
+    import ctypes
+
+    libc = ctypes.CDLL(None)
+    saved = ctypes.create_string_buffer(32)  # fenv_t; __mxcsr at byte 28
+    if libc.fegetenv(saved) != 0:
+        pytest.skip("no fegetenv")
+    changed = ctypes.create_string_buffer(saved.raw, 32)
+    mxcsr = ctypes.c_uint32.from_buffer(changed, 28)
+    mxcsr.value = (mxcsr.value | set_bits) & ~clear_bits
+    assert libc.fesetenv(changed) == 0
+    try:
+        yield
+    finally:
+        assert libc.fesetenv(saved) == 0
+
+
+@pytest.mark.parametrize(
+    "host", [("2.17", "x86_64", 0), ("2.39", "aarch64", 0), ("2.39", "x86_64", 0x400), None]
+)
+def test_libm_premise_refuses_other_hosts(monkeypatch, host):
+    fake = None if host is None else (host[0], host[1], lambda: host[2])
+    monkeypatch.setattr(_FEATURE, "_libm_host", lambda: fake)
+    assert _solve(_premise_model()) is None
+
+
+def test_libm_premise_accepts_a_named_host(monkeypatch):
+    monkeypatch.setattr(_FEATURE, "_libm_host", lambda: ("2.34", "x86_64", lambda: 0))
+    monkeypatch.setattr(_FEATURE, "_libm_provider", lambda: True)
+    monkeypatch.setattr(_FEATURE, "_float_environment", lambda: True)
+    assert _solve(_premise_model()) is not None
+
+
+def test_libm_premise_refuses_another_libm_provider(monkeypatch):
+    monkeypatch.setattr(_FEATURE, "_libm_provider", lambda: False)
+    assert _solve(_premise_model()) is None
+
+
+def test_libm_premise_refuses_flush_to_zero():
+    import platform
+
+    if platform.machine() != "x86_64" or not _FEATURE._libm_premise():
+        pytest.skip("needs an x86_64 host that meets the premise")
+    with _mxcsr(set_bits=0x8040):  # flush-to-zero and denormals-are-zero
+        assert not _FEATURE._float_environment()
+        assert _solve(_premise_model()) is None
+    assert _FEATURE._float_environment()
+
+
+def test_libm_premise_refuses_an_enabled_trap_without_raising():
+    import platform
+
+    if platform.machine() != "x86_64" or not _FEATURE._libm_premise():
+        pytest.skip("needs an x86_64 host that meets the premise")
+    with _mxcsr(clear_bits=0x1000):  # unmask the inexact exception
+        enabled = _FEATURE._float_environment()  # integer reads only
+    assert not enabled
+
+
+def test_only_the_tape_evaluator_is_trusted(monkeypatch):
+    """JAX on CPU flushes subnormals, which the error bound does not cover."""
+    import discopt._relax.integer_quadratic as feature
+
+    real = feature.make_evaluator
+
+    class Wrapped:  # evaluates correctly, but is not the tape evaluator
+        def __init__(self, model):
+            self._inner = real(model)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=2)
+    model.minimize(x * x)
+    monkeypatch.setattr(feature, "TapeNLPEvaluator", Wrapped)
+    monkeypatch.setattr(feature, "make_evaluator", Wrapped)
+    assert _solve(model) is not None  # the wrapper itself works
+    monkeypatch.undo()
+    monkeypatch.setattr(feature, "make_evaluator", Wrapped)
+    assert _solve(model) is None
+
+
+def test_unavailable_evaluator_declines(monkeypatch):
+    from discopt._optional_jax import MissingJaxError
+
+    def missing(model):
+        raise MissingJaxError("jax")
+
+    monkeypatch.setattr("discopt._relax.integer_quadratic.make_evaluator", missing)
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=2)
+    model.minimize(x * x)
+    assert _solve(model) is None
+
+
+def test_native_error_bound_encloses_the_evaluation():
+    model = dm.Model()
+    x = model.integer("x", lb=-50, ub=50)
+    y = model.integer("y", lb=-50, ub=50)
+    model.minimize(0.1 * (x - 0.3) ** 2 + 0.7 * x * y + (y / 3 - 0.2) ** 2)
+    bounds = [(-50, 50), (-50, 50)]
+    error = _native_error(model._objective.expression, bounds, model._variables, _Work(1e18))
+    assert 0 < error < Fraction(1, 10**10)
+    for point in [(-50, 50), (3, -7), (0, 0), (50, 50)]:
+        native = verify_point(model, np.array(point, float), with_objective=True).objective
+        exact = (
+            Fraction(0.1) * (point[0] - Fraction(0.3)) ** 2
+            + Fraction(0.7) * point[0] * point[1]
+            + (point[1] / Fraction(3) - Fraction(0.2)) ** 2
+        )
+        assert abs(Fraction(native) - exact) <= error
+
+
+def test_an_optimum_whose_native_objective_is_not_finite_refuses():
+    """The exact objective is 1, but native evaluation overflows to nan."""
+    model = dm.Model()
+    x = model.integer("x", lb=1, ub=1)
+    model.minimize(x * x + ((1e308 * x) * 4 - (4 * x) * 1e308))
+    assert not verify_point(model, np.array([1.0]), with_objective=True)
     assert _solve(model) is None
 
 

@@ -1,4 +1,11 @@
-"""Outward certificates for the source verifier's tolerance-relaxed block.
+"""Outward certificates for the tolerance-relaxed block of every source route.
+
+Two routes accept a source point: the original-model verifier, with a row
+allowance of ABS_TOL*max(1, |J_j x_j|), and the search tree, with an absolute
+_SOURCE_ROW_TOL that it can apply before rounding integers. Each row allowance
+here is the larger of the two plus the evaluation error. The verifier's bound
+and integrality margins also cover the tree's (_SOURCE_BOX_TOL <= ABS_TOL,
+_TREE_INTEGRALITY_TOL <= INT_TOL).
 
 Interval endpoints and evaluation errors are outward binary64 enclosures.
 Source identities, projections and final sides use exact rationals. Only
@@ -10,10 +17,19 @@ import math
 import sys
 from discopt.modeling.core import Variable, Constant, UnaryOp, BinaryOp, SumOverExpression
 from discopt.validation.feasibility import ABS_TOL, INT_TOL, BOUND_REL_TOL
+from discopt.solver import _SOURCE_BOX_TOL, _SOURCE_ROW_TOL, _TREE_INTEGRALITY_TOL
 
 U = Q(2)**-52
-TINY = Q(2)**-1074
+# Absolute error of one operation near zero. The smallest normal number, not
+# the smallest subnormal, also covers evaluators that flush subnormals to zero.
+TINY = Q(2)**-1022
+# Off-link coefficients stay within [1/SPAN, SPAN], so a later product scales
+# an earlier absolute error by at most SPAN**2.
+SPAN = Q(2)**100
 CHECK_EPS = Q(ABS_TOL)*(1+U)**3
+# The tree compares the computed violation with this binary64 value exactly.
+TREE_EPS = Q(_SOURCE_ROW_TOL)
+ROUTES_COVERED = _SOURCE_BOX_TOL <= ABS_TOL and _TREE_INTEGRALITY_TOL <= INT_TOL
 
 class Refuse(Exception):
     pass
@@ -108,20 +124,118 @@ class Jet:
         return Jet(v,e,{j:(g*factor).rounded() for j,g in a.grad.items()})
 
 
+def _additive(expr):
+    return (type(expr) is SumOverExpression or (type(expr) is UnaryOp and expr.op=='neg')
+            or (type(expr) is BinaryOp and expr.op in ('+','-')))
+
+
+def _leaves(expr,sign,out,count):
+    """Signed operands of the maximal additive subtree rooted at expr."""
+    count[0]+=1
+    if count[0]>256:raise Refuse()
+    if type(expr) is SumOverExpression:
+        for child in expr.terms:_leaves(child,sign,out,count)
+    elif type(expr) is UnaryOp and expr.op=='neg':_leaves(expr.operand,-sign,out,count)
+    elif type(expr) is BinaryOp and expr.op in ('+','-'):
+        _leaves(expr.left,sign,out,count)
+        _leaves(expr.right,sign if expr.op=='+' else -sign,out,count)
+    else:out.append((sign,expr))
+
+
+def _literal(expr):
+    """The value of a stored constant or a negated one, else None."""
+    if type(expr) is UnaryOp and expr.op=='neg':
+        v=_literal(expr.operand)
+        return None if v is None else -v
+    if type(expr) is Constant and expr.value.shape==():return Q(float(expr.value))
+    return None
+
+
+def _has_variable(expr,count):
+    count[0]+=1
+    if count[0]>256:raise Refuse()
+    if type(expr) is Variable:return True
+    if type(expr) is Constant:return False
+    if type(expr) is UnaryOp:return _has_variable(expr.operand,count)
+    if type(expr) is SumOverExpression:return any(_has_variable(e,count) for e in expr.terms)
+    if type(expr) is BinaryOp:return _has_variable(expr.left,count) or _has_variable(expr.right,count)
+    raise Refuse()
+
+
+def _multiplier_paths(expr,small,big,count):
+    """Refuse if the constant multipliers on a path can fold out of range.
+
+    The tape may fold the constant multipliers on a path into one rounded
+    coefficient, across products, quotients, negations and sums, in any
+    order. small and big are the exact products of the multipliers below
+    and above 1 in magnitude; every subproduct lies between them.
+    """
+    count[0]+=1
+    if count[0]>4096:raise Refuse()
+    if small<Q(2)**-500 or big>Q(2)**500:raise Refuse()
+    if type(expr) in (Variable,Constant):return
+    if type(expr) is UnaryOp:return _multiplier_paths(expr.operand,small,big,count)
+    if type(expr) is SumOverExpression:
+        for e in expr.terms:_multiplier_paths(e,small,big,count)
+        return
+    if type(expr) is not BinaryOp:raise Refuse()
+    def scaled(c):
+        c=abs(c)
+        if not c:return small,big
+        return (small*c,big) if c<1 else (small,big*c)
+    if expr.op=='*':
+        a,b=_literal(expr.left),_literal(expr.right)
+        if a is not None:return _multiplier_paths(expr.right,*scaled(a),count)
+        if b is not None:return _multiplier_paths(expr.left,*scaled(b),count)
+    if expr.op=='/':
+        b=_literal(expr.right)
+        if b is not None:
+            if not b:raise Refuse()
+            return _multiplier_paths(expr.left,*scaled(1/b),count)
+    _multiplier_paths(expr.left,small,big,count)
+    _multiplier_paths(expr.right,small,big,count)
+
+
 def expression(expr, columns, box, count=None):
     if count is None: count=[0]
     count[0]+=1
     if count[0]>256: raise Refuse()
+    # An evaluator that flushes subnormal operands to zero changes a leaf by
+    # less than TINY; later operations propagate that input error.
     if type(expr) is Variable and id(expr) in columns:
         j=columns[id(expr)]
-        return Jet(box[j],Q(0),{j:ONE})
+        return Jet(box[j],TINY,{j:ONE})
+    if type(expr) in (UnaryOp,BinaryOp,SumOverExpression) and _literal(expr) is None:
+        # A variable-free compound subtree may be folded by the tape in any
+        # order; only literals are admitted.
+        if not _has_variable(expr,[0]):raise Refuse()
     if type(expr) is Constant and expr.value.shape==():
-        v=Q(float(expr.value));return Jet(Interval(v,v),Q(0),{})
-    if type(expr) is UnaryOp and expr.op=='neg': return -expression(expr.operand,columns,box,count)
-    if type(expr) is SumOverExpression:
-        v=Jet(ZERO,Q(0),{})
-        for child in expr.terms:v=v+expression(child,columns,box,count)
-        return v
+        v=Q(float(expr.value))
+        # As for off links: no constant chain can reach the subnormal range.
+        if v and not 1/SPAN<=abs(v)<=SPAN:raise Refuse()
+        return Jet(Interval(v,v),Q(0),{})
+    if _additive(expr):
+        # The tape lowers a whole additive subtree to one n-ary sum, whose
+        # order it may choose. Any order of m terms errs by at most
+        # gamma_(m-1) times the sum of their magnitudes and errors.
+        leaves=[]
+        _leaves(expr,1,leaves,count)
+        jets=[expression(e,columns,box,count) if sign>0 else -expression(e,columns,box,count) for sign,e in leaves]
+        value=ZERO;grads={};gmag={};magnitude=0.0;error=0.0
+        for jet in jets:
+            value=value+jet.value
+            for j,g in jet.grad.items():
+                grads[j]=(grads.get(j,ZERO)+g).rounded()
+                gmag[j]=add_up(gmag.get(j,0.0),g.mag())
+            magnitude=add_up(magnitude,jet.value.mag(),jet.error)
+            error=add_up(error,jet.error)
+        m=len(jets)
+        gamma=outward((m-1)*U/(1-(m-1)*U),True) if m>1 else 0.0
+        # The derivative sums in the same chosen order; widen them alike.
+        for j,g in grads.items():
+            w=add_up(mul_up(gamma,gmag[j]),m*float(TINY))
+            grads[j]=Interval(directed(g.lo-w,False),directed(g.hi+w,True))
+        return Jet(value,Q(add_up(error,mul_up(gamma,magnitude),m*float(TINY))),grads)
     if type(expr) is not BinaryOp: raise Refuse()
     a=expression(expr.left,columns,box,count)
     if expr.op=='**':
@@ -131,18 +245,18 @@ def expression(expr, columns, box, count=None):
         if exponent==-1:return a.inv()
         raise Refuse()
     b=expression(expr.right,columns,box,count)
-    if expr.op=='+':return a+b
-    if expr.op=='-':return a-b
     if expr.op=='*':return a*b
     if expr.op=='/':return a*b.inv()
     raise Refuse()
 
 
 def tolerance(jet,box):
-    # The distance cap only reduces this allowance. Derivative intervals include
+    # The larger of the verifier's scaled and the tree's absolute threshold.
+    # The distance caps only reduce either. Derivative intervals include
     # floating AD operations; using the larger scale is conservative.
     scale=max([1.0]+[mul_up(v.mag(),box[j].mag()) for j,v in jet.grad.items()])
-    return Q(add_up(mul_up(outward(CHECK_EPS,True),scale),jet.error,3*float(TINY)))
+    threshold=max(mul_up(outward(CHECK_EPS,True),scale),outward(TREE_EPS,True))
+    return Q(add_up(threshold,jet.error,3*float(TINY)))
 
 
 def polynomial(p,box):
@@ -176,7 +290,9 @@ def affine_magnitude(expr,columns,load,indicator,count=None):
         if j not in (load,indicator):raise Refuse()
         return (Q(j==load),Q(j==indicator),Q(0))
     if type(expr) is Constant:
-        return (Q(0),Q(0),abs(Q(float(expr.value))))
+        c=abs(Q(float(expr.value)))
+        if c and not 1/SPAN<=c<=SPAN:raise Refuse()
+        return (Q(0),Q(0),c)
     if type(expr) is UnaryOp and expr.op=='neg':return affine_magnitude(expr.operand,columns,load,indicator,count)
     if type(expr) is SumOverExpression:
         parts=[affine_magnitude(e,columns,load,indicator,count) for e in expr.terms]
@@ -186,15 +302,25 @@ def affine_magnitude(expr,columns,load,indicator,count=None):
     b=affine_magnitude(expr.right,columns,load,indicator,count)
     if expr.op in ('+','-'):return tuple(x+y for x,y in zip(a,b))
     if expr.op=='*':
-        if a[0]==a[1]==0:return tuple(a[2]*v for v in b)
-        if b[0]==b[1]==0:return tuple(b[2]*v for v in a)
+        if a[0]==a[1]==0:out=tuple(a[2]*v for v in b)
+        elif b[0]==b[1]==0:out=tuple(b[2]*v for v in a)
+        else:raise Refuse()
+        if any(v and not 1/SPAN<=v<=SPAN for v in out):raise Refuse()
+        return out
     raise Refuse()
 
 
 def qualify(model,group,capacities,links,packing,work=None):
     """Return (off-load error, active support error) for each mode, or refuse."""
     if work is None:work=[0]
+    if not ROUTES_COVERED:raise Refuse()
+    # The error model is for the tape evaluator, which keeps gradual underflow
+    # and differentiates in the order enclosed here. The JAX evaluator flushes
+    # subnormals and associates derivative products differently.
+    from discopt._tape_nlp_evaluator import tape_backend_requested, try_build
+    if not tape_backend_requested() or try_build(model) is None:raise Refuse()
     def evaluate(expr,columns,box):
+        _multiplier_paths(expr,Q(1),Q(1),[0])
         count=[0];jet=expression(expr,columns,box,count)
         work[0]+=count[0]
         if work[0]>20000:raise Refuse()
@@ -217,7 +343,9 @@ def qualify(model,group,capacities,links,packing,work=None):
         rho=CHECK_EPS*(1+gamma)+gamma
         a=link[(m.load,)];b=abs(link[(m.indicator,)])
         if a<=rho*at:raise Refuse()
-        hi=(b*(1+dy)+abs(link.get((),0))+CHECK_EPS+(2*n+8)*TINY+rho*(ay*(1+dy)+constant))/(a-rho*at)
+        # max(CHECK_EPS, TREE_EPS) pays the absolute part of both routes; rho
+        # pays the verifier's scaled part and the evaluation error.
+        hi=(b*(1+dy)+abs(link.get((),0))+max(CHECK_EPS,TREE_EPS)+(2*n+8)*TINY*SPAN**2+rho*(ay*(1+dy)+constant))/(a-rho*at)
         lb=Q(float(vs[m.load].lb));margin=Q(ABS_TOL)+Q(BOUND_REL_TOL)*abs(lb)
         lo=lb-margin-8*U*(abs(lb)+margin)-8*TINY
         if m.load in box:hi=min(hi,Q(box[m.load].hi))

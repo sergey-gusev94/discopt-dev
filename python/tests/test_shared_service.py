@@ -187,6 +187,148 @@ def test_source_tolerance_points_survive_actual_verifier(case):
     assert verify_point(m,point).ok
 
 
+def _tree_points(case):
+    if case=='off':return [0,9e-5,0,0,0]
+    if case=='capacity':return [0,9e-5,0,1,0]
+    # Box, integrality and row allowances together: service below zero,
+    # unrounded indicators, and loads 9.9e-5 above their links.
+    s,y=-9e-7,(9e-6,9e-6) if case=='off-extreme' else (1-9e-6,9e-6)
+    t=[y[0]+9.9e-5,y[1]+9.9e-5]
+    if case=='capacity-extreme':t[0]=(9.9e-5+s*y[0])/(s+y[0])
+    return [s,*t,*y]
+
+
+@pytest.mark.parametrize('case',['off','capacity','off-extreme','capacity-extreme','packing'])
+def test_source_points_the_tree_row_check_accepts_survive(case,monkeypatch):
+    """The tree accepts an absolute 1e-4 row violation, unrounded; the verifier does not.
+
+    off: the link t0 <= y0 is violated by 9e-5 with y0 = 0. capacity: the
+    capacity row is violated by 9e-5 with y0 = 1. The extreme cases add the
+    box and integrality allowances. packing: at scale 1e-5 the absolute
+    allowance admits two selectors, so the separator must refuse.
+    """
+    from discopt._tape_nlp_evaluator import make_evaluator
+    from discopt.solver import _check_constraint_feasibility
+    from discopt.validation.feasibility import verify_point
+    m=Model();s=m.continuous('service',lb=0)
+    t=[m.continuous(f't{i}',lb=0,ub=1) for i in range(2)]
+    y=[m.binary(f'y{i}') for i in range(2)]
+    for i in range(2):
+        m.subject_to(t[i]<=y[i])
+        m.subject_to(s*t[i]+t[i]*y[i]-s*y[i]<=0)
+    scale=1e-5 if case=='packing' else 1.0
+    m.subject_to(scale*sum(y)<=scale);m.minimize(s)
+    rows=prepare(m,rounds=16)
+    n=len(m._constraints)
+    if case=='packing':
+        # Without row gradients the tree drops its distance cap and keeps the
+        # absolute test alone; then it accepts two selectors.
+        import discopt.validation.feasibility as feasibility
+        def unavailable(*args,**kwargs):raise RuntimeError('no gradients')
+        monkeypatch.setattr(feasibility,'screen_jacobian',unavailable)
+        point=np.asarray([0,0,0,1,1],dtype=float)
+        assert _check_constraint_feasibility(make_evaluator(m),point,[-1e20]*n,[0.0]*n)
+        assert not rows
+        return
+    point=np.asarray(_tree_points(case),dtype=float)
+    assert not verify_point(m,point).ok
+    assert _check_constraint_feasibility(make_evaluator(m),point,[-1e20]*n,[0.0]*n)
+    assert rows
+    m._constraints.extend(rows)
+    assert np.all(make_evaluator(m).evaluate_constraints(point)[n:]<0)
+
+
+def test_link_constants_that_can_pass_through_subnormals_refuse():
+    # Natively exact with gradual underflow; an evaluator that flushes
+    # subnormals to zero accepts t0 = 2**50 with y0 = 0.
+    m=Model();s=m.continuous('service',lb=0)
+    t=[m.continuous(f't{i}',lb=0,ub=math.inf) for i in range(2)]
+    y=[m.binary(f'y{i}') for i in range(2)]
+    m.subject_to((((t[0]*2.0**-550)*2.0**-540)*2.0**550)*2.0**540<=y[0])
+    m.subject_to(t[1]<=y[1])
+    m.subject_to(y[0]+y[1]<=1)
+    for i,alpha in enumerate((2.0**50,1.0)):
+        m.subject_to(s*t[i]+t[i]*y[i]-alpha*s*y[i]<=0)
+    m.minimize(s)
+    assert not prepare(m,rounds=1)
+
+
+def test_packing_with_subnormal_operands_keeps_flushed_points():
+    from discopt._tape_nlp_evaluator import make_evaluator
+    m,s,t,y=model(4,c=1.0,alpha=1.0)
+    # Exactly y0 + y1 <= 1; flushing 2**-1030 to zero makes it 0 <= 2**-10.
+    m._constraints[-2]=((2.0**1020)*(y[0]+y[1]))*2.0**-1030<=2.0**-10
+    rows=prepare(m,rounds=16)
+    point=np.asarray([.5,.33,.33,1,1],dtype=float)
+    n=len(m._constraints)
+    m._constraints.extend(rows)
+    assert np.all(make_evaluator(m).evaluate_constraints(point)[n:]<=0)
+
+
+def test_packing_premise_pays_any_summation_order():
+    from discopt._tape_nlp_evaluator import make_evaluator
+    from discopt.modeling.core import Constant
+    m,s,t,y=model(4,c=1.0,alpha=1.0)
+    # Exactly y0 + y1 + 1 <= 2; summed left to right, M absorbs the sixteen 2**-4.
+    M=Constant(2.0**50)
+    S=sum((Constant(2.0**-4) for _ in range(15)),Constant(2.0**-4))
+    m._constraints[-2]=M+(S-M)+(y[0]+y[1])<=2
+    rows=prepare(m,rounds=16)
+    point=np.asarray([.5,.33,.33,1,1],dtype=float)
+    n=len(m._constraints)
+    m._constraints.extend(rows)
+    assert np.all(make_evaluator(m).evaluate_constraints(point)[n:]<=0)
+
+
+def test_derivative_enclosure_pays_any_summation_order():
+    from discopt._relax.shared_service_tolerance import Interval, expression
+    m=Model();y0=m.binary('y0');y1=m.binary('y1')
+    M,d=2.0**40,15/131072
+    R=-M*y0
+    for _ in range(40):R=R-d*y0
+    jet=expression(M*y0+R+(40*d)*y0+(y0+y1),{id(y0):0,id(y1):1},
+                   {0:Interval(Q(0),Q(1)),1:Interval(Q(0),Q(1))})
+    # CPU JAX returns this derivative at y0 = 1; the exact one is 1.
+    assert jet.grad[0].lo<=1.00457763671875<=jet.grad[0].hi
+
+
+def test_constant_chains_that_fold_out_of_range_refuse():
+    # Each constant is in range, but the tape folds the run into one
+    # coefficient, 0.99*2**-1075, which rounds to zero.
+    m,s,t,y=model(4,c=1.0,alpha=1.0)
+    x=m.continuous('x',lb=2.0**1023,ub=2.0**1023)
+    term=x
+    for _ in range(10):term=term*2.0**-100
+    term=term*(0.99*2.0**-75)
+    m._constraints[-2]=2.0**-14*(y[0]+y[1])+term<=2.2069e-5
+    assert not prepare(m,rounds=1)
+    # The same run separated by negations, and a constant-expression factor.
+    term=x*(0.99*2.0**-75)
+    for _ in range(10):term=2.0**-100*(-term)
+    m._constraints[-2]=2.0**-14*(y[0]+y[1])+term<=2.2069e-5
+    assert not prepare(m,rounds=1)
+    from discopt.modeling.core import Constant
+    folded=Constant(2.0**-100)+Constant(0.0)
+    assert type(folded) is not Constant
+    m._constraints[-2]=2.0**-14*(y[0]+y[1])+x*folded<=2.2069e-5
+    assert not prepare(m,rounds=1)
+    # A run folded through sums: c*(t + 0*y0), eleven times.
+    term=x
+    for _ in range(11):term=2.0**-100*(term+0.0*y[0])
+    m._constraints[-2]=2.0**-14*(y[0]+y[1])+term<=2.2069e-5
+    assert not prepare(m,rounds=1)
+
+
+def test_jax_evaluator_refuses(monkeypatch):
+    # The JAX evaluator flushes subnormals and orders derivative products
+    # differently from the enclosed evaluation.
+    m,*_=model()
+    assert prepare(m,rounds=1)
+    monkeypatch.setenv('DISCOPT_NLP_EVAL','jax')
+    m,*_=model()
+    assert not prepare(m,rounds=1)
+
+
 def test_refuses_two_selection_packing_and_negative_bounds():
     m,s,t,y=model();m._constraints[-2]=sum(y)<=2
     assert not discover(m)[0]

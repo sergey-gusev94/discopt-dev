@@ -1827,3 +1827,58 @@ def test_shallow_probe_accounts_for_deep_caller(monkeypatch):
         assert len(calls) == 1
     finally:
         sys.setrecursionlimit(previous_limit)
+
+
+def _switched_model(z_lb=0):
+    from discopt import Model
+    import discopt.modeling as dm
+
+    m = Model()
+    x = m.continuous("x", lb=0.9, ub=1.1)
+    y = m.continuous("y", lb=0.9, ub=1.1)
+    z = m.binary("z") if z_lb == 0 else m.integer("z", lb=z_lb, ub=1)
+    a = m.continuous("a", lb=-0.26, ub=0.26)
+    m.minimize(z * (x * x - x * y * dm.cos(a)))
+    m.subject_to(z * (y * y + x * y * dm.sin(a)) >= -0.1)
+    return m
+
+
+def test_switched_supports_keep_a_slightly_negative_accepted_switch(monkeypatch):
+    """The bound check accepts z = -1e-6 for a [0, 1] switch."""
+    from discopt._relax.uniform_relax import build_uniform_relaxation
+    from discopt.validation.feasibility import check_variable_bounds
+
+    m = _switched_model()
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_PERSPECTIVE", "1")
+    rel = build_uniform_relaxation(m)
+    assert rel.model._polar_counts["perspective"] == 1
+    z, xi, xj = -1e-6, 1.1, 1.1
+    assert check_variable_bounds(m, np.array([xi, xj, z, 0.0])).ok
+    n = len(rel.model._c)
+    switched = [s for s in rel.model._polar_specs if rel.model._bounds[s[3]][0] < 0.5]
+    assert len(switched) == 1  # the unswitched squares start at 0.81
+    for p, q, sg, u, sign, v, rhs in switched:
+        point = np.zeros(n)
+        point[[p, q, u, v]] = z * xi * xj, 0.0, z * xi * xi, z * xj * xj
+        proposal = np.zeros(n)
+        proposal[[p, q, u, v]] = 2.0, 3.0, 1.0, 1.0
+        cuts = supports([(p, q, sg, u, sign, v, rhs)], proposal)
+        assert cuts
+        for row, side in cuts:
+            assert sum(F(c) * F(point[j]) for j, c in row.items()) <= F(side)
+        # Here both switched squares are the feature's own columns.
+        assert rel.model._bounds[u][0] <= point[u] and rel.model._bounds[v][0] <= point[v]
+
+
+def test_switch_without_a_declared_nonnegative_bound_refuses(monkeypatch):
+    """An integer counted as binary only from its current bounds has no proved range."""
+    from discopt._relax import polar_pair as pp
+    from discopt._relax.uniform_relax import build_uniform_relaxation
+
+    m = _switched_model(z_lb=-1)
+    monkeypatch.setattr(pp, "binary_indices", lambda model: {2})
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_PERSPECTIVE", "1")
+    rel = build_uniform_relaxation(m)
+    assert rel.model._polar_counts["perspective"] == 0
