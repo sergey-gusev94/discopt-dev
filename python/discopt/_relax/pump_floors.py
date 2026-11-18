@@ -204,13 +204,16 @@ class Capture:
                 None if not math.isfinite(lower_endpoint + u) else (Q(lower_endpoint), Q(u))
             )
             # Declared bound tolerance; never use FBBT's mutable model bounds.
+            # The verifier compares in binary64; 8 ulps cover its endpoints.
+            def widened(b, sign):
+                margin = Q(1e-6) + Q(1e-4) * abs(Q(b))
+                pad = 8 * Q(1, 2**52) * (abs(Q(b)) + margin) + 8 * Q(1, 2**1074)
+                return Q(b) + sign * (margin + pad)
+
             self.box.append(
                 None
                 if not math.isfinite(lower_endpoint + u)
-                else (
-                    Q(lower_endpoint) - Q(1e-6) - Q(1e-4) * abs(Q(lower_endpoint)),
-                    Q(u) + Q(1e-6) + Q(1e-4) * abs(Q(u)),
-                )
+                else (widened(lower_endpoint, -1), widened(u, 1))
             )
         self.types = tuple(v.var_type for v in variables)
         ids = {id(v): i for i, v in enumerate(model._variables)}
@@ -364,6 +367,7 @@ class Capture:
                         a = row.p[(v,)]
                         self.defs[v] = ({(u,): -row.p[(u,)] / a}, row, abs(a))
         self.bands = {}
+        self.slacks = {}
         self.delta = Q(1e-5)
         # The search tree's row check: an absolute threshold, with integers
         # within _TREE_INTEGRALITY_TOL and not snapped first. The bands pay it.
@@ -524,6 +528,9 @@ class Capture:
         bound = plus(bound, scale(D, 2 * Q(1e-6)))
         bound = plus(bound, scale(S, 2 * Q(1e-5)))
         budget.pay(values=bound)
+        if unknown is None:
+            # The tree route needs only the threshold and e; this part is spare.
+            self.slacks[id(row)] = plus(scale(D, 2 * Q(1e-6)), scale(S, 2 * Q(1e-5)))[0]
         return bound
 
     def residual(self, row):
@@ -1346,6 +1353,7 @@ def prepare(model, snapshot, variables, deadline):
     model._pump_floor_columns = tuple(model._variables)
     counts = dict(pumps=0, stations=0)
     reason = "no candidate"
+    cap = None
     try:
         if snapshot is None or variables is None:
             raise Refusal("no verification snapshot")
@@ -1377,6 +1385,7 @@ def prepare(model, snapshot, variables, deadline):
         flush=True,
     )
     model._pump_floor_counts = counts
+    return cap if model._pump_floor_rows else None
 
 
 def emit(ctx, model):
@@ -1405,6 +1414,44 @@ def carry(source, target):
         target._pump_floor_columns = columns
 
 
+def _recentring_is_covered(cap, outer, rc, deadline):
+    """Whether each consumed premise of the recentred model is its shifted outer row."""
+    from discopt._tape_nlp_evaluator import try_build
+    from discopt.validation.feasibility import declared_variables
+
+    try:
+        inner_evaluator = try_build(rc.model)
+        if inner_evaluator is None:
+            return False
+        inner = Capture(rc.model, inner_evaluator, declared_variables(rc.model), Budget(deadline))
+        if len(inner.rows) != len(cap.rows):
+            return False
+        index = {v.name: j for j, v in enumerate(rc.model._variables)}
+        position = [index[v.name] for v in outer._variables]
+        shift = [
+            Q(float(np.asarray(rc.shifts.get(v.name, 0.0)))) for v in outer._variables
+        ]
+        for row, other in zip(cap.rows, inner.rows):
+            if id(row) not in cap.bands:
+                continue  # No certificate used this row.
+            if row.equality != other.equality or id(row) not in cap.slacks:
+                return False
+            # outer row at x = z + c, minus the inner row at z, both as p - side.
+            diff = {(): other.side - row.side}
+            for mon, a in row.p.items():
+                term = {(): a}
+                for j in mon:
+                    cap.budget.pay(len(term))
+                    term = mul(term, {(position[j],): Q(1), (): shift[j]})
+                diff = add(diff, term)
+            diff = add(diff, other.p, Q(-1))
+            if magnitude(diff, inner.box) > cap.slacks[id(row)] / 2:
+                return False
+        return True
+    except (Refusal, Exhausted, KeyError, ValueError, TypeError):
+        return False
+
+
 def prepare_recentred(outer, rc, deadline):
     """Certify the caller's snapshot, then translate its linear rows outward."""
     from discopt._tape_nlp_evaluator import try_build
@@ -1414,16 +1461,21 @@ def prepare_recentred(outer, rc, deadline):
     evaluator = try_build(outer)
     variables = declared_variables(outer)
     outer._pump_floor_verification = None
+    cap = None
     if evaluator is None:
         prepare(outer, None, variables, deadline)
     else:
-        prepare(outer, (evaluator, [v.name for v in outer._variables]), variables, deadline)
+        cap = prepare(outer, (evaluator, [v.name for v in outer._variables]), variables, deadline)
         outer._pump_floor_verification = (evaluator, variables, DeclaredLogic(outer))
-    # The inner tree evaluates the recentred tape, whose constants are folded in
-    # binary64 and whose leaves are fl(z + c). Both differ from the outer tape
-    # by O(u*D), inside the band's 2e-6*D term, which the tree route leaves unused.
+    # The inner tree checks the recentred rows, whose constants are folded in
+    # binary64 and whose leaves are fl(z + c). Their exact difference from the
+    # translated outer rows must fit in half of each premise's spare band;
+    # the other half covers the O(u*D) change of evaluation error.
+    rows = outer._pump_floor_rows
+    if rows and (cap is None or not _recentring_is_covered(cap, outer, rc, deadline)):
+        rows = ()
     translated = []
-    for row, side in outer._pump_floor_rows:
+    for row, side in rows:
         target = Q(side)
         allowance = Q(0)
         for j, a in row:

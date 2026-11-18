@@ -339,7 +339,7 @@ def test_failed_floating_proposal_refuses(monkeypatch):
         )
 
 
-def tight_station_model(scale=1, base=0.5, resistance=0.5, qu=1, total_lower=1):
+def tight_station_model(scale=1, base=0.5, resistance=0.5, qu=1, total_lower=1, underflow=False):
     m = dm.Model("tight station")
     q = [m.continuous(f"q{i}", lb=qu / 5, ub=qu) for i in range(2)]
     w = m.continuous("w", lb=1 if base < 1 else 30, ub=2 if base < 1 else 40)
@@ -358,7 +358,12 @@ def tight_station_model(scale=1, base=0.5, resistance=0.5, qu=1, total_lower=1):
     for i in range(2):
         m.subject_to(H[i] <= w**2 - q[i] ** 2)
         m.subject_to(H[i] >= D)
-        m.subject_to(P[i] >= scale * (q[i] * w**2 - q[i] ** 3))
+        if underflow:
+            # Exactly f - P, but recentring folds 0.5*2**-1074 to zero.
+            hidden = ((0.5 * P[i]) * 2.0**-1074) * 2.0**1023 * 2.0**52
+            m.subject_to((scale * (q[i] * w**2 - q[i] ** 3) - P[i]) - P[i] + hidden <= 0)
+        else:
+            m.subject_to(P[i] >= scale * (q[i] * w**2 - q[i] ** 3))
     m.subject_to(D == L + T)
     m.subject_to(V == X**2)
     m.subject_to(L == resistance * V)
@@ -599,6 +604,30 @@ def test_recentred_tight_optimal_point_satisfies_every_translated_row():
     )
 
 
+def test_recentred_rows_cover_the_recentred_model_the_tree_checks():
+    """Recentring folds constants in binary64; the inner rows can differ exactly."""
+    from discopt._relax.pump_floors import prepare_recentred
+    from discopt.modeling._recentre import recentre
+    from discopt.solver import _check_constraint_feasibility
+
+    m = tight_station_model(scale=1e6, underflow=True)
+    x = tight_values(m, scale=1e6, q=0.6)
+    for i, v in enumerate(m._variables):
+        if v.name.startswith("P"):
+            x[i] = 600000.0
+    rc = recentre(m)
+    assert rc is not None
+    prepare_recentred(m, rc, time.perf_counter() + 30)
+    zmap = rc.to_inner({v.name: np.array(x[i]) for i, v in enumerate(m._variables)})
+    z = np.array([float(zmap[v.name]) for v in rc.model._variables])
+    inner = make_evaluator(rc.model)
+    lower = [0.0 if c.sense == "==" else -1e20 for c in rc.model._constraints]
+    assert _check_constraint_feasibility(inner, z, lower, [0.0] * len(lower))
+    assert all(
+        sum(Q(a) * Q(float(z[j])) for j, a in row) >= Q(side) for row, side in rc.model._pump_floor_rows
+    )
+
+
 def test_unset_switch_recentres_and_verifies_like_explicit_on(monkeypatch):
     from discopt.modeling._recentre import (
         _prepare_pump_floors,
@@ -688,8 +717,10 @@ def test_recentre_map_rounding_allowance_is_outward(monkeypatch):
         # translation from the independent curve certificate's larger padding.
         model._pump_floor_rows = ((((0, 1.0),), lower),)
         model._pump_floor_columns = tuple(model._variables)
+        return object()
 
     monkeypatch.setattr(pf, "prepare", certified_bound)
+    monkeypatch.setattr(pf, "_recentring_is_covered", lambda *args: True)
     pf.prepare_recentred(m, rc, time.perf_counter() + 30)
     shift = float(rc.shifts["x"])
     z = math.nextafter(lower - shift, -math.inf)
