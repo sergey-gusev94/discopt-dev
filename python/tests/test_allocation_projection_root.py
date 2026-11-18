@@ -168,6 +168,8 @@ def test_objective_floor_is_independent_and_status_neutral(bound, valid, U, expe
     ap.retain_result(m, r)
     assert r.bound == expected and r.bound_valid and not r.gap_certified and r.status == status
     assert rows == m._constraints
+    if expected == cert.bound:
+        assert r.bound_source == "root_relaxation"
 
 
 def test_incumbent_conflict_drops_floor():

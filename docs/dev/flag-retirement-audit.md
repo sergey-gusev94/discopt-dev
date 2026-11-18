@@ -205,7 +205,7 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 55 -->
+<!-- live-solver-math-gates: 56 -->
 
 _54 -> 55 (2026-11-18): `DISCOPT_PUMP_FLOORS` returned to default-OFF pending a fix (its rows do not yet cover the lifted and recentred search routes); opt in with `=1`._
 
