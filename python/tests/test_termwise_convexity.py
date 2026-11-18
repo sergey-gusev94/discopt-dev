@@ -654,7 +654,8 @@ def test_coarse_log_contains_the_exact_logarithm_on_random_rationals():
     rng = random.Random(7)
     work = Budget(time.perf_counter() + 30)
     for _ in range(500):
-        q = Q(rng.randrange(1, 2**rng.randrange(1, 300)), rng.randrange(1, 2**rng.randrange(1, 300)))
+        bits = rng.randrange(1, 300), rng.randrange(1, 300)
+        q = Q(rng.randrange(1, 2 ** bits[0]), rng.randrange(1, 2 ** bits[1]))
         enclosed = _coarse_log(q, work)
         assert _decimal(enclosed.lo) <= _reference_log(q) <= _decimal(enclosed.hi)
     with pytest.raises(Refuse):
@@ -669,7 +670,7 @@ def _volume(box):
 
 
 def test_refined_pieces_cover_the_box_and_carry_the_hull_and_the_worst_spread():
-    from discopt._relax.convexity.termwise import Enclosure, _PIECES, _refined_argument
+    from discopt._relax.convexity.termwise import _PIECES, Enclosure, _refined_argument
 
     whole = {3: (Q(1, 1000), Q(1000)), 8: (Q(1), Q(2))}
     seen = []
@@ -687,20 +688,27 @@ def test_refined_pieces_cover_the_box_and_carry_the_hull_and_the_worst_spread():
     for _, narrowed, _ in pieces:
         assert narrowed.keys() == whole.keys()
         assert all(whole[j][0] <= lo <= hi <= whole[j][1] for j, (lo, hi) in narrowed.items())
-    # Contained pieces whose volumes add up to the whole tile it; check the
-    # corners and split points too, which only closed halves cover.
+    # Every cell of the grid the split points make lies in exactly one piece,
+    # and every grid point, which only closed halves cover, in at least one.
+    cuts = {j: sorted({e for p in pieces for e in p[1][j]}) for j in whole}
+    def inside(point, p):
+        return all(p[1][j][0] <= point[j] <= p[1][j][1] for j in whole)
+    for a, b in zip(cuts[3], cuts[3][1:]):
+        for c, d in zip(cuts[8], cuts[8][1:]):
+            assert sum(inside({3: (a + b) / 2, 8: (c + d) / 2}, p) for p in pieces) == 1
+    for a in cuts[3]:
+        for c in cuts[8]:
+            assert any(inside({3: a, 8: c}, p) for p in pieces)
     assert sum(_volume(p[1]) for p in pieces) == _volume(whole)
-    points = {(p[1][3][k], p[1][8][m]) for p in pieces for k in (0, 1) for m in (0, 1)}
-    for x, y in points:
-        assert any(p[1][3][0] <= x <= p[1][3][1] and p[1][8][0] <= y <= p[1][8][1] for p in pieces)
-    assert all(all(whole[j][0] <= lo <= hi <= whole[j][1] for j, (lo, hi) in b.items()) for b in seen)
+    for b in seen:
+        assert all(whole[j][0] <= lo <= hi <= whole[j][1] for j, (lo, hi) in b.items())
     assert spread == max(p[0] for p in pieces)
     assert hull == Enclosure(min(p[2].lo for p in pieces), max(p[2].hi for p in pieces))
     assert spread < first[1]
 
 
 def test_refinement_that_cannot_reach_the_target_stays_sound_or_refuses():
-    from discopt._relax.convexity.termwise import Enclosure, _PIECES, _refined_argument
+    from discopt._relax.convexity.termwise import _PIECES, Enclosure, _refined_argument
 
     whole = {0: (Q(1), Q(4)), 1: (Q(-1), Q(1))}
     # Never reaches the target: the worst spread over the cover is returned.
@@ -718,6 +726,10 @@ def test_refinement_that_cannot_reach_the_target_stays_sound_or_refuses():
     with pytest.raises(Refuse, match="unbounded"):
         _refined_argument(lambda b: None, {0: (None, Q(1))}, (Enclosure(Q(0), Q(1)), None),
                           Budget(time.perf_counter() + 5))
+
+
+def _arki_argument(x, y):
+    return Q(0.77) * x * (Q(3115.6) + y) / (Q(1.33375e-05) + x) - y + 100
 
 
 def _arki_term(extra_columns=0):
@@ -753,12 +765,13 @@ def test_the_refined_charge_bounds_the_native_error_of_a_dependent_log_argument(
     assert charge < Q(1, 10**8) < Q(1, 10**5) < loose
     evaluator = make_evaluator(m)
     rng = random.Random(3)
-    xs = [4.9e-5 * (100 / 4.9e-5) ** (k / 12) for k in range(13)] + [rng.uniform(4.9e-5, 100) for _ in range(20)]
+    xs = [4.9e-5 * (100 / 4.9e-5) ** (k / 12) for k in range(13)]
+    xs += [rng.uniform(4.9e-5, 100) for _ in range(20)]
     ys = [0.025, 1.0, 50.0, 100.0] + [rng.uniform(0.025, 100) for _ in range(5)]
     for px in xs:
         for py in ys:
             qx, qy = Q(min(max(px, 4.9e-5), 100)), Q(py)
-            argument = (Q(0.77) * qx * (Q(3115.6) + qy) / (Q(1.33375e-05) + qx) - qy + 100)
+            argument = _arki_argument(qx, qy)
             native = evaluator.evaluate_objective(np.array([float(qx), float(qy)]))
             assert abs(_decimal(Q(native)) + _reference_log(argument)) <= _decimal(charge)
 
@@ -770,7 +783,8 @@ def test_a_log_argument_with_too_many_columns_keeps_the_whole_box_charge(monkeyp
         pytest.skip("log premise holds only on the audited platforms")
     # Exactly _SPLIT_COLUMNS columns still refine; one more keeps the whole box.
     m, indices, box = _arki_term(extra_columns=termwise._SPLIT_COLUMNS - 2)
-    assert termwise._objective_error(m, indices, box, Budget(time.perf_counter() + 10)) < Q(1, 10**8)
+    work = Budget(time.perf_counter() + 10)
+    assert termwise._objective_error(m, indices, box, work) < Q(1, 10**8)
     m, indices, box = _arki_term(extra_columns=termwise._SPLIT_COLUMNS - 1)
     charge = termwise._objective_error(m, indices, box, Budget(time.perf_counter() + 10))
     monkeypatch.setattr(termwise, "_PIECES", 1)
@@ -791,13 +805,11 @@ def test_a_positive_bound_below_binary64_still_splits():
     assert low[1] == high[0] == (1 + huge) / 2
     if not termwise._libm_premise():
         return
-    m, indices, box = _arki_term()
-    box[0] = (tiny, box[0][1])
-    try:
-        charge = termwise._objective_error(m, indices, box, Budget(time.perf_counter() + 10))
-    except Refuse:
-        return
-    assert charge >= 0
+    # The split visits every column of the argument, this tiny one too.
+    m, indices, box = _arki_term(extra_columns=1)
+    box[2] = (tiny, Q(1))
+    work = Budget(time.perf_counter() + 10)
+    assert termwise._objective_error(m, indices, box, work) < Q(1, 10**8)
 
 
 def test_the_verified_bound_runs_on_a_fresh_thread_or_inline_if_none_starts(monkeypatch):
@@ -817,7 +829,9 @@ def test_the_verified_bound_runs_on_a_fresh_thread_or_inline_if_none_starts(monk
     calls = []
     monkeypatch.setattr(
         termwise, "_verified_bound",
-        lambda *args: calls.append((threading.get_ident(), sys.getrecursionlimit(), marker.get())) or 1.5,
+        lambda *args: calls.append(
+            (threading.get_ident(), sys.getrecursionlimit(), marker.get())
+        ) or 1.5,
     )
     limit = sys.getrecursionlimit()
     assert termwise.verified_bound(m, [2.0, 2.0], time.perf_counter() + 5) == 1.5
@@ -835,3 +849,85 @@ def test_the_verified_bound_runs_on_a_fresh_thread_or_inline_if_none_starts(monk
     monkeypatch.setattr(termwise, "_verified_bound", lambda *args: 1 / 0)
     with pytest.raises(ZeroDivisionError):
         termwise.verified_bound(m, [2.0, 2.0], time.perf_counter() + 5)
+
+
+@pytest.mark.parametrize("shape", ["arki", "disjoint"])
+def test_each_piece_encloses_the_argument_over_its_own_box(monkeypatch, shape):
+    from discopt._relax.convexity import termwise
+
+    if not termwise._libm_premise():
+        pytest.skip("log premise holds only on the audited platforms")
+    if shape == "arki":
+        m, indices, box = _arki_term()
+        exact = _arki_argument
+    else:
+        # Exactly x, so the pieces' enclosures are disjoint; the absolute error
+        # of 2**40 keeps every piece above the target, so all pieces are used.
+        m = dm.Model()
+        x = m.continuous("x", lb=1, ub=2**20)
+        y = m.continuous("y", lb=1, ub=2)
+        m.minimize(-dm.log(((x + 2**40) - 2**40) * y))
+        indices, box = {id(x): 0, id(y): 1}, {0: (Q(1), Q(2**20)), 1: (Q(1), Q(2))}
+        exact = lambda x, y: x * y  # noqa: E731
+    seen = []
+    original = termwise._refined_argument
+
+    def recording(piece, whole, first, work):
+        def recorded(narrowed):
+            result = piece(narrowed)
+            seen.append((narrowed, result))
+            return result
+        return original(recorded, whole, first, work)
+
+    monkeypatch.setattr(termwise, "_refined_argument", recording)
+    termwise._objective_error(m, indices, box, Budget(time.perf_counter() + 10))
+    assert len(seen) >= 2
+    for narrowed, (enclosure, _) in seen:
+        (xl, xh), (yl, yh) = narrowed[0], narrowed[1]
+        for x in (xl, (xl + xh) / 2, xh):
+            for y in (yl, (yl + yh) / 2, yh):
+                assert enclosure.lo <= exact(x, y) <= enclosure.hi
+
+
+def test_the_split_charge_covers_a_cancellation_inside_the_log_argument():
+    import numpy as np
+    from discopt._relax.convexity import termwise
+    from discopt._tape_nlp_evaluator import make_evaluator
+
+    if not termwise._libm_premise():
+        pytest.skip("log premise holds only on the audited platforms")
+    m = dm.Model()
+    x = m.continuous("x", lb=2.0**-24, ub=1)
+    y = m.continuous("y", lb=1, ub=1)
+    # 2**30 + 2**-24 rounds to 2**30: the native argument is 1, not 1 + 2**-24.
+    m.minimize(dm.log(1 + (2**30 + x) * y - 2**30))
+    indices = {id(x): 0, id(y): 1}
+    box = {0: (Q(2) ** -24, Q(1)), 1: (Q(1), Q(1))}
+    charge = termwise._objective_error(m, indices, box, Budget(time.perf_counter() + 10))
+    evaluator = make_evaluator(m)
+    for px in (2.0**-24, 2.0**-23, 2.0**-12, 0.5, 1.0):
+        native = evaluator.evaluate_objective(np.array([px, 1.0]))
+        exact = _reference_log(1 + Q(px))
+        assert abs(_decimal(Q(native)) - exact) <= _decimal(charge)
+    assert evaluator.evaluate_objective(np.array([2.0**-24, 1.0])) == 0.0
+
+
+def test_a_split_that_refuses_keeps_the_whole_box_charge():
+    from discopt._relax.convexity import termwise
+
+    if not termwise._libm_premise():
+        pytest.skip("log premise holds only on the audited platforms")
+    m = dm.Model()
+    x = m.continuous("x", lb=4.9e-5, ub=100)
+    y = m.continuous("y", lb=0.025, ub=100)
+    z = m.continuous("z", lb=1, ub=1)
+    w = m.continuous("w", lb=0, ub=1)
+    inner = dm.log(0.77 * x * (3115.6 + y) / (1.33375e-05 + x) - y + 100)
+    # Inside a piece the inner log is not refined, so its argument's enclosure
+    # reaches below zero there; the whole box, refined once, stays valid.
+    m.minimize(-dm.log((2**30 + inner) * z - 2**30 + w))
+    variables = [x, y, z, w]
+    indices = {id(v): j for j, v in enumerate(variables)}
+    box = {j: (Q(float(v.lb)), Q(float(v.ub))) for j, v in enumerate(variables)}
+    charge = termwise._objective_error(m, indices, box, Budget(time.perf_counter() + 10))
+    assert 0 < charge < Q(1, 10**4)

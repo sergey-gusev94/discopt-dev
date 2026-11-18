@@ -24,6 +24,10 @@ class Refuse(ValueError):
     """An unsupported form, domain, or exhausted proof resource."""
 
 
+class Exhausted(Refuse):
+    """The proof budget ran out."""
+
+
 @dataclass
 class Budget:
     deadline: float
@@ -33,13 +37,13 @@ class Budget:
     def charge(self, n: int = 1) -> None:
         self.operations += n
         if self.operations > 2_000_000 or time.perf_counter() >= self.deadline:
-            raise Refuse("proof budget")
+            raise Exhausted("proof budget")
 
     def visit(self):
         self.visits += 1
         self.charge()
         if self.visits > 250_000:
-            raise Refuse("context visits")
+            raise Exhausted("context visits")
 
     def number(self, value: Q) -> Q:
         self.charge()
@@ -1282,13 +1286,14 @@ def _refined_argument(piece, whole, first, work):
     """Hull, largest spread and pieces of a log argument over a cover of ``whole``.
 
     ``piece(narrowed)`` returns the argument's enclosure and its log spread (or
-    None, no bound) over the box ``narrowed``; ``first`` is that pair over
-    ``whole``. The worst piece is split first, at most into ``_PIECES``
-    pieces, along the column (widest in binades first) whose two halves have
-    the smaller worst spread; a column whose halves both meet
-    ``_SPREAD_TARGET`` is taken at once. Each split replaces a box by two
-    closed halves, so the pieces always cover ``whole``, and the hull of their
-    enclosures and the largest of their spreads hold at every point of it.
+    None, no bound) over the box ``narrowed``, or None if it cannot analyse that
+    box, which discards the split; ``first`` is that pair over ``whole``. The
+    worst piece is split first, at most into ``_PIECES`` pieces, along the
+    column (widest in binades first) whose two halves have the smaller worst
+    spread; a column whose halves both meet ``_SPREAD_TARGET`` is taken at once.
+    Each split replaces a box by two closed halves, so the pieces always cover
+    ``whole``, and the hull of their enclosures and the largest of their spreads
+    hold at every point of it.
     """
     if any(lo is None or hi is None for lo, hi in whole.values()):
         raise Refuse("unbounded objective column")
@@ -1308,8 +1313,11 @@ def _refined_argument(piece, whole, first, work):
             work.charge()
             if narrowed[j][0] == narrowed[j][1]:
                 continue
-            halves = [entry(sub, *piece(sub)) for sub in
-                      ({**narrowed, j: half} for half in _split(narrowed[j]))]
+            results = [(sub, piece(sub)) for sub in
+                       ({**narrowed, j: half} for half in _split(narrowed[j]))]
+            if any(result is None for _, result in results):
+                continue
+            halves = [entry(sub, *result) for sub, result in results]
             if best is None or max(h[0] for h in halves) < max(h[0] for h in best):
                 best = halves
             if max(h[0] for h in best) <= _SPREAD_TARGET:
@@ -1562,8 +1570,15 @@ def _objective_error(model, indices, box, work):
             return a, spread
 
         def piece(narrowed):
-            h, eh, rh = evaluate(arg, (narrowed, {}))
-            return h, log_spread(h, eh, rh)
+            # A piece that refuses (a nested log, say, which pieces do not
+            # refine) only discards that split; the whole-box result stands.
+            try:
+                h, eh, rh = evaluate(arg, (narrowed, {}))
+                return h, log_spread(h, eh, rh)
+            except Exhausted:
+                raise
+            except Refuse:
+                return None
 
         whole = {j: box.get(j, (None, None)) for j in sorted(cols)}
         hull, refined, _ = _refined_argument(piece, whole, (a, spread), work)
@@ -1620,7 +1635,13 @@ def _on_fresh_thread(fn):
         thread.start()
     except RuntimeError:
         return fn()
-    thread.join()
+    try:
+        thread.join()
+    except BaseException:
+        # An interrupt must not unwind the solve, and restore the model, while
+        # the route still reads it; its own budget bounds the wait.
+        thread.join()
+        raise
     if "error" in outcome:
         raise outcome["error"]
     return outcome["value"]
