@@ -97,9 +97,15 @@ class Plan:
 def weight_bound(total, operations):
     """Upward bound from a binary64 sum and products of nonnegative values.
 
-    Each of the ``operations`` rounds by a factor of at most 1 + 2^-53, so
-    scaling by 1 + (operations + 4)*2^-52 covers their product."""
-    bound = math.nextafter(total * (1 + (operations + 4) * 2.0**-52), math.inf)
+    Each of the ``operations`` rounds by a factor of at most 1 + 2^-53, or,
+    in the subnormal range, by an absolute 2^-1075 that later factors of at
+    least one may scale (each monomial multiplies its tiny outer factor last,
+    so at most by the monomial's own, separately counted, operations). Scaling
+    by 1 + (operations + 4)*2^-52 and adding (operations + 4)*2^-1073 covers
+    both."""
+    margin = operations + 4
+    bound = math.nextafter(total * (1 + margin * 2.0**-52), math.inf)
+    bound = math.nextafter(bound + margin * 2.0**-1073, math.inf)
     if not math.isfinite(bound):
         raise Refuse("evaluation weight range")
     return Q(bound)
@@ -157,7 +163,7 @@ def capture(root, refs, budget):
                 stack.append((node.left, bounded(coef * exact(node.right.value))))
                 continue
         todo, factors = [node], []
-        scale, count = abs(float(coef)), 0
+        outer, product, count = abs(float(coef)), 1.0, 0
         while todo:
             budget.visits += 1
             if budget.visits > 1_000_000:
@@ -168,7 +174,7 @@ def capture(root, refs, budget):
             if isinstance(a, Constant):
                 value = exact(a.value)
                 coef = bounded(coef * value)
-                scale *= max(1.0, abs(float(value)))
+                product *= max(1.0, abs(float(value)))
             elif isinstance(a, Variable) and getattr(a, "shape", None) == ():
                 factors.append(coordinate(refs, a, 0))
             elif (
@@ -197,7 +203,8 @@ def capture(root, refs, budget):
                 raise Refuse("degree or product budget")
         # Inside a monomial a node's loss is scaled by at most the outer factor
         # times the product of max(1, |leaf|) over its leaves (variables <= 2).
-        weight += count * scale * 2.0 ** len(factors)
+        # Factors of at least one first; the possibly tiny outer factor last.
+        weight += count * 2.0 ** len(factors) * product * outer
         operations += count + 4
         if coef:
             budget.magnitude += abs(coef)

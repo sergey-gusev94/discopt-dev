@@ -157,13 +157,13 @@ def terms(root, refs, budget):
                 stack.append((node.left, _multiply(coef, _scalar_float(node.right.value))))
                 continue
         todo, factors = [node], []
-        scale, count = 2 * abs(coef), 0
+        outer, product, count = 2 * abs(coef), 1.0, 0
         while todo:
             a = todo.pop()
             budget.visit()
             count += 1
             if isinstance(a, Constant):
-                scale *= max(1.0, abs(_scalar_float(a.value)))
+                product *= max(1.0, abs(_scalar_float(a.value)))
                 coef = _multiply(coef, _scalar_float(a.value))
             elif isinstance(a, Variable) and getattr(a, "shape", None) == ():
                 factors.append(_coordinate(refs, a, 0))
@@ -190,7 +190,8 @@ def terms(root, refs, budget):
                 raise Refuse("unsupported scalar term")
             if len(factors) > 2 or len(todo) > 8:
                 raise Refuse("term degree")
-        weight += count * scale * 2.0 ** len(factors)
+        # Factors of at least one first; the possibly tiny outer factor last.
+        weight += count * 2.0 ** len(factors) * product * outer
         operations += count + 4
         if coef:
             if not math.isfinite(coef) or not 2.0**-80 <= abs(coef) <= 2.0**40:
