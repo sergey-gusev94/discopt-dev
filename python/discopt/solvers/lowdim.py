@@ -1,4 +1,4 @@
-"""Default-off certified box route; the proof engine is shared with SCIP.
+"""Certified box route; the proof engine is shared with SCIP.
 
 A declined structural probe neither writes the model nor charges route budgets.
 The availability decision is an import-time snapshot, including the binary.
@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-AVAILABLE = os.environ.get("DISCOPT_LOW_DIMENSION_ENGINE", "0") == "1"
+AVAILABLE = os.environ.get("DISCOPT_LOW_DIMENSION_ENGINE", "1") == "1"
 
 
 class Node(C.Structure):

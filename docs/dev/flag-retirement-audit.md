@@ -205,7 +205,7 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 58 -->
+<!-- live-solver-math-gates: 57 -->
 
 _58 -> 57 (2026-11-18): `DISCOPT_TERMWISE_CONVEXITY` returned to default-ON: a tighter sound evaluation-error charge (split log arguments, fixed-point log enclosure) restores the arki0019–arki0021 proofs, and the 60 s affected-set decision found three clear gains and no losses; opt out with `=0`._
 
@@ -830,4 +830,4 @@ bound progress is useful. The existing default-on cone feature is independent.
 
 | Flag | Mechanism and evidence | Measurement | Verdict |
 |---|---|---|---|
-| `DISCOPT_LOW_DIMENSION_ENGINE` | Row-free box proof with at most three continuous coordinates; shared exact-optimum publication, known-point checks and final bound guard; refuses inside recentred twins. | The baseline comparison gives six clear reduced-kriging gains; the publication adaptation changes the precision and requires a main-based comparison. | Default OFF pending the integration checks and coordinator's merge. |
+| `DISCOPT_LOW_DIMENSION_ENGINE` | Row-free box proof with at most three continuous coordinates; shared exact-optimum publication, known-point checks and final bound guard; refuses inside recentred twins. | The baseline comparison gives six clear reduced-kriging gains; the publication adaptation changes the precision and requires a main-based comparison. | Default ON after the baseline decision; the semantic publication adaptation awaits its main-based comparison and the coordinator's merge. |

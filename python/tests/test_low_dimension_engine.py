@@ -14,7 +14,7 @@ from discopt.solvers import lowdim
 
 
 def test_enabled_build_has_packed_native_engine():
-    if os.environ.get("DISCOPT_LOW_DIMENSION_ENGINE") == "1":
+    if os.environ.get("DISCOPT_LOW_DIMENSION_ENGINE", "1") == "1":
         assert lowdim.AVAILABLE, "enabled checks require the built proof library"
         assert core._LOWDIM_AVAILABLE
         assert lowdim._lib.ld_minimize_packed is not None
