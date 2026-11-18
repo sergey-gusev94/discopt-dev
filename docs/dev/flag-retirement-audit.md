@@ -785,3 +785,9 @@ scoped [-1,1] policy before preprocessing. The frozen baseline is unchanged.
 | --- | --- | --- | --- |
 | `DISCOPT_EXCLUSIVE_REGION_POINTS` | Paid pair/subset bounds and budgeted joint support refinement for exclusive ball assignments. Availability is fixed before import; refusal preserves ordinary arguments and entry frames. | The 60 s full-set run improves all 24 unfinished p_ball bounds, without harm; outside ratio 1.001 and measured gate cost, followed by a 600 s clay0205m ratio of 0.998. | **ON by default** after the class C decision; opt out with `=0` before import. Reconsider if longer hull runs show no completions or if the periodic main comparison establishes cost or outside regressions. |
 | `DISCOPT_FEATURE_MARKERS` | Prints feature applicability, action and elapsed-time markers. | Instrumentation only: it changes no certificate, search decision or budget. | **Keep as a documented opt-out.** Output diagnostics are deliberately off by default; this is not a solver-math switch. |
+
+## Rounded deep-pedigree extension
+
+| Flag | State | Evidence and scope |
+| --- | --- | --- |
+| `DISCOPT_PEDIGREE_DEEP` | **ON by default** after the main-integration decision; opt out with `=0` before import. | The full 60-second main comparison gives two clear pedigree completion gains with no harm and outside ratio 0.999. Legacy lifting and all other main defaults are preserved. Complete exact factor certificates, paid evaluator allowances and the original final checker remain required. |
