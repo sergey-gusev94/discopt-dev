@@ -184,7 +184,10 @@ def _accepted(value, direction):
     allowance = Fraction(ABS_TOL) + Fraction(BOUND_REL_TOL) * abs(q)
     margin = (1 + abs(q) + allowance) * Fraction(1, 2**45)
     target = q + direction * (allowance + margin)
-    out = float(target)
+    try:
+        out = float(target)
+    except OverflowError:
+        raise Refuse("nonfinite accepted bound") from None
     toward = -math.inf if direction < 0 else math.inf
     while (Fraction(out) > target) if direction < 0 else (Fraction(out) < target):
         out = math.nextafter(out, toward)
@@ -1047,7 +1050,21 @@ _HUGE = Decimal.from_float(1e300)
 _SCALE = _UP.power(Decimal(2), 700)
 
 
+def _bits(x):
+    import struct
+
+    return struct.pack("<d", x)
+
+
 def _evaluation_platform():
+    """The arithmetic premise of the error bound, probed in this thread.
+
+    glibc 2.34 or 2.39 on x86_64; binary64 operations rounding to nearest
+    (probed on SSE arithmetic, since fegetround reads only the x87 mode); and
+    gradual underflow, neither flush-to-zero nor denormals-are-zero (probed by
+    bit patterns, since a flushed reference value would compare equal). The
+    native tape, which the verifier uses to price the objective, is required.
+    """
     import ctypes
     import platform
     import sys
@@ -1067,10 +1084,22 @@ def _evaluation_platform():
         or (info.radix, info.mant_dig) != (2, 53)
     ):
         raise Refuse("unverified objective evaluation platform")
-    # Gradual underflow: neither flush-to-zero nor denormals-are-zero.
-    smallest, normal = math.ldexp(1.0, -1074), math.ldexp(1.0, -1022)
-    if smallest * 1.0 != smallest or normal * 0.5 != math.ldexp(1.0, -1023):
-        raise Refuse("no gradual underflow")
+    quarter = float.fromhex("0x1p-54")
+    one = float.fromhex("0x1p0")
+    if _bits(one + quarter) != _bits(one) or _bits(one - quarter) != _bits(one):
+        raise Refuse("binary64 rounding is not to nearest")
+    if _bits(-one - quarter) != _bits(-one):
+        raise Refuse("binary64 rounding is not to nearest")
+    smallest = float.fromhex("0x0.0000000000001p-1022")
+    normal = float.fromhex("0x1p-1022")
+    if _bits(smallest * one) != b"\x01" + b"\x00" * 7:
+        raise Refuse("denormals-are-zero")
+    if _bits(normal * 0.5) != b"\x00" * 6 + b"\x08\x00":
+        raise Refuse("flush-to-zero")
+    from discopt._tape_nlp_evaluator import tape_backend_requested
+
+    if not tape_backend_requested():
+        raise Refuse("objective evaluator outside the premise")
 
 
 def _gamma(k):
@@ -1110,6 +1139,18 @@ def evaluation_error(model, radial, state):
     box = {j: b for j, b in zip(radial.columns, radial.box)}
     memo, scale = {}, {}
     tiny = _TINY
+    # The tape may reassociate sums, split summands and distribute constant
+    # factors over sums. Under those rewrites the magnitudes below do not
+    # change, but the operation count can: at most n^2 for n literal nodes.
+    # Every n-ary sum and product is charged gamma for that count.
+    seen, stack = set(), [radial.expression]
+    while stack:
+        state.visit()
+        n = stack.pop()
+        if n.identity not in seen:
+            seen.add(n.identity)
+            stack.extend(n.children)
+    rewritten = len(seen) ** 2
 
     def leaves(x, kind):
         # Flatten nested sums (with signs) or products into one n-ary operation.
@@ -1153,7 +1194,9 @@ def evaluation_error(model, radial, state):
             ops = len(terms) - 1
             if total > _HUGE:
                 raise Refuse("partial sum overflow")
-            err = _UP.add(err, _UP.add(_UP.multiply(_gamma(ops), total), _UP.multiply(ops, tiny)))
+            err = _UP.add(
+                err, _UP.add(_UP.multiply(_gamma(rewritten), total), _UP.multiply(ops, tiny))
+            )
         elif x.kind == "*":
             factors = leaves(x, "*")
             value, exact, rounded, carry = iv(1), Decimal(1), Decimal(1), Decimal(1)
@@ -1172,7 +1215,7 @@ def evaluation_error(model, radial, state):
             # multiplied after it, in whatever order; carry bounds that scale.
             amplified = _UP.multiply(_UP.multiply(ops, tiny), carry)
             err = _UP.subtract(
-                _UP.multiply(_UP.add(1, _gamma(ops)), _UP.add(rounded, amplified)), exact
+                _UP.multiply(_UP.add(1, _gamma(rewritten)), _UP.add(rounded, amplified)), exact
             )
         elif x.kind == "/":
             (a, ea), (b, eb) = walk(x.children[0]), walk(x.children[1])
@@ -1233,24 +1276,23 @@ def evaluation_error(model, radial, state):
         # not show. Folding cannot cross exp, sqrt or a power. An error injected
         # inside a term or factor is later scaled by at most the magnitudes of
         # that term's leaves (constants with their reciprocals): k below.
-        # Each node pays (children + 1) such injections.
-        folds = len(x.children) + 1
+        # Each node pays one such injection per possible tape operation.
         if x.kind == "const":
             m = _magnitude(value)
             k = max(m, _UP.divide(1, m)) if m else Decimal(1)
         elif x.kind == "*":
-            k, folds = Decimal(1), len(factors) + 1
+            k = Decimal(1)
             for n, _ in factors:
                 k = _UP.multiply(k, scale[n.identity])
         elif x.kind in ("+", "-", "neg"):
-            k, folds = max(scale[n.identity] for n, _ in terms), len(terms) + 1
+            k = max(scale[n.identity] for n, _ in terms)
         elif x.kind == "/":
             k = _UP.multiply(scale[x.children[0].identity], scale[x.children[1].identity])
         else:
             k = max(Decimal(1), _UP.add(_magnitude(value), err))
         if k > _SCALE:
             raise Refuse("evaluation scale")
-        err = _UP.add(err, _UP.multiply(_UP.multiply(folds, _TINY), k))
+        err = _UP.add(err, _UP.multiply(_UP.multiply(rewritten, _TINY), k))
         memo[x.identity] = value, err
         scale[x.identity] = k
         return value, err
@@ -1282,10 +1324,6 @@ def prepare_radial(model, deadline=None, *, solve_seconds=None):
         from discopt._relax.model_utils import flat_variable_bounds
 
         lb, ub = flat_variable_bounds(model)
-        # A deliberately cheap structural subgate: at most two nonfixed model
-        # variables. No traversal of a large high-dimensional objective.
-        if not 1 <= int(np.count_nonzero(lb != ub)) <= 2:
-            return
         old = state.radial_cache.get(id(model._objective.expression))
         if old is not None:
             _, _, captured, _ = old
@@ -1302,6 +1340,10 @@ def prepare_radial(model, deadline=None, *, solve_seconds=None):
             state.radial_cache.pop(key, None)
             state.radial_progress.pop(key, None)
             state.radial_finished.discard(key)
+        # A deliberately cheap structural subgate: at most two nonfixed model
+        # variables. No traversal of a large high-dimensional objective.
+        if not 1 <= int(np.count_nonzero(lb != ub)) <= 2:
+            return
         state.check()
         radial = capture_radial(model, state)
         seconds = state.radial_seconds if state.radial_seconds is not None else 60
@@ -1353,6 +1395,11 @@ def _timed(function):
 def root_certificate(model, lb, ub, deadline=None, *, refine=False):
     state = _STATE.get()
     if state is None or model._objective is None:
+        return None
+    try:
+        # A cached certificate is used only while its premise still holds.
+        _evaluation_platform()
+    except Refuse:
         return None
     capture = state.radial_cache.get(id(model._objective.expression))
     if capture is None:
@@ -1425,6 +1472,10 @@ def keep_literal_objective(model):
     """Preserve a certified source model; no transfer through rounded lifts."""
     state = _STATE.get()
     if state is None or model._objective is None:
+        return False
+    try:
+        _evaluation_platform()
+    except Refuse:
         return False
     capture = state.radial_cache.get(id(model._objective.expression))
     if capture is None or capture[3] is None:

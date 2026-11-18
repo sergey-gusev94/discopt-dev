@@ -507,8 +507,9 @@ def test_radial_root_pays_native_objective_evaluation():
         assert certificate is not None
     assert _native_objective(m, [2.0]) == 0.0
     assert certificate.lower <= 0.0
-    # The feature still acts: the paid bound stays within the evaluation error.
-    assert certificate.lower >= 0.406 - 8
+    # The feature still acts. The charge is gamma_N times the 2^53 magnitude
+    # of the cancelling sum, with N bounding the tape's possible operations.
+    assert certificate.lower >= -1000
 
 
 def test_radial_root_refuses_amplified_underflow():
@@ -620,3 +621,39 @@ def test_reuse_compares_the_accepted_box_of_every_input():
         ce.prepare_radial(m)
         again = ce.root_certificate(m, [1.0, 0.0], [2.0, 1.0])
         assert again is None or again.lower <= _native_objective(m, [2.0, 1.0])
+
+
+def test_radial_root_pays_tape_distribution_of_constant_scales():
+    # Reviewer's case: the tape distributes 0.5 over the 32-term sum and adds
+    # each 0.25 to 2^52 separately, so the native value at x = .5 is A + 1
+    # while the literal real value is A + 8 + K.
+    A = 2.0**52
+    m = Model()
+    x = m.continuous("x", lb=0.5, ub=0.500001)
+    r = dm.sqrt((1 + 1e-4 * x) ** 2)
+    m.minimize(A + 0.5 * sum([x] * 32) + (1 + r) * dm.exp(-r))
+    with ce.solve_scope():
+        ce.prepare_radial(m)
+        certificate = ce.root_certificate(m, [0.5], [0.500001])
+    assert certificate is not None
+    assert certificate.lower <= _native_objective(m, [0.5])
+
+
+def test_radial_premise_is_rechecked_before_reuse(monkeypatch):
+    import discopt._tape_nlp_evaluator as tape
+
+    m = _steep_radial_model()
+    with ce.solve_scope():
+        ce.prepare_radial(m)
+        assert ce.root_certificate(m, [1.0], [1.001]) is not None
+        monkeypatch.setattr(tape, "tape_backend_requested", lambda: False)
+        assert ce.root_certificate(m, [1.0], [1.001]) is None
+        assert not ce.keep_literal_objective(m)
+
+
+def test_containment_refuses_unrepresentable_widening():
+    m = _steep_radial_model()
+    with ce.solve_scope():
+        ce.prepare_radial(m)
+        certificate = ce.root_certificate(m, [1.0], [1.001])
+    assert not certificate.contains([1.0], [1.7976931348623157e308])
