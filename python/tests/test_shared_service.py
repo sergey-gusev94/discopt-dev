@@ -302,6 +302,16 @@ def test_constant_chains_that_fold_out_of_range_refuse():
     term=term*(0.99*2.0**-75)
     m._constraints[-2]=2.0**-14*(y[0]+y[1])+term<=2.2069e-5
     assert not prepare(m,rounds=1)
+    # The same run separated by negations, and a constant-expression factor.
+    term=x*(0.99*2.0**-75)
+    for _ in range(10):term=2.0**-100*(-term)
+    m._constraints[-2]=2.0**-14*(y[0]+y[1])+term<=2.2069e-5
+    assert not prepare(m,rounds=1)
+    from discopt.modeling.core import Constant
+    folded=Constant(2.0**-100)+Constant(0.0)
+    assert type(folded) is not Constant
+    m._constraints[-2]=2.0**-14*(y[0]+y[1])+x*folded<=2.2069e-5
+    assert not prepare(m,rounds=1)
 
 
 def test_jax_evaluator_refuses(monkeypatch):

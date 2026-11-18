@@ -142,17 +142,45 @@ def _leaves(expr,sign,out,count):
     else:out.append((sign,expr))
 
 
-def _constant_product(expr,count):
-    """Exact product of the constant factors of a product/quotient chain."""
+def _literal(expr):
+    """The value of a stored constant or a negated one, else None."""
+    if type(expr) is UnaryOp and expr.op=='neg':
+        v=_literal(expr.operand)
+        return None if v is None else -v
+    if type(expr) is Constant and expr.value.shape==():return Q(float(expr.value))
+    return None
+
+
+def _has_variable(expr,count):
     count[0]+=1
     if count[0]>256:raise Refuse()
-    if type(expr) is Constant and expr.value.shape==():return Q(float(expr.value))
+    if type(expr) is Variable:return True
+    if type(expr) is Constant:return False
+    if type(expr) is UnaryOp:return _has_variable(expr.operand,count)
+    if type(expr) is SumOverExpression:return any(_has_variable(e,count) for e in expr.terms)
+    if type(expr) is BinaryOp:return _has_variable(expr.left,count) or _has_variable(expr.right,count)
+    raise Refuse()
+
+
+def _constant_product(expr,count):
+    """Exact product of the constant factors of a product/quotient chain.
+
+    Variable-free subtrees other than literals are refused before this runs,
+    so every constant run the tape can fold is a literal reached through
+    products, quotients and negations.
+    """
+    count[0]+=1
+    if count[0]>256:raise Refuse()
+    v=_literal(expr)
+    if v is not None:return v
+    if type(expr) is UnaryOp and expr.op=='neg':return _constant_product(expr.operand,count)
     if type(expr) is BinaryOp and expr.op=='*':
         return _constant_product(expr.left,count)*_constant_product(expr.right,count)
-    if type(expr) is BinaryOp and expr.op=='/' and type(expr.right) is Constant:
-        c=Q(float(expr.right.value))
-        if not c:raise Refuse()
-        return _constant_product(expr.left,count)/c
+    if type(expr) is BinaryOp and expr.op=='/':
+        c=_literal(expr.right)
+        if c is not None:
+            if not c:raise Refuse()
+            return _constant_product(expr.left,count)/c
     return Q(1)
 
 
@@ -165,6 +193,10 @@ def expression(expr, columns, box, count=None):
     if type(expr) is Variable and id(expr) in columns:
         j=columns[id(expr)]
         return Jet(box[j],TINY,{j:ONE})
+    if type(expr) in (UnaryOp,BinaryOp,SumOverExpression) and _literal(expr) is None:
+        # A variable-free compound subtree may be folded by the tape in any
+        # order; only literals are admitted.
+        if not _has_variable(expr,[0]):raise Refuse()
     if type(expr) is Constant and expr.value.shape==():
         v=Q(float(expr.value))
         # As for off links: no constant chain can reach the subnormal range.
