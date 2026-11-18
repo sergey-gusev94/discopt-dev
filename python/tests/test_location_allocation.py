@@ -450,7 +450,7 @@ def test_unexpected_preparation_error_refuses_and_restores_context_arguments_and
     assert result is None and args == () and kwargs == {'time_limit':5., 'threads':1}
     assert _PREWORK.seconds == .125 and _SOLVE_DEPTH.get() == depth
     assert la.finish(m, ordinary) is ordinary
-    assert not hasattr(m, '_location_allocation_pending')
+    assert not hasattr(m, '_location_allocation_pending_cache')
     assert '[location-allocation] stop=internal-error' in capsys.readouterr().err
 
 
@@ -620,9 +620,29 @@ def test_owner_exception_discards_preparation_without_leaking_depth(monkeypatch)
         pass
     depth=_SOLVE_DEPTH.get()
     la.step(m,solve,(),{'time_limit':5.})
-    assert hasattr(m,'_location_allocation_pending') and _SOLVE_DEPTH.get()==depth
+    assert hasattr(m,'_location_allocation_pending_cache') and _SOLVE_DEPTH.get()==depth
     try:
         raise RuntimeError('ordinary failure')
     except RuntimeError:
         la.abort(m)
-    assert not hasattr(m,'_location_allocation_pending') and _SOLVE_DEPTH.get()==depth
+    assert not hasattr(m,'_location_allocation_pending_cache') and _SOLVE_DEPTH.get()==depth
+
+
+def test_pending_preparation_is_not_copied_into_cloned_models(monkeypatch):
+    import copy
+    import pickle
+    m, _ = example()
+    monkeypatch.setattr(la, 'AVAILABLE', True)
+    monkeypatch.setenv(la.FLAG, '1')
+    monkeypatch.setattr(la, '_prepare', lambda state:None)
+    def solve(model,time_limit=5.):
+        pass
+    la.step(m,solve,(),{'time_limit':5.})
+    state=m._location_allocation_pending_cache
+    assert not hasattr(state, 'depth')
+    for clone in (copy.deepcopy(m), m.clone(), pickle.loads(pickle.dumps(m))):
+        assert not hasattr(clone, '_location_allocation_pending_cache')
+        assert len(clone._variables)==len(m._variables)
+    assert m._location_allocation_pending_cache is state
+    assert la.finish(m, dm.SolveResult(status='time_limit')).status=='time_limit'
+    assert not hasattr(m, '_location_allocation_pending_cache')

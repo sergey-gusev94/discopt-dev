@@ -800,6 +800,7 @@ class _Call:
     def exit(self):
         from discopt.modeling.core import _SOLVE_DEPTH
         _SOLVE_DEPTH.reset(self.depth)
+        del self.depth  # The consumed ContextVar token is never retained.
 
     def finish(self):
         from discopt.modeling.core import _PREWORK
@@ -994,13 +995,13 @@ def step(model, fn, args, kwargs):
         state.gate_seconds = time.perf_counter()-state.gate_started
     finally:
         state.exit()
-    model._location_allocation_pending = state
+    model._location_allocation_pending_cache = state
     return state.result, state.args[1:], state.kwargs
 
 
 def finish(model, result):
     """Publish after the owner restored the caller's model."""
-    state = vars(model).pop('_location_allocation_pending', None)
+    state = vars(model).pop('_location_allocation_pending_cache', None)
     if state is None:
         return result
     state.result = result
@@ -1010,7 +1011,7 @@ def finish(model, result):
 def abort(model):
     """Discard private state if the ordinary solve raises."""
     if sys.exc_info()[0] is not None:
-        state = vars(model).pop('_location_allocation_pending', None)
+        state = vars(model).pop('_location_allocation_pending_cache', None)
         if state is not None:
             state.bound = None
             state.reason = "ordinary solve raised"
