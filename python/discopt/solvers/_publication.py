@@ -377,8 +377,9 @@ def problem_digest(model):
 class _Record:
     """The feature bounds of one outermost solve; closed when that solve exits."""
 
-    def __init__(self):
+    def __init__(self, opener):
         self.open = True
+        self.opener = opener  # id of the model whose entry opened it
         self.items = []  # (name, bound, model)
 
 
@@ -394,9 +395,25 @@ def record_feature_bound(name, bound, model) -> None:
     record.items.append((name, float(bound), model))
 
 
-def open_feature_bounds() -> None:
-    """Start the record of an outermost solve, discarding any earlier one."""
-    _feature_bounds().set(_Record())
+def open_feature_bounds(model, fresh=True) -> None:
+    """Start the record of an outermost solve.
+
+    ``fresh`` (no model is owned yet) discards any earlier record. Otherwise an
+    open record is kept: a nested solve of another model (a clone, a
+    sub-problem) leaves the caller's records in place.
+    """
+    record = _feature_bounds().get()
+    if fresh or record is None or not record.open:
+        _feature_bounds().set(_Record(id(model)))
+
+
+def finish_owner(model, result, depth) -> None:
+    """At an owner's exit: check its problem's records; close a record this
+    entry opened outside any ``Model.solve`` (a direct ``solve_model`` call)."""
+    check_feature_bounds(model, result)
+    record = _feature_bounds().get()
+    if depth == 0 and record is not None and record.opener == id(model):
+        close_feature_bounds()
 
 
 def close_feature_bounds() -> None:

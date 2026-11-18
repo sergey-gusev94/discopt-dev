@@ -16,7 +16,7 @@ def _model(sense="min", lb=0.0):
 
 @pytest.fixture
 def record():
-    _publication.open_feature_bounds()
+    _publication.open_feature_bounds(None)
     yield
     _publication.close_feature_bounds()
 
@@ -161,8 +161,50 @@ def test_an_unchecked_raw_price_does_not_refute_a_bound(record):
 def test_a_closed_record_ignores_a_copied_context():
     import contextvars
 
-    _publication.open_feature_bounds()
+    _publication.open_feature_bounds(None)
     copied = contextvars.copy_context()
     _publication.close_feature_bounds()
     copied.run(_publication.record_feature_bound, "late", 1.0, _model())
     assert copied.run(lambda: _publication._feature_bounds().get().items) == []
+
+
+def test_a_nested_solve_of_another_model_keeps_the_callers_record(monkeypatch):
+    import discopt.solver as solver
+
+    m = _model()
+    original = solver.solve_model
+
+    def solve_model(model, *args, **kwargs):
+        if model is m:
+            _publication.record_feature_bound("stub-feature", 0.5, m)
+            original(m.clone(), time_limit=5)  # a sub-solve of a copy
+            result = original(model, *args, **kwargs)
+            result._set_bound(0.5, valid=True, source="root_relaxation")
+            return result
+        return original(model, *args, **kwargs)
+
+    monkeypatch.setattr(solver, "solve_model", solve_model)
+    result = m.solve(time_limit=10, threads=1)
+    assert result.solver_stats["certificate/feature_bound_crossing"] == "stub-feature"
+    assert result.bound is None
+
+
+def test_a_direct_solve_model_call_is_guarded_and_closes_its_record(monkeypatch):
+    from discopt import _dissection_layouts_entry as entry
+    from discopt.solver import solve_model
+
+    m = _model()
+    finish = entry.finish
+
+    def late(model, result):
+        result = finish(model, result)
+        result._set_bound(0.5, valid=True, source="root_relaxation")
+        _publication.record_feature_bound("late-hook", 0.5, model)
+        return result
+
+    monkeypatch.setattr(entry, "AVAILABLE", True)
+    monkeypatch.setattr(entry, "finish", late)
+    result = solve_model(m, time_limit=10)
+    assert result.solver_stats["certificate/feature_bound_crossing"] == "late-hook"
+    assert result.bound is None
+    assert _publication._feature_bounds().get() is None

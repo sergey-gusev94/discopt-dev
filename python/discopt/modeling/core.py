@@ -6234,11 +6234,11 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
         yield False
         return
     token = _SOLVE_OWNED_MODELS.set(owned | {id(model)})
-    if _SOLVE_DEPTH.get() == 1:
+    if _SOLVE_DEPTH.get() <= 1:
         # The outermost solve records the feature bounds its owner exits check.
         from discopt.solvers import _publication
 
-        _publication.open_feature_bounds()
+        _publication.open_feature_bounds(model, fresh=not owned)
     vars_entry = list(model._variables)
     _lbs = [np.asarray(v.lb, dtype=np.float64).ravel() for v in vars_entry]
     _ubs = [np.asarray(v.ub, dtype=np.float64).ravel() for v in vars_entry]
@@ -6476,7 +6476,7 @@ def _check_feature_bounds(model: "Model", result) -> None:
     """Every feature bound of this problem against its final incumbent (owner exit)."""
     from discopt.solvers import _publication
 
-    _publication.check_feature_bounds(model, result)
+    _publication.finish_owner(model, result, _SOLVE_DEPTH.get())
 
 
 def _attach_block_duals(model: "Model", result: "SolveResult") -> None:
