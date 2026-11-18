@@ -15,6 +15,7 @@ CHORDAL = "DISCOPT_CHORDAL_SHOR"
 FRUSTRATED = "DISCOPT_FRUSTRATED_CYCLES"
 COMPOSITE = "DISCOPT_COMPOSITE_ENVELOPES"
 FRACTIONAL = "DISCOPT_FRACTIONAL_HOMOGENIZATION"
+OPTION = "DISCOPT_OPTION_ZONOTOPES"
 
 # Features requiring the expanded core._solve_leaves_model_unchanged body.
 # Both body selection and its per-call consumers use these cached decisions.
@@ -33,13 +34,14 @@ _READERS = {
         "1", "true", "yes", "on",
     },
     COMPOSITE: lambda: os.environ.get(COMPOSITE, "1") == "1",
+    OPTION: lambda: os.environ.get(OPTION, "1") == "1",
     FRACTIONAL: lambda: os.environ.get(FRACTIONAL, "1") == "1",
 }
 
 
 AVAILABLE = MappingProxyType({
     switch: _READERS[switch]()
-    for switch in OWNERSHIP_FEATURES + (COMPOSITE, FRACTIONAL)
+    for switch in OWNERSHIP_FEATURES + (COMPOSITE, FRACTIONAL, OPTION)
 })
 OWNERSHIP_INSTALLED = any(AVAILABLE[switch] for switch in OWNERSHIP_FEATURES)
 

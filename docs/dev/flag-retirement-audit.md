@@ -215,6 +215,12 @@ _55 -> 56 (2026-11-18): `DISCOPT_TERMWISE_CONVEXITY` returned to default-OFF: on
 
 _54 -> 55 (2026-11-18): `DISCOPT_PUMP_FLOORS` returned to default-OFF pending a fix (its rows do not yet cover the lifted and recentred search routes); opt in with `=1`._
 
+_54 -> 55 -> 54: `DISCOPT_OPTION_ZONOTOPES` adds containing hull rows for affine alternatives, then enables them after the paired main comparison; `=0` opts out._
+
+| Gate | Verdict | Evidence |
+| --- | --- | --- |
+| `DISCOPT_OPTION_ZONOTOPES` | Default ON, documented opt-out | Exact support certificates cover verifier and in-tree acceptance allowances; paired main comparisons at 60 and 600 seconds support enabling it. |
+
 _53 -> 54 (2026-11-14): `DISCOPT_FRUSTRATED_CYCLES` added default-OFF; kept OFF as a documented opt-in after the class C MINLP benchmark decision._
 
 _53 -> 54 -> 53 (2026-11-14): `DISCOPT_TRIM_LOSS_CELLS` added default-OFF, then enabled after the class C MINLP benchmark decision; its main comparison precedes the merge, and `=0` opts out._

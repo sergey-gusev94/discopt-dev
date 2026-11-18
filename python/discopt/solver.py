@@ -127,6 +127,13 @@ _R3A_BRANCH_COUNT_SINK: Optional[dict] = None
 # ``_solve_continuous`` so a pure LP/MILP/MIQP solve does not pull in the JAX-
 # backed NLPEvaluator that ``nlp_ipopt`` imports at module scope.
 
+# Snapshot before any solve: enabling an unavailable feature requires a new
+# process. No off-mode import, wrapper, or extra ordinary solve-frame local.
+from discopt._solve_features import AVAILABLE as _FEATURE_AVAILABILITY, OPTION as _OPTION_SWITCH
+_OPTION_ZONOTOPES_AVAILABLE = _FEATURE_AVAILABILITY[_OPTION_SWITCH]
+if _OPTION_ZONOTOPES_AVAILABLE:
+    from discopt._relax.option_zonotopes import enter as _option_zonotopes_enter
+
 logger = logging.getLogger(__name__)
 
 
@@ -4704,6 +4711,10 @@ def _check_constraint_feasibility(evaluator, x, cl_list, cu_list, tol=_SOURCE_RO
     n_check = min(len(cons), len(cl))
     if n_check == 0:
         return True
+    # Option certificates require finite activities before the gradient-error
+    # fallback. Keep the ordinary switch-off acceptance route unchanged.
+    if _OPTION_ZONOTOPES_AVAILABLE and not np.all(np.isfinite(cons[:n_check])):
+        return False
     viol = np.maximum(np.maximum(cons[:n_check] - cu[:n_check], cl[:n_check] - cons[:n_check]), 0.0)
     max_viol = float(np.max(viol))
     if max_viol > tol:
@@ -15526,6 +15537,14 @@ def solve_model(
         # The gate's time counts against this solve's budgets.
         time_limit = _ipx_entry_args["time_limit"]
         incumbent_time_extension = _ipx_entry_args["incumbent_time_extension"]
+
+    # The earlier complete routes have first refusal on the source. The option
+    # clone enters main normally, so later preparation sees its rows and budget.
+    if _OPTION_ZONOTOPES_AVAILABLE:
+        result = _option_zonotopes_enter(_ipx_entry_args)
+        if result is not None:
+            return result
+        del result
 
     # Anchor the whole-solve clock HERE, before any reformulation / presolve /
     # relaxation-build work — not at the B&B loop entry below. Preprocessing
