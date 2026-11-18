@@ -23,7 +23,9 @@ original model. The outward-rounded objective and bound, and the native
 objective at the witness and the bound, must differ by at most
 ``min(abs_gap_tolerance, 1e-9)``, compared exactly. A wider
 pair declines: no other bound is published. The method runs before any search,
-so no incumbent exists that could beat the bound.
+so the only possible incumbents are the known points: the caller's start points
+and the point of the model's last solve. The method declines if one of them
+prices below the bound by more than that gap, whether or not it is feasible.
 """
 
 from __future__ import annotations
@@ -690,10 +692,11 @@ def _float_outward(value, *, lower):
     return result
 
 
-def prove_diagonal_attainment(model, *, deadline, abs_gap_tolerance, admitted=None):
+def prove_diagonal_attainment(model, *, deadline, abs_gap_tolerance, admitted=None, starts=()):
     """Return a publishable unique-attainment proof, or None without model mutation.
 
-    The caller supplies a complete-solve deadline and its absolute gap tolerance.
+    The caller supplies a complete-solve deadline, its absolute gap tolerance and
+    the solve's known points (``_publication.start_points``) as ``starts``.
     The fixed source/domain caps also bound this optional method independently of
     the caller's time limit. A list given as ``admitted`` is appended to once the
     source is captured, which the solver's marker line reports as applicable.
@@ -739,6 +742,10 @@ def prove_diagonal_attainment(model, *, deadline, abs_gap_tolerance, admitted=No
         if not witness or any(
             abs(Fraction(witness.objective) - Fraction(end)) > closing for end in (lower, upper)
         ):
+            return None
+        from discopt.solvers._publication import starts_beat
+
+        if starts_beat(model, list(starts), lower, epsilon=closing, evaluator=evaluator):
             return None
         # The floating-point environment may have changed while the tape was
         # built and evaluated: the premise must still hold afterwards.

@@ -14486,6 +14486,7 @@ def _try_finite_proof_entries(entry):
             and ipopt_options is None
         ):
             from discopt._relax.diagonal_attainment import prove_diagonal_attainment
+            from discopt.solvers._publication import start_points
 
             _diagonal_started = time.perf_counter()
             _diagonal_admitted: list[bool] = []
@@ -14494,6 +14495,7 @@ def _try_finite_proof_entries(entry):
                 deadline=min(model._solve_deadline, _role2_deadline(time.perf_counter() + 0.1)),
                 abs_gap_tolerance=abs_gap_tol,
                 admitted=_diagonal_admitted,
+                starts=start_points(initial_point, warm_start, model),
             )
             _diagonal_acted = _diagonal is not None
             feature_marker(

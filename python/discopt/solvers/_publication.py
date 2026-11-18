@@ -213,7 +213,8 @@ def starts_beat(model, starts, bound, *, epsilon=0, evaluator=None) -> bool:
     """Whether a known point may price below ``bound - epsilon`` (above, if maximizing).
 
     A paid bound (``epsilon`` 0) is refused when it exceeds any incumbent, so a
-    point that cannot be priced counts as beating it.
+    point that cannot be priced counts as beating it. A ``Fraction`` bound is
+    compared exactly; any other bound is read as binary64.
     """
     from discopt.modeling.core import ObjectiveSense
 
@@ -222,10 +223,11 @@ def starts_beat(model, starts, bound, *, epsilon=0, evaluator=None) -> bool:
     before = set(vars(model))
     maximize = model._objective.sense == ObjectiveSense.MAXIMIZE
     try:
+        bound = bound if isinstance(bound, Fraction) else Fraction(float(bound))
         if evaluator is None:
             evaluator = _model_evaluator(model)
         beats = any(
-            _start_beats(model, p, Fraction(float(bound)), Fraction(epsilon), maximize, evaluator)
+            _start_beats(model, p, bound, Fraction(epsilon), maximize, evaluator)
             for p in starts
         )
     except Exception:  # noqa: BLE001 - an unpriced point may be an incumbent

@@ -1550,6 +1550,18 @@ def _incumbent_refusal(model, result, bound):
     return None
 
 
+def _known_refusal(model, known, bound):
+    """Why ``bound`` may not be published next to a known point, or None.
+
+    The point of the model's last solve, read before the ordinary search replaced
+    it, is a possible incumbent whether or not it is feasible."""
+    from discopt.solvers._publication import starts_beat
+
+    if starts_beat(model, known, bound):
+        return "known point below paid bound"
+    return None
+
+
 def _retainable(result, bound):
     """Whether ``bound`` would replace the result's bound, before the guard."""
     if result.status not in (
@@ -1657,6 +1669,7 @@ class _PreparedSolve:
         self.result = None
         self.exact = None  # binary64 exact-point certificate (statistics only)
         self.bound = None  # binary64 paid bound, published after an ordinary search
+        self.known = []  # the points that are possible incumbents before the search
         self.applicable = False
         self.closed = False
         self.charged = False
@@ -1680,6 +1693,7 @@ class _PreparedSolve:
                 refusal = (
                     binary64.problem()
                     or _incumbent_refusal(self.args[0], result, self.bound)
+                    or _known_refusal(self.args[0], self.known, self.bound)
                     or binary64.problem(self.args[0])
                 )
                 self.elapsed += time.perf_counter() - started
@@ -1728,7 +1742,7 @@ class _PreparedSolve:
             _SOLVE_DEPTH.reset(self.depth_token)
 
 
-def _exact_optimum(structure, patterns, bound, call, absolute, start):
+def _exact_optimum(structure, patterns, bound, call, absolute, start, known):
     """The exact-optimum exception of the numerical-safety chapter, or None.
 
     1. ``bound`` is the exact Lagrangian certificate for exactly feasible points.
@@ -1739,7 +1753,9 @@ def _exact_optimum(structure, patterns, bound, call, absolute, start):
        the certificate, compared in exact arithmetic.
     4. The published pair passes the host's own gap test.
     5. The route runs before any search and refuses initial points and warm
-       starts, so the host holds no incumbent that could lie below it."""
+       starts, so the only possible incumbent is the point of the model's last
+       solve, ``known``; it refuses if that point may price below the
+       certificate by more than the closing gap."""
     import numpy as np
 
     from discopt.modeling.core import SolveResult
@@ -1760,6 +1776,10 @@ def _exact_optimum(structure, patterns, bound, call, absolute, start):
     verdict = verify_point(model, np.array(list(map(float, point))), with_objective=True)
     structure.work.charge()
     if not (verdict.ok and verdict.objective is not None and math.isfinite(verdict.objective)):
+        return None
+    from discopt.solvers._publication import starts_beat
+
+    if starts_beat(model, known, bound, epsilon=epsilon):
         return None
     from discopt._relax import binary64
 
@@ -1853,6 +1873,14 @@ def _prepare(state):
     if set(extra) - set(solve_model_accepted_kwargs(None)):
         return
     state.call, state.limit = call, limit
+    from discopt.solvers._publication import start_points
+
+    # Initial points and warm starts are refused above; the last solve's point
+    # remains, and the ordinary search replaces it.
+    try:
+        state.known = start_points(model=model)
+    except Exception:  # noqa: BLE001 - unknown incumbents refuse the feature
+        return
     start = state.started
     work = Work(start + min(10.0, 0.2 * max(0.0, limit)))
     applicable = False
@@ -1884,7 +1912,9 @@ def _prepare(state):
         bound = max(bound, best)
         if patterns is not None:
             try:
-                result = _exact_optimum(structure, patterns, bound, call, absolute, start)
+                result = _exact_optimum(
+                    structure, patterns, bound, call, absolute, start, state.known
+                )
                 if result is None:
                     stats["witness"] = "not-exact"
             except Refuse:
