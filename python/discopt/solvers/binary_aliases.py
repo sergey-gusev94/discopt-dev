@@ -182,8 +182,8 @@ def _polynomial(
     the [0, 1] cube it bounds the terms' total magnitude and ``|J x|``. ``size``
     gets the number of nodes the expansion visits, which is at least the number of
     summed products and the operations along any path of the source, the sum of
-    the products' ``|coefficient|``, and the same sum weighted as ``raw`` is, both in
-    binary64.
+    the products' ``|coefficient|``, and the same sum weighted by degree (so a
+    constant counts zero), both in binary64.
     """
     # Distribute using an explicit work stack, rather than copying a growing
     # polynomial for every prefix of the long sums reconstructed from .nl.
@@ -232,7 +232,7 @@ def _polynomial(
         _add(out, indices, coefficient, budget)
         if size is not None:
             magnitude += abs(float(coefficient))
-            weighted += abs(float(coefficient)) * max(1, degree)
+            weighted += abs(float(coefficient)) * degree
         if raw is not None:
             scale = budget.number(scale + abs(coefficient) * max(1, degree))
     if raw is not None:
@@ -346,10 +346,11 @@ def _margin(scale: Fraction, budget: _Budget) -> Fraction:
 def _dominance_shift(size: tuple[int, float, float]) -> Fraction:
     """How far below a binary point the solver may price an accepted point near it.
 
-    ``size`` is the objective's from :func:`_polynomial`. Its weighted sum is the
-    objective's scale before ``x*x == x`` and cancellation; a coordinate within
-    the integrality tolerance moves the objective by at most ``2 * eps * scale``
-    (see :func:`_margin`). Native evaluation errs by at most ``operations *
+    ``size`` is the objective's from :func:`_polynomial`. Its degree-weighted sum
+    is taken before ``x*x == x`` and cancellation; a coordinate within the
+    integrality tolerance moves a product of degree ``d <= 64`` by at most
+    ``d * eps * (1 + eps)**(d - 1) <= 2 * d * eps`` times its coefficient, so the
+    objective by at most ``2 * eps`` times that sum. Constants do not move. Native evaluation errs by at most ``operations *
     2**-52 * magnitude`` at a binary point, and the near point's products exceed
     it by a factor below 1.001. Doubling the sum covers that error at both
     points, priced with the source objective, and the binary64 rounding of the

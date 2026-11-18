@@ -1591,3 +1591,11 @@ def test_objective_degree_above_the_movement_bound_refuses():
         t = t * t  # degree 128, equal to x on the cube
     model.minimize(-t + 26 * x)
     assert aliases.prepare(model) is None
+
+
+def test_a_constant_offset_does_not_count_as_integrality_movement():
+    model = dm.Model()
+    x, y = model.binary("x"), model.binary("y")
+    model.minimize(2**20 + x + x * y)
+    plan = aliases.prepare(model)
+    assert plan is not None and plan.kind == "strict"
