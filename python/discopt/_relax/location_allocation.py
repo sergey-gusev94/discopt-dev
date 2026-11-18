@@ -20,7 +20,8 @@ FLAG = "DISCOPT_LOCATION_ALLOCATION"
 AVAILABLE = os.environ.get(FLAG, "1") == "1"
 _U = 2.0 ** -53
 _TINY = sys.float_info.min
-_TREE_ABS_TOL = Q(1, 10_000)
+# The tree compares against the stored binary64 threshold, not exact 1/10000.
+_TREE_ABS_TOL = Q(1e-4)
 
 
 class Refuse(Exception):
