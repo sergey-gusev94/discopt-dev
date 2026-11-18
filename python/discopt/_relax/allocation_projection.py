@@ -147,7 +147,15 @@ def signature(model):
     """Source identity after the solve owner has restored its source model."""
     from discopt._evaluator_cache import solution_state_fingerprint
 
-    return solution_state_fingerprint(model)
+    try:
+        return (
+            solution_state_fingerprint(model),
+            tuple(v.var_type for v in model._variables),
+            tuple((c.sense, float(c.rhs)) for c in model._constraints),
+        )
+    except Exception as exc:
+        _logger.debug("allocation source fingerprint refused: %s", exc)
+        return None
 
 
 def recognize(model, deadline):
@@ -319,7 +327,10 @@ def recognize(model, deadline):
     # structural representation condition, not a test on instance size or names.
     if any(v[1] != 1 for v in links.values()):
         raise Refuse("scaled source link")
-    return Plan(fees, objective.get((), Q(0)), tuple(blocks), obj_ops, signature(model))
+    source = signature(model)
+    if source is None:
+        raise Refuse("source fingerprint")
+    return Plan(fees, objective.get((), Q(0)), tuple(blocks), obj_ops, source)
 
 
 @dataclass(frozen=True)

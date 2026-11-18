@@ -992,8 +992,27 @@ def test_objective_payment_carries_underflow_through_later_coefficient():
     assert verify_point(m, point, with_objective=True).ok
     p = paid(m)
     a = p.blocks[0].arcs[0]
-    # Omitting the absolute underflow term would cross this accepted value:
-    # x*x is subnormal before multiplication by the large coefficient.
+    # A native compiler may regroup this product. Pay either order, including
+    # subnormal x*x followed by multiplication by the large coefficient.
+    source_order = float((np.float64(point[0]) * np.float64(point[0])) * np.float64(1e300))
     cost = a.coefficient * ap.Q(point[0]) ** 2
-    assert cost > ap.Q(native)
-    assert p.constant + cost <= ap.Q(native)
+    assert cost > ap.Q(source_order)
+    assert p.constant + cost <= min(ap.Q(native), ap.Q(source_order))
+
+
+@pytest.mark.parametrize("change", ["sense", "rhs", "domain"])
+def test_publication_refuses_changed_row_or_variable_domain(change):
+    m, x, y, _ = family()
+    source = ap.signature(m)
+    setattr(m, ap._PENDING, ap.SolveState(
+        m, certificate=ap.Certificate(2.5, source, 0, 1)))
+    if change == "sense":
+        m._constraints[0].sense = "<="
+    elif change == "rhs":
+        m._constraints[0].rhs = -1.0
+    else:
+        y.var_type = dm.VarType.CONTINUOUS
+    assert ap.signature(m) != source
+    result = SolveResult(status="time_limit", objective=3.0, bound=1.0, bound_valid=True)
+    ap.retain_result(m, result)
+    assert result.bound == 1.0
