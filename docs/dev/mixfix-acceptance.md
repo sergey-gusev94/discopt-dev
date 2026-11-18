@@ -4,7 +4,7 @@
 returns before ordinary solving begins, including on refusal. It reuses an
 existing local, preserving the original local count and stack allocation with
 both switch settings. The native admission step also returns before the native driver begins;
-it adds no live wrapper frame. Preparation returns its remaining time, and the ordinary solve clock retains its baseline anchor. Disabled steps are import-time null hooks. The feature enables no other solver switch.
+it adds no live wrapper frame. Preparation returns the remaining time when it yields a cap plan and the supplied time limit after a refusal (see below); the ordinary solve clock retains its baseline anchor. Disabled steps are import-time null hooks. The feature enables no other solver switch.
 
 Before coefficient capture, a read-only structural screen requires scalar binary
 and continuous columns, a small mixed two-column affine inequality, and a
@@ -22,11 +22,15 @@ Preparation, audit formatting and native admission share 10% of the supplied
 solve time. Cooperative checks stop work at the deadline, including inside
 polynomial accumulation and after cloning; no partial plan or bound is published
 on exhaustion. Native admission receives only the unused feature allowance;
-ordinary solving between the two steps does not replenish or spend it. All
-preparation time for an admitted capture is also subtracted from the ordinary
-solve/race budget, including when capture or certification refuses. Refusal
-during route or structural screening preserves the supplied ordinary budget;
-unrelated models and unsupported routes receive no feature time deduction. As with
+ordinary solving between the two steps does not replenish or spend it.
+Preparation time is subtracted from the ordinary solve/race budget only when the
+attempt yields a usable result: a network contradiction, which ends the solve, or
+a native cap plan with at least one installable cap. Every refusal, in route or
+structural screening, capture, certification or the installability check, returns
+the supplied time limit unchanged. The ordinary solve clock starts after
+preparation, so the total wall time of a refused attempt is the preparation time
+plus the ordinary solve time; a refusal can therefore extend the solve beyond its
+time limit by up to the 10% allowance (plus one bounded operation). As with
 other solver deadlines, one bounded operation or an output write can finish
 between checks; this is not asynchronous interruption. Deterministic work,
 operand, row and variable limits remain in force.
