@@ -1673,8 +1673,10 @@ class _PreparedSolve:
         acted = self.closed
         if not self.closed:
             if self.bound is not None and _retainable(result, self.bound):
+                from discopt._relax import binary64
+
                 started = time.perf_counter()
-                refusal = _incumbent_refusal(self.args[0], result, self.bound)
+                refusal = binary64.problem() or _incumbent_refusal(self.args[0], result, self.bound)
                 self.elapsed += time.perf_counter() - started
                 if refusal is None:
                     acted = retain_bound(result, self.bound)
@@ -1747,6 +1749,10 @@ def _exact_optimum(structure, patterns, bound, call, absolute, start):
     structure.work.charge()
     if not (verdict.ok and verdict.objective is not None and math.isfinite(verdict.objective)):
         return None
+    from discopt._relax import binary64
+
+    if binary64.problem() is not None:
+        return None  # again: the check may have loaded JAX
     # Independently check that native objective evaluation agrees with the
     # captured original expression.
     magnitude = sum(
@@ -1846,6 +1852,12 @@ def _prepare(state):
     stats = {"stop": "structure"}
     result = None
     try:
+        from discopt._relax import binary64
+
+        # Every allowance and enclosure comparison assumes binary64 evaluation.
+        reason = binary64.problem(model)
+        if reason is not None:
+            raise Refuse(reason)
         structure = Structure(capture(model, work), work)
         applicable = True
         prices = [0.0] * structure.K
