@@ -59,6 +59,7 @@ import numpy as np
 import scipy.sparse as sp
 
 from discopt._relax._numeric import FLOAT_EPS, ROUNDOFF_OPS
+from discopt._relax.allocation_dispatch import ROOT_ENABLED as _ALLOCATION_MASTER
 
 logger = logging.getLogger(__name__)
 
@@ -250,6 +251,10 @@ def _lp_dual(sf, J, xl, xu, s_lo, s_hi, grad, deadline=None):
         if deadline is not None and time.perf_counter() >= deadline:
             return None, None, "deadline"
         options = [("presolve", "off")]
+        # Only the master starts HiGHS with a one-thread scheduler. Main's
+        # cone-only calls retain their original options when the master is off.
+        if _ALLOCATION_MASTER and deadline is not None:
+            options.extend([("threads", 1), ("parallel", "off")])
         if deadline is not None:
             options.append(("time_limit", max(1e-6, deadline - time.perf_counter())))
         h = _new_highs(highspy, options)

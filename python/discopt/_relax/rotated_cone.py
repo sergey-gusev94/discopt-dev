@@ -146,7 +146,7 @@ def _poly(expr, positions, work, *, counts=None, strict=False):
     return {k: v for k, v in terms.items() if v}
 
 
-def prepare(model, *, deadline=None):
+def prepare(model, *, deadline=None, report=True):
     """Build search and accepted-point bound oracles for on/off cost cones.
 
     Initial grammar is scalar affine minimization, affine rows and canonical
@@ -479,7 +479,7 @@ def prepare(model, *, deadline=None):
     except _Decline:
         new = model
         changed = 0
-    if os.environ.get("DISCOPT_FEATURE_MARKERS", "").lower() in {"1", "true", "yes", "on"}:
+    if report and os.environ.get("DISCOPT_FEATURE_MARKERS", "").lower() in {"1", "true", "yes", "on"}:
         print(
             f"[feature] name=allocationprojection applicable={int(changed > 0)} "
             f"acted={int(changed > 0)} seconds={time.perf_counter() - start:.9f}",
@@ -585,6 +585,10 @@ class SourceGuard:
                     result.gap_certified = False
                     result.termination = "source_bound_conflict"
                 else:
+                    if model is not None:
+                        from discopt.solvers._publication import record_feature_bound
+
+                        record_feature_bound("allocation-projection", bound, model)
                     result.gap = max(
                         0.0, (self.best_objective - bound) / max(1.0, abs(self.best_objective))
                     )
@@ -598,6 +602,10 @@ class SourceGuard:
             result.gap = None
             result.gap_certified = False
             result.status = "unknown"
+        if self.best_x is None and model is not None and result.bound_valid:
+            from discopt.solvers._publication import record_feature_bound
+
+            record_feature_bound("allocation-projection", result.bound, model)
         result.constraint_duals = None  # oracle/split-row multipliers are not source multipliers
         return result
 

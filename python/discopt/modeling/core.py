@@ -6148,6 +6148,12 @@ _SOLVE_DEPTH: _contextvars.ContextVar[int] = _contextvars.ContextVar(
 )
 
 
+def _close_feature_bounds(model):
+    from discopt.solvers import _publication
+
+    _publication.close_feature_bounds(model)
+
+
 def _counts_solve_depth(fn):
     """Track ``Model.solve`` nesting so a pass meant for the caller's own model
     (recentring) can tell the user's top-level call from the solver's sub-solves."""
@@ -6160,6 +6166,8 @@ def _counts_solve_depth(fn):
         try:
             return fn(self, *args, **kwargs)
         finally:
+            if _SOLVE_DEPTH.get() == 1:
+                _close_feature_bounds(self)
             if _dissection_layouts_entry.AVAILABLE:
                 _dissection_layouts_entry.end(self)
             _SOLVE_DEPTH.reset(token)
@@ -6226,6 +6234,11 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
         yield False
         return
     token = _SOLVE_OWNED_MODELS.set(owned | {id(model)})
+    if _SOLVE_DEPTH.get() <= 1:
+        # The outermost solve records the feature bounds its owner exits check.
+        from discopt.solvers import _publication
+
+        _publication.open_feature_bounds(model)
     vars_entry = list(model._variables)
     _lbs = [np.asarray(v.lb, dtype=np.float64).ravel() for v in vars_entry]
     _ubs = [np.asarray(v.ub, dtype=np.float64).ravel() for v in vars_entry]
@@ -6243,13 +6256,19 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
     names_entry = set(model._names)
     blocks_entry = list(model._builder_linear_blocks)
     try:
-        with model.saved_bounds(vars_entry):
+        with _allocation_scope(model), model.saved_bounds(vars_entry):
             yield True
     except BaseException:
         if _LOCATION_ALLOCATION_AVAILABLE:
             _location_allocation_abort(model)
         if _TOURS_AVAILABLE:
             _tours_abort(model)
+        if _SOLVE_DEPTH.get() == 0:
+            # A direct solve_model call closes its record here on an exception;
+            # Model.solve's outermost exit closes its own.
+            from discopt.solvers import _publication
+
+            _publication.close_feature_bounds(model)
         raise
     finally:
         try:
@@ -6393,6 +6412,7 @@ def _solve_leaves_model_unchanged(fn):
                 _attach_block_duals(model, result)
                 if _dissection_layouts_entry.AVAILABLE:
                     result = _dissection_layouts_entry.finish(model, result)
+                _check_feature_bounds(model, result)
             return result
 
         return wrapper
@@ -6462,6 +6482,7 @@ def _solve_leaves_model_unchanged(fn):
             _attach_block_duals(model, result)
             if _dissection_layouts_entry.AVAILABLE:
                 result = _dissection_layouts_entry.finish(model, result)
+            _check_feature_bounds(model, result)
         return result
 
     # Preserve the ownership frame's capacity in both switch modes. CPython's
@@ -6473,6 +6494,13 @@ def _solve_leaves_model_unchanged(fn):
         from discopt._relax._chordal_shor_hooks import owner_wrapper
         return owner_wrapper(wrapper)
     return wrapper
+
+
+def _check_feature_bounds(model: "Model", result) -> None:
+    """Every feature bound of this problem against its final incumbent (owner exit)."""
+    from discopt.solvers import _publication
+
+    _publication.finish_owner(model, result, _SOLVE_DEPTH.get())
 
 
 def _attach_block_duals(model: "Model", result: "SolveResult") -> None:
@@ -6490,6 +6518,8 @@ def _attach_block_duals(model: "Model", result: "SolveResult") -> None:
     block, and the name is not already a key (a Python constraint of the same
     name keeps its own dual). Values are copied, never recomputed.
     """
+    if _allocation_retain is not None:
+        _allocation_retain(model, result)
     cd = getattr(result, "constraint_duals", None)
     blocks = getattr(model, "_builder_linear_blocks", None)
     if not cd or not blocks:
@@ -15077,6 +15107,12 @@ def from_description(
 
     return builder.model
 
+# A suspended scope and the existing post-solve helper preserve baseline frames.
+import os as _allocation_os
+_allocation_scope = _contextlib.nullcontext
+_allocation_retain = None
+if _allocation_os.environ.get("DISCOPT_ALLOCATION_PROJECTION_MASTER", "0").lower() in {"1","true","yes","on"}:
+    from discopt._relax.allocation_projection import solve_scope as _allocation_scope, retain_result as _allocation_retain
 
 # Select the step at import time. No wrapper, new hot-frame local or additional
 # ordinary-solve call frame is introduced in either switch arm.

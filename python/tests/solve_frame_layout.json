@@ -216,7 +216,7 @@
     {
       "file": "_relax/fractional_homogenization.py",
       "name": "_solve_with_fractional",
-      "locals": 30,
+      "locals": 33,
       "cells": 6,
       "free": 0,
       "stack": 9
