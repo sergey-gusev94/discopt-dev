@@ -1056,3 +1056,16 @@ def test_jax_evaluator_cached_during_the_solve_refuses(monkeypatch, capsys):
     result = facility.enabled_solve(_counts_solve_depth(host)).__get__(m, type(m))()
     assert result.bound is None
     assert "refused=cached evaluator of unverified precision" in capsys.readouterr().err
+
+
+def test_partially_imported_jax_refuses_instead_of_raising(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from discopt._relax import binary64
+
+    # A JAX import in progress elsewhere may not expose jax.config yet.
+    monkeypatch.setitem(sys.modules, "jax", SimpleNamespace())
+    assert binary64.problem() == "evaluator precision unknown"
+    result = _stubbed(public_exact_model())
+    assert result.bound is None

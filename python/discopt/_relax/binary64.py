@@ -27,8 +27,15 @@ def problem(model=None):
     if os.environ.get("JAX_ENABLE_X64", "").lower() not in _TRUE:
         return "evaluator is not binary64"
     jax = sys.modules.get("jax")
-    if jax is not None and not bool(jax.config.jax_enable_x64):
-        return "evaluator is not binary64"
+    if jax is not None:
+        # A module still being imported (for example on another thread) may
+        # not expose its configuration yet: unknown precision refuses.
+        try:
+            x64 = bool(jax.config.jax_enable_x64)
+        except Exception:
+            return "evaluator precision unknown"
+        if not x64:
+            return "evaluator is not binary64"
     if model is not None and getattr(model, "_nlp_evaluator_cache", None):
         return "cached evaluator of unverified precision"
     return None
