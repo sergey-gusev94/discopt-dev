@@ -879,3 +879,50 @@ def test_any_incumbent_below_the_bound_refuses_it_without_slack(monkeypatch, poi
     out = fh.solve_with_fractional(native, ratio_model(), (), {})
     assert out.bound is None or out.bound <= -3.0 - 1e-12
     assert out.solver_stats["fractional/refusal"] == "feature bound crosses native incumbent"
+
+
+def _native_returning(result):
+    def native(
+        model,
+        time_limit=10,
+        gap_tolerance=1e-4,
+        abs_gap_tolerance=None,
+        threads=1,
+        deterministic=True,
+        max_nodes=5,
+    ):
+        return result
+
+    return native
+
+
+def test_a_returned_point_the_verifier_rejects_refuses_the_floor(monkeypatch):
+    from discopt.modeling.core import SolveResult
+
+    # x = 0.5 lies outside the declared box [1, 3].
+    native = _native_returning(
+        SolveResult(status="feasible", objective=12.0, bound=None, x={"x": np.array(0.5)})
+    )
+    monkeypatch.setattr(
+        fh, "attempt", lambda *args: fh.Attempt(applicable=True, bound=10.0, root_bound=10.0)
+    )
+    out = fh.solve_with_fractional(native, ratio_model(), (), {})
+    assert out.solver_stats["fractional/refusal"] == "returned point fails the verifier"
+    assert out.bound is None or out.bound < 10.0
+
+
+def test_gap_closure_is_exact_at_the_callers_tolerance(monkeypatch):
+    from discopt.modeling.core import SolveResult
+
+    m = dm.Model()
+    x = m.continuous("x", lb=0, ub=1)
+    m.minimize(x)
+    native = _native_returning(
+        SolveResult(status="feasible", objective=1.0, bound=None, x={"x": np.array(1.0)})
+    )
+    monkeypatch.setattr(
+        fh, "attempt", lambda *args: fh.Attempt(applicable=True, bound=0.3, root_bound=0.3)
+    )
+    # In binary64, 1.0 - 0.3 <= 0.7 * 1.0 holds; exactly, it misses by 2**-54.
+    out = fh.solve_with_fractional(native, m, (), {"gap_tolerance": 0.7, "abs_gap_tolerance": 0.0})
+    assert out.bound == 0.3 and not out.gap_certified

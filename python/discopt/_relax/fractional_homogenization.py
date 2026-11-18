@@ -1127,7 +1127,9 @@ def _carrier_correct(p, b):
         gradient[n] = gradient.get(n, Q(0)) + w * mags[n]
         nmag += w * max(mags[n], 2 * beta * max(Q(0), -p.lo[t]))
     gradmax = max([Q(0), *gradient.values()])
-    if len(set(p.numerator) | set(p.denominator)) + 1 > _EXIT_COLUMNS:
+    columns = set(p.numerator) | set(p.denominator)
+    columns.update(j for t, n, _, _ in p.rewards for j in (t, n))
+    if len(columns) + 1 > _EXIT_COLUMNS:
         raise Refuse("carrier row exit allowance")
     # The carrier row's absolute search allowance moves the carrier by at most
     # _TREE_ROW_TOL over its coefficient, which is at least dl (product) or
@@ -1316,6 +1318,33 @@ def _solve_with_fractional(solve, model, args, kwargs):
     call["time_limit"] = max(0.0, limit - (time.perf_counter() - started))
     res = solve(model, **call)
     acted = False
+    # The floor is used only at return. A returned point must pass the declared
+    # verifier, which every route's final result runs, and is compared at the
+    # objective it prices there.
+    if out.bound is not None and res.x is not None:
+        from discopt.validation.feasibility import verify_point
+        from discopt.warm_start import primal_point_from_result
+
+        try:
+            checked = verify_point(
+                model, primal_point_from_result(model, res, clamp=False), with_objective=True
+            )
+        except ValueError:
+            checked = None
+        if checked is None or not checked.ok or checked.objective is None:
+            out.reason = "returned point fails the verifier"
+            out.bound = None
+        elif out.bound > sign * checked.objective:
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "fractional bound refused: original-unit bound %.17g crosses native "
+                "incumbent %.17g at its verified price",
+                sign * out.bound,
+                checked.objective,
+            )
+            out.reason = "feature bound crosses native incumbent"
+            out.bound = None
     # Any incumbent value below the paid bound contradicts its allowances:
     # refuse the bound, with no rounding slack and whether or not a point is kept.
     if (
@@ -1351,12 +1380,13 @@ def _solve_with_fractional(solve, model, args, kwargs):
                 "bound_source": "root_relaxation",
             }
             if res.objective is not None and math.isfinite(res.objective):
-                from discopt.solver import _gap_values_converged
-
                 incumbent = sign * res.objective
                 values["gap"] = reported_gap(incumbent, out.bound)
-                if res.x is not None and _gap_values_converged(
-                    incumbent, out.bound, gap, absolute
+                # The native gap test, compared exactly at the caller's tolerances.
+                distance = Q(incumbent) - Q(out.bound)
+                scale = max(abs(Q(incumbent)), abs(Q(out.bound)), Q(1e-10))
+                if res.x is not None and (
+                    distance <= Q(absolute) or distance <= Q(gap) * scale
                 ):
                     values.update(status="optimal", gap_certified=True)
                     out.closed_by = "bound_native_incumbent"
