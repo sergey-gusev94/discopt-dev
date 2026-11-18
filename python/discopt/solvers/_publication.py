@@ -28,12 +28,15 @@ are removed again.
 
 from __future__ import annotations
 
+import logging
 import math
 from contextlib import contextmanager
 from contextvars import ContextVar
 from fractions import Fraction
 
 import numpy as np
+
+_logger = logging.getLogger(__name__)
 
 #: The exception's cap on the closing gap, in objective units.
 CLOSING_CAP = Fraction(1, 10**9)
@@ -480,8 +483,8 @@ def _checked_price(model, result):
             checked = verify_point(model, x, with_objective=True, evaluator=_model_evaluator(model))
             if checked.ok and checked.objective is not None and math.isfinite(checked.objective):
                 values.append(Fraction(float(checked.objective)))
-        except Exception:  # noqa: BLE001 - the reported value is then the only one
-            pass
+        except Exception as exc:  # noqa: BLE001 - the reported value is then the only one
+            _logger.debug("final incumbent check skipped: %s: %s", type(exc).__name__, exc)
     if not values:
         values.append(Fraction(float(result.objective)))
     return values[0], maximize
