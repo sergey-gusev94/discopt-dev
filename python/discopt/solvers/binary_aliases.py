@@ -608,6 +608,9 @@ class Plan:
     objective_rounding: Fraction
     #: The objective error above which no solver tolerance explains a reported value.
     objective_margin: Fraction
+    #: How far below a binary point an accepted point near it may price
+    #: (:func:`_dominance_shift`); a transferred bound pays it.
+    objective_shift: Fraction = Fraction(0)
 
 
 def _exact_float(value: Fraction) -> float:
@@ -701,6 +704,7 @@ def _prepare(
     if admitted is not None:
         admitted.append(True)
     aliases = _Aliases(len(variables), fixed)
+    shift = _dominance_shift(objective_size[0])
     if rows:
         kind = "endpoint"
         proposed = _endpoint_relations(rows, scales, fixed, budget)
@@ -713,7 +717,7 @@ def _prepare(
             len(variables),
             fixed,
             budget,
-            _dominance_shift(objective_size[0]),
+            shift,
         )
     relations = [relation for relation in proposed if aliases.add(relation)]
     if not relations:
@@ -762,6 +766,7 @@ def _prepare(
         fixed,
         margins,
         *_objective_bands(objective_size[0], objective, quotient),
+        shift,
     )
 
 
@@ -873,10 +878,14 @@ def _verdict(plan: Plan, original: Model, result: SolveResult) -> _Judgement:
     if status == "infeasible" and (result.objective is not None or result.x is not None):
         return _Judgement("reject", "infeasible incumbent")
     if result.objective is None and result.x is None:
-        # An endpoint quotient is infeasible exactly when the original is, and a
-        # budget exit claims nothing beyond its bound. Any other exit without a
-        # point leaves the original unsolved, and the fallback runs.
-        if status == "infeasible" or status in ("time_limit", "node_limit"):
+        # A budget exit claims nothing beyond its bound, which is paid. The
+        # private model's infeasibility carries no certificate over the
+        # original's acceptance relaxation, so the ordinary solve decides.
+        # Any other exit without a point leaves the original unsolved, and the
+        # fallback runs.
+        if status == "infeasible":
+            return _Judgement("refuse", "infeasibility is not transferred")
+        if status in ("time_limit", "node_limit"):
             return _Judgement("accept")
         if status in ("optimal", "feasible", "local_optimal"):
             return _Judgement("reject", "missing incumbent")
@@ -937,15 +946,64 @@ def _clear_private_state(result: SolveResult) -> None:
     result.infeasibility_certificate = None
 
 
+def _pay_bound(result: SolveResult, plan: Plan, original: Model, tolerances: tuple) -> None:
+    """Lower (raise, for a maximization) the transferred bound by what it does not cover.
+
+    The private search bounds the quotient at its own points. A point the
+    original accepts near a binary point may price up to ``plan.objective_shift``
+    below it, kept or removed, and the private search's own pricing errs by up to
+    ``plan.objective_rounding``. The paid bound is rounded outward, and the
+    certificate is decided again at the caller's tolerances.
+    """
+    from discopt.solver import _gap_criterion
+    from discopt.solvers._gap import reported_gap
+
+    maximize = _is_maximize(original)
+    payment = plan.objective_shift + plan.objective_rounding
+
+    def paid(value):
+        if value is None or not math.isfinite(float(value)):
+            return None
+        exact = Fraction(float(value)) + (payment if maximize else -payment)
+        out = float(exact)
+        if not math.isfinite(out):
+            return None
+        if maximize and Fraction(out) < exact:
+            out = math.nextafter(out, math.inf)
+        if not maximize and Fraction(out) > exact:
+            out = math.nextafter(out, -math.inf)
+        return out
+
+    if result.bound_valid and result.bound is not None:
+        bound = paid(result.bound)
+        result._set_bound(bound, valid=bound is not None, source=result.bound_source)
+    if result.root_bound is not None:
+        result.root_bound = paid(result.root_bound)
+    result.gap = reported_gap(result.objective, result.bound)
+    if result.gap_certified:
+        closed = result.objective is not None and result.bound is not None
+        if closed:
+            low, high = sorted((float(result.objective), float(result.bound)))
+            closed = _gap_criterion(high, low, *tolerances) is not None
+        if not closed:
+            result.gap_certified = False
+            if result.status == "optimal":
+                result.status = "feasible" if result.objective is not None else "unknown"
+
+
 def _restate(
-    transformed: SolveResult, original: Model, judgement: _Judgement, tolerances: tuple
+    transformed: SolveResult,
+    original: Model,
+    judgement: _Judgement,
+    tolerances: tuple,
+    plan: Plan,
 ) -> SolveResult:
     """The transformed result, keeping only what the judgement trusts.
 
     The point stays when the original's verifier accepted it, with the original
-    objective. The bound stays on a refusal: the transformed model has the
-    original's optimal value (module docstring). The certificate is decided again
-    on the restated pair, at the caller's tolerances.
+    objective. The bound stays on a refusal, paid (:func:`_pay_bound`): the
+    transformed model has the original's optimal value (module docstring). The
+    certificate is decided again on the restated pair, at the caller's tolerances.
     """
     from discopt.solver import _gap_criterion
     from discopt.solvers._gap import reported_gap
@@ -969,8 +1027,14 @@ def _restate(
         or (result.objective is not None and _past(bound, result.objective, maximize))
     ):
         bound = None
+    # A bound past the incumbent is an error of the private search: it is
+    # dropped before, not after, the payment could hide it.
     if bound is None:
         result._set_bound(None, valid=False)
+    else:
+        result.gap_certified = False
+        _pay_bound(result, plan, original, tolerances)
+        bound = result.bound if result.bound_valid else None
     result.gap = reported_gap(result.objective, bound)
     result.gap_certified = False
     # Uncertified, it takes the status of how the attempt ends (``_finish``).
@@ -1149,16 +1213,23 @@ def solve_with_binary_aliases(entry: dict, solve, abs_gap_tolerance: float) -> S
         if judgement.outcome == "accept":
             gate_seconds += time.perf_counter() - judging
             _clear_private_state(transformed)
+            certified = transformed.gap_certified
+            _pay_bound(transformed, plan, original, tolerances)
             phases = [_counters(transformed)]
-            return _finish(transformed, started, phases, stats, original, changed=True)
-        stats[_PREFIX + ("rejected" if judgement.outcome == "reject" else "refused")] = (
-            judgement.reason
-        )
-        if isinstance(transformed, SolveResult):
-            phases = [_counters(transformed)]
-            kept = _restate(transformed, original, judgement, tolerances)
+            if transformed.gap_certified or not certified:
+                return _finish(transformed, started, phases, stats, original, changed=True)
+            # The paid bound no longer closes the gap: search on, as on a refusal.
+            stats[_PREFIX + "refused"] = "paid bound does not close the gap"
+            kept = transformed
         else:
-            phases, kept = [], SolveResult("unknown", gap_certified=False)
+            stats[_PREFIX + ("rejected" if judgement.outcome == "reject" else "refused")] = (
+                judgement.reason
+            )
+            if isinstance(transformed, SolveResult):
+                phases = [_counters(transformed)]
+                kept = _restate(transformed, original, judgement, tolerances, plan)
+            else:
+                phases, kept = [], SolveResult("unknown", gap_certified=False)
         gate_seconds += time.perf_counter() - judging
         if kept.gap_certified:
             return _finish(kept, started, phases, stats, original, changed=True)
