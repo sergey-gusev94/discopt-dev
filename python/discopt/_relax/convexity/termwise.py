@@ -10,7 +10,6 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 import math
 import os
-import sys
 import time
 
 from discopt.modeling.core import BinaryOp, Constant, Constraint, FunctionCall, UnaryOp, Variable
@@ -1253,19 +1252,30 @@ def _libm_premise():
 
 
 def _split(interval):
-    """Two closed halves of ``interval``; geometric when it is positive."""
+    """Two closed halves of ``interval``; geometric when it is positive.
+
+    The geometric point is only a guess: any rational strictly inside works,
+    and the midpoint replaces a guess that binary64 rounded onto or past an end.
+    """
     lo, hi = interval
     middle = (lo + hi) / 2
     if lo > 0:
-        guess = Q(math.sqrt(float(lo)) * math.sqrt(float(hi)))
+        try:
+            guess = Q(math.sqrt(float(lo)) * math.sqrt(float(hi)))
+        except (OverflowError, ValueError):
+            guess = middle
         if lo < guess < hi:
             middle = guess
     return (lo, middle), (middle, hi)
 
 
 def _binades(interval):
+    """Width of ``interval`` in binades, or infinity if it is not positive."""
     lo, hi = interval
-    return math.log(float(hi) / float(lo)) if lo > 0 else math.inf
+    if lo <= 0:
+        return math.inf
+    ratio = hi / lo
+    return ratio.numerator.bit_length() - ratio.denominator.bit_length()
 
 
 def _refined_argument(piece, whole, first, work):
@@ -1556,8 +1566,10 @@ def _objective_error(model, indices, box, work):
             return h, log_spread(h, eh, rh)
 
         whole = {j: box.get(j, (None, None)) for j in sorted(cols)}
-        hull, spread, _ = _refined_argument(piece, whole, (a, spread), work)
-        return hull, spread
+        hull, refined, _ = _refined_argument(piece, whole, (a, spread), work)
+        # Both results hold at every point of the box, so their meet does too.
+        hull = Enclosure(max(a.lo, hull.lo), min(a.hi, hull.hi))
+        return hull, refined if spread is None else min(spread, refined)
 
     try:
         return evaluate(model._objective.expression, ({}, {}))[1]
@@ -1576,18 +1588,42 @@ def verified_bound(model, point, deadline):
     state = getattr(model, "_termwise_proofs", None)
     if state is None or not state.acted or model._objective is None or point is None:
         return None
-    # On a fresh thread, with the caller's recursion limit and the deep-recursion
-    # stack. CPython 3.12 keeps frames in 16 KiB chunks and frees a chunk as soon
-    # as it empties, so a hot call that straddles a chunk boundary maps and unmaps
-    # one on every call; where the caller's stack happens to end decides this.
-    # Inside a solve, the arki0019 charge took 1.1-4.6 s by call depth alone, and
-    # strace counted 242k chunk mmap/munmap pairs at a bad depth.
-    from .rules import _run_with_deep_recursion
+    return _on_fresh_thread(lambda: _verified_bound(model, state, point, deadline))
 
-    return _run_with_deep_recursion(
-        lambda: _verified_bound(model, state, point, deadline),
-        depth_need=sys.getrecursionlimit() + 1,
-    )
+
+def _on_fresh_thread(fn):
+    """``fn()`` on a new thread in a copy of this context, or here if none starts.
+
+    CPython 3.12 keeps frames in 16 KiB chunks and frees a chunk as soon as it
+    empties, so a hot call that straddles a chunk boundary maps and unmaps one
+    on every call, and where the caller's stack happens to end decides this.
+    Inside a solve the arki0019 charge took 1.1-4.6 s by call depth alone
+    (strace: 242k chunk mmap/munmap pairs at a bad depth). A fresh thread runs
+    the route at the same depth every time. Python-to-Python calls use no C
+    stack, so the default stack size suffices; the recursion limit is the
+    interpreter's and stays as it is.
+    """
+    import contextvars
+    import threading
+
+    context = contextvars.copy_context()
+    outcome = {}
+
+    def run():
+        try:
+            outcome["value"] = context.run(fn)
+        except BaseException as exc:  # noqa: BLE001 - re-raised on the caller's thread
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=run, name="termwise-bound", daemon=True)
+    try:
+        thread.start()
+    except RuntimeError:
+        return fn()
+    thread.join()
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["value"]
 
 
 def _verified_bound(model, state, point, deadline):

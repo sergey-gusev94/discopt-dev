@@ -768,6 +768,9 @@ def test_a_log_argument_with_too_many_columns_keeps_the_whole_box_charge(monkeyp
 
     if not termwise._libm_premise():
         pytest.skip("log premise holds only on the audited platforms")
+    # Exactly _SPLIT_COLUMNS columns still refine; one more keeps the whole box.
+    m, indices, box = _arki_term(extra_columns=termwise._SPLIT_COLUMNS - 2)
+    assert termwise._objective_error(m, indices, box, Budget(time.perf_counter() + 10)) < Q(1, 10**8)
     m, indices, box = _arki_term(extra_columns=termwise._SPLIT_COLUMNS - 1)
     charge = termwise._objective_error(m, indices, box, Budget(time.perf_counter() + 10))
     monkeypatch.setattr(termwise, "_PIECES", 1)
@@ -775,7 +778,30 @@ def test_a_log_argument_with_too_many_columns_keeps_the_whole_box_charge(monkeyp
     assert charge > termwise._SPREAD_TARGET
 
 
-def test_the_verified_bound_runs_on_a_fresh_thread_with_the_callers_recursion_limit(monkeypatch):
+def test_a_positive_bound_below_binary64_still_splits():
+    from discopt._relax.convexity import termwise
+    from discopt._relax.convexity.termwise import _binades, _split
+
+    tiny = Q(1, 2**1100)  # positive, but float() rounds it to 0
+    assert _binades((tiny, Q(100))) > 1000
+    low, high = _split((tiny, Q(100)))
+    assert low[0] == tiny and low[1] == high[0] and high[1] == Q(100) and tiny < low[1] < 100
+    huge = Q(2**1100)  # float() overflows
+    low, high = _split((Q(1), huge))
+    assert low[1] == high[0] == (1 + huge) / 2
+    if not termwise._libm_premise():
+        return
+    m, indices, box = _arki_term()
+    box[0] = (tiny, box[0][1])
+    try:
+        charge = termwise._objective_error(m, indices, box, Budget(time.perf_counter() + 10))
+    except Refuse:
+        return
+    assert charge >= 0
+
+
+def test_the_verified_bound_runs_on_a_fresh_thread_or_inline_if_none_starts(monkeypatch):
+    import contextvars
     import sys
     import threading
 
@@ -786,12 +812,26 @@ def test_the_verified_bound_runs_on_a_fresh_thread_with_the_callers_recursion_li
     x = m.continuous("x", lb=1, ub=2)
     m.minimize(10 - dm.log(t * x))
     assert prepare(m).acted
+    marker = contextvars.ContextVar("marker")
+    marker.set("caller")
     calls = []
     monkeypatch.setattr(
         termwise, "_verified_bound",
-        lambda *args: calls.append((threading.get_ident(), sys.getrecursionlimit())) or 1.5,
+        lambda *args: calls.append((threading.get_ident(), sys.getrecursionlimit(), marker.get())) or 1.5,
     )
     limit = sys.getrecursionlimit()
     assert termwise.verified_bound(m, [2.0, 2.0], time.perf_counter() + 5) == 1.5
-    assert calls[0][0] != threading.get_ident() and calls[0][1] > limit
-    assert sys.getrecursionlimit() == limit
+    assert calls[-1] == (calls[-1][0], limit, "caller") and calls[-1][0] != threading.get_ident()
+
+    def no_thread(self):
+        raise RuntimeError("can't start new thread")
+
+    start = threading.Thread.start
+    monkeypatch.setattr(threading.Thread, "start", no_thread)
+    assert termwise.verified_bound(m, [2.0, 2.0], time.perf_counter() + 5) == 1.5
+    assert calls[-1][0] == threading.get_ident()
+    # Errors from the route reach the caller.
+    monkeypatch.setattr(threading.Thread, "start", start)
+    monkeypatch.setattr(termwise, "_verified_bound", lambda *args: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        termwise.verified_bound(m, [2.0, 2.0], time.perf_counter() + 5)
