@@ -794,29 +794,63 @@ def test_recognition_without_bound_preserves_native_call(monkeypatch):
     assert fh.solve_with_fractional(native, model, (), options) is native_result
 
 
-def test_premises_pay_the_search_routes_absolute_row_allowance():
+def _search_route_model(kind):
+    m = dm.Model()
+    if kind.startswith("max"):
+        # Without an upper bound on x, its box comes from propagating x <= 1.
+        x = m.continuous("x", lb=0, ub=math.inf if kind == "max-unbounded" else 3)
+        m.subject_to(x <= 1)
+        m.maximize(1e8 * (2 * x + 1) / (x + 1))
+        return m, [1.00009]
+    x = m.continuous("x", lb=0, ub=3)
+    y = m.continuous("y", lb=1, ub=2)
+    ratio = (x + 1) / (1 + 1e-6 * y)
+    m.subject_to(x >= 1)
+    if kind == "direct":
+        m.minimize(1e8 * ratio)
+        return m, [0.99991, 2.0]
+    z = m.continuous("z", lb=-1e9, ub=1e9)
+    if kind == "quotient":
+        m.subject_to(ratio - z <= 0)
+        point = [1.0, 2.0, 2 / (1 + 2e-6) - 9.9e-5]
+    elif kind == "product":
+        m.subject_to(z * (1 + 1e-6 * y) == x + 1)
+        point = [1.0, 2.0, (2 - 9.9e-5) / (1 + 2e-6)]
+    else:  # a premise row and the carrier row both miss
+        m.subject_to(z * (1 + 1e-6 * y) == x + 1)
+        point = [0.99991, 2.0, (1.99991 - 9.9e-5) / (1 + 2e-6)]
+    m.minimize(1e8 * z)
+    return m, point
+
+
+@pytest.mark.parametrize("kind", ["direct", "quotient", "product", "both", "max", "max-unbounded"])
+def test_premises_pay_the_search_routes_absolute_row_allowance(kind):
     from discopt.solver import (
         _check_constraint_feasibility,
         _infer_constraint_bounds,
         _make_evaluator,
     )
 
-    m = dm.Model()
-    x = m.continuous("x", lb=0, ub=3)
-    y = m.continuous("y", lb=1, ub=2)
-    m.subject_to(x >= 1)
-    m.minimize(1e8 * (x + 1) / (1 + 1e-6 * y))
-    # The search accepts this point: its row misses by 9e-5 < 1e-4.
-    point = np.array([0.99991, 2.0])
+    m, point = _search_route_model(kind)
+    # The search accepts this point: each missed row misses by less than 1e-4.
+    point = np.array(point)
     evaluator = _make_evaluator(m)
     lower, upper = _infer_constraint_bounds(m)
     assert _check_constraint_feasibility(evaluator, point, lower, upper)
+    # Minimization form, as the attempt's bound.
     value = float(evaluator.evaluate_objective(point))
     a = fh.attempt(m, 10)
     assert a.bound is not None and a.bound <= value
 
 
-def test_any_incumbent_below_the_bound_refuses_it_without_slack(monkeypatch):
+def test_the_search_allowance_matches_the_solver():
+    from discopt.solver import _SOURCE_ROW_TOL
+
+    assert float(fh._TREE_ROW_TOL) == _SOURCE_ROW_TOL
+
+
+@pytest.mark.parametrize("point", [None, {"x": np.array(1.0)}])
+def test_any_incumbent_below_the_bound_refuses_it_without_slack(monkeypatch, point):
     from discopt.modeling.core import SolveResult
 
     def native(
@@ -828,7 +862,7 @@ def test_any_incumbent_below_the_bound_refuses_it_without_slack(monkeypatch):
         deterministic=True,
         max_nodes=5,
     ):
-        return SolveResult(status="feasible", objective=-3.0 - 1e-12, bound=None, x=None)
+        return SolveResult(status="feasible", objective=-3.0 - 1e-12, bound=None, x=point)
 
     monkeypatch.setattr(
         fh, "attempt", lambda *args: fh.Attempt(applicable=True, bound=-3.0, root_bound=-3.0)
