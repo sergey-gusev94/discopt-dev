@@ -395,11 +395,13 @@ def _native_error(nodes, root, domain, arithmetic, deadline):
     def mag(v):
         return max(v[0].copy_abs(), v[1].copy_abs())
 
-    def rounded(v, propagated, relative):
-        # The native result is the propagated value rounded once more; a
-        # rounding into the subnormal range adds an absolute error.
+    def rounded(v, propagated, relative, ulps=1):
+        # The native result is the propagated value rounded once more. In the
+        # subnormal range an ulp is absolute: a libm result within 4 ulps may
+        # be 4 subnormal ulps off, and so may each of k products.
+        absolute = up.multiply(ulps, _TINY)
         return up.add(
-            up.add(propagated, up.multiply(relative, up.add(mag(v), propagated))), _TINY
+            up.add(propagated, up.multiply(relative, up.add(mag(v), propagated))), absolute
         )
 
     for key, _, _ in nodes:
@@ -464,16 +466,16 @@ def _native_error(nodes, root, domain, arithmetic, deadline):
                 margin = arithmetic.down.subtract(low, eb)
                 propagated = up.divide(numerator, arithmetic.down.multiply(low, margin))
                 # A quotient may be lowered as a product with a reciprocal.
-                e = rounded(v, propagated, 2 * _UNIT)
+                e = rounded(v, propagated, up.multiply(2, _UNIT), 2)
             elif op == "log":
                 v = arithmetic.log(a)
                 if a[0] <= ea:
                     raise _Decline
-                e = rounded(v, up.divide(ea, arithmetic.down.subtract(a[0], ea)), _LIBM)
+                e = rounded(v, up.divide(ea, arithmetic.down.subtract(a[0], ea)), _LIBM, 4)
             elif op == "exp":
                 v = arithmetic.exp(a)
                 # |exp(a') - exp(a)| <= exp(max(a, a')) * |a' - a|.
-                e = rounded(v, up.multiply(arithmetic.exp(widened)[1], ea), _LIBM)
+                e = rounded(v, up.multiply(arithmetic.exp(widened)[1], ea), _LIBM, 4)
             else:  # "**" with a constant exponent
                 p = Decimal.from_float(nodes[key[2]][0][1])
                 v = arithmetic.power(a, p)
@@ -498,7 +500,9 @@ def _native_error(nodes, root, domain, arithmetic, deadline):
                     if widened[0] > 0:
                         logs = up.add(logs, mag(arithmetic.log(widened)))
                     relative = up.multiply(_LIBM, up.add(1, up.multiply(p.copy_abs(), logs)))
-                    e = rounded(v, up.multiply(slope, ea), relative)
+                    integral = p == p.to_integral_value()
+                    ulps = 4 + (int(p.copy_abs()) if integral else 0)
+                    e = rounded(v, up.multiply(slope, ea), relative, ulps)
         if not e.is_finite() or up.add(mag(v), e) > _HUGE:
             raise _Decline
         values.append(v)

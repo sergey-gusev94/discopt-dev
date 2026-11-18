@@ -5,7 +5,7 @@ import itertools
 import math
 import re
 import time
-from decimal import Context, Decimal, localcontext
+from decimal import Context, Decimal, Inexact, localcontext
 
 import discopt.modeling as dm
 import numpy as np
@@ -224,6 +224,29 @@ def test_values_near_the_binary64_range_limits_refuse(case):
             return (((a * z) ** -2) * (a + z)) * (a + z)
     model.minimize(1e5 + f(x) + f(y) + c * x + c * y - 0.03125 * (x * y) ** -1)
     assert _prove(model) is None
+
+
+@pytest.mark.unit
+def test_subnormal_libm_result_is_charged_four_absolute_ulps():
+    # exp(...) is about 12 subnormal ulps; a libm within 4 ulps may return 9,
+    # and 2**998 * (2**45 + z) amplifies that past the 1e-9 closing gap.
+    model, (x, y) = _model(lo=1, hi=2)
+
+    def f(z):
+        return ((dm.exp(-741.953125 + (z - 1) / 64) * 2.0**499) * 2.0**499) * (2.0**45 + z)
+
+    model.minimize(f(x) + f(y) - 2.0**-40 * (x * y) ** -1)
+    assert _prove(model) is None
+
+
+@pytest.mark.unit
+def test_quotient_allowance_is_independent_of_ambient_decimal_traps():
+    model, (x, y) = _model(lo=1, hi=3)
+    model.minimize((x - 2) ** 2 / 3 + (y - 2) ** 2 / 3 - (x * y) ** 0.5)
+    expected = _prove(model)
+    assert expected is not None
+    with localcontext(Context(prec=28, traps=[Inexact])):
+        assert _prove(model) == expected
 
 
 @pytest.mark.unit
