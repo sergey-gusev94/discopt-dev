@@ -24,6 +24,10 @@ class Refuse(ValueError):
     """An unsupported form, domain, or exhausted proof resource."""
 
 
+class Exhausted(Refuse):
+    """The proof budget ran out."""
+
+
 @dataclass
 class Budget:
     deadline: float
@@ -33,13 +37,13 @@ class Budget:
     def charge(self, n: int = 1) -> None:
         self.operations += n
         if self.operations > 2_000_000 or time.perf_counter() >= self.deadline:
-            raise Refuse("proof budget")
+            raise Exhausted("proof budget")
 
     def visit(self):
         self.visits += 1
         self.charge()
         if self.visits > 250_000:
-            raise Refuse("context visits")
+            raise Exhausted("context visits")
 
     def number(self, value: Q) -> Q:
         self.charge()
@@ -761,6 +765,64 @@ def _log_enclosure(value, work):
     return Enclosure(lower.lo, upper.hi)
 
 
+#: Bits of the integer fixed point of the coarse logarithm below.
+_COARSE_BITS = 64
+_COARSE_LOG_TWO = None
+
+
+def _coarse_series(numerator, denominator, up):
+    """Directed fixed-point bound on ``2 atanh(z)``, ``z = numerator / denominator``
+    in ``[0, 1/3]``: every step rounds down, or up when ``up``, and the upper bound
+    adds the tail, at most ``2 z^(2J+1) / ((2J+1)(1 - z^2)) <= (9/4) z^(2J+1) / (2J+1)``."""
+    scale = 1 << _COARSE_BITS
+
+    def divide(a, b):
+        return -(-a // b) if up else a // b
+
+    z = divide(numerator * scale, denominator)
+    square = divide(z * z, scale)
+    power, total = z, 0
+    for j in range(22):
+        total += divide(2 * power, 2 * j + 1)
+        power = divide(power * square, scale)
+    if up:
+        total += divide(9 * power, 4 * 45)
+    return total
+
+
+def _coarse_log(value, work):
+    """Enclosure of ``log(value)`` to about 2**-58, in integer fixed point.
+
+    It gives the error analysis the magnitudes it needs at a small fraction of
+    the cost of ``_log_point``; nothing else depends on its precision.
+    """
+    global _COARSE_LOG_TWO
+    work.charge()
+    if value <= 0:
+        raise Refuse("log point domain")
+    if _COARSE_LOG_TWO is None:
+        _COARSE_LOG_TWO = (_coarse_series(1, 3, False), _coarse_series(1, 3, True))
+    n, d = value.numerator, value.denominator
+    k = n.bit_length() - d.bit_length()
+    if k >= 0:
+        d <<= k
+    else:
+        n <<= -k
+    if n < d:
+        k -= 1
+        n <<= 1
+    elif n >= 2 * d:
+        k += 1
+        d <<= 1
+    # value = 2**k * n / d with 1 <= n / d < 2, and log(n / d) = 2 atanh((n - d) / (n + d)).
+    low, high = _COARSE_LOG_TWO if k >= 0 else _COARSE_LOG_TWO[::-1]
+    scale = 1 << _COARSE_BITS
+    return Enclosure(
+        Q(_coarse_series(n - d, n + d, False) + k * low, scale),
+        Q(_coarse_series(n - d, n + d, True) + k * high, scale),
+    )
+
+
 def _key(expr, work=None):
     count = 0
 
@@ -1053,6 +1115,7 @@ def _objective_support(model, state, point, work):
 def _accepted_linear_rows(model, state, work):
     """Outer rows for native accepted residuals, with evaluation error included."""
     from discopt.validation.feasibility import (
+        ABS_TOL,
         CANCELLATION_RTOL,
         FEASIBLE_DISTANCE_TOL,
         SMALL_ROW_ABS_FLOOR,
@@ -1071,6 +1134,9 @@ def _accepted_linear_rows(model, state, work):
         norm = max((abs(v) for k, v in poly.items() if k), default=Q(0))
         norm += gamma * max((v for k, v in magnitude.items() if k), default=Q(0))
         allowance = Q(FEASIBLE_DISTANCE_TOL) * norm + Q(SMALL_ROW_ABS_FLOOR)
+        # Without a finite Jacobian scale the checks fall back to absolute
+        # tests: 1e-4 in the search, ABS_TOL * max(1, |rhs|) in the verifier.
+        allowance += Q(1, 10_000) + Q(ABS_TOL) * (1 + abs(_finite(source.rhs)))
         # Each underflow/FTZ error is <= 2^-1022, and any later
         # amplification is <= 2^200 under the scalar-path checks above.
         allowance += count * Q(1, 2**800)
@@ -1145,6 +1211,387 @@ def _outer_box(rows, source, work):
     return box
 
 
+#: Largest relative error of one native binary64 operation (twice the unit
+#: roundoff of round-to-nearest, which is checked).
+_UNIT = Q(1, 2**52)
+#: Premise, not a proof: the native ``log`` (glibc 2.34 or 2.39 on x86_64, whose
+#: dbl-64/e_log.c documents 0.52 ulp) is within 4 ulps.
+_LIBM = Q(1, 2**50)
+#: Absolute error charged per operation for gradual underflow or flush to zero:
+#: at most 2**-1022, times up to 2**500 for a constant the tape later applies to
+#: it as written inside a tape, rather than folds.
+_TINY = Q(1, 2**522)
+#: Values and errors stay below this, so no native operation overflows.
+_HUGE = Q(2**500)
+#: A log argument's spread above this is refined over at most ``_PIECES``
+#: pieces of the box of its own columns, if it has at most ``_SPLIT_COLUMNS``.
+_SPREAD_TARGET = Q(1, 2**26)
+_PIECES = 4
+_SPLIT_COLUMNS = 4
+
+
+def _nearest_rounding():
+    """Round-to-nearest in the x87 control word (glibc's ``fegetround``).
+
+    Premise, not checked: the SSE control register (MXCSR) is also at its
+    default, round-to-nearest without flush-to-zero or denormals-are-zero, as
+    Python and NumPy leave it.
+    """
+    import ctypes
+    import platform
+
+    if platform.machine() != "x86_64" or platform.system() != "Linux":
+        return False
+    try:
+        # FE_TONEAREST is zero on x86_64 glibc.
+        return ctypes.CDLL(None).fegetround() == 0
+    except (AttributeError, OSError):
+        return False
+
+
+def _libm_premise():
+    import platform
+
+    return _nearest_rounding() and platform.libc_ver() in (("glibc", "2.34"), ("glibc", "2.39"))
+
+
+def _split(interval):
+    """Two closed halves of ``interval``; geometric when it is positive.
+
+    The geometric point is only a guess: any rational strictly inside works,
+    and the midpoint replaces a guess that binary64 rounded onto or past an end.
+    """
+    lo, hi = interval
+    middle = (lo + hi) / 2
+    if lo > 0:
+        try:
+            guess = Q(math.sqrt(float(lo)) * math.sqrt(float(hi)))
+        except (OverflowError, ValueError):
+            guess = middle
+        if lo < guess < hi:
+            middle = guess
+    return (lo, middle), (middle, hi)
+
+
+def _binades(interval):
+    """Width of ``interval`` in binades, or infinity if it is not positive."""
+    lo, hi = interval
+    if lo <= 0:
+        return math.inf
+    ratio = hi / lo
+    return ratio.numerator.bit_length() - ratio.denominator.bit_length()
+
+
+def _refined_argument(piece, whole, first, work):
+    """Hull, largest spread and pieces of a log argument over a cover of ``whole``.
+
+    ``piece(narrowed)`` returns the argument's enclosure and its log spread (or
+    None, no bound) over the box ``narrowed``, or None if it cannot analyse that
+    box, which discards the split; ``first`` is that pair over ``whole``. The
+    worst piece is split first, at most into ``_PIECES`` pieces, along the
+    column (widest in binades first) whose two halves have the smaller worst
+    spread; a column whose halves both meet ``_SPREAD_TARGET`` is taken at once.
+    Each split replaces a box by two closed halves, so the pieces always cover
+    ``whole``, and the hull of their enclosures and the largest of their spreads
+    hold at every point of it.
+    """
+    if any(lo is None or hi is None for lo, hi in whole.values()):
+        raise Refuse("unbounded objective column")
+    unbounded = _HUGE * _HUGE
+
+    def entry(narrowed, enclosure, spread):
+        return (unbounded if spread is None else spread, narrowed, enclosure)
+
+    pieces = [entry(whole, *first)]
+    while len(pieces) < _PIECES:
+        worst = max(range(len(pieces)), key=lambda i: pieces[i][0])
+        if pieces[worst][0] <= _SPREAD_TARGET:
+            break
+        narrowed = pieces[worst][1]
+        best = None
+        for j in sorted(narrowed, key=lambda j: -_binades(narrowed[j])):
+            work.charge()
+            if narrowed[j][0] == narrowed[j][1]:
+                continue
+            results = [(sub, piece(sub)) for sub in
+                       ({**narrowed, j: half} for half in _split(narrowed[j]))]
+            if any(result is None for _, result in results):
+                continue
+            halves = [entry(sub, *result) for sub, result in results]
+            if best is None or max(h[0] for h in halves) < max(h[0] for h in best):
+                best = halves
+            if max(h[0] for h in best) <= _SPREAD_TARGET:
+                break
+        if best is None:
+            break
+        pieces[worst:worst + 1] = best
+    spread = max(p[0] for p in pieces)
+    if spread >= unbounded:
+        raise Refuse("objective logarithm domain")
+    hull = Enclosure(min(p[2].lo for p in pieces), max(p[2].hi for p in pieces))
+    return hull, spread, pieces
+
+
+def _objective_error(model, indices, box, work):
+    """Upper bound on |native - exact| of the stored objective at every point of ``box``.
+
+    Forward error analysis of binary64 evaluation under round-to-nearest: each
+    node carries an enclosure of its exact value over ``box``, a bound on the
+    absolute error of its native value and, where one holds, a bound on its
+    relative error. Each operation errs by at most ``_UNIT`` relative plus
+    ``_TINY`` absolute. The tape folds constant factors and constant divisors
+    into one coefficient, outside in, and multiplies each summand by it; a
+    maximal sum may be added in any order. So a cluster of sums, negations and
+    constant factors or divisors is bounded as a sum of all its terms, with one
+    rounding per term and per folded constant, and every folded coefficient
+    must stay zero or within ``[1 / _HUGE, _HUGE]`` so that folding neither
+    underflows nor overflows. A relative bound holds for constants, variables,
+    products and quotients of nodes that have one, and sums whose terms all
+    have one and the same sign over the box; it lets ``log`` charge its
+    argument's relative error, which stays small where the argument ranges
+    over many binades. Supported: scalar constants and variables, ``+``,
+    ``-``, negation, ``*``, ``/`` and ``log``; anything else refuses. The
+    evaluator must be the native tape, and the rounding mode is checked.
+    """
+    from discopt._tape_nlp_evaluator import TapeNLPEvaluator, make_evaluator
+
+    try:
+        evaluator = make_evaluator(model)
+    except ImportError:
+        raise Refuse("objective evaluator") from None
+    if type(evaluator) is not TapeNLPEvaluator:
+        raise Refuse("objective evaluator")
+    if not _nearest_rounding():
+        raise Refuse("objective rounding mode")
+    premise = []
+
+    def magnitude(v):
+        return max(abs(v.lo), abs(v.hi))
+
+    def least(v):
+        return Q(0) if v.lo <= 0 <= v.hi else min(abs(v.lo), abs(v.hi))
+
+    def checked(v, e, r=None):
+        if r is not None:
+            low = least(v)
+            if not low or r >= Q(1, 2):
+                r = None
+            else:
+                r = _up(r)
+                e = min(e, r * magnitude(v))
+        e = _up(e)
+        if magnitude(v) + e > _HUGE:
+            raise Refuse("objective evaluation range")
+        return v, e, r
+
+    def scalar_constant(node):
+        return isinstance(node, Constant) and node.value.ndim == 0
+
+    def constant_factor(node):
+        """``(factor, other, divides)`` for a product with or quotient by a constant."""
+        if isinstance(node, BinaryOp) and node.op == "*":
+            if scalar_constant(node.left):
+                return node.left, node.right, False
+            if scalar_constant(node.right):
+                return node.right, node.left, False
+        if isinstance(node, BinaryOp) and node.op == "/" and scalar_constant(node.right):
+            return node.right, node.left, True
+        return None
+
+    def foldable(node):
+        return (
+            (isinstance(node, BinaryOp) and node.op in {"+", "-"})
+            or (isinstance(node, UnaryOp) and node.op == "neg")
+            or constant_factor(node) is not None
+        )
+
+    def cluster(root, frame):
+        value = Enclosure.point(Q(0))
+        error = size = worst = Q(0)
+        signs = set()
+        rounds = 0
+        stack = [(root, Q(1))]
+        while stack:
+            work.charge()
+            node, scale = stack.pop()
+            if isinstance(node, UnaryOp) and node.op == "neg":
+                stack.append((node.operand, -scale))
+                continue
+            if isinstance(node, BinaryOp) and node.op in {"+", "-"}:
+                stack.append((node.left, scale))
+                stack.append((node.right, scale if node.op == "+" else -scale))
+                continue
+            folded = constant_factor(node)
+            if folded is not None:
+                factor, other, divides = folded
+                c = _finite(factor.value)
+                if divides:
+                    if not c:
+                        raise Refuse("objective division by zero")
+                    scale = work.number(scale / c)
+                else:
+                    scale = work.number(scale * c)
+                if scale and not 1 / _HUGE <= abs(scale) <= _HUGE:
+                    raise Refuse("folded objective coefficient range")
+                rounds += 1  # the coefficient's own rounding
+                stack.append((other, scale))
+                continue
+            v, e, r = evaluate(node, frame)
+            rounds += 1
+            if not scale:
+                continue
+            term = Enclosure.point(scale) * v
+            value = value + term
+            error = work.number(error + abs(scale) * e)
+            size = work.number(size + abs(scale) * magnitude(v))
+            if size > _HUGE:
+                raise Refuse("objective evaluation range")
+            if r is None or term.lo <= 0 <= term.hi:
+                signs.add(None)
+            else:
+                signs.add(term.lo > 0)
+                worst = max(worst, r)
+        # Any order of rounds additions and products errs by at most
+        # gamma = rounds * u / (1 - rounds * u) times the terms' magnitudes.
+        if rounds * _UNIT >= Q(1, 2):
+            raise Refuse("objective sum length")
+        gamma = rounds * _UNIT / (1 - rounds * _UNIT)
+        e = error + gamma * (size + error) + rounds * _TINY
+        relative = None
+        if len(signs) == 1 and None not in signs and least(value):
+            # Same-sign terms: their magnitudes sum to the value's.
+            relative = worst + gamma * (1 + worst) + rounds * _TINY / least(value)
+        return checked(value, e, relative)
+
+    def evaluate(node, frame):
+        """``(enclosure, absolute error, relative error or None)`` of ``node`` over
+        ``box`` with the columns in ``frame[0]`` narrowed; ``frame[1]`` memoizes."""
+        overrides, memo = frame
+        key = id(node)
+        if key in memo:
+            return memo[key]
+        work.charge()
+        if scalar_constant(node):
+            result = checked(Enclosure.point(_finite(node.value)), Q(0), Q(0))
+        elif isinstance(node, Variable) and node.size == 1:
+            j = indices.get(id(node))
+            lo, hi = overrides[j] if j in overrides else box.get(j, (None, None))
+            if lo is None or hi is None:
+                raise Refuse("unbounded objective column")
+            result = checked(Enclosure(lo, hi), Q(0), Q(0))
+        elif foldable(node):
+            result = cluster(node, frame)
+        elif isinstance(node, BinaryOp) and node.op in {"*", "/"}:
+            (a, ea, ra), (b, eb, rb) = evaluate(node.left, frame), evaluate(node.right, frame)
+            if node.op == "*":
+                v = a * b
+                spread = magnitude(a) * eb + magnitude(b) * ea + ea * eb
+                e = spread + _UNIT * (magnitude(v) + spread) + _TINY
+                r = None
+                if ra is not None and rb is not None and least(v):
+                    r = (1 + ra) * (1 + rb) * (1 + _UNIT) - 1 + _TINY / least(v)
+            else:
+                low = least(b)
+                if not low or low - eb <= 1 / _HUGE:
+                    raise Refuse("objective quotient range")
+                v = a * b.reciprocal()
+                # |a'/b' - a/b| <= (|a' - a| + |a/b| |b' - b|) / |b'|.
+                spread = (ea + magnitude(v) * eb) / (low - eb)
+                # A quotient may be lowered as a product with a reciprocal.
+                e = spread + 2 * (_UNIT * (magnitude(v) + spread) + _TINY)
+                r = None
+                if ra is not None and rb is not None and least(v):
+                    r = (1 + ra) * (1 + _UNIT) ** 2 / (1 - rb) - 1 + 2 * _TINY / least(v)
+            result = checked(v, e, r)
+        elif isinstance(node, FunctionCall) and node.func_name == "log" and len(node.args) == 1:
+            a, spread = logarithm_argument(node.args[0], frame)
+            if not premise:
+                premise.append(_libm_premise())
+            if not premise[0]:
+                raise Refuse("objective logarithm premise")
+            v = _coarse_log(a.lo, work)
+            v = Enclosure(v.lo, _coarse_log(a.hi, work).hi)
+            e = spread + _LIBM * (magnitude(v) + spread) + 4 * _TINY
+            r = e / least(v) if least(v) else None
+            result = checked(v, e, r)
+        else:
+            raise Refuse("objective operation")
+        memo[key] = result
+        return result
+
+    def log_spread(a, ea, ra):
+        """Bound on ``|log(native argument) - log(exact argument)|``, or None."""
+        if a.lo <= 0:
+            raise Refuse("objective logarithm domain")
+        # By the absolute error over the least argument, or by
+        # log(1 + rel) for a relative error rel.
+        bounds = []
+        if a.lo - ea > 1 / _HUGE:
+            bounds.append(ea / (a.lo - ea))
+        if ra is not None:
+            bounds.append(ra / (1 - ra))
+        return min(bounds) if bounds else None
+
+    def columns(node):
+        found, stack, seen = set(), [node], set()
+        while stack:
+            work.charge()
+            node = stack.pop()
+            if id(node) in seen:
+                continue
+            seen.add(id(node))
+            if isinstance(node, Variable):
+                if node.size != 1 or id(node) not in indices:
+                    raise Refuse("objective operation")
+                found.add(indices[id(node)])
+            elif isinstance(node, BinaryOp):
+                stack.extend((node.left, node.right))
+            elif isinstance(node, UnaryOp):
+                stack.append(node.operand)
+            elif isinstance(node, FunctionCall):
+                stack.extend(node.args)
+        return found
+
+    def logarithm_argument(arg, frame):
+        """Enclosure of ``arg`` and the spread its log pays, over the frame's box.
+
+        A spread above ``_SPREAD_TARGET`` (interval dependency often makes the
+        least argument far too small) is refined over pieces of the box of the
+        argument's own columns; nested logs inside a piece are not refined again.
+        """
+        a, ea, ra = evaluate(arg, frame)
+        spread = log_spread(a, ea, ra)
+        if spread is not None and spread <= _SPREAD_TARGET:
+            return a, spread
+        cols = columns(arg) if not frame[0] else ()
+        if not cols or len(cols) > _SPLIT_COLUMNS:
+            if spread is None:
+                raise Refuse("objective logarithm domain")
+            return a, spread
+
+        def piece(narrowed):
+            # A piece that refuses (a nested log, say, which pieces do not
+            # refine) only discards that split; the whole-box result stands.
+            try:
+                h, eh, rh = evaluate(arg, (narrowed, {}))
+                return h, log_spread(h, eh, rh)
+            except Exhausted:
+                raise
+            except Refuse:
+                return None
+
+        whole = {j: box.get(j, (None, None)) for j in sorted(cols)}
+        hull, refined, _ = _refined_argument(piece, whole, (a, spread), work)
+        # Both results hold at every point of the box, so their meet does too.
+        hull = Enclosure(max(a.lo, hull.lo), min(a.hi, hull.hi))
+        return hull, refined if spread is None else min(spread, refined)
+
+    try:
+        return evaluate(model._objective.expression, ({}, {}))[1]
+    except RecursionError:
+        raise Refuse("objective depth") from None
+
+
 def verified_bound(model, point, deadline):
     """Internal minimization bound over a tolerance-safe linear outer set.
 
@@ -1156,6 +1603,59 @@ def verified_bound(model, point, deadline):
     state = getattr(model, "_termwise_proofs", None)
     if state is None or not state.acted or model._objective is None or point is None:
         return None
+    return _on_fresh_thread(lambda: _verified_bound(model, state, point, deadline))
+
+
+def _on_fresh_thread(fn):
+    """``fn()`` on a new thread in a copy of this context, when called off the main thread.
+
+    CPython 3.12 keeps frames in 16 KiB chunks and frees a chunk as soon as it
+    empties, so a hot call that straddles a chunk boundary maps and unmaps one
+    on every call, and where the caller's stack happens to end decides this.
+    Inside a solve the arki0019 charge took 1.1-4.6 s by call depth alone
+    (strace: 242k chunk mmap/munmap pairs at a bad depth); the route runs on
+    the deep-recursion worker there. A fresh thread runs it at the same depth
+    every time. Python-to-Python calls use no C stack, so the thread's stack
+    size is whatever new threads get; the recursion limit is the interpreter's.
+
+    The route reads the model, so the caller must not unwind while it runs.
+    Signal handlers, ``KeyboardInterrupt`` included, run only on the main
+    thread (``threading.main_thread()``, which is right whenever ``threading``
+    was first imported there), so on it ``fn`` runs here as before. Off it, the
+    thread is started and awaited with the C-level primitives: the start either
+    creates the thread or raises, in which case ``fn`` runs here, and the wait
+    is one blocking lock acquisition that no handler can interrupt.
+    """
+    import _thread
+    import contextvars
+    import threading
+
+    if threading.current_thread() is threading.main_thread():
+        return fn()
+    context = contextvars.copy_context()
+    outcome = {}
+    done = _thread.allocate_lock()
+    done.acquire()
+
+    def run():
+        try:
+            outcome["value"] = context.run(fn)
+        except BaseException as exc:  # noqa: BLE001 - re-raised on the caller's thread
+            outcome["error"] = exc
+        finally:
+            done.release()
+
+    try:
+        _thread.start_new_thread(run, ())
+    except RuntimeError:
+        return fn()
+    done.acquire()
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["value"]
+
+
+def _verified_bound(model, state, point, deadline):
     try:
         import numpy as np
         from scipy.optimize import linprog, OptimizeWarning
@@ -1218,6 +1718,9 @@ def verified_bound(model, point, deadline):
             if endpoint is None:
                 raise Refuse("unbounded verified linear support")
             bound = work.number(bound + value * endpoint)
+        # The support bounds the exact objective; accepted points are priced
+        # natively, so pay the evaluation error over the containing box.
+        bound = work.number(bound - _objective_error(model, state.indices, box, work))
         return _float_down(bound)
     except (Refuse, OverflowError, ValueError):
         return None

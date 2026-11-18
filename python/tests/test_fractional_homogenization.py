@@ -792,3 +792,137 @@ def test_recognition_without_bound_preserves_native_call(monkeypatch):
         return native_result
 
     assert fh.solve_with_fractional(native, model, (), options) is native_result
+
+
+def _search_route_model(kind):
+    m = dm.Model()
+    if kind == "quotient-only":
+        # No premise row: only the carrier correction pays the carrier row.
+        y = m.continuous("y", lb=1, ub=2)
+        z = m.continuous("z", lb=-1e9, ub=1e9)
+        m.subject_to(2 / (1 + 1e-6 * y) - z <= 0)
+        m.minimize(1e8 * z)
+        return m, [2.0, 2 / (1 + 2e-6) - 9e-5]
+    if kind.startswith("max"):
+        # Without an upper bound on x, its box comes from propagating x <= 1.
+        x = m.continuous("x", lb=0, ub=math.inf if kind == "max-unbounded" else 3)
+        m.subject_to(x <= 1)
+        m.maximize(1e8 * (2 * x + 1) / (x + 1))
+        return m, [1.00009]
+    x = m.continuous("x", lb=0, ub=3)
+    y = m.continuous("y", lb=1, ub=2)
+    ratio = (x + 1) / (1 + 1e-6 * y)
+    m.subject_to(x >= 1)
+    if kind == "direct":
+        m.minimize(1e8 * ratio)
+        return m, [0.99991, 2.0]
+    z = m.continuous("z", lb=-1e9, ub=1e9)
+    if kind == "quotient":
+        m.subject_to(ratio - z <= 0)
+        point = [1.0, 2.0, 2 / (1 + 2e-6) - 9.9e-5]
+    elif kind == "product":
+        m.subject_to(z * (1 + 1e-6 * y) == x + 1)
+        point = [1.0, 2.0, (2 - 9.9e-5) / (1 + 2e-6)]
+    else:  # a premise row and the carrier row both miss
+        m.subject_to(z * (1 + 1e-6 * y) == x + 1)
+        point = [0.99991, 2.0, (1.99991 - 9.9e-5) / (1 + 2e-6)]
+    m.minimize(1e8 * z)
+    return m, point
+
+
+@pytest.mark.parametrize(
+    "kind", ["direct", "quotient", "quotient-only", "product", "both", "max", "max-unbounded"]
+)
+def test_premises_pay_the_search_routes_absolute_row_allowance(kind):
+    from discopt.solver import (
+        _check_constraint_feasibility,
+        _infer_constraint_bounds,
+        _make_evaluator,
+    )
+
+    m, point = _search_route_model(kind)
+    # The search accepts this point: each missed row misses by less than 1e-4.
+    point = np.array(point)
+    evaluator = _make_evaluator(m)
+    lower, upper = _infer_constraint_bounds(m)
+    assert _check_constraint_feasibility(evaluator, point, lower, upper)
+    # Minimization form, as the attempt's bound.
+    value = float(evaluator.evaluate_objective(point))
+    a = fh.attempt(m, 10)
+    assert a.bound is not None and a.bound <= value
+
+
+def test_the_search_allowance_matches_the_solver():
+    from discopt.solver import _SOURCE_ROW_TOL
+
+    assert float(fh._TREE_ROW_TOL) == _SOURCE_ROW_TOL
+
+
+@pytest.mark.parametrize("point", [None, {"x": np.array(1.0)}])
+def test_any_incumbent_below_the_bound_refuses_it_without_slack(monkeypatch, point):
+    from discopt.modeling.core import SolveResult
+
+    def native(
+        model,
+        time_limit=10,
+        gap_tolerance=1e-4,
+        abs_gap_tolerance=None,
+        threads=1,
+        deterministic=True,
+        max_nodes=5,
+    ):
+        return SolveResult(status="feasible", objective=-3.0 - 1e-12, bound=None, x=point)
+
+    monkeypatch.setattr(
+        fh, "attempt", lambda *args: fh.Attempt(applicable=True, bound=-3.0, root_bound=-3.0)
+    )
+    out = fh.solve_with_fractional(native, ratio_model(), (), {})
+    assert out.bound is None or out.bound <= -3.0 - 1e-12
+    assert out.solver_stats["fractional/refusal"] == "feature bound crosses native incumbent"
+
+
+def _native_returning(result):
+    def native(
+        model,
+        time_limit=10,
+        gap_tolerance=1e-4,
+        abs_gap_tolerance=None,
+        threads=1,
+        deterministic=True,
+        max_nodes=5,
+    ):
+        return result
+
+    return native
+
+
+def test_a_returned_point_the_verifier_rejects_refuses_the_floor(monkeypatch):
+    from discopt.modeling.core import SolveResult
+
+    # x = 0.5 lies outside the declared box [1, 3].
+    native = _native_returning(
+        SolveResult(status="feasible", objective=12.0, bound=None, x={"x": np.array(0.5)})
+    )
+    monkeypatch.setattr(
+        fh, "attempt", lambda *args: fh.Attempt(applicable=True, bound=10.0, root_bound=10.0)
+    )
+    out = fh.solve_with_fractional(native, ratio_model(), (), {})
+    assert out.solver_stats["fractional/refusal"] == "returned point fails the verifier"
+    assert out.bound is None or out.bound < 10.0
+
+
+def test_gap_closure_is_exact_at_the_callers_tolerance(monkeypatch):
+    from discopt.modeling.core import SolveResult
+
+    m = dm.Model()
+    x = m.continuous("x", lb=0, ub=1)
+    m.minimize(x)
+    native = _native_returning(
+        SolveResult(status="feasible", objective=1.0, bound=None, x={"x": np.array(1.0)})
+    )
+    monkeypatch.setattr(
+        fh, "attempt", lambda *args: fh.Attempt(applicable=True, bound=0.3, root_bound=0.3)
+    )
+    # In binary64, 1.0 - 0.3 <= 0.7 * 1.0 holds; exactly, it misses by 2**-54.
+    out = fh.solve_with_fractional(native, m, (), {"gap_tolerance": 0.7, "abs_gap_tolerance": 0.0})
+    assert out.bound == 0.3 and not out.gap_certified

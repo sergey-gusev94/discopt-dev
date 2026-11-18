@@ -168,14 +168,48 @@ def capture_rows(model, work):
             raise Refuse("row sense")
         lower = side if row.sense in ("==", ">=") else None
         upper = side if row.sense in ("==", "<=") else None
-        # Original absolute feasibility and integrality acceptance, with source
-        # operation error. An additional native distance check only narrows it.
-        delta = Q(1, 100000)
+        # Every accepted point must round to a binary point that satisfies the
+        # row exactly: the largest row tolerance of any acceptance route, plus
+        # source evaluation error, stays below the integer gap of one.
+        delta = INTEGRALITY
         eta = gamma(p.operations+work.visits+4)*p.magnitude*(1+delta)
-        if Q(1, 10000)+eta+delta*sum(map(abs, coefficients.values())) >= 1:
+        if premise_allowance(coefficients, integer(row.rhs), delta)+eta >= 1:
             raise Refuse("premise rounding guard")
         rows.append((coefficients, lower, upper))
     return Source(list(vs), rows)
+
+
+# Exact values of the binary64 tolerances of Discopt's acceptance routes.
+INTEGRALITY = Q(1e-5)         # tree and verifier integrality distance
+_TREE_ROW_TOL = Q(1e-4)       # search tree: absolute, at the unrounded point
+_MATRIX_ROW_TOL = Q(1e-6)     # matrix-form and heuristic checks: 1e-6 + 1e-9*sum|a_j x_j|
+_MATRIX_ROW_RTOL = Q(1e-9)
+_VERIFIER_ROW_TOL = Q(1e-6)   # verifier: 1e-6*max(1, |rhs|, max|a_j x_j|), at the snapped point
+# The final multiplication and addition of a computed threshold round up by at
+# most one unit in the last place each.
+_THRESHOLD_ROUNDING = 1+Q(1, 2**50)
+
+
+def premise_allowance(coefficients, rhs, delta):
+    """Largest residual an accepted point can carry into the rounded row.
+
+    Routes that check the unrounded point accept the tree's absolute tolerance or
+    the matrix-form tolerance, and rounding a coordinate by at most ``delta``
+    moves the row by ``delta*||a||_1``. The verifier checks the snapped point, so
+    its tolerance enters without the rounding term. ``|x_j| <= 1+delta`` bounds the
+    row scales of accepted binary coordinates; the computed matrix-form row scale
+    carries the summation error of its terms. The verifier's anchor uses the
+    constraint's stored right-hand side, and its point is snapped, so ``|x_j| <= 1``.
+    """
+    norm = sum(abs(a) for a in coefficients.values())
+    largest = max((abs(a) for a in coefficients.values()), default=0)
+    reach = 1+delta
+    scale = norm*reach*(1+gamma(len(coefficients)+2))
+    matrix = (_MATRIX_ROW_TOL+_MATRIX_ROW_RTOL*scale)*_THRESHOLD_ROUNDING
+    unrounded = max(_TREE_ROW_TOL, matrix)+delta*norm
+    anchor = max(Q(1), abs(Q(rhs)), Q(largest))
+    snapped = _VERIFIER_ROW_TOL*anchor*_THRESHOLD_ROUNDING
+    return max(unrounded, snapped)
 
 
 def gamma(k):
@@ -542,7 +576,7 @@ def down(x):
 
 
 def weakened(s, certificate):
-    delta = Q(1, 100000)
+    delta = INTEGRALITY
     perturbation = delta*sum(map(abs, s.linear))
     perturbation += (2*delta+delta*delta)*sum(abs(s.pair[i][j]) for i in range(len(s.linear))
                                            for j in range(i+1, len(s.linear)))
@@ -621,7 +655,20 @@ def step(model, fn, args, kwargs, *, entry_started=None):
             except Refuse:
                 pass  # A completed conditional certificate remains independently valid.
         lower = weakened(source, certificate)
-        if certificate.completed and source.objective.magnitude+abs(certificate.optimum) < 2**53:
+        # The entry admits no start point; the model's last solve, if the model
+        # is unchanged since, is the only possible incumbent before search.
+        from discopt.solvers._publication import (
+            closing_epsilon,
+            recentred,
+            start_points,
+            starts_beat,
+        )
+
+        known = start_points(None, None, model)
+        if starts_beat(model, known, lower):
+            raise Refuse("known point below the floor")
+        if (certificate.completed and not recentred(model)
+                and source.objective.magnitude+abs(certificate.optimum) < 2**53):
             from discopt.validation.feasibility import verify_point
             from discopt.modeling.core import SolveResult
             import numpy as np
@@ -636,7 +683,10 @@ def step(model, fn, args, kwargs, *, entry_started=None):
             if path_value(source, paths, certificate.path) != certificate.optimum:
                 raise Refuse("exact attainer objective")
             checked = verify_point(model, point, with_objective=True)
-            if checked.ok and checked.objective == certificate.optimum and time.perf_counter() < started+limit:
+            epsilon = closing_epsilon(options.get("abs_gap_tolerance"))
+            if (checked.ok and checked.objective == certificate.optimum
+                    and not starts_beat(model, known, float(certificate.optimum), epsilon=epsilon)
+                    and time.perf_counter() < started+limit):
                 elapsed = time.perf_counter()-started
                 answer = SolveResult(
                     status="optimal", objective=float(certificate.optimum), bound=float(certificate.optimum),
@@ -719,7 +769,10 @@ def _finish(model, result, saved):
     native = result.bound if getattr(result, "bound_valid", False) else None
     changed = native is None or not math.isfinite(native) or lower > native
     if changed:
+        from discopt.solvers._publication import record_feature_bound
+
         result.bound, result.bound_valid, result.bound_source = lower, True, "root_relaxation"
+        record_feature_bound("onehot-transport-floor", lower, model)
         if upper is not None and math.isfinite(upper):
             result.gap = abs(upper-lower)/max(abs(upper), abs(lower), 1e-10)
         else:

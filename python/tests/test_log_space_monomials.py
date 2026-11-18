@@ -535,3 +535,211 @@ def test_empty_builder_blocks_obey_the_metadata_cap(monkeypatch):
         pytest.fail("oversized builder metadata reached materialization")
     monkeypatch.setattr(m, "_builder_linear_constraints", forbidden)
     assert augment(m) is m
+
+
+def _identity_lift(augmented, physical, chosen=None, rounded=False):
+    """The lift u = log(x) with every integer table at the nearest integer.
+
+    ``chosen`` gives the selected entry of a decoder table or a bit's value.
+    ``rounded`` lifts integer columns at their rounded value, the copy that the
+    verifier checks.
+    """
+    chosen = chosen or {}
+    n = len(physical)
+    point = np.zeros(sum(v.size for v in augmented._variables))
+    point[:n] = physical
+    offset = n
+    for v in augmented._variables[n:]:
+        if v.name.startswith("_logspace_u_"):
+            j = int(v.name.removeprefix("_logspace_u_"))
+            integer = augmented._variables[j].var_type != dm.VarType.CONTINUOUS
+            point[offset] = math.log(round(physical[j]) if rounded and integer else physical[j])
+        elif v.name.startswith("_logspace_integer_"):
+            j = int(v.name.removeprefix("_logspace_integer_"))
+            point[offset + round(physical[j]) - 1] = 1  # the tables start at 1 here
+        elif v.name.startswith("_logspace_weights_"):
+            point[offset + chosen[v.name]] = 1
+        elif v.name.startswith("_logspace_bit_"):
+            point[offset] = chosen[v.name]
+        else:
+            pytest.fail(v.name)
+        offset += v.size
+    return point
+
+
+def _added_row_residuals(source, augmented, point):
+    """Residuals of the added rows; the added columns must lie in their bounds."""
+    from discopt._tape_nlp_evaluator import make_evaluator
+
+    n = sum(v.size for v in source._variables)
+    lower = np.concatenate([np.ravel(v.lb) for v in augmented._variables])[n:]
+    upper = np.concatenate([np.ravel(v.ub) for v in augmented._variables])[n:]
+    assert np.all(lower <= point[n:]) and np.all(point[n:] <= upper)
+    values = make_evaluator(augmented).evaluate_constraints(point)
+    rows = augmented._constraints
+    out = [v if c.sense == "<=" else -v if c.sense == ">=" else abs(v) for c, v in zip(rows, values)]
+    return np.array(out[len(source._constraints) :])
+
+
+@pytest.mark.parametrize("curved_z", [False, True])
+def test_lifted_rows_contain_points_the_tree_row_check_accepts(curved_z):
+    """The tree accepts an absolute 1e-4 row violation without rounding first.
+
+    x = y = 1 violates x^2*y <= z (or <= z^1.5) by 9e-5. The original-model
+    verifier rejects it, but the tree's row check keeps it, so every lifted row
+    must hold exactly at its identity lift.
+    """
+    from discopt.solver import _check_constraint_feasibility
+    from discopt._tape_nlp_evaluator import make_evaluator
+    from discopt.validation.feasibility import verify_point
+
+    m = dm.Model()
+    x = m.integer("x", lb=1, ub=2)
+    y = m.integer("y", lb=1, ub=2)
+    z = m.continuous("z", lb=0.1 if not curved_z else 1, ub=4)
+    m.subject_to(x**2 * y <= (z**1.5 if curved_z else z))
+    m.minimize(z + x + y)
+    a = augment(m)
+    assert a is not m
+    zval = (1 - 9e-5) ** (2 / 3) if curved_z else 1 - 9e-5
+    physical = np.array([1.0, 1.0, zval])
+    assert not verify_point(m, physical).ok
+    assert _check_constraint_feasibility(make_evaluator(m), physical, [-1e20], [0.0])
+    residuals = _added_row_residuals(m, a, _identity_lift(a, physical))
+    assert residuals.size and np.all(residuals <= 0)
+
+
+def test_decoder_tables_contain_points_the_tree_row_check_accepts():
+    """A binary decoder row t == 1 + b1 + 2*b2 violated by 9e-5 passes the tree."""
+    from discopt.solver import _check_constraint_feasibility
+    from discopt._tape_nlp_evaluator import make_evaluator
+    from discopt.validation.feasibility import verify_point
+
+    m = dm.Model()
+    t = m.continuous("t", lb=1, ub=4)
+    b1 = m.binary("b1")
+    b2 = m.binary("b2")
+    x = m.integer("x", lb=1, ub=3)
+    m.subject_to(t == 1 + b1 + 2 * b2)
+    m.subject_to(x * t**0.5 >= 2)
+    m.minimize(x + t)
+    a = augment(m)
+    assert a is not m and _Plan(m).codes
+    physical = np.array([2 + 9e-5, 1.0, 0.0, 2.0])
+    assert not verify_point(m, physical).ok
+    assert _check_constraint_feasibility(make_evaluator(m), physical, [0.0, -1e20], [0.0, 0.0])
+    # Table entry 2 is the code (b1, b2) = (1, 0), value 2.
+    chosen = {"_logspace_weights_0": 2, "_logspace_bit_1": 1.0, "_logspace_bit_2": 0.0}
+    residuals = _added_row_residuals(m, a, _identity_lift(a, physical, chosen))
+    assert residuals.size and np.all(residuals <= 0)
+
+
+def _snapping_model(case):
+    m = dm.Model()
+    if case == "carrier":
+        w = m.integer("w", lb=1, ub=200)
+        x = m.integer("x", lb=1, ub=2)
+        y = m.integer("y", lb=1, ub=2)
+        m.subject_to(w * w / y <= 10000 * x)
+        m.minimize(-w + x + y)
+        return m, [100.0, 1 - 9.9e-6, 1 - 9.9e-6]
+    if case == "positivity":
+        x = m.integer("x", lb=0, ub=4)
+        z = m.continuous("z", lb=1, ub=2)
+        m.subject_to(1000 * x**0.5 >= 1000)
+        m.subject_to(x**0.5 * z <= 3)
+        m.minimize(x + z)
+        return m, [1 - 9.9e-6, 1.0]
+    if case == "objective":
+        x = m.integer("x", lb=1, ub=3)
+        y = m.continuous("y", lb=1, ub=2)
+        m.subject_to(x**2 * y >= 3.5)
+        m.minimize(x**3 * y)
+        return m, [2 - 9e-6, 1.0]
+    x = m.integer("x", lb=1, ub=3)
+    y = m.integer("y", lb=1, ub=2)
+    m.subject_to(x**50 * y >= 2**50)
+    m.minimize(x + y)
+    return m, [2 - 9e-6, 1.0]
+
+
+@pytest.mark.parametrize("case", ["carrier", "positivity", "power", "objective"])
+def test_lift_contains_points_the_verifier_accepts_after_rounding(case):
+    """The verifier checks rows at the rounded copy but keeps the unrounded point."""
+    from discopt.validation.feasibility import verify_point
+
+    m, physical = _snapping_model(case)
+    physical = np.array(physical)
+    a = augment(m)
+    assert a is not m
+    assert verify_point(m, physical).ok
+    residuals = _added_row_residuals(m, a, _identity_lift(a, physical, rounded=True))
+    assert residuals.size and np.all(residuals <= 0)
+
+
+def test_compound_constant_exponents_refuse():
+    m = dm.Model()
+    x = m.continuous("x", lb=0.4, ub=0.6)
+    y = m.integer("y", lb=1, ub=2)
+    z = m.continuous("z", lb=0.1, ub=2)
+    from discopt.modeling.core import Constant
+
+    # Exactly near 1; natively the first product overflows.
+    e = ((Constant(1e308) * Constant(1e308)) * Constant(1e-308)) * Constant(1e-308)
+    m.subject_to(x**e * y <= z)
+    m.minimize(x + y)
+    assert augment(m) is m
+
+
+def test_decoder_tube_is_cut_by_the_positive_target_box():
+    m = dm.Model()
+    t = m.continuous("t", lb=5e-5, ub=4)
+    b1 = m.binary("b1")
+    b2 = m.binary("b2")
+    x = m.integer("x", lb=1, ub=3)
+    m.subject_to(t == 0.00011 + b1 + 2 * b2)
+    m.subject_to(x * t**0.5 >= 0.001)
+    m.minimize(x + t)
+    assert augment(m) is not m and _Plan(m).codes
+
+
+def test_decoder_target_may_get_its_positive_floor_later():
+    m = dm.Model()
+    t = m.continuous("t", lb=-math.inf, ub=4)
+    b = m.binary("b")
+    x = m.integer("x", lb=1, ub=3)
+    m.subject_to(t == 1 + b)
+    m.subject_to(t**0.5 >= 1)
+    m.subject_to(x * t**0.5 >= 0.9)
+    m.minimize(x + t)
+    assert augment(m) is not m and _Plan(m).codes
+
+
+def test_huge_integer_exponent_in_the_objective_refuses_quickly():
+    m = dm.Model()
+    x = m.integer("x", lb=1.00010101, ub=2)
+    y = m.continuous("y", lb=1, ub=2)
+    m.subject_to(x * y >= 1.5)
+    m.minimize(x**10000000000 * y)
+    assert augment(m) is m
+
+
+def test_failed_source_projection_withdraws_the_bound(monkeypatch):
+    from discopt.gp.logspace import solve_augmented
+    from discopt.modeling.core import SolveResult
+    import discopt.solver as solver
+
+    m = dm.Model()
+    x = m.integer("x", lb=1, ub=5)
+    y = m.integer("y", lb=1, ub=5)
+    m.subject_to(x * y >= 3.5)
+    m.subject_to(x**0.5 * y**0.5 >= 1.8)
+    m.minimize(3 * x + 2 * y)
+    # The mocked augmented search returns (1, 3), which fails x*y >= 3.5.
+    r = SolveResult(
+        status="optimal", objective=9.0, bound=9.0, x={"x": 1.0, "y": 3.0}, bound_valid=True
+    )
+    monkeypatch.setattr(solver, "solve_model", lambda augmented, **options: r)
+    out = solve_augmented(m, {"model": m, "time_limit": 1.0, "kwargs": {}})
+    assert out.status == "no_feasible_point" and out.x is None
+    assert out.bound is None and not out.bound_valid and not out.gap_certified

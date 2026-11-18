@@ -1,12 +1,10 @@
 """Publication arithmetic and resource refusals at the public Boolean entry."""
 
-import math
 import os
 import subprocess
 import sys
 import time
 import tracemalloc
-from fractions import Fraction
 from types import SimpleNamespace
 
 import numpy as np
@@ -105,20 +103,6 @@ def test_component_loop_polls_deadline(monkeypatch):
     with pytest.raises(exact._Decline, match="component deadline"):
         levels._orders(graph, Budget())
     assert calls == 1
-
-
-@pytest.mark.parametrize("sign", [-1, 1])
-def test_absolute_objective_epsilon_boundary(sign):
-    inside = math.nextafter(1e-9, 0)
-    value, gap = exact._native_objective(sign * inside, Fraction(0), sign)
-    assert value == sign * inside and gap == inside
-    # Binary64 1e-9 lies just ABOVE the exact decimal cap, so rounding the
-    # threshold to float would incorrectly accept this point.
-    for outside in (1e-9, math.nextafter(1e-9, math.inf)):
-        with pytest.raises(exact._Decline):
-            exact._native_objective(sign * outside, Fraction(0), sign)
-    with pytest.raises(exact._Decline):
-        exact._native_objective(float(2**40 + 1), Fraction(2**40), sign=1)
 
 
 @pytest.mark.parametrize("route", ["window", "levels"])

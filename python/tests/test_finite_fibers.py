@@ -10,6 +10,7 @@ from fractions import Fraction as F
 from itertools import product
 
 import discopt.modeling as dm
+import numpy as np
 import pytest
 from discopt.solvers.finite_fibers import (
     _Budget,
@@ -442,13 +443,52 @@ def test_a_bound_just_past_an_integer_refuses(ub):
     assert proof(model) is None
 
 
-def test_a_large_exact_integer_bound_does_not_refuse():
+def test_an_exact_integer_bound_does_not_refuse_below_the_verifier_allowance():
     model = dm.Model()
-    x = model.integer("x", lb=-500_000, ub=500_000)
+    x = model.integer("x", lb=-4_000, ub=4_000)
     model.minimize((x - 2) ** 2)
     answer = proof(model)
     assert answer is not None
     assert answer[1] == 0
+
+
+@pytest.mark.parametrize(
+    "lb, ub, outside",
+    [(100.001, 110, 100.0), (0, 500_000, 500_001.0), (1234.1234233423343, 1240, 1234.00001)],
+    ids=["near", "large", "rounding"],
+)
+def test_an_integer_the_verifiers_bound_allowance_admits_refuses(lb, ub, outside):
+    """The bound check accepts x = 100 under lb = 100.001, x = 500_001 under ub = 500_000,
+    and x = 1234.00001 under lb = 1234.1234233423343 only through its own rounding."""
+    from discopt.validation.feasibility import check_variable_bounds
+
+    model = dm.Model()
+    x = model.integer("x", lb=lb, ub=ub)
+    model.minimize((x - 2) ** 2)
+    assert check_variable_bounds(model, np.array([outside])).ok
+    assert proof(model) is None
+
+
+def test_a_fixed_integer_whose_neighbour_the_verifier_accepts_refuses():
+    from discopt.validation.feasibility import check_variable_bounds
+
+    model = dm.Model()
+    x = model.integer("x", lb=500_000, ub=500_000)
+    y = model.integer("y", lb=0, ub=3)
+    model.minimize(x + y**2)
+    assert check_variable_bounds(model, np.array([499_999.0, 0.0])).ok
+    assert proof(model) is None
+
+
+def test_the_callers_tolerance_and_start_points_decide_publication():
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=10)
+    model.minimize((x - 2.4) ** 2)
+    options = dict(solve_started=time.perf_counter(), time_limit=10, gap_tolerance=1e-4)
+    assert solve(model, abs_gap_tolerance=1e-6, **options) is not None
+    # A fractional start point prices below the integer optimum.
+    assert solve(model, abs_gap_tolerance=1e-6, starts=[np.array([2.4])], **options) is None
+    assert solve(model, abs_gap_tolerance=1e-6, starts=[np.array([3.0])], **options) is not None
 
 
 def _row(values):
@@ -705,32 +745,68 @@ def test_no_marker_line_with_the_switch_off(monkeypatch, capfd):
 
 @pytest.mark.parametrize("maximize", [False, True])
 @pytest.mark.parametrize("tight", [False, True])
-def test_native_witness_cancellation_refuses_public_start(monkeypatch, capfd, maximize, tight):
+def test_native_witness_cancellation_does_not_depend_on_cached_tapes(
+    monkeypatch, maximize, tight
+):
+    """The written objective cancels catastrophically; the solve canonicalizes it.
+
+    A tape cached before the solve (here by ``verify_point``) used to survive that
+    rewrite, so the native witness check read the rounded written form and the
+    feature refused only when the caller had verified a point first. The result
+    must not depend on that history, and the native check after the solve reads
+    the canonical form, whose value is the exact one.
+    """
     import numpy as np
     from discopt.validation.feasibility import verify_point
 
     monkeypatch.setenv("DISCOPT_FINITE_FIBERS", "1")
-    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS", "0")
+
+    def solved(verify_first):
+        m = dm.Model()
+        x = m.integer("x", lb=1, ub=2)
+        large = 2.0 ** (26 if tight else 54)
+        middle = (2.0**-30) * x * x if tight else x * x
+        expression = (10 if tight else 1e12) - ((large * x) * x + middle - large * (x * x))
+        (m.maximize if maximize else m.minimize)(-expression if maximize else expression)
+        if verify_first:
+            verify_point(m, np.array([2.0]), with_objective=True)
+        result = m.solve(time_limit=10, threads=1, initial_solution={x: 2.0},
+                         gap_tolerance=0 if tight else 1e-4,
+                         abs_gap_tolerance=1e-9 if tight else 1e-6)
+        native = verify_point(m, np.array([2.0]), with_objective=True).objective
+        return result, native
+
+    exact = float((F(10) - F(4) * F(2.0**-30)) if tight else F(10**12) - 4)
+    exact = -exact if maximize else exact
+    first, native_first = solved(True)
+    fresh, native_fresh = solved(False)
+    assert (first.status, first.algorithm_route, first.objective) == (
+        fresh.status, fresh.algorithm_route, fresh.objective
+    )
+    assert str(fresh.algorithm_route).startswith("finite-fibers")
+    assert native_first == native_fresh == pytest.approx(exact, abs=1e-9, rel=0)
+
+
+def test_native_objective_far_from_the_exact_value_refuses():
+    """Not a cancellation the canonicalization removes: (1e12 + 0.1) * x * x is
+    evaluated natively about 6e-4 from its exact value, so the proof refuses."""
+    import time
+
+    import numpy as np
+    from discopt.solvers.finite_fibers import solve as solve_finite_fibers
+    from discopt.validation.feasibility import verify_point
+
     m = dm.Model()
-    x = m.integer("x", lb=1, ub=2)
-    large = 2.0 ** (26 if tight else 54)
-    middle = (2.0**-30) * x * x if tight else x * x
-    expression = (10 if tight else 1e12) - ((large * x) * x + middle - large * (x * x))
-    (m.maximize if maximize else m.minimize)(-expression if maximize else expression)
-    certificate = proof(m)
-    assert certificate is not None and certificate[2] == (F(2),)
-    native = verify_point(m, np.array([2.0]), with_objective=True)
-    assert native.ok
-    error = certificate[0] * F(native.objective) - certificate[1]
-    assert error == (F(1, 2**28) if tight else F(4))
-    assert error > F(1, 10**9)
-    result = m.solve(time_limit=10, threads=1, initial_solution={x: 2.0},
-                     gap_tolerance=0 if tight else 1e-4,
-                     abs_gap_tolerance=1e-9 if tight else 1e-6)
-    assert not str(result.algorithm_route).startswith("finite-fibers")
-    captured = capfd.readouterr()
-    assert "name=finite-fibers applicable=1 acted=0" in captured.out + captured.err
+    x = m.integer("x", lb=3, ub=4)
+    m.minimize((1e12 + 0.1) * x * x)
+    m._canonicalize_like_terms()
+    native = verify_point(m, np.array([3.0]), with_objective=True).objective
+    assert abs(F(native) - 9 * F(1e12 + 0.1)) > F(1, 10**9)
+    assert solve_finite_fibers(
+        m, solve_started=time.perf_counter(), time_limit=10,
+        gap_tolerance=1e-4, abs_gap_tolerance=1e-6,
+    ) is None
 
 
 @pytest.mark.parametrize("maximize", [False, True])

@@ -498,17 +498,24 @@ def minimize(polynomial, n, budget=None, *, production=True):
     return value, point, dict(stats, pivots=pivots, reflections=len(basis))
 
 
-def try_reflection_rescue(model, *, started, deadline):
+def try_reflection_rescue(
+    model, *, started, deadline, gap_tolerance=1e-4, abs_gap_tolerance=None, starts=()
+):
     """Return a checked exact result, or decline without modifying ``model``.
 
-    Prints the feature's marker line: applicable means the source was captured,
-    acted means a checked result is returned.
+    The caller's gap tolerances decide publication as a proved optimum
+    (:func:`discopt.solvers._publication.exact_optimum`). The caller admits no
+    start point; ``starts`` holds the model's last solve, if any. Prints the feature's marker line:
+    applicable means the source was captured, acted means a checked result is
+    returned.
     """
     gate_started = time.perf_counter()
     captured = []
     result = None
     try:
-        result = _try_reflection_rescue(model, started, deadline, captured)
+        result = _try_reflection_rescue(
+            model, started, deadline, captured, gap_tolerance, abs_gap_tolerance, starts
+        )
         return result
     finally:
         feature_marker(
@@ -519,7 +526,9 @@ def try_reflection_rescue(model, *, started, deadline):
         )
 
 
-def _try_reflection_rescue(model, started, deadline, captured):
+def _try_reflection_rescue(
+    model, started, deadline, captured, gap_tolerance, abs_gap_tolerance, starts
+):
     budget = Budget(deadline)
     try:
         variables, binary, carrier, relation, sign, snapshot = _capture(model, budget)
@@ -570,13 +579,27 @@ def _try_reflection_rescue(model, started, deadline, captured):
             raise Refusal("public point representation")
         if _capture(model, budget)[-1] != snapshot:
             raise Refusal("original source changed")
+        from discopt.solvers._gap import reported_gap
+        from discopt.solvers._publication import exact_optimum
+
+        published = exact_optimum(
+            model,
+            floats,
+            output,
+            gap_tolerance=gap_tolerance,
+            abs_gap_tolerance=abs_gap_tolerance,
+            starts=starts,
+        )
+        if published is None:
+            raise Refusal("publication as a proved optimum")
+        objective, bound = published
         budget.check()
         elapsed = time.perf_counter() - started
         return SolveResult(
             status="optimal",
-            objective=output,
-            bound=output,
-            gap=0.0,
+            objective=objective,
+            bound=bound,
+            gap=reported_gap(objective, bound),
             x={v.name: np.asarray(floats[i]) for i, v in enumerate(variables)},
             wall_time=elapsed,
             python_time=elapsed,

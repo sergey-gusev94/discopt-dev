@@ -572,35 +572,37 @@ def test_recentred_tight_optimal_point_satisfies_every_translated_row():
     )
 
 
-def test_unset_switch_recentres_and_verifies_like_explicit_on(monkeypatch):
+def test_unset_switch_is_off(monkeypatch):
+    from discopt.modeling._recentre import _prepare_pump_floors, recentre
+
+    monkeypatch.delenv("DISCOPT_PUMP_FLOORS", raising=False)
+    model = tight_station_model(scale=1e6)
+    rc = recentre(model)
+    assert rc is not None
+    _prepare_pump_floors(model, rc, {"time_limit": 30})
+    assert not getattr(rc.model, "_pump_floor_rows", ())
+
+
+def test_explicit_switch_recentres_and_verifies(monkeypatch):
     from discopt.modeling._recentre import (
         _prepare_pump_floors,
         _verify_pump_source,
         recentre,
     )
 
-    rows = []
-    for switch in (None, "1"):
-        with monkeypatch.context() as patch:
-            if switch is None:
-                patch.delenv("DISCOPT_PUMP_FLOORS", raising=False)
-            else:
-                patch.setenv("DISCOPT_PUMP_FLOORS", switch)
-            model = tight_station_model(scale=1e6)
-            point = tight_values(model, scale=1e6)
-            rc = recentre(model)
-            assert rc is not None
-            _prepare_pump_floors(model, rc, {"time_limit": 30})
-            assert len(rc.model._pump_floor_rows) == 11
-            rows.append(rc.model._pump_floor_rows)
+    monkeypatch.setenv("DISCOPT_PUMP_FLOORS", "1")
+    model = tight_station_model(scale=1e6)
+    point = tight_values(model, scale=1e6)
+    rc = recentre(model)
+    assert rc is not None
+    _prepare_pump_floors(model, rc, {"time_limit": 30})
+    assert len(rc.model._pump_floor_rows) == 11
 
-            # A later bound rewrite must not replace the original snapshot
-            # used to verify the point mapped back from recentred coordinates.
-            model._variables[0].lb = 0.75
-            assert not verify_point(model, point).ok
-            assert _verify_pump_source(model, point).ok
-
-    assert rows[0] == rows[1]
+    # A later bound rewrite must not replace the original snapshot
+    # used to verify the point mapped back from recentred coordinates.
+    model._variables[0].lb = 0.75
+    assert not verify_point(model, point).ok
+    assert _verify_pump_source(model, point).ok
 
 
 def test_libm_versions_are_explicit_and_runtime_checked(monkeypatch):

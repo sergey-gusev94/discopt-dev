@@ -131,6 +131,64 @@ def test_empty_master_and_source_precision_refuse():
     assert p.terms[(0,)] == 1 and p.magnitude == 9
 
 
+def test_premise_pays_matrix_row_tolerance():
+    # Discopt's matrix-form row check accepts 1e-6 + 1e-9*sum|a_j x_j|, which
+    # exceeds the tree's absolute 1e-4 once the row activity is above about 1e5.
+    # Put the source evaluation error eta where only the larger tolerance
+    # leaves no room below the integer gap of one: the row must refuse.
+    m = Model()
+    x, y = m.binary("x"), m.binary("y")
+    m.subject_to(99988*x+y <= 99988)
+    m.minimize(x*y)
+    delta = ca.INTEGRALITY
+    allowance = ca.premise_allowance({0: 99988, 1: 1}, 0, delta)
+    assert allowance-delta*99989 > Q(1e-4)
+    walk = work()
+    p = ca.polynomial(m._constraints[0].body, {id(x): 0, id(y): 1}, walk, linear=True)
+
+    def eta(visits):
+        return ca.gamma(p.operations+visits+4)*p.magnitude*(1+delta)
+
+    # Smallest visit count whose eta uses up the margin left by the allowance.
+    lo, hi = 0, 1
+    while eta(hi)+allowance < 1:
+        hi *= 2
+    while lo < hi:
+        mid = (lo+hi)//2
+        lo, hi = (mid+1, hi) if eta(mid)+allowance < 1 else (lo, mid)
+    # The tree's absolute tolerance alone would admit the row there.
+    assert Q(1, 10000)+eta(lo)+Q(1, 100000)*99989 < 1
+    w = work()
+    w.visits = lo-walk.visits
+    with pytest.raises(ca.Refuse, match="premise rounding guard"):
+        ca.capture_rows(m, w)
+    w = work()
+    w.visits = lo-walk.visits-10**4
+    assert len(ca.capture_rows(m, w).rows) == 1
+
+
+def test_premise_pays_verifier_row_tolerance():
+    # The verifier checks the snapped point against 1e-6*max(1, |rhs|, ...), so a
+    # stored right-hand side of 1e6 lets it accept an integer violation of one.
+    delta = ca.INTEGRALITY
+    assert ca.premise_allowance({0: 1, 1: 1}, 10**6, delta) >= 1
+    assert ca.premise_allowance({0: 1, 1: 1}, 0, delta) < Q(1, 1000)
+
+
+def test_premise_tolerances_match_discopt():
+    from discopt import solver
+    from discopt._relax import primal_heuristics
+    from discopt.validation import feasibility
+
+    assert ca._TREE_ROW_TOL == Q(solver._SOURCE_ROW_TOL)
+    assert ca.INTEGRALITY == Q(solver._TREE_INTEGRALITY_TOL) == Q(feasibility.INT_TOL)
+    assert ca._VERIFIER_ROW_TOL == Q(feasibility.ABS_TOL)
+    for check in (solver._matrix_solution_feasible, primal_heuristics._check_constraint_feasibility):
+        parameters = inspect.signature(check).parameters
+        assert Q(parameters["tol"].default) == ca._MATRIX_ROW_TOL
+        assert Q(parameters["rtol"].default) == ca._MATRIX_ROW_RTOL
+
+
 def test_near_binary_allowance_and_directed_rounding():
     s = source(2, [], [7, -4], [[0, 13], [13, 0]])
     s.objective = ca.Polynomial({(0,): 7, (1,): -4, (0, 1): 13}, 24, 10)
@@ -140,6 +198,23 @@ def test_near_binary_allowance_and_directed_rounding():
     assert lower <= near
     large = Q(2**60+1)
     assert Q(ca.down(large)) <= large
+
+
+def test_objective_allowance_uses_binary64_integrality(monkeypatch):
+    # The routes accept an integrality distance up to the double 1e-5, which is
+    # 8.2e-22 above 1/100000; the objective allowance must use the double.
+    # Compare the exact value before rounding to binary64, which would hide it.
+    assert ca.INTEGRALITY == Q(1e-5) > Q(1, 100000)
+    monkeypatch.setattr(ca, "down", lambda x: x)
+    s = source(2, [], [7, -4], [[0, 13], [13, 0]])
+    s.objective = ca.Polynomial({(0,): 7, (1,): -4, (0, 1): 13}, 24, 10)
+
+    def exact(delta):
+        error = ca.gamma(10+8)*24*(1+delta)**2
+        return Q(16)-delta*11-(2*delta+delta*delta)*13-error
+
+    lower = ca.weakened(s, ca.Certificate(Q(16)))
+    assert lower == exact(Q(1e-5)) != exact(Q(1, 100000))
 
 
 def test_bound_survives_none_native_and_contradiction_is_not_a_gain():

@@ -356,6 +356,7 @@ def test_main_alias_recursion_preserves_consumed_root_bound(monkeypatch):
     # The explicit backend keyword disables aliases. Select the actual native
     # backend through its default resolver to exercise alias recursion and a real tree.
     monkeypatch.setattr(solver, "_lp_milp_backend", lambda: "native")
+    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "1")
     monkeypatch.setenv("DISCOPT_INTEGER_QUADRATIC", "0")
     monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT", "0")
     m = dm.Model()
@@ -712,3 +713,44 @@ print(json.dumps(dict(status=r.status, objective=r.objective, bound=r.bound)))
             assert "applicable=0 acted=0 seconds=" in run.stdout
             assert "reason=row side" in run.stdout
     assert records == [dict(status="optimal", objective=1.0, bound=1.0)] * 2
+
+
+@pytest.mark.parametrize(
+    "incumbent, seeded", [(None, True), (6.0, True), (5.0, True), (4.0, False)]
+)
+def test_seeding_compares_the_bound_with_the_trees_incumbent(monkeypatch, incumbent, seeded):
+    import types
+
+    import discopt.solvers.partition_patterns as feature
+
+    monkeypatch.setattr(feature, "_mapped_bound", lambda model, state: 5.0)
+    model = types.SimpleNamespace()
+    model.__dict__[feature._BINDING] = {}
+    seeds = []
+    tree = types.SimpleNamespace(
+        incumbent=lambda: None if incumbent is None else (None, incumbent),
+        seed_root_bound=seeds.append,
+    )
+    feature.seed_tree(tree, model)
+    assert seeds == ([5.0] if seeded else [])
+    assert (feature._BINDING in model.__dict__) == seeded
+
+
+def test_a_saved_point_below_the_partial_bound_refuses_before_binding(monkeypatch):
+    import discopt.modeling as dm
+    import discopt.solver as solver
+    import discopt.solvers.partition_patterns as feature
+
+    if not solver._PARTITION_PATTERNS:
+        pytest.skip("requires the import-time feature switch")
+    m = dm.Model()
+    x = [m.binary("x" + str(i)) for i in range(3)]
+    m.subject_to(sum(x) == 1)
+    m.minimize(x[0] + 2 * x[1] + 3 * x[2])
+    first = m.solve(time_limit=20, threads=1, milp_backend="native", max_nodes=10)
+    assert first.objective == 1
+    monkeypatch.setattr(feature, "_SEARCH_LIMIT", 0)
+    monkeypatch.setattr(feature, "transported_bound", lambda model, certificate: 1.5)
+    again = m.solve(time_limit=20, threads=1, milp_backend="native", max_nodes=10)
+    assert not (again.solver_stats or {}).get("partitionpatterns/root_seeds")
+    assert again.bound is None or again.bound <= 1

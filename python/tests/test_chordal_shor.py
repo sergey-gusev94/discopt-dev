@@ -4,6 +4,7 @@ import math
 from fractions import Fraction as Q
 
 import discopt.modeling as dm
+from discopt.modeling.core import Constant
 import numpy as np
 import pytest
 from discopt._relax._chordal_shor_accept import accepted_domain
@@ -117,7 +118,8 @@ def test_crossing_clears_certificate_even_after_native_cap():
     )
     r = complete(m, r)
     assert not r.gap_certified and r.status == "feasible"
-    assert r.bound == r.objective
+    # The point verifies at 1, so the reported bound 999.9995 crosses it too.
+    assert r.bound is None and not r.bound_valid
     abandon(m)
 
 
@@ -336,6 +338,196 @@ def test_scaled_norm_does_not_exclude_native_boundary_witness():
     p = recognize(m, b)
     bounds, norms, allowances = accepted_domain(m, p, b)
     assert norms[0][1] >= Q(1.05)
+
+
+def test_objective_certificate_covers_points_discopt_accepts():
+    """Regression: on exact domains the root bound was -2000000.0000093, while the
+    verifier accepts a point at -2000001.47 (rows and bounds within tolerance)."""
+    pytest.importorskip("clarabel")
+    from discopt._relax import _chordal_shor_hooks as hooks
+    from discopt.validation.feasibility import verify_point
+
+    m, _ = network()
+    m.minimize(1e6 * m._variables[0])
+    e, g = math.sqrt(1 + 4.9e-7), 2 * (1 + 4.9e-7)
+    point = {"y": -e * g, "e": -e, "f": 0.0, "g": g, "h": 0.0}
+    accepted = verify_point(
+        m, np.array([point[v.name] for v in m._variables]), with_objective=True
+    )
+    assert accepted and accepted.objective < -2_000_001
+    _, _, result = hooks.prepare(m, (), {"time_limit": 60})
+    state = _STATES.get()[id(m)]
+    try:
+        assert result is None and state.certificate is not None
+        assert state.certificate.bound <= accepted.objective
+    finally:
+        abandon(m)
+
+
+def _accepted_objective(m, point):
+    from discopt.validation.feasibility import verify_point
+
+    result = verify_point(m, np.array([point[v.name] for v in m._variables]), with_objective=True)
+    assert result
+    return result.objective
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "objective-rounding",
+        "binary64-bound-end",
+        "flattened-objective",
+        "flattened-row",
+        "literal-division",
+        "subnormal-reciprocal",
+    ],
+)
+def test_certificate_covers_native_rounding_of_accepted_points(case):
+    """Native rounding of the objective (case 1) and of the verifier's bound end
+    (case 2) let an accepted point beat a certificate of the exact objective."""
+    pytest.importorskip("clarabel")
+    from discopt._relax import _chordal_shor_hooks as hooks
+
+    m, _ = network()
+    y = m._variables[0]
+    point = {"y": 2.0, "e": 1.0, "f": 0.0, "g": 2.0, "h": 0.0}
+    if case == "objective-rounding":
+        big = 2.0**32
+        m.minimize((big * big - (big + y) * (big - y)) - y * y + 1e6)  # exactly 1e6
+    elif case == "subnormal-reciprocal":
+        # 1 / d is subnormal: rounding it costs far more than a relative ulp.
+        n = float.fromhex("0x1.d87b8a8ed904fp+1022")
+        d = float.fromhex("0x1.fffff1179dd76p+1023")
+        m.minimize((Constant(n) / d) * 2.0**60)
+    elif case == "literal-division":
+        # Division by a literal is a product with a rounded reciprocal.
+        objective = Constant(2.0**49)
+        for _ in range(4):
+            objective = objective / 0.9158607412824431
+        m.minimize(objective)
+    elif case.startswith("flattened"):
+        # The tape flattens A + (t + (t + ...)) and loses every t, which a
+        # per-node rounding bound in the original grouping does not see.
+        big = 2.0**40
+        t = Constant(0.49 * math.ulp(big))
+        z = m.continuous("z", lb=0, ub=1)
+        point["z"] = 0.0
+        tail = z if case == "flattened-objective" else t
+        for _ in range(8):
+            tail = t + tail
+        if case == "flattened-objective":
+            m.minimize(big + tail)
+        else:
+            m.subject_to((big + tail) - big <= z)
+            m.minimize(z)
+    else:
+        lb = -281474976710938.0
+        x = m.continuous("x", lb=lb, ub=0)
+        m.minimize(x - lb)
+        point["x"] = float(np.float64(lb) - (1e-6 + 1e-4 * abs(np.float64(lb))))
+    accepted = _accepted_objective(m, point)
+    hooks.prepare(m, (), {"time_limit": 60})
+    try:
+        state = _STATES.get().get(id(m))
+        if case == "subnormal-reciprocal":  # refusing is the fix here
+            assert state is None
+        else:
+            assert state.certificate.bound <= accepted
+    finally:
+        abandon(m)
+
+
+def test_bound_end_overflow_refuses_without_raising():
+    import sys
+    import warnings
+
+    m, _ = network()
+    m.continuous("big", lb=0, ub=sys.float_info.max)
+    p = recognize(m, Budget())
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(Refusal):
+            accepted_domain(m, p, Budget())
+
+
+def test_unavailable_witness_evaluator_is_no_witness(monkeypatch):
+    from discopt._optional_jax import MissingJaxError
+    from discopt._relax import _chordal_shor_hooks as hooks
+
+    def missing(model):
+        raise MissingJaxError("jax")
+
+    monkeypatch.setattr("discopt._tape_nlp_evaluator.make_evaluator", missing)
+    m, point = network()
+    assert not hooks.witness(m, point)
+
+
+def test_refused_objective_payment_keeps_the_local_contradiction(monkeypatch):
+    """Without a Clarabel proposal, the local route proves infeasibility even
+    when the objective payment refuses (a nonliteral divisor)."""
+    from discopt._relax import _chordal_shor_hooks as hooks
+    from discopt._relax import _chordal_shor_ipm as ipm
+
+    monkeypatch.setattr(ipm, "propose", lambda *args, **kwargs: None)
+    monkeypatch.setattr(ipm, "available", lambda: False)
+    m, _ = network(0.05)
+    m.minimize(m._variables[0] / (Constant(1) + Constant(1)))
+    _, _, result = hooks.prepare(m, (), {"time_limit": 60})
+    try:
+        assert result is not None and result.status == "infeasible"
+    finally:
+        abandon(m)
+
+
+def test_unavailable_evaluator_refuses_before_native_validation(monkeypatch):
+    from discopt._optional_jax import MissingJaxError
+    from discopt._relax import _chordal_shor_accept as accept
+    from discopt._relax import _chordal_shor_hooks as hooks
+
+    def missing(*args):
+        raise MissingJaxError("jax")
+
+    monkeypatch.setattr(accept, "accepted_domain", missing)
+    m, _ = network()
+    _, _, result = hooks.prepare(m, (), {"time_limit": 60, "gap_tolerance": -1})
+    try:
+        assert result is None and id(m) not in _STATES.get()
+    finally:
+        abandon(m)
+
+
+@pytest.mark.parametrize("lb", [-4.0, -2.0, 0.5, 3.0, -1e-3, 1.0001000100010001e-6])
+def test_accepted_box_contains_the_verifiers_binary64_bound_test(lb):
+    """For lb = -4 the verifier's float threshold lies 9.6e-17 below the exact one;
+    for lb = 1.0001000100010001e-6 the exact end is positive but the verifier
+    accepts zero."""
+    from discopt.validation.feasibility import ABS_TOL, BOUND_REL_TOL
+
+    m, _ = network()
+    y = m._variables[0]  # its box comes from its bounds alone
+    y.lb, y.ub = lb, 4.0
+    p = recognize(m, Budget())
+    low, high = accepted_domain(m, p, Budget())[0][0]
+    lo, hi = np.float64(y.lb), np.float64(y.ub)
+    assert low <= Q(float(lo - (ABS_TOL + BOUND_REL_TOL * abs(lo))))
+    assert Q(float(hi + (ABS_TOL + BOUND_REL_TOL * abs(hi)))) <= high
+
+
+def test_no_objective_bound_when_the_accepted_domain_refuses(monkeypatch):
+    from discopt._relax import _chordal_shor_accept as accept
+    from discopt._relax import _chordal_shor_hooks as hooks
+
+    def refuse(*args):
+        raise Refusal("acceptance domain not bounded")
+
+    monkeypatch.setattr(accept, "accepted_domain", refuse)
+    m, _ = network()
+    _, _, result = hooks.prepare(m, (), {"time_limit": 60})
+    try:
+        assert result is None and id(m) not in _STATES.get()
+    finally:
+        abandon(m)
 
 
 def test_near_tolerance_incumbent_clears_certification():

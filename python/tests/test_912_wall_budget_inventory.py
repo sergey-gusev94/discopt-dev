@@ -504,6 +504,24 @@ _SLICE_CATEGORY = {(p, s): c for p, s, c in KNOWN_SLICES}
 
 # (module-relative path, source line, category). See the module docstring.
 KNOWN: tuple[tuple[str, str, str], ...] = (
+    # Location-allocation's opt-in certificate cap is also bounded by 50M/500M
+    # operation counts. It can change which complete certificate is available,
+    # so these remain role 2. The entire feature refuses before Work is created
+    # under deterministic=True or ambient/environment deterministic tuning.
+    (
+        "_relax/location_allocation.py",
+        "self.deadline = time.perf_counter() + seconds",
+        "residual",
+    ),
+    (
+        "_relax/location_allocation.py",
+        'require(time.perf_counter()-state.started <= total_budget, "publication deadline")',
+        "residual",
+    ),
+    # Counted construction is primary; this 120 s cap is a safety backstop.
+    ("_relax/pedigree_deep.py",
+     "budget = Budget(min(deadline, time.perf_counter() + CLOCK_BACKSTOP))",
+     "residual"),
     # Exact cell search has a separate 1e10 scalar-work limit. This protective
     # remaining-time share can retain only a completed, independently verified
     # frontier certificate; the benchmark decision enables the feature.
@@ -1050,8 +1068,10 @@ def test_residual_count_is_visible():
     # 38 -> 40: two polls of the trim-loss protective time share.
     # 40 -> 41: chordal Shor adds its shared five-second safety cap.
     # 41 -> 42: the exclusive-region screen safety backstop.
-    assert len(residual) == 42, (
-        f"the #912 residual inventory changed ({len(residual)} entries, expected 42). "
+    # 42 -> 43: optional deep-pedigree construction safety backstop.
+    # 43 -> 45: location-allocation counted certificate deadlines.
+    assert len(residual) == 45, (
+        f"the #912 residual inventory changed ({len(residual)} entries, expected 45). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "
         "backlog — see the module docstring for the evidence and the condition that "

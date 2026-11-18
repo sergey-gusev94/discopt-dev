@@ -205,7 +205,15 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 54 -->
+<!-- live-solver-math-gates: 57 -->
+
+_58 -> 57 (2026-11-18): `DISCOPT_TERMWISE_CONVEXITY` returned to default-ON: a tighter sound evaluation-error charge (split log arguments, fixed-point log enclosure) restores the arki0019–arki0021 proofs, and the 60 s affected-set decision found three clear gains and no losses; opt out with `=0`._
+
+_57 -> 58 (2026-11-18): `DISCOPT_BINARY_ALIASES` returned to default-OFF: once its private optimum paid the transfer shift, the 60 s re-decision found no benefit (`ising2_5-300_5555` no longer finishes and `toroidal2g20_5555` loses its finish); opt in with `=1`._
+
+_55 -> 56 (2026-11-18): `DISCOPT_TERMWISE_CONVEXITY` returned to default-OFF: once its bound paid the native objective evaluation error, the 60 s re-decision found no benefit (arki0019–arki0021 lose their proofs); opt in with `=1`._
+
+_54 -> 55 (2026-11-18): `DISCOPT_PUMP_FLOORS` returned to default-OFF pending a fix (its rows do not yet cover the lifted and recentred search routes); opt in with `=1`._
 
 _54 -> 55 -> 54: `DISCOPT_OPTION_ZONOTOPES` adds containing hull rows for affine alternatives, then enables the candidate for a paired main comparison; `=0` opts out._
 
@@ -340,7 +348,7 @@ steady state.
 |---|---|---|---|
 | `DISCOPT_TRIM_LOSS_CELLS` | Exact pattern-cell optimization with original-row acceptance certificates and bounded scalar work. | Class C full-set comparison: eight clear gains, no clear losses, outside time ratio 1.000 and gate cost 0.0023%; independent decision agreement. | **ON by default** after the MINLP benchmark decision; reconsider repeated budget exits on larger admitted models or reproducible outside regressions; opt out with `=0`. |
 | `DISCOPT_ROTATED_CONE_ORACLE` | Recognize scalar on/off rotated-cone costs and route to convex NLP-BB. Original rows/objective check incumbents; outward source-tolerance supports certify bounds. Recognition and exact direction checks have fixed work limits. | Class C full-set 60 s comparison: all fourteen affected allocation-cone models reach a materially better bound, no clear losses; outside time ratio 1.001. | **ON by default** after the minlp-bench decision; reconsider timing with a layout-robust comparison. Opt out with `=0`. |
-| `DISCOPT_TERMWISE_CONVEXITY` | Exact rational-log and entropy block proofs, scoped outward supports, and a verified convex-route bound | Class C full-set 60 s comparison: three clear gains on arki0019–arki0021, no losses; outside time ratio 1.000. | Default ON after the minlp-bench decision; `=0` restores the previous classifier and routes. Keep the original model and withdraw unsupported proofs. |
+| `DISCOPT_TERMWISE_CONVEXITY` | Exact rational-log and entropy block proofs, scoped outward supports, and a verified convex-route bound | Class C full-set 60 s comparison: three clear gains on arki0019–arki0021, no losses; outside time ratio 1.000. After the bound began paying the native objective evaluation error, a 60 s affected-set re-decision found the same incumbents and no proofs. With a tighter sound charge, the 60 s affected-set decision found three clear gains on arki0019–arki0021 (at least 101.2 s saved) and no losses. | **ON by default** after that decision; `=0` restores the previous classifier and routes. Keep the original model and withdraw unsupported proofs. |
 | `DISCOPT_FACILITY_LAGRANGIAN` | Original-model root bounds for one-hot facility allocation with one concave square-root aggregate per block. Exact pricing certifies LP-proposed prices; only gap-closing original witnesses are submitted. | Class C full-set 60 s comparison: two clear gains, no losses and outside time ratio 1.000. | **ON by default** after the minlp-bench decision; opt out with `=0`. |
 | `DISCOPT_RECTANGLE_LAYOUTS` | Bounded search for separable quadratic/L1 rectangle layouts. Exact duals and a complete cover, an exactly feasible double witness, native validation and an absolute objective enclosure at most 1e-9 are required; partial attempts refuse. Local activation covers all fourteen admitted MINLPLib models; the ordinary path retains the pinned baseline frame layout. | Class G full-set 60 s comparison: eight clear gains save at least 472.8 seconds; no clear losses, outside time ratio 1.000. Gate timing coverage is insufficient, so outside slowdown judges cost. | **ON by default** after the MINLP benchmark decision. Reconsider repeated proof-budget exits or reproducible outside regressions; opt out with `=0` before the first package import. |
 | ~~`DISCOPT_LP_SPATIAL_MIXED`~~ | *"it ran its graduation panel and did NOT graduate, on **both**"*; *"Sound but harmful stays OFF, with the measurement recorded"* | panel ran, failed | **RETIRED (#1357).** Flag and both production call sites removed; the `mixed=` capability and its tests kept, with the killing measurement moved onto `_is_in_scope` so it survives the flag. |
@@ -681,6 +689,12 @@ Two things are worth carrying forward:
    describes a mechanism the tree does not ship is worse than a missing one — this
    audit's own `HEUR_ENTRY_SHARE` row was wrong *because* it trusted that docstring.
 
+
+## Location-allocation certificate evaluation
+
+| Flag | Mechanism and evidence | Measurement | Verdict |
+|---|---|---|---|
+| `DISCOPT_LOCATION_ALLOCATION` | Certified rectilinear cluster/partition bounds and shared exact-optimum publication. | The legacy full-set and outside investigation support on; semantic publication integration is measured separately against main. | **ON in the adapted candidate**, pending its main-as-base comparison. Opt out with `=0` before import. |
 ## Mixing delivery bounds
 
 `DISCOPT_MIX_FIX` is on by default after the class C MINLP benchmark decision,
@@ -696,7 +710,7 @@ Opt out with `DISCOPT_MIX_FIX=0`.
 
 | Flag | State | Reason and owner |
 | --- | --- | --- |
-| `DISCOPT_PUMP_FLOORS` | **ON by default** | Certified affinity-law pump and station-friction rows, on by default after the class C MINLP benchmark decision: five materially better unfinished models, finished-pair time ratio 0.877 and outside ratio 1.000, with no clear loss. Opt out with `=0`. |
+| `DISCOPT_PUMP_FLOORS` | **OFF by default** | Certified affinity-law pump and station-friction rows. Enabled after the class C MINLP benchmark decision, then switched off pending a fix: the rows do not yet cover the search tree's checks of the factorable-lifted model or of the recentred model. Opt in with `=1`. |
 
 | Gate | Structural class and evidence | Panel | Verdict |
 | --- | --- | --- | --- |
@@ -707,7 +721,7 @@ Opt out with `DISCOPT_MIX_FIX=0`.
 
 | Flag | Mechanism | Evidence and disposition |
 | --- | --- | --- |
-| `DISCOPT_BINARY_ALIASES` | Exact binary aliases and fixings from endpoint rows or strict spin dominance, solved on a private model and checked on the original. | **ON by default** after the MINLP benchmark's decision run (minlp-bench topic `binary-aliases`): `on`. On the 13 declared all-binary models, `ising2_5-300_5555` goes from the 60 s limit to 11 s and `toroidal2g20_5555` from 47 s to 34 s, with no lost finish and no slowdown outside them (ratio 0.999). Opt out with `=0`. |
+| `DISCOPT_BINARY_ALIASES` | Exact binary aliases and fixings from endpoint rows or strict spin dominance, solved on a private model and checked on the original. | The MINLP benchmark's decision run (minlp-bench topic `binary-aliases`) turned it on: on the 13 declared all-binary models, `ising2_5-300_5555` goes from the 60 s limit to 11 s and `toroidal2g20_5555` from 47 s to 34 s, with no lost finish and no slowdown outside them (ratio 0.999). After the private optimum began paying the transfer shift, a 60 s affected-set re-decision lost both: `ising2_5-300_5555` no longer finishes, and `toroidal2g20_5555` finishes in 46 s with the switch off but not within 60 s with it on. **OFF by default** after that re-decision; `=1` enables it unchanged. Reconsider if a tighter sound publication restores those finishes. |
 
 ## Composite expression certificates
 
@@ -780,6 +794,19 @@ scoped [-1,1] policy before preprocessing. The frozen baseline is unchanged.
 | --- | --- | --- | --- |
 | `DISCOPT_NEIGHBORHOOD_TOURS` | Independent, tolerance-paid neighborhood support and cycle-cover certificates. | The full-set decision run improves all four unfinished affected models without a lost finish or material worsening on A. | **ON by default** after the class G decision: four materially better unfinished bounds, no affected loss, outside ratio 1.000 and gate cost 0.0076%. Opt out with `=0` before import; arguments and native route budgets are unchanged. |
 
+## Allocation projection root revision
+
+`DISCOPT_ALLOCATION_PROJECTION_MASTER` is a default-off measured revision of
+allocation projection. It supplies a paid, independently certified root bound
+for private quadratic allocation and preserves the ordinary solver's status.
+The benchmark decision is off, available: five larger unfinished squfl models
+have materially better bounds at 600 seconds, but finished-model time ratios
+are 1.087 at 60 seconds and 1.040 at 600 seconds. Enable it selectively when
+bound progress is useful. The existing default-on cone feature is independent.
+
+| Gate | Scope | Evidence | Verdict |
+| --- | --- | --- | --- |
+| `DISCOPT_ALLOCATION_PROJECTION_MASTER` | Independent tolerance-paid root floor for private positive quadratic allocation | Certificate, accepted-point, frame and main-reference off checks; five materially better unfinished bounds at 600 seconds, with finished-model overhead | **Off, available; default off.** |
 ## Exact Boolean levels
 
 | Flag | Behavior | Evidence | Verdict |
@@ -791,3 +818,9 @@ scoped [-1,1] policy before preprocessing. The frozen baseline is unchanged.
 | --- | --- | --- | --- |
 | `DISCOPT_EXCLUSIVE_REGION_POINTS` | Paid pair/subset bounds and budgeted joint support refinement for exclusive ball assignments. Availability is fixed before import; refusal preserves ordinary arguments and entry frames. | The 60 s full-set run improves all 24 unfinished p_ball bounds, without harm; outside ratio 1.001 and measured gate cost, followed by a 600 s clay0205m ratio of 0.998. | **ON by default** after the class C decision; opt out with `=0` before import. Reconsider if longer hull runs show no completions or if the periodic main comparison establishes cost or outside regressions. |
 | `DISCOPT_FEATURE_MARKERS` | Prints feature applicability, action and elapsed-time markers. | Instrumentation only: it changes no certificate, search decision or budget. | **Keep as a documented opt-out.** Output diagnostics are deliberately off by default; this is not a solver-math switch. |
+
+## Rounded deep-pedigree extension
+
+| Flag | State | Evidence and scope |
+| --- | --- | --- |
+| `DISCOPT_PEDIGREE_DEEP` | **ON by default** after the main-integration decision; opt out with `=0` before import. | The full 60-second main comparison gives two clear pedigree completion gains with no harm and outside ratio 0.999. Legacy lifting and all other main defaults are preserved. Complete exact factor certificates, paid evaluator allowances and the original final checker remain required. |

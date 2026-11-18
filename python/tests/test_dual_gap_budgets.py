@@ -6,7 +6,15 @@ from fractions import Fraction as F
 
 import numpy as np
 import pytest
-from discopt._relax.dual_gap_budgets import Engine, Interval, Refuse, Work, capture, step
+from discopt._relax.dual_gap_budgets import (
+    Engine,
+    Interval,
+    Refuse,
+    Work,
+    _rounded,
+    capture,
+    step,
+)
 from discopt.modeling.core import Model
 
 pytestmark = pytest.mark.unit
@@ -556,3 +564,180 @@ def test_floating_capture_work_cap_is_independent_of_dimension():
     assert work.op("*", 2.0, 3.0) == 6.0
     with pytest.raises(Refuse, match="interval work"):
         work.op("+", 1.0, 2.0)
+
+
+def _offset_model(*offsets):
+    m = Model()
+    x = m.integer("x", lb=0, ub=3)
+    objective = (x - 1.25) ** 2
+    for offset in offsets:
+        objective = objective + offset
+    m.minimize(objective)
+    return m
+
+
+def test_large_representable_optimum_publishes_a_closed_pair():
+    # Reviewer's case: m = 2^30 + 1/16 is a binary64 number. The old gate moved
+    # the bound one ulp (2.4e-7) down and published that gap as optimal.
+    result = step(_offset_model(2.0**30), 10, 1e-4, None)
+    assert result is not None and result.status == "optimal"
+    assert result.objective == result.bound == 2.0**30 + 0.0625
+
+
+def test_unrepresentable_large_optimum_refuses():
+    # m = 2^30 + 1/16 + 0.1 needs more than 53 bits. Its nearest binary64
+    # numbers are about 1.2e-7 apart, so no pair closes within 1e-9.
+    m = _offset_model(2.0**30, 0.1)
+    got = engine(m).run()
+    assert got.winner is not None and got.value == got.exact_lower
+    assert F(float(got.exact_lower)) != got.exact_lower
+    assert step(m, 10, 1e-4, None) is None
+
+
+def test_carrier_witness_is_the_smallest_binary64_above_the_optimum():
+    m = Model()
+    x = m.integer("x", lb=0, ub=3)
+    t = m.continuous("t", lb=-math.inf, ub=math.inf)
+    m.subject_to((x - 1.25) ** 2 + 2.0**30 - t <= 0)
+    m.minimize(t)
+    result = step(m, 10, 1e-4, None)
+    assert result is not None and result.objective == result.bound == 2.0**30 + 0.0625
+
+
+def _epigraph_model():
+    m = Model()
+    x = m.integer("x", lb=0, ub=3)
+    t = m.continuous("t", lb=-math.inf, ub=math.inf)
+    m.subject_to((x - 1.25) ** 2 - t <= 0)
+    m.minimize(t)
+    return m
+
+
+def test_known_point_below_the_optimum_refuses():
+    from types import SimpleNamespace
+
+    # The verifier accepts t = 0.0625 - 5e-7 at x = 1, below m - 1e-9.
+    m = _epigraph_model()
+    m._last_solve_result = SimpleNamespace(x={"x": 1.0, "t": 0.0625 - 5e-7})
+    assert step(m, 10, 1e-4, None) is None
+    m._last_solve_result = SimpleNamespace(x={"x": 1.0, "t": 0.0625 - 1e-10})
+    assert step(m, 10, 1e-4, None) is not None
+
+
+def test_earlier_point_is_repriced_on_the_current_model():
+    # The returned price and the verified price on the current model are both
+    # compared. A raw price below m refuses even when the verified one does not.
+    from types import SimpleNamespace
+
+    m = _offset_model(1.0)
+    m._last_solve_result = SimpleNamespace(objective=1.0625, x={"x": 1.0})
+    result = step(m, 10, 1e-4, None)
+    assert result is not None and result.objective == 1.0625
+    m._last_solve_result = SimpleNamespace(objective=1.0625 - 1e-6, x={"x": 1.0})
+    assert step(m, 10, 1e-4, None) is None
+
+
+def test_unrepresentable_carrier_optimum_rounds_the_witness_up():
+    m = Model()
+    x = m.integer("x", lb=0, ub=3)
+    t = m.continuous("t", lb=-math.inf, ub=math.inf)
+    m.subject_to(((x - 1.25) ** 2 + 1e-18) - t <= 0)
+    m.minimize(t)
+    exact = engine(m).run().exact_lower
+    # Round-to-nearest would store t = 1/16, which violates the row exactly.
+    assert F(float(exact)) < exact
+    result = step(m, 10, 1e-4, None)
+    assert result is not None and float(result.x["t"]) == math.nextafter(0.0625, math.inf)
+    assert F(result.objective) > exact >= F(result.bound)
+    assert F(result.objective) - F(result.bound) <= F(1, 10**9)
+
+
+def test_unverifiable_earlier_point_refuses():
+    # A retained point that the strict verifier rejects (row violation 5e-6)
+    # cannot be priced, so the exception refuses, whatever its fingerprint.
+    from types import SimpleNamespace
+
+    m = _epigraph_model()
+    old = SimpleNamespace(x={"x": 1.0, "t": 0.062495})
+    old._problem_fingerprint = "earlier"
+    m._last_solve_result = old
+    assert step(m, 10, 1e-4, None) is None
+
+
+def test_recentred_twin_does_not_publish_its_own_optimum():
+    # Reviewer's case: in the recentred coordinates the exact optimum differs
+    # from the original model's price of the same witness by 2.9e-8.
+    c = 2.0**30
+    m = Model()
+    x = m.integer("x", lb=c, ub=c + 3)
+    m.minimize(64 * (0.1 * x - 0.1 * c - 0.075) ** 2 + 100)
+    result = m.solve(time_limit=30)
+    assert result.algorithm_route != "dual-gap-budgets"
+    assert "dual_gap_budgets" not in (result.solver_stats or {})
+
+
+def test_published_gap_is_capped_by_a_smaller_absolute_tolerance():
+    # 1/16 + 1e-17 is not a binary64 number; its neighbours are 1.4e-17 apart.
+    m = _offset_model(1e-17)
+    got = engine(m).run()
+    assert F(float(got.exact_lower)) != got.exact_lower
+    # The witness is 3.9e-18 from m but the published pair is 1.4e-17 wide.
+    assert step(m, 10, 1e-4, 5e-18) is None
+    assert step(m, 10, 1e-4, None) is not None
+    result = step(_offset_model(0.0), 10, 1e-4, 5e-18)
+    assert result is not None and result.objective == result.bound == 0.0625
+
+
+def test_rounded_bound_must_close_the_published_pair():
+    # v = 2^30 + 1/16 is within 1e-12 of m, but the largest binary64 at most m
+    # lies 2.4e-7 below v, so no published pair closes within 1e-9.
+    m = _offset_model(2.0**30, -1e-12)
+    got = engine(m).run()
+    assert abs(F(2.0**30 + 0.0625) - got.exact_lower) < F(1, 10**11)
+    assert step(m, 10, 1e-4, None) is None
+
+
+def test_native_price_below_the_rounded_optimum_lowers_the_bound():
+    m = _offset_model(-3.791, -1.673, 2.215)
+    exact = engine(m).run().exact_lower
+    result = step(m, 10, 1e-4, None)
+    assert result is not None and result.bound == result.objective
+    assert result.objective < _rounded(exact, -math.inf)
+    assert exact - F(result.objective) <= F(1, 10**9)
+
+
+def test_exact_leaf_never_raises_the_cutoff(monkeypatch):
+    """An exact leaf below the cutoff shrinks it, but the outward enclosure of
+    its value can lie above the cutoff; the search never raises it."""
+    import discopt._relax.dual_gap_budgets as module
+
+    center = 0.375
+    values = {(F(i) - F(center)) ** 2 for i in range(-3, 4)}
+    original = module.Interval.enc
+
+    def widened(self, q):
+        lo, hi = original(self, q)
+        return (lo, hi + 0.5) if q in values else (lo, hi)
+
+    monkeypatch.setattr(module.Interval, "enc", widened)
+    m = Model()
+    x = m.integer("x", lb=-3, ub=3)
+    m.minimize((x - center) ** 2)
+    got = engine(m).run()
+    assert got.counters["completed"] > 0 and got.value == F(9, 64)
+    # A raised cutoff admits another leaf and another tested value.
+    assert got.counters["ties"] == 0 and got.counters["values"] == 3
+    assert got.cutoff <= got.round_cutoff
+
+
+def test_binary64_enclosure_above_the_cutoff_does_not_raise_it():
+    """Ordinary rounding: the optimum lies strictly below the round's cutoff
+    and the upper end of its enclosure strictly above it."""
+    a = math.nextafter(0.5, 0.0)
+    m = Model()
+    x = m.integer("x", lb=-3, ub=3)
+    m.minimize(1 + (x - a) ** 2)
+    got = engine(m).run()
+    assert got.value == 1 + F(a) ** 2
+    assert got.value < got.round_cutoff
+    assert got.cutoff <= got.round_cutoff

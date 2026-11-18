@@ -50,14 +50,6 @@ def up(value):
     return math.nextafter(out, math.inf) if Q(out) < value else out
 
 
-def epsilon_enclosed(lower, value, native, epsilon=1e-9):
-    """Check both exact witness pricing and native pricing in stored units."""
-    if not all(math.isfinite(float(z)) for z in (lower, value, native, epsilon)):
-        return False
-    width = min(Q(epsilon), Q(1e-9))
-    return Q(lower) <= min(Q(value), Q(native)) and max(Q(value), Q(native)) - Q(lower) <= width
-
-
 class Budget:
     def __init__(self, seconds=2.0):
         self.started = time.perf_counter()

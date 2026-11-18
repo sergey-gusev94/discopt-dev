@@ -717,6 +717,9 @@ def certify(q, b, c, sides, weights, m, d, w):
 class Certificate:
     lower: F | None = None
     exact_lower: F | None = None
+    # Cutoff of the last completed round, and the cutoff it started with.
+    cutoff: F | None = None
+    round_cutoff: F | None = None
     winner: list | None = None
     value: F | None = None
     counters: dict = field(
@@ -998,7 +1001,12 @@ class Engine:
                         raise Refuse("proof leaf storage")
                     survivors.append((value, x.copy(), exact))
                     if exact and value < final_T:
-                        final_T = F(iv.enc(value)[1])
+                        # The outward enclosure of the value can lie above the
+                        # cutoff. Never raise it: prefixes pruned under the
+                        # current cutoff stay pruned.
+                        upper = F(iv.enc(value)[1])
+                        w.charge(upper, final_T)
+                        final_T = min(final_T, upper)
                         radius = iv.enc(C("-", C("+", final_T, delta), phi))
                     return
                 center = mh[i]
@@ -1047,6 +1055,7 @@ class Engine:
 
             walk(0, (0.0, 0.0))
             self.result.counters["completed"] += 1
+            self.result.cutoff, self.result.round_cutoff = final_T, T
             relevant = [(v, x, ex) for v, x, ex in survivors if v < final_T + delta]
             V = min((v for v, _, _ in relevant), default=None)
             self.result.lower = min(final_T, V - delta) if V is not None else final_T
@@ -1071,6 +1080,53 @@ class Engine:
         return self.result
 
 
+def _known_prices(model, variables, verify_point):
+    """Prices of the model's earlier solved point, to compare with m - epsilon.
+
+    Both the returned price and, when the point is present, its verified price
+    on the current model are kept. A point that cannot be verified is an
+    incumbent no covered route checked, so the step refuses. No attempt is made
+    to tell a stale result from a current one: a stale price can only cause an
+    unneeded refusal.
+    """
+    import numpy as np
+
+    old = getattr(model, "_last_solve_result", None)
+    if old is None:
+        return []
+    prices = []
+    returned = getattr(old, "objective", None)
+    if returned is not None and math.isfinite(float(returned)):
+        prices.append(F(float(returned)))
+    x = getattr(old, "x", None)
+    if x is None:
+        return prices
+    try:
+        flat = np.asarray([float(np.asarray(x[v.name])) for v in variables])
+        checked = verify_point(model, flat, with_objective=True)
+    except (KeyError, TypeError, ValueError):
+        checked = None
+    if (
+        checked is None
+        or not checked.ok
+        or checked.objective is None
+        or not math.isfinite(checked.objective)
+    ):
+        raise Refuse("unchecked known point")
+    prices.append(F(float(checked.objective)))
+    return prices
+
+
+def _rounded(q, direction):
+    """The binary64 nearest ``q`` on the side of ``direction``, or refuse."""
+    value = float(q)
+    while (F(value) < q) if direction > 0 else (F(value) > q):
+        value = math.nextafter(value, direction)
+    if not math.isfinite(value):
+        raise Refuse("nonfinite bound conversion")
+    return value
+
+
 def step(model, time_limit, gap_tolerance, abs_gap_tolerance, allowed=True):
     """Returns before the ordinary solve. No solve wrapper or retained frame."""
     # Explicit solver configuration selects the ordinary route. This optional
@@ -1085,7 +1141,10 @@ def step(model, time_limit, gap_tolerance, abs_gap_tolerance, allowed=True):
     }
     if any(key.startswith("DISCOPT_") and key not in neutral for key in os.environ):
         return None
-    if not allowed or time_limit <= 0:
+    from discopt.solvers._publication import recentred
+
+    # A recentred twin's exact optimum is not the original model's.
+    if not allowed or time_limit <= 0 or recentred(model):
         return None
     started = time.perf_counter()
     result = Certificate()
@@ -1109,20 +1168,40 @@ def step(model, time_limit, gap_tolerance, abs_gap_tolerance, allowed=True):
         from discopt.modeling.core import SolveResult
         from discopt.validation.feasibility import verify_point
 
-        flat = list(map(float, result.winner))
+        # Exact-optimum exception: the exact witness must be stored exactly,
+        # pass the native check with its objective, and be priced within
+        # epsilon = min(absolute gap tolerance, 1e-9) of the proved optimum m.
+        m = result.exact_lower
+        epsilon = min(F(abs_gap_tolerance), F(1, 10**9))
+        flat = [float(x) for x in result.winner]
+        if any(F(x) != F(q) for x, q in zip(flat, result.winner)):
+            raise Refuse("witness representation")
         if source.carrier is not None:
-            flat.insert(source.carrier, math.nextafter(float(result.value), math.inf))
+            # The smallest binary64 at least m satisfies the epigraph row exactly.
+            flat.insert(source.carrier, _rounded(m, math.inf))
         checked = verify_point(model, np.asarray(flat), with_objective=True)
         if not checked.ok or checked.objective is None:
-            return None
-        lower = math.nextafter(float(result.exact_lower), -math.inf)
+            raise Refuse("native check of the exact witness")
         upper = float(checked.objective)
-        if abs(upper - float(result.value)) > 8 * math.ulp(
-            max(1.0, abs(upper), abs(float(result.value)))
-        ):
+        if not math.isfinite(upper) or abs(F(upper) - m) > epsilon:
             raise Refuse("native objective precision")
-        if F(upper) < result.value:
-            upper = math.nextafter(float(result.value), math.inf)
+        # A known point of this model below m - epsilon contradicts the
+        # exception. The earlier result's point is repriced on the current model.
+        known = _known_prices(model, source.variables, verify_point)
+        if any(price < m - epsilon for price in known):
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "dual-gap-budgets refused: a known point at %r lies below the exact optimum %r",
+                float(min(known)),
+                float(m),
+            )
+            raise Refuse("known point below the certificate")
+        # The largest binary64 at most m; a native price below it lowers the
+        # published bound to that price, which the certificate also proves.
+        lower = min(_rounded(m, -math.inf), upper)
+        if F(upper) - F(lower) > epsilon:
+            raise Refuse("objective-comparison precision")
         absolute = upper - lower
         relative = absolute / max(abs(upper), abs(lower), 1e-10)
         if relative > gap_tolerance and absolute > abs_gap_tolerance:

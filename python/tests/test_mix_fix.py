@@ -1039,3 +1039,13 @@ def test_checked_caps_without_installable_plan_keep_budget(monkeypatch):
     result, remaining = feature.prepare(model, {'time_limit': 60})
     assert result is None and remaining == 60
     assert not hasattr(model, '_mixfix_pending_native')
+
+
+@pytest.mark.parametrize('start', [{'initial_point': [0.0]}, {'warm_start': {'x': [0.0]}}])
+def test_infeasibility_is_not_published_against_a_start_point(start):
+    from discopt.solvers.mix_fix import prepare
+    model = delivery_toy()
+    inventory = model.continuous('inventory', lb=0, ub=1)
+    model.subject_to(inventory - model._variables[1] == -0.1)
+    result, remaining = prepare(model, {'time_limit': 60, **start})
+    assert result is None and remaining == 60

@@ -19,7 +19,15 @@ import numpy as np
 
 from discopt import _solve_features
 
-from .chordal_shor import Budget, Refusal, check, local_proposal, recognize
+from .chordal_shor import (
+    Budget,
+    Certificate,
+    Refusal,
+    check,
+    downward,
+    local_proposal,
+    recognize,
+)
 
 _STATES = contextvars.ContextVar("discopt_chordal_shor_states", default={})
 
@@ -82,7 +90,11 @@ def witness(model, point):
     from discopt._tape_nlp_evaluator import make_evaluator
     from discopt.validation.feasibility import verify_point
 
-    return bool(verify_point(model, x, evaluator=make_evaluator(model)).ok)
+    try:
+        evaluator = make_evaluator(model)
+    except ImportError:  # for example JAX selected but missing: no witness
+        return False
+    return bool(verify_point(model, x, evaluator=evaluator).ok)
 
 
 def prepare(model, args, kwargs):
@@ -139,47 +151,59 @@ def prepare(model, args, kwargs):
         getattr(getattr(model, "_last_solve_result", None), "x", None),
     ]
     has_witness = any(witness(model, value) for value in witnesses)
+    # Every published bound covers the points Discopt accepts: the objective
+    # certificate, like the infeasibility proof, is checked on the accepted
+    # bounds and norm ranges and pays each row's allowance. If the accepted
+    # domain refuses, no bound is published.
     try:
-        proposal = propose(problem, budget)
-        if proposal is not None:
-            certificate = check(problem, *proposal, budget)
-    except (Refusal, ValueError, ArithmeticError, RuntimeError):
-        pass
-    domain = None
-    if not has_witness and can_infeasible and available():
-        try:
-            from ._chordal_shor_accept import accepted_domain
+        from ._chordal_shor_accept import accepted_domain
 
-            domain = accepted_domain(model, problem, budget)
-            ray = propose(
-                problem,
-                budget,
-                elastic=True,
-                bounds=domain[0],
-                norms=domain[1],
-                allowances=domain[2],
-            )
-            if ray is not None:
-                infeasible = _contradiction(model, problem, ray, domain, budget, witnesses, point)
+        domain = accepted_domain(model, problem, budget)
+    except (Refusal, ValueError, ArithmeticError, RuntimeError, ImportError):
+        # ImportError: the evaluator is unavailable (for example JAX is missing);
+        # the native solve then reports it with its own option validation.
+        domain = None
+    if domain is not None:
+        accepted = {"bounds": domain[0], "norms": domain[1], "allowances": domain[2]}
+        try:
+            proposal = propose(problem, budget)
+            if proposal is not None:
+                certificate = _pay_objective_error(
+                    model, check(problem, *proposal, budget, **accepted), domain, budget
+                )
         except (Refusal, ValueError, ArithmeticError, RuntimeError):
             pass
-    if certificate is None and infeasible is None:
-        try:
-            local = local_proposal(model, problem, budget)
+        if not has_witness and can_infeasible and available():
+            try:
+                ray = propose(problem, budget, elastic=True, **accepted)
+                if ray is not None:
+                    infeasible = _contradiction(
+                        model, problem, ray, domain, budget, witnesses, point
+                    )
+            except (Refusal, ValueError, ArithmeticError, RuntimeError):
+                pass
+        if certificate is None and infeasible is None:
+            try:
+                local = local_proposal(model, problem, budget)
+            except (Refusal, ValueError, ArithmeticError, RuntimeError):
+                local = None
             if local is not None:
                 ll, dd, point = local
-                certificate = check(problem, ll, dd, budget)
-                has_witness = has_witness or witness(model, point)
-                if not has_witness and can_infeasible:
-                    from ._chordal_shor_accept import accepted_domain
-
-                    if domain is None:
-                        domain = accepted_domain(model, problem, budget)
-                    infeasible = _contradiction(
-                        model, problem, (ll, dd), domain, budget, witnesses, point
+                # A refused objective payment must not skip the contradiction.
+                try:
+                    certificate = _pay_objective_error(
+                        model, check(problem, ll, dd, budget, **accepted), domain, budget
                     )
-        except (Refusal, ValueError, ArithmeticError, RuntimeError):
-            pass
+                except (Refusal, ValueError, ArithmeticError, RuntimeError):
+                    pass
+                try:
+                    has_witness = has_witness or witness(model, point)
+                    if not has_witness and can_infeasible:
+                        infeasible = _contradiction(
+                            model, problem, (ll, dd), domain, budget, witnesses, point
+                        )
+                except (Refusal, ValueError, ArithmeticError, RuntimeError):
+                    pass
     spent = time.monotonic() - started
     if time.monotonic() >= budget.end:
         # A completed certificate may survive a later refused attempt, provided
@@ -221,6 +245,17 @@ def prepare(model, args, kwargs):
     )
     _STATES.set({**_STATES.get(), id(model): state})
     return args, kwargs, None
+
+
+def _pay_objective_error(model, certificate, domain, budget):
+    """The certificate bounds the exact objective; the verifier reports a binary64
+    evaluation of it. Pay the evaluation error on the accepted bounds."""
+    from ._chordal_shor_accept import majorants
+
+    index = {id(v): i for i, v in enumerate(model._variables)}
+    _, error, _ = majorants(model._objective.expression, index, domain[0], budget)
+    exact = certificate.exact - error[1]
+    return Certificate(downward(exact), exact, allowance=certificate.allowance + error[1])
 
 
 def _contradiction(model, problem, ray, domain, budget, witnesses, point):
@@ -291,10 +326,24 @@ def complete(model, result):
         installed = result.status != "infeasible" and (
             native is None or not math.isfinite(native) or certificate.bound > native
         )
+        if internal is not None and math.isfinite(internal):
+            # A certificate above the incumbent's checked price contradicts its
+            # allowances: it is refused, never capped at the incumbent, and a
+            # published bound that crosses the price (the tree may return the
+            # seeded certificate) is withdrawn.
+            from discopt.solvers._publication import _checked_price
+
+            price = sign * float(_checked_price(model, result)[0])
+            if certificate.bound > price:
+                installed = False
+                state.crossed = True
+                if native is not None and native > price:
+                    result._set_bound(None, valid=False)
+                    result.gap = None
+                if result.root_bound is not None and sign * float(result.root_bound) > price:
+                    result.root_bound = result.root_gap = None
         if installed:
             value = certificate.bound
-            if internal is not None and math.isfinite(internal):
-                value = min(value, internal)
             result.bound = sign * value
             result.bound_valid = True
             result.bound_source = "root_relaxation"

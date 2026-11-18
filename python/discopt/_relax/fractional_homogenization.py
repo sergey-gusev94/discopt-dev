@@ -28,9 +28,20 @@ from discopt.modeling.core import (
     Variable,
     VarType,
 )
+from discopt.solvers import _publication
 from discopt.validation.feasibility import ABS_TOL, BOUND_REL_TOL, INT_TOL
 
 _EPS = np.finfo(float).eps
+#: The search accepts a row violated by up to this, absolutely
+#: (``solver._SOURCE_ROW_TOL``); the verifier accepts 1e-6 times the row scale.
+#: Every row allowance below pays both, so it covers both acceptance routes.
+_TREE_ROW_TOL = Q(1, 10_000)
+#: The NLP branch and bound's exit check also accepts a row violated by
+#: 1e-6 + 1e-9 * sum_j |J_j x_j| (``solver._NLPBB_EXIT_RTOL``).
+_EXIT_RTOL = Q(1, 10**9)
+#: With at most this many columns in a row, 1e-9 * sum_j |J_j x_j| is at most
+#: the verifier's 1e-6 * max_j |J_j x_j|, which is already paid.
+_EXIT_COLUMNS = 1000
 _TINY = float(np.nextafter(0.0, 1.0))
 _VISITS = 8_000_000
 _NONZEROS = 2_000_000
@@ -777,14 +788,14 @@ def recognize(model, work):
 def _propagate(p):
     """Containing interval propagation, including relative stored-row tolerance.
 
-    Sum a*x - tau*w*abs(x) <= b + tau*anchor contains every accepted
-    row. Each summand is monotone when abs(a)>tau*w; isolate it exactly.
+    Sum a*x - tau*w*abs(x) <= b + tau*anchor + _TREE_ROW_TOL contains every
+    accepted row. Each summand is monotone when abs(a)>tau*w; isolate it exactly.
     """
     for sweep in range(12):
         changed = False
         for r in p.rows:
             p.work.tick(len(r.a))
-            tau = Q(ABS_TOL) + (1 + Q(ABS_TOL)) * r.gamma
+            tau = Q(ABS_TOL) + _EXIT_RTOL + (1 + Q(ABS_TOL)) * r.gamma
             terms = {}
             missing = 0
             total = Q(0)
@@ -806,7 +817,7 @@ def _propagate(p):
                     continue
                 if missing - (terms[j] is None):
                     continue
-                c = r.b + tau * r.anchor - total + (terms[j] or 0)
+                c = r.b + tau * r.anchor + _TREE_ROW_TOL - total + (terms[j] or 0)
                 t = tau * r.weights[j] / abs(a)
                 bound = c / (1 - t if c >= 0 else 1 + t) / a
                 # Small dyadic outer rounding bounds arithmetic and keeps sweeps cheap.
@@ -1045,6 +1056,9 @@ def build_relaxation(p):
         scale = max(1.0, anchor, float(np.max(products, initial=0.0)))
         total = _interval_dot(weights, mags[ix])[1]
         debt = math.nextafter(ABS_TOL * scale, math.inf)
+        debt = math.nextafter(debt + float(_TREE_ROW_TOL), math.inf)
+        exit_term = math.nextafter(float(_EXIT_RTOL) * total, math.inf)
+        debt = math.nextafter(debt + math.nextafter(exit_term, math.inf), math.inf)
         debt = math.nextafter(
             debt
             + math.nextafter(
@@ -1114,8 +1128,16 @@ def _carrier_correct(p, b):
         gradient[n] = gradient.get(n, Q(0)) + w * mags[n]
         nmag += w * max(mags[n], 2 * beta * max(Q(0), -p.lo[t]))
     gradmax = max([Q(0), *gradient.values()])
+    columns = set(p.numerator) | set(p.denominator)
+    columns.update(j for t, n, _, _ in p.rewards for j in (t, n))
+    if len(columns) + 1 > _EXIT_COLUMNS:
+        raise Refuse("carrier row exit allowance")
+    # The carrier row's absolute search allowance moves the carrier by at most
+    # _TREE_ROW_TOL over its coefficient, which is at least dl (product) or
+    # carrier_scale (quotient).
     if p.carrier_kind == "product":
         err = Q(ABS_TOL) * (p.alpha * max(Q(1), abs(p.carrier_rhs)) / p.dl + gradmax / p.dl)
+        err += _TREE_ROW_TOL * p.alpha / p.dl
         tau = Q(ABS_TOL) * dratio + gamma * (1 + dmag / p.dl)
     else:
         err = Q(ABS_TOL) * (
@@ -1123,6 +1145,7 @@ def _carrier_correct(p, b):
             + gradmax / p.dl
             + nmag * dratio / p.dl
         )
+        err += _TREE_ROW_TOL * p.alpha / p.carrier_scale
         tau = Q(ABS_TOL) + gamma
     err += noise + tau * abs(p.alpha * p.carrier_offset)
     if tau >= 1:
@@ -1212,7 +1235,6 @@ def _solve_with_fractional(solve, model, args, kwargs):
     from dataclasses import replace
 
     from discopt.solvers._gap import reported_gap
-    from discopt.solver import _bound_crosses_objective
 
     started = time.perf_counter()
 
@@ -1297,10 +1319,40 @@ def _solve_with_fractional(solve, model, args, kwargs):
     call["time_limit"] = max(0.0, limit - (time.perf_counter() - started))
     res = solve(model, **call)
     acted = False
+    # The floor is used only at return. A returned point must pass the declared
+    # verifier, which every route's final result runs, and is compared at the
+    # objective it prices there.
+    if out.bound is not None and res.x is not None:
+        from discopt.validation.feasibility import verify_point
+        from discopt.warm_start import primal_point_from_result
+
+        try:
+            checked = verify_point(
+                model, primal_point_from_result(model, res, clamp=False), with_objective=True
+            )
+        except ValueError:
+            checked = None
+        if checked is None or not checked.ok or checked.objective is None:
+            out.reason = "returned point fails the verifier"
+            out.bound = None
+        elif out.bound > sign * checked.objective:
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "fractional bound refused: original-unit bound %.17g crosses native "
+                "incumbent %.17g at its verified price",
+                sign * out.bound,
+                checked.objective,
+            )
+            out.reason = "feature bound crosses native incumbent"
+            out.bound = None
+    # Any incumbent value below the paid bound contradicts its allowances:
+    # refuse the bound, with no rounding slack and whether or not a point is kept.
     if (
         out.bound is not None
-        and res.x is not None
-        and _bound_crosses_objective(sign * out.bound, res.objective, sign < 0)
+        and res.objective is not None
+        and math.isfinite(res.objective)
+        and out.bound > sign * res.objective
     ):
         import logging
 
@@ -1330,15 +1382,19 @@ def _solve_with_fractional(solve, model, args, kwargs):
             }
             if res.objective is not None and math.isfinite(res.objective):
                 incumbent = sign * res.objective
-                distance = max(0.0, incumbent - out.bound)
                 values["gap"] = reported_gap(incumbent, out.bound)
+                # The native gap test, compared exactly at the caller's tolerances.
+                distance = Q(incumbent) - Q(out.bound)
+                scale = max(abs(Q(incumbent)), abs(Q(out.bound)), Q(1e-10))
                 if res.x is not None and (
-                    distance <= absolute
-                    or distance <= gap * max(abs(incumbent), abs(out.bound), 1e-10)
+                    distance <= Q(absolute) or distance <= Q(gap) * scale
                 ):
                     values.update(status="optimal", gap_certified=True)
                     out.closed_by = "bound_native_incumbent"
             res = result_with(res, **values)
+            # A module attribute, not an import here: this frame's locals are
+            # part of the recorded solve-frame layout.
+            _publication.record_feature_bound("fractional-homogenization", sign * out.bound, model)
             if out.closed_by == "bound_native_incumbent":
                 res._judged_gap_tolerances = (gap, absolute)
             acted = True

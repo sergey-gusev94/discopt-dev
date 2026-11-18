@@ -1038,6 +1038,34 @@ def expose_factored_sums(ctx, plan):
                 ctx.add_row(*row)
 
 
+def switched_allowance(state, ctx, z, factors):
+    """Support side and square floors for every accepted switch value, or None.
+
+    The switch needs a DECLARED lower bound of at least zero; a column that only
+    counts as binary from its current bounds has no proved accepted range. Its
+    acceptance-expanded declared box gives z >= -delta, and the factors' boxes
+    give |x_k| <= X_k. Then ||(2P, 2Q, U_i - U_j)|| - (U_i + U_j) =
+    (|z| - z)(x_i**2 + x_j**2) <= 2*delta*(X_i**2 + X_j**2), and
+    U_k = z*x_k**2 >= -delta*X_k**2. Both hold for the verifier and the tree,
+    whose box tolerance is smaller than the verifier's.
+    """
+    if not original_columns(state, ctx) or z >= len(state.declared):
+        return None
+    if not state.declared[z][0] >= 0:
+        return None
+    zb = declared_box(state, ctx, z)
+    boxes = [declared_box(state, ctx, i) for i in factors]
+    if zb is None or any(b is None for b in boxes):
+        return None
+    delta = max(F(0), -zb[0])
+    squares = [max(lo * lo, hi * hi) for lo, hi in boxes]
+    side = 2 * delta * sum(squares)
+    b = float(side)
+    if F(b) < side:
+        b = math.nextafter(b, math.inf)
+    return F(b), tuple(-delta * x2 for x2 in squares)
+
+
 def build(ctx, dag):
     """Register existing product carriers and add LP-only sharing links/squares."""
     if not enabled() or not ACTIVE.get():
@@ -1081,7 +1109,7 @@ def build(ctx, dag):
             )
         return squares[i]
 
-    def diag(z, i):
+    def diag(z, i, floor=F(0)):
         u = square(i)
         if u is None or z is None:
             return u
@@ -1095,9 +1123,13 @@ def build(ctx, dag):
             w, c = next(iter(term.coeffs.items()))
             if c != 1 or w < ctx.n_orig:
                 return None
-            # Nonnegativity concerns only a relaxation-only coordinate. No new
-            # source-box secants or on/off hull rows are emitted by this feature.
-            ctx.col_lb[w] = max(0.0, ctx.col_lb[w])
+            # A floor on a relaxation-only coordinate: z*x_i**2 >= -delta_z*X_i**2
+            # for every accepted z >= -delta_z. No new source-box secants or
+            # on/off hull rows are emitted by this feature.
+            low = float(floor)
+            if F(low) > floor:
+                low = math.nextafter(low, -math.inf)
+            ctx.col_lb[w] = max(low, ctx.col_lb[w])
             switched[z, i] = w
         return switched[z, i]
 
@@ -1142,9 +1174,15 @@ def build(ctx, dag):
             fs = [i for i in sc if i != z]
             if len(fs) != 2:
                 continue
-            u, v = diag(z, fs[0]), diag(z, fs[1])
+            rhs, floors = F(0), (F(0), F(0))
+            if z is not None:
+                paid = switched_allowance(state, ctx, z, fs)
+                if paid is None:
+                    continue
+                rhs, floors = paid
+            u, v = diag(z, fs[0], floors[0]), diag(z, fs[1], floors[1])
             if u is not None and v is not None and u >= ctx.n_orig and v >= ctx.n_orig:
-                specs.append((p[2], q[2], q[1], u, None, v, F(0)))
+                specs.append((p[2], q[2], q[1], u, None, v, rhs))
                 counts["perspective" if z is not None else "base"] += 1
     for row, rhs in links:
         before = len(ctx.rows)

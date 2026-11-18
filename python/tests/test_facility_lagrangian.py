@@ -11,9 +11,11 @@ from discopt._relax.facility_lagrangian import (
     Block,
     Input,
     Option,
+    PaidProfile,
     Refuse,
     Structure,
     Work,
+    capture,
     down,
     master,
     retain_bound,
@@ -285,7 +287,131 @@ def test_bound_only_exit_with_none_solver_stats(monkeypatch):
 
     result = facility.enabled_solve(_counts_solve_depth(host)).__get__(m, type(m))()
     assert result.objective is None and result.bound_valid
-    assert result.bound == 2.0 and result.solver_stats["facility-lagrangian/lower"] == 2.0
+    stats = result.solver_stats
+    assert stats["facility-lagrangian/exact_lower"] == 2.0
+    # Only the bound that pays the acceptance allowances is published.
+    assert result.bound == stats["facility-lagrangian/lower"]
+    assert 2.0 - 1e-3 < result.bound < 2.0
+
+
+def scaled_core_model():
+    """Two facilities and items, aggregate weights (1, 2) and (2, 1), cost 1e8*sqrt."""
+    import discopt.modeling as dm
+
+    m = dm.Model()
+    y = [m.binary(f"y{j}") for j in range(2)]
+    z = [[m.binary(f"z{j}_{k}") for k in range(2)] for j in range(2)]
+    s = [m.continuous(f"s{j}", lb=0, ub=10) for j in range(2)]
+    weights = ((1, 2), (2, 1))
+    for k in range(2):
+        m.subject_to(z[0][k] + z[1][k] == 1)
+    for j in range(2):
+        for k in range(2):
+            m.subject_to(z[j][k] <= y[j])
+        m.subject_to(s[j] == weights[j][0] * z[j][0] + weights[j][1] * z[j][1])
+    m.minimize(1e8 * dm.sqrt(s[0]) + 1e8 * dm.sqrt(s[1]))
+    return m
+
+
+def test_paid_bound_covers_points_the_host_accepts_below_the_exact_floor():
+    import numpy as np
+    from discopt.validation.feasibility import verify_point
+
+    m = scaled_core_model()
+    structure = Structure(capture(m, Work()), Work())
+    best, prices, _, _ = master(structure, Work(time.perf_counter() + 30))
+    assert abs(float(best) - 1e8 * math.sqrt(3)) < 1e-6
+    # The verifier accepts the active aggregate 3 - 1e-6 (row allowance 3e-6).
+    point = np.array([1, 0, 1, 1, 0, 0, 3 - 1e-6, 0], dtype=float)
+    verdict = verify_point(m, point, with_objective=True)
+    assert verdict.ok and verdict.objective < float(best) - 28
+    paid = PaidProfile(structure).certify(prices)
+    assert paid < Q(verdict.objective)
+    # Integrality (z = 1 - 1e-5) plus the tree's absolute 1e-4 row check.
+    assert paid <= Q(1e8 * math.sqrt(3 - 2e-5 - 1e-4))
+    assert float(best) - float(paid) < 2e4
+
+
+def test_public_solve_publishes_no_bound_above_an_accepted_point():
+    import os
+    import subprocess
+    import sys
+
+    code = f"""import runpy, math
+ns=runpy.run_path({__file__!r})
+r=ns['scaled_core_model']().solve(time_limit=20, threads=1)
+accepted=1e8*math.sqrt(3-1e-6)
+# At this scale no witness is within 1e-9 of the certificate, so the feature
+# publishes no exact optimum, and its retained bound is the paid one.
+assert r.algorithm_route != 'facility-lagrangian certificate', r
+assert r.solver_stats['facility-lagrangian/paid_lower'] <= accepted, r
+"""
+    subprocess.run(
+        [sys.executable, "-c", code],
+        env={**os.environ, "DISCOPT_FACILITY_LAGRANGIAN": "1"},
+        check=True,
+        timeout=120,
+    )
+
+
+def test_paid_profile_refuses_fractional_binary_bounds():
+    data = core(cap=Q(10)).data
+    PaidProfile(Structure(data, Work()))
+    # The host accepts z = 1 within the bound allowance of 0.99999 and rounds
+    # the search bound up to 1, while pricing forbids it.
+    data.upper[2] = Q(0.99999)
+    with pytest.raises(Refuse):
+        PaidProfile(Structure(data, Work()))
+    data.upper[2] = Q(1)
+    data.lower[2] = Q(1e-5)
+    with pytest.raises(Refuse):
+        PaidProfile(Structure(data, Work()))
+
+
+def test_paid_profile_refuses_unbounded_variables():
+    with pytest.raises(Refuse):
+        PaidProfile(core())
+
+
+def test_paid_service_time_pricing_covers_shifted_aggregate_and_items():
+    s = service()
+    exact = s.certify([100.0])
+    assert abs(float(exact) - (1 + math.sqrt(7))) < 1e-12
+    paid = PaidProfile(s).certify([100.0])
+    assert exact - Q(1, 10**3) < paid < exact
+    # Accepted points along the service interval, each attribute and aggregate
+    # lowered by the tree's absolute row check and the product slack.
+    for i in range(601):
+        ell = i / 100
+        value = 1 + math.sqrt(max(0.0, ell + 1 - 3e-4)) + math.sqrt(max(0.0, 6 - ell - 3e-4))
+        assert paid <= Q(value)
+
+
+def test_incumbent_below_the_paid_bound_is_refused_and_reported(monkeypatch, capsys):
+    import discopt._relax.facility_lagrangian as facility
+    import discopt.modeling as dm
+    from discopt.modeling.core import SolveResult, _counts_solve_depth
+
+    m = dm.Model()
+    y = [m.binary(f"y{j}") for j in range(2)]
+    z = [m.binary(f"z{j}") for j in range(2)]
+    s = [m.continuous(f"s{j}", lb=0, ub=10) for j in range(2)]
+    m.subject_to(z[0] + z[1] == 1)
+    for j in range(2):
+        m.subject_to(z[j] <= y[j])
+        m.subject_to(s[j] == z[j])
+    m.minimize(sum(y) + dm.sqrt(s[0]) + dm.sqrt(s[1]))
+    monkeypatch.setattr(
+        facility, "master", lambda st, work: (st.certify([2.0]), [2.0], None, {"stop": "test"})
+    )
+    x = {v.name: 0.0 for v in m._variables}
+
+    def host(self, time_limit=60, gap_tolerance=1e-4, **kwargs):
+        return SolveResult(status="feasible", objective=1.0, bound=0.0, bound_valid=True, x=x)
+
+    result = facility.enabled_solve(_counts_solve_depth(host)).__get__(m, type(m))()
+    assert result.objective == 1.0 and result.bound == 0.0
+    assert "[facility-lagrangian] refused=" in capsys.readouterr().err
 
 
 def test_sparse_phase_one_columns_never_become_witnesses():
@@ -475,6 +601,23 @@ def test_flow_refuses_incomplete_or_inconsistent_rows(kind):
         Structure(data, Work())
 
 
+def public_exact_model():
+    import discopt.modeling as dm
+
+    m = dm.Model()
+    y = [m.binary(f"y{j}") for j in range(2)]
+    z = [[m.binary(f"z{j}_{k}") for k in range(2)] for j in range(2)]
+    s = [m.continuous(f"s{j}", lb=0, ub=10) for j in range(2)]
+    for k in range(2):
+        m.subject_to(z[0][k] + z[1][k] == 1)
+    for j in range(2):
+        for k in range(2):
+            m.subject_to(z[j][k] <= y[j])
+        m.subject_to(s[j] == z[j][0] + z[j][1])
+    m.minimize(y[0] + y[1] + dm.sqrt(s[0]) + dm.sqrt(s[1]))
+    return m
+
+
 def public_gap_model():
     import discopt.modeling as dm
 
@@ -500,12 +643,16 @@ def test_public_named_gap_tolerance_and_off_callable():
     code = f"""import runpy, math
 ns=runpy.run_path({__file__!r})
 make=ns['public_gap_model']
-r=make().solve(time_limit=10, max_nodes=0, threads=1, gap_tolerance=0, abs_gap_tolerance=0)
-assert 'facility-lagrangian/certified_gap' not in (r.solver_stats or {{}}), r
-for tol in [None,1e-6]:
+# The master's witness 5.14e-8 lies within the 1e-6 gap tolerance of the
+# certificate but not within 1e-9: it is not an exact optimum (the optimum is 2e-9).
+for tol in [0,None,1e-6]:
     r=make().solve(time_limit=10, max_nodes=0, threads=1, gap_tolerance=0, abs_gap_tolerance=tol)
-    assert r.status=='optimal'
-    assert 0 < r.solver_stats['facility-lagrangian/certified_gap'] <= 1e-6, r
+    assert 'facility-lagrangian/certified_gap' not in (r.solver_stats or {{}}), r
+    assert r.objective is None or r.objective < 5e-8, r
+r=ns['public_exact_model']().solve(time_limit=10, max_nodes=0, threads=1)
+assert r.status=='optimal' and r.algorithm_route=='facility-lagrangian certificate', r
+assert 0 <= r.solver_stats['facility-lagrangian/certified_gap'] <= 1e-9, r
+assert r.bound <= r.objective
 for tol in [-1,math.inf,math.nan]:
     try: make().solve(time_limit=10, threads=1, abs_gap_tolerance=tol)
     except ValueError: pass
@@ -598,7 +745,7 @@ def test_certificate_result_has_fresh_reference_fingerprint():
 ns=runpy.run_path({__file__!r})
 from discopt.sensitivity import _reference_point
 from discopt.modeling.core import last_solve_prework_seconds
-m=ns['public_gap_model']()
+m=ns['public_exact_model']()
 r=m.solve(time_limit=10,threads=1,max_nodes=0)
 assert r.algorithm_route=='facility-lagrangian certificate'
 assert r.python_time==r.wall_time==last_solve_prework_seconds() and r.rust_time==0
@@ -620,7 +767,10 @@ def test_no_plan_keeps_budget_and_reported_prework(monkeypatch, recognized):
     import discopt.modeling as dm
     from discopt._relax import facility_lagrangian as feature
     from discopt.modeling.core import (
-        SolveResult, _PREWORK, _counts_solve_depth, last_solve_prework_seconds,
+        SolveResult,
+        _PREWORK,
+        _counts_solve_depth,
+        last_solve_prework_seconds,
     )
 
     clock = [100.0]
@@ -634,7 +784,7 @@ def test_no_plan_keeps_budget_and_reported_prework(monkeypatch, recognized):
     monkeypatch.setattr(feature, "_prepare", no_plan)
     model = dm.Model()
     x = model.continuous("x", lb=0, ub=1)
-    model.minimize(x*x)
+    model.minimize(x * x)
     options = {"time_limit": 60, "route_object": object()}
 
     def host(self, time_limit=60, **kwargs):
@@ -645,3 +795,277 @@ def test_no_plan_keeps_budget_and_reported_prework(monkeypatch, recognized):
     result = feature.enabled_solve(_counts_solve_depth(host))(model, **options)
     assert last_solve_prework_seconds() == 2.0
     assert result.wall_time == result.python_time == 8.0  # real gate time is still reported
+
+
+def _stubbed(m, status="time_limit", **fields):
+    """Run the feature around a host that returns ``status`` with no search."""
+    import discopt._relax.facility_lagrangian as facility
+    from discopt.modeling.core import SolveResult, _counts_solve_depth
+
+    def host(self, time_limit=60, gap_tolerance=1e-4, **kwargs):
+        return SolveResult(status=status, **fields)
+
+    return facility.enabled_solve(_counts_solve_depth(host)).__get__(m, type(m))()
+
+
+def _one_item_core(objective, aggregate=None):
+    import discopt.modeling as dm
+
+    m = dm.Model()
+    y, z = m.binary("y"), m.binary("z")
+    s = m.continuous("s", lb=0, ub=10)
+    m.subject_to(z == 1)
+    m.subject_to(z <= y)
+    m.subject_to((s - 3 * z) == 0 if aggregate is None else aggregate(s, z) == 0)
+    m.minimize(objective(dm, s))
+    return m
+
+
+def test_cancelling_objective_constants_are_paid():
+    import numpy as np
+    from discopt.validation.feasibility import verify_point
+
+    # The host rounds 1e8*sqrt(3) + 2**84 before subtracting 2**84: value 0.
+    m = _one_item_core(lambda dm, s: (1e8 * dm.sqrt(s) + 2**84) - 2**84)
+    verdict = verify_point(m, np.array([1.0, 1.0, 3.0]), with_objective=True)
+    assert verdict.ok and verdict.objective == 0.0
+    result = _stubbed(m)
+    assert result.bound is None or result.bound <= verdict.objective
+
+
+def test_cancelling_row_constants_are_paid():
+    # Evaluated literally, ((s - 3z) + 2**56) - 2**56 == 0 accepts s = 0 at z = 1.
+    m = _one_item_core(lambda dm, s: 1e8 * dm.sqrt(s), lambda s, z: ((s - 3 * z) + 2**56) - 2**56)
+    result = _stubbed(m)
+    assert result.bound is None or result.bound <= 0.0
+
+
+def test_root_argument_with_cancelling_constants_refuses():
+    m = _one_item_core(lambda dm, s: 1e8 * dm.sqrt((s + 2**55) - 2**55))
+    with pytest.raises(Refuse):
+        capture(m, Work())
+
+
+def test_overflowing_allowance_refuses():
+    m = _one_item_core(lambda dm, s: dm.sqrt(s), lambda s, z: 1e308 * s - 1e308 * z)
+    with pytest.raises(Refuse):
+        PaidProfile(Structure(capture(m, Work()), Work()))
+
+
+def test_verified_incumbent_below_the_paid_bound_is_reported(monkeypatch, capsys):
+    import discopt._relax.facility_lagrangian as facility
+
+    m = _one_item_core(lambda dm, s: dm.sqrt(s))
+    monkeypatch.setattr(facility.PaidProfile, "certify", lambda self, prices: Q(5))
+    monkeypatch.setattr(
+        facility, "master", lambda st, work: (st.certify([0.0]), [0.0], None, {"stop": "test"})
+    )
+    x = {"y": 1.0, "z": 1.0, "s": 3.0}  # feasible, value sqrt(3) < 5
+    result = _stubbed(
+        m, status="feasible", objective=math.sqrt(3), x=x, bound=0.0, bound_valid=True
+    )
+    assert result.bound == 0.0
+    assert "refused=contract-failure" in capsys.readouterr().err
+
+
+def test_underflow_in_a_scaled_root_is_paid():
+    # Evaluated natively, 1e-200*(1e-200*sqrt(3)) underflows to 0 before the
+    # outer 1e200*1e200 restores the scale: the host's value is 0.
+    m = _one_item_core(lambda dm, s: 1e200 * (1e200 * (1e-200 * (1e-200 * dm.sqrt(s)))))
+    result = _stubbed(m)
+    assert result.bound is None or result.bound <= 0.0
+
+
+def test_subnormal_constants_refuse():
+    with pytest.raises(Refuse):
+        capture(_one_item_core(lambda dm, s: 1e-310 * dm.sqrt(s)), Work())
+
+
+@pytest.mark.parametrize("steps", [1, 2])
+def test_allowance_beyond_binary64_refuses(steps):
+    # The underflow payment of A*(B*(C*(C*sqrt(s)))) exceeds the largest
+    # binary64; outward rounding must refuse, never raise or publish -inf.
+    big, tiny = 2.0**1023, 2.0**-1022
+    scale = 2.0**1022
+    for _ in range(steps):
+        scale = math.nextafter(scale, 0)
+    m = _one_item_core(lambda dm, s: big * (scale * (tiny * (tiny * dm.sqrt(s)))) - 10)
+    result = _stubbed(m)
+    assert result.bound is None or (math.isfinite(result.bound) and result.bound <= -10)
+
+
+@pytest.mark.parametrize("switch", ["DISCOPT_POLAR_PAIR_CONES", "DISCOPT_POLAR_SHARING"])
+def test_polar_switches_at_import_keep_solve_working(switch):
+    import os
+    import subprocess
+    import sys
+
+    # With polar-pair's switches on at import, Model.solve is polar's scope
+    # wrapper. The feature replaces the depth wrapper under it.
+    code = f"""import runpy
+import discopt.modeling as dm
+from discopt.modeling.core import Model
+assert getattr(Model.solve, '_polar_scoped', False)
+m = dm.Model(); x = m.continuous('x', lb=0, ub=1); m.minimize(x)
+assert m.solve(time_limit=5).status == 'optimal'
+ns = runpy.run_path({__file__!r})
+r = ns['public_exact_model']().solve(time_limit=10, threads=1)
+assert r.algorithm_route == 'facility-lagrangian certificate', r
+"""
+    subprocess.run(
+        [sys.executable, "-c", code],
+        env={**os.environ, "DISCOPT_FACILITY_LAGRANGIAN": "1", switch: "1"},
+        check=True,
+        timeout=120,
+    )
+
+
+@pytest.mark.parametrize("value", ["0", "false", None])
+def test_float32_evaluation_publishes_nothing(monkeypatch, value):
+    import sys
+
+    # Every allowance assumes binary64; JAX reads these values, and a removed
+    # setting, as float32.
+    monkeypatch.delitem(sys.modules, "jax", raising=False)
+    if value is None:
+        monkeypatch.delenv("JAX_ENABLE_X64", raising=False)
+    else:
+        monkeypatch.setenv("JAX_ENABLE_X64", value)
+    result = _stubbed(public_exact_model())
+    assert result.bound is None
+    assert result.algorithm_route != "facility-lagrangian certificate"
+
+
+def test_jax_in_float32_or_a_cached_evaluator_publishes_nothing(monkeypatch):
+    import sys
+    from collections import OrderedDict
+    from types import SimpleNamespace
+
+    jax = SimpleNamespace(config=SimpleNamespace(jax_enable_x64=False))
+    monkeypatch.setitem(sys.modules, "jax", jax)
+    assert _stubbed(public_exact_model()).bound is None
+    jax.config.jax_enable_x64 = True
+    # A JAX evaluator cached earlier may hold float32 constants.
+    m = public_exact_model()
+    m._nlp_evaluator_cache = OrderedDict(previous=object())
+    assert _stubbed(m).bound is None
+
+
+def test_float32_at_retention_refuses_the_paid_bound(monkeypatch, capsys):
+    import sys
+    from types import SimpleNamespace
+
+    import discopt._relax.facility_lagrangian as facility
+    from discopt.modeling.core import SolveResult, _counts_solve_depth
+
+    m = _one_item_core(lambda dm, s: dm.sqrt(s))
+    monkeypatch.setattr(
+        facility, "master", lambda st, work: (st.certify([0.0]), [0.0], None, {"stop": "test"})
+    )
+    jax = SimpleNamespace(config=SimpleNamespace(jax_enable_x64=True))
+    monkeypatch.setitem(sys.modules, "jax", jax)
+
+    def host(self, time_limit=60, gap_tolerance=1e-4, **kwargs):
+        jax.config.jax_enable_x64 = False  # the ordinary solve ran in float32
+        return SolveResult(status="time_limit")
+
+    result = facility.enabled_solve(_counts_solve_depth(host)).__get__(m, type(m))()
+    assert result.bound is None
+    assert "refused=evaluator is not binary64" in capsys.readouterr().err
+
+
+def _loads_float32_jax(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    jax = SimpleNamespace(config=SimpleNamespace(jax_enable_x64=False))
+    monkeypatch.setitem(sys.modules, "jax", jax)
+
+
+def test_jax_loaded_in_float32_by_the_incumbent_recheck_refuses(monkeypatch, capsys):
+    import sys
+
+    import discopt._relax.facility_lagrangian as facility
+    from discopt.modeling.core import SolveResult, _counts_solve_depth
+
+    monkeypatch.delitem(sys.modules, "jax", raising=False)
+    # The recheck is what loads JAX, in float32.
+    monkeypatch.setattr(facility, "_incumbent_refusal", lambda *a: _loads_float32_jax(monkeypatch))
+    monkeypatch.setattr(
+        facility, "master", lambda st, work: (st.certify([0.0]), [0.0], None, {"stop": "test"})
+    )
+    m = _one_item_core(lambda dm, s: dm.sqrt(s))
+
+    def host(self, time_limit=60, gap_tolerance=1e-4, **kwargs):
+        return SolveResult(status="time_limit")
+
+    result = facility.enabled_solve(_counts_solve_depth(host)).__get__(m, type(m))()
+    assert result.bound is None
+    assert "refused=evaluator is not binary64" in capsys.readouterr().err
+
+
+def test_jax_loaded_in_float32_by_the_witness_check_refuses(monkeypatch):
+    import sys
+
+    from discopt.validation import feasibility
+
+    verify = feasibility.verify_point
+
+    def verify_loading_jax(*args, **kwargs):
+        verdict = verify(*args, **kwargs)
+        _loads_float32_jax(monkeypatch)
+        return verdict
+
+    assert _stubbed(public_exact_model()).algorithm_route == "facility-lagrangian certificate"
+    monkeypatch.delitem(sys.modules, "jax", raising=False)
+    monkeypatch.setattr(feasibility, "verify_point", verify_loading_jax)
+    assert _stubbed(public_exact_model()).algorithm_route != "facility-lagrangian certificate"
+
+
+def test_jax_evaluator_cached_during_the_solve_refuses(monkeypatch, capsys):
+    from collections import OrderedDict
+
+    import discopt._relax.facility_lagrangian as facility
+    from discopt.modeling.core import SolveResult, _counts_solve_depth
+    from discopt.validation import feasibility
+
+    # Its build precision cannot be read back (it may have been built in a
+    # temporary float32 context), so publication refuses with one cached.
+    verify = feasibility.verify_point
+
+    def verify_caching(model, *args, **kwargs):
+        verdict = verify(model, *args, **kwargs)
+        model._nlp_evaluator_cache = OrderedDict(built=object())
+        return verdict
+
+    monkeypatch.setattr(feasibility, "verify_point", verify_caching)
+    assert _stubbed(public_exact_model()).algorithm_route != "facility-lagrangian certificate"
+
+    def recheck(model, result, bound):
+        model._nlp_evaluator_cache = OrderedDict(built=object())
+
+    monkeypatch.setattr(facility, "_incumbent_refusal", recheck)
+    monkeypatch.setattr(
+        facility, "master", lambda st, work: (st.certify([0.0]), [0.0], None, {"stop": "test"})
+    )
+    m = _one_item_core(lambda dm, s: dm.sqrt(s))
+
+    def host(self, time_limit=60, gap_tolerance=1e-4, **kwargs):
+        return SolveResult(status="time_limit")
+
+    result = facility.enabled_solve(_counts_solve_depth(host)).__get__(m, type(m))()
+    assert result.bound is None
+    assert "refused=cached evaluator of unverified precision" in capsys.readouterr().err
+
+
+def test_partially_imported_jax_refuses_instead_of_raising(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from discopt._relax import binary64
+
+    # A JAX import in progress elsewhere may not expose jax.config yet.
+    monkeypatch.setitem(sys.modules, "jax", SimpleNamespace())
+    assert binary64.problem() == "evaluator precision unknown"
+    result = _stubbed(public_exact_model())
+    assert result.bound is None

@@ -23,6 +23,12 @@ from discopt.modeling.core import (
 from discopt.solvers import binary_aliases as aliases
 
 
+@pytest.fixture(autouse=True)
+def _switch_on(monkeypatch):
+    # The feature is off by default; its tests run it on unless they say otherwise.
+    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "1")
+
+
 def _value(expression, values):
     """Independent exact evaluation of the small polynomial test models."""
     if isinstance(expression, Constant):
@@ -135,9 +141,25 @@ def _entry(model, **changes):
     return entry
 
 
-def _attempt(entry, solve):
-    """One alias attempt at the default absolute gap tolerance."""
-    return aliases.solve_with_binary_aliases(entry, solve, 1e-6)
+def _attempt(entry, solve, abs_gap_tolerance=1e-6):
+    """One alias attempt, by default at the default absolute gap tolerance."""
+    return aliases.solve_with_binary_aliases(entry, solve, abs_gap_tolerance)
+
+
+def _paid(model, bound):
+    """``bound`` lowered (raised, for a maximization) by the transfer payment, outward."""
+    import math
+
+    plan = aliases.prepare(model)
+    maximize = model._objective.sense.value == "maximize"
+    payment = plan.objective_shift + plan.objective_rounding
+    exact = Fraction(bound) + (payment if maximize else -payment)
+    out = float(exact)
+    if maximize and Fraction(out) < exact:
+        out = math.nextafter(out, math.inf)
+    if not maximize and Fraction(out) > exact:
+        out = math.nextafter(out, -math.inf)
+    return out
 
 
 def _no_solve(**arguments):
@@ -290,7 +312,6 @@ def test_a_decimal_side_row_within_tolerance_does_not_reject_the_point():
 
 @pytest.mark.parametrize("kind", ["endpoint", "rejected", "no_relation", "unsupported"])
 def test_marker_line_reports_the_attempt_once(monkeypatch, capfd, kind):
-    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "1")
     monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS", "0")
     if kind in ("endpoint", "rejected"):
@@ -317,19 +338,19 @@ def test_marker_line_reports_the_attempt_once(monkeypatch, capfd, kind):
     assert lines[0].startswith(f"[feature] name=binary-aliases {expected} seconds=")
 
 
-def test_no_marker_line_with_the_switch_off(monkeypatch, capfd):
-    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "0")
+def _switch_off(monkeypatch, switch):
+    if switch is None:  # the default is off
+        monkeypatch.delenv("DISCOPT_BINARY_ALIASES")
+    else:
+        monkeypatch.setenv("DISCOPT_BINARY_ALIASES", switch)
+
+
+@pytest.mark.parametrize("switch", [None, "0"])
+def test_no_marker_line_with_the_switch_off(monkeypatch, capfd, switch):
+    _switch_off(monkeypatch, switch)
     monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     _endpoint_model().solve(time_limit=30, threads=1)
     assert "name=binary-aliases" not in capfd.readouterr().out
-
-
-def test_aliases_are_on_by_default(monkeypatch, capfd):
-    monkeypatch.delenv("DISCOPT_BINARY_ALIASES", raising=False)
-    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
-    monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS", "0")
-    _endpoint_model().solve(time_limit=30, threads=1)
-    assert "[feature] name=binary-aliases applicable=1 acted=1 " in capfd.readouterr().out
 
 
 @pytest.mark.parametrize("hidden", ["zero_log", "power_zero", "zero_division", "foreign", "cycle"])
@@ -528,7 +549,7 @@ def test_other_status_with_a_point_falls_back_and_keeps_the_point(status):
     assert len(calls) == 2 and calls[1] is original
     assert result.objective == pytest.approx(-0.3, abs=1e-15)
     # The test's local result carries no bound, so the fallback's is kept.
-    assert result.bound == (-0.6 if status == "local_optimal" else -0.5)
+    assert result.bound == (-0.6 if status == "local_optimal" else _paid(original, -0.5))
     assert result.status == "time_limit"
 
 
@@ -588,7 +609,7 @@ def test_other_exit_without_a_point_falls_back_and_keeps_its_bound(status):
     result = _attempt(_entry(original), solve)
     assert len(calls) == 2 and calls[1] is original
     assert result.solver_stats["binary_aliases/refused"] == f"no incumbent at status {status}"
-    assert result.objective == 0 and result.bound == -1.0
+    assert result.objective == 0 and result.bound == _paid(original, -1.0)
 
 
 def test_original_public_evaluator_disagreement_rejects_exact_quotient_point(monkeypatch):
@@ -713,10 +734,13 @@ def test_exact_binary_point_must_respect_declared_fixed_domains():
     assert _verdict(plan, original, result) is not None
 
 
-def test_infeasibility_authority_depends_on_the_mathematical_variant():
+def test_private_infeasibility_is_never_transferred():
     endpoint, strict = _endpoint_model(), _strict_model()
     infeasible = _result(status="infeasible", objective=None, bound=None)
-    assert _verdict(aliases.prepare(endpoint), endpoint, infeasible) is None
+    # It carries no certificate over the original's acceptance relaxation.
+    assert _verdict(aliases.prepare(endpoint), endpoint, infeasible) == (
+        "infeasibility is not transferred"
+    )
     assert _verdict(aliases.prepare(strict), strict, infeasible) is not None
 
 
@@ -726,10 +750,11 @@ def test_unbounded_exit_is_refused_on_finite_binary_domains():
     assert _verdict(aliases.prepare(original), original, result) is not None
 
 
-def test_switch_off_neither_imports_the_feature_nor_reads_the_solve_depth(monkeypatch):
+@pytest.mark.parametrize("switch", [None, "0"])
+def test_switch_off_neither_imports_the_feature_nor_reads_the_solve_depth(monkeypatch, switch):
     import discopt.solver as solver
 
-    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "0")
+    _switch_off(monkeypatch, switch)
     monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS", "0")
     original_import = builtins.__import__
 
@@ -885,7 +910,6 @@ def test_only_the_outermost_untuned_solve_prepares(monkeypatch):
     import discopt.solver as solver
     from discopt import debug, solver_tuning
 
-    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "1")
     monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS", "0")
     prepare, prepared = aliases._prepare, []
 
@@ -965,7 +989,8 @@ def test_accepted_quotient_clears_auxiliary_state_with_changed_model_authority()
         result.kkt = object()
         return result
 
-    result = _attempt(_entry(original), solve)
+    # The paid bound closes a 1e-3 absolute gap, so no fallback runs.
+    result = _attempt(_entry(original), solve, 1e-3)
     assert result.status == "optimal" and result.objective == 0
     assert result.pounce_qp_iterate is None
     assert result.infeasibility_certificate is None
@@ -1110,7 +1135,8 @@ def test_original_fingerprint_is_recomputed_only_for_an_accepted_private_result(
             private_fingerprints.append(result._problem_fingerprint)
         return result
 
-    result = _attempt(_entry(original), solve)
+    # The paid bound closes a 1e-3 absolute gap, so an accepted result needs no fallback.
+    result = _attempt(_entry(original), solve, 1e-3)
     assert result._problem_fingerprint is original_fingerprint
     assert result._model is original
     if route == "admitted":
@@ -1187,7 +1213,7 @@ def test_a_reported_objective_within_tolerance_keeps_the_bound(monkeypatch):
     result = _attempt(_entry(original, time_limit=1), solve)
     assert result.solver_stats["binary_aliases/refused"] == "reported objective"
     assert result.objective == pytest.approx(-0.3, abs=1e-15)
-    assert result.bound == -0.5 and result.bound_valid
+    assert result.bound == _paid(original, -0.5) and result.bound_valid
 
 
 def test_rounding_band_covers_chained_multiplications_and_divisions():
@@ -1230,8 +1256,9 @@ def test_refused_result_without_time_left_keeps_its_incumbent_and_bound(monkeypa
     assert result.status == "time_limit"
     assert result.objective == pytest.approx(-0.3, abs=1e-15)
     assert {name: float(value) for name, value in result.x.items()} == _DECIMAL_OPTIMUM
-    assert result.bound == -0.5 and result.bound_valid and not result.gap_certified
-    assert result.gap == pytest.approx((0.5 - 0.3) / 0.5)
+    paid = _paid(original, -0.5)
+    assert result.bound == paid and result.bound_valid and not result.gap_certified
+    assert result.gap == pytest.approx((-0.3 - paid) / -paid)
     assert result._model is original
 
 
@@ -1243,7 +1270,8 @@ def test_refused_result_that_certifies_is_published_without_a_fallback():
         calls.append(model)
         return _result(_DECIMAL_OPTIMUM, objective=-0.1 - 0.2, bound=-0.1 - 0.2)
 
-    result = _attempt(_entry(original), solve)
+    # The paid bound still closes a 1e-2 gap.
+    result = _attempt(_entry(original, gap_tolerance=1e-2), solve)
     assert len(calls) == 1
     assert result.solver_stats["binary_aliases/refused"] == "objective rounding"
     assert "binary_aliases/fallback" not in result.solver_stats
@@ -1268,7 +1296,7 @@ def test_refused_result_with_time_left_is_merged_with_the_fallback():
     assert len(calls) == 2 and calls[1] is original
     assert result.solver_stats["binary_aliases/fallback"] == 1
     assert result.objective == float(-(Fraction(0.1) + Fraction(0.2)))
-    assert result.bound == -0.5 and not result.gap_certified
+    assert result.bound == _paid(original, -0.5) and not result.gap_certified
 
 
 @pytest.mark.parametrize("point", ["off the row", "nonbinary"])
@@ -1290,7 +1318,7 @@ def test_a_point_infeasible_for_the_original_is_never_kept(monkeypatch, point):
         assert result.bound is None and not result.bound_valid
     else:
         assert result.solver_stats["binary_aliases/refused"] == "nonbinary point"
-        assert result.bound == -0.5 and result.bound_valid
+        assert result.bound == _paid(original, -0.5) and result.bound_valid
 
 
 def test_a_row_missed_inside_the_margin_is_judged_by_the_original_verifier(monkeypatch):
@@ -1312,7 +1340,9 @@ def test_a_row_missed_inside_the_margin_is_judged_by_the_original_verifier(monke
     assert (judgement.outcome, judgement.reason) == ("refuse", "original feasibility")
     result = _attempt(_entry(original, time_limit=1), solve)
     assert result.objective is None and result.x is None
-    assert result.status == "time_limit" and result.bound == -0.5
+    # z <= 0.99985 has values off its lattice within the margin: no bound transfers.
+    assert not plan.transfers_bounds
+    assert result.status == "time_limit" and result.bound is None
 
 
 @pytest.mark.parametrize("past", [0.2, 1e-15])
@@ -1333,10 +1363,12 @@ def test_bound_past_the_kept_incumbent_is_dropped(monkeypatch, past):
 def test_rounded_objective_is_published_with_the_original_objective(monkeypatch):
     import discopt.solver as solver
 
-    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "1")
     monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS", "0")
     model = _decimal_model()
-    result = solver.solve_model(model, time_limit=30, threads=1, max_nodes=100)
+    # The paid bound closes a 1e-3 absolute gap, so no fallback runs.
+    result = solver.solve_model(
+        model, time_limit=30, threads=1, max_nodes=100, abs_gap_tolerance=1e-3
+    )
     assert result.solver_stats["binary_aliases/refused"] == "objective rounding"
     assert "binary_aliases/fallback" not in result.solver_stats
     assert result.status == "optimal" and result.gap_certified
@@ -1359,7 +1391,6 @@ def test_merged_result_passes_the_published_certificate_check(monkeypatch):
     # a relative gap of 1.1; the kept 1.4 is better, but its gap is 2.4 / 1.4.
     import discopt.solver as solver
 
-    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "1")
     rounded = float(np.nextafter(1.4, 2.0))
 
     def call(solve, entry, started, **changes):
@@ -1385,7 +1416,6 @@ def test_environment_switch_uses_native_consumer_and_original_public_objective(
     import discopt.solver as solver
     from discopt._evaluator_cache import solution_state_fingerprint
 
-    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "1")
     monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS", "0")
     if kind == "endpoint":
         model, expected = _endpoint_model(), 0
@@ -1401,7 +1431,10 @@ def test_environment_switch_uses_native_consumer_and_original_public_objective(
     )
     result = solve(time_limit=30, deterministic=True, threads=1, max_nodes=100)
     assert result.status == "optimal"
-    assert result.objective == result.bound == expected
+    # An accepted strict result publishes its paid bound; the endpoint case's
+    # paid bound misses the gap at a zero optimum, and the fallback closes it.
+    paid = _paid(model, expected) if kind == "strict" else expected
+    assert result.objective == expected and result.bound == paid
     assert result.bound_valid and result.gap_certified
     assert result.solver_stats["binary_aliases/activated"] == 1
     assert result.solver_stats["binary_aliases/kind"] == kind
@@ -1430,7 +1463,6 @@ def test_unexpected_preparation_error_leaves_the_ordinary_solve(monkeypatch, cap
         assert _attempt(entry, _no_solve) is None
     assert "preparation failed" in caplog.text
     assert entry == unchanged
-    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "1")
     monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS", "0")
     result = solver.solve_model(_endpoint_model(), time_limit=30, threads=1, max_nodes=100)
     assert result.status == "optimal" and result.objective == 0
@@ -1442,7 +1474,6 @@ def test_a_nested_solve_moved_to_the_deep_recursion_worker_stays_nested(monkeypa
     import discopt.solver as solver
     from discopt import debug
 
-    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "1")
     monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS", "0")
     # Every model counts as deep, so each outer solve moves to the worker thread.
     monkeypatch.setattr(solver, "_DEEP_SOLVE_DEPTH_GATE", -1)
@@ -1502,7 +1533,6 @@ def test_merged_pair_never_publishes_a_bound_past_its_incumbent(monkeypatch):
     # -0.29999999999999905 against the kept incumbent -0.30000000000000004.
     import discopt.solver as solver
 
-    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "1")
 
     def call(solve, entry, started, **changes):
         if "model" in changes:
@@ -1552,3 +1582,185 @@ def test_work_counters_are_the_sum_of_both_solves(winner):
     assert result.mip_count == 5
     assert result.solver_stats["lp/iters"] == 30.0
     assert result.status == "time_limit"
+
+
+def test_strict_dominance_must_exceed_the_objective_integrality_shift():
+    model = dm.Model()
+    x, y = model.binary("x"), model.binary("y")
+    # Fixing x = 0 improves F by 1e-3 on the exact cube, but a point within
+    # the integrality tolerance moves F by up to 2e-5 * 1e4.
+    model.minimize(1e-3 * x + 1e4 * x * y)
+    poly = {(0,): Fraction(1, 1000), (0, 1): Fraction(10_000)}
+    budget = aliases._Budget(time.perf_counter(), 60.0)
+    assert aliases._strict_relations(poly, 2, {}, budget) == [(0, None, 0)]
+    assert aliases._strict_relations(poly, 2, {}, budget, Fraction(1, 1000)) == []
+    assert aliases.prepare(model) is None
+    # A margin above the shift still reduces.
+    model.minimize(10 * x + 1e4 * x * y)
+    plan = aliases.prepare(model)
+    assert plan is not None and plan.kind == "strict"
+
+
+def test_strict_reductions_are_exact_at_the_shift_on_both_paths():
+    budget = aliases._Budget(time.perf_counter(), 60.0)
+    # Bond: F = 5x + 5y - 10xy; a misaligned point is worse by exactly 5.
+    bond = {(0,): Fraction(5), (1,): Fraction(5), (0, 1): Fraction(-10)}
+    assert aliases._strict_relations(bond, 2, {}, budget, Fraction(5) - Fraction(1, 10**9))
+    assert not aliases._strict_relations(bond, 2, {}, budget, Fraction(5))
+    # Field with a fractional scale: F = x/3 + 1e4 xy improves by exactly 1/3.
+    field = {(0,): Fraction(1, 3), (0, 1): Fraction(10_000)}
+    assert aliases._strict_relations(field, 2, {}, budget, Fraction(1, 3) - Fraction(1, 10**12))
+    assert not aliases._strict_relations(field, 2, {}, budget, Fraction(1, 3))
+
+
+def test_objective_degree_above_the_movement_bound_refuses():
+    model = dm.Model()
+    x = model.binary("x")
+    t = x
+    for _ in range(7):
+        t = t * t  # degree 128, equal to x on the cube
+    model.minimize(-t + 26 * x)
+    assert aliases.prepare(model) is None
+
+
+def test_a_constant_offset_does_not_count_as_integrality_movement():
+    model = dm.Model()
+    x, y = model.binary("x"), model.binary("y")
+    model.minimize(2**20 + x + x * y)
+    plan = aliases.prepare(model)
+    assert plan is not None and plan.kind == "strict"
+
+
+@pytest.mark.parametrize("maximize", [False, True])
+def test_the_transferred_bound_pays_points_near_kept_bits(maximize):
+    from discopt._tape_nlp_evaluator import make_evaluator
+
+    model = dm.Model()
+    x, y = model.binary("x"), model.binary("y")
+    f = 1e8 * x - x * y
+    model.maximize(-f) if maximize else model.minimize(f)
+    plan = aliases.prepare(model)
+    assert plan is not None and plan.relations == [(0, None, 0)]
+    # Within the integrality tolerance of the kept bits (0, 0): priced at -50.
+    near = np.array([-5e-7, 0.0])
+    value = float(make_evaluator(model.clone()).evaluate_objective(near))
+    value = -value if maximize else value
+    assert value == pytest.approx(50.0 if maximize else -50.0)
+
+    def solve(**options):
+        if options["model"] is not model:
+            return _result({"x": 0, "y": 0}, objective=0.0, bound=0.0)
+        return _result(status="time_limit", objective=None, bound=None)
+
+    result = _attempt(_entry(model), solve)
+    # The private optimum 0 is published only with its paid bound.
+    assert result.objective == 0 and result.bound_valid
+    assert result.bound >= value if maximize else result.bound <= value
+    assert result.bound == _paid(model, 0.0)
+
+
+def test_private_infeasibility_falls_back_to_the_ordinary_solve(monkeypatch):
+    from discopt.validation.feasibility import verify_point
+
+    original = _endpoint_model()
+    calls = []
+
+    def solve(model, **options):
+        calls.append(model)
+        if model is not original:
+            return _result(status="infeasible", objective=None, bound=None)
+        return _result({"x": 0, "y": 0}, objective=0.0, bound=0.0)
+
+    result = _attempt(_entry(original), solve)
+    assert len(calls) == 2 and calls[1] is original
+    assert result.solver_stats["binary_aliases/refused"] == "infeasibility is not transferred"
+    assert result.status != "infeasible"
+    # The review's model: (1, 1) misses its row by 5e-5 and is still accepted.
+    model = dm.Model()
+    x, y = model.binary("x"), model.binary("y")
+    model.subject_to(x == y)
+    model.subject_to(1e6 * (x + y) >= 2e6 + 5e-5)
+    model.minimize(x - y)
+    assert verify_point(model, np.array([1.0, 1.0]), with_objective=True).ok
+
+
+@pytest.mark.parametrize("past", [None, 0.2])
+def test_the_reported_root_bound_is_paid_too(monkeypatch, past):
+    original = _decimal_model()
+    clock = [0.0]
+    monkeypatch.setattr(aliases.time, "perf_counter", lambda: clock[0])
+
+    def solve(model, **options):
+        clock[0] = 2.0
+        bound = -0.5 if past is None else -0.3 + past
+        result = _result(_DECIMAL_OPTIMUM, status="feasible", objective=-0.1 - 0.2, bound=bound)
+        result.root_bound = -0.5
+        return result
+
+    result = _attempt(_entry(original, time_limit=1), solve)
+    # Kept or dropped, the main bound never leaves the root bound unpaid.
+    assert result.root_bound == _paid(original, -0.5)
+    # SolveResult's root-gap formula: |objective - root_bound| / max(1, |objective|).
+    assert result.root_gap == pytest.approx(
+        abs(result.objective - result.root_bound) / max(1.0, abs(result.objective))
+    )
+
+
+def test_a_root_bound_past_the_incumbent_is_dropped():
+    original = _endpoint_model()
+
+    def solve(**options):
+        result = _result({"x": 0, "y": 0}, objective=0.0, bound=0.0)
+        result.root_bound = 1.0
+        return result
+
+    result = _attempt(_entry(original), solve, 1e-3)
+    assert result.objective == 0 and result.root_bound is None and result.root_gap is None
+
+
+def test_an_endpoint_row_with_values_inside_its_margin_withholds_the_bound():
+    from discopt.validation.feasibility import verify_point
+
+    # The review's model: (1, 1, 0) misses the second row by 5e-5, inside the
+    # tolerances, and prices at -1; the private optimum 0 excludes it.
+    model = dm.Model()
+    x, y, z = model.binary("x"), model.binary("y"), model.binary("z")
+    model.subject_to(x == y)
+    model.subject_to(1e6 * (x + y) <= 2e6 - 5e-5)
+    model.subject_to(z <= 0.5)
+    model.minimize(-y - 10 * z)
+    accepted = verify_point(model, np.array([1.0, 1.0, 0.0]), with_objective=True)
+    assert accepted.ok and accepted.objective == -1
+    plan = aliases.prepare(model)
+    assert plan is not None and plan.kind == "endpoint" and not plan.transfers_bounds
+
+    def solve(**options):
+        if options["model"] is not model:
+            return _result({"x": 0, "y": 0, "z": 0}, objective=0.0, bound=0.0)
+        return _result(status="time_limit", objective=None, bound=None)
+
+    result = _attempt(_entry(model), solve, 1e-3)
+    assert result.bound is None or result.bound <= accepted.objective
+    assert not result.gap_certified
+    # Integer rows keep the transfer.
+    assert aliases.prepare(_endpoint_model()).transfers_bounds
+
+
+def test_a_root_only_bound_is_paid_at_a_budget_exit():
+    original = _endpoint_model()
+
+    def solve(**options):
+        result = _result(status="unknown", objective=None, bound=None, nodes=10)
+        result.root_bound = -1.0
+        return result
+
+    result = _attempt(_entry(original, max_nodes=10), solve)
+    assert result.root_bound == _paid(original, -1.0)
+
+
+def test_a_source_whose_intermediates_leave_the_safe_range_refuses():
+    model = dm.Model()
+    x = model.binary("x")
+    s = 2.0**511 * x + 2.0**511 * x + 2.0**511 * x
+    model.minimize(-0.0625 * ((s * s) * 2.0**-511))
+    assert aliases.prepare(model) is None
