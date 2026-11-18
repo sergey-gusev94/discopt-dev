@@ -208,3 +208,25 @@ def test_a_direct_solve_model_call_is_guarded_and_closes_its_record(monkeypatch)
     assert result.solver_stats["certificate/feature_bound_crossing"] == "late-hook"
     assert result.bound is None
     assert _publication._feature_bounds().get() is None
+
+
+def test_a_solve_nested_in_a_direct_call_leaves_its_record_open(monkeypatch):
+    from discopt import _dissection_layouts_entry as entry
+    from discopt.solver import solve_model
+
+    m, other = _model(), _model(lb=5.0)
+    finish = entry.finish
+
+    def late(model, result):
+        result = finish(model, result)
+        if model is m:
+            other.solve(time_limit=5)  # an inner public solve of another model
+            result._set_bound(0.5, valid=True, source="root_relaxation")
+            _publication.record_feature_bound("late-hook", 0.5, model)
+        return result
+
+    monkeypatch.setattr(entry, "AVAILABLE", True)
+    monkeypatch.setattr(entry, "finish", late)
+    result = solve_model(m, time_limit=10)
+    assert result.solver_stats["certificate/feature_bound_crossing"] == "late-hook"
+    assert _publication._feature_bounds().get() is None

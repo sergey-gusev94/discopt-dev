@@ -395,15 +395,15 @@ def record_feature_bound(name, bound, model) -> None:
     record.items.append((name, float(bound), model))
 
 
-def open_feature_bounds(model, fresh=True) -> None:
-    """Start the record of an outermost solve.
+def open_feature_bounds(model) -> None:
+    """Start the record of an outermost solve, unless one is open.
 
-    ``fresh`` (no model is owned yet) discards any earlier record. Otherwise an
-    open record is kept: a nested solve of another model (a clone, a
-    sub-problem) leaves the caller's records in place.
+    A solve nested in another (of a clone, a sub-problem, or another model)
+    keeps the open record, so the caller's records survive it. Every record is
+    closed by the exit of the entry that opened it, also on an exception.
     """
     record = _feature_bounds().get()
-    if fresh or record is None or not record.open:
+    if record is None or not record.open:
         _feature_bounds().set(_Record(id(model)))
 
 
@@ -411,16 +411,18 @@ def finish_owner(model, result, depth) -> None:
     """At an owner's exit: check its problem's records; close a record this
     entry opened outside any ``Model.solve`` (a direct ``solve_model`` call)."""
     check_feature_bounds(model, result)
-    record = _feature_bounds().get()
-    if depth == 0 and record is not None and record.opener == id(model):
-        close_feature_bounds()
+    if depth == 0:
+        close_feature_bounds(model)
 
 
-def close_feature_bounds() -> None:
+def close_feature_bounds(model=None) -> None:
     """End the record (at the outermost exit, also on an exception), also for
-    contexts copied from the solve."""
+    contexts copied from the solve. With ``model``, only the record its own
+    entry opened: a solve nested in another's leaves that one open."""
     var = _feature_bounds()
     record = var.get()
+    if record is not None and model is not None and record.opener != id(model):
+        return
     if record is not None:
         record.open = False
     var.set(None)

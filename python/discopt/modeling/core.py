@@ -6148,10 +6148,10 @@ _SOLVE_DEPTH: _contextvars.ContextVar[int] = _contextvars.ContextVar(
 )
 
 
-def _close_feature_bounds():
+def _close_feature_bounds(model):
     from discopt.solvers import _publication
 
-    _publication.close_feature_bounds()
+    _publication.close_feature_bounds(model)
 
 
 def _counts_solve_depth(fn):
@@ -6167,7 +6167,7 @@ def _counts_solve_depth(fn):
             return fn(self, *args, **kwargs)
         finally:
             if _SOLVE_DEPTH.get() == 1:
-                _close_feature_bounds()
+                _close_feature_bounds(self)
             if _dissection_layouts_entry.AVAILABLE:
                 _dissection_layouts_entry.end(self)
             _SOLVE_DEPTH.reset(token)
@@ -6238,7 +6238,7 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
         # The outermost solve records the feature bounds its owner exits check.
         from discopt.solvers import _publication
 
-        _publication.open_feature_bounds(model, fresh=not owned)
+        _publication.open_feature_bounds(model)
     vars_entry = list(model._variables)
     _lbs = [np.asarray(v.lb, dtype=np.float64).ravel() for v in vars_entry]
     _ubs = [np.asarray(v.ub, dtype=np.float64).ravel() for v in vars_entry]
@@ -6261,6 +6261,12 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
     except BaseException:
         if _TOURS_AVAILABLE:
             _tours_abort(model)
+        if _SOLVE_DEPTH.get() == 0:
+            # A direct solve_model call closes its record here on an exception;
+            # Model.solve's outermost exit closes its own.
+            from discopt.solvers import _publication
+
+            _publication.close_feature_bounds(model)
         raise
     finally:
         try:
