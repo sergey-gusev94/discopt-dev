@@ -744,7 +744,29 @@ def test_native_witness_cancellation_does_not_depend_on_cached_tapes(
     assert (first.status, first.algorithm_route, first.objective) == (
         fresh.status, fresh.algorithm_route, fresh.objective
     )
+    assert str(fresh.algorithm_route).startswith("finite-fibers")
     assert native_first == native_fresh == pytest.approx(exact, abs=1e-9, rel=0)
+
+
+def test_native_objective_far_from_the_exact_value_refuses():
+    """Not a cancellation the canonicalization removes: (1e12 + 0.1) * x * x is
+    evaluated natively about 6e-4 from its exact value, so the proof refuses."""
+    import time
+
+    import numpy as np
+    from discopt.solvers.finite_fibers import solve as solve_finite_fibers
+    from discopt.validation.feasibility import verify_point
+
+    m = dm.Model()
+    x = m.integer("x", lb=3, ub=4)
+    m.minimize((1e12 + 0.1) * x * x)
+    m._canonicalize_like_terms()
+    native = verify_point(m, np.array([3.0]), with_objective=True).objective
+    assert abs(F(native) - 9 * F(1e12 + 0.1)) > F(1, 10**9)
+    assert solve_finite_fibers(
+        m, solve_started=time.perf_counter(), time_limit=10,
+        gap_tolerance=1e-4, abs_gap_tolerance=1e-6,
+    ) is None
 
 
 @pytest.mark.parametrize("maximize", [False, True])
