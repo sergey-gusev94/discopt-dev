@@ -680,3 +680,16 @@ def test_paid_preparation_changes_only_time_in_the_callers_argument_form(positio
         remaining = state.args[1] if positional_time else state.kwargs['time_limit']
         assert 0 < remaining <= 60.
     finally:state.exit()
+
+
+@pytest.mark.skipif(not la.AVAILABLE, reason='requires startup availability')
+def test_public_owner_failure_discards_pending_state_and_restores_depth():
+    from discopt.modeling.core import _SOLVE_DEPTH
+    m=dm.Model()
+    x=m.continuous('x',lb=0,ub=1)
+    m.subject_to(x>=0)
+    depth=_SOLVE_DEPTH.get()
+    with pytest.raises(ValueError,match='objective'):
+        m.solve(time_limit=5.,threads=1)
+    assert _SOLVE_DEPTH.get()==depth
+    assert not hasattr(m,'_location_allocation_pending_cache')
