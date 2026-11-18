@@ -625,13 +625,16 @@ def test_known_point_below_the_optimum_refuses():
 
 
 def test_earlier_point_is_repriced_on_the_current_model():
-    # A stale objective from before the model changed does not refuse.
+    # The returned price and the verified price on the current model are both
+    # compared. A raw price below m refuses even when the verified one does not.
     from types import SimpleNamespace
 
     m = _offset_model(1.0)
-    m._last_solve_result = SimpleNamespace(objective=0.0625, x={"x": 1.0})
+    m._last_solve_result = SimpleNamespace(objective=1.0625, x={"x": 1.0})
     result = step(m, 10, 1e-4, None)
     assert result is not None and result.objective == 1.0625
+    m._last_solve_result = SimpleNamespace(objective=1.0625 - 1e-6, x={"x": 1.0})
+    assert step(m, 10, 1e-4, None) is None
 
 
 def test_unrepresentable_carrier_optimum_rounds_the_witness_up():
@@ -649,21 +652,16 @@ def test_unrepresentable_carrier_optimum_rounds_the_witness_up():
     assert F(result.objective) - F(result.bound) <= F(1, 10**9)
 
 
-def test_unverifiable_point_of_the_current_model_refuses():
-    # A retained point of this model state that the strict verifier rejects
-    # (row violation 5e-6) cannot be priced, so the exception refuses.
+def test_unverifiable_earlier_point_refuses():
+    # A retained point that the strict verifier rejects (row violation 5e-6)
+    # cannot be priced, so the exception refuses, whatever its fingerprint.
     from types import SimpleNamespace
-
-    from discopt._evaluator_cache import solution_state_fingerprint
 
     m = _epigraph_model()
     old = SimpleNamespace(x={"x": 1.0, "t": 0.062495})
-    old._problem_fingerprint = solution_state_fingerprint(m)
+    old._problem_fingerprint = "earlier"
     m._last_solve_result = old
     assert step(m, 10, 1e-4, None) is None
-    # The same point from an earlier model state is stale and ignored.
-    old._problem_fingerprint = "earlier"
-    assert step(m, 10, 1e-4, None) is not None
 
 
 def test_recentred_twin_does_not_publish_its_own_optimum():

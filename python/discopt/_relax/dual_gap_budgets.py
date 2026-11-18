@@ -1071,24 +1071,27 @@ class Engine:
         return self.result
 
 
-def _known_price(model, variables, verify_point):
-    """The current native price of the model's earlier solved point, or None.
+def _known_prices(model, variables, verify_point):
+    """Prices of the model's earlier solved point, to compare with m - epsilon.
 
-    A point retained for this model state that the verifier cannot price is an
-    incumbent no covered route checked, so the step refuses. A point from an
-    earlier state of the model is stale and is ignored if it fails the check.
+    Both the returned price and, when the point is present, its verified price
+    on the current model are kept. A point that cannot be verified is an
+    incumbent no covered route checked, so the step refuses. No attempt is made
+    to tell a stale result from a current one: a stale price can only cause an
+    unneeded refusal.
     """
     import numpy as np
 
     old = getattr(model, "_last_solve_result", None)
+    if old is None:
+        return []
+    prices = []
+    returned = getattr(old, "objective", None)
+    if returned is not None and math.isfinite(float(returned)):
+        prices.append(F(float(returned)))
     x = getattr(old, "x", None)
-    if old is None or x is None:
-        return None
-    current = getattr(old, "_problem_fingerprint", None)
-    if current is not None:
-        from discopt._evaluator_cache import solution_state_fingerprint
-
-        current = current == solution_state_fingerprint(model)
+    if x is None:
+        return prices
     try:
         flat = np.asarray([float(np.asarray(x[v.name])) for v in variables])
         checked = verify_point(model, flat, with_objective=True)
@@ -1100,10 +1103,9 @@ def _known_price(model, variables, verify_point):
         or checked.objective is None
         or not math.isfinite(checked.objective)
     ):
-        if current is False:
-            return None
         raise Refuse("unchecked known point")
-    return float(checked.objective)
+    prices.append(F(float(checked.objective)))
+    return prices
 
 
 def _rounded(q, direction):
@@ -1173,13 +1175,13 @@ def step(model, time_limit, gap_tolerance, abs_gap_tolerance, allowed=True):
             raise Refuse("native objective precision")
         # A known point of this model below m - epsilon contradicts the
         # exception. The earlier result's point is repriced on the current model.
-        known = _known_price(model, source.variables, verify_point)
-        if known is not None and F(known) < m - epsilon:
+        known = _known_prices(model, source.variables, verify_point)
+        if any(price < m - epsilon for price in known):
             import logging
 
             logging.getLogger(__name__).warning(
                 "dual-gap-budgets refused: a known point at %r lies below the exact optimum %r",
-                known,
+                float(min(known)),
                 float(m),
             )
             raise Refuse("known point below the certificate")
