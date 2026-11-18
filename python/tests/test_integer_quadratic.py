@@ -501,6 +501,25 @@ def test_an_empty_sum_is_zero():
     assert result is not None and result.objective == 0
 
 
+@pytest.mark.parametrize(
+    "host", [("2.17", "x86_64", 0), ("2.39", "aarch64", 0), ("2.39", "x86_64", 0x400), None]
+)
+def test_libm_premise_is_checked_on_the_host(monkeypatch, host):
+    import discopt._relax.integer_quadratic as feature
+
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=5)
+    model.minimize((x - 2.625) ** 2)
+    assert _solve(model) is not None or not feature._libm_premise()
+    fake = None if host is None else (host[0], host[1], lambda: host[2])
+    monkeypatch.setattr(feature, "_libm_host", lambda: fake)
+    assert _solve(model) is None
+    other = dm.Model()
+    y = other.integer("y", lb=0, ub=5)
+    other.minimize(y * y - 5 * y)  # no power: no premise needed
+    assert _solve(other) is not None
+
+
 def test_only_the_tape_evaluator_is_trusted(monkeypatch):
     """JAX on CPU flushes subnormals, which the error bound does not cover."""
     import discopt._relax.integer_quadratic as feature

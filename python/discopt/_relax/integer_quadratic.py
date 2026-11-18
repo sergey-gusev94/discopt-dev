@@ -23,6 +23,7 @@ outward pair of doubles is wider, the attempt refuses and publishes no bound. Th
 method runs before any search, so no incumbent exists that could beat the bound.
 """
 
+import functools
 import math
 import time
 from fractions import Fraction
@@ -285,9 +286,35 @@ def _capture(model, work):
 
 #: Unit roundoff of binary64.
 _UNIT = Fraction(1, 2**53)
+#: Host premise, checked at run time by :func:`_libm_premise`: a power the
+#: evaluator passes to the native ``pow`` is within 4 ulps, four times the 1-ulp
+#: maximum the x86_64 ``libm-test-ulps`` tables of glibc release/2.34/master and
+#: release/2.39/master list for double pow. Any other host refuses a power.
+_LIBM_HOSTS = frozenset({("2.34", "x86_64"), ("2.39", "x86_64")})
 #: Magnitude limits that keep every regrouped intermediate normal and finite.
 _HUGE = Fraction(2**500)
 _SMALL = Fraction(1, 2**1000)
+
+
+@functools.lru_cache(maxsize=1)
+def _libm_host():
+    """(glibc version, machine, fegetround) of this process, or None."""
+    import ctypes
+    import platform
+
+    try:
+        native = ctypes.CDLL(None)
+        native.gnu_get_libc_version.restype = ctypes.c_char_p
+        native.fegetround.restype = ctypes.c_int
+        return native.gnu_get_libc_version().decode("ascii"), platform.machine(), native.fegetround
+    except (AttributeError, OSError, UnicodeError):
+        return None
+
+
+def _libm_premise():
+    """True on a host the 4-ulp premise names, in round-to-nearest mode."""
+    host = _libm_host()
+    return host is not None and (host[0], host[1]) in _LIBM_HOSTS and host[2]() == 0
 
 
 def _native_error(expression, bounds, variables, work):
@@ -300,7 +327,8 @@ def _native_error(expression, bounds, variables, work):
     evaluated in absolute values (Higham, Accuracy and Stability, 3.1). K is twice
     the number of operations of the expression tree, counting a shared node once
     per use, which leaves room for regrouping; a quotient counts as two
-    operations, and a square as its base twice plus four. Guards rule out overflow and gradual
+    operations, and a square as its base twice plus four (a ``pow`` call within
+    the 4-ulp host premise). Guards rule out overflow and gradual
     underflow in any regrouping: every product or sum of a subset of a node's
     parts stays within [2**-1000, 2**500] in magnitude unless it is exactly zero.
     Divisors and exponents must be literals.
@@ -378,6 +406,8 @@ def _native_error(expression, bounds, variables, work):
             a, power = cache[id(node.left)], _scalar(node.right.value)
             if power == 0:
                 result = (one, 0, one, one, one)
+            elif not _libm_premise():
+                raise _Decline
             else:
                 # x**2 is x * x: each term passes the base's operations twice,
                 # plus up to four roundings of a pow call.
