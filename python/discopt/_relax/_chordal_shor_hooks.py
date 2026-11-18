@@ -326,10 +326,14 @@ def complete(model, result):
         installed = result.status != "infeasible" and (
             native is None or not math.isfinite(native) or certificate.bound > native
         )
+        if installed and internal is not None and math.isfinite(internal):
+            # A certificate above the incumbent contradicts its allowances: it is
+            # refused, never capped at the incumbent.
+            if certificate.bound > internal:
+                installed = False
+                state.crossed = True
         if installed:
             value = certificate.bound
-            if internal is not None and math.isfinite(internal):
-                value = min(value, internal)
             result.bound = sign * value
             result.bound_valid = True
             result.bound_source = "root_relaxation"

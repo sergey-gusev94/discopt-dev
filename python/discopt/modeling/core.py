@@ -6148,20 +6148,10 @@ _SOLVE_DEPTH: _contextvars.ContextVar[int] = _contextvars.ContextVar(
 )
 
 
-def _open_feature_bounds():
-    """Start recording feature bounds in the outermost ``Model.solve``."""
-    if _SOLVE_DEPTH.get() == 1:
-        from discopt.solvers import _publication
+def _close_feature_bounds():
+    from discopt.solvers import _publication
 
-        _publication.open_feature_bounds()
-
-
-def _close_feature_bounds(model, result):
-    """Compare them with its final incumbent (:mod:`discopt.solvers._publication`)."""
-    if _SOLVE_DEPTH.get() == 1 and isinstance(result, SolveResult):
-        from discopt.solvers import _publication
-
-        _publication.close_feature_bounds(model, result)
+    _publication.close_feature_bounds()
 
 
 def _counts_solve_depth(fn):
@@ -6178,6 +6168,8 @@ def _counts_solve_depth(fn):
         finally:
             if _dissection_layouts_entry.AVAILABLE:
                 _dissection_layouts_entry.end(self)
+            if _SOLVE_DEPTH.get() == 1:
+                _close_feature_bounds()
             _SOLVE_DEPTH.reset(token)
 
     return wrapper
@@ -6327,6 +6319,10 @@ def _solve_entry_scope(fn, model):
     Model.solve also uses this wrapper, but only solve_model owns the certificate.
     """
     with _solve_owns_model(model) as owner:
+        if owner and _SOLVE_DEPTH.get() == 1:
+            from discopt.solvers import _publication
+
+            _publication.open_feature_bounds()
         frustrated = _frustrated_cycles.enabled()
         if frustrated:
             _frustrated_cycles.begin(model)
@@ -6395,6 +6391,7 @@ def _solve_leaves_model_unchanged(fn):
                 _attach_block_duals(model, result)
                 if _dissection_layouts_entry.AVAILABLE:
                     result = _dissection_layouts_entry.finish(model, result)
+                _check_feature_bounds(model, result)
             return result
 
         return wrapper
@@ -6460,6 +6457,7 @@ def _solve_leaves_model_unchanged(fn):
             _attach_block_duals(model, result)
             if _dissection_layouts_entry.AVAILABLE:
                 result = _dissection_layouts_entry.finish(model, result)
+            _check_feature_bounds(model, result)
         return result
 
     # Preserve the ownership frame's capacity in both switch modes. CPython's
@@ -6471,6 +6469,13 @@ def _solve_leaves_model_unchanged(fn):
         from discopt._relax._chordal_shor_hooks import owner_wrapper
         return owner_wrapper(wrapper)
     return wrapper
+
+
+def _check_feature_bounds(model: "Model", result) -> None:
+    """Every feature bound of this problem against its final incumbent (owner exit)."""
+    from discopt.solvers import _publication
+
+    _publication.check_feature_bounds(model, result)
 
 
 def _attach_block_duals(model: "Model", result: "SolveResult") -> None:
@@ -10425,7 +10430,6 @@ class Model:
         TypeError
             If *initial_solution* contains non-Variable keys.
         """
-        _open_feature_bounds()
         _t_solve0 = _boolean_levels_entry.attempt(locals())
         if _t_solve0 is not None:
             return _t_solve0
@@ -10582,7 +10586,6 @@ class Model:
                 # describe the recentred model).
                 if result.objective is not None and result.x is not None:
                     self._reconcile_objective_with_model(result)
-                _close_feature_bounds(self, result)
                 if result.x is not None:
                     from discopt._evaluator_cache import solution_state_fingerprint
 
@@ -12354,8 +12357,6 @@ class Model:
             and result.x is not None
         ):
             self._reconcile_objective_with_model(result)
-        # Every feature bound installed during this solve, against the final incumbent.
-        _close_feature_bounds(self, result)
 
         # --- #1313: remember the point this model was solved to ---------------- #
         # ``Model.sensitivity()`` runs its own local NLP, whose starting point

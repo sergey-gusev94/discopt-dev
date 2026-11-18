@@ -564,6 +564,9 @@ def attempt(model, p, options, deadline):
     absolute = 1e-6 if absolute is None else absolute
     done = z - L <= exact(absolute) or gap <= options.get("gap_tolerance", 1e-4)
     flip = -1 if p.maximize else 1
+    from discopt.solvers._publication import record_feature_bound
+
+    record_feature_bound("pedigree-lifting", flip * lf, model)
     return SolveResult(
         status="optimal" if done else "feasible",
         objective=flip * zf,

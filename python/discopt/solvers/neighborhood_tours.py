@@ -805,7 +805,7 @@ def finish(model, result):
             from discopt.solvers._publication import record_feature_bound
 
             pending._set_bound(proof.lower, valid=True, source="neighborhood_tours")
-            record_feature_bound("neighborhood-tours", proof.lower)
+            record_feature_bound("neighborhood-tours", proof.lower, model)
             pending.gap = gap
             acted = True
         pending.solver_stats = stats

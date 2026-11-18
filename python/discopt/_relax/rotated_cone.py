@@ -585,9 +585,10 @@ class SourceGuard:
                     result.gap_certified = False
                     result.termination = "source_bound_conflict"
                 else:
-                    from discopt.solvers._publication import record_feature_bound
+                    if model is not None:
+                        from discopt.solvers._publication import record_feature_bound
 
-                    record_feature_bound("allocation-projection", bound)
+                        record_feature_bound("allocation-projection", bound, model)
                     result.gap = max(
                         0.0, (self.best_objective - bound) / max(1.0, abs(self.best_objective))
                     )
@@ -601,6 +602,10 @@ class SourceGuard:
             result.gap = None
             result.gap_certified = False
             result.status = "unknown"
+        if self.best_x is None and model is not None and result.bound_valid:
+            from discopt.solvers._publication import record_feature_bound
+
+            record_feature_bound("allocation-projection", result.bound, model)
         result.constraint_duals = None  # oracle/split-row multipliers are not source multipliers
         return result
 

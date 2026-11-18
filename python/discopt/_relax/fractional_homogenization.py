@@ -1394,7 +1394,7 @@ def _solve_with_fractional(solve, model, args, kwargs):
             res = result_with(res, **values)
             # A module attribute, not an import here: this frame's locals are
             # part of the recorded solve-frame layout.
-            _publication.record_feature_bound("fractional-homogenization", sign * out.bound)
+            _publication.record_feature_bound("fractional-homogenization", sign * out.bound, model)
             if out.closed_by == "bound_native_incumbent":
                 res._judged_gap_tolerances = (gap, absolute)
             acted = True

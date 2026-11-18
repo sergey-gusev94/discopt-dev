@@ -1578,10 +1578,8 @@ def retain_bound(result, bound):
     ):
         return False
     from discopt.solvers._gap import reported_gap
-    from discopt.solvers._publication import record_feature_bound
 
     result._set_bound(bound, valid=True, source="root_relaxation")
-    record_feature_bound("facility-lagrangian", bound)
     result.root_bound = bound
     result.gap = result.root_gap = reported_gap(result.objective, bound)
     result.gap_certified = False
@@ -1716,6 +1714,10 @@ class _PreparedSolve:
             if _dissection_layouts_entry.AVAILABLE:
                 _dissection_layouts_entry.end(self.args[0])
         finally:
+            if not self.nested:
+                from discopt.solvers._publication import close_feature_bounds
+
+                close_feature_bounds()
             _SOLVE_DEPTH.reset(self.depth_token)
 
 

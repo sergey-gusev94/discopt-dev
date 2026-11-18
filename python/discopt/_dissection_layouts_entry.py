@@ -191,7 +191,7 @@ def finish(model, result):
         from discopt.solvers._publication import record_feature_bound
 
         result._set_bound(new_bound, valid=True, source="root_relaxation")
-        record_feature_bound("dissection-layouts", new_bound)
+        record_feature_bound("dissection-layouts", new_bound, model)
         acted = True
         result.root_bound = new_root
         result.gap = new_gap

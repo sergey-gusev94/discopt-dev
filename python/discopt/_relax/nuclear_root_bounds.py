@@ -925,10 +925,8 @@ def retain_bound(result, bound):
     ):
         return False
     from discopt.solvers._gap import reported_gap
-    from discopt.solvers._publication import record_feature_bound
 
     result._set_bound(bound, valid=True, source="root_relaxation")
-    record_feature_bound("nuclear-root-bounds", bound)
     result.root_bound = bound
     result.gap = result.root_gap = reported_gap(objective, bound)
     result.gap_certified = False
