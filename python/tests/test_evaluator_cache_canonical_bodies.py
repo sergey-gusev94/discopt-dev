@@ -1,0 +1,55 @@
+"""A body canonicalized in place must not keep its old cached evaluator (#2090)."""
+
+import discopt.modeling as dm
+import numpy as np
+import pytest
+from discopt._evaluator_cache import evaluator_fingerprint
+from discopt._tape_nlp_evaluator import TapeNLPEvaluator, make_evaluator
+from discopt.validation.feasibility import verify_point
+
+
+def _cancelling_model():
+    # Exactly (x - 2)**2. In binary64 2**53 + 1 rounds to 2**53, so the written form
+    # reads x = 1 as -2; solve-time canonicalization replaces it by the exact form.
+    big = 2.0**53
+    m = dm.Model("canonical_cache")
+    x = m.integer("x", lb=0, ub=4)
+    m.minimize((x - 2) ** 2 + 2 * ((big + x) - big - x))
+    return m
+
+
+@pytest.mark.unit
+def test_verify_point_after_solve_evaluates_the_canonical_objective():
+    m = _cancelling_model()
+    written = m._objective.expression
+    # Evaluating before the solve caches a tape of the written form.
+    assert verify_point(m, np.array([1.0]), with_objective=True).objective == -2
+    m.solve(time_limit=30)
+    assert m._objective.expression is not written, "the solve must canonicalize"
+    after = verify_point(m, np.array([1.0]), with_objective=True).objective
+    fresh = TapeNLPEvaluator(m).evaluate_objective(np.array([1.0]))
+    assert after == fresh == 1
+
+
+@pytest.mark.unit
+def test_a_body_replaced_in_place_rebuilds_the_evaluator():
+    m = dm.Model("body_swap")
+    x = m.continuous("x", lb=0, ub=4)
+    m.subject_to(x >= 1)
+    m.minimize(x)
+    before = make_evaluator(m)
+    fp = evaluator_fingerprint(m)
+    row = m._constraints[0]
+    row.body = row.body + 0  # a new body object on the same holder
+    assert evaluator_fingerprint(m) != fp
+    after_row = make_evaluator(m)
+    assert after_row is not before
+    m._objective.expression = m._objective.expression * 1
+    assert make_evaluator(m) is not after_row
+
+
+@pytest.mark.unit
+def test_an_unchanged_model_keeps_its_evaluator():
+    m = _cancelling_model()
+    m._canonicalize_like_terms()
+    assert make_evaluator(m) is make_evaluator(m)

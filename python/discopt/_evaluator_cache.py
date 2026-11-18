@@ -90,7 +90,14 @@ def evaluator_fingerprint(model: "Model") -> Fingerprint:
     parameters — as a :class:`Fingerprint`, which pins those objects so an
     ``id()`` in it can never be recycled onto a different object (#1329) —
     plus the Gauss-Newton flag — but NOT mutable variable bounds or
-    ``Parameter.value``. Two models with the same fingerprint can therefore share
+    ``Parameter.value``.
+
+    It also captures, and pins, the objective's expression and every row body.
+    Solve-time canonicalization (#2090) replaces a body in place, on the same
+    ``Objective`` or ``Constraint`` holder, by its exact canonical form. A key of
+    holders alone then serves a tape compiled from the replaced expression: an
+    evaluator cached before the solve (by ``verify_point``, say) keeps evaluating
+    the binary64-rounded form the rewrite exists to remove. Two models with the same fingerprint can therefore share
     one compiled evaluator across bound changes (every B&B node) and parameter
     re-binds.
 
@@ -109,6 +116,7 @@ def evaluator_fingerprint(model: "Model") -> Fingerprint:
     block_arrays = tuple(A for A, _x, _sense, _b, _name in _blocks)
     variables = tuple(model._variables)
     parameters = tuple(model._parameters)
+    expressions = (getattr(objective, "expression", None), *_row_bodies(constraints))
     key = (
         id(objective),
         tuple(id(c) for c in constraints),
@@ -120,10 +128,37 @@ def evaluator_fingerprint(model: "Model") -> Fingerprint:
         tuple(id(v) for v in variables),
         tuple(id(p) for p in parameters),
         bool(getattr(model, "_gauss_newton_hessian", False)),
+        tuple(id(e) for e in expressions),
     )
     # Every object whose id() is in `key` is pinned, so no id in it can be
     # recycled onto a different object while this fingerprint lives (#1329).
-    return Fingerprint(key, (objective, constraints, block_arrays, variables, parameters))
+    return Fingerprint(
+        key, (objective, constraints, block_arrays, variables, parameters, expressions)
+    )
+
+
+def _row_bodies(items) -> list:
+    """The body of every row in ``items``, nested rows included.
+
+    Mirrors ``_exact_polynomial.canonicalize_rows_in``, which rewrites these: a
+    ``Constraint``'s ``body``, an indicator's inner row, a disjunction's disjuncts,
+    and lists or tuples of those. Other items have no body that it rewrites.
+    """
+    bodies = []
+    stack = list(items)
+    while stack:
+        item = stack.pop()
+        if isinstance(item, (list, tuple)):
+            stack.extend(item)
+            continue
+        body = getattr(item, "body", None)
+        if body is not None:
+            bodies.append(body)
+        for attr in ("constraint", "disjuncts"):
+            inner = getattr(item, attr, None)
+            if inner is not None:
+                stack.append(inner)
+    return bodies
 
 
 def solution_state_fingerprint(model: "Model") -> tuple:
