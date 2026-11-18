@@ -1132,7 +1132,10 @@ def step(model, time_limit, gap_tolerance, abs_gap_tolerance, allowed=True):
     }
     if any(key.startswith("DISCOPT_") and key not in neutral for key in os.environ):
         return None
-    if not allowed or time_limit <= 0:
+    from discopt.solvers._publication import recentred
+
+    # A recentred twin's exact optimum is not the original model's.
+    if not allowed or time_limit <= 0 or recentred(model):
         return None
     started = time.perf_counter()
     result = Certificate()

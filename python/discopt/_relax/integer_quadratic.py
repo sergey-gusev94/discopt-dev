@@ -233,7 +233,10 @@ def _polynomial(expression, variables, work):
 
 def _capture(model, work):
     from discopt.modeling.core import Constraint, ObjectiveSense, VarType
+    from discopt.solvers._publication import recentred
 
+    if recentred(model):
+        raise _Decline
     variables = tuple(model._variables)
     if not 1 <= len(variables) <= 10 or len(model._constraints) > 16:
         raise _Decline

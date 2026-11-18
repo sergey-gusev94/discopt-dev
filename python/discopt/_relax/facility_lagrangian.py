@@ -1745,9 +1745,12 @@ def _exact_optimum(structure, patterns, bound, call, absolute, start):
     from discopt.modeling.core import SolveResult
     from discopt.solver import _gap_values_converged
     from discopt.solvers._gap import reported_gap
+    from discopt.solvers._publication import recentred
     from discopt.validation.feasibility import verify_point
 
     model = call.arguments["self"]
+    if recentred(model):
+        return None
     rel = float(call.arguments.get("gap_tolerance", 1e-4))
     epsilon = min(Q(absolute), Q(1, 10**9))
     point, interval, submitted = structure.witness(patterns)

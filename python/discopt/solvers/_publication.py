@@ -11,7 +11,8 @@ without paying the solver's tolerance allowances only as a proved optimum
   ``|v - m| <= min(abs_gap_tolerance, 1e-9)``, compared exactly;
 * no known point lies more than that below ``m`` (above it, for a
   maximization);
-* the published pair passes the solver's gap test.
+* the published pair passes the solver's gap test;
+* the attempt is not part of a recentred twin's solve (:func:`recentred`).
 
 The features run before any search, so the only possible incumbents are the
 caller's start points (``initial_point``, and the point in ``warm_start``) and
@@ -28,12 +29,43 @@ are removed again.
 from __future__ import annotations
 
 import math
+from contextlib import contextmanager
+from contextvars import ContextVar
 from fractions import Fraction
 
 import numpy as np
 
 #: The exception's cap on the closing gap, in objective units.
 CLOSING_CAP = Fraction(1, 10**9)
+
+
+# --- Recentred inner solves -------------------------------------------------------
+#
+# ``Model.solve`` may solve a recentred twin of the caller's model
+# (``modeling/_recentre.py``) and map its result back. The twin folds the shifted
+# constants in binary64, so it is not exactly the same function: a certificate
+# for the exactly feasible points of the twin is not one for the original model,
+# and the twin's evaluator prices a witness differently from the original's. No
+# proved optimum is therefore published from inside the twin's solve, including
+# from any model the solver derives from the twin there. The ordinary routes of
+# the twin's solve are unchanged.
+
+_RECENTRED_INNER: ContextVar = ContextVar("discopt_recentred_inner", default=False)
+
+
+@contextmanager
+def recentred_inner():
+    """Mark the code inside as part of a recentred twin's solve."""
+    token = _RECENTRED_INNER.set(True)
+    try:
+        yield
+    finally:
+        _RECENTRED_INNER.reset(token)
+
+
+def recentred(model=None) -> bool:
+    """Whether a solve of ``model`` here is part of a recentred twin's solve."""
+    return bool(_RECENTRED_INNER.get()) or bool(getattr(model, "_recentre_inner", False))
 
 
 #: Largest objective-plus-row tree, counted with every shared subexpression
@@ -204,8 +236,11 @@ def exact_optimum(model, x, bound, **options):
     """Return ``(objective, bound)`` to publish as a proved optimum, or None.
 
     See :func:`_exact_optimum`. A refusal removes the caches its native checks
-    attached to ``model``.
+    attached to ``model``. Inside a recentred twin's solve it always refuses
+    (:func:`recentred`).
     """
+    if recentred(model):
+        return None
     before = set(vars(model))
     published = _exact_optimum(model, x, bound, **options)
     if published is None:
