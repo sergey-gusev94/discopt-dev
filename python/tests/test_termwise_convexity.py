@@ -514,7 +514,6 @@ def test_verified_bound_pays_the_native_objective_evaluation_error(monkeypatch):
 @pytest.mark.parametrize("sense", ["min", "max"])
 @pytest.mark.parametrize("exponents", [(400, 400, 383, -600, -600), (-600, -600, 600, 600)])
 def test_a_folded_coefficient_out_of_range_refuses(sense, exponents):
-    import numpy as np
     from discopt._relax.convexity.termwise import verified_bound
 
     m = dm.Model()
