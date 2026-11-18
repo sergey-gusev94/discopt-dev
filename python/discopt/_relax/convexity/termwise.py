@@ -49,7 +49,7 @@ class Budget:
 
 
 def enabled() -> bool:
-    return os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "1").lower() in {"1", "true", "yes", "on"}
+    return os.environ.get("DISCOPT_TERMWISE_CONVEXITY", "0").lower() in {"1", "true", "yes", "on"}
 
 
 def _add(a: Poly, b: Poly, work: Budget) -> Poly:
