@@ -737,11 +737,24 @@ def test_fallback_keeps_a_default_absolute_tolerance():
     assert kwargs["abs_gap_tolerance"] is None and "gap_tolerance" not in kwargs
 
 
-@pytest.mark.parametrize("value", ["0", "false", "False", "off", "no"])
+@pytest.mark.parametrize("value", ["0", "false", "False", "off", "no", " true "])
 def test_float32_environment_refuses_before_jax_loads(monkeypatch, value):
     from discopt._relax.pedigree_lifting import binary64_evaluation
 
     monkeypatch.delitem(sys.modules, "jax", raising=False)
     monkeypatch.setenv("JAX_ENABLE_X64", value)
+    with pytest.raises(Refuse, match="binary64"):
+        binary64_evaluation()
+
+
+def test_jax_switched_to_64_bit_after_import_still_refuses(monkeypatch):
+    from types import SimpleNamespace
+
+    from discopt._relax.pedigree_lifting import binary64_evaluation
+
+    # Evaluators cached while JAX_ENABLE_X64=0 keep float32 constants.
+    monkeypatch.setenv("JAX_ENABLE_X64", "0")
+    jax = SimpleNamespace(config=SimpleNamespace(jax_enable_x64=True))
+    monkeypatch.setitem(sys.modules, "jax", jax)
     with pytest.raises(Refuse, match="binary64"):
         binary64_evaluation()

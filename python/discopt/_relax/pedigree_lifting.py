@@ -777,15 +777,15 @@ def binary64_evaluation():
     """Refuse unless the host's evaluators work in binary64.
 
     Every allowance here assumes binary64. Discopt sets JAX_ENABLE_X64=1 unless
-    the caller set it; JAX reads 0, false, no, off, f and n (any case) as
-    float32. Once JAX is loaded its configuration decides."""
-    jax = sys.modules.get("jax")
-    if jax is not None:
-        if not bool(jax.config.jax_enable_x64):
-            raise Refuse("evaluator is not binary64")
-        return
-    value = os.environ.get("JAX_ENABLE_X64", "1").strip().lower()
+    the caller set it, and JAX reads 1, true, yes, on, t and y (any case, no
+    surrounding spaces) as 64-bit. Both that setting and, once JAX is loaded,
+    its live configuration must be 64-bit: an evaluator built while JAX ran in
+    float32 keeps float32 constants after 64-bit mode is switched on later."""
+    value = os.environ.get("JAX_ENABLE_X64", "1").lower()
     if value not in ("1", "true", "yes", "on", "t", "y"):
+        raise Refuse("evaluator is not binary64")
+    jax = sys.modules.get("jax")
+    if jax is not None and not bool(jax.config.jax_enable_x64):
         raise Refuse("evaluator is not binary64")
 
 

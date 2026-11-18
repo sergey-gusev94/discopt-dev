@@ -787,17 +787,19 @@ def test_quadratic_row_underflow_is_paid():
     square = x[2] ** 2
     for e in [-170] * 6 + [-3] + [170] * 6 + [3]:
         square = square * 2.0**e
-    q = square * float(a[2][2]) + sum(float(a[i][i]) * x[i] ** 2 for i in range(len(x)) if i != 2)
+    # Scaled by 2^-5 so that the scaling bound stays finite.
+    s = 2.0**-5
+    q = square * float(a[2][2]) * s
+    q += sum(float(a[i][i]) * s * x[i] ** 2 for i in range(len(x)) if i != 2)
     q += sum(
-        float(2 * a[i][j]) * x[i] * x[j]
+        float(2 * a[i][j]) * s * x[i] * x[j]
         for i in range(len(x))
         for j in range(i + 1, len(x))
         if a[i][j]
     )
-    m.subject_to(q <= 0.5)
+    m.subject_to(q <= 0.5 * s)
     m.minimize(-1 - x[2])
-    try:
-        p = feature.plan(m, time.perf_counter() + 10)
-    except Refuse:
-        return
-    assert p.deep_gamma >= 8
+    p = feature.plan(m, time.perf_counter() + 10)
+    # The 2^-1022 loss is scaled back by 2^1023 (times 2^-5): the charge is
+    # at least 2^-2 in the scaled row's units.
+    assert p.deep_gamma >= Q(1, 4)
