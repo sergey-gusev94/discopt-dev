@@ -3,6 +3,8 @@
 import inspect
 from fractions import Fraction
 import itertools
+import contextlib
+import importlib
 import math
 import re
 import time
@@ -323,18 +325,67 @@ def test_constants_folded_in_another_order_refuse():
     ) is None
 
 
+_FEATURE = importlib.import_module("discopt._relax.diagonal_attainment")
+
+
+def _premise_model():
+    return _model()[0]  # a fractional power, so the premise is needed
+
+
+@contextlib.contextmanager
+def _flush_to_zero():
+    """Set FTZ and DAZ in this thread's MXCSR through glibc's fenv_t, then restore."""
+    import ctypes
+
+    libc = ctypes.CDLL(None)
+    saved = ctypes.create_string_buffer(32)  # x86_64 fenv_t; __mxcsr at byte 28
+    if libc.fegetenv(saved) != 0:
+        pytest.skip("no fegetenv")
+    changed = ctypes.create_string_buffer(saved.raw, 32)
+    mxcsr = ctypes.c_uint32.from_buffer(changed, 28)
+    mxcsr.value |= 0x8040
+    libc.fesetenv(changed)
+    try:
+        yield
+    finally:
+        libc.fesetenv(saved)
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize(
     "host", [("2.17", "x86_64", 0), ("2.39", "aarch64", 0), ("2.39", "x86_64", 0x400), None]
 )
-def test_libm_premise_is_checked_on_the_host(monkeypatch, host):
-    import discopt._relax.diagonal_attainment as feature
-
-    model, _ = _model()  # (x - 2)**4 and a fractional power need the premise
-    assert _prove(model) is not None or not feature._libm_premise()
+@pytest.mark.unit
+def test_libm_premise_refuses_other_hosts(monkeypatch, host):
     fake = None if host is None else (host[0], host[1], lambda: host[2])
-    monkeypatch.setattr(feature, "_libm_host", lambda: fake)
-    assert _prove(model) is None
+    monkeypatch.setattr(_FEATURE, "_libm_host", lambda: fake)
+    assert _prove(_premise_model()) is None
+
+
+@pytest.mark.unit
+def test_libm_premise_accepts_a_named_host(monkeypatch):
+    if not (_FEATURE._libm_provider() and _FEATURE._float_environment()):
+        pytest.skip("this host does not run glibc's libm in round-to-nearest")
+    monkeypatch.setattr(_FEATURE, "_libm_host", lambda: ("2.34", "x86_64", lambda: 0))
+    assert _prove(_premise_model()) is not None
+
+
+@pytest.mark.unit
+def test_libm_premise_refuses_another_libm_provider(monkeypatch):
+    monkeypatch.setattr(_FEATURE, "_libm_provider", lambda: False)
+    assert _prove(_premise_model()) is None
+
+
+@pytest.mark.unit
+def test_libm_premise_refuses_flush_to_zero():
+    import platform
+
+    if platform.machine() != "x86_64" or not _FEATURE._libm_premise():
+        pytest.skip("needs an x86_64 host that meets the premise")
+    with _flush_to_zero():
+        assert not _FEATURE._float_environment()
+        assert _prove(_premise_model()) is None
+    assert _FEATURE._float_environment()
 
 
 @pytest.mark.unit

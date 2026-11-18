@@ -388,22 +388,76 @@ _SMALL = Decimal.from_float(2.0**-500)
 @functools.lru_cache(maxsize=1)
 def _libm_host():
     """(glibc version, machine, fegetround) of this process, or None."""
-    import ctypes
-    import platform
-
     try:
+        import ctypes
+        import platform
+
         native = ctypes.CDLL(None)
         native.gnu_get_libc_version.restype = ctypes.c_char_p
         native.fegetround.restype = ctypes.c_int
         return native.gnu_get_libc_version().decode("ascii"), platform.machine(), native.fegetround
-    except (AttributeError, OSError, UnicodeError):
+    except (AttributeError, ImportError, OSError, UnicodeError):
         return None
 
 
+@functools.lru_cache(maxsize=1)
+def _libm_provider():
+    """True when exp, log and pow resolve to glibc's ``libm.so.6`` in this process,
+    as they do for the tape; a preloaded replacement resolves elsewhere."""
+    try:
+        import ctypes
+        import os
+
+        class _Info(ctypes.Structure):
+            _fields_ = [
+                ("fname", ctypes.c_char_p),
+                ("fbase", ctypes.c_void_p),
+                ("sname", ctypes.c_char_p),
+                ("saddr", ctypes.c_void_p),
+            ]
+
+        native = ctypes.CDLL(None)
+        native.dladdr.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Info)]
+        for name in ("exp", "log", "pow"):
+            info = _Info()
+            address = ctypes.cast(getattr(native, name), ctypes.c_void_p).value
+            if not native.dladdr(address, ctypes.byref(info)) or info.fname is None:
+                return False
+            if os.path.basename(info.fname.decode()) != "libm.so.6":
+                return False
+        return True
+    except (AttributeError, ImportError, OSError, UnicodeError, ValueError):
+        return False
+
+
+def _float_environment(one=1.0, quarter=2.0**-54, three=3 * 2.0**-54, tiny=2.0**-1022, least=5e-324):
+    """Round-to-nearest with gradual underflow in this thread's SSE unit.
+
+    glibc's ``fegetround`` reads the x87 control word only; these operations run
+    in the SSE unit the tape uses (arguments keep them out of constant folding).
+    """
+    up = 1.0000000000000002
+    return (
+        one + quarter == one
+        and one + three == up
+        and -one - quarter == -one
+        and -one - three == -up
+        and tiny * 0.5 != 0.0  # no flush-to-zero
+        and least + 0.0 != 0.0  # no denormals-are-zero
+    )
+
+
 def _libm_premise():
-    """True on a host the 4-ulp premise names, in round-to-nearest mode."""
+    """True on a host the 4-ulp premise names, with glibc's libm, round-to-nearest
+    and gradual underflow."""
     host = _libm_host()
-    return host is not None and (host[0], host[1]) in _LIBM_HOSTS and host[2]() == 0
+    return (
+        host is not None
+        and (host[0], host[1]) in _LIBM_HOSTS
+        and host[2]() == 0
+        and _libm_provider()
+        and _float_environment()
+    )
 
 
 def _native_error(nodes, root, domain, arithmetic, deadline):
@@ -664,6 +718,10 @@ def prove_diagonal_attainment(model, *, deadline, abs_gap_tolerance, admitted=No
         if not witness or any(
             abs(Fraction(witness.objective) - Fraction(end)) > closing for end in (lower, upper)
         ):
+            return None
+        # The floating-point environment may have changed while the tape was
+        # built and evaluated: the premise must still hold afterwards.
+        if any(key[0] in ("log", "exp", "**") for key, _, _ in nodes) and not _libm_premise():
             return None
         if time.perf_counter() >= deadline:
             return None
