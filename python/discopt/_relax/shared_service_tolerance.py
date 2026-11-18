@@ -20,7 +20,12 @@ from discopt.validation.feasibility import ABS_TOL, INT_TOL, BOUND_REL_TOL
 from discopt.solver import _SOURCE_BOX_TOL, _SOURCE_ROW_TOL, _TREE_INTEGRALITY_TOL
 
 U = Q(2)**-52
-TINY = Q(2)**-1074
+# Absolute error of one operation near zero. The smallest normal number, not
+# the smallest subnormal, also covers evaluators that flush subnormals to zero.
+TINY = Q(2)**-1022
+# Off-link coefficients stay within [1/SPAN, SPAN], so a later product scales
+# an earlier absolute error by at most SPAN**2.
+SPAN = Q(2)**100
 CHECK_EPS = Q(ABS_TOL)*(1+U)**3
 # The tree compares the computed violation with this binary64 value exactly.
 TREE_EPS = Q(_SOURCE_ROW_TOL)
@@ -189,7 +194,9 @@ def affine_magnitude(expr,columns,load,indicator,count=None):
         if j not in (load,indicator):raise Refuse()
         return (Q(j==load),Q(j==indicator),Q(0))
     if type(expr) is Constant:
-        return (Q(0),Q(0),abs(Q(float(expr.value))))
+        c=abs(Q(float(expr.value)))
+        if c and not 1/SPAN<=c<=SPAN:raise Refuse()
+        return (Q(0),Q(0),c)
     if type(expr) is UnaryOp and expr.op=='neg':return affine_magnitude(expr.operand,columns,load,indicator,count)
     if type(expr) is SumOverExpression:
         parts=[affine_magnitude(e,columns,load,indicator,count) for e in expr.terms]
@@ -199,8 +206,11 @@ def affine_magnitude(expr,columns,load,indicator,count=None):
     b=affine_magnitude(expr.right,columns,load,indicator,count)
     if expr.op in ('+','-'):return tuple(x+y for x,y in zip(a,b))
     if expr.op=='*':
-        if a[0]==a[1]==0:return tuple(a[2]*v for v in b)
-        if b[0]==b[1]==0:return tuple(b[2]*v for v in a)
+        if a[0]==a[1]==0:out=tuple(a[2]*v for v in b)
+        elif b[0]==b[1]==0:out=tuple(b[2]*v for v in a)
+        else:raise Refuse()
+        if any(v and not 1/SPAN<=v<=SPAN for v in out):raise Refuse()
+        return out
     raise Refuse()
 
 
@@ -233,7 +243,7 @@ def qualify(model,group,capacities,links,packing,work=None):
         if a<=rho*at:raise Refuse()
         # max(CHECK_EPS, TREE_EPS) pays the absolute part of both routes; rho
         # pays the verifier's scaled part and the evaluation error.
-        hi=(b*(1+dy)+abs(link.get((),0))+max(CHECK_EPS,TREE_EPS)+(2*n+8)*TINY+rho*(ay*(1+dy)+constant))/(a-rho*at)
+        hi=(b*(1+dy)+abs(link.get((),0))+max(CHECK_EPS,TREE_EPS)+(2*n+8)*TINY*SPAN**2+rho*(ay*(1+dy)+constant))/(a-rho*at)
         lb=Q(float(vs[m.load].lb));margin=Q(ABS_TOL)+Q(BOUND_REL_TOL)*abs(lb)
         lo=lb-margin-8*U*(abs(lb)+margin)-8*TINY
         if m.load in box:hi=min(hi,Q(box[m.load].hi))

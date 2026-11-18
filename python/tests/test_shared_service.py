@@ -199,7 +199,7 @@ def _tree_points(case):
 
 
 @pytest.mark.parametrize('case',['off','capacity','off-extreme','capacity-extreme','packing'])
-def test_source_points_the_tree_row_check_accepts_survive(case):
+def test_source_points_the_tree_row_check_accepts_survive(case,monkeypatch):
     """The tree accepts an absolute 1e-4 row violation, unrounded; the verifier does not.
 
     off: the link t0 <= y0 is violated by 9e-5 with y0 = 0. capacity: the
@@ -219,16 +219,38 @@ def test_source_points_the_tree_row_check_accepts_survive(case):
     scale=1e-5 if case=='packing' else 1.0
     m.subject_to(scale*sum(y)<=scale);m.minimize(s)
     rows=prepare(m,rounds=16)
+    n=len(m._constraints)
     if case=='packing':
+        # Without row gradients the tree drops its distance cap and keeps the
+        # absolute test alone; then it accepts two selectors.
+        import discopt.validation.feasibility as feasibility
+        def unavailable(*args,**kwargs):raise RuntimeError('no gradients')
+        monkeypatch.setattr(feasibility,'screen_jacobian',unavailable)
+        point=np.asarray([0,0,0,1,1],dtype=float)
+        assert _check_constraint_feasibility(make_evaluator(m),point,[-1e20]*n,[0.0]*n)
         assert not rows
         return
     point=np.asarray(_tree_points(case),dtype=float)
-    n=len(m._constraints)
     assert not verify_point(m,point).ok
     assert _check_constraint_feasibility(make_evaluator(m),point,[-1e20]*n,[0.0]*n)
     assert rows
     m._constraints.extend(rows)
     assert np.all(make_evaluator(m).evaluate_constraints(point)[n:]<0)
+
+
+def test_link_constants_that_can_pass_through_subnormals_refuse():
+    # Natively exact with gradual underflow; an evaluator that flushes
+    # subnormals to zero accepts t0 = 2**50 with y0 = 0.
+    m=Model();s=m.continuous('service',lb=0)
+    t=[m.continuous(f't{i}',lb=0,ub=math.inf) for i in range(2)]
+    y=[m.binary(f'y{i}') for i in range(2)]
+    m.subject_to((((t[0]*2.0**-550)*2.0**-540)*2.0**550)*2.0**540<=y[0])
+    m.subject_to(t[1]<=y[1])
+    m.subject_to(y[0]+y[1]<=1)
+    for i,alpha in enumerate((2.0**50,1.0)):
+        m.subject_to(s*t[i]+t[i]*y[i]-alpha*s*y[i]<=0)
+    m.minimize(s)
+    assert not prepare(m,rounds=1)
 
 
 def test_refuses_two_selection_packing_and_negative_bounds():
