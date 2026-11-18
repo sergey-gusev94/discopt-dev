@@ -109,11 +109,13 @@ class Input:
     linear: dict
     roots: dict
     constant: Q = Q(0)
-    # Per stored row: (|declared side|, |captured constant offset|). None means
-    # synthetic data whose stored side is the declared side.
+    # Per stored row: (|declared side|, sum of |constant leaves|, expression
+    # nodes). None means synthetic data whose stored side is the declared side.
     anchors: list | None = None
-    # Expression nodes of the objective, which bound its native evaluation error.
+    # Expression nodes and sum of |constant leaves| of the objective, which
+    # bound its native evaluation error. None means the captured constant.
     objective_nodes: int | None = None
+    objective_constants: Q | None = None
 
 
 def capture(model, work):
@@ -141,6 +143,9 @@ def capture(model, work):
         # Iterative traversal preserves each stored coefficient as an exact
         # dyadic number. Duplicate variable occurrences are refused, not merged.
         linear, roots, constant, pending = {}, {}, Q(0), [(expr, Q(1))]
+        # Native evaluation rounds each constant leaf before any cancellation,
+        # so its error scales with the leaves' magnitudes, not their sum.
+        magnitude = [Q(0)]
         count = 0
         while pending:
             node, factor = pending.pop()
@@ -158,6 +163,7 @@ def capture(model, work):
                 v = _real(node.value)
                 require(math.isfinite(v))
                 constant = work.exact(constant + factor * Q(v))
+                magnitude[0] = work.exact(magnitude[0] + abs(factor * Q(v)))
             elif kind is UnaryOp and node.op == "neg":
                 pending.append((node.operand, -factor))
             elif kind is SumOverExpression:
@@ -184,31 +190,35 @@ def capture(model, work):
                 and node.func_name == "sqrt"
                 and len(node.args) == 1
             ):
-                lin, rr, shift = expression(node.args[0])
+                lin, rr, shift, spread = expression(node.args[0])
                 require(not rr and len(lin) == 1 and shift >= 0 and factor >= 0)
+                # Error entering a root near zero grows like its square root;
+                # admit only constant shifts that do not cancel.
+                require(spread == shift)
                 k, coeff = next(iter(lin.items()))
                 require(coeff == 1 and k not in roots)
                 roots[k] = (factor, shift)
             else:
                 raise Refuse("expression")
-        return linear, roots, constant
+        return linear, roots, constant, magnitude[0]
 
     nodes = [0]
-    costs, roots, constant = expression(model._objective.expression, True)
+    costs, roots, constant, objective_constants = expression(model._objective.expression, True)
     objective_nodes = nodes[0]
     require(roots)
     rows = []
     anchors = []
     entries = 0
     for con in model._constraints:
-        a, rr, offset = expression(con.body)
+        before = nodes[0]
+        a, rr, offset, spread = expression(con.body)
         require(not rr and con.sense in ("==", "<=", ">="))
         rhs = float(con.rhs)
         require(math.isfinite(rhs))
         side = Q(rhs) - offset
         require(abs(side) < Q(float(SENTINEL_THRESHOLD)))
         rows.append(row(a, con.sense, side))
-        anchors.append((abs(Q(rhs)), abs(offset)))
+        anchors.append((abs(Q(rhs)), spread, nodes[0] - before))
         entries += len(a)
         require(entries <= 1_000_000)
     lower, upper, binary = [], [], set()
@@ -222,7 +232,18 @@ def capture(model, work):
             binary.add(k)
         else:
             require(v.var_type == VarType.CONTINUOUS)
-    return Input(lower, upper, binary, rows, costs, roots, constant, anchors, objective_nodes)
+    return Input(
+        lower,
+        upper,
+        binary,
+        rows,
+        costs,
+        roots,
+        constant,
+        anchors,
+        objective_nodes,
+        objective_constants,
+    )
 
 
 @dataclass
@@ -983,7 +1004,12 @@ class PaidProfile:
         sentinel = Q(float(SENTINEL_THRESHOLD))
 
         def beta(b):
-            return _ceil((Q(ABS_TOL) + Q(BOUND_REL_TOL) * abs(b)) * _SLACK + _TINY)
+            # The verifier's ABS_TOL + BOUND_REL_TOL*|b|, computed in binary64
+            # (fl(b - tol) is off by up to an ulp of |b| + tol), and the matrix
+            # check's ABS_TOL + 1e-9*|x|, which exceeds it near b = 0 by less
+            # than 1e-14 (its 2*eps*|x| floor never exceeds BOUND_REL_TOL*|b|).
+            tol = Q(ABS_TOL) + Q(BOUND_REL_TOL) * abs(b)
+            return _ceil((tol + Q(1, 10**14)) * _SLACK + 4 * _U * (abs(b) + tol) + _TINY)
 
         betas = {}
 
@@ -1004,7 +1030,7 @@ class PaidProfile:
                 # host also accepts values within the bound allowance.
                 accepted = lo - beta(lo) - iota <= value <= hi + beta(hi) + iota
                 require(accepted == s.allowed(v, value))
-        anchors = d.anchors or [(abs(r.rhs), Q(0)) for r in d.rows]
+        anchors = d.anchors or [(abs(r.rhs), Q(0), len(r.terms)) for r in d.rows]
         require(len(anchors) == len(d.rows))
         # Row allowances are upper bounds computed in binary64 with every
         # result rounded up: each operand is nonnegative, each product is moved
@@ -1019,41 +1045,48 @@ class PaidProfile:
 
         def cup(x):
             # Stored coefficients and sides repeat; convert each value once.
-            if x not in rounded:
-                rounded[x] = up(x)
-            return rounded[x]
+            # (Hashing a Fraction is slow; its reduced parts are a cheaper key.)
+            key = (x.numerator, x.denominator)
+            value = rounded.get(key)
+            if value is None:
+                value = rounded[key] = up(x)
+            return value
 
         tree, absolute = up(Q(_SOURCE_ROW_TOL)), up(Q(ABS_TOL))
         matrix_abs, matrix_rel, int_tol = up(Q(1e-6)), up(Q(1e-9)), up(iota)
         widen = up(_SLACK)
         eps = []
-        for r, (side, offset) in work.walk(zip(d.rows, anchors)):
-            work.charge(len(r.terms))
-            coefficients = [cup(abs(c)) for _, c in r.terms]
-            mags = [inc(c * ceiling[k]) for (k, _), c in zip(r.terms, coefficients)]
-            total = inc(math.fsum(mags))
-            scale = max([1.0, cup(side), cup(abs(r.rhs))] + mags)
-            # The allowance holds at the point with its binaries rounded: the
-            # verifier checks rows there, and the tree and matrix checks see the
-            # unrounded binaries, which move the row by at most `integral`.
-            integral = inc(
-                int_tol
-                * inc(math.fsum(c for (k, _), c in zip(r.terms, coefficients) if integer[k]))
-            )
-            threshold = max(
-                inc(absolute * scale),
-                inc(tree + integral),
-                inc(inc(matrix_abs + inc(matrix_rel * total)) + integral),
-            )
-            magnitude = inc(math.fsum([total, cup(side), cup(offset)]))
-            rounding = inc(cup(_gamma(2 * len(r.terms) + 8)) * magnitude)
-            e = inc(inc(threshold * widen) + rounding)
-            require(math.isfinite(e))
-            e = Q(e)
-            if r.terms and all(integer[k] for k, _ in r.terms):
-                # Lemma (rounding): the rounded binaries satisfy this row exactly.
-                require(e < _lattice([c for _, c in r.terms] + [r.rhs]))
-            eps.append(e)
+        try:
+            for r, (side, offset, count) in work.walk(zip(d.rows, anchors)):
+                work.charge(len(r.terms))
+                coefficients = [cup(abs(c)) for _, c in r.terms]
+                mags = [inc(c * ceiling[k]) for (k, _), c in zip(r.terms, coefficients)]
+                total = inc(math.fsum(mags))
+                scale = max([1.0, cup(side), cup(abs(r.rhs))] + mags)
+                # The allowance holds at the point with its binaries rounded: the
+                # verifier checks rows there, and the tree and matrix checks see the
+                # unrounded binaries, which move the row by at most `integral`.
+                integral = inc(
+                    int_tol
+                    * inc(math.fsum(c for (k, _), c in zip(r.terms, coefficients) if integer[k]))
+                )
+                threshold = max(
+                    inc(absolute * scale),
+                    inc(tree + integral),
+                    inc(inc(matrix_abs + inc(matrix_rel * total)) + integral),
+                )
+                magnitude = inc(math.fsum([total, cup(side), cup(offset)]))
+                rounding = inc(cup(_gamma(2 * max(count, len(r.terms)) + 8)) * magnitude)
+                e = inc(inc(threshold * widen) + rounding)
+                require(math.isfinite(e))
+                e = Q(e)
+                if r.terms and all(integer[k] for k, _ in r.terms):
+                    # Lemma (rounding): the rounded binaries satisfy this row exactly.
+                    require(e < _lattice([c for _, c in r.terms] + [r.rhs]))
+                eps.append(e)
+        except OverflowError as exc:
+            # math.fsum raises on an intermediate overflow.
+            raise Refuse("overflow") from exc
 
         def slack(P, zz, products):
             w, wp, M = next((w, wp, M) for PP, z, w, wp, M in products if (PP, z) == (P, zz))
@@ -1188,7 +1221,8 @@ class PaidProfile:
                 penalty += c * zero if c > 0 else -c * iota
             else:
                 require(not c)
-        magnitude = abs(d.constant) + sum(
+        constants = d.objective_constants
+        magnitude = (abs(d.constant) if constants is None else constants) + sum(
             (abs(c) * box[v] for v, c in work.walk(d.linear.items())), Q(0)
         )
         magnitude += sum(
@@ -1493,8 +1527,8 @@ def _incumbent_refusal(model, result, bound):
     return None
 
 
-def retain_bound(result, bound):
-    """Publish an independent proof without inventing an incumbent or a tree."""
+def _retainable(result, bound):
+    """Whether ``bound`` would replace the result's bound, before the guard."""
     if result.status not in (
         "time_limit",
         "node_limit",
@@ -1503,16 +1537,21 @@ def retain_bound(result, bound):
         "no_feasible_point",
     ):
         return False
-    if result.objective is not None and (
-        not math.isfinite(result.objective) or result.objective < bound
-    ):
-        return False
     previous = result.bound
-    if (
+    return not (
         result.bound_valid
         and previous is not None
         and math.isfinite(previous)
         and previous >= bound
+    )
+
+
+def retain_bound(result, bound):
+    """Publish an independent proof without inventing an incumbent or a tree."""
+    if not _retainable(result, bound):
+        return False
+    if result.objective is not None and (
+        not math.isfinite(result.objective) or result.objective < bound
     ):
         return False
     from discopt.solvers._gap import reported_gap
@@ -1610,8 +1649,10 @@ class _PreparedSolve:
         result = self.result
         acted = self.closed
         if not self.closed:
-            if self.bound is not None:
+            if self.bound is not None and _retainable(result, down(self.bound)):
+                started = time.perf_counter()
                 refusal = _incumbent_refusal(self.args[0], result, down(self.bound))
+                self.elapsed += time.perf_counter() - started
                 if refusal is None:
                     acted = retain_bound(result, down(self.bound))
                 else:
@@ -1628,9 +1669,13 @@ class _PreparedSolve:
         if self.exact is not None:
             if result.solver_stats is None:
                 result.solver_stats = {}
-            result.solver_stats["facility-lagrangian/exact_lower"] = down(self.exact)
+            stats = result.solver_stats
+            stats["facility-lagrangian/exact_lower"] = down(self.exact)
             if self.bound is not None:
-                result.solver_stats["facility-lagrangian/lower"] = down(self.bound)
+                stats["facility-lagrangian/paid_lower"] = down(self.bound)
+            if acted:
+                # The bound this feature installed in the result.
+                stats["facility-lagrangian/lower"] = result.bound
         print(
             f"[feature] name=facility-lagrangian applicable={int(self.applicable)} "
             f"acted={int(acted)} seconds={self.elapsed:.9f}",

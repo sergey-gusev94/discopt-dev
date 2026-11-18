@@ -344,7 +344,7 @@ accepted=1e8*math.sqrt(3-1e-6)
 # At this scale no witness is within 1e-9 of the certificate, so the feature
 # publishes no exact optimum, and its retained bound is the paid one.
 assert r.algorithm_route != 'facility-lagrangian certificate', r
-assert r.solver_stats['facility-lagrangian/lower'] <= accepted, r
+assert r.solver_stats['facility-lagrangian/paid_lower'] <= accepted, r
 """
     subprocess.run(
         [sys.executable, "-c", code],
@@ -795,3 +795,74 @@ def test_no_plan_keeps_budget_and_reported_prework(monkeypatch, recognized):
     result = feature.enabled_solve(_counts_solve_depth(host))(model, **options)
     assert last_solve_prework_seconds() == 2.0
     assert result.wall_time == result.python_time == 8.0  # real gate time is still reported
+
+
+def _stubbed(m, status="time_limit", **fields):
+    """Run the feature around a host that returns ``status`` with no search."""
+    import discopt._relax.facility_lagrangian as facility
+    from discopt.modeling.core import SolveResult, _counts_solve_depth
+
+    def host(self, time_limit=60, gap_tolerance=1e-4, **kwargs):
+        return SolveResult(status=status, **fields)
+
+    return facility.enabled_solve(_counts_solve_depth(host)).__get__(m, type(m))()
+
+
+def _one_item_core(objective, aggregate=None):
+    import discopt.modeling as dm
+
+    m = dm.Model()
+    y, z = m.binary("y"), m.binary("z")
+    s = m.continuous("s", lb=0, ub=10)
+    m.subject_to(z == 1)
+    m.subject_to(z <= y)
+    m.subject_to((s - 3 * z) == 0 if aggregate is None else aggregate(s, z) == 0)
+    m.minimize(objective(dm, s))
+    return m
+
+
+def test_cancelling_objective_constants_are_paid():
+    import numpy as np
+    from discopt.validation.feasibility import verify_point
+
+    # The host rounds 1e8*sqrt(3) + 2**84 before subtracting 2**84: value 0.
+    m = _one_item_core(lambda dm, s: (1e8 * dm.sqrt(s) + 2**84) - 2**84)
+    verdict = verify_point(m, np.array([1.0, 1.0, 3.0]), with_objective=True)
+    assert verdict.ok and verdict.objective == 0.0
+    result = _stubbed(m)
+    assert result.bound is None or result.bound <= verdict.objective
+
+
+def test_cancelling_row_constants_are_paid():
+    # Evaluated literally, ((s - 3z) + 2**56) - 2**56 == 0 accepts s = 0 at z = 1.
+    m = _one_item_core(lambda dm, s: 1e8 * dm.sqrt(s), lambda s, z: ((s - 3 * z) + 2**56) - 2**56)
+    result = _stubbed(m)
+    assert result.bound is None or result.bound <= 0.0
+
+
+def test_root_argument_with_cancelling_constants_refuses():
+    m = _one_item_core(lambda dm, s: 1e8 * dm.sqrt((s + 2**55) - 2**55))
+    with pytest.raises(Refuse):
+        capture(m, Work())
+
+
+def test_overflowing_allowance_refuses():
+    m = _one_item_core(lambda dm, s: dm.sqrt(s), lambda s, z: 1e308 * s - 1e308 * z)
+    with pytest.raises(Refuse):
+        PaidProfile(Structure(capture(m, Work()), Work()))
+
+
+def test_verified_incumbent_below_the_paid_bound_is_reported(monkeypatch, capsys):
+    import discopt._relax.facility_lagrangian as facility
+
+    m = _one_item_core(lambda dm, s: dm.sqrt(s))
+    monkeypatch.setattr(facility.PaidProfile, "certify", lambda self, prices: Q(5))
+    monkeypatch.setattr(
+        facility, "master", lambda st, work: (st.certify([0.0]), [0.0], None, {"stop": "test"})
+    )
+    x = {"y": 1.0, "z": 1.0, "s": 3.0}  # feasible, value sqrt(3) < 5
+    result = _stubbed(
+        m, status="feasible", objective=math.sqrt(3), x=x, bound=0.0, bound_valid=True
+    )
+    assert result.bound == 0.0
+    assert "refused=contract-failure" in capsys.readouterr().err
