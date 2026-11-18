@@ -35,7 +35,7 @@ _INTEGRALITY_TOLERANCE = Fraction(1, 100_000)
 #: Doubling covers floating-point rounding in the solver's own evaluation.
 _MARGIN_FACTOR = 2
 #: The largest objective gap a proved optimum may close with (PROTOCOL.md).
-_CLOSING_GAP = Fraction(1e-9)
+_CLOSING_GAP = Fraction(1, 10**9)
 
 
 class _Decline(Exception):
@@ -330,8 +330,12 @@ def _feasible(rows, point, work):
     return True
 
 
-def _minimize(polynomial, rows, bounds, work):
-    """Enumerate the strict incumbent ellipsoid using exact LDL arithmetic."""
+def _minimize(polynomial, rows, bounds, work, excluded=None):
+    """Enumerate the strict incumbent ellipsoid using exact LDL arithmetic.
+
+    A list given as ``excluded`` receives ``(value, point)`` for every point a
+    row excluded while its value was below the incumbent's.
+    """
     n = len(bounds)
     matrix = [[Fraction(0) for _ in bounds] for _ in bounds]
     linear = [polynomial.get((i,), Fraction(0)) for i in range(n)]
@@ -389,6 +393,8 @@ def _minimize(polynomial, rows, bounds, work):
             best_point = point
             best_value = _evaluate(polynomial, point, work)
             break
+        if excluded is not None:
+            excluded.append((_evaluate(polynomial, point, work), point))
     if best_point is None:
         raise _Decline
     point = [0] * n
@@ -399,10 +405,12 @@ def _minimize(polynomial, rows, bounds, work):
         work.check(spent)
         if i < 0:
             visited += 1
-            if _feasible(rows, point, work):
-                value = _evaluate(polynomial, point, work)
-                if value < best_value:
+            value = _evaluate(polynomial, point, work)
+            if value < best_value:
+                if _feasible(rows, point, work):
                     best_point, best_value = tuple(point), value
+                elif excluded is not None:
+                    excluded.append((value, tuple(point)))
             return
         remaining = best_value - minimum - spent
         if remaining <= 0:
@@ -482,6 +490,7 @@ def _try_solve(model, time_limit, gap_tolerance, abs_gap_tolerance, admitted):
 
     from discopt.modeling.core import SolveResult
     from discopt.solvers._gap import BOUND_INF, reported_gap
+    from discopt._tape_nlp_evaluator import make_evaluator
     from discopt.validation.feasibility import verify_point
 
     started = time.perf_counter()
@@ -490,7 +499,8 @@ def _try_solve(model, time_limit, gap_tolerance, abs_gap_tolerance, admitted):
         source = _capture(model, work)
         admitted.append(True)
         descriptor, bounds, polynomial, rows, sign = source
-        value, point, visited = _minimize(polynomial, rows, bounds, work)
+        excluded = []
+        value, point, visited = _minimize(polynomial, rows, bounds, work, excluded)
         if _capture(model, work) != source:
             raise _Decline
         if not all(saved[3] <= integer <= saved[4] for saved, integer in zip(descriptor, point)):
@@ -499,10 +509,24 @@ def _try_solve(model, time_limit, gap_tolerance, abs_gap_tolerance, admitted):
         bound = _rounded(sign * value, upward=sign == -1)
         if max(abs(objective), abs(bound)) >= BOUND_INF:
             raise _Decline
-        closing = min(Fraction(max(0.0, float(abs_gap_tolerance))), _CLOSING_GAP)
+        tolerance = float(abs_gap_tolerance)
+        closing = _CLOSING_GAP if tolerance >= 1e-9 else Fraction(max(0.0, tolerance))
         if abs(Fraction(objective) - Fraction(bound)) > closing:
             raise _Decline
-        if not verify_point(model, np.array([float(integer) for integer in point])):
+        evaluator = make_evaluator(model)
+        # The exact row screen reads simplified coefficients, while the native
+        # evaluator rounds the original expression. A point it excluded that
+        # would improve the result must also fail the native check.
+        for excluded_value, excluded_point in excluded:
+            work.check()
+            if excluded_value < value and verify_point(
+                model, np.array(excluded_point, dtype=float), evaluator=evaluator
+            ):
+                raise _Decline
+        witness = verify_point(
+            model, np.array(point, dtype=float), with_objective=True, evaluator=evaluator
+        )
+        if not witness or abs(Fraction(witness.objective) - Fraction(bound)) > closing:
             raise _Decline
         work.check()
     except (_Decline, OverflowError, ValueError, ZeroDivisionError):

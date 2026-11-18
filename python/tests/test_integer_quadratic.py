@@ -19,7 +19,7 @@ from discopt._relax.integer_quadratic import (
     _Work,
     try_solve,
 )
-from discopt.validation.feasibility import VerifyResult, verify_point
+from discopt.validation.feasibility import verify_point
 
 
 def _answer(model, **options):
@@ -159,6 +159,7 @@ def test_nonrepresentable_objective_uses_outward_bounds_and_honors_zero_gap():
     assert result is not None
     assert Fraction(result.bound) <= exact <= Fraction(result.objective)
     assert _answer(model, relative=0, absolute=0) is None
+    assert _answer(model, relative=1e-4, absolute=0) is None
 
 
 def test_operation_and_time_limits_publish_no_partial_proof():
@@ -325,7 +326,7 @@ def test_an_optimum_on_an_accepted_integer_outside_a_bound_refuses(lb, ub, cente
     assert _solve(model) is None
 
 
-@pytest.mark.parametrize("lb,ub", [(0.3 / 0.1 - 3 + 1e-15, 5), (0.1 + 0.2 - 0.3, 5)])
+@pytest.mark.parametrize("lb,ub", [(0.3 / 0.1 - 3 + 1e-15, 5), (0, 4.9999999)])
 def test_an_accepted_integer_outside_a_bound_that_is_not_optimal_is_covered(lb, ub):
     model = dm.Model()
     x = model.integer("x", lb=lb, ub=ub)
@@ -334,14 +335,33 @@ def test_an_accepted_integer_outside_a_bound_that_is_not_optimal_is_covered(lb, 
     assert result is not None and result.objective == pytest.approx(0.140625)
 
 
-def test_the_bound_allowance_scales_with_the_bound():
-    """Regression: the verifier accepts x = 10000 for lb = 10000.01 (allowance
-    1e-6 + 1e-4 * 10000.01), at objective 0; the fixed 2.2e-4 margin certified 1."""
+@pytest.mark.parametrize(
+    "lb,ub,target,accepted_x", [(10000.01, 10002, 10000, 10000), (10000, 10005, 9000, 9999)]
+)
+def test_the_bound_allowance_scales_with_the_bound(lb, ub, target, accepted_x):
+    """Regression: the verifier allows 1e-6 + 1e-4 * |b| outside a bound, so it
+    accepts x = 10000 for lb = 10000.01 at objective 0, where the fixed 2.2e-4
+    margin certified 1, and x = 9999 for lb = 10000, where 1e6 was certified."""
     model = dm.Model()
-    x = model.integer("x", lb=10000.01, ub=10002)
-    model.minimize((x - 10000) ** 2)
-    accepted = verify_point(model, np.array([10000.0]), with_objective=True)
-    assert accepted and accepted.objective == 0
+    x = model.integer("x", lb=lb, ub=ub)
+    model.minimize((x - target) ** 2)
+    accepted = verify_point(model, np.array([float(accepted_x)]), with_objective=True)
+    assert accepted and accepted.objective < (math.ceil(lb) - target) ** 2
+    assert _solve(model) is None
+
+
+def test_a_row_excluded_exactly_but_accepted_natively_refuses():
+    """Native evaluation rounds 2**60 + 4097 to 2**60 + 4096, so the verifier
+    accepts x = 4097 (an accepted integer above ub) at 0.0625, below 0.5625."""
+    from discopt.modeling.core import Constant
+
+    big = float(2**60)
+    model = dm.Model()
+    x = model.integer("x", lb=4095, ub=4096.99)
+    model.subject_to((big + x) ** 2 <= Constant(big + 4096) ** 2)
+    model.minimize((x - 4096.75) ** 2)
+    accepted = verify_point(model, np.array([4097.0]), with_objective=True)
+    assert accepted and accepted.objective == 0.0625
     assert _solve(model) is None
 
 
@@ -356,13 +376,12 @@ def test_an_outward_pair_wider_than_the_closing_gap_refuses():
     assert result is not None and 0 < result.objective - result.bound <= 1e-9
 
 
-def test_an_optimum_failing_the_native_check_refuses(monkeypatch):
+def test_an_optimum_whose_native_objective_is_not_finite_refuses():
+    """The exact objective is 1, but native evaluation overflows to nan."""
     model = dm.Model()
-    x = model.integer("x", lb=0, ub=5)
-    model.minimize((x - 2.625) ** 2)
-    monkeypatch.setattr(
-        "discopt.validation.feasibility.verify_point", lambda *a, **k: VerifyResult(False)
-    )
+    x = model.integer("x", lb=1, ub=1)
+    model.minimize(x * x + ((1e308 * x) * 4 - (4 * x) * 1e308))
+    assert not verify_point(model, np.array([1.0]), with_objective=True)
     assert _solve(model) is None
 
 
