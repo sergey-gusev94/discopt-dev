@@ -242,6 +242,11 @@ def _check_unbounded_row(parsed, side, limits, occurrences, work):
         raise Refusal("unbounded scaled row")
     if sum(abs(a[i]) > 1 for i in unknown) > 1:
         raise Refusal("unbounded scaled row")
+    # Matrix checks re-test positive overflow against a representability floor
+    # |a_i| * (2**-51 * |x_i|). Keep that floor finite even at MAX_FLOAT;
+    # otherwise +inf > +inf is false and the matrix route can accept it.
+    if any(abs(a[i]) > 2**50 for i in unknown):
+        raise Refusal("unbounded scaled row")
     remainder = abs(side - c) + cmag + sum(v * limits[i] for i, v in mag.items() if i not in unknown)
     if remainder > 2**900:
         raise Refusal("unbounded scaled row")

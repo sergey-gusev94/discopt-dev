@@ -966,6 +966,12 @@ def test_two_input_scaling_rows_keep_unbounded_flow_relations():
         _affine(z-2*x,offsets,Work(),limits,side=Q(2**901))
     with pytest.raises(Refusal,match="unbounded product operand"):
         _affine((x+z)*0.5,offsets,Work(),limits,side=Q(0))
+    # The matrix route's representability floor must itself remain finite.
+    with pytest.raises(Refusal, match="unbounded scaled row"):
+        _affine(float(2**100)*x, offsets, Work(), limits, side=Q(1))
+    edge = _affine(float(2**50)*x, offsets, Work(), limits, side=Q(1))
+    floor = float(edge[0][0]) * (2**-51 * np.finfo(float).max)
+    assert np.isfinite(floor)
 
 
 def test_full_choice_hull_with_row_bounded_expanding_input():
