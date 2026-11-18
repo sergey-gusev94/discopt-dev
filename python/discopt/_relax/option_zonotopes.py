@@ -272,9 +272,7 @@ def _check_environment():
         raise Refusal("unsupported binary64 or rounding mode")
     if not _gradual_underflow():
         raise Refusal("nonstandard subnormal mode")
-    from discopt._tape_nlp_evaluator import tape_backend_requested
-    if (os.environ.get("DISCOPT_NLP_EVAL", "tape").strip().lower() != "tape"
-            or not tape_backend_requested()):
+    if os.environ.get("DISCOPT_NLP_EVAL", "tape").strip().lower() != "tape":
         raise Refusal("unsupported evaluator")
 
 
@@ -290,8 +288,10 @@ def _gradual_underflow():
 def _check_tape(model):
     # Non-cached construction leaves source caches untouched. An available
     # POUNCE can still decline this particular model and fall back to JAX.
-    from discopt._tape_nlp_evaluator import try_build
+    from discopt._tape_nlp_evaluator import tape_backend_requested, try_build
 
+    if not tape_backend_requested():
+        raise Refusal("unsupported evaluator")
     if try_build(model) is None:
         raise Refusal("unsupported evaluator model")
 

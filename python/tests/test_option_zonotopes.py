@@ -869,3 +869,14 @@ def test_tape_reassociated_overflow_chain_cannot_publish_excluding_cuts():
     assert verify_point(m, point).ok
     cuts, _ = prepare(m)
     assert all(sum(Q(v)*Q(float(point[i])) for i,v in c.items()) <= Q(b) for c,b in cuts)
+
+
+def test_inapplicable_models_do_not_import_the_ordinary_solve_backend(monkeypatch):
+    import discopt._tape_nlp_evaluator as tape
+    m = dm.Model()
+    x = m.continuous("x", lb=0, ub=1)
+    m.minimize(x)
+    def extra_import():
+        raise AssertionError("shared backend import charged to a refused gate")
+    monkeypatch.setattr(tape, "tape_backend_requested", extra_import)
+    assert prepare(m) == ([], [])
