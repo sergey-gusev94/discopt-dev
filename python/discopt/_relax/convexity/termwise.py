@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 import math
 import os
+import sys
 import time
 
 from discopt.modeling.core import BinaryOp, Constant, Constraint, FunctionCall, UnaryOp, Variable
@@ -1460,7 +1461,9 @@ def _objective_error(model, indices, box, work):
                 continue
             seen.add(id(node))
             if isinstance(node, Variable):
-                found.add(indices.get(id(node)))
+                if node.size != 1 or id(node) not in indices:
+                    raise Refuse("objective operation")
+                found.add(indices[id(node)])
             elif isinstance(node, BinaryOp):
                 stack.extend((node.left, node.right))
             elif isinstance(node, UnaryOp):
@@ -1557,6 +1560,21 @@ def verified_bound(model, point, deadline):
     state = getattr(model, "_termwise_proofs", None)
     if state is None or not state.acted or model._objective is None or point is None:
         return None
+    # On a fresh thread, with the caller's recursion limit and the deep-recursion
+    # stack. CPython 3.12 keeps frames in 16 KiB chunks and frees a chunk as soon
+    # as it empties, so a hot call that straddles a chunk boundary maps and unmaps
+    # one on every call; where the caller's stack happens to end decides this.
+    # Inside a solve, the arki0019 charge took 1.1-4.6 s by call depth alone, and
+    # strace counted 242k chunk mmap/munmap pairs at a bad depth.
+    from .rules import _run_with_deep_recursion
+
+    return _run_with_deep_recursion(
+        lambda: _verified_bound(model, state, point, deadline),
+        depth_need=sys.getrecursionlimit() + 1,
+    )
+
+
+def _verified_bound(model, state, point, deadline):
     try:
         import numpy as np
         from scipy.optimize import linprog, OptimizeWarning
