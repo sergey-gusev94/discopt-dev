@@ -1552,3 +1552,20 @@ def test_work_counters_are_the_sum_of_both_solves(winner):
     assert result.mip_count == 5
     assert result.solver_stats["lp/iters"] == 30.0
     assert result.status == "time_limit"
+
+
+def test_strict_dominance_must_exceed_the_objective_integrality_shift():
+    model = dm.Model()
+    x, y = model.binary("x"), model.binary("y")
+    # Fixing x = 0 improves F by 1e-3 on the exact cube, but a point within
+    # the integrality tolerance moves F by up to 2e-5 * 1e4.
+    model.minimize(1e-3 * x + 1e4 * x * y)
+    poly = {(0,): Fraction(1, 1000), (0, 1): Fraction(10_000)}
+    budget = aliases._Budget(time.perf_counter(), 60.0)
+    assert aliases._strict_relations(poly, 2, {}, budget) == [(0, None, 0)]
+    assert aliases._strict_relations(poly, 2, {}, budget, Fraction(1, 1000)) == []
+    assert aliases.prepare(model) is None
+    # A margin above the shift still reduces.
+    model.minimize(10 * x + 1e4 * x * y)
+    plan = aliases.prepare(model)
+    assert plan is not None and plan.kind == "strict"

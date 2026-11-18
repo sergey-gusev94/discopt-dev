@@ -340,6 +340,20 @@ def _margin(scale: Fraction, budget: _Budget) -> Fraction:
     return budget.number(_MARGIN_FACTOR * (tolerance + 2 * _INTEGRALITY_TOLERANCE * scale))
 
 
+def _dominance_shift(scale: Fraction, size: tuple[int, float]) -> Fraction:
+    """How far below a binary point the solver may price an accepted point near it.
+
+    ``scale`` is the objective's scale from :func:`_polynomial` before ``x*x ==
+    x`` and cancellation. A coordinate within the integrality tolerance moves
+    the objective by at most ``2 * eps * scale`` (see :func:`_margin`). Native
+    evaluation errs by at most ``operations * 2**-52 * magnitude`` at a binary
+    point, and the near point's products exceed it by a factor below 1.001.
+    Doubling the sum covers the error at both points.
+    """
+    rounding = Fraction(size[0]) * Fraction(size[1]) / 2**52
+    return 2 * (2 * _INTEGRALITY_TOLERANCE * scale + rounding)
+
+
 def _objective_bands(size: tuple[int, float], objective: Poly, quotient: Poly) -> tuple:
     """Two bands for a binary64 objective value at a binary point, exact as Fractions.
 
@@ -415,6 +429,7 @@ def _strict_relations(
     n: int,
     fixed: dict[int, int],
     budget,
+    shift: Fraction = Fraction(0),
 ) -> list[tuple[int, int | None, int]]:
     """Return chronological original-coordinate identities for cube minimizers.
 
@@ -428,6 +443,11 @@ def _strict_relations(
     Strict field or bond dominance gives a strictly improving single-spin
     flip at every violating point.  Each reduction therefore retains every
     minimizer.  Sparse substitutions preserve that claim inductively.
+
+    A reduction is made only when the flip improves ``F`` by more than
+    ``shift``. A point the solver accepts near a removed binary point prices
+    at most ``shift`` below it (see :func:`_dominance_shift`), so it is no
+    better than the kept point the flips reach.
     """
     # All dominance tests are homogeneous. A common positive exact scale lets
     # the hot sparse kernel use integers instead of allocating a Fraction for
@@ -439,6 +459,9 @@ def _strict_relations(
             scale = math.lcm(scale, value.denominator)
             budget.number(scale)
     zero = 0
+    # A margin m in these integer units (``scale`` times 4F's coefficients)
+    # is an improvement of F by m / (2 * scale).
+    need = 2 * scale * shift
 
     def checked(value: int) -> int:
         budget.number(value)
@@ -495,7 +518,7 @@ def _strict_relations(
         if i not in field:
             continue
         hi = field[i]
-        if abs(hi) > radius[i]:
+        if abs(hi) - radius[i] > need:
             # z_i = -sign(H_i).  Constants need not be accumulated because
             # the caller reconstructs the original objective quotient.
             spin = -1 if hi > 0 else 1
@@ -525,7 +548,7 @@ def _strict_relations(
         if best_j is None:
             continue
         remainder = checked(radius[i] - best_abs)
-        if best_abs <= checked(abs(hi) + remainder):
+        if best_abs - checked(abs(hi) + remainder) <= need:
             continue
 
         j = best_j
@@ -663,7 +686,8 @@ def _prepare(
     roots = [model._objective.expression] + [row.body for row in constraints]
     _validate_sources(roots, owned, budget)
     objective_size: list[tuple[int, float]] = []
-    objective = _polynomial(roots[0], owned, budget, size=objective_size)
+    objective_scale: list[Fraction] = []
+    objective = _polynomial(roots[0], owned, budget, objective_scale, objective_size)
     scales: list[Fraction] = []
     rows = [(_polynomial(row.body, owned, budget, scales), row.sense) for row in constraints]
     if admitted is not None:
@@ -677,7 +701,11 @@ def _prepare(
         cube_objective = _quotient(objective, aliases, budget) if fixed else objective
         sign = -1 if model._objective.sense == ObjectiveSense.MAXIMIZE else 1
         proposed = _strict_relations(
-            {k: sign * v for k, v in cube_objective.items()}, len(variables), fixed, budget
+            {k: sign * v for k, v in cube_objective.items()},
+            len(variables),
+            fixed,
+            budget,
+            _dominance_shift(objective_scale[0], objective_size[0]),
         )
     relations = [relation for relation in proposed if aliases.add(relation)]
     if not relations:
