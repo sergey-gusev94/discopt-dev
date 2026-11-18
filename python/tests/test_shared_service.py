@@ -312,6 +312,11 @@ def test_constant_chains_that_fold_out_of_range_refuse():
     assert type(folded) is not Constant
     m._constraints[-2]=2.0**-14*(y[0]+y[1])+x*folded<=2.2069e-5
     assert not prepare(m,rounds=1)
+    # A run folded through sums: c*(t + 0*y0), eleven times.
+    term=x
+    for _ in range(11):term=2.0**-100*(term+0.0*y[0])
+    m._constraints[-2]=2.0**-14*(y[0]+y[1])+term<=2.2069e-5
+    assert not prepare(m,rounds=1)
 
 
 def test_jax_evaluator_refuses(monkeypatch):

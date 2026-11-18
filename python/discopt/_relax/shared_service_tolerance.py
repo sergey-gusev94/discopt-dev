@@ -162,26 +162,38 @@ def _has_variable(expr,count):
     raise Refuse()
 
 
-def _constant_product(expr,count):
-    """Exact product of the constant factors of a product/quotient chain.
+def _multiplier_paths(expr,small,big,count):
+    """Refuse if the constant multipliers on a path can fold out of range.
 
-    Variable-free subtrees other than literals are refused before this runs,
-    so every constant run the tape can fold is a literal reached through
-    products, quotients and negations.
+    The tape may fold the constant multipliers on a path into one rounded
+    coefficient, across products, quotients, negations and sums, in any
+    order. small and big are the exact products of the multipliers below
+    and above 1 in magnitude; every subproduct lies between them.
     """
     count[0]+=1
-    if count[0]>256:raise Refuse()
-    v=_literal(expr)
-    if v is not None:return v
-    if type(expr) is UnaryOp and expr.op=='neg':return _constant_product(expr.operand,count)
-    if type(expr) is BinaryOp and expr.op=='*':
-        return _constant_product(expr.left,count)*_constant_product(expr.right,count)
-    if type(expr) is BinaryOp and expr.op=='/':
-        c=_literal(expr.right)
-        if c is not None:
-            if not c:raise Refuse()
-            return _constant_product(expr.left,count)/c
-    return Q(1)
+    if count[0]>4096:raise Refuse()
+    if small<Q(2)**-500 or big>Q(2)**500:raise Refuse()
+    if type(expr) in (Variable,Constant):return
+    if type(expr) is UnaryOp:return _multiplier_paths(expr.operand,small,big,count)
+    if type(expr) is SumOverExpression:
+        for e in expr.terms:_multiplier_paths(e,small,big,count)
+        return
+    if type(expr) is not BinaryOp:raise Refuse()
+    def scaled(c):
+        c=abs(c)
+        if not c:return small,big
+        return (small*c,big) if c<1 else (small,big*c)
+    if expr.op=='*':
+        a,b=_literal(expr.left),_literal(expr.right)
+        if a is not None:return _multiplier_paths(expr.right,*scaled(a),count)
+        if b is not None:return _multiplier_paths(expr.left,*scaled(b),count)
+    if expr.op=='/':
+        b=_literal(expr.right)
+        if b is not None:
+            if not b:raise Refuse()
+            return _multiplier_paths(expr.left,*scaled(1/b),count)
+    _multiplier_paths(expr.left,small,big,count)
+    _multiplier_paths(expr.right,small,big,count)
 
 
 def expression(expr, columns, box, count=None):
@@ -225,11 +237,6 @@ def expression(expr, columns, box, count=None):
             grads[j]=Interval(directed(g.lo-w,False),directed(g.hi+w,True))
         return Jet(value,Q(add_up(error,mul_up(gamma,magnitude),m*float(TINY))),grads)
     if type(expr) is not BinaryOp: raise Refuse()
-    if expr.op in ('*','/'):
-        # The tape may fold a run of constant factors into one coefficient;
-        # keep the exact product of the chain's constants in the normal range.
-        product=_constant_product(expr,[0])
-        if product and not Q(2)**-500<=abs(product)<=Q(2)**500:raise Refuse()
     a=expression(expr.left,columns,box,count)
     if expr.op=='**':
         if type(expr.right) is not Constant: raise Refuse()
@@ -313,6 +320,7 @@ def qualify(model,group,capacities,links,packing,work=None):
     from discopt._tape_nlp_evaluator import tape_backend_requested, try_build
     if not tape_backend_requested() or try_build(model) is None:raise Refuse()
     def evaluate(expr,columns,box):
+        _multiplier_paths(expr,Q(1),Q(1),[0])
         count=[0];jet=expression(expr,columns,box,count)
         work[0]+=count[0]
         if work[0]>20000:raise Refuse()
