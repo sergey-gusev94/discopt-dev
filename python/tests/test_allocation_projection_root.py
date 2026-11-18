@@ -5,6 +5,7 @@ frame layouts, including the default-on cone route.
 """
 
 import os
+import re
 import subprocess
 import sys
 import time
@@ -253,7 +254,7 @@ def test_uncertified_source_representation_refuses(bad):
         ap.recognize(m, time.perf_counter() + 5)
 
 
-def test_model_solve_delivers_floor_after_source_restore():
+def test_model_solve_retains_strongest_bound_after_source_restore():
     script = """
 import discopt
 m=discopt.Model()
@@ -265,14 +266,13 @@ m.minimize(2*x*x+y)
 rows=list(m._constraints)
 r=m.solve(time_limit=2,threads=1,max_nodes=1)
 assert r.bound_valid and 2.99 <= r.bound <= 3.001, r
-assert r.solver_stats["allocation_projection/root_rounds"] >= 1, r
-assert 2.99 <= r.solver_stats["allocation_projection/root_bound"] <= 3, r
 assert rows == m._constraints
 assert not hasattr(m,"_allocation_projection_pending")
 """
     env = {
         **os.environ,
         "DISCOPT_ALLOCATION_PROJECTION_MASTER": "1",
+        "DISCOPT_FEATURE_MARKERS": "1",
         "DISCOPT_ROTATED_CONE_ORACLE": "0",
         "OMP_NUM_THREADS": "1",
         "OPENBLAS_NUM_THREADS": "1",
@@ -282,6 +282,10 @@ assert not hasattr(m,"_allocation_projection_pending")
         [sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=30
     )
     assert out.returncode == 0, out.stdout + out.stderr
+
+
+    proof = re.search(r"\[allocationprojection-root\] rounds=([1-9]\d*) bound=([^\s]+)", out.stderr)
+    assert proof and 2.99 <= float(proof[2]) <= 3.0, out.stderr
 
 
 def test_indicator_rows_refuse_before_scalar_row_access():
@@ -710,7 +714,7 @@ def test_stall_allows_price_exploration_below_previous_best(monkeypatch, explora
     assert result.bound == 2.9 and result.rounds == 8
 
 
-def test_admitted_floor_preserves_earlier_convex_kernel_timing():
+def test_admitted_root_attempt_preserves_earlier_convex_kernel_timing():
     script = """
 import time
 from discopt import Model
@@ -724,13 +728,13 @@ ck.last_attempt_rust_seconds=lambda:.01
 m=Model();x=m.continuous('x',lb=0);y=m.binary('y')
 m.subject_to(x==1);m.subject_to(x-y<=0);m.minimize(2*x*x+y)
 r=m.solve(time_limit=2,threads=1,max_nodes=1)
-assert r.solver_stats['allocation_projection/root_bound']>2.9
 assert r.wall_time>=.02 and r.rust_time>=.01,(r.wall_time,r.rust_time)
 assert abs(r.wall_time-r.rust_time-r.python_time)<1e-8
 """
     env = {
         **os.environ,
         "DISCOPT_ALLOCATION_PROJECTION_MASTER": "1",
+        "DISCOPT_FEATURE_MARKERS": "1",
         "DISCOPT_ROTATED_CONE_ORACLE": "0",
         "DISCOPT_CONVEX_KERNEL": "1",
         "DISCOPT_CONVEX_KERNEL_DEFER_TO_ROUTE": "0",
@@ -739,6 +743,10 @@ assert abs(r.wall_time-r.rust_time-r.python_time)<1e-8
         [sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=30
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+    proof = re.search(r"\[allocationprojection-root\] rounds=([1-9]\d*) bound=([^\s]+)", result.stderr)
+    assert proof and 2.99 <= float(proof[2]) <= 3.0, result.stderr
 
 
 def test_cone_polish_uses_outer_deadline_after_first_attempt(monkeypatch):
