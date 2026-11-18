@@ -689,7 +689,7 @@ def attempt(model, p, options, deadline):
     verdict = verify_point(model, r, with_objective=True)
     if not verdict.ok or verdict.objective is None or not math.isfinite(verdict.objective):
         raise Refuse("returned point fails the original-model check")
-    binary64_evaluation()  # again: the check may have loaded JAX
+    binary64_evaluation(model)  # again: the check may have loaded or built one
     if min(flip * float(verdict.objective), zf) < lf:
         raise Refuse("contract failure: returned point below the paid bound")
     gap = reported_gap(zf, lf)
@@ -777,25 +777,12 @@ def stop_reason(status):
 
 
 def binary64_evaluation(model=None):
-    """Refuse unless the host's evaluators work in binary64.
+    """Refuse unless the host's evaluators work in binary64 (see binary64)."""
+    from discopt._relax import binary64
 
-    Every allowance here assumes binary64. Discopt sets JAX_ENABLE_X64=1 unless
-    the caller set it, and JAX reads 1, true, yes, on, t and y (any case, no
-    surrounding spaces) as 64-bit. Both that setting and, once JAX is loaded,
-    its live configuration must be 64-bit: an evaluator built while JAX ran in
-    float32 keeps float32 constants after 64-bit mode is switched on later.
-    With ``model``, also refuse a JAX evaluator already cached on it."""
-    value = os.environ.get("JAX_ENABLE_X64", "1").lower()
-    if value not in ("1", "true", "yes", "on", "t", "y"):
-        raise Refuse("evaluator is not binary64")
-    jax = sys.modules.get("jax")
-    if jax is not None and not bool(jax.config.jax_enable_x64):
-        raise Refuse("evaluator is not binary64")
-    # A JAX evaluator already cached on the model may have been built while
-    # JAX ran in float32 (its precision cannot be read back). Evaluators built
-    # during this attempt follow the 64-bit setting checked above.
-    if model is not None and getattr(model, "_nlp_evaluator_cache", None):
-        raise Refuse("cached evaluator of unverified precision")
+    reason = binary64.problem(model)
+    if reason is not None:
+        raise Refuse(reason)
 
 
 def resolved_options(opts, explicit, limit):
