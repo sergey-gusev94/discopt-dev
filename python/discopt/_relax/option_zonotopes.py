@@ -148,16 +148,19 @@ def _affine(expression, offsets, work, limits=None, side=None):
             big = work.number(ba * max(Q(1), abs(d)))
             if small < Q(1, 2**900) or big > 2**900:
                 raise Refusal("scalar product range")
-            # A contraction of one finite input cannot overflow, even when
-            # its declared bound is infinite. Keep the range guard for nested
-            # products and sums: those can overflow before later cancellation.
+            # A contraction of one finite input cannot overflow. Within a
+            # row, however, several such terms can overflow during summation.
+            # Check the whole row when any multiplied input is unbounded.
             contraction = na == 1 and len(ma) == 1 and not ca and abs(d) <= 1
-            if limits is not None and not contraction:
+            if limits is not None:
                 if any(limits[i] is None for i in ma):
-                    if side is None or na != 1 or len(ma) != 1 or ca:
+                    if contraction and side is None:
+                        pass  # Standalone expression, with no row premise.
+                    elif side is None or na != 1 or len(ma) != 1 or ca:
                         raise Refusal("unbounded product operand")
-                    pending.update(ma)
-                else:
+                    else:
+                        pending.update(ma)
+                elif not contraction:
                     peak = (ca + sum(v * limits[i] for i, v in ma.items())) * abs(d) / small
                     if peak > 2**1000:
                         raise Refusal("product operand range")
@@ -206,12 +209,12 @@ def _affine(expression, offsets, work, limits=None, side=None):
             else:
                 for i in memo[id(node)][0]:
                     occurrences[i] = occurrences.get(i, 0) + 1
-        _check_unbounded_row(result, side, limits, pending, occurrences, work)
+        _check_unbounded_row(result, side, limits, occurrences, work)
     return tuple(result)
 
 
-def _check_unbounded_row(parsed, side, limits, pending, occurrences, work):
-    """Allow one expanding leaf beside at most one nonexpanding input.
+def _check_unbounded_row(parsed, side, limits, occurrences, work):
+    """Allow at most two inputs, with at most one expanding leaf.
 
     Finite results use the ordinary activity allowance. Only one variable
     product can overflow. If it overflows negatively, its exact magnitude is
@@ -224,11 +227,11 @@ def _check_unbounded_row(parsed, side, limits, pending, occurrences, work):
     a, c, mag, cmag = parsed[:4]
     work.charge(len(a) + len(mag) + 1)
     unknown = {i for i in mag if limits[i] is None}
-    if len(pending) != 1 or not 1 <= len(unknown) <= 2:
+    if not 1 <= len(unknown) <= 2:
         raise Refusal("unbounded scaled row")
     if any(occurrences[i] != 1 or mag[i] != abs(a.get(i, 0)) for i in unknown):
         raise Refusal("unbounded scaled row")
-    if any(abs(a[i]) > 1 for i in unknown - pending):
+    if sum(abs(a[i]) > 1 for i in unknown) > 1:
         raise Refusal("unbounded scaled row")
     remainder = abs(side - c) + cmag + sum(v * limits[i] for i, v in mag.items() if i not in unknown)
     if remainder > 2**900:

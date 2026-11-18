@@ -979,3 +979,24 @@ def test_full_choice_hull_with_row_bounded_expanding_input():
     assert cuts and details
     p=[0.0,10.0,0.5,0.5]
     assert any(sum(v*p[i] for i,v in a.items()) > b+1e-3 for a,b in cuts)
+
+
+def test_contracted_inputs_still_require_a_safe_whole_row():
+    from discopt._relax.option_zonotopes import _affine
+
+    m = dm.Model()
+    xs = [m.continuous(f"x{i}", lb=-np.inf, ub=np.inf) for i in range(4)]
+    offsets = {id(x): i for i, x in enumerate(xs)}
+    limits = [None] * 4
+    x, y, z, w = xs
+    # Every product is finite, but a partial sum of the negative terms can
+    # overflow before the positive terms cancel it. This is not a premise.
+    with pytest.raises(Refusal, match="unbounded scaled row"):
+        _affine(-0.9*x-0.9*y+z+w, offsets, Work(), limits, side=Q(1))
+    # Even contractions cannot collect repeated occurrences of an input.
+    with pytest.raises(Refusal, match="unbounded scaled row"):
+        _affine(0.6*x+0.4*x-0.9*y, offsets, Work(), limits, side=Q(0))
+    # Two single-occurrence contractions are safe: neither product can
+    # overflow, and any signed overflow in their sum has the exact sign.
+    row = _affine(0.6*x-0.9*y, offsets, Work(), limits, side=Q(0))
+    assert row[0] == {0: Q(0.6), 1: -Q(0.9)}
