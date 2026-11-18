@@ -8,6 +8,7 @@ from fractions import Fraction
 from itertools import product
 
 import discopt.modeling as dm
+import numpy as np
 import pytest
 from discopt._relax.integer_quadratic import (
     _capture,
@@ -18,6 +19,7 @@ from discopt._relax.integer_quadratic import (
     _Work,
     try_solve,
 )
+from discopt.validation.feasibility import VerifyResult, verify_point
 
 
 def _answer(model, **options):
@@ -311,15 +313,56 @@ def test_the_margin_grows_with_the_row_scale():
 
 
 @pytest.mark.parametrize(
-    "lb,ub",
-    [(0, 0.3 / 0.1), (0.3 / 0.1 - 3 + 1e-15, 5), (0.1 + 0.2 - 0.3, 5)],
+    "lb,ub,center",
+    [(0, 0.3 / 0.1, 2.625), (0.3 / 0.1 - 3 + 1e-15, 5, 0.25), (0.1 + 0.2 - 0.3, 5, 0.25)],
     ids=["ub-below-integer", "lb-above-zero", "lb-rounding-noise"],
 )
-def test_a_bound_just_past_an_integer_refuses(lb, ub):
+def test_an_optimum_on_an_accepted_integer_outside_a_bound_refuses(lb, ub, center):
     """0.3 / 0.1 is stored as 2.9999999999999996, whose exact floor is 2."""
     model = dm.Model()
     x = model.integer("x", lb=lb, ub=ub)
+    model.minimize((x - center) ** 2)
+    assert _solve(model) is None
+
+
+@pytest.mark.parametrize("lb,ub", [(0.3 / 0.1 - 3 + 1e-15, 5), (0.1 + 0.2 - 0.3, 5)])
+def test_an_accepted_integer_outside_a_bound_that_is_not_optimal_is_covered(lb, ub):
+    model = dm.Model()
+    x = model.integer("x", lb=lb, ub=ub)
     model.minimize((x - 2.625) ** 2)
+    result = _solve(model)
+    assert result is not None and result.objective == pytest.approx(0.140625)
+
+
+def test_the_bound_allowance_scales_with_the_bound():
+    """Regression: the verifier accepts x = 10000 for lb = 10000.01 (allowance
+    1e-6 + 1e-4 * 10000.01), at objective 0; the fixed 2.2e-4 margin certified 1."""
+    model = dm.Model()
+    x = model.integer("x", lb=10000.01, ub=10002)
+    model.minimize((x - 10000) ** 2)
+    accepted = verify_point(model, np.array([10000.0]), with_objective=True)
+    assert accepted and accepted.objective == 0
+    assert _solve(model) is None
+
+
+def test_an_outward_pair_wider_than_the_closing_gap_refuses():
+    """Near 1e8 one ulp is 1.5e-8, more than the 1e-9 a proved optimum may close with."""
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=5)
+    model.minimize(1e8 + 0.1 * (x - 2) ** 2 + 0.3)
+    assert _solve(model) is None
+    model.minimize(1e2 + 0.1 * (x - 2) ** 2 + 0.3)
+    result = _solve(model)
+    assert result is not None and 0 < result.objective - result.bound <= 1e-9
+
+
+def test_an_optimum_failing_the_native_check_refuses(monkeypatch):
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=5)
+    model.minimize((x - 2.625) ** 2)
+    monkeypatch.setattr(
+        "discopt.validation.feasibility.verify_point", lambda *a, **k: VerifyResult(False)
+    )
     assert _solve(model) is None
 
 

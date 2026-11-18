@@ -11,6 +11,13 @@ test of a row or bound therefore has three outcomes. Satisfied exactly: the
 point may be accepted. Violated by more than a margin that covers the solver's
 tolerances: the point may be excluded. Anything in between: the whole attempt
 refuses and changes nothing.
+
+The published bound is exact, not weakened by a tolerance allowance, so it is
+published only as a proved optimum: the optimal point must pass the native check
+of the original model, and the outward-rounded objective and bound must differ by
+at most ``min(abs_gap_tolerance, 1e-9)``, compared exactly. When the tightest
+outward pair of doubles is wider, the attempt refuses and publishes no bound. The
+method runs before any search, so no incumbent exists that could beat the bound.
 """
 
 import math
@@ -19,6 +26,7 @@ from fractions import Fraction
 from itertools import product
 
 from discopt._feature_markers import feature_marker
+from discopt.validation.feasibility import ABS_TOL, BOUND_REL_TOL, INT_TOL
 
 #: Share of ``max(1, |rhs|, max|J x|)`` that ``_check_constraint_feasibility`` accepts.
 _POINT_TOLERANCE = Fraction(1, 10_000)
@@ -26,13 +34,22 @@ _POINT_TOLERANCE = Fraction(1, 10_000)
 _INTEGRALITY_TOLERANCE = Fraction(1, 100_000)
 #: Doubling covers floating-point rounding in the solver's own evaluation.
 _MARGIN_FACTOR = 2
-#: A bound missed by at most this could still be rounded onto the integer: the
-#: solver rounds an integer column's bounds with an absolute tolerance of 1e-5.
-_BOUND_MARGIN = _MARGIN_FACTOR * (_POINT_TOLERANCE + _INTEGRALITY_TOLERANCE)
+#: The largest objective gap a proved optimum may close with (PROTOCOL.md).
+_CLOSING_GAP = Fraction(1e-9)
 
 
 class _Decline(Exception):
     pass
+
+
+def _bound_margin(bound):
+    """How far outside ``bound`` the solver may still accept an integer.
+
+    The verifier allows ``ABS_TOL + BOUND_REL_TOL * |bound|`` and the search rounds
+    integer bounds with ``INT_TOL``. The sum exceeds the larger allowance by at
+    least 1e-6, far above the verifier's float rounding for ``|bound| <= 1e6``.
+    """
+    return Fraction(ABS_TOL) + Fraction(BOUND_REL_TOL) * abs(bound) + Fraction(INT_TOL)
 
 
 def default_route(arguments, solve):
@@ -232,10 +249,12 @@ def _capture(model, work):
         lo, hi = _scalar(variable.lb), _scalar(variable.ub)
         if not -1_000_000 <= lo <= hi <= 1_000_000:
             raise _Decline
-        lower, upper = math.ceil(lo), math.floor(hi)
-        # An integer just outside a bound may still be one the solver accepts.
-        if lo - (lower - 1) <= _BOUND_MARGIN or (upper + 1) - hi <= _BOUND_MARGIN:
+        if math.ceil(lo) > math.floor(hi):
             raise _Decline
+        # The solver also accepts integers within a bound's allowance outside it.
+        # The search covers them, so the bound holds for them too; the optimal
+        # point itself must lie inside the stored bounds.
+        lower, upper = math.ceil(lo - _bound_margin(lo)), math.floor(hi + _bound_margin(hi))
         if variable.var_type is VarType.BINARY:
             lower, upper = max(lower, 0), min(upper, 1)
         if lower > upper:
@@ -435,7 +454,9 @@ def _rounded(value, upward):
 def try_solve(model, *, time_limit, gap_tolerance, abs_gap_tolerance):
     """Return a certified result, or ``None`` without mutating the model.
 
-    The caller reads the switch before importing this module.
+    The caller reads the switch before importing this module. ``gap_tolerance``
+    is not used: a proved optimum closes only within
+    ``min(abs_gap_tolerance, 1e-9)``.
     A refusal publishes no partial bound and charges its work to the caller's
     existing whole-solve clock. Reports the feature's marker line: applicable means
     the source was captured, acted means a result is returned.
@@ -461,6 +482,7 @@ def _try_solve(model, time_limit, gap_tolerance, abs_gap_tolerance, admitted):
 
     from discopt.modeling.core import SolveResult
     from discopt.solvers._gap import BOUND_INF, reported_gap
+    from discopt.validation.feasibility import verify_point
 
     started = time.perf_counter()
     work = _Work(started + min(0.5, max(0.0, time_limit)))
@@ -471,13 +493,16 @@ def _try_solve(model, time_limit, gap_tolerance, abs_gap_tolerance, admitted):
         value, point, visited = _minimize(polynomial, rows, bounds, work)
         if _capture(model, work) != source:
             raise _Decline
+        if not all(saved[3] <= integer <= saved[4] for saved, integer in zip(descriptor, point)):
+            raise _Decline
         objective = _rounded(sign * value, upward=sign == 1)
         bound = _rounded(sign * value, upward=sign == -1)
         if max(abs(objective), abs(bound)) >= BOUND_INF:
             raise _Decline
-        difference = abs(objective - bound)
-        relative = difference / max(abs(objective), abs(bound), 1e-10)
-        if difference > abs_gap_tolerance and relative > gap_tolerance:
+        closing = min(Fraction(max(0.0, float(abs_gap_tolerance))), _CLOSING_GAP)
+        if abs(Fraction(objective) - Fraction(bound)) > closing:
+            raise _Decline
+        if not verify_point(model, np.array([float(integer) for integer in point])):
             raise _Decline
         work.check()
     except (_Decline, OverflowError, ValueError, ZeroDivisionError):
