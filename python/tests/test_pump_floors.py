@@ -542,8 +542,8 @@ def test_opus2_head_side_accepted_probe_refuses(inequality):
     assert derive(cap)[0] == ()
 
 
-def test_station_witness_needs_its_acceptance_allowance():
-    # The station family refuses here; see the tree-route test below.
+def test_station_family_refuses_when_the_tree_allowance_moves_the_loss():
+    # See the tree-route test below; the pump rows keep the verifier witness.
     m = tight_station_model(base=1000, resistance=1e6, qu=0.005, total_lower=0)
     x = tight_values(m, q=0.005, base=1000, resistance=1e6, loss=0.0000991)
     rows = assert_stored_rows(m, x, expected_stations=0)
@@ -576,7 +576,7 @@ def test_rows_contain_points_the_tree_row_check_accepts():
     lower = [0.0 if c.sense == "==" else -1e20 for c in m._constraints]
     assert _check_constraint_feasibility(e, x, lower, [0.0] * len(m._constraints))
     rows, counts = derive(cap)
-    assert counts["pumps"] == 2 and rows
+    assert counts["pumps"] == 2 and counts["stations"] == 0 and rows
     assert all(sum(Q(a) * Q(float(x[j])) for j, a in row) >= Q(side) for row, side in rows)
 
 

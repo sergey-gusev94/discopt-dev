@@ -1419,6 +1419,9 @@ def prepare_recentred(outer, rc, deadline):
     else:
         prepare(outer, (evaluator, [v.name for v in outer._variables]), variables, deadline)
         outer._pump_floor_verification = (evaluator, variables, DeclaredLogic(outer))
+    # The inner tree evaluates the recentred tape, whose constants are folded in
+    # binary64 and whose leaves are fl(z + c). Both differ from the outer tape
+    # by O(u*D), inside the band's 2e-6*D term, which the tree route leaves unused.
     translated = []
     for row, side in outer._pump_floor_rows:
         target = Q(side)
