@@ -478,3 +478,31 @@ def test_outer_box_charges_missing_entries_before_accumulating():
         _outer_box([({j: Q(1) for j in range(20)}, Q(1))],
                    Source({j: (None, None) for j in range(20)}), work)
     assert 0 < len(reads) < 20
+
+
+def test_verified_bound_pays_the_native_objective_evaluation_error(monkeypatch):
+    import numpy as np
+    from discopt._relax.convexity import termwise
+    from discopt._relax.convexity.termwise import verified_bound
+    from discopt.validation.feasibility import verify_point
+
+    def build(objective):
+        m = dm.Model()
+        t = m.continuous("t", lb=1, ub=2)
+        x = m.continuous("x", lb=1, ub=2)
+        m.minimize(objective(t, x))
+        assert prepare(m).acted
+        return m
+
+    # Exactly, the objective is 10 - log(t x) >= 8.61; binary64 loses it in 2**60.
+    m = build(lambda t, x: (2**60 + (10 - dm.log(t * x))) - 2**60)
+    native = verify_point(m, np.array([2.0, 2.0]), with_objective=True)
+    assert native.ok and native.objective == 0
+    bound = verified_bound(m, [2.0, 2.0], time.perf_counter() + 5)
+    assert bound is None or bound <= native.objective
+    # Without cancellation the charge is at rounding scale.
+    m = build(lambda t, x: 10 - dm.log(t * x))
+    bound = verified_bound(m, [2.0, 2.0], time.perf_counter() + 5)
+    monkeypatch.setattr(termwise, "_objective_error", lambda *args: Q(0))
+    uncharged = verified_bound(m, [2.0, 2.0], time.perf_counter() + 5)
+    assert bound is not None and uncharged - 1e-12 <= bound < uncharged

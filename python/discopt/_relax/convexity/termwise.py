@@ -1145,6 +1145,153 @@ def _outer_box(rows, source, work):
     return box
 
 
+#: Largest relative error of one native binary64 operation in any rounding mode.
+_UNIT = Q(1, 2**52)
+#: Premise, not a proof: the native ``log`` (glibc 2.34 or 2.39 on x86_64, whose
+#: dbl-64/e_log.c documents 0.52 ulp) is within 4 ulps.
+_LIBM = Q(1, 2**50)
+#: Largest absolute error of one operation from gradual underflow or flush to zero.
+_TINY = Q(1, 2**1022)
+#: Values and errors stay below this, so no native operation overflows.
+_HUGE = Q(2**500)
+
+
+def _libm_premise():
+    import ctypes
+    import platform
+
+    if platform.machine() != "x86_64" or platform.libc_ver() not in (
+        ("glibc", "2.34"),
+        ("glibc", "2.39"),
+    ):
+        return False
+    try:
+        # FE_TONEAREST is zero on x86_64 glibc; the log premise is for it.
+        return ctypes.CDLL(None).fegetround() == 0
+    except (AttributeError, OSError):
+        return False
+
+
+def _objective_error(model, indices, box, work):
+    """Upper bound on |native - exact| of the stored objective at every point of ``box``.
+
+    Forward error analysis of binary64 evaluation: each node carries an
+    enclosure of its exact value over ``box`` and a bound on the error of its
+    native value. Each operation errs by at most ``_UNIT`` relative plus
+    ``_TINY`` absolute. A maximal sum may be evaluated in any order and may
+    pass through products with a constant, so it is bounded as a sum of all
+    its terms with one rounding per term and per constant product. Supported:
+    scalar constants and variables, ``+``, ``-``, negation, ``*``, ``/`` and
+    ``log``; anything else refuses.
+    """
+    from discopt._tape_nlp_evaluator import tape_backend_requested
+
+    if not tape_backend_requested():
+        raise Refuse("objective evaluator")
+    memo = {}
+    premise = []
+
+    def magnitude(v):
+        return max(abs(v.lo), abs(v.hi))
+
+    def checked(v, e):
+        e = _up(e)
+        if magnitude(v) + e > _HUGE:
+            raise Refuse("objective evaluation range")
+        return v, e
+
+    def additive(node):
+        return (isinstance(node, BinaryOp) and node.op in {"+", "-"}) or (
+            isinstance(node, UnaryOp) and node.op == "neg"
+        )
+
+    def scalar_constant(node):
+        return isinstance(node, Constant) and node.value.ndim == 0
+
+    def cluster(root):
+        value = Enclosure.point(Q(0))
+        error = size = Q(0)
+        rounds = 0
+        stack = [(root, Q(1))]
+        while stack:
+            work.charge()
+            node, scale = stack.pop()
+            if isinstance(node, UnaryOp) and node.op == "neg":
+                stack.append((node.operand, -scale))
+                continue
+            if isinstance(node, BinaryOp) and node.op in {"+", "-"}:
+                stack.append((node.left, scale))
+                stack.append((node.right, scale if node.op == "+" else -scale))
+                continue
+            if isinstance(node, BinaryOp) and node.op == "*":
+                pair = (node.left, node.right) if scalar_constant(node.left) else (
+                    (node.right, node.left) if scalar_constant(node.right) else None
+                )
+                if pair is not None and additive(pair[1]):
+                    rounds += 1  # the constant product's own rounding
+                    stack.append((pair[1], work.number(scale * _finite(pair[0].value))))
+                    continue
+            v, e = evaluate(node)
+            rounds += 1
+            factor = abs(scale)
+            term = Enclosure.point(scale) * v
+            value = value + term
+            error = work.number(error + factor * e)
+            size = work.number(size + factor * magnitude(v))
+        error = error + rounds * (_UNIT * (size + error) + _TINY)
+        return checked(value, error)
+
+    def evaluate(node):
+        key = id(node)
+        if key in memo:
+            return memo[key]
+        work.charge()
+        if scalar_constant(node):
+            result = Enclosure.point(_finite(node.value)), Q(0)
+        elif isinstance(node, Variable) and node.size == 1:
+            lo, hi = box.get(indices.get(id(node)), (None, None))
+            if lo is None or hi is None:
+                raise Refuse("unbounded objective column")
+            result = checked(Enclosure(lo, hi), Q(0))
+        elif additive(node):
+            result = cluster(node)
+        elif isinstance(node, BinaryOp) and node.op in {"*", "/"}:
+            (a, ea), (b, eb) = evaluate(node.left), evaluate(node.right)
+            if node.op == "*":
+                v = a * b
+                spread = magnitude(a) * eb + magnitude(b) * ea + ea * eb
+                e = spread + _UNIT * (magnitude(v) + spread) + _TINY
+            else:
+                low = min(abs(b.lo), abs(b.hi))
+                if b.lo <= 0 <= b.hi or low - eb <= 1 / _HUGE:
+                    raise Refuse("objective quotient range")
+                v = a * b.reciprocal()
+                spread = (ea * magnitude(b) + magnitude(a) * eb) / (low * (low - eb))
+                # A quotient may be lowered as a product with a reciprocal.
+                e = spread + 2 * (_UNIT * (magnitude(v) + spread) + _TINY)
+            result = checked(v, e)
+        elif isinstance(node, FunctionCall) and node.func_name == "log" and len(node.args) == 1:
+            a, ea = evaluate(node.args[0])
+            if a.lo - ea <= 1 / _HUGE:
+                raise Refuse("objective logarithm domain")
+            if not premise:
+                premise.append(_libm_premise())
+            if not premise[0]:
+                raise Refuse("objective logarithm premise")
+            v = _log_enclosure(a, work)
+            spread = ea / (a.lo - ea)
+            result = checked(v, spread + _LIBM * (magnitude(v) + spread) + 4 * _TINY)
+        else:
+            raise Refuse("objective operation")
+        memo[key] = result
+        return result
+
+    try:
+        return evaluate(model._objective.expression)[1]
+    except RecursionError:
+        raise Refuse("objective depth") from None
+
+
 def verified_bound(model, point, deadline):
     """Internal minimization bound over a tolerance-safe linear outer set.
 
@@ -1218,6 +1365,9 @@ def verified_bound(model, point, deadline):
             if endpoint is None:
                 raise Refuse("unbounded verified linear support")
             bound = work.number(bound + value * endpoint)
+        # The support bounds the exact objective; accepted points are priced
+        # natively, so pay the evaluation error over the containing box.
+        bound = work.number(bound - _objective_error(model, state.indices, box, work))
         return _float_down(bound)
     except (Refuse, OverflowError, ValueError):
         return None
