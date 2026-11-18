@@ -725,4 +725,19 @@ def test_exact_leaf_never_raises_the_cutoff(monkeypatch):
     m.minimize((x - center) ** 2)
     got = engine(m).run()
     assert got.counters["completed"] > 0 and got.value == F(9, 64)
+    # A raised cutoff admits another leaf and another tested value.
+    assert got.counters["ties"] == 0 and got.counters["values"] == 3
+    assert got.cutoff <= got.round_cutoff
+
+
+def test_binary64_enclosure_above_the_cutoff_does_not_raise_it():
+    """Ordinary rounding: the optimum lies strictly below the round's cutoff
+    and the upper end of its enclosure strictly above it."""
+    a = math.nextafter(0.5, 0.0)
+    m = Model()
+    x = m.integer("x", lb=-3, ub=3)
+    m.minimize(1 + (x - a) ** 2)
+    got = engine(m).run()
+    assert got.value == 1 + F(a) ** 2
+    assert got.value < got.round_cutoff
     assert got.cutoff <= got.round_cutoff
