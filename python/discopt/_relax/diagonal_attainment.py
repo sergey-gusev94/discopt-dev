@@ -403,7 +403,8 @@ def _libm_host():
 @functools.lru_cache(maxsize=1)
 def _libm_provider():
     """True when exp, log and pow resolve to glibc's ``libm.so.6`` in this process,
-    as they do for the tape; a preloaded replacement resolves elsewhere."""
+    both the default and the legacy ``GLIBC_2.2.5`` versions the tape binds; a
+    preloaded replacement resolves elsewhere."""
     try:
         import ctypes
         import os
@@ -418,38 +419,55 @@ def _libm_provider():
 
         native = ctypes.CDLL(None)
         native.dladdr.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Info)]
+        native.dlvsym.restype = ctypes.c_void_p
+        native.dlvsym.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
         for name in ("exp", "log", "pow"):
-            info = _Info()
-            address = ctypes.cast(getattr(native, name), ctypes.c_void_p).value
-            if not native.dladdr(address, ctypes.byref(info)) or info.fname is None:
-                return False
-            if os.path.basename(info.fname.decode()) != "libm.so.6":
-                return False
+            default = ctypes.cast(getattr(native, name), ctypes.c_void_p).value
+            legacy = native.dlvsym(None, name.encode(), b"GLIBC_2.2.5")
+            for address in (default, legacy):
+                info = _Info()
+                if not address or not native.dladdr(address, ctypes.byref(info)):
+                    return False
+                if info.fname is None or os.path.basename(info.fname.decode()) != "libm.so.6":
+                    return False
         return True
     except (AttributeError, ImportError, OSError, UnicodeError, ValueError):
         return False
 
 
-def _float_environment(one=1.0, quarter=2.0**-54, three=3 * 2.0**-54, tiny=2.0**-1022, least=5e-324):
-    """Round-to-nearest with gradual underflow in this thread's SSE unit.
+def _float_environment():
+    """Round-to-nearest, gradual underflow and no enabled traps in this thread.
 
-    glibc's ``fegetround`` reads the x87 control word only; these operations run
-    in the SSE unit the tape uses (arguments keep them out of constant folding).
+    Read from the x87 control word and the SSE MXCSR in glibc's x86_64
+    ``fenv_t`` (control word at byte 0, MXCSR at byte 28), without floating-point
+    arithmetic, so an enabled trap cannot fire here.
     """
-    up = 1.0000000000000002
+    try:
+        import ctypes
+
+        env = ctypes.create_string_buffer(32)
+        if ctypes.CDLL(None).fegetenv(env) != 0:
+            return False
+    except (AttributeError, ImportError, OSError):
+        return False
+    control = int.from_bytes(env.raw[0:2], "little")
+    mxcsr = int.from_bytes(env.raw[28:32], "little")
     return (
-        one + quarter == one
-        and one + three == up
-        and -one - quarter == -one
-        and -one - three == -up
-        and tiny * 0.5 != 0.0  # no flush-to-zero
-        and least + 0.0 != 0.0  # no denormals-are-zero
+        control & 0x0C00 == 0  # x87 round-to-nearest
+        and control & 0x003F == 0x003F  # x87 exceptions masked
+        and mxcsr & 0x6000 == 0  # SSE round-to-nearest
+        and mxcsr & 0x8040 == 0  # no flush-to-zero, no denormals-are-zero
+        and mxcsr & 0x1F80 == 0x1F80  # SSE exceptions masked
     )
 
 
 def _libm_premise():
-    """True on a host the 4-ulp premise names, with glibc's libm, round-to-nearest
-    and gradual underflow."""
+    """True on a host the 4-ulp premise names, with glibc's libm, round-to-nearest,
+    gradual underflow and no enabled traps.
+
+    Not covered: code that changes the floating-point environment during a native
+    call and restores it before returning; no check outside the call can see it.
+    """
     host = _libm_host()
     return (
         host is not None

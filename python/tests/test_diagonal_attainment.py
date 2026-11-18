@@ -333,22 +333,22 @@ def _premise_model():
 
 
 @contextlib.contextmanager
-def _flush_to_zero():
-    """Set FTZ and DAZ in this thread's MXCSR through glibc's fenv_t, then restore."""
+def _mxcsr(set_bits=0, clear_bits=0):
+    """Change this thread's MXCSR through glibc's x86_64 fenv_t, then restore."""
     import ctypes
 
     libc = ctypes.CDLL(None)
-    saved = ctypes.create_string_buffer(32)  # x86_64 fenv_t; __mxcsr at byte 28
+    saved = ctypes.create_string_buffer(32)  # fenv_t; __mxcsr at byte 28
     if libc.fegetenv(saved) != 0:
         pytest.skip("no fegetenv")
     changed = ctypes.create_string_buffer(saved.raw, 32)
     mxcsr = ctypes.c_uint32.from_buffer(changed, 28)
-    mxcsr.value |= 0x8040
-    libc.fesetenv(changed)
+    mxcsr.value = (mxcsr.value | set_bits) & ~clear_bits
+    assert libc.fesetenv(changed) == 0
     try:
         yield
     finally:
-        libc.fesetenv(saved)
+        assert libc.fesetenv(saved) == 0
 
 
 @pytest.mark.unit
@@ -364,9 +364,9 @@ def test_libm_premise_refuses_other_hosts(monkeypatch, host):
 
 @pytest.mark.unit
 def test_libm_premise_accepts_a_named_host(monkeypatch):
-    if not (_FEATURE._libm_provider() and _FEATURE._float_environment()):
-        pytest.skip("this host does not run glibc's libm in round-to-nearest")
     monkeypatch.setattr(_FEATURE, "_libm_host", lambda: ("2.34", "x86_64", lambda: 0))
+    monkeypatch.setattr(_FEATURE, "_libm_provider", lambda: True)
+    monkeypatch.setattr(_FEATURE, "_float_environment", lambda: True)
     assert _prove(_premise_model()) is not None
 
 
@@ -382,10 +382,21 @@ def test_libm_premise_refuses_flush_to_zero():
 
     if platform.machine() != "x86_64" or not _FEATURE._libm_premise():
         pytest.skip("needs an x86_64 host that meets the premise")
-    with _flush_to_zero():
+    with _mxcsr(set_bits=0x8040):  # flush-to-zero and denormals-are-zero
         assert not _FEATURE._float_environment()
         assert _prove(_premise_model()) is None
     assert _FEATURE._float_environment()
+
+
+@pytest.mark.unit
+def test_libm_premise_refuses_an_enabled_trap_without_raising():
+    import platform
+
+    if platform.machine() != "x86_64" or not _FEATURE._libm_premise():
+        pytest.skip("needs an x86_64 host that meets the premise")
+    with _mxcsr(clear_bits=0x1000):  # unmask the inexact exception
+        enabled = _FEATURE._float_environment()  # integer reads only
+    assert not enabled
 
 
 @pytest.mark.unit
