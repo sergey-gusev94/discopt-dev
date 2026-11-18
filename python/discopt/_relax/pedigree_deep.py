@@ -404,8 +404,11 @@ def _positive_sum_upper(values):
     return Q(up(Q(value) / (1 - nu) + Q(values.size + 4, 2**100)))
 
 
-def acceptance_charge(a, selected, visits, side, raw_side=None, constant=Q(0)):
-    """Declared verifier: binaries snap before evaluation; fixed zeros do not."""
+def acceptance_charge(a, selected, visits, side, raw_side=None, constant=Q(0), weight=Q(0)):
+    """Declared verifier: binaries snap before evaluation; fixed zeros do not.
+
+    ``weight`` (legacy.evaluation_weight of the row body) scales the absolute
+    2^-1022 an operation may lose to underflow, including flush-to-zero."""
     from discopt.validation import feasibility
 
     if feasibility.ABS_TOL != 1e-6 or feasibility.INT_TOL != 1e-5:
@@ -432,7 +435,9 @@ def acceptance_charge(a, selected, visits, side, raw_side=None, constant=Q(0)):
             + Q(4 * visits + 16, 2**100)
         )
     )
-    return legacy.bounded(tau + beta + 2 * e * sf + e * e * ff)
+    # Rounded up to a short rational (bounded() limits coefficient sizes).
+    underflow = max(Q(1, 2**200), Q(up(4 * Q(1, 2**1022) * weight)))
+    return legacy.bounded(tau + beta + underflow + 2 * e * sf + e * e * ff)
 
 
 def _affine_guard(poly, side, sense, selected, visits, weight=Q(0)):
@@ -532,6 +537,7 @@ def plan(model, deadline):
             raise Refuse("deep staged row/nonzero storage")
 
     a, theta, qvisits, raw_side, constant = None, None, 0, None, Q(0)
+    qweight = Q(0)
     for constraint in model._constraints:
         if np.ndim(constraint.rhs) != 0 or not hasattr(constraint, "body"):
             raise Refuse("deep scalar algebraic rows required")
@@ -560,6 +566,7 @@ def plan(model, deadline):
             constant = poly.get((), Q(0))
             raw_side = side
             a, theta, qvisits = matrix, side - constant, budget.visits - before
+            qweight = legacy.evaluation_weight(constraint.body)
         else:
             affine_nonzeros += len(poly)
             staging()
@@ -579,7 +586,7 @@ def plan(model, deadline):
     staging()
     factor = recognize(a, selected, budget)
     budget.charge(3 * total * total)
-    gamma = acceptance_charge(a, selected, qvisits, theta, raw_side, constant)
+    gamma = acceptance_charge(a, selected, qvisits, theta, raw_side, constant, qweight)
     normalized_objective = {
         key: value * (-1 if model._objective.sense == ObjectiveSense.MAXIMIZE else 1)
         for key, value in objective.items()

@@ -94,20 +94,69 @@ class Plan:
     objective_weight: Q = Q(0)
 
 
-def evaluation_weight(root, limit=1_000_000):
-    """Upper bound on the sum over nodes of |product of the constants applied
-    after the node|.
+def _children(node):
+    if isinstance(node, BinaryOp) and node.op in ("+", "-", "*"):
+        return (node.left, node.right)
+    if isinstance(node, BinaryOp) and node.op == "**":
+        if isinstance(node.right, Constant) and np.ndim(node.right.value) == 0:
+            if float(node.right.value) == 2:
+                return (node.left,)
+    elif isinstance(node, UnaryOp) and node.op == "neg":
+        return (node.operand,)
+    elif isinstance(node, SumExpression) and getattr(node.operand, "shape", None) == ():
+        return (node.operand,)
+    elif isinstance(node, (Variable, Constant, IndexExpression)):
+        return ()
+    raise Refuse("expression form for evaluation error")
 
-    A native evaluation computes each node and then multiplies it by the
-    constants above it, so an absolute loss at the node is scaled by that
-    product. Variables, indexed variables and constants are leaves; any other
-    form refuses. Computed in binary64 with every operation rounded up;
+
+def evaluation_weight(root, limit=1_000_000):
+    """Upper bound on the sum over nodes of the factor by which a native
+    evaluation scales an absolute loss at the node.
+
+    A node's value is multiplied, on its way to the root, by the values it
+    is multiplied with: constants, other subexpressions, or (in a square) its
+    own value. With every variable in [-2, 2] (binaries and fixed zeros within
+    their allowances), a bound M on each subexpression's magnitude gives that
+    factor: f(child of l*r) = f*M(other side), f(base of b**2) = f*(2M(b)+1).
+    Computed in binary64 with every operation rounded up; an unknown form or
     an overflow refuses."""
 
     def inc(x):
         return math.nextafter(x, math.inf)
 
-    total, stack, visits = 0.0, [(root, 1.0)], 0
+    magnitude, stack, visits = {}, [(root, False)], 0
+    while stack:
+        node, ready = stack.pop()
+        visits += 1
+        if visits > limit:
+            raise Refuse("evaluation weight visits")
+        if id(node) in magnitude:
+            continue
+        kids = _children(node)
+        if not ready:
+            stack.append((node, True))
+            stack.extend((k, False) for k in kids if id(k) not in magnitude)
+            continue
+        m = [magnitude[id(k)] for k in kids]
+        if isinstance(node, Constant):
+            if np.ndim(node.value) != 0:
+                raise Refuse("non-scalar constant")
+            value = abs(float(node.value))
+        elif isinstance(node, (Variable, IndexExpression)):
+            value = 2.0
+        elif isinstance(node, BinaryOp) and node.op in ("+", "-"):
+            value = inc(m[0] + m[1])
+        elif isinstance(node, BinaryOp) and node.op == "*":
+            value = inc(m[0] * m[1])
+        elif isinstance(node, BinaryOp):
+            value = inc(m[0] * m[0])
+        else:
+            value = m[0]
+        if not math.isfinite(value):
+            raise Refuse("evaluation weight range")
+        magnitude[id(node)] = value
+    total, stack = 0.0, [(root, 1.0)]
     while stack:
         node, factor = stack.pop()
         visits += 1
@@ -116,20 +165,14 @@ def evaluation_weight(root, limit=1_000_000):
         total = inc(total + factor)
         if not math.isfinite(total):
             raise Refuse("evaluation weight range")
-        if isinstance(node, BinaryOp) and node.op in ("+", "-"):
-            stack.extend(((node.left, factor), (node.right, factor)))
-        elif isinstance(node, UnaryOp) and node.op == "neg":
-            stack.append((node.operand, factor))
-        elif isinstance(node, SumExpression):
-            stack.append((node.operand, factor))
-        elif isinstance(node, BinaryOp) and node.op == "*" and isinstance(node.left, Constant):
-            stack.append((node.right, inc(factor * abs(float(exact(node.left.value))))))
-        elif isinstance(node, BinaryOp) and node.op == "*" and isinstance(node.right, Constant):
-            stack.append((node.left, inc(factor * abs(float(exact(node.right.value))))))
-        elif not isinstance(node, (Variable, Constant, IndexExpression)):
-            # A product of two subexpressions scales each side's losses by the
-            # other side's value; linear objectives need no such form.
-            raise Refuse("objective expression form")
+        if isinstance(node, BinaryOp) and node.op == "*":
+            left, right = magnitude[id(node.left)], magnitude[id(node.right)]
+            stack.extend(((node.left, inc(factor * right)), (node.right, inc(factor * left))))
+        elif isinstance(node, BinaryOp) and node.op == "**":
+            base = magnitude[id(node.left)]
+            stack.append((node.left, inc(factor * inc(inc(2 * base) + 1))))
+        else:
+            stack.extend((k, factor) for k in _children(node))
     return Q(total)
 
 
@@ -693,6 +736,7 @@ def attempt(model, p, options, deadline):
     verdict = verify_point(model, r, with_objective=True)
     if not verdict.ok or verdict.objective is None or not math.isfinite(verdict.objective):
         raise Refuse("returned point fails the original-model check")
+    binary64_evaluation()  # again: the check may have loaded JAX
     if min(flip * float(verdict.objective), zf) < lf:
         raise Refuse("contract failure: returned point below the paid bound")
     gap = reported_gap(zf, lf)
@@ -779,13 +823,16 @@ def stop_reason(status):
 def binary64_evaluation():
     """Refuse unless the host's evaluators work in binary64.
 
-    Every allowance here assumes binary64. Discopt enables JAX's 64-bit mode
-    unless JAX_ENABLE_X64=0, and then evaluates in float32."""
+    Every allowance here assumes binary64. Discopt sets JAX_ENABLE_X64=1 unless
+    the caller set it; JAX reads 0, false, no, off, f and n (any case) as
+    float32. Once JAX is loaded its configuration decides."""
     jax = sys.modules.get("jax")
     if jax is not None:
         if not bool(jax.config.jax_enable_x64):
             raise Refuse("evaluator is not binary64")
-    elif os.environ.get("JAX_ENABLE_X64", "1") == "0":
+        return
+    value = os.environ.get("JAX_ENABLE_X64", "1").strip().lower()
+    if value not in ("1", "true", "yes", "on", "t", "y"):
         raise Refuse("evaluator is not binary64")
 
 

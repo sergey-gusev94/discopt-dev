@@ -699,16 +699,16 @@ def test_underflow_scaled_by_later_constants_refuses():
         plan(m, time.perf_counter() + 10)
 
 
-def test_objective_product_of_two_subexpressions_refuses():
+def test_objective_product_of_two_subexpressions_is_weighted():
     from discopt.modeling.core import Constant
 
-    # (x2*2^-160)*(2^80*2^80): the right factor restores what an underflow on
-    # the left would lose, so its weight cannot be bounded node by node.
+    # (x2*2^-160)*(2^80*2^80): a loss in the left factor is scaled by the
+    # right factor's value, 2^160.
     m = family()
     x0, x1, x2 = m._variables
     m.minimize(-x0 + x1 + (x2 * 2.0**-160) * (Constant(2.0**80) * 2.0**80))
-    with pytest.raises(Refuse, match="objective expression form"):
-        plan(m, time.perf_counter() + 10)
+    p = plan(m, time.perf_counter() + 10)
+    assert p.objective_weight >= 2**160
 
 
 def test_float32_evaluation_refuses(monkeypatch):
@@ -735,3 +735,13 @@ def test_fallback_keeps_a_default_absolute_tolerance():
         inspect.signature(ordinary), (None,), {"abs_gap_tolerance": None}, options
     )
     assert kwargs["abs_gap_tolerance"] is None and "gap_tolerance" not in kwargs
+
+
+@pytest.mark.parametrize("value", ["0", "false", "False", "off", "no"])
+def test_float32_environment_refuses_before_jax_loads(monkeypatch, value):
+    from discopt._relax.pedigree_lifting import binary64_evaluation
+
+    monkeypatch.delitem(sys.modules, "jax", raising=False)
+    monkeypatch.setenv("JAX_ENABLE_X64", value)
+    with pytest.raises(Refuse, match="binary64"):
+        binary64_evaluation()

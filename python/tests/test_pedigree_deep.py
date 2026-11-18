@@ -767,3 +767,32 @@ def test_affine_row_underflow_refuses():
     m.minimize(-1 - x[2])
     with pytest.raises(Refuse, match="affine acceptance margin"):
         feature.plan(m, time.perf_counter() + 10)
+
+
+def test_quadratic_row_underflow_is_paid():
+    # The unit diagonal x2**2 scaled down past 2^-1022 and back: a
+    # flush-to-zero evaluator accepts x2 = 1 in q <= 0.5 at objective -2.
+    a = matrix()
+    m = Model()
+    selected = [False, False, True, False, False, True, True]
+    x = [
+        m.binary(f"original_{i}") if s else m.continuous(f"original_{i}", lb=0, ub=0)
+        for i, s in enumerate(selected)
+    ]
+    square = x[2] ** 2
+    for e in [-170] * 6 + [-3] + [170] * 6 + [3]:
+        square = square * 2.0**e
+    q = square * float(a[2][2]) + sum(float(a[i][i]) * x[i] ** 2 for i in range(len(x)) if i != 2)
+    q += sum(
+        float(2 * a[i][j]) * x[i] * x[j]
+        for i in range(len(x))
+        for j in range(i + 1, len(x))
+        if a[i][j]
+    )
+    m.subject_to(q <= 0.5)
+    m.minimize(-1 - x[2])
+    try:
+        p = feature.plan(m, time.perf_counter() + 10)
+    except Refuse:
+        return
+    assert p.deep_gamma >= 8
