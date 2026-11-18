@@ -1149,7 +1149,8 @@ def evaluation_error(model, radial, state):
             err = _UP.add(
                 _UP.divide(_UP.add(ea, _UP.divide(_UP.multiply(_magnitude(a), eb), least)), below),
                 _UP.add(
-                    _UP.divide(_UP.multiply(_UP.multiply(3, _U), _UP.add(_magnitude(a), ea)), below),
+                    _UP.divide(_UP.multiply(_UP.multiply(3, _U), _UP.add(_magnitude(a), ea)),
+                               below),
                     _UP.multiply(2, _TINY),
                 ),
             )
