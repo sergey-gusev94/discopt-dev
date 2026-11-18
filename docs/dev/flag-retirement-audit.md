@@ -205,7 +205,9 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 57 -->
+<!-- live-solver-math-gates: 58 -->
+
+_57 -> 58 (2026-11-18): `DISCOPT_BINARY_ALIASES` returned to default-OFF: once its private optimum paid the transfer shift, the 60 s re-decision found no benefit (`ising2_5-300_5555` no longer finishes and `toroidal2g20_5555` loses its finish); opt in with `=1`._
 
 _55 -> 56 (2026-11-18): `DISCOPT_TERMWISE_CONVEXITY` returned to default-OFF: once its bound paid the native objective evaluation error, the 60 s re-decision found no benefit (arki0019–arki0021 lose their proofs); opt in with `=1`._
 
@@ -705,7 +707,7 @@ Opt out with `DISCOPT_MIX_FIX=0`.
 
 | Flag | Mechanism | Evidence and disposition |
 | --- | --- | --- |
-| `DISCOPT_BINARY_ALIASES` | Exact binary aliases and fixings from endpoint rows or strict spin dominance, solved on a private model and checked on the original. | **ON by default** after the MINLP benchmark's decision run (minlp-bench topic `binary-aliases`): `on`. On the 13 declared all-binary models, `ising2_5-300_5555` goes from the 60 s limit to 11 s and `toroidal2g20_5555` from 47 s to 34 s, with no lost finish and no slowdown outside them (ratio 0.999). Opt out with `=0`. |
+| `DISCOPT_BINARY_ALIASES` | Exact binary aliases and fixings from endpoint rows or strict spin dominance, solved on a private model and checked on the original. | The MINLP benchmark's decision run (minlp-bench topic `binary-aliases`) turned it on: on the 13 declared all-binary models, `ising2_5-300_5555` goes from the 60 s limit to 11 s and `toroidal2g20_5555` from 47 s to 34 s, with no lost finish and no slowdown outside them (ratio 0.999). After the private optimum began paying the transfer shift, a 60 s affected-set re-decision lost both: `ising2_5-300_5555` no longer finishes, and `toroidal2g20_5555` finishes in 46 s with the switch off but not within 60 s with it on. **OFF by default** after that re-decision; `=1` enables it unchanged. Reconsider if a tighter sound publication restores those finishes. |
 
 ## Composite expression certificates
 
