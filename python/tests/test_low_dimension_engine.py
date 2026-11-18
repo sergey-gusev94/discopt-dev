@@ -333,7 +333,7 @@ def _proposed_result(monkeypatch, coordinate, lower, upper=None):
 
 @pytest.mark.skipif(not lowdim.AVAILABLE, reason="requires enabled native proof library")
 @pytest.mark.parametrize("maximize", [False, True])
-@pytest.mark.parametrize("source", ["none", "same_warm", "initial", "warm", "last"])
+@pytest.mark.parametrize("source", ["none", "same_initial", "same_warm", "initial", "warm", "last"])
 def test_known_point_between_bound_minus_feastol_and_epsilon_refuses(monkeypatch, maximize, source):
     import numpy as np
     from discopt._evaluator_cache import solution_state_fingerprint
@@ -351,7 +351,9 @@ def test_known_point_between_bound_minus_feastol_and_epsilon_refuses(monkeypatch
     _proposed_result(monkeypatch, 1e-4, -native if maximize else native)
     options = {"time_limit": 60.0}
     previous = None
-    if source == "same_warm":
+    if source == "same_initial":
+        options["initial_point"] = [1e-4]
+    elif source == "same_warm":
         options["warm_start"] = {"x": [1e-4]}
     elif source == "initial":
         options["initial_point"] = [0.0]
@@ -363,7 +365,7 @@ def test_known_point_between_bound_minus_feastol_and_epsilon_refuses(monkeypatch
         model._last_solve_result = previous
     before = set(vars(model))
     result = lowdim.try_solve(model, (), options)
-    if source in {"none", "same_warm"}:
+    if source in {"none", "same_initial", "same_warm"}:
         assert result is not None
         assert result.objective == result.bound == native
     else:
