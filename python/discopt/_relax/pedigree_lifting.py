@@ -605,7 +605,11 @@ def attempt(model, p, options, deadline):
     gap = reported_gap(zf, lf)
     absolute = options.get("abs_gap_tolerance")
     absolute = 1e-6 if absolute is None else absolute
-    done = z - L <= exact(absolute) or gap <= options.get("gap_tolerance", 1e-4)
+    # Decide completion with the host's own gap test on the published pair:
+    # the outward export can widen the internal gap z - L.
+    from discopt.solver import _gap_values_converged
+
+    done = _gap_values_converged(zf, lf, float(options.get("gap_tolerance", 1e-4)), absolute)
     return SolveResult(
         status="optimal" if done else "feasible",
         objective=flip * zf,

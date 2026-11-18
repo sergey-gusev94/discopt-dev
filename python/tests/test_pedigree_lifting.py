@@ -637,3 +637,21 @@ def test_unrepresentable_paid_bound_refuses():
     p = plan(m, time.perf_counter() + 10)
     with pytest.raises(Refuse, match="objective range"):
         attempt(m, p, {}, time.perf_counter() + 10)
+
+
+def test_completion_uses_the_host_gap_test_on_the_published_pair():
+    import highspy
+    from discopt._relax.pedigree_lifting import attempt
+    from discopt.solver import _gap_values_converged
+
+    if highspy.Highs().version() != "1.15.1":
+        pytest.skip("version-specific cutoff adapter")
+    # At 1e14 the exported bound lies an ulp-sized step below the exact one.
+    m = family()
+    x0, x1, _ = m._variables
+    m.minimize(10**14 - x0 + x1)
+    p = plan(m, time.perf_counter() + 10)
+    options = {"gap_tolerance": 0, "abs_gap_tolerance": 0.731}
+    r = attempt(m, p, options, time.perf_counter() + 10)
+    assert (r.status == "optimal") == _gap_values_converged(r.objective, r.bound, 0, 0.731)
+    assert r.gap_certified == (r.status == "optimal")
