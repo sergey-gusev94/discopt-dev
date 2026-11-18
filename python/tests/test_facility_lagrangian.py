@@ -879,3 +879,16 @@ def test_underflow_in_a_scaled_root_is_paid():
 def test_subnormal_constants_refuse():
     with pytest.raises(Refuse):
         capture(_one_item_core(lambda dm, s: 1e-310 * dm.sqrt(s)), Work())
+
+
+@pytest.mark.parametrize("steps", [1, 2])
+def test_allowance_beyond_binary64_refuses(steps):
+    # The underflow payment of A*(B*(C*(C*sqrt(s)))) exceeds the largest
+    # binary64; outward rounding must refuse, never raise or publish -inf.
+    big, tiny = 2.0**1023, 2.0**-1022
+    scale = 2.0**1022
+    for _ in range(steps):
+        scale = math.nextafter(scale, 0)
+    m = _one_item_core(lambda dm, s: big * (scale * (tiny * (tiny * dm.sqrt(s)))) - 10)
+    result = _stubbed(m)
+    assert result.bound is None or (math.isfinite(result.bound) and result.bound <= -10)

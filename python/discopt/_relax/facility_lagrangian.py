@@ -75,7 +75,10 @@ def _real(x):
 
 def down(x):
     y = _real(x)
-    return math.nextafter(y, -math.inf) if Q(y) > x else y
+    y = math.nextafter(y, -math.inf) if Q(y) > x else y
+    # Directed rounding past the largest finite value is no bound.
+    require(math.isfinite(y))
+    return y
 
 
 def up(x):
@@ -1056,6 +1059,7 @@ class PaidProfile:
         integer = [k in d.binary for k in range(len(box))]
 
         def inc(x):
+            # An infinite result is refused below (finite allowance required).
             return math.nextafter(x, math.inf)
 
         rounded = {}
@@ -1651,8 +1655,8 @@ class _PreparedSolve:
         self.call = None
         self.limit = None
         self.result = None
-        self.exact = None  # exact-point certificate; published only as an exact optimum
-        self.bound = None  # paid bound, published after an ordinary search
+        self.exact = None  # binary64 exact-point certificate (statistics only)
+        self.bound = None  # binary64 paid bound, published after an ordinary search
         self.applicable = False
         self.closed = False
         self.charged = False
@@ -1668,12 +1672,12 @@ class _PreparedSolve:
         result = self.result
         acted = self.closed
         if not self.closed:
-            if self.bound is not None and _retainable(result, down(self.bound)):
+            if self.bound is not None and _retainable(result, self.bound):
                 started = time.perf_counter()
-                refusal = _incumbent_refusal(self.args[0], result, down(self.bound))
+                refusal = _incumbent_refusal(self.args[0], result, self.bound)
                 self.elapsed += time.perf_counter() - started
                 if refusal is None:
-                    acted = retain_bound(result, down(self.bound))
+                    acted = retain_bound(result, self.bound)
                 else:
                     print(f"[facility-lagrangian] refused={refusal}", file=sys.stderr)
             if hasattr(result, "wall_time"):
@@ -1689,9 +1693,9 @@ class _PreparedSolve:
             if result.solver_stats is None:
                 result.solver_stats = {}
             stats = result.solver_stats
-            stats["facility-lagrangian/exact_lower"] = down(self.exact)
+            stats["facility-lagrangian/exact_lower"] = self.exact
             if self.bound is not None:
-                stats["facility-lagrangian/paid_lower"] = down(self.bound)
+                stats["facility-lagrangian/paid_lower"] = self.bound
             if acted:
                 # The bound this feature installed in the result.
                 stats["facility-lagrangian/lower"] = result.bound
@@ -1877,12 +1881,25 @@ def _prepare(state):
         stats["stop"] = "memory"
     if master_started is not None:
         master_seconds = time.perf_counter() - master_started
-    state.exact, state.bound, state.result, state.applicable = bound, paid, result, applicable
+    # Publish binary64 values; a value that does not round to a finite one is
+    # refused here rather than when the result is assembled.
+    exact_lower = paid_lower = None
+    try:
+        if bound is not None:
+            exact_lower = down(bound)
+        if paid is not None:
+            paid_lower = down(paid)
+    except Refuse as exc:
+        stats["paid"] = str(exc)
+        if exact_lower is None:
+            bound = None
+    state.exact, state.bound = exact_lower, paid_lower
+    state.result, state.applicable = result, applicable
     if bound is not None:
         print(f"[facility-lagrangian] master_seconds={master_seconds:.9f}", file=sys.stderr)
-        published = None if paid is None else down(paid)
+        published = paid_lower
         print(
-            f"[facility-lagrangian] lower={published!r} exact={down(bound)!r} "
+            f"[facility-lagrangian] lower={published!r} exact={exact_lower!r} "
             f"prices={prices!r} stop={stats!r}",
             file=sys.stderr,
         )
