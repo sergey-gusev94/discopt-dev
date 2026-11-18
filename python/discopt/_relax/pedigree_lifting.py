@@ -434,6 +434,10 @@ def paid(p, lower):
     # Each term is |c|*|x| <= |c|*(1 + iota); a sum of computed terms in any
     # order is within gamma_count of the exact sum.
     error = count * u / (1 - count * u) * p.objective_magnitude * (1 + iota)
+    # Underflow: each operation may also lose an absolute amount below the
+    # smallest normal 2^-1022 (an operand flushed to zero is below 2^-1022 times
+    # a factor at most 1 + iota), carried through at most `count` operations.
+    error += 4 * count * Q(1, 2**1022)
     span = lower - const
     moved = span - iota * min(pos, max(Q(0), span + neg)) - iota * neg
     value = min(const + moved - beta * (pos + fixed) - error, lower)
