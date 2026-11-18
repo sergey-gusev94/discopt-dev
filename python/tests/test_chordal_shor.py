@@ -395,7 +395,7 @@ def test_certificate_covers_native_rounding_of_accepted_points(case):
         m.minimize((big * big - (big + y) * (big - y)) - y * y + 1e6)  # exactly 1e6
     elif case == "literal-division":
         # Division by a literal is a product with a rounded reciprocal.
-        objective = Constant(2.0**49) + 0 * y
+        objective = Constant(2.0**49)
         for _ in range(4):
             objective = objective / 0.9158607412824431
         m.minimize(objective)
