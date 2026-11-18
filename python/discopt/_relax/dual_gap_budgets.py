@@ -1132,7 +1132,7 @@ def step(model, time_limit, gap_tolerance, abs_gap_tolerance, allowed=True):
             flat.insert(source.carrier, _rounded(m, math.inf))
         checked = verify_point(model, np.asarray(flat), with_objective=True)
         if not checked.ok or checked.objective is None:
-            return None
+            raise Refuse("native check of the exact witness")
         upper = float(checked.objective)
         if not math.isfinite(upper) or abs(F(upper) - m) > epsilon:
             raise Refuse("native objective precision")

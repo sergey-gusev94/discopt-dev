@@ -6,7 +6,15 @@ from fractions import Fraction as F
 
 import numpy as np
 import pytest
-from discopt._relax.dual_gap_budgets import Engine, Interval, Refuse, Work, capture, step
+from discopt._relax.dual_gap_budgets import (
+    Engine,
+    Interval,
+    Refuse,
+    Work,
+    _rounded,
+    capture,
+    step,
+)
 from discopt.modeling.core import Model
 
 pytestmark = pytest.mark.unit
@@ -615,3 +623,21 @@ def test_published_gap_is_capped_by_a_smaller_absolute_tolerance():
     assert step(m, 10, 1e-4, None) is not None
     result = step(_offset_model(0.0), 10, 1e-4, 1e-18)
     assert result is not None and result.objective == result.bound == 0.0625
+
+
+def test_rounded_bound_must_close_the_published_pair():
+    # v = 2^30 + 1/16 is within 1e-12 of m, but the largest binary64 at most m
+    # lies 2.4e-7 below v, so no published pair closes within 1e-9.
+    m = _offset_model(2.0**30, -1e-12)
+    got = engine(m).run()
+    assert abs(F(2.0**30 + 0.0625) - got.exact_lower) < F(1, 10**11)
+    assert step(m, 10, 1e-4, None) is None
+
+
+def test_native_price_below_the_rounded_optimum_lowers_the_bound():
+    m = _offset_model(-3.791, -1.673, 2.215)
+    exact = engine(m).run().exact_lower
+    result = step(m, 10, 1e-4, None)
+    assert result is not None and result.bound == result.objective
+    assert result.objective < _rounded(exact, -math.inf)
+    assert exact - F(result.objective) <= F(1, 10**9)
