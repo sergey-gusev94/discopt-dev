@@ -205,7 +205,7 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 55 -->
+<!-- live-solver-math-gates: 54 -->
 
 _53 -> 54 (2026-11-14): `DISCOPT_FRUSTRATED_CYCLES` added default-OFF; kept OFF as a documented opt-in after the class C MINLP benchmark decision._
 
@@ -790,4 +790,4 @@ scoped [-1,1] policy before preprocessing. The frozen baseline is unchanged.
 
 | Flag | State | Evidence and scope |
 | --- | --- | --- |
-| `DISCOPT_PEDIGREE_DEEP` | Default OFF pending the semantic main-integration comparison | The baseline-carrier class C run gives two clear pedigree completion gains with no clear loss. This adaptation preserves legacy lifting and all existing main defaults; it must be measured again with deep off versus on. Complete exact factor certificates, paid evaluator allowances and the original final checker remain required. |
+| `DISCOPT_PEDIGREE_DEEP` | **ON by default** after the main-integration decision; opt out with `=0` before import. | The full 60-second main comparison gives two clear pedigree completion gains with no harm and outside ratio 0.999. Legacy lifting and all other main defaults are preserved. Complete exact factor certificates, paid evaluator allowances and the original final checker remain required. |

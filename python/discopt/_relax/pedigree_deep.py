@@ -753,10 +753,10 @@ def prepare(signature, args, kwargs):
     if _pedigree_features.LEGACY and os.environ.get("DISCOPT_PEDIGREE_LIFTING", "1") == "1":
         result, next_args, next_kwargs = legacy.prepare(signature, args, kwargs)
         if result is not None or next_args is not args or next_kwargs is not kwargs:
-            if _pedigree_features.DEEP and os.environ.get("DISCOPT_PEDIGREE_DEEP", "0") == "1":
+            if _pedigree_features.DEEP and os.environ.get("DISCOPT_PEDIGREE_DEEP", "1") == "1":
                 _marker(False, False, 0.0)
             return result, next_args, next_kwargs
-    if not _pedigree_features.DEEP or os.environ.get("DISCOPT_PEDIGREE_DEEP", "0") != "1":
+    if not _pedigree_features.DEEP or os.environ.get("DISCOPT_PEDIGREE_DEEP", "1") != "1":
         return None, args, kwargs
     started = time.perf_counter()
     bound = signature.bind(*args, **kwargs)

@@ -91,7 +91,7 @@ def coordinate(refs, variable, index):
     try:
         return refs[(id(variable), index)]
     except KeyError as exc:
-        if _pedigree_features.DEEP and os.environ.get("DISCOPT_PEDIGREE_DEEP", "0") == "1":
+        if _pedigree_features.DEEP and os.environ.get("DISCOPT_PEDIGREE_DEEP", "1") == "1":
             raise Refuse("missing variable incidence") from exc
         raise
 
@@ -319,7 +319,7 @@ def plan(model, deadline):
             if (
                 (id(v), j) in refs
                 and _pedigree_features.DEEP
-                and os.environ.get("DISCOPT_PEDIGREE_DEEP", "0") == "1"
+                and os.environ.get("DISCOPT_PEDIGREE_DEEP", "1") == "1"
             ):
                 raise Refuse("duplicate variable coordinate")
             refs[(id(v), j)] = len(lower)

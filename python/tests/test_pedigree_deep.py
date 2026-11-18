@@ -642,7 +642,7 @@ print(json.dumps({"step":solver._pedigree_step is not None,"frames":out}))
     ]
 
 
-def test_main_legacy_default_and_deep_opt_in():
+def test_main_legacy_and_deep_defaults():
     env = {k: v for k, v in os.environ.items()
            if k not in ("DISCOPT_PEDIGREE_LIFTING", "DISCOPT_PEDIGREE_DEEP")}
     code = """
@@ -654,4 +654,4 @@ print(json.dumps([flags.LEGACY,flags.DEEP,solver._pedigree_step is not None]))
 """
     assert json.loads(subprocess.check_output(
         [sys.executable, "-c", code], env=env, text=True
-    )) == [True, False, True]
+    )) == [True, True, True]
