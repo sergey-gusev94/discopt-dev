@@ -15509,7 +15509,6 @@ def solve_model(
             return result
         del result
 
-
     # Anchor the whole-solve clock HERE, before any reformulation / presolve /
     # relaxation-build work — not at the B&B loop entry below. Preprocessing
     # (root presolve, OBBT, relaxation build) can take tens of seconds on large

@@ -793,7 +793,7 @@ def test_in_tree_absolute_row_boundary_is_in_the_cut_envelope():
     ev = make_evaluator(m)
     lo, hi = [], []
     for start, end, con in ev.constraint_row_map():
-        sense = con.sense.value
+        sense = getattr(con.sense, "value", con.sense)
         lo.extend([float(con.rhs) if sense in ("==", ">=") else -np.inf] * (end-start))
         hi.extend([float(con.rhs) if sense in ("==", "<=") else np.inf] * (end-start))
     assert _check_constraint_feasibility(ev, point, lo, hi)
