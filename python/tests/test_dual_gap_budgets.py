@@ -638,13 +638,32 @@ def test_unrepresentable_carrier_optimum_rounds_the_witness_up():
     m = Model()
     x = m.integer("x", lb=0, ub=3)
     t = m.continuous("t", lb=-math.inf, ub=math.inf)
-    m.subject_to(((x - 1.25) ** 2 + 1e-17) - t <= 0)
+    m.subject_to(((x - 1.25) ** 2 + 1e-18) - t <= 0)
     m.minimize(t)
     exact = engine(m).run().exact_lower
-    assert F(float(exact)) != exact
+    # Round-to-nearest would store t = 1/16, which violates the row exactly.
+    assert F(float(exact)) < exact
     result = step(m, 10, 1e-4, None)
-    assert result is not None and F(result.objective) > exact >= F(result.bound)
+    assert result is not None and float(result.x["t"]) == math.nextafter(0.0625, math.inf)
+    assert F(result.objective) > exact >= F(result.bound)
     assert F(result.objective) - F(result.bound) <= F(1, 10**9)
+
+
+def test_unverifiable_point_of_the_current_model_refuses():
+    # A retained point of this model state that the strict verifier rejects
+    # (row violation 5e-6) cannot be priced, so the exception refuses.
+    from types import SimpleNamespace
+
+    from discopt._evaluator_cache import solution_state_fingerprint
+
+    m = _epigraph_model()
+    old = SimpleNamespace(x={"x": 1.0, "t": 0.062495})
+    old._problem_fingerprint = solution_state_fingerprint(m)
+    m._last_solve_result = old
+    assert step(m, 10, 1e-4, None) is None
+    # The same point from an earlier model state is stale and ignored.
+    old._problem_fingerprint = "earlier"
+    assert step(m, 10, 1e-4, None) is not None
 
 
 def test_recentred_twin_does_not_publish_its_own_optimum():

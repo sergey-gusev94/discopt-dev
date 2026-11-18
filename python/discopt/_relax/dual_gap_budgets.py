@@ -1072,20 +1072,37 @@ class Engine:
 
 
 def _known_price(model, variables, verify_point):
-    """The current native price of the model's earlier solved point, or None."""
+    """The current native price of the model's earlier solved point, or None.
+
+    A point retained for this model state that the verifier cannot price is an
+    incumbent no covered route checked, so the step refuses. A point from an
+    earlier state of the model is stale and is ignored if it fails the check.
+    """
     import numpy as np
 
     old = getattr(model, "_last_solve_result", None)
     x = getattr(old, "x", None)
-    if not isinstance(x, dict) or any(v.name not in x for v in variables):
+    if old is None or x is None:
         return None
+    current = getattr(old, "_problem_fingerprint", None)
+    if current is not None:
+        from discopt._evaluator_cache import solution_state_fingerprint
+
+        current = current == solution_state_fingerprint(model)
     try:
         flat = np.asarray([float(np.asarray(x[v.name])) for v in variables])
-    except (TypeError, ValueError):
-        return None
-    checked = verify_point(model, flat, with_objective=True)
-    if not checked.ok or checked.objective is None or not math.isfinite(checked.objective):
-        return None
+        checked = verify_point(model, flat, with_objective=True)
+    except (KeyError, TypeError, ValueError):
+        checked = None
+    if (
+        checked is None
+        or not checked.ok
+        or checked.objective is None
+        or not math.isfinite(checked.objective)
+    ):
+        if current is False:
+            return None
+        raise Refuse("unchecked known point")
     return float(checked.objective)
 
 
