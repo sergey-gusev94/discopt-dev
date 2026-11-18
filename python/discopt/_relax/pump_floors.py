@@ -1,7 +1,7 @@
 """Certified affinity-law pump prices and fixed station-loss tangents.
 
-Enabled by default after the class C MINLP benchmark decision.
-Set DISCOPT_PUMP_FLOORS=0 to disable the certified rows.
+Off by default until its rows cover the factorable-lifted search route
+(see the benchmark ledger). Set DISCOPT_PUMP_FLOORS=1 to enable the rows.
 Only the pre-presolve incumbent-verification snapshot supplies premises.
 All arithmetic in the implication proof is exact on stored binary64 data.
 """
