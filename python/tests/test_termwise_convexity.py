@@ -25,9 +25,9 @@ from discopt._relax.convexity.termwise import (
 
 
 @pytest.fixture(autouse=True)
-def _switch_on(monkeypatch):
-    # The feature is off by default; its tests run it on unless they say otherwise.
-    monkeypatch.setenv("DISCOPT_TERMWISE_CONVEXITY", "1")
+def _switch_default(monkeypatch):
+    # The feature is on by default; its tests run with the default.
+    monkeypatch.delenv("DISCOPT_TERMWISE_CONVEXITY", raising=False)
 
 
 def cert(expr, model):
@@ -157,14 +157,17 @@ def test_partial_consumer_keeps_residual_and_projects_only_anchor():
     assert not objective  # the sine residual prevents complete convexity
 
 
-@pytest.mark.parametrize("switch", [None, "0"])
+def test_the_switch_is_on_by_default():
+    import discopt._relax.convexity.termwise as tw
+
+    assert tw.enabled()
+
+
+@pytest.mark.parametrize("switch", ["0", "false"])
 def test_switch_off_does_not_prepare_context(monkeypatch, switch):
     import discopt._relax.convexity.termwise as tw
 
-    if switch is None:  # the default is off
-        monkeypatch.delenv("DISCOPT_TERMWISE_CONVEXITY")
-    else:
-        monkeypatch.setenv("DISCOPT_TERMWISE_CONVEXITY", switch)
+    monkeypatch.setenv("DISCOPT_TERMWISE_CONVEXITY", switch)
 
     def forbidden(*args, **kwargs):
         raise AssertionError("default-off path reached the provider")
@@ -869,7 +872,6 @@ def test_the_verified_bound_runs_on_a_fresh_thread_off_the_main_thread(monkeypat
     monkeypatch.undo()
     # Errors from the route reach the caller.
     monkeypatch.setattr(termwise, "_verified_bound", lambda *args: 1 / 0)
-    monkeypatch.setenv("DISCOPT_TERMWISE_CONVEXITY", "1")
     assert isinstance(from_thread()[0], ZeroDivisionError)
 
 
