@@ -855,8 +855,8 @@ class Certificate:
 
     verify_point judges rows and the objective after integer snapping. Integer
     source coordinates therefore have zero claim radius. Continuous definitions
-    keep their native row allowance. A safe continuation row additionally covers
-    raw pre-snap integer coordinates; that allowance is separate from delta_f.
+    keep their native row allowance. The published bound additionally pays
+    raw_shift for the objective at raw pre-snap integer coordinates.
     """
 
     def __init__(self, d):
@@ -1031,6 +1031,8 @@ class Attempt:
     upper: float | None
     verdicts: list
     outcome: str
+    exact: F | None = None
+    native: float | None = None
 
 
 def _verification_budget(source):
@@ -1236,9 +1238,12 @@ def attempt(model, remaining, start=None):
     if outcome.startswith("refused") or not n:
         raise Refusal(outcome)
     z = F(int(n), int(den))
-    safe = down(z - certificate.delta)
+    # The published bound also pays raw_shift: a stored point keeps its
+    # unsnapped integers, and the native objective is priced there.
+    paid = down(z - certificate.delta - certificate.raw_shift)
     point = None
     upper = None
+    native_price = None
     if outcome == "witness":
         point = d.lift(columns)
         exact = s.check(point)
@@ -1251,8 +1256,9 @@ def attempt(model, remaining, start=None):
         if abs(F(float(native.objective)) - z) > certificate.row_error:
             raise Refusal("native objective error")
         upper = up(max(z, F(float(native.objective))))
+        native_price = float(native.objective)
     b.charge()
-    return Attempt(s, d, certificate, safe, point, upper, verdicts, outcome)
+    return Attempt(s, d, certificate, paid, point, upper, verdicts, outcome, z, native_price)
 
 
 def _x(model, point):
@@ -1276,14 +1282,81 @@ def _gap(upper, bound):
     return None if upper is None else max(0.0, upper - bound) / max(abs(upper), abs(bound), 1e-10)
 
 
-def _direct(model, a, start):
+def _floor(q):
+    """The largest binary64 at most ``q``."""
+    value = float(q)
+    while F(value) > q:
+        value = math.nextafter(value, -math.inf)
+    if not math.isfinite(value):
+        raise Refusal("bound conversion")
+    return value
+
+
+def _known_prices(model, variables):
+    """Prices of the model's earlier solved point: [] if none, None if unchecked.
+
+    Both the returned price and, when the point is present, its verified price
+    on the current model are kept. A point that cannot be verified is an
+    incumbent no covered route checked: None. No attempt is made to tell a
+    stale result from a current one; a stale price can only cause a refusal.
+    """
+    from discopt.validation.feasibility import verify_point
+
+    old = getattr(model, "_last_solve_result", None)
+    if old is None:
+        return []
+    prices = []
+    returned = getattr(old, "objective", None)
+    if returned is not None and math.isfinite(float(returned)):
+        prices.append(F(float(returned)))
+    x = getattr(old, "x", None)
+    if x is None:
+        return prices
+    try:
+        flat = np.asarray([float(np.asarray(x[v.name])) for v in variables])
+        checked = verify_point(model, flat, with_objective=True)
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not checked.ok or checked.objective is None or not math.isfinite(checked.objective):
+        return None
+    prices.append(F(float(checked.objective)))
+    return prices
+
+
+def _exact_pair(a, abs_gap_tolerance, known):
+    """The exact-optimum exception's (bound, objective), or None.
+
+    The search proves z for every exactly feasible point. The witness is
+    exactly feasible with value z and passed the native check with price v.
+    Publish v and the largest binary64 at most z (or v if lower) only when
+    both lie within epsilon = min(absolute gap tolerance, 1e-9) of z, compared
+    exactly, and every known price lies at or above z - epsilon. The entry
+    gate admits no initial point or warm start.
+    """
+    if a.point is None or a.exact is None or a.native is None or known is None:
+        return None
+    z, v = a.exact, a.native
+    absolute = 1e-6 if abs_gap_tolerance is None else float(abs_gap_tolerance)
+    epsilon = min(F(absolute), F(1, 10**9))
+    if not math.isfinite(v) or abs(F(v) - z) > epsilon:
+        return None
+    if any(price < z - epsilon for price in known):
+        return None
+    lower = min(_floor(z), v)
+    if F(v) - F(lower) > epsilon:
+        return None
+    return lower, v
+
+
+def _direct(model, a, start, pair):
     from discopt.modeling.core import SolveResult
 
+    bound, upper = pair
     result = SolveResult(
         status="optimal",
-        objective=a.upper,
-        bound=a.bound,
-        gap=_gap(a.upper, a.bound),
+        objective=upper,
+        bound=bound,
+        gap=_gap(upper, bound),
         x=_x(model, a.point),
         wall_time=time.perf_counter() - start,
         node_count=0,
@@ -1298,11 +1371,25 @@ def _direct(model, a, start):
     return result
 
 
-def merge_bound(result, a, gap_tolerance, abs_gap_tolerance, model=None):
+def _report_crossing(reason):
+    import logging
+
+    logging.getLogger(__name__).warning("trim-loss-cells bound withheld: %s", reason)
+
+
+def _refuse_merge(result, reason):
+    """Publish nothing from the certificate; report why on the result."""
+    _report_crossing(reason)
+    if result.solver_stats is None:
+        result.solver_stats = {}
+    result.solver_stats["trim_loss_cells/refused"] = reason
+    return result
+
+
+def merge_bound(result, a, gap_tolerance, abs_gap_tolerance, model, declared=None, known=()):
     """Keep the independent certificate without certifying an invalid tree."""
-    # Ordinary results reach this boundary after the ordinary solver's
-    # original-model point check. An objective without its complete point is
-    # not an upper certificate. Our own checked witness is independent.
+    # An objective without its complete point is not an upper certificate.
+    # Our own checked witness is independent.
     upper = getattr(result, "objective", None)
     point = getattr(result, "x", None)
     if (
@@ -1313,6 +1400,28 @@ def merge_bound(result, a, gap_tolerance, abs_gap_tolerance, model=None):
     ):
         upper = None
         result.objective = None
+    # Earlier points' prices, checked at entry, also cap an inherited bound.
+    lowest = min(known) if known else None
+    if upper is not None:
+        # The paid bound covers the verifier route, so the incumbent is judged
+        # there, here, on the declared model, with its objective. The returned
+        # and the verified prices are both compared. An incumbent below the bound
+        # is a failure of the certificate's allowances: refuse and report it.
+        from discopt.validation.feasibility import verify_point
+
+        flat = np.asarray([float(np.asarray(point[v.name])) for v in a.source.variables])
+        evaluator, variables = declared if declared is not None else (None, None)
+        checked = verify_point(
+            model, flat, with_objective=True, evaluator=evaluator, variables=variables
+        )
+        prices = [F(float(upper))]
+        if checked.ok and checked.objective is not None:
+            prices.append(F(float(checked.objective)))
+        lowest = min(prices) if lowest is None else min(lowest, *prices)
+        if min(prices) < F(a.bound):
+            return _refuse_merge(result, "incumbent below the certified bound")
+        if len(prices) == 1:
+            return _refuse_merge(result, "incumbent fails the original-model check")
     bound = a.bound
     old = getattr(result, "bound", None)
     if (
@@ -1320,8 +1429,9 @@ def merge_bound(result, a, gap_tolerance, abs_gap_tolerance, model=None):
         and old is not None
         and math.isfinite(float(old))
         and old > bound
-        and (upper is None or old <= upper)
+        and (lowest is None or F(float(old)) <= lowest)
         and (a.upper is None or old <= a.upper)
+        and (a.native is None or F(float(old)) <= F(a.native))
     ):
         bound = float(old)
         source = result.bound_source
@@ -1436,6 +1546,7 @@ def step(model, fn, args, kwargs):
     a = None
     result = None
     acted = 0
+    attempted = False
     if eligible:
         try:
             a = attempt(model, remaining, start)
@@ -1443,30 +1554,52 @@ def step(model, fn, args, kwargs):
             if os.environ.get("DISCOPT_FEATURE_MARKERS", "0") == "1":
                 print("[trim-loss-cells] refusal=" + str(reason), file=sys.stderr)
     if a is not None:
-        if _closed(a.upper, a.bound, gap, absolute):
+        # The exact-optimum exception first; otherwise the paid bound. Both
+        # are compared with the prices of any earlier point of the model.
+        # An unchecked earlier point, or one priced below the paid bound,
+        # refuses the whole attempt: nothing is returned or queued. The time
+        # the attempt took is still charged below.
+        attempted = True
+        known = _known_prices(model, a.source.variables)
+        if known is None:
+            _report_crossing("unchecked earlier point")
+            a = None
+        elif any(price < F(a.bound) for price in known):
+            _report_crossing("known point below the certified bound")
+            a = None
+    if a is not None:
+        pair = _exact_pair(a, absolute, known)
+        if pair is None or not _closed(pair[1], pair[0], gap, absolute):
+            pair = None if a.upper is None else (a.bound, a.upper)
+        if pair is not None and _closed(pair[1], pair[0], gap, absolute):
             from discopt.solvers._publication import record_feature_bound
 
-            result = _direct(model, a, start)
+            result = _direct(model, a, start, pair)
             record_feature_bound("trim-loss-cells", result.bound, model)
             acted = 1
         else:
-            safe = down(F(a.bound) - a.certificate.raw_shift - a.certificate.row_error)
-            scale = math.ldexp(
-                1.0,
-                -max(0, math.frexp(max([abs(float(v)) for v in a.source.obj.values()] + [1.0]))[1]),
-            )
-            model._constraints.append(
-                model._objective.expression * scale >= down(F(safe) * F(scale))
-            )
-            if a.point is not None:
-                for v, value in zip(model._variables, a.point):
-                    v.value = float(value)
-            model._trim_loss_pending = (a, gap, absolute)
-            acted = 1
+            # No row is added: the paid bound covers only the verifier route, so
+            # it is used only at return, beside an incumbent checked there on the
+            # declared model snapshotted now.
+            try:
+                from discopt._tape_nlp_evaluator import make_evaluator
+                from discopt.validation.feasibility import declared_variables
+
+                declared = (make_evaluator(model), declared_variables(model))
+            except Exception as reason:
+                declared = None
+                if os.environ.get("DISCOPT_FEATURE_MARKERS", "0") == "1":
+                    print("[trim-loss-cells] refusal=" + str(reason), file=sys.stderr)
+            if declared is not None:
+                if a.point is not None:
+                    for v, value in zip(model._variables, a.point):
+                        v.value = float(value)
+                model._trim_loss_pending = (a, gap, absolute, declared, known)
+                acted = 1
     elapsed = time.perf_counter() - start
-    if result is None and a is not None and fn.__name__ == "solve":
+    if result is None and attempted and fn.__name__ == "solve":
         model._trim_loss_prework = elapsed
-    elif result is None and a is not None:
+    elif result is None and attempted:
         # bind_partial includes the model argument. It is removed again below
         # because the pre-existing caller owns that argument and call frame.
         bound.arguments["time_limit"] = max(0.0, float(remaining) - elapsed)
@@ -1474,7 +1607,7 @@ def step(model, fn, args, kwargs):
         kwargs = bound.kwargs
     if os.environ.get("DISCOPT_FEATURE_MARKERS", "0") == "1":
         print(
-            f"[feature] name=trim-loss-cells applicable={int(a is not None)} acted={acted} seconds={elapsed:.9f}",
+            f"[feature] name=trim-loss-cells applicable={int(attempted)} acted={acted} seconds={elapsed:.9f}",
             file=sys.stderr,
         )
     return result, args, kwargs
@@ -1485,5 +1618,5 @@ def finish(model, result):
     pending = model.__dict__.pop("_trim_loss_pending", None)
     if pending is None:
         return result
-    a, gap, absolute = pending
-    return merge_bound(result, a, gap, absolute, model)
+    a, gap, absolute, declared, known = pending
+    return merge_bound(result, a, gap, absolute, model, declared, known)
