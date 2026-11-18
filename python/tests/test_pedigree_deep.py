@@ -56,12 +56,15 @@ def model(side=3.0, fixed_objective=False):
     return m, selected
 
 
-@pytest.mark.parametrize("value,reason", [
-    (np.array([1.0]), "non-scalar literal"),
-    (object(), "numeric literal"),
-    (float("inf"), "nonfinite literal"),
-    (2.0**-300, "numeric literal bit ceiling"),
-])
+@pytest.mark.parametrize(
+    "value,reason",
+    [
+        (np.array([1.0]), "non-scalar literal"),
+        (object(), "numeric literal"),
+        (float("inf"), "nonfinite literal"),
+        (2.0**-300, "numeric literal bit ceiling"),
+    ],
+)
 def test_literal_refusal_guards(value, reason):
     with pytest.raises(Refuse, match=re.escape(reason)):
         feature._scalar_float(value)
@@ -84,7 +87,7 @@ def test_term_refusal_guards():
         with pytest.raises(Refuse, match=re.escape(reason)):
             list(feature.terms(expression, refs, feature.Budget(time.perf_counter() + 10)))
     with pytest.raises(Refuse, match="nonrepresentable combined coefficient"):
-        feature._multiply(.1, .1)
+        feature._multiply(0.1, 0.1)
     b = feature.Budget(time.perf_counter() + 10)
     b.terms = 1_000_000
     with pytest.raises(Refuse, match="deep term ceiling"):
@@ -97,13 +100,25 @@ def test_term_refusal_guards():
         b.charge()
 
 
-@pytest.mark.parametrize("change,reason", [
-    (lambda a: a.__setitem__((0, 0), 0), "nonnegative quadratic with explicit diagonals required"),
-    (lambda a: a.__setitem__((0, 1), -.25), "nonnegative quadratic with explicit diagonals required"),
-    (lambda a: a.__setitem__((0, 1), .25), "nonnegative quadratic with explicit diagonals required"),
-    (lambda a: a.__setitem__(([0, 1], [1, 0]), 2.0**100), "dyadic proposal range"),
-    (lambda a: a.__setitem__(([0, 1], [1, 0]), 1e9 / feature.GRID), "integer arithmetic range"),
-])
+@pytest.mark.parametrize(
+    "change,reason",
+    [
+        (
+            lambda a: a.__setitem__((0, 0), 0),
+            "nonnegative quadratic with explicit diagonals required",
+        ),
+        (
+            lambda a: a.__setitem__((0, 1), -0.25),
+            "nonnegative quadratic with explicit diagonals required",
+        ),
+        (
+            lambda a: a.__setitem__((0, 1), 0.25),
+            "nonnegative quadratic with explicit diagonals required",
+        ),
+        (lambda a: a.__setitem__(([0, 1], [1, 0]), 2.0**100), "dyadic proposal range"),
+        (lambda a: a.__setitem__(([0, 1], [1, 0]), 1e9 / feature.GRID), "integer arithmetic range"),
+    ],
+)
 def test_matrix_header_guards(change, reason):
     a = np.array(matrix(), dtype=float)
     change(a)
@@ -117,8 +132,9 @@ def test_exact_factor_verification_is_independent_of_parent_search():
         feature._verify_factor(k, [()] * len(k), Q(1), feature.Budget(time.perf_counter() + 10))
     semidefinite = np.array([[4096, 0, 2048], [0, 4096, 2048], [2048, 2048, 2048]])
     with pytest.raises(Refuse, match="exact pedigree factor certificate"):
-        feature._verify_factor(semidefinite, [(), (), (0, 1)], Q(1),
-                               feature.Budget(time.perf_counter() + 10))
+        feature._verify_factor(
+            semidefinite, [(), (), (0, 1)], Q(1), feature.Budget(time.perf_counter() + 10)
+        )
 
 
 def test_lattice_and_perturbation_guards():
@@ -128,12 +144,14 @@ def test_lattice_and_perturbation_guards():
     with pytest.raises(Refuse, match="parent-pair ceiling"):
         feature.recognize(a, [True] * len(a), b)
     bad = a.copy()
-    bad[0, 1] = bad[1, 0] = .125
+    bad[0, 1] = bad[1, 0] = 0.125
     with pytest.raises(Refuse, match="no complete acyclic parent proposal"):
         feature.recognize(bad, [True] * len(bad), feature.Budget(time.perf_counter() + 10))
     parents = [(), ()] + [(0, i - 1) for i in range(2, 14)]
     with pytest.raises(Refuse, match="aggregate denominator ceiling"):
-        feature._aggregate_weights(parents, list(range(14)), feature.Budget(time.perf_counter() + 10))
+        feature._aggregate_weights(
+            parents, list(range(14)), feature.Budget(time.perf_counter() + 10)
+        )
     with pytest.raises(Refuse, match="perturbation arithmetic range"):
         feature.recognize(a * 2.0**-150, [True] * len(a), feature.Budget(time.perf_counter() + 10))
     a[0, 1] = a[1, 0] = 2.0**-200
@@ -156,28 +174,40 @@ def test_acceptance_profile_and_arithmetic_guards(monkeypatch):
         feature.acceptance_charge(a, [True] * len(a), 10, Q(3))
 
 
-@pytest.mark.parametrize("case,reason", [
-    ("type", "deep model type"),
-    ("variable", "deep variable type"),
-    ("state", "deep unsupported model state"),
-    ("objective", "deep objective required"),
-    ("nonlinear_objective", "deep linear objective required"),
-    ("row", "deep scalar algebraic rows required"),
-    ("second_quadratic", "one quadratic upper row required"),
-    ("mixed_quadratic", "pure quadratic row required"),
-    ("no_quadratic", "deep quadratic row required"),
-])
+@pytest.mark.parametrize(
+    "case,reason",
+    [
+        ("type", "deep model type"),
+        ("variable", "deep variable type"),
+        ("state", "deep unsupported model state"),
+        ("objective", "deep objective required"),
+        ("nonlinear_objective", "deep linear objective required"),
+        ("row", "deep scalar algebraic rows required"),
+        ("second_quadratic", "one quadratic upper row required"),
+        ("mixed_quadratic", "pure quadratic row required"),
+        ("no_quadratic", "deep quadratic row required"),
+    ],
+)
 def test_model_refusal_guards(case, reason):
     m, _ = model()
-    if case == "type": m = object()
-    elif case == "variable": m._variables[0] = object()
-    elif case == "state": m._complementarities = [object()]
-    elif case == "objective": m._objective = None
-    elif case == "nonlinear_objective": m.minimize(m._variables[2] ** 2)
-    elif case == "row": m._constraints[0].rhs = np.array([3.0])
-    elif case == "second_quadratic": m._constraints.append(m._constraints[0])
-    elif case == "mixed_quadratic": m._constraints[0].body += m._variables[2]
-    elif case == "no_quadratic": m._constraints.pop(0)
+    if case == "type":
+        m = object()
+    elif case == "variable":
+        m._variables[0] = object()
+    elif case == "state":
+        m._complementarities = [object()]
+    elif case == "objective":
+        m._objective = None
+    elif case == "nonlinear_objective":
+        m.minimize(m._variables[2] ** 2)
+    elif case == "row":
+        m._constraints[0].rhs = np.array([3.0])
+    elif case == "second_quadratic":
+        m._constraints.append(m._constraints[0])
+    elif case == "mixed_quadratic":
+        m._constraints[0].body += m._variables[2]
+    elif case == "no_quadratic":
+        m._constraints.pop(0)
     with pytest.raises(Refuse, match=re.escape(reason)):
         feature.plan(m, time.perf_counter() + 10)
 
@@ -188,29 +218,40 @@ def test_variable_and_factor_storage_guards(monkeypatch):
     with pytest.raises(Refuse, match="deep variable/storage ceiling"):
         feature.plan(m, time.perf_counter() + 10)
     with pytest.raises(Refuse, match="deep staged storage"):
-        feature.recognize(np.array(matrix(), dtype=float), [True] * 7,
-                          feature.Budget(time.perf_counter() + 10))
+        feature.recognize(
+            np.array(matrix(), dtype=float), [True] * 7, feature.Budget(time.perf_counter() + 10)
+        )
 
 
-@pytest.mark.parametrize("case,reason", [
-    ("version", "uncertified HiGHS cutoff adapter version"),
-    ("options", "deep LP options"),
-    ("nonzeros", "deep row/nonzero ceiling"),
-    ("coefficient", "deep LP row export"),
-    ("row", "deep LP row"),
-])
+@pytest.mark.parametrize(
+    "case,reason",
+    [
+        ("version", "uncertified HiGHS cutoff adapter version"),
+        ("options", "deep LP options"),
+        ("nonzeros", "deep row/nonzero ceiling"),
+        ("coefficient", "deep LP row export"),
+        ("row", "deep LP row"),
+    ],
+)
 def test_private_backend_refusal_guards(monkeypatch, case, reason):
     import highspy
 
     selected = [False, False, True, False, False, True, True]
-    f = feature.recognize(np.array(matrix(), dtype=float), selected,
-                          feature.Budget(time.perf_counter() + 10))
-    if case == "version": monkeypatch.setattr(highspy.Highs, "version", lambda self: "0")
+    f = feature.recognize(
+        np.array(matrix(), dtype=float), selected, feature.Budget(time.perf_counter() + 10)
+    )
+    if case == "version":
+        monkeypatch.setattr(highspy.Highs, "version", lambda self: "0")
     elif case == "options":
-        monkeypatch.setattr(highspy.Highs, "setOptionValue", lambda *args: highspy.HighsStatus.kError)
-    elif case == "nonzeros": monkeypatch.setattr(feature, "MAX_NONZEROS", 0)
-    elif case == "coefficient": f.diagonal = [Q(1, 3)] * len(f.diagonal)
-    elif case == "row": monkeypatch.setattr(highspy.Highs, "addRow", lambda *args: highspy.HighsStatus.kError)
+        monkeypatch.setattr(
+            highspy.Highs, "setOptionValue", lambda *args: highspy.HighsStatus.kError
+        )
+    elif case == "nonzeros":
+        monkeypatch.setattr(feature, "MAX_NONZEROS", 0)
+    elif case == "coefficient":
+        f.diagonal = [Q(1, 3)] * len(f.diagonal)
+    elif case == "row":
+        monkeypatch.setattr(highspy.Highs, "addRow", lambda *args: highspy.HighsStatus.kError)
     with pytest.raises(Refuse, match=re.escape(reason)):
         feature.separate(f, selected, {}, [], Q(3), feature.Budget(time.perf_counter() + 10))
 
@@ -395,7 +436,7 @@ def test_fixed_objective_and_affine_slack_refuse_without_budget_changes(monkeypa
     assert result is None and aa is args and kk is kwargs and kk == {"time_limit": 17}
     m, _ = model()
     m.subject_to(1e6 * m._variables[0] <= 0)  # one-unit fixed excursion: no integer margin
-    with pytest.raises(Refuse, match="affine acceptance margin"):
+    with pytest.raises(Refuse, match="affine acceptance margin|evaluation weight range"):
         feature.plan(m, time.perf_counter() + 10)
 
 
@@ -531,9 +572,11 @@ def test_original_final_point_and_returned_interval():
     p = feature.plan(m, time.perf_counter() + 10)
     r = [0, 0, 0, 0, 0, 0, 1]
     raw = r + [0.0] * (len(p.lower) - p.n) + [-7.0]
-    point, objective, lower, error = final_check(p, raw, -7.0, -7.0, 1e-6)
+    point, objective, lower, error, allowance = final_check(p, raw, -7.0, -7.0, 1e-6)
     assert list(point) == r and objective == -7 and lower < objective
-    assert objective - lower < Q(2, 10**6)
+    # The cutoff allowance, plus the accepted-point payment (pedigree_lifting.paid).
+    assert objective - lower - allowance < Q(2, 10**6)
+    assert 0 < allowance < Q(1, 10**3)
 
 
 def test_integer_point_pricing_adds_valid_cells_and_stops_at_ceiling(monkeypatch):
@@ -643,8 +686,11 @@ print(json.dumps({"step":solver._pedigree_step is not None,"frames":out}))
 
 
 def test_main_legacy_and_deep_defaults():
-    env = {k: v for k, v in os.environ.items()
-           if k not in ("DISCOPT_PEDIGREE_LIFTING", "DISCOPT_PEDIGREE_DEEP")}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("DISCOPT_PEDIGREE_LIFTING", "DISCOPT_PEDIGREE_DEEP")
+    }
     code = """
 import json,os,discopt
 from discopt import _pedigree_features as flags
@@ -652,6 +698,108 @@ os.environ["DISCOPT_PEDIGREE_DEEP"]="1"
 from discopt import solver
 print(json.dumps([flags.LEGACY,flags.DEEP,solver._pedigree_step is not None]))
 """
-    assert json.loads(subprocess.check_output(
-        [sys.executable, "-c", code], env=env, text=True
-    )) == [True, True, True]
+    assert json.loads(
+        subprocess.check_output([sys.executable, "-c", code], env=env, text=True)
+    ) == [True, True, True]
+
+
+def test_deep_entry_leaves_an_invalid_gap_tolerance_to_the_host():
+    m, _ = model()
+    with pytest.raises(ValueError):
+        m.solve(time_limit=10, gap_tolerance=float("inf"), abs_gap_tolerance=0)
+
+
+def test_underflow_scaled_by_later_constants_is_paid():
+    from discopt._relax.pedigree_lifting import paid
+
+    # The deep fixture with x2 = x6 and x2 + x5 = 1. Evaluated inner first,
+    # x6*2^-1020*2^-3 is subnormal (flushed to zero by the JAX evaluator) and
+    # the later 2^1023 restores the scale, so (x2, x6) = (1, 1) evaluates to
+    # -1.5 although its value is -0.5; the optimum is -1.
+    a = matrix()
+    m = Model()
+    selected = [False, False, True, False, False, True, True]
+    x = [
+        m.binary(f"original_{i}") if s else m.continuous(f"original_{i}", lb=0, ub=0)
+        for i, s in enumerate(selected)
+    ]
+    q = sum(float(a[i][i]) * x[i] ** 2 for i in range(len(x)))
+    q += sum(
+        float(2 * a[i][j]) * x[i] * x[j]
+        for i in range(len(x))
+        for j in range(i + 1, len(x))
+        if a[i][j]
+    )
+    m.subject_to(q <= 5.0)
+    m.subject_to(x[2] - x[6] == 0)
+    m.subject_to(x[2] + x[5] == 1)
+    t = x[6]
+    for e in [-170] * 6 + [-3] + [170] * 6 + [3]:
+        t = t * 2.0**e
+    m.minimize(-1.5 * x[2] - x[5] + t)
+    # Refusing (the scaling bound overflows binary64) or paying both satisfy
+    # the contract.
+    try:
+        p = feature.plan(m, time.perf_counter() + 10)
+    except Refuse:
+        return
+    value, _ = paid(p, Q(-1))
+    assert value <= Q(-3, 2)
+
+
+def test_affine_row_underflow_refuses():
+    # T + x5 == 0 with T = x2 scaled down past 2^-1022 and back: evaluated
+    # inner first, a flush-to-zero evaluator loses x2 and accepts x2 = 1.
+    a = matrix()
+    m = Model()
+    selected = [False, False, True, False, False, True, True]
+    x = [
+        m.binary(f"original_{i}") if s else m.continuous(f"original_{i}", lb=0, ub=0)
+        for i, s in enumerate(selected)
+    ]
+    q = sum(float(a[i][i]) * x[i] ** 2 for i in range(len(x)))
+    q += sum(
+        float(2 * a[i][j]) * x[i] * x[j]
+        for i in range(len(x))
+        for j in range(i + 1, len(x))
+        if a[i][j]
+    )
+    m.subject_to(q <= 5.0)
+    t = x[2]
+    for e in [-170] * 6 + [-3] + [170] * 6 + [3]:
+        t = t * 2.0**e
+    m.subject_to(t + x[5] == 0)
+    m.minimize(-1 - x[2])
+    with pytest.raises(Refuse, match="affine acceptance margin|evaluation weight range"):
+        feature.plan(m, time.perf_counter() + 10)
+
+
+def test_quadratic_row_underflow_is_paid():
+    # The unit diagonal x2**2 scaled down past 2^-1022 and back: a
+    # flush-to-zero evaluator accepts x2 = 1 in q <= 0.5 at objective -2.
+    a = matrix()
+    m = Model()
+    selected = [False, False, True, False, False, True, True]
+    x = [
+        m.binary(f"original_{i}") if s else m.continuous(f"original_{i}", lb=0, ub=0)
+        for i, s in enumerate(selected)
+    ]
+    square = x[2] ** 2
+    for e in [-170] * 6 + [-3] + [170] * 6 + [3]:
+        square = square * 2.0**e
+    # Scaled by 2^-5 so that the scaling bound stays finite.
+    s = 2.0**-5
+    q = square * float(a[2][2]) * s
+    q += sum(float(a[i][i]) * s * x[i] ** 2 for i in range(len(x)) if i != 2)
+    q += sum(
+        float(2 * a[i][j]) * s * x[i] * x[j]
+        for i in range(len(x))
+        for j in range(i + 1, len(x))
+        if a[i][j]
+    )
+    m.subject_to(q <= 0.5 * s)
+    m.minimize(-1 - x[2])
+    p = feature.plan(m, time.perf_counter() + 10)
+    # The 2^-1022 loss is scaled back by 2^1023 (times 2^-5): the charge is
+    # at least 2^-2 in the scaled row's units.
+    assert p.deep_gamma >= Q(1, 4)
