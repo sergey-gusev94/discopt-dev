@@ -509,3 +509,50 @@ def test_radial_root_pays_native_objective_evaluation():
     assert certificate.lower <= 0.0
     # The feature still acts: the paid bound stays within the evaluation error.
     assert certificate.lower >= 0.406 - 8
+
+
+def test_radial_root_pays_underflow_amplified_by_later_factors():
+    # Reviewer's case: the partial product 1e-160 * 1e-163 * (1 + 10 r) is
+    # subnormal, and the later factors 1e299 and 1e28 scale its rounding error.
+    m = Model()
+    x = m.continuous("x", lb=1.0, ub=1.001)
+    r = dm.sqrt(x**2)
+    m.minimize(1e28 * (1e299 * (1e-160 * (1e-163 * (1 + 10 * r)))) * dm.exp(-10 * r))
+    with ce.solve_scope():
+        ce.prepare_radial(m)
+        certificate = ce.root_certificate(m, [1.0], [1.001])
+    assert certificate is not None
+    for p in (1.0, 1.0005, 1.001, 1.001 + 1e-6 + 1e-4 * 1.001 - 1e-12):
+        assert certificate.lower <= _native_objective(m, [p])
+
+
+def test_evaluation_error_covers_sampled_native_values():
+    # Compare native binary64 values with 80-digit values at sampled points.
+    m = _radial_model()
+    state = ce.Budget()
+    radial = ce.capture_radial(m, state)
+    radial.box = tuple((ce._accepted(lo, -1), ce._accepted(hi, 1)) for lo, hi in radial.box)
+    err = ce.evaluation_error(m, radial, state)
+    from discopt._tape_nlp_evaluator import make_evaluator
+
+    evaluator = make_evaluator(m)
+    ctx = Context(prec=80)
+
+    def kernel(q):
+        r = ctx.sqrt(q)
+        return ctx.multiply(
+            ctx.add(ctx.add(1, ctx.multiply(2, r)), ctx.multiply(Decimal(".75"), q)),
+            ctx.exp(ctx.multiply(-2, r)),
+        )
+
+    rng = np.random.default_rng(0)
+    for x, y in rng.uniform(-2, 2, size=(50, 2)):
+        xx, yy = Decimal.from_float(float(x)), Decimal.from_float(float(y))
+        q = ctx.add(
+            ctx.power(ctx.subtract(xx, Decimal(".25")), 2),
+            ctx.multiply(2, ctx.power(ctx.add(yy, Decimal(".5")), 2)),
+        )
+        q2 = ctx.add(q, ctx.power(ctx.add(xx, Decimal(1)), 2))
+        true = ctx.subtract(kernel(q), ctx.multiply(Decimal.from_float(0.3), kernel(q2)))
+        native = Decimal.from_float(float(evaluator.evaluate_objective(np.array([x, y]))))
+        assert abs(native - true) <= err

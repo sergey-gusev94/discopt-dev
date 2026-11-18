@@ -1145,9 +1145,13 @@ def evaluation_error(model, radial, state):
                 raise Refuse("unresolved evaluation denominator")
             value = a / b
             below = _DN.subtract(least, eb)
+            # The tape may evaluate a / b as a * (1 / b): two roundings, 3u.
             err = _UP.add(
                 _UP.divide(_UP.add(ea, _UP.divide(_UP.multiply(_magnitude(a), eb), least)), below),
-                _UP.add(_UP.divide(_UP.multiply(_U, _UP.add(_magnitude(a), ea)), below), _TINY),
+                _UP.add(
+                    _UP.divide(_UP.multiply(_UP.multiply(3, _U), _UP.add(_magnitude(a), ea)), below),
+                    _UP.multiply(2, _TINY),
+                ),
             )
         elif x.kind == "**" and x.children[1].kind == "const" and x.children[1].value == 2:
             a, e = walk(x.children[0])
