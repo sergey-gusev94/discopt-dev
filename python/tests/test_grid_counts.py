@@ -154,8 +154,16 @@ def test_shared_additive_dag_is_processed_without_path_expansion():
     for _ in range(35):
         objective = BinaryOp("+", objective, objective)
     model.minimize(objective)
+    # Recognition does not expand the paths, but the native check of the
+    # witness would: publication refuses instead.
+    assert exact_solve(model) is None
+    model, _ = assignment_grid()
+    objective = model._objective.expression
+    for _ in range(12):
+        objective = BinaryOp("+", objective, objective)
+    model.minimize(objective)
     result = exact_solve(model)
-    assert result is not None and result.objective == result.bound == 2**36
+    assert result is not None and result.objective == result.bound == 2**13
 
 
 def test_wide_sum_refuses_before_scheduling_its_children(monkeypatch):

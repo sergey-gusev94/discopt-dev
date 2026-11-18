@@ -56,7 +56,13 @@ def attempt(entry):
         outer_deadline = _polar_current_deadline()
         if outer_deadline is not None:
             deadline = min(deadline, outer_deadline)
-        result = try_solve_levels(model, deadline=deadline, activity=activity)
+        result = try_solve_levels(
+            model,
+            deadline=deadline,
+            activity=activity,
+            gap_tolerance=entry.get("gap_tolerance", 1e-4),
+            abs_gap_tolerance=entry.get("abs_gap_tolerance"),
+        )
         if result is not None:
             result.wall_time = time.perf_counter() - started
         return result

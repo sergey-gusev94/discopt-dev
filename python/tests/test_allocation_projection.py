@@ -521,3 +521,38 @@ def test_cone_search_keeps_generic_primal_owners_out(monkeypatch):
     assert "rotated-cone" in r.algorithm_route
     pump.assert_not_called()
     dive.assert_not_called()
+
+
+def test_bound_above_the_checked_incumbent_is_dropped_and_reported():
+    from discopt.modeling.core import SolveResult
+
+    m, *_ = model()
+    n = prepare(m)
+    source = n._rotated_cone_source
+    point = np.zeros(sum(size for _, size in source.layout))
+    source.remember(point, 0.0)
+    # Within the ordinary gap allowance of the incumbent, but above it.
+    crossed = SolveResult(status="optimal", objective=0.0, bound=5e-7, x=None)
+    crossed._set_bound(5e-7, valid=True, source="bnb_tree")
+    crossed = source.finalize(crossed, 1e-4, 1e-6)
+    assert crossed.bound is None and not crossed.bound_valid and crossed.bound_source is None
+    assert crossed.status == "feasible" and crossed.termination == "source_bound_conflict"
+    # A bound at the incumbent still closes.
+    closed = source.finalize(SolveResult(status="optimal", objective=0.0, bound=0.0, x=None),
+                             1e-4, 1e-6)
+    assert closed.bound == 0.0 and closed.status == "optimal"
+
+
+def test_a_known_point_below_the_bound_drops_it():
+    from discopt.modeling.core import SolveResult
+
+    m, *_ = model()
+    n = prepare(m)
+    source = n._rotated_cone_source
+    point = np.zeros(sum(size for _, size in source.layout))
+    source.remember(point, 0.0)
+    result = SolveResult(status="optimal", objective=0.0, bound=0.0, x=None)
+    # The model's last solve priced below the bound: t = -1 gives -1.
+    known = [np.array([0.0, -1.0, 0.0])]
+    result = source.finalize(result, 1e-4, 1e-6, model=m, known=known)
+    assert result.bound is None and result.termination == "source_bound_conflict"

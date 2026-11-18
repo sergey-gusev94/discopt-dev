@@ -390,9 +390,19 @@ def _recognize(model: Model, parser: _Quadratic) -> _Grid:
     )
 
 
-def solve_grid_counts(model: Model, *, started: float, deadline: float) -> SolveResult | None:
+def solve_grid_counts(
+    model: Model,
+    *,
+    started: float,
+    deadline: float,
+    gap_tolerance: float = 1e-4,
+    abs_gap_tolerance: float | None = None,
+    starts=(),
+) -> SolveResult | None:
     """Return a checked exact optimum, or decline without modifying ``model``.
 
+    The caller's gap tolerances and start points decide publication as a
+    proved optimum (:func:`discopt.solvers._publication.exact_optimum`).
     Prints the feature's marker line: applicable means the model was recognized,
     acted means a checked result is returned.
     """
@@ -400,7 +410,9 @@ def solve_grid_counts(model: Model, *, started: float, deadline: float) -> Solve
     recognized: list[bool] = []
     result = None
     try:
-        result = _solve_grid_counts(model, started, deadline, recognized)
+        result = _solve_grid_counts(
+            model, started, deadline, recognized, gap_tolerance, abs_gap_tolerance, starts
+        )
         return result
     finally:
         feature_marker(
@@ -412,7 +424,13 @@ def solve_grid_counts(model: Model, *, started: float, deadline: float) -> Solve
 
 
 def _solve_grid_counts(
-    model: Model, started: float, deadline: float, recognized: list[bool]
+    model: Model,
+    started: float,
+    deadline: float,
+    recognized: list[bool],
+    gap_tolerance: float,
+    abs_gap_tolerance: float | None,
+    starts,
 ) -> SolveResult | None:
     """The attempt itself. Appends to ``recognized`` once the grid is recognized."""
     # The enabled path is also cheap on unrelated large models: do not allocate
@@ -461,13 +479,27 @@ def _solve_grid_counts(
         # round the two certificate endpoints in the same direction.
         if not math.isfinite(value) or Fraction(value) != exact:
             raise _Decline("objective is not exactly representable")
+        from discopt.solvers._gap import reported_gap
+        from discopt.solvers._publication import exact_optimum
+
+        published = exact_optimum(
+            model,
+            [float(v) for v in point],
+            value,
+            gap_tolerance=gap_tolerance,
+            abs_gap_tolerance=abs_gap_tolerance,
+            starts=starts,
+        )
+        if published is None:
+            raise _Decline("publication as a proved optimum")
+        objective, bound = published
         parser.poll()
         wall = time.perf_counter() - started
         return SolveResult(
             status="optimal",
-            objective=value,
-            bound=value,
-            gap=0.0,
+            objective=objective,
+            bound=bound,
+            gap=reported_gap(objective, bound),
             x={
                 var.name: np.asarray(point[i], dtype=float)
                 for i, var in enumerate(model._variables)
