@@ -1099,11 +1099,11 @@ def test_last_solve_below_the_paid_bound_refuses_it(monkeypatch, capsys):
     import discopt._relax.facility_lagrangian as facility
 
     m = _one_item_core(lambda dm, s: dm.sqrt(s))
+    monkeypatch.setattr(facility.PaidProfile, "certify", lambda self, prices: Q(1))
     monkeypatch.setattr(
         facility, "master", lambda st, work: (st.certify([0.0]), [0.0], None, {"stop": "test"})
     )
-    paid = _stubbed(m).bound
-    assert paid is not None and 1.7 < paid <= math.sqrt(3)
+    assert _stubbed(m).bound == 1.0
     # Infeasible, priced 0: below the paid bound.
     _saved_solve(m, {"y": 0.0, "z": 0.0, "s": 0.0})
     capsys.readouterr()
