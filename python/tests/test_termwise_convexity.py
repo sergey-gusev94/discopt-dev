@@ -931,3 +931,67 @@ def test_a_split_that_refuses_keeps_the_whole_box_charge():
     box = {j: (Q(float(v.lb)), Q(float(v.ub))) for j, v in enumerate(variables)}
     charge = termwise._objective_error(m, indices, box, Budget(time.perf_counter() + 10))
     assert 0 < charge < Q(1, 10**4)
+
+
+def test_an_interrupt_waits_for_the_bound_thread_to_finish():
+    import signal
+    import threading
+
+    from discopt._relax.convexity.termwise import _on_fresh_thread
+
+    if signal.getsignal(signal.SIGINT) is not signal.default_int_handler:
+        pytest.skip("needs Python's own SIGINT handler")
+    if threading.current_thread() is not threading.main_thread():
+        pytest.skip("interrupts reach only the main thread")
+    started, release, finished = threading.Event(), threading.Event(), []
+
+    def route():
+        started.set()
+        release.wait(5)
+        finished.append(True)
+        return 1
+
+    def interrupter():
+        started.wait(5)
+        time.sleep(0.05)
+        # A real signal, so it breaks the caller's blocking wait.
+        signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+        time.sleep(0.2)
+        release.set()
+
+    helper = threading.Thread(target=interrupter)
+    helper.start()
+    with pytest.raises(KeyboardInterrupt):
+        _on_fresh_thread(route)
+    # The interrupt surfaced only after the route had finished.
+    assert finished == [True]
+    helper.join()
+
+
+@pytest.mark.parametrize("launch", [False, True])
+def test_an_interrupt_while_the_thread_starts_never_leaves_the_route_running(monkeypatch, launch):
+    import threading
+
+    from discopt._relax.convexity.termwise import _on_fresh_thread
+
+    start = threading.Thread.start
+    ran = []
+
+    def interrupted(self):
+        if launch:
+            start(self)
+        raise KeyboardInterrupt
+
+    def route():
+        time.sleep(0.1)
+        ran.append(True)
+
+    monkeypatch.setattr(threading.Thread, "start", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        _on_fresh_thread(route)
+    seen = list(ran)
+    time.sleep(0.3)
+    # Either the route ran to completion before the interrupt surfaced, or it
+    # never runs at all.
+    assert ran == seen and (not launch or seen in ([], [True]))
+    assert launch or ran == []

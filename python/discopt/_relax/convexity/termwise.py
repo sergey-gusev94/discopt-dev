@@ -1615,33 +1615,59 @@ def _on_fresh_thread(fn):
     Inside a solve the arki0019 charge took 1.1-4.6 s by call depth alone
     (strace: 242k chunk mmap/munmap pairs at a bad depth). A fresh thread runs
     the route at the same depth every time. Python-to-Python calls use no C
-    stack, so the default stack size suffices; the recursion limit is the
-    interpreter's and stays as it is.
+    stack, so the thread's stack size is whatever new threads get; the
+    recursion limit is the interpreter's and stays as it is.
+
+    The route reads the model, so the caller never returns or unwinds while it
+    may still run: an interrupt waits for the route to finish, and one that
+    arrives while the thread starts either cancels the route before it begins
+    or waits for it too. Completion is an explicit event, since an interrupted
+    ``Thread.join`` can report a running thread as stopped.
     """
     import contextvars
     import threading
 
     context = contextvars.copy_context()
     outcome = {}
+    gate = threading.Lock()
+    flags = {"began": False, "cancelled": False}
+    done = threading.Event()
 
     def run():
         try:
+            with gate:
+                if flags["cancelled"]:
+                    return
+                flags["began"] = True
             outcome["value"] = context.run(fn)
         except BaseException as exc:  # noqa: BLE001 - re-raised on the caller's thread
             outcome["error"] = exc
+        finally:
+            done.set()
+
+    def finish(interrupt):
+        while True:
+            try:
+                done.wait()
+                break
+            except BaseException as exc:  # noqa: BLE001 - kept until the route ends
+                interrupt = interrupt or exc
+        if interrupt is not None:
+            raise interrupt
 
     thread = threading.Thread(target=run, name="termwise-bound", daemon=True)
     try:
         thread.start()
     except RuntimeError:
         return fn()
-    try:
-        thread.join()
-    except BaseException:
-        # An interrupt must not unwind the solve, and restore the model, while
-        # the route still reads it; its own budget bounds the wait.
-        thread.join()
+    except BaseException as exc:
+        with gate:
+            flags["cancelled"] = True
+            began = flags["began"]
+        if began:
+            finish(exc)
         raise
+    finish(None)
     if "error" in outcome:
         raise outcome["error"]
     return outcome["value"]
