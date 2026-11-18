@@ -39,6 +39,7 @@ def _affine(expression, offsets, work, limits=None, side=None):
     stack = [(expression, False)]
     memo = {}
     pending = set()
+    edges = {}
     eta = Q(1, 2**1074)
     inflate = 1 + Q(1, 2**53)
     def error_bound(value):
@@ -94,6 +95,7 @@ def _affine(expression, offsets, work, limits=None, side=None):
             )
         if children is None:
             raise Refusal("nonaffine or unsupported expression")
+        edges[id(e)] = children
         if not done:
             stack.append((e, True))
             stack.extend((c, False) for c in reversed(children))
@@ -191,11 +193,24 @@ def _affine(expression, offsets, work, limits=None, side=None):
     n = 4 * result[4] + 8
     result[5] = error_bound(result[5] / (1 - n * Q(1, 2**53)))
     if pending:
-        _check_unbounded_row(result, side, limits, pending, work)
+        # Count literal occurrences, including shared-DAG references. Exact
+        # coefficient collection alone cannot distinguish x from .6*x+.4*x;
+        # the latter can have extra rounding/overflow before collection.
+        occurrences = {}
+        todo = [expression]
+        while todo:
+            work.charge()
+            node = todo.pop()
+            if id(node) in edges:
+                todo.extend(edges[id(node)])
+            else:
+                for i in memo[id(node)][0]:
+                    occurrences[i] = occurrences.get(i, 0) + 1
+        _check_unbounded_row(result, side, limits, pending, occurrences, work)
     return tuple(result)
 
 
-def _check_unbounded_row(parsed, side, limits, pending, work):
+def _check_unbounded_row(parsed, side, limits, pending, occurrences, work):
     """Allow one expanding leaf beside at most one nonexpanding input.
 
     Finite results use the ordinary activity allowance. Only one variable
@@ -211,7 +226,7 @@ def _check_unbounded_row(parsed, side, limits, pending, work):
     unknown = {i for i in mag if limits[i] is None}
     if len(pending) != 1 or not 1 <= len(unknown) <= 2:
         raise Refusal("unbounded scaled row")
-    if any(mag[i] != abs(a.get(i, 0)) for i in unknown):
+    if any(occurrences[i] != 1 or mag[i] != abs(a.get(i, 0)) for i in unknown):
         raise Refusal("unbounded scaled row")
     if any(abs(a[i]) > 1 for i in unknown - pending):
         raise Refusal("unbounded scaled row")

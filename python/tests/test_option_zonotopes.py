@@ -962,6 +962,8 @@ def test_two_input_scaling_rows_keep_unbounded_flow_relations():
     with pytest.raises(Refusal,match="unbounded scaled row"):
         _affine(2*z-2*x,offsets,Work(),limits,side=Q(0))
     with pytest.raises(Refusal,match="unbounded scaled row"):
+        _affine(0.6*z+0.4*z-2*x,offsets,Work(),limits,side=Q(0))
+    with pytest.raises(Refusal,match="unbounded scaled row"):
         _affine(z-2*x,offsets,Work(),limits,side=Q(2**901))
     with pytest.raises(Refusal,match="unbounded product operand"):
         _affine((x+z)*0.5,offsets,Work(),limits,side=Q(0))
