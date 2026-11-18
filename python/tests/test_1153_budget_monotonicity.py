@@ -376,6 +376,12 @@ KNOWN: tuple[tuple[str, str, int, str], ...] = (
         "derived",  # a squared radius in the ellipsoid search, not a time budget
     ),
     (
+        "_relax/allocation_projection.py",
+        "budget = Budget(start + (time_limit if deterministic else time_limit / 15))",
+        1,
+        "counted",  # at most 32 rounds and 40 million certificate units
+    ),
+    (
         "_relax/root_reduce.py",
         "obbt_budget = remaining * float(obbt_stage_frac)",
         1,

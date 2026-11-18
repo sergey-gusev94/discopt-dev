@@ -146,7 +146,7 @@ def _poly(expr, positions, work, *, counts=None, strict=False):
     return {k: v for k, v in terms.items() if v}
 
 
-def prepare(model, *, deadline=None):
+def prepare(model, *, deadline=None, report=True):
     """Build search and accepted-point bound oracles for on/off cost cones.
 
     Initial grammar is scalar affine minimization, affine rows and canonical
@@ -479,7 +479,7 @@ def prepare(model, *, deadline=None):
     except _Decline:
         new = model
         changed = 0
-    if os.environ.get("DISCOPT_FEATURE_MARKERS", "").lower() in {"1", "true", "yes", "on"}:
+    if report and os.environ.get("DISCOPT_FEATURE_MARKERS", "").lower() in {"1", "true", "yes", "on"}:
         print(
             f"[feature] name=allocationprojection applicable={int(changed > 0)} "
             f"acted={int(changed > 0)} seconds={time.perf_counter() - start:.9f}",

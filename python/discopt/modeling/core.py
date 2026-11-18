@@ -6256,7 +6256,7 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
     names_entry = set(model._names)
     blocks_entry = list(model._builder_linear_blocks)
     try:
-        with model.saved_bounds(vars_entry):
+        with _allocation_scope(model), model.saved_bounds(vars_entry):
             yield True
     except BaseException:
         if _TOURS_AVAILABLE:
@@ -6500,6 +6500,8 @@ def _attach_block_duals(model: "Model", result: "SolveResult") -> None:
     block, and the name is not already a key (a Python constraint of the same
     name keeps its own dual). Values are copied, never recomputed.
     """
+    if _allocation_retain is not None:
+        _allocation_retain(model, result)
     cd = getattr(result, "constraint_duals", None)
     blocks = getattr(model, "_builder_linear_blocks", None)
     if not cd or not blocks:
@@ -15087,6 +15089,12 @@ def from_description(
 
     return builder.model
 
+# A suspended scope and the existing post-solve helper preserve baseline frames.
+import os as _allocation_os
+_allocation_scope = _contextlib.nullcontext
+_allocation_retain = None
+if _allocation_os.environ.get("DISCOPT_ALLOCATION_PROJECTION_MASTER", "0").lower() in {"1","true","yes","on"}:
+    from discopt._relax.allocation_projection import solve_scope as _allocation_scope, retain_result as _allocation_retain
 
 # Select the step at import time. No wrapper, new hot-frame local or additional
 # ordinary-solve call frame is introduced in either switch arm.
