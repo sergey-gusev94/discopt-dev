@@ -637,7 +637,10 @@ def _try_solve(model, time_limit, gap_tolerance, abs_gap_tolerance, admitted):
         closing = _CLOSING_GAP if tolerance >= 1e-9 else Fraction(max(0.0, tolerance))
         if abs(Fraction(objective) - Fraction(bound)) > closing:
             raise _Decline
-        evaluator = make_evaluator(model)
+        try:
+            evaluator = make_evaluator(model)
+        except ImportError:  # for example JAX selected but missing
+            raise _Decline from None
         # The exact row screen reads simplified coefficients, while the native
         # evaluator rounds the original expression. A point it excluded that
         # would improve the result must also fail the native check.
@@ -650,7 +653,9 @@ def _try_solve(model, time_limit, gap_tolerance, abs_gap_tolerance, admitted):
         witness = verify_point(
             model, np.array(point, dtype=float), with_objective=True, evaluator=evaluator
         )
-        if not witness or abs(Fraction(witness.objective) - Fraction(bound)) > closing:
+        if not witness or any(
+            abs(Fraction(witness.objective) - Fraction(end)) > closing for end in (objective, bound)
+        ):
             raise _Decline
         work.check()
     except (_Decline, OverflowError, ValueError, ZeroDivisionError):

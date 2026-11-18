@@ -390,6 +390,30 @@ def test_native_rounding_at_another_point_refuses():
     assert _solve(model) is None
 
 
+def test_rounding_at_a_pruned_point_refuses():
+    """Exactly x*x, so x = 1 is pruned; natively 2**60 + 1 rounds and the verifier
+    accepts x = 1 at -1, below the certified 0."""
+    big = float(2**60)
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=2)
+    model.minimize(x * x + (2 * x) * (((big + x) - big) - x))
+    assert verify_point(model, np.array([1.0]), with_objective=True).objective == -1
+    assert _solve(model) is None
+
+
+def test_unavailable_evaluator_declines(monkeypatch):
+    from discopt._optional_jax import MissingJaxError
+
+    def missing(model):
+        raise MissingJaxError("jax")
+
+    monkeypatch.setattr("discopt._tape_nlp_evaluator.make_evaluator", missing)
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=2)
+    model.minimize(x * x)
+    assert _solve(model) is None
+
+
 def test_native_error_bound_encloses_the_evaluation():
     model = dm.Model()
     x = model.integer("x", lb=-50, ub=50)
