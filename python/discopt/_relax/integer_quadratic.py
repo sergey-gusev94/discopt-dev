@@ -300,7 +300,7 @@ def _native_error(expression, bounds, variables, work):
     evaluated in absolute values (Higham, Accuracy and Stability, 3.1). K is twice
     the number of operations of the expression tree, counting a shared node once
     per use, which leaves room for regrouping; a quotient counts as two
-    operations and a square as four. Guards rule out overflow and gradual
+    operations, and a square as its base twice plus four. Guards rule out overflow and gradual
     underflow in any regrouping: every product or sum of a subset of a node's
     parts stays within [2**-1000, 2**500] in magnitude unless it is exactly zero.
     Divisors and exponents must be literals.
@@ -350,6 +350,9 @@ def _native_error(expression, bounds, variables, work):
             result = (size, 0, max(one, size), low, low)
         elif kind in (UnaryOp, SumExpression, SumOverExpression) or node.op in ("+", "-"):
             parts = [cache[id(child)] for child in children]
+            if not parts:  # an empty sum is exactly zero
+                cache[id(node)] = (Fraction(0), 0, one, one, one)
+                continue
             # A nonzero partial sum of binary64 terms of magnitude at least L is
             # a multiple of ulp(L) >= L * 2**-53, in any order or grouping of
             # the whole flattened sum.
@@ -376,8 +379,10 @@ def _native_error(expression, bounds, variables, work):
             if power == 0:
                 result = (one, 0, one, one, one)
             else:
+                # x**2 is x * x: each term passes the base's operations twice,
+                # plus up to four roundings of a pow call.
                 k = int(power)
-                result = (a[0] ** k, a[1] + 4, a[2] ** k, a[3] ** k, a[3] ** k)
+                result = (a[0] ** k, k * a[1] + 4, a[2] ** k, a[3] ** k, a[3] ** k)
         if result[2] > _HUGE or result[3] < _SMALL:
             raise _Decline
         work.check(result[0], result[2], result[3])

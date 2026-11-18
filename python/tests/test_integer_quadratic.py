@@ -458,6 +458,49 @@ def test_many_separately_built_sums_are_bounded_in_linear_work():
     assert result is not None and result.objective == 0
 
 
+def _nested_squares(x):
+    tiny = 2.0**-53
+    base = 1 - 1001 * tiny
+    step = 1 - base
+    total = base + step * x
+    for _ in range(1000):
+        total = total + tiny  # each is a tie lost to rounding at x = 1
+    total = total - step * x
+    return 2048 * ((total**2) ** 2) ** 2 + 2.0**-40 * (x * x)
+
+
+def _repeated_square(x):
+    from discopt.modeling.core import Constant
+
+    divisor = 49 / 32
+    value = (Constant(1.0) / divisor) * divisor
+    for _ in range(9):
+        value = value**2
+    return 2.0**15 * (value - 1) * x + 2.0**-37 * (x * x)
+
+
+@pytest.mark.parametrize("objective", [_nested_squares, _repeated_square])
+def test_a_square_doubles_its_bases_rounding(objective):
+    """Squaring doubles the base's rounding depth; charging four roundings per
+    square let the verifier accept x = 1 more than 1e-9 below the bound."""
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=1)
+    model.minimize(objective(x))
+    result = _answer(model, absolute=1e-9)
+    if result is not None:
+        accepted = verify_point(model, np.array([1.0]), with_objective=True)
+        assert accepted.objective >= result.bound - 1e-9
+    assert result is None
+
+
+def test_an_empty_sum_is_zero():
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=2)
+    model.minimize(x * x + dm.sum([]))
+    result = _solve(model)
+    assert result is not None and result.objective == 0
+
+
 def test_only_the_tape_evaluator_is_trusted(monkeypatch):
     """JAX on CPU flushes subnormals, which the error bound does not cover."""
     import discopt._relax.integer_quadratic as feature
@@ -502,7 +545,7 @@ def test_native_error_bound_encloses_the_evaluation():
     model.minimize(0.1 * (x - 0.3) ** 2 + 0.7 * x * y + (y / 3 - 0.2) ** 2)
     bounds = [(-50, 50), (-50, 50)]
     error = _native_error(model._objective.expression, bounds, model._variables, _Work(1e18))
-    assert 0 < error < Fraction(1, 10**11)
+    assert 0 < error < Fraction(1, 10**10)
     for point in [(-50, 50), (3, -7), (0, 0), (50, 50)]:
         native = verify_point(model, np.array(point, float), with_objective=True).objective
         exact = (
