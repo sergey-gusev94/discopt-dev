@@ -124,6 +124,24 @@ class Jet:
         return Jet(v,e,{j:(g*factor).rounded() for j,g in a.grad.items()})
 
 
+def _additive(expr):
+    return (type(expr) is SumOverExpression or (type(expr) is UnaryOp and expr.op=='neg')
+            or (type(expr) is BinaryOp and expr.op in ('+','-')))
+
+
+def _leaves(expr,sign,out,count):
+    """Signed operands of the maximal additive subtree rooted at expr."""
+    count[0]+=1
+    if count[0]>256:raise Refuse()
+    if type(expr) is SumOverExpression:
+        for child in expr.terms:_leaves(child,sign,out,count)
+    elif type(expr) is UnaryOp and expr.op=='neg':_leaves(expr.operand,-sign,out,count)
+    elif type(expr) is BinaryOp and expr.op in ('+','-'):
+        _leaves(expr.left,sign,out,count)
+        _leaves(expr.right,sign if expr.op=='+' else -sign,out,count)
+    else:out.append((sign,expr))
+
+
 def expression(expr, columns, box, count=None):
     if count is None: count=[0]
     count[0]+=1
@@ -135,11 +153,22 @@ def expression(expr, columns, box, count=None):
         return Jet(box[j],TINY,{j:ONE})
     if type(expr) is Constant and expr.value.shape==():
         v=Q(float(expr.value));return Jet(Interval(v,v),TINY if 0<abs(v)<TINY else Q(0),{})
-    if type(expr) is UnaryOp and expr.op=='neg': return -expression(expr.operand,columns,box,count)
-    if type(expr) is SumOverExpression:
-        v=Jet(ZERO,Q(0),{})
-        for child in expr.terms:v=v+expression(child,columns,box,count)
-        return v
+    if _additive(expr):
+        # The tape lowers a whole additive subtree to one n-ary sum, whose
+        # order it may choose. Any order of m terms errs by at most
+        # gamma_(m-1) times the sum of their magnitudes and errors.
+        leaves=[]
+        _leaves(expr,1,leaves,count)
+        jets=[expression(e,columns,box,count) if sign>0 else -expression(e,columns,box,count) for sign,e in leaves]
+        value=ZERO;grads={};magnitude=0.0;error=0.0
+        for jet in jets:
+            value=value+jet.value
+            for j,g in jet.grad.items():grads[j]=(grads.get(j,ZERO)+g).rounded()
+            magnitude=add_up(magnitude,jet.value.mag(),jet.error)
+            error=add_up(error,jet.error)
+        m=len(jets)
+        gamma=outward((m-1)*U/(1-(m-1)*U),True) if m>1 else 0.0
+        return Jet(value,Q(add_up(error,mul_up(gamma,magnitude),m*float(TINY))),grads)
     if type(expr) is not BinaryOp: raise Refuse()
     a=expression(expr.left,columns,box,count)
     if expr.op=='**':
@@ -149,8 +178,6 @@ def expression(expr, columns, box, count=None):
         if exponent==-1:return a.inv()
         raise Refuse()
     b=expression(expr.right,columns,box,count)
-    if expr.op=='+':return a+b
-    if expr.op=='-':return a-b
     if expr.op=='*':return a*b
     if expr.op=='/':return a*b.inv()
     raise Refuse()

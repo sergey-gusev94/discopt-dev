@@ -265,6 +265,21 @@ def test_packing_with_subnormal_operands_keeps_flushed_points():
     assert np.all(make_evaluator(m).evaluate_constraints(point)[n:]<=0)
 
 
+def test_packing_premise_pays_any_summation_order():
+    from discopt._tape_nlp_evaluator import make_evaluator
+    from discopt.modeling.core import Constant
+    m,s,t,y=model(4,c=1.0,alpha=1.0)
+    # Exactly y0 + y1 + 1 <= 2; summed left to right, M absorbs the sixteen 2**-4.
+    M=Constant(2.0**50)
+    S=sum((Constant(2.0**-4) for _ in range(15)),Constant(2.0**-4))
+    m._constraints[-2]=M+(S-M)+(y[0]+y[1])<=2
+    rows=prepare(m,rounds=16)
+    point=np.asarray([.5,.33,.33,1,1],dtype=float)
+    n=len(m._constraints)
+    m._constraints.extend(rows)
+    assert np.all(make_evaluator(m).evaluate_constraints(point)[n:]<=0)
+
+
 def test_refuses_two_selection_packing_and_negative_bounds():
     m,s,t,y=model();m._constraints[-2]=sum(y)<=2
     assert not discover(m)[0]
