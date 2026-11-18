@@ -82,6 +82,10 @@ class Plan:
     maximize: bool
     n: int
     delta: Q
+    # Sum of |coefficient| over the objective's captured terms, and the visits
+    # that bound its native evaluation's operation count.
+    objective_magnitude: Q = Q(0)
+    objective_visits: int = 0
 
 
 def capture(root, refs, budget):
@@ -313,6 +317,7 @@ def plan(model, deadline):
     obj = capture(model._objective.expression, refs, budget)
     if any(len(k) > 1 for k in obj):
         raise Refuse("linear objective required")
+    objective_magnitude, objective_visits = budget.magnitude, budget.visits
     captured, quad = [], None
     for c in model._constraints:
         if getattr(c.body, "shape", None) != () or np.ndim(c.rhs) != 0:
@@ -377,11 +382,61 @@ def plan(model, deadline):
         model._objective.sense == ObjectiveSense.MAXIMIZE,
         len(lower),
         delta,
+        objective_magnitude,
+        objective_visits,
     )
 
 
 def evaluate(poly, r):
     return sum((v * math.prod(r[i] for i in k) for k, v in poly.items()), Q(0))
+
+
+def paid(p, lower):
+    """Transport an exact-point bound to every point the host accepts.
+
+    ``lower`` bounds the minimization objective at every exactly feasible
+    rounded point x' (binaries in {0, 1}, fixed columns at 0). A point x the
+    host accepts has its binaries within iota = INT_TOL of x' and every column
+    within the bound allowance beta = ABS_TOL + BOUND_REL_TOL*|b| of its
+    bounds (|b| = 0 for x' = 0 and fixed columns); its rows hold exactly at x'
+    (the certificate's parity and affine rounding margins), so f(x') >= lower.
+    For c >= 0, c*x >= (1 - iota)*c*x' - beta*c; for c < 0,
+    c*x >= (1 + iota)*c*x' - beta*|c|. With f(x') - const = P + N >= Lambda
+    = lower - const, P in [0, pos] and N in [-neg, 0]:
+        (1 - iota)*P + (1 + iota)*N >= max((1 - iota)*Lambda - 2*iota*neg,
+                                           (1 + iota)*Lambda - 2*iota*pos),
+    and f(x) >= const + that - beta*(pos + neg + fixed) - (native evaluation
+    error of f at x). Returns (paid bound, the allowance), never above
+    ``lower``."""
+    from discopt.validation.feasibility import ABS_TOL, INT_TOL
+
+    slack = 1 + Q(1, 2**40)
+    iota = exact(INT_TOL) * slack
+    beta = exact(ABS_TOL) * slack + Q(1, 2**1074)
+    flip = -1 if p.maximize else 1
+    pos = neg = fixed = Q(0)
+    for k, v in p.objective.items():
+        if not k:
+            continue
+        c = v * flip
+        if not p.upper[k[0]]:
+            fixed += abs(c)
+        elif c > 0:
+            pos += c
+        else:
+            neg -= c
+    const = p.objective.get((), Q(0)) * flip
+    u = Q(1, 2**53)
+    count = 2 * p.objective_visits + 16
+    if count * u >= Q(1, 8):
+        raise Refuse("objective evaluation count")
+    # Each term is |c|*|x| <= |c|*(1 + iota); a sum of computed terms in any
+    # order is within gamma_count of the exact sum.
+    error = count * u / (1 - count * u) * p.objective_magnitude * (1 + iota)
+    span = lower - const
+    moved = max((1 - iota) * span - 2 * iota * neg, (1 + iota) * span - 2 * iota * pos)
+    value = min(const + moved - beta * (pos + neg + fixed) - error, lower)
+    return value, lower - value
 
 
 def final_check(p, raw, reported, bound, g):
@@ -394,8 +449,10 @@ def final_check(p, raw, reported, bound, g):
         raise Refuse("missing bound or cutoff allowance")
     if abs(bound) >= 1e19 or abs(reported) >= 1e15:
         raise Refuse("backend infinity sentinel or objective range")
-    if bound > reported + 1e-6 * max(1.0, abs(reported)):
-        raise Refuse("backend bound above incumbent")
+    if bound > reported:
+        # Under the HiGHS premise its dual bound never exceeds its incumbent.
+        # A crossing is a contract failure: refuse and report, never cap.
+        raise Refuse(f"contract failure: backend bound {bound!r} above incumbent {reported!r}")
     if len(raw) != len(p.lower) + 1 or not np.isfinite(raw).all():
         raise Refuse("missing final incumbent")
     # The sole backend cost is 1 on the final, continuous objective column.
@@ -417,8 +474,14 @@ def final_check(p, raw, reported, bound, g):
     # The actual final discrepancy includes equality, export, evaluation and
     # internal-vs-reported drift; add the readback equality-check allowance.
     E = abs(z - exact(reported)) + exact(8 * math.ulp(max(1, abs(reported))))
-    L = min(exact(bound), z - E - exact(g))
-    return np.asarray(r, dtype=float), z, L, E
+    # HiGHS prunes a node once its bound reaches the incumbent less its cutoff
+    # allowance g, so the search proves the smaller of its open-node bound and
+    # that pruning threshold, transported to exact objective units.
+    threshold = min(exact(bound), z - E - exact(g))
+    L, A = paid(p, threshold)
+    if L > z:
+        raise Refuse("contract failure: paid bound above the checked incumbent")
+    return np.asarray(r, dtype=float), z, L, E, A
 
 
 def attempt(model, p, options, deadline):
@@ -512,7 +575,7 @@ def attempt(model, p, options, deadline):
     if info.primal_solution_status != highspy.SolutionStatus.kSolutionStatusFeasible:
         raise Refuse("no final feasible backend incumbent")
     g = up(exact(1e-6) + exact(16 * math.ulp(max(1.0, abs(float(lowz)), abs(float(highz))))))
-    r, z, L, E = final_check(
+    r, z, L, E, A = final_check(
         p,
         np.asarray(sol.col_value),
         float(info.objective_function_value),
@@ -535,7 +598,12 @@ def attempt(model, p, options, deadline):
         bound_valid=True,
         bound_source="bnb_tree",
         node_count=int(info.mip_node_count),
-        solver_stats={"pedigree/E_m": up(E), "pedigree/g": g, "pedigree/Delta": up(p.delta)},
+        solver_stats={
+            "pedigree/E_m": up(E),
+            "pedigree/g": g,
+            "pedigree/Delta": up(p.delta),
+            "pedigree/allowance": up(A),
+        },
         algorithm_route="pedigree-lifting: final checked HiGHS MILP",
         termination="gap"
         if done

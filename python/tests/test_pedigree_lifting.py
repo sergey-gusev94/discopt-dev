@@ -78,9 +78,9 @@ def test_final_bound_uses_actual_drift_both_senses(drift, maximize):
     p.maximize = maximize
     z = 1.0 if maximize else -1.0
     raw = np.array([1.0, 0.0, 0.0, 4.0, 0.0, z + drift])
-    r, obj, lower, error = final_check(p, raw, z + drift, z - 0.1, 1e-6)
+    r, obj, lower, error, allowance = final_check(p, raw, z + drift, z - 0.1, 1e-6)
     assert obj == Q(z)
-    assert lower <= obj - error - Q(1e-6)
+    assert lower <= obj - error - Q(1e-6) - allowance
     assert list(r) == [1, 0, 0]
     # Earlier invalid incumbents are irrelevant to this pure final-state check.
     bad = raw.copy()
@@ -105,15 +105,18 @@ def test_corrected_minimum_retains_both_bounds(maximize, suboptimal):
     # The child-only incumbent is feasible but one unit worse than the optimum.
     raw = np.array([0, 0, 1, 1, 1, -1000.0] if suboptimal else [1, 0, 0, 4, 0, -1001.0])
     backend_bound = -1001.0
-    _, z, lower, error = final_check(p, raw, raw[-1], backend_bound, 1e-6)
+    _, z, lower, error, allowance = final_check(p, raw, raw[-1], backend_bound, 1e-6)
+    # The binaries' costs (1 each) and the constant 1000 move the bound by
+    # (1 - 1e-5)*bound + 1e-5*const - ..., about 1e-5*1 plus evaluation error.
+    assert 0 < allowance < Q(1, 10**4)
     if suboptimal:
         assert z == -1000
-        assert lower == Q(-1001)  # The backend bound, below the charged incumbent.
+        assert lower == Q(-1001) - allowance  # The backend bound, below the incumbent.
         assert reported_gap(float(z), float(lower)) > 1e-4
         assert z - lower > Q(1e-6)
     else:
         assert z == -1001
-        assert lower == z - error - Q(1e-6) < Q(backend_bound)
+        assert lower == z - error - Q(1e-6) - allowance < Q(backend_bound)
 
 
 def test_missing_bound_wrong_incumbent_and_uncertain_original_refuse():
@@ -475,3 +478,70 @@ def test_refused_attempt_is_not_repeated_in_nested_solves(monkeypatch, inner_rai
             wrapped(family())
         assert len(attempts) == expected
         assert not solver._GAP_TOLERANCES
+
+
+def _public(script):
+    out = subprocess.run(
+        [sys.executable, "-c", script],
+        text=True,
+        capture_output=True,
+        check=True,
+        timeout=60,
+        env={**os.environ, "DISCOPT_PEDIGREE_LIFTING": "1", "DISCOPT_FEATURE_MARKERS": "1"},
+    )
+    assert "name=pedigree-lifting applicable=1 acted=1" in out.stderr, out.stderr
+    return json.loads(out.stdout.splitlines()[-1])
+
+
+_PRICED = """
+import json
+from discopt import Model
+m=Model(); x=[m.binary('x'+str(i)) for i in range(3)]
+w=m.continuous('w', lb=0, ub=0)
+m.minimize(OBJECTIVE)
+m.subject_to(x[0]**2+x[1]**2+x[2]**2+x[0]*x[2]+x[1]*x[2]<=1)
+m.subject_to(x[0]+x[1]+x[2]==1)
+r=m.solve(time_limit=10)
+print(json.dumps([r.status,r.objective,r.bound]))
+"""
+
+
+def _accepted(objective, point):
+    from discopt.validation.feasibility import verify_point
+
+    m = Model()
+    x = [m.binary(f"x{i}") for i in range(3)]
+    w = m.continuous("w", lb=0, ub=0)
+    m.minimize(objective(x, w))
+    m.subject_to(x[0] ** 2 + x[1] ** 2 + x[2] ** 2 + x[0] * x[2] + x[1] * x[2] <= 1)
+    m.subject_to(x[0] + x[1] + x[2] == 1)
+    verdict = verify_point(m, np.array(point), with_objective=True)
+    assert verdict.ok
+    return verdict.objective
+
+
+def test_priced_fixed_column_is_paid():
+    # The private MILP fixes w = 0, but the verifier accepts w = 5e-7 at -51.
+    status, objective, bound = _public(_PRICED.replace("OBJECTIVE", "-x[0]+x[1]-1e8*w"))
+    accepted = _accepted(lambda x, w: -x[0] + x[1] - 1e8 * w, [1, 0, 0, 5e-7])
+    assert accepted < -50
+    assert bound <= accepted and objective == -1.0 and status == "feasible"
+
+
+def test_binary_costs_pay_the_integrality_allowance():
+    # The verifier accepts x0 = 1 + 9.9e-6 (bound and integrality allowances).
+    status, objective, bound = _public(_PRICED.replace("OBJECTIVE", "-1e8*x[0]+x[1]"))
+    _accepted(lambda x, w: -1e8 * x[0] + x[1], [1 + 9.9e-6, 0, 0, 0])
+    # The verifier prices its snapped copy; the stored point keeps x0 unrounded.
+    accepted = -1e8 * (1 + 9.9e-6)
+    assert bound <= accepted and objective == -1e8
+    # The paid bound still closes the relative gap: the feature keeps acting.
+    assert status == "optimal"
+
+
+def test_backend_crossing_refuses_without_slack():
+    p = plan(family(), time.perf_counter() + 10)
+    raw = np.array([1.0, 0.0, 0.0, 4.0, 0.0, -1.0])
+    with pytest.raises(Refuse, match="contract failure"):
+        final_check(p, raw, -1.0, -1.0 + 1e-12, 1e-6)
+    assert final_check(p, raw, -1.0, -1.0, 1e-6)[2] < -1
