@@ -1386,7 +1386,7 @@ def _refuse_merge(result, reason):
     return result
 
 
-def merge_bound(result, a, gap_tolerance, abs_gap_tolerance, model, declared=None):
+def merge_bound(result, a, gap_tolerance, abs_gap_tolerance, model, declared=None, known=()):
     """Keep the independent certificate without certifying an invalid tree."""
     # An objective without its complete point is not an upper certificate.
     # Our own checked witness is independent.
@@ -1400,7 +1400,8 @@ def merge_bound(result, a, gap_tolerance, abs_gap_tolerance, model, declared=Non
     ):
         upper = None
         result.objective = None
-    lowest = None
+    # Earlier points' prices, checked at entry, also cap an inherited bound.
+    lowest = min(known) if known else None
     if upper is not None:
         # The paid bound covers the verifier route, so the incumbent is judged
         # there, here, on the declared model, with its objective. The returned
@@ -1416,8 +1417,8 @@ def merge_bound(result, a, gap_tolerance, abs_gap_tolerance, model, declared=Non
         prices = [F(float(upper))]
         if checked.ok and checked.objective is not None:
             prices.append(F(float(checked.objective)))
-        lowest = min(prices)
-        if lowest < F(a.bound):
+        lowest = min(prices) if lowest is None else min(lowest, *prices)
+        if min(prices) < F(a.bound):
             return _refuse_merge(result, "incumbent below the certified bound")
         if len(prices) == 1:
             return _refuse_merge(result, "incumbent fails the original-model check")
@@ -1524,15 +1525,19 @@ def step(model, fn, args, kwargs):
     if a is not None:
         # The exact-optimum exception first; otherwise the paid bound. Both
         # are compared with the prices of any earlier point of the model.
+        # An unchecked earlier point, or one priced below the paid bound,
+        # refuses the whole attempt: nothing is returned or queued.
         known = _known_prices(model, a.source.variables)
+        if known is None:
+            _report_crossing("unchecked earlier point")
+            a = None
+        elif any(price < F(a.bound) for price in known):
+            _report_crossing("known point below the certified bound")
+            a = None
+    if a is not None:
         pair = _exact_pair(a, absolute, known)
         if pair is None or not _closed(pair[1], pair[0], gap, absolute):
-            pair = None
-            if known is not None and a.upper is not None:
-                if any(price < F(a.bound) for price in known):
-                    _report_crossing("known point below the certified bound")
-                else:
-                    pair = (a.bound, a.upper)
+            pair = None if a.upper is None else (a.bound, a.upper)
         if pair is not None and _closed(pair[1], pair[0], gap, absolute):
             result = _direct(model, a, start, pair)
             acted = 1
@@ -1553,7 +1558,7 @@ def step(model, fn, args, kwargs):
                 if a.point is not None:
                     for v, value in zip(model._variables, a.point):
                         v.value = float(value)
-                model._trim_loss_pending = (a, gap, absolute, declared)
+                model._trim_loss_pending = (a, gap, absolute, declared, known)
                 acted = 1
     elapsed = time.perf_counter() - start
     if result is None and a is not None and fn.__name__ == "solve":
@@ -1577,5 +1582,5 @@ def finish(model, result):
     pending = model.__dict__.pop("_trim_loss_pending", None)
     if pending is None:
         return result
-    a, gap, absolute, declared = pending
-    return merge_bound(result, a, gap, absolute, model, declared)
+    a, gap, absolute, declared, known = pending
+    return merge_bound(result, a, gap, absolute, model, declared, known)

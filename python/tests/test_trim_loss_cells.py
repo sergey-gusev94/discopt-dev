@@ -410,19 +410,20 @@ def test_unbudgeted_native_backend_refuses(monkeypatch):
         attempt(direct(), 60)
 
 
-def test_native_gap_refuses_direct_return_when_tighter_than_allowance():
+def test_native_gap_refuses_direct_return_when_tighter_than_allowance(monkeypatch):
+    import discopt.solvers.trim_loss_cells as tlc
     from discopt.validation.feasibility import verify_point
 
     m = direct()
-    # An earlier result below z makes the exact-optimum exception refuse.
-    m._last_solve_result = SimpleNamespace(objective=2.0)
+    # Without the exact-optimum exception the paid pair does not close here.
+    monkeypatch.setattr(tlc, "_exact_pair", lambda *args: None)
     signature = lambda self, time_limit=60, gap_tolerance=0, abs_gap_tolerance=1e-30: None
     result, args, kwargs = step(
         m, signature, (), {"time_limit": 60, "gap_tolerance": 0, "abs_gap_tolerance": 1e-30}
     )
     # Continuation adds no row to the model.
     assert result is None and len(m._constraints) == 10
-    a, gap, absolute, _ = m._trim_loss_pending
+    a, gap, absolute, _, _ = m._trim_loss_pending
     assert not _closed(a.upper, a.bound, gap, absolute)
     assert verify_point(m, [float(v) for v in a.point]).ok
     assert 0 <= kwargs.get("time_limit", args[0] if args else 0) < 60
@@ -618,11 +619,12 @@ def test_platform_rounding_refuses_and_restores():
         assert libc.fesetround(original) == 0
 
 
-def test_interrupted_certificate_cannot_cross_a_later_refusal():
+def test_interrupted_certificate_cannot_cross_a_later_refusal(monkeypatch):
+    import discopt.solvers.trim_loss_cells as tlc
     from discopt.solvers.trim_loss_cells import finish
 
     m = direct()
-    m._last_solve_result = SimpleNamespace(objective=2.0)
+    monkeypatch.setattr(tlc, "_exact_pair", lambda *args: None)
     signature = lambda self, time_limit=60, gap_tolerance=0, abs_gap_tolerance=1e-30: None
     result, _, _ = step(m, signature, (), {"gap_tolerance": 0, "abs_gap_tolerance": 1e-30})
     assert result is None and "_trim_loss_pending" in m.__dict__
@@ -991,11 +993,11 @@ def test_exact_return_reverifies_an_earlier_point_of_the_model():
     signature = lambda self, time_limit=60, gap_tolerance=1e-4, abs_gap_tolerance=None: None
     result, _, _ = step(m, signature, (), {"time_limit": 60})
     assert result is not None and result.bound == a.bound < -99999998 - 1e-6
-    # A point the verifier rejects is unchecked, so neither direct pair is
-    # published and the solve continues.
+    # A point the verifier rejects is unchecked: the attempt refuses, nothing
+    # is returned or queued for the merge at return.
     old.x = {name: 0.0 for name in names}
     result, _, _ = step(m, signature, (), {"time_limit": 60})
-    assert result is None and "_trim_loss_pending" in m.__dict__
+    assert result is None and "_trim_loss_pending" not in m.__dict__
     m._last_solve_result = None
     result, _, _ = step(m, signature, (), {"time_limit": 60})
     assert result is not None and result.bound == result.objective == -99999998
@@ -1118,13 +1120,14 @@ def test_enormous_time_limit_refuses_without_a_rust_panic():
     assert result is None
 
 
-def test_finish_checks_the_incumbent_on_the_declared_model():
+def test_finish_checks_the_incumbent_on_the_declared_model(monkeypatch):
     # Continuation through step and finish. The ordinary solve may append an
     # auxiliary column; the return check uses the declared snapshot.
+    import discopt.solvers.trim_loss_cells as tlc
     from discopt.solvers.trim_loss_cells import finish
 
     m = direct()
-    m._last_solve_result = SimpleNamespace(objective=2.0)
+    monkeypatch.setattr(tlc, "_exact_pair", lambda *args: None)
     signature = lambda self, time_limit=60, gap_tolerance=0, abs_gap_tolerance=1e-30: None
     result, _, _ = step(m, signature, (), {"gap_tolerance": 0, "abs_gap_tolerance": 1e-30})
     assert result is None
@@ -1167,3 +1170,19 @@ def test_inherited_tree_bound_is_compared_with_the_verified_price():
     )
     r = merge_bound(r, a, 1e-4, None, m)
     assert r.bound == a.bound <= checked.objective and r.bound_source == "trim_loss_cells"
+
+
+def test_earlier_point_below_the_paid_bound_queues_nothing():
+    # Reviewer's case: an earlier point priced below the paid bound must also
+    # keep the certificate from the merge at return.
+    from discopt.solvers.trim_loss_cells import finish
+
+    m = direct()
+    a = attempt(m, 60)
+    point = {v.name: float(x) for v, x in zip(a.source.variables, a.point)}
+    m._last_solve_result = SimpleNamespace(objective=float(a.bound) - 1, x=point)
+    signature = lambda self, time_limit=60, gap_tolerance=0, abs_gap_tolerance=1e-30: None
+    result, _, _ = step(m, signature, (), {"gap_tolerance": 0, "abs_gap_tolerance": 1e-30})
+    assert result is None and "_trim_loss_pending" not in m.__dict__
+    ordinary = SolveResult(status="time_limit", objective=None, bound=None, bound_valid=False)
+    assert finish(m, ordinary) is ordinary and ordinary.bound is None
