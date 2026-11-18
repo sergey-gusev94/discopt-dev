@@ -277,6 +277,7 @@ def test_a_recentred_solve_publishes_no_bound_above_the_original_price(
     # On the twin, integer-quadratic (or, with it off, finite-fibers) proved the
     # twin's optimum 100.04, while the original model prices the same witness
     # 2.9e-8 lower.
+    monkeypatch.setenv("DISCOPT_RECENTRE", "1")
     monkeypatch.setenv("DISCOPT_INTEGER_QUADRATIC", integer_quadratic)
     c = 2.0**30
     m = dm.Model()
