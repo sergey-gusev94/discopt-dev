@@ -549,7 +549,7 @@ def attempt(
 
     The caller's gap tolerances decide publication as a proved optimum
     (:func:`discopt.solvers._publication.exact_optimum`). The caller admits no
-    start point, so no incumbent exists.
+    start point; the model's last solve, if any, is compared.
     """
     if stats is None:
         stats = {}
@@ -800,7 +800,7 @@ def attempt(
     if exact_obj != kappa + Q(bound, denominator * 65536):
         raise Refusal("objective identity")
     from discopt.solvers._gap import reported_gap
-    from discopt.solvers._publication import exact_optimum
+    from discopt.solvers._publication import exact_optimum, start_points
 
     value = float(sign * exact_obj)
     if Q(value) != sign * exact_obj:
@@ -811,6 +811,7 @@ def attempt(
         value,
         gap_tolerance=gap_tolerance,
         abs_gap_tolerance=abs_gap_tolerance,
+        starts=start_points(None, None, model),
     )
     if published is None:
         raise Refusal("publication as a proved optimum")

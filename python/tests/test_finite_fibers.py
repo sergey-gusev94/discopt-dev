@@ -445,23 +445,38 @@ def test_a_bound_just_past_an_integer_refuses(ub):
 
 def test_an_exact_integer_bound_does_not_refuse_below_the_verifier_allowance():
     model = dm.Model()
-    x = model.integer("x", lb=-5_000, ub=5_000)
+    x = model.integer("x", lb=-4_000, ub=4_000)
     model.minimize((x - 2) ** 2)
     answer = proof(model)
     assert answer is not None
     assert answer[1] == 0
 
 
-@pytest.mark.parametrize("lb, ub", [(100.001, 110), (0, 500_000)], ids=["near", "large"])
-def test_an_integer_the_verifiers_bound_allowance_admits_refuses(lb, ub):
-    """The verifier accepts x = 100 under lb = 100.001, and x = 500_001 under ub = 500_000."""
+@pytest.mark.parametrize(
+    "lb, ub, outside",
+    [(100.001, 110, 100.0), (0, 500_000, 500_001.0), (1234.1234233423343, 1240, 1234.00001)],
+    ids=["near", "large", "rounding"],
+)
+def test_an_integer_the_verifiers_bound_allowance_admits_refuses(lb, ub, outside):
+    """The bound check accepts x = 100 under lb = 100.001, x = 500_001 under ub = 500_000,
+    and x = 1234.00001 under lb = 1234.1234233423343 only through its own rounding."""
     from discopt.validation.feasibility import check_variable_bounds
 
     model = dm.Model()
     x = model.integer("x", lb=lb, ub=ub)
     model.minimize((x - 2) ** 2)
-    outside = math.floor(lb) if lb != math.floor(lb) else ub + 1
-    assert check_variable_bounds(model, np.array([float(outside)])).ok
+    assert check_variable_bounds(model, np.array([outside])).ok
+    assert proof(model) is None
+
+
+def test_a_fixed_integer_whose_neighbour_the_verifier_accepts_refuses():
+    from discopt.validation.feasibility import check_variable_bounds
+
+    model = dm.Model()
+    x = model.integer("x", lb=500_000, ub=500_000)
+    y = model.integer("y", lb=0, ub=3)
+    model.minimize(x + y**2)
+    assert check_variable_bounds(model, np.array([499_999.0, 0.0])).ok
     assert proof(model) is None
 
 

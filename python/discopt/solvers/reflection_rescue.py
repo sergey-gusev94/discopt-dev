@@ -499,13 +499,13 @@ def minimize(polynomial, n, budget=None, *, production=True):
 
 
 def try_reflection_rescue(
-    model, *, started, deadline, gap_tolerance=1e-4, abs_gap_tolerance=None
+    model, *, started, deadline, gap_tolerance=1e-4, abs_gap_tolerance=None, starts=()
 ):
     """Return a checked exact result, or decline without modifying ``model``.
 
     The caller's gap tolerances decide publication as a proved optimum
     (:func:`discopt.solvers._publication.exact_optimum`). The caller admits no
-    start point, so no incumbent exists. Prints the feature's marker line:
+    start point; ``starts`` holds the model's last solve, if any. Prints the feature's marker line:
     applicable means the source was captured, acted means a checked result is
     returned.
     """
@@ -514,7 +514,7 @@ def try_reflection_rescue(
     result = None
     try:
         result = _try_reflection_rescue(
-            model, started, deadline, captured, gap_tolerance, abs_gap_tolerance
+            model, started, deadline, captured, gap_tolerance, abs_gap_tolerance, starts
         )
         return result
     finally:
@@ -526,7 +526,9 @@ def try_reflection_rescue(
         )
 
 
-def _try_reflection_rescue(model, started, deadline, captured, gap_tolerance, abs_gap_tolerance):
+def _try_reflection_rescue(
+    model, started, deadline, captured, gap_tolerance, abs_gap_tolerance, starts
+):
     budget = Budget(deadline)
     try:
         variables, binary, carrier, relation, sign, snapshot = _capture(model, budget)
@@ -586,6 +588,7 @@ def _try_reflection_rescue(model, started, deadline, captured, gap_tolerance, ab
             output,
             gap_tolerance=gap_tolerance,
             abs_gap_tolerance=abs_gap_tolerance,
+            starts=starts,
         )
         if published is None:
             raise Refusal("publication as a proved optimum")

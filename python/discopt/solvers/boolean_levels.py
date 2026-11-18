@@ -300,7 +300,7 @@ def try_solve_levels(
 
     The caller's gap tolerances decide publication as a proved optimum
     (:func:`discopt.solvers._publication.exact_optimum`). The caller admits no
-    start point, so no incumbent exists.
+    start point; the model's last solve, if any, is compared.
     """
     if len(model._constraints) > 1:
         return None
@@ -525,7 +525,7 @@ def try_solve_levels(
         import discopt.solver  # noqa: F401
         import discopt.validation.feasibility  # noqa: F401
         from discopt.solvers._gap import reported_gap
-        from discopt.solvers._publication import exact_optimum
+        from discopt.solvers._publication import exact_optimum, start_points
 
         activity["shared_import_seconds"] = time.perf_counter() - shared_started
         published = exact_optimum(
@@ -534,6 +534,7 @@ def try_solve_levels(
             sign * minimum_float,
             gap_tolerance=gap_tolerance,
             abs_gap_tolerance=abs_gap_tolerance,
+            starts=start_points(None, None, model),
         )
         if published is None:
             raise _Decline("publication as a proved optimum")

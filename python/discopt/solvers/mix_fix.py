@@ -1090,10 +1090,10 @@ def prepare(model, options):
         if proof is not None and proof.contradictions:
             from discopt.solvers._publication import start_points
 
-            # This runs before any search, so the caller's start points are
-            # the only possible incumbents. Infeasibility is never published
-            # against one, feasible or not.
-            if start_points(options.get('initial_point'), options.get('warm_start')):
+            # This runs before any search, so the caller's start points and
+            # the model's last solve are the only possible incumbents.
+            # Infeasibility is never published against one, feasible or not.
+            if start_points(options.get('initial_point'), options.get('warm_start'), model):
                 raise Refusal('start point supplied')
             from discopt.solver import _presolve_infeasible_fields
             certificate = proof.contradictions[0]

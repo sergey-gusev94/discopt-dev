@@ -14172,12 +14172,15 @@ def _prepare_nuclear_entry(entry):
                 model, deadline=_nuclear_started + float(time_limit)
             )
         _nuclear_crossed = False
-        if _nuclear_match is not None and initial_point is not None:
-            from discopt.solvers._publication import starts_beat
+        if _nuclear_match is not None:
+            from discopt.solvers._publication import start_points, starts_beat
 
-            # Compare the caller's start point, the only possible incumbent
-            # before search, with the bound before tightening or publishing.
-            _nuclear_crossed = starts_beat(model, [initial_point], -_nuclear_match[1])
+            # Compare the possible incumbents before search (the caller's start
+            # point, the model's last solve) with the bound before tightening
+            # or publishing.
+            _nuclear_crossed = starts_beat(
+                model, start_points(initial_point, None, model), -_nuclear_match[1]
+            )
         if _nuclear_match is not None and not _nuclear_crossed:
             _nuclear_index, _nuclear_upper = _nuclear_match
             _nuclear_var = model._variables[_nuclear_index]
@@ -14368,7 +14371,7 @@ def _try_finite_proof_entries(entry):
                 deadline=min(_solve_t0 + float(time_limit), time.perf_counter() + 1.0),
                 gap_tolerance=gap_tolerance,
                 abs_gap_tolerance=abs_gap_tol,
-                starts=start_points(initial_point, warm_start),
+                starts=start_points(initial_point, warm_start, model),
             )
             if _grid_result is not None:
                 return _grid_result
@@ -14430,6 +14433,7 @@ def _try_finite_proof_entries(entry):
             and pounce_scaling is None
             and not _EXPLICIT_TUNING.get()
         ):
+            from discopt.solvers._publication import start_points
             from discopt.solvers.reflection_rescue import try_reflection_rescue
 
             _reflection_deadline = _role2_deadline(time.perf_counter() + 8.0)
@@ -14441,6 +14445,7 @@ def _try_finite_proof_entries(entry):
                 ),
                 gap_tolerance=gap_tolerance,
                 abs_gap_tolerance=abs_gap_tol,
+                starts=start_points(None, None, model),
             )
             if _reflection_result is not None:
                 return _reflection_result
@@ -14522,7 +14527,7 @@ def _try_finite_proof_entries(entry):
             _finite_result = _solve_finite_fibers(
                 model, solve_started=_solve_t0, time_limit=time_limit,
                 gap_tolerance=gap_tolerance, abs_gap_tolerance=abs_gap_tol,
-                starts=start_points(initial_point, warm_start),
+                starts=start_points(initial_point, warm_start, model),
             )
             if _finite_result is not None:
                 return _finite_result
@@ -14673,7 +14678,7 @@ def _try_boolean_entry(entry):
                 ),
                 gap_tolerance=gap_tolerance,
                 abs_gap_tolerance=abs_gap_tol,
-                starts=start_points(entry['initial_point'], entry['warm_start']),
+                starts=start_points(entry['initial_point'], entry['warm_start'], model),
             )
             if _boolean_result is not None:
                 _boolean_result.wall_time = time.perf_counter() - _solve_t0
@@ -40066,8 +40071,6 @@ def _solve_milp_bb(
     tree.initialize()
     if _frustrated_cycles.enabled():
         _frustrated_cycles.seed(tree, model)
-    if _PARTITION_PATTERNS:
-        _partition_seed_tree(tree, model)
     # #1535: integer columns and probe count for a caller-chosen branching rule.
     _branch_int_cols = np.array(
         [j for off, sz in zip(int_offsets, int_sizes) for j in range(off, off + int(sz))],
@@ -40125,6 +40128,9 @@ def _solve_milp_bb(
     if _root_incumbent is not None:
         _z_inc, _x_inc = _root_incumbent
         tree.inject_incumbent(np.asarray(_x_inc[:n_vars], dtype=np.float64).copy(), float(_z_inc))
+    # After the incumbents known at the root, which the seed compares with.
+    if _PARTITION_PATTERNS:
+        _partition_seed_tree(tree, model)
 
     # Opt-in Lagrangian node-bound hook: dualize coupling constraints and combine
     # a valid per-node dual lower bound with the LP relaxation bound (max() never

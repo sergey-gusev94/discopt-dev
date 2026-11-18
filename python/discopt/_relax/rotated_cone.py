@@ -569,8 +569,7 @@ class SourceGuard:
                 # A paid bound above a source-checked incumbent contradicts its
                 # allowances: drop and report it, never keep it within a gap.
                 if bound > self.best_objective:
-                    result.bound = None
-                    result.bound_valid = False
+                    result._set_bound(None, valid=False)
                     result.gap = None
                     result.status = "feasible"
                     result.gap_certified = False

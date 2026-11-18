@@ -145,3 +145,63 @@ def test_reflection_rescue_refuses_a_witness_the_native_objective_reprices():
     model.minimize((2**60 + (100 + energy)) - 2**60)
     started = time.perf_counter()
     assert rr.try_reflection_rescue(model, started=started, deadline=started + 30) is None
+
+
+def test_sentinel_range_values_are_not_published():
+    m = _model()
+    m.minimize(1e19 + m._variables[0][0])
+    assert _publish(m, 1e19) is None
+
+
+def _square_model():
+    m = dm.Model()
+    x = m.integer("x", lb=0, ub=3)
+    y = m.continuous("y", lb=0, ub=9)
+    m.subject_to(y == x * x)
+    m.minimize(y - 2 * x)
+    return m, x, y
+
+
+def test_the_models_last_solve_is_a_known_point():
+    m, x, y = _square_model()
+    first = m.solve(time_limit=20, threads=1)
+    assert first.objective == pytest.approx(-1)
+    assert str(first.algorithm_route).startswith("finite-fibers")
+    # The same model, solved again: its saved point is priced too.
+    again = m.solve(time_limit=20, threads=1)
+    assert str(again.algorithm_route).startswith("finite-fibers")
+    # A saved point priced below the optimum refuses the proved optimum.
+    again.x = {"x": np.asarray(1.0), "y": np.asarray(0.9999995)}
+    assert start_points(None, None, m)[0][1] == 0.9999995
+    third = m.solve(time_limit=20, threads=1)
+    assert not str(third.algorithm_route).startswith("finite-fibers")
+    # A changed model has another fingerprint: the old point is ignored.
+    x.ub = 2
+    assert start_points(None, None, m) == []
+
+
+def test_grid_counts_and_finite_fibers_take_start_points_through_the_solver():
+    from discopt.solver import solve_model
+
+    m, x, y = _square_model()
+    cheap = np.array([1.0, 0.0])  # infeasible, priced -2 below the optimum -1
+    assert str(solve_model(m, time_limit=20).algorithm_route).startswith("finite-fibers")
+    result = solve_model(m, time_limit=20, initial_point=cheap)
+    assert not str(result.algorithm_route).startswith("finite-fibers")
+
+
+def test_the_callers_absolute_tolerance_reaches_boolean_exact(monkeypatch):
+    from discopt.solver import solve_model
+    from discopt.validation import feasibility
+
+    m = dm.Model()
+    x = m.binary("x", shape=(2,))
+    m.minimize(x[0] * x[1])
+    monkeypatch.setattr(
+        feasibility,
+        "verify_point",
+        lambda *a, **k: feasibility.VerifyResult(ok=True, objective=5e-10, reason=""),
+    )
+    assert solve_model(m, time_limit=20).algorithm_route == "exact-boolean"
+    result = solve_model(m, time_limit=20, abs_gap_tolerance=1e-10)
+    assert result.algorithm_route != "exact-boolean"

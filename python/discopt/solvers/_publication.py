@@ -9,16 +9,20 @@ without paying the solver's tolerance allowances only as a proved optimum
   (``verify_point(..., with_objective=True)``);
 * the native objective ``v`` of the witness and the published bound ``m`` satisfy
   ``|v - m| <= min(abs_gap_tolerance, 1e-9)``, compared exactly;
-* no start point the caller supplied lies more than that below ``m`` (above it,
-  for a maximization);
+* no known point lies more than that below ``m`` (above it, for a
+  maximization);
 * the published pair passes the solver's gap test.
 
 The features run before any search, so the only possible incumbents are the
-caller's start points (``initial_point``, and the point in ``warm_start``). A
-start point is treated as a possible incumbent whether or not it is feasible,
-so no acceptance route needs to be named: it is priced natively at the point
-as given and at its integer rounding, and the attempt refuses if either value
-beats the bound, or if the point cannot be priced.
+caller's start points (``initial_point``, and the point in ``warm_start``) and
+the point of the model's last successful solve, while the model is unchanged
+since (:func:`start_points`). Such a point is treated as a possible incumbent
+whether or not it is feasible, so no acceptance route needs to be named: it is
+priced natively at the point as given and at its integer rounding, and the
+attempt refuses if either value beats the bound, or if the point cannot be
+priced. Native evaluation uses the model's own evaluator, the one the solver
+itself prices with; building it is the only state a refusal leaves behind, as
+the ordinary solve builds the same one.
 """
 
 from __future__ import annotations
@@ -102,9 +106,24 @@ def closing_epsilon(abs_gap_tolerance) -> Fraction:
     return min(Fraction(_resolve_abs_gap_tolerance(abs_gap_tolerance)), CLOSING_CAP)
 
 
-def start_points(initial_point=None, warm_start=None) -> list:
-    """The start points a solve was given: possible incumbents before any search."""
+def start_points(initial_point=None, warm_start=None, model=None) -> list:
+    """The possible incumbents before any search of ``model``.
+
+    The start points a solve was given and, when ``model`` is passed, the point
+    of its last successful solve if the model has not changed since.
+    """
     points = []
+    previous = getattr(model, "_last_solve_result", None) if model is not None else None
+    if previous is not None and getattr(previous, "x", None) is not None:
+        from discopt._evaluator_cache import solution_state_fingerprint
+
+        if getattr(previous, "_problem_fingerprint", None) == solution_state_fingerprint(model):
+            try:
+                from discopt.warm_start import primal_point_from_result
+
+                points.append(primal_point_from_result(model, previous, clamp=False))
+            except ValueError:
+                points.append(None)
     if initial_point is not None:
         points.append(initial_point)
     if isinstance(warm_start, dict):
@@ -125,9 +144,7 @@ def _start_beats(model, point, bound, epsilon, maximize, evaluator) -> bool:
         from discopt.validation.feasibility import snap_integers
 
         if evaluator is None:
-            from discopt._tape_nlp_evaluator import make_evaluator
-
-            evaluator = make_evaluator(model)
+            evaluator = _model_evaluator(model)
         x = np.asarray(point, dtype=np.float64).ravel()
         values = [evaluator.evaluate_objective(x)]
         values.append(evaluator.evaluate_objective(snap_integers(model, x)))
@@ -144,17 +161,31 @@ def _start_beats(model, point, bound, epsilon, maximize, evaluator) -> bool:
     return False
 
 
-def starts_beat(model, starts, bound, *, evaluator=None) -> bool:
-    """Whether a start point may price below a paid ``bound`` (above, if maximizing).
+def _model_evaluator(model):
+    """The native evaluator the solver prices ``model`` with."""
+    from discopt._tape_nlp_evaluator import make_evaluator
 
-    A paid bound is refused when it exceeds any incumbent, so a start point
-    that cannot be priced counts as beating it.
+    return make_evaluator(model)
+
+
+def starts_beat(model, starts, bound, *, epsilon=0, evaluator=None) -> bool:
+    """Whether a known point may price below ``bound - epsilon`` (above, if maximizing).
+
+    A paid bound (``epsilon`` 0) is refused when it exceeds any incumbent, so a
+    point that cannot be priced counts as beating it.
     """
     from discopt.modeling.core import ObjectiveSense
 
+    if not starts:
+        return False
     maximize = model._objective.sense == ObjectiveSense.MAXIMIZE
+    try:
+        if evaluator is None:
+            evaluator = _model_evaluator(model)
+    except Exception:  # noqa: BLE001 - an unpriced point may be an incumbent
+        return True
     return any(
-        _start_beats(model, p, Fraction(float(bound)), Fraction(0), maximize, evaluator)
+        _start_beats(model, p, Fraction(float(bound)), Fraction(epsilon), maximize, evaluator)
         for p in starts
     )
 
@@ -184,20 +215,28 @@ def exact_optimum(
     ``model`` to use; None selects the default one.
     """
     from discopt.modeling.core import ObjectiveSense
+    from discopt.solvers._gap import BOUND_INF
     from discopt.validation.feasibility import verify_point
 
     bound = float(bound)
-    if not math.isfinite(bound):
+    if not math.isfinite(bound) or abs(bound) >= BOUND_INF:
         return None
     epsilon = closing_epsilon(abs_gap_tolerance)
     if not _within_tree_limit(model):
         return None
+    if evaluator is None:
+        try:
+            evaluator = _model_evaluator(model)
+        except Exception:  # noqa: BLE001 - no native check, no publication
+            return None
     check = verify_point(
         model, np.asarray(x, dtype=np.float64), with_objective=True, evaluator=evaluator
     )
     if not check.ok or check.objective is None or not math.isfinite(check.objective):
         return None
     objective = float(check.objective)
+    if abs(objective) >= BOUND_INF:
+        return None
     maximize = model._objective.sense == ObjectiveSense.MAXIMIZE
     reference = Fraction(bound) if exact is None else Fraction(exact)
     if Fraction(bound) < reference if maximize else Fraction(bound) > reference:

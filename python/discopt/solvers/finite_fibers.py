@@ -46,7 +46,7 @@ from discopt.modeling.core import (
     Variable,
     VarType,
 )
-from discopt.validation.feasibility import ABS_TOL, BOUND_REL_TOL, INT_TOL
+from discopt.validation.feasibility import ABS_TOL, BOUND_REL_TOL
 
 #: Share of ``max(1, |rhs|, max|J x|)`` that ``_check_constraint_feasibility`` accepts.
 _POINT_TOLERANCE = Fraction(1, 10_000)
@@ -392,13 +392,13 @@ def _bound_allowance(bound):
     """How far outside ``bound`` Discopt may still accept an integer.
 
     The larger of the search's allowance (:data:`_BOUND_MARGIN`) and the
-    verifier's, ``ABS_TOL + BOUND_REL_TOL * |bound|`` plus the integrality
-    tolerance. The added ``INT_TOL`` also covers the verifier's binary64
-    rounding of ``bound -/+ allowance`` while ``|bound| < 1e4``; at larger
-    magnitudes the allowance exceeds 1 and every bound refuses.
+    verifier's, ``ABS_TOL + BOUND_REL_TOL * |bound|``, with the integrality
+    tolerance added and doubled, as :data:`_BOUND_MARGIN` is, to cover the
+    verifier's binary64 arithmetic. When ``|bound|`` is about 5e3 or more, the
+    allowance reaches 1 and every integer bound refuses.
     """
     verifier = Fraction(ABS_TOL) + Fraction(BOUND_REL_TOL) * abs(Fraction(bound))
-    verifier += Fraction(INT_TOL)
+    verifier = _MARGIN_FACTOR * (verifier + _INTEGRALITY_TOLERANCE)
     return max(_BOUND_MARGIN, verifier)
 
 
@@ -422,6 +422,8 @@ def _integer_ranges(source):
                 lo != math.floor(lo) or v.var_type == VarType.BINARY and lo not in (0, 1)
             ):
                 raise _Decline("empty fixed integer domain")
+            if i in source.integer:
+                _integer_range(lo, hi)  # a neighbouring integer may be accepted
         elif i in source.integer:
             lo, hi = _integer_range(lo, hi)
             if v.var_type == VarType.BINARY:

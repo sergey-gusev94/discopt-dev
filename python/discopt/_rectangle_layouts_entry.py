@@ -62,7 +62,7 @@ def prepare(entry):
             return None
         from fractions import Fraction as Q
 
-        from discopt.solvers._publication import closing_epsilon, exact_optimum
+        from discopt.solvers._publication import closing_epsilon, exact_optimum, start_points
         from discopt.solvers.rectangle_layouts import (
             Budget,
             Layout,
@@ -88,15 +88,17 @@ def prepare(entry):
         # check refuses. Build the selected native checker privately.
         if not tape_backend_requested():
             raise Refusal()
+        # The clone has no saved solve: read the original model's first.
+        starts = start_points(None, None, entry["model"])
         # Tape construction also memoizes a read-only Rust representation.
         # Model.clone drops caches and preserves the stored algebra/order.
         checked_model = entry["model"].clone()
         evaluator = try_build(checked_model)
         if evaluator is None:
             raise Refusal()
-        # The caller admits no start point, so no incumbent exists. The proved
-        # bound itself is compared with the native witness price; only then
-        # may the published bound move onto that price.
+        # The caller admits no start point; the model's last solve, if any, is
+        # compared. The proved bound itself is compared with the native witness
+        # price; only then may the published bound move onto that price.
         published = exact_optimum(
             checked_model,
             np.asarray(x),
@@ -104,6 +106,7 @@ def prepare(entry):
             gap_tolerance=float(entry["gap_tolerance"]),
             abs_gap_tolerance=entry.get("abs_gap_tolerance"),
             exact=lower,
+            starts=starts,
             evaluator=evaluator,
         )
         budget.step()
