@@ -1446,7 +1446,37 @@ def merge_bound(result, a, gap_tolerance, abs_gap_tolerance, model, declared=Non
         }
         if result.status == "infeasible":
             result.status = "feasible"
+    limit = None if upper is None else F(float(upper))
+    if limit is not None and model is not None and isinstance(result.x, dict):
+        from discopt.solvers._publication import _checked_price
+
+        limit = min(limit, _checked_price(model, result)[0])
+    if limit is not None and F(bound) > limit:
+        # A bound above the checked incumbent contradicts its allowances: it is
+        # refused, never capped or read as a closed gap. An earlier bound the
+        # incumbent does not refute stays.
+        old_valid = (
+            getattr(result, "bound_valid", False)
+            and old is not None
+            and math.isfinite(float(old))
+            and F(float(old)) <= limit
+        )
+        if not old_valid:
+            result._set_bound(None, valid=False)
+        if result.root_bound is not None and F(float(result.root_bound)) > limit:
+            result.root_bound = result.root_gap = None
+        result.gap = _gap(upper, result.bound) if old_valid else None
+        result.gap_certified = False
+        if result.status == "optimal":
+            result.status = "feasible"
+        result.solver_stats = dict(result.solver_stats or {})
+        result.solver_stats["certificate/feature_bound_crossing"] = "trim-loss-cells"
+        return result
     result._set_bound(bound, valid=True, source=source)
+    if source == "trim_loss_cells" and model is not None:
+        from discopt.solvers._publication import record_feature_bound
+
+        record_feature_bound("trim-loss-cells", bound, model)
     result.gap = _gap(upper, bound)
     result.gap_certified = _closed(upper, bound, gap_tolerance, abs_gap_tolerance)
     if result.gap_certified:
@@ -1542,7 +1572,10 @@ def step(model, fn, args, kwargs):
         if pair is None or not _closed(pair[1], pair[0], gap, absolute):
             pair = None if a.upper is None else (a.bound, a.upper)
         if pair is not None and _closed(pair[1], pair[0], gap, absolute):
+            from discopt.solvers._publication import record_feature_bound
+
             result = _direct(model, a, start, pair)
+            record_feature_bound("trim-loss-cells", result.bound, model)
             acted = 1
         else:
             # No row is added: the paid bound covers only the verifier route, so

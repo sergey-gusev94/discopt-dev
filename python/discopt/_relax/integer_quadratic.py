@@ -11,14 +11,27 @@ test of a row or bound therefore has three outcomes. Satisfied exactly: the
 point may be accepted. Violated by more than a margin that covers the solver's
 tolerances: the point may be excluded. Anything in between: the whole attempt
 refuses and changes nothing.
+
+The published bound is exact, not weakened by a tolerance allowance, so it is
+published only as a proved optimum. It is lowered only by a forward bound on the
+native evaluator's rounding error over the searched box, so it also covers the
+native objective of every accepted point. The optimal point must pass the native
+check of the original model, and the outward-rounded objective and bound, and the
+native objective at that point and the bound, must differ by at most
+``min(abs_gap_tolerance, 1e-9)``, compared exactly. When the tightest
+outward pair of doubles is wider, the attempt refuses and publishes no bound. The
+method runs before any search, so no incumbent exists that could beat the bound.
 """
 
+import functools
 import math
 import time
 from fractions import Fraction
 from itertools import product
 
 from discopt._feature_markers import feature_marker
+from discopt._tape_nlp_evaluator import TapeNLPEvaluator, make_evaluator
+from discopt.validation.feasibility import ABS_TOL, BOUND_REL_TOL, INT_TOL
 
 #: Share of ``max(1, |rhs|, max|J x|)`` that ``_check_constraint_feasibility`` accepts.
 _POINT_TOLERANCE = Fraction(1, 10_000)
@@ -26,13 +39,22 @@ _POINT_TOLERANCE = Fraction(1, 10_000)
 _INTEGRALITY_TOLERANCE = Fraction(1, 100_000)
 #: Doubling covers floating-point rounding in the solver's own evaluation.
 _MARGIN_FACTOR = 2
-#: A bound missed by at most this could still be rounded onto the integer: the
-#: solver rounds an integer column's bounds with an absolute tolerance of 1e-5.
-_BOUND_MARGIN = _MARGIN_FACTOR * (_POINT_TOLERANCE + _INTEGRALITY_TOLERANCE)
+#: The largest objective gap a proved optimum may close with (PROTOCOL.md).
+_CLOSING_GAP = Fraction(1, 10**9)
 
 
 class _Decline(Exception):
     pass
+
+
+def _bound_margin(bound):
+    """How far outside ``bound`` the solver may still accept an integer.
+
+    The verifier allows ``ABS_TOL + BOUND_REL_TOL * |bound|`` and the search rounds
+    integer bounds with ``INT_TOL``. The sum exceeds the larger allowance by at
+    least 1e-6, far above the verifier's float rounding for ``|bound| <= 1e6``.
+    """
+    return Fraction(ABS_TOL) + Fraction(BOUND_REL_TOL) * abs(bound) + Fraction(INT_TOL)
 
 
 def default_route(arguments, solve):
@@ -232,10 +254,12 @@ def _capture(model, work):
         lo, hi = _scalar(variable.lb), _scalar(variable.ub)
         if not -1_000_000 <= lo <= hi <= 1_000_000:
             raise _Decline
-        lower, upper = math.ceil(lo), math.floor(hi)
-        # An integer just outside a bound may still be one the solver accepts.
-        if lo - (lower - 1) <= _BOUND_MARGIN or (upper + 1) - hi <= _BOUND_MARGIN:
+        if math.ceil(lo) > math.floor(hi):
             raise _Decline
+        # The solver also accepts integers within a bound's allowance outside it.
+        # The search covers them, so the bound holds for them too; the optimal
+        # point itself must lie inside the stored bounds.
+        lower, upper = math.ceil(lo - _bound_margin(lo)), math.floor(hi + _bound_margin(hi))
         if variable.var_type is VarType.BINARY:
             lower, upper = max(lower, 0), min(upper, 1)
         if lower > upper:
@@ -258,6 +282,221 @@ def _capture(model, work):
         body[()] = body.get((), Fraction(0)) - rhs
         rows.append((body, row.sense))
     return tuple(descriptor), tuple(bounds), polynomial, rows, sign
+
+
+#: Unit roundoff of binary64.
+_UNIT = Fraction(1, 2**53)
+#: Host premise, checked at run time by :func:`_libm_premise`: a power the
+#: evaluator passes to the native ``pow`` is within 4 ulps, four times the 1-ulp
+#: maximum the x86_64 ``libm-test-ulps`` tables of glibc release/2.34/master and
+#: release/2.39/master list for double pow. Any other host refuses a power.
+_LIBM_HOSTS = frozenset({("2.34", "x86_64"), ("2.39", "x86_64")})
+#: Magnitude limits that keep every regrouped intermediate normal and finite.
+_HUGE = Fraction(2**500)
+_SMALL = Fraction(1, 2**1000)
+
+
+@functools.lru_cache(maxsize=1)
+def _libm_host():
+    """(glibc version, machine, fegetround) of this process, or None."""
+    try:
+        import ctypes
+        import platform
+
+        native = ctypes.CDLL(None)
+        native.gnu_get_libc_version.restype = ctypes.c_char_p
+        native.fegetround.restype = ctypes.c_int
+        return native.gnu_get_libc_version().decode("ascii"), platform.machine(), native.fegetround
+    except (AttributeError, ImportError, OSError, UnicodeError):
+        return None
+
+
+@functools.lru_cache(maxsize=1)
+def _libm_provider():
+    """True when exp, log and pow resolve to glibc's ``libm.so.6`` in this process,
+    both the default and the legacy ``GLIBC_2.2.5`` versions the tape binds; a
+    preloaded replacement resolves elsewhere."""
+    try:
+        import ctypes
+        import os
+
+        class _Info(ctypes.Structure):
+            _fields_ = [
+                ("fname", ctypes.c_char_p),
+                ("fbase", ctypes.c_void_p),
+                ("sname", ctypes.c_char_p),
+                ("saddr", ctypes.c_void_p),
+            ]
+
+        native = ctypes.CDLL(None)
+        native.dladdr.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Info)]
+        native.dlvsym.restype = ctypes.c_void_p
+        native.dlvsym.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+        for name in ("exp", "log", "pow"):
+            default = ctypes.cast(getattr(native, name), ctypes.c_void_p).value
+            legacy = native.dlvsym(None, name.encode(), b"GLIBC_2.2.5")
+            for address in (default, legacy):
+                info = _Info()
+                if not address or not native.dladdr(address, ctypes.byref(info)):
+                    return False
+                if info.fname is None or os.path.basename(info.fname.decode()) != "libm.so.6":
+                    return False
+        return True
+    except (AttributeError, ImportError, OSError, UnicodeError, ValueError):
+        return False
+
+
+def _float_environment():
+    """Round-to-nearest, gradual underflow and no enabled traps in this thread.
+
+    Read from the x87 control word and the SSE MXCSR in glibc's x86_64
+    ``fenv_t`` (control word at byte 0, MXCSR at byte 28), without floating-point
+    arithmetic, so an enabled trap cannot fire here.
+    """
+    try:
+        import ctypes
+
+        env = ctypes.create_string_buffer(32)
+        if ctypes.CDLL(None).fegetenv(env) != 0:
+            return False
+    except (AttributeError, ImportError, OSError):
+        return False
+    control = int.from_bytes(env.raw[0:2], "little")
+    mxcsr = int.from_bytes(env.raw[28:32], "little")
+    return (
+        control & 0x0C00 == 0  # x87 round-to-nearest
+        and control & 0x003F == 0x003F  # x87 exceptions masked
+        and mxcsr & 0x6000 == 0  # SSE round-to-nearest
+        and mxcsr & 0x8040 == 0  # no flush-to-zero, no denormals-are-zero
+        and mxcsr & 0x1F80 == 0x1F80  # SSE exceptions masked
+    )
+
+
+def _libm_premise():
+    """True on a host the 4-ulp premise names, with glibc's libm, round-to-nearest,
+    gradual underflow and no enabled traps.
+
+    Not covered: code that changes the floating-point environment during a native
+    call and restores it before returning; no check outside the call can see it.
+    """
+    host = _libm_host()
+    return (
+        host is not None
+        and (host[0], host[1]) in _LIBM_HOSTS
+        and host[2]() == 0
+        and _libm_provider()
+        and _float_environment()
+    )
+
+
+def _native_error(expression, bounds, variables, work, libm=None):
+    """Upper bound on |native - exact| of ``expression`` at every point of the box.
+
+    The evaluator may reorder, flatten, regroup and simplify sums and products,
+    so the bound does not follow the source tree. Any evaluation of the
+    expression by + and * rounds each term of its expanded form at most once per
+    operation it passes, so the error is at most gamma_K times the expression
+    evaluated in absolute values (Higham, Accuracy and Stability, 3.1). K is twice
+    the number of operations of the expression tree, counting a shared node once
+    per use, which leaves room for regrouping; a quotient counts as two
+    operations, and a square as its base twice plus four (a ``pow`` call within
+    the 4-ulp host premise). Guards rule out overflow and gradual
+    underflow in any regrouping: every product or sum of a subset of a node's
+    parts stays within [2**-1000, 2**500] in magnitude unless it is exactly zero.
+    Divisors and exponents must be literals. A list given as libm is
+    appended to when the bound relies on the libm premise.
+    """
+    from discopt.modeling.core import (
+        BinaryOp,
+        Constant,
+        SumExpression,
+        SumOverExpression,
+        UnaryOp,
+        Variable,
+    )
+
+    index = {id(variable): i for i, variable in enumerate(variables)}
+    one = Fraction(1)
+    # Per node: (absolute value, operations, largest and smallest nonzero
+    # magnitude of any regrouped partial result, and for a sum the smallest
+    # nonzero magnitude of its terms).
+    cache = {}
+    stack = [(expression, False)]
+    while stack:
+        node, ready = stack.pop()
+        if id(node) in cache:
+            continue
+        work.check()
+        kind = type(node)
+        if kind is BinaryOp:
+            children = (node.left, node.right)
+        elif kind in (UnaryOp, SumExpression):
+            children = (node.operand,)
+        elif kind is SumOverExpression:
+            children = tuple(node.terms)
+        else:
+            children = ()
+        if not ready and children:
+            stack.append((node, True))
+            stack.extend((child, False) for child in children)
+            continue
+        if kind is Variable:
+            lo, hi = bounds[index[id(node)]]
+            size = Fraction(max(abs(lo), abs(hi)))
+            # A nonzero integer has magnitude at least one.
+            result = (size, 0, max(one, size), one, one)
+        elif kind is Constant:
+            size = abs(_scalar(node.value))
+            low = min(one, size) if size else one
+            result = (size, 0, max(one, size), low, low)
+        elif kind in (UnaryOp, SumExpression, SumOverExpression) or node.op in ("+", "-"):
+            parts = [cache[id(child)] for child in children]
+            if not parts:  # an empty sum is exactly zero
+                cache[id(node)] = (Fraction(0), 0, one, one, one)
+                continue
+            # A nonzero partial sum of binary64 terms of magnitude at least L is
+            # a multiple of ulp(L) >= L * 2**-53, in any order or grouping of
+            # the whole flattened sum.
+            terms = min(part[4] for part in parts)
+            result = (
+                sum((part[0] for part in parts), Fraction(0)),
+                sum(part[1] for part in parts) + len(parts) - 1,
+                sum((part[2] for part in parts), Fraction(0)),
+                terms * _UNIT,
+                terms,
+            )
+        elif node.op == "*":
+            a, b = cache[id(node.left)], cache[id(node.right)]
+            low = a[3] * b[3]
+            result = (a[0] * b[0], a[1] + b[1] + 1, a[2] * b[2], low, low)
+        elif type(node.right) is not Constant:
+            raise _Decline
+        elif node.op == "/":
+            a, c = cache[id(node.left)], abs(_scalar(node.right.value))
+            low = a[3] * min(one, 1 / c)
+            result = (a[0] / c, a[1] + 2, a[2] * max(one, 1 / c), low, low)
+        else:  # "**" with literal exponent 0, 1 or 2
+            a, power = cache[id(node.left)], _scalar(node.right.value)
+            if power == 0:
+                result = (one, 0, one, one, one)
+            elif not _libm_premise():
+                raise _Decline
+            else:
+                if libm is not None:
+                    libm.append(True)
+                # x**2 is x * x: each term passes the base's operations twice,
+                # plus up to four roundings of a pow call.
+                k = int(power)
+                result = (a[0] ** k, k * a[1] + 4, a[2] ** k, a[3] ** k, a[3] ** k)
+        if result[2] > _HUGE or result[3] < _SMALL:
+            raise _Decline
+        work.check(result[0], result[2], result[3])
+        cache[id(node)] = result
+    size, operations = cache[id(expression)][:2]
+    k = 2 * operations
+    if k * _UNIT >= 1:
+        raise _Decline
+    return k * _UNIT / (1 - k * _UNIT) * size
 
 
 def _evaluate(polynomial, point, work):
@@ -311,10 +550,9 @@ def _feasible(rows, point, work):
     return True
 
 
-def _minimize(polynomial, rows, bounds, work):
-    """Enumerate the strict incumbent ellipsoid using exact LDL arithmetic."""
-    n = len(bounds)
-    matrix = [[Fraction(0) for _ in bounds] for _ in bounds]
+def _factor(polynomial, n, work):
+    """Exact LDL factors of the quadratic part, its center and its minimum."""
+    matrix = [[Fraction(0) for _ in range(n)] for _ in range(n)]
     linear = [polynomial.get((i,), Fraction(0)) for i in range(n)]
     for key, value in polynomial.items():
         if len(key) == 2:
@@ -349,6 +587,41 @@ def _minimize(polynomial, rows, bounds, work):
         work.check(center[i])
     minimum = polynomial.get((), Fraction(0)) + sum(linear[i] * center[i] / 2 for i in range(n))
     work.check(minimum)
+    return lower, diagonal, center, minimum, linear
+
+
+def _sublevel_box(polynomial, bounds, level, work):
+    """Integer box containing every point of ``bounds`` with objective <= ``level``.
+
+    With A = L D L^T, the sublevel set is ``(x - c)^T A (x - c) <= level - minimum``,
+    whose extent in coordinate i is ``sqrt((level - minimum) * inv(A)_ii)``.
+    """
+    n = len(bounds)
+    lower, diagonal, center, minimum, _ = _factor(polynomial, n, work)
+    inverse = [[Fraction(int(i == j)) for j in range(n)] for i in range(n)]
+    for i in range(n):
+        for j in range(i):
+            inverse[i][j] = -sum(lower[i][k] * inverse[k][j] for k in range(j, i))
+            work.check(inverse[i][j])
+    box = []
+    for i, (lo, hi) in enumerate(bounds):
+        extent = max(Fraction(0), level - minimum) * sum(
+            inverse[k][i] ** 2 / diagonal[k] for k in range(i, n)
+        )
+        work.check(extent)
+        radius = math.isqrt(math.ceil(extent)) + 1
+        box.append((max(lo, math.floor(center[i]) - radius), min(hi, math.ceil(center[i]) + radius)))
+    return box
+
+
+def _minimize(polynomial, rows, bounds, work, excluded=None):
+    """Enumerate the strict incumbent ellipsoid using exact LDL arithmetic.
+
+    A list given as ``excluded`` receives ``(value, point)`` for every point a
+    row excluded while its value was below the incumbent's.
+    """
+    n = len(bounds)
+    lower, diagonal, center, minimum, linear = _factor(polynomial, n, work)
 
     # A nearby feasible point supplies a finite search radius. The original
     # constraints need not be convex. If this bounded seed search fails, decline.
@@ -370,6 +643,8 @@ def _minimize(polynomial, rows, bounds, work):
             best_point = point
             best_value = _evaluate(polynomial, point, work)
             break
+        if excluded is not None:
+            excluded.append((_evaluate(polynomial, point, work), point))
     if best_point is None:
         raise _Decline
     point = [0] * n
@@ -380,10 +655,12 @@ def _minimize(polynomial, rows, bounds, work):
         work.check(spent)
         if i < 0:
             visited += 1
-            if _feasible(rows, point, work):
-                value = _evaluate(polynomial, point, work)
-                if value < best_value:
+            value = _evaluate(polynomial, point, work)
+            if value < best_value:
+                if _feasible(rows, point, work):
                     best_point, best_value = tuple(point), value
+                elif excluded is not None:
+                    excluded.append((value, tuple(point)))
             return
         remaining = best_value - minimum - spent
         if remaining <= 0:
@@ -435,7 +712,9 @@ def _rounded(value, upward):
 def try_solve(model, *, time_limit, gap_tolerance, abs_gap_tolerance):
     """Return a certified result, or ``None`` without mutating the model.
 
-    The caller reads the switch before importing this module.
+    The caller reads the switch before importing this module. ``gap_tolerance``
+    is not used: a proved optimum closes only within
+    ``min(abs_gap_tolerance, 1e-9)``.
     A refusal publishes no partial bound and charges its work to the caller's
     existing whole-solve clock. Reports the feature's marker line: applicable means
     the source was captured, acted means a result is returned.
@@ -461,6 +740,7 @@ def _try_solve(model, time_limit, gap_tolerance, abs_gap_tolerance, admitted):
 
     from discopt.modeling.core import SolveResult
     from discopt.solvers._gap import BOUND_INF, reported_gap
+    from discopt.validation.feasibility import verify_point
 
     started = time.perf_counter()
     work = _Work(started + min(0.5, max(0.0, time_limit)))
@@ -468,16 +748,55 @@ def _try_solve(model, time_limit, gap_tolerance, abs_gap_tolerance, admitted):
         source = _capture(model, work)
         admitted.append(True)
         descriptor, bounds, polynomial, rows, sign = source
-        value, point, visited = _minimize(polynomial, rows, bounds, work)
+        excluded = []
+        value, point, visited = _minimize(polynomial, rows, bounds, work, excluded)
         if _capture(model, work) != source:
             raise _Decline
+        if not all(saved[3] <= integer <= saved[4] for saved, integer in zip(descriptor, point)):
+            raise _Decline
+        # The bound covers the native objective at every point of the searched
+        # box. A point whose exact value is above value + coarse is natively above
+        # value, so only the sublevel box below that level needs the finer bound.
+        expression = model._objective.expression
+        libm = []
+        coarse = _native_error(expression, bounds, model._variables, work, libm)
+        near = _sublevel_box(polynomial, bounds, value + coarse, work)
+        error = _native_error(expression, near, model._variables, work, libm)
         objective = _rounded(sign * value, upward=sign == 1)
-        bound = _rounded(sign * value, upward=sign == -1)
+        bound = _rounded(sign * (value - error), upward=sign == -1)
         if max(abs(objective), abs(bound)) >= BOUND_INF:
             raise _Decline
-        difference = abs(objective - bound)
-        relative = difference / max(abs(objective), abs(bound), 1e-10)
-        if difference > abs_gap_tolerance and relative > gap_tolerance:
+        tolerance = float(abs_gap_tolerance)
+        closing = _CLOSING_GAP if tolerance >= 1e-9 else Fraction(max(0.0, tolerance))
+        if abs(Fraction(objective) - Fraction(bound)) > closing:
+            raise _Decline
+        try:
+            evaluator = make_evaluator(model)
+        except ImportError:  # for example JAX selected but missing
+            raise _Decline from None
+        # The error bound assumes binary64 with gradual underflow; JAX on CPU
+        # flushes subnormals to zero.
+        if type(evaluator) is not TapeNLPEvaluator:
+            raise _Decline
+        # The exact row screen reads simplified coefficients, while the native
+        # evaluator rounds the original expression. A point it excluded that
+        # would improve the result must also fail the native check.
+        for excluded_value, excluded_point in excluded:
+            work.check()
+            if excluded_value < value and verify_point(
+                model, np.array(excluded_point, dtype=float), evaluator=evaluator
+            ):
+                raise _Decline
+        witness = verify_point(
+            model, np.array(point, dtype=float), with_objective=True, evaluator=evaluator
+        )
+        if not witness or any(
+            abs(Fraction(witness.objective) - Fraction(end)) > closing for end in (objective, bound)
+        ):
+            raise _Decline
+        # The floating-point environment may have changed while the tape was
+        # built and evaluated: the premise must still hold afterwards.
+        if libm and not _libm_premise():
             raise _Decline
         work.check()
     except (_Decline, OverflowError, ValueError, ZeroDivisionError):

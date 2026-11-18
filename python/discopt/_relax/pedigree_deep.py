@@ -70,6 +70,7 @@ class Budget:
     def __init__(self, deadline):
         self.deadline = deadline
         self.visits = self.terms = self.work = self.pairs = 0
+        self.weight = Q(0)  # underflow scaling of the last terms() walk, upward
 
     def charge(self, n=1):
         self.work += n
@@ -128,9 +129,14 @@ def terms(root, refs, budget):
     if getattr(root, "shape", None) != ():
         raise Refuse("non-scalar expression")
     stack = [(root, 1.0)]
+    # Underflow scaling, as in legacy.capture; float products of constants may
+    # round down, so each factor is counted twice.
+    weight, operations = 0.0, 0
     while stack:
         node, coef = stack.pop()
         budget.visit()
+        weight += 2 * abs(coef)
+        operations += 1
         if isinstance(node, BinaryOp) and node.op in ("+", "-"):
             if len(stack) + 2 > MAX_PENDING_TERMS:
                 raise Refuse("deep pending expression stack")
@@ -151,10 +157,13 @@ def terms(root, refs, budget):
                 stack.append((node.left, _multiply(coef, _scalar_float(node.right.value))))
                 continue
         todo, factors = [node], []
+        outer, product, count = 2 * abs(coef), 1.0, 0
         while todo:
             a = todo.pop()
             budget.visit()
+            count += 1
             if isinstance(a, Constant):
+                product *= max(1.0, abs(_scalar_float(a.value)))
                 coef = _multiply(coef, _scalar_float(a.value))
             elif isinstance(a, Variable) and getattr(a, "shape", None) == ():
                 factors.append(_coordinate(refs, a, 0))
@@ -181,6 +190,9 @@ def terms(root, refs, budget):
                 raise Refuse("unsupported scalar term")
             if len(factors) > 2 or len(todo) > 8:
                 raise Refuse("term degree")
+        # Factors of at least one first; the possibly tiny outer factor last.
+        weight += count * 2.0 ** len(factors) * product * outer
+        operations += count + 4
         if coef:
             if not math.isfinite(coef) or not 2.0**-80 <= abs(coef) <= 2.0**40:
                 raise Refuse("coefficient arithmetic range")
@@ -190,6 +202,7 @@ def terms(root, refs, budget):
                 if budget.terms > 1_000_000:
                     raise Refuse("deep term ceiling")
             yield key, coef
+    budget.weight = legacy.weight_bound(weight, operations)
 
 
 @dataclass
@@ -404,8 +417,11 @@ def _positive_sum_upper(values):
     return Q(up(Q(value) / (1 - nu) + Q(values.size + 4, 2**100)))
 
 
-def acceptance_charge(a, selected, visits, side, raw_side=None, constant=Q(0)):
-    """Declared verifier: binaries snap before evaluation; fixed zeros do not."""
+def acceptance_charge(a, selected, visits, side, raw_side=None, constant=Q(0), weight=Q(0)):
+    """Declared verifier: binaries snap before evaluation; fixed zeros do not.
+
+    ``weight`` (the row's underflow scaling, accumulated by terms()) scales the absolute
+    2^-1022 an operation may lose to underflow, including flush-to-zero."""
     from discopt.validation import feasibility
 
     if feasibility.ABS_TOL != 1e-6 or feasibility.INT_TOL != 1e-5:
@@ -432,11 +448,16 @@ def acceptance_charge(a, selected, visits, side, raw_side=None, constant=Q(0)):
             + Q(4 * visits + 16, 2**100)
         )
     )
-    return legacy.bounded(tau + beta + 2 * e * sf + e * e * ff)
+    # Rounded up to a short rational (bounded() limits coefficient sizes).
+    underflow = max(Q(1, 2**200), Q(up(4 * Q(1, 2**1022) * weight)))
+    return legacy.bounded(tau + beta + underflow + 2 * e * sf + e * e * ff)
 
 
-def _affine_guard(poly, side, sense, selected, visits):
-    """Prove the copied row exact at restored selections by an integer margin."""
+def _affine_guard(poly, side, sense, selected, visits, weight=Q(0)):
+    """Prove the copied row exact at restored selections by an integer margin.
+
+    ``weight`` (the row's underflow scaling, accumulated by terms()) scales the absolute
+    2^-1022 an operation may lose to underflow, including flush-to-zero."""
     if side.denominator != 1 or any(v.denominator != 1 for v in poly.values()):
         raise Refuse("deep affine integer grid")
     e = Q(1e-6)
@@ -449,7 +470,12 @@ def _affine_guard(poly, side, sense, selected, visits):
     nu = Q(16 * visits + 16, 2**53)
     if (
         nu >= Q(1, 2)
-        or fixed + tau + nu / (1 - nu) * (magnitude + abs(side)) + Q(4 * visits + 16, 2**100) >= 1
+        or fixed
+        + tau
+        + nu / (1 - nu) * (magnitude + abs(side))
+        + Q(4 * visits + 16, 2**100)
+        + 4 * Q(1, 2**1022) * weight
+        >= 1
     ):
         raise Refuse("deep affine acceptance margin")
     return ({key[0]: value for key, value in poly.items() if key}, side - poly.get((), 0), sense)
@@ -493,6 +519,7 @@ def plan(model, deadline):
     if model._objective is None:
         raise Refuse("deep objective required")
     objective = {}
+    visits = budget.visits
     for key, c in terms(model._objective.expression, refs, budget):
         if len(key) > 1:
             raise Refuse("deep linear objective required")
@@ -501,6 +528,11 @@ def plan(model, deadline):
         if key in objective:
             raise Refuse("repeated objective term")
         objective[key] = legacy.bounded(Q(c))
+    # Repeated terms are refused, so the captured coefficients bound the
+    # native evaluation's magnitude (legacy.paid charges its error).
+    objective_magnitude = sum((abs(v) for v in objective.values()), Q(0))
+    objective_visits = budget.visits - visits
+    objective_weight = budget.weight
     originals, affine = [], []
     affine_nonzeros = 0
 
@@ -519,6 +551,7 @@ def plan(model, deadline):
             raise Refuse("deep staged row/nonzero storage")
 
     a, theta, qvisits, raw_side, constant = None, None, 0, None, Q(0)
+    qweight = Q(0)
     for constraint in model._constraints:
         if np.ndim(constraint.rhs) != 0 or not hasattr(constraint, "body"):
             raise Refuse("deep scalar algebraic rows required")
@@ -547,11 +580,19 @@ def plan(model, deadline):
             constant = poly.get((), Q(0))
             raw_side = side
             a, theta, qvisits = matrix, side - constant, budget.visits - before
+            qweight = budget.weight
         else:
             affine_nonzeros += len(poly)
             staging()
             affine.append(
-                _affine_guard(poly, side, constraint.sense, selected, budget.visits - before)
+                _affine_guard(
+                    poly,
+                    side,
+                    constraint.sense,
+                    selected,
+                    budget.visits - before,
+                    budget.weight,
+                )
             )
             originals.append((poly, side, constraint.sense))
     if a is None:
@@ -559,7 +600,7 @@ def plan(model, deadline):
     staging()
     factor = recognize(a, selected, budget)
     budget.charge(3 * total * total)
-    gamma = acceptance_charge(a, selected, qvisits, theta, raw_side, constant)
+    gamma = acceptance_charge(a, selected, qvisits, theta, raw_side, constant, qweight)
     normalized_objective = {
         key: value * (-1 if model._objective.sense == ObjectiveSense.MAXIMIZE else 1)
         for key, value in objective.items()
@@ -578,6 +619,9 @@ def plan(model, deadline):
         total,
         Q(0),
         Quadratic(a, theta),
+        objective_magnitude,
+        objective_visits,
+        objective_weight,
     )
     p.deep_budget = budget
     p.deep_gamma = gamma
@@ -783,6 +827,7 @@ def prepare(signature, args, kwargs):
         return None, args, kwargs
     try:
         p = plan(model, deadline)
+        resolved = legacy.resolved_options(options, explicit, limit)
         applicable = True
         p.deep_budget.deadline = deadline
         mip_rounds = 0
@@ -790,12 +835,7 @@ def prepare(signature, args, kwargs):
             p.deep_rounds_left -= 1
             mip_rounds += 1
             try:
-                result = legacy.attempt(
-                    model,
-                    p,
-                    {k: v for k, v in options.items() if k != "max_nodes" or k in explicit},
-                    deadline,
-                )
+                result = legacy.attempt(model, p, resolved, deadline)
                 acted = result is not None
                 break
             except PointRefusal as failed:
@@ -812,7 +852,10 @@ def prepare(signature, args, kwargs):
         )
     except Refuse as exc:
         result = None
-        if os.environ.get("DISCOPT_FEATURE_MARKERS", "0") == "1":
+        if os.environ.get("DISCOPT_FEATURE_MARKERS", "0") == "1" or str(exc).startswith(
+            "contract failure"
+        ):
+            # A contract failure is reported whether or not markers are on.
             print(f"[pedigree-deep] refused: {exc}", file=sys.stderr)
     elapsed = time.perf_counter() - started
     _marker(applicable, acted, elapsed)
@@ -821,6 +864,7 @@ def prepare(signature, args, kwargs):
         return result, args, kwargs
     if not applicable:
         return None, args, kwargs
+    args, kwargs = legacy.resolved_arguments(signature, args, kwargs, resolved)
     remaining = max(0.0, limit - elapsed)
     if len(args) > 1:
         args = (args[0], remaining, *args[2:])
@@ -920,6 +964,9 @@ def install_checked_gap_stop(h, p, options, g):
             return
         if dual > best + 1e-6 * max(1.0, abs(best)):
             return
+        # A stopping rule only: the published bound pays its allowance and the
+        # final status uses the host's gap test on that pair, so stopping on
+        # the unpaid gap can end a solve as feasible but never misreports it.
         lower = min(Q(dual), z - error - Q(g))
         if z - lower <= exact(absolute) or reported_gap(float(z), -up(-lower)) <= relative:
             event.interrupt()
@@ -932,7 +979,7 @@ def install_checked_gap_stop(h, p, options, g):
             # Cache a checked point even before the backend has its first dual.
             # The interrupt test itself still requires the current backend bound.
             check_bound = min(float(box_lower), dual) if math.isfinite(dual) else float(box_lower)
-            _, z, _, error = legacy.final_check(
+            _, z, _, error, _ = legacy.final_check(
                 p, np.asarray(event.data_out.mip_solution), reported, check_bound, g
             )
         except (Refuse, ValueError, IndexError, OverflowError):

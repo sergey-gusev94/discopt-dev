@@ -6,7 +6,6 @@ Enabled by default after the class G benchmark decision; set
 DISCOPT_RECTANGLE_LAYOUTS=0 before importing discopt to opt out.
 """
 
-import math
 import os
 import sys
 import time
@@ -63,12 +62,12 @@ def prepare(entry):
             return None
         from fractions import Fraction as Q
 
+        from discopt.solvers._publication import closing_epsilon, exact_optimum, start_points
         from discopt.solvers.rectangle_layouts import (
             Budget,
             Layout,
             Refusal,
             down,
-            epsilon_enclosed,
             search,
             up,
         )
@@ -80,42 +79,40 @@ def prepare(entry):
         point, lower, maps = search(layout, budget)
         x, value = layout.lift(point)
         bound = down(lower)
-        if value - Q(bound) < 0 or value - Q(bound) > Q(1e-9):
+        if not 0 <= value - Q(bound) <= closing_epsilon(entry.get("abs_gap_tolerance")):
             raise Refusal()
         import numpy as np
 
         from discopt._tape_nlp_evaluator import tape_backend_requested, try_build
-        from discopt.validation.feasibility import verify_point
-
         # Cached native dispatch mutates the source LRU even if a later
         # check refuses. Build the selected native checker privately.
         if not tape_backend_requested():
             raise Refusal()
+        # The clone has no saved solve: read the original model's first.
+        starts = start_points(None, None, entry["model"])
         # Tape construction also memoizes a read-only Rust representation.
         # Model.clone drops caches and preserves the stored algebra/order.
         checked_model = entry["model"].clone()
         evaluator = try_build(checked_model)
         if evaluator is None:
             raise Refusal()
-        verdict = verify_point(
-            checked_model, np.asarray(x), with_objective=True, evaluator=evaluator
+        # The caller admits no start point; the model's last solve, if any, is
+        # compared. The proved bound itself is compared with the native witness
+        # price; only then may the published bound move onto that price.
+        published = exact_optimum(
+            checked_model,
+            np.asarray(x),
+            bound,
+            gap_tolerance=float(entry["gap_tolerance"]),
+            abs_gap_tolerance=entry.get("abs_gap_tolerance"),
+            exact=lower,
+            starts=starts,
+            evaluator=evaluator,
         )
         budget.step()
-        if not verdict.ok or verdict.objective is None:
+        if published is None:
             raise Refusal()
-        objective = float(verdict.objective)
-        if not math.isfinite(objective):
-            raise Refusal()
-        # Report an honestly ordered pair even if native pricing rounds a
-        # few ulps below the exact value. The lower bound only moves down.
-        bound = min(bound, math.nextafter(objective, -math.inf))
-        from discopt.solver import _gap_values_converged, _resolve_abs_gap_tolerance
-
-        abs_tol = _resolve_abs_gap_tolerance(entry.get("abs_gap_tolerance"))
-        if not epsilon_enclosed(bound, value, objective, abs_tol):
-            raise Refusal()
-        if not _gap_values_converged(objective, bound, float(entry["gap_tolerance"]), abs_tol):
-            raise Refusal()
+        objective, bound = published
         from discopt.modeling.core import SolveResult
 
         seconds = time.perf_counter() - started

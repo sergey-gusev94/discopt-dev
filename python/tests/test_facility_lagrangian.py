@@ -892,3 +892,180 @@ def test_allowance_beyond_binary64_refuses(steps):
     m = _one_item_core(lambda dm, s: big * (scale * (tiny * (tiny * dm.sqrt(s)))) - 10)
     result = _stubbed(m)
     assert result.bound is None or (math.isfinite(result.bound) and result.bound <= -10)
+
+
+@pytest.mark.parametrize("switch", ["DISCOPT_POLAR_PAIR_CONES", "DISCOPT_POLAR_SHARING"])
+def test_polar_switches_at_import_keep_solve_working(switch):
+    import os
+    import subprocess
+    import sys
+
+    # With polar-pair's switches on at import, Model.solve is polar's scope
+    # wrapper. The feature replaces the depth wrapper under it.
+    code = f"""import runpy
+import discopt.modeling as dm
+from discopt.modeling.core import Model
+assert getattr(Model.solve, '_polar_scoped', False)
+m = dm.Model(); x = m.continuous('x', lb=0, ub=1); m.minimize(x)
+assert m.solve(time_limit=5).status == 'optimal'
+ns = runpy.run_path({__file__!r})
+r = ns['public_exact_model']().solve(time_limit=10, threads=1)
+assert r.algorithm_route == 'facility-lagrangian certificate', r
+"""
+    subprocess.run(
+        [sys.executable, "-c", code],
+        env={**os.environ, "DISCOPT_FACILITY_LAGRANGIAN": "1", switch: "1"},
+        check=True,
+        timeout=120,
+    )
+
+
+@pytest.mark.parametrize("value", ["0", "false", None])
+def test_float32_evaluation_publishes_nothing(monkeypatch, value):
+    import sys
+
+    # Every allowance assumes binary64; JAX reads these values, and a removed
+    # setting, as float32.
+    monkeypatch.delitem(sys.modules, "jax", raising=False)
+    if value is None:
+        monkeypatch.delenv("JAX_ENABLE_X64", raising=False)
+    else:
+        monkeypatch.setenv("JAX_ENABLE_X64", value)
+    result = _stubbed(public_exact_model())
+    assert result.bound is None
+    assert result.algorithm_route != "facility-lagrangian certificate"
+
+
+def test_jax_in_float32_or_a_cached_evaluator_publishes_nothing(monkeypatch):
+    import sys
+    from collections import OrderedDict
+    from types import SimpleNamespace
+
+    jax = SimpleNamespace(config=SimpleNamespace(jax_enable_x64=False))
+    monkeypatch.setitem(sys.modules, "jax", jax)
+    assert _stubbed(public_exact_model()).bound is None
+    jax.config.jax_enable_x64 = True
+    # A JAX evaluator cached earlier may hold float32 constants.
+    m = public_exact_model()
+    m._nlp_evaluator_cache = OrderedDict(previous=object())
+    assert _stubbed(m).bound is None
+
+
+def test_float32_at_retention_refuses_the_paid_bound(monkeypatch, capsys):
+    import sys
+    from types import SimpleNamespace
+
+    import discopt._relax.facility_lagrangian as facility
+    from discopt.modeling.core import SolveResult, _counts_solve_depth
+
+    m = _one_item_core(lambda dm, s: dm.sqrt(s))
+    monkeypatch.setattr(
+        facility, "master", lambda st, work: (st.certify([0.0]), [0.0], None, {"stop": "test"})
+    )
+    jax = SimpleNamespace(config=SimpleNamespace(jax_enable_x64=True))
+    monkeypatch.setitem(sys.modules, "jax", jax)
+
+    def host(self, time_limit=60, gap_tolerance=1e-4, **kwargs):
+        jax.config.jax_enable_x64 = False  # the ordinary solve ran in float32
+        return SolveResult(status="time_limit")
+
+    result = facility.enabled_solve(_counts_solve_depth(host)).__get__(m, type(m))()
+    assert result.bound is None
+    assert "refused=evaluator is not binary64" in capsys.readouterr().err
+
+
+def _loads_float32_jax(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    jax = SimpleNamespace(config=SimpleNamespace(jax_enable_x64=False))
+    monkeypatch.setitem(sys.modules, "jax", jax)
+
+
+def test_jax_loaded_in_float32_by_the_incumbent_recheck_refuses(monkeypatch, capsys):
+    import sys
+
+    import discopt._relax.facility_lagrangian as facility
+    from discopt.modeling.core import SolveResult, _counts_solve_depth
+
+    monkeypatch.delitem(sys.modules, "jax", raising=False)
+    # The recheck is what loads JAX, in float32.
+    monkeypatch.setattr(facility, "_incumbent_refusal", lambda *a: _loads_float32_jax(monkeypatch))
+    monkeypatch.setattr(
+        facility, "master", lambda st, work: (st.certify([0.0]), [0.0], None, {"stop": "test"})
+    )
+    m = _one_item_core(lambda dm, s: dm.sqrt(s))
+
+    def host(self, time_limit=60, gap_tolerance=1e-4, **kwargs):
+        return SolveResult(status="time_limit")
+
+    result = facility.enabled_solve(_counts_solve_depth(host)).__get__(m, type(m))()
+    assert result.bound is None
+    assert "refused=evaluator is not binary64" in capsys.readouterr().err
+
+
+def test_jax_loaded_in_float32_by_the_witness_check_refuses(monkeypatch):
+    import sys
+
+    from discopt.validation import feasibility
+
+    verify = feasibility.verify_point
+
+    def verify_loading_jax(*args, **kwargs):
+        verdict = verify(*args, **kwargs)
+        _loads_float32_jax(monkeypatch)
+        return verdict
+
+    assert _stubbed(public_exact_model()).algorithm_route == "facility-lagrangian certificate"
+    monkeypatch.delitem(sys.modules, "jax", raising=False)
+    monkeypatch.setattr(feasibility, "verify_point", verify_loading_jax)
+    assert _stubbed(public_exact_model()).algorithm_route != "facility-lagrangian certificate"
+
+
+def test_jax_evaluator_cached_during_the_solve_refuses(monkeypatch, capsys):
+    from collections import OrderedDict
+
+    import discopt._relax.facility_lagrangian as facility
+    from discopt.modeling.core import SolveResult, _counts_solve_depth
+    from discopt.validation import feasibility
+
+    # Its build precision cannot be read back (it may have been built in a
+    # temporary float32 context), so publication refuses with one cached.
+    verify = feasibility.verify_point
+
+    def verify_caching(model, *args, **kwargs):
+        verdict = verify(model, *args, **kwargs)
+        model._nlp_evaluator_cache = OrderedDict(built=object())
+        return verdict
+
+    monkeypatch.setattr(feasibility, "verify_point", verify_caching)
+    assert _stubbed(public_exact_model()).algorithm_route != "facility-lagrangian certificate"
+
+    def recheck(model, result, bound):
+        model._nlp_evaluator_cache = OrderedDict(built=object())
+
+    monkeypatch.setattr(facility, "_incumbent_refusal", recheck)
+    monkeypatch.setattr(
+        facility, "master", lambda st, work: (st.certify([0.0]), [0.0], None, {"stop": "test"})
+    )
+    m = _one_item_core(lambda dm, s: dm.sqrt(s))
+
+    def host(self, time_limit=60, gap_tolerance=1e-4, **kwargs):
+        return SolveResult(status="time_limit")
+
+    result = facility.enabled_solve(_counts_solve_depth(host)).__get__(m, type(m))()
+    assert result.bound is None
+    assert "refused=cached evaluator of unverified precision" in capsys.readouterr().err
+
+
+def test_partially_imported_jax_refuses_instead_of_raising(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from discopt._relax import binary64
+
+    # A JAX import in progress elsewhere may not expose jax.config yet.
+    monkeypatch.setitem(sys.modules, "jax", SimpleNamespace())
+    assert binary64.problem() == "evaluator precision unknown"
+    result = _stubbed(public_exact_model())
+    assert result.bound is None

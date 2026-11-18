@@ -1673,8 +1673,15 @@ class _PreparedSolve:
         acted = self.closed
         if not self.closed:
             if self.bound is not None and _retainable(result, self.bound):
+                from discopt._relax import binary64
+
                 started = time.perf_counter()
-                refusal = _incumbent_refusal(self.args[0], result, self.bound)
+                # Again after the recheck, which may be what loads JAX.
+                refusal = (
+                    binary64.problem()
+                    or _incumbent_refusal(self.args[0], result, self.bound)
+                    or binary64.problem(self.args[0])
+                )
                 self.elapsed += time.perf_counter() - started
                 if refusal is None:
                     acted = retain_bound(result, self.bound)
@@ -1711,6 +1718,10 @@ class _PreparedSolve:
         from discopt.modeling.core import _SOLVE_DEPTH
 
         try:
+            if not self.nested:
+                from discopt.solvers._publication import close_feature_bounds
+
+                close_feature_bounds(self.args[0])
             if _dissection_layouts_entry.AVAILABLE:
                 _dissection_layouts_entry.end(self.args[0])
         finally:
@@ -1747,6 +1758,10 @@ def _exact_optimum(structure, patterns, bound, call, absolute, start):
     structure.work.charge()
     if not (verdict.ok and verdict.objective is not None and math.isfinite(verdict.objective)):
         return None
+    from discopt._relax import binary64
+
+    if binary64.problem(model) is not None:
+        return None  # again: the check may have loaded JAX
     # Independently check that native objective evaluation agrees with the
     # captured original expression.
     magnitude = sum(
@@ -1846,6 +1861,12 @@ def _prepare(state):
     stats = {"stop": "structure"}
     result = None
     try:
+        from discopt._relax import binary64
+
+        # Every allowance and enclosure comparison assumes binary64 evaluation.
+        reason = binary64.problem(model)
+        if reason is not None:
+            raise Refuse(reason)
         structure = Structure(capture(model, work), work)
         applicable = True
         prices = [0.0] * structure.K
@@ -1912,7 +1933,15 @@ def enabled_solve(original):
     On selection keeps that outer frame's locals, closure and stack footprint.
     All feature preparation returns before calling the unchanged ownership
     wrapper and solve body, including full-recognition and control refusals.
+
+    With polar-pair's switches on at import, ``Model.solve`` is polar's scope
+    wrapper around the depth wrapper. Replace the depth wrapper underneath and
+    scope the result again, so the layering stays polar, depth, body.
     """
+    if getattr(original, "_polar_scoped", False):
+        from discopt._relax.polar_pair import scoped
+
+        return scoped(enabled_solve(original.__wrapped__), force=True)
 
     class Dispatch:
         def __init__(self):

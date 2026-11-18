@@ -78,9 +78,9 @@ def test_final_bound_uses_actual_drift_both_senses(drift, maximize):
     p.maximize = maximize
     z = 1.0 if maximize else -1.0
     raw = np.array([1.0, 0.0, 0.0, 4.0, 0.0, z + drift])
-    r, obj, lower, error = final_check(p, raw, z + drift, z - 0.1, 1e-6)
+    r, obj, lower, error, allowance = final_check(p, raw, z + drift, z - 0.1, 1e-6)
     assert obj == Q(z)
-    assert lower <= obj - error - Q(1e-6)
+    assert lower <= obj - error - Q(1e-6) - allowance
     assert list(r) == [1, 0, 0]
     # Earlier invalid incumbents are irrelevant to this pure final-state check.
     bad = raw.copy()
@@ -105,15 +105,18 @@ def test_corrected_minimum_retains_both_bounds(maximize, suboptimal):
     # The child-only incumbent is feasible but one unit worse than the optimum.
     raw = np.array([0, 0, 1, 1, 1, -1000.0] if suboptimal else [1, 0, 0, 4, 0, -1001.0])
     backend_bound = -1001.0
-    _, z, lower, error = final_check(p, raw, raw[-1], backend_bound, 1e-6)
+    _, z, lower, error, allowance = final_check(p, raw, raw[-1], backend_bound, 1e-6)
+    # The binaries' costs (1 each) and the constant 1000 move the bound by
+    # (1 - 1e-5)*bound + 1e-5*const - ..., about 1e-5*1 plus evaluation error.
+    assert 0 < allowance < Q(1, 10**4)
     if suboptimal:
         assert z == -1000
-        assert lower == Q(-1001)  # The backend bound, below the charged incumbent.
+        assert lower == Q(-1001) - allowance  # The backend bound, below the incumbent.
         assert reported_gap(float(z), float(lower)) > 1e-4
         assert z - lower > Q(1e-6)
     else:
         assert z == -1001
-        assert lower == z - error - Q(1e-6) < Q(backend_bound)
+        assert lower == z - error - Q(1e-6) - allowance < Q(backend_bound)
 
 
 def test_missing_bound_wrong_incumbent_and_uncertain_original_refuse():
@@ -475,3 +478,296 @@ def test_refused_attempt_is_not_repeated_in_nested_solves(monkeypatch, inner_rai
             wrapped(family())
         assert len(attempts) == expected
         assert not solver._GAP_TOLERANCES
+
+
+def _public(script):
+    out = subprocess.run(
+        [sys.executable, "-c", script],
+        text=True,
+        capture_output=True,
+        check=True,
+        timeout=60,
+        env={**os.environ, "DISCOPT_PEDIGREE_LIFTING": "1", "DISCOPT_FEATURE_MARKERS": "1"},
+    )
+    assert "name=pedigree-lifting applicable=1 acted=1" in out.stderr, out.stderr
+    return json.loads(out.stdout.splitlines()[-1])
+
+
+_PRICED = """
+import json
+from discopt import Model
+m=Model(); x=[m.binary('x'+str(i)) for i in range(3)]
+w=m.continuous('w', lb=0, ub=0)
+m.minimize(OBJECTIVE)
+m.subject_to(x[0]**2+x[1]**2+x[2]**2+x[0]*x[2]+x[1]*x[2]<=1)
+m.subject_to(x[0]+x[1]+x[2]==1)
+r=m.solve(time_limit=10)
+print(json.dumps([r.status,r.objective,r.bound]))
+"""
+
+
+def _accepted(objective, point):
+    from discopt.validation.feasibility import verify_point
+
+    m = Model()
+    x = [m.binary(f"x{i}") for i in range(3)]
+    w = m.continuous("w", lb=0, ub=0)
+    m.minimize(objective(x, w))
+    m.subject_to(x[0] ** 2 + x[1] ** 2 + x[2] ** 2 + x[0] * x[2] + x[1] * x[2] <= 1)
+    m.subject_to(x[0] + x[1] + x[2] == 1)
+    verdict = verify_point(m, np.array(point), with_objective=True)
+    assert verdict.ok
+    return verdict.objective
+
+
+def test_priced_fixed_column_is_paid():
+    # The private MILP fixes w = 0, but the verifier accepts w = 5e-7 at -51.
+    status, objective, bound = _public(_PRICED.replace("OBJECTIVE", "-x[0]+x[1]-1e8*w"))
+    accepted = _accepted(lambda x, w: -x[0] + x[1] - 1e8 * w, [1, 0, 0, 5e-7])
+    assert accepted < -50
+    assert bound <= accepted and objective == -1.0 and status == "feasible"
+
+
+def test_binary_costs_pay_the_integrality_allowance():
+    # The verifier accepts x0 = 1 + 9.9e-6 (bound and integrality allowances).
+    status, objective, bound = _public(_PRICED.replace("OBJECTIVE", "-1e8*x[0]+x[1]"))
+    _accepted(lambda x, w: -1e8 * x[0] + x[1], [1 + 9.9e-6, 0, 0, 0])
+    # The verifier prices its snapped copy; the stored point keeps x0 unrounded.
+    accepted = -1e8 * (1 + 9.9e-6)
+    assert bound <= accepted and objective == -1e8
+    # The paid bound still closes the relative gap: the feature keeps acting.
+    assert status == "optimal"
+
+
+def test_backend_crossing_refuses_without_slack():
+    p = plan(family(), time.perf_counter() + 10)
+    raw = np.array([1.0, 0.0, 0.0, 4.0, 0.0, -1.0])
+    with pytest.raises(Refuse, match="contract failure"):
+        final_check(p, raw, -1.0, -1.0 + 1e-12, 1e-6)
+    assert final_check(p, raw, -1.0, -1.0, 1e-6)[2] < -1
+
+
+def test_other_highs_version_refuses(monkeypatch):
+    import highspy
+    from discopt._relax.pedigree_lifting import attempt
+
+    class Other(highspy.Highs):
+        def version(self):
+            return "1.16.0"
+
+    monkeypatch.setattr(highspy, "Highs", Other)
+    m = family()
+    p = plan(m, time.perf_counter() + 10)
+    with pytest.raises(Refuse, match="HiGHS cutoff adapter version"):
+        attempt(m, p, {}, time.perf_counter() + 10)
+
+
+def test_returned_point_must_pass_the_original_check(monkeypatch):
+    import highspy
+    from discopt._relax.pedigree_lifting import attempt
+    from discopt.validation import feasibility
+
+    if highspy.Highs().version() != "1.15.1":
+        pytest.skip("version-specific cutoff adapter")
+    m = family()
+    p = plan(m, time.perf_counter() + 10)
+    assert attempt(m, p, {}, time.perf_counter() + 10).status == "optimal"
+    monkeypatch.setattr(
+        feasibility, "verify_point", lambda *a, **k: feasibility.VerifyResult(False, None, "x")
+    )
+    with pytest.raises(Refuse, match="original-model check"):
+        attempt(m, p, {}, time.perf_counter() + 10)
+
+
+@pytest.mark.parametrize("maximize", [False, True])
+@pytest.mark.parametrize("costs", [(-3, 2, 5), (-(10**8) - 1, -(10**8), 0), (7, 1, 4), (-5, -2, 3)])
+def test_paid_bound_lies_below_every_corner_of_the_accepted_box(costs, maximize):
+    import itertools
+
+    from discopt._relax.pedigree_lifting import paid
+
+    p = plan(family(), time.perf_counter() + 10)
+    p.maximize = maximize
+    p.objective = {(i,): Q(c) for i, c in enumerate(costs)}
+    p.objective[()] = Q(11)
+    p.objective_visits = 16
+    p.objective_magnitude = sum(abs(v) for v in p.objective.values())
+    flip = -1 if maximize else 1
+
+    def f(x):
+        return flip * (p.objective[()] + sum(Q(c) * x[i] for i, c in enumerate(costs)))
+
+    corners = list(itertools.product((0, 1), repeat=3))
+    # Accepted moves: down to -1e-6 (bound) or up to 9.9e-6 around 0, and
+    # within 9.9e-6 (integrality) around 1.
+    near = {0: (Q(-1, 10**6), Q(99, 10**7)), 1: (1 - Q(99, 10**7), 1 + Q(99, 10**7))}
+    # Rows may exclude corners: take each corner value as the bound and check
+    # the accepted points around every corner that the bound admits.
+    for lower in {f(r) for r in corners}:
+        value, allowance = paid(p, lower)
+        assert value <= lower and allowance >= 0
+        for r in corners:
+            if f(r) >= lower:
+                for x in itertools.product(*(near[v] for v in r)):
+                    assert value <= f(x)
+
+
+def test_native_cancellation_in_the_objective_is_paid():
+    from discopt._relax.pedigree_lifting import paid
+
+    # a*x + x - a*x with a = 2**54 evaluates to 0 at x = 1; its exact value is 1.
+    m = family()
+    x0 = m._variables[0]
+    m.minimize(2**54 * x0 + x0 - 2**54 * x0)
+    p = plan(m, time.perf_counter() + 10)
+    value, _ = paid(p, Q(1))
+    assert value <= 0
+
+
+def test_unrepresentable_paid_bound_refuses():
+    import highspy
+    from discopt._relax.pedigree_lifting import attempt
+
+    if highspy.Highs().version() != "1.15.1":
+        pytest.skip("version-specific cutoff adapter")
+    # The uncancelled magnitude 2**121 makes the evaluation payment about 1e22.
+    m = family()
+    x0 = m._variables[0]
+    m.minimize(2**120 * x0 - 2**120 * x0 - x0)
+    p = plan(m, time.perf_counter() + 10)
+    with pytest.raises(Refuse, match="objective range"):
+        attempt(m, p, {}, time.perf_counter() + 10)
+
+
+def test_completion_uses_the_host_gap_test_on_the_published_pair():
+    import highspy
+    from discopt._relax.pedigree_lifting import attempt
+    from discopt.solver import _gap_values_converged
+
+    if highspy.Highs().version() != "1.15.1":
+        pytest.skip("version-specific cutoff adapter")
+    # At 1e14 the exported bound lies an ulp-sized step below the exact one.
+    m = family()
+    x0, x1, _ = m._variables
+    m.minimize(10**14 - x0 + x1)
+    p = plan(m, time.perf_counter() + 10)
+    options = {"gap_tolerance": 0, "abs_gap_tolerance": 0.731}
+    r = attempt(m, p, options, time.perf_counter() + 10)
+    assert (r.status == "optimal") == _gap_values_converged(r.objective, r.bound, 0, 0.731)
+    assert r.gap_certified == (r.status == "optimal")
+
+
+@pytest.mark.parametrize(
+    "tolerances",
+    ["gap_tolerance=0, abs_gap_tolerance=float('inf')", "gap_tolerance=float('inf')"],
+)
+def test_invalid_gap_tolerance_reaches_the_host_validator(tolerances):
+    script = """
+from discopt import Model
+m=Model(); x=[m.binary('x'+str(i)) for i in range(3)]
+m.minimize(10**14-x[0]+x[1])
+m.subject_to(x[0]**2+x[1]**2+x[2]**2+x[0]*x[2]+x[1]*x[2]<=1)
+m.subject_to(x[0]+x[1]+x[2]==1)
+try:
+    m.solve(time_limit=5, TOLERANCES)
+except ValueError:
+    print('rejected')
+""".replace("TOLERANCES", tolerances)
+    out = subprocess.run(
+        [sys.executable, "-c", script],
+        text=True,
+        capture_output=True,
+        check=True,
+        timeout=60,
+        env={**os.environ, "DISCOPT_PEDIGREE_LIFTING": "1"},
+    )
+    assert out.stdout.splitlines()[-1] == "rejected", out.stdout + out.stderr
+
+
+def test_underflow_scaled_by_later_constants_refuses():
+    # Evaluated inner first, x2*2^-1020*2^-3 is subnormal (flushed to zero
+    # under flush-to-zero), and the later 2^1023 restores the scale: x2 is lost.
+    m = family()
+    x0, x1, x2 = m._variables
+    t = x2
+    for e in [-170] * 6 + [-3] + [170] * 6 + [3]:
+        t = t * 2.0**e
+    m.minimize(-x0 + x1 + t)
+    # The legacy capture bounds coefficient sizes and refuses this objective;
+    # pedigree-deep's float capture is tested in test_pedigree_deep.py.
+    with pytest.raises(Refuse, match="coefficient size"):
+        plan(m, time.perf_counter() + 10)
+
+
+def test_objective_product_of_two_subexpressions_is_weighted():
+    from discopt.modeling.core import Constant
+
+    # (x2*2^-160)*(2^80*2^80): a loss in the left factor is scaled by the
+    # right factor's value, 2^160.
+    m = family()
+    x0, x1, x2 = m._variables
+    m.minimize(-x0 + x1 + (x2 * 2.0**-160) * (Constant(2.0**80) * 2.0**80))
+    p = plan(m, time.perf_counter() + 10)
+    assert p.objective_weight >= 2**160
+
+
+def test_float32_evaluation_refuses(monkeypatch):
+    from types import SimpleNamespace
+
+    from discopt._relax.pedigree_lifting import attempt
+
+    m = family()
+    p = plan(m, time.perf_counter() + 10)
+    jax = SimpleNamespace(config=SimpleNamespace(jax_enable_x64=False))
+    monkeypatch.setitem(sys.modules, "jax", jax)
+    with pytest.raises(Refuse, match="binary64"):
+        attempt(m, p, {}, time.perf_counter() + 10)
+
+
+def test_fallback_keeps_a_default_absolute_tolerance():
+    from discopt._relax.pedigree_lifting import resolved_arguments
+
+    def ordinary(model, time_limit=1, gap_tolerance=1e-4, abs_gap_tolerance=None):
+        pass
+
+    options = {"abs_gap_tolerance": 1e-6, "gap_tolerance": 0.01}
+    args, kwargs = resolved_arguments(
+        inspect.signature(ordinary), (None,), {"abs_gap_tolerance": None}, options
+    )
+    assert kwargs["abs_gap_tolerance"] is None and "gap_tolerance" not in kwargs
+
+
+@pytest.mark.parametrize("value", ["0", "false", "False", "off", "no", " true "])
+def test_float32_environment_refuses_before_jax_loads(monkeypatch, value):
+    from discopt._relax.pedigree_lifting import binary64_evaluation
+
+    monkeypatch.delitem(sys.modules, "jax", raising=False)
+    monkeypatch.setenv("JAX_ENABLE_X64", value)
+    with pytest.raises(Refuse, match="binary64"):
+        binary64_evaluation()
+
+
+def test_jax_switched_to_64_bit_after_import_still_refuses(monkeypatch):
+    from types import SimpleNamespace
+
+    from discopt._relax.pedigree_lifting import binary64_evaluation
+
+    # Evaluators cached while JAX_ENABLE_X64=0 keep float32 constants.
+    monkeypatch.setenv("JAX_ENABLE_X64", "0")
+    jax = SimpleNamespace(config=SimpleNamespace(jax_enable_x64=True))
+    monkeypatch.setitem(sys.modules, "jax", jax)
+    with pytest.raises(Refuse, match="binary64"):
+        binary64_evaluation()
+
+
+def test_previously_cached_evaluator_refuses():
+    from collections import OrderedDict
+
+    from discopt._relax.pedigree_lifting import attempt
+
+    # Its build precision cannot be read back, so the feature does not rely on it.
+    m = family()
+    p = plan(m, time.perf_counter() + 10)
+    m._nlp_evaluator_cache = OrderedDict(previous=object())
+    with pytest.raises(Refuse, match="unverified precision"):
+        attempt(m, p, {}, time.perf_counter() + 10)
