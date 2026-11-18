@@ -1,8 +1,7 @@
 """Private allocation root certificates and pinned ordinary-frame contract.
 
-The integration pins current main's entry chain and its changed frame layouts.
-Previously reviewed cone helper/callback layouts stay pinned to frozen baseline;
-only frames whose layout exactly matches main replace the earlier expectation.
+The integration pins current main's entry chain and all ordinary callback
+frame layouts, including the default-on cone route.
 """
 
 import os
@@ -69,7 +68,8 @@ def test_band_fee_constant_and_exact_scalar_enclosure():
     m, *_ = family(True)
     p = paid(m)
     a = p.blocks[0].arcs[0]
-    assert a.selector_upper == (ap.Q(1e-5), 1 + ap.Q(1e-5))
+    # The cone denominator also pays native evaluation and scale error.
+    assert all(v > y for v, y in zip(a.selector_upper, (ap.Q(1e-5), 1 + ap.Q(1e-5))))
     assert p.constant < 0 and p.fees[0] < 1
     for price in [0, 0.01, 4, 1e4]:
         H = ap.conjugate(a, 1, ap.Q(price), ap.Budget(time.perf_counter() + 5))
@@ -749,7 +749,6 @@ def test_cone_polish_uses_outer_deadline_after_first_attempt(monkeypatch):
     from discopt.solvers import NLPResult, SolveStatus
 
     now, grants = [0.0], []
-    monkeypatch.setattr(solver, "_CONE_ENABLED", True)
     monkeypatch.setattr(solver.time, "perf_counter", lambda: now[0])
 
     def solve(evaluator, start, **kwargs):
@@ -809,6 +808,7 @@ def test_cone_bound_keeps_main_highs_threads_when_master_off(monkeypatch, master
     m, *_ = family(True)
     cone = prepare(m)
     evaluator = _make_evaluator(cone)._rotated_cone_bound_evaluator
+    evaluator._rotated_cone_deadline = time.perf_counter() + 10
     monkeypatch.setattr(bounds, "_ALLOCATION_MASTER", master)
     observed = []
 
@@ -832,3 +832,168 @@ def test_cone_bound_keeps_main_highs_threads_when_master_off(monkeypatch, master
         assert options["threads"] == 1 and options["parallel"] == "off"
     else:
         assert "threads" not in options and "parallel" not in options
+
+
+def _guard_model():
+    m = dm.Model()
+    x, u = m.continuous('x', lb=0), m.continuous('u', lb=0)
+    y, z = m.binary('y'), m.binary('z')
+    m.subject_to(x + u == 1)
+    m.subject_to(x - y <= 0)
+    m.subject_to(u - z <= 0)
+    m.minimize(x*x + 10*u*u + y + z)
+    return m
+
+
+def test_earlier_incumbent_is_kept_when_model_solve_overwrites_it():
+    from discopt._evaluator_cache import solution_state_fingerprint
+
+    m = _guard_model()
+    previous = SolveResult(status='feasible', objective=2., x={'x': 1., 'u': 0., 'y': 1., 'z': 0.})
+    previous._problem_fingerprint = solution_state_fingerprint(m)
+    m._last_solve_result = previous
+    with ap.solve_scope(m):
+        state = ap._ACTIVE.get()
+        state.certificate = ap.Certificate(3., ap.signature(m), 0, 1)
+        result = SolveResult(status='feasible', objective=11., bound=None, bound_valid=False,
+                             x={'x': 0., 'u': 1., 'y': 0., 'z': 1.})
+        m._last_solve_result = result
+    ap.retain_result(m, result)
+    assert result.bound is None and not result.bound_valid
+    assert result.objective == 11.
+
+
+@pytest.mark.parametrize('point', [[1., 0., 1., 0.], None])
+def test_supplied_or_unpriceable_point_refuses_the_paid_floor(point):
+    from discopt.solvers._publication import start_points
+
+    m = _guard_model()
+    state = ap.SolveState(m, certificate=ap.Certificate(3., ap.signature(m), 0, 1),
+                          known=start_points(warm_start={'x': point}) if point is not None else [None])
+    setattr(m, ap._PENDING, state)
+    result = SolveResult(status='feasible', objective=11., bound=1., bound_valid=True,
+                         x={'x': 0., 'u': 1., 'y': 0., 'z': 1.})
+    ap.retain_result(m, result)
+    assert result.bound == 1. and result.bound_valid
+
+
+def test_returned_point_is_priced_even_when_reported_objective_is_larger():
+    m = _guard_model()
+    setattr(m, ap._PENDING, ap.SolveState(m, certificate=ap.Certificate(3., ap.signature(m), 0, 1)))
+    result = SolveResult(status='feasible', objective=11., bound=None, bound_valid=False,
+                         x={'x': 1., 'u': 0., 'y': 1., 'z': 0.})
+    ap.retain_result(m, result)
+    assert result.bound is None and not result.bound_valid
+
+
+def test_guard_checks_integer_rounding_and_refuses_one_ulp_crossing():
+    m, *_ = family()
+    for bound, point in [(3.000002, [1., 1.000005]), (np.nextafter(3., np.inf), [1., 1.])]:
+        setattr(m, ap._PENDING, ap.SolveState(m, certificate=ap.Certificate(bound, ap.signature(m), 0, 1),
+                                            known=[point]))
+        result = SolveResult(status='feasible', objective=4., bound=None, bound_valid=False)
+        ap.retain_result(m, result)
+        assert result.bound is None and not result.bound_valid
+
+
+def test_shared_guard_runs_again_immediately_before_installation(monkeypatch):
+    from discopt.solvers import _publication as publication
+
+    m, *_ = family()
+    setattr(m, ap._PENDING, ap.SolveState(m, certificate=ap.Certificate(2., ap.signature(m), 0, 1)))
+    calls = []
+    def crossing(*args, **kwargs):
+        calls.append(1)
+        return len(calls) == 2
+    monkeypatch.setattr(publication, 'starts_beat', crossing)
+    result = SolveResult(status='unknown', bound=None, bound_valid=False)
+    ap.retain_result(m, result)
+    assert len(calls) == 2 and result.bound is None and not result.bound_valid
+
+
+def test_replacing_objective_expression_on_same_holder_refuses_certificate():
+    m, x, *_ = family()
+    old = ap.signature(m)
+    setattr(m, ap._PENDING, ap.SolveState(m, certificate=ap.Certificate(2., old, 0, 1)))
+    m._objective.expression = 100*x*x
+    assert ap.signature(m) != old
+    result = SolveResult(status='feasible', objective=100., bound=None, bound_valid=False)
+    ap.retain_result(m, result)
+    assert result.bound is None and not result.bound_valid
+
+
+def test_allocation_and_boolean_clocks_charge_only_their_separate_work(monkeypatch):
+    from discopt import _boolean_levels_entry as levels
+    from discopt._relax import allocation_dispatch as dispatch
+
+    m, *_ = family()
+    monkeypatch.setattr(dispatch, 'ROOT_ENABLED', True)
+    monkeypatch.setattr(dispatch, 'root', ap, raising=False)
+    with ap.solve_scope(m):
+        state = ap._ACTIVE.get()
+        state.started, state.gate_seconds, state.anchor_pending = 10., 2., True
+        token = levels._elapsed.set((id(m), 12., 3.))
+        try:
+            assert dispatch.clock_start(m, 19.) == 14.
+            assert dispatch.clock_start(m, 19.) == 19.
+        finally:
+            levels._elapsed.reset(token)
+
+
+def test_native_environment_refusal(monkeypatch):
+    from discopt._relax import integer_quadratic
+
+    m, *_ = family()
+    monkeypatch.setattr(integer_quadratic, '_libm_premise', lambda: False)
+    with pytest.raises(ap.Refuse, match='native binary64 environment'):
+        paid(m)
+
+
+def test_publication_refuses_when_native_environment_changes(monkeypatch):
+    m, *_ = family()
+    state = ap.SolveState(m)
+    state.certificate = ap.Certificate(2.5, ap.signature(m), 0.01, 1)
+    setattr(m, ap._PENDING, state)
+    result = SolveResult(status="time_limit", objective=3.0, bound=1.0, bound_valid=True)
+    monkeypatch.setattr(ap, "_native_environment", lambda: False)
+    ap.retain_result(m, result)
+    assert result.bound == 1.0
+
+
+def test_payment_refuses_non_tape_precision(monkeypatch):
+    monkeypatch.setenv("DISCOPT_NLP_EVAL", "jax")
+    monkeypatch.setenv("JAX_ENABLE_X64", "0")
+    m, *_ = family()
+    with pytest.raises(ap.Refuse, match="binary64 environment"):
+        paid(m)
+
+
+def test_payment_refuses_when_tape_falls_back_to_jax(monkeypatch):
+    import discopt._tape_nlp_evaluator as tape
+
+    monkeypatch.setenv("DISCOPT_NLP_EVAL", "tape")
+    monkeypatch.setattr(tape, "pounce_usable", lambda: False)
+    m, *_ = family()
+    with pytest.raises(ap.Refuse, match="binary64 environment"):
+        paid(m)
+
+
+def test_objective_payment_carries_underflow_through_later_coefficient():
+    from discopt._tape_nlp_evaluator import make_evaluator
+    from discopt.validation.feasibility import verify_point
+
+    m = dm.Model()
+    x, y = m.continuous("x", lb=0), m.binary("y")
+    m.subject_to(x == 1e-160)
+    m.subject_to(x - y <= 0)
+    m.minimize((x * x) * 1e300)
+    point = np.array([1e-160, 1.0])
+    native = make_evaluator(m).evaluate_objective(point)
+    assert verify_point(m, point, with_objective=True).ok
+    p = paid(m)
+    a = p.blocks[0].arcs[0]
+    # Omitting the absolute underflow term would cross this accepted value:
+    # x*x is subnormal before multiplication by the large coefficient.
+    cost = a.coefficient * ap.Q(point[0]) ** 2
+    assert cost > ap.Q(native)
+    assert p.constant + cost <= ap.Q(native)

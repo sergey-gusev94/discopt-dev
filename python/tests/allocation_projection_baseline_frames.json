@@ -57,7 +57,7 @@
       "freevars": [
         "fn"
       ],
-      "bytecode": "f2c591e02c174317b3636a120eb53d62f5615195215524335792b3abbde8ec52"
+      "bytecode": "8c181fb10e5b637d13eacf6bf0aeb590dae94f3139e4d3d2aff92a4cc36d63df"
     },
     {
       "qualname": "Model.solve",
@@ -232,7 +232,7 @@
         "jax_fallback_evaluator"
       ],
       "freevars": [],
-      "bytecode": "1822e7efed7838c4a320840fd6aa7d909741a703b6472871eb2067c19ae62379"
+      "bytecode": "46fed34816dd048a326ea6a1a6cec124808db4d1447a146cdf5a055da4331a33"
     }
   ],
   "solve_model": [
@@ -293,7 +293,7 @@
       "freevars": [
         "fn"
       ],
-      "bytecode": "f2c591e02c174317b3636a120eb53d62f5615195215524335792b3abbde8ec52"
+      "bytecode": "8c181fb10e5b637d13eacf6bf0aeb590dae94f3139e4d3d2aff92a4cc36d63df"
     },
     {
       "qualname": "_fractional_homogenization.<locals>.wrapped",
@@ -1583,7 +1583,7 @@
         "ub"
       ],
       "freevars": [],
-      "bytecode": "b83781b6235eb7096915b6ac84350d680d978c48e8f60d1014a24faf45913fe3"
+      "bytecode": "67935a8bf6f71af732578deb359b6a6cb780a5794ea27ea0f05c3c30af13fd6e"
     }
   ]
 }

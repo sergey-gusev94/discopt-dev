@@ -41,7 +41,8 @@ ROOT_WORK = 40_000_000
 MAX_BYTES = 128 * 1024 * 1024
 MAX_ROUNDS = 32
 _EPS = Q(1, 2**52)
-_TINY = Q(1, 2**1074)
+# Cover native gradual underflow and flush-to-zero in an evaluator worker.
+_TINY = Q(1, 2**1022)
 _PENDING = "_allocation_projection_pending"
 _ACTIVE = contextvars.ContextVar("allocation_projection_root", default=None)
 
@@ -346,6 +347,25 @@ class Paid:
     cover: bool
 
 
+def _link_caps(arc, selector_upper, rho, scaled):
+    # All active checks allow at most rho OR a relative native scale. Absorb
+    # the x-dependent part of both evaluation and scale errors on the left.
+    g = _gamma(arc.link_ops)
+    g += scaled * (1 + g)
+    if g >= 1:
+        raise Refuse("link evaluation envelope")
+    error = 16 * (arc.link_ops + 1) * _TINY * max(Q(1), arc.cap) * 2
+    return tuple(_upper((arc.cap * (1 + g) * v + rho + g + error) / (1 - g))
+                 for v in selector_upper)
+
+
+def _native_environment():
+    from discopt._relax.integer_quadratic import _libm_premise
+    from discopt._tape_nlp_evaluator import tape_backend_requested
+
+    return tape_backend_requested() and os.environ.get("DISCOPT_NLP_EVAL", "tape") == "tape" and _libm_premise()
+
+
 def pay(plan, budget):
     from discopt import solver
     from discopt.validation import feasibility as vf
@@ -359,9 +379,7 @@ def pay(plan, budget):
         raise Refuse("source acceptance profile")
     if vf.ABS_TOL != 1e-6 or vf.BOUND_REL_TOL != 1e-4 or vf.INT_TOL > float(eta):
         raise Refuse("ordinary acceptance profile")
-    from discopt._relax.integer_quadratic import _libm_premise
-
-    if not _libm_premise():
+    if not _native_environment():
         raise Refuse("native binary64 environment")
     scaled = Q(vf.ABS_TOL)
     # Acquisition precedes route ownership. Ordinary validation can allow a
@@ -376,7 +394,8 @@ def pay(plan, budget):
     magnitude += 2 * nu * sum(a.price for b in plan.blocks for a in b.arcs if a.h is not None)
     # A canonical term has at most one nonunit constant and two variables.
     # Underflow before a later multiplication pays that multiplication too.
-    X = max(Q(1), *(a.cap * 2 + 1 for b in plan.blocks for a in b.arcs))
+    X = max(Q(1), *(_link_caps(a, yu, rho, scaled)[1]
+                   for b in plan.blocks for a in b.arcs))
     A = max(Q(1), abs(plan.constant), *(abs(f) for f in plan.fees),
             *(a.price for b in plan.blocks for a in b.arcs))
     objective_underflow = 16 * (plan.objective_ops + 1) * _TINY * A * X * X
@@ -390,15 +409,7 @@ def pay(plan, budget):
         arcs = []
         for a in block.arcs:
             budget.spend(1, a.price)
-            # Validator scale max(|x|, beta|y|) is bounded by
-            # 1 + |x| + beta V. Absorb its x term into the denominator.
-            gl = _gamma(a.link_ops)
-            gl += scaled * (1 + gl)
-            caps = tuple(
-                _upper((a.cap * (1 + gl) * v + rho + gl
-                        + 16 * (a.link_ops + 1) * _TINY * max(Q(1), a.cap) * 2) / (1 - gl))
-                for v in yu
-            )
+            caps = _link_caps(a, yu, rho, scaled)
             if a.upper is not None:
                 # The declared flow lower bound is zero. Use a conservative
                 # upper-box margin for the plain validation path too.
@@ -823,6 +834,7 @@ def retain_result(model, result):
 
     known = list(state.known)
     try:
+        state.guard_ready = state.guard_ready and _native_environment()
         known.extend(start_points(model=model))
         if isinstance(result, SolveResult) and result.x is not None:
             from discopt.warm_start import primal_point_from_result
@@ -850,7 +862,7 @@ def retain_result(model, result):
                 independent_bounds_internal=(cert.bound,),
             )
             if (lower is not None and signature(model) == cert.signature
-                    and not starts_beat(model, known, cert.bound)):
+                    and _native_environment() and not starts_beat(model, known, cert.bound)):
                 acted = not result.bound_valid or result.bound is None or lower > result.bound
                 result._set_bound(lower, valid=True)
                 result.gap = gap

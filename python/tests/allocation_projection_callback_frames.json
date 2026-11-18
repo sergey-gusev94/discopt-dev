@@ -134,9 +134,9 @@
       []
     ],
     "_apply_convex_node_safe_bounds": [
-      22,
+      24,
       11,
-      "07454e03c26b769315d58e200108242a5bed37dc7e718d298e19529928cb0945",
+      "45962b0736a56d962c095b99286a92aebeb52c5192b013272c95dcd422ad8719",
       [],
       []
     ],
@@ -775,12 +775,12 @@
       []
     ],
     "_make_evaluator": [
-      2,
       5,
-      "c91cf4b85e90b2c7401a64c1bc0d983fc3cfde9cbde1978e5dd8f2daee34330e",
+      5,
+      "4b40d69a2a8a8dbdc33676a55d95d77afe95ee1b5a861d55a39a1413975d318e",
       [
-        "model",
-        "jax_fallback_evaluator"
+        "jax_fallback_evaluator",
+        "target"
       ],
       []
     ],
@@ -791,7 +791,7 @@
       [],
       [
         "jax_fallback_evaluator",
-        "model"
+        "target"
       ]
     ],
     "_alphabb_node_box": [
@@ -927,9 +927,9 @@
       []
     ],
     "_check_constraint_feasibility": [
-      17,
+      18,
       9,
-      "c3031ae0d83ba5474ef4d09144acdbefc56f384ac305dc4ab6a507444cb85d1b",
+      "963e8e92239c360fef32a2275542829428d897559bfab0ab86028da3466a23a0",
       [],
       []
     ],
@@ -1179,9 +1179,9 @@
       []
     ],
     "_solve_root_node_multistart": [
-      29,
+      31,
       11,
-      "23de960b6bd78a951cc5ed58731e0adf9a14ba8fe2a366988697c3a320f5600f",
+      "09f9d1c0c51dfe0306b6f76dda3966045c2f5f925667a58254ef341c3623dde4",
       [
         "x0"
       ],
@@ -3603,9 +3603,9 @@
       ]
     ],
     "_solve_nlp_bb": [
-      297,
+      302,
       16,
-      "96b01f37b92b0b85fa61ad3a41cff80ea45dc77e9eb3d7d4f7dd74f8cd578bd9",
+      "ecfbd5cd652ae9252e9bcfe0cea503dc2c75a6ba2d3af4f5b7db89b2143ead28",
       [
         "gap_tolerance",
         "nlp_solver",
@@ -3689,6 +3689,7 @@
       9,
       "8c9b9c5381429df520ca42ba7014a621b9907cfb1cd584a7dfeb4b28b6b60075",
       [
+        "evaluator",
         "constraint_bounds",
         "failed_starts",
         "NLPResult",
@@ -3701,13 +3702,14 @@
       []
     ],
     "_solve_node_nlp_pounce.<locals>._attempt": [
-      3,
+      5,
       6,
-      "8d7d39dc41d98d958f6a2b7a0d1d1ff38d4014a26b95b32a889f7910bc97d809",
+      "bf89794190a9da1a71e63b76e57bcaa748a4f45d4e08b4854f9fe419611f9b64",
       [],
       [
         "NLPResult",
         "constraint_bounds",
+        "evaluator",
         "proxy",
         "solve_nlp_pounce"
       ]
@@ -3736,7 +3738,7 @@
     "_solve_batch_pounce": [
       75,
       18,
-      "68b3bc9a4bc53ee03baa0f0af0b72480d2e7ac5561c15e8752df3b157e06f04f",
+      "cf1b2a2955936ce6e808caf4f8fc31a541ed0b327c50e07a908da16ef097be35",
       [],
       []
     ],
@@ -9182,13 +9184,15 @@
       []
     ],
     "solve_nlp": [
-      34,
+      33,
       17,
-      "7d52215728e7bbceded49f87f15b4646332858e384afcd68b1f301ccf05459aa",
+      "5efac88a73d95873efe513f0881917cec8216a7fa76240a4cc7250394af02511",
       [
+        "evaluator",
         "x0",
         "solve_report",
         "problem_scaling",
+        "callbacks",
         "lb",
         "n",
         "opts",
@@ -9198,11 +9202,13 @@
       []
     ],
     "solve_nlp.<locals>._solve_with": [
-      30,
+      31,
       11,
-      "d5f1b8c1bcda834a430dcd46cf5c25f525d5ad83a46e6cfbb861b98f119e2af0",
+      "c111283427532a5d8a1eb8d936da70a89d50e71575a4a04ecadc54c398352d33",
       [],
       [
+        "callbacks",
+        "evaluator",
         "lb",
         "n",
         "opts",

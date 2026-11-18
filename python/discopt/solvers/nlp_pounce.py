@@ -62,7 +62,6 @@ def _deadline_checked(method):
 class _ConeDeadlineCallbacks(_IpoptCallbacks):
     def __init__(self, evaluator, deadline):
         super().__init__(evaluator)
-        self.evaluator = evaluator
         self.deadline = deadline
         self.expired = False
         self.last_x = None
@@ -659,8 +658,14 @@ def solve_nlp(
         try:
             x, info, report = _run_solve(problem, x0, ws_, solve_report)
         except Exception as exc:
-            if _cone_expired(obj_):
-                return _cone_recover(obj_, x0, t0)
+            if isinstance(callbacks, _ConeDeadlineCallbacks) and callbacks.expired:
+                point = callbacks.last_x if callbacks.last_x is not None else x0
+                return (
+                    np.asarray(point).copy(),
+                    {"status": -5, "obj_val": float(evaluator.evaluate_objective(point))},
+                    None,
+                    time.perf_counter() - t0,
+                )
             if not isinstance(exc, RuntimeError):
                 raise
             # #1247: pounce validates option NAMES at solve time, not at
@@ -678,7 +683,8 @@ def solve_nlp(
                 ) from exc
             raise
         wall_time = time.perf_counter() - t0
-        info = _cone_finish(obj_, x, info)
+        if isinstance(callbacks, _ConeDeadlineCallbacks) and callbacks.expired:
+            info = dict(info, status=-5, obj_val=float(evaluator.evaluate_objective(x)))
         return x, info, report, wall_time
 
     x, info, report, wall_time = _solve_with(
@@ -836,18 +842,3 @@ def solve_nlp_from_model(
         ordering=ordering,
         block_structure=labels,
     )
-
-
-def _cone_expired(obj):
-    return isinstance(obj, _ConeDeadlineCallbacks) and obj.expired
-
-
-def _cone_recover(obj, x0, t0):
-    point = obj.last_x if obj.last_x is not None else x0
-    return np.asarray(point).copy(), {"status": -5, "obj_val": float(obj.evaluator.evaluate_objective(point))}, None, time.perf_counter() - t0
-
-
-def _cone_finish(obj, x, info):
-    if _cone_expired(obj):
-        return dict(info, status=-5, obj_val=float(obj.evaluator.evaluate_objective(x)))
-    return info

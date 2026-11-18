@@ -65,17 +65,6 @@ def cone_acted():
             state.old_acted = True
 
 
-def cone_evaluator(model):
-    from discopt._tape_nlp_evaluator import build_evaluator, jax_fallback_evaluator
-
-    target = model._rotated_cone_nlp_model
-    evaluator = build_evaluator(target, lambda: jax_fallback_evaluator(target))
-    evaluator._rotated_cone_source = model._rotated_cone_source
-    evaluator._rotated_cone_bound_evaluator = model._rotated_cone_bound_evaluator
-    evaluator._rotated_cone_bound_evaluator._allocation_cone_bound = True
-    return evaluator
-
-
 def clock_start(model, original):
     """Compose main's Boolean clock with the allocation-owned work charge."""
     from discopt import _boolean_levels_entry
