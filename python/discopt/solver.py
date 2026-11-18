@@ -14752,8 +14752,8 @@ def _refine_composite_root(model, lb, ub, tree, deadline):
 
 
 def _binary_aliases_switch() -> bool:
-    """``DISCOPT_BINARY_ALIASES``, default on."""
-    flag = os.environ.get("DISCOPT_BINARY_ALIASES", "1").strip().lower()
+    """``DISCOPT_BINARY_ALIASES``, default off."""
+    flag = os.environ.get("DISCOPT_BINARY_ALIASES", "0").strip().lower()
     return flag not in ("", "0", "false", "off", "no")
 
 
