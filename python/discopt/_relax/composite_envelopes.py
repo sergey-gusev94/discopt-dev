@@ -1123,17 +1123,20 @@ def evaluation_error(model, radial, state):
             err = _UP.add(err, _UP.add(_UP.multiply(_gamma(ops), total), _UP.multiply(ops, _TINY)))
         elif x.kind == "*":
             factors = leaves(x, "*")
-            value, exact, rounded = iv(1), Decimal(1), Decimal(1)
+            value, exact, rounded, carry = iv(1), Decimal(1), Decimal(1), Decimal(1)
             for n, _ in factors:
                 a, e = walk(n)
                 value = value * a
                 m = _magnitude(a)
                 exact = _DN.multiply(exact, m)
                 rounded = _UP.multiply(rounded, _UP.add(m, e))
+                carry = _UP.multiply(carry, max(Decimal(1), _UP.add(m, e)))
             ops = len(factors) - 1
-            err = _UP.add(
-                _UP.subtract(_UP.multiply(_UP.add(1, _gamma(ops)), rounded), exact),
-                _UP.multiply(ops, _TINY),
+            # An underflow term of one multiplication is scaled by the factors
+            # multiplied after it, in whatever order; carry bounds that scale.
+            amplified = _UP.multiply(_UP.multiply(ops, _TINY), carry)
+            err = _UP.subtract(
+                _UP.multiply(_UP.add(1, _gamma(ops)), _UP.add(rounded, amplified)), exact
             )
         elif x.kind == "/":
             (a, ea), (b, eb) = walk(x.children[0]), walk(x.children[1])
