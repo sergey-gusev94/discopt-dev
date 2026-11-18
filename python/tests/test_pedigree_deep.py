@@ -701,3 +701,42 @@ print(json.dumps([flags.LEGACY,flags.DEEP,solver._pedigree_step is not None]))
     assert json.loads(
         subprocess.check_output([sys.executable, "-c", code], env=env, text=True)
     ) == [True, True, True]
+
+
+def test_deep_entry_leaves_an_invalid_gap_tolerance_to_the_host():
+    m, _ = model()
+    with pytest.raises(ValueError):
+        m.solve(time_limit=10, gap_tolerance=float("inf"), abs_gap_tolerance=0)
+
+
+def test_underflow_scaled_by_later_constants_is_paid():
+    from discopt._relax.pedigree_lifting import paid
+
+    # The deep fixture with x2 = x6 and x2 + x5 = 1. Evaluated inner first,
+    # x6*2^-1020*2^-3 is subnormal (flushed to zero by the JAX evaluator) and
+    # the later 2^1023 restores the scale, so (x2, x6) = (1, 1) evaluates to
+    # -1.5 although its value is -0.5; the optimum is -1.
+    a = matrix()
+    m = Model()
+    selected = [False, False, True, False, False, True, True]
+    x = [
+        m.binary(f"original_{i}") if s else m.continuous(f"original_{i}", lb=0, ub=0)
+        for i, s in enumerate(selected)
+    ]
+    q = sum(float(a[i][i]) * x[i] ** 2 for i in range(len(x)))
+    q += sum(
+        float(2 * a[i][j]) * x[i] * x[j]
+        for i in range(len(x))
+        for j in range(i + 1, len(x))
+        if a[i][j]
+    )
+    m.subject_to(q <= 5.0)
+    m.subject_to(x[2] - x[6] == 0)
+    m.subject_to(x[2] + x[5] == 1)
+    t = x[6]
+    for e in [-170] * 6 + [-3] + [170] * 6 + [3]:
+        t = t * 2.0**e
+    m.minimize(-1.5 * x[2] - x[5] + t)
+    p = feature.plan(m, time.perf_counter() + 10)
+    value, _ = paid(p, Q(-1))
+    assert value <= Q(-3, 2)

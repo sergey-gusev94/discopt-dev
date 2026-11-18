@@ -585,6 +585,7 @@ def plan(model, deadline):
         Quadratic(a, theta),
         objective_magnitude,
         objective_visits,
+        legacy.evaluation_weight(model._objective.expression),
     )
     p.deep_budget = budget
     p.deep_gamma = gamma
@@ -790,6 +791,11 @@ def prepare(signature, args, kwargs):
         return None, args, kwargs
     try:
         p = plan(model, deadline)
+        resolved = legacy.resolved_options(options, explicit, limit)
+        if resolved is None:
+            # An invalid tolerance is left to the ordinary solve, which rejects it.
+            _marker(False, False, time.perf_counter() - started)
+            return None, args, kwargs
         applicable = True
         p.deep_budget.deadline = deadline
         mip_rounds = 0
@@ -797,12 +803,7 @@ def prepare(signature, args, kwargs):
             p.deep_rounds_left -= 1
             mip_rounds += 1
             try:
-                result = legacy.attempt(
-                    model,
-                    p,
-                    {k: v for k, v in options.items() if k != "max_nodes" or k in explicit},
-                    deadline,
-                )
+                result = legacy.attempt(model, p, resolved, deadline)
                 acted = result is not None
                 break
             except PointRefusal as failed:
@@ -819,7 +820,10 @@ def prepare(signature, args, kwargs):
         )
     except Refuse as exc:
         result = None
-        if os.environ.get("DISCOPT_FEATURE_MARKERS", "0") == "1":
+        if os.environ.get("DISCOPT_FEATURE_MARKERS", "0") == "1" or str(exc).startswith(
+            "contract failure"
+        ):
+            # A contract failure is reported whether or not markers are on.
             print(f"[pedigree-deep] refused: {exc}", file=sys.stderr)
     elapsed = time.perf_counter() - started
     _marker(applicable, acted, elapsed)

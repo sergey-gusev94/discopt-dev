@@ -682,3 +682,18 @@ except ValueError:
         env={**os.environ, "DISCOPT_PEDIGREE_LIFTING": "1"},
     )
     assert out.stdout.splitlines()[-1] == "rejected", out.stdout + out.stderr
+
+
+def test_underflow_scaled_by_later_constants_refuses():
+    # Evaluated inner first, x2*2^-1020*2^-3 is subnormal (flushed to zero
+    # under flush-to-zero), and the later 2^1023 restores the scale: x2 is lost.
+    m = family()
+    x0, x1, x2 = m._variables
+    t = x2
+    for e in [-170] * 6 + [-3] + [170] * 6 + [3]:
+        t = t * 2.0**e
+    m.minimize(-x0 + x1 + t)
+    # The legacy capture bounds coefficient sizes and refuses this objective;
+    # pedigree-deep's float capture is tested in test_pedigree_deep.py.
+    with pytest.raises(Refuse, match="coefficient size"):
+        plan(m, time.perf_counter() + 10)

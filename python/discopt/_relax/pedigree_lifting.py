@@ -89,6 +89,44 @@ class Plan:
     # that bound its native evaluation's operation count.
     objective_magnitude: Q = Q(0)
     objective_visits: int = 0
+    # Sum over the objective's expression nodes of |constants applied after
+    # the node| (evaluation_weight), which scales underflow losses.
+    objective_weight: Q = Q(0)
+
+
+def evaluation_weight(root, limit=1_000_000):
+    """Upper bound on the sum over nodes of |product of the constants applied
+    after the node|.
+
+    A native evaluation computes each node and then multiplies it by the
+    constants above it, so an absolute loss at the node is scaled by that
+    product. Nodes other than sums, negations and constant products are
+    counted as leaves. Computed in binary64 with every operation rounded up;
+    an overflow refuses."""
+
+    def inc(x):
+        return math.nextafter(x, math.inf)
+
+    total, stack, visits = 0.0, [(root, 1.0)], 0
+    while stack:
+        node, factor = stack.pop()
+        visits += 1
+        if visits > limit:
+            raise Refuse("evaluation weight visits")
+        total = inc(total + factor)
+        if not math.isfinite(total):
+            raise Refuse("evaluation weight range")
+        if isinstance(node, BinaryOp) and node.op in ("+", "-"):
+            stack.extend(((node.left, factor), (node.right, factor)))
+        elif isinstance(node, UnaryOp) and node.op == "neg":
+            stack.append((node.operand, factor))
+        elif isinstance(node, SumExpression):
+            stack.append((node.operand, factor))
+        elif isinstance(node, BinaryOp) and node.op == "*" and isinstance(node.left, Constant):
+            stack.append((node.right, inc(factor * abs(float(exact(node.left.value))))))
+        elif isinstance(node, BinaryOp) and node.op == "*" and isinstance(node.right, Constant):
+            stack.append((node.left, inc(factor * abs(float(exact(node.right.value))))))
+    return Q(total)
 
 
 def coordinate(refs, variable, index):
@@ -402,6 +440,7 @@ def plan(model, deadline):
         delta,
         objective_magnitude=objective_magnitude,
         objective_visits=objective_visits,
+        objective_weight=evaluation_weight(model._objective.expression),
     )
 
 
@@ -410,13 +449,7 @@ def evaluate(poly, r):
 
 
 def _paid_terms(p):
-    """The parts of paid() that depend on the plan only, cached on the plan.
-
-    pedigree-deep evaluates paid() in a backend callback that runs often."""
-    key = (id(p.objective), len(p.objective), p.maximize, p.objective_visits, p.objective_magnitude)
-    cached = p.__dict__.get("_paid_terms")
-    if cached is not None and cached[0] == key:
-        return cached[1]
+    """The parts of paid() that depend on the plan only."""
     from discopt.validation.feasibility import ABS_TOL, INT_TOL
 
     slack = 1 + Q(1, 2**40)
@@ -443,12 +476,12 @@ def _paid_terms(p):
     # order is within gamma_count of the exact sum.
     error = count * u / (1 - count * u) * p.objective_magnitude * (1 + iota)
     # Underflow: each operation may also lose an absolute amount below the
-    # smallest normal 2^-1022 (an operand flushed to zero is below 2^-1022 times
-    # a factor at most 1 + iota), carried through at most `count` operations.
-    error += 4 * count * Q(1, 2**1022)
-    terms = (const, pos, neg, iota, beta, fixed, error)
-    p.__dict__["_paid_terms"] = (key, terms)
-    return terms
+    # smallest normal 2^-1022 (also under flush-to-zero), which the constants
+    # applied after it scale; objective_weight sums those scales over the
+    # expression's nodes. An operand flushed to zero is below 2^-1022 times a
+    # factor at most 1 + iota.
+    error += 4 * Q(1, 2**1022) * max(p.objective_weight, Q(count))
+    return const, pos, neg, iota, beta, fixed, error
 
 
 def paid(p, lower):
@@ -738,6 +771,25 @@ def stop_reason(status):
     }[status]
 
 
+def resolved_options(opts, explicit, limit):
+    """attempt() options with both gap tolerances resolved once, to builtin
+    floats, by the host's own validators; None if the host rejects them.
+
+    Called only after a model is admitted. An explicit node limit is kept; the
+    ordinary solver's default node count is not transferable."""
+    from discopt.solver import _resolve_abs_gap_tolerance, _validate_solve_budgets
+
+    try:
+        absolute = float(_resolve_abs_gap_tolerance(opts.get("abs_gap_tolerance")))
+        relative = float(opts.get("gap_tolerance", 1e-4))
+        _validate_solve_budgets(relative, limit)
+    except (TypeError, ValueError):
+        return None
+    options = {k: v for k, v in opts.items() if k != "max_nodes" or k in explicit}
+    options.update(abs_gap_tolerance=absolute, gap_tolerance=relative)
+    return options
+
+
 def prepare(signature, args, kwargs):
     """Return (result or None, args, kwargs), before the ordinary solve starts.
 
@@ -769,23 +821,14 @@ def prepare(signature, args, kwargs):
     if any(opts.get(k) is not None for k in incompatible) or not _possible_domains(model):
         _marker(False, False, time.perf_counter() - t0)
         return None, args, kwargs
-    from discopt.solver import _resolve_abs_gap_tolerance, _validate_solve_budgets
-
-    try:
-        # Resolve once, to builtin floats, with the host's own validators;
-        # attempt() sees only these values. An invalid value is left to the
-        # ordinary solve, which rejects it.
-        absolute = float(_resolve_abs_gap_tolerance(opts.get("abs_gap_tolerance")))
-        relative = float(opts.get("gap_tolerance", 1e-4))
-        _validate_solve_budgets(relative, limit)
-    except (TypeError, ValueError):
-        _marker(False, False, time.perf_counter() - t0)
-        return None, args, kwargs
     try:
         p = plan(model, deadline)
+        options = resolved_options(opts, explicit, limit)
+        if options is None:
+            # An invalid tolerance is left to the ordinary solve, which rejects it.
+            _marker(False, False, time.perf_counter() - t0)
+            return None, args, kwargs
         applicable = True
-        options = {k: v for k, v in opts.items() if k != "max_nodes" or k in explicit}
-        options.update(abs_gap_tolerance=absolute, gap_tolerance=relative)
         result = attempt(model, p, options, deadline)
         acted = True
     except Refuse as exc:
