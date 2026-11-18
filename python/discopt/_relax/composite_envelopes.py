@@ -1170,6 +1170,48 @@ def evaluation_error(model, radial, state):
                 raise Refuse("evaluation operand count")
         return out
 
+    def squares(q):
+        """For q = sum d_i y_i^2 with constants d_i >= 0, a bound on the error of
+        sqrt(q) by Minkowski's inequality, or None for another argument.
+
+        The tape computes q' = sum d_i y_i'^2 (1 + t_i) with |y_i' - y_i| <= e_i
+        and |t_i| <= rel, so |sqrt(q') - sqrt(q)| <= sqrt(sum d_i e_i^2)
+        + rel * sqrt(sum d_i (|y_i| + e_i)^2), plus the underflow of the squares.
+        This avoids the sqrt(e) charge at a kernel centre.
+        """
+        parts = []
+        for n, sign in leaves(q, "+"):
+            if sign < 0:
+                return None
+            factors = [f for f, _ in leaves(n, "*")] if n.kind == "*" else [n]
+            squared = [
+                f for f in factors
+                if f.kind == "**" and f.children[1].kind == "const" and f.children[1].value == 2
+            ]
+            if len(squared) != 1 or any(f.kind != "const" for f in factors if f is not squared[0]):
+                return None
+            d = Fraction(1)
+            for f in factors:
+                if f is not squared[0]:
+                    d *= f.value
+            if d < 0:
+                return None
+            parts.append((IV.point(d).hi, squared[0].children[0]))
+        if not parts:
+            return None
+        errors, sizes = Decimal(0), Decimal(0)
+        for d, base in parts:
+            a, e = walk(base)
+            m = _UP.add(_magnitude(a), e)
+            errors = _UP.add(errors, _UP.multiply(d, _UP.multiply(e, e)))
+            sizes = _UP.add(sizes, _UP.multiply(d, _UP.multiply(m, m)))
+        rel = _UP.add(_gamma(rewritten), _UP.multiply(2, _LIBM))
+        under = _UP.multiply(_UP.multiply(len(parts) + 1, rewritten), _TINY)
+        return _UP.add(
+            _UP.add(_NEAR.next_plus(_NEAR.sqrt(errors)), _NEAR.next_plus(_NEAR.sqrt(under))),
+            _UP.multiply(rel, _NEAR.next_plus(_NEAR.sqrt(sizes))),
+        )
+
     def walk(x):
         if x.identity in memo:
             return memo[x.identity]
@@ -1254,6 +1296,9 @@ def evaluation_error(model, radial, state):
             if low > 0:
                 root = _NEAR.next_minus(_NEAR.sqrt(low))
                 spread = min(spread, _UP.divide(e, _DN.multiply(2, root)))
+            radius = squares(x.children[0])
+            if radius is not None:
+                spread = min(spread, radius)
             top = _NEAR.next_plus(_NEAR.sqrt(_UP.add(a.hi, e)))
             err = _UP.add(spread, _UP.add(_UP.multiply(_LIBM, top), tiny))
         elif x.kind == "exp":

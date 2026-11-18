@@ -657,3 +657,13 @@ def test_containment_refuses_unrepresentable_widening():
         ce.prepare_radial(m)
         certificate = ce.root_certificate(m, [1.0], [1.001])
     assert not certificate.contains([1.0], [1.7976931348623157e308])
+
+
+def test_kernel_centre_in_the_box_keeps_the_charge_small():
+    # The radius sqrt(sum d_i y_i^2) is charged by Minkowski's inequality, not
+    # sqrt(e), so a centre inside the box does not dominate the bound.
+    m = _radial_model()
+    state = ce.Budget()
+    radial = ce.capture_radial(m, state)
+    radial.box = tuple((ce._accepted(lo, -1), ce._accepted(hi, 1)) for lo, hi in radial.box)
+    assert ce.evaluation_error(m, radial, state) < 1e-9
