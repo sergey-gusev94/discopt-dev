@@ -18,6 +18,13 @@ def _cancelling_model():
     return m
 
 
+@pytest.fixture(autouse=True)
+def _tape_backend(monkeypatch):
+    # The written forms below are read by the tape; the JAX evaluator rounds them
+    # differently, so the pre-solve values are those of the tape.
+    monkeypatch.delenv("DISCOPT_NLP_EVAL", raising=False)
+
+
 @pytest.mark.unit
 def test_verify_point_after_solve_evaluates_the_canonical_objective():
     m = _cancelling_model()
@@ -35,17 +42,18 @@ def test_verify_point_after_solve_evaluates_the_canonical_objective():
 def test_a_body_replaced_in_place_rebuilds_the_evaluator():
     m = dm.Model("body_swap")
     x = m.continuous("x", lb=0, ub=4)
-    m.subject_to(x >= 1)
+    m.subject_to(x <= 1)
     m.minimize(x)
     before = make_evaluator(m)
     fp = evaluator_fingerprint(m)
+    point = np.array([2.0])
+    assert before.evaluate_constraints(point)[0] == pytest.approx(1)  # x - 1
     row = m._constraints[0]
-    row.body = row.body + 0  # a new body object on the same holder
+    row.body = x - 3  # a different body on the same holder
     assert evaluator_fingerprint(m) != fp
-    after_row = make_evaluator(m)
-    assert after_row is not before
-    m._objective.expression = m._objective.expression * 1
-    assert make_evaluator(m) is not after_row
+    assert make_evaluator(m).evaluate_constraints(point)[0] == pytest.approx(-1)
+    m._objective.expression = 5 * x
+    assert make_evaluator(m).evaluate_objective(point) == pytest.approx(10)
 
 
 @pytest.mark.unit

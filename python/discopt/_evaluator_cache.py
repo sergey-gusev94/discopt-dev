@@ -147,7 +147,12 @@ def _row_bodies(items) -> list:
     from discopt.modeling.core import Constraint, _DisjunctiveConstraint, _IndicatorConstraint
 
     bodies = []
-    stack = list(items)
+    stack = []
+    for item in items:  # the common case: a plain row, read without dispatch
+        if type(item) is Constraint:
+            bodies.append(item.body)
+        else:
+            stack.append(item)
     while stack:
         item = stack.pop()
         if isinstance(item, Constraint):
