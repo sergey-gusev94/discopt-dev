@@ -902,16 +902,16 @@ def install_checked_gap_stop(h, p, options, g):
     The returned point is checked again by the ordinary final adapter. A cached
     valid point is useful only while it is still the backend's best objective.
     """
+    from discopt.solvers._gap import reported_gap
+
     cached = []
     flip = -1 if p.maximize else 1
     box_lower = flip * p.objective.get((), Q(0)) + sum(
         min(Q(0), flip * v) for key, v in p.objective.items() if key
     )
-    from discopt.solver import _gap_values_converged, _resolve_abs_gap_tolerance
-
-    # The same test, on the same published pair, that decides completion.
-    absolute = _resolve_abs_gap_tolerance(options.get("abs_gap_tolerance"))
-    relative = float(options.get("gap_tolerance", 1e-4))
+    absolute = options.get("abs_gap_tolerance")
+    absolute = 1e-6 if absolute is None else absolute
+    relative = options.get("gap_tolerance", 1e-4)
 
     def stop(event):
         if not cached:
@@ -927,9 +927,11 @@ def install_checked_gap_stop(h, p, options, g):
             return
         if dual > best + 1e-6 * max(1.0, abs(best)):
             return
-        # Stop only when the bound that will be published, paid, closes.
-        lower = legacy.paid(p, min(Q(dual), z - error - Q(g)))[0]
-        if _gap_values_converged(float(z), -up(-lower), relative, absolute):
+        # A stopping rule only: the published bound pays its allowance and the
+        # final status uses the host's gap test on that pair, so stopping on
+        # the unpaid gap can end a solve as feasible but never misreports it.
+        lower = min(Q(dual), z - error - Q(g))
+        if z - lower <= exact(absolute) or reported_gap(float(z), -up(-lower)) <= relative:
             event.interrupt()
 
     def improving(event):

@@ -409,24 +409,14 @@ def evaluate(poly, r):
     return sum((v * math.prod(r[i] for i in k) for k, v in poly.items()), Q(0))
 
 
-def paid(p, lower):
-    """Transport an exact-point bound to every point the host accepts.
+def _paid_terms(p):
+    """The parts of paid() that depend on the plan only, cached on the plan.
 
-    ``lower`` bounds the minimization objective at every exactly feasible
-    rounded point x' (binaries in {0, 1}, fixed columns at 0). A point x the
-    host accepts has its binaries within iota = INT_TOL of x' and every column
-    within the bound allowance beta = ABS_TOL + BOUND_REL_TOL*|b| of its
-    bounds (|b| = 0 for x' = 0 and fixed columns); its rows hold exactly at x'
-    (the certificate's parity and affine rounding margins), so f(x') >= lower.
-    For c >= 0, c*x >= (1 - iota)*c*x' - beta*c (only the lower bound limits
-    x below 0); for c < 0, c*x >= c*x' - iota*|c| (x may lie iota above 0 or
-    1). With f(x') - const = P + N = S >= Lambda = lower - const, P in
-    [0, pos], N in [-neg, 0] and so P <= S + neg:
-        (1 - iota)*P + N - iota*neg >= Lambda - iota*min(pos, max(0, Lambda + neg))
-                                       - iota*neg,
-    since the left side is S - iota*P, nondecreasing in S. Then
-    f(x) >= const + that - beta*(pos + fixed) - (native evaluation error of f
-    at x). Returns (paid bound, the allowance), never above ``lower``."""
+    pedigree-deep evaluates paid() in a backend callback that runs often."""
+    key = (id(p.objective), len(p.objective), p.maximize, p.objective_visits, p.objective_magnitude)
+    cached = p.__dict__.get("_paid_terms")
+    if cached is not None and cached[0] == key:
+        return cached[1]
     from discopt.validation.feasibility import ABS_TOL, INT_TOL
 
     slack = 1 + Q(1, 2**40)
@@ -456,6 +446,30 @@ def paid(p, lower):
     # smallest normal 2^-1022 (an operand flushed to zero is below 2^-1022 times
     # a factor at most 1 + iota), carried through at most `count` operations.
     error += 4 * count * Q(1, 2**1022)
+    terms = (const, pos, neg, iota, beta, fixed, error)
+    p.__dict__["_paid_terms"] = (key, terms)
+    return terms
+
+
+def paid(p, lower):
+    """Transport an exact-point bound to every point the host accepts.
+
+    ``lower`` bounds the minimization objective at every exactly feasible
+    rounded point x' (binaries in {0, 1}, fixed columns at 0). A point x the
+    host accepts has its binaries within iota = INT_TOL of x' and every column
+    within the bound allowance beta = ABS_TOL + BOUND_REL_TOL*|b| of its
+    bounds (|b| = 0 for x' = 0 and fixed columns); its rows hold exactly at x'
+    (the certificate's parity and affine rounding margins), so f(x') >= lower.
+    For c >= 0, c*x >= (1 - iota)*c*x' - beta*c (only the lower bound limits
+    x below 0); for c < 0, c*x >= c*x' - iota*|c| (x may lie iota above 0 or
+    1). With f(x') - const = P + N = S >= Lambda = lower - const, P in
+    [0, pos], N in [-neg, 0] and so P <= S + neg:
+        (1 - iota)*P + N - iota*neg >= Lambda - iota*min(pos, max(0, Lambda + neg))
+                                       - iota*neg,
+    since the left side is S - iota*P, nondecreasing in S. Then
+    f(x) >= const + that - beta*(pos + fixed) - (native evaluation error of f
+    at x). Returns (paid bound, the allowance), never above ``lower``."""
+    const, pos, neg, iota, beta, fixed, error = _paid_terms(p)
     span = lower - const
     moved = span - iota * min(pos, max(Q(0), span + neg)) - iota * neg
     value = min(const + moved - beta * (pos + fixed) - error, lower)
