@@ -1817,5 +1817,13 @@ def test_shallow_probe_accounts_for_deep_caller(monkeypatch):
     monkeypatch.setattr(rules, "_run_with_deep_recursion", run)
     def descend(n):
         return descend(n - 1) if n else pp.admission(m, gate_start=pp.time.perf_counter())
-    assert descend(300) is not None
-    assert len(calls) == 1
+    # Earlier solver tests can raise the process recursion limit. Establish
+    # the finite headroom this probe needs, then restore the caller's setting.
+    import sys
+    previous_limit = sys.getrecursionlimit()
+    try:
+        sys.setrecursionlimit(1000)
+        assert descend(300) is not None
+        assert len(calls) == 1
+    finally:
+        sys.setrecursionlimit(previous_limit)
