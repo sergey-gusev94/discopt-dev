@@ -13,9 +13,12 @@ tolerances: the point may be excluded. Anything in between: the whole attempt
 refuses and changes nothing.
 
 The published bound is exact, not weakened by a tolerance allowance, so it is
-published only as a proved optimum: the optimal point must pass the native check
-of the original model, and the outward-rounded objective and bound must differ by
-at most ``min(abs_gap_tolerance, 1e-9)``, compared exactly. When the tightest
+published only as a proved optimum. It is lowered only by a forward bound on the
+native evaluator's rounding error over the searched box, so it also covers the
+native objective of every accepted point. The optimal point must pass the native
+check of the original model, and the outward-rounded objective and bound, and the
+native objective at that point and the bound, must differ by at most
+``min(abs_gap_tolerance, 1e-9)``, compared exactly. When the tightest
 outward pair of doubles is wider, the attempt refuses and publishes no bound. The
 method runs before any search, so no incumbent exists that could beat the bound.
 """
@@ -279,6 +282,90 @@ def _capture(model, work):
     return tuple(descriptor), tuple(bounds), polynomial, rows, sign
 
 
+#: Unit roundoff of binary64.
+_UNIT = Fraction(1, 2**53)
+
+
+def _native_error(expression, bounds, variables, work):
+    """Upper bound on |native - exact| of ``expression`` at every point of the box.
+
+    Forward error analysis of binary64 evaluation of the original expression, in
+    any operation order: each node carries a bound on its magnitude and on the
+    error of its native value. A square may be a product or a ``pow`` call, so it
+    is charged four roundings.
+    """
+    from discopt.modeling.core import (
+        BinaryOp,
+        Constant,
+        SumExpression,
+        SumOverExpression,
+        UnaryOp,
+        Variable,
+    )
+
+    index = {id(variable): i for i, variable in enumerate(variables)}
+    cache = {}
+    stack = [(expression, False)]
+
+    def rounded(size, propagated, roundings=1):
+        return propagated + roundings * _UNIT * (size + propagated)
+
+    def total(children):
+        size = sum((cache[id(child)][0] for child in children), Fraction(0))
+        error = sum((cache[id(child)][1] for child in children), Fraction(0))
+        # n terms take n - 1 roundings, each at most u times the partial sum.
+        return size, rounded(size, error, len(children))
+
+    while stack:
+        node, ready = stack.pop()
+        if id(node) in cache:
+            continue
+        work.check()
+        kind = type(node)
+        if kind is BinaryOp:
+            children = (node.left, node.right)
+        elif kind in (UnaryOp, SumExpression):
+            children = (node.operand,)
+        elif kind is SumOverExpression:
+            children = tuple(node.terms)
+        else:
+            children = ()
+        if not ready and children:
+            stack.append((node, True))
+            stack.extend((child, False) for child in children)
+            continue
+        if kind is Variable:
+            lo, hi = bounds[index[id(node)]]
+            result = (Fraction(max(abs(lo), abs(hi))), Fraction(0))
+        elif kind is Constant:
+            result = (abs(_scalar(node.value)), Fraction(0))
+        elif kind is UnaryOp:
+            result = cache[id(node.operand)]
+        elif kind in (SumExpression, SumOverExpression) or node.op in ("+", "-"):
+            result = total(children)
+        else:
+            (size_a, error_a), (size_b, error_b) = cache[id(node.left)], cache[id(node.right)]
+            if node.op == "*":
+                size = size_a * size_b
+                propagated = size_a * error_b + size_b * error_a + error_a * error_b
+                result = (size, rounded(size, propagated))
+            elif node.op == "/":
+                # _polynomial admits only a nonzero constant divisor.
+                result = (size_a / size_b, rounded(size_a / size_b, error_a / size_b))
+            else:  # "**" with exponent 0, 1 or 2
+                power = _scalar(node.right.value)
+                if power == 0:
+                    result = (Fraction(1), Fraction(0))
+                elif power == 1:
+                    result = (size_a, error_a)
+                else:
+                    size = size_a * size_a
+                    result = (size, rounded(size, 2 * size_a * error_a + error_a**2, 4))
+        work.check(*result)
+        cache[id(node)] = result
+    return cache[id(expression)][1]
+
+
 def _evaluate(polynomial, point, work):
     total = Fraction(0)
     for key, coefficient in polynomial.items():
@@ -330,14 +417,9 @@ def _feasible(rows, point, work):
     return True
 
 
-def _minimize(polynomial, rows, bounds, work, excluded=None):
-    """Enumerate the strict incumbent ellipsoid using exact LDL arithmetic.
-
-    A list given as ``excluded`` receives ``(value, point)`` for every point a
-    row excluded while its value was below the incumbent's.
-    """
-    n = len(bounds)
-    matrix = [[Fraction(0) for _ in bounds] for _ in bounds]
+def _factor(polynomial, n, work):
+    """Exact LDL factors of the quadratic part, its center and its minimum."""
+    matrix = [[Fraction(0) for _ in range(n)] for _ in range(n)]
     linear = [polynomial.get((i,), Fraction(0)) for i in range(n)]
     for key, value in polynomial.items():
         if len(key) == 2:
@@ -372,6 +454,41 @@ def _minimize(polynomial, rows, bounds, work, excluded=None):
         work.check(center[i])
     minimum = polynomial.get((), Fraction(0)) + sum(linear[i] * center[i] / 2 for i in range(n))
     work.check(minimum)
+    return lower, diagonal, center, minimum, linear
+
+
+def _sublevel_box(polynomial, bounds, level, work):
+    """Integer box containing every point of ``bounds`` with objective <= ``level``.
+
+    With A = L D L^T, the sublevel set is ``(x - c)^T A (x - c) <= level - minimum``,
+    whose extent in coordinate i is ``sqrt((level - minimum) * inv(A)_ii)``.
+    """
+    n = len(bounds)
+    lower, diagonal, center, minimum, _ = _factor(polynomial, n, work)
+    inverse = [[Fraction(int(i == j)) for j in range(n)] for i in range(n)]
+    for i in range(n):
+        for j in range(i):
+            inverse[i][j] = -sum(lower[i][k] * inverse[k][j] for k in range(j, i))
+            work.check(inverse[i][j])
+    box = []
+    for i, (lo, hi) in enumerate(bounds):
+        extent = max(Fraction(0), level - minimum) * sum(
+            inverse[k][i] ** 2 / diagonal[k] for k in range(i, n)
+        )
+        work.check(extent)
+        radius = math.isqrt(math.ceil(extent)) + 1
+        box.append((max(lo, math.floor(center[i]) - radius), min(hi, math.ceil(center[i]) + radius)))
+    return box
+
+
+def _minimize(polynomial, rows, bounds, work, excluded=None):
+    """Enumerate the strict incumbent ellipsoid using exact LDL arithmetic.
+
+    A list given as ``excluded`` receives ``(value, point)`` for every point a
+    row excluded while its value was below the incumbent's.
+    """
+    n = len(bounds)
+    lower, diagonal, center, minimum, linear = _factor(polynomial, n, work)
 
     # A nearby feasible point supplies a finite search radius. The original
     # constraints need not be convex. If this bounded seed search fails, decline.
@@ -505,8 +622,15 @@ def _try_solve(model, time_limit, gap_tolerance, abs_gap_tolerance, admitted):
             raise _Decline
         if not all(saved[3] <= integer <= saved[4] for saved, integer in zip(descriptor, point)):
             raise _Decline
+        # The bound covers the native objective at every point of the searched
+        # box. A point whose exact value is above value + coarse is natively above
+        # value, so only the sublevel box below that level needs the finer bound.
+        expression = model._objective.expression
+        coarse = _native_error(expression, bounds, model._variables, work)
+        near = _sublevel_box(polynomial, bounds, value + coarse, work)
+        error = _native_error(expression, near, model._variables, work)
         objective = _rounded(sign * value, upward=sign == 1)
-        bound = _rounded(sign * value, upward=sign == -1)
+        bound = _rounded(sign * (value - error), upward=sign == -1)
         if max(abs(objective), abs(bound)) >= BOUND_INF:
             raise _Decline
         tolerance = float(abs_gap_tolerance)

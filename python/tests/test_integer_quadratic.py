@@ -16,6 +16,7 @@ from discopt._relax.integer_quadratic import (
     _evaluate,
     _feasible,
     _minimize,
+    _native_error,
     _Work,
     try_solve,
 )
@@ -374,6 +375,37 @@ def test_an_outward_pair_wider_than_the_closing_gap_refuses():
     model.minimize(1e2 + 0.1 * (x - 2) ** 2 + 0.3)
     result = _solve(model)
     assert result is not None and 0 < result.objective - result.bound <= 1e-9
+
+
+def test_native_rounding_at_another_point_refuses():
+    """The exact optimum is 0 at x = 2, evaluated exactly. At x = 1, 2**53 + 1
+    rounds to 2**53, so the verifier accepts x = 1 at -2."""
+    big = 2.0**53
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=4)
+    model.minimize((x - 2) ** 2 + 2 * ((big + x) - big - x))
+    accepted = verify_point(model, np.array([1.0]), with_objective=True)
+    assert accepted and accepted.objective == -2
+    assert verify_point(model, np.array([2.0]), with_objective=True).objective == 0
+    assert _solve(model) is None
+
+
+def test_native_error_bound_encloses_the_evaluation():
+    model = dm.Model()
+    x = model.integer("x", lb=-50, ub=50)
+    y = model.integer("y", lb=-50, ub=50)
+    model.minimize(0.1 * (x - 0.3) ** 2 + 0.7 * x * y + (y / 3 - 0.2) ** 2)
+    bounds = [(-50, 50), (-50, 50)]
+    error = _native_error(model._objective.expression, bounds, model._variables, _Work(1e18))
+    assert 0 < error < Fraction(1, 10**11)
+    for point in [(-50, 50), (3, -7), (0, 0), (50, 50)]:
+        native = verify_point(model, np.array(point, float), with_objective=True).objective
+        exact = (
+            Fraction(0.1) * (point[0] - Fraction(0.3)) ** 2
+            + Fraction(0.7) * point[0] * point[1]
+            + (point[1] / Fraction(3) - Fraction(0.2)) ** 2
+        )
+        assert abs(Fraction(native) - exact) <= error
 
 
 def test_an_optimum_whose_native_objective_is_not_finite_refuses():
