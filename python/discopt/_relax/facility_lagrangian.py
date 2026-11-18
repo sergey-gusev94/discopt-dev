@@ -15,6 +15,9 @@ from dataclasses import dataclass
 from fractions import Fraction as Q
 from math import isqrt
 
+_NORMAL = 2.0**-1022
+_UNDERFLOW = Q(1, 2**1022)
+
 
 class Refuse(Exception):
     """Unsupported structure or an exhausted certificate budget."""
@@ -110,12 +113,15 @@ class Input:
     roots: dict
     constant: Q = Q(0)
     # Per stored row: (|declared side|, sum of |constant leaves|, expression
-    # nodes). None means synthetic data whose stored side is the declared side.
+    # nodes, absolute underflow error). None means synthetic data whose
+    # stored side is the declared side.
     anchors: list | None = None
     # Expression nodes and sum of |constant leaves| of the objective, which
     # bound its native evaluation error. None means the captured constant.
     objective_nodes: int | None = None
     objective_constants: Q | None = None
+    # Absolute underflow error of the objective's native evaluation.
+    objective_tiny: Q = Q(0)
 
 
 def capture(model, work):
@@ -146,6 +152,10 @@ def capture(model, work):
         # Native evaluation rounds each constant leaf before any cancellation,
         # so its error scales with the leaves' magnitudes, not their sum.
         magnitude = [Q(0)]
+        # Underflow: each operation may also lose an absolute _UNDERFLOW (the
+        # smallest normal, which also covers flush-to-zero evaluators), scaled
+        # by the constants applied after it, which are |factor| here.
+        tiny = [Q(0)]
         count = 0
         while pending:
             node, factor = pending.pop()
@@ -154,6 +164,7 @@ def capture(model, work):
             work.charge()
             require(count <= 100_000)
             work.exact(factor)
+            tiny[0] = work.exact(tiny[0] + _UNDERFLOW * abs(factor))
             kind = type(node)
             if kind is Variable:
                 k = index.get(id(node))
@@ -161,7 +172,7 @@ def capture(model, work):
                 linear[k] = factor
             elif kind is Constant:
                 v = _real(node.value)
-                require(math.isfinite(v))
+                require(math.isfinite(v) and (v == 0 or abs(v) >= _NORMAL))
                 constant = work.exact(constant + factor * Q(v))
                 magnitude[0] = work.exact(magnitude[0] + abs(factor * Q(v)))
             elif kind is UnaryOp and node.op == "neg":
@@ -182,7 +193,7 @@ def capture(model, work):
                     else (node.right, node.left)
                 )
                 v = _real(num.value)
-                require(math.isfinite(v))
+                require(math.isfinite(v) and (v == 0 or abs(v) >= _NORMAL))
                 pending.append((child, work.exact(factor * Q(v))))
             elif (
                 allow_root
@@ -190,7 +201,7 @@ def capture(model, work):
                 and node.func_name == "sqrt"
                 and len(node.args) == 1
             ):
-                lin, rr, shift, spread = expression(node.args[0])
+                lin, rr, shift, spread, lost = expression(node.args[0])
                 require(not rr and len(lin) == 1 and shift >= 0 and factor >= 0)
                 # Error entering a root near zero grows like its square root;
                 # admit only constant shifts that do not cancel.
@@ -198,12 +209,17 @@ def capture(model, work):
                 k, coeff = next(iter(lin.items()))
                 require(coeff == 1 and k not in roots)
                 roots[k] = (factor, shift)
+                # An absolute error e in the argument moves the root by at most
+                # sqrt(e).
+                tiny[0] = work.exact(tiny[0] + factor * root_box(lost)[1])
             else:
                 raise Refuse("expression")
-        return linear, roots, constant, magnitude[0]
+        return linear, roots, constant, magnitude[0], tiny[0]
 
     nodes = [0]
-    costs, roots, constant, objective_constants = expression(model._objective.expression, True)
+    costs, roots, constant, objective_constants, objective_tiny = expression(
+        model._objective.expression, True
+    )
     objective_nodes = nodes[0]
     require(roots)
     rows = []
@@ -211,14 +227,14 @@ def capture(model, work):
     entries = 0
     for con in model._constraints:
         before = nodes[0]
-        a, rr, offset, spread = expression(con.body)
+        a, rr, offset, spread, lost = expression(con.body)
         require(not rr and con.sense in ("==", "<=", ">="))
         rhs = float(con.rhs)
         require(math.isfinite(rhs))
         side = Q(rhs) - offset
         require(abs(side) < Q(float(SENTINEL_THRESHOLD)))
         rows.append(row(a, con.sense, side))
-        anchors.append((abs(Q(rhs)), spread, nodes[0] - before))
+        anchors.append((abs(Q(rhs)), spread, nodes[0] - before, lost))
         entries += len(a)
         require(entries <= 1_000_000)
     lower, upper, binary = [], [], set()
@@ -243,6 +259,7 @@ def capture(model, work):
         anchors,
         objective_nodes,
         objective_constants,
+        objective_tiny,
     )
 
 
@@ -1030,7 +1047,7 @@ class PaidProfile:
                 # host also accepts values within the bound allowance.
                 accepted = lo - beta(lo) - iota <= value <= hi + beta(hi) + iota
                 require(accepted == s.allowed(v, value))
-        anchors = d.anchors or [(abs(r.rhs), Q(0), len(r.terms)) for r in d.rows]
+        anchors = d.anchors or [(abs(r.rhs), Q(0), len(r.terms), Q(0)) for r in d.rows]
         require(len(anchors) == len(d.rows))
         # Row allowances are upper bounds computed in binary64 with every
         # result rounded up: each operand is nonnegative, each product is moved
@@ -1057,7 +1074,7 @@ class PaidProfile:
         widen = up(_SLACK)
         eps = []
         try:
-            for r, (side, offset, count) in work.walk(zip(d.rows, anchors)):
+            for r, (side, offset, count, lost) in work.walk(zip(d.rows, anchors)):
                 work.charge(len(r.terms))
                 coefficients = [cup(abs(c)) for _, c in r.terms]
                 mags = [inc(c * ceiling[k]) for (k, _), c in zip(r.terms, coefficients)]
@@ -1077,6 +1094,8 @@ class PaidProfile:
                 )
                 magnitude = inc(math.fsum([total, cup(side), cup(offset)]))
                 rounding = inc(cup(_gamma(2 * max(count, len(r.terms)) + 8)) * magnitude)
+                # Underflow losses, carried through later rounded operations.
+                rounding = inc(rounding + inc(cup(lost) * 2))
                 e = inc(inc(threshold * widen) + rounding)
                 require(math.isfinite(e))
                 e = Q(e)
@@ -1230,7 +1249,7 @@ class PaidProfile:
             Q(0),
         )
         nodes = d.objective_nodes or 4 * (len(d.linear) + 2 * len(d.roots) + 1)
-        penalty += _gamma(2 * nodes + 16) * magnitude
+        penalty += _gamma(2 * nodes + 16) * magnitude + 2 * d.objective_tiny
         self.penalty = _ceil(penalty)
 
     def certify(self, prices):

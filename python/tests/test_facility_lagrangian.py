@@ -866,3 +866,16 @@ def test_verified_incumbent_below_the_paid_bound_is_reported(monkeypatch, capsys
     )
     assert result.bound == 0.0
     assert "refused=contract-failure" in capsys.readouterr().err
+
+
+def test_underflow_in_a_scaled_root_is_paid():
+    # Evaluated natively, 1e-200*(1e-200*sqrt(3)) underflows to 0 before the
+    # outer 1e200*1e200 restores the scale: the host's value is 0.
+    m = _one_item_core(lambda dm, s: 1e200 * (1e200 * (1e-200 * (1e-200 * dm.sqrt(s)))))
+    result = _stubbed(m)
+    assert result.bound is None or result.bound <= 0.0
+
+
+def test_subnormal_constants_refuse():
+    with pytest.raises(Refuse):
+        capture(_one_item_core(lambda dm, s: 1e-310 * dm.sqrt(s)), Work())
