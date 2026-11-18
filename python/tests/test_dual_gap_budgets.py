@@ -556,3 +556,62 @@ def test_floating_capture_work_cap_is_independent_of_dimension():
     assert work.op("*", 2.0, 3.0) == 6.0
     with pytest.raises(Refuse, match="interval work"):
         work.op("+", 1.0, 2.0)
+
+
+def _offset_model(*offsets):
+    m = Model()
+    x = m.integer("x", lb=0, ub=3)
+    objective = (x - 1.25) ** 2
+    for offset in offsets:
+        objective = objective + offset
+    m.minimize(objective)
+    return m
+
+
+def test_large_representable_optimum_publishes_a_closed_pair():
+    # Reviewer's case: m = 2^30 + 1/16 is a binary64 number. The old gate moved
+    # the bound one ulp (2.4e-7) down and published that gap as optimal.
+    result = step(_offset_model(2.0**30), 10, 1e-4, None)
+    assert result is not None and result.status == "optimal"
+    assert result.objective == result.bound == 2.0**30 + 0.0625
+
+
+def test_unrepresentable_large_optimum_refuses():
+    # m = 2^30 + 1/16 + 0.1 needs more than 53 bits. Its nearest binary64
+    # numbers are about 1.2e-7 apart, so no pair closes within 1e-9.
+    m = _offset_model(2.0**30, 0.1)
+    got = engine(m).run()
+    assert got.winner is not None and got.value == got.exact_lower
+    assert F(float(got.exact_lower)) != got.exact_lower
+    assert step(m, 10, 1e-4, None) is None
+
+
+def test_carrier_witness_is_the_smallest_binary64_above_the_optimum():
+    m = Model()
+    x = m.integer("x", lb=0, ub=3)
+    t = m.continuous("t", lb=-math.inf, ub=math.inf)
+    m.subject_to((x - 1.25) ** 2 + 2.0**30 - t <= 0)
+    m.minimize(t)
+    result = step(m, 10, 1e-4, None)
+    assert result is not None and result.objective == result.bound == 2.0**30 + 0.0625
+
+
+def test_known_point_below_the_optimum_refuses():
+    from types import SimpleNamespace
+
+    m = _offset_model(0.0)
+    m._last_solve_result = SimpleNamespace(objective=0.0625 - 2e-9)
+    assert step(m, 10, 1e-4, None) is None
+    m._last_solve_result = SimpleNamespace(objective=0.0625 - 1e-10)
+    assert step(m, 10, 1e-4, None) is not None
+
+
+def test_published_gap_is_capped_by_a_smaller_absolute_tolerance():
+    # 1/16 + 1e-17 is not a binary64 number; its neighbours are 1.4e-17 apart.
+    m = _offset_model(1e-17)
+    got = engine(m).run()
+    assert F(float(got.exact_lower)) != got.exact_lower
+    assert step(m, 10, 1e-4, 1e-18) is None
+    assert step(m, 10, 1e-4, None) is not None
+    result = step(_offset_model(0.0), 10, 1e-4, 1e-18)
+    assert result is not None and result.objective == result.bound == 0.0625

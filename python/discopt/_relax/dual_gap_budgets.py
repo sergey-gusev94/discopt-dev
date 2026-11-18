@@ -1071,6 +1071,16 @@ class Engine:
         return self.result
 
 
+def _rounded(q, direction):
+    """The binary64 nearest ``q`` on the side of ``direction``, or refuse."""
+    value = float(q)
+    while (F(value) < q) if direction > 0 else (F(value) > q):
+        value = math.nextafter(value, direction)
+    if not math.isfinite(value):
+        raise Refuse("nonfinite bound conversion")
+    return value
+
+
 def step(model, time_limit, gap_tolerance, abs_gap_tolerance, allowed=True):
     """Returns before the ordinary solve. No solve wrapper or retained frame."""
     # Explicit solver configuration selects the ordinary route. This optional
@@ -1109,20 +1119,33 @@ def step(model, time_limit, gap_tolerance, abs_gap_tolerance, allowed=True):
         from discopt.modeling.core import SolveResult
         from discopt.validation.feasibility import verify_point
 
-        flat = list(map(float, result.winner))
+        # Exact-optimum exception: the exact witness must be stored exactly,
+        # pass the native check with its objective, and be priced within
+        # epsilon = min(absolute gap tolerance, 1e-9) of the proved optimum m.
+        m = result.exact_lower
+        epsilon = min(F(abs_gap_tolerance), F(1, 10**9))
+        flat = [float(x) for x in result.winner]
+        if any(F(x) != F(q) for x, q in zip(flat, result.winner)):
+            raise Refuse("witness representation")
         if source.carrier is not None:
-            flat.insert(source.carrier, math.nextafter(float(result.value), math.inf))
+            # The smallest binary64 at least m satisfies the epigraph row exactly.
+            flat.insert(source.carrier, _rounded(m, math.inf))
         checked = verify_point(model, np.asarray(flat), with_objective=True)
         if not checked.ok or checked.objective is None:
             return None
-        lower = math.nextafter(float(result.exact_lower), -math.inf)
         upper = float(checked.objective)
-        if abs(upper - float(result.value)) > 8 * math.ulp(
-            max(1.0, abs(upper), abs(float(result.value)))
-        ):
+        if not math.isfinite(upper) or abs(F(upper) - m) > epsilon:
             raise Refuse("native objective precision")
-        if F(upper) < result.value:
-            upper = math.nextafter(float(result.value), math.inf)
+        # A known point below m - epsilon would contradict the exception.
+        old = getattr(model, "_last_solve_result", None)
+        known = getattr(old, "objective", None)
+        if known is not None and math.isfinite(float(known)) and F(float(known)) < m - epsilon:
+            raise Refuse("known point below the certificate")
+        # The largest binary64 at most m; a native price below it lowers the
+        # published bound to that price, which the certificate also proves.
+        lower = min(_rounded(m, -math.inf), upper)
+        if F(upper) - F(lower) > epsilon:
+            raise Refuse("objective-comparison precision")
         absolute = upper - lower
         relative = absolute / max(abs(upper), abs(lower), 1e-10)
         if relative > gap_tolerance and absolute > abs_gap_tolerance:
