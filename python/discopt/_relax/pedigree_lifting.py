@@ -702,6 +702,9 @@ def attempt(model, p, options, deadline):
     from discopt.solver import _gap_values_converged
 
     done = _gap_values_converged(zf, lf, float(options.get("gap_tolerance", 1e-4)), absolute)
+    from discopt.solvers._publication import record_feature_bound
+
+    record_feature_bound("pedigree-lifting", flip * lf, model)
     return SolveResult(
         status="optimal" if done else "feasible",
         objective=flip * zf,

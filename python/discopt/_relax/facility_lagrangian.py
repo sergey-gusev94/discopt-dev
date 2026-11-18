@@ -1711,6 +1711,10 @@ class _PreparedSolve:
         from discopt.modeling.core import _SOLVE_DEPTH
 
         try:
+            if not self.nested:
+                from discopt.solvers._publication import close_feature_bounds
+
+                close_feature_bounds(self.args[0])
             if _dissection_layouts_entry.AVAILABLE:
                 _dissection_layouts_entry.end(self.args[0])
         finally:

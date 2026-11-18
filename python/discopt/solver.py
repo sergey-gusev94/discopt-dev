@@ -14185,7 +14185,10 @@ def _prepare_nuclear_entry(entry):
             _nuclear_index, _nuclear_upper = _nuclear_match
             _nuclear_var = model._variables[_nuclear_index]
             if float(_nuclear_var.lb) <= _nuclear_upper:
+                from discopt.solvers._publication import record_feature_bound
+
                 _publish_nuclear_bound(-_nuclear_upper)
+                record_feature_bound("nuclear-root-bounds", -_nuclear_upper, model)
             if float(_nuclear_var.lb) <= _nuclear_upper < float(_nuclear_var.ub):
                 try:
                     _nuclear_model = model.clone()
@@ -28153,6 +28156,9 @@ def _solve_continuous(
             else:
                 _c_bound = _tw_sign*_tw_bound
                 _termwise_bound_valid = True
+                from discopt.solvers._publication import record_feature_bound
+
+                record_feature_bound("termwise-convexity", _c_bound, model)
                 _c_gap = (_relative_gap_from_objective_bound(obj_val, _c_bound)
                           if obj_val is not None else None)
                 _gap_certified = (obj_val is not None and

@@ -729,7 +729,10 @@ def _finish(model, result, saved):
     native = result.bound if getattr(result, "bound_valid", False) else None
     changed = native is None or not math.isfinite(native) or lower > native
     if changed:
+        from discopt.solvers._publication import record_feature_bound
+
         result.bound, result.bound_valid, result.bound_source = lower, True, "root_relaxation"
+        record_feature_bound("onehot-transport-floor", lower, model)
         if upper is not None and math.isfinite(upper):
             result.gap = abs(upper-lower)/max(abs(upper), abs(lower), 1e-10)
         else:

@@ -118,7 +118,8 @@ def test_crossing_clears_certificate_even_after_native_cap():
     )
     r = complete(m, r)
     assert not r.gap_certified and r.status == "feasible"
-    assert r.bound == r.objective
+    # The point verifies at 1, so the reported bound 999.9995 crosses it too.
+    assert r.bound is None and not r.bound_valid
     abandon(m)
 
 
