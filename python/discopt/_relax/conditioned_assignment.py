@@ -576,7 +576,7 @@ def down(x):
 
 
 def weakened(s, certificate):
-    delta = INTEGRALITY
+    delta = Q(1, 100000)
     perturbation = delta*sum(map(abs, s.linear))
     perturbation += (2*delta+delta*delta)*sum(abs(s.pair[i][j]) for i in range(len(s.linear))
                                            for j in range(i+1, len(s.linear)))
