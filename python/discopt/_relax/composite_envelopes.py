@@ -1056,7 +1056,7 @@ def _bits(x):
     return struct.pack("<d", x)
 
 
-def _evaluation_platform():
+def _evaluation_platform(model=None):
     """The arithmetic premise of the error bound, probed in this thread.
 
     glibc 2.34 or 2.39 on x86_64; binary64 operations rounding to nearest
@@ -1096,10 +1096,16 @@ def _evaluation_platform():
         raise Refuse("denormals-are-zero")
     if _bits(normal * 0.5) != b"\x00" * 6 + b"\x08\x00":
         raise Refuse("flush-to-zero")
-    from discopt._tape_nlp_evaluator import tape_backend_requested
+    from discopt._tape_nlp_evaluator import TapeNLPEvaluator, make_evaluator
 
-    if not tape_backend_requested():
-        raise Refuse("objective evaluator outside the premise")
+    if model is not None:
+        # The evaluator that prices verified points must be the native tape.
+        try:
+            native = make_evaluator(model)
+        except Exception:
+            raise Refuse("no native objective evaluator") from None
+        if not isinstance(native, TapeNLPEvaluator):
+            raise Refuse("objective evaluator outside the premise")
 
 
 def _gamma(k):
@@ -1121,18 +1127,9 @@ def evaluation_error(model, radial, state):
     the numerical-safety chapter: each operation adds its rounding error to the
     propagated operand errors. Unsupported operations and unbounded inputs refuse.
     """
-    _evaluation_platform()
+    _evaluation_platform(model)
     if any(int(v.size) != 1 for v in model._variables):
         raise Refuse("array variables in objective evaluation")
-    # The premise is the tape's binary64 evaluation, which the verifier uses.
-    from discopt._tape_nlp_evaluator import TapeNLPEvaluator, make_evaluator
-
-    try:
-        native = make_evaluator(model)
-    except Exception:
-        raise Refuse("no native objective evaluator") from None
-    if not isinstance(native, TapeNLPEvaluator):
-        raise Refuse("objective evaluator outside the premise")
     from discopt._relax.model_utils import flat_variable_bounds
 
     lb, ub = flat_variable_bounds(model)
@@ -1141,16 +1138,30 @@ def evaluation_error(model, radial, state):
     tiny = _TINY
     # The tape may reassociate sums, split summands and distribute constant
     # factors over sums. Under those rewrites the magnitudes below do not
-    # change, but the operation count can: at most n^2 for n literal nodes.
+    # change, but the operation count can: at most n (d + 1) for n expanded
+    # nodes at depth at most d.
     # Every n-ary sum and product is charged gamma for that count.
-    seen, stack = set(), [radial.expression]
+    # The tape may also expand shared subexpressions, so the count is over the
+    # expanded tree: occurrences, not distinct nodes.
+    occurrences, stack = {}, [(radial.expression, False)]
     while stack:
-        state.visit()
-        n = stack.pop()
-        if n.identity not in seen:
-            seen.add(n.identity)
-            stack.extend(n.children)
-    rewritten = len(seen) ** 2
+        n, ready = stack.pop()
+        if n.identity in occurrences:
+            continue
+        if not ready:
+            state.visit()
+            stack.append((n, True))
+            stack.extend((c, False) for c in n.children)
+            continue
+        count = 1 + sum(occurrences[c.identity][0] for c in n.children)
+        depth = 1 + max((occurrences[c.identity][1] for c in n.children), default=0)
+        if count > 2**22:
+            raise Refuse("expanded objective size")
+        occurrences[n.identity] = count, depth
+    # Distributing constant factors adds at most one operation per ancestor
+    # level for each expanded node.
+    count, depth = occurrences[radial.expression.identity]
+    rewritten = count * (depth + 1)
 
     def leaves(x, kind):
         # Flatten nested sums (with signs) or products into one n-ary operation.
@@ -1199,14 +1210,20 @@ def evaluation_error(model, radial, state):
             parts.append((IV.point(d).hi, squared[0].children[0]))
         if not parts:
             return None
-        errors, sizes = Decimal(0), Decimal(0)
+        errors, sizes, under = Decimal(0), Decimal(0), Decimal(0)
         for d, base in parts:
             a, e = walk(base)
             m = _UP.add(_magnitude(a), e)
             errors = _UP.add(errors, _UP.multiply(d, _UP.multiply(e, e)))
             sizes = _UP.add(sizes, _UP.multiply(d, _UP.multiply(m, m)))
+            # An underflowed square or product is later scaled by d and its
+            # reciprocal folds: at most max(d, 1/d) * max(1, m^2) per injection.
+            weight = max(d, _UP.divide(1, d)) if d else Decimal(1)
+            under = _UP.add(
+                under, _UP.multiply(weight, max(Decimal(1), _UP.multiply(m, m)))
+            )
         rel = _UP.add(_gamma(rewritten), _UP.multiply(2, _LIBM))
-        under = _UP.multiply(_UP.multiply(len(parts) + 1, rewritten), _TINY)
+        under = _UP.multiply(_UP.multiply(under, rewritten), _TINY)
         return _UP.add(
             _UP.add(_NEAR.next_plus(_NEAR.sqrt(errors)), _NEAR.next_plus(_NEAR.sqrt(under))),
             _UP.multiply(rel, _NEAR.next_plus(_NEAR.sqrt(sizes))),
@@ -1441,13 +1458,13 @@ def root_certificate(model, lb, ub, deadline=None, *, refine=False):
     state = _STATE.get()
     if state is None or model._objective is None:
         return None
-    try:
-        # A cached certificate is used only while its premise still holds.
-        _evaluation_platform()
-    except Refuse:
-        return None
     capture = state.radial_cache.get(id(model._objective.expression))
     if capture is None:
+        return None
+    try:
+        # A cached certificate is used only while its premise still holds.
+        _evaluation_platform(model)
+    except Refuse:
         return None
     expr, variables, radial, cached = capture
     if radial.sense is not model._objective.sense or radial.layout != tuple(
@@ -1518,12 +1535,12 @@ def keep_literal_objective(model):
     state = _STATE.get()
     if state is None or model._objective is None:
         return False
-    try:
-        _evaluation_platform()
-    except Refuse:
-        return False
     capture = state.radial_cache.get(id(model._objective.expression))
     if capture is None or capture[3] is None:
+        return False
+    try:
+        _evaluation_platform(model)
+    except Refuse:
         return False
     expr, variables, radial, certificate = capture
     if radial.sense is not model._objective.sense or radial.layout != tuple(

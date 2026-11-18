@@ -639,16 +639,48 @@ def test_radial_root_pays_tape_distribution_of_constant_scales():
     assert certificate.lower <= _native_objective(m, [0.5])
 
 
-def test_radial_premise_is_rechecked_before_reuse(monkeypatch):
-    import discopt._tape_nlp_evaluator as tape
-
+def test_radial_premise_is_rechecked_before_reuse():
+    # Reviewer's case: a row the tape cannot compile, added after capture,
+    # moves pricing to another evaluator; the certificate is no longer used.
     m = _steep_radial_model()
     with ce.solve_scope():
         ce.prepare_radial(m)
         assert ce.root_certificate(m, [1.0], [1.001]) is not None
-        monkeypatch.setattr(tape, "tape_backend_requested", lambda: False)
+        assert ce.keep_literal_objective(m)
+        x = m._variables[0]
+        m.subject_to(dm.custom(lambda v: v)(x) <= 2)
         assert ce.root_certificate(m, [1.0], [1.001]) is None
         assert not ce.keep_literal_objective(m)
+
+
+def test_radial_root_pays_expanded_shared_sums():
+    # Reviewer's case: t = x doubled 11 times by t = t + t is 28 distinct
+    # nodes but 2048 additions once the tape expands it.
+    A = 2.0**52
+    m = Model()
+    x = m.continuous("x", lb=0.5, ub=0.500001)
+    r = dm.sqrt((1 + 1e-4 * x) ** 2)
+    t = x
+    for _ in range(11):
+        t = t + t
+    m.minimize(A + 0.5 * t + (1 + r) * dm.exp(-r))
+    with ce.solve_scope():
+        ce.prepare_radial(m)
+        certificate = ce.root_certificate(m, [0.5], [0.500001])
+    assert certificate is None or certificate.lower <= _native_objective(m, [0.5])
+
+
+def test_weighted_square_underflow_is_paid():
+    # Reviewer's case: y^2 underflows to zero before the weight 1e40.
+    m = Model()
+    x = m.continuous("x", lb=0.0, ub=1e-7)
+    y = (1e-154 + 1e-156 * x) - (1e-154 - 1.5e-162)
+    r = dm.sqrt(1e40 * y**2)
+    m.minimize(-((1 + 1e142 * r) * dm.exp(-1e142 * r)))
+    with ce.solve_scope():
+        ce.prepare_radial(m)
+        certificate = ce.root_certificate(m, [0.0], [1e-7])
+    assert certificate is None or certificate.lower <= _native_objective(m, [0.0])
 
 
 def test_containment_refuses_unrepresentable_widening():
@@ -666,4 +698,4 @@ def test_kernel_centre_in_the_box_keeps_the_charge_small():
     state = ce.Budget()
     radial = ce.capture_radial(m, state)
     radial.box = tuple((ce._accepted(lo, -1), ce._accepted(hi, 1)) for lo, hi in radial.box)
-    assert ce.evaluation_error(m, radial, state) < 1e-9
+    assert ce.evaluation_error(m, radial, state) < 1e-8
