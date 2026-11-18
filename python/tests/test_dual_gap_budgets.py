@@ -604,14 +604,59 @@ def test_carrier_witness_is_the_smallest_binary64_above_the_optimum():
     assert result is not None and result.objective == result.bound == 2.0**30 + 0.0625
 
 
+def _epigraph_model():
+    m = Model()
+    x = m.integer("x", lb=0, ub=3)
+    t = m.continuous("t", lb=-math.inf, ub=math.inf)
+    m.subject_to((x - 1.25) ** 2 - t <= 0)
+    m.minimize(t)
+    return m
+
+
 def test_known_point_below_the_optimum_refuses():
     from types import SimpleNamespace
 
-    m = _offset_model(0.0)
-    m._last_solve_result = SimpleNamespace(objective=0.0625 - 2e-9)
+    # The verifier accepts t = 0.0625 - 5e-7 at x = 1, below m - 1e-9.
+    m = _epigraph_model()
+    m._last_solve_result = SimpleNamespace(x={"x": 1.0, "t": 0.0625 - 5e-7})
     assert step(m, 10, 1e-4, None) is None
-    m._last_solve_result = SimpleNamespace(objective=0.0625 - 1e-10)
+    m._last_solve_result = SimpleNamespace(x={"x": 1.0, "t": 0.0625 - 1e-10})
     assert step(m, 10, 1e-4, None) is not None
+
+
+def test_earlier_point_is_repriced_on_the_current_model():
+    # A stale objective from before the model changed does not refuse.
+    from types import SimpleNamespace
+
+    m = _offset_model(1.0)
+    m._last_solve_result = SimpleNamespace(objective=0.0625, x={"x": 1.0})
+    result = step(m, 10, 1e-4, None)
+    assert result is not None and result.objective == 1.0625
+
+
+def test_unrepresentable_carrier_optimum_rounds_the_witness_up():
+    m = Model()
+    x = m.integer("x", lb=0, ub=3)
+    t = m.continuous("t", lb=-math.inf, ub=math.inf)
+    m.subject_to(((x - 1.25) ** 2 + 1e-17) - t <= 0)
+    m.minimize(t)
+    exact = engine(m).run().exact_lower
+    assert F(float(exact)) != exact
+    result = step(m, 10, 1e-4, None)
+    assert result is not None and F(result.objective) > exact >= F(result.bound)
+    assert F(result.objective) - F(result.bound) <= F(1, 10**9)
+
+
+def test_recentred_twin_does_not_publish_its_own_optimum():
+    # Reviewer's case: in the recentred coordinates the exact optimum differs
+    # from the original model's price of the same witness by 2.9e-8.
+    c = 2.0**30
+    m = Model()
+    x = m.integer("x", lb=c, ub=c + 3)
+    m.minimize(64 * (0.1 * x - 0.1 * c - 0.075) ** 2 + 100)
+    result = m.solve(time_limit=30)
+    assert result.algorithm_route != "dual-gap-budgets"
+    assert "dual_gap_budgets" not in (result.solver_stats or {})
 
 
 def test_published_gap_is_capped_by_a_smaller_absolute_tolerance():
@@ -619,9 +664,10 @@ def test_published_gap_is_capped_by_a_smaller_absolute_tolerance():
     m = _offset_model(1e-17)
     got = engine(m).run()
     assert F(float(got.exact_lower)) != got.exact_lower
-    assert step(m, 10, 1e-4, 1e-18) is None
+    # The witness is 3.9e-18 from m but the published pair is 1.4e-17 wide.
+    assert step(m, 10, 1e-4, 5e-18) is None
     assert step(m, 10, 1e-4, None) is not None
-    result = step(_offset_model(0.0), 10, 1e-4, 1e-18)
+    result = step(_offset_model(0.0), 10, 1e-4, 5e-18)
     assert result is not None and result.objective == result.bound == 0.0625
 
 

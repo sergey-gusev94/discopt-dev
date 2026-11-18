@@ -1071,6 +1071,24 @@ class Engine:
         return self.result
 
 
+def _known_price(model, variables, verify_point):
+    """The current native price of the model's earlier solved point, or None."""
+    import numpy as np
+
+    old = getattr(model, "_last_solve_result", None)
+    x = getattr(old, "x", None)
+    if not isinstance(x, dict) or any(v.name not in x for v in variables):
+        return None
+    try:
+        flat = np.asarray([float(np.asarray(x[v.name])) for v in variables])
+    except (TypeError, ValueError):
+        return None
+    checked = verify_point(model, flat, with_objective=True)
+    if not checked.ok or checked.objective is None or not math.isfinite(checked.objective):
+        return None
+    return float(checked.objective)
+
+
 def _rounded(q, direction):
     """The binary64 nearest ``q`` on the side of ``direction``, or refuse."""
     value = float(q)
@@ -1136,10 +1154,17 @@ def step(model, time_limit, gap_tolerance, abs_gap_tolerance, allowed=True):
         upper = float(checked.objective)
         if not math.isfinite(upper) or abs(F(upper) - m) > epsilon:
             raise Refuse("native objective precision")
-        # A known point below m - epsilon would contradict the exception.
-        old = getattr(model, "_last_solve_result", None)
-        known = getattr(old, "objective", None)
-        if known is not None and math.isfinite(float(known)) and F(float(known)) < m - epsilon:
+        # A known point of this model below m - epsilon contradicts the
+        # exception. The earlier result's point is repriced on the current model.
+        known = _known_price(model, source.variables, verify_point)
+        if known is not None and F(known) < m - epsilon:
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "dual-gap-budgets refused: a known point at %r lies below the exact optimum %r",
+                known,
+                float(m),
+            )
             raise Refuse("known point below the certificate")
         # The largest binary64 at most m; a native price below it lowers the
         # published bound to that price, which the certificate also proves.
