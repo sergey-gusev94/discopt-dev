@@ -58,6 +58,7 @@ from discopt.modeling.core import (
     Variable,
     VarType,
 )
+from discopt.solvers._publication import recentred_inner
 
 logger = logging.getLogger(__name__)
 
@@ -732,7 +733,10 @@ def solve_recentred(outer: Model, rc: Recentring, solve_args: dict[str, Any]) ->
 
     _prepare_pump_floors(outer, rc, args)
     rc.model._recentre_inner = True  # type: ignore[attr-defined]
-    result = rc.model.solve(**args)
+    # No proved optimum is published from inside the twin's solve
+    # (``solvers/_publication.py``, "Recentred inner solves").
+    with recentred_inner():
+        result = rc.model.solve(**args)
     if not isinstance(result, SolveResult):  # the call site excludes streaming solves
         raise TypeError(f"recentring expected a SolveResult, got {type(result).__name__}")
 

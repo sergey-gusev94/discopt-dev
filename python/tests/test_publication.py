@@ -249,3 +249,43 @@ def test_grid_counts_takes_start_points_through_the_solver(monkeypatch):
     assert cheaper is not None
     again = solve_model(m, time_limit=20, initial_point=cheaper)
     assert not str(again.algorithm_route).startswith("grid-counts")
+
+
+def test_no_proved_optimum_is_published_inside_a_recentred_solve():
+    from discopt.solvers._publication import recentred_inner
+
+    m = _model()
+    assert _publish(m, 0.0) == (0.0, 0.0)
+    # Any model solved inside the twin's solve, the twin itself or one derived
+    # from it, refuses; the mark ends with the twin's solve.
+    with recentred_inner():
+        assert _publish(m, 0.0) is None
+    assert _publish(m, 0.0) == (0.0, 0.0)
+    m._recentre_inner = True
+    assert _publish(m, 0.0) is None
+
+
+@pytest.mark.parametrize("integer_quadratic", ["1", "0"])
+def test_a_recentred_solve_publishes_no_bound_above_the_original_price(
+    monkeypatch, integer_quadratic
+):
+    from fractions import Fraction
+
+    from discopt.solvers._publication import closing_epsilon
+    from discopt.validation.feasibility import verify_point
+
+    # On the twin, integer-quadratic (or, with it off, finite-fibers) proved the
+    # twin's optimum 100.04, while the original model prices the same witness
+    # 2.9e-8 lower.
+    monkeypatch.setenv("DISCOPT_INTEGER_QUADRATIC", integer_quadratic)
+    c = 2.0**30
+    m = dm.Model()
+    x = m.integer("x", lb=c, ub=c + 3)
+    m.minimize(64 * (0.1 * x - 0.1 * c - 0.075) ** 2 + 100)
+    result = m.solve(time_limit=30)
+    assert not str(result.algorithm_route).startswith(("integer-quadratic", "finite-fibers"))
+    assert result.status == "optimal" and result.bound_valid
+    checked = verify_point(m, np.asarray([float(result.x["x"])]), with_objective=True)
+    assert checked.ok
+    excess = Fraction(float(result.bound)) - Fraction(float(checked.objective))
+    assert excess <= closing_epsilon(None)
