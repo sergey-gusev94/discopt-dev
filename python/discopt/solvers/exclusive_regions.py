@@ -6,18 +6,17 @@ never a certificate. Refusal changes no model, solve argument, or route budget.
 
 from __future__ import annotations
 
-import ctypes
 import heapq
 import logging
 import math
 import os
-import platform
-import sys
 import threading
 import time
 from dataclasses import dataclass
 from fractions import Fraction as Q
 from itertools import combinations
+
+from discopt.solvers._publication import MAX_MATRIX_CHECK_TERMS
 
 _MAX_BITS = 4096
 _SCALE = 1 << 40
@@ -68,8 +67,19 @@ def bound_allowance(side):
     return (threshold + 2 * _ROUND * magnitude + 4 * _TINY) / (1 - _ROUND)
 
 
-def row_allowance(scale, error, derivative_error=Q(0)):
-    threshold = max(_RAW_ROW_TOL, _ABS_TOL * (scale + derivative_error))
+def row_allowance(scale, error, derivative_error, terms):
+    magnitude = scale + derivative_error
+    # The matrix/exit check sums the term magnitudes. Pay its separate
+    # absolute tolerance and inflate the computed sum and threshold.
+    mass = terms * magnitude
+    if mass > Q(float.fromhex("0x1.fffffffffffffp+1023")) / 4:
+        raise Refusal("matrix row scale overflow")
+    matrix_band = (_ABS_TOL + Q(1e-9) * mass) * (1 + Q(1, 2**38))
+    # Up to 1000 products and the sum of their rounded terms, including
+    # the final subtraction on an accepted row. The absolute floor covers
+    # gradual underflow. The literal tape's error is charged separately.
+    matrix_band += Q(1, 2**41) * mass
+    threshold = max(_RAW_ROW_TOL, _ABS_TOL * magnitude, matrix_band)
     return threshold * (1 + _ROUND) + error + _TINY
 
 
@@ -984,6 +994,8 @@ def floating_allowances(tree, box, budget):
         budget.poll()
         if t[0] == "v":
             if t[1] not in roles:
+                if len(roles) == MAX_MATRIX_CHECK_TERMS:
+                    raise Refusal("matrix row term limit")
                 roles[t[1]] = len(roles)
                 boxes.append(box[t[1]])
             return ("v", roles[t[1]])
@@ -1066,7 +1078,7 @@ def floating_allowances(tree, box, budget):
     gamma = count * u
     if gamma >= Q(1, 4):
         raise Refusal("derivative roundoff count")
-    result = row_error, checked(error + gamma * (d + error) / (1 - gamma))
+    result = row_error, checked(error + gamma * (d + error) / (1 - gamma)), len(roles)
     budget.floating_cache[identity] = result
     return result
 
@@ -1081,8 +1093,8 @@ def polynomial_allowance(poly, tree, box, budget):
                     term = term * Interval(*box[other])
             gradient[var] = gradient.get(var, Interval(Q(0), Q(0))) + term
     scale = max([Q(1)] + [(g * Interval(*box[j])).magnitude() for j, g in gradient.items()])
-    error, derivative_error = floating_allowances(tree, box, budget)
-    return row_allowance(scale, error, derivative_error)
+    error, derivative_error, terms = floating_allowances(tree, box, budget)
+    return row_allowance(scale, error, derivative_error, terms)
 
 
 @dataclass(frozen=True)
@@ -1163,8 +1175,8 @@ def envelope(source, budget):
                         - norm2
                     ) + Interval(m.extra, m.extra)
                     scale_value = max(scale_value, m.scale * (derivative_y * y).magnitude())
-                    err, derivative_error = floating_allowances(source.trees[row], sector, budget)
-                    max_row_nu = max(max_row_nu, row_allowance(scale_value, err, derivative_error))
+                    err, derivative_error, terms = floating_allowances(source.trees[row], sector, budget)
+                    max_row_nu = max(max_row_nu, row_allowance(scale_value, err, derivative_error, terms))
                 allowances[row] = max_row_nu
                 t = Interval(m.alpha, m.alpha) + Interval(m.beta, m.beta) * Interval(
                     1 - eta, 1 + eta
@@ -1232,20 +1244,12 @@ def certify(model, *, deadline, joint=True, _shared_import_seconds=None):
     # documented <1 ulp pow implementation on the benchmark's two glibc builds:
     # https://github.com/bminor/glibc/blob/release/2.34/master/sysdeps/ieee754/dbl-64/e_pow.c
     # https://github.com/bminor/glibc/blob/release/2.39/master/sysdeps/ieee754/dbl-64/e_pow.c
-    if (
-        platform.machine() != "x86_64"
-        or platform.libc_ver() not in [("glibc", "2.34"), ("glibc", "2.39")]
-        or sys.float_info.mant_dig != 53
-        or sys.float_info.rounds != 1
-    ):
+    from discopt.solvers._float_environment import glibc_version, standard_float_environment
+
+    if not standard_float_environment():
+        raise Refusal("unsupported floating-point environment or rounding mode")
+    if glibc_version() not in ("2.34", "2.39"):
         raise Refusal("unverified floating evaluation platform")
-    # float_info.rounds describes interpreter startup, not a later fesetround.
-    # FE_TONEAREST is zero on the admitted x86_64 glibc platforms.
-    try:
-        if ctypes.CDLL(None).fegetround() != 0:
-            raise Refusal("non-nearest floating rounding")
-    except AttributeError:
-        raise Refusal("unavailable floating rounding check") from None
     start = time.perf_counter()
     budget = Budget(deadline)
     source = capture(model, budget)

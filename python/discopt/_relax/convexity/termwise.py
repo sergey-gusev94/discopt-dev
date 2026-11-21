@@ -13,6 +13,7 @@ import os
 import time
 
 from discopt.modeling.core import BinaryOp, Constant, Constraint, FunctionCall, UnaryOp, Variable
+from discopt.solvers._float_environment import glibc_version, standard_float_environment
 from .lattice import Curvature, ExprInfo, Sign
 
 Q = Fraction
@@ -480,6 +481,8 @@ def prepare(model, deadline=None) -> State | None:
     try:
         work.charge()  # An expired caller must not even inspect the row list.
         model._termwise_proofs = None
+        if not standard_float_environment():
+            raise Refuse("unsupported floating-point environment")
         state = _prepare(model, work)
     except Refuse:
         model._termwise_proofs = None
@@ -1230,29 +1233,8 @@ _PIECES = 4
 _SPLIT_COLUMNS = 4
 
 
-def _nearest_rounding():
-    """Round-to-nearest in the x87 control word (glibc's ``fegetround``).
-
-    Premise, not checked: the SSE control register (MXCSR) is also at its
-    default, round-to-nearest without flush-to-zero or denormals-are-zero, as
-    Python and NumPy leave it.
-    """
-    import ctypes
-    import platform
-
-    if platform.machine() != "x86_64" or platform.system() != "Linux":
-        return False
-    try:
-        # FE_TONEAREST is zero on x86_64 glibc.
-        return ctypes.CDLL(None).fegetround() == 0
-    except (AttributeError, OSError):
-        return False
-
-
 def _libm_premise():
-    import platform
-
-    return _nearest_rounding() and platform.libc_ver() in (("glibc", "2.34"), ("glibc", "2.39"))
+    return standard_float_environment() and glibc_version() in ("2.34", "2.39")
 
 
 def _split(interval):
@@ -1361,7 +1343,7 @@ def _objective_error(model, indices, box, work):
         raise Refuse("objective evaluator") from None
     if type(evaluator) is not TapeNLPEvaluator:
         raise Refuse("objective evaluator")
-    if not _nearest_rounding():
+    if not standard_float_environment():
         raise Refuse("objective rounding mode")
     premise = []
 

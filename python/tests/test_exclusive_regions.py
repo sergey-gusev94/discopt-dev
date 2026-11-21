@@ -352,7 +352,7 @@ def test_derivative_rounding_and_objective_cancellation_are_paid():
     x = ("v", 0)
     term = ("*", ("q", Q(1 << 40)), x)
     tree = ("-", ("+", term, x), term)
-    value_error, derivative_error = er.floating_allowances(tree, [(Q(1), Q(2))], budget())
+    value_error, derivative_error, _ = er.floating_allowances(tree, [(Q(1), Q(2))], budget())
     assert value_error > 0 and derivative_error > 0
     m = example()
     t = m._variables[-1]
@@ -365,8 +365,9 @@ def test_derivative_rounding_and_objective_cancellation_are_paid():
 
 def test_changed_native_rounding_mode_refuses():
     import ctypes
+    import platform
 
-    if sys.platform != "linux" or er.platform.machine() != "x86_64":
+    if sys.platform != "linux" or platform.machine() != "x86_64":
         pytest.skip("admitted glibc floating environment")
     library = ctypes.CDLL(None)
     previous = library.fegetround()
@@ -714,3 +715,11 @@ def test_unused_return_verification_budget_is_not_charged(monkeypatch):
         assert 59.95 < kwargs["time_limit"] <= 60.0
     finally:
         er.cleanup(m)
+
+
+def test_matrix_row_term_limit_counts_literal_columns():
+    rows = [("v", i) for i in range(1001)]
+    box = [(Q(0), Q(1))] * 1001
+    assert er.floating_allowances(("sum", *rows[:-1]), box, budget())[2] == 1000
+    with pytest.raises(er.Refusal, match="matrix row term limit"):
+        er.floating_allowances(("sum", *rows), box, budget())

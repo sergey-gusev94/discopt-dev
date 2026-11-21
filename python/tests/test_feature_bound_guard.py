@@ -232,7 +232,7 @@ def test_a_solve_nested_in_a_direct_call_leaves_its_record_open(monkeypatch):
     assert _publication._feature_bounds().get() is None
 
 
-def test_the_verifier_price_replaces_an_unchecked_reported_price(record):
+def test_the_reported_price_can_cross_even_when_the_verifier_price_does_not(record):
     m = dm.Model()
     z = m.binary("z")
     m.subject_to(1e8 * z <= 0)
@@ -240,7 +240,8 @@ def test_the_verifier_price_replaces_an_unchecked_reported_price(record):
     _publication.record_feature_bound("floor", -2e-12, m)
     # The reported -5e-6 is the raw price; the verifier prices the point at 0.
     result = SolveResult(status="optimal", objective=-5e-6, bound=-2e-12, x={"z": np.array(5e-6)})
-    assert _publication.check_feature_bounds(m, result) == []
+    assert _publication.check_feature_bounds(m, result) == ["floor"]
+    assert result.bound is None
 
 
 def test_a_closed_record_is_not_checked(record):
@@ -260,3 +261,110 @@ def test_the_digest_tells_summation_axes_apart():
         return m
 
     assert _publication.problem_digest(build(0)) != _publication.problem_digest(build(1))
+
+
+@pytest.mark.parametrize("sense", ["min", "max"])
+def test_crossed_seed_withdraws_a_bound_even_after_the_incumbent_is_repriced(record, sense):
+    from discopt._rust import PyTreeManager
+
+    m = _model(sense)
+    if sense == "max":
+        m.maximize(-m._variables[0])
+    tree = PyTreeManager(1, [0.0], [1.0], [], [], "best_first")
+
+    route = _publication.open_solve_route()
+    try:
+        tree.initialize()
+        assert tree.inject_incumbent(np.array([0.2]), 0.2)
+        assert _publication.seed_feature_bound(
+            "bad-start", m, tree, 0.1, starts=[np.array([0.0])]
+        ) is None
+        assert _publication.seed_feature_bound("bad-tree-price", m, tree, 0.3) is None
+        seed = _publication.seed_feature_bound("test-seed", m, tree, 0.1)
+        assert seed is not None and not seed.crossed
+        assert tree.inject_incumbent(np.array([0.1]), np.nextafter(0.1, 0.0))
+    finally:
+        _publication.close_solve_route(route)
+    assert seed.crossed
+    sign = 1 if sense == "min" else -1
+    result = SolveResult(
+        status="optimal", objective=sign * 0.2, bound=sign * 0.05,
+        x={"x": np.array(0.2)},
+    )
+    result.root_bound = sign * 0.04
+    assert _publication.check_feature_bounds(m, result) == ["test-seed"]
+    assert result.bound is None and result.root_bound is None
+    assert result.status == "feasible" and not result.gap_certified
+
+    # The same evidence is kept when the final route reports neither price.
+    result = SolveResult(status="node_limit", objective=None, bound=sign * 0.05)
+    result.root_bound = sign * 0.04
+    assert _publication.check_feature_bounds(m, result) == ["test-seed"]
+    assert result.bound is None and result.root_bound is None
+
+
+def test_sse_rounding_is_checked_independently_of_x87():
+    import ctypes
+
+    from discopt.solvers._float_environment import standard_float_environment
+
+    if not standard_float_environment():
+        pytest.skip("requires the default glibc x86-64 environment")
+    libc = ctypes.CDLL(None)
+    original = ctypes.create_string_buffer(32)
+    assert libc.fegetenv(original) == 0
+    changed = ctypes.create_string_buffer(original.raw, 32)
+    mxcsr = int.from_bytes(original.raw[28:32], "little")
+    changed[28:32] = (mxcsr | 0x4000).to_bytes(4, "little")  # SSE round upward
+    try:
+        assert libc.fesetenv(changed) == 0
+        assert libc.fegetround() == 0
+        assert not standard_float_environment()
+    finally:
+        libc.fesetenv(original)
+    assert standard_float_environment()
+
+
+def test_lift_route_refuses_added_rows_before_search_and_clears_its_scope(monkeypatch):
+    import discopt.solver as solver
+
+    m = dm.Model()
+    x = m.continuous("x", lb=0, ub=2)
+    y = m.continuous("y", lb=1, ub=2)
+    m.subject_to(x**2 / y >= 0.5)
+    row = m._constraints[0]
+    m.minimize(x + y)
+    apply_lift = _publication.apply_lift
+    observed = []
+
+    def watch_lift(source, proposed):
+        assert not _publication.is_lifted()
+        output = apply_lift(source, proposed)
+        if output is not source:
+            observed.append(_publication.is_lifted())
+        return output
+
+    monkeypatch.setattr(_publication, "apply_lift", watch_lift)
+    augmented = m.clone()
+    xx = augmented._variables[0]
+    augmented.subject_to(xx <= 2)
+    with pytest.raises(_publication.LiftedRowsRefused) as refusal:
+        with _publication.require_unlifted_rows() as guard:
+            solver.solve_model(augmented, time_limit=10, max_nodes=2, threads=1)
+    assert refusal.value.guard is guard
+    assert not observed and not _publication.is_lifted()
+
+    # An unchanged affine row is safe to carry through the real rewrite.
+    with _publication.require_unlifted_rows(preserved_rows=augmented._constraints[1:]):
+        solver.solve_model(augmented, time_limit=10, max_nodes=2, threads=1)
+    assert observed and all(observed)
+    assert not _publication.is_lifted()
+
+    # Affine syntax can also be redistributed by the factorable pass.
+    augmented.subject_to(3 * (xx + augmented._variables[1]) <= 9)
+    with pytest.raises(_publication.LiftedRowsRefused) as refusal:
+        with _publication.require_unlifted_rows(preserved_rows=augmented._constraints[2:]) as guard:
+            solver.solve_model(augmented, time_limit=10, max_nodes=2, threads=1)
+    assert refusal.value.guard is guard
+    assert m._constraints[0] is row and len(m._constraints) == 1
+    assert not _publication.is_lifted()

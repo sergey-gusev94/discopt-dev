@@ -9,11 +9,11 @@ no bound is proved by assuming the box it is trying to establish.
 from __future__ import annotations
 
 import math
-import platform
 from fractions import Fraction as Q
-from functools import lru_cache
 
 import numpy as np
+
+from discopt.solvers._float_environment import glibc_version, standard_float_environment
 
 from .chordal_shor import Refusal, rational
 
@@ -33,28 +33,8 @@ def trig_ulp_limit(version, machine):
     return 4 * _GLIBC_SCALAR_ULPS.get(version, 0) if machine == "x86_64" else 0
 
 
-@lru_cache(maxsize=1)
-def _native_libm():
-    import ctypes
-
-    try:
-        native = ctypes.CDLL(None)
-        native.gnu_get_libc_version.restype = ctypes.c_char_p
-        native.fegetround.restype = ctypes.c_int
-        return (
-            native.gnu_get_libc_version().decode("ascii"),
-            platform.machine(),
-            native.fegetround,
-        )
-    except (AttributeError, OSError, UnicodeError):
-        return None
-
-
 def trig_premise():
-    native = _native_libm()
-    return bool(
-        native is not None and trig_ulp_limit(native[0], native[1]) and native[2]() == 0
-    )  # x86_64 FE_TONEAREST
+    return standard_float_environment() and bool(trig_ulp_limit(glibc_version(), "x86_64"))
 
 
 def _flup(x):
@@ -301,8 +281,7 @@ def accepted_domain(model, problem, budget):
 
     if type(make_evaluator(model)) is not TapeNLPEvaluator:
         raise Refusal("unsupported acceptance evaluator")
-    native = _native_libm()
-    if native is None or native[2]() != 0:
+    if not standard_float_environment():
         raise Refusal("unknown native rounding premise")
     from discopt import solver
     from discopt.validation import feasibility as verifier

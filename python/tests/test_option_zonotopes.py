@@ -761,9 +761,8 @@ def test_amplified_underflow_is_paid_before_publication(monkeypatch):
     assert all(sum(Q(v)*Q(float(point[i])) for i,v in c.items()) <= Q(b) for c,b in cuts)
 
 
-def test_rounding_environment_refusal_precedes_capture(monkeypatch):
+def test_rounding_environment_refusal_precedes_capture():
     import ctypes
-    import discopt._relax.option_zonotopes as feature
 
     libc = ctypes.CDLL(None)
     original = libc.fegetround()
@@ -778,9 +777,6 @@ def test_rounding_environment_refusal_precedes_capture(monkeypatch):
     finally:
         libc.fesetround(original)
     assert model_fingerprint(m) == before
-    monkeypatch.setattr(feature, "_gradual_underflow", lambda: False)
-    with pytest.raises(Refusal, match="subnormal mode"):
-        prepare(m)
 
 
 def test_in_tree_absolute_row_boundary_is_in_the_cut_envelope():

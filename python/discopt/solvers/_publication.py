@@ -41,6 +41,10 @@ _logger = logging.getLogger(__name__)
 #: The exception's cap on the closing gap, in objective units.
 CLOSING_CAP = Fraction(1, 10**9)
 
+#: A certificate that pays the matrix/exit row check through a maximum term
+#: magnitude instead of summing individual term magnitudes needs this cap.
+MAX_MATRIX_CHECK_TERMS = 1000
+
 
 # --- Recentred inner solves -------------------------------------------------------
 #
@@ -69,6 +73,77 @@ def recentred_inner():
 def recentred(model=None) -> bool:
     """Whether a solve of ``model`` here is part of a recentred twin's solve."""
     return bool(_RECENTRED_INNER.get()) or bool(getattr(model, "_recentre_inner", False))
+
+
+# --- Factorable routes -----------------------------------------------------------
+
+_SOLVE_ROUTE = ContextVar("discopt_solve_route", default=None)
+_LIFT_GUARDS = ContextVar("discopt_lift_guards", default=())
+
+
+class LiftedRowsRefused(BaseException):
+    """Unwind the augmented attempt before using a lift that it cannot cover."""
+
+    def __init__(self, guard):
+        self.guard = guard
+
+
+@contextmanager
+def require_unlifted_rows(*, preserved_rows=None):
+    """Guard an augmented solve. Catch refusal outside the solve and retry without rows.
+
+    With preserved_rows, a lift may proceed if all those literal Constraint
+    objects survive. Use this only when the rest of the feature's proof
+    covers the lift. The yielded guard identifies this scope's refusal.
+    """
+    guard = object()
+    rows = None if preserved_rows is None else tuple(preserved_rows)
+    token = _LIFT_GUARDS.set((*_LIFT_GUARDS.get(), (guard, rows)))
+    try:
+        yield guard
+    finally:
+        _LIFT_GUARDS.reset(token)
+
+
+class _SolveRoute:
+    def __init__(self):
+        self.lifted = is_lifted()
+        self.seeds = []
+
+
+def open_solve_route():
+    """Start the search's route and seed observation scope."""
+    return _SOLVE_ROUTE.set(_SolveRoute())
+
+
+def close_solve_route(token):
+    """Latch the crossing flags and release the search's trees."""
+    route = _SOLVE_ROUTE.get()
+    _SOLVE_ROUTE.reset(token)
+    for seed in route.seeds:
+        seed.finish()
+
+
+def is_lifted() -> bool:
+    """Whether this search has applied a factorable lift or is nested in one."""
+    route = _SOLVE_ROUTE.get()
+    return route is not None and route.lifted
+
+
+def apply_lift(source, lifted):
+    """Check an actual lift before the solver uses its new rows or objective."""
+    if lifted is source:
+        return lifted
+    guards = _LIFT_GUARDS.get()
+    if guards:
+        live = {id(row) for row in lifted._constraints}
+        for guard, rows in guards:
+            if rows is None or any(id(row) not in live for row in rows):
+                raise LiftedRowsRefused(guard)
+    route = _SOLVE_ROUTE.get()
+    if route is not None:
+        route.lifted = True
+    return lifted
 
 
 #: Largest objective-plus-row tree, counted with every shared subexpression
@@ -427,7 +502,7 @@ class _Record:
     def __init__(self, opener):
         self.open = True
         self.opener = opener  # id of the model whose entry opened it
-        self.items = []  # (name, bound, model)
+        self.items = []  # (name, bound, model, seed)
 
 
 def record_feature_bound(name, bound, model) -> None:
@@ -437,9 +512,62 @@ def record_feature_bound(name, bound, model) -> None:
     restored any rows it added.
     """
     record = _feature_bounds().get()
-    if record is None or not record.open or bound is None or not math.isfinite(float(bound)):
-        return
-    record.items.append((name, float(bound), model))
+    if record is not None and record.open and bound is not None and math.isfinite(float(bound)):
+        record.items.append((name, float(bound), model, None))
+
+
+class _RootSeed:
+    """The tree keeps its lowest incumbent price until the search ends."""
+
+    def __init__(self, tree, lower):
+        self._tree = tree
+        self._lower = lower
+        self._crossed = False
+
+    @property
+    def crossed(self) -> bool:
+        if self._tree is not None and not self._crossed:
+            incumbent = self._tree.incumbent()
+            self._crossed = incumbent is not None and float(incumbent[1]) < self._lower
+        return self._crossed
+
+    def reject(self):
+        self._crossed = True
+
+    def finish(self):
+        # The stored price can only decrease. The last tree price catches a
+        # crossing even if the Python result builder replaces the point.
+        self.crossed
+        self._tree = None
+
+
+def seed_feature_bound(name, model, tree, lower, *, starts=(), evaluator=None, allow_lifted=False):
+    """Install a paid lower bound in tree minimization units, or return None.
+
+    Model owns the certificate in model units. Pass all known model-space
+    points, typically from start_points. The tree's existing price is also
+    checked. The returned token's crossed flag survives the search and is
+    checked again at publication. Only a proof for the live representation
+    can opt in to seeding a lifted tree.
+    """
+    from discopt.modeling.core import ObjectiveSense
+    from discopt.solvers._gap import BOUND_INF
+
+    route = _SOLVE_ROUTE.get()
+    record = _feature_bounds().get()
+    if route is None or record is None or not record.open or (route.lifted and not allow_lifted):
+        return None
+    lower = float(lower)
+    if not math.isfinite(lower) or abs(lower) >= BOUND_INF:
+        return None
+    bound = -lower if model._objective.sense == ObjectiveSense.MAXIMIZE else lower
+    seed = _RootSeed(tree, lower)
+    if seed.crossed or starts_beat(model, starts, bound, evaluator=evaluator):
+        return None
+    tree.seed_root_bound(lower)
+    route.seeds.append(seed)
+    record.items.append((name, bound, model, seed))
+    return seed
 
 
 def open_feature_bounds(model) -> None:
@@ -476,12 +604,15 @@ def close_feature_bounds(model=None) -> None:
 
 
 def _checked_price(model, result):
-    """The final incumbent's value: its price at the original model's verifier,
-    or the reported objective when the point cannot be checked."""
+    """Return (verifier price or fallback, maximize, reported price).
+
+    Prices are exact binary64 values in model units. The first element remains
+    the verifier price when available for callers that inspect it directly.
+    """
     from discopt.modeling.core import ObjectiveSense
 
     maximize = model._objective.sense == ObjectiveSense.MAXIMIZE
-    values = []
+    verified = None
     if isinstance(getattr(result, "x", None), dict):
         try:
             from discopt.validation.feasibility import verify_point
@@ -490,12 +621,16 @@ def _checked_price(model, result):
             x = primal_point_from_result(model, result, clamp=False)
             checked = verify_point(model, x, with_objective=True, evaluator=_model_evaluator(model))
             if checked.ok and checked.objective is not None and math.isfinite(checked.objective):
-                values.append(Fraction(float(checked.objective)))
+                verified = Fraction(float(checked.objective))
         except Exception as exc:  # noqa: BLE001 - the reported value is then the only one
             _logger.debug("final incumbent check skipped: %s: %s", type(exc).__name__, exc)
-    if not values:
-        values.append(Fraction(float(result.objective)))
-    return values[0], maximize
+    objective = getattr(result, "objective", None)
+    reported = (
+        Fraction(float(objective))
+        if objective is not None and math.isfinite(float(objective))
+        else None
+    )
+    return verified if verified is not None else reported, maximize, reported
 
 
 def check_feature_bounds(model, result) -> list:
@@ -507,7 +642,8 @@ def check_feature_bounds(model, result) -> list:
     if the result publishes its value (a bound carried from another
     representation, such as a recentred or log-space model). On any crossing,
     a published or root bound that itself crosses the checked value is
-    withdrawn; an independent bound that does not stays. The incumbent stays,
+    withdrawn. A contradicted tree seed also invalidates both bounds regardless
+    of their values, since search decisions may depend on it. The incumbent stays,
     and ``solver_stats`` names the features. Returns their names.
     """
     from discopt.modeling.core import SolveResult
@@ -519,9 +655,7 @@ def check_feature_bounds(model, result) -> list:
         return []
     if model._objective is None:
         return []
-    objective = getattr(result, "objective", None)
-    if objective is None or not math.isfinite(float(objective)):
-        return []
+    mine = []
     try:
         digest = problem_digest(model)
         digests: dict[int, object] = {}
@@ -530,37 +664,56 @@ def check_feature_bounds(model, result) -> list:
             for v in (result.bound if result.bound_valid else None, result.root_bound)
             if v is not None and math.isfinite(float(v))
         }
-        mine = []
-        for name, bound, owner in record.items:
+        for name, bound, owner, seed in record.items:
             if bound in published:
-                mine.append((name, bound))
+                mine.append((name, bound, seed))
                 continue
             if id(owner) not in digests:
                 digests[id(owner)] = problem_digest(owner)
             if digests[id(owner)] == digest:
-                mine.append((name, bound))
+                mine.append((name, bound, seed))
     except Exception:  # noqa: BLE001 - an unreadable model cannot be compared
+        pass
+    if not mine and not any(seed is not None for _, _, _, seed in record.items):
         return []
-    if not mine:
-        return []
-    price, maximize = _checked_price(model, result)
+    verified_or_reported, maximize, reported = _checked_price(model, result)
+    prices = tuple(v for v in (verified_or_reported, reported) if v is not None)
 
     def past(bound):
         if bound is None or not math.isfinite(float(bound)):
             return False
         value = Fraction(float(bound))
-        return value < price if maximize else value > price
+        return any(value < price if maximize else value > price for price in prices)
 
-    crossed = sorted({name for name, bound in mine if past(bound)})
+    crossed = set()
+    flagged = set()
+    for name, bound, seed in mine:
+        if past(bound):
+            crossed.add(name)
+            if seed is not None:
+                seed.reject()
+        if seed is not None and seed.crossed:
+            flagged.add(name)
+    # A seed can influence pruning even if the resulting bound was capped at
+    # the incumbent. The outer solve can also carry a result from a different
+    # representation. Treat both bounds there as dependent on a crossed seed.
+    if record.opener == id(model):
+        flagged.update(
+            name for name, _, _, seed in record.items if seed is not None and seed.crossed
+        )
+    crossed = sorted(crossed | flagged)
     if not crossed:
         return []
-    if result.bound_valid and past(result.bound):
+    if flagged or (result.bound_valid and past(result.bound)):
         result._set_bound(None, valid=False)
         result.gap = None
         result.gap_certified = False
         if result.status == "optimal":
-            result.status = "feasible"
-    if past(getattr(result, "root_bound", None)):
+            result.status = "feasible" if result.x is not None or not flagged else "unknown"
+        elif flagged and result.status == "infeasible":
+            result.status = "unknown"
+            result.infeasibility_certificate = None
+    if flagged or past(getattr(result, "root_bound", None)):
         result.root_bound = None
         result.root_gap = None
     result.solver_stats = dict(result.solver_stats or {})

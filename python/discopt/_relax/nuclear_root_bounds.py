@@ -327,17 +327,12 @@ class _Profile:
     """The union of the original declared and absolute row checkers."""
 
     def __init__(self, nodes):
-        import ctypes
-        import sys
-
         from discopt._tape_nlp_evaluator import pounce_usable, tape_backend_requested
+        from discopt.solvers._float_environment import standard_float_environment
 
-        if sys.platform != "linux" or ctypes.CDLL(None).fegetround() != 0:
+        if not standard_float_environment():
             raise Refuse
         if not tape_backend_requested() or not pounce_usable():
-            raise Refuse
-        tiny = math.ldexp(1.0, -1074)
-        if tiny * 2 == 0 or tiny / tiny != 1 or math.ldexp(1.0, -1022) / 2 == 0:
             raise Refuse
         from discopt.validation.feasibility import ABS_TOL, BOUND_REL_TOL, INT_TOL
 

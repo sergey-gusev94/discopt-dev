@@ -106,6 +106,7 @@ from discopt.solvers import (
     pounce_option_defaults,
 )
 from discopt.solvers import _gap as _gap_mod
+from discopt.solvers import _publication
 from discopt.solvers._pounce_report import report_in_model_sense as _report_in_model_sense
 from discopt.validation.feasibility import (
     SMALL_ROW_ABS_FLOOR as _validation_small_row_abs_floor,
@@ -13136,6 +13137,16 @@ def _tree_manager(n_vars, lb, ub, int_offsets, int_sizes, strategy):
     return tree
 
 
+def _enter_search_scope():
+    return _ROLE1_DEADLINE.set(_ROLE1_DEADLINE.get()), _publication.open_solve_route()
+
+
+def _leave_search_scope(tokens):
+    deadline_token, route_token = tokens
+    _ROLE1_DEADLINE.reset(deadline_token)
+    _publication.close_solve_route(route_token)
+
+
 def _scoped_role1_deadline(fn: _F) -> _F:
     """Scope :data:`_ROLE1_DEADLINE` to one ``solve_model`` call (#1371).
 
@@ -13154,11 +13165,11 @@ def _scoped_role1_deadline(fn: _F) -> _F:
 
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
-        token = _ROLE1_DEADLINE.set(_ROLE1_DEADLINE.get())
+        token = _enter_search_scope()
         try:
             return fn(*args, **kwargs)
         finally:
-            _ROLE1_DEADLINE.reset(token)
+            _leave_search_scope(token)
 
     return cast(_F, wrapper)
 
@@ -17753,7 +17764,9 @@ def solve_model(
             # per-node bound loops below.
             _prereform_model = model
             _prereform_nvars = sum(v.size for v in model._variables)
-            model = factorable_reformulate(model, deadline=_factorable_expired)
+            model = _publication.apply_lift(
+                model, factorable_reformulate(model, deadline=_factorable_expired)
+            )
             if model is _prereform_model:
                 # #1456 item 2: the rewrite abandoned mid-traversal and handed
                 # back the model it was given. Undo the bookkeeping above — a
@@ -19227,7 +19240,7 @@ def solve_model(
                 "denominator and retrying via spatial B&B",
                 result.status,
             )
-            model = cleared
+            model = _publication.apply_lift(model, cleared)
             _pure_continuous_is_convex = False
             _root_is_convex = False
             _root_constraint_mask = None  # stale: cleared constraint is nonconvex

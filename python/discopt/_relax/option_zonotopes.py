@@ -252,7 +252,7 @@ def _check_unbounded_row(parsed, side, limits, occurrences, work):
         raise Refusal("unbounded scaled row")
 
 
-def capture(model, work):
+def capture(model, work, *, row_indices=None):
     """Read native model rows. Unsupported nonlinear rows are not premises."""
     import numpy as np
 
@@ -296,7 +296,7 @@ def capture(model, work):
     constraints = list(model._constraints) + model._builder_linear_constraints(lazy=True)
     rows = []
     refs = 0
-    for con in constraints:
+    for index, con in enumerate(constraints):
         if not isinstance(con, Constraint):
             raise Refusal("unsupported constraint kind")
         try:
@@ -315,41 +315,22 @@ def capture(model, work):
             continue
         rhs = rational(con.rhs) - c
         sense = getattr(con.sense, "value", con.sense)
-        for sign in (
-            [1, -1] if sense == "==" else [1] if sense == "<=" else [-1] if sense == ">=" else []
-        ):
+        signs = [1, -1] if sense == "==" else [1] if sense == "<=" else [-1] if sense == ">=" else []
+        for sign in signs:
+            if row_indices is not None:
+                row_indices.append(index)
             rows.append(Row({i: sign * v for i, v in a.items()}, sign * rhs, mag, cmag, operations, underflow))
     return rows, lb, ub, integer, columns
 
 
 def _check_environment():
     """Premises of the binary64 error bound; do not change the caller's mode."""
-    import ctypes
-    import platform
-    import sys
+    from discopt.solvers._float_environment import standard_float_environment
 
-    if sys.platform != "linux" or platform.machine() not in ("x86_64", "AMD64"):
-        raise Refusal("unsupported arithmetic platform")
-    try:
-        rounding = ctypes.CDLL(None).fegetround()
-    except (AttributeError, OSError) as exc:
-        raise Refusal("unknown rounding mode") from exc
-    info = sys.float_info
-    if (info.radix, info.mant_dig, info.max_exp) != (2, 53, 1024) or rounding != 0:
-        raise Refusal("unsupported binary64 or rounding mode")
-    if not _gradual_underflow():
-        raise Refusal("nonstandard subnormal mode")
+    if not standard_float_environment():
+        raise Refusal("unsupported floating-point environment or rounding mode")
     if os.environ.get("DISCOPT_NLP_EVAL", "tape").strip().lower() != "tape":
         raise Refusal("unsupported evaluator")
-
-
-def _gradual_underflow():
-    import struct
-
-    # Byte comparison is essential: DAZ can make subnormal == 0 true.
-    expected = b"\x01" + b"\x00" * 7
-    tiny = struct.unpack("<d", expected)[0]
-    return struct.pack("<d", tiny * 1.0) == expected
 
 
 def _check_tape(model):
@@ -363,11 +344,15 @@ def _check_tape(model):
         raise Refusal("unsupported evaluator model")
 
 
-def prepare(model, *, deadline=math.inf, work_limit=4_000_000):
+def prepare(model, *, deadline=math.inf, work_limit=4_000_000, premise_indices=None):
     """Return containing rows and counters; caller-owned state is read-only."""
     _check_environment()
     work = Work(work_limit, deadline)
-    rows, lb, ub, integer, _ = capture(model, work)
+    row_indices = [] if premise_indices is not None else None
+    rows, lb, ub, integer, _ = capture(model, work, row_indices=row_indices)
+    source_indices = {} if row_indices is None else {
+        id(row): index for row, index in zip(rows, row_indices)
+    }
     result = []
     details = []
     for comp in components(rows, lb, ub, integer, work):
@@ -379,6 +364,9 @@ def prepare(model, *, deadline=math.inf, work_limit=4_000_000):
             continue
         if len(result) + len(cuts) > 4096:
             raise Refusal("output budget")
+        if cuts and premise_indices is not None:
+            premise_indices.update(source_indices[id(row)] for row in comp.group_rows)
+            premise_indices.update(source_indices[id(row)] for row in comp.source if row is not None)
         result.extend(cuts)
         details.append(detail)
     if result:
@@ -497,8 +485,12 @@ def enter(entry):
     if any(entry.get(k) is not None for k in blocked) or entry.get("solver") not in (None, "auto"):
         _marker(False, False, time.monotonic() - t)
         return None
+    premise_indices = set()
     try:
-        cuts, details = prepare(model, deadline=t + max(0.0, float(entry["time_limit"])))
+        cuts, _ = prepare(
+            model, deadline=t + max(0.0, float(entry["time_limit"])),
+            premise_indices=premise_indices,
+        )
         if not cuts:
             _REFUSED.add(model)
             _marker(False, False, time.monotonic() - t)
@@ -520,14 +512,31 @@ def enter(entry):
     # Existing solve entry arguments include the original **kwargs dictionary.
     kwargs = args.pop("kwargs", {})
     args.update(kwargs)
-    _marker(True, True, seconds)
+    from discopt.solvers._publication import LiftedRowsRefused, require_unlifted_rows
+
+    # The factorable pass can refold affine rows. Require the actual literal
+    # premises and cuts to survive. Builder-backed premises have no stable row
+    # identity in the clone, so refuse lifting in that case.
+    source_count = len(model._constraints)
+    preserved = None
+    if all(i < source_count for i in premise_indices):
+        preserved = [clone._constraints[i] for i in premise_indices]
+        preserved.extend(clone._constraints[source_count:])
     token = _ACTIVE.set(True)
     try:
         from discopt.solver import solve_model
 
-        result = solve_model(**args)
+        try:
+            with require_unlifted_rows(preserved_rows=preserved) as guard:
+                result = solve_model(**args)
+        except LiftedRowsRefused as exc:
+            if exc.guard is not guard:
+                raise
+            _marker(True, False, seconds)
+            return _solve_source(entry, t, solve_model)
     finally:
         _ACTIVE.reset(token)
+    _marker(True, True, seconds)
     # Same variable layout and source objective; unknown/incomplete results stay
     # unknown. No certificate is fabricated from a missing/invalid inner bound.
     if getattr(result, "x", None) is not None:
@@ -546,23 +555,26 @@ def enter(entry):
         ):
             # The clone contains every source row; a source-check disagreement
             # cannot authorize a result, cutoff, or cheaper route budget.
-            spent = time.monotonic() - t
-            remaining = max(0.0, float(entry["time_limit"]) - spent)
-            fallback = dict(entry)
-            fallback["time_limit"] = remaining
-            if "incumbent_time_extension" in fallback:
-                extension_spent = max(0.0, spent - float(entry["time_limit"]))
-                fallback["incumbent_time_extension"] = max(
-                    0.0, float(entry.get("incumbent_time_extension") or 0.0) - extension_spent
-                )
-            extra = fallback.pop("kwargs", {})
-            fallback.update(extra)
-            guard = _ACTIVE.set(True)
-            try:
-                result = solve_model(**fallback)
-            finally:
-                _ACTIVE.reset(guard)
-            result.wall_time += spent
-            return result
+            return _solve_source(entry, t, solve_model)
     result.wall_time += seconds
+    return result
+
+
+def _solve_source(entry, started, solve_model):
+    spent = time.monotonic() - started
+    primary = float(entry["time_limit"])
+    fallback = dict(entry)
+    fallback["time_limit"] = max(0.0, primary - spent)
+    if "incumbent_time_extension" in fallback:
+        extension_spent = max(0.0, spent - primary)
+        fallback["incumbent_time_extension"] = max(
+            0.0, float(entry.get("incumbent_time_extension") or 0.0) - extension_spent
+        )
+    fallback.update(fallback.pop("kwargs", {}))
+    guard = _ACTIVE.set(True)
+    try:
+        result = solve_model(**fallback)
+    finally:
+        _ACTIVE.reset(guard)
+    result.wall_time += spent
     return result
