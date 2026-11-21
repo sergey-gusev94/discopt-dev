@@ -252,7 +252,7 @@ def _check_unbounded_row(parsed, side, limits, occurrences, work):
         raise Refusal("unbounded scaled row")
 
 
-def capture(model, work, *, row_indices=None):
+def capture(model, work):
     """Read native model rows. Unsupported nonlinear rows are not premises."""
     import numpy as np
 
@@ -296,7 +296,7 @@ def capture(model, work, *, row_indices=None):
     constraints = list(model._constraints) + model._builder_linear_constraints(lazy=True)
     rows = []
     refs = 0
-    for index, con in enumerate(constraints):
+    for con in constraints:
         if not isinstance(con, Constraint):
             raise Refusal("unsupported constraint kind")
         try:
@@ -317,8 +317,6 @@ def capture(model, work, *, row_indices=None):
         sense = getattr(con.sense, "value", con.sense)
         signs = [1, -1] if sense == "==" else [1] if sense == "<=" else [-1] if sense == ">=" else []
         for sign in signs:
-            if row_indices is not None:
-                row_indices.append(index)
             rows.append(Row({i: sign * v for i, v in a.items()}, sign * rhs, mag, cmag, operations, underflow))
     return rows, lb, ub, integer, columns
 
@@ -344,15 +342,11 @@ def _check_tape(model):
         raise Refusal("unsupported evaluator model")
 
 
-def prepare(model, *, deadline=math.inf, work_limit=4_000_000, premise_indices=None):
+def prepare(model, *, deadline=math.inf, work_limit=4_000_000):
     """Return containing rows and counters; caller-owned state is read-only."""
     _check_environment()
     work = Work(work_limit, deadline)
-    row_indices = [] if premise_indices is not None else None
-    rows, lb, ub, integer, _ = capture(model, work, row_indices=row_indices)
-    source_indices = {} if row_indices is None else {
-        id(row): index for row, index in zip(rows, row_indices)
-    }
+    rows, lb, ub, integer, _ = capture(model, work)
     result = []
     details = []
     for comp in components(rows, lb, ub, integer, work):
@@ -364,9 +358,6 @@ def prepare(model, *, deadline=math.inf, work_limit=4_000_000, premise_indices=N
             continue
         if len(result) + len(cuts) > 4096:
             raise Refusal("output budget")
-        if cuts and premise_indices is not None:
-            premise_indices.update(source_indices[id(row)] for row in comp.group_rows)
-            premise_indices.update(source_indices[id(row)] for row in comp.source if row is not None)
         result.extend(cuts)
         details.append(detail)
     if result:
@@ -464,8 +455,10 @@ def enter(entry):
     """Complete an admitted clone solve, or return None without input writes."""
     if _ACTIVE.get() or not enabled(OPTION):
         return None
+    from discopt.solvers._publication import LiftedRowsRefused, is_lifted, require_unlifted_rows
+
     model = entry["model"]
-    if model in _REFUSED:
+    if is_lifted() or model in _REFUSED:
         return None
     t = time.monotonic()
     blocked = (
@@ -485,12 +478,8 @@ def enter(entry):
     if any(entry.get(k) is not None for k in blocked) or entry.get("solver") not in (None, "auto"):
         _marker(False, False, time.monotonic() - t)
         return None
-    premise_indices = set()
     try:
-        cuts, _ = prepare(
-            model, deadline=t + max(0.0, float(entry["time_limit"])),
-            premise_indices=premise_indices,
-        )
+        cuts, _ = prepare(model, deadline=t + max(0.0, float(entry["time_limit"])))
         if not cuts:
             _REFUSED.add(model)
             _marker(False, False, time.monotonic() - t)
@@ -512,31 +501,21 @@ def enter(entry):
     # Existing solve entry arguments include the original **kwargs dictionary.
     kwargs = args.pop("kwargs", {})
     args.update(kwargs)
-    from discopt.solvers._publication import LiftedRowsRefused, require_unlifted_rows
-
-    # The factorable pass can refold affine rows. Require the actual literal
-    # premises and cuts to survive. Builder-backed premises have no stable row
-    # identity in the clone, so refuse lifting in that case.
-    source_count = len(model._constraints)
-    preserved = None
-    if all(i < source_count for i in premise_indices):
-        preserved = [clone._constraints[i] for i in premise_indices]
-        preserved.extend(clone._constraints[source_count:])
+    _marker(True, False, seconds)
     token = _ACTIVE.set(True)
     try:
         from discopt.solver import solve_model
 
         try:
-            with require_unlifted_rows(preserved_rows=preserved) as guard:
+            with require_unlifted_rows() as guard:
                 result = solve_model(**args)
         except LiftedRowsRefused as exc:
             if exc.guard is not guard:
                 raise
-            _marker(True, False, seconds)
             return _solve_source(entry, t, solve_model)
     finally:
         _ACTIVE.reset(token)
-    _marker(True, True, seconds)
+    _marker(True, True, 0.0)
     # Same variable layout and source objective; unknown/incomplete results stay
     # unknown. No certificate is fabricated from a missing/invalid inner bound.
     if getattr(result, "x", None) is not None:

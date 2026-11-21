@@ -390,6 +390,28 @@ def test_native_binary64_tolerances_and_rounded_bound_endpoints_are_covered():
         assert Q.from_float(side) - Q.from_float(side - native) <= allowance
 
 
+def test_matrix_bound_check_at_zero_fits_the_envelope():
+    from discopt.solver import _matrix_solution_feasible
+
+    x = -(1e-6 + 5e-16)
+    assert _matrix_solution_feasible([x], None, None, None, None, [(0, 1)])
+    assert -er.bound_allowance(Q(0)) <= Q(x) <= 1 + er.bound_allowance(Q(1))
+
+
+def test_out_of_range_derivative_refuses_even_with_small_weighted_terms():
+    m = Model()
+    v = m.continuous("v", lb=0, ub=2**-10)
+    z = m.binary("z")
+    m.subject_to((2.0**600) * ((2.0**430) * (v - (2.0**-10) * z)) <= 0)
+    box = [(Q(0), Q(1, 1024)), (Q(0), Q(1))]
+    work = budget()
+    parser = er.Parser(m._variables, work)
+    tree = parser.capture(m._constraints[0].body)
+    p = parser.poly(tree)
+    with pytest.raises(er.Refusal, match="matrix row scale overflow"):
+        er.polynomial_allowance(p, tree, box, work)
+
+
 def test_changed_native_verification_tolerances_refuse(monkeypatch):
     from discopt.validation import feasibility
 

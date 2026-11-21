@@ -16429,7 +16429,10 @@ def solve_model(
         # keep the box they declared. Same variables by name, so the result maps
         # back unchanged.
         _route_box_model = _model_with_tightened_box(model, _declared_tightening) or model
-        model = _get_transformation("gdp").apply(_route_box_model, method=resolved_gdp_method)
+        model = _publication.apply_lift(
+            _route_box_model,
+            _get_transformation("gdp").apply(_route_box_model, method=resolved_gdp_method),
+        )
         _carry_solve_clocks(_pre_route_model, model)
 
         # #1334: the lowering appends a selector binary per disjunct, and the warm
@@ -16914,11 +16917,14 @@ def solve_model(
         from discopt.transformations import get as _get_transformation
 
         _amp_gdp_src = model
-        model = _get_transformation("gdp").apply(
+        model = _publication.apply_lift(
             model,
-            method=amp_gdp_method,
-            respect_disjunction_methods=False,
-            fbbt_deadline=_solve_t0 + float(time_limit),
+            _get_transformation("gdp").apply(
+                model,
+                method=amp_gdp_method,
+                respect_disjunction_methods=False,
+                fbbt_deadline=_solve_t0 + float(time_limit),
+            ),
         )
         _carry_solve_clocks(_amp_gdp_src, model)
 
@@ -17273,7 +17279,9 @@ def solve_model(
         from discopt.transformations import get as _get_transformation
 
         _oa_gdp_src = model
-        model = _get_transformation("gdp").apply(model, method="big-m")
+        model = _publication.apply_lift(
+            model, _get_transformation("gdp").apply(model, method="big-m")
+        )
         _carry_solve_clocks(_oa_gdp_src, model)
 
         return solve_mip_nlp(
@@ -17349,8 +17357,11 @@ def solve_model(
     from discopt.transformations import get as _get_transformation
 
     _gdp_src = model
-    model = _get_transformation("gdp").apply(
-        model, method=gdp_method, fbbt_deadline=_solve_t0 + float(time_limit)
+    model = _publication.apply_lift(
+        model,
+        _get_transformation("gdp").apply(
+            model, method=gdp_method, fbbt_deadline=_solve_t0 + float(time_limit)
+        ),
     )
     _carry_solve_clocks(_gdp_src, model)
 
@@ -17641,7 +17652,7 @@ def solve_model(
                 )
                 if _frustrated_cycles.enabled():
                     _frustrated_cycles.adopt(model, _bml, _remaining_budget())
-                model = _bml
+                model = _publication.apply_lift(model, _bml)
                 model._convexity_classification_cache = None
                 model._convexity_time_budget = _convexity_time_budget
                 # Carry the absolute deadline onto the reformulated model too,
@@ -17885,7 +17896,7 @@ def solve_model(
                         _iml_adopt = False
                 if _iml_adopt:
                     _did_multilinear_reform = True
-                    model = _iml
+                    model = _publication.apply_lift(model, _iml)
                     model._convexity_classification_cache = None
                     clear_declared_box_cache(model)
                     model._convexity_time_budget = _convexity_time_budget
@@ -18181,7 +18192,7 @@ def solve_model(
                     # arm and would otherwise hide this search entirely.
                     _IPX_PROBE_NODES.set(_IPX_PROBE_NODES.get() + _ipx_probe_nodes)
         if _ipx_adopt:
-            model = _ipx
+            model = _publication.apply_lift(model, _ipx)
             model._convexity_classification_cache = None
             clear_declared_box_cache(model)
             model._convexity_time_budget = _convexity_time_budget
@@ -24987,7 +24998,8 @@ def solve_model(
         # it onto a bound), so no polished objective is adopted below the tree's
         # rigorous dual bound — a super-optimal "improvement" is a defect being
         # surfaced, never something to report. A missing/sentinel/non-finite
-        # bound imposes no floor.
+        # bound imposes no floor. A price refused only by this floor can still
+        # contradict a feature seed, so check the remaining gates in that case.
         _glb_polish = stats.get("global_lower_bound")
         _min_accept_obj = -np.inf
         if _glb_polish is not None:
@@ -25087,14 +25099,17 @@ def solve_model(
                     if (
                         np.isfinite(_cobj)
                         and _cobj <= _pobj + 1e-12 * (1.0 + abs(_pobj))
-                        and _cobj >= _min_accept_obj
+                        and (_cobj >= _min_accept_obj or _publication.has_root_seeds())
                         and (
                             not cl_list
                             or _check_constraint_feasibility(evaluator, _cand, cl_list, cu_list)
                         )
                     ):
-                        _refined = _cand
-                        _pobj = _cobj
+                        if _cobj < _min_accept_obj:
+                            _publication.observe_price(_cobj)
+                        else:
+                            _refined = _cand
+                            _pobj = _cobj
                 # Two reasons to adopt the integer-fixed continuous completion:
                 #   (a) purification — objective ~unchanged, just tighter continuous
                 #       values (the original behavior, always safe), and
@@ -25179,13 +25194,19 @@ def solve_model(
                             )
                         )
                     )
-                    and _pobj >= _min_accept_obj
+                    and (
+                        _pobj >= _min_accept_obj
+                        or (_pobj < _min_accept_obj and _publication.has_root_seeds())
+                    )
                     and _polish_keeps_exit_gate(_arb, _refined, sol_flat)
                 )
                 if _accept:
-                    sol_flat = _refined
-                    x_dict = _unpack_solution(model, sol_flat)
-                    obj_val = _pobj
+                    if _pobj < _min_accept_obj:
+                        _publication.observe_price(_pobj)
+                    else:
+                        sol_flat = _refined
+                        x_dict = _unpack_solution(model, sol_flat)
+                        obj_val = _pobj
         except Exception as _exc:
             logger.debug("Incumbent KKT polish failed: %s", _exc)
 

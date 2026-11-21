@@ -1010,3 +1010,41 @@ def test_contracted_inputs_still_require_a_safe_whole_row():
         _affine(-0.75*x-0.75*y+0.75*z+0.75*w, offsets, Work(), huge, side=Q(0))
     with pytest.raises(Refusal, match="row operand range"):
         _affine(-x-y+z+w, offsets, Work(), huge, side=Q(1))
+
+
+
+def test_factorable_work_discards_the_augmented_attempt(monkeypatch, capfd):
+    import discopt.solver as solver
+    from discopt.solvers._publication import is_lifted
+
+    def nonconvex():
+        m, *_ = model()
+        w = m.continuous("w", lb=0, ub=2)
+        v = m.continuous("v", lb=1, ub=2)
+        m.subject_to(w**2 / v >= 0.5)
+        return m
+
+    monkeypatch.setattr(solver, "_OPTION_ZONOTOPES_AVAILABLE", True)
+    monkeypatch.setattr(solver, "_option_zonotopes_enter", enter, raising=False)
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    kwargs = dict(time_limit=30, max_nodes=2, threads=1, deterministic=True)
+    monkeypatch.setenv("DISCOPT_OPTION_ZONOTOPES", "0")
+    off = solver.solve_model(nonconvex(), **kwargs)
+    capfd.readouterr()
+
+    monkeypatch.setenv("DISCOPT_OPTION_ZONOTOPES", "1")
+    source = nonconvex()
+    rows = tuple(source._constraints)
+    assert prepare(source)[0]
+    guarded = solver.solve_model(source, **kwargs)
+
+    markers = [
+        line for line in capfd.readouterr().out.splitlines()
+        if line.startswith("[feature] name=option-zonotopes ")
+    ]
+    assert len(markers) == 1 and "applicable=1 acted=0" in markers[0]
+    for attr in ("status", "objective", "bound", "root_bound", "node_count"):
+        assert getattr(guarded, attr) == getattr(off, attr), attr
+    assert len(source._constraints) == len(rows)
+    assert all(row is original for row, original in zip(source._constraints, rows))
+    assert not is_lifted()

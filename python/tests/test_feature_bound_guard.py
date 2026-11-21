@@ -279,8 +279,10 @@ def test_crossed_seed_withdraws_a_bound_even_after_the_incumbent_is_repriced(rec
         assert _publication.seed_feature_bound(
             "bad-start", m, tree, 0.1, starts=[np.array([0.0])]
         ) is None
-        assert _publication.seed_feature_bound("bad-tree-price", m, tree, 0.3) is None
-        seed = _publication.seed_feature_bound("test-seed", m, tree, 0.1)
+        with pytest.raises(TypeError, match="starts"):
+            _publication.seed_feature_bound("missing-starts", m, tree, 0.1)
+        assert _publication.seed_feature_bound("bad-tree-price", m, tree, 0.3, starts=[]) is None
+        seed = _publication.seed_feature_bound("test-seed", m, tree, 0.1, starts=[])
         assert seed is not None and not seed.crossed
         assert tree.inject_incumbent(np.array([0.1]), np.nextafter(0.1, 0.0))
     finally:
@@ -303,7 +305,39 @@ def test_crossed_seed_withdraws_a_bound_even_after_the_incumbent_is_repriced(rec
     assert result.bound is None and result.root_bound is None
 
 
-def test_sse_rounding_is_checked_independently_of_x87():
+@pytest.mark.parametrize("sense", ["min", "max"])
+def test_a_polish_price_below_a_seed_latches_the_crossing(record, sense):
+    from discopt._rust import PyTreeManager
+
+    m = _model(sense)
+    tree = PyTreeManager(1, [0.0], [1.0], [], [], "best_first")
+    tree.initialize()
+    lower = 0.125 if sense == "min" else -0.125
+    route = _publication.open_solve_route()
+    try:
+        seed = _publication.seed_feature_bound("polish-seed", m, tree, lower, starts=[])
+        assert seed is not None
+        _publication.observe_price(lower)
+        assert not seed.crossed
+        _publication.observe_price(np.nextafter(lower, -np.inf))
+        assert seed.crossed and tree.incumbent() is None
+    finally:
+        _publication.close_solve_route(route)
+
+    for status in ("infeasible", "optimal"):
+        result = SolveResult(status=status, bound=0.0)
+        result.root_bound = 0.0
+        if status == "infeasible":
+            result.infeasibility_certificate = object()
+        assert _publication.check_feature_bounds(m, result) == ["polish-seed"]
+        assert result.status == "unknown"
+        assert result.infeasibility_certificate is None
+        assert result.bound is None and result.root_bound is None
+        assert not result.gap_certified
+
+
+@pytest.mark.parametrize("mask", [0x4000, 0x8000, 0x0040], ids=["round-up", "ftz", "daz"])
+def test_sse_controls_are_checked_independently_of_x87(mask):
     import ctypes
 
     from discopt.solvers._float_environment import standard_float_environment
@@ -315,7 +349,7 @@ def test_sse_rounding_is_checked_independently_of_x87():
     assert libc.fegetenv(original) == 0
     changed = ctypes.create_string_buffer(original.raw, 32)
     mxcsr = int.from_bytes(original.raw[28:32], "little")
-    changed[28:32] = (mxcsr | 0x4000).to_bytes(4, "little")  # SSE round upward
+    changed[28:32] = (mxcsr | mask).to_bytes(4, "little")
     try:
         assert libc.fesetenv(changed) == 0
         assert libc.fegetround() == 0
@@ -325,46 +359,49 @@ def test_sse_rounding_is_checked_independently_of_x87():
     assert standard_float_environment()
 
 
-def test_lift_route_refuses_added_rows_before_search_and_clears_its_scope(monkeypatch):
+@pytest.mark.parametrize("rewrite", ["factorable", "binary", "integer"])
+def test_lift_route_refuses_added_rows_before_search_and_clears_its_scope(monkeypatch, rewrite):
     import discopt.solver as solver
 
-    m = dm.Model()
-    x = m.continuous("x", lb=0, ub=2)
-    y = m.continuous("y", lb=1, ub=2)
-    m.subject_to(x**2 / y >= 0.5)
-    row = m._constraints[0]
-    m.minimize(x + y)
+    def model():
+        m = dm.Model()
+        if rewrite == "factorable":
+            x = m.continuous("x", lb=0, ub=2)
+            y = m.continuous("y", lb=1, ub=2)
+            m.subject_to(x**2 / y >= 0.5)
+            m.minimize(x + 2 * y)
+        elif rewrite == "binary":
+            x, y, z = [m.binary(name) for name in ("x", "y", "z")]
+            w = m.continuous("w", lb=0, ub=10)
+            m.subject_to(w + x * y * z >= 1.5)
+            m.minimize(w + x + y)
+        else:
+            x = m.integer("x", lb=0, ub=5)
+            y = m.integer("y", lb=0, ub=4)
+            w = m.continuous("w", lb=0, ub=10)
+            m.subject_to(x * y >= 7)
+            m.subject_to(w >= x + y)
+            m.minimize(w + x)
+        m.subject_to(x <= x.ub.item())
+        return m
+
     apply_lift = _publication.apply_lift
     observed = []
 
     def watch_lift(source, proposed):
-        assert not _publication.is_lifted()
         output = apply_lift(source, proposed)
         if output is not source:
             observed.append(_publication.is_lifted())
         return output
 
     monkeypatch.setattr(_publication, "apply_lift", watch_lift)
-    augmented = m.clone()
-    xx = augmented._variables[0]
-    augmented.subject_to(xx <= 2)
+    kwargs = dict(time_limit=10, max_nodes=2, threads=1, deterministic=True)
     with pytest.raises(_publication.LiftedRowsRefused) as refusal:
         with _publication.require_unlifted_rows() as guard:
-            solver.solve_model(augmented, time_limit=10, max_nodes=2, threads=1)
+            solver.solve_model(model(), **kwargs)
     assert refusal.value.guard is guard
     assert not observed and not _publication.is_lifted()
 
-    # An unchanged affine row is safe to carry through the real rewrite.
-    with _publication.require_unlifted_rows(preserved_rows=augmented._constraints[1:]):
-        solver.solve_model(augmented, time_limit=10, max_nodes=2, threads=1)
+    solver.solve_model(model(), **kwargs)
     assert observed and all(observed)
-    assert not _publication.is_lifted()
-
-    # Affine syntax can also be redistributed by the factorable pass.
-    augmented.subject_to(3 * (xx + augmented._variables[1]) <= 9)
-    with pytest.raises(_publication.LiftedRowsRefused) as refusal:
-        with _publication.require_unlifted_rows(preserved_rows=augmented._constraints[2:]) as guard:
-            solver.solve_model(augmented, time_limit=10, max_nodes=2, threads=1)
-    assert refusal.value.guard is guard
-    assert m._constraints[0] is row and len(m._constraints) == 1
     assert not _publication.is_lifted()

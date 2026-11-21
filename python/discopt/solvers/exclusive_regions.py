@@ -23,6 +23,8 @@ _SCALE = 1 << 40
 _BINARY_TOL = Q.from_float(1e-5)
 _ABS_TOL = Q.from_float(1e-6)
 _REL_TOL = Q.from_float(1e-4)
+_MATRIX_REL_TOL = Q.from_float(1e-9)
+_MATRIX_SCALE_LIMIT = Q(float.fromhex("0x1.fffffffffffffp+1023")) / 4
 _RAW_ROW_TOL = Q.from_float(1e-4)
 _ROUND = Q(1, 1 << 50)
 # Comparison enclosures use the same outward grid as the interval evaluator;
@@ -63,18 +65,26 @@ def checked(q):
 def bound_allowance(side):
     """Cover native tolerance construction and the bound-residual subtraction."""
     magnitude = abs(side)
-    threshold = (_ABS_TOL + _REL_TOL * magnitude) * (1 + _ROUND) ** 2
-    return (threshold + 2 * _ROUND * magnitude + 4 * _TINY) / (1 - _ROUND)
+    inflate = (1 + _ROUND) ** 2
+    comparison = 2 * _ROUND * magnitude + 4 * _TINY
+    verifier = ((_ABS_TOL + _REL_TOL * magnitude) * inflate + comparison) / (1 - _ROUND)
+    # The matrix band scales with |x|, which is at most |side| plus the
+    # violation. Move the resulting violation terms to the left.
+    matrix = (
+        ((_ABS_TOL + _MATRIX_REL_TOL * magnitude) * inflate + comparison)
+        / (1 - _MATRIX_REL_TOL * inflate - 2 * _ROUND)
+    )
+    return max(verifier, matrix)
 
 
-def row_allowance(scale, error, derivative_error, terms):
+def row_allowance(scale, derivative_max, error, derivative_error, terms):
     magnitude = scale + derivative_error
     # The matrix/exit check sums the term magnitudes. Pay its separate
     # absolute tolerance and inflate the computed sum and threshold.
     mass = terms * magnitude
-    if mass > Q(float.fromhex("0x1.fffffffffffffp+1023")) / 4:
+    if max(mass, derivative_max) > _MATRIX_SCALE_LIMIT:
         raise Refusal("matrix row scale overflow")
-    matrix_band = (_ABS_TOL + Q(1e-9) * mass) * (1 + Q(1, 2**38))
+    matrix_band = (_ABS_TOL + _MATRIX_REL_TOL * mass) * (1 + Q(1, 2**38))
     # Up to 1000 products and the sum of their rounded terms, including
     # the final subtraction on an accepted row. The absolute floor covers
     # gradual underflow. The literal tape's error is charged separately.
@@ -1093,8 +1103,9 @@ def polynomial_allowance(poly, tree, box, budget):
                     term = term * Interval(*box[other])
             gradient[var] = gradient.get(var, Interval(Q(0), Q(0))) + term
     scale = max([Q(1)] + [(g * Interval(*box[j])).magnitude() for j, g in gradient.items()])
+    derivative_max = max((g.magnitude() for g in gradient.values()), default=Q(0))
     error, derivative_error, terms = floating_allowances(tree, box, budget)
-    return row_allowance(scale, error, derivative_error, terms)
+    return row_allowance(scale, derivative_max, error, derivative_error, terms)
 
 
 @dataclass(frozen=True)
@@ -1159,11 +1170,13 @@ def envelope(source, budget):
                             sector[v] = (max(box[v][0], -off[k]), min(box[v][1], off[k]))
                     normalized = []
                     scale_value = Q(1)
+                    derivative_max = Q(0)
                     for v, c in zip(m.coords, m.center):
                         vbox = Interval(*sector[v])
                         normalized.append(vbox / t)
                         derivative = Interval(2, 2) * (vbox / t - Interval(c, c))
                         scale_value = max(scale_value, m.scale * (derivative * vbox).magnitude())
+                        derivative_max = max(derivative_max, m.scale * derivative.magnitude())
                     norm2 = Interval(Q(0), Q(0))
                     for v in normalized:
                         norm2 = norm2 + v * v
@@ -1175,8 +1188,11 @@ def envelope(source, budget):
                         - norm2
                     ) + Interval(m.extra, m.extra)
                     scale_value = max(scale_value, m.scale * (derivative_y * y).magnitude())
+                    derivative_max = max(derivative_max, m.scale * derivative_y.magnitude())
                     err, derivative_error, terms = floating_allowances(source.trees[row], sector, budget)
-                    max_row_nu = max(max_row_nu, row_allowance(scale_value, err, derivative_error, terms))
+                    max_row_nu = max(
+                        max_row_nu, row_allowance(scale_value, derivative_max, err, derivative_error, terms)
+                    )
                 allowances[row] = max_row_nu
                 t = Interval(m.alpha, m.alpha) + Interval(m.beta, m.beta) * Interval(
                     1 - eta, 1 + eta

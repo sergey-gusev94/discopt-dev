@@ -75,7 +75,7 @@ def recentred(model=None) -> bool:
     return bool(_RECENTRED_INNER.get()) or bool(getattr(model, "_recentre_inner", False))
 
 
-# --- Factorable routes -----------------------------------------------------------
+# --- Model rewrites -----------------------------------------------------------
 
 _SOLVE_ROUTE = ContextVar("discopt_solve_route", default=None)
 _LIFT_GUARDS = ContextVar("discopt_lift_guards", default=())
@@ -89,16 +89,14 @@ class LiftedRowsRefused(BaseException):
 
 
 @contextmanager
-def require_unlifted_rows(*, preserved_rows=None):
-    """Guard an augmented solve. Catch refusal outside the solve and retry without rows.
+def require_unlifted_rows():
+    """Refuse any model rewrite within an augmented attempt, including nested solves.
 
-    With preserved_rows, a lift may proceed if all those literal Constraint
-    objects survive. Use this only when the rest of the feature's proof
-    covers the lift. The yielded guard identifies this scope's refusal.
+    Catch the refusal carrying the yielded guard outside the augmented attempt.
+    Use is_lifted() to check for rewrites that already took place.
     """
     guard = object()
-    rows = None if preserved_rows is None else tuple(preserved_rows)
-    token = _LIFT_GUARDS.set((*_LIFT_GUARDS.get(), (guard, rows)))
+    token = _LIFT_GUARDS.set((*_LIFT_GUARDS.get(), guard))
     try:
         yield guard
     finally:
@@ -125,21 +123,23 @@ def close_solve_route(token):
 
 
 def is_lifted() -> bool:
-    """Whether this search has applied a factorable lift or is nested in one."""
+    """Whether this search or an enclosing search has adopted a model rewrite.
+
+    Covers GDP lowering, binary and integer product reformulations, factorable
+    lifting and denominator clearing. False outside the solve's context.
+    """
     route = _SOLVE_ROUTE.get()
     return route is not None and route.lifted
 
 
 def apply_lift(source, lifted):
-    """Check an actual lift before the solver uses its new rows or objective."""
+    """Guard and mark adoption of a rewrite, given the pass's own input and output."""
     if lifted is source:
         return lifted
     guards = _LIFT_GUARDS.get()
     if guards:
-        live = {id(row) for row in lifted._constraints}
-        for guard, rows in guards:
-            if rows is None or any(id(row) not in live for row in rows):
-                raise LiftedRowsRefused(guard)
+        # Unwind the outermost attempt whose rows the rewrite could affect.
+        raise LiftedRowsRefused(guards[0])
     route = _SOLVE_ROUTE.get()
     if route is not None:
         route.lifted = True
@@ -542,15 +542,16 @@ class _RootSeed:
 
 
 def seed_feature_bound(
-    name, model, tree, lower, *, starts=None, evaluator=None, allow_lifted=False
+    name, model, tree, lower, *, starts, evaluator=None, allow_lifted=False
 ):
     """Install a paid lower bound in tree minimization units, or return None.
 
-    Model owns the certificate in model units. Pass all known model-space
-    points, typically from start_points. By default, use the saved point of
-    an unchanged model. The tree's existing price is also checked. The returned token's crossed flag survives the search and is
-    checked again at publication. Only a proof for the live representation
-    can opt in to seeding a lifted tree.
+    Include the objective offset in lower. Capture
+    start_points(initial_point, warm_start, model) at solve entry and pass
+    that list (or [] if there are no known points). The tree's existing price
+    is also checked. The returned token's crossed flag survives the search.
+    Opt in to a rewritten route only with a proof for that representation.
+    Callers must handle recentred twins separately.
     """
     from discopt.modeling.core import ObjectiveSense
     from discopt.solvers._gap import BOUND_INF
@@ -564,14 +565,27 @@ def seed_feature_bound(
         return None
     bound = -lower if model._objective.sense == ObjectiveSense.MAXIMIZE else lower
     seed = _RootSeed(tree, lower)
-    if starts is None:
-        starts = start_points(model=model)
     if seed.crossed or starts_beat(model, starts, bound, evaluator=evaluator):
         return None
     tree.seed_root_bound(lower)
     route.seeds.append(seed)
     record.items.append((name, bound, model, seed))
     return seed
+
+
+def has_root_seeds() -> bool:
+    """Whether the current search has a seed for the polish to audit."""
+    route = _SOLVE_ROUTE.get()
+    return route is not None and bool(route.seeds)
+
+
+def observe_price(value):
+    """Latch a crossing by an otherwise acceptable price in tree units."""
+    route = _SOLVE_ROUTE.get()
+    if route is not None:
+        for seed in route.seeds:
+            if value < seed._lower:
+                seed.reject()
 
 
 def open_feature_bounds(model) -> None:
