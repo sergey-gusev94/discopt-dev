@@ -177,6 +177,7 @@ def prepare(model, *, deadline=None, report=True):
     from discopt._tape_nlp_evaluator import cached_tape_evaluator, tape_backend_requested
     from discopt.modeling.core import Model
     from discopt.solver import _SOURCE_BOX_TOL, _SOURCE_ROW_TOL, _TREE_INTEGRALITY_TOL
+    from discopt.solvers._publication import recentred
     from discopt.validation import feasibility as vf
 
     from .integer_quadratic import _libm_premise
@@ -200,6 +201,8 @@ def prepare(model, *, deadline=None, report=True):
         work = _Work()
         work.spend(len(model._variables) + len(model._constraints))
         if deadline is not None and deadline():
+            raise _Decline
+        if recentred(model):
             raise _Decline
         if model._objective is None or model._objective.sense != ObjectiveSense.MINIMIZE:
             raise _Decline
@@ -587,10 +590,11 @@ class SourceGuard:
     def finalize(self, result, relative, absolute, model=None, known=()):
         """Publish the checked incumbent and the paid bound, or withdraw the bound.
 
-        ``known`` are points of ``model`` known before the solve (its last
-        solve), which the bound must not exceed either.
+        ``known`` includes the caller's start point and the unchanged model's
+        previous solve point.
         """
-        from discopt.solvers._publication import starts_beat
+        from discopt.solvers._publication import record_feature_bound, starts_beat
+        from discopt.validation.feasibility import verify_point
 
         # Postsolve polishing is not a cutoff, but it still cannot replace a
         # verified incumbent by a source-invalid point or a shadow objective.
@@ -602,6 +606,24 @@ class SourceGuard:
             if point is not None and self.check(point, integer=True):
                 value = float(self.evaluator.evaluate_objective(point))
                 self.remember(point, value)
+        if result.status == "infeasible":
+            conflict_status = "feasible" if self.best_x is not None else None
+            if conflict_status is None and model is not None:
+                for point in known:
+                    try:
+                        point = np.asarray(point, dtype=float)
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+                    if self.check(point, integer=True) or verify_point(
+                        model, point, evaluator=self.evaluator
+                    ).ok:
+                        conflict_status = "unknown"
+                        break
+            if conflict_status is not None:
+                result.status = conflict_status
+                result.gap = None
+                result.gap_certified = False
+                result.termination = "source_infeasibility_conflict"
         if self.best_x is not None:
             result.x = {name: float(value) for (name, size), value in zip(self.layout, self.best_x)}
             result.objective = self.best_objective
@@ -628,8 +650,6 @@ class SourceGuard:
                     result.termination = "source_bound_conflict"
                 else:
                     if model is not None:
-                        from discopt.solvers._publication import record_feature_bound
-
                         record_feature_bound("allocation-projection", bound, model)
                     result.gap = max(
                         0.0, (self.best_objective - bound) / max(1.0, abs(self.best_objective))
@@ -645,9 +665,13 @@ class SourceGuard:
             result.gap_certified = False
             result.status = "unknown"
         if self.best_x is None and model is not None and result.bound_valid:
-            from discopt.solvers._publication import record_feature_bound
-
-            record_feature_bound("allocation-projection", result.bound, model)
+            if starts_beat(model, known, result.bound, evaluator=self.evaluator):
+                result._set_bound(None, valid=False)
+                result.gap = None
+                result.gap_certified = False
+                result.termination = "source_bound_conflict"
+            else:
+                record_feature_bound("allocation-projection", result.bound, model)
         result.constraint_duals = None  # oracle/split-row multipliers are not source multipliers
         return result
 

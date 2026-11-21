@@ -16,7 +16,7 @@ from discopt.validation import feasibility as vf
 
 EPS = F(1, 2**52)
 TINY = F(1, 2**1022)
-# Enclose the final threshold arithmetic of the verifier and matrix check.
+# Extra margin derived from the matrix-form tolerances.
 _MATRIX_ABS = F(1e-6) * (1 + 4 * EPS)
 _MATRIX_REL = F(1e-9) * (1 + 4 * EPS)
 
@@ -62,9 +62,8 @@ def down(value):
 
 
 def box_endpoint(side, boxtol, *, upper):
-    # The source guard and verifier compare with binary64 endpoints. The
-    # matrix check keys its bound tolerance on |x|. On the violated side
-    # |x| <= |side| + violation, so solve for that violation.
+    # The source guard and verifier compare with binary64 endpoints. For the
+    # extra matrix-form margin, use |x| <= |side| + violation on the violated side.
     verifier = vf.ABS_TOL + vf.BOUND_REL_TOL * abs(side)
     relative = _MATRIX_REL + 4 * EPS
     bound = F(side)
@@ -102,7 +101,7 @@ def link_upper(alpha, beta, vmax, rowtol, operations):
     scaled = (base + affine_allowance(0, gamma, underflow, max(F(1), term), term)) / (
         1 - gamma - relative * (1 + gamma)
     )
-    return up(max(absolute, scaled))
+    return up(max(absolute, scaled) / alpha)
 
 
 def source_margin(a, h, xmax, tmin, zmin, rowtol, inttol, operations):
@@ -148,6 +147,9 @@ class BoundOracle:
         self.margins = margins
         self.objective_loss = objective_loss
         self.objective = objective
+        self.affine_objective_constant = (
+            down(F(objective.get((), 0)) - F(objective_loss)) if objective is not None else None
+        )
         self._last = None
         self._rows = {}
         self.certified = 0
