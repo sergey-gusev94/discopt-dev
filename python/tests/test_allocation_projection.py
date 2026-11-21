@@ -235,6 +235,58 @@ def test_unbounded_flow_uses_tolerance_certified_affine_link():
     assert np.all(values <= 0)
 
 
+@pytest.mark.parametrize("flow", [1 - 5e-7, 1 + 5e-7])
+def test_scaled_demand_link_and_cone_cover_verifier_point(flow):
+    from discopt.solver import _extract_variable_info
+    from discopt.solvers._root_presolve import tighten_root_bounds_with_fbbt
+    from discopt.validation.feasibility import verify_point
+
+    m = dm.Model()
+    x = m.continuous("x", lb=0)
+    t = m.continuous("t", lb=0)
+    z = m.binary("z")
+    scale = 1e6
+    m.subject_to(scale * x == scale)
+    m.subject_to(scale * x <= scale * z)
+    m.subject_to(scale * x**2 <= scale * t * z)
+    m.minimize(t + z)
+    accepted = np.array([flow, flow**2 - 5e-7, 1.0])
+    verdict = verify_point(m, accepted, with_objective=True)
+    assert verdict.ok, verdict.reason
+
+    n = prepare(m)
+    assert n is not m
+    assert not n._rotated_cone_source.check(accepted, integer=True)
+    _, lo, hi, offsets, sizes = _extract_variable_info(n)
+    lo, hi, infeasible, _ = tighten_root_bounds_with_fbbt(n, lo, hi, offsets, sizes)
+    assert not infeasible
+    assert np.all(lo <= accepted) and np.all(accepted <= hi)
+
+    oracle = n._rotated_cone_bound_evaluator
+    # At the proposed open-state tangent, both the demand and cone rows
+    # would exclude this point with only the absolute band.
+    anchor = np.array([flow, flow**2, 1.0])
+    oracle.evaluate_constraints(anchor)
+    assert np.all(oracle.evaluate_constraints(accepted) <= 0)
+    assert oracle.evaluate_objective(accepted) <= verdict.objective
+
+
+def test_verifier_relative_box_endpoint_is_in_the_outer_model():
+    from discopt.validation.feasibility import verify_point
+
+    m = dm.Model()
+    x = m.continuous("x", lb=0, ub=100)
+    t = m.continuous("t", lb=0)
+    z = m.binary("z")
+    m.subject_to(x**2 <= t * z)
+    m.minimize(t + z)
+    point = np.array([100.005, 10100.0, 1.0])
+    assert verify_point(m, point).ok
+    n = prepare(m)
+    assert n is not m
+    assert float(n._variables[0].ub) >= point[0]
+
+
 def test_invalid_bound_import_and_none_result_abstain():
     m, *_ = model()
     n = prepare(m)
