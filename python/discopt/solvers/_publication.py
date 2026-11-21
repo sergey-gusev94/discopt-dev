@@ -537,16 +537,18 @@ class _RootSeed:
     def finish(self):
         # The stored price can only decrease. The last tree price catches a
         # crossing even if the Python result builder replaces the point.
-        self.crossed
+        self._crossed = self.crossed
         self._tree = None
 
 
-def seed_feature_bound(name, model, tree, lower, *, starts=(), evaluator=None, allow_lifted=False):
+def seed_feature_bound(
+    name, model, tree, lower, *, starts=None, evaluator=None, allow_lifted=False
+):
     """Install a paid lower bound in tree minimization units, or return None.
 
     Model owns the certificate in model units. Pass all known model-space
-    points, typically from start_points. The tree's existing price is also
-    checked. The returned token's crossed flag survives the search and is
+    points, typically from start_points. By default, use the saved point of
+    an unchanged model. The tree's existing price is also checked. The returned token's crossed flag survives the search and is
     checked again at publication. Only a proof for the live representation
     can opt in to seeding a lifted tree.
     """
@@ -562,6 +564,8 @@ def seed_feature_bound(name, model, tree, lower, *, starts=(), evaluator=None, a
         return None
     bound = -lower if model._objective.sense == ObjectiveSense.MAXIMIZE else lower
     seed = _RootSeed(tree, lower)
+    if starts is None:
+        starts = start_points(model=model)
     if seed.crossed or starts_beat(model, starts, bound, evaluator=evaluator):
         return None
     tree.seed_root_bound(lower)
