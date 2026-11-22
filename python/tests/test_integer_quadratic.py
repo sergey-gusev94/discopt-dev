@@ -510,8 +510,8 @@ def _premise_model():
     return model
 
 
-def test_a_model_without_powers_needs_no_premise(monkeypatch):
-    monkeypatch.setattr(_FEATURE, "_libm_host", lambda: None)
+def test_a_model_without_powers_needs_no_libm_premise(monkeypatch):
+    monkeypatch.setattr(_FEATURE, "glibc_version", lambda: None)
     model = dm.Model()
     y = model.integer("y", lb=0, ub=5)
     model.minimize(y * y - 5 * y)
@@ -540,19 +540,15 @@ def _mxcsr(set_bits=0, clear_bits=0):
         assert libc.fesetenv(saved) == 0
 
 
-@pytest.mark.parametrize(
-    "host", [("2.17", "x86_64", 0), ("2.39", "aarch64", 0), ("2.39", "x86_64", 0x400), None]
-)
-def test_libm_premise_refuses_other_hosts(monkeypatch, host):
-    fake = None if host is None else (host[0], host[1], lambda: host[2])
-    monkeypatch.setattr(_FEATURE, "_libm_host", lambda: fake)
+@pytest.mark.parametrize("version", ["2.17", None])
+def test_libm_premise_refuses_other_hosts(monkeypatch, version):
+    monkeypatch.setattr(_FEATURE, "glibc_version", lambda: version)
     assert _solve(_premise_model()) is None
 
 
 def test_libm_premise_accepts_a_named_host(monkeypatch):
-    monkeypatch.setattr(_FEATURE, "_libm_host", lambda: ("2.34", "x86_64", lambda: 0))
+    monkeypatch.setattr(_FEATURE, "glibc_version", lambda: "2.34")
     monkeypatch.setattr(_FEATURE, "_libm_provider", lambda: True)
-    monkeypatch.setattr(_FEATURE, "_float_environment", lambda: True)
     assert _solve(_premise_model()) is not None
 
 
@@ -561,25 +557,35 @@ def test_libm_premise_refuses_another_libm_provider(monkeypatch):
     assert _solve(_premise_model()) is None
 
 
-def test_libm_premise_refuses_flush_to_zero():
-    import platform
-
-    if platform.machine() != "x86_64" or not _FEATURE._libm_premise():
-        pytest.skip("needs an x86_64 host that meets the premise")
-    with _mxcsr(set_bits=0x8040):  # flush-to-zero and denormals-are-zero
-        assert not _FEATURE._float_environment()
-        assert _solve(_premise_model()) is None
-    assert _FEATURE._float_environment()
+def _arithmetic_model():
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=2)
+    model.minimize(x * x)
+    return model
 
 
-def test_libm_premise_refuses_an_enabled_trap_without_raising():
-    import platform
+@pytest.mark.parametrize("bits", [0x8000, 0x0040, 0x2000], ids=["ftz", "daz", "round-down"])
+def test_arithmetic_only_objective_requires_standard_environment(bits):
+    if not _FEATURE.standard_float_environment():
+        pytest.skip("needs a standard glibc x86-64 floating-point environment")
+    model = _arithmetic_model()
+    with _mxcsr(set_bits=bits):
+        assert _solve(model) is None
+    assert _solve(model) is not None
 
-    if platform.machine() != "x86_64" or not _FEATURE._libm_premise():
-        pytest.skip("needs an x86_64 host that meets the premise")
-    with _mxcsr(clear_bits=0x1000):  # unmask the inexact exception
-        enabled = _FEATURE._float_environment()  # integer reads only
-    assert not enabled
+
+def test_environment_is_checked_again_after_native_evaluation(monkeypatch):
+    model = _arithmetic_model()
+    real = _FEATURE.standard_float_environment
+
+    def verify_then_change_environment(*args, **kwargs):
+        point = verify_point(*args, **kwargs)
+        monkeypatch.setattr(_FEATURE, "standard_float_environment", lambda: False)
+        return point
+
+    monkeypatch.setattr("discopt.validation.feasibility.verify_point", verify_then_change_environment)
+    assert real()
+    assert _solve(model) is None
 
 
 def test_only_the_tape_evaluator_is_trusted(monkeypatch):
@@ -635,6 +641,22 @@ def test_native_error_bound_encloses_the_evaluation():
             + (point[1] / Fraction(3) - Fraction(0.2)) ** 2
         )
         assert abs(Fraction(native) - exact) <= error
+
+
+def test_native_error_pays_for_amplified_underflow():
+    model = dm.Model()
+    x = model.integer("x", lb=0, ub=2)
+    small = 2.0**-600 * x
+    amplified = 2.0**450 * (small * small)
+    model.minimize(amplified)
+    native = verify_point(model, np.array([1.0]), with_objective=True)
+    assert native and native.objective == 0
+    error = _native_error(amplified, [(0, 2)], model._variables, _Work(1e18))
+    assert Fraction(1, 2**750) <= error < Fraction(1, 10**9)
+
+    model.minimize(x * x + amplified)
+    result = _solve(model)
+    assert result is not None and result.objective == 0
 
 
 def test_an_optimum_whose_native_objective_is_not_finite_refuses():
