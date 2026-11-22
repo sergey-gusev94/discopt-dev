@@ -109,11 +109,22 @@ def test_divisor_that_is_constant_only_after_cancellation_is_refused(large_cance
 
 
 @pytest.mark.unit
-def test_literal_divisor_is_recognized():
+def test_literal_divisor_is_recognized(monkeypatch):
+    from discopt._relax.nuclear_certificate import Certificate
+
+    # The optional LP may tighten the certificate within a wall-clock budget.
+    # Compare equivalent stored scalings on the deterministic certificate path.
+    monkeypatch.setattr(Certificate, "_proposal_lp", lambda self, incumbent: incumbent)
+    reference, _ = _reload_model()
+    reference_row = reference._constraints[0]
+    reference_row.body = 2.0 * reference_row.body
+    expected = _bound(reference)
+    assert expected is not None
+
     model, _ = _reload_model()
     row = model._constraints[0]
     row.body = BinaryOp("/", row.body, Constant(0.5))
-    assert _bound(model) == pytest.approx((14, 1.4415451074600383))
+    assert _bound(model) == expected
 
 
 @pytest.mark.unit
