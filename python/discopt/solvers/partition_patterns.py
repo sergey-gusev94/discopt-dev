@@ -15,7 +15,7 @@ import contextvars
 import math
 import os
 import time
-from collections import Counter
+from collections import defaultdict
 from dataclasses import dataclass
 from fractions import Fraction as Q
 from itertools import combinations
@@ -215,7 +215,7 @@ def allowance(raw, eta):
     m *= (1 + eta) ** 2
     h *= 1 + eta
     phi = k * u / (1 - k * u) * m
-    tau = max(Q(1, 10_000), Q(1, 10**6) * max(1, h * (1 + eta)) / (1 - Q(1, 10**6)))
+    tau = max(Q(1e-4), Q(1, 10**6) * max(1, h * (1 + eta)) / (1 - Q(1, 10**6)))
     return 2 * (tau + phi + eta * h)
 
 
@@ -765,7 +765,10 @@ def attempt(
         return BoundCertificate(
             kappa + Q(bound, denominator * 65536),
             tuple(v.name for v in variables),
-            tuple(_row_key(p, s) for p, s, _ in original),
+            tuple(
+                (_row_key(p, sense), allowance(raw, _PUBLICATION_DISPLACEMENT))
+                for p, sense, raw in original
+            ),
             full_objective,
             sign,
             budget.deadline,
@@ -943,9 +946,10 @@ def _down(q):
 def transported_bound(model, certificate):
     """Map a full-objective certificate through independently checked unit aliases.
 
-    All original premise rows must remain. At rounded binaries the unit identities
-    hold exactly; quotient objectives must coincide there. This permits new
-    near-integral objective allowances, rather than reusing a source allowance.
+    Premise rows must retain their rounded polynomials and stay within their
+    certified publication allowances. Unit identities hold at rounded binaries,
+    where quotient objectives must coincide. The live objective gets its own
+    near-integral allowance.
     """
     budget = Budget(4.0)
     budget.deadline = min(budget.deadline, certificate.deadline)
@@ -960,9 +964,18 @@ def transported_bound(model, certificate):
     for i, value in certificate.fixings:
         if scalar(variables[i].lb) != value or scalar(variables[i].ub) != value:
             raise Refusal("bound fixing changed")
-    available = Counter(_row_key(p, s) for p, s, _ in original)
-    if Counter(certificate.rows) - available:
-        raise Refusal("bound premises changed")
+    certified = defaultdict(list)
+    for key, row_allowance in certificate.rows:
+        certified[key].append(row_allowance)
+    available = defaultdict(list)
+    for p, sense, raw in original:
+        key = _row_key(p, sense)
+        if key in certified:
+            available[key].append(allowance(raw, _PUBLICATION_DISPLACEMENT))
+    for key, bounds in certified.items():
+        live = available[key]
+        if len(live) != len(bounds) or max(live) > min(bounds):
+            raise Refusal("bound premises changed")
     maps = _alias_maps(variables, original)
     if substitute(certificate.objective, maps) != substitute(obj, maps):
         raise Refusal("bound objective mapping")
@@ -990,6 +1003,7 @@ class _PartialBoundUse:
     def __init__(self, starts):
         self.starts = starts
         self.seeds = []
+        self.unseeded = False
 
     def __deepcopy__(self, memo):
         # An alias clone remaps its own bound but belongs to the same solve.
@@ -1033,6 +1047,15 @@ def _fingerprint(model):
             for v in model._variables
         ),
     )
+
+
+def _partial_bound_problem(model):
+    from discopt._relax import binary64
+    from discopt.solvers._float_environment import standard_float_environment
+
+    if not standard_float_environment():
+        return "floating-point environment"
+    return binary64.problem(model)
 
 
 def enter(entry):
@@ -1084,6 +1107,8 @@ def enter(entry):
             abs_gap_tolerance=entry.get("abs_gap_tolerance"),
         )
         if isinstance(result, BoundCertificate):
+            if (reason := _partial_bound_problem(model)) is not None:
+                raise Refusal(reason)
             safe = transported_bound(model, result)
             if starts_beat(model, starts, result.sign * safe):
                 raise Refusal("known point below the bound")
@@ -1125,15 +1150,19 @@ def seed_tree(tree, model):
         return
     from discopt.solvers._publication import is_lifted, seed_feature_bound
 
-    if is_lifted():
+    use = state["use"]
+    if is_lifted() or _partial_bound_problem(model) is not None:
+        use.unseeded = True
         return
     try:
         value = _mapped_bound(model, state)
     except (Refusal, ValueError, OverflowError):
+        use.unseeded = True
         return
-    use = state["use"]
     seed = seed_feature_bound("partition-patterns", model, tree, value, starts=use.starts)
-    if seed is not None:
+    if seed is None:
+        use.unseeded = True
+    else:
         use.seeds.append(seed)
 
 
@@ -1143,8 +1172,10 @@ def finish(result, args, kwargs):
         return result
     from discopt import debug
 
+    if getattr(debug._TLS, "depth", 0) != 0:
+        return result
     active = _ACTIVE_REQUEST.get()
-    if active is not None and active[0] is model and getattr(debug._TLS, "depth", 0) == 0:
+    if active is not None and active[0] is model:
         result.wall_time = max(
             float(result.wall_time or 0), time.perf_counter() - active[1]["start"]
         )
@@ -1152,22 +1183,28 @@ def finish(result, args, kwargs):
     if not hasattr(model, "__dict__"):
         return result
     state = model.__dict__.pop(_BINDING, None)
-    if state is None or getattr(debug._TLS, "depth", 0) != 0:
+    if state is None:
         return result
     result.wall_time = max(float(result.wall_time or 0), time.perf_counter() - state["start"])
-    seeds = state["use"].seeds
+    use = state["use"]
+    seeds = use.seeds
     crossed = any(seed.crossed for seed in seeds)
+    reason = None
     state.update(acted=bool(seeds), seeded=len(seeds))
     if not seeds:
         state.update(outcome="refused", reason="bound was not seeded")
     elif crossed:
         state.update(outcome="withdrawn", reason="seed crossed incumbent")
+    else:
+        reason = "a tree was not seeded" if use.unseeded else _partial_bound_problem(model)
+        if reason is not None:
+            state.update(outcome="withdrawn", reason=reason)
     _emit(state)
     if not seeds:
         return result
     result.solver_stats = dict(result.solver_stats or {})
     result.solver_stats["partitionpatterns/root_seeds"] = len(seeds)
-    if crossed:
+    if crossed or reason is not None:
         return result
     try:
         safe = _mapped_bound(model, state)
@@ -1197,8 +1234,10 @@ def abort(args, kwargs):
     model = args[0] if args else kwargs.get("model")
     from discopt import debug
 
+    if getattr(debug._TLS, "depth", 0) != 0:
+        return
     active = _ACTIVE_REQUEST.get()
-    if active is not None and active[0] is model and getattr(debug._TLS, "depth", 0) == 0:
+    if active is not None and active[0] is model:
         _ACTIVE_REQUEST.set(None)
     if model is not None and hasattr(model, "__dict__"):
         model.__dict__.pop(_BINDING, None)
