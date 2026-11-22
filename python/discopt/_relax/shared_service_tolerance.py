@@ -1,11 +1,8 @@
 """Outward certificates for the tolerance-relaxed block of every source route.
 
-Two routes accept a source point: the original-model verifier, with a row
-allowance of ABS_TOL*max(1, |J_j x_j|), and the search tree, with an absolute
-_SOURCE_ROW_TOL that it can apply before rounding integers. Each row allowance
-here is the larger of the two plus the evaluation error. The verifier's bound
-and integrality margins also cover the tree's (_SOURCE_BOX_TOL <= ABS_TOL,
-_TREE_INTEGRALITY_TOL <= INT_TOL).
+Pay the verifier and the search tree's row checks, the term-sum checks on
+the literal rows, and the matrix check on the affine premises. All allowances
+are for the source model. The solve entry refuses rewrites while cuts are live.
 
 Interval endpoints and evaluation errors are outward binary64 enclosures.
 Source identities, projections and final sides use exact rationals. Only
@@ -16,8 +13,12 @@ from dataclasses import dataclass
 import math
 import sys
 from discopt.modeling.core import Variable, Constant, UnaryOp, BinaryOp, SumOverExpression
+from discopt.solvers._float_environment import standard_float_environment
 from discopt.validation.feasibility import ABS_TOL, INT_TOL, BOUND_REL_TOL
-from discopt.solver import _SOURCE_BOX_TOL, _SOURCE_ROW_TOL, _TREE_INTEGRALITY_TOL
+from discopt.solver import (
+    _NLPBB_EXIT_ABS_TOL, _NLPBB_EXIT_RTOL,
+    _SOURCE_BOX_TOL, _SOURCE_ROW_TOL, _TREE_INTEGRALITY_TOL,
+)
 
 U = Q(2)**-52
 # Absolute error of one operation near zero. The smallest normal number, not
@@ -29,6 +30,11 @@ SPAN = Q(2)**100
 CHECK_EPS = Q(ABS_TOL)*(1+U)**3
 # The tree compares the computed violation with this binary64 value exactly.
 TREE_EPS = Q(_SOURCE_ROW_TOL)
+TERM_ABS = Q(_NLPBB_EXIT_ABS_TOL)
+TERM_REL = Q(_NLPBB_EXIT_RTOL)
+# Encloses the binary64 scale product, the sum of up to 256 nonzero
+# terms, and the threshold's product, addition and residual subtraction.
+TERM_PAD = 1 + Q(2)**-38
 ROUTES_COVERED = _SOURCE_BOX_TOL <= ABS_TOL and _TREE_INTEGRALITY_TOL <= INT_TOL
 
 class Refuse(Exception):
@@ -250,13 +256,26 @@ def expression(expr, columns, box, count=None):
     raise Refuse()
 
 
-def tolerance(jet,box):
-    # The larger of the verifier's scaled and the tree's absolute threshold.
-    # The distance caps only reduce either. Derivative intervals include
-    # floating AD operations; using the larger scale is conservative.
-    scale=max([1.0]+[mul_up(v.mag(),box[j].mag()) for j,v in jet.grad.items()])
-    threshold=max(mul_up(outward(CHECK_EPS,True),scale),outward(TREE_EPS,True))
-    return Q(add_up(threshold,jet.error,3*float(TINY)))
+def tolerance(jet, box):
+    terms = [mul_up(v.mag(), box[j].mag()) for j, v in jet.grad.items()]
+    scale = max([1.0, *terms])
+    threshold = max(mul_up(outward(CHECK_EPS, True), scale), outward(TREE_EPS, True))
+    literal = Q(add_up(threshold, jet.error, 3*float(TINY)))
+    # Terms include rounded derivatives. The tree and verifier band usually
+    # also covers the exit test, which subtracts its relative allowance.
+    exit_band = TERM_PAD * (TERM_ABS + TERM_REL * Q(add_up(*terms))) + Q(jet.error) + 3*TINY
+    return max(literal, exit_band)
+
+
+def bound_margin(bound):
+    """Enclose declared-bound misses on the verifier, tree and matrix checks."""
+    b = abs(Q(bound))
+    verifier = Q(ABS_TOL) + Q(BOUND_REL_TOL)*b
+    # Matrix checks scale by the candidate |x| <= |bound| + miss.
+    # The representability floor has a smaller relative coefficient.
+    matrix = TERM_PAD * (TERM_ABS + TERM_REL*b) / (1 - TERM_PAD*TERM_REL)
+    margin = max(verifier, matrix)
+    return margin + 8*U*(b + margin) + 8*TINY
 
 
 def polynomial(p,box):
@@ -280,40 +299,64 @@ def projection_error(p,box,deltas):
     return error
 
 
-def affine_magnitude(expr,columns,load,indicator,count=None):
-    """Uncancelled absolute contributions for an unbounded-load off link."""
-    if count is None:count=[0]
-    count[0]+=1
-    if count[0]>256:raise Refuse()
+def affine_magnitude(expr, columns, count):
+    """Uncancelled absolute coefficient and constant contributions."""
+    count[0] += 1
+    if count[0] > 256:
+        raise Refuse()
     if type(expr) is Variable:
-        j=columns[id(expr)]
-        if j not in (load,indicator):raise Refuse()
-        return (Q(j==load),Q(j==indicator),Q(0))
+        return {columns[id(expr)]: Q(1)}
     if type(expr) is Constant:
-        c=abs(Q(float(expr.value)))
-        if c and not 1/SPAN<=c<=SPAN:raise Refuse()
-        return (Q(0),Q(0),c)
-    if type(expr) is UnaryOp and expr.op=='neg':return affine_magnitude(expr.operand,columns,load,indicator,count)
-    if type(expr) is SumOverExpression:
-        parts=[affine_magnitude(e,columns,load,indicator,count) for e in expr.terms]
-        return tuple(sum(p[i] for p in parts) for i in range(3))
-    if type(expr) is not BinaryOp:raise Refuse()
-    a=affine_magnitude(expr.left,columns,load,indicator,count)
-    b=affine_magnitude(expr.right,columns,load,indicator,count)
-    if expr.op in ('+','-'):return tuple(x+y for x,y in zip(a,b))
-    if expr.op=='*':
-        if a[0]==a[1]==0:out=tuple(a[2]*v for v in b)
-        elif b[0]==b[1]==0:out=tuple(b[2]*v for v in a)
-        else:raise Refuse()
-        if any(v and not 1/SPAN<=v<=SPAN for v in out):raise Refuse()
-        return out
+        c = abs(Q(float(expr.value)))
+        if c and not 1/SPAN <= c <= SPAN:
+            raise Refuse()
+        return {None: c}
+    if type(expr) is UnaryOp and expr.op == 'neg':
+        return affine_magnitude(expr.operand, columns, count)
+    if type(expr) is SumOverExpression or (type(expr) is BinaryOp and expr.op in ('+', '-')):
+        children = expr.terms if type(expr) is SumOverExpression else (expr.left, expr.right)
+        total = {}
+        for child in children:
+            for j, amount in affine_magnitude(child, columns, count).items():
+                total[j] = total.get(j, 0) + amount
+        return total
+    if type(expr) is BinaryOp and expr.op == '*':
+        a = affine_magnitude(expr.left, columns, count)
+        b = affine_magnitude(expr.right, columns, count)
+        if a.keys() != {None}:
+            a, b = b, a
+        if a.keys() != {None}:
+            raise Refuse()
+        product = {j: a[None]*v for j, v in b.items()}
+        if any(v and not 1/SPAN <= v <= SPAN for v in product.values()):
+            raise Refuse()
+        return product
     raise Refuse()
+
+
+def matrix_allowance(magnitude, visits):
+    """Return a constant and coordinate weights for affine matrix residuals.
+
+    Bound coefficient assembly and the matrix dot product by their sum of
+    absolute contributions. Pay their tolerance separately, including the
+    recheck floor (its relative coefficient is below TERM_REL).
+    """
+    n = 4*visits + 8
+    gamma = n*U/(1 - n*U)
+    underflow = 2*n*TINY*Q(2)**500
+    relative = TERM_PAD*TERM_REL*(1 + gamma)
+    weights = {
+        j: (gamma + relative)*v + underflow
+        for j, v in magnitude.items() if j is not None
+    }
+    absolute = TERM_PAD*TERM_ABS + gamma*magnitude.get(None, 0) + underflow
+    return absolute, weights
 
 
 def qualify(model,group,capacities,links,packing,work=None):
     """Return (off-load error, active support error) for each mode, or refuse."""
     if work is None:work=[0]
-    if not ROUTES_COVERED:raise Refuse()
+    if not ROUTES_COVERED or not standard_float_environment():raise Refuse()
     # The error model is for the tape evaluator, which keeps gradual underflow
     # and differentiates in the order enclosed here. The JAX evaluator flushes
     # subnormals and associates derivative products differently.
@@ -330,15 +373,18 @@ def qualify(model,group,capacities,links,packing,work=None):
     for j,v in enumerate(vs):
         lo=float(v.lb);hi=float(v.ub)
         if math.isfinite(lo) and math.isfinite(hi):
-            lower=Q(ABS_TOL)+Q(BOUND_REL_TOL)*abs(Q(lo));upper=Q(ABS_TOL)+Q(BOUND_REL_TOL)*abs(Q(hi))
-            box[j]=Interval(Q(lo)-lower-8*U*(abs(Q(lo))+lower)-8*TINY,Q(hi)+upper+8*U*(abs(Q(hi))+upper)+8*TINY)
+            box[j]=Interval(Q(lo)-bound_margin(lo),Q(hi)+bound_margin(hi))
     dy=Q(INT_TOL);s=group[0].service
-    lb=Q(float(vs[s].lb));margin=Q(ABS_TOL)+Q(BOUND_REL_TOL)*abs(lb)
-    slo=lb-margin-8*U*(abs(lb)+margin)-8*TINY
+    lb=Q(float(vs[s].lb))
+    slo=lb-bound_margin(lb)
     ds=max(Q(0),-slo)
+    matrix_links = {}
     for m in group:
         link,con,_=links[(m.load,m.indicator)]
-        count=[0];at,ay,constant=affine_magnitude(con.body,columns,m.load,m.indicator,count)
+        _multiplier_paths(con.body,Q(1),Q(1),[0])
+        count=[0];mag=affine_magnitude(con.body,columns,count)
+        if mag.keys() - {m.load,m.indicator,None}:raise Refuse()
+        at,ay,constant=(mag.get(j,Q(0)) for j in (m.load,m.indicator,None))
         n=2*count[0]+4;gamma=n*U/(1-n*U)
         rho=CHECK_EPS*(1+gamma)+gamma
         a=link[(m.load,)];b=abs(link[(m.indicator,)])
@@ -346,8 +392,15 @@ def qualify(model,group,capacities,links,packing,work=None):
         # max(CHECK_EPS, TREE_EPS) pays the absolute part of both routes; rho
         # pays the verifier's scaled part and the evaluation error.
         hi=(b*(1+dy)+abs(link.get((),0))+max(CHECK_EPS,TREE_EPS)+(2*n+8)*TINY*SPAN**2+rho*(ay*(1+dy)+constant))/(a-rho*at)
-        lb=Q(float(vs[m.load].lb));margin=Q(ABS_TOL)+Q(BOUND_REL_TOL)*abs(lb)
-        lo=lb-margin-8*U*(abs(lb)+margin)-8*TINY
+        absolute, weights = matrix_links[m] = matrix_allowance(mag, count[0])
+        lb=Q(float(vs[m.load].lb))
+        lo=lb-bound_margin(lb)
+        # Solve the matrix inequality for positive loads as well. Negative
+        # loads need only the declared lower bound.
+        slope = a - weights[m.load]
+        if slope <= 0:raise Refuse()
+        matrix_hi = (absolute + (b + weights[m.indicator])*(1+dy) + abs(link.get((),0)))/slope
+        hi = max(hi, matrix_hi)
         if m.load in box:hi=min(hi,Q(box[m.load].hi))
         box[m.load]=Interval(lo,hi)
         box[m.indicator]=Interval(-dy,1+dy)
@@ -356,7 +409,10 @@ def qualify(model,group,capacities,links,packing,work=None):
     p,con,sign=packing
     if any(k[0] not in box for k in p if k):raise Refuse()
     jet=evaluate(con.body,columns,box)
-    allowance=tolerance(jet,box)
+    count=[0];mag=affine_magnitude(con.body,columns,count)
+    absolute, weights = matrix_allowance(mag, count[0])
+    matrix = absolute + sum((weight*Q(box[j].mag()) for j, weight in weights.items()), Q(0))
+    allowance=max(tolerance(jet,box), matrix)
     a=p.get((group[0].indicator,),Q(0))
     lower=p.get((),Q(0))+2*a
     ys={m.indicator for m in group}
@@ -371,7 +427,9 @@ def qualify(model,group,capacities,links,packing,work=None):
         off,offcon,offsign=links[(m.load,m.indicator)]
         obox=dict(box);obox[s]=Interval(-ds,max(Q(0),radius));obox[m.indicator]=Interval(-dy,dy)
         oj=evaluate(offcon.body,columns,obox)
-        oe=tolerance(oj,obox)
+        absolute, weights = matrix_links[m]
+        matrix = absolute + sum((weight*Q(obox[j].mag()) for j, weight in weights.items()), Q(0))
+        oe=max(tolerance(oj,obox), matrix)
         loaderror=max(Q(0),(oe-off.get((),0)+abs(off[(m.indicator,)])*dy)/off[(m.load,)])
         active=Q(0);left=Q(0);right=min(m.c,max(Q(0),radius))
         for _ in range(128):

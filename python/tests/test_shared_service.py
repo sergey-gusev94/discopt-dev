@@ -570,3 +570,50 @@ else:
     raise RuntimeError("optimized Python removed the stack-capacity guard")
 '''
     subprocess.run([sys.executable, '-O', '-c', code], check=True, timeout=30)
+
+
+def test_rewrite_retries_after_restoring_rows_and_bounds(monkeypatch, capsys):
+    from discopt.modeling.core import _solve_leaves_model_unchanged
+    from discopt.solvers import _publication
+
+    monkeypatch.setenv("DISCOPT_SHARED_SERVICE_PERSPECTIVE", "1")
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    m, _, loads, _ = model(1)
+    source_rows = tuple(m._constraints)
+    calls = []
+
+    @_solve_leaves_model_unchanged
+    def run(model, time_limit=10):
+        calls.append(time_limit)
+        rewritten = Model()
+        if len(calls) == 1:
+            assert len(model._constraints) > len(source_rows)
+            # Mimic root propagation after the added rows enter presolve.
+            loads[0].ub = 0.8
+            _publication.apply_lift(model, rewritten)
+            pytest.fail("the augmented solve adopted a rewrite")
+        assert all(a is b for a, b in zip(model._constraints, source_rows, strict=True))
+        assert float(loads[0].ub) == 1.0
+        assert _publication.apply_lift(model, rewritten) is rewritten
+        return SimpleNamespace()
+
+    run(m)
+    first, retry = calls
+    assert 0 < retry <= first < 10
+    markers = capsys.readouterr()
+    output = markers.out + markers.err
+    assert "name=shared-service-perspective applicable=1 acted=0 " in output
+    assert "name=shared-service-perspective applicable=1 acted=1 " not in output
+
+
+def test_preparation_refuses_inside_adopted_rewrite():
+    from discopt.solvers import _publication
+
+    m, *_ = model(1)
+    token = _publication.open_solve_route()
+    try:
+        _publication.apply_lift(Model(), m)
+        rows = prepare(m)
+        assert rows.matched and not rows
+    finally:
+        _publication.close_solve_route(token)
