@@ -13177,16 +13177,24 @@ def _scoped_role1_deadline(fn: _F) -> _F:
 
 # Scoped by the existing model-ownership wrapper, before fractional and other
 # routes can return. No decorator frame or solve-entry local is added.
-_NUCLEAR_BOUND: contextvars.ContextVar[Optional[list[Optional[float]]]] = contextvars.ContextVar(
+_NUCLEAR_BOUND = contextvars.ContextVar(
     "discopt_nuclear_objective_bound", default=None
 )
+_NUCLEAR_COPY = contextvars.ContextVar("discopt_nuclear_copy", default=None)
+
+
+class _NuclearBoundState:
+    def __init__(self):
+        self.bound = None
+        self.prework_seconds = 0.0
+        self.copy_refused = False
 
 
 @contextlib.contextmanager
 def _nuclear_bound_scope():
     # The existing deep-recursion worker copies the context. Share this call's
     # cell so its certificate returns to the caller; nested solves get new cells.
-    token = _NUCLEAR_BOUND.set([None, 0.0])
+    token = _NUCLEAR_BOUND.set(_NuclearBoundState())
     if _PARTITION_PATTERNS:
         from discopt.solvers.partition_patterns import _ACTIVE_REQUEST
 
@@ -13205,27 +13213,27 @@ def _nuclear_bound_scope():
 def _publish_nuclear_bound(bound):
     state = _NUCLEAR_BOUND.get()
     if state is not None:
-        state[0] = bound
+        state.bound = bound
 
 
 def _charge_nuclear_prework(seconds):
     state = _NUCLEAR_BOUND.get()
     if state is not None:
-        state[1] += seconds
+        state.prework_seconds += seconds
 
 
 def _retain_nuclear_result(result):
     state = _NUCLEAR_BOUND.get()
-    if state is not None:
-        # The gate may run on a deep-recursion worker. Its shared scope returns
-        # the charge to the caller's prework clock, once, without changing frames.
-        _PREWORK.seconds += state[1]
-        state[1] = 0.0
-    bound = state[0] if state is not None else None
-    if bound is not None and isinstance(result, SolveResult):
+    if state is None:
+        return
+    # The gate may run on a deep-recursion worker. Its shared scope returns
+    # the charge to the caller's prework clock, once, without changing frames.
+    _PREWORK.seconds += state.prework_seconds
+    state.prework_seconds = 0.0
+    if state.bound is not None and isinstance(result, SolveResult):
         from discopt._relax.nuclear_root_bounds import retain_bound
 
-        if retain_bound(result, bound):
+        if retain_bound(result, state.bound) and not state.copy_refused:
             feature_marker("nuclear-root-bounds", applicable=True, acted=True, seconds=0.0)
 
 
@@ -14162,6 +14170,8 @@ def _fractional_homogenization(solve):
 # Their locals must not accumulate in solve_model; see docs/dev/solve-frame-layout.md.
 def _prepare_nuclear_entry(entry):
     """Complete this optional stage before the ordinary caller resumes."""
+    if not _solve_features.enabled(_solve_features.NUCLEAR) or _NUCLEAR_COPY.get() is not None:
+        return None, entry['time_limit']
     _ipx_entry_args = entry['_ipx_entry_args']
     cut_callback = entry['cut_callback']
     decomposition_structure = entry['decomposition_structure']
@@ -14175,70 +14185,87 @@ def _prepare_nuclear_entry(entry):
     warm_start = entry['warm_start']
     initial_point = entry['initial_point']
 
-    if _solve_features.enabled(_solve_features.NUCLEAR):
-        _nuclear_started = time.perf_counter()
-        _nuclear_match = None
-        _nuclear_acted = False
-        if (
-            lazy_constraints is None
-            and incumbent_callback is None
-            and node_callback is None
-            and cut_callback is None
-            and kwargs.get("iteration_callback") is None
-            and warm_start is None
-            and decomposition_structure is None
+    started = time.perf_counter()
+    match = None
+    if (
+        lazy_constraints is None
+        and incumbent_callback is None
+        and node_callback is None
+        and cut_callback is None
+        and kwargs.get("iteration_callback") is None
+        and warm_start is None
+        and decomposition_structure is None
+    ):
+        from discopt._relax.nuclear_root_bounds import eigenvalue_bound
+
+        _validate_solve_budgets(gap_tolerance, time_limit)
+        match = eigenvalue_bound(model, deadline=started + float(time_limit))
+
+    capped = None
+    if match is not None:
+        index, upper = match
+        var = model._variables[index]
+        # Check the caller's start and the last solve before tightening or publishing.
+        if float(var.lb) <= upper and not _publication.starts_beat(
+            model, _publication.start_points(initial_point, None, model), -upper
         ):
-            from discopt._relax.nuclear_root_bounds import eigenvalue_bound
-
-            _validate_solve_budgets(gap_tolerance, time_limit)
-            _nuclear_match = eigenvalue_bound(
-                model, deadline=_nuclear_started + float(time_limit)
-            )
-        _nuclear_crossed = False
-        if _nuclear_match is not None:
-            from discopt.solvers._publication import start_points, starts_beat
-
-            # Compare the possible incumbents before search (the caller's start
-            # point, the model's last solve) with the bound before tightening
-            # or publishing.
-            _nuclear_crossed = starts_beat(
-                model, start_points(initial_point, None, model), -_nuclear_match[1]
-            )
-        if _nuclear_match is not None and not _nuclear_crossed:
-            _nuclear_index, _nuclear_upper = _nuclear_match
-            _nuclear_var = model._variables[_nuclear_index]
-            if float(_nuclear_var.lb) <= _nuclear_upper:
-                from discopt.solvers._publication import record_feature_bound
-
-                _publish_nuclear_bound(-_nuclear_upper)
-                record_feature_bound("nuclear-root-bounds", -_nuclear_upper, model)
-            if float(_nuclear_var.lb) <= _nuclear_upper < float(_nuclear_var.ub):
+            _publish_nuclear_bound(-upper)
+            _publication.record_feature_bound("nuclear-root-bounds", -upper, model)
+            if upper < float(var.ub) and not _publication.is_lifted():
                 try:
-                    _nuclear_model = model.clone()
+                    capped = model.clone()
                 except MemoryError:
-                    _nuclear_model = None
-                if _nuclear_model is not None:
-                    _carry_solve_clocks(model, _nuclear_model)
-                    _nuclear_model._variables[_nuclear_index].ub = _nuclear_upper
-                    model = _publication.apply_lift(model, _nuclear_model)
-                    _nuclear_acted = True
-        feature_marker(
-            "nuclear-root-bounds",
-            applicable=_nuclear_match is not None,
-            acted=_nuclear_acted,
-            seconds=time.perf_counter() - _nuclear_started,
-        )
+                    capped = None
+                if capped is not None:
+                    _carry_solve_clocks(model, capped)
+                    capped._variables[index].ub = upper
 
-        # A refused gate keeps the ordinary route's allowance unchanged. Charge
-        # recognized work (including copies) once, before the solve clock starts,
-        # and include the deduction in Model.solve's existing prework report.
-        if _nuclear_match is not None:
-            _nuclear_started = time.perf_counter() - _nuclear_started
-            time_limit = max(0.0, float(time_limit) - _nuclear_started)
-            _charge_nuclear_prework(_nuclear_started)
-            _ipx_entry_args["time_limit"] = time_limit
-            _ipx_entry_args["model"] = model
-    return model, time_limit
+    result = None
+    prep_seconds = time.perf_counter() - started
+    if capped is not None:
+        args = dict(_ipx_entry_args)
+        options = args.pop("kwargs")
+        args.update(options)
+        args.update(model=capped, time_limit=max(0.0, float(time_limit) - prep_seconds))
+        # Scope the copy's marker so a refusal leaves the source route untouched.
+        route = _publication.open_solve_route()
+        token = _NUCLEAR_COPY.set((capped, model))
+        try:
+            # An enclosing guard still sees this model replacement.
+            _publication.apply_lift(model, capped)
+            try:
+                with _publication.require_unlifted_rows() as guard:
+                    result = solve_model(**args)
+            except _publication.LiftedRowsRefused as exc:
+                if exc.guard is not guard:
+                    raise
+                # Keep the source certificate for the return path without
+                # counting a capped search as having acted.
+                state = _NUCLEAR_BOUND.get()
+                if state is not None:
+                    state.copy_refused = True
+                prep_seconds = time.perf_counter() - started
+        finally:
+            _NUCLEAR_COPY.reset(token)
+            _publication.close_solve_route(route)
+
+    feature_marker(
+        "nuclear-root-bounds",
+        applicable=match is not None,
+        acted=result is not None,
+        seconds=prep_seconds,
+    )
+    # An unrecognized model keeps its original allowance.
+    if match is not None:
+        time_limit = max(0.0, float(time_limit) - prep_seconds)
+        _charge_nuclear_prework(prep_seconds)
+        _ipx_entry_args["time_limit"] = time_limit
+    return result, time_limit
+
+
+def _nuclear_source_model(model):
+    copy = _NUCLEAR_COPY.get()
+    return copy[1] if copy is not None and copy[0] is model else model
 
 
 def _try_logspace_entry(entry):
@@ -15388,13 +15415,13 @@ def solve_model(
         time_limit = result[1]
         _ipx_entry_args["time_limit"] = time_limit
         del result
-    # Optional proved upper bound on the terminal eigenvalue of nuclear reload
-    # models. The disabled path reads only its switch. On a match the solve goes
-    # on with a copy of the model whose objective variable has the bound, so the
-    # caller's model keeps its declared box. Options that hold objects of the
-    # caller's model keep the model itself.
-    _soc_caller_model = model
-    model, time_limit = _prepare_nuclear_entry(locals())
+    # The optional nuclear cap applies to a private, unrewritten search copy.
+    _soc_caller_model = _nuclear_source_model(model)
+    result = _prepare_nuclear_entry(locals())
+    if result[0] is not None:
+        return result[0]
+    time_limit = result[1]
+    del result
 
     result = _try_logspace_entry(locals())
     if result is not None:

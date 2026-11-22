@@ -287,7 +287,8 @@ def _capture(expression, index, cache, work, depth=0):
                 count + other_count + 2,
                 amp * other_amp,
             )
-        elif op == "/" and set(q) == {()} and q[()]:
+        elif op == "/" and type(expression.right) is Constant and q:
+            # Literal capture already checks finiteness and omits zero.
             v = q[()]
             work.expansion(len(p) + len(a))
             answer = (
