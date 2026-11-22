@@ -44,6 +44,9 @@ class NumericalRefusal(Refusal):
     """A matched representation has an ambiguous final row test."""
 
 
+_INT_TOL = Q(1e-5)
+
+
 class Budget:
     def __init__(self, seconds):
         self.start = time.perf_counter()
@@ -114,7 +117,9 @@ def _program_range(root, owned, budget):
         elif type(node) is Variable:
             if key not in owned:
                 raise Refusal("foreign variable")
-            v = Q(100001, 100000)
+            # A simple rational upper bound keeps intermediate range checks
+            # within the bit budget even after squaring.
+            v = Q(100_000, 99_999)
         elif type(node) in (UnaryOp, SumExpression):
             v = values[id(node.operand)]
         else:
@@ -338,7 +343,7 @@ def source(model, budget, stats=None):
     for j, (p, sense, raw) in enumerate(original):
         if carrier is not None and j == owners[0]:
             continue
-        af, ap = allowance(raw, Q(0)), allowance(raw, Q(1, 100_000))
+        af, ap = allowance(raw, Q(0)), allowance(raw, _INT_TOL)
         if sense in ("<=", "=="):
             rows.append(p)
             margins.append((af, ap))
@@ -348,7 +353,7 @@ def source(model, budget, stats=None):
     for i, value in fixed.items():
         rows.append({(i,): Q(1 if value == 0 else -1), (): Q(-value if value else 0)})
         margins.append((Q(1, 1000), Q(1, 1000)))
-    return variables, binary_obj, rows, margins, original, obj, sign, carrier, carrier_lift
+    return variables, binary_obj, rows, margins, original, obj, sign, carrier, carrier_lift, objraw
 
 
 def pair_representation(nv, rows, budget=None):
@@ -556,7 +561,7 @@ def attempt(
     from discopt._rust import PartitionPool
 
     budget = Budget(seconds)
-    variables, obj, rows, margins, original, source_obj, sign, carrier, lift = source(
+    variables, obj, rows, margins, original, source_obj, sign, carrier, lift, _ = source(
         model, budget, stats
     )
     binaries = [i for i in range(len(variables)) if i != carrier]
@@ -874,7 +879,7 @@ def _alias_maps(variables, original):
         if scalar(v.lb) == scalar(v.ub):
             fixed[i] = int(scalar(v.lb))
     for p, sense, raw in original:
-        if sense != "==" or any(len(m) > 1 for m in p) or allowance(raw, Q(1, 100_000)) >= 1:
+        if sense != "==" or any(len(m) > 1 for m in p) or allowance(raw, _INT_TOL) >= 1:
             continue
         terms = [(m[0], c) for m, c in p.items() if m]
         c = p.get((), Q(0))
@@ -939,7 +944,7 @@ def transported_bound(model, certificate):
     budget = Budget(4.0)
     budget.deadline = min(budget.deadline, certificate.deadline)
     budget.check()
-    variables, obj, rows, margins, original, _, sign, carrier, _ = source(model, budget)
+    variables, obj, _, _, original, _, sign, carrier, _, objective_raw = source(model, budget)
     if (
         carrier is not None
         or sign != certificate.sign
@@ -955,21 +960,35 @@ def transported_bound(model, certificate):
     maps = _alias_maps(variables, original)
     if substitute(certificate.objective, maps) != substitute(obj, maps):
         raise Refusal("bound objective mapping")
-    eta = Q(1, 100_000)
-    H = sum(abs(c) * len(m) * (1 + eta) ** (len(m) - 1) for m, c in obj.items() if m)
-    _, (magnitude, _, visits) = polynomial(
-        model._objective.expression, {id(v): i for i, v in enumerate(variables)}, budget
-    )
+    # Charge the unreduced objective of this model. The quotient identity
+    # holds at rounded binaries, where idempotence and cancellation are valid.
+    magnitude, sensitivity, visits = objective_raw
+    eta = _INT_TOL
     ku = Q(4 * visits + 16, 2**53)
     if ku >= 1:
         raise Refusal("objective evaluation allowance")
-    safe = certificate.exact - eta * H - ku / (1 - ku) * magnitude * (1 + eta) ** 2
+    safe = (
+        certificate.exact
+        - eta * sensitivity * (1 + eta)
+        - ku / (1 - ku) * magnitude * (1 + eta) ** 2
+    )
     return _down(safe)
 
 
 _SEARCH_LIMIT = 200_000_000
 _BINDING = "_partition_pattern_certificate"
 _ACTIVE_REQUEST = contextvars.ContextVar("partition_patterns_request", default=None)
+
+
+class _PartialBoundUse:
+    def __init__(self, starts):
+        self.starts = starts
+        self.seeds = []
+
+    def __deepcopy__(self, memo):
+        # An alias clone remaps its own bound but belongs to the same solve.
+        # Keep the seed tokens shared and leave the live trees out of the copy.
+        return self
 
 
 def _emit(state):
@@ -1013,6 +1032,7 @@ def _fingerprint(model):
 def enter(entry):
     """A completed step: no feature frame surrounds the ordinary solve."""
     from discopt import debug
+    from discopt.solvers._publication import recentred, start_points, starts_beat
 
     if getattr(debug._TLS, "depth", 0) != 1 or _ACTIVE_REQUEST.get() is not None:
         return None
@@ -1046,6 +1066,9 @@ def enter(entry):
             or not entry.get("presolve", True)
         ):
             raise Refusal("unsupported options")
+        if recentred(model):
+            raise Refusal("recentred model")
+        starts = start_points(entry.get("initial_point"), entry.get("warm_start"), model)
         result = attempt(
             model,
             float(entry["time_limit"]),
@@ -1055,19 +1078,15 @@ def enter(entry):
             abs_gap_tolerance=entry.get("abs_gap_tolerance"),
         )
         if isinstance(result, BoundCertificate):
-            from discopt.solvers._publication import start_points, starts_beat
-
             safe = transported_bound(model, result)
-            # The entry admits no start point; the model's last solve, if any,
-            # is the only incumbent before search. Compare before binding.
-            if starts_beat(model, start_points(None, None, model), result.sign * safe):
+            if starts_beat(model, starts, result.sign * safe):
                 raise Refusal("known point below the bound")
             state.update(
                 safe=safe,
                 certificate=result,
                 fingerprint=_fingerprint(model),
                 outcome=result.origin,
-                acted=True,
+                use=_PartialBoundUse(starts),
             )
             model.__dict__[_BINDING] = state
             return None
@@ -1079,11 +1098,10 @@ def enter(entry):
     finally:
         state["seconds"] = time.perf_counter() - started
         remaining = max(0.0, float(entry["time_limit"]) - state["seconds"])
-        state["deducted"] = bool(state.get("acted"))
-        if state["deducted"]:
+        if state["acted"] or "use" in state:
             entry["time_limit"] = remaining
-
-        _emit(state)
+        if "use" not in state:
+            _emit(state)
 
 
 def _mapped_bound(model, state):
@@ -1099,24 +1117,18 @@ def seed_tree(tree, model):
     state = model.__dict__.get(_BINDING)
     if state is None:
         return
+    from discopt.solvers._publication import is_lifted, seed_feature_bound
+
+    if is_lifted():
+        return
     try:
         value = _mapped_bound(model, state)
     except (Refusal, ValueError, OverflowError):
         return
-    # Compare with any incumbent the tree already holds, in its minimization
-    # units, before the bound can prune. A crossing withdraws the certificate.
-    incumbent = tree.incumbent()
-    if incumbent is not None and not float(incumbent[1]) >= value:
-        model.__dict__.pop(_BINDING, None)
-        state["reason"] = "bound exceeds incumbent before seeding"
-        return
-    from discopt.solvers._publication import record_feature_bound
-
-    tree.seed_root_bound(value)
-    # Seeds are in minimization units; the record is in the model's.
-    if state.get("certificate") is not None:
-        record_feature_bound("partition-patterns", state["certificate"].sign * value, model)
-    state["seeded"] = state.get("seeded", 0) + 1
+    use = state["use"]
+    seed = seed_feature_bound("partition-patterns", model, tree, value, starts=use.starts)
+    if seed is not None:
+        use.seeds.append(seed)
 
 
 def finish(result, args, kwargs):
@@ -1134,7 +1146,22 @@ def finish(result, args, kwargs):
     if not hasattr(model, "__dict__"):
         return result
     state = model.__dict__.pop(_BINDING, None)
-    if state is None:
+    if state is None or getattr(debug._TLS, "depth", 0) != 0:
+        return result
+    result.wall_time = max(float(result.wall_time or 0), time.perf_counter() - state["start"])
+    seeds = state["use"].seeds
+    crossed = any(seed.crossed for seed in seeds)
+    state.update(acted=bool(seeds), seeded=len(seeds))
+    if not seeds:
+        state.update(outcome="refused", reason="bound was not seeded")
+    elif crossed:
+        state.update(outcome="withdrawn", reason="seed crossed incumbent")
+    _emit(state)
+    if not seeds:
+        return result
+    result.solver_stats = dict(result.solver_stats or {})
+    result.solver_stats["partitionpatterns/root_seeds"] = len(seeds)
+    if crossed:
         return result
     try:
         safe = _mapped_bound(model, state)
@@ -1142,8 +1169,6 @@ def finish(result, args, kwargs):
         return result
     cert = state["certificate"]
     value = safe * cert.sign
-    if result.objective is not None and cert.sign * (float(result.objective) - value) < 0:
-        raise RuntimeError("partition certificate exceeds accepted incumbent")
     if (
         not result.bound_valid
         or result.bound is None
@@ -1153,10 +1178,6 @@ def finish(result, args, kwargs):
 
         result._set_bound(value, valid=True, source="root_relaxation")
         record_feature_bound("partition-patterns", value, model)
-    result.solver_stats = dict(result.solver_stats or {})
-    result.solver_stats["partitionpatterns/root_seeds"] = max(
-        state.get("seeded", 0), result.solver_stats.get("partitionpatterns/root_seeds", 0)
-    )
     if os.environ.get("DISCOPT_FEATURE_MARKERS", "0") == "1":
         print(
             "[partitionpatterns] outcome=%s seeds=%d exact=%s safe=%.17g"
@@ -1178,6 +1199,5 @@ def abort(args, kwargs):
 
 
 def clock_start(model):
-    # Admitted preparation was already debited from the entry arguments.
-    # Refusal keeps both those arguments and the ordinary clock unchanged.
+    # A pending seed's preparation was already debited from the entry arguments.
     return time.perf_counter()
