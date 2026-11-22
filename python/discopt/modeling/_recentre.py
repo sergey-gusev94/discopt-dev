@@ -1,4 +1,4 @@
-"""Exact recentring of large-offset variables before a solve (#1537 workstream C).
+"""Recentre large-offset variables before a solve (#1537 workstream C).
 
 A variable whose box sits far from the origin -- ``x in [1e6, 1e6 + 3]`` -- is the
 same model as ``x = z + 1e6, z in [0, 3]``, but not the same *numerics*: rows with
@@ -8,10 +8,10 @@ point, and polynomial expansions with ~c^k terms. The invariance harness
 the corpus lost 23 of 69 certificates and four models came back with FALSE ones
 (#1542, #1543), plus two crashes (#1544).
 
-This module rebuilds such a model in recentred coordinates and maps the result
-back. It is an exact change of variables -- no bound, row or objective is
-approximated -- so the certified answer of the recentred model is the certified
-answer of the original.
+This module substitutes the shifted variables and folds affine constants in
+binary64. Folding can change evaluations, and the tolerances used to check
+bounds and rows depend on the model's coordinates. The ordinary solve maps
+back its result and checks the mapped point on the caller's model.
 
 Two requirements came out of the entry experiment, both binding:
 
