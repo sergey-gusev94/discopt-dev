@@ -14641,6 +14641,9 @@ def _try_rotated_cone_entry(entry):
                 _declare_route(
                     "nlp-bb: discopt nonlinear branch and bound (rotated-cone convex oracle)"
                 )
+                from discopt.solvers._publication import start_points
+
+                known = start_points(initial_point, None, model)
                 _cone_result = _solve_nlp_bb(
                     _cone_model, time_limit, gap_tolerance, batch_size, strategy,
                     max_nodes, _solve_t0, nlp_solver,
@@ -14651,11 +14654,9 @@ def _try_rotated_cone_entry(entry):
                     incumbent_time_extension=incumbent_time_extension,
                     abs_gap_tol=abs_gap_tol,
                 )
-                from discopt.solvers._publication import start_points
-
                 return _cone_model._rotated_cone_source.finalize(
                     _cone_result, gap_tolerance, abs_gap_tol,
-                    model=model, known=start_points(None, None, model),
+                    model=model, known=known,
                 )
     return None
 

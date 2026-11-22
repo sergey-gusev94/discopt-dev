@@ -382,8 +382,15 @@ def _safe_bound(evaluator, x, node_lb, node_ub, cl, cu, deadline, budget):
     hi_ok = np.isfinite(cu) & (np.abs(cu) < INF)
     s_lo = np.where(lo_ok, cl - k - (base + unit * np.abs(np.where(lo_ok, cl, 0.0))), -INF)
     s_hi = np.where(hi_ok, cu - k + (base + unit * np.abs(np.where(hi_ok, cu, 0.0))), INF)
-    obj_const = f - float(grad @ xh)
-    obj_const -= unit * (abs(f) + float(np.abs(grad) @ np.abs(xh)) + float(np.abs(grad) @ width))
+    # The cone oracle already encloses the affine intercept in stored arithmetic.
+    obj_const = getattr(evaluator, "affine_objective_constant", None)
+    if obj_const is None:
+        obj_const = f - float(grad @ xh)
+        obj_const -= unit * (
+            abs(f) + float(np.abs(grad) @ np.abs(xh)) + float(np.abs(grad) @ width)
+        )
+    elif not np.isfinite(obj_const):
+        return None, "the certified affine objective constant is not finite"
 
     A = sp.hstack([J.tocsc(), -sp.identity(m, format="csc")], format="csc")
     sf = StdForm.from_arrays(
