@@ -339,8 +339,12 @@ def _libm_provider():
 
 
 def _libm_premise():
-    """Whether the library used by the tape meets the four-ulp power premise."""
-    return glibc_version() in _LIBM_VERSIONS and _libm_provider()
+    """Whether this thread and the tape's library meet the four-ulp power premise."""
+    return (
+        glibc_version() in _LIBM_VERSIONS
+        and _libm_provider()
+        and standard_float_environment()
+    )
 
 
 def _native_error(expression, bounds, variables, work):
