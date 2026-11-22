@@ -196,9 +196,9 @@ def test_enabled_wrapper_preserves_main_preparation_order(monkeypatch):
     original_scope = core._solve_entry_scope
 
     @contextmanager
-    def scope(fn, model):
+    def scope(fn, model, entry):
         calls.append("scope")
-        with original_scope(fn, model) as owner:
+        with original_scope(fn, model, entry) as owner:
             yield owner
         calls.append("restored")
 
