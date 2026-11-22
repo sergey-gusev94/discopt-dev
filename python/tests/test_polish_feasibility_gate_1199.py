@@ -178,6 +178,40 @@ def test_a_degrading_polish_is_not_reported(monkeypatch):
     )
 
 
+@pytest.mark.parametrize("crossover", [False, True])
+def test_adopted_polish_prices_audit_the_seed(monkeypatch, crossover):
+    from discopt._rust import PyTreeManager
+    from discopt.solvers import NLPResult, SolveStatus, _publication
+
+    m = _pinned_model()
+    seeds = []
+    prices = []
+    observe_price = _publication.observe_price
+
+    def record_price(value):
+        prices.append(value)
+        observe_price(value)
+
+    def polish(evaluator, x0, *args, **kwargs):
+        tree = PyTreeManager(1, [1.0], [3.0], [], [], "best_first")
+        tree.initialize()
+        # The polished price sits between the tree's acceptance floor and the seed.
+        seeds.append(_publication.seed_feature_bound("polish", m, tree, 1.0 + 5e-7, starts=[]))
+        return NLPResult(SolveStatus.OPTIMAL, x=x0.copy(), objective=1.0)
+
+    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
+    monkeypatch.setattr(solver_mod, "_solve_node_nlp_kkt", polish)
+    monkeypatch.setattr(solver_mod, "_weakly_active_crossover", lambda *args: {1: 1.0} if crossover else {})
+    monkeypatch.setattr(_publication, "observe_price", record_price)
+
+    result = solver_mod.solve_model(
+        m, solver="bb", nlp_bb=False, deterministic=True, time_limit=15, max_nodes=20, threads=1
+    )
+    assert result.objective == pytest.approx(1.0)
+    assert prices == [1.0] * (2 if crossover else 1)
+    assert len(seeds) == 1 and seeds[0] is not None and seeds[0].crossed
+
+
 @pytest.mark.slow
 def test_nvs05_incumbent_passes_the_acceptance_arbiter():
     """The issue's own instance, verified against a freshly parsed ORIGINAL model."""

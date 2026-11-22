@@ -151,9 +151,17 @@ def test_rounded_polynomial_coefficient_is_not_a_certificate():
 
 
 def test_small_cone_routes_and_checks_source(monkeypatch):
+    from discopt.solvers import _publication
+
     monkeypatch.setenv("DISCOPT_ROTATED_CONE_ORACLE", "1")
     m, x, t, z = model()
     m.subject_to(x == 0.5)
+    with pytest.raises(_publication.LiftedRowsRefused) as refusal:
+        with _publication.require_unlifted_rows() as guard:
+            m.solve(time_limit=30, max_nodes=20, deterministic=True, threads=1)
+    assert refusal.value.guard is guard
+    assert not _publication.is_lifted()
+
     r = m.solve(time_limit=30, max_nodes=20, deterministic=True, threads=1)
     assert "rotated-cone" in r.algorithm_route
     assert r.x is not None and abs(r.objective - 1.25) < 1e-3

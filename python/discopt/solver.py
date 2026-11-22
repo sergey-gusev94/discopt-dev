@@ -2478,7 +2478,8 @@ def _try_native_spatial_kernel(
     if not _native_spatial_kernel_enabled():
         return None
     if _mixfix_prepare_native is not None:
-        model, ub = _mixfix_prepare_native(model, lb, ub, n_vars, source)
+        capped_model, ub = _mixfix_prepare_native(model, lb, ub, n_vars, source)
+        model = _publication.apply_lift(model, capped_model)
     # #902 finding 3: this path used to hand ``SolveResult`` the caller's
     # ``rust_time``/``jax_time`` counters UNCHANGED, so a solve that spent ~7 s inside
     # the Rust tree reported ``rust_time`` ~1e-4 s and ``jax_time`` 0.0 (measured on
@@ -14219,7 +14220,7 @@ def _prepare_nuclear_entry(entry):
                 if _nuclear_model is not None:
                     _carry_solve_clocks(model, _nuclear_model)
                     _nuclear_model._variables[_nuclear_index].ub = _nuclear_upper
-                    model = _nuclear_model
+                    model = _publication.apply_lift(model, _nuclear_model)
                     _nuclear_acted = True
         feature_marker(
             "nuclear-root-bounds",
@@ -14634,6 +14635,7 @@ def _try_rotated_cone_entry(entry):
                 and _convex_stall_abstain_enabled() and _convex_node_safe_bound_enabled()):
             _cone_model = _prepare_rotated_cones(model, deadline=_deadline_exhausted, report=not _ROOT_ENABLED)
             if _cone_model is not model:
+                _publication.apply_lift(model, _cone_model)
                 _allocation_cone_acted()
                 _carry_solve_clocks(model, _cone_model)
                 _declare_route(
@@ -16255,9 +16257,11 @@ def solve_model(
     # _soc_caller_model was saved before the optional nuclear clone.
     _soc_rows: list = []
     if _presolve_deadline.afford("squared_soc"):
-        model, _soc_rows = rewrite_squared_soc_rows(
+        result, _soc_rows = rewrite_squared_soc_rows(
             model, deadline=_presolve_deadline.abandon_hook("squared_soc")
         )
+        model = _publication.apply_lift(model, result)
+        del result
     if _soc_rows:
         record_squared_soc_rows(_soc_caller_model, _soc_rows)
         _carry_solve_clocks(_soc_caller_model, model)
@@ -17443,6 +17447,15 @@ def solve_model(
         return _spent
     _already_linear = classify_problem(model) in (ProblemClass.LP, ProblemClass.MILP)
 
+    # Entropy canonicalization keeps the same function up to evaluation
+    # error. Log-space admits no source function calls and adds only exp of
+    # affine forms, so it cannot introduce an entropy match.
+    # The epigraph pass also stays outside the rewrite guard. In a minimization,
+    # a point accepted by z >= g(x) to row tolerance can lower the free
+    # continuous carrier to the top of the equality's acceptance band. This
+    # improves the price and preserves every other row, including builder rows.
+    # An added row using z makes the pass decline. Maximization reverses the
+    # direction of the move.
     model, _rewrites = _convexity_rewrites(
         model,
         entropy=_entropy_ok and not _already_linear,
@@ -24998,8 +25011,8 @@ def solve_model(
         # it onto a bound), so no polished objective is adopted below the tree's
         # rigorous dual bound — a super-optimal "improvement" is a defect being
         # surfaced, never something to report. A missing/sentinel/non-finite
-        # bound imposes no floor. A price refused only by this floor can still
-        # contradict a feature seed, so check the remaining gates in that case.
+        # bound imposes no floor. Both adopted prices and prices refused only
+        # by this floor can contradict a feature seed.
         _glb_polish = stats.get("global_lower_bound")
         _min_accept_obj = -np.inf
         if _glb_polish is not None:
@@ -25105,9 +25118,8 @@ def solve_model(
                             or _check_constraint_feasibility(evaluator, _cand, cl_list, cu_list)
                         )
                     ):
-                        if _cobj < _min_accept_obj:
-                            _publication.observe_price(_cobj)
-                        else:
+                        _publication.observe_price(_cobj)
+                        if _cobj >= _min_accept_obj:
                             _refined = _cand
                             _pobj = _cobj
                 # Two reasons to adopt the integer-fixed continuous completion:
@@ -25201,9 +25213,8 @@ def solve_model(
                     and _polish_keeps_exit_gate(_arb, _refined, sol_flat)
                 )
                 if _accept:
-                    if _pobj < _min_accept_obj:
-                        _publication.observe_price(_pobj)
-                    else:
+                    _publication.observe_price(_pobj)
+                    if _pobj >= _min_accept_obj:
                         sol_flat = _refined
                         x_dict = _unpack_solution(model, sol_flat)
                         obj_val = _pobj
