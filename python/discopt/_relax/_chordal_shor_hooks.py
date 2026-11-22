@@ -130,6 +130,7 @@ def prepare(model, args, kwargs):
     budget.work = 2_000_000
     certificate = None
     point = None
+    local_start = None
     infeasible = None
     from ._chordal_shor_ipm import available, propose
 
@@ -188,7 +189,9 @@ def prepare(model, args, kwargs):
                 except (Refusal, ValueError, ArithmeticError, RuntimeError):
                     pass
                 try:
-                    has_witness = has_witness or witness(model, point)
+                    if witness(model, point):
+                        local_start = np.asarray(point, dtype=float)
+                        has_witness = True
                     if not has_witness and can_infeasible:
                         infeasible = _contradiction(
                             model, problem, (ll, dd), domain, budget, witnesses, point
@@ -227,13 +230,10 @@ def prepare(model, args, kwargs):
         _marker(False, False, spent)
         return args, kwargs, None
     args, kwargs = _remaining(args, kwargs, limit, spent)
-    state = State(
-        model,
-        problem,
-        certificate,
-        spent,
-        starts=_known_points(model, kwargs),
-    )
+    starts = _known_points(model, kwargs)
+    if local_start is not None:
+        starts.append(local_start)
+    state = State(model, problem, certificate, spent, starts=starts)
     _STATES.set({**_STATES.get(), id(model): state})
     return args, kwargs, None
 
@@ -305,11 +305,15 @@ def abandon(model):
 
 
 def _objective_witness(model, point, objective):
-    if not witness(model, point):
-        return False
-    from discopt._tape_nlp_evaluator import make_evaluator
+    from discopt.validation.feasibility import verify_point
 
-    actual = float(make_evaluator(model).evaluate_objective(_point(model, point)))
+    x = _point(model, point)
+    if x is None:
+        return False
+    checked = verify_point(model, x, with_objective=True)
+    if not checked.ok or checked.objective is None:
+        return False
+    actual = float(checked.objective)
     reported = float(objective)
     return (
         math.isfinite(actual)
@@ -334,6 +338,8 @@ def _complete_bound(model, result, state):
     )
     if any(lower > price for price in prices):
         if state.seeds:
+            for seed in state.seeds:
+                seed.reject()
             _publication.check_feature_bounds(model, result)
         else:
             # An unused certificate cannot have influenced pruning. Withdraw
@@ -341,14 +347,20 @@ def _complete_bound(model, result, state):
             if native is not None and any(native > price for price in prices):
                 result._set_bound(None, valid=False)
                 result.gap = None
+                result.gap_certified = False
+                if result.status == "optimal":
+                    result.status = "feasible" if result.x is not None else "unknown"
             if result.root_bound is not None and any(
                 sign * float(result.root_bound) > price for price in prices
             ):
                 result.root_bound = result.root_gap = None
-            result.gap_certified = False
-            if result.status in ("optimal", "infeasible"):
-                result.status = "feasible" if result.x is not None else "unknown"
-                result.infeasibility_certificate = None
+            key = "certificate/feature_bound_crossing"
+            result.solver_stats = dict(result.solver_stats or {})
+            names = set(result.solver_stats.get(key, "").split(",")) - {""}
+            result.solver_stats[key] = ",".join(sorted(names | {"chordal-shor"}))
+            logging.getLogger(__name__).warning(
+                "chordal-shor certificate bound contradicts the final incumbent; vetoed"
+            )
         return
     if (
         state.seed_refused
@@ -357,10 +369,8 @@ def _complete_bound(model, result, state):
     ):
         return
     bound = sign * lower
-    if not state.seeds:
-        if _publication.starts_beat(model, state.starts, bound):
-            return
-        _publication.record_feature_bound("chordal-shor", bound, model)
+    if not state.seeds and _publication.starts_beat(model, state.starts, bound):
+        return
     result._set_bound(bound, valid=True, source="root_relaxation")
     state.acted = True
     if result.objective is None:
@@ -375,7 +385,9 @@ def _complete_bound(model, result, state):
             1e-4,
             1e-6,
         )
-        if abs(float(result.objective) - bound) <= abs_tol or result.gap <= gap_tol:
+        if abs(float(result.objective) - bound) <= abs_tol or (
+            result.gap is not None and result.gap <= gap_tol
+        ):
             result.gap_certified = True
             result.status = "optimal"
 

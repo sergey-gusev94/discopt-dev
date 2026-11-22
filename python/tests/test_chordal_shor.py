@@ -11,6 +11,7 @@ from discopt._relax._chordal_shor_accept import accepted_domain
 from discopt._relax._chordal_shor_hooks import (
     _STATES,
     State,
+    _objective_witness,
     abandon,
     complete,
     tree_factory,
@@ -141,6 +142,7 @@ def test_reported_price_can_veto_bound_even_when_the_point_verifies_above_it():
         )
         complete(m, result)
         assert result.bound is None and not result.bound_valid
+        assert result.solver_stats["certificate/feature_bound_crossing"] == "chordal-shor"
         assert not state.acted
 
 
@@ -553,25 +555,68 @@ def test_no_objective_bound_when_the_accepted_domain_refuses(monkeypatch):
         abandon(m)
 
 
-def test_near_tolerance_incumbent_clears_certification():
+@pytest.mark.parametrize("native_crosses", [False, True])
+def test_unused_certificate_crossing_preserves_valid_native_certification(
+    native_crosses, caplog
+):
     m = dm.Model()
     x = m.continuous("x", lb=0, ub=2)
     m.subject_to(x >= 1)
     m.minimize(1000 * x)
     point = {"x": 1 - 5e-7}
     assert witness(m, point)
-    _STATES.set({id(m): State(m, None, Certificate(1000.0, Q(1000)), 0.0)})
-    r = dm.SolveResult(
-        status="optimal",
-        objective=1000 * point["x"],
-        bound=1000 * point["x"],
-        bound_valid=True,
-        x=point,
-        gap_certified=True,
-    )
-    r = complete(m, r)
-    assert not r.gap_certified and r.status == "feasible"
-    abandon(m)
+    price = 1000 * point["x"]
+    native_bound = math.nextafter(price, math.inf) if native_crosses else price
+    with publication_attempt(State(m, None, Certificate(1000.0, Q(1000)), 0.0)):
+        r = dm.SolveResult(
+            status="optimal",
+            objective=price,
+            bound=native_bound,
+            root_bound=native_bound,
+            gap=0.0,
+            root_gap=0.0,
+            bound_valid=True,
+            x=point,
+            gap_certified=True,
+            solver_stats={"certificate/feature_bound_crossing": "another-feature"},
+        )
+        complete(m, r)
+        if native_crosses:
+            assert not r.gap_certified and r.status == "feasible"
+            assert not r.bound_valid and r.bound is r.root_bound is r.gap is r.root_gap is None
+        else:
+            assert r.gap_certified and r.status == "optimal"
+            assert r.bound_valid and r.bound == r.root_bound == price
+            assert r.gap == r.root_gap == 0.0
+        assert r.solver_stats["certificate/feature_bound_crossing"] == (
+            "another-feature,chordal-shor"
+        )
+        assert caplog.text.count("chordal-shor certificate bound contradicts") == 1
+
+
+def test_maximization_can_certify_optimality():
+    m = dm.Model()
+    x = m.continuous("x", lb=0, ub=3)
+    m.maximize(x)
+    point = {"x": 3.0}
+    assert _objective_witness(m, point, 3.0)
+    assert not _objective_witness(m, point, -3.0)
+    with publication_attempt(State(m, None, Certificate(-3.0, Q(-3)), 0.0)):
+        r = dm.SolveResult(status="feasible", objective=3.0, x=point)
+        complete(m, r)
+        assert r.bound_valid and r.bound == 3.0
+        assert r.status == "optimal" and r.gap_certified
+
+
+def test_large_incumbent_keeps_bound_with_undefined_gap():
+    m = dm.Model()
+    x = m.continuous("x", lb=0, ub=2)
+    m.minimize(2e19 * x)
+    with publication_attempt(State(m, None, Certificate(0.0, Q(0)), 0.0)):
+        r = dm.SolveResult(status="feasible", objective=2e19, x={"x": 1.0})
+        complete(m, r)
+        assert r.bound_valid and r.bound == 0.0
+        assert r.status == "feasible" and r.gap is None
 
 
 def test_existing_incumbent_is_checked_before_seeding():
@@ -874,6 +919,63 @@ def test_same_column_rewrite_refuses_tree_seed():
         assert isinstance(owned_tree(m, lambda *args: native, 5), _Tree)
         assert _publication.apply_lift(m, rewritten) is rewritten
         assert owned_tree(m, lambda *args: native, 5) is native
+        r = dm.SolveResult(status="node_limit", objective=1.0)
+        complete(m, r)
+        assert r.bound_valid and r.bound == -2.0
+        r = dm.SolveResult(status="node_limit", objective=math.nextafter(-2.0, -math.inf))
+        complete(m, r)
+        assert r.bound is None and not r.bound_valid
+        assert r.solver_stats["certificate/feature_bound_crossing"] == "chordal-shor"
+
+
+@pytest.mark.parametrize("start", ["initial_solution", "unreadable", "local", "infeasible_local"])
+def test_prepare_known_points_guard_seed_and_return(monkeypatch, start):
+    from discopt._relax import _chordal_shor_hooks as hooks
+    from discopt._relax import _chordal_shor_ipm as ipm
+
+    m, point = network()
+    lower = math.nextafter(1.0, math.inf)
+    monkeypatch.setattr(hooks, "check", lambda *a, **kw: Certificate(lower, Q(lower)))
+    monkeypatch.setattr(hooks, "_pay_objective_error", lambda m, cert, domain, budget: cert)
+    options = {"time_limit": 60, "max_nodes": 2}
+    if start in ("local", "infeasible_local"):
+        if start == "infeasible_local":
+            point["g"] = 0.0  # The balance equality then fails.
+        local = np.array([point[v.name] for v in m._variables])
+        monkeypatch.setattr(ipm, "propose", lambda *a, **kw: None)
+        monkeypatch.setattr(hooks, "local_proposal", lambda *a: ([], [], local))
+    else:
+        options["initial_solution"] = (
+            {v: point[v.name] for v in m._variables}
+            if start == "initial_solution" else {"y": 1.0}
+        )
+        monkeypatch.setattr(ipm, "propose", lambda *a, **kw: ([], []))
+
+    _, _, early = hooks.prepare(m, (), options)
+    assert early is None
+    state = _STATES.get()[id(m)]
+    abandon(m)
+
+    class Native:
+        def initialize(self):
+            pass
+
+        def incumbent(self):
+            return None
+
+        def seed_root_bound(self, value):
+            assert start == "infeasible_local"
+            assert value == lower
+
+    with publication_attempt(state):
+        r = dm.SolveResult(status="node_limit", objective=2.0)
+        complete(m, r)
+        assert r.bound == (lower if start == "infeasible_local" else None)
+        owned_tree(m, lambda *a: Native(), len(m._variables)).initialize()
+        assert state.seed_refused == (start != "infeasible_local")
+        r = dm.SolveResult(status="node_limit", objective=2.0)
+        complete(m, r)
+        assert r.bound == (lower if start == "infeasible_local" else None)
 
 
 def test_complete_keeps_stronger_native_bound_without_promoting_status():
@@ -1004,7 +1106,8 @@ def test_syntactic_screen_refuses_large_affine_and_shared_dags():
         _expression(v, {id(v): 0}, Budget(), {})
 
 
-def test_switch_on_model_solve_subprocess():
+@pytest.mark.parametrize("rewrite", [False, True], ids=["original", "squared_cone"])
+def test_switch_on_model_solve_subprocess(rewrite):
     import inspect
     import json
     import os
@@ -1012,18 +1115,36 @@ def test_switch_on_model_solve_subprocess():
     import sys
 
     script = (
-        "import discopt.modeling as dm, json\n"
+        "import discopt.modeling as dm, json, sys\n"
         + inspect.getsource(network)
         + """
 from discopt._relax import _chordal_shor_hooks as hooks
+from discopt._relax import soc_rewrite
+
+rewrite = sys.argv[1] == "rewrite"
+rewritten_rows = []
+real_rewrite = soc_rewrite.rewrite_squared_soc_rows
+def traced_rewrite(model, *args, **kwargs):
+    rewritten, rows = real_rewrite(model, *args, **kwargs)
+    if rows:
+        assert len(rewritten._variables) == len(model._variables)
+        rewritten_rows.extend(rows)
+    return rewritten, rows
+soc_rewrite.rewrite_squared_soc_rows = traced_rewrite
+
 real_complete = hooks.complete
 def traced_complete(model, result):
     state = hooks._STATES.get().get(id(model))
     if state is not None and state.certificate is not None:
-        assert state.acted, "owner tree did not consume the checked seed"
+        assert bool(rewritten_rows) == rewrite
+        assert bool(state.seeds) == (not rewrite)
         result = real_complete(model, result)
+        assert state.acted
         assert result.bound_valid
         assert state.certificate.bound <= result.bound <= -2.0
+        if rewrite:
+            assert result.bound == state.certificate.bound
+            assert result.bound_source == "root_relaxation"
         assert hooks.witness(model, result.x)
         return result
     return real_complete(model, result)
@@ -1032,6 +1153,13 @@ m, point = network()
 # An exact optimum supplies a deterministic incumbent. The node limit tests seed
 # consumption on the Python tree without waiting for its open gap to close.
 point.update(y=-2.0, g=-2.0)
+if rewrite:
+    # The w**2 terms cancel in the phasor grammar. The squared-cone pass
+    # still recognizes the row's syntax before expansion.
+    w = m.continuous("w", lb=0, ub=2)
+    e, f = m._variables[1:3]
+    m.subject_to(e * e + f * f + w * w <= (w + 1) ** 2)
+    point["w"] = 1.0
 r = m.solve(time_limit=60, threads=1, max_nodes=1, deterministic=True,
             initial_solution={v: point[v.name] for v in m._variables})
 print("RESULT", json.dumps([r.status, r.objective, r.bound, r.bound_source, r.gap_certified]))
@@ -1048,7 +1176,8 @@ print("REFUSED", json.dumps([s.status, s.objective, s.bound]))
         OMP_NUM_THREADS="1",
         RAYON_NUM_THREADS="1",
     )
-    text = subprocess.check_output([sys.executable, "-c", script], env=env, text=True, timeout=45)
+    command = [sys.executable, "-c", script, "rewrite" if rewrite else "original"]
+    text = subprocess.check_output(command, env=env, text=True, timeout=45)
     result = json.loads(next(x[7:] for x in text.splitlines() if x.startswith("RESULT ")))
     assert result[0] in ("feasible", "optimal")
     assert result[4] == (result[0] == "optimal")
@@ -1056,15 +1185,13 @@ print("REFUSED", json.dumps([s.status, s.objective, s.bound]))
     assert result[3] in ("root_relaxation", "bnb_tree")
     assert "name=chordal-shor applicable=1 acted=1" in text
     assert "name=chordal-shor applicable=0 acted=0" in text
-    off = subprocess.check_output(
-        [sys.executable, "-c", script],
-        env={**env, "DISCOPT_CHORDAL_SHOR": "0"},
-        text=True,
-        timeout=45,
-    )
-    assert next(x for x in text.splitlines() if x.startswith("REFUSED")) == next(
-        x for x in off.splitlines() if x.startswith("REFUSED")
-    )
+    if not rewrite:
+        off = subprocess.check_output(
+            command, env={**env, "DISCOPT_CHORDAL_SHOR": "0"}, text=True, timeout=45,
+        )
+        assert next(x for x in text.splitlines() if x.startswith("REFUSED")) == next(
+            x for x in off.splitlines() if x.startswith("REFUSED")
+        )
 
 
 def test_negative_equality_multiplier_charges_absolute_allowance():
