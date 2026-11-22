@@ -15406,7 +15406,11 @@ def solve_model(
     model, time_limit = _prepare_nuclear_entry(locals())
 
     result = _try_logspace_entry(locals())
-    if result is not None:
+    if isinstance(result, float):
+        _charge_nuclear_prework(result)
+        time_limit = max(0.0, float(time_limit) - result)
+        _ipx_entry_args["time_limit"] = time_limit
+    elif result is not None:
         return result
     del result
 
