@@ -288,6 +288,7 @@ def prepare(model, *, deadline=None, report=True):
                 stored(value)
             parsed.append((p, before - work.left))
         source_links = {}
+        search_upper = np.full(len(model._variables), np.inf)
         # Link caps must cover the same accepted set as the outer rows.
         for c, (p, ops) in zip(model._constraints, parsed):
             if c.sense not in {"<=", ">="} or len(p) != 2 or any(len(k) != 1 for k in p):
@@ -305,6 +306,18 @@ def prepare(model, *, deadline=None, report=True):
             bound = link_upper(alpha, beta, V, rowtol, ops)
             if bound is not None:
                 upper[ix] = min(upper[ix], bound)
+            if iz in binary and ix not in binary:
+                # Preserve the pre-allowance search cap for a binary link. This
+                # box only chooses points for the certified supports over the
+                # paid box. Incumbents still pass the original source guard.
+                selector_cap = up(Fraction(float(model._variables[iz].ub)) + Fraction(boxtol))
+                gamma = 16 * (ops + 1) * EPS
+                cap = up(
+                    (beta * Fraction(selector_cap) * (1 + gamma) + Fraction(rowtol) + gamma)
+                    / (alpha * (1 - gamma))
+                )
+                if cap is not None:
+                    search_upper[ix] = min(search_upper[ix], cap)
             if iz in binary and math.isfinite(lower[ix]):
                 off = link_upper(alpha, beta, inttol, rowtol, ops)
                 if off is not None:
@@ -511,6 +524,7 @@ def prepare(model, *, deadline=None, report=True):
         new._rotated_cone_source = guard
         exact._rotated_cone_source = guard
         new._rotated_cone_nlp_model = exact
+        new._rotated_cone_search_upper = search_upper
         new._rotated_cone_bound_evaluator = BoundOracle(
             exact_eval,
             cones,

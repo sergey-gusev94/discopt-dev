@@ -515,6 +515,43 @@ def test_node_propagation_preserves_accepted_outer_point(monkeypatch, price):
     assert r.bound is None or r.bound <= accepted_obj
 
 
+@requires_cone_platform
+def test_search_link_cap_stays_out_of_the_node_certificate(monkeypatch):
+    import discopt.solver as solver
+    from discopt.solvers import convex_node_bound
+
+    m, x, t, z = model()
+    m.subject_to(1_000_000 * x <= 1_000_000 * z)
+    m.subject_to(1_000_000 * x >= 500_000)
+    search = Mock(wraps=solver._solve_root_node_multistart)
+    certify = Mock(wraps=convex_node_bound.convex_node_safe_bound)
+    monkeypatch.setattr(solver, "_solve_root_node_multistart", search)
+    monkeypatch.setattr(convex_node_bound, "convex_node_safe_bound", certify)
+    r = m.solve(time_limit=10, max_nodes=0, batch_size=1, deterministic=True)
+
+    search.assert_called_once()
+    _, _, search_ub, *_ = search.call_args.args
+    _, _, _, paid_ub, *_ = certify.call_args_list[0].args
+    assert paid_ub[0] >= 1.000008
+    assert search_ub[0] == pytest.approx(1.0000010001, rel=0, abs=1e-12)
+    assert r.root_bound is not None and r.root_bound <= 1.25
+    assert r.bound is not None and r.bound <= 1.25
+
+
+@requires_cone_platform
+def test_search_reuses_prior_box_if_link_cap_would_empty_a_node():
+    from discopt.solver import _cone_search_upper
+
+    m, x, _, z = model()
+    m.subject_to(x <= z)
+    n = prepare(m)
+    lo = np.array([[0.0, 0.0, 1.0], [1.000105, 0.0, 1.0]])
+    hi = np.array([[1.00011, 5.0, 1.0], [1.00011, 5.0, 1.0]])
+    search_hi = _cone_search_upper(n, lo, hi)
+    assert search_hi[0, 0] == pytest.approx(1.000101, rel=0, abs=1e-12)
+    np.testing.assert_array_equal(search_hi[1], hi[1])
+
+
 @pytest.mark.parametrize(
     "engine,module,entry",
     [

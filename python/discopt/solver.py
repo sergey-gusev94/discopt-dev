@@ -28835,6 +28835,13 @@ def _solve_pounce_route(
     return result
 
 
+def _cone_search_upper(model, search_lb, search_ub):
+    # A paid node can extend outside the search caps. Use its prior bound
+    # wherever the heuristic cap would make the search interval empty.
+    capped = np.minimum(search_ub, model._rotated_cone_search_upper)
+    return np.where(capped >= search_lb, capped, search_ub)
+
+
 def _solve_nlp_bb(
     model: Model,
     time_limit: float,
@@ -29487,8 +29494,11 @@ def _solve_nlp_bb(
                 evaluator,
                 (batch_lb if _cone_source is None
                  else np.maximum(batch_lb, evaluator.variable_bounds[0])),
-                (batch_ub if _cone_source is None
-                 else np.minimum(batch_ub, evaluator.variable_bounds[1])),
+                (batch_ub if _cone_source is None else _cone_search_upper(
+                    model,
+                    np.maximum(batch_lb, evaluator.variable_bounds[0]),
+                    np.minimum(batch_ub, evaluator.variable_bounds[1]),
+                )),
                 batch_ids,
                 n_vars,
                 constraint_bounds,
@@ -29571,12 +29581,11 @@ def _solve_nlp_bb(
                 node_lb = np.array(batch_lb[i])
                 node_ub = np.array(batch_ub[i])
                 if _cone_source is not None:
-                    # Exact-cone search is only a primal heuristic. Keep it in
-                    # its own nonnegative domain; bounding uses the wider outer
-                    # node box below and never trusts search infeasibility.
+                    # Primal search stays in its own domain. The proof below
+                    # uses the paid node box for every certified support.
                     _search_lb, _search_ub = evaluator.variable_bounds
                     node_lb = np.maximum(node_lb, np.asarray(_search_lb))
-                    node_ub = np.minimum(node_ub, np.asarray(_search_ub))
+                    node_ub = _cone_search_upper(model, node_lb, np.minimum(node_ub, _search_ub))
 
                 if iteration == 0:
                     nlp_result = _solve_root_node_multistart(
