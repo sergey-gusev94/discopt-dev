@@ -155,6 +155,7 @@ def prepare(model, *, deadline=None, report=True):
     """
     from discopt.modeling.core import Model
     from discopt.solver import _SOURCE_BOX_TOL, _SOURCE_ROW_TOL, _TREE_INTEGRALITY_TOL
+    from discopt.solvers._publication import recentred
 
     from .rotated_cone_bound import BoundOracle, Cone, down, source_margin, up
 
@@ -162,6 +163,8 @@ def prepare(model, *, deadline=None, report=True):
     changed = 0
     new = model
     try:
+        if recentred(model):
+            raise _Decline
         work = _Work()
         work.spend(len(model._variables) + len(model._constraints))
         if deadline is not None and deadline():

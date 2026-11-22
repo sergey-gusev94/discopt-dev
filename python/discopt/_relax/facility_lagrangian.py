@@ -2000,7 +2000,9 @@ def enabled_solve(original):
                         state.limit = limit
                 except (KeyError, TypeError, ValueError):
                     pass  # Preserve the ordinary entry's argument error.
-                if not state.nested and _potential(model):
+                from discopt.solvers._publication import recentred
+
+                if not state.nested and not recentred(model) and _potential(model):
                     _prepare(state)
                 state.elapsed = time.perf_counter() - state.started
                 state.closed = state.result is not None

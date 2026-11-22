@@ -28,6 +28,23 @@ def model(scale=1, direction=1):
     return m, x, t, z
 
 
+def test_cone_refuses_in_a_twin_that_otherwise_matches():
+    from discopt.modeling._recentre import recentre
+    from discopt.solvers._publication import recentred_inner
+
+    m, _, t, z = model()
+    w = m.continuous("w", lb=1000, ub=1001)
+    m.minimize(w + t + z)
+    rc = recentre(m, ratio=100)
+    assert rc is not None
+    twin = rc.model
+    assert prepare(twin) is not twin
+    with recentred_inner():
+        assert prepare(twin) is twin
+    twin._recentre_inner = True
+    assert prepare(twin) is twin
+
+
 @pytest.mark.parametrize("scale", [0.25, 1, 4])
 @pytest.mark.parametrize("direction", [-1, 1])
 def test_exact_cone_and_caller_unchanged(scale, direction):

@@ -21,6 +21,8 @@ from fractions import Fraction
 
 import numpy as np
 
+from discopt.solvers._publication import recentred
+
 # Decimal's exp, ln and sqrt are correctly rounded (ROUND_HALF_EVEN).
 # One adjacent Decimal on each side encloses that result, independently of libm.
 _DN = Context(prec=40, rounding=ROUND_FLOOR)
@@ -1384,6 +1386,8 @@ def _root(heap, radial):
 
 def prepare_radial(model, deadline=None, *, solve_seconds=None):
     """Read-only capture before any native canonicalization, under shared caps."""
+    if recentred(model):
+        return
     state = _STATE.get()
     if state is None or model._objective is None:
         return
@@ -1465,6 +1469,8 @@ def _timed(function):
 
 @_timed
 def root_certificate(model, lb, ub, deadline=None, *, refine=False):
+    if recentred(model):
+        return None
     state = _STATE.get()
     if state is None or model._objective is None:
         return None
@@ -1542,6 +1548,8 @@ def root_certificate(model, lb, ub, deadline=None, *, refine=False):
 @_timed
 def keep_literal_objective(model):
     """Preserve a certified source model; no transfer through rounded lifts."""
+    if recentred(model):
+        return False
     state = _STATE.get()
     if state is None or model._objective is None:
         return False

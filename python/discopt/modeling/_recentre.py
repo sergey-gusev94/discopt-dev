@@ -733,8 +733,9 @@ def solve_recentred(outer: Model, rc: Recentring, solve_args: dict[str, Any]) ->
 
     _prepare_pump_floors(outer, rc, args)
     rc.model._recentre_inner = True  # type: ignore[attr-defined]
-    # No proved optimum is published from inside the twin's solve
-    # (``solvers/_publication.py``, "Recentred inner solves").
+    # Certificate features use this marker to refuse claims proved in the
+    # twin's coordinates. The original verifier uses its own bound and row
+    # magnitudes, and folding can change residuals and objective prices.
     with recentred_inner():
         result = rc.model.solve(**args)
     if not isinstance(result, SolveResult):  # the call site excludes streaming solves

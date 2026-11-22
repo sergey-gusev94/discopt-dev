@@ -625,7 +625,9 @@ def prepare(model, fn, args, kwargs):
     Reserving native time here would make a later keep-incumbent fallback
     impossible to refund without replaying the solve.
     """
-    if not neighborhood_tours_enabled():
+    from discopt.solvers._publication import recentred
+
+    if not neighborhood_tours_enabled() or recentred(model):
         return args, kwargs
     start = time.perf_counter()
     applicable = False

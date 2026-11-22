@@ -1013,10 +1013,13 @@ def _fingerprint(model):
 def enter(entry):
     """A completed step: no feature frame surrounds the ordinary solve."""
     from discopt import debug
+    from discopt.solvers._publication import recentred
 
     if getattr(debug._TLS, "depth", 0) != 1 or _ACTIVE_REQUEST.get() is not None:
         return None
     model = entry["model"]
+    if recentred(model):
+        return None
     if hasattr(model, "__dict__") and _BINDING in model.__dict__:
         return None
     state = dict(applicable=False, acted=False, seconds=0.0, outcome="refused")

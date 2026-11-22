@@ -14,6 +14,7 @@ import time
 
 from discopt.modeling.core import BinaryOp, Constant, Constraint, FunctionCall, UnaryOp, Variable
 from discopt.solvers._float_environment import glibc_version, standard_float_environment
+from discopt.solvers._publication import recentred
 from .lattice import Curvature, ExprInfo, Sign
 
 Q = Fraction
@@ -475,6 +476,9 @@ def _context_valid(state, columns=None, work=None):
 
 def prepare(model, deadline=None) -> State | None:
     """Build a bounded private context from bounds current at classification."""
+    if recentred(model):
+        model._termwise_proofs = None
+        return None
     start = time.perf_counter()
     work = Budget(min(start + 5.0, deadline if deadline is not None else math.inf))
     state = None

@@ -1493,11 +1493,15 @@ def merge_bound(result, a, gap_tolerance, abs_gap_tolerance, model, declared=Non
 
 def step(model, fn, args, kwargs):
     """Return a result or reduced arguments before the ordinary solve starts."""
+    from discopt.solvers._publication import recentred
+
     start = time.perf_counter()
     # A cancelled ordinary continuation never reaches finish(). Its proof
     # belongs to that solve's original model, not to a later invocation.
     model.__dict__.pop("_trim_loss_pending", None)
     model.__dict__.pop("_trim_loss_prework", None)
+    if recentred(model):
+        return None, args, kwargs
     signature = inspect.signature(fn)
     bound = signature.bind_partial(model, *args, **kwargs)
     options = dict(bound.arguments)
@@ -1573,10 +1577,7 @@ def step(model, fn, args, kwargs):
             _report_crossing("known point below the certified bound")
             a = None
     if a is not None:
-        from discopt.solvers._publication import recentred
-
-        # Inside a recentred twin's solve only the paid pair may be published.
-        pair = None if recentred(model) else _exact_pair(a, absolute, known)
+        pair = _exact_pair(a, absolute, known)
         if pair is None or not _closed(pair[1], pair[0], gap, absolute):
             pair = None if a.upper is None else (a.bound, a.upper)
         if pair is not None and _closed(pair[1], pair[0], gap, absolute):

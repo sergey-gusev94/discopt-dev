@@ -1220,7 +1220,7 @@ _active = ContextVar("fractional_homogenization_active", default=False)
 
 
 def solve_with_fractional(solve, model, args, kwargs):
-    if _active.get():
+    if _active.get() or _publication.recentred(model):
         return solve(model, *args, **kwargs)
     token = _active.set(True)
     try:

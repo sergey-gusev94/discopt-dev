@@ -76,6 +76,29 @@ def test_real_column_and_linear_link(monkeypatch):
     assert any(u < 0.369 and u >= 1 / math.e for lower, u in relaxation.model._bounds[2:])
 
 
+def test_twins_use_ordinary_column_ranges(monkeypatch):
+    from discopt.modeling._recentre import recentre
+    from discopt.solvers._publication import recentred_inner
+
+    m = Model()
+    x = m.continuous("x", lb=1000, ub=1008)
+    y = m.continuous("y", lb=-10, ub=10)
+    z = x - 1000
+    m.subject_to(y == z * dm.exp(-z))
+    m.maximize(y)
+    rc = recentre(m, ratio=100)
+    assert rc is not None
+    twin = rc.model
+
+    monkeypatch.setenv("DISCOPT_COMPOSITE_ENVELOPES", "0")
+    ordinary = build_uniform_relaxation(twin).model._bounds
+    monkeypatch.setenv("DISCOPT_COMPOSITE_ENVELOPES", "1")
+    certified = build_uniform_relaxation(twin).model._bounds
+    assert certified != ordinary
+    with recentred_inner():
+        assert build_uniform_relaxation(twin).model._bounds == ordinary
+
+
 @pytest.mark.parametrize(
     "expr", [lambda x: dm.sin(x) ** 2, lambda x: x * dm.log(x), lambda x: dm.sqrt(x - 1) * x]
 )
@@ -145,6 +168,23 @@ def test_literal_capture_nonideal_profile_and_exact_centre():
     v, g, H = ce._coefficients(radial, data, (F(1, 4), F(-1, 2)), state)
     assert all(x.lo.is_finite() and x.hi.is_finite() for x in [v, *g, *H[0], *H[1]])
     assert lam.lo >= 0
+
+
+def test_twin_refuses_radial_capture_and_cached_root_bound():
+    from discopt.solvers._publication import recentred_inner
+
+    m = _radial_model()
+    with ce.solve_scope():
+        with recentred_inner():
+            ce.prepare_radial(m)
+        assert not ce._STATE.get().radial_cache
+        ce.prepare_radial(m)
+        ce._STATE.get().exact = 980_000
+        assert ce.root_certificate(m, [-2, -2], [2, 2]) is not None
+        assert ce.keep_literal_objective(m)
+        m._recentre_inner = True
+        assert ce.root_certificate(m, [-2, -2], [2, 2]) is None
+        assert not ce.keep_literal_objective(m)
 
 
 def test_almost_matching_profile_is_refused():

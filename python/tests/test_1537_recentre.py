@@ -36,6 +36,23 @@ def _moved(r):
 # ── mechanics ─────────────────────────────────────────────────────────────────
 
 
+def test_shifted_point_can_leave_the_verifier_bound_neighborhood():
+    from discopt.validation.feasibility import verify_point
+
+    m = dm.Model()
+    x = m.continuous("x", lb=1000, ub=1001)
+    m.minimize(x)
+    rc = recentre(m, ratio=100)
+    assert rc is not None
+    point = 999.95
+    shifted = float(rc.to_inner({"x": point})["x"])
+    original = verify_point(m, np.array([point]), with_objective=True)
+    assert original.ok and original.objective == point
+    # Even a paid twin bound of 1000 - 1e-6 would exclude this source point.
+    assert original.objective < 1000 - 1e-6
+    assert not verify_point(rc.model, np.array([shifted])).ok
+
+
 def test_selectivity_and_shift_values():
     m = dm.Model("sel")
     a = m.continuous("a", lb=1e6, ub=1e6 + 3)  # moved: |lb| >= 100 * width
