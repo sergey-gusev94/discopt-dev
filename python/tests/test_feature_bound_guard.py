@@ -49,6 +49,25 @@ def test_records_of_another_problem_are_not_compared(record):
     assert result.bound == 0.0
 
 
+def test_unreadable_owner_does_not_skip_the_crossing_check(record, monkeypatch, caplog):
+    m, owner = _model(), _model(lb=5.0)
+    digest = _publication.problem_digest
+
+    def failing_digest(model):
+        if model is owner:
+            raise ValueError("unreadable feature-bound owner")
+        return digest(model)
+
+    monkeypatch.setattr(_publication, "problem_digest", failing_digest)
+    _publication.record_feature_bound("unreadable-floor", 0.5, owner)
+    result = SolveResult(status="optimal", objective=0.0, bound=0.25)
+    result.root_bound = 0.125
+    assert _publication.check_feature_bounds(m, result) == ["unreadable-floor"]
+    assert result.bound is None and result.root_bound is None
+    assert "Checking all records" in caplog.text
+    assert "unreadable feature-bound owner" in caplog.text
+
+
 def test_the_checked_price_replaces_a_stale_reported_objective(record):
     m = _model(lb=1.0)
     stale = float(np.nextafter(1.0, 2.0))
@@ -359,7 +378,7 @@ def test_sse_controls_are_checked_independently_of_x87(mask):
     assert standard_float_environment()
 
 
-@pytest.mark.parametrize("rewrite", ["factorable", "binary", "integer"])
+@pytest.mark.parametrize("rewrite", ["factorable", "binary", "integer", "squared-cone"])
 def test_lift_route_refuses_added_rows_before_search_and_clears_its_scope(monkeypatch, rewrite):
     import discopt.solver as solver
 
@@ -375,6 +394,12 @@ def test_lift_route_refuses_added_rows_before_search_and_clears_its_scope(monkey
             w = m.continuous("w", lb=0, ub=10)
             m.subject_to(w + x * y * z >= 1.5)
             m.minimize(w + x + y)
+        elif rewrite == "squared-cone":
+            x = m.continuous("x", lb=-1, ub=1)
+            y = m.continuous("y", lb=-1, ub=1)
+            t = m.continuous("t", lb=0, ub=10)
+            m.subject_to(x**2 + y**2 + 0.09 <= t**2)
+            m.minimize(x + t)
         else:
             x = m.integer("x", lb=0, ub=5)
             y = m.integer("y", lb=0, ub=4)
