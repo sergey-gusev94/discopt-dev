@@ -14278,6 +14278,16 @@ def _prepare_composite_entry(entry):
     return None
 
 
+def _capture_composite_starts(entry):
+    if _solve_features.enabled(_solve_features.COMPOSITE):
+        options = _resolve_pounce_options(entry["ipopt_options"], entry["pounce_options"])
+        if _native_nlp_enabled(options):
+            return
+        from discopt._relax.composite_envelopes import capture_radial_starts
+
+        capture_radial_starts(entry["model"], entry["initial_point"], entry["warm_start"])
+
+
 def _try_integer_quadratic_entry(entry):
     """Complete this optional stage before the ordinary caller resumes."""
     _ipx_entry_args = entry['_ipx_entry_args']
@@ -14745,12 +14755,9 @@ def _seed_composite_root(entry):
     ub = entry['ub']
 
     if _solve_features.enabled(_solve_features.COMPOSITE):
-        from discopt._relax.composite_envelopes import root_certificate, _STATE
+        from discopt._relax.composite_envelopes import seed_radial_root
 
-        certificate = root_certificate(model, lb, ub, t_start + time_limit)
-        if certificate is not None and certificate.contains(lb, ub):
-            tree.seed_root_bound(certificate.lower)
-            _STATE.get().acted = True
+        seed_radial_root(model, lb, ub, tree, t_start + time_limit)
 
 
 def _termwise_proof_acted(model):
@@ -15379,6 +15386,7 @@ def solve_model(
     """
     # #1940: snapshot caller arguments before optional passes or helper locals.
     _ipx_entry_args = dict(locals())
+    _capture_composite_starts(_ipx_entry_args)
     # Preparation returns before ordinary solving with its remaining budget.
     # Keep the ordinary solve clock at its baseline anchor below.
     # Reuse existing locals, preserving this frame's allocation in both modes.
