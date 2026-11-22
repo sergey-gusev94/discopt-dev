@@ -313,8 +313,11 @@ def test_refused_public_entry_preserves_large_offset_recentering(monkeypatch):
 
 
 @pytest.mark.parametrize("model_entry", [True, False])
-def test_rewrite_refuses_augmentation_and_retries_source(monkeypatch, capsys, model_entry):
+def test_paid_denominator_clear_acts_at_both_solver_entries(monkeypatch, capsys, model_entry):
     from discopt.solver import solve_model
+    from discopt.validation.feasibility import verify_point
+
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
 
     def run(flag):
         monkeypatch.setenv("DISCOPT_LOG_SPACE_MONOMIALS", flag)
@@ -329,14 +332,17 @@ def test_rewrite_refuses_augmentation_and_retries_source(monkeypatch, capsys, mo
         assert (float(x.lb), float(x.ub), float(y.lb), float(y.ub)) == (1, 4, 1, 4)
         assert {"x", "y"} <= set(r.x)
         assert not any(name.startswith("_logspace_") for name in r.x)
-        return r.status, r.objective, r.bound, r.node_count
+        assert verify_point(m, np.array([r.x["x"], r.x["y"]])).ok
+        return r.status, r.objective, r.bound
 
     off = run("0")
     assert off[0] == "optimal"
-    assert run("1") == off
+    status, objective, bound = run("1")
+    assert status == "optimal"
+    assert (objective, bound) == pytest.approx(off[1:], abs=1e-7)
     markers = capsys.readouterr().err
-    assert markers.count("name=logspace applicable=1 acted=0") == 2
-    assert "name=logspace applicable=1 acted=1" not in markers
+    assert "[logspace-lift] admit=1" in markers
+    assert "name=logspace applicable=1 acted=1" in markers
 
 
 @pytest.mark.parametrize("model_entry", [True, False])
@@ -709,6 +715,84 @@ def _added_row_residuals(source, augmented, point):
     rows = augmented._constraints
     out = [v if c.sense == "<=" else -v if c.sense == ">=" else abs(v) for c, v in zip(rows, values)]
     return np.array(out[len(source._constraints) :])
+
+
+def test_factorable_quotient_uses_the_built_log_slack(monkeypatch, capsys):
+    from discopt._relax.factorable_reform import factorable_reformulate
+    from discopt._tape_nlp_evaluator import make_evaluator
+    from discopt.gp._logspace_lift import certify_factorable_lift
+    from discopt.solvers._publication import apply_lift, require_unlifted_rows
+
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    m = dm.Model()
+    x = m.continuous("x", lb=10, ub=100)
+    y = m.continuous("y", lb=100, ub=200)
+    z = m.continuous("z", lb=10, ub=100)
+    w = m.continuous("w", lb=100, ub=200)
+    m.subject_to(x / y + z / w <= 1)
+    m.minimize(x)
+    plan = _Plan(m)
+    augmented = plan.build()
+    with require_unlifted_rows(certify_factorable_lift(augmented)):
+        lifted = apply_lift(augmented, factorable_reformulate(augmented))
+    assert lifted is not augmented
+    assert lifted._constraints[2:] == augmented._constraints[1:]
+
+    # The lifted rows are q*w - z = 0 and x + q*y - y <= 0. In exact
+    # arithmetic the definition costs -log(1 - tol/z_min) and the
+    # cleared row costs tol/y_min in units of the original row.
+    absolute = float(plan.rowtau)
+    allowance = math.log((1 + absolute / plan.low[1]) / (1 - absolute / plan.low[2]))
+    marker = capsys.readouterr().err
+    assert "[logspace-lift] admit=1 row=0" in marker
+    needed = float(marker.split("eta_needed=")[1].split()[0])
+    built = float(marker.split("eta_built=")[1].split()[0])
+    assert allowance <= needed <= allowance + 3e-8  # evaluation and term-scaled checks
+    assert needed < built
+
+    residual = 9e-5
+    quotient = 0.5 - residual / 120
+    physical = [(1 - quotient) * 120 + residual, 120, 60, 120]
+    identity = _identity_lift(augmented, physical)
+    values = make_evaluator(lifted).evaluate_constraints(np.r_[identity, quotient])
+    assert values[:2] == pytest.approx([-residual, residual])
+    assert np.all(_added_row_residuals(m, augmented, identity) <= 0)
+
+
+def test_factorable_powers_can_exceed_the_built_log_slack():
+    from discopt._relax.factorable_reform import factorable_reformulate
+    from discopt._tape_nlp_evaluator import make_evaluator
+    from discopt.gp._logspace_lift import certify_factorable_lift
+    from discopt.solver import _check_constraint_feasibility, _infer_constraint_bounds
+    from discopt.solvers._publication import LiftedRowsRefused, apply_lift, require_unlifted_rows
+    from discopt.validation.feasibility import verify_point
+
+    m = dm.Model()
+    x = m.continuous("x", lb=0.11, ub=1)
+    y = m.continuous("y", lb=0.1, ub=10)
+    z = m.continuous("z", lb=0.1, ub=2)
+    m.subject_to(4 * x / y + 2 / (x**0.71 * y) + 0.0588 * z / x**1.3 <= 1)
+    m.minimize(z)
+    augmented = _Plan(m).build()
+    with pytest.raises(LiftedRowsRefused) as error:
+        with require_unlifted_rows(certify_factorable_lift(augmented)) as guard:
+            apply_lift(augmented, factorable_reformulate(augmented))
+    assert error.value.guard is guard
+
+    # Let both lifted powers rise within their defining row tolerances, then
+    # set the quotient auxiliaries exactly using those perturbed values.
+    a, b = 0.137724, 10
+    first = a**0.71 + 9e-5
+    second = a**1.3 + 9e-5
+    c = (1 - 4 * a / b - 2 / (first * b)) * second / 0.0588 - 1e-6
+    physical = [a, b, c]
+    lifted = factorable_reformulate(m)
+    lifted_point = np.r_[physical, first, 2 / (first * b), second, 0.0588 * c / second]
+    evaluator = make_evaluator(lifted)
+    sides = _infer_constraint_bounds(lifted, evaluator)
+    assert _check_constraint_feasibility(evaluator, lifted_point, *sides)
+    assert not verify_point(m, np.array(physical)).ok
+    assert np.max(_added_row_residuals(m, augmented, _identity_lift(augmented, physical))) > 1e-4
 
 
 @pytest.mark.parametrize("curved_z", [False, True])

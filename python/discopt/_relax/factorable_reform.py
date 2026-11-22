@@ -2593,6 +2593,9 @@ def _factorable_reformulate_inner(
     # Defining equalities for the aux variables come first so downstream
     # bound propagation sees them early.
     new_model._constraints = lifter.aux_constraints + rebuilt
+    if getattr(model, "_factorable_preserved_rows", ()):
+        # Give the rewrite guard the exact correspondence between input and output rows.
+        new_model._factorable_provenance = model, tuple(lifter.aux_constraints), tuple(rebuilt)
     # R4: surface the zero-spanning product-factor auxes (if any were tagged
     # under the flag) so the solver can keep them branchable. Always set the
     # attribute (empty by default) for a stable, easy-to-read contract.
@@ -2621,6 +2624,7 @@ def _rebuild_and_lift(
     ``None`` when the per-constraint deadline fired. ``_LiftAbandoned`` from
     inside a lift propagates to the caller."""
     rebuilt: list[Constraint] = []
+    preserved_rows = getattr(model, "_factorable_preserved_rows", ())
     for c in model._constraints:
         # #1456 item 2. Wholesale abandonment: ``new_model`` and everything
         # ``lifter`` has built for it are dropped on the floor, and the
@@ -2628,7 +2632,7 @@ def _rebuild_and_lift(
         # third state nothing downstream is written against.
         if deadline is not None and deadline():
             return None
-        if not isinstance(c, Constraint):
+        if not isinstance(c, Constraint) or (preserved_rows and id(c) in preserved_rows):
             rebuilt.append(c)  # pass through anything exotic untouched
             continue
         body, sense = _clear_divisions(c.body, c.sense, new_model)
