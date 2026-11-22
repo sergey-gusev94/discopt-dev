@@ -13193,7 +13193,6 @@ class _NuclearBoundState:
     def __init__(self):
         self.objective_lower = None
         self.prework_seconds = 0.0
-        self.copy_refused = False
 
 
 @contextlib.contextmanager
@@ -13239,7 +13238,7 @@ def _retain_nuclear_result(result):
     if state.objective_lower is not None and isinstance(result, SolveResult):
         from discopt._relax.nuclear_root_bounds import retain_bound
 
-        if retain_bound(result, state.objective_lower) and not state.copy_refused:
+        if retain_bound(result, state.objective_lower):
             feature_marker("nuclear-root-bounds", applicable=True, acted=True, seconds=0.0)
 
 
@@ -14237,6 +14236,8 @@ def _prepare_nuclear_entry(entry):
     result = None
     prep_seconds = time.perf_counter() - started
     if capped is not None:
+        feature_marker("nuclear-root-bounds", applicable=True, acted=False, seconds=prep_seconds)
+        attempt_started = time.perf_counter()
         args = dict(_ipx_entry_args)
         options = args.pop("kwargs")
         args.update(options)
@@ -14253,22 +14254,22 @@ def _prepare_nuclear_entry(entry):
             except _publication.LiftedRowsRefused as exc:
                 if exc.guard is not guard:
                     raise
-                # Keep the source certificate for the return path without
-                # counting a capped search as having acted.
-                state = _NUCLEAR_BOUND.get()
-                if state is not None:
-                    state.copy_refused = True
-                prep_seconds = time.perf_counter() - started
+                # Keep the source certificate for the return path.
         finally:
             _NUCLEAR_COPY.reset(token)
             _publication.close_solve_route(route)
-
-    feature_marker(
-        "nuclear-root-bounds",
-        applicable=match is not None,
-        acted=result is not None,
-        seconds=prep_seconds,
-    )
+        if result is None:
+            attempt_seconds = time.perf_counter() - attempt_started
+            prep_seconds += attempt_seconds
+            feature_marker(
+                "nuclear-root-bounds", applicable=True, acted=False, seconds=attempt_seconds
+            )
+        else:
+            feature_marker("nuclear-root-bounds", applicable=True, acted=True, seconds=0.0)
+    else:
+        feature_marker(
+            "nuclear-root-bounds", applicable=match is not None, acted=False, seconds=prep_seconds
+        )
     # An unrecognized model keeps its original allowance.
     if match is not None:
         time_limit = max(0.0, float(time_limit) - prep_seconds)

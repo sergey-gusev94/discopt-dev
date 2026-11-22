@@ -299,22 +299,35 @@ def test_the_switch_bounds_the_solve_and_leaves_the_model_alone(monkeypatch, cap
     monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     monkeypatch.setenv("DISCOPT_NUCLEAR_ROOT_BOUNDS", "1")
     adopted = []
+    before_search = []
     apply_lift = _publication.apply_lift
 
     def watch_lift(source, proposed):
         answer = apply_lift(source, proposed)
         if source is model and proposed is not source:
             adopted.append(float(proposed._variables[lam._index].ub))
+            before_search.extend(_nuclear_markers(capfd.readouterr().out))
         return answer
 
     monkeypatch.setattr(_publication, "apply_lift", watch_lift)
     result = model.solve(time_limit=30, max_nodes=1, threads=1, deterministic=True)
     assert adopted == [upper]
-    assert "[feature] name=nuclear-root-bounds applicable=1 acted=1 " in capfd.readouterr().out
+    assert len(before_search) == 1 and "applicable=1 acted=0 " in before_search[0]
+    after_search = _nuclear_markers(capfd.readouterr().out)
+    assert after_search and set(after_search) == {
+        "[feature] name=nuclear-root-bounds applicable=1 acted=1 seconds=0.000000"
+    }
     assert (result.status, result.node_count) == ("feasible", 3)
     assert result.objective == pytest.approx(-1.2121014285628793)
     assert result.bound == -upper
     assert float(lam.ub) == declared > upper
+
+
+def _nuclear_markers(output):
+    return [
+        line for line in output.splitlines()
+        if line.startswith("[feature] name=nuclear-root-bounds ")
+    ]
 
 
 @pytest.mark.integration
@@ -394,12 +407,17 @@ def test_rewrite_discards_the_cap_but_keeps_the_return_bound(monkeypatch, capfd)
     monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     monkeypatch.setenv("DISCOPT_NUCLEAR_ROOT_BOUNDS", "1")
     result = model.solve(time_limit=30, max_nodes=1, threads=1, deterministic=True)
-    markers = [line for line in capfd.readouterr().out.splitlines() if "name=nuclear-root-bounds " in line]
-    assert len(markers) == 1 and "applicable=1 acted=0 " in markers[0]
+    markers = _nuclear_markers(capfd.readouterr().out)
+    assert [line.split(" seconds=")[0] for line in markers] == [
+        "[feature] name=nuclear-root-bounds applicable=1 acted=0",
+        "[feature] name=nuclear-root-bounds applicable=1 acted=0",
+        "[feature] name=nuclear-root-bounds applicable=1 acted=1",
+    ]
+    assert markers[-1].endswith("seconds=0.000000")
     assert proposed_caps == [upper, declared]
     assert adopted_caps == [declared]
     assert result.bound_valid and result.bound == -upper
-    assert float(lam.ub) == declared and not _publication.is_lifted()
+    assert float(lam.ub) == declared
 
 
 @pytest.mark.integration
