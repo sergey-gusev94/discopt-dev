@@ -715,8 +715,11 @@ def test_bound_above_the_checked_incumbent_is_dropped_and_reported():
     # Within the ordinary gap allowance of the incumbent, but above it.
     crossed = SolveResult(status="optimal", objective=0.0, bound=5e-7, x=None)
     crossed._set_bound(5e-7, valid=True, source="bnb_tree")
+    crossed.root_bound = -1.0
+    crossed.root_gap = 1.0
     crossed = source.finalize(crossed, 1e-4, 1e-6)
     assert crossed.bound is None and not crossed.bound_valid and crossed.bound_source is None
+    assert crossed.root_bound is None and crossed.root_gap is None
     assert crossed.status == "feasible" and crossed.termination == "source_bound_conflict"
     # A bound at the incumbent still closes.
     closed = source.finalize(SolveResult(status="optimal", objective=0.0, bound=0.0, x=None),
@@ -734,10 +737,13 @@ def test_a_known_point_below_the_bound_drops_it():
     point = np.zeros(sum(size for _, size in source.layout))
     source.remember(point, 0.0)
     result = SolveResult(status="optimal", objective=0.0, bound=0.0, x=None)
+    result.root_bound = 0.0
+    result.root_gap = 0.0
     # The model's last solve priced below the bound: t = -1 gives -1.
     known = [np.array([0.0, -1.0, 0.0])]
     result = source.finalize(result, 1e-4, 1e-6, model=m, known=known)
     assert result.bound is None and result.termination == "source_bound_conflict"
+    assert result.root_bound is None and result.root_gap is None
 
 
 @requires_cone_platform
@@ -747,12 +753,48 @@ def test_a_known_point_below_the_bound_drops_it_without_an_incumbent():
     m, *_ = model()
     source = prepare(m)._rotated_cone_source
     result = SolveResult(status="node_limit", bound=0.0, bound_valid=True, bound_source="bnb_tree")
+    result.root_bound = 0.0
+    result.root_gap = 1.0
     known = [np.array([0.0, -1.0, 0.0])]
     result = source.finalize(result, 1e-4, 1e-6, model=m, known=known)
     assert result.status == "node_limit" and result.x is None
     assert result.bound is None and not result.bound_valid and result.bound_source is None
+    assert result.root_bound is None and result.root_gap is None
     assert result.gap is None and not result.gap_certified
     assert result.termination == "source_bound_conflict"
+
+
+@requires_cone_platform
+def test_a_held_incumbent_withdraws_the_root_bound_on_its_own():
+    from discopt.modeling.core import SolveResult
+
+    m, *_ = model()
+    source = prepare(m)._rotated_cone_source
+    source.remember(np.zeros(3), 0.0)
+    result = SolveResult(status="optimal", bound=0.0, bound_valid=True)
+    result.root_bound = 5e-7
+    result.root_gap = 0.0
+
+    result = source.finalize(result, 1e-4, 1e-6, model=m)
+
+    assert result.bound == 0.0 and result.bound_valid and result.status == "optimal"
+    assert result.root_bound is None and result.root_gap is None
+
+
+@requires_cone_platform
+def test_a_known_point_withdraws_the_root_bound_without_a_final_bound():
+    from discopt.modeling.core import SolveResult
+
+    m, *_ = model()
+    source = prepare(m)._rotated_cone_source
+    result = SolveResult(status="node_limit")
+    result.root_bound = 0.0
+    result.root_gap = 1.0
+
+    result = source.finalize(result, 1e-4, 1e-6, model=m, known=[np.array([0.0, -1.0, 0.0])])
+
+    assert result.bound is None and result.status == "node_limit"
+    assert result.root_bound is None and result.root_gap is None
 
 
 @requires_cone_platform
@@ -780,8 +822,13 @@ def test_a_known_feasible_point_vetoes_infeasibility(point):
     source = prepare(m)._rotated_cone_source
     assert verify_point(m, point).ok
     result = SolveResult(status="infeasible")
+    result.infeasibility_certificate = object()
+    result.root_bound = 0.0
+    result.root_gap = 0.0
     result = source.finalize(result, 1e-4, 1e-6, model=m, known=[point])
     assert result.status == "unknown" and result.x is None and not result.gap_certified
+    assert result.infeasibility_certificate is None
+    assert result.root_bound is None and result.root_gap is None
     assert result.termination == "source_infeasibility_conflict"
 
 
@@ -792,7 +839,7 @@ def test_an_unreadable_point_cannot_veto_infeasibility():
     m, *_ = model()
     source = prepare(m)._rotated_cone_source
     result = SolveResult(status="infeasible")
-    result = source.finalize(result, 1e-4, 1e-6, model=m, known=[None, object()])
+    result = source.finalize(result, 1e-4, 1e-6, model=m, known=[None, object(), np.zeros(2)])
     assert result.status == "infeasible" and result.gap_certified
 
 

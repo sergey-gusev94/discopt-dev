@@ -588,7 +588,7 @@ class SourceGuard:
             self.best_objective = float(objective)
 
     def finalize(self, result, relative, absolute, model=None, known=()):
-        """Publish the checked incumbent and the paid bound, or withdraw the bound.
+        """Publish the checked incumbent and withdraw contradicted bounds.
 
         ``known`` includes the caller's start point and the unchanged model's
         previous solve point.
@@ -612,18 +612,30 @@ class SourceGuard:
                 for point in known:
                     try:
                         point = np.asarray(point, dtype=float)
+                        accepted = self.check(point, integer=True) or verify_point(
+                            model, point, evaluator=self.evaluator
+                        ).ok
                     except (TypeError, ValueError, OverflowError):
                         continue
-                    if self.check(point, integer=True) or verify_point(
-                        model, point, evaluator=self.evaluator
-                    ).ok:
+                    if accepted:
                         conflict_status = "unknown"
                         break
             if conflict_status is not None:
                 result.status = conflict_status
+                result.infeasibility_certificate = None
+                result._set_bound(None, valid=False)
+                result.root_bound = result.root_gap = None
                 result.gap = None
                 result.gap_certified = False
                 result.termination = "source_infeasibility_conflict"
+        if result.root_bound is not None and (
+            result.root_bound > self.best_objective
+            or (
+                model is not None
+                and starts_beat(model, known, result.root_bound, evaluator=self.evaluator)
+            )
+        ):
+            result.root_bound = result.root_gap = None
         if self.best_x is not None:
             result.x = {name: float(value) for (name, size), value in zip(self.layout, self.best_x)}
             result.objective = self.best_objective
@@ -644,6 +656,7 @@ class SourceGuard:
                     and starts_beat(model, known, bound, evaluator=self.evaluator)
                 ):
                     result._set_bound(None, valid=False)
+                    result.root_bound = result.root_gap = None
                     result.gap = None
                     result.status = "feasible"
                     result.gap_certified = False
@@ -667,6 +680,7 @@ class SourceGuard:
         if self.best_x is None and model is not None and result.bound_valid:
             if starts_beat(model, known, result.bound, evaluator=self.evaluator):
                 result._set_bound(None, valid=False)
+                result.root_bound = result.root_gap = None
                 result.gap = None
                 result.gap_certified = False
                 result.termination = "source_bound_conflict"
