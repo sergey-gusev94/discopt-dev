@@ -14,6 +14,7 @@ import time
 
 from discopt.modeling.core import BinaryOp, Constant, Constraint, FunctionCall, UnaryOp, Variable
 from discopt.solvers._float_environment import glibc_version, standard_float_environment
+from discopt.solvers._publication import is_lifted
 from .lattice import Curvature, ExprInfo, Sign
 
 Q = Fraction
@@ -448,7 +449,7 @@ def _context_valid(state, columns=None, work=None):
     work = work or Budget(time.perf_counter() + 0.2)
     work.charge()
     model = state.model
-    if model is None or len(model._variables) != len(state.variables):
+    if is_lifted() or model is None or len(model._variables) != len(state.variables):
         return False
     if len(model._constraints) != state.constraint_count:
         return False
@@ -481,6 +482,10 @@ def prepare(model, deadline=None) -> State | None:
     try:
         work.charge()  # An expired caller must not even inspect the row list.
         model._termwise_proofs = None
+        # The paid allowances refer to the live expressions and bounds.
+        # A source point need not satisfy the rewritten rows at those allowances.
+        if is_lifted():
+            raise Refuse("rewritten model")
         if not standard_float_environment():
             raise Refuse("unsupported floating-point environment")
         state = _prepare(model, work)
@@ -958,7 +963,7 @@ def valid_context(model, point, work=None) -> bool:
     if state is None or not state.acted:
         return True
     try:
-        if not _context_valid(state, work=work):
+        if state.model is not model or not _context_valid(state, work=work):
             return False
         for proof in state.proofs.values():
             work.visit()
@@ -975,6 +980,7 @@ def certificate_for(expr, model, lower=None, upper=None):
     if (
         state is None
         or not state.acted
+        or state.model is not model
     ):
         return None
     work = Budget(time.perf_counter() + 0.05)
@@ -1000,6 +1006,8 @@ def certificate_for(expr, model, lower=None, upper=None):
 
 def box_value(proof, state):
     """An independently enclosed range for a new finite-box auxiliary."""
+    if is_lifted():
+        return None
     try:
         inputs = {}
         for j, (lo, hi) in proof.box.items():
@@ -1583,7 +1591,14 @@ def verified_bound(model, point, deadline):
     withdraw this bound; they never license the native KKT objective as one.
     """
     state = getattr(model, "_termwise_proofs", None)
-    if state is None or not state.acted or model._objective is None or point is None:
+    if (
+        is_lifted()
+        or state is None
+        or not state.acted
+        or state.model is not model
+        or model._objective is None
+        or point is None
+    ):
         return None
     return _on_fresh_thread(lambda: _verified_bound(model, state, point, deadline))
 

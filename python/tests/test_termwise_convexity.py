@@ -354,6 +354,41 @@ def test_serialization_rebuilds_proofs_in_the_new_model():
     assert prepare(restored).acted
 
 
+def test_cleared_row_cannot_supply_termwise_allowances_for_its_source():
+    import numpy as np
+
+    from discopt._relax.convexity.termwise import certificate_for, verified_bound
+    from discopt._relax.factorable_reform import factorable_reformulate
+    from discopt.solvers import _publication
+    from discopt.validation.feasibility import verify_point
+
+    source = dm.Model()
+    x = source.continuous("x", lb=-1, ub=1)
+    t = source.continuous("t", lb=1, ub=2)
+    y = source.continuous("y", lb=1e12, ub=2e12)
+    atom = dm.log((x + 2) * t)
+    source.minimize(-atom)
+    source.subject_to(x / y <= 0)
+    cleared = factorable_reformulate(source, clear_only=True)
+    assert cleared is not source
+
+    point = np.array([0.01, 2.0, 1e12])
+    assert verify_point(source, point).ok
+    assert not verify_point(cleared, point).ok
+    # The cleared row is an ordinary affine premise when solved in its own
+    # right. Neither its proof nor a previously cached one applies after lift.
+    assert prepare(cleared).acted
+    assert certificate_for(atom, cleared) is not None
+    scope = _publication.open_solve_route()
+    try:
+        _publication.apply_lift(source, cleared)
+        assert certificate_for(atom, cleared) is None
+        assert verified_bound(cleared, [0.0, 2.0, 1e12], time.perf_counter() + 5) is None
+        assert prepare(cleared) is None
+    finally:
+        _publication.close_solve_route(scope)
+
+
 def test_expired_context_does_not_inspect_rows_and_all_visits_are_charged():
     class Untouchable:
         def __iter__(self):
