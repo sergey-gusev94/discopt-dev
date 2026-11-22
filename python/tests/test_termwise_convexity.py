@@ -449,6 +449,31 @@ def test_activity_marker_ends_after_seconds(monkeypatch, capsys):
     )
 
 
+def test_recentred_twin_clears_proofs_and_reports_refusal(monkeypatch, capsys):
+    from discopt.solvers._publication import recentred_inner
+
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    m = dm.Model()
+    t = m.continuous("t", lb=1, ub=2)
+    x = m.continuous("x", lb=1, ub=2)
+    m.minimize(-dm.log(t*x))
+
+    def check_refusal():
+        assert prepare(m) is None
+        assert m._termwise_proofs is None
+        line, = capsys.readouterr().out.splitlines()
+        assert line.startswith("[feature] name=termwiseconvexity applicable=0 acted=0 seconds=")
+
+    assert prepare(m) is not None
+    capsys.readouterr()
+    with recentred_inner():
+        check_refusal()
+    assert prepare(m) is not None
+    capsys.readouterr()
+    m._recentre_inner = True
+    check_refusal()
+
+
 def test_outer_box_checks_size_during_scaled_row_accumulation():
     import random
     from discopt._relax.convexity.termwise import _accepted_linear_rows, _outer_box

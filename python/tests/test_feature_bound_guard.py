@@ -324,6 +324,30 @@ def test_crossed_seed_withdraws_a_bound_even_after_the_incumbent_is_repriced(rec
     assert result.bound is None and result.root_bound is None
 
 
+def test_recentred_twin_cannot_seed_the_tree(record):
+    from discopt._rust import PyTreeManager
+
+    m = _model()
+    tree = PyTreeManager(1, [0.0], [1.0], [], [], "best_first")
+    tree.initialize()
+    route = _publication.open_solve_route()
+    try:
+        root = tree.stats()["global_lower_bound"]
+        with _publication.recentred_inner():
+            assert _publication.seed_feature_bound("test", m, tree, 0.1, starts=[]) is None
+        assert tree.stats()["global_lower_bound"] == root
+
+        m._recentre_inner = True
+        assert _publication.seed_feature_bound("test", m, tree, 0.1, starts=[]) is None
+        assert tree.stats()["global_lower_bound"] == root
+
+        m._recentre_inner = False
+        assert _publication.seed_feature_bound("test", m, tree, 0.1, starts=[]) is not None
+        assert tree.stats()["global_lower_bound"] == 0.1
+    finally:
+        _publication.close_solve_route(route)
+
+
 @pytest.mark.parametrize("sense", ["min", "max"])
 def test_a_polish_price_below_a_seed_latches_the_crossing(record, sense):
     from discopt._rust import PyTreeManager

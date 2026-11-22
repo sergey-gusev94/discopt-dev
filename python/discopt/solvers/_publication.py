@@ -49,13 +49,9 @@ MAX_MATRIX_CHECK_TERMS = 1000
 # --- Recentred inner solves -------------------------------------------------------
 #
 # ``Model.solve`` may solve a recentred twin of the caller's model
-# (``modeling/_recentre.py``) and map its result back. The twin folds the shifted
-# constants in binary64, so it is not exactly the same function: a certificate
-# for the exactly feasible points of the twin is not one for the original model,
-# and the twin's evaluator prices a witness differently from the original's. No
-# proved optimum is therefore published from inside the twin's solve, including
-# from any model the solver derives from the twin there. The ordinary routes of
-# the twin's solve are unchanged.
+# (``modeling/_recentre.py``) and map its result back. Recentring changes the
+# verifier's allowances and folds constants in binary64. Feature certificates
+# therefore refuse in the twin's solve, including for models derived from it.
 
 _RECENTRED_INNER: ContextVar = ContextVar("discopt_recentred_inner", default=False)
 
@@ -560,8 +556,11 @@ def seed_feature_bound(
     that list (or [] if there are no known points). The tree's existing price
     is also checked. The returned token's crossed flag survives the search.
     Opt in to a rewritten route only with a proof for that representation.
-    Callers must handle recentred twins separately.
+    Refuses inside a recentred twin's solve.
     """
+    if recentred(model):
+        return None
+
     from discopt.modeling.core import ObjectiveSense
     from discopt.solvers._gap import BOUND_INF
 

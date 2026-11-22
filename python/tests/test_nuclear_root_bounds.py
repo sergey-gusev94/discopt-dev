@@ -70,6 +70,18 @@ def test_bound_is_finite_and_containing():
 
 
 @pytest.mark.unit
+def test_recentred_twin_refuses_eigenvalue_bound():
+    from discopt.solvers._publication import recentred_inner
+
+    model, _ = _reload_model()
+    assert _bound(model) is not None
+    with recentred_inner():
+        assert _bound(model) is None
+    model._recentre_inner = True
+    assert _bound(model) is None
+
+
+@pytest.mark.unit
 def test_rows_written_in_another_order_or_scale_are_recognized():
     model, _ = _reload_model()
     reference = _bound(model)

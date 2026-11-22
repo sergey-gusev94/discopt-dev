@@ -548,12 +548,12 @@ _REFUSED_FIELDS = (
 def recentre(model: Model, ratio: Optional[float] = None) -> Optional[Recentring]:
     """The recentred twin of ``model``, or ``None`` when no variable qualifies.
 
-    Every piece of model state that reaches a solve is either translated exactly
+    Every piece of model state that reaches a solve is either translated
     or refused with :class:`RecentreUnsupported` (the caller then solves the model
     unrecentred and says so at WARNING):
 
     * variables -- bounds shifted, rounded outward when inexact (:func:`shift_bounds`);
-    * expression rows and objective -- rewritten with constant folding;
+    * expression rows and objective -- rewritten with constants folded in binary64;
     * builder-resident rows (``add_linear_constraints``, ``Model.constraint(...,
       fast=True)``) -- ``b - A c``, exactly (:func:`_translate_rows`);
     * builder-resident objective (``add_linear_objective`` /

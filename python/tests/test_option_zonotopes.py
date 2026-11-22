@@ -443,6 +443,35 @@ def test_work_refusal_and_callback_refusal_leave_input_and_budgets(monkeypatch):
     assert d == saved and model_fingerprint(m) == before
 
 
+def test_recentred_twin_refuses_before_preparing_rows(monkeypatch, capsys):
+    from discopt._relax import option_zonotopes
+    from discopt.solvers._publication import recentred_inner
+
+    m, *_ = model()
+    assert prepare(m)[0]
+    monkeypatch.setenv("DISCOPT_OPTION_ZONOTOPES", "1")
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    entry = {"model": m, "time_limit": 60}
+
+    def prepare_rows(*args, **kwargs):
+        raise AssertionError("prepare called")
+
+    monkeypatch.setattr(option_zonotopes, "prepare", prepare_rows)
+    with pytest.raises(AssertionError, match="prepare called"):
+        enter(entry)
+    capsys.readouterr()
+
+    def check_refusal():
+        assert enter(entry) is None
+        line, = capsys.readouterr().out.splitlines()
+        assert line.startswith("[feature] name=option-zonotopes applicable=0 acted=0 seconds=")
+
+    with recentred_inner():
+        check_refusal()
+    m._recentre_inner = True
+    check_refusal()
+
+
 def test_scalar_menu_not_in_multidimensional_gate():
     m = dm.Model()
     x = m.continuous("x", lb=0, ub=4)

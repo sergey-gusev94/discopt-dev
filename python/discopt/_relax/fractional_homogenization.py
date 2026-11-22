@@ -1220,7 +1220,7 @@ _active = ContextVar("fractional_homogenization_active", default=False)
 
 
 def solve_with_fractional(solve, model, args, kwargs):
-    if _active.get() or _publication.recentred(model):
+    if _active.get():
         return solve(model, *args, **kwargs)
     token = _active.set(True)
     try:
@@ -1260,6 +1260,9 @@ def _solve_with_fractional(solve, model, args, kwargs):
             stats["fractional/refusal"] = reason
             res.solver_stats = stats
         return res
+
+    if _publication.recentred(model):
+        return unchanged("recentred twin")
 
     # Nondefault engines and callbacks keep their existing option semantics.
     allowed = {

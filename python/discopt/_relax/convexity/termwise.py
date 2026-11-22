@@ -476,15 +476,14 @@ def _context_valid(state, columns=None, work=None):
 
 def prepare(model, deadline=None) -> State | None:
     """Build a bounded private context from bounds current at classification."""
-    if recentred(model):
-        model._termwise_proofs = None
-        return None
     start = time.perf_counter()
     work = Budget(min(start + 5.0, deadline if deadline is not None else math.inf))
     state = None
     try:
         work.charge()  # An expired caller must not even inspect the row list.
         model._termwise_proofs = None
+        if recentred(model):
+            raise Refuse("recentred twin")
         if not standard_float_environment():
             raise Refuse("unsupported floating-point environment")
         state = _prepare(model, work)

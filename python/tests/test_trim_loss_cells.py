@@ -1223,5 +1223,7 @@ def test_a_recentred_twin_refuses_the_paid_pair(monkeypatch):
     m, _, _ = levels(500)
     result = m.solve(time_limit=30)
     assert result.solver_stats["recentre/variables_moved"] >= 1
+    assert result.status == "optimal"
+    assert result.bound <= result.objective
     assert result.algorithm_route != "trim_loss_cells"
     assert result.bound_source != "trim_loss_cells"
