@@ -651,7 +651,7 @@ def test_nested_certificate_scopes_do_not_share_bounds(monkeypatch):
             result = SolveResult(status="time_limit", gap_certified=False)
             solver._retain_nuclear_result(result)
             assert result.bound == -3.0
-        assert solver._NUCLEAR_BOUND.get().bound == -7.0
+        assert solver._NUCLEAR_BOUND.get().objective_lower == -7.0
         result = SolveResult(status="time_limit", gap_certified=False)
         solver._retain_nuclear_result(result)
         assert result.bound == -7.0

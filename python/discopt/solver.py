@@ -13193,7 +13193,7 @@ _NUCLEAR_COPY = contextvars.ContextVar("discopt_nuclear_copy", default=None)
 
 class _NuclearBoundState:
     def __init__(self):
-        self.bound = None
+        self.objective_lower = None
         self.prework_seconds = 0.0
         self.copy_refused = False
 
@@ -13221,7 +13221,7 @@ def _nuclear_bound_scope():
 def _publish_nuclear_bound(bound):
     state = _NUCLEAR_BOUND.get()
     if state is not None:
-        state.bound = bound
+        state.objective_lower = bound
 
 
 def _charge_nuclear_prework(seconds):
@@ -13238,10 +13238,10 @@ def _retain_nuclear_result(result):
     # the charge to the caller's prework clock, once, without changing frames.
     _PREWORK.seconds += state.prework_seconds
     state.prework_seconds = 0.0
-    if state.bound is not None and isinstance(result, SolveResult):
+    if state.objective_lower is not None and isinstance(result, SolveResult):
         from discopt._relax.nuclear_root_bounds import retain_bound
 
-        if retain_bound(result, state.bound) and not state.copy_refused:
+        if retain_bound(result, state.objective_lower) and not state.copy_refused:
             feature_marker("nuclear-root-bounds", applicable=True, acted=True, seconds=0.0)
 
 
@@ -14211,14 +14211,16 @@ def _prepare_nuclear_entry(entry):
 
     capped = None
     if match is not None:
+        from discopt.solvers._publication import record_feature_bound, start_points, starts_beat
+
         index, upper = match
         var = model._variables[index]
         # Check the caller's start and the last solve before tightening or publishing.
-        if float(var.lb) <= upper and not _publication.starts_beat(
-            model, _publication.start_points(initial_point, None, model), -upper
+        if float(var.lb) <= upper and not starts_beat(
+            model, start_points(initial_point, None, model), -upper
         ):
             _publish_nuclear_bound(-upper)
-            _publication.record_feature_bound("nuclear-root-bounds", -upper, model)
+            record_feature_bound("nuclear-root-bounds", -upper, model)
             if upper < float(var.ub) and not _publication.is_lifted():
                 try:
                     capped = model.clone()
