@@ -674,7 +674,7 @@ def test_invalid_bound_state_is_preserved_and_preparation_charged_once(monkeypat
 
 @pytest.mark.parametrize("primary,extension", [(60.0, 0.0), (1.0, 5.0)])
 def test_source_check_failure_falls_back_with_only_the_remaining_budget(
-    monkeypatch, primary, extension
+    monkeypatch, capsys, primary, extension
 ):
     from types import SimpleNamespace
 
@@ -703,6 +703,7 @@ def test_source_check_failure_falls_back_with_only_the_remaining_budget(
         return SimpleNamespace(x=None, objective=None, bound=None, wall_time=1.5)
 
     monkeypatch.setenv("DISCOPT_OPTION_ZONOTOPES", "1")
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     monkeypatch.setattr(feature, "prepare", prepared)
     monkeypatch.setattr(feature.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(solver, "solve_model", solve)
@@ -715,6 +716,10 @@ def test_source_check_failure_falls_back_with_only_the_remaining_budget(
     assert calls[1]["incumbent_time_extension"] == max(0.0, extension - max(0.0, 2.25 - primary))
     assert result.bound is None and result.objective is None
     assert result.wall_time == 3.75 and not feature._ACTIVE.get()
+    assert capsys.readouterr().out.splitlines() == [
+        "[feature] name=option-zonotopes applicable=1 acted=0 seconds=0.250000000",
+        "[feature] name=option-zonotopes applicable=1 acted=0 seconds=2.000000000",
+    ]
 
 
 def test_bound_profile_contains_the_native_representability_floor():

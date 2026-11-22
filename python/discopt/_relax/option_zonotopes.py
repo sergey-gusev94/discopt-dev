@@ -523,7 +523,6 @@ def enter(entry):
             return _solve_source(entry, t, solve_model)
     finally:
         _ACTIVE.reset(token)
-    _marker(True, True, 0.0)
     # Same variable layout and source objective; unknown/incomplete results stay
     # unknown. No certificate is fabricated from a missing/invalid inner bound.
     if getattr(result, "x", None) is not None:
@@ -542,7 +541,9 @@ def enter(entry):
         ):
             # The clone contains every source row; a source-check disagreement
             # cannot authorize a result, cutoff, or cheaper route budget.
+            _marker(True, False, time.monotonic() - t - seconds)
             return _solve_source(entry, t, solve_model)
+    _marker(True, True, 0.0)
     result.wall_time += seconds
     return result
 
