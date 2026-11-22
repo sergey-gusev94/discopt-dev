@@ -423,7 +423,7 @@ def test_allowance_and_native_accepted_ambiguous_row():
     from discopt.validation.feasibility import verify_point
 
     raw = (Q(13), Q(17), 11)
-    eta = Q(1e-5)
+    eta = Q(1e-5) + Q(1, 2**53)
     u = Q(1, 2**53)
     gamma = 60 * u / (1 - 60 * u)
     expected = 2 * (
@@ -505,10 +505,11 @@ def test_transport_pays_for_raw_squares_after_aliasing(cancel):
     alias = model.clone()
     y = alias._variables[1]
     alias.minimize(7 + m * (y**2 - y) if cancel else 7 - m * y**2)
-    eta = Q(1e-5)
-    value = Q(7) + m * (eta**2 - eta) if cancel else Q(7) - m * (1 + eta) ** 2
+    tol = Q(1e-5)
+    value = Q(7) + m * (tol**2 - tol) if cancel else Q(7) - m * (1 + tol) ** 2
     floor = Q(transported_bound(alias, cert))
     raw_sensitivity = (3 if cancel else 2) * m
+    eta = tol + Q(1, 2**53)
     charged = cert.exact - eta * (1 + eta) * raw_sensitivity
     assert floor <= value
     assert 0 <= charged - floor < Q(1, 10**6)

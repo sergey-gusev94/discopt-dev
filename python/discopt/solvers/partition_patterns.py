@@ -44,7 +44,9 @@ class NumericalRefusal(Refusal):
     """A matched representation has an ambiguous final row test."""
 
 
-_INT_TOL = Q(1e-5)
+# The Rust fractional-part test subtracts twice near one (x - floor(x)
+# and 1 - tolerance). Each can round by up to 2**-54 on the binary box.
+_PUBLICATION_DISPLACEMENT = Q(1e-5) + Q(1, 2**53)
 
 
 class Budget:
@@ -343,7 +345,7 @@ def source(model, budget, stats=None):
     for j, (p, sense, raw) in enumerate(original):
         if carrier is not None and j == owners[0]:
             continue
-        af, ap = allowance(raw, Q(0)), allowance(raw, _INT_TOL)
+        af, ap = allowance(raw, Q(0)), allowance(raw, _PUBLICATION_DISPLACEMENT)
         if sense in ("<=", "=="):
             rows.append(p)
             margins.append((af, ap))
@@ -879,7 +881,11 @@ def _alias_maps(variables, original):
         if scalar(v.lb) == scalar(v.ub):
             fixed[i] = int(scalar(v.lb))
     for p, sense, raw in original:
-        if sense != "==" or any(len(m) > 1 for m in p) or allowance(raw, _INT_TOL) >= 1:
+        if (
+            sense != "=="
+            or any(len(m) > 1 for m in p)
+            or allowance(raw, _PUBLICATION_DISPLACEMENT) >= 1
+        ):
             continue
         terms = [(m[0], c) for m, c in p.items() if m]
         c = p.get((), Q(0))
@@ -963,7 +969,7 @@ def transported_bound(model, certificate):
     # Charge the unreduced objective of this model. The quotient identity
     # holds at rounded binaries, where idempotence and cancellation are valid.
     magnitude, sensitivity, visits = objective_raw
-    eta = _INT_TOL
+    eta = _PUBLICATION_DISPLACEMENT
     ku = Q(4 * visits + 16, 2**53)
     if ku >= 1:
         raise Refusal("objective evaluation allowance")
