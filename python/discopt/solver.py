@@ -5023,7 +5023,10 @@ def _nonlinear_point_excess(
             # it rather than trust it, and fall back to the strict path if not.
             if jac.ndim != 2 or jac.shape[0] < n:
                 raise TypeError(f"expected a dense (m, n) Jacobian, got shape {jac.shape}")
-            scale = np.asarray(np.abs(jac[:n]) @ np.abs(x), dtype=np.float64).ravel()[:n]
+            with np.errstate(invalid="ignore", over="ignore"):
+                scale = np.asarray(np.abs(jac[:n]) @ np.abs(x), dtype=np.float64).ravel()[:n]
+            # An unbounded derivative or overflow cannot justify a tolerance.
+            scale[~np.isfinite(scale)] = 0.0
         except Exception as exc:
             # An unevaluable Jacobian is not a licence to forgive: fall back to
             # the raw (stricter) violation rather than silently passing a point.
@@ -5033,6 +5036,7 @@ def _nonlinear_point_excess(
             )
             scale = np.zeros(n, dtype=np.float64)
         net = viol - rtol * scale
+        net[~np.isfinite(net)] = np.inf
         excess = float(net.max())
         where = f"constraint row {int(net.argmax())}"
     if box_viol.size:
