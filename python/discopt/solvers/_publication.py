@@ -127,10 +127,11 @@ def is_lifted() -> bool:
     Entropy canonicalization keeps the same function up to evaluation error.
     Log-space refuses source function calls and adds only exponentials of
     affine forms, so an admitted attempt has no entropy term to canonicalize.
-    The objective-epigraph relaxation lets a free continuous objective
-    variable move in the improving direction into the source equality's
-    scalar acceptance band. It checks that no other row, including a builder row,
-    uses that variable. These two passes leave the marker alone.
+    The objective-epigraph relaxation leaves the marker alone only for a
+    continuous carrier with an infinite bound in the improving direction.
+    The carrier can then move into the source equality's acceptance band,
+    and the pass checks that no other row uses it. A finite binding-side
+    bound makes this a tracked rewrite. Entropy leaves the marker alone.
     False outside the solve's context.
     """
     route = _SOLVE_ROUTE.get()

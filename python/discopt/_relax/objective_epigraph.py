@@ -20,7 +20,8 @@ against:
 
     minimize z   s.t.  z >= g(x)        (for ``min``, ``z`` free below)
 
-This relaxation is **exact at the optimum**: at any optimum ``(z*, x*)``
+With an infinite binding-side bound, the relaxation is **exact at the
+optimum**: at any optimum ``(z*, x*)``
 of the relaxed problem with ``z* > g(x*)`` we could lower ``z*`` to
 ``g(x*)`` — still feasible (``z >= g`` holds), the other constraints do
 not involve ``z``, and the objective strictly improves — contradicting
@@ -32,14 +33,13 @@ is itself convex and therefore unlocks the convex solve path.
 
 Soundness invariant
 -------------------
-The transform fires only when the rewrite is provably exact *and* turns
-the constraint convex:
+The transform uses the following structural and convexity checks:
 
 1. The objective is exactly a single continuous scalar variable ``z``
    (a maximize or minimize of ``z``).
-2. ``z`` is free in the binding direction (``lb <= -1e15`` for ``min``,
-   ``ub >= 1e15`` for ``max``) so the objective can always drive the
-   inequality tight.
+2. The binding-side bound is at or beyond the legacy cutoff
+   (``lb <= -1e15`` for ``min``, ``ub >= 1e15`` for ``max``).
+   A finite bound can prevent the move back into the equality band.
 3. ``z`` appears in exactly one scalar row, which is an equality, and in
    that constraint ``z`` appears *affinely* with a constant nonzero
    coefficient (a structural proof, not sampling — see
@@ -50,10 +50,7 @@ the constraint convex:
 
 Every structural analyzer here abstains *conservatively*: an
 unrecognised node makes occurrence detection report "might occur" and the
-affine-coefficient analyzer return ``None``. Both directions cause the
-transform to skip, never to fire on an unproven model. The transform is
-therefore general (it keys on structure, not on any single instance) and
-can only ever leave the optimum unchanged.
+affine-coefficient analyzer return ``None``. The transform skips those cases.
 
 References
 ----------
@@ -412,8 +409,17 @@ def _const_value(expr) -> Optional[float]:
     return None
 
 
+def binding_bound_is_infinite(model):
+    """Check the improving side of an already matched objective carrier."""
+    obj = model._objective
+    z = obj.expression
+    if obj.sense == ObjectiveSense.MINIMIZE:
+        return float(np.asarray(z.lb).reshape(-1)[0]) == -np.inf
+    return float(np.asarray(z.ub).reshape(-1)[0]) == np.inf
+
+
 def relax_objective_defining_equality(model):
-    """Relax an objective-defining equality to its (exact) binding inequality.
+    """Relax an objective-defining equality to its binding inequality.
 
     Returns ``(model, changed)``. When the structural pattern in the module
     docstring holds and the relaxed inequality is convex, returns a shallow

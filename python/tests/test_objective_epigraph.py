@@ -18,6 +18,7 @@ from discopt._relax.convexity import classify_model
 from discopt._relax.objective_epigraph import (
     _affine_coeff,
     _occurs,
+    binding_bound_is_infinite,
     relax_objective_defining_equality,
 )
 
@@ -31,6 +32,13 @@ def _min_sumsq_model(z_lb=-1e20, z_ub=1e20):
     m.subject_to(z == x * x + y * y)
     m.minimize(z)
     return m
+
+
+def test_infinite_binding_bound_depends_on_objective_sense():
+    m = _min_sumsq_model(z_lb=-float("inf"), z_ub=1e15)
+    assert binding_bound_is_infinite(m)
+    m.maximize(m._objective.expression)
+    assert not binding_bound_is_infinite(m)
 
 
 class TestFires:

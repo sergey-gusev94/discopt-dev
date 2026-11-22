@@ -464,3 +464,51 @@ def test_lift_route_refuses_added_rows_before_search_and_clears_its_scope(monkey
     solver.solve_model(model(), **kwargs)
     assert observed and all(observed)
     assert not _publication.is_lifted()
+
+
+@pytest.mark.parametrize("minimize", [True, False], ids=["min", "max"])
+@pytest.mark.parametrize("magnitude", [1e15, np.inf], ids=["cutoff", "infinite"])
+def test_epigraph_route_tracks_only_finite_binding_bounds(monkeypatch, minimize, magnitude):
+    import discopt.solver as solver
+
+    class EpigraphAdopted(Exception):
+        pass
+
+    m = dm.Model()
+    x = m.continuous("x", lb=0, ub=1)
+    m.subject_to(x * (1 - x) == 0)
+    if minimize:
+        z = m.continuous("z", lb=-magnitude, ub=1e15)
+        m.subject_to(z == 2e15 * x**2 - 2e15)
+        m.minimize(z)
+    else:
+        z = m.continuous("z", lb=-1e15, ub=magnitude)
+        m.subject_to(z == 2e15 - 2e15 * x**2)
+        m.maximize(z)
+
+    debug = solver.logger.debug
+    observed = []
+
+    def stop_after_epigraph(message, *args, **kwargs):
+        if message == "relaxed objective-defining equality to binding inequality":
+            observed.append(_publication.is_lifted())
+            raise EpigraphAdopted
+        return debug(message, *args, **kwargs)
+
+    monkeypatch.setattr(solver.logger, "debug", stop_after_epigraph)
+    options = dict(time_limit=10, max_nodes=2, threads=1, deterministic=True)
+    with pytest.raises(EpigraphAdopted):
+        solver.solve_model(m, **options)
+    assert observed == [np.isfinite(magnitude)]
+
+    if np.isfinite(magnitude):
+        with pytest.raises(_publication.LiftedRowsRefused) as refusal:
+            with _publication.require_unlifted_rows() as guard:
+                solver.solve_model(m, **options)
+        assert refusal.value.guard is guard
+        assert observed == [True]
+    else:
+        with pytest.raises(EpigraphAdopted):
+            with _publication.require_unlifted_rows():
+                solver.solve_model(m, **options)
+        assert observed == [False, False]

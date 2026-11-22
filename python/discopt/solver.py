@@ -106,6 +106,7 @@ from discopt.solvers import (
     pounce_option_defaults,
 )
 from discopt.solvers import _gap as _gap_mod
+from discopt._relax.objective_epigraph import binding_bound_is_infinite
 from discopt.solvers import _publication
 from discopt.solvers._pounce_report import report_in_model_sense as _report_in_model_sense
 from discopt.validation.feasibility import (
@@ -9674,8 +9675,9 @@ def _convexity_rewrites(
     * ``"objective_epigraph"`` -- ``min z`` with ``z == g(x)`` relaxed to
       ``z >= g(x)`` (:func:`~discopt._relax.objective_epigraph.relax_objective_defining_equality`).
 
-    All are exact (the first two on the whole box, the epigraph at the optimum).
-    They are the reason the solve can prove a model convex that the bare
+    Entropy and squared cones preserve the function or feasible set. The
+    epigraph preserves the optimum when the carrier is free in the binding
+    direction. These passes let the solve prove a model convex that the bare
     classifier does not, so this is the single definition
     shared by the solve and by :meth:`discopt.modeling.core.Model.convexity`.
     """
@@ -17472,17 +17474,15 @@ def solve_model(
     _entropy_ok = _presolve_deadline.afford("canonicalize_entropy")
 
     # --- Objective-defining-equality relaxation (the SUSPECT "objective
-    # constraint"). When the model is `min/max z` with z a free scalar that
+    # constraint"). When the model is `min/max z` with z a scalar that
     # appears only in one equality `z = g(x)` (affinely), relax that equality
     # to the inequality the objective binds against (`z >= g(x)` for min). The
-    # rewrite is EXACT at the optimum — lowering z to g(x) is always feasible
-    # and improves the objective, so the relaxed optimum satisfies the original
-    # equality — and turns a convex-defining equality (non-convex *as an
+    # rewrite is exact at the optimum with a free carrier in the binding
+    # direction, and turns a convex-defining equality (non-convex *as an
     # equality*) into a convex inequality, unlocking the convex solve path with
     # a valid lower bound instead of erratic nonconvex NLP-BB (issue: du-opt).
-    # The transform is structurally gated and abstains conservatively, so it is
-    # general and never alters the optimum. Skipped when streaming B&B callbacks
-    # are attached so node/incumbent indices stay aligned with the user's model.
+    # Streaming B&B callbacks skip the rewrite so node/incumbent indices stay
+    # aligned with the user's model.
     #
     # Both rewrites live in :func:`_convexity_rewrites`, which ``Model.convexity()``
     # also calls, so the public verdict and the one dispatch uses cannot drift
@@ -17508,12 +17508,10 @@ def solve_model(
     # Entropy canonicalization keeps the same function up to evaluation
     # error. Log-space admits no source function calls and adds only exp of
     # affine forms, so it cannot introduce an entropy match.
-    # The epigraph pass also stays outside the rewrite guard. In a minimization,
-    # a point accepted by z >= g(x) to row tolerance can lower the free
-    # continuous carrier to the top of the equality's acceptance band. This
-    # improves the price and preserves every other row, including builder rows.
-    # An added row using z makes the pass decline. Maximization reverses the
-    # direction of the move.
+    # An infinite binding-side bound lets the epigraph carrier move into the
+    # source equality's acceptance band while improving the objective and
+    # preserving every other row. A finite bound can prevent this move.
+    result = model
     model, _rewrites = _convexity_rewrites(
         model,
         entropy=_entropy_ok and not _already_linear,
@@ -17524,7 +17522,10 @@ def solve_model(
         entropy_deadline=_presolve_deadline.abandon_hook("canonicalize_entropy"),
     )
     if "objective_epigraph" in _rewrites:
+        if not binding_bound_is_infinite(model):
+            model = _publication.apply_lift(result, model)
         logger.debug("relaxed objective-defining equality to binding inequality")
+    del result
 
     # --- Factorable reformulation: clear sign-definite denominators and lift
     # mixed repeated-factor products (e.g. x*x*y) into bilinear form via
