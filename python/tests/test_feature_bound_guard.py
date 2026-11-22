@@ -404,10 +404,13 @@ def test_sse_controls_are_checked_independently_of_x87(set_bits, clear_bits):
     changed[28:32] = ((mxcsr | set_bits) & ~(clear_bits | 0x003F)).to_bytes(4, "little")
     try:
         applied = libc.fesetenv(changed)
+        x87_rounding = libc.fegetround()
         supported = standard_float_environment()
     finally:
         libc.fesetenv(original)
     assert applied == 0
+    if set_bits:
+        assert x87_rounding == 0
     assert not supported
     assert standard_float_environment()
 
