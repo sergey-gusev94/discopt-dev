@@ -126,7 +126,16 @@ def is_lifted() -> bool:
     """Whether this search or an enclosing search has adopted a model rewrite.
 
     Covers GDP lowering, binary and integer product reformulations, factorable
-    lifting and denominator clearing. False outside the solve's context.
+    lifting, denominator clearing, squared-cone rows rewritten to norm form,
+    the rotated-cone oracle, and the nuclear and native mixfix search copies.
+    Entropy canonicalization keeps the same function up to evaluation error.
+    Log-space refuses source function calls and adds only exponentials of
+    affine forms, so an admitted attempt has no entropy term to canonicalize.
+    The objective-epigraph relaxation lets a free continuous objective
+    variable move in the improving direction into the source equality's
+    scalar acceptance band. It checks that no other row, including a builder row,
+    uses that variable. These two passes leave the marker alone.
+    False outside the solve's context.
     """
     route = _SOLVE_ROUTE.get()
     return route is not None and route.lifted
@@ -580,7 +589,11 @@ def has_root_seeds() -> bool:
 
 
 def observe_price(value):
-    """Latch a crossing by an otherwise acceptable price in tree units."""
+    """Latch a crossing by a polished price in tree minimization units.
+
+    The polish reports prices passing its other acceptance checks, including
+    prices it adopts and those rejected by the dual-bound floor.
+    """
     route = _SOLVE_ROUTE.get()
     if route is not None:
         for seed in route.seeds:
@@ -658,7 +671,8 @@ def check_feature_bounds(model, result) -> list:
     maximization) shows an error in its allowances, by any amount: no slack,
     never a cap. A feature bound counts if it was recorded for this problem, or
     if the result publishes its value (a bound carried from another
-    representation, such as a recentred or log-space model). On any crossing,
+    representation, such as a recentred or log-space model). Compare every
+    record if problem identity cannot be established. On any crossing,
     a published or root bound that itself crosses the checked value is
     withdrawn. A contradicted tree seed also invalidates both bounds regardless
     of their values, since search decisions may depend on it. The incumbent stays,
@@ -690,8 +704,9 @@ def check_feature_bounds(model, result) -> list:
                 digests[id(owner)] = problem_digest(owner)
             if digests[id(owner)] == digest:
                 mine.append((name, bound, seed))
-    except Exception:  # noqa: BLE001 - an unreadable model cannot be compared
-        pass
+    except Exception:  # noqa: BLE001 - compare conservatively on unreadable provenance
+        _logger.warning("Could not identify feature-bound owners. Checking all records.", exc_info=True)
+        mine = [(name, bound, seed) for name, bound, _, seed in record.items]
     if not mine and not any(seed is not None for _, _, _, seed in record.items):
         return []
     verified_or_reported, maximize, reported = _checked_price(model, result)
