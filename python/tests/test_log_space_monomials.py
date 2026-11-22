@@ -312,6 +312,47 @@ def test_refused_public_entry_preserves_large_offset_recentering(monkeypatch):
     assert run("0") == run("1")
 
 
+@pytest.mark.parametrize("model_entry", [True, False])
+def test_rewrite_refuses_augmentation_and_retries_source(monkeypatch, capsys, model_entry):
+    from discopt.solver import solve_model
+
+    def run(flag):
+        monkeypatch.setenv("DISCOPT_LOG_SPACE_MONOMIALS", flag)
+        m = dm.Model()
+        x = m.integer("x", lb=1, ub=4)
+        y = m.continuous("y", lb=1, ub=4)
+        m.subject_to(x / y >= 1.5)
+        m.subject_to(x * y >= 3.5)
+        m.minimize(3 * x + 2 * y)
+        options = dict(time_limit=20, threads=1, deterministic=True, max_nodes=20)
+        r = m.solve(**options) if model_entry else solve_model(m, **options)
+        assert (float(x.lb), float(x.ub), float(y.lb), float(y.ub)) == (1, 4, 1, 4)
+        assert {"x", "y"} <= set(r.x)
+        assert not any(name.startswith("_logspace_") for name in r.x)
+        return r.status, r.objective, r.bound, r.node_count
+
+    off = run("0")
+    assert off[0] == "optimal"
+    assert run("1") == off
+    markers = capsys.readouterr().err
+    assert "name=logspace applicable=1 acted=0" in markers
+    assert "name=logspace applicable=1 acted=1" not in markers
+
+
+@pytest.mark.parametrize("standard,version", [(False, "2.39"), (True, "2.33")])
+def test_unsupported_library_premise_refuses_before_recognition(monkeypatch, standard, version):
+    import discopt.gp.logspace as logspace
+
+    m = dm.Model()
+    x = m.integer("x", lb=1, ub=4)
+    y = m.continuous("y", lb=1, ub=4)
+    m.minimize(x * y**0.5)
+    monkeypatch.setattr(logspace, "standard_float_environment", lambda: standard)
+    monkeypatch.setattr(logspace, "glibc_version", lambda: version)
+    monkeypatch.setattr(logspace, "_Plan", lambda *_: pytest.fail("recognition ran"))
+    assert logspace.augment(m) is m
+
+
 @pytest.mark.parametrize("exponent, lower, upper, value, physical_y", [
     (2, 1e-20, 1.0, 1e-20, 0.5),
     (4, 2e-6, 3e-6, 2e-6, 0.95),
@@ -737,9 +778,12 @@ def test_failed_source_projection_withdraws_the_bound(monkeypatch):
     m.minimize(3 * x + 2 * y)
     # The mocked augmented search returns (1, 3), which fails x*y >= 3.5.
     r = SolveResult(
-        status="optimal", objective=9.0, bound=9.0, x={"x": 1.0, "y": 3.0}, bound_valid=True
+        status="optimal", objective=9.0, bound=9.0, x={"x": 1.0, "y": 3.0},
+        bound_valid=True, root_bound=8.0, root_gap=1 / 9,
     )
     monkeypatch.setattr(solver, "solve_model", lambda augmented, **options: r)
     out = solve_augmented(m, {"model": m, "time_limit": 1.0, "kwargs": {}})
     assert out.status == "no_feasible_point" and out.x is None
     assert out.bound is None and not out.bound_valid and not out.gap_certified
+    assert out.root_bound is None and out.root_gap is None
+    assert out.solver_stats["logspace/rejected_projection_root_bound"] == 8.0

@@ -18,7 +18,8 @@ carrier rows pay INT_TOL on integer linear terms evaluated at x, and the
 objective comparison row pays the rounding of integer columns. So the added
 rows exclude no accepted source point, and the augmented search's bound, in the
 same objective units, covers whatever the ordinary search's bound covers. The
-returned point is checked on the source model; if it fails, nothing is kept.
+source-row proof requires an unrewritten search. A returned point that fails
+the source check leaves only a diagnostic root value.
 """
 
 from __future__ import annotations
@@ -44,6 +45,7 @@ from discopt.modeling.core import (
     VarType,
     carry_builder_objective,
 )
+from discopt.solvers._float_environment import glibc_version, standard_float_environment
 
 
 class Refusal(Exception):
@@ -835,6 +837,8 @@ def augment(model):
     """Return an independent augmented model, or the identical object on refusal."""
     if type(model) is not Model or model._objective is None:
         return model
+    if not standard_float_environment() or glibc_version() not in ("2.34", "2.39"):
+        return model
     if any(
         getattr(model, name, None)
         for name in (
@@ -881,7 +885,11 @@ def augment(model):
 
 
 def solve_augmented(model, namespace, *, time_limit=None, model_entry=False):
-    """Run the ordinary solver on the augmentation, preserving all caller options."""
+    """Run the augmentation, or return elapsed prework for a low-level rewrite refusal."""
+    from discopt.solvers._publication import LiftedRowsRefused, is_lifted, require_unlifted_rows
+
+    if is_lifted():
+        return None
     options = dict(namespace)
     options.update(options.pop("kwargs", {}))
     if model_entry and any(
@@ -911,22 +919,18 @@ def solve_augmented(model, namespace, *, time_limit=None, model_entry=False):
     copy = augment(model)
     elapsed = time.perf_counter() - start
     print(
-        f"[feature] name=logspace applicable={int(copy is not model)} acted={int(copy is not model)} seconds={elapsed:.9f}",
+        f"[feature] name=logspace applicable={int(copy is not model)} acted=0 seconds={elapsed:.9f}",
         file=sys.stderr,
     )
     if copy is model:
         return None
     from discopt.solver import _validate_solve_budgets
 
-    _validate_solve_budgets(
-        options.get("gap_tolerance", 1e-4),
-        time_limit if time_limit is not None else options["time_limit"],
-    )
+    budget = time_limit if time_limit is not None else options["time_limit"]
+    _validate_solve_budgets(options.get("gap_tolerance", 1e-4), budget)
     options.pop("model", None)
     options.pop("self", None)
-    options["time_limit"] = max(
-        0.0, float(options["time_limit"] if time_limit is None else time_limit) - elapsed
-    )
+    options["time_limit"] = max(0.0, float(budget) - elapsed)
     if model_entry:
         initial = {}
         offset = 0
@@ -944,7 +948,16 @@ def solve_augmented(model, namespace, *, time_limit=None, model_entry=False):
     from discopt.solver import solve_model, _native_kernel_verify_point
 
     solve_start = time.perf_counter()
-    result = copy.solve(**options) if model_entry else solve_model(copy, **options)
+    try:
+        with require_unlifted_rows() as guard:
+            result = copy.solve(**options) if model_entry else solve_model(copy, **options)
+    except LiftedRowsRefused as exc:
+        if exc.guard is not guard:
+            raise
+        # Model.solve's clock already includes this attempt. The low-level
+        # entry has not started its ordinary clock yet and needs the charge.
+        return None if model_entry else time.perf_counter() - start
+    print("[feature] name=logspace applicable=1 acted=1 seconds=0.000000000", file=sys.stderr)
     solve_duration = time.perf_counter() - solve_start
     if result.x is not None:
         result.x = {v.name: result.x[v.name] for v in model._variables}
@@ -954,9 +967,13 @@ def solve_augmented(model, namespace, *, time_limit=None, model_entry=False):
             # Do not publish an incumbent or an optimal verdict that failed the
             # source. The bound goes too: the augmented search pruned against
             # this incumbent within its gap tolerance, so without it the bound
-            # is no longer supported.
+            # is no longer supported. The inner root value can include
+            # tightening against the same point, so keep it only as a diagnostic.
             from dataclasses import replace
 
+            stats = dict(result.solver_stats or {})
+            if result.root_bound is not None:
+                stats["logspace/rejected_projection_root_bound"] = result.root_bound
             result = replace(
                 result,
                 status="no_feasible_point",
@@ -965,8 +982,11 @@ def solve_augmented(model, namespace, *, time_limit=None, model_entry=False):
                 bound=None,
                 bound_valid=False,
                 bound_source=None,
+                root_bound=None,
+                root_gap=None,
                 gap=None,
                 gap_certified=False,
+                solver_stats=stats,
             )
     overhead = max(0.0, time.perf_counter() - start - solve_duration)
     result.wall_time += overhead
