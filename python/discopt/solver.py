@@ -14223,7 +14223,13 @@ def _prepare_nuclear_entry(entry):
         ):
             _publish_nuclear_bound(-upper)
             record_feature_bound("nuclear-root-bounds", -upper, model)
-            if upper < float(var.ub) and not _publication.is_lifted():
+            if (
+                entry["solver"] is None
+                and kwargs.get("solver") is None
+                and var.var_type == VarType.CONTINUOUS
+                and upper < float(var.ub)
+                and not _publication.is_lifted()
+            ):
                 try:
                     capped = model.clone()
                 except MemoryError:

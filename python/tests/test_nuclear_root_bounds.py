@@ -27,7 +27,12 @@ def _reload_model(change=None, matrix=G, rates=(RATE, RATE)):
     if change == "shared flux":
         phi[1, times[-1]] = phi[0, times[-1]]
     lam_lb = -1.0 if change == "negative eigenvalue" else 0.0
-    lam = {t: m.continuous(f"lam{t}", lb=lam_lb) for t in times}
+    lam = {}
+    for t in times:
+        if change == "integer carrier" and t == times[-1]:
+            lam[t] = m.integer(f"lam{t}", lb=lam_lb, ub=10)
+        else:
+            lam[t] = m.continuous(f"lam{t}", lb=lam_lb)
     selector_ub = 2 if change == "wide selector" else 1
     y = {(i, s): m.integer(f"y{i}{s}", lb=0, ub=selector_ub) for i in nodes for s in ("f", "h")}
     kappa = m.continuous("kappa", lb=-10, ub=10)
@@ -310,6 +315,51 @@ def test_the_switch_bounds_the_solve_and_leaves_the_model_alone(monkeypatch, cap
     assert result.objective == pytest.approx(-1.2121014285628793)
     assert result.bound == -upper
     assert float(lam.ub) == declared > upper
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("route", ["scip", "integer carrier", "lifted"])
+def test_nuclear_bound_is_retained_without_capping_uncovered_search(monkeypatch, route):
+    import discopt.solver as solver
+    from discopt._relax.nuclear_certificate import Certificate
+    from discopt.modeling.core import SolveResult
+    from discopt.solvers import _publication
+
+    model, lam = _reload_model(change=route)
+    monkeypatch.setenv("DISCOPT_NUCLEAR_ROOT_BOUNDS", "1")
+    monkeypatch.setattr(Certificate, "_proposal_lp", lambda self, incumbent: incumbent)
+    upper = _bound(model)[1]
+    declared = float(lam.ub)
+    assert declared > upper
+    seen = []
+    options = {}
+
+    def search(candidate, *args, **kwargs):
+        seen.append(float(candidate._variables[lam._index].ub))
+        if route == "scip":
+            assert kwargs["options"] == options["scip_options"]
+        return SolveResult(status="time_limit")
+
+    if route == "scip":
+        options.update(solver="scip", scip_options={"presolving/maxrounds": 0})
+        monkeypatch.setattr(solver, "_solve_scip", search)
+    else:
+        options["nlp_bb"] = True
+        monkeypatch.setattr(solver, "_solve_nlp_bb", search)
+
+    scope = _publication.open_solve_route()
+    try:
+        if route == "lifted":
+            _publication.apply_lift(object(), model)
+            assert _publication.is_lifted()
+        result = solver.solve_model(
+            model, time_limit=30, max_nodes=1, threads=1, deterministic=True, **options
+        )
+    finally:
+        _publication.close_solve_route(scope)
+
+    assert seen == [declared]
+    assert result.bound_valid and result.bound == -upper
 
 
 @pytest.mark.integration
@@ -1132,9 +1182,9 @@ def test_gate_budget_and_prework_are_charged_only_on_acceptance(monkeypatch, acc
 @pytest.mark.parametrize("raises", [False, True])
 def test_nuclear_clone_restores_partition_request_for_the_next_solve(monkeypatch, raises):
     import discopt._relax.nuclear_root_bounds as nuclear
+    import discopt._relax.soc_rewrite as soc
     import discopt.solver as solver
     import discopt.solvers.partition_patterns as partition
-    from discopt.modeling.core import SolveResult
 
     if not solver._PARTITION_PATTERNS:
         pytest.skip("requires the import-time partition switch")
@@ -1152,33 +1202,34 @@ def test_nuclear_clone_restores_partition_request_for_the_next_solve(monkeypatch
         attempts.append(model.name)
         raise partition.Refusal("controlled structural refusal")
 
-    def route(model, **kwargs):
+    def rewrite(model, **kwargs):
         routed.append(model)
         if raises and model.name == "nuclear-clone":
             raise RuntimeError("failure after nuclear cloning")
-        return SolveResult(status="unknown")
+        return model, []
 
     monkeypatch.setattr(nuclear, "eigenvalue_bound", bound)
     monkeypatch.setattr(partition, "attempt", attempt)
-    monkeypatch.setattr(solver, "_solve_pounce_route", route)
+    monkeypatch.setattr(soc, "rewrite_squared_soc_rows", rewrite)
     m = dm.Model("nuclear-clone")
     x = m.continuous("carrier", lb=0, ub=10)
     m.minimize(-x)
     try:
         if raises:
             with pytest.raises(RuntimeError, match="after nuclear cloning"):
-                solver.solve_model(m, solver="pounce", time_limit=20)
+                solver.solve_model(m, time_limit=20)
         else:
-            solver.solve_model(m, solver="pounce", time_limit=20)
+            solver.solve_model(m, time_limit=20)
         from discopt import _solve_features
         assert routed
-        assert (routed[0] is not m) == _solve_features.AVAILABLE[_solve_features.NUCLEAR]
+        available = _solve_features.AVAILABLE[_solve_features.NUCLEAR]
+        assert (routed[0] is not m) == available
+        assert attempts == ([] if available else ["nuclear-clone"])
         assert partition._ACTIVE_REQUEST.get() is None
         later = dm.Model("later-solve")
         y = later.continuous("y", lb=0, ub=1)
         later.minimize(y)
-        # An explicit backend declines before attempt(). Use the ordinary entry
-        # for the later model so the request must reach the recognizer again.
+        attempts.clear()
         solver.solve_model(later, time_limit=20)
         assert attempts == ["later-solve"]
         assert partition._ACTIVE_REQUEST.get() is None
