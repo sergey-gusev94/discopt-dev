@@ -49,6 +49,25 @@ def test_records_of_another_problem_are_not_compared(record):
     assert result.bound == 0.0
 
 
+def test_unreadable_owner_does_not_skip_the_crossing_check(record, monkeypatch, caplog):
+    m, owner = _model(), _model(lb=5.0)
+    digest = _publication.problem_digest
+
+    def failing_digest(model):
+        if model is owner:
+            raise ValueError("unreadable feature-bound owner")
+        return digest(model)
+
+    monkeypatch.setattr(_publication, "problem_digest", failing_digest)
+    _publication.record_feature_bound("unreadable-floor", 0.5, owner)
+    result = SolveResult(status="optimal", objective=0.0, bound=0.25)
+    result.root_bound = 0.125
+    assert _publication.check_feature_bounds(m, result) == ["unreadable-floor"]
+    assert result.bound is None and result.root_bound is None
+    assert "Checking all records" in caplog.text
+    assert "unreadable feature-bound owner" in caplog.text
+
+
 def test_the_checked_price_replaces_a_stale_reported_objective(record):
     m = _model(lb=1.0)
     stale = float(np.nextafter(1.0, 2.0))
@@ -232,7 +251,7 @@ def test_a_solve_nested_in_a_direct_call_leaves_its_record_open(monkeypatch):
     assert _publication._feature_bounds().get() is None
 
 
-def test_the_verifier_price_replaces_an_unchecked_reported_price(record):
+def test_the_reported_price_can_cross_even_when_the_verifier_price_does_not(record):
     m = dm.Model()
     z = m.binary("z")
     m.subject_to(1e8 * z <= 0)
@@ -240,7 +259,8 @@ def test_the_verifier_price_replaces_an_unchecked_reported_price(record):
     _publication.record_feature_bound("floor", -2e-12, m)
     # The reported -5e-6 is the raw price; the verifier prices the point at 0.
     result = SolveResult(status="optimal", objective=-5e-6, bound=-2e-12, x={"z": np.array(5e-6)})
-    assert _publication.check_feature_bounds(m, result) == []
+    assert _publication.check_feature_bounds(m, result) == ["floor"]
+    assert result.bound is None
 
 
 def test_a_closed_record_is_not_checked(record):
@@ -260,3 +280,238 @@ def test_the_digest_tells_summation_axes_apart():
         return m
 
     assert _publication.problem_digest(build(0)) != _publication.problem_digest(build(1))
+
+
+@pytest.mark.parametrize("sense", ["min", "max"])
+def test_crossed_seed_withdraws_a_bound_even_after_the_incumbent_is_repriced(record, sense):
+    from discopt._rust import PyTreeManager
+
+    m = _model(sense)
+    if sense == "max":
+        m.maximize(-m._variables[0])
+    tree = PyTreeManager(1, [0.0], [1.0], [], [], "best_first")
+
+    route = _publication.open_solve_route()
+    try:
+        tree.initialize()
+        assert tree.inject_incumbent(np.array([0.2]), 0.2)
+        assert _publication.seed_feature_bound(
+            "bad-start", m, tree, 0.1, starts=[np.array([0.0])]
+        ) is None
+        with pytest.raises(TypeError, match="starts"):
+            _publication.seed_feature_bound("missing-starts", m, tree, 0.1)
+        assert _publication.seed_feature_bound("bad-tree-price", m, tree, 0.3, starts=[]) is None
+        seed = _publication.seed_feature_bound("test-seed", m, tree, 0.1, starts=[])
+        assert seed is not None and not seed.crossed
+        assert tree.inject_incumbent(np.array([0.1]), np.nextafter(0.1, 0.0))
+    finally:
+        _publication.close_solve_route(route)
+    assert seed.crossed
+    sign = 1 if sense == "min" else -1
+    result = SolveResult(
+        status="optimal", objective=sign * 0.2, bound=sign * 0.05,
+        x={"x": np.array(0.2)},
+    )
+    result.root_bound = sign * 0.04
+    assert _publication.check_feature_bounds(m, result) == ["test-seed"]
+    assert result.bound is None and result.root_bound is None
+    assert result.status == "feasible" and not result.gap_certified
+
+    # The same evidence is kept when the final route reports neither price.
+    result = SolveResult(status="node_limit", objective=None, bound=sign * 0.05)
+    result.root_bound = sign * 0.04
+    assert _publication.check_feature_bounds(m, result) == ["test-seed"]
+    assert result.bound is None and result.root_bound is None
+
+
+def test_recentred_twin_cannot_seed_the_tree(record):
+    from discopt._rust import PyTreeManager
+
+    m = _model()
+    tree = PyTreeManager(1, [0.0], [1.0], [], [], "best_first")
+    tree.initialize()
+    route = _publication.open_solve_route()
+    try:
+        root = tree.stats()["global_lower_bound"]
+        with _publication.recentred_inner():
+            assert _publication.seed_feature_bound("test", m, tree, 0.1, starts=[]) is None
+        assert tree.stats()["global_lower_bound"] == root
+
+        m._recentre_inner = True
+        assert _publication.seed_feature_bound("test", m, tree, 0.1, starts=[]) is None
+        assert tree.stats()["global_lower_bound"] == root
+
+        m._recentre_inner = False
+        assert _publication.seed_feature_bound("test", m, tree, 0.1, starts=[]) is not None
+        assert tree.stats()["global_lower_bound"] == 0.1
+    finally:
+        _publication.close_solve_route(route)
+
+
+@pytest.mark.parametrize("sense", ["min", "max"])
+def test_a_polish_price_below_a_seed_latches_the_crossing(record, sense):
+    from discopt._rust import PyTreeManager
+
+    m = _model(sense)
+    tree = PyTreeManager(1, [0.0], [1.0], [], [], "best_first")
+    tree.initialize()
+    lower = 0.125 if sense == "min" else -0.125
+    route = _publication.open_solve_route()
+    try:
+        seed = _publication.seed_feature_bound("polish-seed", m, tree, lower, starts=[])
+        assert seed is not None
+        _publication.observe_price(lower)
+        assert not seed.crossed
+        _publication.observe_price(np.nextafter(lower, -np.inf))
+        assert seed.crossed and tree.incumbent() is None
+    finally:
+        _publication.close_solve_route(route)
+
+    for status in ("infeasible", "optimal"):
+        result = SolveResult(status=status, bound=0.0)
+        result.root_bound = 0.0
+        if status == "infeasible":
+            result.infeasibility_certificate = object()
+        assert _publication.check_feature_bounds(m, result) == ["polish-seed"]
+        assert result.status == "unknown"
+        assert result.infeasibility_certificate is None
+        assert result.bound is None and result.root_bound is None
+        assert not result.gap_certified
+
+
+@pytest.mark.parametrize(
+    ("set_bits", "clear_bits"),
+    [
+        pytest.param(0x4000, 0, id="round-up"),
+        pytest.param(0x8000, 0, id="ftz"),
+        pytest.param(0x0040, 0, id="daz"),
+        pytest.param(0, 0x0200, id="unmasked-divide-by-zero"),
+    ],
+)
+def test_sse_controls_are_checked_independently_of_x87(set_bits, clear_bits):
+    import ctypes
+
+    from discopt.solvers._float_environment import standard_float_environment
+
+    if not standard_float_environment():
+        pytest.skip("requires the default glibc x86-64 environment")
+    libc = ctypes.CDLL(None)
+    original = ctypes.create_string_buffer(32)
+    assert libc.fegetenv(original) == 0
+    changed = ctypes.create_string_buffer(original.raw, 32)
+    mxcsr = int.from_bytes(original.raw[28:32], "little")
+    # Clear pending exception flags before testing an unmasked trap.
+    changed[28:32] = ((mxcsr | set_bits) & ~(clear_bits | 0x003F)).to_bytes(4, "little")
+    try:
+        applied = libc.fesetenv(changed)
+        x87_rounding = libc.fegetround()
+        supported = standard_float_environment()
+    finally:
+        libc.fesetenv(original)
+    assert applied == 0
+    if set_bits:
+        assert x87_rounding == 0
+    assert not supported
+    assert standard_float_environment()
+
+
+@pytest.mark.parametrize("rewrite", ["factorable", "binary", "integer", "squared-cone"])
+def test_lift_route_refuses_added_rows_before_search_and_clears_its_scope(monkeypatch, rewrite):
+    import discopt.solver as solver
+
+    def model():
+        m = dm.Model()
+        if rewrite == "factorable":
+            x = m.continuous("x", lb=0, ub=2)
+            y = m.continuous("y", lb=1, ub=2)
+            m.subject_to(x**2 / y >= 0.5)
+            m.minimize(x + 2 * y)
+        elif rewrite == "binary":
+            x, y, z = [m.binary(name) for name in ("x", "y", "z")]
+            w = m.continuous("w", lb=0, ub=10)
+            m.subject_to(w + x * y * z >= 1.5)
+            m.minimize(w + x + y)
+        elif rewrite == "squared-cone":
+            x = m.continuous("x", lb=-1, ub=1)
+            y = m.continuous("y", lb=-1, ub=1)
+            t = m.continuous("t", lb=0, ub=10)
+            m.subject_to(x**2 + y**2 + 0.09 <= t**2)
+            m.minimize(x + t)
+        else:
+            x = m.integer("x", lb=0, ub=5)
+            y = m.integer("y", lb=0, ub=4)
+            w = m.continuous("w", lb=0, ub=10)
+            m.subject_to(x * y >= 7)
+            m.subject_to(w >= x + y)
+            m.minimize(w + x)
+        m.subject_to(x <= x.ub.item())
+        return m
+
+    apply_lift = _publication.apply_lift
+    observed = []
+
+    def watch_lift(source, proposed):
+        output = apply_lift(source, proposed)
+        if output is not source:
+            observed.append(_publication.is_lifted())
+        return output
+
+    monkeypatch.setattr(_publication, "apply_lift", watch_lift)
+    kwargs = dict(time_limit=10, max_nodes=2, threads=1, deterministic=True)
+    with pytest.raises(_publication.LiftedRowsRefused) as refusal:
+        with _publication.require_unlifted_rows() as guard:
+            solver.solve_model(model(), **kwargs)
+    assert refusal.value.guard is guard
+    assert not observed and not _publication.is_lifted()
+
+    solver.solve_model(model(), **kwargs)
+    assert observed and all(observed)
+    assert not _publication.is_lifted()
+
+
+@pytest.mark.parametrize("minimize", [True, False], ids=["min", "max"])
+@pytest.mark.parametrize("magnitude", [1e15, np.inf], ids=["cutoff", "infinite"])
+def test_epigraph_route_tracks_only_finite_binding_bounds(monkeypatch, minimize, magnitude):
+    import discopt.solver as solver
+
+    class EpigraphAdopted(Exception):
+        pass
+
+    m = dm.Model()
+    x = m.continuous("x", lb=0, ub=1)
+    m.subject_to(x * (1 - x) == 0)
+    if minimize:
+        z = m.continuous("z", lb=-magnitude, ub=1e15)
+        m.subject_to(z == 2e15 * x**2 - 2e15)
+        m.minimize(z)
+    else:
+        z = m.continuous("z", lb=-1e15, ub=magnitude)
+        m.subject_to(z == 2e15 - 2e15 * x**2)
+        m.maximize(z)
+
+    debug = solver.logger.debug
+    observed = []
+
+    def stop_after_epigraph(message, *args, **kwargs):
+        if message == "relaxed objective-defining equality to binding inequality":
+            observed.append(_publication.is_lifted())
+            raise EpigraphAdopted
+        return debug(message, *args, **kwargs)
+
+    monkeypatch.setattr(solver.logger, "debug", stop_after_epigraph)
+    options = dict(time_limit=10, max_nodes=2, threads=1, deterministic=True)
+    with pytest.raises(EpigraphAdopted):
+        solver.solve_model(m, **options)
+    assert observed == [np.isfinite(magnitude)]
+
+    if np.isfinite(magnitude):
+        with pytest.raises(_publication.LiftedRowsRefused) as refusal:
+            with _publication.require_unlifted_rows() as guard:
+                solver.solve_model(m, **options)
+        assert refusal.value.guard is guard
+        assert observed == [True]
+    else:
+        with pytest.raises(EpigraphAdopted):
+            with _publication.require_unlifted_rows():
+                solver.solve_model(m, **options)
+        assert observed == [False, False]

@@ -196,8 +196,8 @@ def test_switch_on_identity_on_a_signed_bilinear_model(monkeypatch):
 
 
 def test_no_incumbent_or_invalid_bound_is_preserved(monkeypatch):
-    from types import SimpleNamespace
     from discopt.gp.logspace import solve_augmented
+    from discopt.modeling.core import SolveResult
     import discopt.solver as solver
 
     m = dm.Model()
@@ -207,7 +207,7 @@ def test_no_incumbent_or_invalid_bound_is_preserved(monkeypatch):
     m.subject_to(x**0.5 * y**0.5 >= 1.8)
     m.minimize(3 * x + 2 * y)
     for point in (None, {"x": 2.0, "y": 2.0}):
-        r = SimpleNamespace(
+        r = SolveResult(
             x=point,
             objective=10.0 if point else None,
             bound=None,
@@ -310,6 +310,136 @@ def test_refused_public_entry_preserves_large_offset_recentering(monkeypatch):
         r = m.solve(time_limit=30, max_nodes=10, threads=1, deterministic=True)
         return r.status, r.objective, r.bound, r.node_count, r.solver_stats.get("recentre/moved")
     assert run("0") == run("1")
+
+
+@pytest.mark.parametrize("model_entry", [True, False])
+def test_rewrite_refuses_augmentation_and_retries_source(monkeypatch, capsys, model_entry):
+    from discopt.solver import solve_model
+
+    def run(flag):
+        monkeypatch.setenv("DISCOPT_LOG_SPACE_MONOMIALS", flag)
+        m = dm.Model()
+        x = m.integer("x", lb=1, ub=4)
+        y = m.continuous("y", lb=1, ub=4)
+        m.subject_to(x / y >= 1.5)
+        m.subject_to(x * y >= 3.5)
+        m.minimize(3 * x + 2 * y)
+        options = dict(time_limit=20, threads=1, deterministic=True, max_nodes=20)
+        r = m.solve(**options) if model_entry else solve_model(m, **options)
+        assert (float(x.lb), float(x.ub), float(y.lb), float(y.ub)) == (1, 4, 1, 4)
+        assert {"x", "y"} <= set(r.x)
+        assert not any(name.startswith("_logspace_") for name in r.x)
+        return r.status, r.objective, r.bound, r.node_count
+
+    off = run("0")
+    assert off[0] == "optimal"
+    assert run("1") == off
+    markers = capsys.readouterr().err
+    assert markers.count("name=logspace applicable=1 acted=0") == 2
+    assert "name=logspace applicable=1 acted=1" not in markers
+
+
+@pytest.mark.parametrize("model_entry", [True, False])
+def test_squared_cone_rewrite_refuses_augmentation(monkeypatch, capsys, model_entry):
+    from discopt._relax import soc_rewrite
+    from discopt.solver import solve_model
+
+    rewrite = soc_rewrite.rewrite_squared_soc_rows
+    augmented_rewrites = []
+
+    def observe(model, *args, **kwargs):
+        rewritten, rows = rewrite(model, *args, **kwargs)
+        if any(v.name.startswith("_logspace_") for v in model._variables):
+            augmented_rewrites.extend(rows)
+        return rewritten, rows
+
+    monkeypatch.setattr(soc_rewrite, "rewrite_squared_soc_rows", observe)
+
+    def run(flag):
+        monkeypatch.setenv("DISCOPT_LOG_SPACE_MONOMIALS", flag)
+        m = dm.Model()
+        x = m.continuous("x", lb=1, ub=4)
+        y = m.continuous("y", lb=1, ub=4)
+        t = m.integer("t", lb=1, ub=4)
+        m.subject_to(x**2 + y**2 <= 2 * t**2)
+        m.subject_to(x * y >= 3.5)
+        m.minimize(x + y + t)
+        options = dict(time_limit=20, threads=1, deterministic=True, max_nodes=20)
+        r = m.solve(**options) if model_entry else solve_model(m, **options)
+        return r.status, r.objective, r.bound, r.root_bound, r.node_count
+
+    off = run("0")
+    assert run("1") == off
+    assert augmented_rewrites
+    markers = capsys.readouterr().err
+    assert markers.count("name=logspace applicable=1 acted=0") == 2
+    assert "name=logspace applicable=1 acted=1" not in markers
+
+
+@pytest.mark.parametrize("standard,version", [(False, "2.39"), (True, "2.33")])
+def test_unsupported_library_premise_refuses_before_recognition(monkeypatch, standard, version):
+    import discopt.gp.logspace as logspace
+
+    m = dm.Model()
+    x = m.integer("x", lb=1, ub=4)
+    y = m.continuous("y", lb=1, ub=4)
+    m.minimize(x * y**0.5)
+    monkeypatch.setattr(logspace, "standard_float_environment", lambda: standard)
+    monkeypatch.setattr(logspace, "glibc_version", lambda: version)
+    monkeypatch.setattr(logspace, "_Plan", lambda *_: pytest.fail("recognition ran"))
+    assert logspace.augment(m) is m
+
+
+def test_jax_refuses_before_recognition(monkeypatch):
+    import discopt.gp.logspace as logspace
+
+    m = dm.Model()
+    m.minimize(1)
+    monkeypatch.setenv("DISCOPT_NLP_EVAL", "jax")
+    monkeypatch.setattr(logspace, "standard_float_environment", lambda: True)
+    monkeypatch.setattr(logspace, "glibc_version", lambda: "2.39")
+    monkeypatch.setattr(logspace, "_Plan", lambda *_: pytest.fail("recognition ran"))
+    assert logspace.augment(m) is m
+
+
+@pytest.mark.parametrize("unsupported", ["source", "augmented"])
+def test_models_must_support_the_tape_evaluator(monkeypatch, unsupported):
+    from discopt import _tape_nlp_evaluator as tape
+
+    m = dm.Model()
+    x = m.integer("x", lb=1, ub=4)
+    y = m.continuous("y", lb=1, ub=4)
+    m.minimize(x * y**0.5)
+    assert augment(m) is not m
+    build = tape.try_build
+
+    def try_build(model):
+        if (model is m) == (unsupported == "source"):
+            return None
+        return build(model)
+
+    monkeypatch.setattr(tape, "try_build", try_build)
+    assert augment(m) is m
+
+
+def test_explicit_nlp_branch_and_bound_refuses_before_augmentation(monkeypatch):
+    import discopt.gp.logspace as logspace
+
+    monkeypatch.setattr(logspace, "augment", lambda *_: pytest.fail("augmentation ran"))
+    assert logspace.solve_augmented(dm.Model(), {"nlp_bb": True}) is None
+
+
+def test_source_row_width_limit(monkeypatch):
+    import discopt.gp.logspace as logspace
+
+    m = dm.Model()
+    x = m.integer("x", lb=1, ub=4)
+    y = m.continuous("y", lb=1, ub=4)
+    m.subject_to(x * y**0.5 >= 2)
+    m.minimize(x + y)
+    assert augment(m) is not m
+    monkeypatch.setattr(logspace, "MAX_MATRIX_CHECK_TERMS", 1)
+    assert augment(m) is m
 
 
 @pytest.mark.parametrize("exponent, lower, upper, value, physical_y", [
@@ -737,9 +867,49 @@ def test_failed_source_projection_withdraws_the_bound(monkeypatch):
     m.minimize(3 * x + 2 * y)
     # The mocked augmented search returns (1, 3), which fails x*y >= 3.5.
     r = SolveResult(
-        status="optimal", objective=9.0, bound=9.0, x={"x": 1.0, "y": 3.0}, bound_valid=True
+        status="optimal", objective=9.0, bound=9.0, x={"x": 1.0, "y": 3.0},
+        bound_valid=True, root_bound=8.0, root_gap=1 / 9,
     )
     monkeypatch.setattr(solver, "solve_model", lambda augmented, **options: r)
     out = solve_augmented(m, {"model": m, "time_limit": 1.0, "kwargs": {}})
     assert out.status == "no_feasible_point" and out.x is None
     assert out.bound is None and not out.bound_valid and not out.gap_certified
+    assert out.root_bound is None and out.root_gap is None
+    assert out.solver_stats["logspace/rejected_projection_root_bound"] == 8.0
+
+
+@pytest.mark.parametrize("rejected", [True, False])
+def test_no_incumbent_withdraws_bounds_only_after_verification_failure(monkeypatch, rejected):
+    from discopt.gp.logspace import solve_augmented
+    from discopt.modeling.core import SolveResult
+
+    m = dm.Model()
+    x = m.integer("x", lb=1, ub=4)
+    y = m.continuous("y", lb=1, ub=4)
+    m.minimize(x * y**0.5)
+    r = SolveResult(
+        status="error" if rejected else "time_limit",
+        error="inner verifier rejected the point" if rejected else None,
+        x=None,
+        incumbent_verification_failed=rejected,
+        bound=9.0,
+        bound_valid=True,
+        bound_source="bnb_tree",
+        root_bound=8.0,
+        root_gap=0.2,
+        gap=0.1,
+        gap_certified=True,
+        solver_stats={"gap_criterion": "relative"},
+    )
+    monkeypatch.setattr(dm.Model, "solve", lambda augmented, **options: r)
+    out = solve_augmented(m, {"time_limit": 1.0}, model_entry=True)
+    assert (out.status, out.error, out.incumbent_verification_failed) == (
+        r.status, r.error, rejected
+    )
+    if rejected:
+        assert out.x is None and out.bound is None and not out.bound_valid
+        assert out.bound_source is None and out.root_bound is None and out.root_gap is None
+        assert out.gap is None and not out.gap_certified
+        assert out.solver_stats == {"logspace/rejected_projection_root_bound": 8.0}
+    else:
+        assert out is r and out.bound == 9.0 and out.bound_valid and out.root_bound == 8.0

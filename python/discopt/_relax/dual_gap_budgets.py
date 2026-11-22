@@ -24,30 +24,10 @@ def check_arithmetic_environment():
     basic binary64 operations require nearest rounding and gradual underflow.
     Native expression evaluation only verifies a terminal exact-model point.
     """
-    import ctypes
-    import platform
-    import struct
-    import sys
+    from discopt.solvers._float_environment import glibc_version, standard_float_environment
 
-    if sys.platform != "linux" or platform.machine() not in ("x86_64", "AMD64"):
-        raise Refuse("unsupported arithmetic platform")
-    try:
-        libc = ctypes.CDLL(None)
-        libc.gnu_get_libc_version.restype = ctypes.c_char_p
-        version = libc.gnu_get_libc_version()
-        rounding = libc.fegetround()
-    except (AttributeError, OSError) as exc:
-        raise Refuse("unknown libc arithmetic") from exc
-    if version not in (b"2.34", b"2.39"):
-        raise Refuse("unverified libc version")
-    info = sys.float_info
-    if (info.radix, info.mant_dig, info.max_exp) != (2, 53, 1024) or rounding != 0:
-        raise Refuse("unsupported binary64 or rounding mode")
-    # Neither arithmetic nor float.hex may inspect the reference value:
-    # DAZ can make comparisons with a subnormal behave as comparisons with 0.
-    tiny = struct.unpack("<d", b"\x01" + b"\x00" * 7)[0]
-    if struct.pack("<d", tiny * 1.0) != b"\x01" + b"\x00" * 7:
-        raise Refuse("nonstandard subnormal mode")
+    if not standard_float_environment() or glibc_version() not in ("2.34", "2.39"):
+        raise Refuse("unverified libc or floating-point environment")
 
 
 @dataclass

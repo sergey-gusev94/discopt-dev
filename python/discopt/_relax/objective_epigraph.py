@@ -20,7 +20,8 @@ against:
 
     minimize z   s.t.  z >= g(x)        (for ``min``, ``z`` free below)
 
-This relaxation is **exact at the optimum**: at any optimum ``(z*, x*)``
+With an infinite binding-side bound, the relaxation is **exact at the
+optimum**: at any optimum ``(z*, x*)``
 of the relaxed problem with ``z* > g(x*)`` we could lower ``z*`` to
 ``g(x*)`` — still feasible (``z >= g`` holds), the other constraints do
 not involve ``z``, and the objective strictly improves — contradicting
@@ -32,15 +33,14 @@ is itself convex and therefore unlocks the convex solve path.
 
 Soundness invariant
 -------------------
-The transform fires only when the rewrite is provably exact *and* turns
-the constraint convex:
+The transform uses the following structural and convexity checks:
 
-1. The objective is exactly a single scalar variable ``z`` (a maximize or
-   minimize of ``z``).
-2. ``z`` is free in the binding direction (``lb <= -1e15`` for ``min``,
-   ``ub >= 1e15`` for ``max``) so the objective can always drive the
-   inequality tight.
-3. ``z`` appears in exactly one constraint, which is an equality, and in
+1. The objective is exactly a single continuous scalar variable ``z``
+   (a maximize or minimize of ``z``).
+2. The binding-side bound is at or beyond the legacy cutoff
+   (``lb <= -1e15`` for ``min``, ``ub >= 1e15`` for ``max``).
+   A finite bound can prevent the move back into the equality band.
+3. ``z`` appears in exactly one scalar row, which is an equality, and in
    that constraint ``z`` appears *affinely* with a constant nonzero
    coefficient (a structural proof, not sampling — see
    :func:`_affine_coeff`). ``z`` appears in no other constraint.
@@ -50,10 +50,7 @@ the constraint convex:
 
 Every structural analyzer here abstains *conservatively*: an
 unrecognised node makes occurrence detection report "might occur" and the
-affine-coefficient analyzer return ``None``. Both directions cause the
-transform to skip, never to fire on an unproven model. The transform is
-therefore general (it keys on structure, not on any single instance) and
-can only ever leave the optimum unchanged.
+affine-coefficient analyzer return ``None``. The transform skips those cases.
 
 References
 ----------
@@ -81,6 +78,7 @@ from discopt.modeling.core import (
     SumOverExpression,
     UnaryOp,
     Variable,
+    VarType,
 )
 
 # A bound is treated as "free" in the binding direction when its magnitude
@@ -411,8 +409,17 @@ def _const_value(expr) -> Optional[float]:
     return None
 
 
+def binding_bound_is_infinite(model):
+    """Check the improving side of an already matched objective carrier."""
+    obj = model._objective
+    z = obj.expression
+    if obj.sense == ObjectiveSense.MINIMIZE:
+        return float(np.asarray(z.lb).reshape(-1)[0]) == -np.inf
+    return float(np.asarray(z.ub).reshape(-1)[0]) == np.inf
+
+
 def relax_objective_defining_equality(model):
-    """Relax an objective-defining equality to its (exact) binding inequality.
+    """Relax an objective-defining equality to its binding inequality.
 
     Returns ``(model, changed)``. When the structural pattern in the module
     docstring holds and the relaxed inequality is convex, returns a shallow
@@ -429,8 +436,8 @@ def relax_objective_defining_equality(model):
     if obj is None:
         return model, False
     oe = obj.expression
-    # (1) objective must be exactly a single scalar variable z.
-    if not isinstance(oe, Variable) or oe.size != 1:
+    # (1) objective must be exactly a single continuous scalar variable z.
+    if not isinstance(oe, Variable) or oe.size != 1 or oe.var_type != VarType.CONTINUOUS:
         return model, False
     z = oe
     zname = z.name
@@ -449,6 +456,12 @@ def relax_objective_defining_equality(model):
         return model, False
 
     # (3) z appears in exactly one constraint, an equality, affinely.
+    # Each builder block uses one Variable and is absent from _constraints.
+    if any(
+        var.name == zname and np.any(matrix.data)
+        for matrix, var, *_ in model._builder_linear_blocks
+    ):
+        return model, False
     defining_idx = None
     coeff = None
     for ci, c in enumerate(model._constraints):
@@ -474,10 +487,17 @@ def relax_objective_defining_equality(model):
     if defining_idx is None:
         return model, False
 
+    # A vector equality can define z several times through broadcasting.
+    from discopt._relax.scalarize import static_shape
+
+    defining = model._constraints[defining_idx]
+    shape = static_shape(defining.body)
+    if shape is None or any(size != 1 for size in shape):
+        return model, False
+
     # (4) Determine the binding inequality sense and require it convex and
     #     genuinely curved (skip affine bodies — presolve substitution is
     #     better there).
-    defining = model._constraints[defining_idx]
     if is_min:
         relaxed_sense = ">=" if coeff > 0 else "<="
     else:

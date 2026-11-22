@@ -590,7 +590,10 @@ _sessions = weakref.WeakKeyDictionary()
 def step(model, fn, args, kwargs, *, entry_started=None):
     """Result/argument tuple for the existing owner; refused arguments alias input."""
     from discopt.modeling.core import ObjectiveSense
+    from discopt.solvers._publication import recentred
 
+    if recentred(model):
+        return None, args, kwargs
     started = time.perf_counter() if entry_started is None else entry_started
     applicable = acted = completed = False
     reason = "structure"
@@ -659,7 +662,6 @@ def step(model, fn, args, kwargs, *, entry_started=None):
         # is unchanged since, is the only possible incumbent before search.
         from discopt.solvers._publication import (
             closing_epsilon,
-            recentred,
             start_points,
             starts_beat,
         )
@@ -667,7 +669,7 @@ def step(model, fn, args, kwargs, *, entry_started=None):
         known = start_points(None, None, model)
         if starts_beat(model, known, lower):
             raise Refuse("known point below the floor")
-        if (certificate.completed and not recentred(model)
+        if (certificate.completed
                 and source.objective.magnitude+abs(certificate.optimum) < 2**53):
             from discopt.validation.feasibility import verify_point
             from discopt.modeling.core import SolveResult

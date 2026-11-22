@@ -443,6 +443,35 @@ def test_work_refusal_and_callback_refusal_leave_input_and_budgets(monkeypatch):
     assert d == saved and model_fingerprint(m) == before
 
 
+def test_recentred_twin_refuses_before_preparing_rows(monkeypatch, capsys):
+    from discopt._relax import option_zonotopes
+    from discopt.solvers._publication import recentred_inner
+
+    m, *_ = model()
+    assert prepare(m)[0]
+    monkeypatch.setenv("DISCOPT_OPTION_ZONOTOPES", "1")
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    entry = {"model": m, "time_limit": 60}
+
+    def prepare_rows(*args, **kwargs):
+        raise AssertionError("prepare called")
+
+    monkeypatch.setattr(option_zonotopes, "prepare", prepare_rows)
+    with pytest.raises(AssertionError, match="prepare called"):
+        enter(entry)
+    capsys.readouterr()
+
+    def check_refusal():
+        assert enter(entry) is None
+        line, = capsys.readouterr().out.splitlines()
+        assert line.startswith("[feature] name=option-zonotopes applicable=0 acted=0 seconds=")
+
+    with recentred_inner():
+        check_refusal()
+    m._recentre_inner = True
+    check_refusal()
+
+
 def test_scalar_menu_not_in_multidimensional_gate():
     m = dm.Model()
     x = m.continuous("x", lb=0, ub=4)
@@ -645,7 +674,7 @@ def test_invalid_bound_state_is_preserved_and_preparation_charged_once(monkeypat
 
 @pytest.mark.parametrize("primary,extension", [(60.0, 0.0), (1.0, 5.0)])
 def test_source_check_failure_falls_back_with_only_the_remaining_budget(
-    monkeypatch, primary, extension
+    monkeypatch, capsys, primary, extension
 ):
     from types import SimpleNamespace
 
@@ -674,6 +703,7 @@ def test_source_check_failure_falls_back_with_only_the_remaining_budget(
         return SimpleNamespace(x=None, objective=None, bound=None, wall_time=1.5)
 
     monkeypatch.setenv("DISCOPT_OPTION_ZONOTOPES", "1")
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     monkeypatch.setattr(feature, "prepare", prepared)
     monkeypatch.setattr(feature.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(solver, "solve_model", solve)
@@ -686,6 +716,10 @@ def test_source_check_failure_falls_back_with_only_the_remaining_budget(
     assert calls[1]["incumbent_time_extension"] == max(0.0, extension - max(0.0, 2.25 - primary))
     assert result.bound is None and result.objective is None
     assert result.wall_time == 3.75 and not feature._ACTIVE.get()
+    assert capsys.readouterr().out.splitlines() == [
+        "[feature] name=option-zonotopes applicable=1 acted=0 seconds=0.250000000",
+        "[feature] name=option-zonotopes applicable=1 acted=0 seconds=2.000000000",
+    ]
 
 
 def test_bound_profile_contains_the_native_representability_floor():
@@ -761,9 +795,8 @@ def test_amplified_underflow_is_paid_before_publication(monkeypatch):
     assert all(sum(Q(v)*Q(float(point[i])) for i,v in c.items()) <= Q(b) for c,b in cuts)
 
 
-def test_rounding_environment_refusal_precedes_capture(monkeypatch):
+def test_rounding_environment_refusal_precedes_capture():
     import ctypes
-    import discopt._relax.option_zonotopes as feature
 
     libc = ctypes.CDLL(None)
     original = libc.fegetround()
@@ -778,9 +811,6 @@ def test_rounding_environment_refusal_precedes_capture(monkeypatch):
     finally:
         libc.fesetround(original)
     assert model_fingerprint(m) == before
-    monkeypatch.setattr(feature, "_gradual_underflow", lambda: False)
-    with pytest.raises(Refusal, match="subnormal mode"):
-        prepare(m)
 
 
 def test_in_tree_absolute_row_boundary_is_in_the_cut_envelope():
@@ -1014,3 +1044,41 @@ def test_contracted_inputs_still_require_a_safe_whole_row():
         _affine(-0.75*x-0.75*y+0.75*z+0.75*w, offsets, Work(), huge, side=Q(0))
     with pytest.raises(Refusal, match="row operand range"):
         _affine(-x-y+z+w, offsets, Work(), huge, side=Q(1))
+
+
+
+def test_factorable_work_discards_the_augmented_attempt(monkeypatch, capfd):
+    import discopt.solver as solver
+    from discopt.solvers._publication import is_lifted
+
+    def nonconvex():
+        m, *_ = model()
+        w = m.continuous("w", lb=0, ub=2)
+        v = m.continuous("v", lb=1, ub=2)
+        m.subject_to(w**2 / v >= 0.5)
+        return m
+
+    monkeypatch.setattr(solver, "_OPTION_ZONOTOPES_AVAILABLE", True)
+    monkeypatch.setattr(solver, "_option_zonotopes_enter", enter, raising=False)
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    kwargs = dict(time_limit=30, max_nodes=2, threads=1, deterministic=True)
+    monkeypatch.setenv("DISCOPT_OPTION_ZONOTOPES", "0")
+    off = solver.solve_model(nonconvex(), **kwargs)
+    capfd.readouterr()
+
+    monkeypatch.setenv("DISCOPT_OPTION_ZONOTOPES", "1")
+    source = nonconvex()
+    rows = tuple(source._constraints)
+    assert prepare(source)[0]
+    guarded = solver.solve_model(source, **kwargs)
+
+    markers = [
+        line for line in capfd.readouterr().out.splitlines()
+        if line.startswith("[feature] name=option-zonotopes ")
+    ]
+    assert len(markers) == 1 and "applicable=1 acted=0" in markers[0]
+    for attr in ("status", "objective", "bound", "root_bound", "node_count"):
+        assert getattr(guarded, attr) == getattr(off, attr), attr
+    assert len(source._constraints) == len(rows)
+    assert all(row is original for row, original in zip(source._constraints, rows))
+    assert not is_lifted()

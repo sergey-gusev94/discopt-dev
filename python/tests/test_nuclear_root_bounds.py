@@ -7,7 +7,7 @@ from fractions import Fraction
 import discopt.modeling as dm
 import pytest
 from discopt._relax.nuclear_root_bounds import eigenvalue_bound
-from discopt.modeling.core import Constant, SumOverExpression
+from discopt.modeling.core import BinaryOp, Constant, SumOverExpression
 
 #: Two nodes, two burn times, one fresh type ``f`` and one reloaded type ``h``
 #: whose predecessor is ``f``.
@@ -27,7 +27,12 @@ def _reload_model(change=None, matrix=G, rates=(RATE, RATE)):
     if change == "shared flux":
         phi[1, times[-1]] = phi[0, times[-1]]
     lam_lb = -1.0 if change == "negative eigenvalue" else 0.0
-    lam = {t: m.continuous(f"lam{t}", lb=lam_lb) for t in times}
+    lam = {}
+    for t in times:
+        if change == "integer carrier" and t == times[-1]:
+            lam[t] = m.integer(f"lam{t}", lb=lam_lb, ub=10)
+        else:
+            lam[t] = m.continuous(f"lam{t}", lb=lam_lb)
     selector_ub = 2 if change == "wide selector" else 1
     y = {(i, s): m.integer(f"y{i}{s}", lb=0, ub=selector_ub) for i in nodes for s in ("f", "h")}
     kappa = m.continuous("kappa", lb=-10, ub=10)
@@ -70,6 +75,18 @@ def test_bound_is_finite_and_containing():
 
 
 @pytest.mark.unit
+def test_recentred_twin_refuses_eigenvalue_bound():
+    from discopt.solvers._publication import recentred_inner
+
+    model, _ = _reload_model()
+    assert _bound(model) is not None
+    with recentred_inner():
+        assert _bound(model) is None
+    model._recentre_inner = True
+    assert _bound(model) is None
+
+
+@pytest.mark.unit
 def test_rows_written_in_another_order_or_scale_are_recognized():
     model, _ = _reload_model()
     reference = _bound(model)
@@ -79,6 +96,40 @@ def test_rows_written_in_another_order_or_scale_are_recognized():
     assert _bound(model) is not None
     # Stored row scaling changes the native tolerance allowance.
     assert abs(_bound(model)[1] - reference[1]) < 0.01
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("large_cancellation", [False, True])
+def test_divisor_that_is_constant_only_after_cancellation_is_refused(large_cancellation):
+    model, _ = _reload_model()
+    z = model.continuous("z", lb=-0.75, ub=0.125)
+    if large_cancellation:
+        large = Constant(2.0**60)
+        divisor = BinaryOp("+", BinaryOp("-", BinaryOp("+", large, z), large), 1 - z)
+    else:
+        divisor = BinaryOp("+", Constant(1), BinaryOp("-", z, z))
+    row = model._constraints[0]
+    row.body = BinaryOp("/", row.body, divisor)
+    assert _bound(model) is None
+
+
+@pytest.mark.unit
+def test_literal_divisor_is_recognized(monkeypatch):
+    from discopt._relax.nuclear_certificate import Certificate
+
+    # The optional LP may tighten the certificate within a wall-clock budget.
+    # Compare equivalent stored scalings on the deterministic certificate path.
+    monkeypatch.setattr(Certificate, "_proposal_lp", lambda self, incumbent: incumbent)
+    reference, _ = _reload_model()
+    reference_row = reference._constraints[0]
+    reference_row.body = 2.0 * reference_row.body
+    expected = _bound(reference)
+    assert expected is not None
+
+    model, _ = _reload_model()
+    row = model._constraints[0]
+    row.body = BinaryOp("/", row.body, Constant(0.5))
+    assert _bound(model) == expected
 
 
 @pytest.mark.unit
@@ -240,16 +291,150 @@ def test_capture_coefficient_floor_includes_the_exact_endpoint(scale):
 
 @pytest.mark.integration
 def test_the_switch_bounds_the_solve_and_leaves_the_model_alone(monkeypatch, capfd):
+    from discopt.solvers import _publication
+
     model, lam = _reload_model()
     upper = _bound(model)[1]
     declared = float(lam.ub)
     monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     monkeypatch.setenv("DISCOPT_NUCLEAR_ROOT_BOUNDS", "1")
-    result = model.solve(time_limit=5, max_nodes=1)
-    assert "[feature] name=nuclear-root-bounds applicable=1 acted=1 " in capfd.readouterr().out
-    # Without the bound this model has no finite dual bound at all.
-    assert result.bound is not None and result.bound >= -upper - 1e-6
+    adopted = []
+    before_search = []
+    apply_lift = _publication.apply_lift
+
+    def watch_lift(source, proposed):
+        answer = apply_lift(source, proposed)
+        if source is model and proposed is not source:
+            adopted.append(float(proposed._variables[lam._index].ub))
+            before_search.extend(_nuclear_markers(capfd.readouterr().out))
+        return answer
+
+    monkeypatch.setattr(_publication, "apply_lift", watch_lift)
+    result = model.solve(time_limit=30, max_nodes=1, threads=1, deterministic=True)
+    assert adopted == [upper]
+    assert len(before_search) == 1 and "applicable=1 acted=0 " in before_search[0]
+    after_search = _nuclear_markers(capfd.readouterr().out)
+    assert after_search and set(after_search) == {
+        "[feature] name=nuclear-root-bounds applicable=1 acted=1 seconds=0.000000"
+    }
+    assert (result.status, result.node_count) == ("feasible", 3)
+    assert result.objective == pytest.approx(-1.2121014285628793)
+    assert result.bound == -upper
     assert float(lam.ub) == declared > upper
+
+
+def _nuclear_markers(output):
+    return [
+        line for line in output.splitlines()
+        if line.startswith("[feature] name=nuclear-root-bounds ")
+    ]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("route", ["scip", "integer carrier", "lifted"])
+def test_nuclear_bound_is_retained_without_capping_uncovered_search(monkeypatch, route):
+    import discopt.solver as solver
+    from discopt._relax.nuclear_certificate import Certificate
+    from discopt.modeling.core import SolveResult
+    from discopt.solvers import _publication
+
+    model, lam = _reload_model(change=route)
+    monkeypatch.setenv("DISCOPT_NUCLEAR_ROOT_BOUNDS", "1")
+    monkeypatch.setattr(Certificate, "_proposal_lp", lambda self, incumbent: incumbent)
+    upper = _bound(model)[1]
+    declared = float(lam.ub)
+    assert declared > upper
+    seen = []
+    options = {}
+
+    def search(candidate, *args, **kwargs):
+        seen.append(float(candidate._variables[lam._index].ub))
+        if route == "scip":
+            assert kwargs["options"] == options["scip_options"]
+        return SolveResult(status="time_limit")
+
+    if route == "scip":
+        options.update(solver="scip", scip_options={"presolving/maxrounds": 0})
+        monkeypatch.setattr(solver, "_solve_scip", search)
+    else:
+        options["nlp_bb"] = True
+        monkeypatch.setattr(solver, "_solve_nlp_bb", search)
+
+    scope = _publication.open_solve_route()
+    try:
+        if route == "lifted":
+            _publication.apply_lift(object(), model)
+            assert _publication.is_lifted()
+        result = solver.solve_model(
+            model, time_limit=30, max_nodes=1, threads=1, deterministic=True, **options
+        )
+    finally:
+        _publication.close_solve_route(scope)
+
+    assert seen == [declared]
+    assert result.bound_valid and result.bound == -upper
+
+
+@pytest.mark.integration
+def test_rewrite_discards_the_cap_but_keeps_the_return_bound(monkeypatch, capfd):
+    import discopt._relax.soc_rewrite as soc
+    from discopt.solvers import _publication
+
+    model, lam = _reload_model()
+    upper = _bound(model)[1]
+    declared = float(lam.ub)
+    proposed_caps, adopted_caps = [], []
+    proposals = []
+    apply_lift = _publication.apply_lift
+
+    def rewrite(source, **kwargs):
+        # Force a tracked replacement of this fixture while preserving its rows.
+        proposed_caps.append(float(source._variables[lam._index].ub))
+        proposed = source.clone()
+        proposals.append(proposed)
+        return proposed, []
+
+    def watch_lift(source, proposed):
+        restored = _publication.is_lifted()
+        result = apply_lift(source, proposed)
+        if proposed is not source and any(proposed is p for p in proposals):
+            assert not restored
+            adopted_caps.append(float(source._variables[lam._index].ub))
+        return result
+
+    monkeypatch.setattr(soc, "rewrite_squared_soc_rows", rewrite)
+    monkeypatch.setattr(_publication, "apply_lift", watch_lift)
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    monkeypatch.setenv("DISCOPT_NUCLEAR_ROOT_BOUNDS", "1")
+    result = model.solve(time_limit=30, max_nodes=1, threads=1, deterministic=True)
+    markers = _nuclear_markers(capfd.readouterr().out)
+    assert [line.split(" seconds=")[0] for line in markers] == [
+        "[feature] name=nuclear-root-bounds applicable=1 acted=0",
+        "[feature] name=nuclear-root-bounds applicable=1 acted=0",
+        "[feature] name=nuclear-root-bounds applicable=1 acted=1",
+    ]
+    assert markers[-1].endswith("seconds=0.000000")
+    assert proposed_caps == [upper, declared]
+    assert adopted_caps == [declared]
+    assert result.bound_valid and result.bound == -upper
+    assert float(lam.ub) == declared
+
+
+@pytest.mark.integration
+def test_enclosing_row_guard_still_refuses_nuclear_copy(monkeypatch):
+    from discopt.solver import solve_model
+    from discopt.solvers import _publication
+
+    model, lam = _reload_model()
+    declared = float(lam.ub)
+    monkeypatch.setenv("DISCOPT_NUCLEAR_ROOT_BOUNDS", "1")
+
+    with pytest.raises(_publication.LiftedRowsRefused) as refusal:
+        with _publication.require_unlifted_rows() as guard:
+            solve_model(model, time_limit=30, max_nodes=1, threads=1, deterministic=True)
+
+    assert refusal.value.guard is guard
+    assert float(lam.ub) == declared and not _publication.is_lifted()
 
 
 @pytest.mark.integration
@@ -545,7 +730,7 @@ def test_nested_certificate_scopes_do_not_share_bounds(monkeypatch):
             result = SolveResult(status="time_limit", gap_certified=False)
             solver._retain_nuclear_result(result)
             assert result.bound == -3.0
-        assert solver._NUCLEAR_BOUND.get()[0] == -7.0
+        assert solver._NUCLEAR_BOUND.get().objective_lower == -7.0
         result = SolveResult(status="time_limit", gap_certified=False)
         solver._retain_nuclear_result(result)
         assert result.bound == -7.0
@@ -1015,9 +1200,9 @@ def test_gate_budget_and_prework_are_charged_only_on_acceptance(monkeypatch, acc
 @pytest.mark.parametrize("raises", [False, True])
 def test_nuclear_clone_restores_partition_request_for_the_next_solve(monkeypatch, raises):
     import discopt._relax.nuclear_root_bounds as nuclear
+    import discopt._relax.soc_rewrite as soc
     import discopt.solver as solver
     import discopt.solvers.partition_patterns as partition
-    from discopt.modeling.core import SolveResult
 
     if not solver._PARTITION_PATTERNS:
         pytest.skip("requires the import-time partition switch")
@@ -1035,33 +1220,34 @@ def test_nuclear_clone_restores_partition_request_for_the_next_solve(monkeypatch
         attempts.append(model.name)
         raise partition.Refusal("controlled structural refusal")
 
-    def route(model, **kwargs):
+    def rewrite(model, **kwargs):
         routed.append(model)
         if raises and model.name == "nuclear-clone":
             raise RuntimeError("failure after nuclear cloning")
-        return SolveResult(status="unknown")
+        return model, []
 
     monkeypatch.setattr(nuclear, "eigenvalue_bound", bound)
     monkeypatch.setattr(partition, "attempt", attempt)
-    monkeypatch.setattr(solver, "_solve_pounce_route", route)
+    monkeypatch.setattr(soc, "rewrite_squared_soc_rows", rewrite)
     m = dm.Model("nuclear-clone")
     x = m.continuous("carrier", lb=0, ub=10)
     m.minimize(-x)
     try:
         if raises:
             with pytest.raises(RuntimeError, match="after nuclear cloning"):
-                solver.solve_model(m, solver="pounce", time_limit=20)
+                solver.solve_model(m, time_limit=20)
         else:
-            solver.solve_model(m, solver="pounce", time_limit=20)
+            solver.solve_model(m, time_limit=20)
         from discopt import _solve_features
         assert routed
-        assert (routed[0] is not m) == _solve_features.AVAILABLE[_solve_features.NUCLEAR]
+        available = _solve_features.AVAILABLE[_solve_features.NUCLEAR]
+        assert (routed[0] is not m) == available
+        assert attempts == ([] if available else ["nuclear-clone"])
         assert partition._ACTIVE_REQUEST.get() is None
         later = dm.Model("later-solve")
         y = later.continuous("y", lb=0, ub=1)
         later.minimize(y)
-        # An explicit backend declines before attempt(). Use the ordinary entry
-        # for the later model so the request must reach the recognizer again.
+        attempts.clear()
         solver.solve_model(later, time_limit=20)
         assert attempts == ["later-solve"]
         assert partition._ACTIVE_REQUEST.get() is None

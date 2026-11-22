@@ -8,6 +8,14 @@ from discopt import Model
 from discopt._relax.shared_service import Mode, coefficients, discover, prepare, reference
 
 
+def shared_service_markers(capsys):
+    return [
+        line.split()[2:]
+        for line in capsys.readouterr().out.splitlines()
+        if line.startswith("[feature] name=shared-service-perspective ")
+    ]
+
+
 def model(form=4, *, mismatch=False, packing=True, link=True, c=2.0, alpha=3.0):
     m=Model();s=m.continuous('service',lb=0)
     t=[m.continuous(f'load{i}',lb=0,ub=1) for i in range(2)]
@@ -74,6 +82,145 @@ def test_exact_cancellation_is_not_float_cancellation():
     # evaluating left to right in binary64 can lose that constant.
     m._constraints[-2]=sum(y)-((1e16+sum(t)*0+1)-1e16)<=1
     assert not discover(m)[0]
+
+
+@pytest.mark.parametrize("integer_role", ["load", "service"])
+def test_integer_capacity_columns_refuse(integer_role):
+    from discopt.validation.feasibility import verify_point
+
+    m = Model()
+    service_type = m.integer if integer_role == "service" else m.continuous
+    load_type = m.integer if integer_role == "load" else m.continuous
+    s = service_type("service", lb=0, ub=5)
+    loads = [load_type(f"t{i}", lb=0, ub=2) for i in range(2)]
+    modes = [m.binary(f"y{i}") for i in range(2)]
+    for t, y in zip(loads, modes):
+        m.subject_to(2**30 * t <= y)
+        m.subject_to(2**20 * (s*t + t - s) <= 0)
+    m.subject_to(sum(modes) <= 1)
+    m.minimize(s)
+    if integer_role == "load":
+        # These stored loads violate the links. The verifier checks the rows
+        # with both rounded to zero, while the cuts must cover the stored point.
+        assert verify_point(m, np.array([0, 9e-6, 9e-6, 0, 0])).ok
+    assert not discover(m)[0]
+    assert not prepare(m)
+
+
+@pytest.mark.parametrize("ratio", ["100", "invalid"])
+def test_preparation_refuses_before_recentring(monkeypatch, capsys, ratio):
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    monkeypatch.setenv("DISCOPT_RECENTRE", "1")
+    monkeypatch.setenv("DISCOPT_RECENTRE_RATIO", ratio)
+    m, *_ = model(2)
+    m.continuous("offset", lb=1000, ub=1001)
+    rows = prepare(m)
+    assert rows.matched and not rows
+    assert [line[:2] for line in shared_service_markers(capsys)] == [
+        ["applicable=1", "acted=0"]
+    ]
+    monkeypatch.setenv("DISCOPT_RECENTRE", "0")
+    assert prepare(m)
+
+
+def test_preparation_refuses_inside_recentred_twin(monkeypatch):
+    from discopt.solvers import _publication
+
+    monkeypatch.setenv("DISCOPT_RECENTRE", "0")
+    with _publication.recentred_inner():
+        rows = prepare(model(2)[0])
+    assert rows.matched and not rows
+
+
+@pytest.mark.parametrize("forwarded", [False, True])
+def test_explicit_solver_skips_preparation(monkeypatch, forwarded):
+    from discopt.modeling.core import _solve_leaves_model_unchanged
+
+    monkeypatch.setenv("DISCOPT_SHARED_SERVICE_PERSPECTIVE", "1")
+    m, *_ = model(2)
+    row_count = len(m._constraints)
+
+    def capture(model, solver):
+        assert len(model._constraints) == row_count
+        return solver
+
+    if forwarded:
+        def run(model, **kwargs):
+            return capture(model, kwargs["solver"])
+    else:
+        run = capture
+    assert _solve_leaves_model_unchanged(run)(m, solver="scip") == "scip"
+
+
+def test_bound_margin_covers_matrix_tolerance_at_zero():
+    from discopt._relax.shared_service_tolerance import bound_margin
+    from discopt.solver import _matrix_solution_feasible
+
+    x = -(1e-6 + 5e-16)
+    assert _matrix_solution_feasible([x], None, None, None, None, [(0, 1)])
+    assert Q(-x) <= bound_margin(0)
+
+
+def test_certified_load_box_covers_matrix_link_with_unbounded_load():
+    from discopt._relax.shared_service import _discover
+    from discopt._relax.shared_service_tolerance import qualify
+    from discopt.solver import _matrix_solution_feasible
+
+    m, _, loads, _ = model(2)
+    for t in loads:
+        t.ub = math.inf
+    (group,), _, (capacities, links, packs) = _discover(m)
+    errors, _, _ = qualify(m, group, capacities, links, packs[group])
+    y = 1 + 1e-5
+    t = y + 1e-6 + 1e-9 * y
+    assert _matrix_solution_feasible([t, y], [[1, -1]], [0], None, None, None)
+    assert Q(t) <= errors[group[0]][3]
+
+
+@pytest.mark.parametrize("obstruction", ["float environment", "foreign column"])
+def test_qualification_refuses_uncovered_premise(monkeypatch, obstruction):
+    from discopt._relax.shared_service import _discover
+    from discopt._relax import shared_service_tolerance as certificate
+
+    m, _, loads, modes = model(2)
+    if obstruction == "float environment":
+        monkeypatch.setattr(certificate, "standard_float_environment", lambda: False)
+    else:
+        extra = m.continuous("extra", lb=0, ub=1)
+        m._constraints[0] = loads[0] + extra - extra <= modes[0]
+    (group,), _, (capacities, links, packs) = _discover(m)
+    with pytest.raises(certificate.Refuse):
+        certificate.qualify(m, group, capacities, links, packs[group])
+
+
+def test_matrix_allowance_keeps_cancelling_coefficient_contributions():
+    from discopt._relax.shared_service_tolerance import affine_magnitude, matrix_allowance
+
+    m, _, (t, _), (y, _) = model(2)
+    columns = {id(v): j for j, v in enumerate(m._variables)}
+    count = [0]
+    magnitude = affine_magnitude((2**20 * t + t - 2**20 * t <= y).body, columns, count)
+    tcol, ycol = columns[id(t)], columns[id(y)]
+    assert magnitude[tcol] == 2**21 + 1
+    _, weights = matrix_allowance(magnitude, count[0])
+    assert weights[tcol] > 2**20 * weights[ycol]
+
+
+def test_literal_allowance_covers_exit_term_sum():
+    from discopt._relax.shared_service_tolerance import Interval, expression, tolerance
+    from discopt.solver import _nonlinear_point_excess
+    from discopt._tape_nlp_evaluator import try_build
+
+    m, *_ = model(2, c=1, alpha=1)
+    con = m._constraints[1]
+    columns = {id(v): j for j, v in enumerate(m._variables)}
+    x = np.array([1e4, (1e4 + 1e-5) / 10001, 0, 1, 0])
+    box = {j: Interval(Q(float(v)), Q(float(v))) for j, v in enumerate(x)}
+    evaluator = try_build(m)
+    lo, hi = np.full(len(m._constraints), -np.inf), np.zeros(len(m._constraints))
+    assert _nonlinear_point_excess(evaluator, x, lo, hi, n_rows=2)[0] <= 1e-6
+    residual = (Q(x[0]) + 1)*Q(x[1]) - Q(x[0])
+    assert Q(1e-6) < residual <= tolerance(expression(con.body, columns, box), box)
 
 
 def test_solve_owner_restores_on_exception_and_rederives(monkeypatch):
@@ -570,3 +717,135 @@ else:
     raise RuntimeError("optimized Python removed the stack-capacity guard")
 '''
     subprocess.run([sys.executable, '-O', '-c', code], check=True, timeout=30)
+
+
+def test_rewrite_retries_after_restoring_rows_and_bounds(monkeypatch, capsys):
+    from discopt.modeling.core import SolveResult, _counts_solve_depth, _solve_leaves_model_unchanged
+    from discopt._rust import PyTreeManager
+    from discopt.solvers import _publication
+
+    monkeypatch.setenv("DISCOPT_SHARED_SERVICE_PERSPECTIVE", "1")
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    m, _, loads, _ = model(1)
+    source_rows = tuple(m._constraints)
+    calls = []
+
+    @_counts_solve_depth
+    @_solve_leaves_model_unchanged
+    def run(model, time_limit=10):
+        calls.append(time_limit)
+        rewritten = Model()
+        if len(calls) == 1:
+            assert len(model._constraints) > len(source_rows)
+            # Mimic root propagation after the added rows enter presolve.
+            loads[0].ub = 0.8
+            route = _publication.open_solve_route()
+            try:
+                tree = PyTreeManager(1, [0.0], [1.0], [], [], "best_first")
+                tree.initialize()
+                seed = _publication.seed_feature_bound("discarded-seed", model, tree, 1.0, starts=[])
+                assert seed is not None
+                _publication.observe_price(0.5)
+                _publication.apply_lift(model, rewritten)
+            finally:
+                _publication.close_solve_route(route)
+            pytest.fail("the augmented solve adopted a rewrite")
+        assert all(a is b for a, b in zip(model._constraints, source_rows, strict=True))
+        assert float(loads[0].ub) == 1.0
+        assert _publication.apply_lift(model, rewritten) is rewritten
+        result = SolveResult(status="feasible", objective=2.0, bound=0.5)
+        result.root_bound = 0.25
+        return result
+
+    result = run(m)
+    assert result.bound is None and result.root_bound is None
+    assert result.solver_stats["certificate/feature_bound_crossing"] == "discarded-seed"
+    first, retry = calls
+    assert 0 < retry <= first < 10
+    markers = shared_service_markers(capsys)
+    assert [line[:2] for line in markers] == [["applicable=1", "acted=0"]] * 2
+    assert all(float(line[2].split("=")[1]) > 0 for line in markers)
+
+    ordinary = _solve_leaves_model_unchanged(lambda model: SimpleNamespace())
+    ordinary(m)
+    installed, completed = shared_service_markers(capsys)
+    assert installed[:2] == ["applicable=1", "acted=0"]
+    assert completed == ["applicable=1", "acted=1", "seconds=0.000000"]
+
+
+def test_preparation_refuses_inside_adopted_rewrite():
+    from discopt.solvers import _publication
+
+    m, *_ = model(1)
+    token = _publication.open_solve_route()
+    try:
+        _publication.apply_lift(Model(), m)
+        rows = prepare(m)
+        assert rows.matched and not rows
+    finally:
+        _publication.close_solve_route(token)
+
+
+@pytest.mark.parametrize("route", ["model", "direct", "denominator"])
+def test_real_rewrite_retries_source(monkeypatch, capsys, route):
+    from discopt._relax import factorable_reform, soc_rewrite
+    from discopt.solver import solve_model
+
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS", "0")
+
+    def source():
+        if route == "denominator":
+            m, s, _, _ = model(1)
+            s.ub = 4
+            x = m.continuous("x", lb=0, ub=2)
+            d = m.continuous("d", lb=1, ub=2)
+            m.subject_to(x**2 / d >= 0.5)
+            m.minimize(s + x + 2*d)
+        else:
+            m, s, loads, _ = model(2, c=1, alpha=1)
+            for i, t in enumerate(loads):
+                m._constraints[2*i + 1] = 0.25*(s + t)**2 + 1 <= 0.25*(s - t + 2)**2
+        return m
+
+    proposals = []
+    if route == "denominator":
+        rewrite = factorable_reform.factorable_reformulate
+
+        def observe(model, **kwargs):
+            candidate = rewrite(model, **kwargs)
+            if candidate is not model:
+                proposals.append(len(model._constraints))
+            return candidate
+
+        monkeypatch.setattr(factorable_reform, "factorable_reformulate", observe)
+    else:
+        rewrite = soc_rewrite.rewrite_squared_soc_rows
+
+        def observe(model, **kwargs):
+            candidate, rows = rewrite(model, **kwargs)
+            if rows:
+                proposals.append(len(model._constraints))
+            return candidate, rows
+
+        monkeypatch.setattr(soc_rewrite, "rewrite_squared_soc_rows", observe)
+
+    def solve(switch):
+        monkeypatch.setenv("DISCOPT_SHARED_SERVICE_PERSPECTIVE", switch)
+        m = source()
+        rows = tuple(m._constraints)
+        solve = solve_model if route == "direct" else Model.solve
+        result = solve(m, time_limit=30, threads=1, deterministic=True, max_nodes=2)
+        assert all(a is b for a, b in zip(m._constraints, rows, strict=True))
+        return len(rows), (result.status, result.objective, result.bound, result.root_bound, result.node_count)
+
+    source_count, off = solve("0")
+    assert proposals == [source_count]
+    proposals.clear()
+    assert not shared_service_markers(capsys)
+    _, on = solve("1")
+    assert len(proposals) == 2 and proposals[0] > proposals[1] == source_count
+    assert on == off
+    markers = shared_service_markers(capsys)
+    assert sum(line[0] == "applicable=1" for line in markers) == 2
+    assert all(line[1] == "acted=0" for line in markers)

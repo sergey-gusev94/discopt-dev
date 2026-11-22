@@ -12,13 +12,10 @@ from dataclasses import dataclass
 from fractions import Fraction as F
 from contextvars import ContextVar
 import copy
-import ctypes
 import inspect
 import math
 import os
-import platform
 import sys
-import struct
 import time
 
 from discopt._solve_features import neighborhood_tours_enabled
@@ -81,28 +78,13 @@ def rootup(q):
 
 
 def platform_contract():
-    if (
-        platform.machine() != "x86_64"
-        or sys.float_info.radix != 2
-        or sys.float_info.mant_dig != 53
-    ):
-        raise Refusal("floating platform")
-    libc = ctypes.CDLL(None)
-    try:
-        libc.gnu_get_libc_version.restype = ctypes.c_char_p
-        version = tuple(map(int, libc.gnu_get_libc_version().decode().split(".")))
-        if version < (2, 34) or version > (2, 39) or libc.fegetround() != 0:
-            raise Refusal("native arithmetic contract")
-    except AttributeError as exc:
-        raise Refusal("native arithmetic contract") from exc
-    if struct.pack("=d", sys.float_info.min * 0.5) != struct.pack(
-        "=Q", 0x0008000000000000
-    ) or struct.pack(
-        "=d", struct.unpack("=d", struct.pack("=Q", 1))[0] * 2.0
-    ) != struct.pack(
-        "=Q", 2
-    ):
-        raise Refusal("gradual underflow")
+    from discopt.solvers._float_environment import glibc_version, standard_float_environment
+
+    version = glibc_version()
+    if not standard_float_environment() or version is None:
+        raise Refusal("native arithmetic contract")
+    if not (2, 34) <= tuple(map(int, version.split("."))) <= (2, 39):
+        raise Refusal("native arithmetic contract")
     # glibc dbl-64/e_pow.c (2.34--2.39) bounds worst-case error by 0.54 ulp.
     # _U=64u plus an absolute floor covers powers 2 and 1/2, including tiny values.
     # https://github.com/bminor/glibc/blob/glibc-2.34/sysdeps/ieee754/dbl-64/e_pow.c
@@ -643,7 +625,9 @@ def prepare(model, fn, args, kwargs):
     Reserving native time here would make a later keep-incumbent fallback
     impossible to refund without replaying the solve.
     """
-    if not neighborhood_tours_enabled():
+    from discopt.solvers._publication import recentred
+
+    if not neighborhood_tours_enabled() or recentred(model):
         return args, kwargs
     start = time.perf_counter()
     applicable = False
