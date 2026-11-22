@@ -795,13 +795,15 @@ def test_real_rewrite_retries_source(monkeypatch, capsys, route):
     monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS", "0")
 
     def source():
-        m, s, loads, _ = model(2, c=1, alpha=1)
         if route == "denominator":
-            x = m.continuous("x", lb=1, ub=4)
-            z = m.continuous("z", lb=0, ub=4)
-            m.subject_to(x / (1 + z) >= 0.5)
-            m.minimize(s + x + z)
+            m, s, _, _ = model(1)
+            s.ub = 4
+            x = m.continuous("x", lb=0, ub=2)
+            d = m.continuous("d", lb=1, ub=2)
+            m.subject_to(x**2 / d >= 0.5)
+            m.minimize(s + x + 2*d)
         else:
+            m, s, loads, _ = model(2, c=1, alpha=1)
             for i, t in enumerate(loads):
                 m._constraints[2*i + 1] = 0.25*(s + t)**2 + 1 <= 0.25*(s - t + 2)**2
         return m
