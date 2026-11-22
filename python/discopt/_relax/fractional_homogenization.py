@@ -1261,6 +1261,9 @@ def _solve_with_fractional(solve, model, args, kwargs):
             res.solver_stats = stats
         return res
 
+    if _publication.recentred(model):
+        return unchanged("recentred twin")
+
     # Nondefault engines and callbacks keep their existing option semantics.
     allowed = {
         "time_limit",

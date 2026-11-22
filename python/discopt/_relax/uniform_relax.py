@@ -861,6 +861,14 @@ class _TracedEvalFn:
         return ev(self._jaxpr, self._consts, x)[0]
 
 
+def _composite_enabled(model: Model) -> bool:
+    if not _solve_features.enabled(_solve_features.COMPOSITE):
+        return False
+    from discopt.solvers._publication import recentred
+
+    return not recentred(model)
+
+
 def _analysis_token(model: Model) -> tuple:
     # The product-distribution setting changes the canonical DAG itself (#1944),
     # so a DAG canonicalized under the other setting must not be reused.
@@ -869,7 +877,7 @@ def _analysis_token(model: Model) -> tuple:
     _tun = _tuning()
     dist = int(_tun.distribute_affine_products_max) if _tun.distribute_affine_products else 0
     return (len(model._variables), len(model._constraints), id(model._objective), dist,
-            _solve_features.enabled(_solve_features.COMPOSITE))
+            _composite_enabled(model))
 
 
 class _ModelAnalysisCache:
@@ -1677,7 +1685,7 @@ class _Builder:
         if not (math.isfinite(hi)):
             hi = math.inf
         result = (lo, hi)
-        if _solve_features.enabled(_solve_features.COMPOSITE):
+        if _composite_enabled(self.model):
             from discopt._relax.composite_envelopes import scalar_range, state_for
 
             certified = scalar_range(node, self._flat_lb, self._flat_ub,

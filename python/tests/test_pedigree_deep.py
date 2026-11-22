@@ -538,6 +538,37 @@ def test_acted_marker_requires_a_published_result(monkeypatch, publish):
         assert kwargs == {"time_limit": 17}
 
 
+@pytest.mark.parametrize("deep", [False, True])
+def test_recentred_twin_refuses_pedigree_entry(monkeypatch, deep):
+    from discopt.solvers._publication import recentred_inner
+    from test_pedigree_lifting import family
+
+    monkeypatch.setattr(_pedigree_features, "LEGACY", not deep)
+    monkeypatch.setattr(_pedigree_features, "DEEP", deep)
+    monkeypatch.setenv("DISCOPT_PEDIGREE_LIFTING", "1")
+    monkeypatch.setenv("DISCOPT_PEDIGREE_DEEP", "1")
+    m = model()[0] if deep else family()
+
+    def ordinary(model, time_limit=17):
+        pass
+
+    result = SimpleNamespace(solver_stats={})
+    monkeypatch.setattr(feature.legacy, "attempt", lambda *args: result)
+    signature = inspect.signature(ordinary)
+    args, kwargs = (m,), {"time_limit": 17}
+    assert feature.prepare(signature, args, kwargs)[0] is result
+
+    def check_refusal():
+        returned, next_args, next_kwargs = feature.prepare(signature, args, kwargs)
+        assert returned is None
+        assert next_args is args and next_kwargs is kwargs
+
+    with recentred_inner():
+        check_refusal()
+    m._recentre_inner = True
+    check_refusal()
+
+
 def test_domain_refusal_does_not_charge_shared_setup(monkeypatch):
     import builtins
 

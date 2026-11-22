@@ -42,14 +42,21 @@ def test_cone_refuses_without_the_libm_premise(monkeypatch):
 
 
 @requires_cone_platform
-def test_cone_refuses_inside_recentred_twin():
+def test_cone_refuses_in_a_twin_that_otherwise_matches():
+    from discopt.modeling._recentre import recentre
     from discopt.solvers._publication import recentred_inner
 
-    m, *_ = model()
+    m, _, t, z = model()
+    w = m.continuous("w", lb=1000, ub=1001)
+    m.minimize(w + t + z)
+    rc = recentre(m, ratio=100)
+    assert rc is not None
+    twin = rc.model
+    assert prepare(twin) is not twin
     with recentred_inner():
-        assert prepare(m) is m
-    m._recentre_inner = True
-    assert prepare(m) is m
+        assert prepare(twin) is twin
+    twin._recentre_inner = True
+    assert prepare(twin) is twin
 
 
 @requires_cone_platform

@@ -239,6 +239,29 @@ def test_admitted_plan_and_late_refusal_preserve_budgets(monkeypatch):
     assert nt._PLANS.get() is None
 
 
+def test_recentred_twin_refuses_tour_session(monkeypatch):
+    from discopt.solvers._publication import recentred_inner
+
+    monkeypatch.setattr(nt, "neighborhood_tours_enabled", lambda: True)
+    m = model()
+    args, kwargs = (60.0,), {"max_nodes": 2}
+    try:
+        nt.prepare(m, ordinary, args, kwargs)
+        assert id(m) in nt._PLANS.get()
+    finally:
+        nt.abort(m)
+
+    def check_refusal():
+        got_args, got_kwargs = nt.prepare(m, ordinary, args, kwargs)
+        assert got_args is args and got_kwargs is kwargs
+        assert nt._PLANS.get() is None
+
+    with recentred_inner():
+        check_refusal()
+    m._recentre_inner = True
+    check_refusal()
+
+
 def test_bound_publication_retains_default_absolute_gap_near_zero():
     from discopt.modeling.core import SolveResult
 

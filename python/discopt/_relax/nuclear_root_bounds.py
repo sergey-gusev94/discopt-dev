@@ -876,6 +876,10 @@ def _recognize(model, work):
 
 def eigenvalue_bound(model, deadline):
     """Return a containing original-variable upper bound, or leave the model alone."""
+    from discopt.solvers._publication import recentred
+
+    if recentred(model):
+        return None
     work = _Work(deadline)
     try:
         target, (bound, detail) = _recognize(model, work)

@@ -455,10 +455,18 @@ def enter(entry):
     """Complete an admitted clone solve, or return None without input writes."""
     if _ACTIVE.get() or not enabled(OPTION):
         return None
-    from discopt.solvers._publication import LiftedRowsRefused, is_lifted, require_unlifted_rows
+    from discopt.solvers._publication import (
+        LiftedRowsRefused,
+        is_lifted,
+        recentred,
+        require_unlifted_rows,
+    )
 
     model = entry["model"]
     if is_lifted() or model in _REFUSED:
+        return None
+    if recentred(model):
+        _marker(False, False, 0.0)
         return None
     t = time.monotonic()
     blocked = (

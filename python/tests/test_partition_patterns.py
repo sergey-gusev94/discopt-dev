@@ -556,6 +556,29 @@ def test_recognition_without_plan_keeps_time_and_does_not_leak_an_option(monkeyp
         feature._ACTIVE_REQUEST.set(None)
 
 
+def test_recentred_twin_refuses_partition_entry(monkeypatch):
+    from discopt import debug
+    from discopt.solvers import partition_patterns as feature
+    from discopt.solvers._publication import recentred_inner
+
+    m = triangle_model(carrier_coefficient=4, row_coefficient=2)
+    monkeypatch.setattr(debug._TLS, "depth", 1, raising=False)
+
+    def enter():
+        try:
+            return feature.enter({"model": m, "time_limit": 10.0})
+        finally:
+            feature._ACTIVE_REQUEST.set(None)
+
+    assert enter() is not None
+    with recentred_inner():
+        assert enter() is None
+        assert "_partition_pattern_certificate" not in m.__dict__
+    m._recentre_inner = True
+    assert enter() is None
+    assert "_partition_pattern_certificate" not in m.__dict__
+
+
 def test_exhaustive_owned_rows_and_interrupted_cover_fuzz():
     rng = random.Random(194712)
     for _ in range(1000):

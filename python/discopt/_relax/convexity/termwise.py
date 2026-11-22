@@ -14,6 +14,7 @@ import time
 
 from discopt.modeling.core import BinaryOp, Constant, Constraint, FunctionCall, UnaryOp, Variable
 from discopt.solvers._float_environment import glibc_version, standard_float_environment
+from discopt.solvers._publication import recentred
 from .lattice import Curvature, ExprInfo, Sign
 
 Q = Fraction
@@ -481,6 +482,8 @@ def prepare(model, deadline=None) -> State | None:
     try:
         work.charge()  # An expired caller must not even inspect the row list.
         model._termwise_proofs = None
+        if recentred(model):
+            raise Refuse("recentred twin")
         if not standard_float_environment():
             raise Refuse("unsupported floating-point environment")
         state = _prepare(model, work)
