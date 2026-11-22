@@ -151,6 +151,28 @@ else:
     m.minimize(-x)
     m.subject_to(x <= 9)
 
+if feature == "DISCOPT_SHARED_SERVICE_PERSPECTIVE":
+    # This preparation only runs with automatic solver selection.
+    time.perf_counter = real_counter
+    solve = m.solve if entry == "model" else lambda **kw: solver.solve_model(m, **kw)
+    marker = "name=shared-service-perspective "
+    if mode == "on":
+        os.environ[feature] = "0"
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            ordinary = solve(time_limit=20, threads=1)
+        assert ordinary.objective == -9.0
+        assert not calls and marker not in output.getvalue()
+        os.environ[feature] = "1"
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        result = solve(time_limit=20, threads=1)
+    assert result.objective == -9.0
+    assert (feature in calls) == (mode == "on"), calls
+    assert (marker in output.getvalue()) == (mode == "on"), output.getvalue()
+    print("shared-service lifecycle passed")
+    raise SystemExit
+
 seen = []
 nested = [False, False]
 def route(model, **kwargs):
