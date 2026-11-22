@@ -1069,8 +1069,8 @@ def _accepted_inside(inputs, lb, ub):
 _U = _UP.power(Decimal(2), -53)
 _TINY = _UP.power(Decimal(2), -1074)
 _LIBM = _UP.multiply(8, _U)
-_HUGE = Decimal.from_float(1e300)
-_SCALE = _UP.power(Decimal(2), 700)
+_HUGE = Decimal("1e300")
+_SCALE = Decimal(2**700)
 
 
 def _evaluation_platform(model):
@@ -1397,7 +1397,9 @@ def evaluation_error(model, radial, state):
     # At most one scale operation per visited prefix node, one materialized
     # scale and one sum per entry, and the final adds of the zero offsets.
     ops = 3 * occurrences[radial.expression.identity][0] + 3
-    gamma = _gamma(ops)
+    # A cached tape may have folded its normal coefficients in a directed
+    # mode. Each of those roundings has relative error at most 2u.
+    gamma = _gamma(2 * ops)
     under = _UP.multiply(_UP.multiply(ops, tiny), max_carry)
     radial.inputs = tuple(sorted(box.items()))
     return _UP.add(
