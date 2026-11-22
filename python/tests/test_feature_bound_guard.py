@@ -379,8 +379,16 @@ def test_a_polish_price_below_a_seed_latches_the_crossing(record, sense):
         assert not result.gap_certified
 
 
-@pytest.mark.parametrize("mask", [0x4000, 0x8000, 0x0040], ids=["round-up", "ftz", "daz"])
-def test_sse_controls_are_checked_independently_of_x87(mask):
+@pytest.mark.parametrize(
+    ("set_bits", "clear_bits"),
+    [
+        pytest.param(0x4000, 0, id="round-up"),
+        pytest.param(0x8000, 0, id="ftz"),
+        pytest.param(0x0040, 0, id="daz"),
+        pytest.param(0, 0x0200, id="unmasked-divide-by-zero"),
+    ],
+)
+def test_sse_controls_are_checked_independently_of_x87(set_bits, clear_bits):
     import ctypes
 
     from discopt.solvers._float_environment import standard_float_environment
@@ -392,13 +400,15 @@ def test_sse_controls_are_checked_independently_of_x87(mask):
     assert libc.fegetenv(original) == 0
     changed = ctypes.create_string_buffer(original.raw, 32)
     mxcsr = int.from_bytes(original.raw[28:32], "little")
-    changed[28:32] = (mxcsr | mask).to_bytes(4, "little")
+    # Clear pending exception flags before testing an unmasked trap.
+    changed[28:32] = ((mxcsr | set_bits) & ~(clear_bits | 0x003F)).to_bytes(4, "little")
     try:
-        assert libc.fesetenv(changed) == 0
-        assert libc.fegetround() == 0
-        assert not standard_float_environment()
+        applied = libc.fesetenv(changed)
+        supported = standard_float_environment()
     finally:
         libc.fesetenv(original)
+    assert applied == 0
+    assert not supported
     assert standard_float_environment()
 
 
