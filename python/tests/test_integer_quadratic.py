@@ -588,6 +588,24 @@ def test_environment_is_checked_again_after_native_evaluation(monkeypatch):
     assert _solve(model) is None
 
 
+def test_cached_evaluator_from_another_environment_is_rebuilt():
+    if not _FEATURE.standard_float_environment():
+        pytest.skip("needs a standard glibc x86-64 floating-point environment")
+    model = _arithmetic_model()
+    with _mxcsr(set_bits=0x0040):
+        stale = _FEATURE.make_evaluator(model)
+    assert _FEATURE.make_evaluator(model) is stale
+    assert _solve(model) is not None
+    assert _FEATURE.make_evaluator(model) is not stale
+
+
+def test_unqualified_pounce_version_declines(monkeypatch):
+    import pounce
+
+    monkeypatch.setattr(pounce, "__version__", "0.15.0")
+    assert _solve(_arithmetic_model()) is None
+
+
 def test_only_the_tape_evaluator_is_trusted(monkeypatch):
     """JAX on CPU flushes subnormals, which the error bound does not cover."""
     import discopt._relax.integer_quadratic as feature

@@ -719,13 +719,20 @@ def _try_solve(model, time_limit, gap_tolerance, abs_gap_tolerance, admitted):
         closing = _CLOSING_GAP if tolerance >= 1e-9 else Fraction(max(0.0, tolerance))
         if abs(Fraction(objective) - Fraction(bound)) > closing:
             raise _Decline
+        # Build the tape and its arena under the controls checked before and after.
+        for name in ("_tape_evaluator_cache", "_readonly_repr_cache"):
+            vars(model).pop(name, None)
         try:
             evaluator = make_evaluator(model)
         except ImportError:  # for example JAX selected but missing
             raise _Decline from None
         # The error bound assumes binary64 with gradual underflow; JAX on CPU
         # flushes subnormals to zero.
-        if type(evaluator) is not TapeNLPEvaluator or not standard_float_environment():
+        if (
+            type(evaluator) is not TapeNLPEvaluator
+            or evaluator._pounce.__version__ != "0.14.0"
+            or not standard_float_environment()
+        ):
             raise _Decline
         # The exact row screen reads simplified coefficients, while the native
         # evaluator rounds the original expression. A point it excluded that
