@@ -2423,6 +2423,11 @@ def _kernel_multilinear_split_enabled() -> bool:
     return _env_flag("DISCOPT_KERNEL_MULTILINEAR_SPLIT", default=True)
 
 
+def _prepare_native_mixfix(model, lb, ub, n_vars, source):
+    capped_model, ub = _mixfix_prepare_native(model, lb, ub, n_vars, source)
+    return _publication.apply_lift(model, capped_model), ub
+
+
 def _try_native_spatial_kernel(
     model,
     lb,
@@ -2478,8 +2483,7 @@ def _try_native_spatial_kernel(
     if not _native_spatial_kernel_enabled():
         return None
     if _mixfix_prepare_native is not None:
-        capped_model, ub = _mixfix_prepare_native(model, lb, ub, n_vars, source)
-        model = _publication.apply_lift(model, capped_model)
+        model, ub = _prepare_native_mixfix(model, lb, ub, n_vars, source)
     # #902 finding 3: this path used to hand ``SolveResult`` the caller's
     # ``rust_time``/``jax_time`` counters UNCHANGED, so a solve that spent ~7 s inside
     # the Rust tree reported ``rust_time`` ~1e-4 s and ``jax_time`` 0.0 (measured on
