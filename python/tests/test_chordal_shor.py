@@ -1,10 +1,10 @@
 """Contracts for the exact phasor root certificate, independent of optimizer status."""
 
 import math
+from contextlib import contextmanager
 from fractions import Fraction as Q
 
 import discopt.modeling as dm
-from discopt.modeling.core import Constant
 import numpy as np
 import pytest
 from discopt._relax._chordal_shor_accept import accepted_domain
@@ -13,7 +13,6 @@ from discopt._relax._chordal_shor_hooks import (
     State,
     abandon,
     complete,
-    owner_wrapper,
     tree_factory,
     witness,
 )
@@ -26,6 +25,8 @@ from discopt._relax.chordal_shor import (
     recognize,
     squared_endpoint_active,
 )
+from discopt.modeling.core import Constant
+from discopt.solvers import _publication
 
 
 def network(gap=0.0, polar=False, offset=0.0):
@@ -102,25 +103,45 @@ def test_near_tolerance_witness_veto():
     assert witness(*network())
 
 
-def test_crossing_clears_certificate_even_after_native_cap():
-    m, point = network()
-    p = recognize(m, Budget())
-    state = State(m, p, Certificate(1000.0, Q(1000)), 0.0)
-    _STATES.set({id(m): state})
+def test_crossing_clears_seeded_bounds_after_the_final_point_is_replaced():
     from discopt._rust import PyTreeManager
 
-    t = owned_tree(m, PyTreeManager, 5, [-2.0] * 5, [2.0] * 5, [], [], "best_first")
-    t.initialize()
-    t.inject_incumbent(np.ones(5), 999.9995)
-    assert state.crossed
-    r = dm.SolveResult(
-        status="optimal", objective=999.9995, bound=999.9995, x=point, gap_certified=True
-    )
-    r = complete(m, r)
-    assert not r.gap_certified and r.status == "feasible"
-    # The point verifies at 1, so the reported bound 999.9995 crosses it too.
-    assert r.bound is None and not r.bound_valid
-    abandon(m)
+    m, final_point = network()
+    # The seeded bound is only one binary64 step above the earlier incumbent.
+    # The result builder discards that point and returns one priced at 1.
+    lower = 0.5
+    state = State(m, recognize(m, Budget()), Certificate(lower, Q(lower)), 0.0)
+    with publication_attempt(state):
+        tree = owned_tree(m, PyTreeManager, 5, [-2.0] * 5, [2.0] * 5, [], [], "best_first")
+        tree.initialize()
+        assert state.acted
+        crossing = math.nextafter(lower, -math.inf)
+        assert tree.inject_incumbent(np.array([crossing, 1.0, 0.0, crossing, 0.0]), crossing)
+        # The tree's global bound can be capped at the discarded point's price.
+        # Both returned bounds are consistent with the replacement point.
+        result = dm.SolveResult(
+            status="optimal", objective=1.0, bound=crossing, x=final_point,
+            root_bound=lower, bound_valid=True, gap_certified=True,
+        )
+        assert complete(m, result) is result
+        assert result.x == final_point and result.objective == 1.0
+        assert result.bound is None and not result.bound_valid
+        assert result.root_bound is None and result.root_gap is None
+        assert not result.gap_certified and result.status == "feasible"
+        assert result.solver_stats["certificate/feature_bound_crossing"] == "chordal-shor"
+
+
+def test_reported_price_can_veto_bound_even_when_the_point_verifies_above_it():
+    m, point = network()
+    lower = 1.0
+    state = State(m, recognize(m, Budget()), Certificate(lower, Q(lower)), 0.0)
+    with publication_attempt(state):
+        result = dm.SolveResult(
+            status="feasible", objective=math.nextafter(lower, -math.inf), x=point,
+        )
+        complete(m, result)
+        assert result.bound is None and not result.bound_valid
+        assert not state.acted
 
 
 def test_bound_survives_absent_or_invalid_native_bound():
@@ -165,9 +186,9 @@ def test_changed_tolerances_refuse_infeasibility(monkeypatch):
 
 
 def test_enabled_wrapper_preserves_main_preparation_order(monkeypatch):
-    from contextlib import contextmanager
+    from discopt._relax import _chordal_shor_hooks as hooks
+    from discopt._relax import shared_service
     from discopt.modeling import core
-    from discopt._relax import _chordal_shor_hooks as hooks, shared_service
 
     calls = []
     original_scope = core._solve_entry_scope
@@ -192,7 +213,9 @@ def test_enabled_wrapper_preserves_main_preparation_order(monkeypatch):
     monkeypatch.setenv("DISCOPT_CHORDAL_SHOR", "1")
     monkeypatch.setenv("DISCOPT_SHARED_SERVICE_PERSPECTIVE", "1")
     monkeypatch.setattr(core, "_solve_entry_scope", scope)
-    monkeypatch.setattr(core, "_retain_solve_entry_bound", lambda fn, result: calls.append("retain"))
+    monkeypatch.setattr(
+        core, "_retain_solve_entry_bound", lambda fn, result: calls.append("retain")
+    )
     monkeypatch.setattr(shared_service, "prepare", lambda model: calls.append("shared") or [])
     monkeypatch.setattr(hooks, "prepare", capture)
     monkeypatch.setattr(hooks, "complete", lambda model, result: calls.append("complete") or result)
@@ -566,10 +589,12 @@ def test_existing_incumbent_is_checked_before_seeding():
             raise AssertionError("crossed seed was installed")
 
     state = State(m, p, Certificate(1000.0, Q(1000)), 0.0)
-    _STATES.set({id(m): state})
-    owned_tree(m, lambda *args: Native(), 5).initialize()
-    assert state.crossed and not state.acted
-    abandon(m)
+    with publication_attempt(state):
+        owned_tree(m, lambda *args: Native(), 5).initialize()
+        # A later result with a higher price cannot revive the refused seed.
+        r = dm.SolveResult(status="time_limit", objective=1000.0)
+        complete(m, r)
+        assert r.bound is None and not state.acted
 
 
 def test_finite_but_invalid_native_bound_is_replaced():
@@ -781,6 +806,20 @@ def test_overlapping_clique_residual_repair(monkeypatch):
     assert check(p, [1], [1, 1, 1], Budget(), objective_free=True).exact <= 0
 
 
+@contextmanager
+def publication_attempt(state):
+    model = state.model
+    token = _STATES.set({id(model): state})
+    route = _publication.open_solve_route()
+    _publication.open_feature_bounds(model)
+    try:
+        yield
+    finally:
+        _publication.close_solve_route(route)
+        _publication.close_feature_bounds(model)
+        _STATES.reset(token)
+
+
 def owned_tree(model, native, *args):
     from discopt.modeling.core import _SOLVE_DEPTH, _SOLVE_OWNED_MODELS
 
@@ -823,6 +862,20 @@ def test_tree_factory_rejects_other_owners_depths_sizes_and_objectives():
         abandon(m)
 
 
+def test_same_column_rewrite_refuses_tree_seed():
+    from discopt._relax._chordal_shor_hooks import _Tree
+
+    m, _ = network()
+    rewritten, _ = network()
+    rewritten.subject_to(rewritten._variables[0] >= 0)
+    state = State(m, recognize(m, Budget()), Certificate(-2.0, Q(-2)), 0.0)
+    native = object()
+    with publication_attempt(state):
+        assert isinstance(owned_tree(m, lambda *args: native, 5), _Tree)
+        assert _publication.apply_lift(m, rewritten) is rewritten
+        assert owned_tree(m, lambda *args: native, 5) is native
+
+
 def test_complete_keeps_stronger_native_bound_without_promoting_status():
     m, point = network()
     p = recognize(m, Budget())
@@ -844,10 +897,6 @@ def test_complete_keeps_stronger_native_bound_without_promoting_status():
         r = dm.SolveResult(status="infeasible", bound=None, gap_certified=True)
         complete(m, r)
         assert r.bound is None and r.status == "infeasible"
-        state.crossed = True
-        r = dm.SolveResult(status="infeasible", bound=None, gap_certified=True)
-        complete(m, r)
-        assert r.bound is None and r.status == "unknown" and not r.gap_certified
     finally:
         abandon(m)
 

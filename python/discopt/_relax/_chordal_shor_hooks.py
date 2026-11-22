@@ -13,11 +13,13 @@ import logging
 import math
 import os
 import time
-from dataclasses import dataclass
+import warnings
+from dataclasses import dataclass, field
 
 import numpy as np
 
 from discopt import _solve_features
+from discopt.solvers import _publication
 
 from .chordal_shor import (
     Budget,
@@ -38,22 +40,10 @@ class State:
     problem: object
     certificate: object
     seconds: float
-    crossed: bool = False
+    starts: list = field(default_factory=list)
+    seeds: list = field(default_factory=list)
+    seed_refused: bool = False
     acted: bool = False
-    abs_gap_tolerance: float = 1e-6
-
-    def observe(self, value):
-        if self.certificate is None or value is None or not math.isfinite(float(value)):
-            return
-        from discopt.solvers._gap import bound_inversion_tolerance
-
-        b = self.certificate.bound
-        if b > float(value) + bound_inversion_tolerance(b, float(value), self.abs_gap_tolerance):
-            if not self.crossed:
-                logging.getLogger(__name__).warning(
-                    "uncapped chordal Shor certificate crosses tolerance-accepted incumbent"
-                )
-            self.crossed = True
 
 
 def _marker(applicable, acted, seconds):
@@ -101,7 +91,8 @@ def prepare(model, args, kwargs):
     from discopt.modeling.core import _SOLVE_DEPTH, _SOLVE_OWNED_MODELS
 
     if (
-        (_SOLVE_OWNED_MODELS.get() and _SOLVE_OWNED_MODELS.get() != {id(model)})
+        _publication.is_lifted()
+        or (_SOLVE_OWNED_MODELS.get() and _SOLVE_OWNED_MODELS.get() != {id(model)})
         or _SOLVE_DEPTH.get() > 1
         or len(args) > 1
         or kwargs.get("stream")
@@ -241,10 +232,30 @@ def prepare(model, args, kwargs):
         problem,
         certificate,
         spent,
-        abs_gap_tolerance=float(kwargs.get("abs_gap_tolerance") or 1e-6),
+        starts=_known_points(model, kwargs),
     )
     _STATES.set({**_STATES.get(), id(model): state})
     return args, kwargs, None
+
+
+def _known_points(model, options):
+    from discopt.modeling.core import SolveResult
+    from discopt.warm_start import primal_point_from_result, validate_initial_solution
+
+    initial = options.get("initial_point")
+    warm = options.get("warm_start")
+    try:
+        # The public entry converts these to flat points before using them.
+        # Let that entry issue any warnings or validation errors itself.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            if options.get("initial_solution") is not None:
+                initial = validate_initial_solution(model, options["initial_solution"])
+            if isinstance(warm, SolveResult):
+                warm = {"x": primal_point_from_result(model, warm)}
+    except (TypeError, ValueError, OverflowError):
+        return [None]  # An unreadable starting point vetoes the certificate.
+    return _publication.start_points(initial, warm, model)
 
 
 def _pay_objective_error(model, certificate, domain, budget):
@@ -307,71 +318,76 @@ def _objective_witness(model, point, objective):
     )
 
 
+def _complete_bound(model, result, state):
+    from discopt.solvers._gap import reported_gap
+
+    if any(seed.crossed for seed in state.seeds):
+        _publication.check_feature_bounds(model, result)
+        return
+
+    lower = state.certificate.bound
+    verified, maximize, reported = _publication._checked_price(model, result)
+    sign = -1 if maximize else 1
+    prices = tuple(sign * price for price in (verified, reported) if price is not None)
+    native = (
+        None if result.bound is None or not result.bound_valid else sign * float(result.bound)
+    )
+    if any(lower > price for price in prices):
+        if state.seeds:
+            _publication.check_feature_bounds(model, result)
+        else:
+            # An unused certificate cannot have influenced pruning. Withdraw
+            # native bounds only if the final point contradicts them too.
+            if native is not None and any(native > price for price in prices):
+                result._set_bound(None, valid=False)
+                result.gap = None
+            if result.root_bound is not None and any(
+                sign * float(result.root_bound) > price for price in prices
+            ):
+                result.root_bound = result.root_gap = None
+            result.gap_certified = False
+            if result.status in ("optimal", "infeasible"):
+                result.status = "feasible" if result.x is not None else "unknown"
+                result.infeasibility_certificate = None
+        return
+    if (
+        state.seed_refused
+        or result.status == "infeasible"
+        or (native is not None and math.isfinite(native) and lower <= native)
+    ):
+        return
+    bound = sign * lower
+    if not state.seeds:
+        if _publication.starts_beat(model, state.starts, bound):
+            return
+        _publication.record_feature_bound("chordal-shor", bound, model)
+    result._set_bound(bound, valid=True, source="root_relaxation")
+    state.acted = True
+    if result.objective is None:
+        return
+    result.gap = reported_gap(float(result.objective), bound)
+    if (
+        result.status
+        in ("optimal", "feasible", "time_limit", "node_limit", "iteration_limit", "unknown")
+        and _objective_witness(model, result.x, result.objective)
+    ):
+        gap_tol, abs_tol = getattr(result, "_judged_gap_tolerances", (1e-4, 1e-6)) or (
+            1e-4,
+            1e-6,
+        )
+        if abs(float(result.objective) - bound) <= abs_tol or result.gap <= gap_tol:
+            result.gap_certified = True
+            result.status = "optimal"
+
+
 def complete(model, result):
-    from discopt.modeling.core import SolveResult, objective_sense_sign
+    from discopt.modeling.core import SolveResult
 
     state = _STATES.get().get(id(model))
     if state is None or not isinstance(result, SolveResult):
         return result
-    certificate = state.certificate
-    if certificate is not None:
-        from discopt.solvers._gap import reported_gap
-
-        sign = objective_sense_sign(model)
-        internal = None if result.objective is None else sign * float(result.objective)
-        state.observe(internal)
-        native = (
-            None if result.bound is None or not result.bound_valid else sign * float(result.bound)
-        )
-        installed = result.status != "infeasible" and (
-            native is None or not math.isfinite(native) or certificate.bound > native
-        )
-        if internal is not None and math.isfinite(internal):
-            # A certificate above the incumbent's checked price contradicts its
-            # allowances: it is refused, never capped at the incumbent, and a
-            # published bound that crosses the price (the tree may return the
-            # seeded certificate) is withdrawn.
-            from discopt.solvers._publication import _checked_price
-
-            price = sign * float(_checked_price(model, result)[0])
-            if certificate.bound > price:
-                installed = False
-                state.crossed = True
-                if native is not None and native > price:
-                    result._set_bound(None, valid=False)
-                    result.gap = None
-                if result.root_bound is not None and sign * float(result.root_bound) > price:
-                    result.root_bound = result.root_gap = None
-        if installed:
-            value = certificate.bound
-            result.bound = sign * value
-            result.bound_valid = True
-            result.bound_source = "root_relaxation"
-            state.acted = True
-            if result.objective is not None:
-                result.gap = reported_gap(float(result.objective), float(result.bound))
-        if state.crossed:
-            result.gap_certified = False
-            if result.status in ("optimal", "infeasible"):
-                result.status = "feasible" if result.objective is not None else "unknown"
-        elif (
-            installed
-            and result.objective is not None
-            and result.bound is not None
-            and result.status
-            in ("optimal", "feasible", "time_limit", "node_limit", "iteration_limit", "unknown")
-            and _objective_witness(model, result.x, result.objective)
-        ):
-            gap_tol, abs_tol = getattr(result, "_judged_gap_tolerances", (1e-4, 1e-6)) or (
-                1e-4,
-                1e-6,
-            )
-            if (
-                abs(float(result.objective) - float(result.bound)) <= abs_tol
-                or reported_gap(float(result.objective), float(result.bound)) <= gap_tol
-            ):
-                result.gap_certified = True
-                result.status = "optimal"
+    if state.certificate is not None:
+        _complete_bound(model, result, state)
     result.wall_time = (result.wall_time or 0.0) + state.seconds
     _marker(True, state.acted, state.seconds)
     return result
@@ -383,21 +399,22 @@ class _Tree:
         self._state = state
 
     def __getattr__(self, name):
-        value = getattr(self._native, name)
-        if not callable(value):
-            return value
+        return getattr(self._native, name)
 
-        def call(*args, **kwargs):
-            answer = value(*args, **kwargs)
-            incumbent = self._native.incumbent()
-            if incumbent is not None:
-                self._state.observe(incumbent[1])
-            if name == "initialize" and not self._state.crossed:
-                self._native.seed_root_bound(self._state.certificate.bound)
-                self._state.acted = True
-            return answer
-
-        return call
+    def initialize(self):
+        self._native.initialize()
+        state = self._state
+        if state.seed_refused or any(seed.crossed for seed in state.seeds):
+            return
+        seed = _publication.seed_feature_bound(
+            "chordal-shor", state.model, self._native, state.certificate.bound,
+            starts=state.starts,
+        )
+        if seed is None:
+            state.seed_refused = True
+        else:
+            state.seeds.append(seed)
+            state.acted = True
 
 
 def tree_factory(native):
@@ -408,13 +425,14 @@ def tree_factory(native):
         state = next(reversed(_STATES.get().values()), None)
         if (
             state is None or state.certificate is None
+            or _publication.is_lifted()
             or _SOLVE_DEPTH.get() != 1
             or _SOLVE_OWNED_MODELS.get() != {id(state.model)}
             or not args or args[0] != len(state.problem.bounds)
         ):
             return tree
-        # No map through a factorable objective rewrite is guessed. Native
-        # spatial bounds include the original minimization offset.
+        # Check the captured source as well as the live route marker above.
+        # Native spatial bounds include the minimization offset.
         if id(state.model._objective) != state.problem.signature[2] or len(
             state.model._variables
         ) != len(state.problem.bounds):
