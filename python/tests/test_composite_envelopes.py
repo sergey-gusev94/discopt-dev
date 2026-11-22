@@ -178,16 +178,26 @@ def test_twin_refuses_radial_capture_and_cached_root_bound():
     from discopt.solvers._publication import recentred_inner
 
     m = _radial_model()
-    with ce.solve_scope():
+    lb, ub = [-2, -2], [2, 2]
+    with _radial_search(m):
         with recentred_inner():
             ce.prepare_radial(m)
         assert not ce._STATE.get().radial_cache
         ce.prepare_radial(m)
         ce._STATE.get().exact = 980_000
-        assert ce.root_certificate(m, [-2, -2], [2, 2]) is not None
+        assert ce.root_certificate(m, lb, ub) is not None
         assert ce.keep_literal_objective(m)
+        tree = _SeedTree()
+        ce.seed_radial_root(m, lb, ub, tree, None)
+        assert len(tree.published) == 1
+        twin_tree = _SeedTree()
+        with recentred_inner():
+            assert ce.root_certificate(m, lb, ub) is None
+            assert not ce.keep_literal_objective(m)
+            ce.seed_radial_root(m, lb, ub, twin_tree, None)
+        assert twin_tree.published == []
         m._recentre_inner = True
-        assert ce.root_certificate(m, [-2, -2], [2, 2]) is None
+        assert ce.root_certificate(m, lb, ub) is None
         assert not ce.keep_literal_objective(m)
 
 
