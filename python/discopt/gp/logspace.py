@@ -28,6 +28,7 @@ import itertools
 import math
 import sys
 import time
+from dataclasses import replace
 from decimal import Decimal, DecimalException, localcontext
 from fractions import Fraction as Q
 
@@ -46,6 +47,7 @@ from discopt.modeling.core import (
     carry_builder_objective,
 )
 from discopt.solvers._float_environment import glibc_version, standard_float_environment
+from discopt.solvers._publication import MAX_MATRIX_CHECK_TERMS
 
 
 class Refusal(Exception):
@@ -162,7 +164,10 @@ class _Plan:
             for c in constraints:
                 if not isinstance(c, Constraint) or c.rhs != 0:
                     raise Refusal()
-                p = self.parse(c.body)
+                columns = set()
+                p = self.parse(c.body, columns=columns)
+                if len(columns) > MAX_MATRIX_CHECK_TERMS:
+                    raise Refusal()
                 if c.sense == ">=":
                     p = {k: -v for k, v in p.items()}
                 elif c.sense not in ("<=", "=="):
@@ -482,7 +487,7 @@ class _Plan:
         self.intermediates.append(r)
         return r
 
-    def parse(self, e, depth=0):
+    def parse(self, e, depth=0, *, columns=None):
         self.tick()
         self.visits += 1
         if depth > 128 or self.visits > 200000:
@@ -495,7 +500,10 @@ class _Plan:
         if isinstance(e, Variable):
             if e.size != 1:
                 raise Refusal()
-            return {((self.offset[id(e)], Q(1)),): Q(1)}
+            j = self.offset[id(e)]
+            if columns is not None:
+                columns.add(j)
+            return {((j, Q(1)),): Q(1)}
         if (
             isinstance(e, IndexExpression)
             and isinstance(e.base, Variable)
@@ -503,14 +511,17 @@ class _Plan:
         ):
             if not 0 <= e.index < e.base.size:
                 raise Refusal()
-            return {((self.offset[id(e.base)] + int(e.index), Q(1)),): Q(1)}
+            j = self.offset[id(e.base)] + int(e.index)
+            if columns is not None:
+                columns.add(j)
+            return {((j, Q(1)),): Q(1)}
         if isinstance(e, UnaryOp) and e.op == "neg":
-            return {k: -v for k, v in self.parse(e.operand, depth + 1).items()}
+            return {k: -v for k, v in self.parse(e.operand, depth + 1, columns=columns).items()}
         if not isinstance(e, BinaryOp):
             raise Refusal()
-        a = self.parse(e.left, depth + 1)
+        a = self.parse(e.left, depth + 1, columns=columns)
         before_denominator = len(self.intermediates)
-        b = self.parse(e.right, depth + 1)
+        b = self.parse(e.right, depth + 1, columns=columns)
         if e.op == "/":
             # A denominator can turn an overflowed infinity into a finite zero.
             # Enclose every arithmetic intermediate in that source subtree.
@@ -839,6 +850,10 @@ def augment(model):
         return model
     if not standard_float_environment() or glibc_version() not in ("2.34", "2.39"):
         return model
+    from discopt._tape_nlp_evaluator import tape_backend_requested, try_build
+
+    if not tape_backend_requested():
+        return model
     if any(
         getattr(model, name, None)
         for name in (
@@ -879,9 +894,31 @@ def augment(model):
             for k in nonlinear
         ):
             return model  # the ordinary exact integer-bilinear MILP lift owns this class
-        return plan.build()
+        augmented = plan.build()
+        if try_build(model) is None or try_build(augmented) is None:
+            return model
+        return augmented
     except (Refusal, ArithmeticError, DecimalException, ValueError, TypeError):
         return model
+
+
+def _withdraw_rejected_bounds(result):
+    # Pruning and root tightening may have used the rejected incumbent.
+    stats = dict(result.solver_stats or {})
+    if result.root_bound is not None:
+        stats["logspace/rejected_projection_root_bound"] = result.root_bound
+    stats.pop("gap_criterion", None)
+    return replace(
+        result,
+        bound=None,
+        bound_valid=False,
+        bound_source=None,
+        root_bound=None,
+        root_gap=None,
+        gap=None,
+        gap_certified=False,
+        solver_stats=stats,
+    )
 
 
 def solve_augmented(model, namespace, *, time_limit=None, model_entry=False):
@@ -912,6 +949,8 @@ def solve_augmented(model, namespace, *, time_limit=None, model_entry=False):
     ):
         return None
     if options.get("solver") not in (None, "bb"):
+        return None
+    if options.get("nlp_bb"):
         return None
     if getattr(model, "_complementarities", None):
         return None
@@ -954,39 +993,28 @@ def solve_augmented(model, namespace, *, time_limit=None, model_entry=False):
     except LiftedRowsRefused as exc:
         if exc.guard is not guard:
             raise
+        now = time.perf_counter()
+        print(
+            f"[feature] name=logspace applicable=1 acted=0 seconds={now - solve_start:.9f}",
+            file=sys.stderr,
+        )
         # Model.solve's clock already includes this attempt. The low-level
         # entry has not started its ordinary clock yet and needs the charge.
-        return None if model_entry else time.perf_counter() - start
+        return None if model_entry else now - start
     print("[feature] name=logspace applicable=1 acted=1 seconds=0.000000000", file=sys.stderr)
     solve_duration = time.perf_counter() - solve_start
-    if result.x is not None:
+    if result.incumbent_verification_failed:
+        result = _withdraw_rejected_bounds(result)
+    elif result.x is not None:
         result.x = {v.name: result.x[v.name] for v in model._variables}
         flat = np.concatenate([np.asarray(result.x[v.name]).reshape(-1) for v in model._variables])
-        ok, obj = _native_kernel_verify_point(model, flat)
+        ok, _ = _native_kernel_verify_point(model, flat)
         if not ok:
-            # Do not publish an incumbent or an optimal verdict that failed the
-            # source. The bound goes too: the augmented search pruned against
-            # this incumbent within its gap tolerance, so without it the bound
-            # is no longer supported. The inner root value can include
-            # tightening against the same point, so keep it only as a diagnostic.
-            from dataclasses import replace
-
-            stats = dict(result.solver_stats or {})
-            if result.root_bound is not None:
-                stats["logspace/rejected_projection_root_bound"] = result.root_bound
             result = replace(
-                result,
+                _withdraw_rejected_bounds(result),
                 status="no_feasible_point",
                 x=None,
                 objective=None,
-                bound=None,
-                bound_valid=False,
-                bound_source=None,
-                root_bound=None,
-                root_gap=None,
-                gap=None,
-                gap_certified=False,
-                solver_stats=stats,
             )
     overhead = max(0.0, time.perf_counter() - start - solve_duration)
     result.wall_time += overhead
