@@ -1083,13 +1083,11 @@ def _evaluation_platform(model):
     if model._objective_expression() is not model._objective.expression:
         raise Refuse("objective evaluator outside the premise")
     try:
-        if tape_backend_requested():
-            native = cached_tape_evaluator(model)
-            if native is not None and native._pounce.__version__ == "0.14.0":
-                return
-    except Exception:
-        pass
-    raise Refuse("objective evaluator outside the premise")
+        native = cached_tape_evaluator(model) if tape_backend_requested() else None
+    except Exception as exc:
+        raise Refuse("objective evaluator outside the premise") from exc
+    if native is None or getattr(native._pounce, "__version__", None) != "0.14.0":
+        raise Refuse("objective evaluator outside the premise")
 
 
 def _gamma(k):
