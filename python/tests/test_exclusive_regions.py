@@ -352,7 +352,7 @@ def test_derivative_rounding_and_objective_cancellation_are_paid():
     x = ("v", 0)
     term = ("*", ("q", Q(1 << 40)), x)
     tree = ("-", ("+", term, x), term)
-    value_error, derivative_error = er.floating_allowances(tree, [(Q(1), Q(2))], budget())
+    value_error, derivative_error, _ = er.floating_allowances(tree, [(Q(1), Q(2))], budget())
     assert value_error > 0 and derivative_error > 0
     m = example()
     t = m._variables[-1]
@@ -365,8 +365,9 @@ def test_derivative_rounding_and_objective_cancellation_are_paid():
 
 def test_changed_native_rounding_mode_refuses():
     import ctypes
+    import platform
 
-    if sys.platform != "linux" or er.platform.machine() != "x86_64":
+    if sys.platform != "linux" or platform.machine() != "x86_64":
         pytest.skip("admitted glibc floating environment")
     library = ctypes.CDLL(None)
     previous = library.fegetround()
@@ -387,6 +388,28 @@ def test_native_binary64_tolerances_and_rounded_bound_endpoints_are_covered():
         allowance = er.bound_allowance(Q.from_float(side))
         assert Q.from_float(side + native) - Q.from_float(side) <= allowance
         assert Q.from_float(side) - Q.from_float(side - native) <= allowance
+
+
+def test_matrix_bound_check_at_zero_fits_the_envelope():
+    from discopt.solver import _matrix_solution_feasible
+
+    x = -(1e-6 + 5e-16)
+    assert _matrix_solution_feasible([x], None, None, None, None, [(0, 1)])
+    assert -er.bound_allowance(Q(0)) <= Q(x) <= 1 + er.bound_allowance(Q(1))
+
+
+def test_out_of_range_derivative_refuses_even_with_small_weighted_terms():
+    m = Model()
+    v = m.continuous("v", lb=0, ub=2**-10)
+    z = m.binary("z")
+    m.subject_to((2.0**600) * ((2.0**430) * (v - (2.0**-10) * z)) <= 0)
+    box = [(Q(0), Q(1, 1024)), (Q(0), Q(1))]
+    work = budget()
+    parser = er.Parser(m._variables, work)
+    tree = parser.capture(m._constraints[0].body)
+    p = parser.poly(tree)
+    with pytest.raises(er.Refusal, match="matrix row scale overflow"):
+        er.polynomial_allowance(p, tree, box, work)
 
 
 def test_changed_native_verification_tolerances_refuse(monkeypatch):
@@ -714,3 +737,11 @@ def test_unused_return_verification_budget_is_not_charged(monkeypatch):
         assert 59.95 < kwargs["time_limit"] <= 60.0
     finally:
         er.cleanup(m)
+
+
+def test_matrix_row_term_limit_counts_literal_columns():
+    rows = [("v", i) for i in range(1001)]
+    box = [(Q(0), Q(1))] * 1001
+    assert er.floating_allowances(("sum", *rows[:-1]), box, budget())[2] == 1000
+    with pytest.raises(er.Refusal, match="matrix row term limit"):
+        er.floating_allowances(("sum", *rows), box, budget())

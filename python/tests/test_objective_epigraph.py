@@ -93,6 +93,35 @@ class TestAbstains:
         _, changed = relax_objective_defining_equality(m)
         assert changed is False
 
+    @pytest.mark.parametrize("uses_carrier", [False, True])
+    def test_builder_rows_count_toward_sole_occurrence(self, uses_carrier):
+        m = _min_sumsq_model()
+        x, _, z = m._variables
+        m.add_linear_constraints([[1.0]], z if uses_carrier else x, ">=", 1.0)
+        assert len(m._constraints) == 1 and m._num_builder_constraint_rows() == 1
+        result, changed = relax_objective_defining_equality(m)
+        assert changed is not uses_carrier
+        assert (result is m) == uses_carrier
+
+    def test_integer_carrier_cannot_be_moved_into_the_equality_band(self):
+        m = dm.Model("integer carrier")
+        x = m.continuous("x", lb=0.1, ub=0.9)
+        z = m.integer("z", lb=-1e20, ub=1e20)
+        m.subject_to(z == x * x)
+        m.minimize(z)
+        result, changed = relax_objective_defining_equality(m)
+        assert result is m and not changed
+
+    def test_vectorized_equality_defines_the_carrier_in_multiple_rows(self):
+        m = dm.Model("vector equality")
+        x = m.continuous("x", shape=(2,), lb=-2, ub=2)
+        z = m.continuous("z", lb=-1e20, ub=1e20)
+        m.subject_to(z == x * x)
+        m.minimize(z)
+        assert len(m._constraints) == 1
+        result, changed = relax_objective_defining_equality(m)
+        assert result is m and not changed
+
     def test_concave_g_for_min_abstains(self):
         # min z s.t. z = -(x^2): relaxing to z >= -(x^2) is convex BUT the
         # body z - (-(x^2)) = z + x^2 is convex, not concave -> not convex

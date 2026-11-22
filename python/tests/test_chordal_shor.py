@@ -231,14 +231,14 @@ def test_optional_package_is_not_a_default_dependency():
 
 
 def test_native_trig_premise():
-    from discopt._relax._chordal_shor_accept import _native_libm, trig_premise, trig_ulp_limit
+    from discopt._relax._chordal_shor_accept import trig_premise, trig_ulp_limit
+    from discopt.solvers._float_environment import glibc_version
 
     if not trig_premise():
         pytest.skip("documented platform adapter unavailable")
     mp = pytest.importorskip("mpmath")
     mp.mp.dps = 100
-    native = _native_libm()
-    ulps = trig_ulp_limit(native[0], native[1])
+    ulps = trig_ulp_limit(glibc_version(), "x86_64")
     from discopt._tape_nlp_evaluator import make_evaluator
 
     for kind in ("sin", "cos"):
@@ -632,17 +632,16 @@ def test_infeasibility_reporting_and_conflicting_witness_veto(monkeypatch, caplo
 def test_runtime_glibc_policy_and_unknown_version_refusal(monkeypatch):
     from discopt._relax import _chordal_shor_accept as adapter
 
+    monkeypatch.setattr(adapter, "standard_float_environment", lambda: True)
     for version in ("2.34", "2.39"):
         assert adapter.trig_ulp_limit(version, "x86_64") == 4
-        monkeypatch.setattr(adapter, "_native_libm", lambda v=version: (v, "x86_64", lambda: 0))
+        monkeypatch.setattr(adapter, "glibc_version", lambda v=version: v)
         assert adapter.trig_premise()
-    for version, machine, rounding in [
-        ("2.35", "x86_64", 0),
-        ("2.34", "aarch64", 0),
-        ("2.34", "x86_64", 1),
-    ]:
-        monkeypatch.setattr(adapter, "_native_libm", lambda: (version, machine, lambda: rounding))
-        assert not adapter.trig_premise()
+    monkeypatch.setattr(adapter, "glibc_version", lambda: "2.35")
+    assert not adapter.trig_premise()
+    monkeypatch.setattr(adapter, "glibc_version", lambda: "2.34")
+    monkeypatch.setattr(adapter, "standard_float_environment", lambda: False)
+    assert not adapter.trig_premise()
 
 
 def test_early_infeasibility_does_not_swallow_native_option_validation(monkeypatch):
