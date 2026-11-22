@@ -6385,8 +6385,12 @@ def _retain_solve_entry_bound(fn, result):
 def _shared_service_install(attempts, model, rows):
     from discopt._relax.shared_service import unlifted_attempt
 
-    attempts.enter_context(unlifted_attempt(model, rows))
     model._constraints.extend(rows)
+    attempts.enter_context(unlifted_attempt(rows))
+
+
+def _shared_service_default_solver(bound, kwargs):
+    return bound.arguments.get("solver", kwargs.get("solver")) is None
 
 
 def _shared_service_call(limit, started, args, kwargs):
@@ -6481,7 +6485,7 @@ def _solve_leaves_model_unchanged(fn):
                         bound.apply_defaults()
                         allowance = bound.arguments.get("time_limit")
                         limit = float(allowance) if allowance is not None else None
-                        if limit is None or limit > 0:
+                        if (limit is None or limit > 0) and _shared_service_default_solver(bound, kwargs):
                             started = _time.perf_counter()
                             rows = prepare(model)
                             if rows:

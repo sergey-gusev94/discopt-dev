@@ -158,6 +158,7 @@ def _discover(model):
     binary={j for j,v in enumerate(vs) if v.var_type in (VarType.BINARY,VarType.INTEGER)
             and 0<=float(v.lb)<=float(v.ub)<=1}
     if len(binary)<2:return [],[],None
+    continuous={j for j,v in enumerate(vs) if v.var_type==VarType.CONTINUOUS}
     nonneg={j for j,v in enumerate(vs) if float(v.lb)>=0}
     parser=Parser(model);candidates=[];linear=[];affine=[];potential=[]
     try:
@@ -176,7 +177,7 @@ def _discover(model):
                 for pair,q in row.items():
                     if len(pair)!=2 or pair[0]==pair[1] or q<=0:continue
                     for service,load in (pair,pair[::-1]):
-                        if service not in nonneg or service in binary or load not in nonneg or load in binary:continue
+                        if service not in nonneg or service not in continuous or load not in nonneg or load not in continuous:continue
                         ys={j for mon in row for j in mon if j in binary}
                         for y in sorted(ys) if ys else [None]:
                             active={}
@@ -202,7 +203,7 @@ def _discover(model):
                 if len(terms)==2 and row.get((),0)>=0:
                     for t,a in terms.items():
                         y=next(j for j in terms if j!=t)
-                        if t in nonneg and t not in binary and a>0 and y in binary and terms[y]<0:
+                        if t in nonneg and t in continuous and a>0 and y in binary and terms[y]<0:
                             links.setdefault((t,y),(row,con,sign))
                 if terms and all(j in nonneg and a>0 for j,a in terms.items()):packing.append((row,con,sign))
         modes=[];capacities={}
@@ -266,21 +267,37 @@ def coefficients(group, anchors):
 
 
 @contextmanager
-def unlifted_attempt(model, rows):
+def unlifted_attempt(rows):
     """Refuse a rewrite after model ownership has restored the source problem."""
     from discopt._feature_markers import feature_marker
     from discopt.solvers import _publication
 
+    started = time.perf_counter()
+    feature_marker("shared-service-perspective", applicable=True, acted=False, seconds=rows.seconds)
     try:
         with _publication.require_unlifted_rows() as guard:
             yield
     except _publication.LiftedRowsRefused as exc:
         if exc.guard is not guard:
             raise
-        _publication.close_feature_bounds(model)
-        feature_marker("shared-service-perspective", applicable=True, acted=False, seconds=rows.seconds)
+        feature_marker(
+            "shared-service-perspective", applicable=True, acted=False,
+            seconds=time.perf_counter() - started,
+        )
     else:
-        feature_marker("shared-service-perspective", applicable=True, acted=True, seconds=rows.seconds)
+        feature_marker("shared-service-perspective", applicable=True, acted=True, seconds=0.0)
+
+
+def _will_recentre(model):
+    from discopt.modeling import _recentre
+
+    if not _recentre.recentre_enabled():
+        return False
+    try:
+        ratio = _recentre.recentre_ratio()
+    except ValueError:
+        return True
+    return bool(_recentre.plan_shifts(model, ratio))
 
 
 def prepare(model, rounds=MAX_ROUNDS):
@@ -292,9 +309,9 @@ def prepare(model, rounds=MAX_ROUNDS):
     if not groups:
         feature_marker('shared-service-perspective', applicable=False, acted=False, seconds=time.perf_counter()-start)
         return PreparedRows()
-    from discopt.solvers._publication import is_lifted
+    from discopt.solvers._publication import is_lifted, recentred
 
-    if is_lifted():
+    if is_lifted() or recentred(model) or _will_recentre(model):
         feature_marker("shared-service-perspective", applicable=True, acted=False, seconds=time.perf_counter()-start)
         return PreparedRows(matched=True)
     from discopt._relax.shared_service_tolerance import qualify, Refuse
