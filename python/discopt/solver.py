@@ -14772,6 +14772,14 @@ def _termwise_spatial_recheck(model):
     return False
 
 
+def _classify_for_tree_route(model, **kwargs):
+    """Classification for routes that cannot carry termwise proof boxes."""
+    known, convex, mask = _classify_model_convexity(model, **kwargs)
+    if known and _termwise_spatial_recheck(model):
+        return _classify_model_convexity(model, _allow_termwise=False)
+    return known, convex, mask
+
+
 def _termwise_retry_point(model, result):
     from discopt.warm_start import primal_point_from_result
 
@@ -19402,7 +19410,7 @@ def solve_model(
     if nlp_bb is not True and _model_contains_nonsmooth_node(model):
         if not _root_convexity_known:
             _root_convexity_known, _root_is_convex, _root_constraint_mask = (
-                _classify_model_convexity(model, failure_label="Convex MINLP detection failed")
+                _classify_for_tree_route(model, failure_label="Convex MINLP detection failed")
             )
         if _root_convexity_known and _root_is_convex:
             logger.info(
@@ -19430,7 +19438,7 @@ def solve_model(
     ):
         if not _root_convexity_known:
             _root_convexity_known, _root_is_convex, _root_constraint_mask = (
-                _classify_model_convexity(
+                _classify_for_tree_route(
                     model,
                     failure_label="Convex MINLP detection failed",
                 )
@@ -19974,7 +19982,7 @@ def solve_model(
         if cutting_planes and any(_convex_constraint_mask):
             _oa_enabled = True
     else:
-        _root_convexity_known, _root_is_convex, _root_constraint_mask = _classify_model_convexity(
+        _root_convexity_known, _root_is_convex, _root_constraint_mask = _classify_for_tree_route(
             model
         )
         if _root_convexity_known:
