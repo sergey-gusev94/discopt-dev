@@ -14279,6 +14279,9 @@ def _prepare_composite_entry(entry):
 
 def _capture_composite_starts(entry):
     if _solve_features.enabled(_solve_features.COMPOSITE):
+        options = _resolve_pounce_options(entry["ipopt_options"], entry["pounce_options"])
+        if _native_nlp_enabled(options):
+            return
         from discopt._relax.composite_envelopes import capture_radial_starts
 
         capture_radial_starts(entry["model"], entry["initial_point"], entry["warm_start"])

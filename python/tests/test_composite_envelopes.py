@@ -2,6 +2,7 @@
 
 import math
 from contextlib import contextmanager
+from dataclasses import replace
 from decimal import Context, Decimal
 from fractions import Fraction as F
 
@@ -11,7 +12,7 @@ import pytest
 from discopt import Model
 from discopt._relax import composite_envelopes as ce
 from discopt._relax.uniform_relax import _get_analysis_cache, build_uniform_relaxation
-from discopt.modeling.core import SolveResult
+from discopt.modeling.core import Constant, SolveResult, SumOverExpression
 from discopt.solvers import _publication
 
 
@@ -200,7 +201,7 @@ def test_switch_does_not_reuse_other_mode_bounds(monkeypatch):
 
 def test_only_completed_certificate_can_preserve_literal_model():
     m = _radial_model()
-    with ce.solve_scope():
+    with _radial_search(m):
         ce.prepare_radial(m)
         assert not ce.keep_literal_objective(m)
         ce._STATE.get().exact = 980_000
@@ -369,11 +370,13 @@ class _SeedTree:
 
 
 @contextmanager
-def _radial_search(model):
+def _radial_search(model, *, capture_starts=True):
     _publication.open_feature_bounds(model)
     route = _publication.open_solve_route()
     try:
         with ce.solve_scope():
+            if capture_starts:
+                ce.capture_radial_starts(model, None, None)
             yield
     finally:
         _publication.close_solve_route(route)
@@ -417,6 +420,71 @@ def test_radial_seed_refuses_a_cheaper_entry_point(monkeypatch, warm):
         ce.seed_radial_root(m, [1.0], [1.001], tree, None)
         assert tree.published == []
         assert not ce._STATE.get().acted
+
+
+@pytest.mark.parametrize("cheaper_start", [False, True])
+def test_radial_literal_retention_counts_as_action(cheaper_start):
+    m = _steep_radial_model()
+    point = np.array([1.001])
+    with _radial_search(m):
+        ce.capture_radial_starts(m, point, None)
+        ce.prepare_radial(m)
+        certificate = ce.root_certificate(m, [1.0], [1.001])
+        assert certificate is not None
+        state = ce._STATE.get()
+        if cheaper_start:
+            key = id(m._objective.expression)
+            expr, variables, radial, _ = state.radial_cache[key]
+            overprice = math.nextafter(_native_objective(m, point), math.inf)
+            state.radial_cache[key] = expr, variables, radial, replace(certificate, lower=overprice)
+        assert ce.keep_literal_objective(m) is (not cheaper_start)
+        assert state.acted is (not cheaper_start)
+
+
+def test_radial_refuses_without_captured_starts():
+    m = _steep_radial_model()
+    tree = _SeedTree()
+    with _radial_search(m, capture_starts=False):
+        ce.prepare_radial(m)
+        assert ce.root_certificate(m, [1.0], [1.001]) is not None
+        assert not ce.keep_literal_objective(m)
+        ce.seed_radial_root(m, [1.0], [1.001], tree, None)
+        assert not tree.published
+        assert not ce._STATE.get().acted
+
+
+@pytest.mark.parametrize("point_key", ["initial_point", "warm_start"])
+@pytest.mark.parametrize("native_options", [None, "pounce_options", "ipopt_options"])
+def test_solve_model_radial_entry_points(monkeypatch, tmp_path, point_key, native_options):
+    from discopt.solver import solve_model
+
+    monkeypatch.setenv("DISCOPT_COMPOSITE_ENVELOPES", "1")
+    seed = ce.seed_feature_bound
+    seen = []
+
+    def observe(*args, starts, **kwargs):
+        seen.append(starts)
+        return seed(*args, starts=starts, **kwargs)
+
+    monkeypatch.setattr(ce, "seed_feature_bound", observe)
+    point = np.array([1.0005])
+    options = {point_key: point if point_key == "initial_point" else {"x": point}}
+    if native_options:
+        options[native_options] = {"nlp_native": True}
+    path = tmp_path / "radial.nl"
+    _steep_radial_model().to_nl(path)
+    model = dm.from_nl(str(path))
+    solve_model(
+        model, time_limit=10, max_nodes=2, threads=1, skip_convex_check=True,
+        lazy_constraints=lambda ctx, model: [], **options,
+    )
+    if native_options:
+        assert not seen
+    else:
+        assert seen
+        for starts in seen:
+            assert len(starts) == 1
+            np.testing.assert_array_equal(starts[0], point)
 
 
 @pytest.mark.parametrize("refinement_allowed", [False, True])
@@ -720,21 +788,70 @@ def test_radial_root_pays_tape_distribution_of_constant_scales():
     assert certificate.lower <= _native_objective(m, [0.5])
 
 
-@pytest.mark.parametrize("singleton_sum", [False, True])
-def test_radial_root_refuses_overflow_in_distributed_cancelling_terms(singleton_sum):
-    # The literal sum inside the product is zero. POUNCE distributes the
-    # scale first, so each of the two cancelling terms overflows instead.
-    from discopt._tape_nlp_evaluator import make_evaluator
-    from discopt.modeling.core import Constant, SumOverExpression
-
+@pytest.mark.parametrize("arena", ["0", "1"])
+@pytest.mark.parametrize("prefix", ["shared", "division", "zero", "maximize", "singleton"])
+def test_radial_prefix_charge_bounds_native_tape(monkeypatch, arena, prefix):
+    monkeypatch.setenv("DISCOPT_ARENA_TAPE", arena)
     m = Model()
     x = m.continuous("x", lb=1.0, ub=1.001)
     r = dm.sqrt(x**2)
-    a = Constant(1e159)
-    scale = Constant(1e150)
+    kernel = (1 + r) * dm.exp(-r)
+    summand = 2.0**30 + x
+    if prefix == "shared":
+        objective = 0.25 * (summand + summand) + kernel
+    elif prefix == "division":
+        objective = (summand + kernel) / 3.0
+    elif prefix == "zero":
+        objective = Constant(0.0) * (summand + kernel) + kernel
+    elif prefix == "maximize":
+        objective = 0.25 * (summand + kernel)
+    else:
+        objective = SumOverExpression([Constant(0.25)]) * (summand + kernel)
+    maximize = prefix == "maximize"
+    (m.maximize if maximize else m.minimize)(objective)
+
+    with ce.solve_scope():
+        ce.prepare_radial(m)
+        certificate = ce.root_certificate(m, [1.0], [1.001])
+    assert certificate is not None
+    for point in [1.0, 1.0005, 1.001]:
+        native = _native_objective(m, [point])
+        assert certificate.lower <= (-native if maximize else native)
+
+
+def _cancelling_radial_model(scale, constant, singleton_sum):
+    m = Model()
+    x = m.continuous("x", lb=1.0, ub=1.001)
+    r = dm.sqrt(x**2)
+    a = Constant(constant)
+    scale = Constant(scale)
     if singleton_sum:
         scale = SumOverExpression([scale])
     m.minimize(scale * (a - a) + (1 + r) * dm.exp(-r))
+    return m
+
+
+@pytest.mark.parametrize("arena", ["0", "1"])
+def test_radial_prefix_charge_is_finite_for_large_cancelling_terms(monkeypatch, arena):
+    monkeypatch.setenv("DISCOPT_ARENA_TAPE", arena)
+    m = _cancelling_radial_model(1e110, 1e115, False)
+    state = ce.Budget()
+    radial = ce.capture_radial(m, state)
+    error = ce.evaluation_error(m, radial, state)
+    native = Decimal.from_float(_native_objective(m, [1.0]))
+    oracle = Context(prec=80)
+    exact = oracle.multiply(2, oracle.exp(Decimal(-1)))
+    assert error.is_finite()
+    assert abs(oracle.subtract(native, exact)) <= error
+
+
+@pytest.mark.parametrize("singleton_sum", [False, True])
+def test_radial_root_refuses_overflow_in_distributed_cancelling_terms(singleton_sum):
+    # POUNCE distributes the scale over the two cancelling terms, which
+    # overflow. The old evaluation scale cap also refused this case.
+    from discopt._tape_nlp_evaluator import make_evaluator
+
+    m = _cancelling_radial_model(1e150, 1e159, singleton_sum)
     assert not math.isfinite(make_evaluator(m).evaluate_objective(np.array([1.0])))
     with ce.solve_scope():
         ce.prepare_radial(m)
@@ -745,7 +862,7 @@ def test_radial_premise_is_rechecked_before_reuse():
     # Reviewer's case: a row the tape cannot compile, added after capture,
     # moves pricing to another evaluator; the certificate is no longer used.
     m = _steep_radial_model()
-    with ce.solve_scope():
+    with _radial_search(m):
         ce.prepare_radial(m)
         assert ce.root_certificate(m, [1.0], [1.001]) is not None
         assert ce.keep_literal_objective(m)

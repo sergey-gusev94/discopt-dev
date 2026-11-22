@@ -250,7 +250,7 @@ _RADIAL_SEARCH = contextvars.ContextVar("composite_radial_search", default=None)
 
 @dataclasses.dataclass
 class _RadialSearch:
-    starts: list = dataclasses.field(default_factory=list)
+    starts: list | None = None
     seed: object = None
     lower: float = -math.inf
     refinement_refused: bool = False
@@ -1577,7 +1577,11 @@ def root_certificate(model, lb, ub, deadline=None, *, refine=False):
 def keep_literal_objective(model):
     """Preserve a certified source model; no transfer through rounded lifts."""
     state = _STATE.get()
-    if state is None or model._objective is None or is_lifted():
+    search = _RADIAL_SEARCH.get()
+    if (
+        state is None or search is None or search.starts is None
+        or model._objective is None or is_lifted()
+    ):
         return False
     capture = state.radial_cache.get(id(model._objective.expression))
     if capture is None or capture[3] is None:
@@ -1603,10 +1607,15 @@ def keep_literal_objective(model):
     if not certificate.contains(lb, ub):
         return False
     bound = -certificate.lower if radial.sense.value == "maximize" else certificate.lower
-    return not starts_beat(model, _RADIAL_SEARCH.get().starts, bound)
+    kept = not starts_beat(model, search.starts, bound)
+    if kept:
+        state.acted = True
+    return kept
 
 
 def _install_radial_seed(model, tree, lower, search):
+    if search.starts is None:
+        return False
     seed = seed_feature_bound("composite", model, tree, lower, starts=search.starts)
     if seed is None:
         return False
