@@ -794,6 +794,11 @@ def _marker(applicable, acted, elapsed):
 
 def prepare(signature, args, kwargs):
     """Returning pre-step; startup-off stays unavailable, refusal is nonmutating."""
+    from discopt.solvers._publication import recentred
+
+    # Both pedigree routes share this entry step.
+    if recentred(args[0] if args else kwargs.get("model")):
+        return None, args, kwargs
     if _pedigree_features.LEGACY and os.environ.get("DISCOPT_PEDIGREE_LIFTING", "1") == "1":
         result, next_args, next_kwargs = legacy.prepare(signature, args, kwargs)
         if result is not None or next_args is not args or next_kwargs is not kwargs:

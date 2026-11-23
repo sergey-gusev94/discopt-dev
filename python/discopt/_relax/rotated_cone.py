@@ -32,6 +32,8 @@ from discopt.modeling.core import (
 
 _MAX_WORK = 2_000_000
 _MAX_BITS = 4096
+_MIN_LITERAL = Fraction(1, 2**500)
+_MAX_LITERAL = 2**500
 
 
 def enabled() -> bool:
@@ -61,8 +63,18 @@ def _number(node):
     return Fraction(float(a))
 
 
-def _poly(expr, positions, work, *, counts=None, strict=False):
-    """Sparse stored-dyadic polynomial. No parameter evaluation or distribution."""
+def _poly(expr, positions, work, *, counts=None, strict=False, cone=False):
+    """Sparse stored-dyadic polynomial. No parameter evaluation or distribution.
+
+    Cone certification also needs normal literal scales and exact reciprocals
+    within that range. Keep the master recognizer's existing grammar.
+    """
+    def literal(node):
+        explicit = _number(node)
+        if cone and explicit and not _MIN_LITERAL <= abs(explicit) <= _MAX_LITERAL:
+            raise _Decline
+        return explicit
+
     terms = {}
     stack = [(expr, Fraction(1), 0)]
     while stack:
@@ -76,7 +88,10 @@ def _poly(expr, positions, work, *, counts=None, strict=False):
             key = (positions[id(node)],)
         elif isinstance(node, Constant):
             key = ()
-            scale *= _number(node)
+            value = literal(node)
+            if cone and coefficients and value not in (-1, 0, 1):
+                raise _Decline
+            scale *= value
         elif isinstance(node, UnaryOp) and node.op == "neg":
             stack.append((node.operand, -scale, coefficients))
             continue
@@ -93,9 +108,11 @@ def _poly(expr, positions, work, *, counts=None, strict=False):
                     ]
                 )
                 continue
-            left = _number(node.left)
-            right = _number(node.right)
+            left = literal(node.left)
+            right = literal(node.right)
             if node.op == "*" and (left is not None or right is not None):
+                if cone and (left == 0 or right == 0):
+                    raise _Decline
                 stack.append(
                     (node.right, scale * left, coefficients + int(left not in [-1, 0, 1]))
                     if left is not None
@@ -103,6 +120,8 @@ def _poly(expr, positions, work, *, counts=None, strict=False):
                 )
                 continue
             if node.op == "/" and right is not None and right != 0:
+                if cone and math.frexp(abs(float(right)))[0] != 0.5:
+                    raise _Decline
                 stack.append((node.left, scale / right, coefficients + int(right not in [-1, 1])))
                 continue
             if node.op == "**" and right == 2 and id(node.left) in positions:
@@ -113,8 +132,10 @@ def _poly(expr, positions, work, *, counts=None, strict=False):
                 while factors:
                     factor = factors.pop()
                     work.spend()
-                    number = _number(factor)
+                    number = literal(factor)
                     if number is not None:
+                        if cone and number == 0:
+                            raise _Decline
                         scale *= number
                         coefficients += int(number not in [-1, 0, 1])
                         if strict and coefficients > 1:
@@ -153,10 +174,25 @@ def prepare(model, *, deadline=None, report=True):
     a*x^2<=h*t*z costs: x,t continuous, z binary, t>=0 and positively priced,
     and t has no affine row uses. Unsupported source tolerances or bounds refuse.
     """
+    from discopt._tape_nlp_evaluator import cached_tape_evaluator, tape_backend_requested
     from discopt.modeling.core import Model
     from discopt.solver import _SOURCE_BOX_TOL, _SOURCE_ROW_TOL, _TREE_INTEGRALITY_TOL
+    from discopt.solvers._publication import recentred
+    from discopt.validation import feasibility as vf
 
-    from .rotated_cone_bound import BoundOracle, Cone, down, source_margin, up
+    from .integer_quadratic import _libm_premise
+    from .rotated_cone_bound import (
+        EPS,
+        BoundOracle,
+        Cone,
+        affine_allowance,
+        box_endpoint,
+        down,
+        evaluation_error,
+        link_upper,
+        source_margin,
+        up,
+    )
 
     start = time.perf_counter()
     changed = 0
@@ -165,6 +201,8 @@ def prepare(model, *, deadline=None, report=True):
         work = _Work()
         work.spend(len(model._variables) + len(model._constraints))
         if deadline is not None and deadline():
+            raise _Decline
+        if recentred(model):
             raise _Decline
         if model._objective is None or model._objective.sense != ObjectiveSense.MINIMIZE:
             raise _Decline
@@ -184,7 +222,9 @@ def prepare(model, *, deadline=None, report=True):
         positions = {id(v): i for i, v in enumerate(model._variables)}
         counts = {}
         obj_before = work.left
-        obj = _poly(model._objective_expression(), positions, work, counts=counts, strict=True)
+        obj = _poly(
+            model._objective_expression(), positions, work, counts=counts, strict=True, cone=True
+        )
         obj_operations = obj_before - work.left
         if (
             any(len(k) > 1 for k in obj)
@@ -206,22 +246,28 @@ def prepare(model, *, deadline=None, report=True):
             stored(value)
         rowtol = _SOURCE_ROW_TOL
         boxtol = _SOURCE_BOX_TOL
-        inttol = _TREE_INTEGRALITY_TOL
-        if not all(
-            isinstance(v, (int, float)) and math.isfinite(v) and v >= 0 for v in [rowtol, boxtol]
+        if (
+            rowtol != 1e-4 or boxtol != 1e-6 or _TREE_INTEGRALITY_TOL != 1e-5
+            or (vf.ABS_TOL, vf.BOUND_REL_TOL, vf.INT_TOL) != (1e-6, 1e-4, 1e-5)
+            or os.environ.get("DISCOPT_NLP_EVAL", "tape") != "tape"
+            or not tape_backend_requested() or not _libm_premise()
         ):
             raise _Decline
+        # Also cover the rounded 1-inttol threshold of the native tree.
+        inttol = Fraction(_TREE_INTEGRALITY_TOL) + EPS
         lower = []
         upper = []
-        for v in model._variables:
-            lo = float(np.asarray(v.lb))
-            hi = float(np.asarray(v.ub))
-            if lo <= -DEFAULT_VARIABLE_BOUND:
-                lo = -math.inf
-            if hi >= DEFAULT_VARIABLE_BOUND:
-                hi = math.inf
-            lower.append(down(Fraction(lo) - Fraction(boxtol)) if math.isfinite(lo) else lo)
-            upper.append(up(Fraction(hi) + Fraction(boxtol)) if math.isfinite(hi) else hi)
+        for j, v in enumerate(model._variables):
+            lo, hi = float(v.lb), float(v.ub)
+            if not lo <= hi or lo == math.inf or hi == -math.inf:
+                raise _Decline
+            lo = box_endpoint(lo, boxtol, upper=False) if lo > -DEFAULT_VARIABLE_BOUND else lo
+            hi = box_endpoint(hi, boxtol, upper=True) if hi < DEFAULT_VARIABLE_BOUND else hi
+            if j in binary:
+                lo = max(lo, down(Fraction(float(v.lb)) - inttol))
+                hi = min(hi, up(Fraction(float(v.ub)) + inttol))
+            lower.append(-math.inf if lo <= -DEFAULT_VARIABLE_BOUND else lo)
+            upper.append(math.inf if hi >= DEFAULT_VARIABLE_BOUND else hi)
         parsed = []
         for c in model._constraints:
             if deadline is not None and deadline():
@@ -235,15 +281,14 @@ def prepare(model, *, deadline=None, report=True):
                 raise _Decline
             counts = {}
             before = work.left
-            p = _poly(c.body, positions, work, counts=counts, strict=True)
+            p = _poly(c.body, positions, work, counts=counts, strict=True, cone=True)
             if set(p) != set(counts) or any(n != 1 for n in counts.values()):
                 raise _Decline
             for value in p.values():
                 stored(value)
             parsed.append((p, before - work.left))
         source_links = {}
-        # Certified finite flow bounds from source two-term links. The row test
-        # is absolute; arithmetic is bounded relative to the two term magnitudes.
+        # Link caps must cover the same accepted set as the outer rows.
         for c, (p, ops) in zip(model._constraints, parsed):
             if c.sense not in {"<=", ">="} or len(p) != 2 or any(len(k) != 1 for k in p):
                 continue
@@ -256,21 +301,16 @@ def prepare(model, *, deadline=None, report=True):
             iz, beta = neg[0]
             if not math.isfinite(lower[iz]) or not math.isfinite(upper[iz]):
                 continue
-            gamma = 16 * (ops + 1) * Fraction(float(np.finfo(float).eps))
-            if gamma >= Fraction(1, 2):
-                raise _Decline
-            Z = Fraction(max(abs(lower[iz]), abs(upper[iz])))
-            bound = up((beta * Z * (1 + gamma) + Fraction(rowtol) + gamma) / (alpha * (1 - gamma)))
+            V = Fraction(max(abs(lower[iz]), abs(upper[iz])))
+            bound = link_upper(alpha, beta, V, rowtol, ops)
             if bound is not None:
                 upper[ix] = min(upper[ix], bound)
-                if iz in binary:
-                    # Actual selector may be inttol from its closed label.
-                    off = up(
-                        (beta * Fraction(inttol) * (1 + gamma) + Fraction(rowtol) + gamma)
-                        / (alpha * (1 - gamma))
-                    )
-                    if off is not None:
-                        source_links[(ix, iz)] = max(off, abs(min(0.0, lower[ix])))
+            if iz in binary and math.isfinite(lower[ix]):
+                off = link_upper(alpha, beta, inttol, rowtol, ops)
+                if off is not None:
+                    leakage = max(off, -lower[ix])
+                    key = (ix, iz)
+                    source_links[key] = min(leakage, source_links.get(key, math.inf))
         definitions = {}
         carriers = set()
         for i, (c, (p, ops)) in enumerate(zip(model._constraints, parsed)):
@@ -307,19 +347,15 @@ def prepare(model, *, deadline=None, report=True):
                 a,
                 h,
                 max(abs(lower[ix]), abs(upper[ix])),
-                float(model._variables[it].lb),
-                float(model._variables[iz].lb),
+                lower[it],
+                lower[iz],
                 rowtol,
-                boxtol,
+                inttol,
                 ops,
             )
             if margin is None:
                 raise _Decline
-            nt, nz, delta, g = margin
-            direction_scale = up(Fraction(h) * (1 + Fraction(inttol)))
-            if direction_scale is None:
-                raise _Decline
-            nz = up(Fraction(nz) + Fraction(inttol))  # proof variable is the binary label
+            nt, nz, delta, g, direction_scale = margin
             definitions[i] = (ix, it, iz, a, h, nt, nz, delta, g, direction_scale)
             carriers.add(it)
         if not definitions:
@@ -329,7 +365,7 @@ def prepare(model, *, deadline=None, report=True):
         for i, (p, ops) in enumerate(parsed):
             if i in definitions:
                 continue
-            M = abs(p.get((), 0))
+            terms = []
             loss = Fraction(0)
             for k, value in p.items():
                 if not k:
@@ -337,22 +373,29 @@ def prepare(model, *, deadline=None, report=True):
                 j = k[0]
                 if j in carriers or not math.isfinite(lower[j]) or not math.isfinite(upper[j]):
                     raise _Decline
-                M += abs(value) * Fraction(max(abs(lower[j]), abs(upper[j])))
+                terms.append(abs(value) * Fraction(max(abs(lower[j]), abs(upper[j]))))
                 if j in binary:
-                    loss += abs(value) * Fraction(inttol)
-            gamma = 16 * (ops + 1) * Fraction(float(np.finfo(float).eps))
-            margin = up(Fraction(rowtol) + 4 * gamma * (1 + M) + loss)
+                    loss += abs(value) * inttol
+            magnitude = sum(terms, Fraction(0))
+            constant = abs(p.get((), 0))
+            scale = max(Fraction(1), constant, *terms)
+            if up(constant + magnitude) is None:
+                raise _Decline
+            gamma, underflow = evaluation_error(ops, p.values())
+            margin = up(
+                affine_allowance(rowtol, gamma, underflow, scale, magnitude)
+                + 4 * (gamma * (1 + constant + magnitude) + underflow)
+                + loss
+            )
             if margin is None:
                 raise _Decline
             affine_margin[i] = margin
         # Lower the source floating objective too. Positive unbounded carrier
         # costs pay evaluation error by a smaller slope, never by an upper cap.
-        gamma_obj = 16 * (obj_operations + len(obj) + 1) * Fraction(float(np.finfo(float).eps))
-        if gamma_obj >= Fraction(1, 2):
-            raise _Decline
+        gamma_obj, underflow = evaluation_error(obj_operations + len(obj), obj.values())
         bound_obj = dict(obj)
-        loss = gamma_obj * (1 + abs(obj.get((), 0)))
-        loss += sum((abs(obj.get((j,), 0)) * Fraction(inttol) for j in binary), Fraction(0))
+        loss = gamma_obj * (1 + abs(obj.get((), 0))) + underflow
+        loss += sum((abs(obj.get((j,), 0)) * inttol for j in binary), Fraction(0))
         for k, coef in obj.items():
             if not k:
                 continue
@@ -360,7 +403,7 @@ def prepare(model, *, deadline=None, report=True):
             if j in carriers:
                 exact = (1 - gamma_obj) * coef
                 reduced = down(exact)
-                if not math.isfinite(reduced):
+                if not math.isfinite(reduced) or reduced <= 0:
                     raise _Decline
                 nt = max(Fraction(0), -Fraction(lower[j]))
                 loss += (2 * gamma_obj * coef + abs(Fraction(reduced) - exact)) * nt
@@ -388,8 +431,10 @@ def prepare(model, *, deadline=None, report=True):
                     fresh = owner.continuous(v.name, lb=lo, ub=hi)
                 output.append(fresh)
 
-        def affine(poly, variables, sign=1):
-            value = stored(sign * poly.get((), Fraction(0)))
+        def affine(poly, variables, sign=1, allowance=0.0):
+            value = down(sign * poly.get((), Fraction(0)) - Fraction(allowance))
+            if not math.isfinite(value):
+                raise _Decline
             for k, coef in poly.items():
                 if k:
                     value = value + stored(sign * coef) * variables[k[0]]
@@ -449,7 +494,7 @@ def prepare(model, *, deadline=None, report=True):
                     )
                     new._constraints.append(
                         Constraint(
-                            affine(parsed[i][0], boundvars, sign) - affine_margin[i],
+                            affine(parsed[i][0], boundvars, sign, affine_margin[i]),
                             "<=",
                             0.0,
                             c.name,
@@ -457,13 +502,11 @@ def prepare(model, *, deadline=None, report=True):
                     )
                     margins.append(affine_margin[i])
             work.spend(64)
-        from discopt._tape_nlp_evaluator import cached_tape_evaluator
-
         exact_eval = cached_tape_evaluator(exact)
-        if exact_eval is None:
-            raise _Decline
         source = copy.copy(model)
         source._constraints = list(model._constraints)
+        if exact_eval is None or cached_tape_evaluator(source) is None:
+            raise _Decline
         guard = SourceGuard(source)
         new._rotated_cone_source = guard
         exact._rotated_cone_source = guard
@@ -479,7 +522,9 @@ def prepare(model, *, deadline=None, report=True):
     except _Decline:
         new = model
         changed = 0
-    if report and os.environ.get("DISCOPT_FEATURE_MARKERS", "").lower() in {"1", "true", "yes", "on"}:
+    if report and os.environ.get("DISCOPT_FEATURE_MARKERS", "").lower() in {
+        "1", "true", "yes", "on"
+    }:
         print(
             f"[feature] name=allocationprojection applicable={int(changed > 0)} "
             f"acted={int(changed > 0)} seconds={time.perf_counter() - start:.9f}",
@@ -543,12 +588,13 @@ class SourceGuard:
             self.best_objective = float(objective)
 
     def finalize(self, result, relative, absolute, model=None, known=()):
-        """Publish the checked incumbent and the paid bound, or withdraw the bound.
+        """Publish the checked incumbent and withdraw contradicted bounds.
 
-        ``known`` are points of ``model`` known before the solve (its last
-        solve), which the bound must not exceed either.
+        ``known`` includes the caller's start point and the unchanged model's
+        previous solve point.
         """
-        from discopt.solvers._publication import starts_beat
+        from discopt.solvers._publication import record_feature_bound, starts_beat
+        from discopt.validation.feasibility import verify_point
 
         # Postsolve polishing is not a cutoff, but it still cannot replace a
         # verified incumbent by a source-invalid point or a shadow objective.
@@ -560,6 +606,36 @@ class SourceGuard:
             if point is not None and self.check(point, integer=True):
                 value = float(self.evaluator.evaluate_objective(point))
                 self.remember(point, value)
+        if result.status == "infeasible":
+            conflict_status = "feasible" if self.best_x is not None else None
+            if conflict_status is None and model is not None:
+                for point in known:
+                    try:
+                        point = np.asarray(point, dtype=float)
+                        accepted = self.check(point, integer=True) or verify_point(
+                            model, point, evaluator=self.evaluator
+                        ).ok
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+                    if accepted:
+                        conflict_status = "unknown"
+                        break
+            if conflict_status is not None:
+                result.status = conflict_status
+                result.infeasibility_certificate = None
+                result._set_bound(None, valid=False)
+                result.root_bound = result.root_gap = None
+                result.gap = None
+                result.gap_certified = False
+                result.termination = "source_infeasibility_conflict"
+        if result.root_bound is not None and (
+            result.root_bound > self.best_objective
+            or (
+                model is not None
+                and starts_beat(model, known, result.root_bound, evaluator=self.evaluator)
+            )
+        ):
+            result.root_bound = result.root_gap = None
         if self.best_x is not None:
             result.x = {name: float(value) for (name, size), value in zip(self.layout, self.best_x)}
             result.objective = self.best_objective
@@ -580,14 +656,13 @@ class SourceGuard:
                     and starts_beat(model, known, bound, evaluator=self.evaluator)
                 ):
                     result._set_bound(None, valid=False)
+                    result.root_bound = result.root_gap = None
                     result.gap = None
                     result.status = "feasible"
                     result.gap_certified = False
                     result.termination = "source_bound_conflict"
                 else:
                     if model is not None:
-                        from discopt.solvers._publication import record_feature_bound
-
                         record_feature_bound("allocation-projection", bound, model)
                     result.gap = max(
                         0.0, (self.best_objective - bound) / max(1.0, abs(self.best_objective))
@@ -603,9 +678,14 @@ class SourceGuard:
             result.gap_certified = False
             result.status = "unknown"
         if self.best_x is None and model is not None and result.bound_valid:
-            from discopt.solvers._publication import record_feature_bound
-
-            record_feature_bound("allocation-projection", result.bound, model)
+            if starts_beat(model, known, result.bound, evaluator=self.evaluator):
+                result._set_bound(None, valid=False)
+                result.root_bound = result.root_gap = None
+                result.gap = None
+                result.gap_certified = False
+                result.termination = "source_bound_conflict"
+            else:
+                record_feature_bound("allocation-projection", result.bound, model)
         result.constraint_duals = None  # oracle/split-row multipliers are not source multipliers
         return result
 

@@ -423,11 +423,11 @@ def test_allowance_and_native_accepted_ambiguous_row():
     from discopt.validation.feasibility import verify_point
 
     raw = (Q(13), Q(17), 11)
-    eta = Q(1, 100000)
+    eta = Q(1e-5) + Q(1, 2**53)
     u = Q(1, 2**53)
     gamma = 60 * u / (1 - 60 * u)
     expected = 2 * (
-        max(Q(1, 10000), Q(1, 10**6) * max(1, 17 * (1 + eta) ** 2) / (1 - Q(1, 10**6)))
+        max(Q(1e-4), Q(1, 10**6) * max(1, 17 * (1 + eta) ** 2) / (1 - Q(1, 10**6)))
         + gamma * 13 * (1 + eta) ** 2
         + eta * 17 * (1 + eta)
     )
@@ -437,6 +437,15 @@ def test_allowance_and_native_accepted_ambiguous_row():
     assert verify_point(m, np.array([1.0, 1.0, 0.0])).ok
     with pytest.raises(Refusal, match="ambiguous final"):
         attempt(m, 10)
+
+
+@pytest.mark.parametrize("side, h", [(0, 0), (3, 5), (2**45, 2**45 - 1)])
+def test_publication_allowance_covers_milp_node_row_test(side, h):
+    from discopt.solvers.partition_patterns import _PUBLICATION_DISPLACEMENT, allowance
+
+    eps = Q(1e-5)
+    raw = (Q(side + h), Q(h), 8)
+    assert allowance(raw, _PUBLICATION_DISPLACEMENT) / 2 >= eps * (1 + h) / (1 - eps)
 
 
 def test_publication_only_ambiguity_refuses_bound_not_finish():
@@ -472,12 +481,12 @@ def test_transport_preserves_rows_fixings_and_objective_allowance():
     clone._constraints.pop()
     with pytest.raises(Refusal, match="premises"):
         transported_bound(clone, cert)
-    eta = Q(1, 100000)
+    eta = Q(1e-5) + Q(1, 2**53)
     _, (mag, _, visits) = polynomial(
         m._objective.expression, {id(v): i for i, v in enumerate(m._variables)}, Budget(10)
     )
     ku = Q(4 * visits + 16, 2**53)
-    expected = cert.exact - eta * 5 - ku / (1 - ku) * mag * (1 + eta) ** 2
+    expected = cert.exact - eta * 5 * (1 + eta) - ku / (1 - ku) * mag * (1 + eta) ** 2
     safe = transported_bound(m, cert)
     assert Q(safe) <= expected and expected - Q(safe) < Q(1, 10**12)
     m._variables[0].lb = 1
@@ -487,6 +496,46 @@ def test_transport_preserves_rows_fixings_and_objective_allowance():
     clone._variables[0].lb = 0
     with pytest.raises(Refusal, match="fixing"):
         transported_bound(clone, fixed)
+
+
+def test_transport_refuses_more_sensitive_premise_with_same_rounded_polynomial():
+    from discopt.solvers.partition_patterns import attempt, transported_bound
+
+    model, x = pair_model()
+    model.subject_to(x[0] <= 0)
+    cert = attempt(model, 10, search_limit=0)
+    clone = model.clone()
+    clone._constraints.pop()
+    y = clone._variables[0]
+    clone.subject_to(y + 2**18 * (y**2 - y) <= 0)
+    with pytest.raises(Refusal, match="bound premises changed"):
+        transported_bound(clone, cert)
+
+
+@pytest.mark.parametrize("cancel", [False, True], ids=["square", "cancelled-square"])
+def test_transport_pays_for_raw_squares_after_aliasing(cancel):
+    from discopt.solvers.partition_patterns import BoundCertificate, attempt, transported_bound
+
+    model, x = pair_model()
+    model.subject_to(x[0] == x[1])
+    m = 2**20
+    # Both rounded bits can be one. The source charges the representative,
+    # and the alias model uses the other coordinate in the unreduced square.
+    model.minimize(7 if cancel else 7 - m * x[0])
+    cert = attempt(model, 10, search_limit=0)
+    assert isinstance(cert, BoundCertificate)
+    assert cert.exact == (7 if cancel else 7 - m)
+    alias = model.clone()
+    y = alias._variables[1]
+    alias.minimize(7 + m * (y**2 - y) if cancel else 7 - m * y**2)
+    tol = Q(1e-5)
+    value = Q(7) + m * (tol**2 - tol) if cancel else Q(7) - m * (1 + tol) ** 2
+    floor = Q(transported_bound(alias, cert))
+    raw_sensitivity = (3 if cancel else 2) * m
+    eta = tol + Q(1, 2**53)
+    charged = cert.exact - eta * (1 + eta) * raw_sensitivity
+    assert floor <= value
+    assert 0 <= charged - floor < Q(1, 10**6)
 
 
 def test_kernel_intermediate_point_needs_its_own_margin():
@@ -554,6 +603,29 @@ def test_recognition_without_plan_keeps_time_and_does_not_leak_an_option(monkeyp
         assert feature.clock_start(m) == 104.0
     finally:
         feature._ACTIVE_REQUEST.set(None)
+
+
+def test_recentred_twin_refuses_partition_entry(monkeypatch):
+    from discopt import debug
+    from discopt.solvers import partition_patterns as feature
+    from discopt.solvers._publication import recentred_inner
+
+    m = triangle_model(carrier_coefficient=4, row_coefficient=2)
+    monkeypatch.setattr(debug._TLS, "depth", 1, raising=False)
+
+    def enter():
+        try:
+            return feature.enter({"model": m, "time_limit": 10.0})
+        finally:
+            feature._ACTIVE_REQUEST.set(None)
+
+    assert enter() is not None
+    with recentred_inner():
+        assert enter() is None
+        assert "_partition_pattern_certificate" not in m.__dict__
+    m._recentre_inner = True
+    assert enter() is None
+    assert "_partition_pattern_certificate" not in m.__dict__
 
 
 def test_exhaustive_owned_rows_and_interrupted_cover_fuzz():
@@ -722,18 +794,213 @@ def test_seeding_compares_the_bound_with_the_trees_incumbent(monkeypatch, incumb
     import types
 
     import discopt.solvers.partition_patterns as feature
+    from discopt.solvers import _publication as publication
 
     monkeypatch.setattr(feature, "_mapped_bound", lambda model, state: 5.0)
-    model = types.SimpleNamespace()
-    model.__dict__[feature._BINDING] = {}
+    model, _ = pair_model()
+    use = feature._PartialBoundUse([])
+    model.__dict__[feature._BINDING] = {"use": use}
     seeds = []
     tree = types.SimpleNamespace(
         incumbent=lambda: None if incumbent is None else (None, incumbent),
         seed_root_bound=seeds.append,
     )
-    feature.seed_tree(tree, model)
+    publication.open_feature_bounds(model)
+    route = publication.open_solve_route()
+    try:
+        feature.seed_tree(tree, model)
+    finally:
+        publication.close_solve_route(route)
+        publication.close_feature_bounds(model)
     assert seeds == ([5.0] if seeded else [])
-    assert (feature._BINDING in model.__dict__) == seeded
+    assert bool(use.seeds) == seeded
+
+
+@pytest.fixture
+def partial_partition(monkeypatch):
+    from discopt.solvers import _publication as publication
+    from discopt.solvers import partition_patterns as feature
+
+    model, x = pair_model()
+    monkeypatch.setattr(feature, "_SEARCH_LIMIT", 0)
+    monkeypatch.setattr("discopt.debug._TLS.depth", 1, raising=False)
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    publication.open_feature_bounds(model)
+    route = publication.open_solve_route()
+    try:
+        yield model, x
+    finally:
+        monkeypatch.setattr("discopt.debug._TLS.depth", 0)
+        feature.abort((model,), {})
+        publication.close_solve_route(route)
+        publication.close_feature_bounds(model)
+
+
+@pytest.mark.parametrize("problem", ["rounding", "precision"])
+def test_partial_bound_refuses_unsupported_arithmetic(
+    monkeypatch, capsys, partial_partition, problem
+):
+    from discopt.solvers import partition_patterns as feature
+
+    model, _ = partial_partition
+    if problem == "rounding":
+        monkeypatch.setattr(
+            "discopt.solvers._float_environment.standard_float_environment", lambda: False
+        )
+        reason = "floating-point environment"
+    else:
+        monkeypatch.setenv("JAX_ENABLE_X64", "0")
+        reason = "evaluator is not binary64"
+    assert feature.enter({"model": model, "time_limit": 20}) is None
+    assert feature._BINDING not in model.__dict__
+    output = capsys.readouterr().out
+    assert "applicable=1 acted=0" in output
+    assert f"reason={reason}" in output
+
+
+@pytest.mark.parametrize("when", ["seed", "finish"])
+def test_partition_rechecks_arithmetic_before_publication(monkeypatch, partial_partition, when):
+    from types import SimpleNamespace
+
+    from discopt.modeling.core import SolveResult
+    from discopt.solvers import partition_patterns as feature
+
+    model, _ = partial_partition
+    assert feature.enter({"model": model, "time_limit": 20}) is None
+    assert feature._BINDING in model.__dict__
+    seeds = []
+    tree = SimpleNamespace(incumbent=lambda: None, seed_root_bound=seeds.append)
+    if when == "seed":
+        monkeypatch.setenv("JAX_ENABLE_X64", "0")
+    feature.seed_tree(tree, model)
+    assert len(seeds) == int(when == "finish")
+    monkeypatch.setenv("JAX_ENABLE_X64", "0")
+    monkeypatch.setattr("discopt.debug._TLS.depth", 0)
+    result = feature.finish(SolveResult(status="unknown"), (model,), {})
+    assert not result.bound_valid
+
+
+@pytest.mark.parametrize("nested_exit", ["finish", "abort"])
+def test_nested_exit_keeps_the_outer_partial_bound(
+    monkeypatch, capsys, partial_partition, nested_exit
+):
+    from discopt.modeling.core import SolveResult
+    from discopt.solvers import partition_patterns as feature
+
+    model, _ = partial_partition
+    assert feature.enter({"model": model, "time_limit": 20}) is None
+    assert feature._BINDING in model.__dict__
+    if nested_exit == "finish":
+        feature.finish(SolveResult(status="unknown"), (model,), {})
+    else:
+        feature.abort((model,), {})
+    assert feature._BINDING in model.__dict__
+    monkeypatch.setattr("discopt.debug._TLS.depth", 0)
+    feature.finish(SolveResult(status="unknown"), (model,), {})
+    assert feature._BINDING not in model.__dict__
+    markers = [
+        line for line in capsys.readouterr().out.splitlines() if line.startswith("[feature]")
+    ]
+    assert len(markers) == 1
+    assert "name=partitionpatterns applicable=1 acted=0" in markers[0]
+
+
+@pytest.mark.parametrize("refusal", ["rewrite", "incumbent"])
+def test_a_later_unseeded_tree_prevents_partition_attachment(
+    monkeypatch, capsys, partial_partition, refusal
+):
+    from types import SimpleNamespace
+
+    from discopt.modeling.core import SolveResult
+    from discopt.solvers import _publication as publication
+    from discopt.solvers import partition_patterns as feature
+    from discopt.transformations import get
+
+    model, x = partial_partition
+    model.minimize(7 - (x[0] + x[1]) ** 2)
+    monkeypatch.setenv("DISCOPT_BINARY_QUADRATIC_MILP", "1")
+    assert feature.enter({"model": model, "time_limit": 20}) is None
+    assert feature._BINDING in model.__dict__
+    seeds = []
+    feature.seed_tree(SimpleNamespace(incumbent=lambda: None, seed_root_bound=seeds.append), model)
+    assert len(seeds) == 1
+    incumbent = None
+    if refusal == "rewrite":
+        lifted = get("binary.multilinear").apply(model)
+        assert len(lifted._variables) > len(model._variables)
+        publication.apply_lift(model, lifted)
+    else:
+        incumbent = (None, seeds[0] - 1)
+    tree = SimpleNamespace(incumbent=lambda: incumbent, seed_root_bound=seeds.append)
+    feature.seed_tree(tree, model)
+    assert len(seeds) == 1
+    monkeypatch.setattr("discopt.debug._TLS.depth", 0)
+    result = feature.finish(SolveResult(status="unknown"), (model,), {})
+    assert not result.bound_valid
+    assert result.solver_stats["partitionpatterns/root_seeds"] == 1
+    output = capsys.readouterr().out
+    assert "applicable=1 acted=1" in output
+    assert "reason=a tree was not seeded" in output
+
+
+def test_binary_multilinear_dispatch_refuses_partition_seed(monkeypatch, capsys):
+    from discopt import solver
+    from discopt.solvers import partition_patterns as feature
+
+    if not solver._PARTITION_PATTERNS:
+        pytest.skip("requires the import-time feature switch")
+    monkeypatch.setattr(feature, "_SEARCH_LIMIT", 0)
+    monkeypatch.setattr(solver, "_lp_milp_backend", lambda: "native")
+    monkeypatch.setenv("DISCOPT_BINARY_QUADRATIC_MILP", "1")
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    for enabled in (True, False):
+        monkeypatch.setattr(solver, "_PARTITION_PATTERNS", enabled)
+        model, x = pair_model()
+        model.minimize(7 - (x[0] + x[1]) ** 2)
+        result = model.solve(time_limit=20, max_nodes=10, threads=1)
+        assert result.objective == 3
+        assert not (result.solver_stats or {}).get("partitionpatterns/root_seeds")
+        output = capsys.readouterr().out
+        if enabled:
+            assert "name=partitionpatterns applicable=1 acted=0" in output
+
+
+def test_a_crossed_partition_seed_cannot_certify_the_polished_result(monkeypatch):
+    import types
+
+    import discopt.solvers.partition_patterns as feature
+    from discopt.modeling.core import SolveResult
+    from discopt.solvers import _publication as publication
+
+    model, x = pair_model()
+    model.minimize(7 + sum(x))
+    monkeypatch.setattr(feature, "_SEARCH_LIMIT", 0)
+    monkeypatch.setattr("discopt.debug._TLS.depth", 1, raising=False)
+    publication.open_feature_bounds(model)
+    try:
+        route = publication.open_solve_route()
+        try:
+            assert feature.enter({"model": model, "time_limit": 20}) is None
+            incumbent = None
+            seeds = []
+            tree = types.SimpleNamespace(incumbent=lambda: incumbent, seed_root_bound=seeds.append)
+            feature.seed_tree(tree, model)
+            assert len(seeds) == 1
+            incumbent = (None, seeds[0] - 1)
+        finally:
+            publication.close_solve_route(route)
+        monkeypatch.setattr("discopt.debug._TLS.depth", 0)
+        result = feature.finish(
+            SolveResult(status="feasible", objective=7, root_bound=seeds[0]), (model,), {}
+        )
+        # Only the old tree incumbent crossed. The feature must not attach its
+        # floor, and the shared final check withdraws the dependent root bound.
+        assert not result.bound_valid
+        assert publication.check_feature_bounds(model, result) == ["partition-patterns"]
+        assert result.root_bound is None
+    finally:
+        feature.abort((model,), {})
+        publication.close_feature_bounds(model)
 
 
 def test_a_saved_point_below_the_partial_bound_refuses_before_binding(monkeypatch):

@@ -21,6 +21,14 @@ from fractions import Fraction
 
 import numpy as np
 
+from discopt.solvers._publication import (
+    is_lifted,
+    recentred,
+    seed_feature_bound,
+    start_points,
+    starts_beat,
+)
+
 # Decimal's exp, ln and sqrt are correctly rounded (ROUND_HALF_EVEN).
 # One adjacent Decimal on each side encloses that result, independently of libm.
 _DN = Context(prec=40, rounding=ROUND_FLOOR)
@@ -243,24 +251,43 @@ class Budget:
 
 
 _STATE = contextvars.ContextVar("composite_envelopes", default=None)
+_RADIAL_SEARCH = contextvars.ContextVar("composite_radial_search", default=None)
+
+
+@dataclasses.dataclass
+class _RadialSearch:
+    starts: list | None = None
+    seed: object = None
+    lower: float = -math.inf
+    refinement_refused: bool = False
 
 
 @contextlib.contextmanager
 def solve_scope():
-    if _STATE.get() is not None:
-        yield
-        return
-    state = Budget()
-    token = _STATE.set(state)
+    radial_token = _RADIAL_SEARCH.set(_RadialSearch())
     try:
-        yield
+        if _STATE.get() is not None:
+            yield
+            return
+        state = Budget()
+        token = _STATE.set(state)
+        try:
+            yield
+        finally:
+            if os.environ.get("DISCOPT_FEATURE_MARKERS", "0") == "1":
+                print(
+                    f"[feature] name=composite applicable={int(state.applicable)} "
+                    f"acted={int(state.acted)} seconds={state.seconds:.9f}"
+                )
+            _STATE.reset(token)
     finally:
-        if os.environ.get("DISCOPT_FEATURE_MARKERS", "0") == "1":
-            print(
-                f"[feature] name=composite applicable={int(state.applicable)} "
-                f"acted={int(state.acted)} seconds={state.seconds:.9f}"
-            )
-        _STATE.reset(token)
+        _RADIAL_SEARCH.reset(radial_token)
+
+
+def capture_radial_starts(model, initial_point, warm_start):
+    search = _RADIAL_SEARCH.get()
+    if search is not None:
+        search.starts = start_points(initial_point, warm_start, model)
 
 
 def state_for(analysis):
@@ -577,7 +604,13 @@ def _literal(expr, state):
             stack.extend((c, False) for c in reversed(children))
         else:
             kind, children = ready
-            memo[id(x)] = node(kind, children=tuple(memo[id(c)] for c in children))
+            lowered = tuple(memo[id(c)] for c in children)
+            if kind == "+" and len(lowered) < 2:
+                # Both lowering paths replace empty and singleton sums before
+                # POUNCE sees them. A singleton can expose a literal scale.
+                memo[id(x)] = lowered[0] if lowered else node("const", Fraction(0))
+            else:
+                memo[id(x)] = node(kind, children=lowered)
     return memo[id(expr)]
 
 
@@ -1037,76 +1070,30 @@ def _accepted_inside(inputs, lb, ub):
         return False
 
 
-# Native objective evaluation. The tape evaluates the literal objective in
-# binary64 with nearest rounding; glibc 2.34 and 2.39 document exp within one
-# ulp on x86_64 (sysdeps/ieee754/dbl-64/e_exp.c), sqrt is correctly rounded, and
-# pow is within one ulp (e_pow.c). The allowance charges four times those
-# figures. Sums and products are charged by their operand count, so the bound
-# holds for any evaluation order the tape chooses, including constant folding.
+# The tape allowance covers POUNCE 0.14.0's objective value path. The
+# separate libm premise applies to exp and the square-root lowering.
 _U = _UP.power(Decimal(2), -53)
 _TINY = _UP.power(Decimal(2), -1074)
 _LIBM = _UP.multiply(8, _U)
-_HUGE = Decimal.from_float(1e300)
-_SCALE = _UP.power(Decimal(2), 700)
+_HUGE = Decimal("1e300")
+_SCALE = Decimal(2**700)
 
 
-def _bits(x):
-    import struct
-
-    return struct.pack("<d", x)
-
-
-def _evaluation_platform(model=None):
-    """The arithmetic premise of the error bound, probed in this thread.
-
-    glibc 2.34 or 2.39 on x86_64; binary64 operations rounding to nearest
-    (probed on SSE arithmetic, since fegetround reads only the x87 mode); and
-    gradual underflow, neither flush-to-zero nor denormals-are-zero (probed by
-    bit patterns, since a flushed reference value would compare equal). The
-    native tape, which the verifier uses to price the objective, is required.
-    """
-    import ctypes
-    import platform
-    import sys
-
-    try:
-        libc = ctypes.CDLL(None)
-        libc.gnu_get_libc_version.restype = ctypes.c_char_p
-        version = libc.gnu_get_libc_version()
-        rounding = libc.fegetround()
-    except (AttributeError, OSError):
-        raise Refuse("unknown libc arithmetic") from None
-    info = sys.float_info
-    if (
-        platform.machine() != "x86_64"
-        or version not in (b"2.34", b"2.39")
-        or rounding != 0
-        or (info.radix, info.mant_dig) != (2, 53)
-    ):
-        raise Refuse("unverified objective evaluation platform")
-    quarter = float.fromhex("0x1p-54")
-    one = float.fromhex("0x1p0")
-    if _bits(one + quarter) != _bits(one) or _bits(one - quarter) != _bits(one):
-        raise Refuse("binary64 rounding is not to nearest")
-    if _bits(-one - quarter) != _bits(-one):
-        raise Refuse("binary64 rounding is not to nearest")
-    smallest = float.fromhex("0x0.0000000000001p-1022")
-    normal = float.fromhex("0x1p-1022")
-    if _bits(smallest * one) != b"\x01" + b"\x00" * 7:
-        raise Refuse("denormals-are-zero")
-    if _bits(normal * 0.5) != b"\x00" * 6 + b"\x08\x00":
-        raise Refuse("flush-to-zero")
+def _evaluation_platform(model):
+    """Require the tape and arithmetic covered by the allowance."""
     from discopt._tape_nlp_evaluator import cached_tape_evaluator, tape_backend_requested
+    from discopt.solvers._float_environment import glibc_version, standard_float_environment
 
-    if model is not None:
-        # The evaluator that prices verified points (make_evaluator) must be the
-        # native tape: requested, and able to represent this model.
-        try:
-            native = tape_backend_requested() and cached_tape_evaluator(model) is not None
-        except Exception:
-            native = False
-        if not native:
-            raise Refuse("objective evaluator outside the premise")
+    if glibc_version() not in ("2.34", "2.39") or not standard_float_environment():
+        raise Refuse("unverified objective evaluation platform")
+    if model._objective_expression() is not model._objective.expression:
+        raise Refuse("objective evaluator outside the premise")
+    try:
+        native = cached_tape_evaluator(model) if tape_backend_requested() else None
+    except Exception as exc:
+        raise Refuse("objective evaluator outside the premise") from exc
+    if native is None or getattr(native._pounce, "__version__", None) != "0.14.0":
+        raise Refuse("objective evaluator outside the premise")
 
 
 def _gamma(k):
@@ -1143,12 +1130,8 @@ def evaluation_error(model, radial, state):
     box = {j: b for j, b in zip(radial.columns, radial.box)}
     memo, scale = {}, {}
     tiny = _TINY
-    # The tape may reassociate sums, split summands and distribute constant
-    # factors over sums. Under those rewrites the magnitudes below do not
-    # change, but the operation count can grow; it is bounded per node below.
-    # Every n-ary sum and product is charged gamma for that count.
-    # The tape may also expand shared subexpressions, so the count is over the
-    # expanded tree: occurrences, not distinct nodes.
+    # Shared subexpressions can be expanded when lowered or split into
+    # separate tapes. Count occurrences, not distinct nodes.
     occurrences, stack = {}, [(radial.expression, False)]
     while stack:
         n, ready = stack.pop()
@@ -1164,9 +1147,9 @@ def evaluation_error(model, radial, state):
         if count > 2**22:
             raise Refuse("expanded objective size")
         occurrences[n.identity] = count, depth
-    # Distributing constant factors adds at most one operation per ancestor
-    # level for each expanded node, so a subtree of n expanded nodes costs at
-    # most n (D + 1) operations, D the depth of the whole objective.
+    # An expanded subtree has at most one arithmetic operation per node
+    # except for the square-root selector, summed operands and final scaling.
+    # Retain the depth multiplier in the subtree allowances.
     levels = occurrences[radial.expression.identity][1] + 1
 
     def rewritten(node):
@@ -1296,7 +1279,8 @@ def evaluation_error(model, radial, state):
                 raise Refuse("reciprocal overflow")
             value = a / b
             below = _DN.subtract(least, eb)
-            # The tape may evaluate a / b as a * (1 / b): two roundings, 3u.
+            # Inside a summand the tape divides directly. Reserve two
+            # roundings here, with the reciprocal and quotient in range.
             err = _UP.add(
                 _UP.divide(_UP.add(ea, _UP.divide(_UP.multiply(_magnitude(a), eb), least)), below),
                 _UP.add(
@@ -1344,12 +1328,8 @@ def evaluation_error(model, radial, state):
             raise Refuse("nonfinite objective evaluation")
         if _UP.add(_magnitude(value), err) > _HUGE:
             raise Refuse("objective evaluation overflow")
-        # The tape may fold and distribute constants inside sums and products,
-        # adding operations, and possibly underflows, that the literal tree does
-        # not show. Folding cannot cross exp, sqrt or a power. An error injected
-        # inside a term or factor is later scaled by at most the magnitudes of
-        # that term's leaves (constants with their reciprocals): k below.
-        # Each node pays one such injection per possible tape operation.
+        # Carry a separate underflow charge through each opaque subtree.
+        # Each injection can be amplified by the remaining factors.
         if x.kind == "const":
             k = _spread(value) if x.value else Decimal(1)
         elif x.kind == "*":
@@ -1369,9 +1349,67 @@ def evaluation_error(model, radial, state):
         scale[x.identity] = k
         return value, err
 
-    _, err = walk(radial.expression)
+    # POUNCE splits only from the objective root, through signed sums and
+    # literal scales. Sharing can stop the split at any intermediate node.
+    # Expand all such paths for a bound that also covers hybrids of splitting
+    # and keeping a subtree opaque. Exact algebra assigns each terminal its
+    # path's weight. Each rounding in the prefix contributes per-term relative
+    # factors and possibly an additive underflow error.
+    mass = propagated = range_mass = Decimal(0)
+    max_carry = Decimal(1)
+    stack = [(radial.expression, Decimal(1), Decimal(1))]
+    while stack:
+        state.visit()
+        x, weight, carry = stack.pop()
+        if x.kind in ("+", "-", "neg"):
+            stack.extend((child, weight, carry) for child in x.children)
+            continue
+        # The split recognizes a literal coefficient, even when all operands
+        # also qualify as constants. Inside a terminal the tape keeps arithmetic
+        # operators and only flattens additive chains.
+        child = coefficient = None
+        if x.kind == "*":
+            a, b = x.children
+            if a.kind == "const":
+                coefficient, child = a, b
+            elif b.kind == "const":
+                coefficient, child = b, a
+        elif x.kind == "/" and x.children[1].kind == "const" and x.children[1].value:
+            child, coefficient = x.children
+        if coefficient is not None:
+            exact = IV.point(abs(coefficient.value))
+            if x.kind == "/":
+                exact = iv(1) / exact
+            if exact.hi:
+                carry = _UP.multiply(carry, _spread(exact))
+            if carry > _SCALE:
+                raise Refuse("split objective evaluation scale")
+            stack.append((child, _UP.multiply(weight, exact.hi), carry))
+            continue
+        a, e = walk(x)
+        magnitude = _UP.add(_magnitude(a), e)
+        mass = _UP.add(mass, _UP.multiply(weight, magnitude))
+        propagated = _UP.add(propagated, _UP.multiply(weight, e))
+        # Any partial product of nonzero scales is between 1/carry and carry.
+        # This keeps coefficient folding normal and bounds all data-dependent
+        # partial sums and products (including subtrees kept by sharing).
+        range_mass = _UP.add(range_mass, _UP.multiply(carry, max(Decimal(1), magnitude)))
+        max_carry = max(max_carry, carry)
+        if range_mass > _HUGE:
+            raise Refuse("split objective partial sum or product overflow")
+
+    # At most one scale operation per visited prefix node, one materialized
+    # scale and one sum per entry, and the final adds of the zero offsets.
+    ops = 3 * occurrences[radial.expression.identity][0] + 3
+    # A cached tape may have folded its normal coefficients in a directed
+    # mode. Each of those roundings has relative error at most 2u.
+    gamma = _gamma(2 * ops)
+    under = _UP.multiply(_UP.multiply(ops, tiny), max_carry)
     radial.inputs = tuple(sorted(box.items()))
-    return err
+    return _UP.add(
+        propagated,
+        _UP.add(_UP.multiply(gamma, mass), _UP.multiply(_UP.add(1, gamma), under)),
+    )
 
 
 def _root(heap, radial):
@@ -1384,8 +1422,10 @@ def _root(heap, radial):
 
 def prepare_radial(model, deadline=None, *, solve_seconds=None):
     """Read-only capture before any native canonicalization, under shared caps."""
+    if recentred(model):
+        return
     state = _STATE.get()
-    if state is None or model._objective is None:
+    if state is None or model._objective is None or is_lifted():
         return
     start = time.perf_counter()
     state.deadline = deadline
@@ -1465,8 +1505,10 @@ def _timed(function):
 
 @_timed
 def root_certificate(model, lb, ub, deadline=None, *, refine=False):
+    if recentred(model):
+        return None
     state = _STATE.get()
-    if state is None or model._objective is None:
+    if state is None or model._objective is None or is_lifted():
         return None
     capture = state.radial_cache.get(id(model._objective.expression))
     if capture is None:
@@ -1491,7 +1533,9 @@ def root_certificate(model, lb, ub, deadline=None, *, refine=False):
         return cached if cached.contains(lb, ub) else None
     if cached is not None and state.atom_limit - state.atoms < 2 * len(radial.atoms):
         return cached if cached.contains(lb, ub) else None
-    state.atom_stop = min(state.atom_limit, state.atoms + (_RADIAL_STEP if refine else _RADIAL_FIRST))
+    state.atom_stop = min(
+        state.atom_limit, state.atoms + (_RADIAL_STEP if refine else _RADIAL_FIRST)
+    )
     state.component_stop = min(state.component_limit, state.components +
         (_RADIAL_COMPONENT_SHORT if refine else _RADIAL_COMPONENT_FIRST))
     completed = cached
@@ -1542,8 +1586,14 @@ def root_certificate(model, lb, ub, deadline=None, *, refine=False):
 @_timed
 def keep_literal_objective(model):
     """Preserve a certified source model; no transfer through rounded lifts."""
+    if recentred(model):
+        return False
     state = _STATE.get()
-    if state is None or model._objective is None:
+    search = _RADIAL_SEARCH.get()
+    if (
+        state is None or search is None or search.starts is None
+        or model._objective is None or is_lifted()
+    ):
         return False
     capture = state.radial_cache.get(id(model._objective.expression))
     if capture is None or capture[3] is None:
@@ -1568,8 +1618,32 @@ def keep_literal_objective(model):
     lb, ub = flat_variable_bounds(model)
     if not certificate.contains(lb, ub):
         return False
-    state.acted = True
+    bound = -certificate.lower if radial.sense.value == "maximize" else certificate.lower
+    kept = not starts_beat(model, search.starts, bound)
+    if kept:
+        state.acted = True
+    return kept
+
+
+def _install_radial_seed(model, tree, lower, search):
+    if search.starts is None:
+        return False
+    seed = seed_feature_bound("composite", model, tree, lower, starts=search.starts)
+    if seed is None:
+        return False
+    search.seed = seed
+    search.lower = lower
+    _STATE.get().acted = True
     return True
+
+
+def seed_radial_root(model, lb, ub, tree, deadline):
+    search = _RADIAL_SEARCH.get()
+    if search is None:
+        return
+    certificate = root_certificate(model, lb, ub, deadline)
+    if certificate is not None:
+        _install_radial_seed(model, tree, certificate.lower, search)
 
 
 def refine_after_root(model, lb, ub, tree, deadline):
@@ -1580,7 +1654,11 @@ def refine_after_root(model, lb, ub, tree, deadline):
     arithmetic refusal until the solve deadline.
     """
     state = _STATE.get()
-    if state is None or model._objective is None or tree.is_finished():
+    search = _RADIAL_SEARCH.get()
+    if (
+        search is None or search.seed is None or search.refinement_refused or search.seed.crossed
+        or model._objective is None or is_lifted() or tree.is_finished()
+    ):
         return
     key = id(model._objective.expression)
     if key in state.radial_finished:
@@ -1593,8 +1671,11 @@ def refine_after_root(model, lb, ub, tree, deadline):
         if certificate is None:
             state.radial_finished.add(key)
             return
-        tree.seed_root_bound(certificate.lower)
-        state.acted = True
+        if certificate.lower > search.lower and not _install_radial_seed(
+            model, tree, certificate.lower, search
+        ):
+            search.refinement_refused = True
+            return
         if certificate.leaves <= previous.leaves:
             state.radial_finished.add(key)
             return

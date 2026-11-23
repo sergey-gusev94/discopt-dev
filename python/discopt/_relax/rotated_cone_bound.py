@@ -12,6 +12,14 @@ from fractions import Fraction as F
 
 import numpy as np
 
+from discopt.validation import feasibility as vf
+
+EPS = F(1, 2**52)
+TINY = F(1, 2**1022)
+# Extra margin derived from the matrix-form tolerances.
+_MATRIX_ABS = F(1e-6) * (1 + 4 * EPS)
+_MATRIX_REL = F(1e-9) * (1 + 4 * EPS)
+
 
 @dataclass(frozen=True)
 class Cone:
@@ -38,7 +46,9 @@ def up(value):
         return None
     if not math.isfinite(v):
         return None
-    return math.nextafter(v, math.inf) if F(v) < value else v
+    if F(v) < value:
+        v = math.nextafter(v, math.inf)
+    return v if math.isfinite(v) else None
 
 
 def down(value):
@@ -51,29 +61,75 @@ def down(value):
     return math.nextafter(v, -math.inf) if F(v) > value else v
 
 
-def source_margin(a, h, xmax, tlb, zlb, rowtol, boxtol, operations):
-    """Finite source evaluation, absolute row test and absolute bound test.
+def box_endpoint(side, boxtol, *, upper):
+    # The source guard and verifier compare with binary64 endpoints. For the
+    # extra matrix-form margin, use |x| <= |side| + violation on the violated side.
+    verifier = vf.ABS_TOL + vf.BOUND_REL_TOL * abs(side)
+    relative = _MATRIX_REL + 4 * EPS
+    bound = F(side)
+    matrix = (_MATRIX_ABS + relative * abs(bound) + 4 * TINY) / (1 - relative)
+    if upper:
+        return up(max(F(side + boxtol), F(side + verifier), bound + matrix))
+    return down(min(F(side - boxtol), F(side - verifier), bound - matrix))
 
-    Source monomials are canonical (no cancellation, one nonunit coefficient
-    per monomial). If p-r>0, either 0<=r<=p<=a*X^2 or r<0 and the error is
-    relative to p+|r| itself. The denominator covers both cases and underflow.
-    """
-    if not math.isfinite(xmax) or not math.isfinite(tlb) or not math.isfinite(zlb):
-        return None
-    gamma = 16 * (operations + 1) * F(float(np.finfo(float).eps))
-    if gamma >= F(1, 2):
-        return None
-    B = F(a) * F(xmax) ** 2
-    g = (F(rowtol) + gamma * (1 + 2 * B)) / (1 - gamma)
-    nt = up(max(F(0), F(boxtol) - F(tlb)))
-    nz = up(max(F(0), F(boxtol) - F(zlb)))
-    if nt is None or nz is None:
-        return None
-    G = up(g + F(h) * F(nt) * F(nz))
-    if G is None:
+
+def evaluation_error(operations, coefficients):
+    # The bounded expression walk charges more than the operations of each
+    # source expression. Also allow tape regrouping, AD scale and pow error.
+    count = 32 * (operations + 1)
+    largest = max((abs(c) for c in coefficients), default=F(1))
+    return count * EPS, count * TINY * max(F(1), largest)
+
+
+def affine_allowance(rowtol, gamma, underflow, scale, magnitude):
+    relative = F(vf.ABS_TOL) * (1 + EPS)
+    return max(
+        F(rowtol),
+        relative * ((1 + gamma) * scale + underflow),
+        _MATRIX_ABS + _MATRIX_REL * ((1 + gamma) * magnitude + underflow),
+    )
+
+
+def link_upper(alpha, beta, vmax, rowtol, operations):
+    # For alpha*x >= 0, the magnitude and scale grow at most by alpha*x
+    # above their values at x=0. Absorb that linear term into the slope.
+    gamma, underflow = evaluation_error(operations, (alpha, beta))
+    term = beta * vmax
+    base = term * (1 + gamma) + underflow
+    absolute = (base + F(rowtol)) / (1 - gamma)
+    relative = max(F(vf.ABS_TOL) * (1 + EPS), _MATRIX_REL)
+    scaled = (base + affine_allowance(0, gamma, underflow, max(F(1), term), term)) / (
+        1 - gamma - relative * (1 + gamma)
+    )
+    return up(max(absolute, scaled) / alpha)
+
+
+def source_margin(a, h, xmax, tmin, zmin, rowtol, inttol, operations):
+    """Return the paid cone a*x**2 <= h*(t+nt)*(b+nz) + g."""
+    a, h, X = F(a), F(h), F(xmax)
+    gamma, error = evaluation_error(operations, (a, h))
+    error *= max(F(1), X) ** 2
+    # For r=p-q>0, |q| <= p+r. The source evaluation uses p+|q|
+    # and the verifier's Jacobian scale uses max(1, 2*p, |q|).
+    B = a * X**2
+    scale = max(F(1), 2 * B)
+    relative = F(vf.ABS_TOL) * (1 + EPS)
+    denom = 1 - gamma - relative * (1 + gamma)
+    nt, neg_z = max(F(0), -F(tmin)), max(F(0), -F(zmin))
+    E = (1 + relative) * error
+    absolute = (F(rowtol) + 2 * gamma * B + E * (1 + nt)) / (1 - gamma)
+    scaled = (relative * (1 + gamma) * scale + 2 * gamma * B + E * (1 + nt)) / denom
+    G = up(max(absolute, scaled) + h * nt * neg_z)
+    slope = E / denom
+    Z = up(inttol + slope / h)
+    D = up(h * (1 + inttol) + slope)
+    if G is None or Z is None or D is None:
         return None
     delta = 2 * math.nextafter(math.sqrt(G), math.inf)
-    return (nt, nz, delta, up(g + F(h) * F(nt) * F(nz))) if math.isfinite(delta) else None
+    # The stored norm slack must enclose 2*sqrt(G), including library rounding.
+    if not math.isfinite(delta) or F(delta)**2 < 4 * F(G):
+        return None
+    return float(nt), Z, delta, G, D
 
 
 class BoundOracle:
@@ -91,6 +147,9 @@ class BoundOracle:
         self.margins = margins
         self.objective_loss = objective_loss
         self.objective = objective
+        self.affine_objective_constant = (
+            down(F(objective.get((), 0)) - F(objective_loss)) if objective is not None else None
+        )
         self._last = None
         self._rows = {}
         self.certified = 0

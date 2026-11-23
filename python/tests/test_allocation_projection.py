@@ -5,8 +5,13 @@ from unittest.mock import Mock
 import discopt.modeling as dm
 import numpy as np
 import pytest
+from discopt._relax.integer_quadratic import _libm_premise
 from discopt._relax.rotated_cone import prepare
 from discopt.solver import _check_constraint_feasibility, _infer_constraint_bounds, _make_evaluator
+
+requires_cone_platform = pytest.mark.skipif(
+    not _libm_premise(), reason="requires the rotated-cone libm premise"
+)
 
 
 @pytest.fixture(autouse=True)
@@ -28,6 +33,33 @@ def model(scale=1, direction=1):
     return m, x, t, z
 
 
+def test_cone_refuses_without_the_libm_premise(monkeypatch):
+    from discopt._relax import integer_quadratic
+
+    monkeypatch.setattr(integer_quadratic, "_libm_premise", lambda: False)
+    m, *_ = model()
+    assert prepare(m) is m
+
+
+@requires_cone_platform
+def test_cone_refuses_in_a_twin_that_otherwise_matches():
+    from discopt.modeling._recentre import recentre
+    from discopt.solvers._publication import recentred_inner
+
+    m, _, t, z = model()
+    w = m.continuous("w", lb=1000, ub=1001)
+    m.minimize(w + t + z)
+    rc = recentre(m, ratio=100)
+    assert rc is not None
+    twin = rc.model
+    assert prepare(twin) is not twin
+    with recentred_inner():
+        assert prepare(twin) is twin
+    twin._recentre_inner = True
+    assert prepare(twin) is twin
+
+
+@requires_cone_platform
 @pytest.mark.parametrize("scale", [0.25, 1, 4])
 @pytest.mark.parametrize("direction", [-1, 1])
 def test_exact_cone_and_caller_unchanged(scale, direction):
@@ -46,6 +78,7 @@ def test_exact_cone_and_caller_unchanged(scale, direction):
         assert (got <= 1e-12) == (expected <= 1e-12)
 
 
+@requires_cone_platform
 @pytest.mark.parametrize("arena", ["0", "1"])
 def test_apex_has_finite_valid_norm_subgradient(monkeypatch, arena):
     monkeypatch.setenv("DISCOPT_ARENA_TAPE", arena)
@@ -62,6 +95,7 @@ def test_apex_has_finite_valid_norm_subgradient(monkeypatch, arena):
     np.testing.assert_allclose(np.asarray(jac).reshape(-1), [0, -1, -1])
 
 
+@requires_cone_platform
 def test_source_guard_precedes_explicit_and_implicit_incumbents(monkeypatch):
     monkeypatch.setenv("DISCOPT_ROTATED_CONE_ORACLE", "1")
     m, *_ = model()
@@ -84,6 +118,7 @@ def test_source_guard_precedes_explicit_and_implicit_incumbents(monkeypatch):
     assert np.isnan(kwargs["point_values"][0])
 
 
+@requires_cone_platform
 def test_original_objective_is_used_before_injection():
     m, *_ = model()
     n = prepare(m)
@@ -96,6 +131,7 @@ def test_original_objective_is_used_before_injection():
     assert tree.import_results.call_args.kwargs["point_values"][0] == 1.25
 
 
+@requires_cone_platform
 @pytest.mark.parametrize(
     "bad", ["negative_factor", "remainder", "constant", "equality", "parameter", "objective"]
 )
@@ -117,6 +153,7 @@ def test_structural_refusals(bad):
     assert prepare(m) is m
 
 
+@requires_cone_platform
 def test_deadline_and_sparse_work_refuse_without_mutation(monkeypatch):
     m, *_ = model()
     rows = m._constraints
@@ -127,16 +164,26 @@ def test_deadline_and_sparse_work_refuse_without_mutation(monkeypatch):
     assert prepare(m) is m and m._constraints is rows
 
 
+@requires_cone_platform
 def test_rounded_polynomial_coefficient_is_not_a_certificate():
     m, x, t, z = model()
     m._constraints[0].body = 1e16 * x * x - x * x - 1e16 * x * x + 0.5 * x * x - t * z
     assert prepare(m) is m  # exact negative square, not a cone
 
 
+@requires_cone_platform
 def test_small_cone_routes_and_checks_source(monkeypatch):
+    from discopt.solvers import _publication
+
     monkeypatch.setenv("DISCOPT_ROTATED_CONE_ORACLE", "1")
     m, x, t, z = model()
     m.subject_to(x == 0.5)
+    with pytest.raises(_publication.LiftedRowsRefused) as refusal:
+        with _publication.require_unlifted_rows() as guard:
+            m.solve(time_limit=30, max_nodes=20, deterministic=True, threads=1)
+    assert refusal.value.guard is guard
+    assert not _publication.is_lifted()
+
     r = m.solve(time_limit=30, max_nodes=20, deterministic=True, threads=1)
     assert "rotated-cone" in r.algorithm_route
     assert r.x is not None and abs(r.objective - 1.25) < 1e-3
@@ -145,6 +192,7 @@ def test_small_cone_routes_and_checks_source(monkeypatch):
     assert r.bound is None or r.bound <= 1.25 + 1e-5
 
 
+@requires_cone_platform
 def test_large_valid_bound_still_checks_the_source():
     m, *_ = model()
     n = prepare(m)
@@ -155,6 +203,7 @@ def test_large_valid_bound_still_checks_the_source():
     assert np.isneginf(tree.import_results.call_args.args[1][0])
 
 
+@requires_cone_platform
 def test_coefficient_overflow_and_symbolic_side_refuse():
     m, x, t, z = model()
     m._constraints[0].body = 1e308 * (1e308 * x * x) - t * z
@@ -164,6 +213,7 @@ def test_coefficient_overflow_and_symbolic_side_refuse():
     assert prepare(m) is m
 
 
+@requires_cone_platform
 def test_nonfinite_source_rows_are_refused(monkeypatch):
     m, *_ = model()
     n = prepare(m)
@@ -173,6 +223,7 @@ def test_nonfinite_source_rows_are_refused(monkeypatch):
     assert not n._rotated_cone_source.check(np.array([0.0, 0.0, 0.0]))
 
 
+@requires_cone_platform
 def test_huge_coefficient_product_stays_inside_bit_budget():
     m, x, t, z = model()
     expr = x
@@ -182,6 +233,7 @@ def test_huge_coefficient_product_stays_inside_bit_budget():
     assert prepare(m) is m
 
 
+@requires_cone_platform
 def test_recomputed_sentinel_objective_cannot_be_an_incumbent():
     m, x, t, z = model()
     m.minimize(1e30 * t + z)
@@ -192,6 +244,7 @@ def test_recomputed_sentinel_objective_cannot_be_an_incumbent():
     tree.inject_incumbent.assert_not_called()
 
 
+@requires_cone_platform
 @pytest.mark.parametrize("h", [1.0, 1e8])
 def test_published_bound_support_covers_native_accepted_premises(h):
     m = dm.Model()
@@ -217,6 +270,7 @@ def test_published_bound_support_covers_native_accepted_premises(h):
     assert ev.evaluate_constraints(np.array([0.0, -0.9e-6, 0.0]))[0] > 1e-6
 
 
+@requires_cone_platform
 def test_unbounded_flow_uses_tolerance_certified_affine_link():
     m = dm.Model()
     x = m.continuous("x", lb=0, ub=float("inf"))
@@ -235,6 +289,103 @@ def test_unbounded_flow_uses_tolerance_certified_affine_link():
     assert np.all(values <= 0)
 
 
+@requires_cone_platform
+@pytest.mark.parametrize("flow", [1 - 5e-7, 1 + 5e-7])
+def test_scaled_demand_link_and_cone_cover_verifier_point(flow):
+    from discopt.solver import _extract_variable_info
+    from discopt.solvers._root_presolve import tighten_root_bounds_with_fbbt
+    from discopt.validation.feasibility import verify_point
+
+    m = dm.Model()
+    x = m.continuous("x", lb=0)
+    t = m.continuous("t", lb=0)
+    z = m.binary("z")
+    scale = 1e6
+    m.subject_to(scale * x == scale)
+    m.subject_to(scale * x <= scale * z)
+    m.subject_to(scale * x**2 <= scale * t * z)
+    m.minimize(t + z)
+    accepted = np.array([flow, flow**2 - 5e-7, 1.0])
+    verdict = verify_point(m, accepted, with_objective=True)
+    assert verdict.ok, verdict.reason
+
+    n = prepare(m)
+    assert n is not m
+    assert not n._rotated_cone_source.check(accepted, integer=True)
+    _, lo, hi, offsets, sizes = _extract_variable_info(n)
+    assert hi[0] < 1.001
+    lo, hi, infeasible, _ = tighten_root_bounds_with_fbbt(n, lo, hi, offsets, sizes)
+    assert not infeasible
+    assert np.all(lo <= accepted) and np.all(accepted <= hi)
+
+    oracle = n._rotated_cone_bound_evaluator
+    assert np.all(oracle.evaluate_constraints(accepted) <= 0)
+    assert oracle.evaluate_objective(accepted) <= verdict.objective
+    outside = accepted.copy()
+    outside[1] -= 10
+    assert oracle.evaluate_constraints(outside)[oracle.cones[0].row] > 0
+
+
+@requires_cone_platform
+def test_half_scale_flow_link_preserves_exact_feasible_point():
+    from discopt.solver import _extract_variable_info
+    from discopt.solvers._root_presolve import tighten_root_bounds_with_fbbt
+
+    m = dm.Model()
+    x = m.continuous("x", lb=0)
+    t = m.continuous("t", lb=0)
+    z = m.binary("z")
+    m.subject_to(0.5 * x <= z)
+    m.subject_to(x == 2)
+    m.subject_to(x**2 <= t * z)
+    m.minimize(t + z)
+
+    n = prepare(m)
+    assert n is not m
+    _, lo, hi, offsets, sizes = _extract_variable_info(n)
+    assert hi[0] >= 2
+    lo, hi, infeasible, _ = tighten_root_bounds_with_fbbt(n, lo, hi, offsets, sizes)
+    assert not infeasible
+    point = np.array([2.0, 4.0, 1.0])
+    assert np.all(lo <= point) and np.all(point <= hi)
+
+
+@requires_cone_platform
+def test_double_scale_flow_link_caps_the_flow():
+    m, x, _, z = model()
+    m.subject_to(2 * x <= z)
+    n = prepare(m)
+    assert n is not m
+    assert float(n._variables[0].ub) < 0.501
+
+
+@requires_cone_platform
+def test_half_scale_flow_link_pays_the_closed_label_allowance():
+    m, x, _, z = model()
+    m.subject_to(0.5 * x <= z)
+    n = prepare(m)
+    assert n is not m
+    assert n._rotated_cone_bound_evaluator.cones[0].off >= 2.2e-4
+
+
+@requires_cone_platform
+def test_verifier_relative_box_endpoint_is_in_the_outer_model():
+    from discopt.validation.feasibility import verify_point
+
+    m = dm.Model()
+    x = m.continuous("x", lb=0, ub=100)
+    t = m.continuous("t", lb=0)
+    z = m.binary("z")
+    m.subject_to(x**2 <= t * z)
+    m.minimize(t + z)
+    point = np.array([100.005, 10100.0, 1.0])
+    assert verify_point(m, point).ok
+    n = prepare(m)
+    assert n is not m
+    assert float(n._variables[0].ub) >= point[0]
+
+
+@requires_cone_platform
 def test_invalid_bound_import_and_none_result_abstain():
     m, *_ = model()
     n = prepare(m)
@@ -250,6 +401,7 @@ def test_invalid_bound_import_and_none_result_abstain():
     assert n._rotated_cone_source.finalize(r, 1e-4, 1e-6).bound is None
 
 
+@requires_cone_platform
 def test_owned_safe_bound_does_not_require_kkt_or_finite_search_value(monkeypatch):
     from discopt.solver import _apply_convex_node_safe_bounds
     from discopt.solvers.convex_node_bound import SafeBoundBudget
@@ -275,6 +427,25 @@ def test_owned_safe_bound_does_not_require_kkt_or_finite_search_value(monkeypatc
     assert np.isnan(points[0])
 
 
+def test_node_lp_receives_the_paid_affine_objective_constant(monkeypatch):
+    from discopt._relax.rotated_cone_bound import BoundOracle
+    from discopt.solvers import convex_node_bound as bounds
+
+    x = np.r_[1.0, np.full(4096, 2.0**-54)]
+    objective = {(i,): 1.0 for i in range(x.size)}
+    objective[()] = 0.375
+    oracle = BoundOracle(None, (), (), 2.0**-60, objective)
+    solve_lp = Mock(return_value=(None, None, "test LP capture"))
+    monkeypatch.setattr(bounds, "_lp_dual", solve_lp)
+
+    bounds.convex_node_safe_bound(
+        oracle, x, np.zeros_like(x), np.full_like(x, np.inf), [], []
+    )
+    lp = solve_lp.call_args.args[0]
+    assert lp.obj_const == np.nextafter(0.375, -np.inf)
+
+
+@requires_cone_platform
 def test_link_hull_support_pays_accepted_link_and_cone_errors():
     from fractions import Fraction as F
 
@@ -297,6 +468,7 @@ def test_link_hull_support_pays_accepted_link_and_cone_errors():
             assert lhs <= 0
 
 
+@requires_cone_platform
 def test_length_one_vectors_refuse_without_changing_layout():
     m = dm.Model()
     x = m.continuous("x", shape=(1,), lb=0, ub=1e6)
@@ -308,6 +480,7 @@ def test_length_one_vectors_refuse_without_changing_layout():
     assert x.shape == (1,)
 
 
+@requires_cone_platform
 def test_markers_are_opt_in_and_do_not_pollute_default_cli_output(monkeypatch, capsys):
     monkeypatch.delenv("DISCOPT_FEATURE_MARKERS", raising=False)
     m, *_ = model()
@@ -318,6 +491,7 @@ def test_markers_are_opt_in_and_do_not_pollute_default_cli_output(monkeypatch, c
     assert "[feature] name=allocationprojection applicable=1 acted=1" in capsys.readouterr().out
 
 
+@requires_cone_platform
 @pytest.mark.parametrize("price", [1.0, 10000.0])
 def test_node_propagation_preserves_accepted_outer_point(monkeypatch, price):
     import discopt.solver as solver
@@ -362,6 +536,7 @@ def test_explicit_decomposition_dispatch(monkeypatch, engine, module, entry):
         m.solve(decomposition=engine, time_limit=10)
 
 
+@requires_cone_platform
 def test_cone_retry_and_polish_use_absolute_deadline(monkeypatch):
     import discopt.solver as solver
     import discopt.solvers.nlp_pounce as pounce
@@ -401,6 +576,7 @@ def test_spatial_options_decline_cone_route(monkeypatch, options):
     m.solve(time_limit=0.1, max_nodes=1, **options)
 
 
+@requires_cone_platform
 def test_owned_callbacks_poll_the_clock_inside_a_native_iteration(monkeypatch):
     import discopt.solvers.nlp_pounce as backend
 
@@ -423,6 +599,7 @@ def test_owned_callbacks_poll_the_clock_inside_a_native_iteration(monkeypatch):
             method(*args)
 
 
+@requires_cone_platform
 def test_owned_timeout_iterate_goes_to_bounding_without_another_start(monkeypatch):
     import discopt.solver as solver
     from discopt.solvers import NLPResult, SolveStatus
@@ -447,6 +624,7 @@ def test_owned_timeout_iterate_goes_to_bounding_without_another_start(monkeypatc
     assert solve.call_count == 1
 
 
+@requires_cone_platform
 def test_callback_deadline_returns_a_finite_timeout_iterate(monkeypatch):
     import discopt.solvers.nlp_pounce as backend
     from discopt.solvers import SolveStatus
@@ -478,6 +656,7 @@ def test_callback_deadline_returns_a_finite_timeout_iterate(monkeypatch):
     assert result.objective == 0.0
 
 
+@requires_cone_platform
 def test_intermediate_deadline_recovers_the_point_value(monkeypatch):
     import discopt.solvers.nlp_pounce as backend
     from discopt.solvers import SolveStatus
@@ -507,6 +686,7 @@ def test_intermediate_deadline_recovers_the_point_value(monkeypatch):
     assert result.objective == 0.0
 
 
+@requires_cone_platform
 def test_cone_search_keeps_generic_primal_owners_out(monkeypatch):
     from discopt._relax import primal_heuristics as primal
 
@@ -523,6 +703,7 @@ def test_cone_search_keeps_generic_primal_owners_out(monkeypatch):
     dive.assert_not_called()
 
 
+@requires_cone_platform
 def test_bound_above_the_checked_incumbent_is_dropped_and_reported():
     from discopt.modeling.core import SolveResult
 
@@ -534,8 +715,11 @@ def test_bound_above_the_checked_incumbent_is_dropped_and_reported():
     # Within the ordinary gap allowance of the incumbent, but above it.
     crossed = SolveResult(status="optimal", objective=0.0, bound=5e-7, x=None)
     crossed._set_bound(5e-7, valid=True, source="bnb_tree")
+    crossed.root_bound = -1.0
+    crossed.root_gap = 1.0
     crossed = source.finalize(crossed, 1e-4, 1e-6)
     assert crossed.bound is None and not crossed.bound_valid and crossed.bound_source is None
+    assert crossed.root_bound is None and crossed.root_gap is None
     assert crossed.status == "feasible" and crossed.termination == "source_bound_conflict"
     # A bound at the incumbent still closes.
     closed = source.finalize(SolveResult(status="optimal", objective=0.0, bound=0.0, x=None),
@@ -543,6 +727,7 @@ def test_bound_above_the_checked_incumbent_is_dropped_and_reported():
     assert closed.bound == 0.0 and closed.status == "optimal"
 
 
+@requires_cone_platform
 def test_a_known_point_below_the_bound_drops_it():
     from discopt.modeling.core import SolveResult
 
@@ -552,7 +737,122 @@ def test_a_known_point_below_the_bound_drops_it():
     point = np.zeros(sum(size for _, size in source.layout))
     source.remember(point, 0.0)
     result = SolveResult(status="optimal", objective=0.0, bound=0.0, x=None)
+    result.root_bound = 0.0
+    result.root_gap = 0.0
     # The model's last solve priced below the bound: t = -1 gives -1.
     known = [np.array([0.0, -1.0, 0.0])]
     result = source.finalize(result, 1e-4, 1e-6, model=m, known=known)
     assert result.bound is None and result.termination == "source_bound_conflict"
+    assert result.root_bound is None and result.root_gap is None
+
+
+@requires_cone_platform
+def test_a_known_point_below_the_bound_drops_it_without_an_incumbent():
+    from discopt.modeling.core import SolveResult
+
+    m, *_ = model()
+    source = prepare(m)._rotated_cone_source
+    result = SolveResult(status="node_limit", bound=0.0, bound_valid=True, bound_source="bnb_tree")
+    result.root_bound = 0.0
+    result.root_gap = 1.0
+    known = [np.array([0.0, -1.0, 0.0])]
+    result = source.finalize(result, 1e-4, 1e-6, model=m, known=known)
+    assert result.status == "node_limit" and result.x is None
+    assert result.bound is None and not result.bound_valid and result.bound_source is None
+    assert result.root_bound is None and result.root_gap is None
+    assert result.gap is None and not result.gap_certified
+    assert result.termination == "source_bound_conflict"
+
+
+@requires_cone_platform
+def test_a_held_incumbent_withdraws_the_root_bound_on_its_own():
+    from discopt.modeling.core import SolveResult
+
+    m, *_ = model()
+    source = prepare(m)._rotated_cone_source
+    source.remember(np.zeros(3), 0.0)
+    result = SolveResult(status="optimal", bound=0.0, bound_valid=True)
+    result.root_bound = 5e-7
+    result.root_gap = 0.0
+
+    result = source.finalize(result, 1e-4, 1e-6, model=m)
+
+    assert result.bound == 0.0 and result.bound_valid and result.status == "optimal"
+    assert result.root_bound is None and result.root_gap is None
+
+
+@requires_cone_platform
+def test_a_known_point_withdraws_the_root_bound_without_a_final_bound():
+    from discopt.modeling.core import SolveResult
+
+    m, *_ = model()
+    source = prepare(m)._rotated_cone_source
+    result = SolveResult(status="node_limit")
+    result.root_bound = 0.0
+    result.root_gap = 1.0
+
+    result = source.finalize(result, 1e-4, 1e-6, model=m, known=[np.array([0.0, -1.0, 0.0])])
+
+    assert result.bound is None and result.status == "node_limit"
+    assert result.root_bound is None and result.root_gap is None
+
+
+@requires_cone_platform
+def test_cone_entry_checks_the_callers_initial_point(monkeypatch):
+    import discopt.solver as solver
+    from discopt.modeling.core import SolveResult
+
+    m, *_ = model()
+    search = Mock(return_value=SolveResult(status="node_limit", bound=0.0, bound_valid=True))
+    monkeypatch.setattr(solver, "_solve_nlp_bb", search)
+
+    result = solver.solve_model(m, initial_point=np.array([0.0, -1.0, 0.0]))
+
+    assert search.call_args.args[0]._rotated_cone_source.best_x is None
+    assert result.bound is None and result.termination == "source_bound_conflict"
+
+
+@requires_cone_platform
+@pytest.mark.parametrize("point", [np.zeros(3), np.array([1e6 + 1, (1e6 + 1)**2, 1])])
+def test_a_known_feasible_point_vetoes_infeasibility(point):
+    from discopt.modeling.core import SolveResult
+    from discopt.validation.feasibility import verify_point
+
+    m, *_ = model()
+    source = prepare(m)._rotated_cone_source
+    assert verify_point(m, point).ok
+    result = SolveResult(status="infeasible")
+    result.infeasibility_certificate = object()
+    result.root_bound = 0.0
+    result.root_gap = 0.0
+    result = source.finalize(result, 1e-4, 1e-6, model=m, known=[point])
+    assert result.status == "unknown" and result.x is None and not result.gap_certified
+    assert result.infeasibility_certificate is None
+    assert result.root_bound is None and result.root_gap is None
+    assert result.termination == "source_infeasibility_conflict"
+
+
+@requires_cone_platform
+def test_an_unreadable_point_cannot_veto_infeasibility():
+    from discopt.modeling.core import SolveResult
+
+    m, *_ = model()
+    source = prepare(m)._rotated_cone_source
+    result = SolveResult(status="infeasible")
+    result = source.finalize(result, 1e-4, 1e-6, model=m, known=[None, object(), np.zeros(2)])
+    assert result.status == "infeasible" and result.gap_certified
+
+
+@requires_cone_platform
+def test_a_checked_incumbent_vetoes_infeasibility():
+    from discopt.modeling.core import SolveResult
+
+    m, *_ = model()
+    source = prepare(m)._rotated_cone_source
+    point = np.zeros(3)
+    assert source.check(point, integer=True)
+    source.remember(point, 0.0)
+    result = source.finalize(SolveResult(status="infeasible"), 1e-4, 1e-6, model=m)
+    assert result.status == "feasible" and result.x == {"x": 0.0, "t": 0.0, "z": 0.0}
+    assert result.objective == 0.0 and not result.gap_certified
+    assert result.termination == "source_infeasibility_conflict"

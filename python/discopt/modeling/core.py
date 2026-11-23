@@ -6337,15 +6337,28 @@ def _onehot_transport_finish(model, result):
     finish(model, result)
 
 
+class _SolveEntry:
+    """Keep the caller's invocation available if an augmented attempt unwinds."""
+
+    def __init__(self, args, kwargs):
+        self.source_call = args, kwargs
+        self.retried = False
+
+    def __bool__(self):
+        return self.owns_model
+
+
 @_contextlib.contextmanager
-def _solve_entry_scope(fn, model):
+def _solve_entry_scope(fn, model, entry):
     """Keep the existing ownership frame and scope a solve's independent bound.
 
     Context-manager generators are suspended while the solve runs. Keeping this
     work out of the entry wrapper preserves its locals and callback stack layout.
     Model.solve also uses this wrapper, but only solve_model owns the certificate.
     """
-    with _solve_owns_model(model) as owner:
+    with _contextlib.ExitStack() as attempts, _solve_owns_model(model) as owner:
+        entry.attempts = attempts
+        entry.owns_model = owner
         frustrated = _frustrated_cycles.enabled()
         if frustrated:
             _frustrated_cycles.begin(model)
@@ -6354,9 +6367,9 @@ def _solve_entry_scope(fn, model):
                 from discopt.solver import _nuclear_bound_scope
 
                 with _nuclear_bound_scope():
-                    yield owner
+                    yield entry
             else:
-                yield owner
+                yield entry
         finally:
             if frustrated:
                 _frustrated_cycles.end(model)
@@ -6367,6 +6380,27 @@ def _retain_solve_entry_bound(fn, result):
         from discopt.solver import _retain_nuclear_result
 
         _retain_nuclear_result(result)
+
+
+def _shared_service_install(attempts, model, rows):
+    from discopt._relax.shared_service import unlifted_attempt
+
+    model._constraints.extend(rows)
+    attempts.enter_context(unlifted_attempt(rows))
+
+
+def _shared_service_default_solver(bound, kwargs):
+    return bound.arguments.get("solver", kwargs.get("solver")) is None
+
+
+def _shared_service_call(limit, started, args, kwargs):
+    if limit is None:
+        return args, kwargs
+    remaining = max(0.0, limit - (_time.perf_counter() - started))
+    # Both solve entries take time_limit immediately after the model.
+    if args:
+        return (remaining,) + args[1:], kwargs
+    return args, {**kwargs, "time_limit": remaining}
 
 
 def _solve_leaves_model_unchanged(fn):
@@ -6425,59 +6459,61 @@ def _solve_leaves_model_unchanged(fn):
 
     @_functools.wraps(fn)
     def wrapper(model, *args, **kwargs):
-        with _solve_entry_scope(fn, model) as owner:
-            try:
-                result = (
-                    _lowdim_try_solve(model, args, kwargs)
-                    if owner and _LOWDIM_AVAILABLE and _solve_features.enabled(_solve_features.LOWDIM)
-                    else None
-                )
-                if result is None and owner and _LOCATION_ALLOCATION_AVAILABLE:
-                    result, args, kwargs = _location_allocation_step(model, fn, args, kwargs)
-                if result is None and owner and _EXCLUSIVE_REGION_POINTS_AVAILABLE:
-                    _exclusive_regions_prepare(model, args, kwargs, fn.__name__)
-                if result is None and owner and _TOURS_AVAILABLE:
-                    args, kwargs = _tours_prepare(model, fn, args, kwargs)
-                if result is None and owner and _solve_features.enabled(_solve_features.SHARED_SERVICE):
-                    import inspect
-                    from discopt._relax.shared_service import prepare
-
-                    bound = inspect.signature(fn).bind(model, *args, **kwargs)
-                    bound.apply_defaults()
-                    allowance = bound.arguments.get("time_limit")
-                    limit = float(allowance) if allowance is not None else None
-                    if limit is None or limit > 0:
-                        started = _time.perf_counter()
-                        rows = prepare(model)
-                        if rows:
-                            model._constraints.extend(rows)
-                            if limit is not None:
-                                allowance = limit - (_time.perf_counter() - started)
-                                # Both solve entries take time_limit immediately after
-                                # the model. Keep all other arguments in their original
-                                # form so ordinary option validators still see them.
-                                if args:
-                                    args = (allowance,) + args[1:]
-                                else:
-                                    kwargs = {**kwargs, "time_limit": allowance}
-                if result is None and _ONEHOT_TRANSPORT_ENABLED and owner:
-                    result, args, kwargs = _onehot_transport_step(model, fn, args, kwargs)
+        owner = _SolveEntry(args, kwargs)
+        while True:
+            with _solve_entry_scope(fn, model, owner) as owner:
                 try:
-                    if result is None and owner and _TRIM_LOSS_CELLS and _solve_features.enabled(_solve_features.TRIM_LOSS):
-                        result, args, kwargs = _trim_loss_step(model, fn, args, kwargs)
-                    if result is None:
-                        result = fn(model, *args, **kwargs)
+                    result = (
+                        _lowdim_try_solve(model, args, kwargs)
+                        if owner and _LOWDIM_AVAILABLE and _solve_features.enabled(_solve_features.LOWDIM)
+                        else None
+                    )
+                    if result is None and owner and _LOCATION_ALLOCATION_AVAILABLE:
+                        result, args, kwargs = _location_allocation_step(model, fn, args, kwargs)
+                    if result is None and owner and _EXCLUSIVE_REGION_POINTS_AVAILABLE:
+                        _exclusive_regions_prepare(model, args, kwargs, fn.__name__)
+                    if result is None and owner and _TOURS_AVAILABLE:
+                        args, kwargs = _tours_prepare(model, fn, args, kwargs)
+                    if (
+                        result is None and owner and not owner.retried
+                        and _solve_features.enabled(_solve_features.SHARED_SERVICE)
+                    ):
+                        import inspect
+                        from discopt._relax.shared_service import prepare
+
+                        bound = inspect.signature(fn).bind(model, *args, **kwargs)
+                        bound.apply_defaults()
+                        allowance = bound.arguments.get("time_limit")
+                        limit = float(allowance) if allowance is not None else None
+                        if (limit is None or limit > 0) and _shared_service_default_solver(bound, kwargs):
+                            started = _time.perf_counter()
+                            rows = prepare(model)
+                            if rows:
+                                _shared_service_install(owner.attempts, model, rows)
+                                args, kwargs = _shared_service_call(limit, started, args, kwargs)
+                    if result is None and _ONEHOT_TRANSPORT_ENABLED and owner:
+                        result, args, kwargs = _onehot_transport_step(model, fn, args, kwargs)
+                    try:
+                        if result is None and owner and _TRIM_LOSS_CELLS and _solve_features.enabled(_solve_features.TRIM_LOSS):
+                            result, args, kwargs = _trim_loss_step(model, fn, args, kwargs)
+                        if result is None:
+                            result = fn(model, *args, **kwargs)
+                    finally:
+                        if _ONEHOT_TRANSPORT_ENABLED and owner:
+                            _onehot_transport_finish(model, result)
+                    if owner and _TRIM_LOSS_CELLS and _solve_features.enabled(_solve_features.TRIM_LOSS):
+                        result = _trim_loss_finish(model, result)
+                    _retain_solve_entry_bound(fn, result)
+                    if owner and _EXCLUSIVE_REGION_POINTS_AVAILABLE:
+                        _exclusive_regions_finish(model, result)
                 finally:
-                    if _ONEHOT_TRANSPORT_ENABLED and owner:
-                        _onehot_transport_finish(model, result)
-                if owner and _TRIM_LOSS_CELLS and _solve_features.enabled(_solve_features.TRIM_LOSS):
-                    result = _trim_loss_finish(model, result)
-                _retain_solve_entry_bound(fn, result)
-                if owner and _EXCLUSIVE_REGION_POINTS_AVAILABLE:
-                    _exclusive_regions_finish(model, result)
-            finally:
-                if owner and _EXCLUSIVE_REGION_POINTS_AVAILABLE:
-                    _exclusive_regions_cleanup(model)
+                    if owner and _EXCLUSIVE_REGION_POINTS_AVAILABLE:
+                        _exclusive_regions_cleanup(model)
+                break
+            # Only this attempt's rewrite refusal is suppressed, after ownership
+            # has restored the rows and bounds used by the source retry.
+            owner.retried = True
+            args, kwargs = _shared_service_call(limit, started, *owner.source_call)
         if owner and _LOCATION_ALLOCATION_AVAILABLE:
             result = _location_allocation_finish(model, result)
         if owner and _TOURS_AVAILABLE:

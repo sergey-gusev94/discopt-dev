@@ -267,6 +267,49 @@ def test_unrecognized_model_preserves_exact_call_options(monkeypatch):
     assert received == [{}]
 
 
+def test_recentred_twin_reports_refusal_and_runs_plain_solve(monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    from discopt.solvers._publication import recentred_inner
+
+    m = ratio_model()
+    assert fh.attempt(m, 10).applicable
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+
+    def attempt(*args, **kwargs):
+        raise AssertionError("attempt called")
+
+    received = []
+    result = SimpleNamespace(solver_stats={})
+
+    def native(
+        model, time_limit=10, gap_tolerance=1e-4, abs_gap_tolerance=None,
+        threads=1, deterministic=True, max_nodes=5,
+    ):
+        received.append((model, time_limit))
+        return result
+
+    monkeypatch.setattr(fh, "attempt", attempt)
+    kwargs = {"time_limit": 7}
+    with pytest.raises(AssertionError, match="attempt called"):
+        fh.solve_with_fractional(native, m, (), kwargs)
+    assert received == []
+    capsys.readouterr()
+
+    def check_refusal():
+        received.clear()
+        assert fh.solve_with_fractional(native, m, (), kwargs) is result
+        assert received == [(m, 7)]
+        assert result.solver_stats["fractional/refusal"] == "recentred twin"
+        line, = capsys.readouterr().out.splitlines()
+        assert line.startswith("[feature] name=fractional-homogenization applicable=0 acted=0 seconds=")
+
+    with recentred_inner():
+        check_refusal()
+    m._recentre_inner = True
+    check_refusal()
+
+
 def test_construction_budget_stops_before_lp_acquisition(monkeypatch):
     m = ratio_model()
     for _ in range(60):

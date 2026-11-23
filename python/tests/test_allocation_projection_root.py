@@ -813,7 +813,11 @@ def test_cone_bound_keeps_main_highs_threads_when_master_off(monkeypatch, master
     pytest.importorskip("highspy")
     import discopt.solvers.convex_node_bound as bounds
     import discopt.solvers.lp_milp_highs as lp
+    from discopt._relax.integer_quadratic import _libm_premise
     from discopt._relax.rotated_cone import prepare
+
+    if not _libm_premise():
+        pytest.skip("requires the rotated-cone libm premise")
 
     m, *_ = family(True)
     cone = prepare(m)

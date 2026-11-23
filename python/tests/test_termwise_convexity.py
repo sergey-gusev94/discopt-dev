@@ -1,6 +1,7 @@
 """Exact block decisions, scoped proofs, and independently enclosed planes."""
 
 from fractions import Fraction as Q
+from copy import copy
 import math
 import time
 
@@ -354,6 +355,151 @@ def test_serialization_rebuilds_proofs_in_the_new_model():
     assert prepare(restored).acted
 
 
+def _log_product_model():
+    model = dm.Model()
+    x = model.continuous("x", lb=-1, ub=1)
+    t = model.continuous("t", lb=1, ub=2)
+    atom = dm.log((x + 2) * t)
+    model.minimize(-atom)
+    return model, x, atom
+
+
+def test_late_spatial_classification_drops_termwise_verdict(monkeypatch):
+    from discopt import solver
+
+    model, _, _ = _log_product_model()
+    classify = solver._classify_model_convexity
+    verdicts = []
+
+    def record_classification(current, **kwargs):
+        verdict = classify(current, **kwargs)
+        if current is model:
+            verdicts.append((kwargs.get("_allow_termwise", True), verdict[:2]))
+        return verdict
+
+    monkeypatch.setattr(solver, "_classify_model_convexity", record_classification)
+    solver.solve_model(
+        model, time_limit=12, max_nodes=2, threads=1, deterministic=True,
+        skip_convex_check=True, lazy_constraints=lambda *_: [],
+    )
+    assert (True, (True, True)) in verdicts
+    assert verdicts[-1] == (False, (True, False))
+
+
+def test_failed_local_nlp_does_not_pass_termwise_verdict_to_nlp_bb(monkeypatch):
+    from discopt import solver
+
+    model, _, _ = _log_product_model()
+    solve_continuous = solver._solve_continuous
+    solve_nlp_bb = solver._solve_nlp_bb
+    failed_once = False
+    nlp_bb_verdicts = []
+
+    def fail_first_local_nlp(*args, **kwargs):
+        nonlocal failed_once
+        if not failed_once:
+            failed_once = True
+            return solver.SolveResult(status="error", x=None, objective=None)
+        return solve_continuous(*args, **kwargs)
+
+    def record_nlp_bb(*args, **kwargs):
+        nlp_bb_verdicts.append(kwargs.get("precomputed_is_convex"))
+        return solve_nlp_bb(*args, **kwargs)
+
+    monkeypatch.setattr(solver, "_solve_continuous", fail_first_local_nlp)
+    monkeypatch.setattr(solver, "_solve_nlp_bb", record_nlp_bb)
+    solver.solve_model(
+        model, time_limit=12, max_nodes=2, threads=1, deterministic=True,
+        skip_convex_check=True,
+    )
+    assert failed_once
+    assert True not in nlp_bb_verdicts
+
+
+def _denominator_model():
+    source, x, atom = _log_product_model()
+    y = source.continuous("y", lb=1e12, ub=2e12)
+    source.subject_to(x / y <= 0)
+    return source, atom
+
+
+def test_cleared_row_cannot_supply_termwise_allowances_for_its_source():
+    import numpy as np
+
+    from discopt._relax.convexity.termwise import certificate_for, verified_bound
+    from discopt._relax.factorable_reform import factorable_reformulate
+    from discopt.solvers import _publication
+    from discopt.validation.feasibility import verify_point
+
+    source, atom = _denominator_model()
+    cleared = factorable_reformulate(source, clear_only=True)
+    assert cleared is not source
+
+    point = np.array([0.01, 2.0, 1e12])
+    assert verify_point(source, point).ok
+    assert not verify_point(cleared, point).ok
+    # The cleared row is an ordinary affine premise when solved in its own
+    # right. Neither its proof nor a previously cached one applies after lift.
+    assert prepare(cleared).acted
+    assert certificate_for(atom, cleared) is not None
+    scope = _publication.open_solve_route()
+    try:
+        _publication.apply_lift(source, cleared)
+        assert certificate_for(atom, cleared) is None
+        assert verified_bound(cleared, [0.0, 2.0, 1e12], time.perf_counter() + 5) is None
+        assert prepare(cleared) is None
+    finally:
+        _publication.close_solve_route(scope)
+
+
+def test_solve_refuses_termwise_proofs_after_denominator_clearing(monkeypatch):
+    from discopt._relax.convexity import termwise
+    from discopt.solvers import _publication
+
+    model, _ = _denominator_model()
+    prepare_proof = termwise.prepare
+    verify_bound = termwise.verified_bound
+    preparations_after_lift = []
+    bounds_after_lift = []
+
+    def record_preparation(current, *args, **kwargs):
+        state = prepare_proof(current, *args, **kwargs)
+        if _publication.is_lifted():
+            preparations_after_lift.append(state)
+        return state
+
+    def record_bound(current, *args, **kwargs):
+        bound = verify_bound(current, *args, **kwargs)
+        if _publication.is_lifted():
+            bounds_after_lift.append(bound)
+        return bound
+
+    monkeypatch.setattr(termwise, "prepare", record_preparation)
+    monkeypatch.setattr(termwise, "verified_bound", record_bound)
+    result = model.solve(time_limit=12, max_nodes=2, threads=1, deterministic=True)
+    assert preparations_after_lift and all(state is None for state in preparations_after_lift)
+    assert all(bound is None for bound in bounds_after_lift)
+    assert result.algorithm_route.startswith("spatial")
+
+
+def test_shallow_copy_cannot_use_source_proof_state():
+    from discopt._relax.convexity.termwise import certificate_for, verified_bound
+
+    model, _, atom = _log_product_model()
+    assert prepare(model).acted
+    point = [0.0, 2.0]
+    deadline = time.perf_counter() + 5
+    assert certificate_for(atom, model) is not None
+    assert valid_context(model, point)
+    assert verified_bound(model, point, deadline) is not None
+
+    copied = copy(model)
+    assert copied._termwise_proofs is model._termwise_proofs
+    assert certificate_for(atom, copied) is None
+    assert not valid_context(copied, point)
+    assert verified_bound(copied, point, deadline) is None
+
+
 def test_expired_context_does_not_inspect_rows_and_all_visits_are_charged():
     class Untouchable:
         def __iter__(self):
@@ -447,6 +593,31 @@ def test_activity_marker_ends_after_seconds(monkeypatch, capsys):
         r"\[feature\] name=termwiseconvexity applicable=1 acted=1 seconds=\d+\.\d+\n",
         capsys.readouterr().out,
     )
+
+
+def test_recentred_twin_clears_proofs_and_reports_refusal(monkeypatch, capsys):
+    from discopt.solvers._publication import recentred_inner
+
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    m = dm.Model()
+    t = m.continuous("t", lb=1, ub=2)
+    x = m.continuous("x", lb=1, ub=2)
+    m.minimize(-dm.log(t*x))
+
+    def check_refusal():
+        assert prepare(m) is None
+        assert m._termwise_proofs is None
+        line, = capsys.readouterr().out.splitlines()
+        assert line.startswith("[feature] name=termwiseconvexity applicable=0 acted=0 seconds=")
+
+    assert prepare(m) is not None
+    capsys.readouterr()
+    with recentred_inner():
+        check_refusal()
+    assert prepare(m) is not None
+    capsys.readouterr()
+    m._recentre_inner = True
+    check_refusal()
 
 
 def test_outer_box_checks_size_during_scaled_row_accumulation():

@@ -1,6 +1,8 @@
 """Observable bounds, exact structure refusals, and independent numerical oracles."""
 
 import math
+from contextlib import contextmanager
+from dataclasses import replace
 from decimal import Context, Decimal
 from fractions import Fraction as F
 
@@ -10,6 +12,8 @@ import pytest
 from discopt import Model
 from discopt._relax import composite_envelopes as ce
 from discopt._relax.uniform_relax import _get_analysis_cache, build_uniform_relaxation
+from discopt.modeling.core import Constant, SolveResult, SumOverExpression
+from discopt.solvers import _publication
 
 
 def test_emitted_marker_ends_after_seconds(monkeypatch, capsys):
@@ -74,6 +78,29 @@ def test_real_column_and_linear_link(monkeypatch):
     # reading a range off an unrelated private auxiliary.
     assert 1 / math.e - 1e-6 <= -result.bound < 0.369
     assert any(u < 0.369 and u >= 1 / math.e for lower, u in relaxation.model._bounds[2:])
+
+
+def test_twins_use_ordinary_column_ranges(monkeypatch):
+    from discopt.modeling._recentre import recentre
+    from discopt.solvers._publication import recentred_inner
+
+    m = Model()
+    x = m.continuous("x", lb=1000, ub=1008)
+    y = m.continuous("y", lb=-10, ub=10)
+    z = x - 1000
+    m.subject_to(y == z * dm.exp(-z))
+    m.maximize(y)
+    rc = recentre(m, ratio=100)
+    assert rc is not None
+    twin = rc.model
+
+    monkeypatch.setenv("DISCOPT_COMPOSITE_ENVELOPES", "0")
+    ordinary = build_uniform_relaxation(twin).model._bounds
+    monkeypatch.setenv("DISCOPT_COMPOSITE_ENVELOPES", "1")
+    certified = build_uniform_relaxation(twin).model._bounds
+    assert certified != ordinary
+    with recentred_inner():
+        assert build_uniform_relaxation(twin).model._bounds == ordinary
 
 
 @pytest.mark.parametrize(
@@ -147,6 +174,33 @@ def test_literal_capture_nonideal_profile_and_exact_centre():
     assert lam.lo >= 0
 
 
+def test_twin_refuses_radial_capture_and_cached_root_bound():
+    from discopt.solvers._publication import recentred_inner
+
+    m = _radial_model()
+    lb, ub = [-2, -2], [2, 2]
+    with _radial_search(m):
+        with recentred_inner():
+            ce.prepare_radial(m)
+        assert not ce._STATE.get().radial_cache
+        ce.prepare_radial(m)
+        ce._STATE.get().exact = 980_000
+        assert ce.root_certificate(m, lb, ub) is not None
+        assert ce.keep_literal_objective(m)
+        tree = _SeedTree()
+        ce.seed_radial_root(m, lb, ub, tree, None)
+        assert len(tree.published) == 1
+        twin_tree = _SeedTree()
+        with recentred_inner():
+            assert ce.root_certificate(m, lb, ub) is None
+            assert not ce.keep_literal_objective(m)
+            ce.seed_radial_root(m, lb, ub, twin_tree, None)
+        assert twin_tree.published == []
+        m._recentre_inner = True
+        assert ce.root_certificate(m, lb, ub) is None
+        assert not ce.keep_literal_objective(m)
+
+
 def test_almost_matching_profile_is_refused():
     with pytest.raises(ce.Refuse, match="cancellation"):
         ce.capture_radial(_radial_model(profile_a=math.nextafter(2.0, math.inf)), ce.Budget())
@@ -197,7 +251,7 @@ def test_switch_does_not_reuse_other_mode_bounds(monkeypatch):
 
 def test_only_completed_certificate_can_preserve_literal_model():
     m = _radial_model()
-    with ce.solve_scope():
+    with _radial_search(m):
         ce.prepare_radial(m)
         assert not ce.keep_literal_objective(m)
         ce._STATE.get().exact = 980_000
@@ -299,6 +353,7 @@ def test_literal_identity_does_not_expand_shared_dag():
 def test_scalar_covers_native_bound_allowance(monkeypatch):
     monkeypatch.setenv("DISCOPT_COMPOSITE_ENVELOPES", "1")
     from types import SimpleNamespace
+
     from discopt.solver import _point_within_variable_box
 
     m = Model()
@@ -348,18 +403,43 @@ def test_explicit_zero_in_radial_radius():
     assert ce.capture_radial(m, ce.Budget()).atoms
 
 
+class _SeedTree:
+    def __init__(self, *, finished=False):
+        self.published = []
+        self.price = None
+        self.finished = finished
+
+    def incumbent(self):
+        return None if self.price is None else (None, self.price)
+
+    def seed_root_bound(self, lower):
+        self.published.append(lower)
+
+    def is_finished(self):
+        return self.finished
+
+
+@contextmanager
+def _radial_search(model, *, capture_starts=True):
+    _publication.open_feature_bounds(model)
+    route = _publication.open_solve_route()
+    try:
+        with ce.solve_scope():
+            if capture_starts:
+                ce.capture_radial_starts(model, None, None)
+            yield
+    finally:
+        _publication.close_solve_route(route)
+        _publication.close_feature_bounds(model)
+
+
 @pytest.mark.parametrize("finished", [False, True])
 def test_continuation_stops_on_native_completion_or_stalled_cover(monkeypatch, finished):
     m = _profile_model()
-    calls, published = [], []
-
-    class Tree:
-        def is_finished(self):
-            return finished
-        def seed_root_bound(self, lower):
-            published.append(lower)
-
+    tree = _SeedTree(finished=finished)
+    calls = []
     certificate = ce.RootCertificate(-2.0, (0,), ((-1.0, 9.0),), 3)
+
     def proposal(*args, **kwargs):
         calls.append(kwargs.get("refine", False))
         # Simulate a child that consumed work, but could not certify. The parent
@@ -368,11 +448,130 @@ def test_continuation_stops_on_native_completion_or_stalled_cover(monkeypatch, f
         return certificate
 
     monkeypatch.setattr(ce, "root_certificate", proposal)
-    with ce.solve_scope():
-        ce.refine_after_root(m, [0.0], [8.0], Tree(), None)
-        ce.refine_after_root(m, [0.0], [8.0], Tree(), None)
-    assert calls == ([] if finished else [False, True])
-    assert published == ([] if finished else [-2.0])
+    with _radial_search(m):
+        ce.seed_radial_root(m, [0.0], [8.0], tree, None)
+        ce.refine_after_root(m, [0.0], [8.0], tree, None)
+        ce.refine_after_root(m, [0.0], [8.0], tree, None)
+    assert calls == ([False] if finished else [False, False, True])
+    assert tree.published == [-2.0]
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_radial_seed_refuses_a_cheaper_entry_point(monkeypatch, warm):
+    m = _steep_radial_model()
+    tree = _SeedTree()
+    point = np.array([1.001])
+    overprice = math.nextafter(_native_objective(m, point), math.inf)
+    certificate = ce.RootCertificate(overprice, (0,), ((1.0, 1.001),), 1)
+    monkeypatch.setattr(ce, "root_certificate", lambda *a, **kw: certificate)
+
+    with _radial_search(m):
+        ce.capture_radial_starts(m, None if warm else point, {"x": point} if warm else None)
+        ce.seed_radial_root(m, [1.0], [1.001], tree, None)
+        assert tree.published == []
+        assert not ce._STATE.get().acted
+
+
+@pytest.mark.parametrize("cheaper_start", [False, True])
+def test_radial_literal_retention_counts_as_action(cheaper_start):
+    m = _steep_radial_model()
+    point = np.array([1.001])
+    with _radial_search(m):
+        ce.capture_radial_starts(m, point, None)
+        ce.prepare_radial(m)
+        certificate = ce.root_certificate(m, [1.0], [1.001])
+        assert certificate is not None
+        state = ce._STATE.get()
+        if cheaper_start:
+            key = id(m._objective.expression)
+            expr, variables, radial, _ = state.radial_cache[key]
+            overprice = math.nextafter(_native_objective(m, point), math.inf)
+            state.radial_cache[key] = expr, variables, radial, replace(certificate, lower=overprice)
+        assert ce.keep_literal_objective(m) is (not cheaper_start)
+        assert state.acted is (not cheaper_start)
+
+
+def test_radial_refuses_without_captured_starts():
+    m = _steep_radial_model()
+    tree = _SeedTree()
+    with _radial_search(m, capture_starts=False):
+        ce.prepare_radial(m)
+        assert ce.root_certificate(m, [1.0], [1.001]) is not None
+        assert not ce.keep_literal_objective(m)
+        ce.seed_radial_root(m, [1.0], [1.001], tree, None)
+        assert not tree.published
+        assert not ce._STATE.get().acted
+
+
+@pytest.mark.parametrize("point_key", ["initial_point", "warm_start"])
+@pytest.mark.parametrize("native_options", [None, "pounce_options", "ipopt_options"])
+def test_solve_model_radial_entry_points(monkeypatch, tmp_path, point_key, native_options):
+    from discopt.solver import solve_model
+
+    monkeypatch.setenv("DISCOPT_COMPOSITE_ENVELOPES", "1")
+    seed = ce.seed_feature_bound
+    seen = []
+
+    def observe(*args, starts, **kwargs):
+        seen.append(starts)
+        return seed(*args, starts=starts, **kwargs)
+
+    monkeypatch.setattr(ce, "seed_feature_bound", observe)
+    point = np.array([1.0005])
+    options = {point_key: point if point_key == "initial_point" else {"x": point}}
+    if native_options:
+        options[native_options] = {"nlp_native": True}
+    path = tmp_path / "radial.nl"
+    _steep_radial_model().to_nl(path)
+    model = dm.from_nl(str(path))
+    solve_model(
+        model, time_limit=10, max_nodes=2, threads=1, skip_convex_check=True,
+        lazy_constraints=lambda ctx, model: [], **options,
+    )
+    if native_options:
+        assert not seen
+    else:
+        assert seen
+        for starts in seen:
+            assert len(starts) == 1
+            np.testing.assert_array_equal(starts[0], point)
+
+
+@pytest.mark.parametrize("refinement_allowed", [False, True])
+def test_radial_seed_and_refinement_are_recorded_and_guarded(monkeypatch, refinement_allowed):
+    m = _profile_model()
+    tree = _SeedTree()
+
+    def proposal(*args, refine=False):
+        return ce.RootCertificate(1.0 if refine else 0.0, (0,), ((-1.0, 9.0),), 1 + refine)
+
+    monkeypatch.setattr(ce, "root_certificate", proposal)
+    with _radial_search(m):
+        ce.seed_radial_root(m, [0.0], [8.0], tree, None)
+        # Accept the refinement only while no incumbent beats it.
+        tree.price = 2.0 if refinement_allowed else 0.5
+        ce.refine_after_root(m, [0.0], [8.0], tree, None)
+        assert tree.published == ([0.0, 1.0] if refinement_allowed else [0.0])
+        # The final check withdraws a result that used a crossed seed even
+        # when the seed's value is absent from the published bounds.
+        _publication.observe_price(0.5 if refinement_allowed else -1.0)
+        result = SolveResult(status="optimal", objective=0.5, bound=0.25, x={"x": np.array(0.5)})
+        result.root_bound = 0.25
+        assert _publication.check_feature_bounds(m, result) == ["composite"]
+        assert result.status == "feasible"
+        assert result.bound is None and result.root_bound is None
+
+
+def test_radial_seed_refuses_after_a_model_rewrite():
+    m = _steep_radial_model()
+    tree = _SeedTree()
+    with _radial_search(m):
+        ce.prepare_radial(m)
+        assert ce.root_certificate(m, [1.0], [1.001]) is not None
+        _publication.apply_lift(m, Model())
+        assert not ce.keep_literal_objective(m)
+        ce.seed_radial_root(m, [1.0], [1.001], tree, None)
+        assert tree.published == []
 
 
 def test_radial_recapture_discards_previous_sense_cover():
@@ -639,11 +838,81 @@ def test_radial_root_pays_tape_distribution_of_constant_scales():
     assert certificate.lower <= _native_objective(m, [0.5])
 
 
+@pytest.mark.parametrize("arena", ["0", "1"])
+@pytest.mark.parametrize("prefix", ["shared", "division", "zero", "maximize", "singleton"])
+def test_radial_prefix_charge_bounds_native_tape(monkeypatch, arena, prefix):
+    monkeypatch.setenv("DISCOPT_ARENA_TAPE", arena)
+    m = Model()
+    x = m.continuous("x", lb=1.0, ub=1.001)
+    r = dm.sqrt(x**2)
+    kernel = (1 + r) * dm.exp(-r)
+    summand = 2.0**30 + x
+    if prefix == "shared":
+        objective = 0.25 * (summand + summand) + kernel
+    elif prefix == "division":
+        objective = (summand + kernel) / 3.0
+    elif prefix == "zero":
+        objective = Constant(0.0) * (summand + kernel) + kernel
+    elif prefix == "maximize":
+        objective = 0.25 * (summand + kernel)
+    else:
+        objective = SumOverExpression([Constant(0.25)]) * (summand + kernel)
+    maximize = prefix == "maximize"
+    (m.maximize if maximize else m.minimize)(objective)
+
+    with ce.solve_scope():
+        ce.prepare_radial(m)
+        certificate = ce.root_certificate(m, [1.0], [1.001])
+    assert certificate is not None
+    for point in [1.0, 1.0005, 1.001]:
+        native = _native_objective(m, [point])
+        assert certificate.lower <= (-native if maximize else native)
+
+
+def _cancelling_radial_model(scale, constant, singleton_sum):
+    m = Model()
+    x = m.continuous("x", lb=1.0, ub=1.001)
+    r = dm.sqrt(x**2)
+    a = Constant(constant)
+    scale = Constant(scale)
+    if singleton_sum:
+        scale = SumOverExpression([scale])
+    m.minimize(scale * (a - a) + (1 + r) * dm.exp(-r))
+    return m
+
+
+@pytest.mark.parametrize("arena", ["0", "1"])
+def test_radial_prefix_charge_is_finite_for_large_cancelling_terms(monkeypatch, arena):
+    monkeypatch.setenv("DISCOPT_ARENA_TAPE", arena)
+    m = _cancelling_radial_model(1e110, 1e115, False)
+    state = ce.Budget()
+    radial = ce.capture_radial(m, state)
+    error = ce.evaluation_error(m, radial, state)
+    native = Decimal.from_float(_native_objective(m, [1.0]))
+    oracle = Context(prec=80)
+    exact = oracle.multiply(2, oracle.exp(Decimal(-1)))
+    assert error.is_finite()
+    assert abs(oracle.subtract(native, exact)) <= error
+
+
+@pytest.mark.parametrize("singleton_sum", [False, True])
+def test_radial_root_refuses_overflow_in_distributed_cancelling_terms(singleton_sum):
+    # POUNCE distributes the scale over the two cancelling terms, which
+    # overflow. The old evaluation scale cap also refused this case.
+    from discopt._tape_nlp_evaluator import make_evaluator
+
+    m = _cancelling_radial_model(1e150, 1e159, singleton_sum)
+    assert not math.isfinite(make_evaluator(m).evaluate_objective(np.array([1.0])))
+    with ce.solve_scope():
+        ce.prepare_radial(m)
+        assert ce.root_certificate(m, [1.0], [1.001]) is None
+
+
 def test_radial_premise_is_rechecked_before_reuse():
     # Reviewer's case: a row the tape cannot compile, added after capture,
     # moves pricing to another evaluator; the certificate is no longer used.
     m = _steep_radial_model()
-    with ce.solve_scope():
+    with _radial_search(m):
         ce.prepare_radial(m)
         assert ce.root_certificate(m, [1.0], [1.001]) is not None
         assert ce.keep_literal_objective(m)

@@ -200,34 +200,21 @@ def test_explicit_route_and_marker_contract(monkeypatch, capsys):
 
 
 @pytest.mark.parametrize(
-    "version,rounding,accept",
+    "version,standard,accept",
     [
-        (b"2.34", 0, True),
-        (b"2.39", 0, True),
-        (b"2.28", 0, False),
-        (b"2.40", 0, False),
-        (b"2.34", 1024, False),
+        ("2.34", True, True),
+        ("2.39", True, True),
+        ("2.28", True, False),
+        ("2.40", True, False),
+        ("2.34", False, False),
     ],
 )
-def test_server_and_local_arithmetic_contract(monkeypatch, version, rounding, accept):
-    import ctypes
-    import platform
-
+def test_server_and_local_arithmetic_contract(monkeypatch, version, standard, accept):
     from discopt._relax.dual_gap_budgets import check_arithmetic_environment
+    from discopt.solvers import _float_environment
 
-    class Function:
-        def __init__(self, value):
-            self.value = value
-
-        def __call__(self):
-            return self.value
-
-    class Libc:
-        gnu_get_libc_version = Function(version)
-        fegetround = Function(rounding)
-
-    monkeypatch.setattr(ctypes, "CDLL", lambda _: Libc())
-    monkeypatch.setattr(platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(_float_environment, "glibc_version", lambda: version)
+    monkeypatch.setattr(_float_environment, "standard_float_environment", lambda: standard)
     if accept:
         check_arithmetic_environment()
     else:
@@ -255,7 +242,7 @@ def test_actual_x86_subnormal_modes_refuse_and_restore(mask):
     changed = ctypes.create_string_buffer(bytes(raw))
     try:
         assert libc.fesetenv(changed) == 0
-        with pytest.raises(Refuse, match="subnormal"):
+        with pytest.raises(Refuse, match="floating-point environment"):
             check_arithmetic_environment()
     finally:
         assert libc.fesetenv(saved) == 0

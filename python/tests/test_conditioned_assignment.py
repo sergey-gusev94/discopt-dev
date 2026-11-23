@@ -272,6 +272,30 @@ def test_native_complete_search_and_owner_cleanup(monkeypatch, entry):
     assert m not in ca._sessions
 
 
+def test_shift_to_binary_box_does_not_admit_twin_certificate():
+    from discopt.modeling._recentre import recentre
+    from discopt.solvers._publication import recentred_inner
+
+    m = Model()
+    shifted_a = m.integer("a", lb=1000, ub=1001)
+    a = shifted_a - 1000
+    b, c, d = [m.binary(name) for name in ("b", "c", "d")]
+    for row in (a+b == 1, -a+c == 0, -b+d == 0, -c-d == -1):
+        m.subject_to(row)
+    m.minimize(2*a+5*b+3*c+d+2*a*c-3*b*d)
+    rc = recentre(m, ratio=100)
+    assert rc is not None
+    twin = rc.model
+    solve = inspect.unwrap(Model.solve)
+    options = {"time_limit": 5}
+    result, _, _ = ca.step(twin, solve, (), options)
+    assert result is not None and result.algorithm_route == "onehot-transport-floor"
+    with recentred_inner():
+        result, args, kwargs = ca.step(twin, solve, (), options)
+    assert result is None and args == () and kwargs is options
+    assert twin not in ca._sessions
+
+
 def test_retained_span_can_exceed_conditioned_floor():
     n, labels = 16, 4
     rows = [({4*k+a: 1 for a in range(labels)}, 1, 1) for k in range(4)]

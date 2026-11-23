@@ -5,7 +5,6 @@ import os
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
 
 import discopt.modeling as dm
 import discopt.modeling.core as core
@@ -34,11 +33,6 @@ def test_owner_frame_matches_main_after_a_refusal(monkeypatch):
         13, (), ("fn",), 8
     )
 
-    @contextmanager
-    def scope(fn, model):
-        yield True
-
-    monkeypatch.setattr(core, "_solve_entry_scope", scope)
     monkeypatch.setattr(core, "_LOCATION_ALLOCATION_AVAILABLE", False)
     monkeypatch.setattr(core, "_EXCLUSIVE_REGION_POINTS_AVAILABLE", False)
     monkeypatch.setattr(core, "_TOURS_AVAILABLE", False)

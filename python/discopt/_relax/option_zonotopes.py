@@ -315,41 +315,20 @@ def capture(model, work):
             continue
         rhs = rational(con.rhs) - c
         sense = getattr(con.sense, "value", con.sense)
-        for sign in (
-            [1, -1] if sense == "==" else [1] if sense == "<=" else [-1] if sense == ">=" else []
-        ):
+        signs = [1, -1] if sense == "==" else [1] if sense == "<=" else [-1] if sense == ">=" else []
+        for sign in signs:
             rows.append(Row({i: sign * v for i, v in a.items()}, sign * rhs, mag, cmag, operations, underflow))
     return rows, lb, ub, integer, columns
 
 
 def _check_environment():
     """Premises of the binary64 error bound; do not change the caller's mode."""
-    import ctypes
-    import platform
-    import sys
+    from discopt.solvers._float_environment import standard_float_environment
 
-    if sys.platform != "linux" or platform.machine() not in ("x86_64", "AMD64"):
-        raise Refusal("unsupported arithmetic platform")
-    try:
-        rounding = ctypes.CDLL(None).fegetround()
-    except (AttributeError, OSError) as exc:
-        raise Refusal("unknown rounding mode") from exc
-    info = sys.float_info
-    if (info.radix, info.mant_dig, info.max_exp) != (2, 53, 1024) or rounding != 0:
-        raise Refusal("unsupported binary64 or rounding mode")
-    if not _gradual_underflow():
-        raise Refusal("nonstandard subnormal mode")
+    if not standard_float_environment():
+        raise Refusal("unsupported floating-point environment or rounding mode")
     if os.environ.get("DISCOPT_NLP_EVAL", "tape").strip().lower() != "tape":
         raise Refusal("unsupported evaluator")
-
-
-def _gradual_underflow():
-    import struct
-
-    # Byte comparison is essential: DAZ can make subnormal == 0 true.
-    expected = b"\x01" + b"\x00" * 7
-    tiny = struct.unpack("<d", expected)[0]
-    return struct.pack("<d", tiny * 1.0) == expected
 
 
 def _check_tape(model):
@@ -476,8 +455,18 @@ def enter(entry):
     """Complete an admitted clone solve, or return None without input writes."""
     if _ACTIVE.get() or not enabled(OPTION):
         return None
+    from discopt.solvers._publication import (
+        LiftedRowsRefused,
+        is_lifted,
+        recentred,
+        require_unlifted_rows,
+    )
+
     model = entry["model"]
-    if model in _REFUSED:
+    if is_lifted() or model in _REFUSED:
+        return None
+    if recentred(model):
+        _marker(False, False, 0.0)
         return None
     t = time.monotonic()
     blocked = (
@@ -498,7 +487,7 @@ def enter(entry):
         _marker(False, False, time.monotonic() - t)
         return None
     try:
-        cuts, details = prepare(model, deadline=t + max(0.0, float(entry["time_limit"])))
+        cuts, _ = prepare(model, deadline=t + max(0.0, float(entry["time_limit"])))
         if not cuts:
             _REFUSED.add(model)
             _marker(False, False, time.monotonic() - t)
@@ -520,12 +509,18 @@ def enter(entry):
     # Existing solve entry arguments include the original **kwargs dictionary.
     kwargs = args.pop("kwargs", {})
     args.update(kwargs)
-    _marker(True, True, seconds)
+    _marker(True, False, seconds)
     token = _ACTIVE.set(True)
     try:
         from discopt.solver import solve_model
 
-        result = solve_model(**args)
+        try:
+            with require_unlifted_rows() as guard:
+                result = solve_model(**args)
+        except LiftedRowsRefused as exc:
+            if exc.guard is not guard:
+                raise
+            return _solve_source(entry, t, solve_model)
     finally:
         _ACTIVE.reset(token)
     # Same variable layout and source objective; unknown/incomplete results stay
@@ -546,23 +541,28 @@ def enter(entry):
         ):
             # The clone contains every source row; a source-check disagreement
             # cannot authorize a result, cutoff, or cheaper route budget.
-            spent = time.monotonic() - t
-            remaining = max(0.0, float(entry["time_limit"]) - spent)
-            fallback = dict(entry)
-            fallback["time_limit"] = remaining
-            if "incumbent_time_extension" in fallback:
-                extension_spent = max(0.0, spent - float(entry["time_limit"]))
-                fallback["incumbent_time_extension"] = max(
-                    0.0, float(entry.get("incumbent_time_extension") or 0.0) - extension_spent
-                )
-            extra = fallback.pop("kwargs", {})
-            fallback.update(extra)
-            guard = _ACTIVE.set(True)
-            try:
-                result = solve_model(**fallback)
-            finally:
-                _ACTIVE.reset(guard)
-            result.wall_time += spent
-            return result
+            _marker(True, False, time.monotonic() - t - seconds)
+            return _solve_source(entry, t, solve_model)
+    _marker(True, True, 0.0)
     result.wall_time += seconds
+    return result
+
+
+def _solve_source(entry, started, solve_model):
+    spent = time.monotonic() - started
+    primary = float(entry["time_limit"])
+    fallback = dict(entry)
+    fallback["time_limit"] = max(0.0, primary - spent)
+    if "incumbent_time_extension" in fallback:
+        extension_spent = max(0.0, spent - primary)
+        fallback["incumbent_time_extension"] = max(
+            0.0, float(entry.get("incumbent_time_extension") or 0.0) - extension_spent
+        )
+    fallback.update(fallback.pop("kwargs", {}))
+    guard = _ACTIVE.set(True)
+    try:
+        result = solve_model(**fallback)
+    finally:
+        _ACTIVE.reset(guard)
+    result.wall_time += spent
     return result
