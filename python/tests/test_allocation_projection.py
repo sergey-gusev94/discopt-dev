@@ -907,9 +907,46 @@ def test_cone_guard_publishes_only_a_point_verify_point_accepts():
     assert result.objective == pytest.approx(3.0)
     assert mark not in result.solver_stats
 
-    source = prepare(m)._rotated_cone_source
-    result = source.finalize(_exit_result(source, sliver), 1e-4, 1e-6, model=m)
-    assert result.solver_stats and result.solver_stats[mark] == 1.0
+
+@requires_cone_platform
+@pytest.mark.parametrize("entry", ["dispatcher", "model", "batch"])
+@pytest.mark.parametrize("repair", ["0", "1"])
+def test_cone_dispatch_repairs_or_withdraws_a_refused_incumbent(monkeypatch, entry, repair):
+    import discopt.solver as solver
+
+    monkeypatch.setenv("DISCOPT_INCUMBENT_REPAIR", repair)
+    m = _two_facility_model()
+    sliver = _point_with_flow_on_closed_facility(6e-6)
+    assert not verify_point(m, sliver).ok
+
+    def stopped_tree(cone_model, time_limit, *args, **kwargs):
+        source = cone_model._rotated_cone_source
+        assert source.check(sliver, integer=True)
+        result = _exit_result(source, sliver)
+        result.wall_time = time_limit
+        result.termination = "time_limit"
+        result.root_bound = 2.0
+        value = source.evaluator.evaluate_objective(sliver)
+        result.root_gap = (value - result.root_bound) / value
+        return result
+
+    monkeypatch.setattr(solver, "_solve_nlp_bb", stopped_tree)
+    if entry == "dispatcher":
+        result = solver.solve_model(m, time_limit=20, threads=1)
+    elif entry == "model":
+        result = m.solve(time_limit=20, threads=1)
+    else:
+        result = dm.solve_batch([m], workers=1, time_limit=20, threads=1)[0]
+    assert result.bound == result.root_bound == 2.0
+    assert not result.gap_certified
+    if repair == "1":
+        assert result.status == "feasible"
+        assert verify_point(m, [float(result.x[v.name]) for v in m._variables]).ok
+        assert result.objective == pytest.approx(3.0)
+        assert result.root_gap == pytest.approx(1.0 / 3.0, abs=1e-12)
+    else:
+        assert result.status == "time_limit"
+        assert result.x is result.objective is result.gap is result.root_gap is None
 
 
 @requires_cone_platform
@@ -922,11 +959,43 @@ def test_cone_guard_keeps_an_earlier_verified_point_when_exit_repair_fails():
         assert source.check(point, integer=True)
         source.remember(point, float(source.evaluator.evaluate_objective(point)))
 
-    result = source.finalize(_exit_result(source, sliver, marked=True), 1e-4, 1e-6, model=m)
+    exit_result = _exit_result(source, sliver, marked=True)
+    exit_result.root_bound = 2.0
+    exit_result.root_gap = (source.best_objective - 2.0) / source.best_objective
+    exit_result.bound_duals_lower = {"x1": 0.0}
+    exit_result.bound_duals_upper = {"x1": 0.0}
+    result = source.finalize(exit_result, 1e-4, 1e-6, model=m)
     assert [result.x[v.name] for v in m._variables] == earlier.tolist()
     assert result.objective == pytest.approx(3.0)
     assert verify_point(m, earlier).ok
     assert "nlpbb/integral_incumbent_unverified" not in result.solver_stats
+    assert result.root_bound == 2.0
+    assert result.root_gap == pytest.approx(1.0 / 3.0, abs=1e-12)
+    assert result.bound_duals_lower is result.bound_duals_upper is None
+
+
+@requires_cone_platform
+@pytest.mark.parametrize("crossed", ["root", "final"])
+def test_cone_guard_checks_both_bounds_against_the_cheaper_rounded_point(crossed):
+    m = _two_facility_model()
+    source = prepare(m)._rotated_cone_source
+    point = np.array([1.0, 0.0, 1.0, 0.0, 1.0, 6e-6])
+    assert source.check(point, integer=True)
+    value = source.evaluator.evaluate_objective(point)
+    result = _exit_result(source, point)
+    between = 0.5 * (3.0 + value)
+    result.root_bound = between if crossed == "root" else 2.0
+    if crossed == "final":
+        result._set_bound(between, valid=True)
+
+    result = source.finalize(result, 1e-4, 1e-6, model=m)
+    assert result.objective == 3.0 < between < source.best_objective
+    assert result.root_bound is result.root_gap is None
+    if crossed == "final":
+        assert result.bound is None
+        assert result.termination == "source_bound_conflict"
+    else:
+        assert result.bound == 2.0
 
 
 @requires_cone_platform
@@ -973,7 +1042,7 @@ def test_cone_exit_refine_stays_in_the_search_box(monkeypatch):
 
 
 @requires_cone_platform
-def test_cone_exit_checks_multipliers_on_the_search_box(caplog):
+def test_cone_exit_keeps_multipliers_until_public_repair_moves_the_point(caplog, monkeypatch):
     customers, facilities = range(15), range(5)
     rng = np.random.default_rng(1)
     cost = rng.uniform(1.0, 20.0, size=(len(customers), len(facilities)))
@@ -995,8 +1064,44 @@ def test_cone_exit_checks_multipliers_on_the_search_box(caplog):
         + sum(float(fixed[j]) * z[j] for j in facilities)
     )
 
+    monkeypatch.setenv("DISCOPT_INCUMBENT_REPAIR", "0")
     with caplog.at_level(logging.WARNING, logger="discopt.solver"):
         result = m.solve(time_limit=30, threads=1)
     assert result.status in ("feasible", "optimal")
     assert result.bound_duals_lower is not None
     assert all("Duals withheld" not in record.getMessage() for record in caplog.records)
+    monkeypatch.setenv("DISCOPT_INCUMBENT_REPAIR", "1")
+    repaired = m.solve(time_limit=30, threads=1)
+    assert repaired.solver_stats.get("certificate/incumbent_repaired")
+    assert repaired.bound_duals_lower is repaired.bound_duals_upper is None
+
+
+@requires_cone_platform
+@pytest.mark.parametrize("entry", ["dispatcher", "model"])
+def test_cone_exit_checks_bound_duals_against_bounds_wider_than_the_paid_caps(entry):
+    from discopt.solver import _DECLARED_DUAL_CS_TOL, solve_model
+
+    m = _two_facility_model()
+    for flow in m._variables[:2]:
+        flow.ub = 10.0
+    result = (
+        solve_model(m, time_limit=30, threads=1)
+        if entry == "dispatcher"
+        else m.solve(time_limit=30, threads=1)
+    )
+    assert result.x and result.objective == pytest.approx(1.5, abs=1e-6)
+    assert verify_point(m, [float(result.x[v.name]) for v in m._variables]).ok
+    for side, duals in (("lb", result.bound_duals_lower), ("ub", result.bound_duals_upper)):
+        if duals is None:
+            continue
+        for v in m._variables[:4]:
+            price = float(duals[v.name])
+            bound = float(getattr(v, side))
+            if np.isfinite(bound):
+                assert abs(price * (float(result.x[v.name]) - bound)) <= _DECLARED_DUAL_CS_TOL
+            else:
+                assert price == 0.0
+    if entry == "model":
+        assert result.solver_stats.get("certificate/incumbent_repaired")
+        root_gap = (result.objective - result.root_bound) / abs(result.objective)
+        assert result.root_gap == pytest.approx(root_gap, abs=1e-12, rel=0.0)

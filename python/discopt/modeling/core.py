@@ -5492,6 +5492,13 @@ class SolveResult:
                 f"{sorted(BOUND_SOURCES)}."
             )
 
+    def _refresh_root_gap(self) -> None:
+        """Recompute the root statistic after choosing the published incumbent."""
+        if self.objective is None or self.root_bound is None:
+            self.root_gap = None
+        else:
+            self.root_gap = abs(self.objective - self.root_bound) / max(1.0, abs(self.objective))
+
     def _set_bound(
         self,
         bound: Optional[float],
@@ -11050,9 +11057,8 @@ class Model:
             it, so a nested caller can lose a bound that was invalid, never gain one.
 
             Known staleness (diagnostic only, never a certificate input):
-            ``gap_criterion``, ``kkt`` and the duals still describe the solver's
-            pre-repair point; the repaired point is within the solver's own
-            feasibility tolerance of it.
+            ``gap_criterion``, ``kkt`` and any retained duals still describe the
+            solver's pre-repair point.
             """
             from discopt.validation.feasibility import incumbent_repair_enabled
 
@@ -11066,6 +11072,8 @@ class Model:
 
             _log = _rlogging.getLogger("discopt.solver")
             stats = res.solver_stats = dict(res.solver_stats or {})
+            if getattr(res, "_rotated_cone_exit", False) and stats.get("certificate/incumbent_repaired"):
+                return
             if evaluator is None:
                 if not _model_unchanged_since_entry():
                     stats["certificate/repair_skipped"] = "model changed during the solve"
@@ -11144,6 +11152,15 @@ class Model:
                 res.x[n] = vals.reshape(shp) if shp else _np.asarray(vals[0])
                 off += size
             res.objective = new_obj
+            if getattr(res, "_rotated_cone_exit", False):
+                # The cone route judges both bounds on the source model using
+                # the cheapest point it has checked, including this repair.
+                bound_refuted = has_bound and float(bnd) > new_obj
+                if bound_refuted or (res.root_bound is not None and res.root_bound > new_obj):
+                    res.root_bound = None
+                res._refresh_root_gap()
+                if not _np.array_equal(_flat, rep.x):
+                    res.bound_duals_lower = res.bound_duals_upper = None
             stats["certificate/incumbent_repaired"] = 1.0
             stats["certificate/repair_excess_before"] = float(rep.excess_before)
             # Magnitude only: the ``certificate/`` family is non-negative floats.

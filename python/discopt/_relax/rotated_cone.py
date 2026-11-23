@@ -613,11 +613,19 @@ class SourceGuard:
         ``known`` includes the caller's start point and the unchanged model's
         previous solve point.
         """
+        from discopt.solvers._gap import reported_gap
         from discopt.solvers._publication import record_feature_bound, starts_beat
-        from discopt.validation.feasibility import verify_point
+        from discopt.status import TERMINATION_NODE_LIMIT, TERMINATION_TIME_LIMIT
+        from discopt.validation.feasibility import incumbent_repair_enabled, repair_point, verify_point
 
+        stopped_on_limit = (
+            result.termination
+            if result.termination in {TERMINATION_NODE_LIMIT, TERMINATION_TIME_LIMIT}
+            else "unknown"
+        )
         # Postsolve polishing is not a cutoff, but it still cannot replace a
         # verified incumbent by a source-invalid point or a shadow objective.
+        point = None
         if result.x:
             try:
                 point = np.array([float(np.asarray(result.x[name])) for name, size in self.layout])
@@ -648,8 +656,32 @@ class SourceGuard:
                 result.gap = None
                 result.gap_certified = False
                 result.termination = "source_infeasibility_conflict"
+        published, value = self.verified_x, self.verified_objective
+        if self.best_x is not None or result.x:
+            stats = result.solver_stats = dict(result.solver_stats or {})
+            stats.pop("nlpbb/integral_incumbent_unverified", None)
+            # Keep the search-tolerance candidate private until repair verifies it.
+            if published is None and self.best_x is not None and incumbent_repair_enabled():
+                rep = repair_point(self.model, self.best_x, evaluator=self.evaluator)
+                if rep.x is not None:
+                    verdict = verify_point(
+                        self.model, rep.x, with_objective=True, evaluator=self.evaluator
+                    )
+                    if (
+                        verdict.ok
+                        and verdict.objective is not None
+                        and verdict.objective < SENTINEL_THRESHOLD
+                    ):
+                        published, value = rep.x, verdict.objective
+                        stats["certificate/incumbent_repaired"] = 1.0
+                        stats["certificate/repair_excess_before"] = float(rep.excess_before)
+                        stats["certificate/repair_objective_shift"] = abs(value - self.best_objective)
+                        result.status = "feasible"
+                        result.gap_certified = False
+            if published is None:
+                stats["certificate/incumbent_withdrawn"] = 1.0
         # Every remembered point is in the covered set, verified or not.
-        cheapest = min(self.best_objective, self.verified_objective)
+        cheapest = min(self.best_objective, value)
         if result.root_bound is not None and (
             result.root_bound > cheapest
             or (
@@ -658,68 +690,72 @@ class SourceGuard:
             )
         ):
             result.root_bound = result.root_gap = None
-        # Publish only a verified point. Without one, publish the best checked
-        # point marked as refused, so that Model.solve repairs or withdraws it.
-        # The route's own mark described its exit point, which may not be this one.
-        if self.verified_x is not None:
-            published, value = self.verified_x, self.verified_objective
-        else:
-            published, value = self.best_x, self.best_objective
+        bound = result.bound
+        if bound is not None and math.isfinite(bound) and (
+            bound > cheapest
+            or (
+                (published is not None or result.bound_valid)
+                and model is not None
+                and starts_beat(model, known, bound, evaluator=self.evaluator)
+            )
+        ):
+            result._set_bound(None, valid=False)
+            result.root_bound = None
+            result.gap_certified = False
+            result.termination = "source_bound_conflict"
+            if published is not None:
+                result.status = "feasible"
+            bound = None
+
+        result.constraint_duals = None  # oracle/split-row multipliers are not source multipliers
+        if (
+            published is None
+            or not np.array_equal(published, point)
+            or not self._bound_duals_fit(result, published)
+        ):
+            result.bound_duals_lower = result.bound_duals_upper = None
+
         if published is not None:
-            stats = dict(result.solver_stats or {})
-            stats.pop("nlpbb/integral_incumbent_unverified", None)
-            if self.verified_x is None:
-                stats["nlpbb/integral_incumbent_unverified"] = 1.0
-            result.solver_stats = stats
             result.x = {name: float(v) for (name, size), v in zip(self.layout, published)}
             result.objective = value
-            bound = result.bound
             if bound is None or not math.isfinite(bound):
-                result.bound = None
-                result.bound_valid = False
+                result._set_bound(None, valid=False)
                 result.gap = None
                 if result.status == "optimal":
                     result.status = "feasible"
                 result.gap_certified = False
             else:
                 allowance = max(absolute, relative * max(1.0, abs(value)))
-                # A paid bound above a source-checked incumbent contradicts its
-                # allowances: drop and report it, never keep it within a gap.
-                if bound > cheapest or (
-                    model is not None
-                    and starts_beat(model, known, bound, evaluator=self.evaluator)
-                ):
-                    result._set_bound(None, valid=False)
-                    result.root_bound = result.root_gap = None
-                    result.gap = None
+                result.gap = reported_gap(value, bound, abs_tol=absolute)
+                if value - bound > allowance and result.status == "optimal":
                     result.status = "feasible"
                     result.gap_certified = False
-                    result.termination = "source_bound_conflict"
-                else:
-                    if model is not None:
-                        record_feature_bound("allocation-projection", bound, model)
-                    result.gap = max(0.0, (value - bound) / max(1.0, abs(value)))
-                    if value - bound > allowance and result.status == "optimal":
-                        result.status = "feasible"
-                        result.gap_certified = False
-                        result.termination = "relaxation_gap"
-        elif result.x or result.objective is not None or result.status == "optimal":
+                    result.termination = "relaxation_gap"
+        elif result.x or result.objective is not None or result.status in {"optimal", "feasible"}:
             result.x = None
             result.objective = None
             result.gap = None
             result.gap_certified = False
-            result.status = "unknown"
-        if self.best_x is None and model is not None and result.bound_valid:
-            if starts_beat(model, known, result.bound, evaluator=self.evaluator):
-                result._set_bound(None, valid=False)
-                result.root_bound = result.root_gap = None
-                result.gap = None
-                result.gap_certified = False
-                result.termination = "source_bound_conflict"
-            else:
-                record_feature_bound("allocation-projection", result.bound, model)
-        result.constraint_duals = None  # oracle/split-row multipliers are not source multipliers
+            result.status = stopped_on_limit
+        if model is not None and result.bound_valid:
+            record_feature_bound("allocation-projection", result.bound, model)
+        result._rotated_cone_exit = True
+        result._refresh_root_gap()
         return result
+
+    def _bound_duals_fit(self, result, point):
+        from discopt.solver import _DECLARED_DUAL_CS_TOL, _bound_complementarity
+
+        bounds = self.evaluator.variable_bounds
+        for bound, duals in zip(bounds, (result.bound_duals_lower, result.bound_duals_upper)):
+            if duals is not None:
+                if any(name not in duals for name, _ in self.layout):
+                    return False
+                multipliers = np.array([float(duals[name]) for name, _ in self.layout])
+                residual = _bound_complementarity(point, bound, multipliers)
+                if not np.all(residual <= _DECLARED_DUAL_CS_TOL):
+                    return False
+        return True
 
     def wrap(self, tree, model):
         if self.layout != tuple((v.name, v.size) for v in model._variables):

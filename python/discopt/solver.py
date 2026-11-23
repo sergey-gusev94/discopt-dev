@@ -7075,6 +7075,13 @@ _DECLARED_DUAL_STAT_TOL = 1e-6
 _DECLARED_DUAL_CS_TOL = 1e-7
 
 
+def _bound_complementarity(x, bound, multiplier):
+    # A zero multiplier contributes zero, including on an infinite endpoint.
+    return np.multiply(
+        np.abs(multiplier), np.abs(x - bound), out=np.zeros_like(x), where=multiplier != 0
+    )
+
+
 def _duals_against_declared_box(
     *,
     model: Model,
@@ -7185,8 +7192,8 @@ def _duals_against_declared_box(
     # Integer columns are excluded: their bound multipliers price the *fixing*
     # of the integer, not bound activity in the declared model, and the callers
     # already zero them (the examiner likewise drops them from stationarity).
-    cs_lb = np.where(is_continuous, np.abs(lam_lb) * np.abs(x_flat - declared_lb), 0.0)
-    cs_ub = np.where(is_continuous, np.abs(lam_ub) * np.abs(declared_ub - x_flat), 0.0)
+    cs_lb = np.where(is_continuous, _bound_complementarity(x_flat, declared_lb, lam_lb), 0.0)
+    cs_ub = np.where(is_continuous, _bound_complementarity(x_flat, declared_ub, lam_ub), 0.0)
     bad_lb = cs_lb > _DECLARED_DUAL_CS_TOL
     bad_ub = cs_ub > _DECLARED_DUAL_CS_TOL
     if not (bad_lb.any() or bad_ub.any()):
@@ -30428,12 +30435,12 @@ def _solve_nlp_bb(
             if _cone_source is not None:
                 # As at the nodes, solve the cone's search rows inside their
                 # declared domain. The widened bound box can stall these solves.
-                # Check complementarity against the same declared domain.
                 _search_lb, _search_ub = evaluator.variable_bounds
                 fix_lb = np.maximum(fix_lb, _search_lb)
                 fix_ub = np.minimum(fix_ub, _search_ub)
-                _search_lb = np.maximum(_declared_box[:, 0], _search_lb)
-                _search_ub = np.minimum(_declared_box[:, 1], _search_ub)
+                # Reuse the names to preserve the pinned frame. From here on
+                # they hold the original bounds used to judge the multipliers.
+                _search_lb, _search_ub = _cone_source.evaluator.variable_bounds
             else:
                 _search_lb, _search_ub = _declared_box[:, 0], _declared_box[:, 1]
             for off, sz in zip(int_offsets, int_sizes):
@@ -30676,12 +30683,8 @@ def _solve_nlp_bb(
                             if bound_duals_upper is not None and v.name in bound_duals_upper:
                                 bound_duals_upper[v.name] = np.zeros_like(bound_duals_upper[v.name])
 
-                # #1037: the recover solve ran on the FBBT-tightened ``lb``/``ub``
-                # (with integers fixed). A multiplier sitting on a bound that only
-                # FBBT created is not a multiplier of the declared model, so refit
-                # against ``_declared_box`` when that happened. Integer columns are
-                # excluded by the helper, so the fixing above is not mistaken for a
-                # spurious tightening. No-op when presolve changed nothing.
+                # #1037: refit multipliers that fail complementarity on the
+                # declared bounds. The helper excludes the fixed integer columns.
                 (
                     constraint_duals,
                     bound_duals_lower,
@@ -30692,8 +30695,8 @@ def _solve_nlp_bb(
                     x_flat=sol_flat,
                     declared_lb=_search_lb,
                     declared_ub=_search_ub,
-                    solved_lb=lb,
-                    solved_ub=ub,
+                    solved_lb=fix_lb,
+                    solved_ub=fix_ub,
                     constraint_duals=constraint_duals,
                     bound_duals_lower=bound_duals_lower,
                     bound_duals_upper=bound_duals_upper,
@@ -30710,6 +30713,8 @@ def _solve_nlp_bb(
                 # of a deliberately relaxed box (see the two-solve note above).
         except Exception as _exc:
             logger.debug("NLP-BB dual recovery failed: %s", _exc)
+            if _cone_source is not None:
+                constraint_duals = bound_duals_lower = bound_duals_upper = None
 
         # --- #954: exit gate ---
         # The last of the five solve exit paths with no verification of the point
@@ -30766,6 +30771,8 @@ def _solve_nlp_bb(
                     box=_declared_box,
                 )
                 if _proj[0] <= _NLPBB_EXIT_ABS_TOL:
+                    if _cone_source is not None:
+                        constraint_duals = bound_duals_lower = bound_duals_upper = None
                     sol_flat = _box_proj
                     x_dict = _unpack_solution(model, sol_flat)
                     _exit_excess, _exit_where, _exit_cmp = _proj
