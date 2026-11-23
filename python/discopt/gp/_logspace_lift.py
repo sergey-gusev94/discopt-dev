@@ -26,7 +26,7 @@ def certify_factorable_lift(augmented):
         proof = []
         try:
             _certify(plan, source_rows, source_variables, source, lifted, proof)
-        except (Refusal, ArithmeticError, ValueError, TypeError, KeyError, RecursionError) as exc:
+        except Exception as exc:
             accepted = False
             proof.append(str(exc) or "unsupported factorable row")
         else:

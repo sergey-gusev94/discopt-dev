@@ -759,6 +759,145 @@ def test_factorable_quotient_uses_the_built_log_slack(monkeypatch, capsys):
     assert np.all(_added_row_residuals(m, augmented, identity) <= 0)
 
 
+def test_factorable_lift_refuses_a_rewritten_two_term_bound():
+    from discopt._relax.factorable_reform import factorable_reformulate
+    from discopt._tape_nlp_evaluator import make_evaluator
+    from discopt.gp._logspace_lift import certify_factorable_lift
+    from discopt.solver import (
+        _check_constraint_feasibility,
+        _infer_constraint_bounds,
+        _point_within_variable_box,
+    )
+    from discopt.validation.feasibility import verify_point
+
+    m = dm.Model()
+    x = m.continuous("x", lb=1, ub=2)
+    y = m.continuous("y", lb=1e-6, ub=2)
+    z = m.continuous("z", lb=1, ub=2)
+    m.binary("unused")
+    m.subject_to((x * y) / y <= y)
+    m.subject_to(x * z <= 4)
+    m.minimize(y)
+    augmented = _Plan(m).build()
+
+    # Clearing the denominator lets this point pass the lifted source checks.
+    physical = np.array([1.1, 5e-19, 1.1, 0.0])
+    lifted = factorable_reformulate(m)
+    evaluator = make_evaluator(lifted)
+    assert _point_within_variable_box(evaluator, physical)
+    assert _check_constraint_feasibility(
+        evaluator, physical, *_infer_constraint_bounds(lifted, evaluator)
+    )
+    assert not verify_point(m, physical).ok
+
+    # The plan's bound on log(y) came from that same row. Even at the
+    # smallest permitted log(y), the added link to y is violated.
+    point = _identity_lift(augmented, physical)
+    column = next(i for i, v in enumerate(augmented._variables) if v.name == "_logspace_u_1")
+    log_floor = float(augmented._variables[column].lb)
+    assert point[column] < log_floor
+    point[column] = log_floor
+    assert np.max(_added_row_residuals(m, augmented, point)) > 1e-4
+
+    assert not certify_factorable_lift(augmented)(augmented, factorable_reformulate(augmented))
+
+
+def test_factorable_lift_refuses_a_rewritten_two_term_bound_after_fbbt(monkeypatch, capsys):
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+
+    def solve(flag):
+        monkeypatch.setenv("DISCOPT_LOG_SPACE_MONOMIALS", flag)
+        m = dm.Model()
+        x = m.continuous("x", lb=1000, ub=2000)
+        z = m.continuous("z", lb=0, ub=1000)
+        y = m.continuous("y", lb=1, ub=2)
+        m.subject_to(x * z / z - 2 * z <= 0)
+        m.subject_to(x * y <= 4000)
+        m.subject_to(x * y + 3 * y * z / x <= 4100)
+        m.minimize(z)
+        return m.solve(time_limit=20, threads=1, deterministic=True, max_nodes=20)
+
+    off = solve("0")
+    on = solve("1")
+    markers = capsys.readouterr().err
+    assert "[logspace-lift] admit=0 row 0 supplies an unsupported premise" in markers
+    assert "name=logspace applicable=1 acted=1" not in markers
+    assert (on.status, on.objective, on.bound, on.node_count) == (
+        off.status, off.objective, off.bound, off.node_count
+    )
+
+
+@pytest.mark.parametrize("kind", ["equality", "hybrid", "positivity", "decoder", "added"])
+def test_factorable_lift_refuses_other_changed_premises(kind, monkeypatch, capsys):
+    from dataclasses import replace
+
+    from discopt._relax.factorable_reform import factorable_reformulate
+    from discopt.gp._logspace_lift import certify_factorable_lift
+
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    m = dm.Model()
+    x = m.continuous("x", lb=0 if kind == "positivity" else 1, ub=4)
+    y = m.continuous("y", lb=1, ub=2)
+    z = m.continuous("z", lb=1, ub=2)
+    if kind == "equality":
+        m.subject_to(x / y == z)
+    elif kind == "hybrid":
+        t = m.continuous("t", lb=0, ub=10)
+        m.subject_to(x * y / z <= t)
+    elif kind == "positivity":
+        m.subject_to(1 - (x**0.5 * y) / y <= 0)
+    elif kind == "decoder":
+        bit = m.binary("bit")
+        m.subject_to((x * y) / y == 1 + bit)
+    else:
+        m.subject_to(x / z <= 4)
+    m.subject_to(x * y <= 4)
+    m.minimize(x)
+    plan = _Plan(m)
+    augmented = plan.build()
+    if kind == "positivity":
+        # Model the bound tightening before lifting so the auxiliary's
+        # defining row passes its positivity check.
+        x.lb = np.asarray(plan.low[0])
+    lifted = factorable_reformulate(augmented)
+    reason = "row 0 supplies an unsupported premise"
+    if kind == "added":
+        # The factorable pass preserves these rows. Simulate a pass that
+        # changed one and reported the change in its provenance.
+        source, definitions, rebuilt = lifted._factorable_provenance
+        changed = replace(rebuilt[-1], body=rebuilt[-1].body + 1)
+        lifted._constraints[-1] = changed
+        lifted._factorable_provenance = source, definitions, (*rebuilt[:-1], changed)
+        reason = f"changed added row {len(rebuilt) - 1}"
+
+    assert not certify_factorable_lift(augmented)(augmented, lifted)
+    assert reason in capsys.readouterr().err
+
+
+def test_factorable_lift_refuses_when_the_admission_check_raises(monkeypatch):
+    from discopt._relax.factorable_reform import factorable_reformulate
+    from discopt.gp import _logspace_lift
+    from discopt.solvers._publication import LiftedRowsRefused, apply_lift, require_unlifted_rows
+
+    m = dm.Model()
+    x = m.continuous("x", lb=1, ub=4)
+    y = m.continuous("y", lb=1, ub=4)
+    m.subject_to(x / y <= 2)
+    m.subject_to(x * y <= 4)
+    m.minimize(x)
+    augmented = _Plan(m).build()
+    lifted = factorable_reformulate(augmented)
+
+    def fail(*args):
+        raise IndexError("unexpected lifted row shape")
+
+    monkeypatch.setattr(_logspace_lift, "_certify", fail)
+    with pytest.raises(LiftedRowsRefused) as error:
+        with require_unlifted_rows(_logspace_lift.certify_factorable_lift(augmented)) as guard:
+            apply_lift(augmented, lifted)
+    assert error.value.guard is guard
+
+
 def test_factorable_powers_can_exceed_the_built_log_slack():
     from discopt._relax.factorable_reform import factorable_reformulate
     from discopt._tape_nlp_evaluator import make_evaluator

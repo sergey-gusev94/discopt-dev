@@ -245,8 +245,9 @@ class _Plan:
                 else math.inf
             )
         # Accepted-set two-term affine implications, including zero-declared floors.
+        self.other_premises = set()
         for _ in range(8):
-            for p, eq in self.rows:
+            for row, (p, eq) in enumerate(self.rows):
                 if len(p) != 2 or () in p or any(_nonlinear(k) for k in p):
                     continue
                 for sign in (1, -1) if eq else (1,):
@@ -261,10 +262,10 @@ class _Plan:
                         # ca*x_i - cb*x_j <= rowtau + (eps + tau)*(|ca*x_i| + |cb*x_j|).
                         num = (1 - self.eps - self.tau) * ca * Q(self.low[i]) - self.rowtau
                         rel = self.eps + self.tau
-                        self.low[j] = max(
-                            self.low[j],
-                            _direct(num / ((1 + rel if num >= 0 else 1 - rel) * cb)),
-                        )
+                        bound = _direct(num / ((1 + rel if num >= 0 else 1 - rel) * cb))
+                        if bound > self.low[j]:
+                            self.low[j] = bound
+                            self.other_premises.add(row)
         occ = {j: 0 for j in range(len(self.scalar))}
         for p, eq in self.rows:
             for j in {j for k in p for j, a in k}:
@@ -335,7 +336,7 @@ class _Plan:
                 break
         # A positive monomial lower bound can establish positivity even when a
         # small declared positive floor's accepted interval crosses zero.
-        self.other_premises = set(self.decoder_rows)
+        self.other_premises.update(self.decoder_rows)
         for i, (p, eq) in enumerate(self.rows):
             pos = [(k, c) for k, c in p.items() if c > 0]
             neg = [(k, -c) for k, c in p.items() if c < 0]
