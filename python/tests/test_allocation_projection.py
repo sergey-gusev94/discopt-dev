@@ -7,7 +7,9 @@ import numpy as np
 import pytest
 from discopt._relax.integer_quadratic import _libm_premise
 from discopt._relax.rotated_cone import prepare
+from discopt.modeling.core import SolveResult
 from discopt.solver import _check_constraint_feasibility, _infer_constraint_bounds, _make_evaluator
+from discopt.validation.feasibility import verify_point
 
 requires_cone_platform = pytest.mark.skipif(
     not _libm_premise(), reason="requires the rotated-cone libm premise"
@@ -856,3 +858,237 @@ def test_a_checked_incumbent_vetoes_infeasibility():
     assert result.status == "feasible" and result.x == {"x": 0.0, "t": 0.0, "z": 0.0}
     assert result.objective == 0.0 and not result.gap_certified
     assert result.termination == "source_infeasibility_conflict"
+
+
+def _two_facility_model():
+    m = dm.Model()
+    x1 = m.continuous("x1", lb=0, ub=1)
+    x2 = m.continuous("x2", lb=0, ub=1)
+    t1 = m.continuous("t1", lb=0)
+    t2 = m.continuous("t2", lb=0)
+    z1 = m.binary("z1")
+    z2 = m.binary("z2")
+    m.subject_to(x1 * x1 - t1 * z1 <= 0)
+    m.subject_to(x2 * x2 - t2 * z2 <= 0)
+    m.subject_to(x1 - z1 <= 0)
+    m.subject_to(x2 - z2 <= 0)
+    m.subject_to(x1 + x2 - 1 == 0)
+    m.minimize(t1 + t2 + 2 * z1 + 0.5 * z2)
+    return m
+
+
+def _point_with_flow_on_closed_facility(eps):
+    return np.array([1 - eps, eps, (1 - eps) ** 2, eps, 1.0, eps])
+
+
+def _exit_result(source, point, *, marked=False):
+    values = {name: float(value) for (name, _), value in zip(source.layout, point)}
+    result = SolveResult(status="feasible", objective=0.0, bound=2.0, x=values)
+    if marked:
+        result.solver_stats = {"nlpbb/integral_incumbent_unverified": 1.0}
+    return result
+
+
+@requires_cone_platform
+def test_cone_guard_publishes_only_a_point_verify_point_accepts():
+    m = _two_facility_model()
+    source = prepare(m)._rotated_cone_source
+    sliver = _point_with_flow_on_closed_facility(6e-6)
+    clean = np.array([1.0, 0.0, 1.0, 0.0, 1.0, 0.0])
+    # Rounding z2 to zero violates the source link row x2 <= z2.
+    assert source.check(sliver, integer=True)
+    assert not verify_point(m, sliver).ok
+    source.remember(sliver, float(source.evaluator.evaluate_objective(sliver)))
+
+    mark = "nlpbb/integral_incumbent_unverified"
+    result = source.finalize(_exit_result(source, clean), 1e-4, 1e-6, model=m)
+    assert [result.x[v.name] for v in m._variables] == clean.tolist()
+    assert result.objective == pytest.approx(3.0)
+    assert mark not in result.solver_stats
+
+
+@requires_cone_platform
+@pytest.mark.parametrize("entry", ["dispatcher", "model", "batch"])
+@pytest.mark.parametrize("repair", ["0", "1"])
+def test_cone_dispatch_repairs_or_withdraws_a_refused_incumbent(monkeypatch, entry, repair):
+    import discopt.solver as solver
+
+    monkeypatch.setenv("DISCOPT_INCUMBENT_REPAIR", repair)
+    m = _two_facility_model()
+    sliver = _point_with_flow_on_closed_facility(6e-6)
+    assert not verify_point(m, sliver).ok
+
+    def stopped_tree(cone_model, time_limit, *args, **kwargs):
+        source = cone_model._rotated_cone_source
+        assert source.check(sliver, integer=True)
+        result = _exit_result(source, sliver)
+        result.wall_time = time_limit
+        result.termination = "time_limit"
+        result.root_bound = 2.0
+        value = source.evaluator.evaluate_objective(sliver)
+        result.root_gap = (value - result.root_bound) / value
+        return result
+
+    monkeypatch.setattr(solver, "_solve_nlp_bb", stopped_tree)
+    if entry == "dispatcher":
+        result = solver.solve_model(m, time_limit=20, threads=1)
+    elif entry == "model":
+        result = m.solve(time_limit=20, threads=1)
+    else:
+        result = dm.solve_batch([m], workers=1, time_limit=20, threads=1)[0]
+    assert result.bound == result.root_bound == 2.0
+    assert not result.gap_certified
+    if repair == "1":
+        assert result.status == "feasible"
+        assert verify_point(m, [float(result.x[v.name]) for v in m._variables]).ok
+        assert result.objective == pytest.approx(3.0)
+        assert result.root_gap == pytest.approx(1.0 / 3.0, abs=1e-12)
+    else:
+        assert result.status == "time_limit"
+        assert result.x is result.objective is result.gap is result.root_gap is None
+
+
+@requires_cone_platform
+def test_cone_guard_keeps_an_earlier_verified_point_when_exit_repair_fails():
+    m = _two_facility_model()
+    source = prepare(m)._rotated_cone_source
+    sliver = _point_with_flow_on_closed_facility(6e-6)
+    earlier = np.array([0.5, 0.5, 0.25, 0.25, 1.0, 1.0])
+    for point in (earlier, sliver):
+        assert source.check(point, integer=True)
+        source.remember(point, float(source.evaluator.evaluate_objective(point)))
+
+    exit_result = _exit_result(source, sliver, marked=True)
+    exit_result.root_bound = 2.0
+    exit_result.root_gap = (source.best_objective - 2.0) / source.best_objective
+    result = source.finalize(exit_result, 1e-4, 1e-6, model=m)
+    assert [result.x[v.name] for v in m._variables] == earlier.tolist()
+    assert result.objective == pytest.approx(3.0)
+    assert verify_point(m, earlier).ok
+    assert "nlpbb/integral_incumbent_unverified" not in result.solver_stats
+    assert result.root_bound == 2.0
+    assert result.root_gap == pytest.approx(1.0 / 3.0, abs=1e-12)
+
+
+@requires_cone_platform
+@pytest.mark.parametrize("crossed", ["root", "final"])
+def test_cone_guard_checks_both_bounds_against_the_cheaper_rounded_point(crossed):
+    m = _two_facility_model()
+    source = prepare(m)._rotated_cone_source
+    point = np.array([1.0, 0.0, 1.0, 0.0, 1.0, 6e-6])
+    assert source.check(point, integer=True)
+    value = source.evaluator.evaluate_objective(point)
+    result = _exit_result(source, point)
+    between = 0.5 * (3.0 + value)
+    result.root_bound = between if crossed == "root" else 2.0
+    if crossed == "final":
+        result._set_bound(between, valid=True)
+
+    result = source.finalize(result, 1e-4, 1e-6, model=m)
+    assert result.objective == 3.0 < between < source.best_objective
+    assert result.root_bound is result.root_gap is None
+    if crossed == "final":
+        assert result.bound is None
+        assert result.termination == "source_bound_conflict"
+    else:
+        assert result.bound == 2.0
+
+
+@requires_cone_platform
+def test_cone_guard_publishes_a_point_rejected_only_by_the_search_rows():
+    from discopt.solver import _nonlinear_point_excess
+
+    m = _two_facility_model()
+    search_model = prepare(m)
+    source = search_model._rotated_cone_source
+    point = _point_with_flow_on_closed_facility(9e-7)
+    rounded = point.copy()
+    rounded[5] = 0.0
+    evaluator = _make_evaluator(search_model)
+    cl, cu = _infer_constraint_bounds(search_model, evaluator)
+    assert _nonlinear_point_excess(evaluator, rounded, cl, cu)[0] > 1e-6
+    assert verify_point(m, rounded).ok
+
+    result = source.finalize(_exit_result(source, point, marked=True), 1e-4, 1e-6, model=m)
+    assert [result.x[v.name] for v in m._variables] == rounded.tolist()
+    assert result.objective == pytest.approx(source.evaluator.evaluate_objective(rounded), abs=1e-10)
+    assert "nlpbb/integral_incumbent_unverified" not in result.solver_stats
+
+
+@requires_cone_platform
+def test_cone_exit_refine_stays_in_the_search_box(monkeypatch):
+    import discopt.solver as solver
+
+    seen = []
+    original = solver._solve_node_nlp_kkt
+
+    def spy(evaluator, x0, lb, ub, *args, **kwargs):
+        if getattr(evaluator, "_rotated_cone_source", None) is not None:
+            search_lb, search_ub = evaluator.variable_bounds
+            seen.append((lb.copy(), ub.copy(), np.asarray(search_lb), np.asarray(search_ub)))
+        return original(evaluator, x0, lb, ub, *args, **kwargs)
+
+    monkeypatch.setattr(solver, "_solve_node_nlp_kkt", spy)
+    m = _two_facility_model()
+    result = m.solve(time_limit=30, threads=1)
+    assert result.objective == pytest.approx(1.5, abs=1e-5)
+    assert seen, "the exit refine did not run on the cone route"
+    for lb, ub, search_lb, search_ub in seen:
+        assert np.all(lb >= search_lb) and np.all(ub <= search_ub)
+
+
+@requires_cone_platform
+def test_cone_exit_withholds_multipliers_with_or_without_public_repair(monkeypatch):
+    customers, facilities = range(15), range(5)
+    rng = np.random.default_rng(1)
+    cost = rng.uniform(1.0, 20.0, size=(len(customers), len(facilities)))
+    fixed = rng.uniform(2.0, 12.0, size=len(facilities))
+    m = dm.Model()
+    x = [[m.continuous(f"x_{i}_{j}", lb=0, ub=1) for j in facilities] for i in customers]
+    t = [[m.continuous(f"t_{i}_{j}", lb=0) for j in facilities] for i in customers]
+    z = [m.binary(f"z_{j}") for j in facilities]
+    for i in customers:
+        for j in facilities:
+            m.subject_to(x[i][j] * x[i][j] - t[i][j] * z[j] <= 0)
+    for i in customers:
+        for j in facilities:
+            m.subject_to(x[i][j] - z[j] <= 0)
+    for i in customers:
+        m.subject_to(sum(x[i]) - 1 == 0)
+    m.minimize(
+        sum(float(cost[i, j]) * t[i][j] for i in customers for j in facilities)
+        + sum(float(fixed[j]) * z[j] for j in facilities)
+    )
+
+    monkeypatch.setenv("DISCOPT_INCUMBENT_REPAIR", "0")
+    result = m.solve(time_limit=30, threads=1)
+    assert "rotated-cone" in result.algorithm_route
+    assert result.status in ("feasible", "optimal")
+    assert result.constraint_duals is result.bound_duals_lower is result.bound_duals_upper is None
+    monkeypatch.setenv("DISCOPT_INCUMBENT_REPAIR", "1")
+    repaired = m.solve(time_limit=30, threads=1)
+    assert repaired.solver_stats.get("certificate/incumbent_repaired")
+    assert repaired.constraint_duals is repaired.bound_duals_lower is repaired.bound_duals_upper is None
+
+
+@requires_cone_platform
+@pytest.mark.parametrize("entry", ["dispatcher", "model"])
+def test_cone_exit_withholds_multipliers_on_bounds_wider_than_the_paid_caps(entry):
+    from discopt.solver import solve_model
+
+    m = _two_facility_model()
+    for flow in m._variables[:2]:
+        flow.ub = 10.0
+    result = (
+        solve_model(m, time_limit=30, threads=1)
+        if entry == "dispatcher"
+        else m.solve(time_limit=30, threads=1)
+    )
+    assert "rotated-cone" in result.algorithm_route
+    assert result.x and result.objective == pytest.approx(1.5, abs=1e-6)
+    assert verify_point(m, [float(result.x[v.name]) for v in m._variables]).ok
+    assert result.constraint_duals is result.bound_duals_lower is result.bound_duals_upper is None
+    if entry == "model":
+        assert result.solver_stats.get("certificate/incumbent_repaired")
+        root_gap = (result.objective - result.root_bound) / abs(result.objective)
+        assert result.root_gap == pytest.approx(root_gap, abs=1e-12, rel=0.0)
