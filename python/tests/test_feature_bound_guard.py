@@ -469,6 +469,34 @@ def test_lift_route_refuses_added_rows_before_search_and_clears_its_scope(monkey
     assert not _publication.is_lifted()
 
 
+def test_rewrite_certificate_applies_only_to_first_rewrite_in_a_lone_guard():
+    source, lifted, later = object(), object(), object()
+    calls = []
+
+    def admit(before, after):
+        calls.append((before, after))
+        return True
+
+    route = _publication.open_solve_route()
+    try:
+        with _publication.require_unlifted_rows(admit) as guard:
+            with _publication.require_unlifted_rows():
+                with pytest.raises(_publication.LiftedRowsRefused) as refused:
+                    _publication.apply_lift(source, lifted)
+                assert refused.value.guard is guard
+            assert not calls and not _publication.is_lifted()
+            assert _publication.apply_lift(source, source) is source
+            assert _publication.apply_lift(source, lifted) is lifted
+            assert _publication.is_lifted()
+            with pytest.raises(_publication.LiftedRowsRefused) as refused:
+                _publication.apply_lift(lifted, later)
+            assert refused.value.guard is guard
+            assert calls == [(source, lifted)]
+    finally:
+        _publication.close_solve_route(route)
+    assert not _publication.is_lifted()
+
+
 @pytest.mark.parametrize("minimize", [True, False], ids=["min", "max"])
 @pytest.mark.parametrize("magnitude", [1e15, np.inf], ids=["cutoff", "infinite"])
 def test_epigraph_route_tracks_only_finite_binding_bounds(monkeypatch, minimize, magnitude):

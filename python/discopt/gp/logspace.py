@@ -18,7 +18,8 @@ carrier rows pay INT_TOL on integer linear terms evaluated at x, and the
 objective comparison row pays the rounding of integer columns. So the added
 rows exclude no accepted source point, and the augmented search's bound, in the
 same objective units, covers whatever the ordinary search's bound covers. The
-source-row proof requires an unrewritten search. A returned point that fails
+source-row proof also covers a factorable rewrite when the existing log rows
+pay the resulting allowance. A returned point that fails
 the source check leaves only a diagnostic root value.
 """
 
@@ -244,8 +245,9 @@ class _Plan:
                 else math.inf
             )
         # Accepted-set two-term affine implications, including zero-declared floors.
+        self.other_premises = set()
         for _ in range(8):
-            for p, eq in self.rows:
+            for row, (p, eq) in enumerate(self.rows):
                 if len(p) != 2 or () in p or any(_nonlinear(k) for k in p):
                     continue
                 for sign in (1, -1) if eq else (1,):
@@ -260,10 +262,10 @@ class _Plan:
                         # ca*x_i - cb*x_j <= rowtau + (eps + tau)*(|ca*x_i| + |cb*x_j|).
                         num = (1 - self.eps - self.tau) * ca * Q(self.low[i]) - self.rowtau
                         rel = self.eps + self.tau
-                        self.low[j] = max(
-                            self.low[j],
-                            _direct(num / ((1 + rel if num >= 0 else 1 - rel) * cb)),
-                        )
+                        bound = _direct(num / ((1 + rel if num >= 0 else 1 - rel) * cb))
+                        if bound > self.low[j]:
+                            self.low[j] = bound
+                            self.other_premises.add(row)
         occ = {j: 0 for j in range(len(self.scalar))}
         for p, eq in self.rows:
             for j in {j for k in p for j, a in k}:
@@ -334,7 +336,8 @@ class _Plan:
                 break
         # A positive monomial lower bound can establish positivity even when a
         # small declared positive floor's accepted interval crosses zero.
-        for p, eq in self.rows:
+        self.other_premises.update(self.decoder_rows)
+        for i, (p, eq) in enumerate(self.rows):
             pos = [(k, c) for k, c in p.items() if c > 0]
             neg = [(k, -c) for k, c in p.items() if c < 0]
             if len(pos) != 1 or len(neg) != 1 or pos[0][0] or not neg[0][0]:
@@ -367,6 +370,7 @@ class _Plan:
                     lo = _direct(Q(z))
                 if lo > 0:
                     self.low[j] = lo
+                    self.other_premises.add(i)
         if any(self.low[j] <= 0 for j in self.logged):
             raise Refusal()
         self.tick(512 * len(self.logged))
@@ -375,45 +379,7 @@ class _Plan:
             j: _log(Q(self.high[j]), True) if math.isfinite(self.high[j]) else math.inf
             for j in self.logged
         }
-        for poly in self.intermediates:
-            for k, c in poly.items():
-                # Decimal logarithms dominate this pass; bound them as well as
-                # the source parse, including each term's exponent work.
-                self.tick(256 * (1 + len(k)))
-                if not c or any(j not in self.logged for j, a in k):
-                    continue
-                lower = Q(_log(abs(c)))
-                for j, a in k:
-                    if a > 0:
-                        lb = Q(self.ul[j])
-                    elif math.isfinite(self.high[j]):
-                        lb = Q(self.uh[j])
-                    else:
-                        lb = Q(1024) * Q(_log(Q(2), True))
-                    lower += a * lb
-                if lower < -714:
-                    raise Refusal()
-        safe_log_max = Q(_log(Q(np.finfo(float).max) / (1 + self.eps)))
-        for poly in self.finite_required.values():
-            for k, c in poly.items():
-                self.tick(1 + len(k))
-                if not c:
-                    continue
-                upper = Q(_log(abs(c), True))
-                for j, a in k:
-                    if j not in self.ul:
-                        raise Refusal()
-                    if a > 0:
-                        bound = (
-                            Q(self.uh[j])
-                            if math.isfinite(self.uh[j])
-                            else Q(_log(Q(np.finfo(float).max), True))
-                        )
-                    else:
-                        bound = Q(self.ul[j])
-                    upper += a * bound
-                if upper > safe_log_max:
-                    raise Refusal()
+        self.check_evaluation_range(self.ul, self.uh, self.eps)
         self.monotone = not self.codes
         for p in [self.objective] + [
             r for i, (r, e) in enumerate(self.rows) if i not in self.decoder_rows
@@ -445,6 +411,44 @@ class _Plan:
                     )
             if total > 4096:
                 raise Refusal()
+
+    def check_evaluation_range(self, log_low, log_high, eps):
+        for poly in self.intermediates:
+            for k, c in poly.items():
+                # Bound the cost of the directed decimal logarithms.
+                self.tick(256 * (1 + len(k)))
+                if not c or any(j not in log_low for j, a in k):
+                    continue
+                lower = Q(_log(abs(c)))
+                for j, a in k:
+                    if a > 0:
+                        bound = Q(log_low[j])
+                    elif math.isfinite(log_high[j]):
+                        bound = Q(log_high[j])
+                    else:
+                        bound = Q(1024) * Q(_log(Q(2), True))
+                    lower += a * bound
+                if lower < -714:
+                    raise Refusal()
+        safe_log_max = Q(_log(Q(np.finfo(float).max) / (1 + eps)))
+        for poly in self.finite_required.values():
+            for k, c in poly.items():
+                self.tick(1 + len(k))
+                if not c:
+                    continue
+                upper = Q(_log(abs(c), True))
+                for j, a in k:
+                    if j not in log_low:
+                        raise Refusal()
+                    if a < 0:
+                        bound = Q(log_low[j])
+                    elif math.isfinite(log_high[j]):
+                        bound = Q(log_high[j])
+                    else:
+                        bound = Q(_log(Q(np.finfo(float).max), True))
+                    upper += a * bound
+                if upper > safe_log_max:
+                    raise Refusal()
 
     def tick(self, n=1):
         self.ops += n
@@ -638,6 +642,7 @@ class _Plan:
             for j in self.logged
         }
         tables = []
+        self.gp_premises = {}
         for j in self.logged:
             # Covers log/exp evaluation at the binary64 identity lift. An integer
             # column may also lift at its rounded value, which the verifier
@@ -690,6 +695,7 @@ class _Plan:
                             # The verifier checked this term at the rounded value.
                             snap += abs(c) * (1 + beta) * self.inttau
                     m.subject_to(sum(terms) <= _direct((self.rowtau + snap) * scale, True))
+                    self.other_premises.add(i)
                     added += 1
                     continue
                 if physical or len(neg) != 1 or not pos:
@@ -719,6 +725,10 @@ class _Plan:
                     terms.append(a)
                 if not terms:
                     continue
+                if eq:
+                    self.other_premises.add(i)
+                else:
+                    self.gp_premises[i] = (mb, pb, Q(eta))
                 if len(terms) == 1:
                     m.subject_to(terms[0] <= eta)
                 else:
@@ -812,6 +822,9 @@ class _Plan:
             raise Refusal()
         carry_builder_objective(self.model, m)
         m._logspace_augmented = True
+        m._logspace_plan = self
+        first_added = len(self.rows)
+        m._factorable_preserved_rows = frozenset(id(c) for c in m._constraints[first_added:])
         # Complete the auxiliary part of an ordinary physical midpoint start.
         # Otherwise the huge containing log box can give an unusable NLP start.
         from discopt.solver import _generate_starting_points
@@ -985,10 +998,11 @@ def solve_augmented(model, namespace, *, time_limit=None, model_entry=False):
             False  # retain the ordinary LP spatial path; dense source rows remain checked
         )
     from discopt.solver import solve_model, _native_kernel_verify_point
+    from discopt.gp._logspace_lift import certify_factorable_lift
 
     solve_start = time.perf_counter()
     try:
-        with require_unlifted_rows() as guard:
+        with require_unlifted_rows(certify_factorable_lift(copy)) as guard:
             result = copy.solve(**options) if model_entry else solve_model(copy, **options)
     except LiftedRowsRefused as exc:
         if exc.guard is not guard:
