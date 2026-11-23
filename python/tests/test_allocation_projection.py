@@ -1,5 +1,6 @@
 """Rotated-cone routing and source checks, including the norm's apex."""
 
+import logging
 from unittest.mock import Mock
 
 import discopt.modeling as dm
@@ -7,7 +8,9 @@ import numpy as np
 import pytest
 from discopt._relax.integer_quadratic import _libm_premise
 from discopt._relax.rotated_cone import prepare
+from discopt.modeling.core import SolveResult
 from discopt.solver import _check_constraint_feasibility, _infer_constraint_bounds, _make_evaluator
+from discopt.validation.feasibility import verify_point
 
 requires_cone_platform = pytest.mark.skipif(
     not _libm_premise(), reason="requires the rotated-cone libm premise"
@@ -856,3 +859,144 @@ def test_a_checked_incumbent_vetoes_infeasibility():
     assert result.status == "feasible" and result.x == {"x": 0.0, "t": 0.0, "z": 0.0}
     assert result.objective == 0.0 and not result.gap_certified
     assert result.termination == "source_infeasibility_conflict"
+
+
+def _two_facility_model():
+    m = dm.Model()
+    x1 = m.continuous("x1", lb=0, ub=1)
+    x2 = m.continuous("x2", lb=0, ub=1)
+    t1 = m.continuous("t1", lb=0)
+    t2 = m.continuous("t2", lb=0)
+    z1 = m.binary("z1")
+    z2 = m.binary("z2")
+    m.subject_to(x1 * x1 - t1 * z1 <= 0)
+    m.subject_to(x2 * x2 - t2 * z2 <= 0)
+    m.subject_to(x1 - z1 <= 0)
+    m.subject_to(x2 - z2 <= 0)
+    m.subject_to(x1 + x2 - 1 == 0)
+    m.minimize(t1 + t2 + 2 * z1 + 0.5 * z2)
+    return m
+
+
+def _point_with_flow_on_closed_facility(eps):
+    return np.array([1 - eps, eps, (1 - eps) ** 2, eps, 1.0, eps])
+
+
+def _exit_result(source, point, *, marked=False):
+    values = {name: float(value) for (name, _), value in zip(source.layout, point)}
+    result = SolveResult(status="feasible", objective=0.0, bound=2.0, x=values)
+    if marked:
+        result.solver_stats = {"nlpbb/integral_incumbent_unverified": 1.0}
+    return result
+
+
+@requires_cone_platform
+def test_cone_guard_publishes_only_a_point_verify_point_accepts():
+    m = _two_facility_model()
+    source = prepare(m)._rotated_cone_source
+    sliver = _point_with_flow_on_closed_facility(6e-6)
+    clean = np.array([1.0, 0.0, 1.0, 0.0, 1.0, 0.0])
+    # Rounding z2 to zero violates the source link row x2 <= z2.
+    assert source.check(sliver, integer=True)
+    assert not verify_point(m, sliver).ok
+    source.remember(sliver, float(source.evaluator.evaluate_objective(sliver)))
+
+    mark = "nlpbb/integral_incumbent_unverified"
+    result = source.finalize(_exit_result(source, clean), 1e-4, 1e-6, model=m)
+    assert [result.x[v.name] for v in m._variables] == clean.tolist()
+    assert result.objective == pytest.approx(3.0)
+    assert mark not in result.solver_stats
+
+    source = prepare(m)._rotated_cone_source
+    result = source.finalize(_exit_result(source, sliver), 1e-4, 1e-6, model=m)
+    assert result.solver_stats and result.solver_stats[mark] == 1.0
+
+
+@requires_cone_platform
+def test_cone_guard_keeps_an_earlier_verified_point_when_exit_repair_fails():
+    m = _two_facility_model()
+    source = prepare(m)._rotated_cone_source
+    sliver = _point_with_flow_on_closed_facility(6e-6)
+    earlier = np.array([0.5, 0.5, 0.25, 0.25, 1.0, 1.0])
+    for point in (earlier, sliver):
+        assert source.check(point, integer=True)
+        source.remember(point, float(source.evaluator.evaluate_objective(point)))
+
+    result = source.finalize(_exit_result(source, sliver, marked=True), 1e-4, 1e-6, model=m)
+    assert [result.x[v.name] for v in m._variables] == earlier.tolist()
+    assert result.objective == pytest.approx(3.0)
+    assert verify_point(m, earlier).ok
+    assert "nlpbb/integral_incumbent_unverified" not in result.solver_stats
+
+
+@requires_cone_platform
+def test_cone_guard_publishes_a_point_rejected_only_by_the_search_rows():
+    from discopt.solver import _nonlinear_point_excess
+
+    m = _two_facility_model()
+    search_model = prepare(m)
+    source = search_model._rotated_cone_source
+    point = _point_with_flow_on_closed_facility(9e-7)
+    rounded = point.copy()
+    rounded[5] = 0.0
+    evaluator = _make_evaluator(search_model)
+    cl, cu = _infer_constraint_bounds(search_model, evaluator)
+    assert _nonlinear_point_excess(evaluator, rounded, cl, cu)[0] > 1e-6
+    assert verify_point(m, rounded).ok
+
+    result = source.finalize(_exit_result(source, point, marked=True), 1e-4, 1e-6, model=m)
+    assert [result.x[v.name] for v in m._variables] == rounded.tolist()
+    assert result.objective == pytest.approx(source.evaluator.evaluate_objective(rounded), abs=1e-10)
+    assert "nlpbb/integral_incumbent_unverified" not in result.solver_stats
+
+
+@requires_cone_platform
+def test_cone_exit_refine_stays_in_the_search_box(monkeypatch):
+    import discopt.solver as solver
+
+    seen = []
+    original = solver._solve_node_nlp_kkt
+
+    def spy(evaluator, x0, lb, ub, *args, **kwargs):
+        if getattr(evaluator, "_rotated_cone_source", None) is not None:
+            search_lb, search_ub = evaluator.variable_bounds
+            seen.append((lb.copy(), ub.copy(), np.asarray(search_lb), np.asarray(search_ub)))
+        return original(evaluator, x0, lb, ub, *args, **kwargs)
+
+    monkeypatch.setattr(solver, "_solve_node_nlp_kkt", spy)
+    m = _two_facility_model()
+    result = m.solve(time_limit=30, threads=1)
+    assert result.objective == pytest.approx(1.5, abs=1e-5)
+    assert seen, "the exit refine did not run on the cone route"
+    for lb, ub, search_lb, search_ub in seen:
+        assert np.all(lb >= search_lb) and np.all(ub <= search_ub)
+
+
+@requires_cone_platform
+def test_cone_exit_checks_multipliers_on_the_search_box(caplog):
+    customers, facilities = range(15), range(5)
+    rng = np.random.default_rng(1)
+    cost = rng.uniform(1.0, 20.0, size=(len(customers), len(facilities)))
+    fixed = rng.uniform(2.0, 12.0, size=len(facilities))
+    m = dm.Model()
+    x = [[m.continuous(f"x_{i}_{j}", lb=0, ub=1) for j in facilities] for i in customers]
+    t = [[m.continuous(f"t_{i}_{j}", lb=0) for j in facilities] for i in customers]
+    z = [m.binary(f"z_{j}") for j in facilities]
+    for i in customers:
+        for j in facilities:
+            m.subject_to(x[i][j] * x[i][j] - t[i][j] * z[j] <= 0)
+    for i in customers:
+        for j in facilities:
+            m.subject_to(x[i][j] - z[j] <= 0)
+    for i in customers:
+        m.subject_to(sum(x[i]) - 1 == 0)
+    m.minimize(
+        sum(float(cost[i, j]) * t[i][j] for i in customers for j in facilities)
+        + sum(float(fixed[j]) * z[j] for j in facilities)
+    )
+
+    with caplog.at_level(logging.WARNING, logger="discopt.solver"):
+        result = m.solve(time_limit=30, threads=1)
+    assert result.status in ("feasible", "optimal")
+    assert result.bound_duals_lower is not None
+    assert all("Duals withheld" not in record.getMessage() for record in caplog.records)

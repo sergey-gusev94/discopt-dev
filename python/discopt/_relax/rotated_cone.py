@@ -545,10 +545,16 @@ class SourceGuard:
         self.integer = [
             i for i, v in enumerate(model._variables) if v.var_type != VarType.CONTINUOUS
         ]
+        self.model = model
         self.checked = 0
         self.refused = 0
         self.best_x = None
         self.best_objective = math.inf
+        # The cheapest remembered point whose integral realisation verify_point
+        # accepts on the source model. Only this point is published; best_x was
+        # checked at the search tolerances and guards the bound.
+        self.verified_x = None
+        self.verified_objective = math.inf
 
     def check(self, x, *, integer=False):
         from discopt.solver import (
@@ -577,15 +583,29 @@ class SourceGuard:
 
     def remember(self, x, objective):
         from discopt.solver import _TREE_INTEGRALITY_TOL
+        from discopt.validation.feasibility import verify_point
 
-        if (
+        if not (
             math.isfinite(objective)
             and objective < SENTINEL_THRESHOLD
             and all(abs(x[i] - round(x[i])) <= _TREE_INTEGRALITY_TOL for i in self.integer)
-            and objective < self.best_objective
         ):
+            return
+        if objective < self.best_objective:
             self.best_x = np.asarray(x, dtype=float).copy()
             self.best_objective = float(objective)
+        # The integral realisation is what a caller is handed, so it is judged
+        # by the verifier of the source model, and priced there.
+        point = np.asarray(x, dtype=float).copy()
+        point[self.integer] = np.round(point[self.integer])
+        value = float(self.evaluator.evaluate_objective(point))
+        if (
+            math.isfinite(value)
+            and value < self.verified_objective
+            and verify_point(self.model, point, evaluator=self.evaluator).ok
+        ):
+            self.verified_x = point
+            self.verified_objective = value
 
     def finalize(self, result, relative, absolute, model=None, known=()):
         """Publish the checked incumbent and withdraw contradicted bounds.
@@ -628,17 +648,31 @@ class SourceGuard:
                 result.gap = None
                 result.gap_certified = False
                 result.termination = "source_infeasibility_conflict"
+        # Every remembered point is in the covered set, verified or not.
+        cheapest = min(self.best_objective, self.verified_objective)
         if result.root_bound is not None and (
-            result.root_bound > self.best_objective
+            result.root_bound > cheapest
             or (
                 model is not None
                 and starts_beat(model, known, result.root_bound, evaluator=self.evaluator)
             )
         ):
             result.root_bound = result.root_gap = None
-        if self.best_x is not None:
-            result.x = {name: float(value) for (name, size), value in zip(self.layout, self.best_x)}
-            result.objective = self.best_objective
+        # Publish only a verified point. Without one, publish the best checked
+        # point marked as refused, so that Model.solve repairs or withdraws it.
+        # The route's own mark described its exit point, which may not be this one.
+        if self.verified_x is not None:
+            published, value = self.verified_x, self.verified_objective
+        else:
+            published, value = self.best_x, self.best_objective
+        if published is not None:
+            stats = dict(result.solver_stats or {})
+            stats.pop("nlpbb/integral_incumbent_unverified", None)
+            if self.verified_x is None:
+                stats["nlpbb/integral_incumbent_unverified"] = 1.0
+            result.solver_stats = stats
+            result.x = {name: float(v) for (name, size), v in zip(self.layout, published)}
+            result.objective = value
             bound = result.bound
             if bound is None or not math.isfinite(bound):
                 result.bound = None
@@ -648,10 +682,10 @@ class SourceGuard:
                     result.status = "feasible"
                 result.gap_certified = False
             else:
-                allowance = max(absolute, relative * max(1.0, abs(self.best_objective)))
+                allowance = max(absolute, relative * max(1.0, abs(value)))
                 # A paid bound above a source-checked incumbent contradicts its
                 # allowances: drop and report it, never keep it within a gap.
-                if bound > self.best_objective or (
+                if bound > cheapest or (
                     model is not None
                     and starts_beat(model, known, bound, evaluator=self.evaluator)
                 ):
@@ -664,10 +698,8 @@ class SourceGuard:
                 else:
                     if model is not None:
                         record_feature_bound("allocation-projection", bound, model)
-                    result.gap = max(
-                        0.0, (self.best_objective - bound) / max(1.0, abs(self.best_objective))
-                    )
-                    if self.best_objective - bound > allowance and result.status == "optimal":
+                    result.gap = max(0.0, (value - bound) / max(1.0, abs(value)))
+                    if value - bound > allowance and result.status == "optimal":
                         result.status = "feasible"
                         result.gap_certified = False
                         result.termination = "relaxation_gap"

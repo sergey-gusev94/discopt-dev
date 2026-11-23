@@ -30425,6 +30425,17 @@ def _solve_nlp_bb(
         try:
             fix_lb = lb.copy()
             fix_ub = ub.copy()
+            if _cone_source is not None:
+                # As at the nodes, solve the cone's search rows inside their
+                # declared domain. The widened bound box can stall these solves.
+                # Check complementarity against the same declared domain.
+                _search_lb, _search_ub = evaluator.variable_bounds
+                fix_lb = np.maximum(fix_lb, _search_lb)
+                fix_ub = np.minimum(fix_ub, _search_ub)
+                _search_lb = np.maximum(_declared_box[:, 0], _search_lb)
+                _search_ub = np.minimum(_declared_box[:, 1], _search_ub)
+            else:
+                _search_lb, _search_ub = _declared_box[:, 0], _declared_box[:, 1]
             for off, sz in zip(int_offsets, int_sizes):
                 for k in range(int(sz)):
                     val = float(round(float(sol_flat[off + k])))
@@ -30679,8 +30690,8 @@ def _solve_nlp_bb(
                     model=model,
                     evaluator=evaluator,
                     x_flat=sol_flat,
-                    declared_lb=_declared_box[:, 0],
-                    declared_ub=_declared_box[:, 1],
+                    declared_lb=_search_lb,
+                    declared_ub=_search_ub,
                     solved_lb=lb,
                     solved_ub=ub,
                     constraint_duals=constraint_duals,
