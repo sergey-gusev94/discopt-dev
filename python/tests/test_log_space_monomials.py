@@ -827,8 +827,8 @@ def test_factorable_lift_refuses_a_rewritten_two_term_bound_after_fbbt(monkeypat
     )
 
 
-@pytest.mark.parametrize("kind", ["equality", "hybrid", "positivity", "decoder", "added"])
-def test_factorable_lift_refuses_other_changed_premises(kind, monkeypatch, capsys):
+@pytest.mark.parametrize("kind", ["equality", "hybrid", "positivity", "decoder", "added", "uncertified"])
+def test_factorable_lift_refuses_uncertified_changed_rows(kind, monkeypatch, capsys):
     from dataclasses import replace
 
     from discopt._relax.factorable_reform import factorable_reformulate
@@ -852,6 +852,9 @@ def test_factorable_lift_refuses_other_changed_premises(kind, monkeypatch, capsy
     else:
         m.subject_to(x / z <= 4)
     m.subject_to(x * y <= 4)
+    if kind == "uncertified":
+        w = m.continuous("w", lb=-1, ub=2)
+        m.subject_to(w <= 1)
     m.minimize(x)
     plan = _Plan(m)
     augmented = plan.build()
@@ -861,14 +864,19 @@ def test_factorable_lift_refuses_other_changed_premises(kind, monkeypatch, capsy
         x.lb = np.asarray(plan.low[0])
     lifted = factorable_reformulate(augmented)
     reason = "row 0 supplies an unsupported premise"
-    if kind == "added":
-        # The factorable pass preserves these rows. Simulate a pass that
-        # changed one and reported the change in its provenance.
+    if kind in ("added", "uncertified"):
+        # Simulate a pass that rewrites a row it normally preserves and
+        # reports the change in its provenance.
         source, definitions, rebuilt = lifted._factorable_provenance
-        changed = replace(rebuilt[-1], body=rebuilt[-1].body + 1)
-        lifted._constraints[-1] = changed
-        lifted._factorable_provenance = source, definitions, (*rebuilt[:-1], changed)
-        reason = f"changed added row {len(rebuilt) - 1}"
+        rows = list(rebuilt)
+        i = len(rows) - 1 if kind == "added" else 2
+        rows[i] = replace(rows[i], body=rows[i].body + 1)
+        lifted._constraints[len(definitions) + i] = rows[i]
+        lifted._factorable_provenance = source, definitions, tuple(rows)
+        reason = (
+            f"changed added row {i}" if kind == "added"
+            else f"changed row {i} is not a certified GP premise"
+        )
 
     assert not certify_factorable_lift(augmented)(augmented, lifted)
     assert reason in capsys.readouterr().err
@@ -898,7 +906,7 @@ def test_factorable_lift_refuses_when_the_admission_check_raises(monkeypatch):
     assert error.value.guard is guard
 
 
-def test_factorable_powers_can_exceed_the_built_log_slack():
+def test_factorable_powers_can_exceed_the_built_log_slack(monkeypatch, capsys):
     from discopt._relax.factorable_reform import factorable_reformulate
     from discopt._tape_nlp_evaluator import make_evaluator
     from discopt.gp._logspace_lift import certify_factorable_lift
@@ -906,6 +914,7 @@ def test_factorable_powers_can_exceed_the_built_log_slack():
     from discopt.solvers._publication import LiftedRowsRefused, apply_lift, require_unlifted_rows
     from discopt.validation.feasibility import verify_point
 
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     m = dm.Model()
     x = m.continuous("x", lb=0.11, ub=1)
     y = m.continuous("y", lb=0.1, ub=10)
@@ -917,6 +926,12 @@ def test_factorable_powers_can_exceed_the_built_log_slack():
         with require_unlifted_rows(certify_factorable_lift(augmented)) as guard:
             apply_lift(augmented, factorable_reformulate(augmented))
     assert error.value.guard is guard
+    marker = capsys.readouterr().err
+    assert "[logspace-lift] admit=0 row=0" in marker
+    assert "insufficient built allowance" in marker
+    needed = float(marker.split("eta_needed=")[1].split()[0])
+    built = float(marker.split("eta_built=")[1].split()[0])
+    assert needed > built
 
     # Let both lifted powers rise within their defining row tolerances, then
     # set the quotient auxiliaries exactly using those perturbed values.

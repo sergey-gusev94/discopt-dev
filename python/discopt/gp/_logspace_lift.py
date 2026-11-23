@@ -117,7 +117,7 @@ def _certify(plan, source_rows, source_variables, source, lifted, proof):
         if i in plan.other_premises:
             raise Refusal(f"row {i} supplies an unsupported premise")
         if i not in plan.gp_premises:
-            continue
+            raise Refusal(f"changed row {i} is not a certified GP premise")
         expected, _ = plan.rows[i]
         terms, beta = _row(parser, new, old.sense)
         projected = {}
