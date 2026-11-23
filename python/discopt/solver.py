@@ -30408,8 +30408,8 @@ def _solve_nlp_bb(
         # fixed. Best-effort — failures leave duals as None and the examiner falls
         # back to its LSQ recovery.
         #
-        # This site consumes BOTH products of an NLP solve, and the two want
-        # opposite options (#945), so it takes two solves rather than one:
+        # The refine and recovery solves use different options (#945).
+        # The cone route uses only the refine because it withholds multipliers.
         #
         #   * the refine solve's product is the reported POINT, so it requests
         #     ``pounce_incumbent_options()``. Ipopt's default ``bound_relax_factor``
@@ -30438,11 +30438,6 @@ def _solve_nlp_bb(
                 _search_lb, _search_ub = evaluator.variable_bounds
                 fix_lb = np.maximum(fix_lb, _search_lb)
                 fix_ub = np.minimum(fix_ub, _search_ub)
-                # Reuse the names to preserve the pinned frame. From here on
-                # they hold the original bounds used to judge the multipliers.
-                _search_lb, _search_ub = _cone_source.evaluator.variable_bounds
-            else:
-                _search_lb, _search_ub = _declared_box[:, 0], _declared_box[:, 1]
             for off, sz in zip(int_offsets, int_sizes):
                 for k in range(int(sz)):
                     val = float(round(float(sol_flat[off + k])))
@@ -30657,64 +30652,54 @@ def _solve_nlp_bb(
                         sol_flat = unscaled
                         x_dict = _unpack_solution(model, sol_flat)
                         obj_val = float(nlp_unscaled.objective)
-            nlp_recovered = _solve_node_nlp_kkt(
-                evaluator, sol_flat, fix_lb, fix_ub, constraint_bounds, recover_opts
-            )
-            if nlp_recovered.status in (
-                SolveStatus.OPTIMAL,
-                SolveStatus.ITERATION_LIMIT,
-            ):
-                constraint_duals = _unpack_constraint_duals(evaluator, nlp_recovered.multipliers)
-                bound_duals_lower = _unpack_bound_duals(
-                    model, nlp_recovered.bound_multipliers_lower
+            if _cone_source is None:
+                nlp_recovered = _solve_node_nlp_kkt(
+                    evaluator, sol_flat, fix_lb, fix_ub, constraint_bounds, recover_opts
                 )
-                bound_duals_upper = _unpack_bound_duals(
-                    model, nlp_recovered.bound_multipliers_upper
-                )
-                # Zero bound multipliers on integer columns: they reflect the
-                # cost of fixing the integer, not bound activity in the
-                # original model. The examiner already drops integer columns
-                # from stationarity, so zeros are safe here.
-                if bound_duals_lower is not None or bound_duals_upper is not None:
-                    for v in model._variables:
-                        if v.var_type in (VarType.BINARY, VarType.INTEGER):
-                            if bound_duals_lower is not None and v.name in bound_duals_lower:
-                                bound_duals_lower[v.name] = np.zeros_like(bound_duals_lower[v.name])
-                            if bound_duals_upper is not None and v.name in bound_duals_upper:
-                                bound_duals_upper[v.name] = np.zeros_like(bound_duals_upper[v.name])
+                if nlp_recovered.status in (
+                    SolveStatus.OPTIMAL,
+                    SolveStatus.ITERATION_LIMIT,
+                ):
+                    constraint_duals = _unpack_constraint_duals(evaluator, nlp_recovered.multipliers)
+                    bound_duals_lower = _unpack_bound_duals(
+                        model, nlp_recovered.bound_multipliers_lower
+                    )
+                    bound_duals_upper = _unpack_bound_duals(
+                        model, nlp_recovered.bound_multipliers_upper
+                    )
+                    # Zero bound multipliers on integer columns: they reflect the
+                    # cost of fixing the integer, not bound activity in the
+                    # original model. The examiner already drops integer columns
+                    # from stationarity, so zeros are safe here.
+                    if bound_duals_lower is not None or bound_duals_upper is not None:
+                        for v in model._variables:
+                            if v.var_type in (VarType.BINARY, VarType.INTEGER):
+                                if bound_duals_lower is not None and v.name in bound_duals_lower:
+                                    bound_duals_lower[v.name] = np.zeros_like(bound_duals_lower[v.name])
+                                if bound_duals_upper is not None and v.name in bound_duals_upper:
+                                    bound_duals_upper[v.name] = np.zeros_like(bound_duals_upper[v.name])
 
-                # #1037: refit multipliers that fail complementarity on the
-                # declared bounds. The helper excludes the fixed integer columns.
-                (
-                    constraint_duals,
-                    bound_duals_lower,
-                    bound_duals_upper,
-                ) = _duals_against_declared_box(
-                    model=model,
-                    evaluator=evaluator,
-                    x_flat=sol_flat,
-                    declared_lb=_search_lb,
-                    declared_ub=_search_ub,
-                    solved_lb=fix_lb,
-                    solved_ub=fix_ub,
-                    constraint_duals=constraint_duals,
-                    bound_duals_lower=bound_duals_lower,
-                    bound_duals_upper=bound_duals_upper,
-                    deadline=t_start + time_limit,
-                )
-
-                # The refined primal was already adopted above, from the
-                # incumbent-options solve, and this recover ran *at* that point —
-                # so the continuous variables (and thus active-constraint
-                # residuals) stay consistent with the recovered duals, which is
-                # what the adoption exists for: without it, complementarity
-                # (mu * residual) can exceed validation tolerances. The recover
-                # solve's own ``x`` is deliberately NOT adopted; it is the output
-                # of a deliberately relaxed box (see the two-solve note above).
+                    # #1037: refit multipliers that fail complementarity on the
+                    # declared bounds. The helper excludes the fixed integer columns.
+                    (
+                        constraint_duals,
+                        bound_duals_lower,
+                        bound_duals_upper,
+                    ) = _duals_against_declared_box(
+                        model=model,
+                        evaluator=evaluator,
+                        x_flat=sol_flat,
+                        declared_lb=_declared_box[:, 0],
+                        declared_ub=_declared_box[:, 1],
+                        solved_lb=fix_lb,
+                        solved_ub=fix_ub,
+                        constraint_duals=constraint_duals,
+                        bound_duals_lower=bound_duals_lower,
+                        bound_duals_upper=bound_duals_upper,
+                        deadline=t_start + time_limit,
+                    )
         except Exception as _exc:
             logger.debug("NLP-BB dual recovery failed: %s", _exc)
-            if _cone_source is not None:
-                constraint_duals = bound_duals_lower = bound_duals_upper = None
 
         # --- #954: exit gate ---
         # The last of the five solve exit paths with no verification of the point
@@ -30771,8 +30756,6 @@ def _solve_nlp_bb(
                     box=_declared_box,
                 )
                 if _proj[0] <= _NLPBB_EXIT_ABS_TOL:
-                    if _cone_source is not None:
-                        constraint_duals = bound_duals_lower = bound_duals_upper = None
                     sol_flat = _box_proj
                     x_dict = _unpack_solution(model, sol_flat)
                     _exit_excess, _exit_where, _exit_cmp = _proj

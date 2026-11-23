@@ -1,6 +1,5 @@
 """Rotated-cone routing and source checks, including the norm's apex."""
 
-import logging
 from unittest.mock import Mock
 
 import discopt.modeling as dm
@@ -962,8 +961,6 @@ def test_cone_guard_keeps_an_earlier_verified_point_when_exit_repair_fails():
     exit_result = _exit_result(source, sliver, marked=True)
     exit_result.root_bound = 2.0
     exit_result.root_gap = (source.best_objective - 2.0) / source.best_objective
-    exit_result.bound_duals_lower = {"x1": 0.0}
-    exit_result.bound_duals_upper = {"x1": 0.0}
     result = source.finalize(exit_result, 1e-4, 1e-6, model=m)
     assert [result.x[v.name] for v in m._variables] == earlier.tolist()
     assert result.objective == pytest.approx(3.0)
@@ -971,7 +968,6 @@ def test_cone_guard_keeps_an_earlier_verified_point_when_exit_repair_fails():
     assert "nlpbb/integral_incumbent_unverified" not in result.solver_stats
     assert result.root_bound == 2.0
     assert result.root_gap == pytest.approx(1.0 / 3.0, abs=1e-12)
-    assert result.bound_duals_lower is result.bound_duals_upper is None
 
 
 @requires_cone_platform
@@ -1042,7 +1038,7 @@ def test_cone_exit_refine_stays_in_the_search_box(monkeypatch):
 
 
 @requires_cone_platform
-def test_cone_exit_keeps_multipliers_until_public_repair_moves_the_point(caplog, monkeypatch):
+def test_cone_exit_withholds_multipliers_with_or_without_public_repair(monkeypatch):
     customers, facilities = range(15), range(5)
     rng = np.random.default_rng(1)
     cost = rng.uniform(1.0, 20.0, size=(len(customers), len(facilities)))
@@ -1065,21 +1061,20 @@ def test_cone_exit_keeps_multipliers_until_public_repair_moves_the_point(caplog,
     )
 
     monkeypatch.setenv("DISCOPT_INCUMBENT_REPAIR", "0")
-    with caplog.at_level(logging.WARNING, logger="discopt.solver"):
-        result = m.solve(time_limit=30, threads=1)
+    result = m.solve(time_limit=30, threads=1)
+    assert "rotated-cone" in result.algorithm_route
     assert result.status in ("feasible", "optimal")
-    assert result.bound_duals_lower is not None
-    assert all("Duals withheld" not in record.getMessage() for record in caplog.records)
+    assert result.constraint_duals is result.bound_duals_lower is result.bound_duals_upper is None
     monkeypatch.setenv("DISCOPT_INCUMBENT_REPAIR", "1")
     repaired = m.solve(time_limit=30, threads=1)
     assert repaired.solver_stats.get("certificate/incumbent_repaired")
-    assert repaired.bound_duals_lower is repaired.bound_duals_upper is None
+    assert repaired.constraint_duals is repaired.bound_duals_lower is repaired.bound_duals_upper is None
 
 
 @requires_cone_platform
 @pytest.mark.parametrize("entry", ["dispatcher", "model"])
-def test_cone_exit_checks_bound_duals_against_bounds_wider_than_the_paid_caps(entry):
-    from discopt.solver import _DECLARED_DUAL_CS_TOL, solve_model
+def test_cone_exit_withholds_multipliers_on_bounds_wider_than_the_paid_caps(entry):
+    from discopt.solver import solve_model
 
     m = _two_facility_model()
     for flow in m._variables[:2]:
@@ -1089,18 +1084,10 @@ def test_cone_exit_checks_bound_duals_against_bounds_wider_than_the_paid_caps(en
         if entry == "dispatcher"
         else m.solve(time_limit=30, threads=1)
     )
+    assert "rotated-cone" in result.algorithm_route
     assert result.x and result.objective == pytest.approx(1.5, abs=1e-6)
     assert verify_point(m, [float(result.x[v.name]) for v in m._variables]).ok
-    for side, duals in (("lb", result.bound_duals_lower), ("ub", result.bound_duals_upper)):
-        if duals is None:
-            continue
-        for v in m._variables[:4]:
-            price = float(duals[v.name])
-            bound = float(getattr(v, side))
-            if np.isfinite(bound):
-                assert abs(price * (float(result.x[v.name]) - bound)) <= _DECLARED_DUAL_CS_TOL
-            else:
-                assert price == 0.0
+    assert result.constraint_duals is result.bound_duals_lower is result.bound_duals_upper is None
     if entry == "model":
         assert result.solver_stats.get("certificate/incumbent_repaired")
         root_gap = (result.objective - result.root_bound) / abs(result.objective)

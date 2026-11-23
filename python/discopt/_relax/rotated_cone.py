@@ -707,13 +707,8 @@ class SourceGuard:
                 result.status = "feasible"
             bound = None
 
-        result.constraint_duals = None  # oracle/split-row multipliers are not source multipliers
-        if (
-            published is None
-            or not np.array_equal(published, point)
-            or not self._bound_duals_fit(result, published)
-        ):
-            result.bound_duals_lower = result.bound_duals_upper = None
+        # Both sets of multipliers depend on stationarity for the cone rows.
+        result.constraint_duals = result.bound_duals_lower = result.bound_duals_upper = None
 
         if published is not None:
             result.x = {name: float(v) for (name, size), v in zip(self.layout, published)}
@@ -742,20 +737,6 @@ class SourceGuard:
         result._rotated_cone_exit = True
         result._refresh_root_gap()
         return result
-
-    def _bound_duals_fit(self, result, point):
-        from discopt.solver import _DECLARED_DUAL_CS_TOL, _bound_complementarity
-
-        bounds = self.evaluator.variable_bounds
-        for bound, duals in zip(bounds, (result.bound_duals_lower, result.bound_duals_upper)):
-            if duals is not None:
-                if any(name not in duals for name, _ in self.layout):
-                    return False
-                multipliers = np.array([float(duals[name]) for name, _ in self.layout])
-                residual = _bound_complementarity(point, bound, multipliers)
-                if not np.all(residual <= _DECLARED_DUAL_CS_TOL):
-                    return False
-        return True
 
     def wrap(self, tree, model):
         if self.layout != tuple((v.name, v.size) for v in model._variables):

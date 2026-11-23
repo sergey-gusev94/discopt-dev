@@ -11159,8 +11159,6 @@ class Model:
                 if bound_refuted or (res.root_bound is not None and res.root_bound > new_obj):
                     res.root_bound = None
                 res._refresh_root_gap()
-                if not _np.array_equal(_flat, rep.x):
-                    res.bound_duals_lower = res.bound_duals_upper = None
             stats["certificate/incumbent_repaired"] = 1.0
             stats["certificate/repair_excess_before"] = float(rep.excess_before)
             # Magnitude only: the ``certificate/`` family is non-negative floats.
