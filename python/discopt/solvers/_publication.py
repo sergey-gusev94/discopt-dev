@@ -84,14 +84,21 @@ class LiftedRowsRefused(BaseException):
         self.guard = guard
 
 
+class _RewriteGuard:
+    def __init__(self, admit):
+        self.admit = admit
+        self.adopted = False
+
+
 @contextmanager
-def require_unlifted_rows():
-    """Refuse any model rewrite within an augmented attempt, including nested solves.
+def require_unlifted_rows(admit=None):
+    """Guard rewrites within an augmented attempt, including nested solves.
 
     Catch the refusal carrying the yielded guard outside the augmented attempt.
     Use is_lifted() to check for rewrites that already took place.
+    A lone guard can certify its first rewrite with ``admit(source, lifted)``.
     """
-    guard = object()
+    guard = _RewriteGuard(admit)
     token = _LIFT_GUARDS.set((*_LIFT_GUARDS.get(), guard))
     try:
         yield guard
@@ -132,6 +139,7 @@ def is_lifted() -> bool:
     The carrier can then move into the source equality's acceptance band,
     and the pass checks that no other row uses it. A finite binding-side
     bound makes this a tracked rewrite. Entropy leaves the marker alone.
+    A rewrite admitted by a certificate still counts as a rewrite.
     False outside the solve's context.
     """
     route = _SOLVE_ROUTE.get()
@@ -144,8 +152,11 @@ def apply_lift(source, lifted):
         return lifted
     guards = _LIFT_GUARDS.get()
     if guards:
-        # Unwind the outermost attempt whose rows the rewrite could affect.
-        raise LiftedRowsRefused(guards[0])
+        guard = guards[0]
+        if len(guards) != 1 or guard.adopted or guard.admit is None or not guard.admit(source, lifted):
+            # Unwind the outermost attempt whose rows the rewrite could affect.
+            raise LiftedRowsRefused(guard)
+        guard.adopted = True
     route = _SOLVE_ROUTE.get()
     if route is not None:
         route.lifted = True
