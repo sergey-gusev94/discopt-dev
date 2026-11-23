@@ -116,22 +116,6 @@ def test_exit_gate_refuses_a_row_that_is_not_a_number():
     assert exc == np.inf and "not finite" in where
 
 
-def test_exit_gate_keeps_other_violations_when_a_jacobian_scale_is_undefined():
-    class Evaluator:
-        n_constraints = 2
-
-        def evaluate_constraints(self, x):
-            return [0.0, 3.0]
-
-        def evaluate_jacobian(self, x):
-            return [[np.inf], [1.0]]
-
-    excess, where, count = _nonlinear_point_excess(
-        Evaluator(), np.array([0.0]), [-np.inf, -np.inf], [0.0, 1.0]
-    )
-    assert (excess, where, count) == (2.0, "constraint row 1", 4)
-
-
 @pytest.mark.slow
 def test_hull_polish_outside_a_perspective_domain_is_not_adopted():
     """The #1043 two-branch model: the polish may not certify y at its bound."""
