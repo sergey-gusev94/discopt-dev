@@ -29485,6 +29485,8 @@ def _solve_nlp_bb(
                     batch_lb[i] = list(delta["lb"])
                     batch_ub[i] = list(delta["ub"])
 
+        # For the cone, only paid presolve can certify an empty node.
+        # A search failure or infeasibility never prunes a node.
         _cone_outer_empty = node_infeasible_mask.copy() if _cone_source is not None else None
         # Solve NLP at each node (no relaxation, no multistart for convex)
         t_jax_start = time.perf_counter()

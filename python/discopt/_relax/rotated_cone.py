@@ -307,9 +307,8 @@ def prepare(model, *, deadline=None, report=True):
             if bound is not None:
                 upper[ix] = min(upper[ix], bound)
             if iz in binary and ix not in binary:
-                # Preserve the pre-allowance search cap for a binary link. This
-                # box only chooses points for the certified supports over the
-                # paid box. Incumbents still pass the original source guard.
+                # Keep the pre-allowance formula only for the search cap.
+                # This cap must never feed the paid upper bound in `upper`.
                 selector_cap = up(Fraction(float(model._variables[iz].ub)) + Fraction(boxtol))
                 gamma = 16 * (ops + 1) * EPS
                 cap = up(

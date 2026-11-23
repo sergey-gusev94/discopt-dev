@@ -539,6 +539,37 @@ def test_search_link_cap_stays_out_of_the_node_certificate(monkeypatch):
 
 
 @requires_cone_platform
+def test_batch_search_link_caps_stay_out_of_node_certificates(monkeypatch):
+    import discopt.solver as solver
+    from discopt.solvers import convex_node_bound
+
+    m = dm.Model()
+    flows = [m.continuous(f"x{i}", lb=0, ub=1e6) for i in range(2)]
+    carriers = [m.continuous(f"t{i}", lb=0, ub=10) for i in range(2)]
+    selectors = [m.binary(f"z{i}") for i in range(2)]
+    for x, t, z in zip(flows, carriers, selectors):
+        m.subject_to(x * x <= t * z)
+        m.subject_to(1_000_000 * x <= 1_000_000 * z)
+    m.subject_to(flows[0] + flows[1] == 1)
+    # The relaxed optimum has a fractional selector, so the root branches.
+    m.minimize(2 * sum(carriers) + sum(selectors))
+
+    search = Mock(wraps=solver._solve_batch_pounce)
+    certify = Mock(wraps=convex_node_bound.convex_node_safe_bound)
+    monkeypatch.setattr(solver, "_POUNCE_BATCH_MIN_VARS", 0)
+    monkeypatch.setattr(solver, "_solve_batch_pounce", search)
+    monkeypatch.setattr(convex_node_bound, "convex_node_safe_bound", certify)
+    m.solve(time_limit=10, max_nodes=4, batch_size=2, threads=1, deterministic=True)
+
+    search.assert_called_once()
+    _, _, search_ub, *_ = search.call_args.args
+    assert certify.call_count == 3  # Root followed by the two children.
+    paid_ub = np.array([call.args[3] for call in certify.call_args_list[1:]])
+    np.testing.assert_allclose(search_ub[:, :2], 1.0000010001, rtol=0, atol=1e-12)
+    assert np.all(paid_ub[:, :2] >= 1.000008)
+
+
+@requires_cone_platform
 def test_search_reuses_prior_box_if_link_cap_would_empty_a_node():
     from discopt.solver import _cone_search_upper
 
