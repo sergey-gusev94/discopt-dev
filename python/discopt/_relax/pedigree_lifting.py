@@ -36,6 +36,10 @@ class Refuse(Exception):
     """Unproved structure, numerical contract or result provenance."""
 
 
+class Unfinished(Refuse):
+    """A search ran out of budget, time or a backend incumbent; nothing failed."""
+
+
 def bounded(x):
     x = Q(x)
     if max(x.numerator.bit_length(), x.denominator.bit_length()) > 256:
@@ -484,7 +488,7 @@ def _paid_terms(p):
     return const, pos, neg, iota, beta, fixed, error
 
 
-def paid(p, lower):
+def paid(p, lower, terms=None):
     """Transport an exact-point bound to every point the host accepts.
 
     ``lower`` bounds the minimization objective at every exactly feasible
@@ -501,21 +505,23 @@ def paid(p, lower):
                                        - iota*neg,
     since the left side is S - iota*P, nondecreasing in S. Then
     f(x) >= const + that - beta*(pos + fixed) - (native evaluation error of f
-    at x). Returns (paid bound, the allowance), never above ``lower``."""
-    const, pos, neg, iota, beta, fixed, error = _paid_terms(p)
+    at x). Returns (paid bound, the allowance), never above ``lower``.
+    ``terms`` is a cached ``_paid_terms(p)``."""
+    const, pos, neg, iota, beta, fixed, error = terms or _paid_terms(p)
     span = lower - const
     moved = span - iota * min(pos, max(Q(0), span + neg)) - iota * neg
     value = min(const + moved - beta * (pos + fixed) - error, lower)
     return value, lower - value
 
 
-def final_check(p, raw, reported, bound, g):
-    """Only exact satisfaction passes; both a violation and ambiguity fall back.
+def backend_incumbent(p, raw, reported, bound):
+    """Guards and rounding of a backend incumbent; no row is checked here.
 
-    raw is the *unmodified* final best incumbent from this fresh backend solve.
-    reported is its objective including offset, before snapping or repair.
+    raw is the *unmodified* incumbent from a fresh backend solve. reported is
+    its objective including offset, before snapping or repair. Returns the
+    rounding r, its exact objective z and the readback discrepancy E.
     """
-    if bound is None or not all(math.isfinite(x) for x in (reported, bound, g)):
+    if bound is None or not all(math.isfinite(x) for x in (reported, bound)):
         raise Refuse("missing bound or cutoff allowance")
     if abs(bound) >= 1e19 or abs(reported) >= 1e15:
         raise Refuse("backend infinity sentinel or objective range")
@@ -532,6 +538,15 @@ def final_check(p, raw, reported, bound, g):
     r = [int(round(x)) if p.upper[i] else 0 for i, x in enumerate(raw[: p.n])]
     if any(not p.lower[i] <= r[i] <= p.upper[i] for i in range(p.n)):
         raise Refuse("original bound")
+    z = evaluate(p.objective, r) * (-1 if p.maximize else 1)
+    # The actual final discrepancy includes equality, export, evaluation and
+    # internal-vs-reported drift; add the readback equality-check allowance.
+    E = abs(z - exact(reported)) + exact(8 * math.ulp(max(1, abs(reported))))
+    return r, z, E
+
+
+def exact_check(p, r):
+    """Only exact satisfaction passes; both a violation and ambiguity refuse."""
     for poly, side, sense in p.original_rows:
         v = evaluate(poly, r)
         if (
@@ -544,18 +559,45 @@ def final_check(p, raw, reported, bound, g):
         from .pedigree_deep import PointRefusal
 
         raise PointRefusal(r, p.packed_quadratic.value(r))
-    z = evaluate(p.objective, r) * (-1 if p.maximize else 1)
-    # The actual final discrepancy includes equality, export, evaluation and
-    # internal-vs-reported drift; add the readback equality-check allowance.
-    E = abs(z - exact(reported)) + exact(8 * math.ulp(max(1, abs(reported))))
-    # HiGHS prunes a node once its bound reaches the incumbent less its cutoff
-    # allowance g, so the search proves the smaller of its open-node bound and
-    # that pruning threshold, transported to exact objective units.
-    threshold = min(exact(bound), z - E - exact(g))
-    L, A = paid(p, threshold)
+
+
+def backend_bound(p, z, E, bound, g, terms=None):
+    """The paid bound of a backend solve whose incumbent rounds to z.
+
+    HiGHS prunes a node once its bound reaches the incumbent less its cutoff
+    allowance g, so the search proves the smaller of its open-node bound and
+    that pruning threshold, transported to exact objective units: the
+    incumbent is at least z - E. The argument does not use whether the
+    rounding passes exact_check. Returns paid()'s (bound, allowance).
+    """
+    if not math.isfinite(g):
+        raise Refuse("missing bound or cutoff allowance")
+    return paid(p, min(exact(bound), z - E - exact(g)), terms)
+
+
+def final_check(p, raw, reported, bound, g):
+    """The final incumbent, checked exactly, with its paid bound."""
+    if bound is None or not all(math.isfinite(x) for x in (reported, bound, g)):
+        raise Refuse("missing bound or cutoff allowance")
+    r, z, E = backend_incumbent(p, raw, reported, bound)
+    exact_check(p, r)
+    L, A = backend_bound(p, z, E, bound, g)
     if L > z:
         raise Refuse("contract failure: paid bound above the checked incumbent")
     return np.asarray(r, dtype=float), z, L, E, A
+
+
+def paid_gap_closed(z, L, options):
+    """The host's completion test on the published pair (z, outward L).
+
+    The outward export can widen the internal gap z - L, so the test runs on
+    the floats the result publishes.
+    """
+    from discopt.solver import _gap_values_converged, _resolve_abs_gap_tolerance
+
+    absolute = _resolve_abs_gap_tolerance(options.get("abs_gap_tolerance"))
+    relative = float(options.get("gap_tolerance", 1e-4))
+    return _gap_values_converged(float(z), -up(-L), relative, absolute)
 
 
 def _cutoff_allowance(lowz, highz):
@@ -573,8 +615,6 @@ def attempt(model, p, options, deadline):
     """
     import highspy
 
-    from discopt.solver import _unpack_solution
-    from discopt.solvers._gap import reported_gap
     from discopt.solvers.lp_milp_highs import StdForm, _pass_model
 
     if p.packed_quadratic is not None:
@@ -660,22 +700,46 @@ def attempt(model, p, options, deadline):
     ):
         raise Refuse("backend did not produce an ordinary bounded search result")
     info, sol = h.getInfo(), h.getSolution()
+    carry = getattr(p, "deep_carry", None)
+    if carry is not None:
+        carry.nodes = int(info.mip_node_count)
     if info.primal_solution_status != highspy.SolutionStatus.kSolutionStatusFeasible:
-        raise Refuse("no final feasible backend incumbent")
+        raise Unfinished("no final feasible backend incumbent")
     if p.packed_quadratic is None:
         g = _cutoff_allowance(lowz, highz)
+    final = (
+        np.asarray(sol.col_value),
+        float(info.objective_function_value),
+        float(info.mip_dual_bound),
+        g,
+    )
     try:
-        r, z, L, E, A = final_check(
-            p,
-            np.asarray(sol.col_value),
-            float(info.objective_function_value),
-            float(info.mip_dual_bound),
-            g,
-        )
+        if carry is None:
+            r, z, L, E, A = final_check(p, *final)
+        else:
+            r, z, L, E, A = carry.close_round(p, options, *final)
     except Refuse:
         if p.packed_quadratic is not None:
             h.clear()  # release a failed cold solve before a pricing round
         raise
+    stopped = (
+        "node_limit"
+        if h.getModelStatus() == highspy.HighsModelStatus.kIterationLimit
+        and "max_nodes" in options
+        and info.mip_node_count >= options["max_nodes"]
+        else stop_reason(h.getModelStatus())
+    )
+    return publish(model, p, options, r, z, L, E, A, g, int(info.mip_node_count), stopped)
+
+
+def publish(model, p, options, r, z, L, E, A, g, nodes, stopped):
+    """The result for a checked point r (objective z) and paid bound L.
+
+    stopped is the termination when the gap is open.
+    """
+    from discopt.solver import _unpack_solution
+    from discopt.solvers._gap import reported_gap
+
     zf, lf = float(z), -up(-L)
     if abs(lf) >= 1e15:
         raise Refuse("paid bound outside the result's objective range")
@@ -694,14 +758,7 @@ def attempt(model, p, options, deadline):
         raise Refuse("contract failure: returned point below the paid bound")
     gap = reported_gap(zf, lf)
     # The host's validator, which prepare() already applied (None: default).
-    from discopt.solver import _resolve_abs_gap_tolerance
-
-    absolute = _resolve_abs_gap_tolerance(options.get("abs_gap_tolerance"))
-    # Decide completion with the host's own gap test on the published pair:
-    # the outward export can widen the internal gap z - L.
-    from discopt.solver import _gap_values_converged
-
-    done = _gap_values_converged(zf, lf, float(options.get("gap_tolerance", 1e-4)), absolute)
+    done = paid_gap_closed(z, L, options)
     from discopt.solvers._publication import record_feature_bound
 
     record_feature_bound("pedigree-lifting", flip * lf, model)
@@ -714,7 +771,7 @@ def attempt(model, p, options, deadline):
         gap_certified=done,
         bound_valid=True,
         bound_source="bnb_tree",
-        node_count=int(info.mip_node_count),
+        node_count=nodes,
         solver_stats={
             "pedigree/E_m": up(E),
             "pedigree/g": g,
@@ -722,15 +779,7 @@ def attempt(model, p, options, deadline):
             "pedigree/allowance": up(A),
         },
         algorithm_route="pedigree-lifting: final checked HiGHS MILP",
-        termination="gap"
-        if done
-        else (
-            "node_limit"
-            if h.getModelStatus() == highspy.HighsModelStatus.kIterationLimit
-            and "max_nodes" in options
-            and info.mip_node_count >= options["max_nodes"]
-            else stop_reason(h.getModelStatus())
-        ),
+        termination="gap" if done else stopped,
     )
 
 
