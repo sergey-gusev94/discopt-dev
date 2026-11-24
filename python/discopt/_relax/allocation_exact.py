@@ -55,6 +55,8 @@ NODE_CAP = 2_000_000
 # Share of the caller's time limit the attempt may use outside deterministic mode.
 TIME_SHARE = 0.5
 RECOGNITION_SECONDS = 2.0
+# Dense opening-by-customer data: at most this many entries (tens of MB).
+MAX_ENTRIES = 1 << 20
 # Nonzero binary64 inputs stay in [2**-200, 2**200], so every intermediate of a
 # node bound is a normal number and the relative rounding model applies.
 _RANGE = 2.0**200
@@ -73,6 +75,8 @@ class Instance:
 
     def __init__(self, plan):
         F, J = len(plan.fees), len(plan.blocks)
+        if F * J > MAX_ENTRIES:
+            raise Refuse("dense data size")
         exact = [[Q(0)] * F for _ in range(J)]
         demand2 = []
         for j, block in enumerate(plan.blocks):
