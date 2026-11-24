@@ -898,7 +898,7 @@ def prepare(signature, args, kwargs):
         resolved = legacy.resolved_options(options, explicit, limit)
         applicable = True
         p.deep_budget.deadline = deadline
-        if os.environ.get("DISCOPT_PEDIGREE_DEEP_BEST_CHECKED", "0") == "1":
+        if os.environ.get("DISCOPT_PEDIGREE_DEEP_BEST_CHECKED", "1") == "1":
             p.deep_carry = BestChecked()
         mip_rounds = 0
         while True:

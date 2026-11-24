@@ -205,7 +205,9 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 58 -->
+<!-- live-solver-math-gates: 57 -->
+
+_58 -> 57 (2026-11-24): `DISCOPT_PEDIGREE_DEEP_BEST_CHECKED` turned default-ON after its class G decision on the MINLP benchmark: `pedigree_sim2000` finishes optimal at 60 s and 600 s where main stops feasible, and `pedigree_sim400` is unchanged; opt out with `=0`._
 
 _57 -> 58 (2026-11-24): `DISCOPT_PEDIGREE_DEEP_BEST_CHECKED` added default-OFF; the MINLP benchmark's decision run decides it (row below)._
 
@@ -826,7 +828,7 @@ bound progress is useful. The existing default-on cone feature is independent.
 | Flag | State | Evidence and scope |
 | --- | --- | --- |
 | `DISCOPT_PEDIGREE_DEEP` | **ON by default** after the main-integration decision; opt out with `=0` before import. | The full 60-second main comparison gives two clear pedigree completion gains with no harm and outside ratio 0.999. Legacy lifting and all other main defaults are preserved. Complete exact factor certificates, paid evaluator allowances and the original final checker remain required. |
-| `DISCOPT_PEDIGREE_DEEP_BEST_CHECKED` | **OFF by default**; `=1` opts in. Deep route only: publishes the best point that passed the exact check in any MILP round with the largest paid bound of a completed round (the bound uses the final backend incumbent whether or not it passes), and stops HiGHS only when that paid gap closes. | Panel owed: the minlp-bench decision run (topic `pedigree-deep`, affected set `discopt-pedigree-deep`) decides it. Locally `pedigree_sim2000` finishes optimal in the first round; `pedigree_sim400` is unchanged. |
+| `DISCOPT_PEDIGREE_DEEP_BEST_CHECKED` | **ON by default** after the class G decision; opt out with `=0`. Deep route only: publishes the best point that passed the exact check in any MILP round with the largest paid bound of a completed round (the bound uses the final backend incumbent whether or not it passes), and stops HiGHS only when that paid gap closes. | The minlp-bench affected-set runs against main at 60 s and 600 s: `pedigree_sim2000` finishes optimal in about 51 s, a clear gain where main stops feasible at relative gap 1.16e-4; `pedigree_sim400` keeps status, objective, bound and nodes. No wrong result or error. |
 
 
 ## Certified low-dimensional box engine

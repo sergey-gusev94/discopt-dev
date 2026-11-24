@@ -958,7 +958,8 @@ def test_best_checked_publishes_a_point_offered_in_a_later_round(monkeypatch):
 
 @pytest.mark.parametrize("checked", [False, True])
 def test_best_checked_final_point_failing_an_affine_row(monkeypatch, checked):
-    monkeypatch.setenv("DISCOPT_PEDIGREE_DEEP_BEST_CHECKED", "1")
+    # The switch is on by default: with it unset the kept pair is published.
+    monkeypatch.delenv("DISCOPT_PEDIGREE_DEEP_BEST_CHECKED", raising=False)
     m, _ = model(side=1.3)
     p = feature.plan(m, time.perf_counter() + 10)
     # Binaries 5 and 6 both at 1 fail the assignment row sum == 1.
