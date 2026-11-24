@@ -761,22 +761,28 @@ def scripted(monkeypatch, p, rounds):
     return stops
 
 
-def expected_bound(p, raw, reported, dual, g):
-    from discopt._relax.pedigree_lifting import backend_bound, backend_incumbent, up
+def backend_value(p, raw, reported, dual):
+    from discopt._relax.pedigree_lifting import backend_incumbent, incumbent_objective
 
-    _, z, error = backend_incumbent(p, raw, reported, dual)
+    return incumbent_objective(p, backend_incumbent(p, raw, reported, dual), reported)
+
+
+def expected_bound(p, raw, reported, dual, g):
+    from discopt._relax.pedigree_lifting import backend_bound, up
+
+    z, error = backend_value(p, raw, reported, dual)
     return -up(-backend_bound(p, z, error, dual, g)[0])
 
 
 def test_best_checked_stop_tests_the_paid_gap_of_the_carried_point():
-    from discopt._relax.pedigree_lifting import backend_bound, backend_incumbent, paid_gap_closed
+    from discopt._relax.pedigree_lifting import backend_bound, paid_gap_closed
 
     m, _ = model(side=1.3)
     p = feature.plan(m, time.perf_counter() + 10)
     options = {"gap_tolerance": 0.15, "abs_gap_tolerance": 1e-6}
     checked, failing = unit(p, CHECKED, -6.0), unit(p, FAILING, -7.0)
     for dual, closes in ((-7.0, True), (-7.5, False)):
-        _, z, error = backend_incumbent(p, failing, -7.0, dual)
+        z, error = backend_value(p, failing, -7.0, dual)
         assert paid_gap_closed(-6, backend_bound(p, z, error, dual, 1e-6)[0], options) == closes
         for best_checked in (False, True):
             p.deep_carry = feature.BestChecked() if best_checked else None
@@ -817,8 +823,10 @@ def test_best_checked_publishes_the_carried_point_with_the_failing_rounds_bound(
     assert stops == [[]]  # the improving point had no backend dual yet
 
 
-def deep_prepare(monkeypatch, p, m, gap, priced=False):
-    """prepare() on the plan p, pricing every failing point as priced."""
+def deep_prepare(monkeypatch, p, m, gap, priced=False, limit=17):
+    """prepare() on the plan p, pricing every failing point as priced.
+
+    priced may also be a function of the plan that prices or raises."""
     monkeypatch.setattr(_pedigree_features, "LEGACY", False)
     monkeypatch.setattr(_pedigree_features, "DEEP", True)
     monkeypatch.setenv("DISCOPT_PEDIGREE_DEEP", "1")
@@ -827,11 +835,11 @@ def deep_prepare(monkeypatch, p, m, gap, priced=False):
 
     def price(p, point, deadline):
         points.append(list(point))
-        return priced
+        return priced(p) if callable(priced) else priced
 
     monkeypatch.setattr(feature, "price_point", price)
 
-    def ordinary(model, time_limit=17, gap_tolerance=gap, abs_gap_tolerance=None):
+    def ordinary(model, time_limit=limit, gap_tolerance=gap, abs_gap_tolerance=None):
         pass
 
     result = feature.prepare(inspect.signature(ordinary), (m,), {})[0]
@@ -894,6 +902,95 @@ def test_best_checked_refuses_a_bad_final_readback(monkeypatch):
     result, points = deep_prepare(monkeypatch, p, m, 0.15, priced=True)
     assert result is None and points == []
     assert p.deep_carry.point[0] == -6  # refused although a checked pair exists
+
+
+def test_best_checked_carries_the_pair_past_the_deadline(monkeypatch):
+    monkeypatch.setenv("DISCOPT_PEDIGREE_DEEP_BEST_CHECKED", "1")
+    m, _ = model(side=1.3)
+    p = feature.plan(m, time.perf_counter() + 10)
+    failing = unit(p, FAILING, -7.0)
+    first = {
+        "events": [(unit(p, CHECKED, -6.0), -6.0, -math.inf)],
+        "raw": failing,
+        "reported": -7.0,
+        "dual": -7.0,
+    }
+    scripted(monkeypatch, p, [first])
+
+    def late(p):
+        # Pricing reaches the deep deadline, as the real budget charge does.
+        while time.perf_counter() <= p.deep_budget.deadline:
+            time.sleep(0.01)
+        p.deep_budget.charge()
+
+    result, points = deep_prepare(monkeypatch, p, m, 0.1, priced=late, limit=0.2)
+    g = result.solver_stats["pedigree/g"]
+    assert result.status == "feasible" and result.termination == "time_limit"
+    assert result.objective == -6 and result.x["original_5"] == 1
+    assert result.bound == expected_bound(p, failing, -7.0, -7.0, g)
+
+
+def test_best_checked_publishes_a_point_offered_in_a_later_round(monkeypatch):
+    monkeypatch.setenv("DISCOPT_PEDIGREE_DEEP_BEST_CHECKED", "1")
+    m, _ = model(side=1.3)
+    p = feature.plan(m, time.perf_counter() + 10)
+    failing = unit(p, FAILING, -7.0)
+    # Round 1 has no checked point and is priced. In round 2 the callback
+    # offers the checked point; round 1's larger bound closes the gap.
+    rounds = [
+        {"raw": failing, "reported": -7.0, "dual": -7.0},
+        {
+            "events": [(unit(p, CHECKED, -6.0), -6.0, -math.inf)],
+            "raw": failing,
+            "reported": -7.0,
+            "dual": -7.5,
+        },
+    ]
+    scripted(monkeypatch, p, rounds)
+    result, points = deep_prepare(monkeypatch, p, m, 0.15, priced=True)
+    g = result.solver_stats["pedigree/g"]
+    assert points == [[0, 0, 0, 0, 0, 0, 1]]
+    assert result.status == "optimal" and result.termination == "gap"
+    assert result.objective == -6 and result.x["original_5"] == 1
+    assert result.bound == expected_bound(p, failing, -7.0, -7.0, g)
+    assert result.solver_stats["pedigree-deep/mip_rounds"] == 2
+
+
+@pytest.mark.parametrize("checked", [False, True])
+def test_best_checked_final_point_failing_an_affine_row(monkeypatch, checked):
+    monkeypatch.setenv("DISCOPT_PEDIGREE_DEEP_BEST_CHECKED", "1")
+    m, _ = model(side=1.3)
+    p = feature.plan(m, time.perf_counter() + 10)
+    # Binaries 5 and 6 both at 1 fail the assignment row sum == 1.
+    both = [float(j in (CHECKED, FAILING)) for j in range(p.n)]
+    both += [0.0] * (len(p.lower) - p.n) + [-13.0]
+    rounds = [{"raw": both, "reported": -13.0, "dual": -14.0}]
+    if checked:
+        rounds[0]["events"] = [(unit(p, CHECKED, -6.0), -6.0, -math.inf)]
+    scripted(monkeypatch, p, rounds)
+    result, points = deep_prepare(monkeypatch, p, m, 0.15, priced=True)
+    assert points == []  # nothing to price
+    if not checked:
+        assert result is None  # refused, as on main
+        return
+    g = result.solver_stats["pedigree/g"]
+    assert result.status == "feasible" and result.termination == "unresolved"
+    assert result.objective == -6 and result.x["original_5"] == 1
+    assert result.bound == expected_bound(p, both, -13.0, -14.0, g)
+
+
+def test_failing_quadratic_row_prices_before_the_readback_size_guard(monkeypatch):
+    # Switch off: main's order, the row check before the exact discrepancy.
+    monkeypatch.setenv("DISCOPT_PEDIGREE_DEEP_BEST_CHECKED", "0")
+    m, _ = model(side=1.3)
+    p = feature.plan(m, time.perf_counter() + 10)
+    tiny = 2.0**-300  # passes the readback guards; its exact value is too large
+    failing = unit(p, FAILING, tiny)
+    with pytest.raises(feature.PointRefusal):
+        final_check(p, failing, tiny, 0.0, 1e-6)
+    scripted(monkeypatch, p, [{"raw": failing, "reported": tiny, "dual": 0.0}])
+    result, points = deep_prepare(monkeypatch, p, m, 0.15)
+    assert result is None and points == [[0, 0, 0, 0, 0, 0, 1]]  # priced
 
 
 def test_best_checked_bound_above_the_carried_point_is_a_contract_failure(monkeypatch):

@@ -519,7 +519,7 @@ def backend_incumbent(p, raw, reported, bound):
 
     raw is the *unmodified* incumbent from a fresh backend solve. reported is
     its objective including offset, before snapping or repair. Returns the
-    rounding r, its exact objective z and the readback discrepancy E.
+    rounding r.
     """
     if bound is None or not all(math.isfinite(x) for x in (reported, bound)):
         raise Refuse("missing bound or cutoff allowance")
@@ -538,11 +538,16 @@ def backend_incumbent(p, raw, reported, bound):
     r = [int(round(x)) if p.upper[i] else 0 for i, x in enumerate(raw[: p.n])]
     if any(not p.lower[i] <= r[i] <= p.upper[i] for i in range(p.n)):
         raise Refuse("original bound")
+    return r
+
+
+def incumbent_objective(p, r, reported):
+    """The exact objective z of the rounding r and the readback discrepancy E."""
     z = evaluate(p.objective, r) * (-1 if p.maximize else 1)
     # The actual final discrepancy includes equality, export, evaluation and
     # internal-vs-reported drift; add the readback equality-check allowance.
     E = abs(z - exact(reported)) + exact(8 * math.ulp(max(1, abs(reported))))
-    return r, z, E
+    return z, E
 
 
 def exact_check(p, r):
@@ -579,8 +584,11 @@ def final_check(p, raw, reported, bound, g):
     """The final incumbent, checked exactly, with its paid bound."""
     if bound is None or not all(math.isfinite(x) for x in (reported, bound, g)):
         raise Refuse("missing bound or cutoff allowance")
-    r, z, E = backend_incumbent(p, raw, reported, bound)
+    r = backend_incumbent(p, raw, reported, bound)
     exact_check(p, r)
+    # After the row check, as on main: a reported value that the exact
+    # discrepancy cannot represent never hides a priceable failing point.
+    z, E = incumbent_objective(p, r, reported)
     L, A = backend_bound(p, z, E, bound, g)
     if L > z:
         raise Refuse("contract failure: paid bound above the checked incumbent")

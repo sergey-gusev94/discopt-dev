@@ -91,7 +91,8 @@ class BestChecked:
     def close_round(self, p, options, raw, reported, dual, g):
         """The end of one round: the pair to publish, or a refusal."""
         self.g = g
-        r, z, E = legacy.backend_incumbent(p, raw, reported, dual)
+        r = legacy.backend_incumbent(p, raw, reported, dual)
+        z, E = legacy.incumbent_objective(p, r, reported)
         L, A = legacy.backend_bound(p, z, E, dual, g)
         if self.lower is None or L > self.lower[0]:
             self.lower = (L, E, A)
@@ -109,7 +110,11 @@ class BestChecked:
         if L > z_c:
             raise Refuse("contract failure: paid bound above the checked incumbent")
         if failure is not None and not legacy.paid_gap_closed(z_c, L, options):
-            raise failure  # a PointRefusal prices as on main
+            if isinstance(failure, PointRefusal):
+                raise failure  # prices as on main
+            # Another original row failed: there is nothing to price, and the
+            # loop exit publishes the carried pair as feasible.
+            raise Unfinished(str(failure)) from failure
         return r_c, z_c, L, E, A
 
     def publish(self, model, p, options, deadline):
@@ -909,7 +914,8 @@ def prepare(signature, args, kwargs):
                         raise
             except (PointRefusal, Unfinished):
                 # An unpriceable point, the round quota, the budget, the
-                # deadline or a round without incumbent: the carried pair.
+                # deadline, a round without incumbent or a final point that
+                # fails an affine original row: the carried pair.
                 carry = getattr(p, "deep_carry", None)
                 result = None if carry is None else carry.publish(model, p, resolved, deadline)
                 if result is None:
@@ -1079,7 +1085,8 @@ def install_checked_gap_stop(h, p, options, g):
             else:
                 # The latest incumbent bounds the pruning threshold whether or
                 # not it passes; only a passing one joins the carried pair.
-                r, z, error = legacy.backend_incumbent(p, raw, reported, check_bound)
+                r = legacy.backend_incumbent(p, raw, reported, check_bound)
+                z, error = legacy.incumbent_objective(p, r, reported)
         except (Refuse, ValueError, IndexError, OverflowError):
             return
         cached.append((z, error, reported))
