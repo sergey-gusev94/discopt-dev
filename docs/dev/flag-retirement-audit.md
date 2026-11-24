@@ -205,7 +205,9 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 57 -->
+<!-- live-solver-math-gates: 58 -->
+
+_57 -> 58 (2026-11-23): `DISCOPT_ALLOCATION_EXACT_SEARCH` added default-OFF: an exact search over openings for private quadratic allocation, awaiting its benchmark decision (row under Allocation projection root revision)._
 
 _58 -> 57 (2026-11-18): `DISCOPT_TERMWISE_CONVEXITY` returned to default-ON: a tighter sound evaluation-error charge (split log arguments, fixed-point log enclosure) restores the arki0019–arki0021 proofs, and the 60 s affected-set decision found three clear gains and no losses; opt out with `=0`._
 
@@ -807,6 +809,7 @@ bound progress is useful. The existing default-on cone feature is independent.
 | Gate | Scope | Evidence | Verdict |
 | --- | --- | --- | --- |
 | `DISCOPT_ALLOCATION_PROJECTION_MASTER` | Independent tolerance-paid root floor for private positive quadratic allocation | Certificate, accepted-point, frame and main-reference off checks; five materially better unfinished bounds at 600 seconds, with finished-model overhead | **Off, available; default off.** |
+| `DISCOPT_ALLOCATION_EXACT_SEARCH` | Exact search over openings for the same class, publishing a proved optimum with a checked rational witness | Rational-enumeration, margin, refusal and end-to-end tests; local off-check; panel owed, never run | **Default off until its benchmark decision.** |
 ## Exact Boolean levels
 
 | Flag | Behavior | Evidence | Verdict |

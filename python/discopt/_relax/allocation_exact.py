@@ -343,8 +343,8 @@ class Attempt:
 def attempt(signature_, args, kwargs, *, clock=time.perf_counter):
     """Return ``(result, args, kwargs)``; ``result`` is None unless a proved optimum.
 
-    A refusal returns the caller's arguments with the attempt's elapsed time
-    deducted from ``time_limit``.
+    A structural refusal returns the caller's arguments unchanged; a refusal after
+    recognition deducts the attempt's elapsed time from ``time_limit``.
     """
     started = clock()
     record = Attempt()
@@ -355,15 +355,19 @@ def attempt(signature_, args, kwargs, *, clock=time.perf_counter):
         if not ap.plain_options(signature_, opts):
             return None, args, kwargs
         result = _attempt(opts, record, started, clock)
-        if result is not None:
+        if result is not None or not record.applicable:
+            # A structural refusal leaves the caller's arguments and budget untouched.
             return result, args, kwargs
         left = float(opts["time_limit"]) - (clock() - started)
         if left <= 0:
             from discopt.solver import SolveResult
 
             return SolveResult(status="time_limit", bound=None, bound_valid=False), args, kwargs
-        bound.arguments["time_limit"] = left
-        return None, bound.args, bound.kwargs
+        # Replace only the time limit, where the caller passed it.
+        index = list(signature_.parameters).index("time_limit")
+        if "time_limit" not in kwargs and index < len(args):
+            return None, (*args[:index], left, *args[index + 1 :]), kwargs
+        return None, args, {**kwargs, "time_limit": left}
     finally:
         if os.environ.get("DISCOPT_FEATURE_MARKERS", "0") == "1":
             print(

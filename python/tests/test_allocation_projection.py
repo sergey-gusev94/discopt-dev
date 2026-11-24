@@ -5,6 +5,7 @@ from unittest.mock import Mock
 import discopt.modeling as dm
 import numpy as np
 import pytest
+from discopt._relax import allocation_dispatch
 from discopt._relax.integer_quadratic import _libm_premise
 from discopt._relax.rotated_cone import prepare
 from discopt.modeling.core import SolveResult
@@ -19,6 +20,10 @@ requires_cone_platform = pytest.mark.skipif(
 @pytest.fixture(autouse=True)
 def feature_on(monkeypatch):
     monkeypatch.setenv("DISCOPT_ROTATED_CONE_ORACLE", "1")
+    # These models are in the exact allocation search's class; it would solve them
+    # before the cone route under test runs.
+    monkeypatch.setenv("DISCOPT_ALLOCATION_EXACT_SEARCH", "0")
+    monkeypatch.setattr(allocation_dispatch, "EXACT_ENABLED", False)
 
 
 def model(scale=1, direction=1):
