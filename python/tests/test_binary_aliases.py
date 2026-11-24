@@ -152,7 +152,7 @@ def _paid(model, bound):
 
     plan = aliases.prepare(model)
     maximize = model._objective.sense.value == "maximize"
-    payment = plan.objective_shift + plan.objective_rounding
+    payment = plan.transfer_allowance + plan.objective_rounding
     exact = Fraction(bound) + (payment if maximize else -payment)
     out = float(exact)
     if maximize and Fraction(out) < exact:
@@ -206,6 +206,62 @@ def test_strict_nonzero_field_chain_preserves_every_original_optimizer(maximize)
     # The two successive bonds have a genuine quotient, rather than only
     # adding redundant rows to the unchanged four-variable objective.
     assert len(plan.quotient) < len(plan.source_objective)
+
+
+def _bond_model():
+    """A strict cube whose bonds alias x1 and x2 to x0, with cancellation in the quotient."""
+    model = dm.Model()
+    x = [model.binary(f"x{i}") for i in range(4)]
+    model.minimize(
+        3 * x[3] * x[3]
+        - 40 * x[0] * x[1]
+        + 20 * x[0]
+        + 20 * x[1]
+        + 30 * x[1] * x[2]
+        - 15 * x[1]
+        - 15 * x[2]
+        + 2 * x[0] * x[3]
+        - 2 * x[2] * x[3]
+        + x[3]
+    )
+    return model
+
+
+@pytest.mark.parametrize(
+    "build",
+    [_strict_model, lambda: _strict_model(maximize=True), _bond_model, _endpoint_model],
+)
+def test_transfer_allowance_covers_the_objective_change_on_the_tolerance_box(build):
+    # Q - F is multilinear in each coordinate's displacement, so its extremes over
+    # the box of accepted displacements around a binary point lie at the corners.
+    model = build()
+    plan = aliases.prepare(model)
+    assert plan is not None and plan.relations
+    names = [var.name for var in model._variables]
+    eps = aliases._INTEGRALITY_TOLERANCE
+    maximize = model._objective.sense.value == "maximize"
+    worst = Fraction(0)
+    for bits in product((0, 1), repeat=len(names)):
+        if any(bits[i] != (bit if j is None else bits[j] ^ bit) for i, j, bit in plan.relations):
+            continue
+        for signs in product((-1, 1), repeat=len(names)):
+            point = {
+                name: Fraction(bit) + sign * eps for name, bit, sign in zip(names, bits, signs)
+            }
+            change = _value(plan.model._objective.expression, point) - _value(
+                model._objective.expression, point
+            )
+            worst = max(worst, -change if maximize else change)
+    assert worst > 0
+    assert worst <= plan.transfer_allowance
+    # Paying only what the quotient changes is far below the old payment, which
+    # bounded how far the source moves over the box in every coordinate.
+    owned = {id(var): i for i, var in enumerate(model._variables)}
+    size = []
+    aliases._polynomial(
+        model._objective.expression, owned, aliases._Budget(time.perf_counter(), 60), size=size
+    )
+    assert plan.transfer_allowance < aliases._dominance_shift(size[0])
 
 
 def test_strict_domination_is_not_used_with_side_constraints():

@@ -183,7 +183,9 @@ def _polynomial(
     gets the number of nodes the expansion visits, which is at least the number of
     summed products and the operations along any path of the source, the sum of
     the products' ``|coefficient|``, and the same sum weighted by degree (so a
-    constant counts zero), both in binary64. With ``size``, the expansion refuses
+    constant counts zero), both in binary64, and, exactly, the degree-weighted sum
+    over the products with a repeated factor, which ``x*x == x`` changes off the
+    binary points. With ``size``, the expansion refuses
     unless the sum over products of their constants of magnitude above 1 stays
     below 2**500: on the cube that bounds the magnitude of every intermediate
     value of the stored expression, however its products are ordered, so native
@@ -194,6 +196,7 @@ def _polynomial(
     out: Poly = {}
     scale = Fraction(0)
     visits, magnitude, weighted, large = 0, 0.0, 0.0, 0.0
+    repeated = Fraction(0)
     pending = [(Fraction(1), (), (root,), 0, 1.0)]
     while pending:
         coefficient, indices, factors, degree, big = pending.pop()
@@ -245,12 +248,14 @@ def _polynomial(
             large += big
             if not large <= 2.0**500:
                 raise _Refusal("source evaluation range")
+            if degree > len(indices):
+                repeated = budget.number(repeated + abs(coefficient) * degree)
         if raw is not None:
             scale = budget.number(scale + abs(coefficient) * max(1, degree))
     if raw is not None:
         raw.append(scale)
     if size is not None:
-        size.append((visits, magnitude, weighted))
+        size.append((visits, magnitude, weighted, repeated))
     return out
 
 
@@ -377,7 +382,19 @@ def _rows_exact_at_bits(rows, margins) -> bool:
     return all(_lattice_step(poly) > margin for (poly, _), margin in zip(rows, margins))
 
 
-def _dominance_shift(size: tuple[int, float, float]) -> Fraction:
+def _native_rounding(size: tuple) -> Fraction:
+    """The error of native evaluation of the source objective at a binary point.
+
+    Each of at most ``operations`` operations errs by at most ``2**-52`` times the
+    sum of the products' ``|coefficient|``. Each operation's underflow, at most
+    ``2**-1022`` even flushed to zero, grows by at most ``2**500`` (see
+    :func:`_polynomial`).
+    """
+    operations, magnitude = size[0], size[1]
+    return Fraction(operations) * (Fraction(magnitude) / 2**52 + Fraction(1, 2**522))
+
+
+def _dominance_shift(size: tuple) -> Fraction:
     """How far below a binary point the solver may price an accepted point near it.
 
     ``size`` is the objective's from :func:`_polynomial`. Its degree-weighted sum
@@ -392,14 +409,102 @@ def _dominance_shift(size: tuple[int, float, float]) -> Fraction:
     two sums. How the private model prices the kept point belongs to the
     transfer of its results, not to this reduction.
     """
-    operations, magnitude, scale = size
-    # Each operation's underflow, at most 2**-1022 even flushed to zero, grows
-    # by at most 2**500 (see :func:`_polynomial`).
-    rounding = Fraction(operations) * (Fraction(magnitude) / 2**52 + Fraction(1, 2**522))
-    return 2 * (2 * _INTEGRALITY_TOLERANCE * Fraction(scale) + rounding)
+    return 2 * (2 * _INTEGRALITY_TOLERANCE * Fraction(size[2]) + _native_rounding(size))
 
 
-def _objective_bands(size: tuple[int, float, float], objective: Poly, quotient: Poly) -> tuple:
+def _transfer_allowance(
+    size: tuple, objective: Poly, quotient: Poly, aliases: _Aliases, budget: _Budget
+) -> Fraction:
+    """How far below the private objective the original may price a covered point.
+
+    A covered point ``y`` is a point the original accepts whose rounding ``r``
+    keeps every relation. It lies within ``eps``, the integrality tolerance, of
+    ``r`` in every coordinate, and the private model accepts it: it keeps the
+    source rows as the original does and each relation row within ``2 * eps``. On a
+    cube, so does the point with each alias set to its root, which keeps the
+    relation rows exactly and which ``Q`` prices the same. The private bound
+    therefore covers ``Q(y)``. The original prices ``y`` by the source ``F``.
+
+    ``D = Q - P``, with ``P`` the idempotent ``objective``, is multilinear of degree
+    at most two and vanishes at ``r``. With ``t = y - r``, exactly,
+    ``D(y) = sum_a t_a dD/dx_a(r) + sum_ab D_ab t_a t_b``. Each ``dD/dx_a(r)`` is
+    affine in the free roots once the relations are substituted, so its largest
+    magnitude over the binary points that keep the relations is exact; the
+    pair coefficients are bounded by ``|Q_ab| + |P_ab|``. The source differs from
+    ``P`` only on products with a repeated factor, each moving by at most
+    ``2 * d * eps`` times its coefficient between ``y`` and ``r`` in both forms
+    (:func:`_dominance_shift`). The native evaluation of the source at ``y`` is
+    paid twice its error at a binary point, which covers the factor below 1.001
+    by which the products of a near point exceed it; the private objective's
+    evaluation, likewise twice its band, with the payer's own band.
+
+    When the common denominator exceeds the size limit, the allowance is the
+    larger :func:`_dominance_shift`, which bounds how far the original may price
+    a covered point below its rounding, where the quotient equals the source.
+    """
+    # Scale to integers: every coefficient of Q is an integer combination of P's.
+    scale = 1
+    for poly in (objective, quotient):
+        for value in poly.values():
+            budget.tick()
+            scale = math.lcm(scale, value.denominator)
+            if scale.bit_length() > 512:
+                return _dominance_shift(size)
+    maps = []
+    for i in range(len(aliases.parent)):
+        root, parity = aliases.find(i)
+        if root in aliases.fixed:
+            maps.append((None, 0, aliases.fixed[root] ^ parity))
+        else:
+            maps.append((root, -1 if parity else 1, parity))
+    constant: dict[int, int] = {}
+    weights: dict[int, dict[int, int]] = {}
+    pairs = 0
+
+    def slope(i: int, value: int, j: int | None) -> None:
+        # Adds value * x_j (value when j is None) at the rounded point to dD/dx_i.
+        budget.tick()
+        if j is None:
+            constant[i] = constant.get(i, 0) + value
+            return
+        root, sign, offset = maps[j]
+        if offset:
+            constant[i] = constant.get(i, 0) + value
+        if sign:
+            row = weights.setdefault(i, {})
+            row[root] = row.get(root, 0) + sign * value
+
+    for poly, sign in ((quotient, 1), (objective, -1)):
+        for key, value in poly.items():
+            if not key:
+                continue
+            value = sign * value.numerator * (scale // value.denominator)
+            if len(key) == 1:
+                slope(key[0], value, None)
+            else:
+                i, j = key
+                slope(i, value, j)
+                slope(j, value, i)
+                pairs = budget.number(pairs + abs(value))
+    total = 0
+    for i in set(constant) | set(weights):
+        budget.tick()
+        base = constant.get(i, 0)
+        row = weights.get(i, {}).values()
+        high = base + sum(w for w in row if w > 0)
+        low = base + sum(w for w in row if w < 0)
+        total = budget.number(total + max(high, -low))
+    eps = _INTEGRALITY_TOLERANCE
+    return (
+        eps * Fraction(total, scale)
+        + eps * eps * Fraction(pairs, scale)
+        + 4 * eps * size[3]
+        + 2 * _native_rounding(size)
+        + _objective_bands(size, objective, quotient)[0]
+    )
+
+
+def _objective_bands(size: tuple, objective: Poly, quotient: Poly) -> tuple:
     """Two bands for a binary64 objective value at a binary point, exact as Fractions.
 
     Rounding: evaluating an expression of at most ``n`` operations along any path,
@@ -644,9 +749,9 @@ class Plan:
     objective_rounding: Fraction
     #: The objective error above which no solver tolerance explains a reported value.
     objective_margin: Fraction
-    #: How far below a binary point an accepted point near it may price
-    #: (:func:`_dominance_shift`); a transferred bound pays it.
-    objective_shift: Fraction = Fraction(0)
+    #: How far below the private objective the original may price a point the
+    #: private bound covers (:func:`_transfer_allowance`); a transferred bound pays it.
+    transfer_allowance: Fraction = Fraction(0)
     #: Whether the private search's bounds cover every binary point an accepted
     #: point rounds to: always for a strict cube, and for endpoint rows only when
     #: each row's lattice step exceeds its margin (:func:`_rows_exact_at_bits`).
@@ -737,7 +842,7 @@ def _prepare(
         raise _Refusal("unsupported row")
     roots = [model._objective.expression] + [row.body for row in constraints]
     _validate_sources(roots, owned, budget)
-    objective_size: list[tuple[int, float, float]] = []
+    objective_size: list[tuple] = []
     objective = _polynomial(roots[0], owned, budget, size=objective_size)
     scales: list[Fraction] = []
     rows = [(_polynomial(row.body, owned, budget, scales), row.sense) for row in constraints]
@@ -806,7 +911,7 @@ def _prepare(
         fixed,
         margins,
         *_objective_bands(objective_size[0], objective, quotient),
-        shift,
+        _transfer_allowance(objective_size[0], objective, quotient, aliases, budget),
         kind == "strict" or _rows_exact_at_bits(rows, margins),
     )
 
@@ -990,7 +1095,7 @@ def _clear_private_state(result: SolveResult) -> None:
 def _payer(plan: Plan, original: Model):
     """The payment of :func:`_pay_bound` as a function of a bound, rounded outward."""
     maximize = _is_maximize(original)
-    payment = plan.objective_shift + plan.objective_rounding
+    payment = plan.transfer_allowance + plan.objective_rounding
 
     def paid(value):
         if not plan.transfers_bounds:
@@ -1011,11 +1116,13 @@ def _payer(plan: Plan, original: Model):
 def _pay_bound(result: SolveResult, plan: Plan, original: Model, tolerances: tuple) -> None:
     """Lower (raise, for a maximization) the transferred bound by what it does not cover.
 
-    The private search bounds the quotient at its own points. A point the
-    original accepts near a binary point may price up to ``plan.objective_shift``
-    below it, kept or removed, and the private search's own pricing errs by up to
-    ``plan.objective_rounding``. The paid bound is rounded outward, and the
-    certificate is decided again at the caller's tolerances.
+    The private search bounds the quotient at its own points, which include every
+    point the original accepts whose rounding keeps the relations. The original
+    may price such a point up to ``plan.transfer_allowance`` below the quotient,
+    and the private search's own pricing errs by up to ``plan.objective_rounding``.
+    A point whose rounding breaks a relation is judged at its rounding, by the
+    convention for reductions among integer variables. The paid bound is rounded
+    outward, and the certificate is decided again at the caller's tolerances.
     """
     from discopt.solver import _gap_criterion
     from discopt.solvers._gap import reported_gap
