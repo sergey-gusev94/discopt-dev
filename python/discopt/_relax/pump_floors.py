@@ -1,9 +1,13 @@
 """Certified affinity-law pump prices and fixed station-loss tangents.
 
-Off by default until its rows cover the factorable-lifted search route
-(see the benchmark ledger). Set DISCOPT_PUMP_FLOORS=1 to enable the rows.
-Only the pre-presolve incumbent-verification snapshot supplies premises.
-All arithmetic in the implication proof is exact on stored binary64 data.
+Off by default; set DISCOPT_PUMP_FLOORS=1 to enable the rows. The premises
+come from the verification snapshot of the model being solved, which for a
+recentred solve is the recentred twin that its search tree checks. The rows
+pay the row thresholds of every check of that model's search (the tree's
+absolute one and the verifier's scaled one) and are emitted only while the
+searched model still checks the captured premise rows within the captured
+box (see emit). All arithmetic in the implication proof is exact on stored
+binary64 data.
 """
 
 from __future__ import annotations
@@ -194,6 +198,14 @@ class Capture:
         }
         self.original = []
         self.box = []
+
+        # Declared bound tolerance; never use FBBT's mutable model bounds.
+        # The checks compare in binary64; 8 ulps cover their endpoints.
+        def widened(b, sign):
+            margin = Q(1e-6) + Q(1e-4) * abs(Q(b))
+            pad = 8 * Q(1, 2**52) * (abs(Q(b)) + margin) + 8 * Q(1, 2**1074)
+            return Q(b) + sign * (margin + pad)
+
         for v in variables:
             lower_endpoint, u = float(np.asarray(v.lb)), float(np.asarray(v.ub))
             if lower_endpoint <= -1e20:
@@ -203,14 +215,10 @@ class Capture:
             self.original.append(
                 None if not math.isfinite(lower_endpoint + u) else (Q(lower_endpoint), Q(u))
             )
-            # Declared bound tolerance; never use FBBT's mutable model bounds.
             self.box.append(
                 None
                 if not math.isfinite(lower_endpoint + u)
-                else (
-                    Q(lower_endpoint) - Q(1e-6) - Q(1e-4) * abs(Q(lower_endpoint)),
-                    Q(u) + Q(1e-6) + Q(1e-4) * abs(Q(u)),
-                )
+                else (widened(lower_endpoint, -1), widened(u, 1))
             )
         self.types = tuple(v.var_type for v in variables)
         ids = {id(v): i for i, v in enumerate(model._variables)}
@@ -334,6 +342,9 @@ class Capture:
             rhs -= p.get((), Q(0))
             p = {m: a for m, a in p.items() if m}
             self.rows.append(Row(p, rhs, c.sense == "==", nodes, native_side))
+        # Every captured row, which the search must still check for the
+        # certificate to hold (see covered).
+        self.premises = tuple((c, c.body, c.sense, stored_side(c)) for _, _, c in entries)
         # Only definitions with one output and a single monomial are composed.
         self.defs = {}
         for row in self.rows:
@@ -365,6 +376,14 @@ class Capture:
                         self.defs[v] = ({(u,): -row.p[(u,)] / a}, row, abs(a))
         self.bands = {}
         self.delta = Q(1e-5)
+        # The search tree's row check accepts an absolute threshold at the
+        # stored point, with integers within _TREE_INTEGRALITY_TOL and not
+        # snapped first, and bounds within _SOURCE_BOX_TOL. The bands pay it.
+        from discopt.solver import _SOURCE_BOX_TOL, _SOURCE_ROW_TOL, _TREE_INTEGRALITY_TOL
+
+        if _TREE_INTEGRALITY_TOL > self.delta or _SOURCE_BOX_TOL > 1e-6:
+            raise Refusal("tree tolerances")
+        self.tree_row = Q(_SOURCE_ROW_TOL)
 
     def resolve_lifts(self):
         # Resolve initially free lift bounds through their own native checks.
@@ -509,7 +528,12 @@ class Capture:
         side_scale = max(
             abs(row.side), abs(row.native_side) if row.native_side is not None else Q(0)
         )
-        bound = plus((Q(1e-6) * (1 + side_scale), Q(0)), e)
+        # The verifier accepts 1e-6*max(1, |side|, Jacobian terms) at the
+        # snapped point, the matrix check 1e-6 + 1e-9*sum|terms|, and the
+        # search tree an absolute tree_row at the stored point. Pay the larger
+        # threshold; e, D and S follow.
+        threshold = max(Q(1e-6) * (1 + side_scale), self.tree_row)
+        bound = plus((threshold, Q(0)), e)
         bound = plus(bound, scale(D, 2 * Q(1e-6)))
         bound = plus(bound, scale(S, 2 * Q(1e-5)))
         budget.pay(values=bound)
@@ -1333,6 +1357,7 @@ def prepare(model, snapshot, variables, deadline):
     started = time.perf_counter()
     model._pump_floor_rows = ()
     model._pump_floor_columns = tuple(model._variables)
+    model._pump_floor_premises = None
     counts = dict(pumps=0, stations=0)
     reason = "no candidate"
     try:
@@ -1347,8 +1372,13 @@ def prepare(model, snapshot, variables, deadline):
             raise Refusal("no cubic/head support")
         cap = Capture(model, evaluator, variables, Budget(deadline))
         certified, counts = derive(cap)
-        model._pump_floor_rows = certified
         if certified:
+            model._pump_floor_premises = (
+                cap.premises,
+                np.array([float(np.asarray(v.lb)) for v in variables]),
+                np.array([float(np.asarray(v.ub)) for v in variables]),
+            )
+            model._pump_floor_rows = certified
             reason = "none"
     except (Refusal, Exhausted) as exc:
         reason = str(exc)
@@ -1368,14 +1398,48 @@ def prepare(model, snapshot, variables, deadline):
     model._pump_floor_counts = counts
 
 
+def stored_side(constraint):
+    """The stored side of a scalar row, as a value that later changes cannot alter."""
+    return float(np.asarray(constraint.rhs, dtype=np.float64).reshape(-1)[0])
+
+
+def covered(model):
+    """Whether the search of ``model`` still checks what the certificate used.
+
+    The rows hold on every point that the checks of the certified model
+    accept. A searched model is covered when it keeps the certified columns
+    as a prefix, keeps every captured row as the same constraint with the
+    same body, sense and side, and has no bound outside the captured box. It
+    may add rows and columns, and tighten bounds, which only remove accepted
+    points. A tracked rewrite of the search (a lift, a reformulation or a
+    search copy) refuses, as does a rewrite that replaces a captured row.
+    """
+    from discopt.solvers._publication import is_lifted
+
+    columns = getattr(model, "_pump_floor_columns", ())
+    premises = getattr(model, "_pump_floor_premises", None)
+    if premises is None or is_lifted() or len(model._variables) < len(columns):
+        return False
+    if any(a is not b for a, b in zip(columns, model._variables)):
+        return False  # A rewrite changed column identities; never guess a remapping.
+    rows, lower, upper = premises
+    present = {id(c): c for c in model._constraints}
+    for c, body, sense, rhs in rows:
+        if present.get(id(c)) is not c or c.body is not body or c.sense != sense:
+            return False
+        if stored_side(c) != rhs:
+            return False
+    for v, lo, hi in zip(columns, lower, upper):
+        if not (float(np.asarray(v.lb)) >= lo and float(np.asarray(v.ub)) <= hi):
+            return False
+    return True
+
+
 def emit(ctx, model):
     if not getattr(model, "_pump_floor_rows", ()):
         return
-    columns = getattr(model, "_pump_floor_columns", ())
-    if len(model._variables) < len(columns) or any(
-        a is not b for a, b in zip(columns, model._variables)
-    ):
-        return  # A rewrite changed column identities; never guess a remapping.
+    if not covered(model):
+        return
     for row, side in getattr(model, "_pump_floor_rows", ()):
         before = len(ctx.rows)
         ctx.add_row({v: -a for v, a in row}, -side)
@@ -1392,40 +1456,4 @@ def carry(source, target):
     ):
         target._pump_floor_rows = source._pump_floor_rows
         target._pump_floor_columns = columns
-
-
-def prepare_recentred(outer, rc, deadline):
-    """Certify the caller's snapshot, then translate its linear rows outward."""
-    from discopt._tape_nlp_evaluator import try_build
-    from discopt.validation.feasibility import DeclaredLogic, declared_variables
-
-    # Do not invoke a legacy JAX fallback merely to reject an unsupported model.
-    evaluator = try_build(outer)
-    variables = declared_variables(outer)
-    outer._pump_floor_verification = None
-    if evaluator is None:
-        prepare(outer, None, variables, deadline)
-    else:
-        prepare(outer, (evaluator, [v.name for v in outer._variables]), variables, deadline)
-        outer._pump_floor_verification = (evaluator, variables, DeclaredLogic(outer))
-    translated = []
-    for row, side in outer._pump_floor_rows:
-        target = Q(side)
-        allowance = Q(0)
-        for j, a in row:
-            shift = Q(float(np.asarray(rc.shifts.get(outer._variables[j].name, 0.0))))
-            target -= Q(a) * shift
-            # The mapped incumbent computes x=fl(z+c). Cover that map, including
-            # its side/coefficient conversion, on the declared accepted box.
-            v = variables[j]
-            bound = max(abs(Q(float(np.asarray(v.lb)))), abs(Q(float(np.asarray(v.ub)))))
-            accepted_bound = bound * (1 + Q(1e-4)) + Q(1e-6)
-            unit = Q(1, 2**53)
-            allowance += abs(Q(a)) * (unit * accepted_bound + Q(1, 2**1074)) / (1 - unit)
-        value = float(target - allowance)
-        if Q(value) > target - allowance:
-            value = math.nextafter(value, -math.inf)
-        translated.append((row, value))
-    rc.model._pump_floor_rows = tuple(translated)
-    rc.model._pump_floor_columns = tuple(rc.model._variables)
-    rc.model._pump_floor_prepared = True
+        target._pump_floor_premises = getattr(source, "_pump_floor_premises", None)

@@ -710,7 +710,7 @@ Opt out with `DISCOPT_MIX_FIX=0`.
 
 | Flag | State | Reason and owner |
 | --- | --- | --- |
-| `DISCOPT_PUMP_FLOORS` | **OFF by default** | Certified affinity-law pump and station-friction rows. Enabled after the class C MINLP benchmark decision, then switched off pending a fix: the rows do not yet cover the search tree's checks of the factorable-lifted model or of the recentred model. Opt in with `=1`. |
+| `DISCOPT_PUMP_FLOORS` | **OFF by default** | Certified affinity-law pump and station-friction rows. Enabled after the class C MINLP benchmark decision, then switched off pending a fix: the rows did not cover the search tree's checks of the factorable-lifted model or of the recentred model. They are now certified on the model the tree searches, pay its row threshold, and are withheld from a search that no longer checks their premise rows; the default stays off until a new benchmark decision. Opt in with `=1`. |
 
 | Gate | Structural class and evidence | Panel | Verdict |
 | --- | --- | --- | --- |
