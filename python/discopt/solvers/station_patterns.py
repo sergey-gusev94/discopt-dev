@@ -759,6 +759,7 @@ _OPTIONS = {
     "deterministic",
     "initial_point",
     "warm_start",
+    "max_nodes",  # a root proof uses no search nodes
 }
 
 

@@ -228,7 +228,7 @@ def test_solve_publishes_the_proved_optimum(form):
 
 def test_entry_publishes_only_without_a_cheaper_start_point():
     model = service_model(2)
-    kwargs = {"time_limit": 60.0, "threads": 1}
+    kwargs = {"time_limit": 60.0, "threads": 1, "max_nodes": 10}
     result = sp.try_solve(model, (), kwargs)
     assert result.status == "optimal" and kwargs["time_limit"] == 60.0
     assert abs(Q(result.objective) - enumerate_optimum()) <= Q(1, 10**9)
