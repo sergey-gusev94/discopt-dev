@@ -444,7 +444,7 @@ def _prices(source, chosen, work):
                 method="highs-ds",
                 options={
                     "time_limit": _remaining(work),
-                    "threads": 1,
+                    "parallel": False,
                     "maxiter": max(1, iterations),
                 },
             )

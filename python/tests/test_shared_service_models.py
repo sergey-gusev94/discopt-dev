@@ -240,6 +240,23 @@ def test_entry_publishes_only_without_a_cheaper_start_point():
     assert sp.try_solve(model, (), kwargs) is None and kwargs["time_limit"] == 60.0
 
 
+def test_proof_runs_after_another_highs_solve():
+    # HiGHS refuses a run whose thread count differs from its global scheduler.
+    out = _run(
+        """
+        import time
+        from scipy.optimize import linprog
+        from discopt.solvers import station_patterns as sp
+        from test_shared_service_models import enumerate_optimum, service_model
+        assert linprog([1.0], A_eq=[[1.0]], b_eq=[1.0]).success
+        source = sp.capture(service_model(1))
+        optimum, _ = sp.prove(source, sp.Work(time.perf_counter() + 60))
+        print(optimum == enumerate_optimum())
+        """
+    )
+    assert out.splitlines()[-1] == "True"
+
+
 def test_switch_off_imports_nothing():
     out = _run(
         """
