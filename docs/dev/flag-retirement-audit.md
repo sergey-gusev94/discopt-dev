@@ -205,7 +205,9 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 58 -->
+<!-- live-solver-math-gates: 57 -->
+
+_58 -> 57 (2026-11-24): `DISCOPT_SHARED_SERVICE_MODELS` turned default-ON after its class G decision on the MINLP benchmark: in the full run at 60 s, switch off against on, the station proof finishes 18 of the 26 sssd models optimal at the root, 13 of them where the ordinary search stops at the limit, with no loss and outside time ratio 1.000; opt out with `=0`._
 
 _57 -> 58 (2026-11-23): `DISCOPT_SHARED_SERVICE_MODELS` added default-OFF: an exact station-pattern proof published only through the shared exact-optimum check; decision run pending._
 
@@ -848,4 +850,4 @@ bound progress is useful. The existing default-on cone feature is independent.
 
 | Flag | Mechanism | Evidence | Verdict |
 | --- | --- | --- | --- |
-| `DISCOPT_SHARED_SERVICE_MODELS` | Exact station-pattern proof of the optimum of a complete single-sourced shared-service model, run in the solve owner before any other step. It publishes only a proved optimum with a checked witness through the shared exact-optimum check, and otherwise changes nothing. | Kernel, certificate, witness and refusal tests; decision run pending. | **Panel owed; default OFF.** |
+| `DISCOPT_SHARED_SERVICE_MODELS` | Exact station-pattern proof of the optimum of a complete single-sourced shared-service model, run in the solve owner after the low-dimension engine and before every other step. It publishes only a proved optimum with a checked witness through the shared exact-optimum check, and otherwise changes nothing. | Kernel, certificate, witness and refusal tests; local off-check. The minlp-bench full run at 60 s, switch off against on: 18 of the 26 sssd models finish optimal at the root with the proved optimum, 13 clear gains, finished-pair time ratio 0.299, no clear loss, outside time ratio 1.000; the other 8 refuse on a work limit and continue unchanged. | **ON by default** after the class G decision; opt out with `=0`. |

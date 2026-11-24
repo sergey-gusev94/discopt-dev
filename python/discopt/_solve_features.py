@@ -37,7 +37,7 @@ _READERS = {
     },
     COMPOSITE: lambda: os.environ.get(COMPOSITE, "1") == "1",
     LOWDIM: lambda: os.environ.get(LOWDIM, "1") == "1",
-    STATION: lambda: os.environ.get(STATION, "0") == "1",
+    STATION: lambda: os.environ.get(STATION, "1") == "1",
     OPTION: lambda: os.environ.get(OPTION, "1") == "1",
     FRACTIONAL: lambda: os.environ.get(FRACTIONAL, "1") == "1",
 }

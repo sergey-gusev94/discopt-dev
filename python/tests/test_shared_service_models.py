@@ -222,13 +222,11 @@ def test_exhausted_work_refuses():
 
 
 def _run(code, switch="1"):
+    """Run ``code`` with the switch set to ``switch``, or unset (the default) when None."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("DISCOPT_")}
-    env.update(
-        DISCOPT_SHARED_SERVICE_MODELS=switch,
-        DISCOPT_FEATURE_MARKERS="1",
-        OMP_NUM_THREADS="1",
-        OPENBLAS_NUM_THREADS="1",
-    )
+    env.update(DISCOPT_FEATURE_MARKERS="1", OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1")
+    if switch is not None:
+        env["DISCOPT_SHARED_SERVICE_MODELS"] = switch
     header = f"import sys\nsys.path.insert(0, {str(Path(__file__).parent)!r})\n"
     script = header + textwrap.dedent(code)
     out = subprocess.run(
@@ -249,7 +247,8 @@ SOLVE = """
 
 @pytest.mark.parametrize("form", [0, 3])
 def test_solve_publishes_the_proved_optimum(form):
-    out = _run(SOLVE.format(form=form, options="{}"))
+    # The switch is on by default: with it unset the proof acts.
+    out = _run(SOLVE.format(form=form, options="{}"), switch=None)
     status, objective, bound, route, nodes = json.loads(out.splitlines()[-1])
     assert "name=shared-service-models applicable=1 acted=1 " in out
     optimum = enumerate_optimum()
