@@ -4,6 +4,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
+use std::time::Instant;
 
 #[derive(Clone, Copy)]
 struct Edge {
@@ -293,14 +294,20 @@ fn short_packing(graph: &Graph, wedge_limit: usize, incidence_limit: usize) -> (
 
 /// Propose short and long fractional packings with counted work and storage.
 /// Python independently certifies every returned support and its exact loads.
+/// `seconds` bounds the wall time of the long search; on expiry it returns the
+/// cycles found so far, which remain proposals for the independent check.
 #[pyfunction]
+#[pyo3(signature = (n, edges, arc_limit, wedge_limit, incidence_limit, seconds=f64::INFINITY))]
 pub fn frustrated_cycle_pack(
     n: usize,
     edges: Vec<(usize, usize, f64, bool)>,
     arc_limit: usize,
     wedge_limit: usize,
     incidence_limit: usize,
+    seconds: f64,
 ) -> PyResult<(Support, Support, usize, usize, bool)> {
+    let started = Instant::now();
+    let expired = || seconds.is_nan() || started.elapsed().as_secs_f64() >= seconds;
     let graph = Graph::new(n, edges)?;
     let (short, wedges) = short_packing(
         &graph,
@@ -379,9 +386,15 @@ pub fn frustrated_cycle_pack(
                 if scans >= limit {
                     break;
                 }
+                if expired() {
+                    return Ok((short, long, wedges, scans, false));
+                }
             }
             if scans >= limit {
                 break;
+            }
+            if expired() {
+                return Ok((short, long, wedges, scans, false));
             }
         }
         phase *= 1.2;

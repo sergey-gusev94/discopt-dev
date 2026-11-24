@@ -350,7 +350,8 @@ def test_preparation_is_in_the_existing_prework_metric():
     from discopt._relax.frustrated_cycles import prepare,prework_seconds
     m=triangle()
     left=prepare(m,10,True)
-    assert prework_seconds(m,0.)==pytest.approx(10-left,abs=math.ulp(10.),rel=0)
+    # The long-search reserve is held back from the solve but is not prework.
+    assert prework_seconds(m,0.)==pytest.approx(10-10/12-left,abs=4*math.ulp(10.),rel=0)
     assert prework_seconds(m,2.)==2.
 
 
@@ -1055,3 +1056,66 @@ def test_canonical_screen_checks_deadline_before_scheduling_shared_terms(monkeyp
     monkeypatch.setattr(fc.time, 'perf_counter', lambda: next(ticks, 2.))
     with pytest.raises(Refusal, match='canonical screen deadline'):
         fc._screen(m, deadline=1.)
+
+
+def five_cycle():
+    # Max-cut on a chordless five-cycle: short packing proves -19/4, only the
+    # long search finds the five-cycle and proves the optimum -4.
+    m=dm.Model(); x=[m.binary(f'x{i}') for i in range(5)]; w=[1,1,1,1,.75]
+    m.minimize(-sum(w[i]*(x[i]+x[(i+1)%5]-2*x[i]*x[(i+1)%5]) for i in range(5)))
+    return m
+
+
+def test_long_search_waits_for_an_exit_that_did_not_close():
+    from discopt.modeling.core import SolveResult
+    from discopt._relax.frustrated_cycles import finish,prepare
+    m=five_cycle();left=prepare(m,10.,True);data=m._frustrated_cycles
+    assert data.long_pending and data.scans==0 and data.bound==F(-19,4)
+    assert left<=10-10/12
+    short_floor=data.raw_floor
+    result=SolveResult(status='time_limit',bound=None,gap_certified=False)
+    finish(m,result,raw=True)
+    assert not data.long_pending and data.scans>0 and data.bound==-4
+    assert short_floor<data.raw_floor<=-4 and result.bound==data.raw_floor
+
+
+def test_closed_exit_skips_the_long_search():
+    from discopt.modeling.core import SolveResult
+    from discopt._relax.frustrated_cycles import finish,prepare
+    m=five_cycle();prepare(m,10.,True);data=m._frustrated_cycles
+    point={v.name:float(i in (1,3)) for i,v in enumerate(m._variables)}
+    result=SolveResult(status='optimal',objective=-4.,x=point,bound=-4.,bound_valid=True,gap_certified=True)
+    finish(m,result,raw=True)
+    assert data.long_pending and data.scans==0 and data.bound==F(-19,4)
+    assert result.bound==-4.
+
+
+def test_long_search_past_its_deadline_keeps_the_short_certificate(capsys,monkeypatch):
+    from discopt.modeling.core import SolveResult
+    from discopt._relax.frustrated_cycles import finish,prepare
+    monkeypatch.setenv('DISCOPT_FEATURE_MARKERS','1')
+    m=five_cycle();prepare(m,10.,True);data=m._frustrated_cycles;floor=data.raw_floor
+    data.deadline=0.
+    result=SolveResult(status='time_limit',bound=None,gap_certified=False)
+    finish(m,result,raw=True)
+    assert data.scans==0 and data.bound==F(-19,4) and data.raw_floor==floor
+    # The short bound equals the half-point value here, so nothing is published.
+    assert result.bound is None and 'publication margin' in capsys.readouterr().out
+
+
+def test_compiled_long_search_obeys_its_wall_budget():
+    from discopt._rust import frustrated_cycle_pack
+    from discopt._relax.frustrated_cycles import _capacities
+    data=capture(five_cycle())
+    n,graph=_capacities(data)
+    unbounded=frustrated_cycle_pack(n,graph,10_000,0,1_000)
+    assert unbounded[1] and unbounded==frustrated_cycle_pack(n,graph,10_000,0,1_000,math.inf)
+    short,long,_,_,finished=frustrated_cycle_pack(n,graph,10_000,0,1_000,0.)
+    assert len(long)<=1 and not finished
+
+
+def test_interrupted_check_keeps_its_best_prefix():
+    data=capture(triangle())
+    proposals=[([0,1,2],1/512)]*300
+    assert len(certify(data,proposals)[1])==256
+    assert len(certify(data,proposals,deadline=-math.inf)[1])==255

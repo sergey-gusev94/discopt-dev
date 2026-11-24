@@ -134,6 +134,7 @@ class Quadratic:
     raw_eta: list = field(default_factory=list)
     raw_floor: float | None = None
     deadline: float = math.inf
+    long_pending: bool = False
 
 
 class _Reader:
@@ -573,8 +574,11 @@ def capture(model, *, deadline=math.inf):
     return data
 
 
-def certify(data, proposed):
-    """Check parity, even incidence, dyadic weights, and aggregate edge loads."""
+def certify(data, proposed, *, deadline=math.inf):
+    """Check parity, even incidence, dyadic weights, and aggregate edge loads.
+
+    At the deadline the check stops and keeps the best checked prefix.
+    """
     loads = [ZERO for _ in data.atoms]
     total = ZERO
     incidence = 0
@@ -582,7 +586,9 @@ def certify(data, proposed):
     congestion = F(1)
     best = data.constant
     best_length = 0
-    for edges, weight in proposed:
+    for index, (edges, weight) in enumerate(proposed):
+        if index % 256 == 255 and time.perf_counter() >= deadline:
+            break
         weight = _number(weight)
         if weight < 0:
             raise Refusal("negative packing weight")
@@ -634,9 +640,7 @@ def certify(data, proposed):
     return bound, supports
 
 
-def pack(data):
-    """Search both routes and retain only independently certified proposals."""
-    from discopt._rust import frustrated_cycle_pack
+def _capacities(data):
     vertices = sorted({i for u,v,_,_ in data.atoms for i in (u,v)})
     compact = {i: j for j,i in enumerate(vertices)}
     capacities = []
@@ -645,13 +649,41 @@ def pack(data):
         if rounded <= 0:
             raise Refusal("capacity underflow")
         capacities.append((compact[u],compact[v],rounded,odd))
-    short, long, data.wedges, data.scans, _ = frustrated_cycle_pack(
-        len(vertices), capacities, 100_000_000, 50_000_000, 1_000_000)
-    short_checked=certify(data,short)
-    data.short_support=short_checked[1]
-    candidates = [short_checked, certify(data, long)]
-    data.bound, data.support = max(candidates, key=lambda item: item[0])
+    return len(vertices), capacities
+
+
+# Wall time held back from the ordinary solve for the deferred long search.
+LONG_RESERVE = 5.
+
+
+def pack(data):
+    """Short packing at preparation; the long search waits for an open exit.
+
+    Short supports feed the relaxation rows and the adoption test. The long
+    search costs most of the preparation and only raises the reported bound,
+    so pack_long runs it when the solve ends without closing.
+    """
+    from discopt._rust import frustrated_cycle_pack
+    short, _, data.wedges, _, _ = frustrated_cycle_pack(
+        *_capacities(data), 0, 50_000_000, 1_000_000)
+    data.bound, data.short_support = certify(data, short)
+    data.support = data.short_support
+    data.long_pending = True
     return data.bound
+
+
+def pack_long(data, deadline):
+    """Run the long search until the deadline and return a better checked packing."""
+    from discopt._rust import frustrated_cycle_pack
+    data.long_pending = False
+    left = deadline - time.perf_counter()
+    if not left > 0:
+        return None
+    # The last tenth is for the independent check and the endpoint.
+    _, long, _, data.scans, _ = frustrated_cycle_pack(
+        *_capacities(data), 100_000_000, 0, 1_000_000, .9*left)
+    bound, support = certify(data, long, deadline=deadline)
+    return (bound, support) if bound > data.bound else None
 
 
 @dataclass
@@ -811,7 +843,9 @@ def prepare(model,time_limit,outer=False,gap_tolerance=1e-4,abs_gap_tolerance=No
     spent=time.perf_counter()-started
     session.prework=spent if outer else 0.
     if current is not None: current.prepare_seconds=spent
-    return max(math.ulp(0.),limit-spent)
+    # The ordinary solve stops early enough to leave the long search its slot.
+    reserve=min(LONG_RESERVE,limit/12) if current.long_pending else 0.
+    return max(math.ulp(0.),limit-spent-reserve)
 
 
 def _gamma(operations):
@@ -1311,6 +1345,15 @@ def finish(model,result,raw=False):
     try:
         if result.status=='infeasible':
             raise Refusal("the result already carries an infeasibility certificate")
+        if data.long_pending and result.status!='optimal':
+            try:
+                better=pack_long(data,data.deadline)
+                if better is not None:
+                    data.raw_floor=acceptance_endpoint(data,better[0],data.raw_allowance)
+                    data.bound,data.support=better
+            except Exception as error:
+                # The short certificate and its floor remain valid.
+                logger.debug("Frustrated-cycle long search refused: %s: %s", type(error).__name__, error)
         allowance=data.raw_allowance
         floor=data.raw_floor
         if allowance is None or floor is None:
