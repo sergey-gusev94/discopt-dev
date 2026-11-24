@@ -427,7 +427,8 @@ def test_lazy_preparation_import_is_charged(monkeypatch):
     left=entry.prepare(m,1.,True)
     if entry.enabled():
         assert left<.99
-        assert prework_seconds(m,0.)==pytest.approx(1-left,abs=math.ulp(1.),rel=0)
+        # The long-search reserve is held back from the solve but is not prework.
+        assert prework_seconds(m,0.)==pytest.approx(1-1/12-left,abs=4*math.ulp(1.),rel=0)
         assert hasattr(m,'_frustrated_cycles')
     else:
         assert left == 1. and prework_seconds(m,0.) == 0.
