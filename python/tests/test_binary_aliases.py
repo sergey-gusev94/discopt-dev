@@ -231,37 +231,65 @@ def _bond_model():
     "build",
     [_strict_model, lambda: _strict_model(maximize=True), _bond_model, _endpoint_model],
 )
-def test_transfer_allowance_covers_the_objective_change_on_the_tolerance_box(build):
-    # Q - F is multilinear in each coordinate's displacement, so its extremes over
-    # the box of accepted displacements around a binary point lie at the corners.
+def test_transfer_allowance_covers_the_displacement_on_the_tolerance_box(build):
+    # The private bound holds at the binary points that keep the relations. The
+    # allowance must cover how far the original prices an accepted point below
+    # (above, for a maximization) such a point. The corners of the box attain
+    # the extremes of the multilinear part; products with a repeated factor,
+    # such as 3*x3*x3, have their own term in the allowance.
     model = build()
     plan = aliases.prepare(model)
     assert plan is not None and plan.relations
     names = [var.name for var in model._variables]
     eps = aliases._INTEGRALITY_TOLERANCE
     maximize = model._objective.sense.value == "maximize"
+    source = model._objective.expression
     worst = Fraction(0)
     for bits in product((0, 1), repeat=len(names)):
         if any(bits[i] != (bit if j is None else bits[j] ^ bit) for i, j, bit in plan.relations):
             continue
+        rounded = _value(source, dict(zip(names, bits)))
         for signs in product((-1, 1), repeat=len(names)):
             point = {
                 name: Fraction(bit) + sign * eps for name, bit, sign in zip(names, bits, signs)
             }
-            change = _value(plan.model._objective.expression, point) - _value(
-                model._objective.expression, point
-            )
+            change = rounded - _value(source, point)
             worst = max(worst, -change if maximize else change)
     assert worst > 0
     assert worst <= plan.transfer_allowance
-    # Paying only what the quotient changes is far below the old payment, which
-    # bounded how far the source moves over the box in every coordinate.
     owned = {id(var): i for i, var in enumerate(model._variables)}
     size = []
-    aliases._polynomial(
-        model._objective.expression, owned, aliases._Budget(time.perf_counter(), 60), size=size
-    )
-    assert plan.transfer_allowance < aliases._dominance_shift(size[0])
+    aliases._polynomial(source, owned, aliases._Budget(time.perf_counter(), 60), size=size)
+    assert plan.transfer_allowance <= aliases._dominance_shift(size[0])
+
+
+def test_strict_transfer_covers_the_raw_price_of_an_accepted_near_point():
+    # The plan only fixes v = 0. The point with x just above 1 is accepted and
+    # prices below every binary point, so the paid bound must lie below its price.
+    from discopt.validation.feasibility import verify_point
+
+    model = dm.Model()
+    x, y, z, v = [model.binary(name) for name in "xyzv"]
+    model.minimize(2000 * (x * y + x * z + y * z - x - y - z) + 20 * v)
+    plan = aliases.prepare(model)
+    assert plan is not None
+    assert plan.relations == [(3, None, 0)]
+    assert verify_point(model, np.array([1 + 2**-20, 0.0, 0.0, 0.0])).ok
+    assert aliases._payer(plan, model)(-2000.0) <= Fraction(-2000) - Fraction(2000, 2**20)
+
+
+def test_endpoint_transfer_covers_the_raw_price_of_an_accepted_near_point():
+    from discopt.validation.feasibility import verify_point
+
+    model = dm.Model()
+    u, v, z = [model.binary(name) for name in "uvz"]
+    model.subject_to(u - v == 0)
+    model.subject_to(z - 0.5 >= 0)
+    model.minimize(u + v + 1000 * z)
+    plan = aliases.prepare(model)
+    assert plan is not None and plan.transfers_bounds
+    assert verify_point(model, np.array([0.0, 0.0, 1 - 2**-20])).ok
+    assert aliases._payer(plan, model)(1000.0) <= 1000 - Fraction(1000, 2**20)
 
 
 def test_strict_domination_is_not_used_with_side_constraints():
