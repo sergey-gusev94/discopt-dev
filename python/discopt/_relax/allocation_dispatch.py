@@ -17,11 +17,25 @@ CONE_ENABLED = os.environ.get("DISCOPT_ROTATED_CONE_ORACLE", "1").lower() in {
     "yes",
     "on",
 }
+EXACT_ENABLED = os.environ.get("DISCOPT_ALLOCATION_EXACT_SEARCH", "0").lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
+# Whether the solve wrapper runs prepare() at all.
+STEP_ENABLED = ROOT_ENABLED or EXACT_ENABLED
 if ROOT_ENABLED:
     from . import allocation_projection as root
+if EXACT_ENABLED:
+    from . import allocation_exact as exact
 
 
 def prepare(signature, args, kwargs):
+    if EXACT_ENABLED:
+        result, args, kwargs = exact.attempt(signature, args, kwargs)
+        if result is not None:
+            return result, args, kwargs
     if ROOT_ENABLED:
         args, kwargs = root.pre_step(signature, args, kwargs)
         state = root._ACTIVE.get()
