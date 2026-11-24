@@ -779,15 +779,23 @@ def ordinary(fn, *, force=False):
     return wrap
 
 
-def stop_after_unbounded_node():
-    """Stop the feature after a node LP that carried its rows gave no bound.
+def row_count():
+    """Rows and supports this solve has added so far (0 outside a solve)."""
+    state = STATE.get()
+    return 0 if state is None else state.build_rows + state.support_rows
 
-    Returns whether the caller should solve that node again: only the first
-    time, and only when this solve has built rows. The later LPs of the solve,
-    including the node's second solve, are the ordinary ones.
+
+def stop_after_unbounded_node(rows_before):
+    """Stop the feature after a node LP that carried new rows gave no bound.
+
+    ``rows_before`` is :func:`row_count` before the node's solve. The feature
+    stops only when that node's solve added rows or supports, so a node that
+    carried none (rows built at earlier nodes, a spent share) leaves it running.
+    Returns whether it stopped now; the caller then solves the node again
+    without the feature, if time is left.
     """
     state = STATE.get()
-    if not ACTIVE.get() or state is None or state.stopped or not state.build_rows:
+    if not ACTIVE.get() or state is None or state.stopped or row_count() == rows_before:
         return False
     state.stopped = True
     return True

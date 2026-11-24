@@ -748,9 +748,11 @@ feature-on suite, native affected census, off-checks and side-by-side campaign
 decided off, available: switch it on for small and medium AC power-flow models in polar form. Original nonlinear
 rows remain checked. The rows use no trigonometric range, so admitted solves keep
 the ordinary interval enclosures, engine routes and LP paths. Row building and
-support separation spend at most a tenth of the time limit; after a node LP with
-the rows gives no bound the feature stops for the rest of the solve and that node
-is solved again without it, and the root-relaxation fallback never uses the rows.
+support separation spend about a tenth of the time limit: the cap is checked
+between builds and between separation passes, so it can be overshot by one of
+them. After a node LP that added rows gives no bound, the feature stops for the
+rest of the solve and that node is solved again without it, if its time allows;
+the root-relaxation fallback never uses the rows.
 The frozen baseline is unchanged.
 
 

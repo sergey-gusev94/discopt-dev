@@ -202,6 +202,10 @@ print('baseline frame contract passed')
         **os.environ,
         "DISCOPT_ALLOCATION_PROJECTION_MASTER": enabled,
         "DISCOPT_ROTATED_CONE_ORACLE": enabled,
+        # The polar-pair wrappers add frames to the pinned chain.
+        "DISCOPT_POLAR_PAIR_CONES": "0",
+        "DISCOPT_POLAR_SHARING": "0",
+        "DISCOPT_POLAR_PAIR_PERSPECTIVE": "0",
         "OMP_NUM_THREADS": "1",
         "OPENBLAS_NUM_THREADS": "1",
     }

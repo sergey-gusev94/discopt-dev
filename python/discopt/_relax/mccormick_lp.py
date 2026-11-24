@@ -1419,6 +1419,8 @@ class MccormickLPRelaxer:
         node's LPs run up to one build past the solve's own deadline. The spatial
         node loops pass their solve deadline here; every other caller is unchanged.
         """
+        from discopt._relax.polar_pair import ACTIVE as _polar_active
+
         previous = self._rigorous_only
         self._rigorous_only = rigorous_only
         options = dict(
@@ -1434,24 +1436,45 @@ class MccormickLPRelaxer:
             solve_deadline=solve_deadline,
             yield_round=yield_round,
         )
-        start = time.perf_counter()
         try:
-            res = self._solve_at_node_checked(node_lb, node_ub, time_limit, **options)
-            if res.status not in ("optimal", "infeasible"):
-                from discopt._relax.polar_pair import stop_after_unbounded_node
-
-                if stop_after_unbounded_node():
-                    # The polar-pair rows gave this node no bound. The feature is
-                    # now off for the rest of the solve; solve the node once more
-                    # with the ordinary relaxation, in what is left of its time.
-                    if out_cuts is not None:
-                        out_cuts.clear()
-                    if time_limit is not None:
-                        time_limit = max(0.0, time_limit - (time.perf_counter() - start))
-                    res = self._solve_at_node_checked(node_lb, node_ub, time_limit, **options)
-            return res
+            if not _polar_active.get():
+                return self._solve_at_node_checked(node_lb, node_ub, time_limit, **options)
+            return self._solve_polar_node(node_lb, node_ub, time_limit, options)
         finally:
             self._rigorous_only = previous
+
+    def _solve_polar_node(self, node_lb, node_ub, time_limit, options) -> MccormickLPResult:
+        """Solve a node of a polar-pair solve; keep the ordinary bound if the rows lose it.
+
+        If this node's solve added polar-pair rows or supports and gave no bound
+        (a status other than ``optimal`` or ``infeasible``), the feature stops for
+        the rest of the solve and the node is solved once more without it, in
+        what is left of its time and only while no node deadline has passed.
+        """
+        from discopt._relax import polar_pair
+
+        rows = polar_pair.row_count()
+        start = time.perf_counter()
+        res = self._solve_at_node_checked(node_lb, node_ub, time_limit, **options)
+        if res.status in ("optimal", "infeasible"):
+            return res
+        if not polar_pair.stop_after_unbounded_node(rows):
+            return res
+        now = time.perf_counter()
+        if time_limit is not None:
+            time_limit -= now - start
+            if time_limit <= 0.0:
+                return res
+        deadlines = (options["round_deadline"], options["solve_deadline"], options["abort_deadline"])
+        if any(d is not None and now >= d for d in deadlines):
+            return res
+        if options["out_cuts"] is not None:
+            options["out_cuts"].clear()
+        token = polar_pair.ACTIVE.set(False)
+        try:
+            return self._solve_at_node_checked(node_lb, node_ub, time_limit, **options)
+        finally:
+            polar_pair.ACTIVE.reset(token)
 
     def _solve_at_node_checked(
         self,

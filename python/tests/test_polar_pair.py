@@ -566,45 +566,66 @@ def test_node_retains_the_strongest_safe_certificate(monkeypatch, replacement_sa
     assert len(calls) >= 2
 
 
-@pytest.mark.parametrize("rows", [0, 4])
-def test_unbounded_feature_node_stops_the_feature_and_is_solved_again(monkeypatch, rows):
+def _polar_node_solves(monkeypatch, *, earlier_rows, adds_rows, time_limit=5.0, solve_deadline=None):
+    """Solve one node of a polar-pair solve whose first LP gives no bound.
+
+    Returns the result, the state and, per LP solve, the feature's switch and
+    the rows that solve added.
+    """
     from discopt._relax import polar_pair as pp
     from discopt._relax.mccormick_lp import MccormickLPRelaxer, MccormickLPResult
 
     monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
-    model = _matched_model()
+    state = pp.State(_matched_model(), ())
+    state.build_rows = earlier_rows
     results = [MccormickLPResult(status="uncertified"),
-               MccormickLPResult(status="optimal", lower_bound=0.5),
-               MccormickLPResult(status="uncertified")]
-    limits = []
+               MccormickLPResult(status="optimal", lower_bound=0.5)]
+    calls = []
 
     def checked(self, lb, ub, limit, **kwargs):
-        limits.append(limit)
-        if kwargs["out_cuts"] is not None:
-            kwargs["out_cuts"].append("feature-layout cut")
-        return results[len(limits) - 1]
+        active = pp.ACTIVE.get()
+        added = 3 if active and adds_rows and not state.spent() else 0
+        state.build_rows += added
+        calls.append((active, added, limit))
+        kwargs["out_cuts"].append("cut")
+        return results[len(calls) - 1]
 
     monkeypatch.setattr(MccormickLPRelaxer, "_solve_at_node_checked", checked)
     relaxer = object.__new__(MccormickLPRelaxer)
     relaxer._rigorous_only = False
-    state = pp.State(model, ())
-    state.build_rows = rows
     cuts = []
     token, stoken = pp.ACTIVE.set(True), pp.STATE.set(state)
     try:
-        first = relaxer.solve_at_node(np.zeros(2), np.ones(2), 5.0, out_cuts=cuts)
-        again = MccormickLPRelaxer.solve_at_node(relaxer, np.zeros(2), np.ones(2), 5.0)
+        res = relaxer.solve_at_node(np.zeros(2), np.ones(2), time_limit, out_cuts=cuts,
+                                    solve_deadline=solve_deadline)
     finally:
         pp.STATE.reset(stoken)
         pp.ACTIVE.reset(token)
-    if rows:
-        # One second solve, in what is left of the node's time, with fresh cuts.
-        assert first.lower_bound == 0.5 and state.stopped and state.spent()
-        assert len(limits) == 3 and limits[1] <= 5.0 and cuts == ["feature-layout cut"]
-    else:
-        # A solve that built no rows has nothing to fall back from.
-        assert first.status == "uncertified" and not state.stopped and len(limits) == 2
-    assert again is results[len(limits) - 1]
+    return res, state, calls, cuts
+
+
+def test_unbounded_node_that_added_rows_is_solved_again_without_the_feature(monkeypatch):
+    res, state, calls, cuts = _polar_node_solves(monkeypatch, earlier_rows=0, adds_rows=True)
+    # The second solve runs with the feature off, adds no rows and has fresh cuts.
+    assert [(active, added) for active, added, _ in calls] == [(True, 3), (False, 0)]
+    assert 0.0 < calls[1][2] <= 5.0 and cuts == ["cut"]
+    assert res.lower_bound == 0.5 and state.stopped and state.spent()
+
+
+def test_unbounded_node_without_new_rows_keeps_the_feature(monkeypatch):
+    # Rows built at an earlier node do not stop the feature at a node that added none.
+    res, state, calls, _ = _polar_node_solves(monkeypatch, earlier_rows=4, adds_rows=False)
+    assert len(calls) == 1 and res.status == "uncertified" and not state.stopped
+
+
+@pytest.mark.parametrize("spent", ["time_limit", "solve_deadline"])
+def test_unbounded_node_with_its_time_spent_is_not_solved_again(monkeypatch, spent):
+    import time
+
+    limits = {"time_limit": 0.0} if spent == "time_limit" else {
+        "solve_deadline": time.perf_counter() - 1.0}
+    res, state, calls, _ = _polar_node_solves(monkeypatch, earlier_rows=0, adds_rows=True, **limits)
+    assert len(calls) == 1 and res.status == "uncertified" and state.stopped
 
 
 def test_build_reuses_recognition_without_expression_roundtrips(monkeypatch):
