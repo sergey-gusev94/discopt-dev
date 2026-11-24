@@ -207,6 +207,10 @@ in the audit.
 
 <!-- live-solver-math-gates: 57 -->
 
+_58 -> 57 (2026-11-24): `DISCOPT_PEDIGREE_DEEP_BEST_CHECKED` turned default-ON after its class G decision on the MINLP benchmark: `pedigree_sim2000` finishes optimal at 60 s and 600 s where main stops feasible, and `pedigree_sim400` is unchanged; opt out with `=0`._
+
+_57 -> 58 (2026-11-24): `DISCOPT_PEDIGREE_DEEP_BEST_CHECKED` added default-OFF; the MINLP benchmark's decision run decides it (row below)._
+
 _58 -> 57 (2026-11-18): `DISCOPT_TERMWISE_CONVEXITY` returned to default-ON: a tighter sound evaluation-error charge (split log arguments, fixed-point log enclosure) restores the arki0019–arki0021 proofs, and the 60 s affected-set decision found three clear gains and no losses; opt out with `=0`._
 
 _57 -> 58 (2026-11-18): `DISCOPT_BINARY_ALIASES` returned to default-OFF: once its private optimum paid the transfer shift, the 60 s re-decision found no benefit (`ising2_5-300_5555` no longer finishes and `toroidal2g20_5555` loses its finish); opt in with `=1`._
@@ -824,6 +828,7 @@ bound progress is useful. The existing default-on cone feature is independent.
 | Flag | State | Evidence and scope |
 | --- | --- | --- |
 | `DISCOPT_PEDIGREE_DEEP` | **ON by default** after the main-integration decision; opt out with `=0` before import. | The full 60-second main comparison gives two clear pedigree completion gains with no harm and outside ratio 0.999. Legacy lifting and all other main defaults are preserved. Complete exact factor certificates, paid evaluator allowances and the original final checker remain required. |
+| `DISCOPT_PEDIGREE_DEEP_BEST_CHECKED` | **ON by default** after the class G decision; opt out with `=0`. Deep route only: publishes the best point that passed the exact check in any MILP round with the largest paid bound of a completed round (the bound uses the final backend incumbent whether or not it passes), and stops HiGHS only when that paid gap closes. | The minlp-bench affected-set runs against main at 60 s and 600 s: `pedigree_sim2000` finishes optimal in about 51 s, a clear gain where main stops feasible at relative gap 1.16e-4; `pedigree_sim400` keeps status, objective, bound and nodes. No wrong result or error. |
 
 
 ## Certified low-dimensional box engine
