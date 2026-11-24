@@ -876,25 +876,47 @@ def objective_lower(model, block, lo, hi):
     """Map a carrier certificate to a lower bound in tree minimization units.
 
     The tree minimizes the objective, or its negation for a maximization. The
-    area action already requires ``minimize z`` for its carrier ``z``. A
-    dispersion cap counts only when the stored objective is exactly the signed
-    carrier, so its value at every point is the carrier value without roundoff.
-    Returns None when the certificate does not bound the objective.
+    stored objective must be the carrier variable itself or its negation, so
+    the solver prices it at every point exactly as the carrier value, or its
+    negation, without roundoff. An objective that only normalizes to the
+    carrier can price differently in binary64 and is refused. The area floor
+    counts only for ``minimize z``. Returns None when the certificate does not
+    bound the objective.
     """
-    if block.mode == "area":
-        return lo
-    reader = Reader(model)
-    roots = []
-    objective = reader.poly(reader.tree(model._objective.expression), roots)
-    coefficient = objective.get((block.carrier,))
-    if roots or len(objective) != 1 or coefficient not in (1, -1):
+    from discopt.modeling.core import UnaryOp
+
+    objective = model._objective
+    if objective is None:
         return None
-    direction = 1 if model._objective.sense.value == "minimize" else -1
+    e, v = objective.expression, model._variables[block.carrier]
+    if e is v:
+        coefficient = 1
+    elif isinstance(e, UnaryOp) and e.op == "neg" and e.operand is v:
+        coefficient = -1
+    else:
+        return None
+    direction = 1 if objective.sense.value == "minimize" else -1
+    if block.mode == "area":
+        return lo if coefficient == 1 and direction == 1 else None
     # f = direction * coefficient * t; a cap t <= hi bounds f below only when
     # the product is -1, and a floor t >= lo only when it is +1.
     if direction * coefficient != -block.sign:
         return None
     return -hi if block.sign == 1 else lo
+
+
+def _marker(applicable, acted, seconds):
+    if os.environ.get("DISCOPT_FEATURE_MARKERS") == "1":
+        print(
+            f"[feature] name=packingfloors applicable={int(applicable)}"
+            f" acted={int(acted)} seconds={seconds:.9f}"
+        )
+
+
+def _refused(reason):
+    """A report-mode refusal, in the line form the benchmark harness keeps."""
+    if os.environ.get("DISCOPT_FEATURE_MARKERS") == "1":
+        print(f"[packingfloors] refused: {reason}")
 
 
 def prepare(model, report=False):
@@ -945,7 +967,15 @@ def prepare(model, report=False):
                 continue
             if value is not None and math.isfinite(value) and (lower is None or value > lower):
                 lower = value
-        acted = lower is not None
+        # A prepared floor is not yet an action: the publication routes print
+        # acted=1 only once a reported bound has actually been raised.
+        acted = False
+        if blocks and lower is None:
+            _refused(
+                "objective is not the bare signed carrier"
+                if updates
+                else "no certificate tightens the carrier bound"
+            )
     else:
         old = []
         try:
@@ -959,18 +989,15 @@ def prepare(model, report=False):
                 v.lb, v.ub = lo, hi
             updates = []
         acted = bool(updates)
-    if os.environ.get("DISCOPT_FEATURE_MARKERS") == "1":
-        print(
-            f"[feature] name=packingfloors applicable={int(bool(blocks))} acted={int(acted)} seconds={time.perf_counter() - start:.9f}"
-        )
+    _marker(bool(blocks), acted, time.perf_counter() - start)
     return lower if report else model
 
 
 @dataclass
 class _Report:
-    entry: object
+    entry: object  # weak reference to the solve's entry box
     lower: float
-    expression: object
+    expression: object  # weak reference: a strong one would keep the model alive
     sense: object
 
 
@@ -989,16 +1016,11 @@ def _held(model):
     objective = model._objective
     if (
         objective is None
-        or objective.expression is not report.expression
+        or objective.expression is not report.expression()
         or objective.sense is not report.sense
     ):
         return None
     return report
-
-
-def _publication_marker(route, published, report):
-    if os.environ.get("DISCOPT_FEATURE_MARKERS") == "1":
-        print(f"packingfloors publication: route={route} published={int(published)} bound={report.lower!r}")
 
 
 def seed_tree(tree, model, initial_point=None, warm_start=None):
@@ -1020,45 +1042,52 @@ def seed_tree(tree, model, initial_point=None, warm_start=None):
         "packing-floors", model, tree, report.lower,
         starts=start_points(initial_point, warm_start, model),
     )
-    _publication_marker("tree", seed is not None, report)
+    if seed is None:
+        _refused("publication refused, route=tree")
+    else:
+        _marker(True, True, 0.0)
     return seed
 
 
 def publish_result(result, model, initial_point=None, warm_start=None):
     """Publish a prepared floor on the result of a search without a Python tree.
 
-    The native spatial kernel runs its whole search in Rust, so the floor can
-    only improve the reported bound and gap of its result. The checks match the
-    tree seed: no lifted or recentred solve, no start point and no reported
-    incumbent below the floor, and an exit record so that a crossing final
-    incumbent withdraws the bound.
+    The native spatial kernel runs its whole search in Rust, and the pre-tree
+    fallback exit runs no search, so the floor can only improve the reported
+    bound and gap of their result. The checks match the tree seed: an open
+    solve route and exit record, no lifted or recentred solve, no start point
+    and no reported incumbent below the floor. The bound is set only once it is
+    recorded, so a crossing final incumbent withdraws it.
     """
     report = _held(model)
     if report is None or result is None:
         return result
     from discopt.solvers._gap import reported_gap
     from discopt.solvers._publication import (
-        is_lifted, record_feature_bound, recentred, start_points, starts_beat,
+        in_solve_route, is_lifted, recentred, record_feature_bound, start_points, starts_beat,
     )
 
     sign = -1.0 if report.sense.value == "maximize" else 1.0
     lower = report.lower
     objective = result.objective
     published = not (
-        is_lifted()
+        not in_solve_route()
+        or is_lifted()
         or recentred(model)
         or result.status == "infeasible"
         or objective is not None and not sign * float(objective) >= lower
         or starts_beat(model, start_points(initial_point, warm_start, model), sign * lower)
     )
-    if published:
-        current = sign * result.bound if result.bound is not None and result.bound_valid else -INF
-        if lower > current:
-            result._set_bound(sign * lower, valid=True, source="root_relaxation")
-            record_feature_bound("packing-floors", sign * lower, model)
-            if objective is not None:
-                result.gap = reported_gap(objective, result.bound)
-    _publication_marker("result", published, report)
+    current = sign * result.bound if result.bound is not None and result.bound_valid else -INF
+    if published and lower <= current:
+        _refused("existing bound is at least the floor")
+    elif published and record_feature_bound("packing-floors", sign * lower, model):
+        result._set_bound(sign * lower, valid=True, source="root_relaxation")
+        if objective is not None:
+            result.gap = reported_gap(objective, result.bound)
+        _marker(True, True, 0.0)
+    else:
+        _refused("publication refused, route=result")
     return result
 
 
@@ -1088,7 +1117,7 @@ def before_declared_tightening(original, report=False):
                 if lower is not None and model._objective is not None:
                     _REPORTS[model] = _Report(
                         weakref.ref(entry[0]), lower,
-                        model._objective.expression, model._objective.sense,
+                        weakref.ref(model._objective.expression), model._objective.sense,
                     )
             else:
                 prepare(model)

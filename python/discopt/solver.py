@@ -19934,7 +19934,7 @@ def solve_model(
             elapsed=wall_time,
             error="time_limit",
         )
-        return SolveResult(
+        _sc_result = SolveResult(
             status="time_limit",
             objective=None,
             bound=_rr_bound,
@@ -19954,6 +19954,9 @@ def solve_model(
             bound_valid=_rr_bound is not None,
             bound_source="root_relaxation" if _rr_bound is not None else None,
         )
+        if _packing_publish_result is not None:
+            _packing_publish_result(_sc_result, model, initial_point, warm_start)
+        return _sc_result
 
     # --- Create PyTreeManager (Rust) ---
     t_rust_start = time.perf_counter()
@@ -42384,7 +42387,8 @@ if _pedigree_features.LEGACY or _pedigree_features.DEEP:
 # in both modes. The presolve step returns before relaxation and NLP search.
 # "1" installs the floor on the carrier bound; "report" keeps it out of the
 # relaxation and propagation and publishes it only as a reported bound: a seed
-# of the Python search tree, or on the native spatial kernel's result.
+# of the Python search tree, or on the result of the native spatial kernel or
+# of the pre-tree fallback exit.
 _PACKING_FLOORS_REPORT = os.environ.get("DISCOPT_PACKING_FLOORS") == "report"
 _packing_seed_tree = _packing_publish_result = None
 if os.environ.get("DISCOPT_PACKING_FLOORS") == "1" or _PACKING_FLOORS_REPORT:

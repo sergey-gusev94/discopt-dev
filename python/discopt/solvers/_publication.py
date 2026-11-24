@@ -125,6 +125,11 @@ def close_solve_route(token):
         seed.finish()
 
 
+def in_solve_route() -> bool:
+    """Whether a search's route and seed observation scope is open."""
+    return _SOLVE_ROUTE.get() is not None
+
+
 def is_lifted() -> bool:
     """Whether this search or an enclosing search has adopted a model rewrite.
 
@@ -522,15 +527,19 @@ class _Record:
         self.items = []  # (name, bound, model, seed)
 
 
-def record_feature_bound(name, bound, model) -> None:
+def record_feature_bound(name, bound, model) -> bool:
     """Record that feature ``name`` installed ``bound`` (model units) for ``model``.
 
     The problem is identified when the record is checked, after the solve has
-    restored any rows it added.
+    restored any rows it added. Returns whether the bound was recorded: outside
+    an open record nothing is, and a caller that must fail closed then keeps
+    its bound unpublished.
     """
     record = _feature_bounds().get()
     if record is not None and record.open and bound is not None and math.isfinite(float(bound)):
         record.items.append((name, float(bound), model, None))
+        return True
+    return False
 
 
 class _RootSeed:
