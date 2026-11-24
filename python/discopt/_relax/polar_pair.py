@@ -25,7 +25,11 @@ MAX_PREFILTER_WORK = 200000
 MAX_VISITS = 2000000
 MAX_TERMS = 32768
 MAX_RATIONAL_BITS = 16384
-ACTIVE = contextvars.ContextVar("discopt_polar_safe_trig", default=False)
+# Share of the solve's time limit that row building and support separation may
+# spend. Past it the feature adds no rows and separates no supports; the rows it
+# already added stay valid, so only the extra strength is forgone.
+WORK_FRACTION = 0.1
+ACTIVE = contextvars.ContextVar("discopt_polar_active", default=False)
 STATE = contextvars.ContextVar("discopt_polar_state", default=None)
 BLOCKED = contextvars.ContextVar("discopt_polar_declined_solve", default=False)
 ENTRY_CLOCK = contextvars.ContextVar("discopt_polar_entry_clock", default=None)
@@ -449,12 +453,17 @@ class State:
     plans: dict = field(default_factory=dict)
     build_rows: int = 0
     support_rows: int = 0
-    range_calls: int = 0
+    work_limit: float = math.inf
+    stopped: bool = False
     recognition_work: int = 0
     copy_work: int = 0
 
     def __post_init__(self):
         self.variables = tuple((v, int(v.size)) for v in self.model._variables)
+
+    def spent(self):
+        """Whether the feature adds no more rows or supports in this solve."""
+        return self.stopped or self.seconds >= self.work_limit
 
 
 def original_columns(state, ctx):
@@ -493,16 +502,6 @@ def binary_indices(model):
                 out.add(i)
         off += int(v.size)
     return out
-
-
-def clear_range_caches(model):
-    """Discard all persistent Python bounds/convexity that may predate the scope."""
-    from discopt._relax.uniform_relax import clear_analysis_cache
-    from discopt._relax.convexity.patterns import clear_declared_box_cache
-
-    clear_analysis_cache(model)
-    clear_declared_box_cache(model)
-    model.__dict__.pop("_convexity_classification_cache", None)
 
 
 def owns_gate_clock(model, entry):
@@ -562,6 +561,9 @@ def solve_clock_start(model, entry, time_limit=None):
             limit = math.nan
         if limit >= 0 and DEADLINE.get() is None:
             DEADLINE.set(start + limit)
+            state = STATE.get()
+            if state is not None:
+                state.work_limit = WORK_FRACTION * limit
         return start
     return time.perf_counter()
 
@@ -669,7 +671,7 @@ def admission(model, *, gate_start):
 
 
 def scoped(fn, *, force=False):
-    """Scope the safe interval policy to matched models, before preprocessing.
+    """Scope the feature to matched models, before preprocessing.
 
     Disabled entry points keep their original frames. Switches must be set
     before importing solver modules. Tests can explicitly request a wrapper
@@ -730,29 +732,65 @@ def scoped(fn, *, force=False):
             state = None
         if state is None:
             return declined()
-        # Do not reuse bounds or curvature cached by an earlier unsafe/off solve.
-        clear_range_caches(model)
         token = STATE.set(state)
-        safe = ACTIVE.set(True)
+        active = ACTIVE.set(True)
         try:
             return call_with_clock()
         finally:
-            ACTIVE.reset(safe)
+            ACTIVE.reset(active)
             STATE.reset(token)
-            clear_range_caches(model)
             print(
                 f"[feature] name=polarpair applicable={int(state.applicable)} acted={int(state.acted)} seconds={state.seconds:.6f}",
                 file=sys.stderr,
                 flush=True,
             )
             print(
-                f"[polarpair] build_rows={state.build_rows} support_rows={state.support_rows} range_calls={state.range_calls} recognition_work={state.recognition_work} copy_work={state.copy_work}",
+                f"[polarpair] build_rows={state.build_rows} support_rows={state.support_rows} builds={state.builds} capped={int(state.seconds >= state.work_limit)} stopped={int(state.stopped)} recognition_work={state.recognition_work} copy_work={state.copy_work}",
                 file=sys.stderr,
                 flush=True,
             )
 
     wrap._polar_scoped = True
     return wrap
+
+
+def ordinary(fn, *, force=False):
+    """Run ``fn`` without the feature, as in a solve with the switches off.
+
+    Used for the root-relaxation fallback, which recovers a bound when the
+    search has none, so a feature LP that produced no bound does not also cost
+    the fallback, and for the native-kernel spec builds, which cannot use the
+    rows. Disabled entry points keep their original frames.
+    """
+
+    if not force and not enabled():
+        return fn
+
+    @functools.wraps(fn)
+    def wrap(*args, **kwargs):
+        if not ACTIVE.get():
+            return fn(*args, **kwargs)
+        token = ACTIVE.set(False)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            ACTIVE.reset(token)
+
+    return wrap
+
+
+def stop_after_unbounded_node():
+    """Stop the feature after a node LP that carried its rows gave no bound.
+
+    Returns whether the caller should solve that node again: only the first
+    time, and only when this solve has built rows. The later LPs of the solve,
+    including the node's second solve, are the ordinary ones.
+    """
+    state = STATE.get()
+    if not ACTIVE.get() or state is None or state.stopped or not state.build_rows:
+        return False
+    state.stopped = True
+    return True
 
 
 def direction(values):
@@ -1071,6 +1109,8 @@ def build(ctx, dag):
     if not enabled() or not ACTIVE.get():
         return
     state = STATE.get()
+    if state.spent():
+        return
     start = time.perf_counter()
     groups = {}
     from discopt._relax.canonical_expr import RelaxationBuildAborted
@@ -1236,10 +1276,14 @@ def separate(milp, res, backend, deadline, *, certify=None):
 
     state = STATE.get()
     start = time.perf_counter()
-    if state and state.separation_calls:
+    if state and (state.separation_calls or state.spent()):
         return res
     if state:
         state.separation_calls += 1
+    if state and math.isfinite(state.work_limit):
+        # The feature's remaining time share also caps the support re-solves.
+        cap = start + state.work_limit - state.seconds
+        deadline = cap if deadline is None else min(deadline, cap)
     for _ in range(8):
         if deadline is not None and time.perf_counter() >= deadline:
             break

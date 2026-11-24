@@ -1307,9 +1307,6 @@ def _native_kernel_bypass_reasons(
     ``tuning`` (e.g. ``SolverTuning(root_fixpoint=False)``) did (#1983).
     """
     reasons: list[str] = []
-    from discopt._relax.polar_pair import ACTIVE as _polar_active
-    if _polar_active.get():
-        reasons.append("polar_pair_cones")
     if incumbent_callback is not None:
         reasons.append("incumbent_callback")
     if node_callback is not None:
@@ -12364,6 +12361,10 @@ def _admissible_probe_bound(
     return float(value)
 
 
+from discopt._relax.polar_pair import ordinary as _polar_ordinary
+
+
+@_polar_ordinary
 def _root_relaxation_lower_bound(
     model: "Model",
     root_lb: np.ndarray,
