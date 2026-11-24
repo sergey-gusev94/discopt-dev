@@ -19934,7 +19934,7 @@ def solve_model(
             elapsed=wall_time,
             error="time_limit",
         )
-        _sc_result = SolveResult(
+        return _publish_fallback_exit(SolveResult(
             status="time_limit",
             objective=None,
             bound=_rr_bound,
@@ -19953,10 +19953,7 @@ def solve_model(
             # exists to express.
             bound_valid=_rr_bound is not None,
             bound_source="root_relaxation" if _rr_bound is not None else None,
-        )
-        if _packing_publish_result is not None:
-            _packing_publish_result(_sc_result, model, initial_point, warm_start)
-        return _sc_result
+        ), model, initial_point, warm_start)
 
     # --- Create PyTreeManager (Rust) ---
     t_rust_start = time.perf_counter()
@@ -42401,6 +42398,14 @@ if os.environ.get("DISCOPT_PACKING_FLOORS") == "1" or _PACKING_FLOORS_REPORT:
             publish_result as _packing_publish_result,
             seed_tree as _packing_seed_tree,
         )
+
+
+def _publish_fallback_exit(result, model, initial_point, warm_start):
+    """Return the pre-tree fallback exit's result, with a report-only packing
+    floor published on it. A helper keeps solve_model's frame layout pinned."""
+    if _packing_publish_result is not None:
+        _packing_publish_result(result, model, initial_point, warm_start)
+    return result
 
 
 # Import-time master selection; ordinary entry points and callback frames stay main's.

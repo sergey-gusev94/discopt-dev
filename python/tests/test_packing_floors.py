@@ -551,11 +551,14 @@ def test_report_mode_publishes_only_through_guarded_routes(route, above):
         assert out.count(PUBLISHED) == 1 and "refused:" not in out
         # The published cap is the reported bound unless the search beats it.
         assert valid == "True" and 1 <= float(bound) <= float(cap)
-    else:
-        # The kernel closes this model below the cap: its own bound wins.
-        assert "[packingfloors] refused: existing bound is at least the floor" in out
+    elif "[packingfloors] refused: existing bound is at least the floor" in out:
+        # The kernel closed the model below the cap: its own bound wins.
         assert "acted=1" not in out
         assert valid == "True" and 1 <= float(bound) < float(cap)
+    else:
+        # The kernel stopped on time above the cap: the cap is the bound.
+        assert out.count(PUBLISHED) == 1 and "refused:" not in out
+        assert valid == "True" and float(bound) == float(cap)
 
 
 def test_result_publication_floors_the_bound_and_refuses_a_crossing(monkeypatch, capsys):
@@ -596,9 +599,8 @@ def test_result_publication_floors_the_bound_and_refuses_a_crossing(monkeypatch,
         assert (r.bound, r.gap) == (2.0, 0.25)
         assert capsys.readouterr().out == refused
         # Only the one raised bound was recorded for the exit check.
-        assert [item[:2] for item in _publication._feature_bounds().get().items] == [
-            ("packing-floors", 1.0)
-        ]
+        items = _publication._feature_bounds().get().items
+        assert [item[:2] for item in items if item[2] is m] == [("packing-floors", 1.0)]
     finally:
         _publication.close_feature_bounds(m)
         _publication.close_solve_route(route)
