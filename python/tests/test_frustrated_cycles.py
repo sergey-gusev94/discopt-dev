@@ -1048,3 +1048,28 @@ def test_capture_refuses_carrier_layout_before_expanding_later_rows(quadratic_ob
     m.subject_to(dm.exp(x[0])<=3)
     with pytest.raises(Refusal,match='quadratic side row' if quadratic_objective else 'no unique quadratic carrier'):
         capture(m)
+
+
+@pytest.mark.parametrize('switch',[None,'0'])
+def test_switch_is_on_by_default(switch):
+    import os, subprocess, sys, textwrap
+    env={k:v for k,v in os.environ.items() if not k.startswith('DISCOPT_')}
+    # Leave the exact Boolean and finite-fiber routes, which close before the feature's hook.
+    env.update(DISCOPT_FEATURE_MARKERS='1',DISCOPT_BOOLEAN_EXACT='0',DISCOPT_FINITE_FIBERS='0',
+               OMP_NUM_THREADS='1',OPENBLAS_NUM_THREADS='1')
+    if switch is not None:
+        env['DISCOPT_FRUSTRATED_CYCLES']=switch
+    code=textwrap.dedent('''
+        import random
+        import discopt.modeling as dm
+        rng=random.Random(12);m=dm.Model();x=[m.binary(f'x{i}') for i in range(12)]
+        edges=[(i,j,rng.choice([1,2,3])) for i in range(12) for j in range(i) if rng.random()<.5]
+        m.maximize(sum(w*(x[i]+x[j]-2*x[i]*x[j]) for i,j,w in edges))
+        print(m.solve(time_limit=30.,threads=1).status)
+    ''')
+    out=subprocess.run([sys.executable,'-c',code],env=env,capture_output=True,text=True,timeout=120)
+    assert out.returncode==0,out.stderr
+    lines=out.stdout.splitlines()
+    assert lines[-1]=='optimal'
+    markers=[s for s in lines if s.startswith('[feature] name=frustrated-cycles ')]
+    assert len(markers)==(1 if switch is None else 0)
