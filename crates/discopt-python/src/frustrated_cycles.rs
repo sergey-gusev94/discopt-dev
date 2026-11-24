@@ -401,37 +401,3 @@ pub fn frustrated_cycle_pack(
     }
     Ok((short, long, wedges, scans, phase >= 1.))
 }
-
-/// Propose bounded odd-mask cycle rows at a clipped LP point; never a certificate.
-#[pyfunction]
-pub fn frustrated_cycle_separate(
-    n: usize,
-    edges: Vec<(usize, usize, f64, bool)>,
-    values: Vec<f64>,
-    arc_limit: usize,
-    row_limit: usize,
-    length_limit: usize,
-) -> PyResult<(Vec<Vec<(usize, bool)>>, usize)> {
-    let graph = Graph::new(n, edges)?;
-    if values.len() != graph.edges.len() || values.iter().any(|t| !t.is_finite()) {
-        return Err(PyValueError::new_err("invalid LP vector"));
-    }
-    let clipped = values
-        .into_iter()
-        .map(|t| t.clamp(0., 1.))
-        .collect::<Vec<_>>();
-    let mut rows = vec![];
-    let mut scans = 0;
-    for root in 0..n {
-        if scans >= arc_limit || rows.len() >= row_limit {
-            break;
-        }
-        if let Some(cycle) = graph.shortest(root, &clipped, true, 1. - 1e-6, &mut scans, arc_limit)
-        {
-            if cycle.len() <= length_limit.min(32) {
-                rows.push(cycle);
-            }
-        }
-    }
-    Ok((rows, scans))
-}

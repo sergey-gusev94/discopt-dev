@@ -86,20 +86,6 @@ def prepare(model, time_limit, outer=False, gap_tolerance=1e-4, abs_gap_toleranc
                            _started=started, _prechecked=prechecked)
 
 
-def adopt(source, model, remaining):
-    if not enabled():
-        return None
-    from discopt._relax.frustrated_cycles import adopt as adopt_feature
-    return adopt_feature(source, model, remaining)
-
-
-def seed(tree, model):
-    if not enabled():
-        return None
-    from discopt._relax.frustrated_cycles import seed as seed_feature
-    return seed_feature(tree, model)
-
-
 def finish(model, result, raw=False):
     if not enabled():
         return result

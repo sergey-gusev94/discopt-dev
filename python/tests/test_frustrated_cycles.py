@@ -113,22 +113,6 @@ def test_compiled_search_has_hard_budgets_and_exactly_checkable_output():
     assert (short,long,wedges,scans,finished) == ([],[],0,0,False)
 
 
-def test_compiled_oracle_rows_are_valid_at_every_binary_corner():
-    from discopt._rust import frustrated_cycle_separate
-    # A five-cycle reached through a zero-cost bridge tests odd-part extraction.
-    graph = [(0,1,1.,False),(1,2,1.,False),(2,3,1.,False),
-             (3,4,1.,False),(4,5,1.,False),(1,5,1.,False)]
-    values = [0.,0.,0.,0.,0.,1.]
-    rows, scans = frustrated_cycle_separate(6,graph,values,1_000,100,32)
-    assert rows and scans <= 1_000
-    for row in rows:
-        assert len(row) == 5 and sum(odd for _,odd in row) % 2 == 1
-        assert sum(1-values[e] if odd else values[e] for e,odd in row) < 1
-        for x in itertools.product([0,1],repeat=6):
-            t = [x[u]+x[v]-2*x[u]*x[v] for u,v,_,_ in graph]
-            assert sum(1-t[e] if odd else t[e] for e,odd in row) >= 1
-
-
 @pytest.mark.parametrize('edges', [[(0,0,1.,True)],[(0,3,1.,True)],
                                   [(0,1,-1.,True)],[(0,1,1.,True),(1,0,1.,False)]])
 def test_compiled_search_refuses_invalid_graphs(edges):
@@ -222,29 +206,12 @@ def test_incomplete_or_uninvertible_acceptance_refuses():
         acceptance_endpoint(data,F(-1),Acceptance([F(0)]*3,objective_relative=F(9,10)))
 
 
-def test_fortet_acceptance_and_missing_native_premise():
-    from discopt._relax.binary_multilinear_reform import reformulate_binary_multilinear
-    from discopt._relax.frustrated_cycles import _fortet, native_allowance
-    m=triangle()
-    data=capture(m)
-    linear=reformulate_binary_multilinear(m)
-    assert linear is not m
-    product,_,deviations=_fortet(data,linear)
-    assert len(product)==3
-    allowance,_=native_allowance(data,linear,product=deviations)
-    floor=acceptance_endpoint(data,F(-1),allowance)
-    assert -1.1<floor<-1
-    linear._constraints.pop()
-    with pytest.raises(Refusal,match='premise'):
-        _fortet(data,linear)
-
-
 def test_stored_ast_magnitude_keeps_cancelled_intermediates():
     from discopt._relax.frustrated_cycles import native_allowance
     m=triangle()
     m.minimize(m._objective.expression+2.**60-2.**60)
     data=capture(m)
-    allowance,_=native_allowance(data,m,raw=True)
+    allowance,_=native_allowance(data)
     assert allowance.objective_absolute>100
 
 
@@ -272,7 +239,7 @@ def test_fixed_substitution_does_not_publish_without_native_witness():
     # Mathematical substitution is exact on the declared box. Native bound
     # tolerance permits a small excursion, amplified by the original cost.
     with pytest.raises(Refusal,match='substitution acceptance witness'):
-        native_allowance(data,m,raw=True)
+        native_allowance(data)
 
 
 def test_platform_and_outward_conversion_contract():
@@ -288,7 +255,7 @@ def test_scaled_intermediate_underflow_is_paid():
     x=m._variables[0]
     m.minimize(m._objective.expression+((float.fromhex('0x0.0000000000001p-1022')*x)*.5)*2.**1000)
     data=capture(m)
-    allowance,_=native_allowance(data,m,raw=True)
+    allowance,_=native_allowance(data)
     assert allowance.objective_absolute>=F(1,2**75)
 
 
@@ -297,22 +264,7 @@ def test_source_power_refuses_without_a_platform_libm_assumption():
     m=triangle()
     m.minimize(m._objective.expression-m._variables[0]**2)
     with pytest.raises(Refusal,match='primitive arithmetic witness'):
-        native_allowance(capture(m),m,raw=True)
-
-
-def test_native_standard_form_is_a_proof_premise(monkeypatch):
-    import discopt.solver as solver
-    from discopt._relax.binary_multilinear_reform import reformulate_binary_multilinear
-    from discopt._relax.frustrated_cycles import _fortet
-    m=triangle(); data=capture(m); linear=reformulate_binary_multilinear(m)
-    ordinary=solver._highs_std_form
-    def changed(model):
-        lp,n,sf=ordinary(model)
-        sf.c[0]+=1
-        return lp,n,sf
-    monkeypatch.setattr(solver,'_highs_std_form',changed)
-    with pytest.raises(Refusal,match='matrix price'):
-        _fortet(data,linear)
+        native_allowance(capture(m))
 
 
 def test_prepare_refuses_unlowered_foreign_variables_and_clock_injection(monkeypatch):
@@ -328,22 +280,12 @@ def test_prepare_refuses_unlowered_foreign_variables_and_clock_injection(monkeyp
     assert not hasattr(m,'_frustrated_cycles')
 
 
-def test_fallback_tree_never_uses_an_adopted_models_seed():
-    from discopt._relax.frustrated_cycles import seed
-    m=triangle(); data=capture(m); data.acceptance_bound=-1.; data.native_certified=True
-    m._frustrated_cycles=data
-    class Tree:
-        def seed_root_bound(self,value):
-            pytest.fail('unverified fallback tree was seeded')
-    seed(Tree(),m)
-
-
 def test_source_snapshot_survives_bounds_tightening():
     from discopt._relax.frustrated_cycles import native_allowance
     m=triangle(); data=capture(m)
-    before,_=native_allowance(data,m,raw=True)
+    before,_=native_allowance(data)
     m._variables[0].lb=1
-    after,_=native_allowance(data,m,raw=True)
+    after,_=native_allowance(data)
     assert before==after
 
 
@@ -377,35 +319,6 @@ def test_unrepresentable_native_endpoint_refuses():
     data=capture(triangle())
     with pytest.raises(Refusal,match='overflow'):
         acceptance_endpoint(data,F(-10**1000),Acceptance([F(0)]*3))
-
-
-@pytest.mark.parametrize('negate',[False,True])
-def test_native_fortet_tolerance_corner_is_accepted_and_paid(negate):
-    import numpy as np
-    from discopt.modeling.core import Constraint
-    from discopt._relax.binary_multilinear_reform import reformulate_binary_multilinear
-    from discopt._relax.frustrated_cycles import _fortet,native_allowance,_Reader,Budget,_evaluate
-    from discopt.solver import _highs_std_form
-    from discopt.solvers.lp_milp_highs import complete_seed,feasibility_problem
-    from discopt.validation.feasibility import verify_point
-    m=triangle(); data=capture(m); linear=reformulate_binary_multilinear(m)
-    if negate:
-        row=linear._constraints[0]
-        linear._constraints[0]=Constraint(-row.body,{'<=':'>=','>=':'<=','==':'=='}[row.sense],0.)
-    product,_,deviations=_fortet(data,linear)
-    _,n,sf=_highs_std_form(linear)
-    eps=9e-7;point=np.zeros(n);point[:3]=[1-eps,eps,eps]
-    for col in product.values():point[col]=-eps
-    complete=complete_seed(sf,point,n)
-    assert complete is not None
-    assert feasibility_problem(complete,sf,False) is None
-    # The original verifier checks the integral realization as its own route.
-    assert verify_point(linear,point,with_objective=True).ok
-    reader=_Reader(linear,Budget())
-    price=_evaluate(reader.expand(linear._objective.expression),[F(v) for v in point])
-    assert price<-1
-    native,_=native_allowance(data,linear,product=deviations)
-    assert F(acceptance_endpoint(data,F(-1),native))<=price
 
 
 def test_refused_coordinate_precheck_preserves_budget(monkeypatch):
@@ -493,48 +406,11 @@ def test_finish_does_not_claim_an_unused_bound_action(status,previous,capsys):
     assert 'applicable=1 acted=0 seconds=' in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("weak_certificate",[False,True])
-def test_native_root_cuts_keep_the_lp_objective_and_bound_the_added_matrix(weak_certificate):
-    from discopt._relax.binary_multilinear_reform import reformulate_binary_multilinear
-    from discopt._relax.frustrated_cycles import pack,adopt,seed
-    m=dm.Model();x=[m.binary(f'x{i}') for i in range(7)]
-    m.maximize(sum(x[i]+x[j]-2*x[i]*x[j] for i in range(7) for j in range(i)))
-    data=capture(m);pack(data)
-    if weak_certificate:
-        triangle_edges=[i for i,(u,v,_,_) in enumerate(data.atoms) if u<3 and v<3]
-        data.bound,_=certify(data,[(triangle_edges,1.)])
-    from discopt._relax.frustrated_cycles import native_allowance, acceptance_endpoint
-    data.raw_allowance,data.raw_eta=native_allowance(data,m,raw=True)
-    data.raw_floor=acceptance_endpoint(data,data.bound,data.raw_allowance)
-    m._frustrated_cycles=data
-    linear=reformulate_binary_multilinear(m);before=len(linear._constraints)
-    original_rows=tuple(linear._constraints)
-    adopt(m,linear,30.)
-    assert data.native_certified
-    # The uncut Fortet LP has value 21, although the full-box certificate
-    # is already below 20. Keeping it at 21 preserves its search gradient.
-    assert data.root_metrics['initial_bound']==pytest.approx(21.,abs=1e-5)
-    assert data.acceptance_bound>-21
-    assert data.rows==len(linear._constraints)-before<=2*max(1,before//20)
-    if weak_certificate:
-        assert data.rows>0 and data.root_metrics['kept']
-    else:
-        assert data.root_metrics['proposed_rows']>0
-        assert data.rows==0 and tuple(linear._constraints)==original_rows
-    assert data.root_metrics['lp_calls']<=3
-    assert data.root_metrics['final_bound']<=21.+1e-5
-    class Tree:
-        def seed_root_bound(self,value):self.value=value
-    tree=Tree();seed(tree,linear)
-    assert tree.value==data.acceptance_bound and data.seeded
-
-
 @pytest.mark.parametrize("refuse", [False, True])
 def test_an_unused_native_certificate_is_not_an_action(capsys, monkeypatch, refuse):
     from discopt.modeling.core import SolveResult
     from discopt._relax.frustrated_cycles import prepare,finish
     m=triangle();prepare(m,10.,True)
-    m._frustrated_cycles.native_certified=True
     if refuse:
         from discopt._relax import frustrated_cycles as fc
         def refuse_allowance(*args, **kwargs):
@@ -570,32 +446,6 @@ def test_row_checks_parity_and_incidence_separately(mask):
         _row(data,mask,products,{m:F(0) for m in products},[F(0)]*3)
 
 
-@pytest.mark.parametrize('negated',[False,True])
-def test_stored_cycle_row_at_an_accepted_fortet_point(negated):
-    import numpy as np
-    from discopt.modeling.core import Constraint
-    from discopt._relax.binary_multilinear_reform import reformulate_binary_multilinear
-    from discopt._relax.frustrated_cycles import _fortet,_row,native_allowance
-    from discopt.validation.feasibility import verify_point
-    m=triangle();data=capture(m);linear=reformulate_binary_multilinear(m)
-    if negated:
-        linear._constraints[:]=[Constraint(-r.body,{'>=':'<=','<=':'>=','==':'=='}[r.sense],0.) for r in linear._constraints]
-    product,deviation,_=_fortet(data,linear);_,eta=native_allowance(data,linear)
-    e=9e-7;point=np.zeros(6);point[:3]=[1-e,e,e]
-    for k in product.values():point[k]=-e
-    assert verify_point(linear,point,with_objective=True).ok
-    for bits in [1,2,4,7]:
-        mask=[(i,bool(bits>>i&1)) for i in range(3)]
-        co,side=_row(data,mask,product,deviation,eta)
-        # Constraint bodies have rhs zero, just like retained production rows.
-        from discopt._relax.frustrated_cycles import _Reader,Budget
-        refs=_Reader(linear,Budget()).references
-        stored=Constraint(sum(v*refs[i] for i,v in co.items())-side,">=",0.)
-        poly=_Reader(linear,Budget()).expand(stored.body)
-        from discopt._relax.frustrated_cycles import _evaluate
-        assert _evaluate(poly,[F(v) for v in point])>=0
-
-
 def test_anchor_payment_on_a_tolerance_accepted_continuous_point():
     from discopt._relax.frustrated_cycles import _row
     from discopt.validation.feasibility import verify_point
@@ -617,7 +467,7 @@ def test_raw_coordinate_allowance_covers_an_accepted_bound_excursion():
     from discopt._relax.frustrated_cycles import native_allowance
     m=triangle();data=capture(m);point=np.array([1+9e-7,0.,0.])
     assert verify_point(m,point,with_objective=True).ok
-    allowance,eta=native_allowance(data,m,raw=True)
+    allowance,eta=native_allowance(data)
     assert F(point[0])-1<=eta[0]
     assert F(acceptance_endpoint(data,F(-1),allowance))<=-F(point[0])
 
@@ -633,7 +483,7 @@ def test_native_carrier_residual_and_endpoint_payment():
     from discopt._relax.frustrated_cycles import native_allowance,_evaluate
     m=carrier_model();data=capture(m);e=9e-7
     point=np.array([1.,0.,0.,-e]);assert verify_point(m,point,with_objective=True).ok
-    allowance,_=native_allowance(data,m,raw=True)
+    allowance,_=native_allowance(data)
     residual=-_evaluate(data.carrier[3],[F(v) for v in point])
     assert residual<=allowance.carrier_absolute+allowance.carrier_relative*abs(F(point[3]))
     # Coordinates are exact; isolate the carrier premise at this witness.
@@ -652,71 +502,6 @@ def test_nonunit_product_coordinate_refuses():
     with pytest.raises(Refusal,match='unit'):capture(m)
 
 
-def test_nonbinary_fortet_provenance_refuses():
-    from discopt._relax.binary_multilinear_reform import reformulate_binary_multilinear
-    from discopt._relax.frustrated_cycles import _fortet
-    m=triangle();data=capture(m);linear=reformulate_binary_multilinear(m);data.binary[0]=False
-    with pytest.raises(Refusal,match='nonbinary'):_fortet(data,linear)
-
-
-@pytest.mark.parametrize('bounds',[(-1.,1.),(0.,2.)])
-def test_fortet_auxiliary_boxes_are_checked(bounds):
-    from discopt._relax.binary_multilinear_reform import reformulate_binary_multilinear
-    from discopt._relax.frustrated_cycles import _fortet
-    m=triangle();data=capture(m);linear=reformulate_binary_multilinear(m)
-    linear._variables[-1].lb,linear._variables[-1].ub=bounds
-    with pytest.raises(Refusal,match='auxiliary box'):_fortet(data,linear)
-
-
-def test_boolean_product_allowance_covers_native_distance_acceptance(monkeypatch):
-    import numpy as np
-    from discopt.validation.feasibility import verify_point,FEASIBLE_DISTANCE_TOL
-    from discopt._relax.binary_multilinear_reform import reformulate_binary_multilinear
-    from discopt._relax.frustrated_cycles import _fortet
-    m=triangle();data=capture(m);linear=reformulate_binary_multilinear(m)
-    from discopt._relax import frustrated_cycles as fc
-    ordinary=fc.native_allowance
-    def exact_operands(*args,**kwargs):
-        allowance,eta=ordinary(*args,**kwargs)
-        # A tight witness for the exact factors in this accepted-point slice
-        # isolates the resultant/row component from coordinate overpayment.
-        eta[:3]=[F(0)]*3
-        return allowance,eta
-    monkeypatch.setattr(fc,'native_allowance',exact_operands)
-    product,row_deviation,deviation=_fortet(data,linear)
-    point=np.ones(6)
-    for k in product.values():point[k]-=9e-7
-    assert verify_point(linear,point,with_objective=True).ok
-    for mono,k in product.items():
-        actual=abs(F(point[k])-1)
-        assert actual<=deviation[mono]
-        assert 2*actual<=row_deviation[mono]
-
-
-def test_native_matrix_row_identity_refuses_a_changed_rhs(monkeypatch):
-    from discopt._relax.binary_multilinear_reform import reformulate_binary_multilinear
-    from discopt._relax.frustrated_cycles import _fortet
-    import discopt.solver as solver
-    m=triangle();data=capture(m);linear=reformulate_binary_multilinear(m);ordinary=solver._highs_std_form
-    def changed(model):
-        lp,n,sf=ordinary(model);sf.b[0]+=.5;return lp,n,sf
-    monkeypatch.setattr(solver,'_highs_std_form',changed)
-    with pytest.raises(Refusal,match='matrix rows'):_fortet(data,linear)
-
-
-def test_droppable_native_coefficient_refuses_even_when_rows_match(monkeypatch):
-    import numpy as np
-    from scipy.sparse import csr_matrix
-    from types import SimpleNamespace
-    import discopt.solver as solver
-    from discopt._relax.frustrated_cycles import _standard_form,_Reader,Budget
-    m=dm.Model();x=m.binary('x');m.minimize(0*x);m.subject_to(1e-13*x<=1)
-    reader=_Reader(m,Budget());row=reader.expand(m._constraints[0].body)
-    sf=SimpleNamespace(m=1,obj_const=0.,c=np.zeros(2),int_idx=[0],A=csr_matrix([[1e-13,1.]]),b=np.ones(1),xl=np.zeros(2),xu=np.array([1.,math.inf]))
-    monkeypatch.setattr(solver,'_highs_std_form',lambda model:(None,1,sf))
-    with pytest.raises(Refusal,match='droppable'):_standard_form(None,m,reader,[row],{})
-
-
 def test_scaled_underflow_isolated_from_unrelated_rounding_payments():
     from discopt._relax.frustrated_cycles import _magnitudes,_Reader,Budget,_gamma
     m=triangle();x=m._variables[0];tiny=math.ulp(0.)
@@ -730,7 +515,7 @@ def test_scaled_underflow_isolated_from_unrelated_rounding_payments():
 def test_source_point_integrality_is_checked():
     from types import SimpleNamespace
     from discopt._relax.frustrated_cycles import _source_point,native_allowance
-    m=triangle();data=capture(m);allowance,_=native_allowance(data,m,raw=True)
+    m=triangle();data=capture(m);allowance,_=native_allowance(data)
     result=SimpleNamespace(x={'x0':.5,'x1':0.,'x2':0.},objective=-.5)
     with pytest.raises(Refusal,match='integrality'):_source_point(data,result,allowance)
 
@@ -881,7 +666,7 @@ def test_allowance_is_built_once_on_need_and_finish_respects_deadline(monkeypatc
     from discopt._relax import frustrated_cycles as fc
     from discopt.modeling.core import SolveResult
     m=triangle();ordinary=fc.native_allowance;calls=[]
-    def counted(*args,**kwargs):calls.append(kwargs.get('raw',False));return ordinary(*args,**kwargs)
+    def counted(*args,**kwargs):calls.append(True);return ordinary(*args,**kwargs)
     monkeypatch.setattr(fc,'native_allowance',counted)
     fc.prepare(m,10.,True);data=m._frustrated_cycles;assert calls==[]
     ctx=SimpleNamespace(n_orig=3,bilinear_map={},rows=[])
@@ -1196,17 +981,6 @@ def test_check_expiring_inside_a_long_support_keeps_the_checked_prefix(monkeypat
     assert fc._check(data,proposals,1.)==(-1,[(0,1,2)],False) and len(polls)==2
 
 
-def test_changed_native_objective_refuses_before_the_native_allowance(monkeypatch):
-    from discopt._relax import frustrated_cycles as fc
-    from discopt._relax.binary_multilinear_reform import reformulate_binary_multilinear
-    m=triangle();data=capture(m)
-    linear=reformulate_binary_multilinear(m)
-    linear.minimize(linear._objective.expression+linear._variables[0])
-    monkeypatch.setattr(fc,'native_allowance',lambda *a,**kw:pytest.fail('allowance before the price identity'))
-    with pytest.raises(Refusal,match='does not match'):
-        fc._fortet(data,linear)
-
-
 def test_precheck_refuses_before_the_lazy_import(monkeypatch,capsys):
     import builtins
     from discopt._relax import frustrated_cycles_entry as entry
@@ -1241,3 +1015,23 @@ def test_precheck_scalar_fast_path_counts_unit_boxes(bounds,units):
     # The general path counts a unit vector by its size.
     m=dm.Model();m.continuous('v',shape=(2,),lb=0,ub=1)
     assert entry.precheck(m,math.inf) is None
+
+
+def test_closed_milp_route_solve_does_no_certificate_work(monkeypatch,capsys):
+    import random
+    from discopt._relax import frustrated_cycles as fc
+    from discopt._relax import frustrated_cycles_entry as entry
+    monkeypatch.setattr(entry,'enabled',lambda:True)
+    # Leave the exact Boolean and finite-fiber routes, so the solve adopts the
+    # linearized pure MILP, which closes.
+    monkeypatch.setenv('DISCOPT_BOOLEAN_EXACT','0');monkeypatch.setenv('DISCOPT_FINITE_FIBERS','0')
+    for name in ('pack','pack_long','native_allowance','acceptance_endpoint'):
+        monkeypatch.setattr(fc,name,lambda *a,**k:pytest.fail('certificate work in a closed solve'))
+    rng=random.Random(12);m=dm.Model();x=[m.binary(f'x{i}') for i in range(12)]
+    edges=[(i,j,rng.choice([1,2,3])) for i in range(12) for j in range(i) if rng.random()<.5]
+    m.maximize(sum(w*(x[i]+x[j]-2*x[i]*x[j]) for i,j,w in edges))
+    result=m.solve(time_limit=30.,threads=1)
+    assert result.status=='optimal' and result.algorithm_route.startswith('highs-milp')
+    assert m._frustrated_cycles.finalized and m._frustrated_cycles.bound is None
+    markers=[s for s in capsys.readouterr().out.splitlines() if 'frustrated' in s]
+    assert len(markers)==1 and markers[0].startswith('[feature] name=frustrated-cycles applicable=1 acted=0 ')
