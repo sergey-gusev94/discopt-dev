@@ -205,7 +205,9 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 58 -->
+<!-- live-solver-math-gates: 57 -->
+
+_58 -> 57 (2026-11-24): `DISCOPT_ALLOCATION_EXACT_SEARCH` turned default-ON after its class G decision on the MINLP benchmark: all 28 squfl models finish optimal at 60 s with the proved optimum, 20 of them where main stops at the limit, with no loss and no change outside the class; opt out with `=0`._
 
 _57 -> 58 (2026-11-23): `DISCOPT_ALLOCATION_EXACT_SEARCH` added default-OFF: an exact search over openings for private quadratic allocation, awaiting its benchmark decision (row under Allocation projection root revision)._
 
@@ -813,7 +815,7 @@ bound progress is useful. The existing default-on cone feature is independent.
 | Gate | Scope | Evidence | Verdict |
 | --- | --- | --- | --- |
 | `DISCOPT_ALLOCATION_PROJECTION_MASTER` | Independent tolerance-paid root floor for private positive quadratic allocation | Certificate, accepted-point, frame and main-reference off checks; five materially better unfinished bounds at 600 seconds, with finished-model overhead | **Off, available; default off.** |
-| `DISCOPT_ALLOCATION_EXACT_SEARCH` | Exact search over openings for the same class, publishing a proved optimum with a checked rational witness | Rational-enumeration, margin, refusal and end-to-end tests; local off-check; panel owed, never run | **Default off until its benchmark decision.** |
+| `DISCOPT_ALLOCATION_EXACT_SEARCH` | Exact search over openings for the same class, publishing a proved optimum with a checked rational witness | Rational-enumeration, margin, refusal and end-to-end tests; local off-check. The minlp-bench full run at 60 s, switch off against on: all 28 squfl models finish optimal with the proved optimum, 20 clear gains (all 14 perspective and six plain models), finished-pair time ratio 0.111, no clear loss, outside time ratio 1.001. | **ON by default** after the class G decision; opt out with `=0`. |
 ## Exact Boolean levels
 
 | Flag | Behavior | Evidence | Verdict |

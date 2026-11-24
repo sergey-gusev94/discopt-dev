@@ -1,7 +1,7 @@
 """Exact search over openings for private quadratic allocation.
 
-Off by default; ``DISCOPT_ALLOCATION_EXACT_SEARCH=1`` before importing discopt
-enables it (:mod:`allocation_dispatch` reads the switch). It acts on the
+On by default; ``DISCOPT_ALLOCATION_EXACT_SEARCH=0`` before importing discopt
+disables it (:mod:`allocation_dispatch` reads the switch). It acts on the
 models that :func:`allocation_projection.recognize` accepts: positive square
 costs (or private priced cone carriers) on flows that each belong to one demand
 balance and one unit on/off link, with affine opening fees. Under these privacy

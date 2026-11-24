@@ -17,7 +17,7 @@ CONE_ENABLED = os.environ.get("DISCOPT_ROTATED_CONE_ORACLE", "1").lower() in {
     "yes",
     "on",
 }
-EXACT_ENABLED = os.environ.get("DISCOPT_ALLOCATION_EXACT_SEARCH", "0").lower() in {
+EXACT_ENABLED = os.environ.get("DISCOPT_ALLOCATION_EXACT_SEARCH", "1").lower() in {
     "1",
     "true",
     "yes",

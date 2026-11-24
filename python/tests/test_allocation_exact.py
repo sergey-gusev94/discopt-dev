@@ -336,6 +336,7 @@ print("RESULT", r.status, repr(r.objective), repr(r.bound), float(optimum), r.al
 
 
 def solve_in_subprocess(enabled, cone=True, row=None):
+    """Solve with the switch set to ``enabled``, or unset (the default) when None."""
     env = {
         **os.environ,
         "DISCOPT_ALLOCATION_EXACT_SEARCH": enabled,
@@ -344,6 +345,8 @@ def solve_in_subprocess(enabled, cone=True, row=None):
         "OPENBLAS_NUM_THREADS": "1",
         "RAYON_NUM_THREADS": "1",
     }
+    if enabled is None:
+        del env["DISCOPT_ALLOCATION_EXACT_SEARCH"]
     script = SOLVE.format(tests=os.path.dirname(__file__), cone=cone, row=row)
     out = subprocess.run(
         [sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=120
@@ -356,7 +359,8 @@ def solve_in_subprocess(enabled, cone=True, row=None):
 
 @pytest.mark.parametrize("cone", [False, True])
 def test_solve_publishes_the_proved_optimum(cone):
-    status, objective, bound, optimum, err = solve_in_subprocess("1", cone)
+    # The switch is on by default: with it unset the search acts.
+    status, objective, bound, optimum, err = solve_in_subprocess(None, cone)
     assert "[feature] name=allocationexact applicable=1 acted=1" in err
     assert status == "optimal"
     assert bound <= objective and objective - bound <= 1e-9
