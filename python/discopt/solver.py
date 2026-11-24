@@ -19845,6 +19845,8 @@ def solve_model(
             _native_result.algorithm_route = (
                 "native-spatial: discopt Rust spatial branch-and-bound kernel"
             )
+        if _packing_publish_result is not None:
+            _packing_publish_result(_native_result, model, initial_point, warm_start)
         return _native_result
     # #1614: everything past this point is the Python spatial tree.
     _declare_route(
@@ -19966,6 +19968,8 @@ def solve_model(
     tree.initialize()
     if _frustrated_cycles.enabled():
         _frustrated_cycles.seed(tree, model)
+    if _packing_seed_tree is not None:
+        _packing_seed_tree(tree, model, initial_point, warm_start)
     _seed_composite_root(locals())
     if _PARTITION_PATTERNS:
         _partition_seed_tree(tree, _ipx_entry_args["model"])
@@ -42378,9 +42382,21 @@ if _pedigree_features.LEGACY or _pedigree_features.DEEP:
 
 # Import-time selection keeps solve_model's code and search call stack unchanged
 # in both modes. The presolve step returns before relaxation and NLP search.
-if os.environ.get("DISCOPT_PACKING_FLOORS") == "1":
+# "1" installs the floor on the carrier bound; "report" keeps it out of the
+# relaxation and propagation and publishes it only as a reported bound: a seed
+# of the Python search tree, or on the native spatial kernel's result.
+_PACKING_FLOORS_REPORT = os.environ.get("DISCOPT_PACKING_FLOORS") == "report"
+_packing_seed_tree = _packing_publish_result = None
+if os.environ.get("DISCOPT_PACKING_FLOORS") == "1" or _PACKING_FLOORS_REPORT:
     from discopt._relax.packing_floors import before_declared_tightening
-    _declared_box_tightening = before_declared_tightening(_declared_box_tightening)
+    _declared_box_tightening = before_declared_tightening(
+        _declared_box_tightening, report=_PACKING_FLOORS_REPORT
+    )
+    if _PACKING_FLOORS_REPORT:
+        from discopt._relax.packing_floors import (
+            publish_result as _packing_publish_result,
+            seed_tree as _packing_seed_tree,
+        )
 
 
 # Import-time master selection; ordinary entry points and callback frames stay main's.

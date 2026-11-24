@@ -134,7 +134,7 @@ def test_near_tolerance_point_survives_published_floor():
     assert floor < objective < 4 - math.pi
 
 
-@pytest.mark.parametrize("enabled", ["0", "1"])
+@pytest.mark.parametrize("enabled", ["0", "1", "report"])
 def test_search_function_has_no_wrapper_in_fresh_interpreter(enabled):
     code = """import discopt.solver as s
 f=s.solve_model
@@ -407,3 +407,102 @@ assert r.node_count == 0, r.node_count
     env["DISCOPT_PACKING_FLOORS"] = "1"
     subprocess.run([sys.executable, "-c", code], env=env, check=True,
                    capture_output=True, text=True)
+
+
+def test_report_mode_keeps_bounds_and_maps_floors_to_objective_units():
+    m = packing()
+    old = [(v.lb, v.ub) for v in m._variables]
+    (block,) = recognize(m)
+    _, floor, _ = certificate(m, block)
+    assert prepare(m, report=True) == floor
+    assert [(v.lb, v.ub) for v in m._variables] == old
+    # Dispersion: tree units minimize the negated maximized carrier.
+    for sign in (1, -1):
+        d = dm.Model()
+        x = [d.continuous(f"x{i}", lb=0, ub=1) for i in range(3)]
+        y = [d.continuous(f"y{i}", lb=0, ub=1) for i in range(3)]
+        t = d.continuous("t", lb=-math.inf, ub=math.inf)
+        for i in range(3):
+            for j in range(i):
+                d.subject_to(sign * t - ((x[i] - x[j]) ** 2 + (y[i] - y[j]) ** 2) <= 0)
+        d.maximize(sign * t)
+        (block,) = recognize(d)
+        _, lo, hi = certificate(d, block)
+        cap = hi if sign == 1 else -lo
+        assert prepare(d, report=True) == -cap
+        # A cap does not bound an objective of another scale or direction.
+        d.maximize(2 * sign * t)
+        assert prepare(d, report=True) is None
+        d.minimize(sign * t)
+        assert prepare(d, report=True) is None
+
+
+REPORT_SOLVE = """
+import discopt.modeling as dm
+from discopt._relax.packing_floors import prepare
+m = dm.Model()
+x = [m.continuous(f"x{{i}}", lb=0, ub=1) for i in range(4)]
+y = [m.continuous(f"y{{i}}", lb=0, ub=1) for i in range(4)]
+t = m.continuous("t", lb=0, ub=10)
+for i in range(4):
+    for j in range(i):
+        if {expanded}:
+            m.subject_to(2 * x[i] * x[j] - x[i] * x[i] - x[j] * x[j]
+                         + 2 * y[i] * y[j] - y[i] * y[i] - y[j] * y[j] + t <= 0)
+        else:
+            m.subject_to(t - ((x[i] - x[j]) ** 2 + (y[i] - y[j]) ** 2) <= 0)
+m.maximize(t)
+cap = -prepare(m, report=True)
+old = [(v.lb, v.ub) for v in m._variables]
+start = None
+if {above}:
+    # A start point whose objective prices above the cap blocks publication.
+    start = {{v: 0.5 for v in x + y}}
+    start[t] = 2.0
+r = m.solve(time_limit=2, threads=1, initial_solution=start)
+assert [(v.lb, v.ub) for v in m._variables] == old
+print("cap", repr(cap), "bound", repr(r.bound), "valid", r.bound_valid)
+"""
+
+
+@pytest.mark.parametrize("above", [False, True])
+@pytest.mark.parametrize("route", ["tree", "result"])
+def test_report_mode_publishes_only_through_guarded_routes(route, above):
+    """The Python tree takes the floor as a seed, the native kernel at its exit."""
+    import os
+
+    env = os.environ.copy()
+    env.update(DISCOPT_PACKING_FLOORS="report", DISCOPT_FEATURE_MARKERS="1")
+    code = REPORT_SOLVE.format(above=above, expanded=route == "result")
+    out = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True
+    ).stdout
+    assert "name=packingfloors applicable=1 acted=1" in out
+    # The native kernel declines a solve with a start point, so the start-point
+    # refusal is always observed on the tree route.
+    expected = "route=tree published=0" if above else f"route={route} published=1"
+    assert f"packingfloors publication: {expected}" in out
+    line = next(s for s in out.splitlines() if s.startswith("cap "))
+    _, cap, _, bound, _, valid = line.split()
+    assert 1 <= float(cap) < 1.01
+    if not above:
+        # The published cap is the reported bound unless the search beats it.
+        assert valid == "True" and 1 <= float(bound) <= float(cap)
+
+
+def test_result_publication_floors_the_bound_and_refuses_a_crossing(monkeypatch):
+    import discopt._relax.packing_floors as pf
+    from discopt.modeling.core import ObjectiveSense, SolveResult
+
+    m = dm.Model()
+    t = m.continuous("t", lb=0, ub=10)
+    m.maximize(t)
+    report = pf._Report(None, -1.0, m._objective.expression, ObjectiveSense.MAXIMIZE)
+    monkeypatch.setattr(pf, "_held", lambda model: report)
+    r = pf.publish_result(SolveResult(status="time_limit", objective=0.5, bound=2.0, gap=0.75), m)
+    assert (r.bound, r.bound_valid, r.gap) == (1.0, True, 0.5)
+    r = pf.publish_result(SolveResult(status="time_limit", objective=0.5, bound=0.8, gap=0.375), m)
+    assert r.bound == 0.8
+    # An incumbent above the cap shows an error; the result stays unchanged.
+    r = pf.publish_result(SolveResult(status="time_limit", objective=1.5, bound=2.0, gap=0.25), m)
+    assert (r.bound, r.gap) == (2.0, 0.25)

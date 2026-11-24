@@ -766,7 +766,7 @@ scoped [-1,1] policy before preprocessing. The frozen baseline is unchanged.
 
 | Flag | Capability | Evidence | Verdict |
 |---|---|---|---|
-| `DISCOPT_PACKING_FLOORS` (`solver.py`, `_relax/packing_floors.py`) | Certified root bounds for complete planar separation blocks; original rows and objective checks remain. Exact structural detection and acceptance allowances precede bounded window and subset-chain calculations. | At 600 s, 23 unfinished models have materially better bounds and one completion is gained, but c31 loses a completion at 60 s and finished-instance time ratios regress. Independent decision agents agree. | **Keep as a documented opt-in**, default OFF after the class C decision; enable for container packing and squared-distance dispersion when bound progress is useful despite search risk. |
+| `DISCOPT_PACKING_FLOORS` (`solver.py`, `_relax/packing_floors.py`) | Certified root bounds for complete planar separation blocks; original rows and objective checks remain. Exact structural detection and acceptance allowances precede bounded window and subset-chain calculations. | At 600 s, 23 unfinished models have materially better bounds and one completion is gained, but c31 loses a completion at 60 s and finished-instance time ratios regress. Independent decision agents agree. | **Keep as a documented opt-in**, default OFF after the class C decision; enable for container packing and squared-distance dispersion when bound progress is useful despite search risk. `=report` (under evaluation, off by default) keeps the floor out of the relaxation and propagation and publishes it only as a guarded tree seed: the reported bound and the gap test. |
 
 | Flag | Mathematical contract | Local evidence | Verdict |
 | --- | --- | --- | --- |
