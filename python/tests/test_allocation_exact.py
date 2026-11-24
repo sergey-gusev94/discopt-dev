@@ -1,11 +1,14 @@
 """Exact search over openings for private quadratic allocation."""
 
+import inspect
 import itertools
+import math
 import os
 import subprocess
 import sys
 import time
 from fractions import Fraction as Q
+from types import SimpleNamespace
 
 import discopt.modeling as dm
 import numpy as np
@@ -87,7 +90,6 @@ def test_lowered_node_bounds_never_exceed_any_completion(seed):
     instance = ax.Instance(plan)
     exact = enumerate_master(plan)
     rng = np.random.default_rng(seed)
-    W, D2, f, c0 = instance.W, instance.D2, instance.f, instance.c0
     for _ in range(40):
         state = rng.integers(0, 3, size=instance.F)  # 0 closed, 1 open, 2 free
         on, free = state == 1, state == 2
@@ -97,28 +99,71 @@ def test_lowered_node_bounds_never_exceed_any_completion(seed):
             if all(b == 1 for b, s in zip(bits, state) if s == 1)
             and all(b == 0 for b, s in zip(bits, state) if s == 0)
         ]
-        SA = W @ (on | free)
-        if not (SA > 0).all():
+        bounds = ax.node_bounds(instance, on, free)
+        if bounds is None:
             assert not completions
             continue
-        A = float((D2 / SA).sum())
-        first = Q(c0 + float(f @ on) + float(np.minimum(0, f[free]).sum()) + A) - Q(
-            ax._margin(instance.N, abs(c0) + float(np.abs(f[on | free]).sum()) + A)
-        )
-        assert first <= min(completions)
-        SO = W @ on
-        if (SO > 0).all():
-            R = float((D2 / SO).sum())
-            delta = (D2[:, None] * W / (SO[:, None] * (SO[:, None] + W))).sum(axis=0)
-            second = Q(
-                c0 + float(f @ on) + R + float(np.minimum(0, f[free] - delta[free]).sum())
-            ) - Q(
-                ax._margin(
-                    instance.N,
-                    abs(c0) + float(np.abs(f[on | free]).sum()) + R + float(delta[free].sum()),
-                )
-            )
-            assert second <= min(completions)
+        first, second, _, _ = bounds
+        for value, margin in [first] + ([second] if second is not None else []):
+            assert Q(value) - Q(margin) <= min(completions)
+
+
+def exact_node_bounds(instance, on, free):
+    """The two node bounds of :func:`ax.node_bounds` in rational arithmetic."""
+    W = [[Q(float(w)) for w in row] for row in instance.W]
+    D2 = [Q(float(d)) for d in instance.D2]
+    f = [Q(float(v)) for v in instance.f]
+    c0 = Q(instance.c0)
+    J, F = len(D2), len(f)
+    opened = [i for i in range(F) if on[i]]
+    loose = [i for i in range(F) if free[i]]
+    fees_open = sum((f[i] for i in opened), Q(0))
+    SA = [sum((W[j][i] for i in opened + loose), Q(0)) for j in range(J)]
+    first = c0 + fees_open + sum((min(Q(0), f[i]) for i in loose), Q(0))
+    first += sum((D2[j] / SA[j] for j in range(J)), Q(0))
+    SO = [sum((W[j][i] for i in opened), Q(0)) for j in range(J)]
+    if not all(SO):
+        return first, None
+    delta = [
+        sum((D2[j] * W[j][i] / (SO[j] * (SO[j] + W[j][i])) for j in range(J)), Q(0))
+        for i in range(F)
+    ]
+    second = c0 + fees_open + sum((D2[j] / SO[j] for j in range(J)), Q(0))
+    second += sum((min(Q(0), f[i] - delta[i]) for i in loose), Q(0))
+    return first, second
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_node_bound_margins_cover_rounding_on_badly_scaled_data(seed):
+    """|binary64 node bound - exact node bound| <= margin, data over 2**-60 .. 2**61."""
+    rng = np.random.default_rng(seed)
+    F, J = 7, 6
+
+    def scaled(size, signed=False):
+        values = rng.uniform(1, 2, size=size) * 2.0 ** rng.integers(-60, 61, size=size)
+        return values * rng.choice([-1.0, 1.0], size=size) if signed else values
+
+    W = scaled((J, F)) * (rng.random((J, F)) < 0.7)
+    W[:, 0] = scaled(J)  # every customer keeps an arc
+    instance = SimpleNamespace(
+        F=F, W=W, D2=scaled(J), f=scaled(F, signed=True), c0=float(scaled(1, True)[0])
+    )
+    instance.N = 2 * F + J + 10
+    checked = 0
+    for _ in range(150):
+        state = rng.integers(0, 3, size=F)
+        on, free = state == 1, state == 2
+        bounds = ax.node_bounds(instance, on, free)
+        if bounds is None:
+            continue
+        first, second, _, _ = bounds
+        exact_first, exact_second = exact_node_bounds(instance, on, free)
+        assert abs(Q(first[0]) - exact_first) <= Q(first[1])
+        assert (second is None) == (exact_second is None)
+        if second is not None:
+            assert abs(Q(second[0]) - exact_second) <= Q(second[1])
+            checked += 1
+    assert checked > 20
 
 
 def test_exact_price_encloses_the_rational_value():
@@ -148,6 +193,18 @@ def test_search_budget_refuses():
         ax.search(ax.Instance(plan), deadline=time.perf_counter() + 30, node_cap=1)
 
 
+def test_search_past_its_deadline_refuses_before_any_pricing(monkeypatch):
+    instance = ax.Instance(plan_of(facility(False, seed=0)))
+
+    def priced(*_):
+        raise AssertionError("priced after the deadline")
+
+    monkeypatch.setattr(ax, "_float_price", priced)
+    monkeypatch.setattr(instance, "exact_price", priced)
+    with pytest.raises(ax.Refuse, match="search budget"):
+        ax.search(instance, deadline=0.0, clock=lambda: 1.0)
+
+
 def test_witness_refuses_a_violated_opening_row():
     # Recognition drops opening-only rows from the lower model; the witness
     # must still satisfy them exactly.
@@ -157,6 +214,110 @@ def test_witness_refuses_a_violated_opening_row():
     assert len(opened) < len(plan.fees)
     with pytest.raises(ax.Refuse, match="witness row"):
         ax.witness(m, plan, opened)
+
+
+def run_attempt(monkeypatch, capsys, model, **kwargs):
+    """Call the attempt in process; return its result, whether it kept the caller's
+    argument objects, and the marker lines."""
+    from discopt import solver
+
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    args, kwargs = (model,), {"time_limit": 20.0, "threads": 1, **kwargs}
+    result, args_out, kwargs_out = ax.attempt(inspect.signature(solver.solve_model), args, kwargs)
+    kept = args_out is args and kwargs_out is kwargs
+    return result, kept, capsys.readouterr().err
+
+
+def outside_model():
+    m = dm.Model()
+    y = m.binary("y")
+    x = m.continuous("x", lb=0, ub=2)
+    m.subject_to(x + y >= 1)
+    m.minimize(x * x * x + y)
+    return m
+
+
+def test_witness_above_the_published_bound_by_more_than_epsilon_refuses(monkeypatch, capsys):
+    """The proved m equals the witness value, but its binary64 rounding lies
+    5 * 2**-32 > 1e-9 below it, so the published pair would not close."""
+    q = 3.0 * 2**32
+    m = dm.Model()
+    y = m.binary("y")
+    x = m.continuous("x", lb=0)
+    m.subject_to(x == 1)
+    m.subject_to(x - y <= 0)
+    m.minimize((2.0**24 - q) + 5 * 2.0**-32 * y + q * x * x)
+    result, _, err = run_attempt(monkeypatch, capsys, m)
+    assert result is None
+    assert "[allocationexact] refused: published bound" in err
+    assert "applicable=1 acted=0" in err
+
+
+def declared_relation(m):
+    from discopt.mpec import complementarity
+
+    x = next(v for v in m._variables if v.name == "x0_0")
+    m._complementarities.append(complementarity(x, x, name="unlowered"))
+    return m
+
+
+@pytest.mark.parametrize(
+    "case, options",
+    [
+        ("plain", {}),
+        ("strategy", {"strategy": "invalid"}),
+        ("strategy", {"strategy": "depth_first"}),
+        ("max_nodes", {"max_nodes": 1}),
+        ("gap", {"gap_tolerance": -1.0}),
+        ("gap", {"gap_tolerance": math.nan}),
+        ("relation", {}),
+        ("outside", {}),
+    ],
+)
+def test_attempt_declines_what_the_solve_entry_rejects(monkeypatch, capsys, case, options):
+    if case == "outside":
+        m = outside_model()
+    elif case == "relation":
+        m = declared_relation(facility(False, seed=0))
+    else:
+        m = facility(False, seed=0)
+    attributes = set(vars(m))
+    result, kept, err = run_attempt(monkeypatch, capsys, m, **options)
+    if case == "plain":  # the same model and call with plain options act
+        assert result is not None and result.status == "optimal"
+        assert "applicable=1 acted=1" in err
+        return
+    assert result is None and kept
+    assert "[feature] name=allocationexact applicable=0 acted=0" in err
+    assert "refused:" not in err
+    assert set(vars(m)) == attributes
+
+
+DIRECT = """
+import sys
+sys.path.insert(0, {tests!r})
+from test_allocation_exact import facility
+from discopt.solver import solve_model
+for options in ({{"strategy": "invalid"}}, {{"gap_tolerance": -1.0}}):
+    try:
+        r = solve_model(facility(False, seed=0), time_limit=20, threads=1, **options)
+        print("SOLVED", list(options), r.status)
+    except ValueError:
+        print("VALUEERROR", list(options))
+"""
+
+
+def test_direct_solve_model_still_validates_with_the_switch_on():
+    env = {**os.environ, "DISCOPT_ALLOCATION_EXACT_SEARCH": "1", "OMP_NUM_THREADS": "1"}
+    script = DIRECT.format(tests=os.path.dirname(__file__))
+    out = subprocess.run(
+        [sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=120
+    )
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert out.stdout.splitlines()[:2] == [
+        "VALUEERROR ['strategy']",
+        "VALUEERROR ['gap_tolerance']",
+    ], out.stdout
 
 
 SOLVE = """
@@ -207,7 +368,7 @@ def test_refused_attempt_leaves_a_correct_ordinary_solve():
         "1", False, row="lambda y: sum(y) >= len(y)"
     )
     assert "[feature] name=allocationexact applicable=1 acted=0" in err
-    assert "witness row" in err
+    assert "[allocationexact] refused: witness row" in err
     assert status == "optimal" and abs(objective - optimum) <= 1e-4 * abs(optimum)
 
 

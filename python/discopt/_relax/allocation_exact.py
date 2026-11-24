@@ -34,7 +34,8 @@ Publication then goes through :func:`discopt.solvers._publication.exact_optimum`
 which checks the witness's binary64 rounding with the native original-model
 verifier, requires ``v - m`` and the native price to lie within the
 objective-comparison epsilon, compares known start points, and requires the
-solver's own gap test to close. Any failure refuses, publishes nothing and leaves
+solver's own gap test to close; ``v`` minus the bound it returns must also lie
+within that epsilon. Any failure refuses, publishes nothing and leaves
 the solve to the ordinary route with the attempt's time charged.
 """
 
@@ -135,24 +136,70 @@ def _cost(arc):
 
 
 def _margin(n, magnitude):
-    """An upper bound on the rounding error of a node bound.
+    """An upper bound on the rounding error of a node bound (:func:`node_bounds`).
 
-    Each node bound is a sum of at most four parts (constant, fees, reciprocal
-    sum, marginal sum). Every part is built from binary64 inputs that carry one
-    rounding each, by sums of at most F nonnegative terms, one division, at most
-    two products and one addition, then a sum over at most J customers and one
-    subtraction from a fee; the whole chain has at most ``n = 2F + J + 10``
-    roundings. With normal intermediates the computed bound differs from the
-    exact one by at most ``gamma_n M``, where ``gamma_n = n u / (1 - n u) <= 2 n u``
-    and M is the sum of the parts' magnitudes (Higham, Accuracy and Stability of
-    Numerical Algorithms, Lemma 3.1 and Section 4.2; the bound holds for any
-    summation order and with fused multiply-add). The computed magnitude is within
-    a factor of two of M. The returned float is ``8 n u`` times it, twice that
-    requirement, which also covers the rounding of this product.
+    Take a node with p open and t free openings, p + t <= F, and J customers. The
+    longest chain of roundings is in the marginal bound: the numerator
+    ``D2 * W`` and its operands, 3; the denominator ``SO * (SO + W)``, 2p + 2
+    (adding an exact zero costs no rounding); the division, 1; the sum over
+    customers, J - 1; ``f - delta``, 1; the sum over free openings, t - 1; the
+    final additions, at most 3. The total is at most 2p + t + J + 8 <= 2F + J + 8,
+    which is below ``n = 2F + J + 10``. The all-open bound's chain is shorter.
+
+    With every intermediate a normal number, the computed bound differs from the
+    exact one by at most ``gamma_n M``, where ``gamma_n = n u / (1 - n u)`` and M
+    is the exact sum of the magnitudes of the terms (Higham, Accuracy and
+    Stability of Numerical Algorithms, Lemma 3.1 and Section 4.2; the bound holds
+    for any summation order and with fused multiply-add). The computed magnitude
+    satisfies ``M <= M_hat / (1 - gamma_n)``. With ``n u < 1/4`` (checked here),
+    ``gamma_n < 1/3``, so the error is at most ``gamma_n M_hat / (1 - gamma_n)
+    <= 2 n u M_hat``. The returned float is ``8 n u M_hat``, four times that,
+    which also covers the rounding of this product.
     """
     if 2 * n * _UNIT >= 0.5:
         raise Refuse("evaluation envelope")
     return 8.0 * n * _UNIT * magnitude
+
+
+def node_bounds(instance, on, free):
+    """The two binary64 lower bounds of a search node, with their rounding margins.
+
+    ``on`` and ``free`` are boolean masks of the open and the free openings.
+    Returns None if some customer has no open or free arc (the node has no
+    feasible completion). Otherwise returns ``(first, second, base, delta)``:
+
+    * ``first = (value, margin)``, the all-free-open bound;
+    * ``second = (value, margin)``, the marginal bound, or None if some customer
+      has no open arc;
+    * ``base``, the binary64 master value of ``on`` alone, whose error is within
+      the marginal bound's margin (None with ``second``);
+    * ``delta``, the first-order decrement of every opening at ``on`` (None with
+      ``second``).
+
+    ``value - margin`` is at most the master value of every completion of the node.
+    """
+    W, D2, f, c0, n = instance.W, instance.D2, instance.f, instance.c0, instance.N
+    SA = W @ (on | free)
+    if not (SA > 0).all():
+        return None
+    fees_open = float(f @ on)
+    fees_size = float(np.abs(f[on | free]).sum())
+    A = float((D2 / SA).sum())
+    first = (
+        c0 + fees_open + float(np.minimum(0.0, f[free]).sum()) + A,
+        _margin(n, abs(c0) + fees_size + A),
+    )
+    SO = W @ on
+    if not (SO > 0).all():
+        return first, None, None, None
+    R = float((D2 / SO).sum())
+    delta = (D2[:, None] * W / (SO[:, None] * (SO[:, None] + W))).sum(axis=0)
+    base = c0 + fees_open + R
+    second = (
+        base + float(np.minimum(0.0, f[free] - delta[free]).sum()),
+        _margin(n, abs(c0) + fees_size + R + float(delta[free].sum())),
+    )
+    return first, second, base, delta
 
 
 def _float_price(instance, mask):
@@ -168,9 +215,13 @@ def search(instance, *, deadline, node_cap=NODE_CAP, clock=time.perf_counter):
     ``lower`` is an exact lower bound on the master value of every opening
     vector; ``upper`` is an exact upper bound on the master value of ``opened``.
     """
-    F, W, D2, f, c0 = instance.F, instance.W, instance.D2, instance.f, instance.c0
+    F, W, f = instance.F, instance.W, instance.f
     best = None  # (upper, lower, opened) of the incumbent
     leaf_lower = None  # min exact lower price over exactly priced leaves
+
+    def check_clock():
+        if clock() >= deadline:
+            raise Refuse("search budget")
 
     def offer(mask):
         nonlocal best
@@ -182,11 +233,13 @@ def search(instance, *, deadline, node_cap=NODE_CAP, clock=time.perf_counter):
 
     # Greedy closing from the all-open vector, which recognition proved
     # feasible, gives a first incumbent.
+    check_clock()
     mask = np.ones(F, dtype=bool)
     current = _float_price(instance, mask)
     while True:
         trial = []
         for i in np.flatnonzero(mask):
+            check_clock()
             mask[i] = False
             trial.append((_float_price(instance, mask), int(i)))
             mask[i] = True
@@ -200,31 +253,18 @@ def search(instance, *, deadline, node_cap=NODE_CAP, clock=time.perf_counter):
     nodes = 0
     while stack:
         nodes += 1
-        if nodes > node_cap or (nodes & 255 == 0 and clock() >= deadline):
+        if nodes > node_cap:
             raise Refuse("search budget")
+        check_clock()
         on, free = stack.pop()
-        SO = W @ on
-        SA = W @ (on | free)
-        if not (SA > 0).all():
+        bounds = node_bounds(instance, on, free)
+        if bounds is None:
             continue  # a customer without an available arc: no feasible completion
-        fees_open = float(f @ on)
-        fees_free = float(np.minimum(0.0, f[free]).sum())
-        A = float((D2 / SA).sum())
-        bound = c0 + fees_open + fees_free + A
-        margin = _margin(instance.N, abs(c0) + float(np.abs(f[on | free]).sum()) + A)
-        delta = None
-        if (SO > 0).all():
-            R = float((D2 / SO).sum())
-            delta = (D2[:, None] * W / (SO[:, None] * (SO[:, None] + W))).sum(axis=0)
-            gain = np.minimum(0.0, f[free] - delta[free])
-            second = c0 + fees_open + R + float(gain.sum())
-            second_margin = _margin(
-                instance.N,
-                abs(c0) + float(np.abs(f[on | free]).sum()) + R + float(delta[free].sum()),
-            )
-            if Q(second) - Q(second_margin) > Q(bound) - Q(margin):
-                bound, margin = second, second_margin
-            if best is None or Q(c0 + fees_open + R) - Q(second_margin) < best[0]:
+        (bound, margin), second, base, delta = bounds
+        if second is not None:
+            if Q(second[0]) - Q(second[1]) > Q(bound) - Q(margin):
+                bound, margin = second
+            if best is None or Q(base) - Q(second[1]) < best[0]:
                 if free.any():
                     offer(on)
         if best is not None and Q(bound) - Q(margin) >= best[0]:
@@ -352,7 +392,7 @@ def attempt(signature_, args, kwargs, *, clock=time.perf_counter):
         bound = signature_.bind(*args, **kwargs)
         bound.apply_defaults()
         opts = bound.arguments
-        if not ap.plain_options(signature_, opts):
+        if not ap.plain_options(signature_, opts) or not _plain_entry(signature_, opts):
             return None, args, kwargs
         result = _attempt(opts, record, started, clock)
         if result is not None or not record.applicable:
@@ -370,9 +410,10 @@ def attempt(signature_, args, kwargs, *, clock=time.perf_counter):
         return None, args, {**kwargs, "time_limit": left}
     finally:
         if os.environ.get("DISCOPT_FEATURE_MARKERS", "0") == "1":
+            if record.applicable and not record.acted:
+                print(f"[allocationexact] refused: {record.reason}", file=sys.stderr)
             print(
-                f"[allocationexact] nodes={record.nodes} bound={record.bound} "
-                f"reason={record.reason}",
+                f"[allocationexact] nodes={record.nodes} bound={record.bound}",
                 file=sys.stderr,
             )
             print(
@@ -380,6 +421,31 @@ def attempt(signature_, args, kwargs, *, clock=time.perf_counter):
                 f"acted={int(record.acted)} seconds={clock() - started:.9f}",
                 file=sys.stderr,
             )
+
+
+def _plain_entry(signature_, opts):
+    """Whether ``solve_model``'s own entry checks would accept ``opts`` unchanged.
+
+    The attempt runs before ``solve_model``'s body, so it declines whatever that
+    body would reject or treat specially: a non-default strategy or node cap,
+    declared complementarity relations, robust sign preconditions, and gap or time
+    values that its validation raises on. The ordinary entry then handles them.
+    """
+    for name in ("strategy", "max_nodes"):
+        value, default = opts.get(name), signature_.parameters[name].default
+        if type(value) is not type(default) or value != default:
+            return False
+    model = opts["model"]
+    if getattr(model, "_complementarities", None) or getattr(model, "_ro_sign_preconditions", None):
+        return False
+    from discopt import solver
+
+    try:
+        solver._validate_solve_budgets(opts["gap_tolerance"], opts["time_limit"])
+        solver._resolve_abs_gap_tolerance(opts.get("abs_gap_tolerance"))
+    except (TypeError, ValueError):
+        return False
+    return True
 
 
 def _attempt(opts, record, started, clock):
@@ -426,10 +492,14 @@ def _attempt(opts, record, started, clock):
         )
         if published is None:
             raise Refuse("publication check")
+        objective, bound = published
+        # The published bound may lie below m (outward rounding, or moved onto the
+        # native price); the witness must still close against it exactly.
+        if not 0 <= value - Q(bound) <= closing_epsilon(opts.get("abs_gap_tolerance")):
+            raise Refuse("published bound")
     except Exception as exc:  # noqa: BLE001 - any failure leaves the ordinary solve
-        record.reason = f"{type(exc).__name__}: {exc}"
+        record.reason = str(exc) if isinstance(exc, Refuse) else f"{type(exc).__name__}: {exc}"
         return None
-    objective, bound = published
     from discopt.solver import SolveResult
 
     seconds = clock() - started
