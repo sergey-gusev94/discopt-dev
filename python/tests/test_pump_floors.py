@@ -1,5 +1,6 @@
 """Observable certificate, source-snapshot and fixed-row contracts."""
 
+import re
 import time
 from fractions import Fraction as Q
 
@@ -59,13 +60,16 @@ def test_singleton_and_cancellation():
     assert certificate(a, [1, 0, 0], Q(1), Q(1), Q(1), Q(1), Q(1), Q(1), Q(255), budget)
 
 
-def test_size_one_vector_refuses_without_entering_scalar_arithmetic():
+def test_size_one_vector_refuses_without_entering_scalar_arithmetic(capsys):
     m = dm.Model("vector column")
     x = m.continuous("x", shape=(1,), lb=np.array([0.0]), ub=np.array([1.0]))
     m.minimize(x[0] ** 2)
     e = make_evaluator(m)
     prepare(m, (e, [v.name for v in m._variables]), declared_variables(m), time.perf_counter() + 30)
     assert m._pump_floor_rows == ()
+    features, refusals = markers(capsys.readouterr().err)
+    assert [f[:3] for f in features] == [("pumpfloors", "0", "0")]
+    assert refusals == [("pumpfloors", "structural screen")]
 
 
 def test_certificate_state_is_session_local(monkeypatch):
@@ -168,10 +172,11 @@ def test_native_builder_declined_side_leaves_the_ordinary_relaxation(monkeypatch
     m = fixture_model()
     monkeypatch.setenv("DISCOPT_PUMP_FLOORS", "1")
     ordinary = build_uniform_relaxation(m)
+    _, e, variables = capture(m)
+    prepare(m, (e, [v.name for v in m._variables]), variables, time.perf_counter() + 30)
     # This valid but vacuous row has a finite binary64 side beyond the native
     # builder's supported range. Its refusal must leave a usable relaxation.
     m._pump_floor_rows = (export({0: Q(1)}, Q(-1e20), [(Q(0), Q(2))]),)
-    m._pump_floor_columns = tuple(m._variables)
     refused = build_uniform_relaxation(m)
     assert np.array_equal(ordinary.model._A_ub.toarray(), refused.model._A_ub.toarray())
     assert np.array_equal(ordinary.model._b_ub, refused.model._b_ub)
@@ -645,11 +650,12 @@ def test_unset_switch_is_off(monkeypatch):
     assert not getattr(m, "_pump_floor_rows", ())
 
 
-def factorable_station_model():
+def factorable_station_model(cube_exponent=None):
     """The tight station with every monomial defined by its own column.
 
     The benchmark's water networks are stored this way, so the factorable
     pass leaves the model unchanged and the search checks its rows as stored.
+    ``cube_exponent(m)`` replaces the literal exponent of the cubic definitions.
     """
     m = dm.Model("factorable station")
     q = [m.continuous(f"q{i}", lb=0.001, ub=0.005) for i in range(2)]
@@ -663,13 +669,14 @@ def factorable_station_model():
     X = m.continuous("X", lb=0, ub=0.01)
     P = [m.continuous(f"P{i}", lb=0, ub=20) for i in range(2)]
     m.subject_to(w**2 - w2 == 0)
+    cube = 3 if cube_exponent is None else cube_exponent(m)
     for i in range(2):
         qq = m.continuous(f"qq{i}", lb=0, ub=1)
         qw = m.continuous(f"qw{i}", lb=0, ub=10)
         q3 = m.continuous(f"q3{i}", lb=0, ub=1)
         m.subject_to(q[i] ** 2 - qq == 0)
         m.subject_to(q[i] * w2 - qw == 0)
-        m.subject_to(q[i] ** 3 - q3 == 0)
+        m.subject_to(q[i] ** cube - q3 == 0)
         m.subject_to(H[i] - w2 + qq <= 0)
         m.subject_to(H[i] - D >= 0)
         m.subject_to(P[i] - qw + q3 >= 0)
@@ -800,6 +807,124 @@ def emitted_rows(model):
     ctx.add_row = lambda row, side: ctx.rows.append((row, side))
     emit(ctx, model)
     return ctx.rows
+
+
+def literal_constants_exponent(m):
+    from discopt.modeling.core import Constant
+
+    return (Constant(2**56) + Constant(3)) - Constant(2**56)
+
+
+def column_exponent(m):
+    a = 2**56 * m.continuous("z", lb=0.5, ub=2)
+    return (a + 3) - a
+
+
+@pytest.mark.parametrize("cube_exponent", [literal_constants_exponent, column_exponent])
+def test_computed_exponent_is_not_a_premise(cube_exponent):
+    """Exactly the exponent is 3; the tape computes it in binary64 as 0.
+
+    The cubic definitions then accept q3 = 1 at every flow, and the power
+    rows P >= q*w2 - q3 accept a price of 1 below the affinity law.
+    """
+    import math
+
+    m = factorable_station_model(cube_exponent)
+    q = 0.005
+    w2 = 1100 + q * q
+    vals = dict(w=math.sqrt(w2), w2=w2, D=1100.0, L=100.0, V=1e-4, T=1000.0, X=0.01, z=1.0)
+    for i in range(2):
+        vals.update({f"q{i}": q, f"qq{i}": q * q, f"q3{i}": 1.0, f"H{i}": 1100.0})
+        vals.update({f"qw{i}": q * w2, f"P{i}": q * w2 - 1})
+    x = np.array([vals[v.name] for v in m._variables])
+    _, e, variables = capture(m)
+    assert verify_point(m, x, evaluator=e, variables=variables).ok
+    assert tree_accepts(m, x)
+    prepare(m, (e, [v.name for v in m._variables]), variables, time.perf_counter() + 30)
+    for row, side in emitted_rows(m):
+        assert sum(Q(a) * Q(float(x[j])) for j, a in row.items()) <= Q(side)
+
+
+# The run harness's marker patterns (minlp-bench bench.py).
+FEATURE_LINE = re.compile(
+    r"^\[feature\] name=(\S+) applicable=([01]) acted=([01]) "
+    r"seconds=((?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)[ \t]*\r?$",
+    re.M,
+)
+REFUSAL_LINE = re.compile(r"^\[(\S+)\] refused: (.*)$", re.M)
+
+
+def markers(text):
+    assert all(
+        FEATURE_LINE.match(line) or REFUSAL_LINE.match(line) or line.startswith("[pumpfloors] ")
+        for line in text.splitlines()
+    )
+    return FEATURE_LINE.findall(text), REFUSAL_LINE.findall(text)
+
+
+def prepared_fixture(capsys):
+    m = fixture_model()
+    _, e, variables = capture(m)
+    prepare(m, (e, [v.name for v in m._variables]), variables, time.perf_counter() + 30)
+    assert len(m._pump_floor_rows) == 11
+    return m, capsys.readouterr().err
+
+
+def test_certification_alone_does_not_report_action(capsys):
+    _, err = prepared_fixture(capsys)
+    features, refusals = markers(err)
+    assert [f[:3] for f in features] == [("pumpfloors", "1", "0")]
+    assert refusals == []
+
+
+def test_first_build_with_rows_reports_action_once(capsys):
+    m, _ = prepared_fixture(capsys)
+    assert emitted_rows(m) and emitted_rows(m)
+    features, refusals = markers(capsys.readouterr().err)
+    assert features == [("pumpfloors", "1", "1", "0.000000000")]
+    assert refusals == []
+
+
+def test_withheld_rows_report_the_reason_once(capsys):
+    from discopt.modeling.core import Constraint
+
+    m, _ = prepared_fixture(capsys)
+    old = m._constraints[1]
+    m._constraints[1] = Constraint(old.body, old.sense, old.rhs, old.name)
+    assert emitted_rows(m) == [] and emitted_rows(m) == []
+    features, refusals = markers(capsys.readouterr().err)
+    assert features == []
+    assert refusals == [("pumpfloors", "withheld reason=row after_use=0")]
+
+
+def test_rows_withheld_after_use_say_so(capsys):
+    from discopt.solvers import _publication
+
+    m, _ = prepared_fixture(capsys)
+    token = _publication.open_solve_route()
+    try:
+        assert len(emitted_rows(m)) == 11
+        _publication.apply_lift(m, dm.Model("lifted"))
+        assert emitted_rows(m) == []
+    finally:
+        _publication.close_solve_route(token)
+    features, refusals = markers(capsys.readouterr().err)
+    assert [f[2] for f in features] == ["1"]
+    assert refusals == [("pumpfloors", "withheld reason=lifted after_use=1")]
+
+
+def test_emit_withholds_after_a_column_type_change(capsys):
+    # Binary snapping bands assume the captured integrality; a column made
+    # continuous accepts fractional points the certificate never priced.
+    from discopt.modeling.core import VarType
+
+    m, _ = prepared_fixture(capsys)
+    on = next(v for v in m._variables if v.name == "on0")
+    on.var_type = VarType.CONTINUOUS
+    assert emitted_rows(m) == []
+    assert markers(capsys.readouterr().err)[1] == [
+        ("pumpfloors", "withheld reason=type after_use=0")
+    ]
 
 
 def test_libm_versions_are_explicit_and_runtime_checked(monkeypatch):

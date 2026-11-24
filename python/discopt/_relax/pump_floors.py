@@ -97,6 +97,16 @@ def screen(model, variables):
     return True
 
 
+def literal_power(exponent):
+    """The exponent 0, 1, 2 or 3 of a scalar literal, else None."""
+    from discopt.modeling.core import Constant
+
+    if not isinstance(exponent, Constant) or exponent.value.size != 1:
+        return None
+    value = float(exponent.value)
+    return int(value) if value in (0, 1, 2, 3) else None
+
+
 class Exhausted(Exception):
     """The whole attempt exhausted its certified work budget."""
 
@@ -274,9 +284,12 @@ class Capture:
                         p = add(a, b, Q(1) if e.op == "+" else Q(-1))
                     elif e.op == "*":
                         p = mul(a, b)
-                    elif e.op == "**" and set(b) <= {()} and b.get((), Q(0)) in (0, 1, 2, 3):
+                    elif e.op == "**" and (n := literal_power(e.right)) is not None:
+                        # The tape evaluates only a stored exponent exactly; a
+                        # computed one can round to another value, and the band
+                        # bounds no error in the exponent.
                         p = {(): Q(1)}
-                        for _ in range(int(b.get((), 0))):
+                        for _ in range(n):
                             p = mul(p, a)
                     else:
                         raise Refusal("operator")
@@ -306,7 +319,7 @@ class Capture:
                 elif e.op == "*":
                     node = ("prod", (indices[id(e.left)], indices[id(e.right)]), Q(1))
                 else:
-                    node = ("pow", indices[id(e.left)], int(b.get((), 0)))
+                    node = ("pow", indices[id(e.left)], literal_power(e.right))
                 budget.pay(len(p), p.values())
                 cache[key] = p
                 indices[key] = len(nodepolys)
@@ -1358,6 +1371,9 @@ def prepare(model, snapshot, variables, deadline):
     model._pump_floor_rows = ()
     model._pump_floor_columns = tuple(model._variables)
     model._pump_floor_premises = None
+    # Per-solve marker state, shared by every model the rows are carried to:
+    # whether a relaxation received rows, and which withheld lines were printed.
+    model._pump_floor_report = dict(used=False, withheld=set())
     counts = dict(pumps=0, stations=0)
     reason = "no candidate"
     try:
@@ -1377,25 +1393,29 @@ def prepare(model, snapshot, variables, deadline):
                 cap.premises,
                 np.array([float(np.asarray(v.lb)) for v in variables]),
                 np.array([float(np.asarray(v.ub)) for v in variables]),
+                cap.types,
             )
             model._pump_floor_rows = certified
             reason = "none"
     except (Refusal, Exhausted) as exc:
         reason = str(exc)
     elapsed = time.perf_counter() - started
-    print(
+    # acted=1 is printed by emit, when a relaxation first receives rows.
+    marker(
         f"[feature] name=pumpfloors applicable={int(bool(counts['pumps']))} "
-        f"acted={int(bool(model._pump_floor_rows))} seconds={elapsed:.9f}",
-        file=sys.stderr,
-        flush=True,
+        f"acted=0 seconds={elapsed:.9f}"
     )
-    print(
+    marker(
         f"[pumpfloors] pumps={counts['pumps']} stations={counts['stations']} "
-        f"rows={len(model._pump_floor_rows)} refusal={reason}",
-        file=sys.stderr,
-        flush=True,
+        f"rows={len(model._pump_floor_rows)} refusal={reason}"
     )
+    if not model._pump_floor_rows:
+        marker(f"[pumpfloors] refused: {reason}")
     model._pump_floor_counts = counts
+
+
+def marker(line):
+    print(line, file=sys.stderr, flush=True)
 
 
 def stored_side(constraint):
@@ -1404,7 +1424,7 @@ def stored_side(constraint):
 
 
 def covered(model):
-    """Whether the search of ``model`` still checks what the certificate used.
+    """None if the search of ``model`` still checks what the certificate used.
 
     The rows hold on every point that the checks of the certified model
     accept. A searched model is covered when it keeps the certified columns
@@ -1412,40 +1432,60 @@ def covered(model):
     same body, sense and side, and has no bound outside the captured box. It
     may add rows and columns, and tighten bounds, which only remove accepted
     points. A tracked rewrite of the search (a lift, a reformulation or a
-    search copy) refuses, as does a rewrite that replaces a captured row.
+    search copy) refuses, as does a rewrite that replaces a captured row or
+    changes a column's type. Otherwise the reason it is not covered:
+    ``lifted``, ``columns``, ``row``, ``bound`` or ``type``.
     """
     from discopt.solvers._publication import is_lifted
 
     columns = getattr(model, "_pump_floor_columns", ())
     premises = getattr(model, "_pump_floor_premises", None)
-    if premises is None or is_lifted() or len(model._variables) < len(columns):
-        return False
-    if any(a is not b for a, b in zip(columns, model._variables)):
-        return False  # A rewrite changed column identities; never guess a remapping.
-    rows, lower, upper = premises
+    if premises is None:
+        return "row"
+    if is_lifted():
+        return "lifted"
+    if len(model._variables) < len(columns) or any(
+        a is not b for a, b in zip(columns, model._variables)
+    ):
+        return "columns"  # A rewrite changed column identities; never guess a remapping.
+    rows, lower, upper, types = premises
     present = {id(c): c for c in model._constraints}
     for c, body, sense, rhs in rows:
         if present.get(id(c)) is not c or c.body is not body or c.sense != sense:
-            return False
+            return "row"
         if stored_side(c) != rhs:
-            return False
+            return "row"
     for v, lo, hi in zip(columns, lower, upper):
         if not (float(np.asarray(v.lb)) >= lo and float(np.asarray(v.ub)) <= hi):
-            return False
-    return True
+            return "bound"
+    # The bands charge binary snapping and integrality for the captured types.
+    if any(v.var_type != t for v, t in zip(columns, types)):
+        return "type"
+    return None
 
 
 def emit(ctx, model):
     if not getattr(model, "_pump_floor_rows", ()):
         return
-    if not covered(model):
+    report = model._pump_floor_report
+    reason = covered(model)
+    if reason is not None:
+        after_use = int(report["used"])
+        if after_use not in report["withheld"]:
+            report["withheld"].add(after_use)
+            marker(f"[pumpfloors] refused: withheld reason={reason} after_use={after_use}")
         return
-    for row, side in getattr(model, "_pump_floor_rows", ()):
+    added = 0
+    for row, side in model._pump_floor_rows:
         before = len(ctx.rows)
         ctx.add_row({v: -a for v, a in row}, -side)
         if len(ctx.rows) != before + 1:
             continue  # The LP builder declined an oversized side; refuse this row.
         ctx.nonenvelope_rows.append(before)
+        added += 1
+    if added and not report["used"]:
+        report["used"] = True
+        marker("[feature] name=pumpfloors applicable=1 acted=1 seconds=0.000000000")
 
 
 def carry(source, target):
@@ -1457,3 +1497,4 @@ def carry(source, target):
         target._pump_floor_rows = source._pump_floor_rows
         target._pump_floor_columns = columns
         target._pump_floor_premises = getattr(source, "_pump_floor_premises", None)
+        target._pump_floor_report = source._pump_floor_report

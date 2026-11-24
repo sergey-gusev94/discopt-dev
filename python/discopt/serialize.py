@@ -2344,6 +2344,7 @@ _LAZY_NOT_CARRIED = frozenset(
         "_pump_floor_columns",
         "_pump_floor_counts",
         "_pump_floor_premises",
+        "_pump_floor_report",
         # Exact block proofs hold expression identities and per-solve boxes.
         # Rebuild them from the restored model rather than persisting a context.
         "_termwise_proofs",

@@ -659,6 +659,7 @@ def _pump_floors_prepare(model, snapshot, variables, deadline):
             "_pump_floor_columns",
             "_pump_floor_counts",
             "_pump_floor_premises",
+            "_pump_floor_report",
         ):
             if hasattr(model, key):
                 delattr(model, key)
@@ -5885,6 +5886,7 @@ _MODEL_UNNAMED_CACHES = frozenset(
         "_pump_floor_columns",
         "_pump_floor_counts",
         "_pump_floor_premises",
+        "_pump_floor_report",
     }
 )
 
