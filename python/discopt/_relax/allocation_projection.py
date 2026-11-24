@@ -125,6 +125,9 @@ class Arc:
     k: Q | None
     link_ops: int
     cone_ops: int
+    # Source columns of the flow and of its cone carrier (None for a square cost).
+    flow: int = -1
+    carrier: int | None = None
 
 
 @dataclass(frozen=True)
@@ -141,6 +144,8 @@ class Plan:
     blocks: tuple[Block, ...]
     objective_ops: int
     signature: tuple
+    # Source columns of the openings, in the order of ``fees``.
+    selectors: tuple[int, ...] = ()
 
 
 def signature(model):
@@ -288,6 +293,7 @@ def recognize(model, deadline):
             own = Q(ub) if math.isfinite(ub) and ub < DEFAULT_VARIABLE_BOUND else None
             if own is not None and own <= 0:
                 raise Refuse("positive cap")
+            t = None
             if x in cones:
                 yy, t, h, k, c, cone_ops = cones[x]
                 if yy != y or t in carriers or occurrences[t] != 1 or occurrences[x] != 3:
@@ -302,7 +308,7 @@ def recognize(model, deadline):
                 c, cone_ops = square_cost[x], 0
             # Store the exact source link coefficient separately in the plan's
             # bound data; beta/alpha alone is insufficient for scaled row tolerances.
-            arcs.append(Arc(bpos[y], a, cap, own, c, h, k, link_ops, cone_ops))
+            arcs.append(Arc(bpos[y], a, cap, own, c, h, k, link_ops, cone_ops, x, t))
             owned.add(x)
         if sum(a.weight * min(a.cap, a.upper or a.cap) for a in arcs) < d:
             raise Refuse("all-open infeasible")
@@ -330,7 +336,7 @@ def recognize(model, deadline):
     source = signature(model)
     if source is None:
         raise Refuse("source fingerprint")
-    return Plan(fees, objective.get((), Q(0)), tuple(blocks), obj_ops, source)
+    return Plan(fees, objective.get((), Q(0)), tuple(blocks), obj_ops, source, tuple(binary))
 
 
 @dataclass(frozen=True)
@@ -748,19 +754,12 @@ def solve_scope(model):
         _ACTIVE.reset(token)
 
 
-def pre_step(signature_, args, kwargs):
-    """Preserve arguments; the ordinary clock accounts for elapsed attempt work."""
-    state = _ACTIVE.get()
-    if state is None or state.attempted or not state.guard_ready or not HIGHSPY_AVAILABLE:
-        return args, kwargs
-    bound = signature_.bind(*args, **kwargs)
-    bound.apply_defaults()
-    opts = bound.arguments
-    if opts["model"] is not state.model:
-        return args, kwargs
-    from discopt.solvers._publication import start_points
+def plain_options(signature_, opts):
+    """Whether the bound solve arguments ``opts`` are the plain ones allocation stages accept.
 
-    state.known.extend(start_points(opts.get("initial_point"), opts.get("warm_start")))
+    No caller start, callback, decomposition or backend option, every other option
+    at its default, and a finite positive time limit.
+    """
     incompatible = (
         "solver",
         "warm_start",
@@ -778,7 +777,7 @@ def pre_step(signature_, args, kwargs):
     if any(opts.get(k) is not None for k in incompatible) or {
         k: v for k, v in opts.get("kwargs", {}).items() if k != "tuning" or v is not None
     }:
-        return args, kwargs
+        return False
     controls = {
         "model",
         "time_limit",
@@ -800,10 +799,29 @@ def pre_step(signature_, args, kwargs):
         if value is not default and (
             not isinstance(value, (str, int, float, bool)) or value != default
         ):
-            return args, kwargs
+            return False
     limit = opts.get("time_limit")
     if not isinstance(limit, (int, float)) or not math.isfinite(limit) or limit <= 0:
+        return False
+    return True
+
+
+def pre_step(signature_, args, kwargs):
+    """Preserve arguments; the ordinary clock accounts for elapsed attempt work."""
+    state = _ACTIVE.get()
+    if state is None or state.attempted or not state.guard_ready or not HIGHSPY_AVAILABLE:
         return args, kwargs
+    bound = signature_.bind(*args, **kwargs)
+    bound.apply_defaults()
+    opts = bound.arguments
+    if opts["model"] is not state.model:
+        return args, kwargs
+    from discopt.solvers._publication import start_points
+
+    state.known.extend(start_points(opts.get("initial_point"), opts.get("warm_start")))
+    if not plain_options(signature_, opts):
+        return args, kwargs
+    limit = opts.get("time_limit")
     state.attempted = True
     start = time.perf_counter()
     state.started, state.limit = start, float(limit)

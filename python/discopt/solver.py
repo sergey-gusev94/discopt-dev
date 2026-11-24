@@ -42379,8 +42379,9 @@ from discopt._relax.allocation_dispatch import (
     clock_start as _allocation_clock_start,
     cone_acted as _allocation_cone_acted,
     report_wall as _allocation_report_wall,
+    STEP_ENABLED as _ALLOCATION_STEP_ENABLED,
 )
 _allocation_step = None
-if _ROOT_ENABLED:
+if _ALLOCATION_STEP_ENABLED:
     from discopt._relax.allocation_dispatch import prepare as _allocation_prepare
     _allocation_step = functools.partial(_allocation_prepare, inspect.signature(solve_model))
