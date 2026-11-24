@@ -1118,6 +1118,9 @@ def step(model, time_limit, gap_tolerance, abs_gap_tolerance, allowed=True):
         "DISCOPT_DETERMINISTIC",
         "DISCOPT_EAGER_IMPORTS",
         "DISCOPT_EVALUATOR_CACHE",
+        # A default-on exact proof for another model class; setting its switch
+        # selects no solver configuration.
+        "DISCOPT_SHARED_SERVICE_MODELS",
     }
     if any(key.startswith("DISCOPT_") and key not in neutral for key in os.environ):
         return None
