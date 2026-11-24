@@ -114,9 +114,19 @@ def _pair(a, b):
 def capture(model):
     """Recognize the complete model class on the stored rows, or refuse.
 
-    Every row and every column must have exactly one role.
+    Every row and every column must have exactly one role. The source parser's
+    declines, including its operation budget, are refusals.
     """
-    from discopt._relax.shared_service import Budget, Decline, Parser, _discover
+    from discopt._relax.shared_service import Decline
+
+    try:
+        return _capture(model)
+    except Decline as exc:
+        raise Refuse("source structure") from exc
+
+
+def _capture(model):
+    from discopt._relax.shared_service import Parser, _discover
     from discopt.modeling.core import Constraint, ObjectiveSense, VarType
     from discopt.solvers._publication import _SIDE_SEMANTICS
     from discopt.validation.feasibility import has_declared_logic
@@ -131,19 +141,16 @@ def capture(model):
     groups, _, proof = _discover(model)
     require(groups and proof is not None, "capacity structure")
     parser = Parser(model)
-    try:
-        objective, den = parser.expression(model._objective.expression)
-        require(den == {(): Q(1)} and all(len(k) <= 1 for k in objective), "linear objective")
-        rows = []
-        for con in model._constraints:
-            parser.charge()
-            require(type(con) is Constraint and con.rhs == 0, "source row")
-            p, den = parser.expression(con.body)
-            sense = _sense(con)
-            require(sense in ("==", "<=", ">="), "row sense")
-            rows.append((p, den, con, sense))
-    except (Budget, Decline) as exc:
-        raise Refuse("source expression") from exc
+    objective, den = parser.expression(model._objective.expression)
+    require(den == {(): Q(1)} and all(len(k) <= 1 for k in objective), "linear objective")
+    rows = []
+    for con in model._constraints:
+        parser.charge()
+        require(type(con) is Constraint and con.rhs == 0, "source row")
+        p, den = parser.expression(con.body)
+        sense = _sense(con)
+        require(sense in ("==", "<=", ">="), "row sense")
+        rows.append((p, den, con, sense))
     binary = {
         j
         for j, v in enumerate(vs)
@@ -751,16 +758,40 @@ def _down(value):
     return encoded
 
 
+#: The options this entry honours. An explicit start point of either entry
+#: (``initial_point``, ``initial_solution``, ``warm_start``) defers to the
+#: ordinary route, which validates and uses it.
 _OPTIONS = {
     "time_limit",
     "gap_tolerance",
     "abs_gap_tolerance",
     "threads",
     "deterministic",
-    "initial_point",
-    "warm_start",
     "max_nodes",  # a root proof uses no search nodes
 }
+
+
+def _valid_options(kwargs):
+    """Whether the ordinary route would accept these option values.
+
+    Anything it might reject defers to it, so this entry never answers a call
+    that the switched-off solver refuses.
+    """
+    from discopt.solver import _validate_solve_budgets
+
+    max_nodes = kwargs.get("max_nodes", 1)
+    if (
+        type(max_nodes) is not int
+        or max_nodes <= 0
+        or type(kwargs.get("threads", 1)) is not int
+        or type(kwargs.get("deterministic", False)) is not bool
+    ):
+        return False
+    try:
+        _validate_solve_budgets(kwargs.get("gap_tolerance", 1e-4), kwargs.get("time_limit", 3600.0))
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return True
 
 
 def try_solve(model, args, kwargs):
@@ -776,7 +807,13 @@ def try_solve(model, args, kwargs):
     from discopt.solver_tuning import _env_flag
     from discopt.solvers import _publication
 
-    if args or set(kwargs) - _OPTIONS or _SOLVE_DEPTH.get() > 1 or _publication.recentred(model):
+    if (
+        args
+        or set(kwargs) - _OPTIONS
+        or not _valid_options(kwargs)
+        or _SOLVE_DEPTH.get() > 1
+        or _publication.recentred(model)
+    ):
         return None
     started = time.perf_counter()
     matched = []
@@ -785,20 +822,15 @@ def try_solve(model, args, kwargs):
         time_limit = float(kwargs.get("time_limit", 3600.0))
         gap_tolerance = float(kwargs.get("gap_tolerance", 1e-4))
         abs_gap_tolerance = kwargs.get("abs_gap_tolerance")
-        warm_start = kwargs.get("warm_start")
-        if (
-            math.isfinite(time_limit)
-            and time_limit > 0
-            and gap_tolerance >= 0
-            and (warm_start is None or isinstance(warm_start, dict))
-        ):
+        if math.isfinite(time_limit) and time_limit > 0:
             # Deterministic mode drops this wall sub-budget and keeps the work
             # limits; the caller's time limit still stops the attempt.
-            deterministic = bool(kwargs.get("deterministic")) or _env_flag(
+            deterministic = kwargs.get("deterministic", False) or _env_flag(
                 "DISCOPT_DETERMINISTIC", default=False
             )
             allowance = time_limit if deterministic else min(SECONDS, time_limit)
-            starts = _publication.start_points(kwargs.get("initial_point"), warm_start, model=model)
+            # The point of the model's last solve, if it is unchanged since.
+            starts = _publication.start_points(model=model)
             result = _attempt(
                 model,
                 started,
@@ -832,7 +864,7 @@ def _attempt(
 
     from discopt.modeling.core import SolveResult
     from discopt.solvers._gap import reported_gap
-    from discopt.solvers._publication import exact_optimum
+    from discopt.solvers._publication import closing_epsilon, exact_optimum
 
     work = Work(started + allowance)
     try:
@@ -854,6 +886,11 @@ def _attempt(
         # Rust kernels raise ValueError on inputs outside their contract.
         return None
     flat = np.asarray([float(v) for v in x])
+    # Binary64 sums can round the stored point's objective onto the optimum;
+    # its exact objective must be within the closing epsilon as well.
+    stored = _evaluate(source.objective, [Q(float(v)) for v in flat])
+    if abs(stored - optimum) > closing_epsilon(abs_gap_tolerance):
+        return None
     published = exact_optimum(
         model,
         flat,

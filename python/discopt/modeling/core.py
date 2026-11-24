@@ -6477,7 +6477,10 @@ def _solve_leaves_model_unchanged(fn):
                         if owner and _LOWDIM_AVAILABLE and _solve_features.enabled(_solve_features.LOWDIM)
                         else None
                     )
-                    if result is None and owner and _solve_features.enabled(_solve_features.STATION):
+                    if (
+                        result is None and owner and not owner.retried
+                        and _solve_features.enabled(_solve_features.STATION)
+                    ):
                         result = _station_try_solve(model, args, kwargs)
                     if result is None and owner and _LOCATION_ALLOCATION_AVAILABLE:
                         result, args, kwargs = _location_allocation_step(model, fn, args, kwargs)

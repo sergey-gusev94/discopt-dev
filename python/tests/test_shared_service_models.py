@@ -29,16 +29,22 @@ MODES = ((Q(8), Q(1), Q(1), Q(5)), (Q(20), Q(1), Q(2), Q(12)))  # K, alpha, c, b
 SERVICE_COST = (Q(3), Q(5, 2), Q(2))
 
 
-def service_model(form=1, items=ITEMS, costs=COSTS, extra_row=False, maximize=False):
-    """A complete shared-service model with the capacity law in ``form`` (0-3)."""
+def service_model(
+    form=1, items=ITEMS, costs=COSTS, extra_row=False, maximize=False, service=None, modes=MODES
+):
+    """A complete shared-service model with the capacity law in ``form`` (0-3).
+
+    ``service`` holds the (lower, upper) bounds of each station's service.
+    """
     m = discopt.Model()
     n, stations = len(items), len(costs)
+    service = service or [(0, 1000)] * stations
     z = [[m.binary(f"z{i}_{j}") for j in range(stations)] for i in range(n)]
     objective = 0
     for j in range(stations):
-        s = m.continuous(f"s{j}", lb=0, ub=1000)
+        s = m.continuous(f"s{j}", lb=float(service[j][0]), ub=float(service[j][1]))
         ts, ys = [], []
-        for k, (K, alpha, c, b) in enumerate(MODES):
+        for k, (K, alpha, c, b) in enumerate(modes):
             t = m.continuous(f"t{j}_{k}", lb=0, ub=10)
             y = m.binary(f"y{j}_{k}")
             alpha, c = float(alpha), float(c)
@@ -68,26 +74,31 @@ def service_model(form=1, items=ITEMS, costs=COSTS, extra_row=False, maximize=Fa
     return m
 
 
-def pattern_cost(j, k, subset, items=ITEMS, costs=COSTS):
+def pattern_cost(j, k, subset, items=ITEMS, costs=COSTS, service=None, modes=MODES):
     """The exact least cost of a station pattern, independently of the module."""
+    lo, hi = service[j] if service else (0, 1000)
     a = sum((Q(costs[j][i]) for i in subset), Q(0))
     if k < 0:
-        return None if subset else Q(0)
-    K, alpha, c, b = MODES[k]
+        return None if subset else SERVICE_COST[j] * lo
+    K, alpha, c, b = modes[k]
     D = sum((items[i] for i in subset), Q(0))
     if D >= K * alpha or D > K:  # the off link caps the utilization at one
         return None
-    return b + a + SERVICE_COST[j] * c * D / (K * alpha - D)
+    least = max(Q(lo), c * D / (K * alpha - D))
+    return None if least > hi else b + a + SERVICE_COST[j] * least
 
 
-def enumerate_optimum(items=ITEMS, costs=COSTS):
+def enumerate_optimum(items=ITEMS, costs=COSTS, service=None, modes=MODES):
     best = None
     n, stations = len(items), len(costs)
     for owner in itertools.product(range(stations), repeat=n):
         total = Q(0)
         for j in range(stations):
             subset = [i for i in range(n) if owner[i] == j]
-            options = [pattern_cost(j, k, subset, items, costs) for k in range(-1, len(MODES))]
+            options = [
+                pattern_cost(j, k, subset, items, costs, service, modes)
+                for k in range(-1, len(modes))
+            ]
             options = [v for v in options if v is not None]
             if not options:
                 break
@@ -102,6 +113,15 @@ def random_data(seed):
     items = tuple(Q(rng.randint(2, 12), 2) for _ in range(6))
     costs = tuple(tuple(rng.randint(-2, 6) for _ in items) for _ in range(3))
     return items, costs
+
+
+def random_bounded_data(seed):
+    """Random data with service floors, binding service ceilings and negative mode costs."""
+    items, costs = random_data(seed)
+    rng = random.Random(1000 + seed)
+    service = [(Q(rng.randint(0, 4), 4), Q(rng.randint(6, 16), 4)) for _ in costs]
+    modes = tuple((K, alpha, c, Q(rng.randint(-6, 6))) for K, alpha, c, _ in MODES)
+    return items, costs, service, modes
 
 
 @pytest.mark.parametrize("form", [0, 1, 2, 3])
@@ -140,6 +160,17 @@ def test_proof_matches_enumeration_on_random_data(seed):
     source = sp.capture(model)
     optimum, choice = sp.prove(source, sp.Work(time.perf_counter() + 60))
     assert optimum == enumerate_optimum(items, costs)
+    assert sp.check_witness(model, source, sp.point(source, choice), optimum)
+
+
+@pytest.mark.parametrize("seed", range(10))  # ceilings bind at seeds 1 and 9
+def test_proof_matches_enumeration_with_service_bounds(seed):
+    items, costs, service, modes = random_bounded_data(seed)
+    model = service_model(seed % 4, items, costs, service=service, modes=modes)
+    source = sp.capture(model)
+    assert [(st.lo, st.hi) for st in source.stations] == service
+    optimum, choice = sp.prove(source, sp.Work(time.perf_counter() + 60))
+    assert optimum == enumerate_optimum(items, costs, service, modes)
     assert sp.check_witness(model, source, sp.point(source, choice), optimum)
 
 
@@ -232,12 +263,118 @@ def test_entry_publishes_only_without_a_cheaper_start_point():
     result = sp.try_solve(model, (), kwargs)
     assert result.status == "optimal" and kwargs["time_limit"] == 60.0
     assert abs(Q(result.objective) - enumerate_optimum()) <= Q(1, 10**9)
-    # The all-zero point prices at zero, below the optimum: it may be an incumbent.
-    kwargs = {"time_limit": 60.0, "initial_point": [0.0] * len(model._variables)}
+    assert model._last_solve_result is result
+    # A stored last-solve point at zero prices at zero, below the optimum: it may
+    # be an incumbent, so the proof publishes nothing.
+    result.x = {name: 0.0 * value for name, value in result.x.items()}
+    kwargs = {"time_limit": 60.0}
     assert sp.try_solve(model, (), kwargs) is None
     assert kwargs["time_limit"] < 60.0  # the recognized attempt's time is charged
-    kwargs = {"time_limit": 60.0, "solver": "bb"}
-    assert sp.try_solve(model, (), kwargs) is None and kwargs["time_limit"] == 60.0
+    # Explicit start points and other options defer before any work.
+    for option in ({"solver": "bb"}, {"initial_point": None}, {"warm_start": {}}):
+        kwargs = {"time_limit": 60.0, **option}
+        assert sp.try_solve(model, (), kwargs) is None and kwargs["time_limit"] == 60.0
+
+
+def test_invalid_options_are_rejected_as_with_the_switch_off():
+    """The entry never answers a call that the ordinary route rejects."""
+    code = """
+        from test_shared_service_models import service_model
+        for options in ({"warm_start": {}}, {"gap_tolerance": float("inf")}, {"max_nodes": "a"}):
+            try:
+                service_model(1).solve(time_limit=60, threads=1, **options)
+                print("outcome returned")
+            except Exception as exc:
+                print("outcome", type(exc).__name__)
+    """
+    on, off = _run(code), _run(code, switch="0")
+    outcomes = [line for line in on.splitlines() if line.startswith("outcome ")]
+    assert outcomes == ["outcome TypeError", "outcome ValueError", "outcome TypeError"]
+    assert [line for line in off.splitlines() if line.startswith("outcome ")] == outcomes
+    assert "name=shared-service-models" not in on
+
+
+def padded_model(pads):
+    """``service_model(1)`` with ``pads`` zero terms summed into its objective."""
+    from discopt.modeling.core import Constant, SumOverExpression
+
+    model = service_model(1)
+    objective = model._objective.expression
+    model.minimize(SumOverExpression([objective] + [Constant(0.0)] * pads))
+    return model
+
+
+def decoded_operations(model):
+    """The parser operations of decoding the objective and rows, as capture does."""
+    from discopt._relax.shared_service import Parser
+
+    parser = Parser(model)
+    parser.expression(model._objective.expression)
+    for con in model._constraints:
+        parser.charge()
+        parser.expression(con.body)
+    return parser.operations
+
+
+def test_capture_refuses_at_the_parser_budget():
+    # Decoding leaves 100 to 160 operations, which the role checks then exceed.
+    base, step = decoded_operations(padded_model(0)), decoded_operations(padded_model(1000))
+    pads = (200_000 - 100 - base) * 1000 // (step - base)
+    model = padded_model(pads)
+    assert 200_000 - 160 < decoded_operations(model) <= 200_000 - 100
+    with pytest.raises(sp.Refuse):
+        sp.capture(model)
+    kwargs = {"time_limit": 60.0, "threads": 1}
+    assert sp.try_solve(model, (), kwargs) is None and kwargs == {"time_limit": 60.0, "threads": 1}
+
+
+def rounding_model():
+    """One station and one unit item, whose optimum binary64 sums round away.
+
+    The proved witness has service 1/5, which binary64 stores 2^-56 high; times
+    the service cost 5 * 2^30 the stored point's exact objective is 2^-24 above
+    the optimum, while its binary64 price is the optimum.
+    """
+    m = discopt.Model()
+    z = m.binary("z")
+    s = m.continuous("s", lb=0, ub=1000)
+    ts = [m.continuous(f"t{k}", lb=0, ub=10) for k in range(2)]
+    ys = [m.binary(f"y{k}") for k in range(2)]
+    for t, y in zip(ts, ys):
+        m.subject_to(s * t + t - s <= 0)  # capacity 6 at unit utilization
+        m.subject_to(t - y <= 0)
+    m.subject_to(ys[0] + ys[1] <= 1)
+    m.subject_to(z - 6.0 * ts[0] - 6.0 * ts[1] <= 0)
+    m.subject_to(z == 1)
+    m.minimize(5.0 * 2**30 * s - 2.0**30 * z + ys[0])
+    return m
+
+
+def test_stored_point_must_meet_the_optimum_exactly():
+    import numpy as np
+    from discopt.solvers._publication import exact_optimum
+
+    model = rounding_model()
+    source = sp.capture(model)
+    optimum, choice = sp.prove(source, sp.Work(time.perf_counter() + 60))
+    assert optimum == 0
+    flat = np.asarray([float(v) for v in sp.point(source, choice)])
+    assert sp._evaluate(source.objective, [Q(v) for v in flat]) - optimum == Q(1, 2**24)
+    # The shared gate alone, which prices the point in binary64, would publish it.
+    assert exact_optimum(
+        model, flat, 0.0, gap_tolerance=1e-4, abs_gap_tolerance=None, exact=optimum, starts=[]
+    )
+    assert sp.try_solve(model, (), {"time_limit": 60.0, "threads": 1}) is None
+    # The solve continues on the ordinary route, as with the switch off.
+    code = """
+        import json
+        from test_shared_service_models import rounding_model
+        r = rounding_model().solve(time_limit=60, threads=1)
+        print(json.dumps([r.status, r.objective, r.bound]))
+    """
+    on, off = _run(code), _run(code, switch="0")
+    assert "name=shared-service-models applicable=1 acted=0 " in on
+    assert on.splitlines()[-1] == off.splitlines()[-1]
 
 
 def test_proof_runs_after_another_highs_solve():
