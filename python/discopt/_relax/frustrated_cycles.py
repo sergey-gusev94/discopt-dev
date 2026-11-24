@@ -1092,6 +1092,23 @@ def _fortet(data, model):
         rows.append(p)
         for sign in ([1,-1] if row.sense=="==" else [1] if row.sense=="<=" else [-1]):
             upper.add(tuple(sorted((m,sign*c) for m,c in p.items() if c)))
+    def substitute(poly):
+        result={}
+        reverse={k:mono for mono,k in product.items()}
+        for mono,c in poly.items():
+            out=reverse[mono[0]] if len(mono)==1 and mono[0] in reverse else mono
+            reader.add(result,out,c)
+        return result
+    sign=-1 if model._objective.sense==ObjectiveSense.MAXIMIZE else 1
+    objective={m:sign*c for m,c in reader.expand(model._objective.expression).items()}
+    semantic=substitute(objective)
+    if data.carrier:
+        row=substitute(rows[data.carrier[0]])
+        for mono,c in row.items():
+            reader.add(semantic,mono,-data.multiplier*c)
+    # The exact price identity is cheap; check it before the native allowance.
+    if semantic != data.polynomial:
+        raise Refusal("native objective does not match captured polynomial")
     deviations={}
     _,eta=native_allowance(data,model)
     from discopt.validation.feasibility import FEASIBLE_DISTANCE_TOL, ABS_TOL
@@ -1110,23 +1127,7 @@ def _fortet(data, model):
         boolean_error=max(eta[k],eta[i]+eta[j]+e)
         deviations[mono]=boolean_error+eta[i]+eta[j]+eta[i]*eta[j]
         row_deviation[mono]=eta[i]+eta[j]+2*boolean_error
-    def substitute(poly):
-        result={}
-        reverse={k:mono for mono,k in product.items()}
-        for mono,c in poly.items():
-            out=reverse[mono[0]] if len(mono)==1 and mono[0] in reverse else mono
-            reader.add(result,out,c)
-        return result
-    sign=-1 if model._objective.sense==ObjectiveSense.MAXIMIZE else 1
-    objective={m:sign*c for m,c in reader.expand(model._objective.expression).items()}
-    semantic=substitute(objective)
-    if data.carrier:
-        row=substitute(rows[data.carrier[0]])
-        for mono,c in row.items():
-            reader.add(semantic,mono,-data.multiplier*c)
     _standard_form(data,model,reader,rows,objective)
-    if semantic != data.polynomial:
-        raise Refusal("native objective does not match captured polynomial")
     return product,row_deviation,deviations
 
 

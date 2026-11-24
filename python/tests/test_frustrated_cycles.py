@@ -1119,3 +1119,14 @@ def test_interrupted_check_keeps_its_best_prefix():
     proposals=[([0,1,2],1/512)]*300
     assert len(certify(data,proposals)[1])==256
     assert len(certify(data,proposals,deadline=-math.inf)[1])==255
+
+
+def test_changed_native_objective_refuses_before_the_native_allowance(monkeypatch):
+    from discopt._relax import frustrated_cycles as fc
+    from discopt._relax.binary_multilinear_reform import reformulate_binary_multilinear
+    m=triangle();data=capture(m)
+    linear=reformulate_binary_multilinear(m)
+    linear.minimize(linear._objective.expression+linear._variables[0])
+    monkeypatch.setattr(fc,'native_allowance',lambda *a,**kw:pytest.fail('allowance before the price identity'))
+    with pytest.raises(Refusal,match='does not match'):
+        fc._fortet(data,linear)
