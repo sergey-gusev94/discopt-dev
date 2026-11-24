@@ -4,8 +4,8 @@
 
 Set `DISCOPT_NUCLEAR_ROOT_BOUNDS`, `DISCOPT_SHARED_SERVICE_PERSPECTIVE`,
 `DISCOPT_FRUSTRATED_CYCLES`, `DISCOPT_TRIM_LOSS_CELLS`, `DISCOPT_CHORDAL_SHOR`,
-`DISCOPT_COMPOSITE_ENVELOPES` and `DISCOPT_FRACTIONAL_HOMOGENIZATION` before the
-first `import discopt`. Their shared availability snapshot lives in
+`DISCOPT_COMPOSITE_ENVELOPES`, `DISCOPT_FRACTIONAL_HOMOGENIZATION` and
+`DISCOPT_SHARED_SERVICE_MODELS` before the first `import discopt`. Their shared availability snapshot lives in
 [`_solve_features.py`](../../python/discopt/_solve_features.py). A startup-off
 feature stays off for the whole process; enabling it requires a fresh process.
 A startup-on feature can be disabled and re-enabled between solves. This rule
@@ -205,7 +205,9 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 57 -->
+<!-- live-solver-math-gates: 58 -->
+
+_57 -> 58 (2026-11-23): `DISCOPT_SHARED_SERVICE_MODELS` added default-OFF: an exact station-pattern proof published only through the shared exact-optimum check; decision run pending._
 
 _58 -> 57 (2026-11-18): `DISCOPT_TERMWISE_CONVEXITY` returned to default-ON: a tighter sound evaluation-error charge (split log arguments, fixed-point log enclosure) restores the arki0019–arki0021 proofs, and the 60 s affected-set decision found three clear gains and no losses; opt out with `=0`._
 
@@ -831,3 +833,9 @@ bound progress is useful. The existing default-on cone feature is independent.
 | Flag | Mechanism and evidence | Measurement | Verdict |
 |---|---|---|---|
 | `DISCOPT_LOW_DIMENSION_ENGINE` | Row-free box proof with at most three continuous coordinates; shared exact-optimum publication, known-point checks and final bound guard; refuses inside recentred twins. | The baseline comparison gives six clear reduced-kriging gains; the publication adaptation changes the precision and requires a main-based comparison. | Default ON after the baseline decision; the semantic publication adaptation awaits its main-based comparison and the coordinator's merge. |
+
+## Station-pattern proofs
+
+| Flag | Mechanism | Evidence | Verdict |
+| --- | --- | --- | --- |
+| `DISCOPT_SHARED_SERVICE_MODELS` | Exact station-pattern proof of the optimum of a complete single-sourced shared-service model, run in the solve owner before any other step. It publishes only a proved optimum with a checked witness through the shared exact-optimum check, and otherwise changes nothing. | Kernel, certificate, witness and refusal tests; decision run pending. | **Panel owed; default OFF.** |

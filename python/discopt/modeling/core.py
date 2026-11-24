@@ -6306,6 +6306,8 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
 _LOWDIM_AVAILABLE = _solve_features.AVAILABLE[_solve_features.LOWDIM]
 if _LOWDIM_AVAILABLE:
     from discopt.solvers.lowdim import AVAILABLE as _LOWDIM_AVAILABLE, try_solve as _lowdim_try_solve
+if _solve_features.AVAILABLE[_solve_features.STATION]:
+    from discopt.solvers.station_patterns import try_solve as _station_try_solve
 
 
 # Freeze availability before any solve starts. The disabled path imports no
@@ -6475,6 +6477,8 @@ def _solve_leaves_model_unchanged(fn):
                         if owner and _LOWDIM_AVAILABLE and _solve_features.enabled(_solve_features.LOWDIM)
                         else None
                     )
+                    if result is None and owner and _solve_features.enabled(_solve_features.STATION):
+                        result = _station_try_solve(model, args, kwargs)
                     if result is None and owner and _LOCATION_ALLOCATION_AVAILABLE:
                         result, args, kwargs = _location_allocation_step(model, fn, args, kwargs)
                     if result is None and owner and _EXCLUSIVE_REGION_POINTS_AVAILABLE:
