@@ -1035,3 +1035,16 @@ def test_closed_milp_route_solve_does_no_certificate_work(monkeypatch,capsys):
     assert m._frustrated_cycles.finalized and m._frustrated_cycles.bound is None
     markers=[s for s in capsys.readouterr().out.splitlines() if 'frustrated' in s]
     assert len(markers)==1 and markers[0].startswith('[feature] name=frustrated-cycles applicable=1 acted=0 ')
+
+
+@pytest.mark.parametrize('quadratic_objective',[False,True])
+def test_capture_refuses_carrier_layout_before_expanding_later_rows(quadratic_objective):
+    m=triangle();x=m._variables;z=m.continuous('z',lb=-10,ub=10)
+    if not quadratic_objective:
+        m.minimize(z)
+        m.subject_to(z-x[0]*x[1]>=0)
+    m.subject_to(x[1]*x[2]<=1)
+    # Expanding this row would refuse for another reason; it is never reached.
+    m.subject_to(dm.exp(x[0])<=3)
+    with pytest.raises(Refusal,match='quadratic side row' if quadratic_objective else 'no unique quadratic carrier'):
+        capture(m)

@@ -446,19 +446,26 @@ def capture(model, *, deadline=math.inf):
     objective = reader.expand(model._objective.expression)
     sign = -1 if model._objective.sense == ObjectiveSense.MAXIMIZE else 1
     objective = {m: sign*c for m, c in objective.items()}
+    quadratic = any(len(m) == 2 for m in objective)
     rows = []
+    nonlinear = []
     for row in model._constraints:
         if not isinstance(row,Constraint):
             raise Refusal("nonalgebraic constraint before lowering")
         if _number(row.rhs) != 0 or row.sense not in ("<=", ">=", "=="):
             raise Refusal("unsupported row semantics")
-        rows.append((reader.expand(row.body), row.sense))
-    nonlinear = [i for i, (p, _) in enumerate(rows) if any(len(m) == 2 for m in p)]
+        poly = reader.expand(row.body)
+        if any(len(m) == 2 for m in poly):
+            nonlinear.append(len(rows))
+            # The rows left cannot undo this refusal; stop expanding them.
+            if quadratic:
+                raise Refusal("quadratic side row")
+            if len(nonlinear) > 1:
+                raise Refusal("no unique quadratic carrier")
+        rows.append((poly, row.sense))
     carrier = None
     multiplier = F(1)
-    if any(len(m) == 2 for m in objective):
-        if nonlinear:
-            raise Refusal("quadratic side row")
+    if quadratic:
         polynomial = objective
     else:
         if len(nonlinear) != 1:
@@ -670,8 +677,8 @@ def _capacities(data):
     return len(vertices), capacities
 
 
-# Preparation keeps at most this share of the time limit, capped here, from the
-# ordinary solve: whatever preparation did not spend is left for the exit stage.
+# Seconds, at most, kept from the ordinary solve for preparation and the exit
+# stage together (also at most limit/12); see prepare.
 EXIT_RESERVE = 5.
 LONG_ARCS = 100_000_000
 
