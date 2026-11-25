@@ -872,16 +872,74 @@ def certificate(model, block, limit=2_000_000, *, budget=None):
     return block.carrier, floor, INF
 
 
-def prepare(model):
+def objective_lower(model, block, lo, hi):
+    """Map a carrier certificate to a lower bound in tree minimization units.
+
+    The tree minimizes the objective, or its negation for a maximization. The
+    stored objective must be the carrier variable itself or its negation, so
+    the solver prices it at every point exactly as the carrier value, or its
+    negation, without roundoff. An objective that only normalizes to the
+    carrier can price differently in binary64 and is refused. The area floor
+    counts only for ``minimize z``. Returns None when the certificate does not
+    bound the objective.
+    """
+    from discopt.modeling.core import UnaryOp
+
+    objective = model._objective
+    if objective is None:
+        return None
+    e, v = objective.expression, model._variables[block.carrier]
+    if e is v:
+        coefficient = 1
+    elif isinstance(e, UnaryOp) and e.op == "neg" and e.operand is v:
+        coefficient = -1
+    else:
+        return None
+    direction = 1 if objective.sense.value == "minimize" else -1
+    if block.mode == "area":
+        return lo if coefficient == 1 and direction == 1 else None
+    # f = direction * coefficient * t; a cap t <= hi bounds f below only when
+    # the product is -1, and a floor t >= lo only when it is +1.
+    if direction * coefficient != -block.sign:
+        return None
+    return -hi if block.sign == 1 else lo
+
+
+def _marker(applicable, acted, seconds):
+    if os.environ.get("DISCOPT_FEATURE_MARKERS") == "1":
+        print(
+            f"[feature] name=packingfloors applicable={int(applicable)}"
+            f" acted={int(acted)} seconds={seconds:.9f}"
+        )
+
+
+def _refused(reason):
+    """A report-mode refusal, in the line form the benchmark harness keeps."""
+    if os.environ.get("DISCOPT_FEATURE_MARKERS") == "1":
+        print(f"[packingfloors] refused: {reason}")
+
+
+def prepare(model, report=False):
     """Tighten working bounds in place; the solve owner restores caller bounds.
 
     One recognition budget and one numeric budget cover this entire attempt,
     including every block and duplicate supported link. Only complete updates
     (including a certified partial-cover fallback) are installed.
+
+    With ``report``, the bounds stay unchanged. The function instead returns the
+    largest certified objective lower bound in tree minimization units, or None,
+    for :func:`seed_tree` or :func:`publish_result` to publish; the relaxation
+    and propagation never see it.
     """
     start = time.perf_counter()
     blocks, updates = [], []
     try:
+        from discopt.solvers._float_environment import standard_float_environment
+
+        # The outward steps of one unit in the last place assume IEEE binary64
+        # with gradual underflow; flush-to-zero would break the enclosures.
+        if not standard_float_environment():
+            raise Refuse("nonstandard floating-point environment")
         blocks = recognize(model)
         budget = Budget(2_000_000)
         for block in blocks:
@@ -891,7 +949,7 @@ def prepare(model):
                 i, lo, hi = certificate(model, block, budget=budget)
                 v = model._variables[i]
                 if lo <= float(v.ub) and hi >= float(v.lb) and (lo > float(v.lb) or hi < float(v.ub)):
-                    updates.append((i, lo, hi))
+                    updates.append((block, i, lo, hi))
             except Exception as exc:
                 # Optional strengthening must not prevent the original solve.
                 logger.debug("Packing certificate refused: %s: %s", type(exc).__name__, exc)
@@ -899,25 +957,141 @@ def prepare(model):
     except Exception as exc:
         logger.debug("Packing recognition refused: %s: %s", type(exc).__name__, exc)
         updates = []
-    old = []
-    try:
-        for i, lo, hi in updates:
-            v = model._variables[i]
-            old.append((v, v.lb, v.ub))
-            v.lb, v.ub = max(float(v.lb), lo), min(float(v.ub), hi)
-    except Exception as exc:
-        logger.debug("Packing update rolled back: %s: %s", type(exc).__name__, exc)
-        for v, lo, hi in old:
-            v.lb, v.ub = lo, hi
-        updates = []
-    if os.environ.get("DISCOPT_FEATURE_MARKERS") == "1":
-        print(
-            f"[feature] name=packingfloors applicable={int(bool(blocks))} acted={int(bool(updates))} seconds={time.perf_counter() - start:.9f}"
-        )
-    return model
+    lower = None
+    if report:
+        for block, i, lo, hi in updates:
+            try:
+                value = objective_lower(model, block, lo, hi)
+            except Exception as exc:
+                logger.debug("Packing objective mapping refused: %s: %s", type(exc).__name__, exc)
+                continue
+            if value is not None and math.isfinite(value) and (lower is None or value > lower):
+                lower = value
+        # A prepared floor is not yet an action: the publication routes print
+        # acted=1 only once a reported bound has actually been raised.
+        acted = False
+        if blocks and lower is None:
+            _refused(
+                "objective is not the bare signed carrier"
+                if updates
+                else "no certificate tightens the carrier bound"
+            )
+    else:
+        old = []
+        try:
+            for _, i, lo, hi in updates:
+                v = model._variables[i]
+                old.append((v, v.lb, v.ub))
+                v.lb, v.ub = max(float(v.lb), lo), min(float(v.ub), hi)
+        except Exception as exc:
+            logger.debug("Packing update rolled back: %s: %s", type(exc).__name__, exc)
+            for v, lo, hi in old:
+                v.lb, v.ub = lo, hi
+            updates = []
+        acted = bool(updates)
+    _marker(bool(blocks), acted, time.perf_counter() - start)
+    return lower if report else model
 
 
-def before_declared_tightening(original):
+@dataclass
+class _Report:
+    entry: object  # weak reference to the solve's entry box
+    lower: float
+    expression: object  # weak reference: a strong one would keep the model alive
+    sense: object
+
+
+#: Report-only floors of the owned solve that prepared them, by working model.
+_REPORTS = weakref.WeakKeyDictionary()
+
+
+def _held(model):
+    """The floor this owned solve prepared, while the objective is unchanged."""
+    from discopt.modeling.core import solve_entry_box
+
+    report = _REPORTS.get(model)
+    entry = solve_entry_box(model)
+    if report is None or entry is None or report.entry() is not entry[0]:
+        return None
+    objective = model._objective
+    if (
+        objective is None
+        or objective.expression is not report.expression()
+        or objective.sense is not report.sense
+    ):
+        return None
+    return report
+
+
+def seed_tree(tree, model, initial_point=None, warm_start=None):
+    """Publish a prepared report-only floor as a paid bound of the search tree.
+
+    The floor enters the tree's global lower bound, so it is reported and closes
+    the gap test, and it never enters a relaxation or propagation. The shared
+    publication route refuses it inside a lifted or recentred solve, when a
+    known start point or the tree's incumbent prices below it, and withdraws
+    the bound at exit if the final incumbent crosses it. Only the solve that
+    prepared the floor, with its objective unchanged, can publish it.
+    """
+    report = _held(model)
+    if report is None:
+        return None
+    from discopt.solvers._publication import seed_feature_bound, start_points
+
+    seed = seed_feature_bound(
+        "packing-floors", model, tree, report.lower,
+        starts=start_points(initial_point, warm_start, model),
+    )
+    if seed is None:
+        _refused("publication refused, route=tree")
+    else:
+        _marker(True, True, 0.0)
+    return seed
+
+
+def publish_result(result, model, initial_point=None, warm_start=None):
+    """Publish a prepared floor on the result of a search without a Python tree.
+
+    The native spatial kernel runs its whole search in Rust, and the pre-tree
+    fallback exit runs no search, so the floor can only improve the reported
+    bound and gap of their result. The checks match the tree seed: an open
+    solve route and exit record, no lifted or recentred solve, no start point
+    and no reported incumbent below the floor. The bound is set only once it is
+    recorded, so a crossing final incumbent withdraws it.
+    """
+    report = _held(model)
+    if report is None or result is None:
+        return result
+    from discopt.solvers._gap import reported_gap
+    from discopt.solvers._publication import (
+        in_solve_route, is_lifted, recentred, record_feature_bound, start_points, starts_beat,
+    )
+
+    sign = -1.0 if report.sense.value == "maximize" else 1.0
+    lower = report.lower
+    objective = result.objective
+    published = not (
+        not in_solve_route()
+        or is_lifted()
+        or recentred(model)
+        or result.status == "infeasible"
+        or objective is not None and not sign * float(objective) >= lower
+        or starts_beat(model, start_points(initial_point, warm_start, model), sign * lower)
+    )
+    current = sign * result.bound if result.bound is not None and result.bound_valid else -INF
+    if published and lower <= current:
+        _refused("existing bound is at least the floor")
+    elif published and record_feature_bound("packing-floors", sign * lower, model):
+        result._set_bound(sign * lower, valid=True, source="root_relaxation")
+        if objective is not None:
+            result.gap = reported_gap(objective, result.bound)
+        _marker(True, True, 0.0)
+    else:
+        _refused("publication refused, route=result")
+    return result
+
+
+def before_declared_tightening(original, report=False):
     """Install on a presolve step, never around the search entry point.
 
     This step is after the whole-solve clock starts. All preparation, including
@@ -925,6 +1099,8 @@ def before_declared_tightening(original):
     The weak entry-box reference identifies an owned solve, without retaining
     a model or its bound arrays. Reentrant calls on that working model do not
     replenish either budget; a subsequent owned solve gets a fresh attempt.
+    With ``report``, the step records the floor for publication instead of
+    tightening the carrier bound.
     """
     prepared = weakref.WeakKeyDictionary()
 
@@ -935,7 +1111,16 @@ def before_declared_tightening(original):
         entry = solve_entry_box(model)
         if entry is not None and prepared.get(model, lambda: None)() is not entry[0]:
             prepared[model] = weakref.ref(entry[0])
-            prepare(model)
+            if report:
+                _REPORTS.pop(model, None)
+                lower = prepare(model, report=True)
+                if lower is not None and model._objective is not None:
+                    _REPORTS[model] = _Report(
+                        weakref.ref(entry[0]), lower,
+                        weakref.ref(model._objective.expression), model._objective.sense,
+                    )
+            else:
+                prepare(model)
         return original(model, *args, **kwargs)
 
     return step
