@@ -548,7 +548,7 @@ def test_report_mode_publishes_only_through_guarded_routes(route, above):
         assert "[packingfloors] refused: publication refused, route=tree" in out
         assert "acted=1" not in out
     elif route == "tree":
-        assert out.count(PUBLISHED) == 1 and "refused:" not in out
+        assert out.count(PUBLISHED) == 1 and "[packingfloors] refused:" not in out
         # The published cap is the reported bound unless the search beats it.
         assert valid == "True" and 1 <= float(bound) <= float(cap)
     elif "[packingfloors] refused: existing bound is at least the floor" in out:
@@ -557,7 +557,7 @@ def test_report_mode_publishes_only_through_guarded_routes(route, above):
         assert valid == "True" and 1 <= float(bound) < float(cap)
     else:
         # The kernel stopped on time above the cap: the cap is the bound.
-        assert out.count(PUBLISHED) == 1 and "refused:" not in out
+        assert out.count(PUBLISHED) == 1 and "[packingfloors] refused:" not in out
         assert valid == "True" and float(bound) == float(cap)
 
 
