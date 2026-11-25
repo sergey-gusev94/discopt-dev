@@ -639,10 +639,21 @@ def test_recentred_priced_power_refuses_in_the_twin():
     assert rc.model._pump_floor_rows == ()
 
 
-def test_unset_switch_is_off(monkeypatch):
+def test_unset_switch_is_on(monkeypatch):
     from discopt.modeling.core import _pump_floors_prepare
 
     monkeypatch.delenv("DISCOPT_PUMP_FLOORS", raising=False)
+    m = fixture_model()
+    _, e, variables = capture(m)
+    names = [v.name for v in m._variables]
+    _pump_floors_prepare(m, (e, names), variables, time.perf_counter() + 30)
+    assert getattr(m, "_pump_floor_rows", ())
+
+
+def test_switch_zero_is_off(monkeypatch):
+    from discopt.modeling.core import _pump_floors_prepare
+
+    monkeypatch.setenv("DISCOPT_PUMP_FLOORS", "0")
     m = fixture_model()
     _, e, variables = capture(m)
     names = [v.name for v in m._variables]

@@ -1,6 +1,6 @@
 """Certified affinity-law pump prices and fixed station-loss tangents.
 
-Off by default; set DISCOPT_PUMP_FLOORS=1 to enable the rows. The premises
+On by default; set DISCOPT_PUMP_FLOORS=0 to disable the rows. The premises
 come from the verification snapshot of the model being solved, which for a
 recentred solve is the recentred twin that its search tree checks. The rows
 pay the row thresholds of every check of that model's search (the tree's

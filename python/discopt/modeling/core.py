@@ -653,7 +653,7 @@ def _pump_floors_prepare(model, snapshot, variables, deadline):
     # local, or extra frame remains on the NLP callback stack on a refusal.
     import os
 
-    if os.environ.get("DISCOPT_PUMP_FLOORS", "0") != "1":
+    if os.environ.get("DISCOPT_PUMP_FLOORS", "1") != "1":
         for key in (
             "_pump_floor_rows",
             "_pump_floor_columns",
