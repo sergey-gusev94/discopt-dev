@@ -196,6 +196,11 @@ def test_explicit_route_and_marker_contract(monkeypatch, capsys):
         monkeypatch.setenv("DISCOPT_SHARED_SERVICE_MODELS", switch)
         assert step(m, 10, 1e-4, None) is not None
     monkeypatch.delenv("DISCOPT_SHARED_SERVICE_MODELS")
+    # Neither does the pump-floor switch, set either way.
+    for switch in ("0", "1"):
+        monkeypatch.setenv("DISCOPT_PUMP_FLOORS", switch)
+        assert step(m, 10, 1e-4, None) is not None
+    monkeypatch.delenv("DISCOPT_PUMP_FLOORS")
     capsys.readouterr()
     monkeypatch.delenv("DISCOPT_FEATURE_MARKERS", raising=False)
     assert step(m, 10, 1e-4, None) is not None

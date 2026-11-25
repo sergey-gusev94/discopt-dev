@@ -669,36 +669,6 @@ def _build(model: Model, plan: dict[int, np.ndarray]) -> Recentring:
     return Recentring(model=new, shifts=shifts_by_name)
 
 
-def _prepare_pump_floors(outer, rc, args):
-    import os
-    import time
-
-    if os.environ.get("DISCOPT_PUMP_FLOORS", "0") == "1":
-        from discopt._relax.pump_floors import prepare_recentred
-
-        started = time.perf_counter()
-        prepare_recentred(outer, rc, started + float(args["time_limit"]))
-        if getattr(rc.model, "_pump_floor_rows", ()):
-            args["time_limit"] = max(0.0, float(args["time_limit"]) - (time.perf_counter() - started))
-
-
-def _verify_pump_source(outer, flat):
-    import os
-
-    from discopt.validation.feasibility import verify_point
-
-    snapshot = (
-        getattr(outer, "_pump_floor_verification", None)
-        if os.environ.get("DISCOPT_PUMP_FLOORS", "0") == "1"
-        else None
-    )
-    if snapshot is None:
-        return verify_point(outer, flat)
-    return verify_point(
-        outer, flat, evaluator=snapshot[0], variables=snapshot[1], logic=snapshot[2]
-    )
-
-
 def solve_recentred(outer: Model, rc: Recentring, solve_args: dict[str, Any]) -> SolveResult:
     """Solve ``rc.model`` with ``outer.solve``'s arguments; map the result back.
 
@@ -715,9 +685,7 @@ def solve_recentred(outer: Model, rc: Recentring, solve_args: dict[str, Any]) ->
     import dataclasses
 
     from discopt.modeling.core import _withhold_false_primal
-    from discopt.validation.feasibility import (
-        verify_point,  # noqa: F401 (preserve solve-frame layout)
-    )
+    from discopt.validation.feasibility import verify_point
 
     args = dict(solve_args)
     for derived in ("llm", "sensitivity", "validate"):
@@ -731,7 +699,6 @@ def solve_recentred(outer: Model, rc: Recentring, solve_args: dict[str, Any]) ->
     if ws is not None and ws.x is not None:
         args["warm_start"] = dataclasses.replace(ws, x=rc.to_inner(ws.x))
 
-    _prepare_pump_floors(outer, rc, args)
     rc.model._recentre_inner = True  # type: ignore[attr-defined]
     # Certificate features use this marker to refuse claims proved in the
     # twin's coordinates. The original verifier uses its own bound and row
@@ -764,7 +731,7 @@ def solve_recentred(outer: Model, rc: Recentring, solve_args: dict[str, Any]) ->
             flat = np.concatenate(
                 [np.ravel(np.asarray(result.x[n], dtype=np.float64)) for n in outer_names]
             )
-            check = _verify_pump_source(outer, flat)
+            check = verify_point(outer, flat)
             reason = None if check.ok else str(check.reason)
         if reason is not None:
             logger.error(

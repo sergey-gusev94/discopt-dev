@@ -1,5 +1,6 @@
 """Observable certificate, source-snapshot and fixed-row contracts."""
 
+import re
 import time
 from fractions import Fraction as Q
 
@@ -9,6 +10,12 @@ import pytest
 from discopt._relax.pump_floors import Budget, Capture, Row, certificate, derive, export, prepare
 from discopt._tape_nlp_evaluator import make_evaluator
 from discopt.validation.feasibility import declared_variables, verify_point
+
+
+@pytest.fixture(autouse=True)
+def feature_markers(monkeypatch):
+    # The marker tests read the lines that the benchmark harness asks for.
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
 
 
 def fixture_model():
@@ -59,13 +66,16 @@ def test_singleton_and_cancellation():
     assert certificate(a, [1, 0, 0], Q(1), Q(1), Q(1), Q(1), Q(1), Q(1), Q(255), budget)
 
 
-def test_size_one_vector_refuses_without_entering_scalar_arithmetic():
+def test_size_one_vector_refuses_without_entering_scalar_arithmetic(capsys):
     m = dm.Model("vector column")
     x = m.continuous("x", shape=(1,), lb=np.array([0.0]), ub=np.array([1.0]))
     m.minimize(x[0] ** 2)
     e = make_evaluator(m)
     prepare(m, (e, [v.name for v in m._variables]), declared_variables(m), time.perf_counter() + 30)
     assert m._pump_floor_rows == ()
+    features, refusals = markers(capsys.readouterr().err)
+    assert [f[:3] for f in features] == [("pumpfloors", "0", "0")]
+    assert refusals == [("pumpfloors", "structural screen")]
 
 
 def test_certificate_state_is_session_local(monkeypatch):
@@ -78,11 +88,10 @@ def test_certificate_state_is_session_local(monkeypatch):
     m = fixture_model()
     _, e, variables = capture(m)
     prepare(m, (e, [v.name for v in m._variables]), variables, time.perf_counter() + 30)
-    assert m._pump_floor_rows
-    m._pump_floor_verification = (e, variables, object())
+    assert m._pump_floor_rows and m._pump_floor_premises
     for other in (copy.deepcopy(m), pickle.loads(pickle.dumps(m)), loads(dumps(m))):
         assert not hasattr(other, "_pump_floor_rows")
-        assert not hasattr(other, "_pump_floor_verification")
+        assert not hasattr(other, "_pump_floor_premises")
     monkeypatch.setenv("DISCOPT_PUMP_FLOORS", "0")
     _pump_floors_prepare(m, None, None, time.perf_counter() + 30)
     assert not hasattr(m, "_pump_floor_rows")
@@ -169,10 +178,11 @@ def test_native_builder_declined_side_leaves_the_ordinary_relaxation(monkeypatch
     m = fixture_model()
     monkeypatch.setenv("DISCOPT_PUMP_FLOORS", "1")
     ordinary = build_uniform_relaxation(m)
+    _, e, variables = capture(m)
+    prepare(m, (e, [v.name for v in m._variables]), variables, time.perf_counter() + 30)
     # This valid but vacuous row has a finite binary64 side beyond the native
     # builder's supported range. Its refusal must leave a usable relaxation.
     m._pump_floor_rows = (export({0: Q(1)}, Q(-1e20), [(Q(0), Q(2))]),)
-    m._pump_floor_columns = tuple(m._variables)
     refused = build_uniform_relaxation(m)
     assert np.array_equal(ordinary.model._A_ub.toarray(), refused.model._A_ub.toarray())
     assert np.array_equal(ordinary.model._b_ub, refused.model._b_ub)
@@ -267,26 +277,23 @@ def test_incomplete_station_refuses_only_station_family():
     assert counts == {"pumps": 2, "stations": 0} and len(rows) == 2
 
 
-def test_recentred_rows_keep_original_snapshot_and_column_order():
-    from discopt._relax.pump_floors import carry, prepare_recentred
-    from discopt.modeling._recentre import recentre
+def test_carry_keeps_rows_only_with_column_identities():
+    from discopt._relax.pump_floors import carry
 
     m = fixture_model()
-    m.continuous("offset", lb=1e6, ub=1e6 + 1)
-    rc = recentre(m)
-    assert rc is not None
-    prepare_recentred(m, rc, time.perf_counter() + 30)
-    assert len(m._pump_floor_rows) == len(rc.model._pump_floor_rows) == 11
-    assert m._pump_floor_verification[0] is not None
+    _, e, variables = capture(m)
+    prepare(m, (e, [v.name for v in m._variables]), variables, time.perf_counter() + 30)
+    assert len(m._pump_floor_rows) == 11
     # Rebuilding without reordering retains the fixed rows. A changed column
     # identity refuses the carry rather than guessing a remapping.
     target = dm.Model("append-only lift")
-    target._variables = list(rc.model._variables)
-    carry(rc.model, target)
-    assert target._pump_floor_rows == rc.model._pump_floor_rows
+    target._variables = list(m._variables)
+    carry(m, target)
+    assert target._pump_floor_rows == m._pump_floor_rows
+    assert target._pump_floor_premises is m._pump_floor_premises
     target._variables = target._variables[::-1]
     del target._pump_floor_rows
-    carry(rc.model, target)
+    carry(m, target)
     assert not hasattr(target, "_pump_floor_rows")
 
 
@@ -393,14 +400,14 @@ def tight_values(m, q=0.5, base=0.5, resistance=0.5, loss=None, scale=1):
 def assert_stored_rows(m, x, expected_stations=1):
     from discopt._relax.uniform_relax import build_uniform_relaxation
 
-    cap, e, variables = capture(m)
+    e = make_evaluator(m)
+    variables = declared_variables(m)
     assert verify_point(m, x, evaluator=e, variables=variables).ok
-    rows, counts = derive(cap)
-    assert counts["stations"] == expected_stations
+    prepare(m, (e, [v.name for v in m._variables]), variables, time.perf_counter() + 30)
+    rows = m._pump_floor_rows
+    assert m._pump_floor_counts["stations"] == expected_stations
     assert rows
     assert all(sum(Q(a) * Q(float(x[j])) for j, a in row) >= Q(side) for row, side in rows)
-    m._pump_floor_rows = rows
-    m._pump_floor_columns = tuple(m._variables)
     import os
     from unittest.mock import patch
 
@@ -542,67 +549,407 @@ def test_opus2_head_side_accepted_probe_refuses(inequality):
     assert derive(cap)[0] == ()
 
 
-def test_station_witness_needs_its_acceptance_allowance():
+def test_station_family_refuses_when_the_tree_allowance_moves_the_loss():
+    # See the tree-route test below; the pump rows keep the verifier witness.
     m = tight_station_model(base=1000, resistance=1e6, qu=0.005, total_lower=0)
     x = tight_values(m, q=0.005, base=1000, resistance=1e6, loss=0.0000991)
-    rows = assert_stored_rows(m, x)
-    assert len(rows) == 11
+    rows = assert_stored_rows(m, x, expected_stations=0)
+    assert len(rows) == 2
     assert (
         sum(x[i] for i, v in enumerate(m._variables) if v.name.startswith("P"))
         < 1000 * 0.01 + 1e6 * 0.01**3
     )
 
 
-def test_recentred_tight_optimal_point_satisfies_every_translated_row():
-    from discopt._relax.pump_floors import prepare_recentred
+def tree_accepts(model, x):
+    from discopt.solver import _check_constraint_feasibility, _point_within_variable_box
+
+    e = make_evaluator(model)
+    lower = [0.0 if c.sense == "==" else -1e20 for c in model._constraints]
+    upper = [0.0 if c.sense != ">=" else 1e20 for c in model._constraints]
+    for i, c in enumerate(model._constraints):
+        assert c.rhs == 0
+        if c.sense == ">=":
+            lower[i] = 0.0
+    return _point_within_variable_box(e, x) and _check_constraint_feasibility(e, x, lower, upper)
+
+
+def tree_point(m):
+    """A point the tree accepts and the verifier rejects: V == X**2 is off by 9e-5.
+
+    That lowers the loss L = 1e6*V by 90 and the total power from 11 to 10.1.
+    """
+    import math
+
+    q, X = 0.005, 0.01
+    V = X * X - 9e-5
+    D = 1e6 * V + 1000
+    vals = dict(q0=q, q1=q, w=math.sqrt(D + q * q), H0=D, H1=D, D=D, L=1e6 * V, V=V)
+    vals.update(T=1000, X=X, P0=q * D, P1=q * D)
+    return np.array([vals[v.name] for v in m._variables])
+
+
+def test_rows_contain_points_the_tree_row_check_accepts():
+    m = tight_station_model(base=1000, resistance=1e6, qu=0.005, total_lower=0)
+    x = tree_point(m)
+    cap, e, variables = capture(m)
+    assert not verify_point(m, x, evaluator=e, variables=variables).ok
+    assert tree_accepts(m, x)
+    rows, counts = derive(cap)
+    assert counts["pumps"] == 2 and counts["stations"] == 0 and rows
+    assert all(sum(Q(a) * Q(float(x[j])) for j, a in row) >= Q(side) for row, side in rows)
+
+
+def prepare_twin(rc):
+    e = make_evaluator(rc.model)
+    variables = declared_variables(rc.model)
+    names = [v.name for v in rc.model._variables]
+    prepare(rc.model, (e, names), variables, time.perf_counter() + 30)
+    return e, variables
+
+
+def inner_point(rc, model, x):
+    zmap = rc.to_inner({v.name: np.array(x[i]) for i, v in enumerate(model._variables)})
+    return np.array([float(zmap[v.name]) for v in rc.model._variables])
+
+
+def test_recentred_twin_rows_keep_the_points_its_checks_accept():
+    """Recentring shifts the fixed outfall head; the twin's own rows are the premises."""
+    from discopt.modeling._recentre import recentre
+
+    m = tight_station_model(base=1000, resistance=1e6, qu=0.005, total_lower=0)
+    rc = recentre(m)
+    assert rc is not None and set(rc.shifts) == {"T"}
+    inner, inner_variables = prepare_twin(rc)
+    rows = rc.model._pump_floor_rows
+    assert rc.model._pump_floor_counts == {"pumps": 2, "stations": 0} and rows
+    verified = inner_point(
+        rc, m, tight_values(m, q=0.005, base=1000, resistance=1e6, loss=0.0000991)
+    )
+    assert verify_point(rc.model, verified, evaluator=inner, variables=inner_variables).ok
+    accepted = inner_point(rc, m, tree_point(m))
+    assert tree_accepts(rc.model, accepted)
+    for z in (verified, accepted):
+        assert all(sum(Q(a) * Q(float(z[j])) for j, a in row) >= Q(side) for row, side in rows)
+
+
+def test_recentred_priced_power_refuses_in_the_twin():
+    # A shifted power column folds a constant into the power row, which the
+    # recognizer does not admit; the twin is solved without rows.
     from discopt.modeling._recentre import recentre
 
     m = tight_station_model(scale=1e6)
-    x = tight_values(m, scale=1e6)
-    cap, e, variables = capture(m)
-    assert verify_point(m, x, evaluator=e, variables=variables).ok
     rc = recentre(m)
-    assert rc is not None
-    prepare_recentred(m, rc, time.perf_counter() + 30)
-    zmap = rc.to_inner({v.name: np.array(x[i]) for i, v in enumerate(m._variables)})
-    z = [float(zmap[v.name]) for v in rc.model._variables]
-    assert len(rc.model._pump_floor_rows) == 11
-    assert all(
-        sum(Q(a) * Q(z[j]) for j, a in row) >= Q(side) for row, side in rc.model._pump_floor_rows
-    )
+    assert rc is not None and {"P0", "P1"} <= set(rc.shifts)
+    prepare_twin(rc)
+    assert rc.model._pump_floor_rows == ()
 
 
-def test_unset_switch_is_off(monkeypatch):
-    from discopt.modeling._recentre import _prepare_pump_floors, recentre
+def test_unset_switch_is_on(monkeypatch):
+    from discopt.modeling.core import _pump_floors_prepare
 
     monkeypatch.delenv("DISCOPT_PUMP_FLOORS", raising=False)
-    model = tight_station_model(scale=1e6)
-    rc = recentre(model)
-    assert rc is not None
-    _prepare_pump_floors(model, rc, {"time_limit": 30})
-    assert not getattr(rc.model, "_pump_floor_rows", ())
+    m = fixture_model()
+    _, e, variables = capture(m)
+    names = [v.name for v in m._variables]
+    _pump_floors_prepare(m, (e, names), variables, time.perf_counter() + 30)
+    assert getattr(m, "_pump_floor_rows", ())
 
 
-def test_explicit_switch_recentres_and_verifies(monkeypatch):
-    from discopt.modeling._recentre import (
-        _prepare_pump_floors,
-        _verify_pump_source,
-        recentre,
-    )
+def test_switch_zero_is_off(monkeypatch):
+    from discopt.modeling.core import _pump_floors_prepare
+
+    monkeypatch.setenv("DISCOPT_PUMP_FLOORS", "0")
+    m = fixture_model()
+    _, e, variables = capture(m)
+    names = [v.name for v in m._variables]
+    _pump_floors_prepare(m, (e, names), variables, time.perf_counter() + 30)
+    assert not getattr(m, "_pump_floor_rows", ())
+
+
+def factorable_station_model(cube_exponent=None):
+    """The tight station with every monomial defined by its own column.
+
+    The benchmark's water networks are stored this way, so the factorable
+    pass leaves the model unchanged and the search checks its rows as stored.
+    ``cube_exponent(m)`` replaces the literal exponent of the cubic definitions.
+    """
+    m = dm.Model("factorable station")
+    q = [m.continuous(f"q{i}", lb=0.001, ub=0.005) for i in range(2)]
+    w = m.continuous("w", lb=30, ub=40)
+    w2 = m.continuous("w2", lb=900, ub=1600)
+    H = [m.continuous(f"H{i}", lb=0, ub=2000) for i in range(2)]
+    D = m.continuous("D", lb=0, ub=2000)
+    L = m.continuous("L", lb=0, ub=1000)
+    V = m.continuous("V", lb=0, ub=0.001)
+    T = m.continuous("T", lb=1000, ub=1000)
+    X = m.continuous("X", lb=0, ub=0.01)
+    P = [m.continuous(f"P{i}", lb=0, ub=20) for i in range(2)]
+    m.subject_to(w**2 - w2 == 0)
+    cube = 3 if cube_exponent is None else cube_exponent(m)
+    for i in range(2):
+        qq = m.continuous(f"qq{i}", lb=0, ub=1)
+        qw = m.continuous(f"qw{i}", lb=0, ub=10)
+        q3 = m.continuous(f"q3{i}", lb=0, ub=1)
+        m.subject_to(q[i] ** 2 - qq == 0)
+        m.subject_to(q[i] * w2 - qw == 0)
+        m.subject_to(q[i] ** cube - q3 == 0)
+        m.subject_to(H[i] - w2 + qq <= 0)
+        m.subject_to(H[i] - D >= 0)
+        m.subject_to(P[i] - qw + q3 >= 0)
+    m.subject_to(D - L - T == 0)
+    m.subject_to(X**2 - V == 0)
+    m.subject_to(L - 1e6 * V == 0)
+    m.subject_to(X - q[0] - q[1] == 0)
+    m.minimize(P[0] + P[1])
+    return m
+
+
+def test_recentred_solve_certifies_the_twin_it_searches(monkeypatch):
+    """The rows are certified on, and emitted only into, the model the tree searches."""
+    import discopt._relax.pump_floors as pf
+
+    monkeypatch.setenv("DISCOPT_DETERMINISTIC", "1")
+    monkeypatch.setenv("DISCOPT_PUMP_FLOORS", "0")
+    off = factorable_station_model().solve(time_limit=60)
+    monkeypatch.setenv("DISCOPT_PUMP_FLOORS", "1")
+    m = factorable_station_model()
+    prepared, emitted = [], []
+    original_prepare, original_emit = pf.prepare, pf.emit
+
+    def record_prepare(model, *args):
+        original_prepare(model, *args)
+        prepared.append((model, len(model._pump_floor_rows)))
+
+    def record_emit(ctx, model):
+        before = len(ctx.rows)
+        original_emit(ctx, model)
+        emitted.append((model, len(ctx.rows) - before))
+
+    monkeypatch.setattr(pf, "prepare", record_prepare)
+    monkeypatch.setattr(pf, "emit", record_emit)
+    result = m.solve(time_limit=60)
+    assert len(prepared) == 1 and prepared[0][1] > 0
+    twin, count = prepared[0]
+    assert twin is not m and getattr(twin, "_recentre_inner", False)
+    assert any(model is twin and rows == count for model, rows in emitted)
+    assert all(model is twin and rows == count for model, rows in emitted if rows)
+    assert result.status == off.status == "optimal"
+    assert result.objective == pytest.approx(off.objective, rel=1e-6, abs=1e-6)
+    assert result.bound <= off.objective + 1e-6
+
+
+def test_emit_refuses_a_replaced_premise_row(monkeypatch):
+    from discopt.modeling.core import Constraint
 
     monkeypatch.setenv("DISCOPT_PUMP_FLOORS", "1")
-    model = tight_station_model(scale=1e6)
-    point = tight_values(model, scale=1e6)
-    rc = recentre(model)
-    assert rc is not None
-    _prepare_pump_floors(model, rc, {"time_limit": 30})
-    assert len(rc.model._pump_floor_rows) == 11
+    m = fixture_model()
+    _, e, variables = capture(m)
+    prepare(m, (e, [v.name for v in m._variables]), variables, time.perf_counter() + 30)
+    assert len(emitted_rows(m)) == 11
+    # A presolve rewrite builds a new constraint object; the search then
+    # checks a row that the certificate did not read.
+    old = m._constraints[1]
+    m._constraints[1] = Constraint(old.body, old.sense, old.rhs, old.name)
+    assert emitted_rows(m) == []
+    m._constraints[1] = old
+    m._constraints.append(Constraint(old.body, old.sense, old.rhs, "added"))
+    assert len(emitted_rows(m)) == 11  # Added rows only remove accepted points.
 
-    # A later bound rewrite must not replace the original snapshot
-    # used to verify the point mapped back from recentred coordinates.
-    model._variables[0].lb = 0.75
-    assert not verify_point(model, point).ok
-    assert _verify_pump_source(model, point).ok
+
+def test_emit_refuses_a_loosened_bound(monkeypatch):
+    monkeypatch.setenv("DISCOPT_PUMP_FLOORS", "1")
+    m = fixture_model()
+    _, e, variables = capture(m)
+    prepare(m, (e, [v.name for v in m._variables]), variables, time.perf_counter() + 30)
+    pipe = next(v for v in m._variables if v.name == "pipe")
+    pipe.ub = 1.5
+    assert len(emitted_rows(m)) == 11  # Tightening only removes accepted points.
+    pipe.ub = 2.5
+    assert emitted_rows(m) == []
+
+
+def test_emit_refuses_after_a_tracked_rewrite(monkeypatch):
+    """A lifted search checks lifted rows; their residuals are not paid."""
+    from discopt.solvers import _publication
+
+    monkeypatch.setenv("DISCOPT_PUMP_FLOORS", "1")
+    m = fixture_model()
+    _, e, variables = capture(m)
+    prepare(m, (e, [v.name for v in m._variables]), variables, time.perf_counter() + 30)
+    token = _publication.open_solve_route()
+    try:
+        assert len(emitted_rows(m)) == 11
+        _publication.apply_lift(m, dm.Model("lifted"))
+        assert emitted_rows(m) == []
+    finally:
+        _publication.close_solve_route(token)
+
+
+def test_lifted_search_with_scaled_lift_keeps_no_rows(monkeypatch):
+    """Rows carried into a factorable lift would exclude points its tree accepts."""
+    from discopt._relax.factorable_reform import factorable_reformulate
+    from discopt.modeling.core import carry_validation_guards
+    from discopt.solvers import _publication
+
+    monkeypatch.setenv("DISCOPT_PUMP_FLOORS", "1")
+    m = tight_station_model(scale=100)
+    v = {x.name: x for x in m._variables}
+    w = v["w"]
+    w.lb, w.ub = 0.01, 0.02
+    for i in range(2):
+        q, H, P = v[f"q{i}"], v[f"H{i}"], v[f"P{i}"]
+        m._constraints[3 * i] = H <= 10000 * w**2 - q**2
+        m._constraints[3 * i + 2] = P >= 100 * (q * 10000 * w**2 - q**3)
+    _, e, variables = capture(m)
+    prepare(m, (e, [x.name for x in m._variables]), variables, time.perf_counter() + 30)
+    assert m._pump_floor_rows
+    token = _publication.open_solve_route()
+    try:
+        lifted = _publication.apply_lift(m, factorable_reformulate(m))
+        if lifted is m:
+            pytest.skip("the factorable pass left this model unchanged")
+        carry_validation_guards(m, lifted)
+        assert emitted_rows(lifted) == []
+    finally:
+        _publication.close_solve_route(token)
+
+
+def emitted_rows(model):
+    from types import SimpleNamespace
+
+    from discopt._relax.pump_floors import emit
+
+    ctx = SimpleNamespace(rows=[], nonenvelope_rows=[])
+    ctx.add_row = lambda row, side: ctx.rows.append((row, side))
+    emit(ctx, model)
+    return ctx.rows
+
+
+def literal_constants_exponent(m):
+    from discopt.modeling.core import Constant
+
+    return (Constant(2**56) + Constant(3)) - Constant(2**56)
+
+
+def column_exponent(m):
+    a = 2**56 * m.continuous("z", lb=0.5, ub=2)
+    return (a + 3) - a
+
+
+@pytest.mark.parametrize("cube_exponent", [literal_constants_exponent, column_exponent])
+def test_computed_exponent_is_not_a_premise(cube_exponent):
+    """Exactly the exponent is 3; the tape computes it in binary64 as 0.
+
+    The cubic definitions then accept q3 = 1 at every flow, and the power
+    rows P >= q*w2 - q3 accept a price of 1 below the affinity law.
+    """
+    import math
+
+    m = factorable_station_model(cube_exponent)
+    q = 0.005
+    w2 = 1100 + q * q
+    vals = dict(w=math.sqrt(w2), w2=w2, D=1100.0, L=100.0, V=1e-4, T=1000.0, X=0.01, z=1.0)
+    for i in range(2):
+        vals.update({f"q{i}": q, f"qq{i}": q * q, f"q3{i}": 1.0, f"H{i}": 1100.0})
+        vals.update({f"qw{i}": q * w2, f"P{i}": q * w2 - 1})
+    x = np.array([vals[v.name] for v in m._variables])
+    _, e, variables = capture(m)
+    assert verify_point(m, x, evaluator=e, variables=variables).ok
+    assert tree_accepts(m, x)
+    prepare(m, (e, [v.name for v in m._variables]), variables, time.perf_counter() + 30)
+    for row, side in emitted_rows(m):
+        assert sum(Q(a) * Q(float(x[j])) for j, a in row.items()) <= Q(side)
+
+
+# The run harness's marker patterns (minlp-bench bench.py).
+FEATURE_LINE = re.compile(
+    r"^\[feature\] name=(\S+) applicable=([01]) acted=([01]) "
+    r"seconds=((?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)[ \t]*\r?$",
+    re.M,
+)
+REFUSAL_LINE = re.compile(r"^\[(\S+)\] refused: (.*)$", re.M)
+
+
+def markers(text):
+    assert all(
+        FEATURE_LINE.match(line) or REFUSAL_LINE.match(line) or line.startswith("[pumpfloors] ")
+        for line in text.splitlines()
+    )
+    return FEATURE_LINE.findall(text), REFUSAL_LINE.findall(text)
+
+
+def prepared_fixture(capsys):
+    m = fixture_model()
+    _, e, variables = capture(m)
+    prepare(m, (e, [v.name for v in m._variables]), variables, time.perf_counter() + 30)
+    assert len(m._pump_floor_rows) == 11
+    return m, capsys.readouterr().err
+
+
+def test_markers_need_the_marker_switch(monkeypatch, capsys):
+    # Pump floors is on by default; an ordinary solve prints no marker lines.
+    monkeypatch.delenv("DISCOPT_FEATURE_MARKERS")
+    m, err = prepared_fixture(capsys)
+    assert emitted_rows(m)
+    assert err == "" and capsys.readouterr().err == ""
+
+
+def test_certification_alone_does_not_report_action(capsys):
+    _, err = prepared_fixture(capsys)
+    features, refusals = markers(err)
+    assert [f[:3] for f in features] == [("pumpfloors", "1", "0")]
+    assert refusals == []
+
+
+def test_first_build_with_rows_reports_action_once(capsys):
+    m, _ = prepared_fixture(capsys)
+    assert emitted_rows(m) and emitted_rows(m)
+    features, refusals = markers(capsys.readouterr().err)
+    assert features == [("pumpfloors", "1", "1", "0.000000000")]
+    assert refusals == []
+
+
+def test_withheld_rows_report_the_reason_once(capsys):
+    from discopt.modeling.core import Constraint
+
+    m, _ = prepared_fixture(capsys)
+    old = m._constraints[1]
+    m._constraints[1] = Constraint(old.body, old.sense, old.rhs, old.name)
+    assert emitted_rows(m) == [] and emitted_rows(m) == []
+    features, refusals = markers(capsys.readouterr().err)
+    assert features == []
+    assert refusals == [("pumpfloors", "withheld reason=row after_use=0")]
+
+
+def test_rows_withheld_after_use_say_so(capsys):
+    from discopt.solvers import _publication
+
+    m, _ = prepared_fixture(capsys)
+    token = _publication.open_solve_route()
+    try:
+        assert len(emitted_rows(m)) == 11
+        _publication.apply_lift(m, dm.Model("lifted"))
+        assert emitted_rows(m) == []
+    finally:
+        _publication.close_solve_route(token)
+    features, refusals = markers(capsys.readouterr().err)
+    assert [f[2] for f in features] == ["1"]
+    assert refusals == [("pumpfloors", "withheld reason=lifted after_use=1")]
+
+
+def test_emit_withholds_after_a_column_type_change(capsys):
+    # Binary snapping bands assume the captured integrality; a column made
+    # continuous accepts fractional points the certificate never priced.
+    from discopt.modeling.core import VarType
+
+    m, _ = prepared_fixture(capsys)
+    on = next(v for v in m._variables if v.name == "on0")
+    on.var_type = VarType.CONTINUOUS
+    assert emitted_rows(m) == []
+    assert markers(capsys.readouterr().err)[1] == [
+        ("pumpfloors", "withheld reason=type after_use=0")
+    ]
 
 
 def test_libm_versions_are_explicit_and_runtime_checked(monkeypatch):
@@ -643,39 +990,6 @@ def test_nary_shared_edges_and_intermediates_are_budgeted():
     bad = Row({(0,): Q(1)}, Q(0), False, (("var", 0), ("sum", ((0, Q(1, 2**4097)),), Q(0))))
     with pytest.raises(Exhausted, match="bit size"):
         cap.band(bad)
-
-
-def test_recentre_map_rounding_allowance_is_outward(monkeypatch):
-    import math
-
-    import discopt._relax.pump_floors as pf
-    from discopt.modeling._recentre import recentre
-
-    m = dm.Model("rounding at an accepted bound")
-    x = m.continuous("x", lb=1e6, ub=1e6 + 1)
-    m.minimize(x)
-    rc = recentre(m)
-    assert rc is not None
-    lower = float(x.lb) - (1e-6 + 1e-4 * abs(float(x.lb)))
-
-    def certified_bound(model, snapshot, variables, deadline):
-        # This is precisely the declared-bound acceptance threshold. Isolate
-        # translation from the independent curve certificate's larger padding.
-        model._pump_floor_rows = ((((0, 1.0),), lower),)
-        model._pump_floor_columns = tuple(model._variables)
-
-    monkeypatch.setattr(pf, "prepare", certified_bound)
-    pf.prepare_recentred(m, rc, time.perf_counter() + 30)
-    shift = float(rc.shifts["x"])
-    z = math.nextafter(lower - shift, -math.inf)
-    outer = float(z + shift)
-    assert outer == lower
-    assert verify_point(
-        m, np.array([outer]), evaluator=make_evaluator(m), variables=declared_variables(m)
-    ).ok
-    row, side = rc.model._pump_floor_rows[0]
-    assert Q(z) < Q(lower) - Q(shift)
-    assert sum(Q(a) * Q(z) for j, a in row) >= Q(side)
 
 
 def test_unequal_pump_prices_keep_tight_station_witness():
@@ -1073,31 +1387,3 @@ def test_rejected_feature_skips_column_scans_in_repeated_lp_builds():
             pytest.fail("an empty feature row set read captured columns")
 
     emit(None, RejectedModel())
-
-
-def test_recentred_structural_refusal_keeps_inner_budget(monkeypatch):
-    from discopt._relax import pump_floors as feature
-    from discopt.modeling._recentre import _prepare_pump_floors, recentre
-
-    model = dm.Model()
-    x = model.continuous("x", lb=1e6, ub=1e6 + 10)
-    y = model.continuous("y", lb=0, ub=1)
-    model.minimize((x - 1e6) ** 2 + y*y)
-    rc = recentre(model)
-    assert rc is not None
-    clock = [100.0]
-    original = feature.prepare_recentred
-
-    def slow_prepare(*args):
-        original(*args)
-        clock[0] += 3.0  # includes source-evaluator setup, even when no rows exist
-
-    monkeypatch.setenv("DISCOPT_PUMP_FLOORS", "1")
-    monkeypatch.setattr(feature.time, "perf_counter", lambda: clock[0])
-    monkeypatch.setattr(feature, "prepare_recentred", slow_prepare)
-    options = {"time_limit": 30, "route_object": object()}
-    before = dict(options)
-    _prepare_pump_floors(model, rc, options)
-    assert not model._pump_floor_rows and not rc.model._pump_floor_rows
-    assert options == before
-    assert all(options[k] is before[k] for k in before)
