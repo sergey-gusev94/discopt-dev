@@ -540,11 +540,6 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "if time.perf_counter() - self.start >= self.share:",
         "residual",
     ),
-    # Frustrated-cycle preparation spends the caller's remaining solve budget.
-    ("_relax/frustrated_cycles.py", "whole_deadline=time.perf_counter()+remaining", "contract"),
-    # The optional adopted-root LP loop spends at most 10% in timed mode;
-    # deterministic mode neutralizes this slice and retains fixed work caps.
-    ("_relax/frustrated_cycles.py", "deadline=_role2_deadline(time.perf_counter()+budget)", "residual"),
     # Optional exact proof: counted enumeration/search plus a shared 30 s cap.
     # Its LP proposals get at most 7.5 s and the remaining proof is independently
     # recertified. On interruption only a checked bound can survive.
@@ -1072,8 +1067,9 @@ def test_residual_count_is_visible():
     # 41 -> 42: the exclusive-region screen safety backstop.
     # 42 -> 43: optional deep-pedigree construction safety backstop.
     # 43 -> 45: location-allocation counted certificate deadlines.
-    assert len(residual) == 46, (
-        f"the #912 residual inventory changed ({len(residual)} entries, expected 46). "
+    # 46 -> 45: frustrated-cycle adopted-root separation and its clock were removed.
+    assert len(residual) == 45, (
+        f"the #912 residual inventory changed ({len(residual)} entries, expected 45). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "
         "backlog — see the module docstring for the evidence and the condition that "
@@ -1226,8 +1222,9 @@ def test_1116_wrapped_gates_stay_wrapped():
     # 11 -> 12: LOA's convexity-certification slice (#1775 G4.1).
     # 12 -> 14: the reflection-rescue and diagonal-attainment hooks' clocks.
     # 15 -> 16: frustrated-cycle separation is wrapped from introduction.
-    assert len(wrapped) == 16, (
-        f"the #1116 role-2 suppression count changed ({len(wrapped)} gates, expected 16).\n"
+    # 16 -> 15: frustrated-cycle adopted-root separation was removed.
+    assert len(wrapped) == 15, (
+        f"the #1116 role-2 suppression count changed ({len(wrapped)} gates, expected 15).\n"
         + "\n".join(f"  {p}: {s}" for p, s in sorted(wrapped))
     )
     for path, line in wrapped:

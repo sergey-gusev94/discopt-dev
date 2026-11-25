@@ -191,16 +191,13 @@ def test_explicit_route_and_marker_contract(monkeypatch, capsys):
     monkeypatch.setenv("DISCOPT_RECENTRE", "0")
     assert step(m, 10, 1e-4, None) is None
     monkeypatch.delenv("DISCOPT_RECENTRE")
-    # The station proof's switch selects no solver configuration, set either way.
-    for switch in ("0", "1"):
-        monkeypatch.setenv("DISCOPT_SHARED_SERVICE_MODELS", switch)
-        assert step(m, 10, 1e-4, None) is not None
-    monkeypatch.delenv("DISCOPT_SHARED_SERVICE_MODELS")
-    # Neither does the pump-floor switch, set either way.
-    for switch in ("0", "1"):
-        monkeypatch.setenv("DISCOPT_PUMP_FLOORS", switch)
-        assert step(m, 10, 1e-4, None) is not None
-    monkeypatch.delenv("DISCOPT_PUMP_FLOORS")
+    # The station proof's, pump-floor and frustrated-cycle switches select no
+    # solver configuration, set either way.
+    for name in ("DISCOPT_SHARED_SERVICE_MODELS", "DISCOPT_PUMP_FLOORS", "DISCOPT_FRUSTRATED_CYCLES"):
+        for switch in ("0", "1"):
+            monkeypatch.setenv(name, switch)
+            assert step(m, 10, 1e-4, None) is not None
+        monkeypatch.delenv(name)
     capsys.readouterr()
     monkeypatch.delenv("DISCOPT_FEATURE_MARKERS", raising=False)
     assert step(m, 10, 1e-4, None) is not None

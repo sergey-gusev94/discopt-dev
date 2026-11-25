@@ -32,7 +32,7 @@ _READERS = {
     TRIM_LOSS: lambda: os.environ.get(TRIM_LOSS, "1") == "1",
     NUCLEAR: lambda: os.environ.get(NUCLEAR, "1") == "1",
     CHORDAL: lambda: os.environ.get(CHORDAL, "1").strip() == "1",
-    FRUSTRATED: lambda: os.environ.get(FRUSTRATED, "0").strip().lower() in {
+    FRUSTRATED: lambda: os.environ.get(FRUSTRATED, "1").strip().lower() in {
         "1", "true", "yes", "on",
     },
     COMPOSITE: lambda: os.environ.get(COMPOSITE, "1") == "1",

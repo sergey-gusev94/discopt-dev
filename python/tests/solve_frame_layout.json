@@ -466,7 +466,8 @@
     "DISCOPT_ONEHOT_TRANSPORT_FLOOR",
     "DISCOPT_NEIGHBORHOOD_TOURS",
     "DISCOPT_LOW_DIMENSION_ENGINE",
-    "DISCOPT_SHARED_SERVICE_MODELS"
+    "DISCOPT_SHARED_SERVICE_MODELS",
+    "DISCOPT_FRUSTRATED_CYCLES"
   ],
   "inline_off_origin": "a624e0f296f3314243337d429ff6e9e8b8f852d6; recorded full baseline inline fingerprint",
   "locals_fingerprints": {
