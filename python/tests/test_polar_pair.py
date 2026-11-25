@@ -1,5 +1,6 @@
 """Polar pair validity and the exported-row numerical contract."""
 
+import functools
 import math
 from fractions import Fraction as F
 import numpy as np
@@ -7,30 +8,85 @@ import pytest
 from discopt._relax.polar_pair import direction, certified_row, supports, ACTIVE
 
 
-@pytest.fixture(autouse=True)
-def dynamic_polar_entry_points(monkeypatch):
-    # Production decides at import time. These tests change switches in-process
-    # and explicitly install wrappers if the suite imported with switches off.
-    from discopt import Model
-    from discopt import solver
-    from discopt._relax import polar_pair as pp, uniform_relax
-
-    for owner, attr in ((Model, "solve"), (solver, "solve_model"),
-                        (uniform_relax, "build_uniform_relaxation")):
-        fn = getattr(owner, attr)
-        if not getattr(fn, "_polar_scoped", False):
-            monkeypatch.setattr(owner, attr, pp.scoped(fn, force=True))
-
-
-def test_disabled_decorator_keeps_original_function(monkeypatch):
+def scoped(fn):
+    """Run ``fn`` inside the scope hooks that ``Model.solve``'s entry calls."""
     from discopt._relax import polar_pair as pp
 
-    monkeypatch.delenv("DISCOPT_POLAR_PAIR_CONES", raising=False)
-    monkeypatch.delenv("DISCOPT_POLAR_SHARING", raising=False)
-    def solve(model):
-        return model
-    assert pp.scoped(solve) is solve
-    assert pp.scoped(solve, force=True).__wrapped__ is solve
+    @functools.wraps(fn)
+    def entry(model, *args, **kwargs):
+        pp.begin(model)
+        try:
+            return fn(model, *args, **kwargs)
+        finally:
+            pp.end(model)
+
+    return entry
+
+
+@pytest.fixture(autouse=True)
+def dynamic_polar_entry_points(monkeypatch):
+    # Production reads the switches at import. These tests change them
+    # in-process, so they open Model.solve's entry hooks and give direct
+    # relaxation builds the scope of a public solve.
+    from discopt._relax import polar_pair as pp, uniform_relax
+
+    monkeypatch.setattr(pp, "AVAILABLE", True)
+    monkeypatch.setattr(
+        uniform_relax, "build_uniform_relaxation", scoped(uniform_relax.build_uniform_relaxation)
+    )
+
+
+def test_switches_off_at_import_leave_the_entry_points_unwrapped():
+    import os
+    import subprocess
+    import sys
+
+    code = """
+from discopt import Model, solver
+from discopt._relax import polar_pair as pp, spatial_producer, uniform_relax
+assert not pp.AVAILABLE
+for f in (Model.solve, solver.solve_model, solver._root_relaxation_lower_bound,
+          spatial_producer.build_spatial_kernel_spec, uniform_relax.build_uniform_relaxation):
+    while f is not None:
+        assert 'polar_pair' not in f.__code__.co_filename, f
+        f = getattr(f, '__wrapped__', None)
+print('unwrapped')
+"""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("DISCOPT_POLAR")}
+    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True,
+                         text=True, check=True)
+    assert out.stdout.strip() == "unwrapped"
+
+
+@pytest.mark.parametrize("route", ["worker", "inline"])
+def test_refused_solve_keeps_the_switch_off_caller_chain(route, tmp_path):
+    # CPython 3.12's speed of unchanged code can depend on the stack position
+    # it runs at, so a refused solve must run in the frames of a solve with the
+    # switches off: the pinned chain of test_solve_frame_layout.
+    import json
+    import os
+    import pathlib
+    import subprocess
+    import sys
+
+    if sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12):
+        pytest.skip("the recorded solve-frame contract is for CPython 3.12")
+    root = pathlib.Path(__file__).parent
+    expected = json.loads((root / "solve_frame_layout.json").read_text())[route]
+    env = {k: v for k, v in os.environ.items() if not k.startswith("DISCOPT_")}
+    env.update(OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", RAYON_NUM_THREADS="1",
+               DISCOPT_POLAR_PAIR_CONES="1", DISCOPT_POLAR_SHARING="1",
+               DISCOPT_POLAR_PAIR_PERSPECTIVE="1")
+    output = tmp_path / "frames.json"
+    subprocess.run([sys.executable, str(root / "_frame_layout_probe.py"), route, str(output)],
+                   env=env, check=True, capture_output=True, text=True, timeout=90)
+    actual = json.loads(output.read_text())
+    for row in actual:
+        if row["name"] == "<module>":
+            row["file"] = "<driver>"
+        elif row["file"].endswith("/threading.py"):
+            row["file"] = "stdlib/threading.py"
+    assert actual == expected
 
 
 def test_unbounded_square_cleanup_witness_is_refused():
@@ -203,7 +259,6 @@ def test_refused_outer_solve_cannot_activate_on_inherited_bounds(monkeypatch):
     from discopt import Model
     import discopt.modeling as dm
     from discopt._relax.uniform_relax import build_uniform_relaxation
-    from discopt._relax.polar_pair import scoped
 
     monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
     outer = Model()
@@ -226,7 +281,7 @@ def test_canonicalization_budget_refuses_before_preprocessing(monkeypatch):
     from discopt import Model
     import discopt.modeling as dm
     from discopt._relax import canonical_expr as ce
-    from discopt._relax.polar_pair import scoped, ACTIVE
+    from discopt._relax.polar_pair import ACTIVE
 
     m = Model()
     x = m.continuous("x", lb=0, ub=1)
@@ -396,9 +451,9 @@ def test_admitted_solve_sets_its_time_share(monkeypatch):
     monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
     seen = []
 
-    @pp.scoped
+    @scoped
     def solve_model(model, time_limit=None):
-        pp.solve_clock_start(model, "solve_model", time_limit)
+        pp.solve_clock_start(model, "solve", time_limit)
         seen.append(pp.STATE.get().work_limit)
 
     solve_model(_matched_model(), time_limit=60.0)
@@ -406,20 +461,37 @@ def test_admitted_solve_sets_its_time_share(monkeypatch):
     assert seen == [pp.WORK_FRACTION * 60.0, math.inf]
 
 
-def test_root_relaxation_fallback_runs_without_the_feature(monkeypatch):
-    from discopt._relax import polar_pair as pp
+class _Reached(Exception):
+    pass
 
-    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
-    fallback = pp.ordinary(lambda: pp.ACTIVE.get(), force=True)
-    token = pp.ACTIVE.set(True)
-    try:
-        assert fallback() is False and pp.ACTIVE.get() is True
-    finally:
-        pp.ACTIVE.reset(token)
-    for k in ("DISCOPT_POLAR_PAIR_CONES", "DISCOPT_POLAR_SHARING"):
-        monkeypatch.delenv(k, raising=False)
-    original = lambda: None
-    assert pp.ordinary(original) is original
+
+def test_root_relaxation_fallback_and_kernel_specs_run_without_the_feature(monkeypatch):
+    from discopt import solver
+    from discopt._relax import milp_relaxation, model_utils, polar_pair as pp, spatial_producer
+
+    seen = []
+
+    def reached(*args, **kwargs):
+        seen.append(pp.ACTIVE.get())
+        raise _Reached
+
+    monkeypatch.setattr(milp_relaxation, "build_milp_relaxation", reached)
+    monkeypatch.setattr(model_utils, "flat_variable_bounds", reached)
+    model = _matched_model()
+    calls = (
+        lambda: solver._root_relaxation_lower_bound(model, np.zeros(1), np.ones(1), 1.0),
+        lambda: spatial_producer.build_spatial_kernel_spec(model),
+    )
+    for active in (True, False):
+        token = pp.ACTIVE.set(active)
+        try:
+            for call in calls:
+                with pytest.raises(_Reached):
+                    call()
+            assert pp.ACTIVE.get() is active
+        finally:
+            pp.ACTIVE.reset(token)
+    assert seen == [False, False, False, False]
 
 
 def test_orientation_key_keeps_the_signed_affine_offset(monkeypatch):
@@ -515,7 +587,6 @@ def test_node_retains_the_strongest_safe_certificate(monkeypatch, replacement_sa
     """A better vertex is insufficient when the native safe bound deteriorates."""
     import discopt.modeling as dm
     from discopt import Model
-    from discopt._relax.polar_pair import scoped
     from discopt._relax.mccormick_lp import MccormickLPRelaxer
     from discopt._relax.milp_relaxation import MilpRelaxationModel, MilpRelaxationResult
 
@@ -656,7 +727,7 @@ def test_build_reuses_recognition_without_expression_roundtrips(monkeypatch):
 
     monkeypatch.setattr(pp, "build", build)
 
-    @pp.scoped
+    @scoped
     def solve_model(model):
         build_uniform_relaxation(model)
         build_uniform_relaxation(model)
@@ -781,8 +852,7 @@ def test_term_refusal_charges_work_and_pins_the_dag(monkeypatch):
 
 @pytest.mark.parametrize("admitted", [True, False])
 @pytest.mark.parametrize("call", ["keyword", "positional", "default", "spent"])
-@pytest.mark.parametrize("entry", ["public", "direct"])
-def test_only_admitted_gate_changes_the_solve_budget(monkeypatch, admitted, call, entry):
+def test_only_admitted_gate_changes_the_solve_budget(monkeypatch, admitted, call):
     from discopt._relax import polar_pair as pp
 
     model = _matched_model()
@@ -797,12 +867,11 @@ def test_only_admitted_gate_changes_the_solve_budget(monkeypatch, admitted, call
 
     monkeypatch.setattr(pp, "prefilter", timed_gate)
 
-    @pp.scoped
     def solve_model(model, time_limit=60.0):
         start = pp.solve_clock_start(model, "solve_model")
         return max(0.0, time_limit - (clock[0] - start))
 
-    @pp.scoped
+    @scoped
     def solve(model, time_limit=60.0):
         start = pp.solve_clock_start(model, "solve")
         assert time_limit == (2.0 if call == "spent" else 60.0)
@@ -811,7 +880,7 @@ def test_only_admitted_gate_changes_the_solve_budget(monkeypatch, admitted, call
         remaining = max(0.0, time_limit - (clock[0] - start))
         return solve_model(model, time_limit=remaining)
 
-    invoke = solve if entry == "public" else solve_model
+    invoke = solve
     if call == "keyword":
         result = invoke(model, time_limit=60.0)
     elif call == "positional":
@@ -832,7 +901,7 @@ def test_feature_marker_matches_protocol(monkeypatch, capsys):
 
     monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
 
-    @pp.scoped
+    @scoped
     def solve_model(model):
         pp.STATE.get().applicable = pp.STATE.get().acted = True
 
@@ -864,7 +933,7 @@ def test_feature_marker_with_benchmark_parser(monkeypatch, capsys):
     spec.loader.exec_module(bench)
     monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
 
-    @pp.scoped
+    @scoped
     def solve_model(model):
         pp.STATE.get().applicable = pp.STATE.get().acted = True
 
@@ -1017,12 +1086,9 @@ def test_refused_streaming_keeps_switch_off_budget(monkeypatch, enabled):
     assert calls == [10.0]
 
 
-@pytest.mark.parametrize("public", [False, True])
 @pytest.mark.parametrize("route", ["direct", "gurobi"])
 @pytest.mark.parametrize("requested", [2.0, 10.0])
-def test_refused_explicit_routes_keep_switch_off_budget(
-    monkeypatch, public, route, requested
-):
+def test_refused_explicit_routes_keep_switch_off_budget(monkeypatch, route, requested):
     from discopt import Model
     import discopt.solver as solver
     from discopt.modeling.core import SolveResult
@@ -1051,18 +1117,14 @@ def test_refused_explicit_routes_keep_switch_off_budget(
     model = Model()
     x = model.continuous("x", lb=0, ub=1)
     model.minimize(x)
-    if public:
-        result = model.solve(time_limit=requested, solver=route)
-    else:
-        result = solver.solve_model(model, time_limit=requested, solver=route)
+    result = model.solve(time_limit=requested, solver=route)
     assert result.status == "time_limit"
     assert calls == [requested]
     assert pp.ENTRY_CLOCK.get() is None and pp.STATE.get() is None
     assert not pp.BLOCKED.get()
 
 
-@pytest.mark.parametrize("public", [False, True])
-def test_refused_lp_keeps_switch_off_certificate_deadline(monkeypatch, public):
+def test_refused_lp_keeps_switch_off_certificate_deadline(monkeypatch):
     """A refused LP keeps the ordinary backend and exact-certificate budgets."""
     from discopt import Model
     import discopt.solver as solver
@@ -1110,7 +1172,7 @@ def test_refused_lp_keeps_switch_off_certificate_deadline(monkeypatch, public):
     monkeypatch.setattr(solver, "_native_lp_ns_certificate", certificate)
     options = dict(time_limit=10, threads=1, deterministic=True,
                    milp_backend="native", skip_convex_check=True)
-    result = model.solve(**options) if public else solver.solve_model(model, **options)
+    result = model.solve(**options)
     assert calls == {"backend": [10.0], "certificate": [(17.5, 23.0)]}
     assert result.status == "optimal" and result.gap_certified
     assert result.objective == pytest.approx(3.0)
@@ -1188,7 +1250,7 @@ def test_refused_public_recognition_preserves_count_cache_and_budget(monkeypatch
         # needs again. The subsequent off solve must still get its warm grant.
         before = fr._ROOT_COUNT_CACHE
 
-        @pp.scoped
+        @scoped
         def solve(model):
             assert fr._ROOT_COUNT_CACHE is before
             return not pp.ACTIVE.get()
@@ -1257,7 +1319,7 @@ def test_unexpected_gate_error_refuses_but_ordinary_error_propagates(monkeypatch
     monkeypatch.setattr(owner, phase, broken)
     calls = []
 
-    @pp.scoped
+    @scoped
     def solve(model):
         calls.append(model)
         assert pp.BLOCKED.get() and not pp.ACTIVE.get()
@@ -1267,7 +1329,7 @@ def test_unexpected_gate_error_refuses_but_ordinary_error_propagates(monkeypatch
     m = _matched_model()
     assert solve(m) == "ordinary"
 
-    @pp.scoped
+    @scoped
     def solve_model(model):
         calls.append(model)
         raise ValueError("ordinary failure")
@@ -1301,7 +1363,7 @@ def test_declined_solve_releases_recognition_dag(monkeypatch):
     m.minimize(r * dm.cos(a))
     m.subject_to(r * dm.sin(a) >= -2)
 
-    @pp.scoped
+    @scoped
     def solve(model):
         gc.collect()
         assert dags and all(ref() is None for ref in dags)
@@ -1333,7 +1395,7 @@ def test_recognition_leaves_model_local_caches_unchanged(monkeypatch, vector):
 
     before = snapshot()
 
-    @pp.scoped
+    @scoped
     def solve(model):
         assert not pp.ACTIVE.get() and pp.BLOCKED.get()
         assert snapshot() == before
@@ -1377,7 +1439,7 @@ def test_builder_rows_refuse_without_copy_or_replay(monkeypatch, rows):
     monkeypatch.setattr(Model, "clone", clone)
     monkeypatch.setattr(Model, "_replay_builder", replay)
 
-    @pp.scoped
+    @scoped
     def solve(model):
         assert pp.BLOCKED.get() and not pp.ACTIVE.get()
         return "ordinary"
@@ -1444,7 +1506,7 @@ def test_prefilter_reserves_duplicate_constraint_roots(monkeypatch, rows):
     monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
     monkeypatch.setattr(Model, "clone", lambda model: pytest.fail("clone ran"))
 
-    @pp.scoped
+    @scoped
     def solve(model):
         assert pp.BLOCKED.get() and not pp.ACTIVE.get()
         assert pp.ENTRY_CLOCK.get() is pp.DEADLINE.get() is None
@@ -1549,7 +1611,7 @@ def test_foreign_owners_refuse_before_any_clone_walk(monkeypatch):
 
     monkeypatch.setattr(ser, "_children", children)
 
-    @pp.scoped
+    @scoped
     def solve(model):
         assert pp.BLOCKED.get() and not pp.ACTIVE.get()
         assert pp.ENTRY_CLOCK.get() is pp.DEADLINE.get() is None
@@ -1594,7 +1656,7 @@ def test_array_probe_refuses_without_scalar_expansion(monkeypatch, form):
                         (ce, "scalar_matmul_contraction"), (ce, "static_shape")):
         monkeypatch.setattr(owner, name, lambda *a: pytest.fail("array helper ran"))
 
-    @pp.scoped
+    @scoped
     def solve(model):
         assert pp.BLOCKED.get() and not pp.ACTIVE.get()
         assert pp.ENTRY_CLOCK.get() is pp.DEADLINE.get() is None
@@ -1749,7 +1811,7 @@ def test_scalar_probe_refuses_undeclared_variables_before_error_formatting(monke
 
     monkeypatch.setattr(Model, "_flat_var_offset", offset)
 
-    @pp.scoped
+    @scoped
     def solve(model):
         assert pp.BLOCKED.get() and not pp.ACTIVE.get()
         return "ordinary"

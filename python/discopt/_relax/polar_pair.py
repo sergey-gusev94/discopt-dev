@@ -35,6 +35,9 @@ BLOCKED = contextvars.ContextVar("discopt_polar_declined_solve", default=False)
 ENTRY_CLOCK = contextvars.ContextVar("discopt_polar_entry_clock", default=None)
 ROUTE_CLOCK = contextvars.ContextVar("discopt_polar_route_clock", default=None)
 DEADLINE = contextvars.ContextVar("discopt_polar_deadline", default=None)
+# One entry per Model.solve on the stack: None when an enclosing solve decided,
+# else the context tokens to reset, the admitted State or None, and the gate time.
+_SCOPES = contextvars.ContextVar("discopt_polar_scopes", default=())
 
 
 def enabled():
@@ -42,6 +45,10 @@ def enabled():
         os.environ.get(k) == "1"
         for k in ("DISCOPT_POLAR_SHARING", "DISCOPT_POLAR_PAIR_CONES")
     )
+
+
+# Read at import. With the switches off then, the solve entry calls nothing here.
+AVAILABLE = enabled()
 
 
 def charge(work, amount=1):
@@ -670,113 +677,88 @@ def admission(model, *, gate_start):
     return state
 
 
-def scoped(fn, *, force=False):
-    """Scope the feature to matched models, before preprocessing.
+def begin(model):
+    """Decide admission at a public solve's entry; :func:`end` closes the scope.
 
-    Disabled entry points keep their original frames. Switches must be set
-    before importing solver modules. Tests can explicitly request a wrapper
-    with ``force=True`` when changing switches within a process.
+    Called from the outermost frame of ``Model.solve``, which exists with the
+    switches off too, and returns before the solve runs. A refused solve, like
+    a solve with the switches off, therefore runs the ordinary solver in the
+    ordinary frames: CPython 3.12's speed of unchanged code can depend on the
+    call depth at which it runs, so any extra frame could change it. Only the
+    outermost solve decides; nested solves inherit its decision.
     """
-
-    if not force and not enabled():
-        return fn
-
-    @functools.wraps(fn)
-    def wrap(model, *args, **kwargs):
-        gate_start = time.perf_counter() if enabled() else 0.0
-
-        def call_with_clock():
-            if fn.__name__ not in ("solve", "solve_model"):
-                return fn(model, *args, **kwargs)
-            token = ENTRY_CLOCK.set((model, fn.__name__, gate_start))
-            deadline_token = DEADLINE.set(DEADLINE.get())
-            route_token = ROUTE_CLOCK.set(ROUTE_CLOCK.get())
-            try:
-                return fn(model, *args, **kwargs)
-            finally:
-                ENTRY_CLOCK.reset(token)
-                DEADLINE.reset(deadline_token)
-                ROUTE_CLOCK.reset(route_token)
-
-        def declined():
-            if fn.__name__ not in ("solve_model", "solve"):
-                return fn(model, *args, **kwargs)
-            elapsed = time.perf_counter() - gate_start
-            token = BLOCKED.set(True)
-            try:
-                # A refusal must retain the ordinary route budgets, including
-                # their existing setup allowances. Installing the polar clock
-                # here also installs its absolute deadline, which charges
-                # unrelated solver setup and can change a refused solve. The
-                # marker below counts the bounded gate cost separately.
-                return fn(model, *args, **kwargs)
-            finally:
-                BLOCKED.reset(token)
-                print(
-                    f"[feature] name=polarpair applicable=0 acted=0 seconds={elapsed:.6f}",
-                    file=sys.stderr,
-                    flush=True,
-                )
-
-        if not enabled() or BLOCKED.get():
-            return fn(model, *args, **kwargs)
-        previous = STATE.get()
-        if previous is not None:
-            return fn(model, *args, **kwargs)
-        try:
-            state = admission(model, gate_start=gate_start)
-        except Exception:
-            # This optional gate must fail closed on unsupported input or an
-            # unexpected recognition error. Keep the ordinary solve OUTSIDE
-            # this handler so its own diagnostics and exceptions propagate.
-            state = None
-        if state is None:
-            return declined()
-        token = STATE.set(state)
-        active = ACTIVE.set(True)
-        try:
-            return call_with_clock()
-        finally:
-            ACTIVE.reset(active)
-            STATE.reset(token)
-            print(
-                f"[feature] name=polarpair applicable={int(state.applicable)} acted={int(state.acted)} seconds={state.seconds:.6f}",
-                file=sys.stderr,
-                flush=True,
-            )
-            print(
-                f"[polarpair] build_rows={state.build_rows} support_rows={state.support_rows} builds={state.builds} capped={int(state.seconds >= state.work_limit)} stopped={int(state.stopped)} recognition_work={state.recognition_work} copy_work={state.copy_work}",
-                file=sys.stderr,
-                flush=True,
-            )
-
-    wrap._polar_scoped = True
-    return wrap
+    if not enabled() or BLOCKED.get() or STATE.get() is not None:
+        _SCOPES.set(_SCOPES.get() + (None,))
+        return
+    gate_start = time.perf_counter()
+    try:
+        state = admission(model, gate_start=gate_start)
+    except Exception:
+        # This optional gate must fail closed on unsupported input or an
+        # unexpected recognition error; the ordinary solve then runs as usual.
+        state = None
+    seconds = time.perf_counter() - gate_start
+    if state is None:
+        # A refusal keeps the ordinary route budgets, including their setup
+        # allowances: no polar clock or deadline is installed. The marker
+        # reports the bounded gate cost separately.
+        tokens = ((BLOCKED, BLOCKED.set(True)),)
+    else:
+        # The owner's solve clock starts before the gate, so the gate is
+        # charged to the solve's own time limit.
+        tokens = (
+            (STATE, STATE.set(state)),
+            (ACTIVE, ACTIVE.set(True)),
+            (ENTRY_CLOCK, ENTRY_CLOCK.set((model, "solve", gate_start))),
+            (DEADLINE, DEADLINE.set(DEADLINE.get())),
+            (ROUTE_CLOCK, ROUTE_CLOCK.set(ROUTE_CLOCK.get())),
+        )
+    _SCOPES.set(_SCOPES.get() + ((tokens, state, seconds),))
 
 
-def ordinary(fn, *, force=False):
-    """Run ``fn`` without the feature, as in a solve with the switches off.
+def end(model):
+    """Close the scope :func:`begin` opened and print the activity record."""
+    scopes = _SCOPES.get()
+    _SCOPES.set(scopes[:-1])
+    scope = scopes[-1]
+    if scope is None:
+        return
+    tokens, state, seconds = scope
+    for var, token in reversed(tokens):
+        var.reset(token)
+    if state is None:
+        print(
+            f"[feature] name=polarpair applicable=0 acted=0 seconds={seconds:.6f}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return
+    print(
+        f"[feature] name=polarpair applicable={int(state.applicable)} acted={int(state.acted)} seconds={state.seconds:.6f}",
+        file=sys.stderr,
+        flush=True,
+    )
+    print(
+        f"[polarpair] build_rows={state.build_rows} support_rows={state.support_rows} builds={state.builds} capped={int(state.seconds >= state.work_limit)} stopped={int(state.stopped)} recognition_work={state.recognition_work} copy_work={state.copy_work}",
+        file=sys.stderr,
+        flush=True,
+    )
 
-    Used for the root-relaxation fallback, which recovers a bound when the
-    search has none, so a feature LP that produced no bound does not also cost
-    the fallback, and for the native-kernel spec builds, which cannot use the
-    rows. Disabled entry points keep their original frames.
+
+def without_feature(fn, *args, **kwargs):
+    """Call ``fn`` without the feature, as in a solve with the switches off.
+
+    Used, from inside the function and only when :data:`ACTIVE` is set, for the
+    root-relaxation fallback, which recovers a bound when the search has none,
+    so a feature LP that produced no bound does not also cost the fallback, and
+    for the native-kernel spec builds, which cannot use the rows. Outside an
+    admitted solve those functions run in their ordinary frames.
     """
-
-    if not force and not enabled():
-        return fn
-
-    @functools.wraps(fn)
-    def wrap(*args, **kwargs):
-        if not ACTIVE.get():
-            return fn(*args, **kwargs)
-        token = ACTIVE.set(False)
-        try:
-            return fn(*args, **kwargs)
-        finally:
-            ACTIVE.reset(token)
-
-    return wrap
+    token = ACTIVE.set(False)
+    try:
+        return fn(*args, **kwargs)
+    finally:
+        ACTIVE.reset(token)
 
 
 def row_count():

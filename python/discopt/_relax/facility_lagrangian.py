@@ -1671,8 +1671,12 @@ class _PreparedSolve:
     """One invocation only: no recognition or mutable model state is cached."""
 
     def __init__(self, args, kwargs):
+        from discopt._relax import polar_pair
         from discopt.modeling.core import _SOLVE_DEPTH
 
+        if polar_pair.AVAILABLE:
+            # Before this feature's clock: polar-pair charges its own gate.
+            polar_pair.begin(args[0])
         self.args, self.kwargs = args, kwargs
         self.started = time.perf_counter()
         self.nested = _SOLVE_DEPTH.get() > 0
@@ -1742,6 +1746,7 @@ class _PreparedSolve:
 
     def exit(self):
         from discopt import _dissection_layouts_entry
+        from discopt._relax import polar_pair
         from discopt.modeling.core import _SOLVE_DEPTH
 
         try:
@@ -1752,6 +1757,8 @@ class _PreparedSolve:
             if _dissection_layouts_entry.AVAILABLE:
                 _dissection_layouts_entry.end(self.args[0])
         finally:
+            if polar_pair.AVAILABLE:
+                polar_pair.end(self.args[0])
             _SOLVE_DEPTH.reset(self.depth_token)
 
 
@@ -1974,16 +1981,7 @@ def enabled_solve(original):
     On selection keeps that outer frame's locals, closure and stack footprint.
     All feature preparation returns before calling the unchanged ownership
     wrapper and solve body, including full-recognition and control refusals.
-
-    With polar-pair's switches on at import, ``Model.solve`` is polar's scope
-    wrapper around the depth wrapper. Replace the depth wrapper underneath and
-    scope the result again, so the layering stays polar, depth, body.
     """
-    if getattr(original, "_polar_scoped", False):
-        from discopt._relax.polar_pair import scoped
-
-        return scoped(enabled_solve(original.__wrapped__), force=True)
-
     class Dispatch:
         def __init__(self):
             self.inner = original.__wrapped__

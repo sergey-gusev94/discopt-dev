@@ -6168,6 +6168,8 @@ def _counts_solve_depth(fn):
         token = _SOLVE_DEPTH.set(_SOLVE_DEPTH.get() + 1)
         if _dissection_layouts_entry.AVAILABLE:
             _dissection_layouts_entry.begin(self)
+        if _polar_pair.AVAILABLE:
+            _polar_pair.begin(self)
         try:
             return fn(self, *args, **kwargs)
         finally:
@@ -6175,6 +6177,8 @@ def _counts_solve_depth(fn):
                 _close_feature_bounds(self)
             if _dissection_layouts_entry.AVAILABLE:
                 _dissection_layouts_entry.end(self)
+            if _polar_pair.AVAILABLE:
+                _polar_pair.end(self)
             _SOLVE_DEPTH.reset(token)
 
     return wrapper
@@ -6893,8 +6897,8 @@ def _recover_if_else_auxes(model: "Model") -> int:
     return found
 
 
+from discopt._relax import polar_pair as _polar_pair
 from discopt._relax.polar_pair import (
-    scoped as _polar_scoped,
     current_deadline as _polar_current_deadline,
     remaining_time_limit as _polar_remaining_time_limit,
     available_time as _polar_available_time,
@@ -10037,7 +10041,6 @@ class Model:
 
     # ── Solve ──
 
-    @_polar_scoped
     @_counts_solve_depth
     @_solve_leaves_model_unchanged
     def solve(

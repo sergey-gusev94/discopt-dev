@@ -769,6 +769,13 @@ between builds and between separation passes, so it can be overshot by one of
 them. After a node LP that added rows gives no bound, the feature stops for the
 rest of the solve and that node is solved again without it, if its time allows;
 the root-relaxation fallback never uses the rows.
+The switches are read at import. The gate runs only for a public `Model.solve`,
+in hooks of its existing outermost frame that return before the solve runs, so
+a refused solve runs in exactly the frames of a solve with the switches off
+(CPython 3.12's speed of unchanged code can depend on its stack position). The
+root-relaxation fallback and the native-kernel spec builds check the feature's
+state inside the function instead of in a wrapper. Direct calls of
+`solve_model` or `build_uniform_relaxation` outside a public solve do not admit.
 The frozen baseline is unchanged.
 
 

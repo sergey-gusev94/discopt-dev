@@ -5040,10 +5040,6 @@ def _apply_partition_refinement(ctx: "_Builder", disc_state: object) -> None:
         _add_piecewise_univariate(ctx, w, v, coeff, const, _fpow_a, _fppow_a, curv_a, pts)
 
 
-from discopt._relax.polar_pair import scoped as _polar_scoped
-
-
-@_polar_scoped
 def build_uniform_relaxation(
     model: Model,
     box: Optional[tuple[np.ndarray, np.ndarray]] = None,

@@ -900,12 +900,14 @@ def test_polar_switches_at_import_keep_solve_working(switch):
     import subprocess
     import sys
 
-    # With polar-pair's switches on at import, Model.solve is polar's scope
-    # wrapper. The feature replaces the depth wrapper under it.
+    # Polar-pair's switches add no wrapper: its entry hooks run inside this
+    # feature's replacement of the depth wrapper.
     code = f"""import runpy
 import discopt.modeling as dm
 from discopt.modeling.core import Model
-assert getattr(Model.solve, '_polar_scoped', False)
+from discopt._relax import polar_pair
+assert polar_pair.AVAILABLE
+assert Model.solve.__code__.co_qualname == 'enabled_solve.<locals>.wrapper'
 m = dm.Model(); x = m.continuous('x', lb=0, ub=1); m.minimize(x)
 assert m.solve(time_limit=5).status == 'optimal'
 ns = runpy.run_path({__file__!r})
