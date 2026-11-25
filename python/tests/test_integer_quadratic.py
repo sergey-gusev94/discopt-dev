@@ -705,8 +705,9 @@ def test_a_large_exact_integer_bound_does_not_refuse():
 def test_marker_line_reports_the_gate_once_per_solve(monkeypatch, capfd):
     monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     monkeypatch.setenv("DISCOPT_INTEGER_QUADRATIC", "1")
-    # This hook runs first and would print its own refusal line.
+    # These hooks run first; dual-gap budgets would solve the model itself.
     monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "0")
+    monkeypatch.setattr("discopt.modeling.core._DUALGAP_ENABLED", False)
     model = dm.Model()
     x = model.integer("x", lb=0, ub=5)
     model.minimize((x - 2.625) ** 2)
@@ -804,6 +805,8 @@ def test_the_models_last_solve_is_a_known_point():
 
 def test_the_last_solve_reaches_the_guard_through_model_solve(monkeypatch):
     monkeypatch.setenv("DISCOPT_INTEGER_QUADRATIC", "1")
+    # Dual-gap budgets runs first and would solve the model itself.
+    monkeypatch.setattr("discopt.modeling.core._DUALGAP_ENABLED", False)
     model = dm.Model()
     x = model.integer("x", lb=0, ub=2)
     model.minimize((x - 0.25) ** 2)
