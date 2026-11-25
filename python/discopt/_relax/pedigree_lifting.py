@@ -764,11 +764,39 @@ def publish(model, p, options, r, z, L, E, A, g, nodes, stopped):
     binary64_evaluation(model)  # again: the check may have loaded or built one
     if min(flip * float(verdict.objective), zf) < lf:
         raise Refuse("contract failure: returned point below the paid bound")
+    from discopt.solvers._publication import record_feature_bound
+
+    stats = {
+        "pedigree/E_m": up(E),
+        "pedigree/g": g,
+        "pedigree/Delta": up(p.delta),
+        "pedigree/allowance": up(A),
+    }
+    if os.environ.get("DISCOPT_PEDIGREE_GRID", "0") == "1":
+        from .pedigree_grid import optimum
+
+        # paid() returned L = lower - A, so L + A is backend_bound's lower.
+        proved = optimum(model, p, options, r, z, L + A)
+        if proved is not None:
+            objective, bound, grid = proved
+            record_feature_bound("pedigree-grid", bound, model)
+            return SolveResult(
+                status="optimal",
+                objective=objective,
+                bound=bound,
+                gap=reported_gap(objective, bound),
+                x=_unpack_solution(model, r),
+                gap_certified=True,
+                bound_valid=True,
+                bound_source="bnb_tree",
+                node_count=nodes,
+                solver_stats={**stats, **grid},
+                algorithm_route="pedigree-lifting: optimal within objective-comparison precision",
+                termination="gap",
+            )
     gap = reported_gap(zf, lf)
     # The host's validator, which prepare() already applied (None: default).
     done = paid_gap_closed(z, L, options)
-    from discopt.solvers._publication import record_feature_bound
-
     record_feature_bound("pedigree-lifting", flip * lf, model)
     return SolveResult(
         status="optimal" if done else "feasible",
@@ -780,12 +808,7 @@ def publish(model, p, options, r, z, L, E, A, g, nodes, stopped):
         bound_valid=True,
         bound_source="bnb_tree",
         node_count=nodes,
-        solver_stats={
-            "pedigree/E_m": up(E),
-            "pedigree/g": g,
-            "pedigree/Delta": up(p.delta),
-            "pedigree/allowance": up(A),
-        },
+        solver_stats=stats,
         algorithm_route="pedigree-lifting: final checked HiGHS MILP",
         termination="gap" if done else stopped,
     )
