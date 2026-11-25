@@ -205,7 +205,9 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 55 -->
+<!-- live-solver-math-gates: 56 -->
+
+_55 -> 56 (2026-11-25): `DISCOPT_PEDIGREE_GRID` added default-OFF: an objective-grid certificate that publishes the checked pedigree incumbent as a proved optimum through the shared exact-optimum check; the MINLP benchmark's decision run decides it (row below)._
 
 _56 -> 55 (2026-11-24): `DISCOPT_FRUSTRATED_CYCLES` turned default-ON after its class C decision on the MINLP benchmark, for the revision that builds the certificate only when needed and no longer adopts it on the linearized MILP route: in the full run at 60 s, switch off against on, `sporttournament14` finishes where the base stops at the limit, 48 unfinished affected models get a materially better bound and none a worse one, the finished-pair time ratio is 1.003 and the gate costs 0.0714% of the solve time outside the affected set; opt out with `=0`._
 
@@ -848,6 +850,7 @@ bound progress is useful. The existing default-on cone feature is independent.
 | --- | --- | --- |
 | `DISCOPT_PEDIGREE_DEEP` | **ON by default** after the main-integration decision; opt out with `=0` before import. | The full 60-second main comparison gives two clear pedigree completion gains with no harm and outside ratio 0.999. Legacy lifting and all other main defaults are preserved. Complete exact factor certificates, paid evaluator allowances and the original final checker remain required. |
 | `DISCOPT_PEDIGREE_DEEP_BEST_CHECKED` | **ON by default** after the class G decision; opt out with `=0`. Deep route only: publishes the best point that passed the exact check in any MILP round with the largest paid bound of a completed round (the bound uses the final backend incumbent whether or not it passes), and stops HiGHS only when that paid gap closes. | The minlp-bench affected-set runs against main at 60 s and 600 s: `pedigree_sim2000` finishes optimal in about 51 s, a clear gain where main stops feasible at relative gap 1.16e-4; `pedigree_sim400` keeps status, objective, bound and nodes. No wrong result or error. |
+| `DISCOPT_PEDIGREE_GRID` | Default OFF; opt in with `=1`. After the pedigree final check passes, proves that no exactly feasible selection beats the checked incumbent by more than Delta, the distance of the binary costs to a decimal grid 1/q, when the backend gap plus Delta is at most 1/(100 q). The bound below the gap rests on the pinned HiGHS 1.15.1 premise; every other step is exact. Publishes only through the shared exact-optimum check; any refusal keeps the paid result. | Panel owed: the minlp-bench class G decision run is pending. Locally, nine of the ten pedigree models certify at q = 100, including the three that stop feasible today; pedigree_sim2000 refuses. | **Keep default OFF** until the MINLP benchmark decision. |
 
 
 ## Certified low-dimensional box engine

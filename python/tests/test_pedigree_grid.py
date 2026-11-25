@@ -1,16 +1,16 @@
 """Objective-grid certificate (DISCOPT_PEDIGREE_GRID): proof, refusals and publication."""
 
 import itertools
+import json
+import os
 import random
-import time
+import subprocess
+import sys
 from fractions import Fraction as Q
 from types import SimpleNamespace
 
-import numpy as np
 import pytest
-from discopt import Model
 from discopt._relax.pedigree_grid import grid_minimum
-from discopt._relax.pedigree_lifting import attempt, plan
 
 
 def _plan(costs, maximize=False, fixed=()):
@@ -80,70 +80,82 @@ def test_fixed_zeros_do_not_enter_delta():
     assert grid_minimum(p, Q(6), Q(6) - Q(1, 10**6)) == (Q(6), 1, Q(0))
 
 
-def _family(objective, maximize=False):
+_SCRIPT = """
+import json, os, sys, time
+import numpy as np
+from discopt import Model
+from discopt._relax.pedigree_lifting import attempt, plan
+from discopt.solvers import _publication
+
+def run(grid):
+    os.environ["DISCOPT_PEDIGREE_GRID"] = grid
     m = Model()
     x = [m.binary(f"x{i}") for i in range(3)]
-    (m.maximize if maximize else m.minimize)(objective(x))
+    m.SENSE(OBJECTIVE)
     m.subject_to(x[0] ** 2 + x[1] ** 2 + x[2] ** 2 + x[0] * x[2] + x[1] * x[2] <= 1)
     m.subject_to(x[0] + x[1] + x[2] == 1)
-    return m
+    r = attempt(m, plan(m, time.perf_counter() + 10), {}, time.perf_counter() + 10)
+    print("--- end of arm", file=sys.stderr, flush=True)
+    return dict(status=r.status, objective=r.objective, bound=r.bound,
+                certified=r.gap_certified, q=r.solver_stats.get("pedigree-grid/q"),
+                cache=bool(getattr(m, "_nlp_evaluator_cache", None)))
+
+if KNOWN:
+    # A prior solve's point, priced natively as given, lies below m - epsilon.
+    _publication.start_points = lambda *a: [np.array([2.0, 0.0, 0.0])]
+print(json.dumps([run("0"), run("1")]))
+"""
 
 
-def _attempt(m):
+def _arms(objective, maximize=False, known=False):
+    """Switch off, then on, in one fresh process (HiGHS keeps process-wide state).
+
+    Returns both results and each arm's stderr."""
     import highspy
 
     if highspy.Highs().version() != "1.15.1":
         pytest.skip("version-specific cutoff adapter")
-    p = plan(m, time.perf_counter() + 10)
-    return attempt(m, p, {}, time.perf_counter() + 10)
+    script = (
+        _SCRIPT.replace("SENSE", "maximize" if maximize else "minimize")
+        .replace("OBJECTIVE", objective)
+        .replace("KNOWN", str(known))
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", script],
+        text=True,
+        capture_output=True,
+        check=True,
+        timeout=60,
+        env={**os.environ, "DISCOPT_FEATURE_MARKERS": "1"},
+    )
+    off, on = json.loads(out.stdout.splitlines()[-1])
+    err_off, err_on, _ = out.stderr.split("--- end of arm")
+    return off, on, err_off, err_on
 
 
 @pytest.mark.parametrize("maximize", [False, True])
-def test_switch_publishes_the_proved_optimum(monkeypatch, capsys, maximize):
+def test_switch_publishes_the_proved_optimum(maximize):
     sign = -1 if maximize else 1
-    objective = lambda x: sign * (-1.25 * x[0] + x[1] + 0.5 * x[2])  # noqa: E731
-    paid = _attempt(_family(objective, maximize))
-    assert paid.objective == sign * -1.25 and paid.bound != paid.objective
-    monkeypatch.setenv("DISCOPT_PEDIGREE_GRID", "1")
-    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
-    r = _attempt(_family(objective, maximize))
-    assert "name=pedigree-grid applicable=1 acted=1" in capsys.readouterr().err
-    assert r.status == "optimal" and r.gap_certified
-    assert r.objective == r.bound == sign * -1.25
-    assert r.solver_stats["pedigree-grid/q"] == 100
+    off, on, err_off, err_on = _arms(f"{sign}*(-1.25*x[0]+x[1]+0.5*x[2])", maximize)
+    assert off["objective"] == sign * -1.25 and off["bound"] != off["objective"]
+    assert "pedigree-grid" not in err_off
+    assert "name=pedigree-grid applicable=1 acted=1" in err_on
+    assert on["status"] == "optimal" and on["certified"]
+    assert on["objective"] == on["bound"] == sign * -1.25
+    assert on["q"] == 100
 
 
-def test_off_grid_costs_keep_the_paid_result(monkeypatch, capsys):
-    objective = lambda x: -(1 / 3) * x[0] + x[1]  # noqa: E731
-    paid = _attempt(_family(objective))
-    monkeypatch.setenv("DISCOPT_PEDIGREE_GRID", "1")
-    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
-    r = _attempt(_family(objective))
-    err = capsys.readouterr().err
-    assert "name=pedigree-grid applicable=1 acted=0" in err
-    assert "[pedigree-grid] refused: objective grid margin" in err
-    assert (r.status, r.objective, r.bound) == (paid.status, paid.objective, paid.bound)
+def test_off_grid_costs_keep_the_paid_result():
+    off, on, _, err_on = _arms("-(1/3)*x[0]+x[1]")
+    assert "name=pedigree-grid applicable=1 acted=0" in err_on
+    assert "[pedigree-grid] refused: objective grid margin" in err_on
+    keys = ("status", "objective", "bound", "q")
+    assert [on[k] for k in keys] == [off[k] for k in keys]
 
 
-def test_known_point_below_the_optimum_keeps_the_paid_result(monkeypatch, capsys):
-    from discopt.solvers import _publication
-
-    objective = lambda x: -x[0] + x[1]  # noqa: E731
-    paid = _attempt(_family(objective))
-    monkeypatch.setenv("DISCOPT_PEDIGREE_GRID", "1")
-    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
-    # A prior solve's point, priced natively as given, lies below m - epsilon.
-    monkeypatch.setattr(_publication, "start_points", lambda *a: [np.array([2.0, 0.0, 0.0])])
-    m = _family(objective)
-    r = _attempt(m)
-    assert "[pedigree-grid] refused: exact-optimum publication check" in capsys.readouterr().err
-    assert (r.status, r.objective, r.bound) == (paid.status, paid.objective, paid.bound)
-    assert not getattr(m, "_nlp_evaluator_cache", None)
-
-
-def test_switch_off_prints_no_grid_marker(monkeypatch, capsys):
-    monkeypatch.delenv("DISCOPT_PEDIGREE_GRID", raising=False)
-    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
-    r = _attempt(_family(lambda x: -x[0] + x[1]))
-    assert "pedigree-grid" not in capsys.readouterr().err
-    assert r.bound < r.objective == -1
+def test_known_point_below_the_optimum_keeps_the_paid_result():
+    off, on, _, err_on = _arms("-x[0]+x[1]", known=True)
+    assert "[pedigree-grid] refused: exact-optimum publication check" in err_on
+    keys = ("status", "objective", "bound", "q")
+    assert [on[k] for k in keys] == [off[k] for k in keys]
+    assert not on["cache"]
