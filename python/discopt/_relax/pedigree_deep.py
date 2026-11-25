@@ -29,6 +29,7 @@ from .pedigree_lifting import (
     Refuse,
     SumExpression,
     UnaryOp,
+    Unfinished,
     Variable,
     VarType,
     exact,
@@ -66,6 +67,68 @@ class Pricing:
     retained: dict
 
 
+class BestChecked:
+    """DISCOPT_PEDIGREE_DEEP_BEST_CHECKED=1: one prepare() call's carried pair.
+
+    point is (z, r), the lowest exact objective of any backend incumbent, in
+    any round, whose rounding r passed every exact original row and the packed
+    quadratic; a later failing or unreadable point never clears it. lower is
+    (L, E, A) of the largest paid bound of a completed round. Each round's
+    bound is valid: pricing only adds valid chords, so every round relaxes
+    the same original set. Nothing is passed into the backend.
+    """
+
+    def __init__(self):
+        self.point = None
+        self.lower = None
+        self.nodes = 0  # of the last backend solve
+        self.g = None
+
+    def offer(self, z, r):
+        if self.point is None or z < self.point[0]:
+            self.point = (z, np.array(r, dtype=float))
+
+    def close_round(self, p, options, raw, reported, dual, g):
+        """The end of one round: the pair to publish, or a refusal."""
+        self.g = g
+        r = legacy.backend_incumbent(p, raw, reported, dual)
+        z, E = legacy.incumbent_objective(p, r, reported)
+        L, A = legacy.backend_bound(p, z, E, dual, g)
+        if self.lower is None or L > self.lower[0]:
+            self.lower = (L, E, A)
+        failure = None
+        try:
+            legacy.exact_check(p, r)
+        except Refuse as exc:
+            failure = exc
+        else:
+            self.offer(z, r)
+        if self.point is None:
+            raise failure
+        z_c, r_c = self.point
+        L, E, A = self.lower
+        if L > z_c:
+            raise Refuse("contract failure: paid bound above the checked incumbent")
+        if failure is not None and not legacy.paid_gap_closed(z_c, L, options):
+            if isinstance(failure, PointRefusal):
+                raise failure  # prices as on main
+            # Another original row failed: there is nothing to price, and the
+            # loop exit publishes the carried pair as feasible.
+            raise Unfinished(str(failure)) from failure
+        return r_c, z_c, L, E, A
+
+    def publish(self, model, p, options, deadline):
+        """The carried pair when a later round or its pricing is unfinished."""
+        if self.point is None or self.lower is None:
+            return None
+        z_c, r_c = self.point
+        L, E, A = self.lower
+        if L > z_c:
+            raise Refuse("contract failure: paid bound above the checked incumbent")
+        stopped = "time_limit" if time.perf_counter() >= deadline else "unresolved"
+        return legacy.publish(model, p, options, r_c, z_c, L, E, A, self.g, self.nodes, stopped)
+
+
 class Budget:
     def __init__(self, deadline):
         self.deadline = deadline
@@ -79,7 +142,7 @@ class Budget:
                 f"deep work or construction deadline: work={self.work}, visits={self.visits}, "
                 f"remaining={self.deadline - time.perf_counter():.3f}"
             )
-            raise Refuse(reason)
+            raise Unfinished(reason)
 
     def visit(self):
         self.visits += 1
@@ -835,17 +898,30 @@ def prepare(signature, args, kwargs):
         resolved = legacy.resolved_options(options, explicit, limit)
         applicable = True
         p.deep_budget.deadline = deadline
+        if os.environ.get("DISCOPT_PEDIGREE_DEEP_BEST_CHECKED", "1") == "1":
+            p.deep_carry = BestChecked()
         mip_rounds = 0
         while True:
             p.deep_rounds_left -= 1
             mip_rounds += 1
             try:
-                result = legacy.attempt(model, p, resolved, deadline)
-                acted = result is not None
-                break
-            except PointRefusal as failed:
-                if p.deep_rounds_left <= 0 or not price_point(p, failed.point, deadline):
+                try:
+                    result = legacy.attempt(model, p, resolved, deadline)
+                    acted = result is not None
+                    break
+                except PointRefusal as failed:
+                    if p.deep_rounds_left <= 0 or not price_point(p, failed.point, deadline):
+                        raise
+            except (PointRefusal, Unfinished):
+                # An unpriceable point, the round quota, the budget, the
+                # deadline, a round without incumbent or a final point that
+                # fails an affine original row: the carried pair.
+                carry = getattr(p, "deep_carry", None)
+                result = None if carry is None else carry.publish(model, p, resolved, deadline)
+                if result is None:
                     raise
+                acted = True
+                break
         result.algorithm_route = "pedigree-lifting: checked deep lattice MILP"
         result.solver_stats.update(
             {
@@ -943,9 +1019,15 @@ def install_checked_gap_stop(h, p, options, g):
 
     The returned point is checked again by the ordinary final adapter. A cached
     valid point is useful only while it is still the backend's best objective.
+    With p.deep_carry (DISCOPT_PEDIGREE_DEEP_BEST_CHECKED=1) the stop instead
+    tests the paid gap of the carried checked point against the bound of
+    backend_bound on the backend's current incumbent, so it stops only where
+    the round would publish a finished result.
     """
     from discopt.solvers._gap import reported_gap
 
+    carry = getattr(p, "deep_carry", None)
+    terms = []  # _paid_terms(p), computed once on first use
     cached = []
     flip = -1 if p.maximize else 1
     box_lower = flip * p.objective.get((), Q(0)) + sum(
@@ -956,7 +1038,7 @@ def install_checked_gap_stop(h, p, options, g):
     relative = options.get("gap_tolerance", 1e-4)
 
     def stop(event):
-        if not cached:
+        if not cached or (carry is not None and carry.point is None):
             return
         z, error, reported = cached[0]
         best = float(event.data_out.mip_primal_bound)
@@ -968,6 +1050,19 @@ def install_checked_gap_stop(h, p, options, g):
         ):
             return
         if dual > best + 1e-6 * max(1.0, abs(best)):
+            return
+        if carry is not None:
+            try:
+                if not terms:
+                    terms.append(legacy._paid_terms(p))
+                lower = legacy.backend_bound(p, z, error, dual, g, terms[0])[0]
+            except Refuse:
+                return
+            if carry.lower is not None:
+                lower = max(lower, carry.lower[0])
+            z_c = carry.point[0]
+            if lower <= z_c and legacy.paid_gap_closed(z_c, lower, options):
+                event.interrupt()
             return
         # A stopping rule only: the published bound pays its allowance and the
         # final status uses the host's gap test on that pair, so stopping on
@@ -984,12 +1079,24 @@ def install_checked_gap_stop(h, p, options, g):
             # Cache a checked point even before the backend has its first dual.
             # The interrupt test itself still requires the current backend bound.
             check_bound = min(float(box_lower), dual) if math.isfinite(dual) else float(box_lower)
-            _, z, _, error, _ = legacy.final_check(
-                p, np.asarray(event.data_out.mip_solution), reported, check_bound, g
-            )
+            raw = np.asarray(event.data_out.mip_solution)
+            if carry is None:
+                _, z, _, error, _ = legacy.final_check(p, raw, reported, check_bound, g)
+            else:
+                # The latest incumbent bounds the pruning threshold whether or
+                # not it passes; only a passing one joins the carried pair.
+                r = legacy.backend_incumbent(p, raw, reported, check_bound)
+                z, error = legacy.incumbent_objective(p, r, reported)
         except (Refuse, ValueError, IndexError, OverflowError):
             return
         cached.append((z, error, reported))
+        if carry is not None:
+            try:
+                legacy.exact_check(p, r)
+            except Refuse:
+                pass
+            else:
+                carry.offer(z, r)
         stop(event)
 
     h.cbMipImprovingSolution.subscribe(improving)

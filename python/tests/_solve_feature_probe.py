@@ -129,6 +129,8 @@ def bound(*args, **kwargs):
 nuclear.eigenvalue_bound = bound
 if hasattr(core, "_lowdim_try_solve"):
     observe(core, "_lowdim_try_solve", "DISCOPT_LOW_DIMENSION_ENGINE")
+if hasattr(core, "_station_try_solve"):
+    observe(core, "_station_try_solve", "DISCOPT_SHARED_SERVICE_MODELS")
 observe(shared_service, "prepare", "DISCOPT_SHARED_SERVICE_PERSPECTIVE")
 observe(frustrated, "prepare", "DISCOPT_FRUSTRATED_CYCLES")
 observe(chordal, "prepare", "DISCOPT_CHORDAL_SHOR")
@@ -199,6 +201,7 @@ def solve():
     return m.solve(**options) if entry == "model" else solver.solve_model(m, **options)
 
 marker = {"DISCOPT_LOW_DIMENSION_ENGINE": "low-dimension-engine",
+              "DISCOPT_SHARED_SERVICE_MODELS": "shared-service-models",
               "DISCOPT_NUCLEAR_ROOT_BOUNDS": "nuclear-root-bounds",
               "DISCOPT_FRUSTRATED_CYCLES": "frustrated-cycles",
               "DISCOPT_SHARED_SERVICE_PERSPECTIVE": "shared-service-perspective",

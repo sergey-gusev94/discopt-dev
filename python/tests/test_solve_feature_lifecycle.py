@@ -11,7 +11,8 @@ from discopt import _solve_features as features
 FLAGS = features.OWNERSHIP_FEATURES + (features.COMPOSITE, features.FRACTIONAL)
 # Independent of the production list: omitting a feature must not omit its case.
 OWNERSHIP_SWITCHES = (features.SHARED_SERVICE, features.TRIM_LOSS, features.NUCLEAR,
-                      features.CHORDAL, features.FRUSTRATED, features.LOWDIM)
+                      features.CHORDAL, features.FRUSTRATED, features.LOWDIM,
+                      features.STATION)
 NON_COMPOSITE = tuple(flag for flag in FLAGS if flag != features.COMPOSITE)
 
 

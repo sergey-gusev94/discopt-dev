@@ -4,8 +4,8 @@
 
 Set `DISCOPT_NUCLEAR_ROOT_BOUNDS`, `DISCOPT_SHARED_SERVICE_PERSPECTIVE`,
 `DISCOPT_FRUSTRATED_CYCLES`, `DISCOPT_TRIM_LOSS_CELLS`, `DISCOPT_CHORDAL_SHOR`,
-`DISCOPT_COMPOSITE_ENVELOPES` and `DISCOPT_FRACTIONAL_HOMOGENIZATION` before the
-first `import discopt`. Their shared availability snapshot lives in
+`DISCOPT_COMPOSITE_ENVELOPES`, `DISCOPT_FRACTIONAL_HOMOGENIZATION` and
+`DISCOPT_SHARED_SERVICE_MODELS` before the first `import discopt`. Their shared availability snapshot lives in
 [`_solve_features.py`](../../python/discopt/_solve_features.py). A startup-off
 feature stays off for the whole process; enabling it requires a fresh process.
 A startup-on feature can be disabled and re-enabled between solves. This rule
@@ -206,6 +206,18 @@ this document has said since its first pass that **that is itself the finding**,
 in the audit.
 
 <!-- live-solver-math-gates: 57 -->
+
+_58 -> 57 (2026-11-24): `DISCOPT_SHARED_SERVICE_MODELS` turned default-ON after its class G decision on the MINLP benchmark: in the full run at 60 s, switch off against on, the station proof finishes 18 of the 26 sssd models optimal at the root, 13 of them where the ordinary search stops at the limit, with no loss and outside time ratio 1.000; opt out with `=0`._
+
+_57 -> 58 (2026-11-23): `DISCOPT_SHARED_SERVICE_MODELS` added default-OFF: an exact station-pattern proof published only through the shared exact-optimum check; decision run pending._
+
+_58 -> 57 (2026-11-24): `DISCOPT_ALLOCATION_EXACT_SEARCH` turned default-ON after its class G decision on the MINLP benchmark: all 28 squfl models finish optimal at 60 s with the proved optimum, 20 of them where main stops at the limit, with no loss and no change outside the class; opt out with `=0`._
+
+_57 -> 58 (2026-11-23): `DISCOPT_ALLOCATION_EXACT_SEARCH` added default-OFF: an exact search over openings for private quadratic allocation, awaiting its benchmark decision (row under Allocation projection root revision)._
+
+_58 -> 57 (2026-11-24): `DISCOPT_PEDIGREE_DEEP_BEST_CHECKED` turned default-ON after its class G decision on the MINLP benchmark: `pedigree_sim2000` finishes optimal at 60 s and 600 s where main stops feasible, and `pedigree_sim400` is unchanged; opt out with `=0`._
+
+_57 -> 58 (2026-11-24): `DISCOPT_PEDIGREE_DEEP_BEST_CHECKED` added default-OFF; the MINLP benchmark's decision run decides it (row below)._
 
 _58 -> 57 (2026-11-18): `DISCOPT_TERMWISE_CONVEXITY` returned to default-ON: a tighter sound evaluation-error charge (split log arguments, fixed-point log enclosure) restores the arki0019–arki0021 proofs, and the 60 s affected-set decision found three clear gains and no losses; opt out with `=0`._
 
@@ -807,6 +819,7 @@ bound progress is useful. The existing default-on cone feature is independent.
 | Gate | Scope | Evidence | Verdict |
 | --- | --- | --- | --- |
 | `DISCOPT_ALLOCATION_PROJECTION_MASTER` | Independent tolerance-paid root floor for private positive quadratic allocation | Certificate, accepted-point, frame and main-reference off checks; five materially better unfinished bounds at 600 seconds, with finished-model overhead | **Off, available; default off.** |
+| `DISCOPT_ALLOCATION_EXACT_SEARCH` | Exact search over openings for the same class, publishing a proved optimum with a checked rational witness | Rational-enumeration, margin, refusal and end-to-end tests; local off-check. The minlp-bench full run at 60 s, switch off against on: all 28 squfl models finish optimal with the proved optimum, 20 clear gains (all 14 perspective and six plain models), finished-pair time ratio 0.111, no clear loss, outside time ratio 1.001. | **ON by default** after the class G decision; opt out with `=0`. |
 ## Exact Boolean levels
 
 | Flag | Behavior | Evidence | Verdict |
@@ -824,6 +837,7 @@ bound progress is useful. The existing default-on cone feature is independent.
 | Flag | State | Evidence and scope |
 | --- | --- | --- |
 | `DISCOPT_PEDIGREE_DEEP` | **ON by default** after the main-integration decision; opt out with `=0` before import. | The full 60-second main comparison gives two clear pedigree completion gains with no harm and outside ratio 0.999. Legacy lifting and all other main defaults are preserved. Complete exact factor certificates, paid evaluator allowances and the original final checker remain required. |
+| `DISCOPT_PEDIGREE_DEEP_BEST_CHECKED` | **ON by default** after the class G decision; opt out with `=0`. Deep route only: publishes the best point that passed the exact check in any MILP round with the largest paid bound of a completed round (the bound uses the final backend incumbent whether or not it passes), and stops HiGHS only when that paid gap closes. | The minlp-bench affected-set runs against main at 60 s and 600 s: `pedigree_sim2000` finishes optimal in about 51 s, a clear gain where main stops feasible at relative gap 1.16e-4; `pedigree_sim400` keeps status, objective, bound and nodes. No wrong result or error. |
 
 
 ## Certified low-dimensional box engine
@@ -831,3 +845,9 @@ bound progress is useful. The existing default-on cone feature is independent.
 | Flag | Mechanism and evidence | Measurement | Verdict |
 |---|---|---|---|
 | `DISCOPT_LOW_DIMENSION_ENGINE` | Row-free box proof with at most three continuous coordinates; shared exact-optimum publication, known-point checks and final bound guard; refuses inside recentred twins. | The baseline comparison gives six clear reduced-kriging gains; the publication adaptation changes the precision and requires a main-based comparison. | Default ON after the baseline decision; the semantic publication adaptation awaits its main-based comparison and the coordinator's merge. |
+
+## Station-pattern proofs
+
+| Flag | Mechanism | Evidence | Verdict |
+| --- | --- | --- | --- |
+| `DISCOPT_SHARED_SERVICE_MODELS` | Exact station-pattern proof of the optimum of a complete single-sourced shared-service model, run in the solve owner before any step that changes the model. It publishes only a proved optimum with a checked witness through the shared exact-optimum check, and otherwise changes nothing. | Kernel, certificate, witness and refusal tests; local off-check. The minlp-bench full run at 60 s, switch off against on: 18 of the 26 sssd models finish optimal at the root with the proved optimum, 13 clear gains, finished-pair time ratio 0.299, no clear loss, outside time ratio 1.000; the other 8 refuse on a work limit and continue unchanged. | **ON by default** after the class G decision; opt out with `=0`. |
