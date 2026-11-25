@@ -153,25 +153,54 @@ def test_proof_matches_enumeration_and_witness_is_exact(form):
     assert not sp.check_witness(model, source, x, optimum)
 
 
+@pytest.mark.parametrize("pool", [False, True])
 @pytest.mark.parametrize("seed", range(6))
-def test_proof_matches_enumeration_on_random_data(seed):
+def test_proof_matches_enumeration_on_random_data(seed, pool):
     items, costs = random_data(seed)
     model = service_model(seed % 4, items, costs)
     source = sp.capture(model)
-    optimum, choice = sp.prove(source, sp.Work(time.perf_counter() + 60))
+    optimum, choice = sp.prove(source, sp.Work(time.perf_counter() + 60, pool=pool))
     assert optimum == enumerate_optimum(items, costs)
     assert sp.check_witness(model, source, sp.point(source, choice), optimum)
 
 
+@pytest.mark.parametrize("pool", [False, True])
 @pytest.mark.parametrize("seed", range(10))  # ceilings bind at seeds 1 and 9
-def test_proof_matches_enumeration_with_service_bounds(seed):
+def test_proof_matches_enumeration_with_service_bounds(seed, pool):
     items, costs, service, modes = random_bounded_data(seed)
     model = service_model(seed % 4, items, costs, service=service, modes=modes)
     source = sp.capture(model)
     assert [(st.lo, st.hi) for st in source.stations] == service
-    optimum, choice = sp.prove(source, sp.Work(time.perf_counter() + 60))
+    optimum, choice = sp.prove(source, sp.Work(time.perf_counter() + 60, pool=pool))
     assert optimum == enumerate_optimum(items, costs, service, modes)
     assert sp.check_witness(model, source, sp.point(source, choice), optimum)
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_pool_start_over_every_pattern_finds_the_optimum(seed):
+    """Given every feasible pattern, the pool start is the enumerated optimum,
+    at any item prices, and its value is the exact cost of its choice."""
+    items, costs, service, modes = random_bounded_data(seed)
+    source = sp.capture(service_model(seed % 4, items, costs, service=service, modes=modes))
+    work = sp.Work(time.perf_counter() + 60, pool=True)
+    chosen, upper = sp._greedy(source, work)
+    pool = {}
+    for j, st in enumerate(source.stations):
+        for k in range(-1, len(st.modes)):
+            for r in range(len(items) + 1):
+                for subset in itertools.combinations(range(len(items)), r):
+                    value = sp.cost(st, k, subset)
+                    if value is not None:
+                        pool[(j, k, subset)] = value
+    rng = random.Random(seed)
+    pi = [Q(rng.randint(-20, 20), 4) for _ in items]
+    choice, value = sp._pool_start(source, pool, pi, chosen, upper, work)
+    best = enumerate_optimum(items, costs, service, modes)
+    assert value == best <= upper
+    total = source.offset + sum(
+        (sp.cost(st, k, subset) for st, (k, subset) in zip(source.stations, choice)), Q(0)
+    )
+    assert total == value
 
 
 @pytest.mark.parametrize("seed", range(4))

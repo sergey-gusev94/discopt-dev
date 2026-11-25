@@ -39,6 +39,9 @@ MAX_PATTERNS = 100_000
 MAX_ITEMS = 128
 #: Exact supports per mode, at the loads C(1 - 2^(-h/4)).
 SUPPORTS = 24
+#: Search nodes of the pool start (switch ``DISCOPT_SHARED_SERVICE_MODELS_POOL``),
+#: at most. With the pool start, the setup budget also doubles.
+POOL_NODES = NODE_LIMIT // 20
 
 
 class Refuse(Exception):
@@ -53,14 +56,16 @@ def require(ok, reason):
 class Work:
     """Setup units, search nodes and the deadline of one attempt."""
 
-    def __init__(self, deadline):
+    def __init__(self, deadline, pool=False):
         self.deadline = deadline
         self.setup = 0
         self.nodes = 0
+        self.pool = pool
+        self.setup_limit = 2 * SETUP_LIMIT if pool else SETUP_LIMIT
 
     def charge(self, count=1):
         self.setup += count
-        require(self.setup <= SETUP_LIMIT, "setup budget")
+        require(self.setup <= self.setup_limit, "setup budget")
         require(time.perf_counter() < self.deadline, "deadline")
 
     def tick(self, count=1):
@@ -429,7 +434,11 @@ def _prices(source, chosen, work):
                     pool[(j, k, (i,))] = value
     pi = None
     for _ in range(ROUNDS):
-        if work.nodes >= PROPOSAL_NODES and pi is not None:
+        # With the pool start, proposals also stop at three quarters of the
+        # setup budget, leaving the rest to the exact phase.
+        if pi is not None and (
+            work.nodes >= PROPOSAL_NODES or work.pool and work.setup >= work.setup_limit * 3 // 4
+        ):
             break
         keys = sorted(pool)
         work.charge(len(keys) * (n + 2))
@@ -440,7 +449,7 @@ def _prices(source, chosen, work):
             rows.extend(subset)
             cols.extend([col] * len(subset))
         A = csc_matrix((np.ones(len(rows)), (rows, cols)), shape=(n + len(stations), len(keys)))
-        iterations = SETUP_LIMIT - work.setup
+        iterations = work.setup_limit - work.setup
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             result = linprog(
@@ -470,7 +479,53 @@ def _prices(source, chosen, work):
         if len(pool) == old:
             break
     require(pi is not None, "proposal prices")
-    return [Q(v) for v in pi]
+    return [Q(v) for v in pi], pool
+
+
+def _pool_start(source, pool, pi, chosen, upper, work):
+    """The cheapest choice among the proposal patterns, if cheaper than ``chosen``.
+
+    The patterns are priced exactly at the final item prices, and the exact
+    cover kernel searches them within ``POOL_NODES`` nodes; an unfinished
+    search keeps the cheapest choice it found. The choice only lowers the
+    upper bound that sets the list thresholds; it proves nothing.
+    """
+    from discopt._rust import service_cover
+
+    stations, n = source.stations, source.items
+    keys = sorted(pool)
+    work.charge(len(keys) * (n + 1))
+    reduced = [pool[key] - sum((pi[i] for i in key[2]), Q(0)) for key in keys]
+    mu = [None] * len(stations)
+    for (j, _, _), value in zip(keys, reduced):
+        if mu[j] is None or value < mu[j]:
+            mu[j] = value
+    lower = source.offset + sum(pi, Q(0)) + sum(mu, Q(0))
+    if lower >= upper:
+        return chosen, upper
+    patterns = []
+    for (j, _, items), value in zip(keys, reduced):
+        e = value - mu[j]
+        patterns.append((j, list(items), str(e.numerator), str(e.denominator)))
+    gap = upper - lower
+    answer, nodes, _ = service_cover(
+        n,
+        len(stations),
+        patterns,
+        (str(gap.numerator), str(gap.denominator)),
+        _remaining(work),
+        min(POOL_NODES, NODE_LIMIT - work.nodes - 1),
+    )
+    work.tick(nodes)
+    if answer is None:
+        return chosen, upper
+    num, den, picks = answer
+    winner = [keys[p] for p in picks]
+    require(sorted(j for j, _, _ in winner) == list(range(len(stations))), "pool cover")
+    require(sorted(i for _, _, items in winner for i in items) == list(range(n)), "pool cover")
+    value = source.offset + sum((cost(stations[j], k, items) for j, k, items in winner), Q(0))
+    require(value == lower + Q(int(num), int(den)) and value < upper, "pool cover")
+    return [(k, items) for _, k, items in sorted(winner)], value
 
 
 # --- Exact pricing and threshold lists ------------------------------------------------
@@ -668,7 +723,11 @@ def prove(source, work):
     stations, n = source.stations, source.items
     require(0 < n <= MAX_ITEMS and stations, "model size")
     chosen, upper = _greedy(source, work)
-    pi = _prices(source, chosen, work)
+    pi, pool = _prices(source, chosen, work)
+    if work.pool:
+        chosen, upper = _pool_start(source, pool, pi, chosen, upper, work)
+    # Release the proposal patterns before the lists grow.
+    del pool
     exact = [_Station(st, pi) for st in stations]
     mu = [_station_minimum(e, work) for e in exact]
     lower = source.offset + sum(pi, Q(0)) + sum(mu, Q(0))
@@ -863,10 +922,12 @@ def _attempt(
     import numpy as np
 
     from discopt.modeling.core import SolveResult
+    from discopt.solver_tuning import _env_flag
     from discopt.solvers._gap import reported_gap
     from discopt.solvers._publication import closing_epsilon, exact_optimum
 
-    work = Work(started + allowance)
+    pool = _env_flag("DISCOPT_SHARED_SERVICE_MODELS_POOL", default=False)
+    work = Work(started + allowance, pool=pool)
     try:
         source = capture(model)
         matched.append(True)

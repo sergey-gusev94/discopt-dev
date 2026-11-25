@@ -205,7 +205,9 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 55 -->
+<!-- live-solver-math-gates: 56 -->
+
+_55 -> 56 (2026-11-25): `DISCOPT_SHARED_SERVICE_MODELS_POOL` added default-OFF: the station proof starts from the cheapest choice among its proposal patterns and has twice the setup budget; decision run pending._
 
 _56 -> 55 (2026-11-24): `DISCOPT_FRUSTRATED_CYCLES` turned default-ON after its class C decision on the MINLP benchmark, for the revision that builds the certificate only when needed and no longer adopts it on the linearized MILP route: in the full run at 60 s, switch off against on, `sporttournament14` finishes where the base stops at the limit, 48 unfinished affected models get a materially better bound and none a worse one, the finished-pair time ratio is 1.003 and the gate costs 0.0714% of the solve time outside the affected set; opt out with `=0`._
 
@@ -861,3 +863,4 @@ bound progress is useful. The existing default-on cone feature is independent.
 | Flag | Mechanism | Evidence | Verdict |
 | --- | --- | --- | --- |
 | `DISCOPT_SHARED_SERVICE_MODELS` | Exact station-pattern proof of the optimum of a complete single-sourced shared-service model, run in the solve owner before any step that changes the model. It publishes only a proved optimum with a checked witness through the shared exact-optimum check, and otherwise changes nothing. | Kernel, certificate, witness and refusal tests; local off-check. The minlp-bench full run at 60 s, switch off against on: 18 of the 26 sssd models finish optimal at the root with the proved optimum, 13 clear gains, finished-pair time ratio 0.299, no clear loss, outside time ratio 1.000; the other 8 refuse on a work limit and continue unchanged. | **ON by default** after the class G decision; opt out with `=0`. |
+| `DISCOPT_SHARED_SERVICE_MODELS_POOL` | Starts the station proof from the cheapest choice among the patterns its proposal rounds collected, found by the exact cover kernel at the final item prices within 100000 nodes, and doubles its setup budget. The start only lowers the upper bound that sets the list thresholds; the proof and its publication are unchanged. | Local: with it on, sssd22-08 is proved in both forms and the other proved models keep their optimum with fewer nodes; sssd20-04, sssd25-04 and sssd25-08 still refuse on the node budget. Decision run pending. | **OFF by default** until the decision run. |
