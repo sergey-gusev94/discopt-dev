@@ -762,8 +762,14 @@ moves its root bound. Matched angle-row transfer and chord supports remain
 deferred until their source-row acceptance allowances can be certified. This is bound evidence, not a timing claim. The
 feature-on suite, native affected census, off-checks and side-by-side campaign
 decided off, available: switch it on for small and medium AC power-flow models in polar form. Original nonlinear
-rows remain checked. The known argument-reduction issue #2190 is avoided with a
-scoped [-1,1] policy before preprocessing. The frozen baseline is unchanged.
+rows remain checked. The rows use no trigonometric range, so admitted solves keep
+the ordinary interval enclosures, engine routes and LP paths. Row building and
+support separation spend about a tenth of the time limit: the cap is checked
+between builds and between separation passes, so it can be overshot by one of
+them. After a node LP that added rows gives no bound, the feature stops for the
+rest of the solve and that node is solved again without it, if its time allows;
+the root-relaxation fallback never uses the rows.
+The frozen baseline is unchanged.
 
 
 | Flag | Structural action | Evidence | Verdict |

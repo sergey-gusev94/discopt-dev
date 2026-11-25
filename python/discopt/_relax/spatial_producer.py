@@ -139,6 +139,12 @@ def _blf_full_support_enabled() -> bool:
 _LP_INF = 1e20
 
 
+from discopt._relax.polar_pair import ordinary as _polar_ordinary
+
+
+# The kernel declines sine and cosine, so polar-pair rows would only make the
+# spec builds of an admitted model slower than the ordinary ones.
+@_polar_ordinary
 def build_spatial_kernel_spec(
     model, bounds: Optional[tuple] = None, deadline: Optional[float] = None
 ) -> Optional[dict]:
