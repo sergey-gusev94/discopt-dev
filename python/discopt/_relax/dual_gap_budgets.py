@@ -1121,6 +1121,9 @@ def step(model, time_limit, gap_tolerance, abs_gap_tolerance, allowed=True):
         # A default-on exact proof for another model class; setting its switch
         # selects no solver configuration.
         "DISCOPT_SHARED_SERVICE_MODELS",
+        # Default-on certified rows that pump networks receive; setting the
+        # switch selects no solver configuration.
+        "DISCOPT_PUMP_FLOORS",
         # A default-on certificate for signed unit-box quadratics; setting its
         # switch selects no solver configuration.
         "DISCOPT_FRUSTRATED_CYCLES",

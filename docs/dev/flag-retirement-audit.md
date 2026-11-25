@@ -205,9 +205,11 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 56 -->
+<!-- live-solver-math-gates: 55 -->
 
-_57 -> 56 (2026-11-24): `DISCOPT_FRUSTRATED_CYCLES` turned default-ON after its class C decision on the MINLP benchmark, for the revision that builds the certificate only when needed and no longer adopts it on the linearized MILP route: in the full run at 60 s, switch off against on, `sporttournament14` finishes where the base stops at the limit, 48 unfinished affected models get a materially better bound and none a worse one, the finished-pair time ratio is 1.003 and the gate costs 0.0714% of the solve time outside the affected set; opt out with `=0`._
+_56 -> 55 (2026-11-24): `DISCOPT_FRUSTRATED_CYCLES` turned default-ON after its class C decision on the MINLP benchmark, for the revision that builds the certificate only when needed and no longer adopts it on the linearized MILP route: in the full run at 60 s, switch off against on, `sporttournament14` finishes where the base stops at the limit, 48 unfinished affected models get a materially better bound and none a worse one, the finished-pair time ratio is 1.003 and the gate costs 0.0714% of the solve time outside the affected set; opt out with `=0`._
+
+_57 -> 56 (2026-11-24): `DISCOPT_PUMP_FLOORS` turned default-ON after its class C decision on the MINLP benchmark: with the rows certified on the searched model, the 600 s affected-set run materially raises the bounds of all seven unfinished waterno2 models with none worse, and the full 60 s run has outside time ratio 1.001; opt out with `=0`._
 
 _58 -> 57 (2026-11-24): `DISCOPT_SHARED_SERVICE_MODELS` turned default-ON after its class G decision on the MINLP benchmark: in the full run at 60 s, switch off against on, the station proof finishes 18 of the 26 sssd models optimal at the root, 13 of them where the ordinary search stops at the limit, with no loss and outside time ratio 1.000; opt out with `=0`._
 
@@ -724,7 +726,7 @@ Opt out with `DISCOPT_MIX_FIX=0`.
 
 | Flag | State | Reason and owner |
 | --- | --- | --- |
-| `DISCOPT_PUMP_FLOORS` | **OFF by default** | Certified affinity-law pump and station-friction rows. Enabled after the class C MINLP benchmark decision, then switched off pending a fix: the rows do not yet cover the search tree's checks of the factorable-lifted model or of the recentred model. Opt in with `=1`. |
+| `DISCOPT_PUMP_FLOORS` | **ON by default** | Certified affinity-law pump and station-friction rows. They are certified on the model the tree searches, pay its row threshold, and are withheld from a search that no longer checks their premise rows. Turned on after the class C MINLP benchmark decision on that revision: at 600 s all seven unfinished waterno2 models have materially stronger bounds and none is worse; outside the affected set the time ratio is 1.001. Opt out with `=0`. |
 
 | Gate | Structural class and evidence | Panel | Verdict |
 | --- | --- | --- | --- |
