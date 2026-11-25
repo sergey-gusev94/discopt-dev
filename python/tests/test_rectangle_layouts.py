@@ -289,31 +289,59 @@ def test_admitted_failure_pays_elapsed_time_and_unexpected_exception(monkeypatch
     assert entry.prepare(args) == 0.0
 
 
-def test_work_counters_bind_and_clock_is_a_backstop(monkeypatch, capsys):
-    # A slow machine spends 3 s in the search. The counters decide at a 60 s
-    # limit; at 12 s the backstop, a sixth of the limit, refuses and is charged.
+@pytest.mark.parametrize(
+    "switch,limit,delay,expected,clock_stop",
+    [
+        # Off: main's deadline, min(2 s, limit), binds on a slow machine.
+        (None, 60.0, 3.0, 57.0, 1),
+        # On: the counters decide at 60 s, with a 10 s backstop.
+        ("1", 60.0, 3.0, "optimal", 0),
+        # On: the backstop is never tighter than 2 s (10 s / 6 is 1.67 s) ...
+        ("1", 10.0, 1.8, "optimal", 0),
+        # ... and still refuses, charged, once a slow search passes it.
+        ("1", 12.0, 3.0, 9.0, 1),
+    ],
+)
+def test_work_limits_switch_sets_the_clock_backstop(
+    monkeypatch, capsys, switch, limit, delay, expected, clock_stop
+):
     import discopt._rectangle_layouts_entry as entry
     import discopt.solvers.rectangle_layouts as layout
 
     monkeypatch.setattr(entry, "AVAILABLE", True)
     monkeypatch.setenv("DISCOPT_RECTANGLE_LAYOUTS", "1")
     monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    if switch is None:
+        monkeypatch.delenv("DISCOPT_RECTANGLE_LAYOUTS_WORK_LIMITS", raising=False)
+    else:
+        monkeypatch.setenv("DISCOPT_RECTANGLE_LAYOUTS_WORK_LIMITS", switch)
     clock = [100.0]
     monkeypatch.setattr(entry.time, "perf_counter", lambda: clock[0])
     original = layout.search
 
     def slow(*args):
-        clock[0] += 3.0
+        clock[0] += delay
         return original(*args)
 
     monkeypatch.setattr(layout, "search", slow)
-    args = dict(model=layout_model(), time_limit=60.0, gap_tolerance=1e-4, kwargs={})
-    r = entry.prepare(args)
-    assert r is not None and not isinstance(r, float) and r.status == "optimal"
-    assert "clock_stop=0" in capsys.readouterr().out
-    args["time_limit"] = 12.0
-    assert entry.prepare(args) == 9.0
-    assert "precision_certificate=0 clock_stop=1" in capsys.readouterr().out
+    r = entry.prepare(dict(model=layout_model(), time_limit=limit, gap_tolerance=1e-4, kwargs={}))
+    if expected == "optimal":
+        assert r is not None and not isinstance(r, float) and r.status == "optimal"
+    else:
+        assert r == expected
+    assert f"clock_stop={clock_stop}" in capsys.readouterr().out
+
+
+def test_recognition_cap_refuses_inside_the_walk():
+    # Without the cap the walk runs to the end; with it, recognition refuses
+    # at the first visit past the cap.
+    full = Budget()
+    Layout(layout_model(), full)
+    assert full.visits > 6
+    capped = Budget(recognition=5)
+    with pytest.raises(Refusal):
+        Layout(layout_model(), capped)
+    assert capped.visits == 6
 
 
 def test_remaining_time_is_used_by_ordinary_solve(monkeypatch):

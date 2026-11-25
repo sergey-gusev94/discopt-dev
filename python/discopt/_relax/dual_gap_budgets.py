@@ -1127,6 +1127,9 @@ def step(model, time_limit, gap_tolerance, abs_gap_tolerance, allowed=True):
         # A default-on certificate for signed unit-box quadratics; setting its
         # switch selects no solver configuration.
         "DISCOPT_FRUSTRATED_CYCLES",
+        # A revision switch of the default-on rectangle-layouts step; setting
+        # it selects no solver configuration.
+        "DISCOPT_RECTANGLE_LAYOUTS_WORK_LIMITS",
     }
     if any(key.startswith("DISCOPT_") and key not in neutral for key in os.environ):
         return None
