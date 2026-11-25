@@ -6165,11 +6165,13 @@ def _counts_solve_depth(fn):
 
     @_functools.wraps(fn)
     def wrapper(self, *args, **kwargs):
+        # Polar-pair's scope encloses the depth count: an interrupt in its gate
+        # leaves no depth set, and its marker write runs after the depth reset.
+        if _polar_pair.AVAILABLE:
+            _polar_pair.begin(self)
         token = _SOLVE_DEPTH.set(_SOLVE_DEPTH.get() + 1)
         if _dissection_layouts_entry.AVAILABLE:
             _dissection_layouts_entry.begin(self)
-        if _polar_pair.AVAILABLE:
-            _polar_pair.begin(self)
         try:
             return fn(self, *args, **kwargs)
         finally:
@@ -6177,9 +6179,9 @@ def _counts_solve_depth(fn):
                 _close_feature_bounds(self)
             if _dissection_layouts_entry.AVAILABLE:
                 _dissection_layouts_entry.end(self)
+            _SOLVE_DEPTH.reset(token)
             if _polar_pair.AVAILABLE:
                 _polar_pair.end(self)
-            _SOLVE_DEPTH.reset(token)
 
     return wrapper
 

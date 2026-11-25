@@ -1677,24 +1677,32 @@ class _PreparedSolve:
         if polar_pair.AVAILABLE:
             # Before this feature's clock: polar-pair charges its own gate.
             polar_pair.begin(args[0])
-        self.args, self.kwargs = args, kwargs
-        self.started = time.perf_counter()
-        self.nested = _SOLVE_DEPTH.get() > 0
-        self.depth_token = _SOLVE_DEPTH.set(_SOLVE_DEPTH.get() + 1)
-        self.call = None
-        self.limit = None
-        self.result = None
-        self.exact = None  # binary64 exact-point certificate (statistics only)
-        self.bound = None  # binary64 paid bound, published after an ordinary search
-        self.known = []  # the points that are possible incumbents before the search
-        self.applicable = False
-        self.closed = False
-        self.charged = False
-        self.elapsed = 0.0
-        from discopt import _dissection_layouts_entry
+        try:
+            self.args, self.kwargs = args, kwargs
+            self.started = time.perf_counter()
+            self.nested = _SOLVE_DEPTH.get() > 0
+            self.depth_token = _SOLVE_DEPTH.set(_SOLVE_DEPTH.get() + 1)
+            self.call = None
+            self.limit = None
+            self.result = None
+            self.exact = None  # binary64 exact-point certificate (statistics only)
+            self.bound = None  # binary64 paid bound, published after an ordinary search
+            self.known = []  # the points that are possible incumbents before the search
+            self.applicable = False
+            self.closed = False
+            self.charged = False
+            self.elapsed = 0.0
+            from discopt import _dissection_layouts_entry
 
-        if _dissection_layouts_entry.AVAILABLE:
-            _dissection_layouts_entry.begin(args[0])
+            if _dissection_layouts_entry.AVAILABLE:
+                _dissection_layouts_entry.begin(args[0])
+        except BaseException:
+            # The caller never gets this object, so exit() will not close the scope.
+            if hasattr(self, "depth_token"):
+                _SOLVE_DEPTH.reset(self.depth_token)
+            if polar_pair.AVAILABLE:
+                polar_pair.end(args[0])
+            raise
 
     def finish(self):
         from discopt.modeling.core import _PREWORK
@@ -1757,9 +1765,10 @@ class _PreparedSolve:
             if _dissection_layouts_entry.AVAILABLE:
                 _dissection_layouts_entry.end(self.args[0])
         finally:
+            # The depth first: a failed polar marker write must not leave it set.
+            _SOLVE_DEPTH.reset(self.depth_token)
             if polar_pair.AVAILABLE:
                 polar_pair.end(self.args[0])
-            _SOLVE_DEPTH.reset(self.depth_token)
 
 
 def _exact_optimum(structure, patterns, bound, call, absolute, start, known):

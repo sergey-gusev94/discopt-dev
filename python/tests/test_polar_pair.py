@@ -494,6 +494,117 @@ def test_root_relaxation_fallback_and_kernel_specs_run_without_the_feature(monke
     assert seen == [False, False, False, False]
 
 
+def _solve_entry(entry, body):
+    """``Model.solve``'s outermost frame around ``body``: the depth wrapper, or
+    facility-lagrangian's replacement of it."""
+    import discopt._relax.facility_lagrangian as facility
+    from discopt.modeling.core import _counts_solve_depth
+
+    def host(self, time_limit=60, gap_tolerance=1e-4, **kwargs):
+        return body(self)
+
+    wrapper = _counts_solve_depth(host)
+    return facility.enabled_solve(wrapper) if entry == "facility" else wrapper
+
+
+def _assert_entry_closed_and_gates_again(entry):
+    from discopt._relax import polar_pair as pp
+    from discopt.modeling.core import SolveResult, _SOLVE_DEPTH
+
+    assert _SOLVE_DEPTH.get() == 0
+    assert pp._SCOPES.get() == ()
+    assert not pp.BLOCKED.get() and not pp.ACTIVE.get() and pp.STATE.get() is None
+    seen = []
+
+    def body(model):
+        seen.append((_SOLVE_DEPTH.get(), pp.ACTIVE.get(), pp.STATE.get() is not None))
+        return SolveResult(status="time_limit")
+
+    _solve_entry(entry, body)(_matched_model())
+    assert seen == [(1, True, True)]
+    assert _SOLVE_DEPTH.get() == 0 and pp._SCOPES.get() == ()
+
+
+@pytest.mark.parametrize("entry", ["plain", "facility"])
+def test_interrupt_in_the_gate_leaves_no_solve_state(monkeypatch, entry):
+    from discopt._relax import polar_pair as pp
+
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+
+    def interrupted(model, *, gate_start):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pp, "admission", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            _solve_entry(entry, lambda model: pytest.fail("solved"))(_matched_model())
+    _assert_entry_closed_and_gates_again(entry)
+
+
+@pytest.mark.parametrize("entry", ["plain", "facility"])
+def test_failed_marker_write_leaves_no_solve_state(monkeypatch, entry):
+    import builtins
+    from discopt._relax import polar_pair as pp
+    from discopt.modeling.core import SolveResult
+
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+
+    def broken(*args, **kwargs):
+        if args and str(args[0]).startswith("[feature] name=polarpair"):
+            raise BrokenPipeError
+        builtins.print(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pp, "print", broken, raising=False)
+        with pytest.raises(BrokenPipeError):
+            _solve_entry(entry, lambda model: SolveResult(status="time_limit"))(_matched_model())
+    _assert_entry_closed_and_gates_again(entry)
+
+
+def test_direct_solve_model_calls_do_not_admit():
+    # Admission is decided only at Model.solve's entry; a direct solve_model
+    # call runs the ordinary solver even with the switches on at import.
+    import os
+    import subprocess
+    import sys
+
+    code = """
+import discopt.modeling as dm
+from discopt import Model
+from discopt._relax import polar_pair as pp
+from discopt.solver import solve_model
+assert pp.AVAILABLE
+builds = []
+original = pp.build
+def build(ctx, dag):
+    before = len(ctx.rows)
+    original(ctx, dag)
+    builds.append((pp.ACTIVE.get(), len(ctx.rows) - before))
+pp.build = build
+# Through Model.solve this model is admitted and its builds add rows.
+m = Model("polar")
+x = m.continuous("x", lb=0.9, ub=1.1)
+y = m.continuous("y", lb=0.9, ub=1.1)
+a = m.continuous("a", lb=-0.26, ub=0.26)
+p = x * y * dm.cos(a)
+q = x * y * dm.sin(a)
+m.subject_to(p + q >= 0)
+m.subject_to(x * y * dm.cos(-a) - x * y * dm.sin(-a) >= 0)
+m.minimize(p + q)
+solve_model(m, time_limit=10, threads=1, max_nodes=5)
+assert builds and all(b == (False, 0) for b in builds), builds
+print("ordinary", len(builds))
+"""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("DISCOPT_")}
+    env.update(OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", DISCOPT_FEATURE_MARKERS="1",
+               DISCOPT_POLAR_PAIR_CONES="1", DISCOPT_POLAR_SHARING="1",
+               DISCOPT_POLAR_PAIR_PERSPECTIVE="1")
+    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True,
+                         text=True, check=True, timeout=120)
+    assert out.stdout.splitlines()[-1].startswith("ordinary")
+    assert "polarpair" not in out.stdout + out.stderr
+
+
 def test_orientation_key_keeps_the_signed_affine_offset(monkeypatch):
     from discopt import Model
     import discopt.modeling as dm

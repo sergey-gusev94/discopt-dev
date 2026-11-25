@@ -12361,6 +12361,7 @@ def _admissible_probe_bound(
     return float(value)
 
 
+from discopt._relax import polar_pair as _polar_pair
 from discopt._relax.polar_pair import ACTIVE as _polar_active, without_feature as _polar_without
 
 
@@ -12394,7 +12395,7 @@ def _root_relaxation_lower_bound(
     """
     # An admitted polar-pair solve recovers this bound without its rows. The
     # check sits inside, not in a wrapper, so other solves keep this frame.
-    if _polar_active.get():
+    if _polar_pair.AVAILABLE and _polar_active.get():
         return _polar_without(
             _root_relaxation_lower_bound, model, root_lb, root_ub, time_limit, psd_cuts, probe
         )
