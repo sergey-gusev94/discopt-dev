@@ -183,8 +183,10 @@ def test_clock_limited_kernel_exit_leaves_the_polish_a_live_deadline(monkeypatch
     (base time limit + the extension it was granted) and report ``time_limit``.
     Before #1870 the polish was called with the stale base deadline -- already in
     the past -- and could enumerate nothing."""
-    # integer-quadratic would solve this model before the route under test runs.
+    # integer-quadratic and dual-gap budgets would solve this model before the
+    # route under test runs.
     monkeypatch.setenv("DISCOPT_INTEGER_QUADRATIC", "0")
+    monkeypatch.setattr("discopt.modeling.core._DUALGAP_ENABLED", False)
     import discopt.modeling as dm
     from discopt import _rust
     from discopt import solver as S

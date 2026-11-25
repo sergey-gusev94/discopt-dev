@@ -91,8 +91,10 @@ def shift_spy(monkeypatch):
     would see an unshifted model and this file would test nothing. The recentred
     arm is covered by test_1543_real_instance_shift.py and test_1537_recentre.py."""
     monkeypatch.setenv("DISCOPT_RECENTRE", "0")
-    # integer-quadratic would solve this model before the route under test runs.
+    # integer-quadratic and dual-gap budgets would solve this model before the
+    # route under test runs.
     monkeypatch.setenv("DISCOPT_INTEGER_QUADRATIC", "0")
+    monkeypatch.setattr("discopt.modeling.core._DUALGAP_ENABLED", False)
     calls = {"applied": 0}
     real = solver_mod._miqp_origin_shift
 
