@@ -190,15 +190,15 @@ def test_environment_switches_keep_the_step_and_marker_contract(monkeypatch, cap
     m.minimize((x - 1.25) ** 2)
     # Other features' switches and route settings configure the ordinary solve,
     # which this step precedes; set either way, they leave its result unchanged.
-    for name in (
-        "DISCOPT_PACKING_FLOORS",
-        "DISCOPT_POLAR_PAIR_CONES",
-        "DISCOPT_ALLOCATION_EXACT_SEARCH",
-        "DISCOPT_PEDIGREE_DEEP",
-        "DISCOPT_RECENTRE",
-        "DISCOPT_LP_MILP_BACKEND",
+    for name, values in (
+        ("DISCOPT_PACKING_FLOORS", ("0", "1")),
+        ("DISCOPT_POLAR_PAIR_CONES", ("0", "1")),
+        ("DISCOPT_ALLOCATION_EXACT_SEARCH", ("0", "1")),
+        ("DISCOPT_PEDIGREE_DEEP", ("0", "1")),
+        ("DISCOPT_RECENTRE", ("0", "1")),
+        ("DISCOPT_LP_MILP_BACKEND", ("highs", "rust")),
     ):
-        for switch in ("0", "1"):
+        for switch in values:
             monkeypatch.setenv(name, switch)
             result = step(m, 10, 1e-4, None)
             assert result is not None and result.objective == 0.0625
@@ -210,6 +210,22 @@ def test_environment_switches_keep_the_step_and_marker_contract(monkeypatch, cap
     monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     assert step(m, 10, 1e-4, None) is not None
     assert "acted=1" in capsys.readouterr().out
+
+
+def test_solve_keeps_the_step_under_other_switches_and_honours_its_own(monkeypatch):
+    import discopt.modeling.core as core
+
+    m = Model()
+    x = m.integer("x", lb=0, ub=3)
+    m.minimize((x - 1.25) ** 2)
+    monkeypatch.setenv("DISCOPT_PACKING_FLOORS", "0")
+    on = m.solve(time_limit=5)
+    assert on.status == "optimal"
+    assert on.objective == 0.0625
+    assert on.algorithm_route == "dual-gap-budgets"
+    monkeypatch.setattr(core, "_DUALGAP_ENABLED", False)
+    off = m.solve(time_limit=5)
+    assert off.algorithm_route != "dual-gap-budgets"
 
 
 @pytest.mark.parametrize(
