@@ -1142,6 +1142,20 @@ def test_screen_refuses_before_capture_only_when_no_component_exists(monkeypatch
         assert prepare(m) == ([], [])
 
 
+def test_screen_limits_defer_or_refuse_but_never_reject():
+    import math
+    import time
+
+    from discopt._relax.option_zonotopes import _screen
+
+    m = screened_model("no selector")
+    assert not _screen(m, math.inf, 4_000_000)
+    # An exhausted walk budget leaves the answer to the full capture.
+    assert _screen(m, math.inf, 2)
+    with pytest.raises(Refusal, match="work/deadline"):
+        _screen(m, time.monotonic(), 4_000_000)
+
+
 def test_screen_passes_whenever_capture_finds_a_component():
     """The screen is a necessary condition: it never hides a component."""
     import math

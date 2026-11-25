@@ -302,7 +302,7 @@ def _screen(model, deadline, work_limit):
     Returns False only when capture and components cannot find a component, so
     preparation would return no rows. Returns True when the conditions hold, and
     also when a size guard, an unknown constraint kind or this screen's own work
-    limit leaves the answer to the full capture. Exact capture reads every row
+    limits leave the answer to the full capture. Exact capture reads every row
     and bound; this screen reads row supports and prices only the candidate
     selector rows, with its own budget. It does not change capture's rows,
     budget or result.
@@ -346,8 +346,11 @@ def _screen(model, deadline, work_limit):
     # keeps a row only if its exact coefficients have that same support. A row
     # is dropped here only where _affine refuses it, and the screen never
     # rejects on an upper limit, so extra rows only weaken it.
+    # The walk reads each node once and prices nothing. Half of capture's work
+    # limit keeps its cost well below capture's on models it cannot decide.
     supports = []
     nodes = 0
+    walk_limit = work_limit // 2
     for con in list(model._constraints) + model._builder_linear_constraints(lazy=True):
         if not isinstance(con, Constraint):
             return True
@@ -362,7 +365,7 @@ def _screen(model, deadline, work_limit):
                 continue
             seen.add(id(e))
             nodes += 1
-            if nodes > work_limit:
+            if nodes > walk_limit:
                 return True
             typ = type(e)
             if typ is Constant:
