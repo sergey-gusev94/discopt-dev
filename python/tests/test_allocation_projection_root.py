@@ -14,6 +14,7 @@ from pathlib import Path
 import discopt.modeling as dm
 import numpy as np
 import pytest
+from discopt._relax import allocation_dispatch
 from discopt._relax import allocation_projection as ap
 from discopt.solver import (
     SolveResult,
@@ -21,6 +22,13 @@ from discopt.solver import (
     _infer_constraint_bounds,
     _make_evaluator,
 )
+
+
+@pytest.fixture(autouse=True)
+def exact_search_off(monkeypatch):
+    # The master floor is tested on models the exact allocation search would solve first.
+    monkeypatch.setenv("DISCOPT_ALLOCATION_EXACT_SEARCH", "0")
+    monkeypatch.setattr(allocation_dispatch, "EXACT_ENABLED", False)
 
 
 def family(cone=False, demand=1.0, fee=1.0):
@@ -202,6 +210,10 @@ print('baseline frame contract passed')
         **os.environ,
         "DISCOPT_ALLOCATION_PROJECTION_MASTER": enabled,
         "DISCOPT_ROTATED_CONE_ORACLE": enabled,
+        # The polar-pair wrappers add frames to the pinned chain.
+        "DISCOPT_POLAR_PAIR_CONES": "0",
+        "DISCOPT_POLAR_SHARING": "0",
+        "DISCOPT_POLAR_PAIR_PERSPECTIVE": "0",
         "OMP_NUM_THREADS": "1",
         "OPENBLAS_NUM_THREADS": "1",
     }

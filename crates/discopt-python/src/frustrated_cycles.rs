@@ -4,6 +4,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
+use std::time::Instant;
 
 #[derive(Clone, Copy)]
 struct Edge {
@@ -293,14 +294,20 @@ fn short_packing(graph: &Graph, wedge_limit: usize, incidence_limit: usize) -> (
 
 /// Propose short and long fractional packings with counted work and storage.
 /// Python independently certifies every returned support and its exact loads.
+/// `seconds` bounds the wall time of the long search; on expiry it returns the
+/// cycles found so far, which remain proposals for the independent check.
 #[pyfunction]
+#[pyo3(signature = (n, edges, arc_limit, wedge_limit, incidence_limit, seconds=f64::INFINITY))]
 pub fn frustrated_cycle_pack(
     n: usize,
     edges: Vec<(usize, usize, f64, bool)>,
     arc_limit: usize,
     wedge_limit: usize,
     incidence_limit: usize,
+    seconds: f64,
 ) -> PyResult<(Support, Support, usize, usize, bool)> {
+    let started = Instant::now();
+    let expired = || seconds.is_nan() || started.elapsed().as_secs_f64() >= seconds;
     let graph = Graph::new(n, edges)?;
     let (short, wedges) = short_packing(
         &graph,
@@ -379,46 +386,18 @@ pub fn frustrated_cycle_pack(
                 if scans >= limit {
                     break;
                 }
+                if expired() {
+                    return Ok((short, long, wedges, scans, false));
+                }
             }
             if scans >= limit {
                 break;
+            }
+            if expired() {
+                return Ok((short, long, wedges, scans, false));
             }
         }
         phase *= 1.2;
     }
     Ok((short, long, wedges, scans, phase >= 1.))
-}
-
-/// Propose bounded odd-mask cycle rows at a clipped LP point; never a certificate.
-#[pyfunction]
-pub fn frustrated_cycle_separate(
-    n: usize,
-    edges: Vec<(usize, usize, f64, bool)>,
-    values: Vec<f64>,
-    arc_limit: usize,
-    row_limit: usize,
-    length_limit: usize,
-) -> PyResult<(Vec<Vec<(usize, bool)>>, usize)> {
-    let graph = Graph::new(n, edges)?;
-    if values.len() != graph.edges.len() || values.iter().any(|t| !t.is_finite()) {
-        return Err(PyValueError::new_err("invalid LP vector"));
-    }
-    let clipped = values
-        .into_iter()
-        .map(|t| t.clamp(0., 1.))
-        .collect::<Vec<_>>();
-    let mut rows = vec![];
-    let mut scans = 0;
-    for root in 0..n {
-        if scans >= arc_limit || rows.len() >= row_limit {
-            break;
-        }
-        if let Some(cycle) = graph.shortest(root, &clipped, true, 1. - 1e-6, &mut scans, arc_limit)
-        {
-            if cycle.len() <= length_limit.min(32) {
-                rows.push(cycle);
-            }
-        }
-    }
-    Ok((rows, scans))
 }

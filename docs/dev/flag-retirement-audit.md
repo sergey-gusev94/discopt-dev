@@ -4,8 +4,8 @@
 
 Set `DISCOPT_NUCLEAR_ROOT_BOUNDS`, `DISCOPT_SHARED_SERVICE_PERSPECTIVE`,
 `DISCOPT_FRUSTRATED_CYCLES`, `DISCOPT_TRIM_LOSS_CELLS`, `DISCOPT_CHORDAL_SHOR`,
-`DISCOPT_COMPOSITE_ENVELOPES` and `DISCOPT_FRACTIONAL_HOMOGENIZATION` before the
-first `import discopt`. Their shared availability snapshot lives in
+`DISCOPT_COMPOSITE_ENVELOPES`, `DISCOPT_FRACTIONAL_HOMOGENIZATION` and
+`DISCOPT_SHARED_SERVICE_MODELS` before the first `import discopt`. Their shared availability snapshot lives in
 [`_solve_features.py`](../../python/discopt/_solve_features.py). A startup-off
 feature stays off for the whole process; enabling it requires a fresh process.
 A startup-on feature can be disabled and re-enabled between solves. This rule
@@ -205,7 +205,23 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 57 -->
+<!-- live-solver-math-gates: 55 -->
+
+_56 -> 55 (2026-11-24): `DISCOPT_FRUSTRATED_CYCLES` turned default-ON after its class C decision on the MINLP benchmark, for the revision that builds the certificate only when needed and no longer adopts it on the linearized MILP route: in the full run at 60 s, switch off against on, `sporttournament14` finishes where the base stops at the limit, 48 unfinished affected models get a materially better bound and none a worse one, the finished-pair time ratio is 1.003 and the gate costs 0.0714% of the solve time outside the affected set; opt out with `=0`._
+
+_57 -> 56 (2026-11-24): `DISCOPT_PUMP_FLOORS` turned default-ON after its class C decision on the MINLP benchmark: with the rows certified on the searched model, the 600 s affected-set run materially raises the bounds of all seven unfinished waterno2 models with none worse, and the full 60 s run has outside time ratio 1.001; opt out with `=0`._
+
+_58 -> 57 (2026-11-24): `DISCOPT_SHARED_SERVICE_MODELS` turned default-ON after its class G decision on the MINLP benchmark: in the full run at 60 s, switch off against on, the station proof finishes 18 of the 26 sssd models optimal at the root, 13 of them where the ordinary search stops at the limit, with no loss and outside time ratio 1.000; opt out with `=0`._
+
+_57 -> 58 (2026-11-23): `DISCOPT_SHARED_SERVICE_MODELS` added default-OFF: an exact station-pattern proof published only through the shared exact-optimum check; decision run pending._
+
+_58 -> 57 (2026-11-24): `DISCOPT_ALLOCATION_EXACT_SEARCH` turned default-ON after its class G decision on the MINLP benchmark: all 28 squfl models finish optimal at 60 s with the proved optimum, 20 of them where main stops at the limit, with no loss and no change outside the class; opt out with `=0`._
+
+_57 -> 58 (2026-11-23): `DISCOPT_ALLOCATION_EXACT_SEARCH` added default-OFF: an exact search over openings for private quadratic allocation, awaiting its benchmark decision (row under Allocation projection root revision)._
+
+_58 -> 57 (2026-11-24): `DISCOPT_PEDIGREE_DEEP_BEST_CHECKED` turned default-ON after its class G decision on the MINLP benchmark: `pedigree_sim2000` finishes optimal at 60 s and 600 s where main stops feasible, and `pedigree_sim400` is unchanged; opt out with `=0`._
+
+_57 -> 58 (2026-11-24): `DISCOPT_PEDIGREE_DEEP_BEST_CHECKED` added default-OFF; the MINLP benchmark's decision run decides it (row below)._
 
 _58 -> 57 (2026-11-18): `DISCOPT_TERMWISE_CONVEXITY` returned to default-ON: a tighter sound evaluation-error charge (split log arguments, fixed-point log enclosure) restores the arki0019–arki0021 proofs, and the 60 s affected-set decision found three clear gains and no losses; opt out with `=0`._
 
@@ -627,7 +643,7 @@ the count is 29, not zero.
 | `DISCOPT_XEXP_ATOM` | Same family. `t·exp(t)` is convex on `t >= -2`; the factorable path shatters it into a bilinear — measured **root gap ~2.3** on an interior-min box. Falls through to the sound product path on `lo < -2` (box spans the inflection) or an overflow-prone `hi` | sound by construction; motivation measured; abstains outside its envelope | **Panel owed (family).** |
 | `DISCOPT_ENTROPY_ATOM` | Same family. McCormick on the decoupled box allows `x=x_ub` with `log=log(x_lb)` simultaneously — a floor far below the true convex minimum — and the generic interval-Hessian certifier cannot recover the factored form's convexity (the dependency problem). Emits the **exact** convex hull via the shared 1-D emitter; since #1979 it also fires on `[0, hi]` (the `ex8_5_*` Gibbs terms) | **panel RUN 2026-10-26** as one bundle of `DISCOPT_FBBT_SIGN_DOMAIN`, `DISCOPT_POLE_ENVELOPE`, `DISCOPT_POLY_ROOT_BOUND`, `DISCOPT_ENTROPY_ATOM` (`flag_onoff_corpus_panel.py`, in-repo corpus + the 227-instance #1975 class = 287 instances, 20 s, interleaved; the 38 differing instances replicated 3x; data `docs/dev/data/1978-1982-panels/panel_bundle.jsonl`, `rep_bundle_*.jsonl`): cert-clean, 463 incumbent checks, 0 bounds past a reference; bound where OFF has none 4/4 runs on `chakra`, `ex8_5_1..6`, `hhfair`; `launch` certified 4/4 vs 0/4; `prob07` bound 87,193 -> 134,073 4/4; `chenery` 0.4 % looser 4/4 (identical root bound; the tree path differs); certification flips (`ex14_1_2`, `slay06m`) split across both arms in replicates. The first bundle run, which also carried the one-sided product division, is superseded: that rule is the retired `DISCOPT_FBBT_ONE_SIDED_DIV` and was removed before this run | **Graduated (2026-10-26, with the #1979-#1982 bundle)** -- default ON, `=0` opts out. The other four atoms remain panel owed. |
 | `DISCOPT_RELENT_ATOM` | Same family. `x·log(x/y)` is jointly convex on `x,y>0` (the perspective of `x log x`) but is relaxed as a bilinear against a concave `log(x/y)`. Emits joint tangent planes; sound for any `(x0,y0)` with `x0,y0>0` | sound by construction | **Panel owed (family).** |
-| `DISCOPT_FRUSTRATED_CYCLES` | Certified full-box cycle packing for a frustrated quadratic objective, with accepted-point allowances and verified affine Fortet rows; short relaxation rows on the fallback route. Default OFF. | Unit tests cover corrupted certificates and accepted product tolerance corners; the paired class C run gains one completion and improves 58 unfinished models across six families. | **Keep as a documented opt-in**, default OFF with independent decision-agent agreement: finished-pair time ratio 1.115 and outside gate cost 0.1153% rule out the default. Enable for stronger certified bounds on admitted signed unit-box quadratics. |
+| `DISCOPT_FRUSTRATED_CYCLES` | Certified full-box cycle packing for a frustrated quadratic objective, with accepted-point allowances, built only for relaxation rows or at an exit that did not close, and published as an independent bound; short relaxation rows on the fallback route. | Unit tests cover corrupted certificates and accepted product tolerance corners. The minlp-bench full run at 60 s, switch off against on: one clear gain (`sporttournament14`), 48 materially better unfinished bounds across six families and none worse, finished-pair time ratio 1.003, gate cost 0.0714% of the solve time outside the affected set, outside time ratio 1.001; an independent second agent agreed. | **ON by default** after the class C decision; opt out with `=0`. |
 
 **On the five atoms.** They are one mechanism applied to five expressions and should be
 panelled as **one arm**, not five. Each is sound by construction (a tangent of a convex
@@ -710,7 +726,7 @@ Opt out with `DISCOPT_MIX_FIX=0`.
 
 | Flag | State | Reason and owner |
 | --- | --- | --- |
-| `DISCOPT_PUMP_FLOORS` | **OFF by default** | Certified affinity-law pump and station-friction rows. Enabled after the class C MINLP benchmark decision, then switched off pending a fix: the rows do not yet cover the search tree's checks of the factorable-lifted model or of the recentred model. Opt in with `=1`. |
+| `DISCOPT_PUMP_FLOORS` | **ON by default** | Certified affinity-law pump and station-friction rows. They are certified on the model the tree searches, pay its row threshold, and are withheld from a search that no longer checks their premise rows. Turned on after the class C MINLP benchmark decision on that revision: at 600 s all seven unfinished waterno2 models have materially stronger bounds and none is worse; outside the affected set the time ratio is 1.001. Opt out with `=0`. |
 
 | Gate | Structural class and evidence | Panel | Verdict |
 | --- | --- | --- | --- |
@@ -746,8 +762,14 @@ moves its root bound. Matched angle-row transfer and chord supports remain
 deferred until their source-row acceptance allowances can be certified. This is bound evidence, not a timing claim. The
 feature-on suite, native affected census, off-checks and side-by-side campaign
 decided off, available: switch it on for small and medium AC power-flow models in polar form. Original nonlinear
-rows remain checked. The known argument-reduction issue #2190 is avoided with a
-scoped [-1,1] policy before preprocessing. The frozen baseline is unchanged.
+rows remain checked. The rows use no trigonometric range, so admitted solves keep
+the ordinary interval enclosures, engine routes and LP paths. Row building and
+support separation spend about a tenth of the time limit: the cap is checked
+between builds and between separation passes, so it can be overshot by one of
+them. After a node LP that added rows gives no bound, the feature stops for the
+rest of the solve and that node is solved again without it, if its time allows;
+the root-relaxation fallback never uses the rows.
+The frozen baseline is unchanged.
 
 
 | Flag | Structural action | Evidence | Verdict |
@@ -807,6 +829,7 @@ bound progress is useful. The existing default-on cone feature is independent.
 | Gate | Scope | Evidence | Verdict |
 | --- | --- | --- | --- |
 | `DISCOPT_ALLOCATION_PROJECTION_MASTER` | Independent tolerance-paid root floor for private positive quadratic allocation | Certificate, accepted-point, frame and main-reference off checks; five materially better unfinished bounds at 600 seconds, with finished-model overhead | **Off, available; default off.** |
+| `DISCOPT_ALLOCATION_EXACT_SEARCH` | Exact search over openings for the same class, publishing a proved optimum with a checked rational witness | Rational-enumeration, margin, refusal and end-to-end tests; local off-check. The minlp-bench full run at 60 s, switch off against on: all 28 squfl models finish optimal with the proved optimum, 20 clear gains (all 14 perspective and six plain models), finished-pair time ratio 0.111, no clear loss, outside time ratio 1.001. | **ON by default** after the class G decision; opt out with `=0`. |
 ## Exact Boolean levels
 
 | Flag | Behavior | Evidence | Verdict |
@@ -824,6 +847,7 @@ bound progress is useful. The existing default-on cone feature is independent.
 | Flag | State | Evidence and scope |
 | --- | --- | --- |
 | `DISCOPT_PEDIGREE_DEEP` | **ON by default** after the main-integration decision; opt out with `=0` before import. | The full 60-second main comparison gives two clear pedigree completion gains with no harm and outside ratio 0.999. Legacy lifting and all other main defaults are preserved. Complete exact factor certificates, paid evaluator allowances and the original final checker remain required. |
+| `DISCOPT_PEDIGREE_DEEP_BEST_CHECKED` | **ON by default** after the class G decision; opt out with `=0`. Deep route only: publishes the best point that passed the exact check in any MILP round with the largest paid bound of a completed round (the bound uses the final backend incumbent whether or not it passes), and stops HiGHS only when that paid gap closes. | The minlp-bench affected-set runs against main at 60 s and 600 s: `pedigree_sim2000` finishes optimal in about 51 s, a clear gain where main stops feasible at relative gap 1.16e-4; `pedigree_sim400` keeps status, objective, bound and nodes. No wrong result or error. |
 
 
 ## Certified low-dimensional box engine
@@ -831,3 +855,9 @@ bound progress is useful. The existing default-on cone feature is independent.
 | Flag | Mechanism and evidence | Measurement | Verdict |
 |---|---|---|---|
 | `DISCOPT_LOW_DIMENSION_ENGINE` | Row-free box proof with at most three continuous coordinates; shared exact-optimum publication, known-point checks and final bound guard; refuses inside recentred twins. | The baseline comparison gives six clear reduced-kriging gains; the publication adaptation changes the precision and requires a main-based comparison. | Default ON after the baseline decision; the semantic publication adaptation awaits its main-based comparison and the coordinator's merge. |
+
+## Station-pattern proofs
+
+| Flag | Mechanism | Evidence | Verdict |
+| --- | --- | --- | --- |
+| `DISCOPT_SHARED_SERVICE_MODELS` | Exact station-pattern proof of the optimum of a complete single-sourced shared-service model, run in the solve owner before any step that changes the model. It publishes only a proved optimum with a checked witness through the shared exact-optimum check, and otherwise changes nothing. | Kernel, certificate, witness and refusal tests; local off-check. The minlp-bench full run at 60 s, switch off against on: 18 of the 26 sssd models finish optimal at the root with the proved optimum, 13 clear gains, finished-pair time ratio 0.299, no clear loss, outside time ratio 1.000; the other 8 refuse on a work limit and continue unchanged. | **ON by default** after the class G decision; opt out with `=0`. |

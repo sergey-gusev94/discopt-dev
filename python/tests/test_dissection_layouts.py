@@ -336,12 +336,17 @@ def test_pinned_baseline_frame_chain(tmp_path, startup, route):
     out = tmp_path / "frames.json"
     subprocess.run(
         [sys.executable, str(root / "_dissection_frame_probe.py"), route, str(out)],
+        # Inherited experiment flags must not select a different path.
         env={
-            **os.environ,
+            **{k: v for k, v in os.environ.items() if not k.startswith("DISCOPT_")},
             **dict.fromkeys(
                 json.loads((root / "solve_frame_layout.json").read_text())["off_switches"], "0"
             ),
             "DISCOPT_DISSECTION_LAYOUTS": startup,
+            # The polar-pair wrappers add frames to the pinned chain.
+            "DISCOPT_POLAR_PAIR_CONES": "0",
+            "DISCOPT_POLAR_SHARING": "0",
+            "DISCOPT_POLAR_PAIR_PERSPECTIVE": "0",
         },
         check=True,
         timeout=60,

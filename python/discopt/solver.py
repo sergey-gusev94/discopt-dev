@@ -1307,9 +1307,6 @@ def _native_kernel_bypass_reasons(
     ``tuning`` (e.g. ``SolverTuning(root_fixpoint=False)``) did (#1983).
     """
     reasons: list[str] = []
-    from discopt._relax.polar_pair import ACTIVE as _polar_active
-    if _polar_active.get():
-        reasons.append("polar_pair_cones")
     if incumbent_callback is not None:
         reasons.append("incumbent_callback")
     if node_callback is not None:
@@ -12364,6 +12361,10 @@ def _admissible_probe_bound(
     return float(value)
 
 
+from discopt._relax.polar_pair import ordinary as _polar_ordinary
+
+
+@_polar_ordinary
 def _root_relaxation_lower_bound(
     model: "Model",
     root_lb: np.ndarray,
@@ -17732,8 +17733,6 @@ def solve_model(
                     len(model._constraints),
                     len(_bml._constraints),
                 )
-                if _frustrated_cycles.enabled():
-                    _frustrated_cycles.adopt(model, _bml, _remaining_budget())
                 model = _publication.apply_lift(model, _bml)
                 model._convexity_classification_cache = None
                 model._convexity_time_budget = _convexity_time_budget
@@ -19966,8 +19965,6 @@ def solve_model(
         strategy,
     )
     tree.initialize()
-    if _frustrated_cycles.enabled():
-        _frustrated_cycles.seed(tree, model)
     if _packing_seed_tree is not None:
         _packing_seed_tree(tree, model, initial_point, warm_start)
     _seed_composite_root(locals())
@@ -29072,8 +29069,6 @@ def _solve_nlp_bb(
         if _cone_source is not None:
             tree = _cone_source.wrap(tree, model)
     tree.initialize()
-    if _frustrated_cycles.enabled():
-        _frustrated_cycles.seed(tree, model)
     rust_time += time.perf_counter() - t_rust_start
 
     # --- Compile NLP evaluator ---
@@ -40297,8 +40292,6 @@ def _solve_milp_bb(
     t_rust_start = time.perf_counter()
     tree = _tree_manager(n_vars, lb.tolist(), ub.tolist(), int_offsets, int_sizes, strategy)
     tree.initialize()
-    if _frustrated_cycles.enabled():
-        _frustrated_cycles.seed(tree, model)
     # #1535: integer columns and probe count for a caller-chosen branching rule.
     _branch_int_cols = np.array(
         [j for off, sz in zip(int_offsets, int_sizes) for j in range(off, off + int(sz))],
@@ -41353,8 +41346,6 @@ def _solve_miqp_bb(
     t_rust_start = time.perf_counter()
     tree = _tree_manager(n_vars, lb.tolist(), ub.tolist(), int_offsets, int_sizes, strategy)
     tree.initialize()
-    if _frustrated_cycles.enabled():
-        _frustrated_cycles.seed(tree, model)
     rust_time += time.perf_counter() - t_rust_start
 
     # A node relaxation that stalled at the iteration limit (converged==3) is
@@ -42414,8 +42405,9 @@ from discopt._relax.allocation_dispatch import (
     clock_start as _allocation_clock_start,
     cone_acted as _allocation_cone_acted,
     report_wall as _allocation_report_wall,
+    STEP_ENABLED as _ALLOCATION_STEP_ENABLED,
 )
 _allocation_step = None
-if _ROOT_ENABLED:
+if _ALLOCATION_STEP_ENABLED:
     from discopt._relax.allocation_dispatch import prepare as _allocation_prepare
     _allocation_step = functools.partial(_allocation_prepare, inspect.signature(solve_model))

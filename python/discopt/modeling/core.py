@@ -653,19 +653,16 @@ def _pump_floors_prepare(model, snapshot, variables, deadline):
     # local, or extra frame remains on the NLP callback stack on a refusal.
     import os
 
-    if os.environ.get("DISCOPT_PUMP_FLOORS", "0") != "1":
+    if os.environ.get("DISCOPT_PUMP_FLOORS", "1") != "1":
         for key in (
             "_pump_floor_rows",
             "_pump_floor_columns",
             "_pump_floor_counts",
-            "_pump_floor_verification",
-            "_pump_floor_prepared",
+            "_pump_floor_premises",
+            "_pump_floor_report",
         ):
             if hasattr(model, key):
                 delattr(model, key)
-        return
-    if getattr(model, "_pump_floor_prepared", False):
-        model._pump_floor_prepared = False
         return
     from discopt._relax.pump_floors import prepare
 
@@ -5888,8 +5885,8 @@ _MODEL_UNNAMED_CACHES = frozenset(
         "_pump_floor_rows",
         "_pump_floor_columns",
         "_pump_floor_counts",
-        "_pump_floor_verification",
-        "_pump_floor_prepared",
+        "_pump_floor_premises",
+        "_pump_floor_report",
     }
 )
 
@@ -5972,8 +5969,9 @@ def carry_validation_guards(src: "Model", dst: "Model") -> None:
     twice, or through any number of passes, is idempotent and
     :func:`missing_validation_guards` can check by identity.
     """
-    # These relaxation certificates refer to the same original verification
-    # snapshot. A rewrite may carry them only with their column identities.
+    # These relaxation certificates refer to the verification snapshot of the
+    # model they were certified on. A rewrite may carry them only with their
+    # column identities; emit checks that the captured rows are still checked.
     if getattr(src, "_pump_floor_rows", ()):
         from discopt._relax.pump_floors import carry
 
@@ -6306,6 +6304,8 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
 _LOWDIM_AVAILABLE = _solve_features.AVAILABLE[_solve_features.LOWDIM]
 if _LOWDIM_AVAILABLE:
     from discopt.solvers.lowdim import AVAILABLE as _LOWDIM_AVAILABLE, try_solve as _lowdim_try_solve
+if _solve_features.AVAILABLE[_solve_features.STATION]:
+    from discopt.solvers.station_patterns import try_solve as _station_try_solve
 
 
 # Freeze availability before any solve starts. The disabled path imports no
@@ -6475,6 +6475,11 @@ def _solve_leaves_model_unchanged(fn):
                         if owner and _LOWDIM_AVAILABLE and _solve_features.enabled(_solve_features.LOWDIM)
                         else None
                     )
+                    if (
+                        result is None and owner and not owner.retried
+                        and _solve_features.enabled(_solve_features.STATION)
+                    ):
+                        result = _station_try_solve(model, args, kwargs)
                     if result is None and owner and _LOCATION_ALLOCATION_AVAILABLE:
                         result, args, kwargs = _location_allocation_step(model, fn, args, kwargs)
                     if result is None and owner and _EXCLUSIVE_REGION_POINTS_AVAILABLE:

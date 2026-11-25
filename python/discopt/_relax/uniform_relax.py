@@ -5321,7 +5321,7 @@ def build_uniform_relaxation(
     # empty (every non-AMP caller and the root), so the base build is unchanged.
     _apply_partition_refinement(ctx, disc_state)
 
-    if os.environ.get("DISCOPT_PUMP_FLOORS", "0") == "1":
+    if os.environ.get("DISCOPT_PUMP_FLOORS", "1") == "1":
         from discopt._relax.pump_floors import emit
 
         emit(ctx, model)

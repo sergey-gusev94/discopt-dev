@@ -28,6 +28,10 @@ if feature == 'DISCOPT_LOW_DIMENSION_ENGINE':
     from test_low_dimension_engine import _radial_model
     model = _radial_model()
     options = dict(time_limit=30, threads=1)
+elif feature == 'DISCOPT_SHARED_SERVICE_MODELS':
+    from test_shared_service_models import service_model
+    model = service_model(form=3)
+    options = dict(time_limit=30, threads=1)
 elif feature == 'DISCOPT_NUCLEAR_ROOT_BOUNDS':
     from test_nuclear_root_bounds import _reload_model
     from discopt._relax import nuclear_root_bounds as nuclear
@@ -107,6 +111,9 @@ if feature == 'DISCOPT_LOW_DIMENSION_ENGINE':
     assert result.status == 'optimal' and result.bound_valid
     assert result.algorithm_route == 'certified_low_dimension'
     assert abs(result.objective - result.bound) <= 1e-9
+elif feature == 'DISCOPT_SHARED_SERVICE_MODELS':
+    assert result.status == 'optimal' and result.bound_valid
+    assert result.algorithm_route.startswith('shared-service-models')
 elif feature == 'DISCOPT_NUCLEAR_ROOT_BOUNDS':
     assert matches and matches[0] is not None
     assert budgets == [18.], budgets
