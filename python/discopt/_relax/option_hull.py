@@ -264,6 +264,14 @@ class Component:
     group_rows: list[Row]
 
 
+def selector_row(row, binary):
+    """Whether a row is c * (sum of 2 to 32 binary columns) <= c with c > 0."""
+    if not 2 <= len(row.a) <= 32 or not set(row.a) <= binary:
+        return False
+    coef = next(iter(row.a.values()))
+    return coef > 0 and all(v == coef for v in row.a.values()) and row.b == coef
+
+
 def components(rows, lb, ub, integer, work):
     """Find exact selector groups; component limits are structural work guards."""
     binary = {i for i in integer if lb[i] == 0 and ub[i] == 1}
@@ -275,11 +283,8 @@ def components(rows, lb, ub, integer, work):
         row_keys.add((tuple(sorted(row.a.items())), row.b))
         for v in row.a:
             incidence.setdefault(v, []).append(i)
-        if 2 <= len(row.a) <= 32 and set(row.a) <= binary:
-            coef = next(iter(row.a.values()))
-            if coef > 0 and all(v == coef for v in row.a.values()) and row.b == coef:
-                key = tuple(sorted(row.a))
-                groups[key] = None
+        if selector_row(row, binary):
+            groups[tuple(sorted(row.a))] = None
 
     def has_opposite(row):
         work.charge(len(row.a) + 1)

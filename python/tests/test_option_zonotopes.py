@@ -1082,3 +1082,106 @@ def test_factorable_work_discards_the_augmented_attempt(monkeypatch, capfd):
     assert len(source._constraints) == len(rows)
     assert all(row is original for row, original in zip(source._constraints, rows))
     assert not is_lifted()
+
+
+def screened_model(variant):
+    m = dm.Model(variant)
+    x = m.continuous("x", lb=0, ub=10)
+    z = m.continuous("z", lb=0, ub=20)
+    a, b = m.binary("a"), m.binary("b")
+    if variant == "unequal selector":
+        m.subject_to(a + 2 * b <= 2)
+    elif variant != "no selector":
+        m.subject_to(a + b == 1)
+    if variant == "single continuous":
+        m.subject_to(x <= 10 * a)
+        m.subject_to(z <= 20 * b)
+    elif variant == "block row link":
+        # Each option row has one continuous column; only x - z <= 5 links them.
+        m.subject_to(x <= 7 * a)
+        m.subject_to(z <= 5 * a)
+        m.subject_to(x - z <= 5)
+    elif variant == "nonlinear option":
+        m.subject_to(x * z <= 40 * a)
+        m.subject_to(x <= 10 * b)
+    else:
+        for y, slope in [(a, 1.0), (b, 2.0)]:
+            m.subject_to(z - slope * x <= 40 * (1 - y))
+            m.subject_to(slope * x - z <= 40 * (1 - y))
+    m.maximize(z - x)
+    return m
+
+
+@pytest.mark.parametrize(
+    "variant, exists",
+    [
+        ("component", True),
+        ("block row link", True),
+        ("no selector", False),
+        ("unequal selector", False),
+        ("single continuous", False),
+        ("nonlinear option", False),
+    ],
+)
+def test_screen_refuses_before_capture_only_when_no_component_exists(monkeypatch, variant, exists):
+    from discopt._relax import option_zonotopes
+    from discopt._relax.option_hull import components
+
+    m = screened_model(variant)
+    rows, lb, ub, integer, _ = capture(m, Work())
+    assert bool(list(components(rows, lb, ub, integer, Work()))) == exists
+
+    def capture_rows(*args, **kwargs):
+        raise AssertionError("capture called")
+
+    monkeypatch.setattr(option_zonotopes, "capture", capture_rows)
+    if exists:
+        with pytest.raises(AssertionError, match="capture called"):
+            prepare(m)
+    else:
+        assert prepare(m) == ([], [])
+
+
+def test_screen_passes_whenever_capture_finds_a_component():
+    """The screen is a necessary condition: it never hides a component."""
+    import math
+
+    from discopt._relax.option_hull import components
+    from discopt._relax.option_zonotopes import _screen
+
+    rng = np.random.default_rng(20261125)
+    found = refused = 0
+    for trial in range(200):
+        m = dm.Model(f"random {trial}")
+        xs = [
+            m.continuous(f"x{i}", lb=0, ub=float(rng.integers(1, 30)))
+            for i in range(rng.integers(2, 5))
+        ]
+        ys = [m.binary(f"y{i}") for i in range(rng.integers(2, 5))]
+        group = list(rng.choice(len(ys), size=rng.integers(2, len(ys) + 1), replace=False))
+        coefs = [1.0 if rng.random() < 0.8 else 2.0 for _ in group]
+        selector = sum(c * ys[k] for c, k in zip(coefs, group))
+        m.subject_to(selector == coefs[0] if rng.random() < 0.6 else selector <= coefs[0])
+        for _ in range(rng.integers(1, 6)):
+            i, j = rng.choice(len(xs), size=2, replace=False)
+            y = ys[rng.integers(len(ys))]
+            kind = rng.integers(4)
+            if kind == 0:
+                slope = float(rng.integers(1, 4))
+                m.subject_to(xs[i] - slope * xs[j] <= 40 * (1 - y))
+                m.subject_to(slope * xs[j] - xs[i] <= 40 * (1 - y))
+            elif kind == 1:
+                m.subject_to(xs[i] <= float(rng.integers(1, 10)) * y)
+            elif kind == 2:
+                m.subject_to(xs[i] + xs[j] <= float(rng.integers(5, 30)))
+            else:
+                m.subject_to(xs[i] * xs[j] <= 10 * y)
+        m.minimize(xs[0])
+        rows, lb, ub, integer, _ = capture(m, Work())
+        if list(components(rows, lb, ub, integer, Work())):
+            found += 1
+            assert _screen(m, math.inf, 4_000_000), trial
+        elif not _screen(m, math.inf, 4_000_000):
+            refused += 1
+    # The generated models exercise both outcomes.
+    assert found >= 20 and refused >= 20, (found, refused)

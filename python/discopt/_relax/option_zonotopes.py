@@ -13,7 +13,17 @@ from contextvars import ContextVar
 from fractions import Fraction as Q
 from weakref import WeakSet
 
-from .option_hull import Refusal, Row, Work, components, discopt_certificate, rational, upper
+from .option_hull import (
+    _BOUND_SLOPE,
+    Refusal,
+    Row,
+    Work,
+    components,
+    discopt_certificate,
+    rational,
+    selector_row,
+    upper,
+)
 
 from discopt._solve_features import OPTION, enabled
 
@@ -64,19 +74,7 @@ def _affine(expression, offsets, work, limits=None, side=None):
             memo[id(e)] = ({i: Q(1)}, Q(0), {i: Q(1)}, Q(0), 1, Q(0), Q(1), Q(1))
             continue
         if typ is IndexExpression and type(e.base) is Variable:
-            import numpy as np
-
-            var = e.base
-            try:
-                index = e.index if isinstance(e.index, tuple) else (e.index,)
-                if len(index) != len(var.shape) or any(
-                    type(j) not in (int, np.int32, np.int64) for j in index
-                ):
-                    raise Refusal("nonscalar index")
-                index = tuple(j + n if j < 0 else j for j, n in zip(index, var.shape))
-                i = offsets[id(var)] + int(np.ravel_multi_index(index, var.shape))
-            except (IndexError, ValueError, KeyError, TypeError):
-                raise Refusal("unknown variable index") from None
+            i = _column(e, offsets)
             memo[id(e)] = ({i: Q(1)}, Q(0), {i: Q(1)}, Q(0), 1, Q(0), Q(1), Q(1))
             continue
         if typ is SumOverExpression:
@@ -222,6 +220,52 @@ def _affine(expression, offsets, work, limits=None, side=None):
     return tuple(result)
 
 
+def _column(e, offsets):
+    """Column of a variable indexed by one integer per axis."""
+    import numpy as np
+
+    var = e.base
+    try:
+        index = e.index if isinstance(e.index, tuple) else (e.index,)
+        if len(index) != len(var.shape) or any(
+            type(j) not in (int, np.int32, np.int64) for j in index
+        ):
+            raise Refusal("nonscalar index")
+        index = tuple(j + n if j < 0 else j for j, n in zip(index, var.shape))
+        return offsets[id(var)] + int(np.ravel_multi_index(index, var.shape))
+    except (IndexError, ValueError, KeyError, TypeError):
+        raise Refusal("unknown variable index") from None
+
+
+def _limit(lo, hi, work):
+    """Finite magnitude limit of a column with exact declared bounds lo and hi."""
+    m = max(abs(lo), abs(hi))
+    return work.number((m + max(Q(1e-4), Q(1, 10**6) + m * Q(1e-4))) / (1 - _BOUND_SLOPE))
+
+
+def _premise_rows(con, offsets, work, limits):
+    """Counted operations and the <= rows of one constraint that is an affine premise."""
+    try:
+        parsed = _affine(con.body, offsets, work, limits, rational(con.rhs))
+        a, c, mag, cmag, operations, underflow, _, _ = parsed
+    except Refusal as exc:
+        if str(exc) in ["work/deadline", "rational bit limit"]:
+            raise
+        return 0, []
+    a = {i: v for i, v in a.items() if v}
+    if not a or set(mag) - set(a):
+        # A cancelled nuisance column still affects literal floating
+        # evaluation. Its value has no certified component box here.
+        return operations, []
+    rhs = rational(con.rhs) - c
+    sense = getattr(con.sense, "value", con.sense)
+    signs = [1, -1] if sense == "==" else [1] if sense == "<=" else [-1] if sense == ">=" else []
+    return operations, [
+        Row({i: sign * v for i, v in a.items()}, sign * rhs, mag, cmag, operations, underflow)
+        for sign in signs
+    ]
+
+
 def _check_unbounded_row(parsed, side, limits, occurrences, work):
     """Allow at most two inputs, with at most one expanding leaf.
 
@@ -252,6 +296,140 @@ def _check_unbounded_row(parsed, side, limits, occurrences, work):
         raise Refusal("unbounded scaled row")
 
 
+def _screen(model, deadline, work_limit):
+    """Cheap necessary conditions for a component, checked before exact capture.
+
+    Returns False only when capture and components cannot find a component, so
+    preparation would return no rows. Returns True when the conditions hold, and
+    also when a size guard, an unknown constraint kind or this screen's own work
+    limit leaves the answer to the full capture. Exact capture reads every row
+    and bound; this screen reads row supports and prices only the candidate
+    selector rows, with its own budget. It does not change capture's rows,
+    budget or result.
+    """
+    import numpy as np
+
+    from discopt.modeling.core import (
+        BinaryOp,
+        Constant,
+        Constraint,
+        IndexExpression,
+        SumOverExpression,
+        UnaryOp,
+        Variable,
+        VarType,
+    )
+
+    if sum(v.size for v in model._variables) > 262144:
+        return True
+    offsets = {}
+    integer = set()
+    binary = set()
+    n = 0
+    for var in model._variables:
+        offsets[id(var)] = n
+        if var.var_type in (VarType.INTEGER, VarType.BINARY):
+            for j, (lo, hi) in enumerate(zip(np.ravel(var.lb), np.ravel(var.ub))):
+                integer.add(n + j)
+                if lo == 0 and hi == 1:
+                    binary.add(n + j)
+        n += min(np.size(var.lb), np.size(var.ub))
+    if len(binary) < 2:
+        return False
+    blocks = getattr(model, "_builder_linear_blocks", ())
+    if len(model._constraints) + sum(A.shape[0] for A, *_ in blocks) > 32768:
+        return True
+    if sum(A.nnz for A, *_ in blocks) > 262144:
+        return True
+
+    # The support of a row is the set of its literal variable leaves. Capture
+    # keeps a row only if its exact coefficients have that same support. A row
+    # is dropped here only where _affine refuses it, and the screen never
+    # rejects on an upper limit, so extra rows only weaken it.
+    supports = []
+    nodes = 0
+    for con in list(model._constraints) + model._builder_linear_constraints(lazy=True):
+        if not isinstance(con, Constraint):
+            return True
+        if time.monotonic() >= deadline:
+            raise Refusal("work/deadline")
+        stack = [con.body]
+        seen = set()
+        support = set()
+        while stack:
+            e = stack.pop()
+            if id(e) in seen:
+                continue
+            seen.add(id(e))
+            nodes += 1
+            if nodes > work_limit:
+                return True
+            typ = type(e)
+            if typ is Constant:
+                if e.value.size != 1:
+                    break
+            elif typ is Variable:
+                if e.size != 1:
+                    break
+                if id(e) not in offsets:
+                    return True
+                support.add(offsets[id(e)])
+            elif typ is IndexExpression and type(e.base) is Variable:
+                try:
+                    support.add(_column(e, offsets))
+                except Refusal:
+                    break
+            elif typ is SumOverExpression:
+                if len(e.terms) > 262144:
+                    break
+                stack.extend(reversed(e.terms))
+            elif typ is UnaryOp and e.op == "neg":
+                stack.append(e.operand)
+            elif typ is BinaryOp and (
+                e.op in ("+", "-") or e.op == "*" and Constant in (type(e.left), type(e.right))
+            ):
+                # _affine refuses a division, and a product unless one factor
+                # is a literal constant.
+                stack.extend((e.right, e.left))
+            else:
+                break
+        else:
+            supports.append((con, support))
+
+    # Exact selector groups. Their rows are small, so price them as capture would.
+    work = Work(work_limit, deadline)
+    limits = dict.fromkeys(binary, _limit(Q(0), Q(1), work))
+    groups = set()
+    for con, support in supports:
+        if 2 <= len(support) <= 32 and support <= binary:
+            try:
+                _, rows = _premise_rows(con, offsets, work, limits)
+            except Refusal:
+                return True
+            groups.update(frozenset(r.a) for r in rows if selector_row(r, binary))
+
+    # Some group needs an option row with continuous columns, and its block
+    # needs a component of at least two columns: an option row or a pure block
+    # row with two continuous columns of the block.
+    incidence = {}
+    for j, (_, support) in enumerate(supports):
+        for v in support:
+            incidence.setdefault(v, []).append(j)
+    for group in groups:
+        options = [
+            supports[j][1]
+            for j in {j for v in group for j in incidence[v]}
+            if supports[j][1] & integer <= group and supports[j][1] - integer
+        ]
+        block = set().union(*options) - integer
+        if any(len(s - integer) >= 2 for s in options):
+            return True
+        for v in block:
+            if any(len(supports[j][1]) >= 2 and supports[j][1] <= block for j in incidence[v]):
+                return True
+    return False
+
+
 def capture(model, work):
     """Read native model rows. Unsupported nonlinear rows are not premises."""
     import numpy as np
@@ -280,11 +458,8 @@ def capture(model, work):
     # A checked declared box is independent of the prospective cut premises.
     # Use its widest native bound allowance to rule out tape reassociation
     # overflow before relying on the affine row as a certificate premise.
-    from .option_hull import _BOUND_SLOPE
     limits = [
-        work.number((max(abs(lo), abs(hi)) + max(Q(1e-4), Q(1, 10**6)
-                     + max(abs(lo), abs(hi)) * Q(1e-4))) / (1 - _BOUND_SLOPE))
-        if lo is not None and hi is not None else None
+        _limit(lo, hi, work) if lo is not None and hi is not None else None
         for lo, hi in zip(lb, ub)
     ]
     blocks = getattr(model, "_builder_linear_blocks", ())
@@ -299,25 +474,11 @@ def capture(model, work):
     for con in constraints:
         if not isinstance(con, Constraint):
             raise Refusal("unsupported constraint kind")
-        try:
-            a, c, mag, cmag, operations, underflow, _, _ = _affine(con.body, offsets, work, limits, rational(con.rhs))
-        except Refusal as exc:
-            if str(exc) in ["work/deadline", "rational bit limit"]:
-                raise
-            continue
+        operations, premises = _premise_rows(con, offsets, work, limits)
         refs += operations
         if refs > 262144:
             raise Refusal("capture references")
-        a = {i: v for i, v in a.items() if v}
-        if not a or set(mag) - set(a):
-            # A cancelled nuisance column still affects literal floating
-            # evaluation. Its value has no certified component box here.
-            continue
-        rhs = rational(con.rhs) - c
-        sense = getattr(con.sense, "value", con.sense)
-        signs = [1, -1] if sense == "==" else [1] if sense == "<=" else [-1] if sense == ">=" else []
-        for sign in signs:
-            rows.append(Row({i: sign * v for i, v in a.items()}, sign * rhs, mag, cmag, operations, underflow))
+        rows.extend(premises)
     return rows, lb, ub, integer, columns
 
 
@@ -345,6 +506,8 @@ def _check_tape(model):
 def prepare(model, *, deadline=math.inf, work_limit=4_000_000):
     """Return containing rows and counters; caller-owned state is read-only."""
     _check_environment()
+    if not _screen(model, deadline, work_limit):
+        return [], []
     work = Work(work_limit, deadline)
     rows, lb, ub, integer, _ = capture(model, work)
     result = []
