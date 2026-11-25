@@ -12,6 +12,12 @@ from discopt._tape_nlp_evaluator import make_evaluator
 from discopt.validation.feasibility import declared_variables, verify_point
 
 
+@pytest.fixture(autouse=True)
+def feature_markers(monkeypatch):
+    # The marker tests read the lines that the benchmark harness asks for.
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+
+
 def fixture_model():
     m = dm.Model("two affinity-law pumps")
     w = m.continuous("speed", lb=1, ub=1)
@@ -879,6 +885,14 @@ def prepared_fixture(capsys):
     prepare(m, (e, [v.name for v in m._variables]), variables, time.perf_counter() + 30)
     assert len(m._pump_floor_rows) == 11
     return m, capsys.readouterr().err
+
+
+def test_markers_need_the_marker_switch(monkeypatch, capsys):
+    # Pump floors is on by default; an ordinary solve prints no marker lines.
+    monkeypatch.delenv("DISCOPT_FEATURE_MARKERS")
+    m, err = prepared_fixture(capsys)
+    assert emitted_rows(m)
+    assert err == "" and capsys.readouterr().err == ""
 
 
 def test_certification_alone_does_not_report_action(capsys):

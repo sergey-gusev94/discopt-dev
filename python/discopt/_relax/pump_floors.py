@@ -13,6 +13,7 @@ binary64 data.
 from __future__ import annotations
 
 import math
+import os
 import platform
 import sys
 import time
@@ -1415,7 +1416,9 @@ def prepare(model, snapshot, variables, deadline):
 
 
 def marker(line):
-    print(line, file=sys.stderr, flush=True)
+    """Print a marker line, only when ``DISCOPT_FEATURE_MARKERS=1`` (the benchmark harness)."""
+    if os.environ.get("DISCOPT_FEATURE_MARKERS", "0") == "1":
+        print(line, file=sys.stderr, flush=True)
 
 
 def stored_side(constraint):
