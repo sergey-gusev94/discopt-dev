@@ -51,15 +51,26 @@ def up(value):
 
 
 class Budget:
+    """Work counters that bound the attempt, and a wall-clock backstop.
+
+    The counters here and in ``search`` and ``Layout`` decide when an attempt
+    stops. The deadline only guards against a pathologically slow machine;
+    ``expired`` records that it, not a counter, ended the attempt.
+    """
+
     def __init__(self, seconds=2.0):
         self.started = time.perf_counter()
         self.deadline = self.started + seconds
         self.visits = self.qps = 0
         self.updates = 0
+        self.expired = False
 
     def step(self, count=1):
         self.visits += count
-        require(self.visits <= 1000000 and time.perf_counter() < self.deadline)
+        require(self.visits <= 1000000)
+        if time.perf_counter() >= self.deadline:
+            self.expired = True
+            raise Refusal()
 
 
 class Layout:

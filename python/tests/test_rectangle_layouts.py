@@ -289,6 +289,33 @@ def test_admitted_failure_pays_elapsed_time_and_unexpected_exception(monkeypatch
     assert entry.prepare(args) == 0.0
 
 
+def test_work_counters_bind_and_clock_is_a_backstop(monkeypatch, capsys):
+    # A slow machine spends 3 s in the search. The counters decide at a 60 s
+    # limit; at 12 s the backstop, a sixth of the limit, refuses and is charged.
+    import discopt._rectangle_layouts_entry as entry
+    import discopt.solvers.rectangle_layouts as layout
+
+    monkeypatch.setattr(entry, "AVAILABLE", True)
+    monkeypatch.setenv("DISCOPT_RECTANGLE_LAYOUTS", "1")
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    clock = [100.0]
+    monkeypatch.setattr(entry.time, "perf_counter", lambda: clock[0])
+    original = layout.search
+
+    def slow(*args):
+        clock[0] += 3.0
+        return original(*args)
+
+    monkeypatch.setattr(layout, "search", slow)
+    args = dict(model=layout_model(), time_limit=60.0, gap_tolerance=1e-4, kwargs={})
+    r = entry.prepare(args)
+    assert r is not None and not isinstance(r, float) and r.status == "optimal"
+    assert "clock_stop=0" in capsys.readouterr().out
+    args["time_limit"] = 12.0
+    assert entry.prepare(args) == 9.0
+    assert "precision_certificate=0 clock_stop=1" in capsys.readouterr().out
+
+
 def test_remaining_time_is_used_by_ordinary_solve(monkeypatch):
     import inspect
 

@@ -72,8 +72,12 @@ def prepare(entry):
             up,
         )
 
-        budget = Budget(min(2.0, limit))
-        budget.deadline = started + min(2.0, limit)
+        # The work counters bind; the clock is a loose backstop. A deadline
+        # close to the attempt's own run time made the outcome depend on the
+        # machine's momentary speed.
+        seconds = min(10.0, limit / 6)
+        budget = Budget(seconds)
+        budget.deadline = started + seconds
         layout = Layout(entry["model"], budget)
         applicable = True
         point, lower, maps = search(layout, budget)
@@ -142,7 +146,11 @@ def prepare(entry):
     finally:
         qps = budget.qps if budget is not None else 0
         if os.environ.get("DISCOPT_FEATURE_MARKERS") == "1":
-            print(f"[rectanglelayouts] maps={maps} qps={qps} precision_certificate={int(acted)}")
+            clock_stop = int(budget is not None and budget.expired)
+            print(
+                f"[rectanglelayouts] maps={maps} qps={qps} "
+                f"precision_certificate={int(acted)} clock_stop={clock_stop}"
+            )
             print(
                 f"[feature] name=rectanglelayouts applicable={int(applicable)} "
                 f"acted={int(acted)} seconds={time.perf_counter() - started:.6f}"
