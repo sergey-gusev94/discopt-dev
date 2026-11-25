@@ -9,7 +9,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from fractions import Fraction
 import math
-import json
 import logging
 import os
 import struct
@@ -23,7 +22,9 @@ from discopt.modeling.core import (
     SumExpression, SumOverExpression, UnaryOp, Variable, VarType,
 )
 
-from discopt._relax.frustrated_cycles_entry import ENABLED, ORIGINAL_PERF_COUNTER, register_owner
+from discopt._relax.frustrated_cycles_entry import (
+    ENABLED, ORIGINAL_PERF_COUNTER, precheck, register_owner, report_refusal,
+)
 F = Fraction
 ZERO = F(0)
 HALF = F(1, 2)
@@ -36,6 +37,10 @@ class Refusal(Exception):
 
 class _Deadline(Refusal):
     """Optional exact source repricing exhausted its remaining time."""
+
+
+class _Closed(Exception):
+    """A closed exit with no certificate built: publish nothing, report the marker."""
 
 
 @dataclass
@@ -124,16 +129,18 @@ class Quadratic:
     abs_gap_tolerance: float | None = None
     finalized: bool = False
     bound: F | None = None
-    acceptance_bound: float | None = None
     seconds: float = 0.
     scans: int = 0
     wedges: int = 0
     rows: int = 0
-    root_metrics: dict = field(default_factory=dict)
     raw_allowance: object = None
     raw_eta: list = field(default_factory=list)
     raw_floor: float | None = None
     deadline: float = math.inf
+    reserve: float = 0.
+    long_pending: bool = False
+    failure: str | None = None
+    note: str | None = None
 
 
 class _Reader:
@@ -439,19 +446,26 @@ def capture(model, *, deadline=math.inf):
     objective = reader.expand(model._objective.expression)
     sign = -1 if model._objective.sense == ObjectiveSense.MAXIMIZE else 1
     objective = {m: sign*c for m, c in objective.items()}
+    quadratic = any(len(m) == 2 for m in objective)
     rows = []
+    nonlinear = []
     for row in model._constraints:
         if not isinstance(row,Constraint):
             raise Refusal("nonalgebraic constraint before lowering")
         if _number(row.rhs) != 0 or row.sense not in ("<=", ">=", "=="):
             raise Refusal("unsupported row semantics")
-        rows.append((reader.expand(row.body), row.sense))
-    nonlinear = [i for i, (p, _) in enumerate(rows) if any(len(m) == 2 for m in p)]
+        poly = reader.expand(row.body)
+        if any(len(m) == 2 for m in poly):
+            nonlinear.append(len(rows))
+            # The rows left cannot undo this refusal; stop expanding them.
+            if quadratic:
+                raise Refusal("quadratic side row")
+            if len(nonlinear) > 1:
+                raise Refusal("no unique quadratic carrier")
+        rows.append((poly, row.sense))
     carrier = None
     multiplier = F(1)
-    if any(len(m) == 2 for m in objective):
-        if nonlinear:
-            raise Refusal("quadratic side row")
+    if quadratic:
         polynomial = objective
     else:
         if len(nonlinear) != 1:
@@ -575,6 +589,17 @@ def capture(model, *, deadline=math.inf):
 
 def certify(data, proposed):
     """Check parity, even incidence, dyadic weights, and aggregate edge loads."""
+    bound, supports, _ = _check(data, proposed)
+    return bound, supports
+
+
+def _check(data, proposed, deadline=math.inf):
+    """certify, also returning whether every proposal was checked.
+
+    The deadline is polled every 4096 edges, also inside a support. At the
+    deadline the check stops; the support being read is dropped and the best
+    completely checked prefix is kept.
+    """
     loads = [ZERO for _ in data.atoms]
     total = ZERO
     incidence = 0
@@ -582,6 +607,7 @@ def certify(data, proposed):
     congestion = F(1)
     best = data.constant
     best_length = 0
+    complete = True
     for edges, weight in proposed:
         weight = _number(weight)
         if weight < 0:
@@ -593,7 +619,10 @@ def certify(data, proposed):
             raise Refusal("support storage budget")
         degree = {}
         parity = False
-        for edge in edges:
+        for position, edge in enumerate(edges):
+            if (incidence - len(edges) + position) % 4096 == 0 and time.perf_counter() >= deadline:
+                complete = False
+                break
             if isinstance(edge, bool) or not isinstance(edge, int) or not 0 <= edge < len(data.atoms):
                 raise Refusal("foreign support edge")
             u, v, capacity, odd = data.atoms[edge]
@@ -602,6 +631,8 @@ def certify(data, proposed):
             parity ^= odd
             loads[edge] += weight
             congestion = max(congestion, loads[edge]/capacity)
+        if not complete:
+            break
         if not parity or any(d % 2 for d in degree.values()):
             raise Refusal("invalid frustrated support")
         total += weight
@@ -631,12 +662,10 @@ def certify(data, proposed):
                                 k += min(c*F(data.boxes[i][0]), c*F(data.boxes[i][1]))
                     step = F(lattice, denominator)
                     bound = k + step*math.ceil((bound-k)/step)
-    return bound, supports
+    return bound, supports, complete
 
 
-def pack(data):
-    """Search both routes and retain only independently certified proposals."""
-    from discopt._rust import frustrated_cycle_pack
+def _capacities(data):
     vertices = sorted({i for u,v,_,_ in data.atoms for i in (u,v)})
     compact = {i: j for j,i in enumerate(vertices)}
     capacities = []
@@ -645,13 +674,84 @@ def pack(data):
         if rounded <= 0:
             raise Refusal("capacity underflow")
         capacities.append((compact[u],compact[v],rounded,odd))
-    short, long, data.wedges, data.scans, _ = frustrated_cycle_pack(
-        len(vertices), capacities, 100_000_000, 50_000_000, 1_000_000)
-    short_checked=certify(data,short)
-    data.short_support=short_checked[1]
-    candidates = [short_checked, certify(data, long)]
-    data.bound, data.support = max(candidates, key=lambda item: item[0])
+    return len(vertices), capacities
+
+
+# Seconds, at most, kept from the ordinary solve for preparation and the exit
+# stage together (also at most limit/12); see prepare.
+EXIT_RESERVE = 5.
+LONG_ARCS = 100_000_000
+
+
+def pack(data):
+    """Short packing; the long search waits for an open exit.
+
+    Short supports feed the relaxation rows. The long search costs most of
+    the certificate and only raises the reported bound, so pack_long runs it
+    when the solve ends without closing.
+    """
+    from discopt._rust import frustrated_cycle_pack
+    short, _, data.wedges, _, _ = frustrated_cycle_pack(
+        *_capacities(data), 0, 50_000_000, 1_000_000)
+    data.bound, data.short_support = certify(data, short)
+    data.support = data.short_support
+    data.long_pending = True
     return data.bound
+
+
+def _short_certificate(data, deadline):
+    """Complete the short certificate on first need: packing, allowance, floor.
+
+    Stages already completed are kept. A refusal other than the deadline is
+    final for this certificate. Unexpected errors refuse; they never reach the
+    solve, as before, when these stages ran in preparation.
+    """
+    if data.raw_floor is not None:
+        return
+    if data.failure is not None:
+        raise Refusal(data.failure)
+    try:
+        if time.perf_counter() >= deadline:
+            raise _Deadline("certificate deadline")
+        if data.bound is None:
+            pack(data)
+        if data.raw_allowance is None:
+            data.raw_allowance, data.raw_eta = native_allowance(data, deadline=deadline)
+        data.raw_floor = acceptance_endpoint(data, data.bound, data.raw_allowance)
+    except _Deadline:
+        raise
+    except Refusal as error:
+        data.failure = str(error)
+        raise
+    except Exception as error:
+        data.failure = f"{type(error).__name__}: {error}"
+        raise Refusal(data.failure) from error
+
+
+def pack_long(data, deadline):
+    """Run the long search and its check until the deadline.
+
+    Return a better checked packing, or None. A search or check stopped by
+    the deadline still yields a valid, weaker packing; data.note says so.
+    """
+    from discopt._rust import frustrated_cycle_pack
+    data.long_pending = False
+    graph = _capacities(data)
+    started = time.perf_counter()
+    left = deadline - started
+    if not left > 0:
+        data.note = "long search skipped: no time left"
+        return None
+    # The last tenth is for the independent check and the endpoint.
+    budget = .9*left
+    _, long, _, data.scans, finished = frustrated_cycle_pack(*graph, LONG_ARCS, 0, 1_000_000, budget)
+    # This only labels the report line; the search's wall budget is above.
+    if not finished and data.scans < LONG_ARCS and time.perf_counter() >= started+budget:
+        data.note = f"long search cut at {data.scans} arcs"
+    bound, support, complete = _check(data, long, deadline)
+    if not complete:
+        data.note = f"long check cut with {len(support)} of {len(long)} supports kept"
+    return (bound, support) if bound > data.bound else None
 
 
 @dataclass
@@ -743,8 +843,12 @@ def prework_seconds(model,seconds):
     return seconds+extra
 
 
-def prepare(model,time_limit,outer=False,gap_tolerance=1e-4,abs_gap_tolerance=None,*,_started=None):
-    """Complete preparation once per solve, before ordinary solve frames start."""
+def prepare(model,time_limit,outer=False,gap_tolerance=1e-4,abs_gap_tolerance=None,*,_started=None,_prechecked=False):
+    """Run the gate and capture once per solve, before ordinary solve frames start.
+
+    The certificate itself is built on first need: by the relaxation rows, or
+    at an exit that did not close. A closed solve pays only for this gate.
+    """
     session=getattr(model,"_frustrated_cycles_session",None)
     existing=getattr(model,"_frustrated_cycles",None)
     if session is not None or existing is not None and not existing.finalized:
@@ -764,35 +868,21 @@ def prepare(model,time_limit,outer=False,gap_tolerance=1e-4,abs_gap_tolerance=No
     started=time.perf_counter() if _started is None else _started
     if hasattr(model,"_frustrated_cycles"):
         del model._frustrated_cycles
+    reason=None
     try:
+        if not _prechecked:
+            reason=precheck(model,started+limit)
+            if reason is not None:
+                raise Refusal(reason)
         _platform()
         if model._objective is None or len(model._constraints)>1_000_000 or any(not isinstance(row,Constraint) for row in model._constraints):
             raise Refusal("unsupported constraint layout")
-        units=coordinates=0
-        for variable in model._variables:
-            coordinates+=variable.size
-            if coordinates>1_000_000 or time.perf_counter()>=started+limit:
-                raise Refusal("coordinate precheck budget")
-            try:
-                lo=np.broadcast_to(np.asarray(variable.lb,dtype=float),variable.shape or ())
-                hi=np.broadcast_to(np.asarray(variable.ub,dtype=float),variable.shape or ())
-            except (TypeError,ValueError,OverflowError):
-                raise Refusal("unsupported bounds before lowering") from None
-            units+=int(np.count_nonzero((lo==0)&(hi==1)))
-            if units>=2: break
-        if units<2:
-            raise Refusal("fewer than two unit coordinates")
         _screen(model, deadline=started+limit)
         data=capture(model,deadline=started+limit)
         data.deadline=started+limit
-        if time.perf_counter()<data.deadline:
-            pack(data)
-        else:
-            data.bound,data.support=certify(data,[])
-        data.raw_allowance,data.raw_eta=native_allowance(data,model,raw=True,deadline=data.deadline)
-        data.raw_floor=acceptance_endpoint(data,data.bound,data.raw_allowance)
         if time.perf_counter()>=data.deadline:
             raise Refusal("preparation deadline")
+        data.long_pending=True
         data.seconds=time.perf_counter()-started
         data.outer=outer
         data.gap_tolerance=gap_tolerance
@@ -803,15 +893,18 @@ def prepare(model,time_limit,outer=False,gap_tolerance=1e-4,abs_gap_tolerance=No
         # Preparation is optional; malformed/unsupported backend data refuses.
         # finish's contradiction assertion remains deliberately fail-loud.
         logger.debug("Frustrated-cycle preparation refused: %s: %s", type(error).__name__, error)
+        reason=str(error) if isinstance(error,Refusal) else f"{type(error).__name__}: {error}"
     current=getattr(model,"_frustrated_cycles",None)
-    if current is None and os.environ.get("DISCOPT_FEATURE_MARKERS")=="1":
-        print(f"[feature] name=frustrated-cycles applicable=0 acted=0 seconds={time.perf_counter()-started:.9f}")
     if current is None:
+        report_refusal(started,reason)
         return time_limit
     spent=time.perf_counter()-started
     session.prework=spent if outer else 0.
-    if current is not None: current.prepare_seconds=spent
-    return max(math.ulp(0.),limit-spent)
+    current.prepare_seconds=spent
+    # Preparation and the exit stage together keep min(EXIT_RESERVE, limit/12)
+    # from the ordinary solve; the exit stage gets what preparation left.
+    current.reserve=max(0.,min(EXIT_RESERVE,limit/12)-spent)
+    return max(math.ulp(0.),limit-spent-current.reserve)
 
 
 def _gamma(operations):
@@ -911,84 +1004,21 @@ def _magnitudes(reader, expression, eta, carrier=None):
 
 
 
-def _affine_magnitudes(reader,expression,eta,carrier):
-    poly=reader.expand(expression)
-    a=b=ZERO
-    for mono,c in poly.items():
-        if not mono: a+=abs(c)
-        elif len(mono)!=1: raise Refusal("nonaffine native pricing")
-        elif mono[0]==carrier: b+=abs(c)
-        else:
-            i=mono[0]; lo,hi=reader.boxes[i]
-            if not math.isfinite(lo) or not math.isfinite(hi):
-                raise Refusal("unbounded native affine term")
-            a+=abs(c)*(max(abs(F(lo)),abs(F(hi)))+eta[i])
-    n=2*len(poly)+8
-    return a,b,n,F(math.ulp(0.))*n,ZERO
+def native_allowance(data, *, deadline=math.inf):
+    """Cover the original-pricing acceptance tolerances of the declared model.
 
-
-def _standard_form(data,model,reader,rows,objective):
-    """Match exact collected rows to the actual matrix and logical columns."""
-    from discopt.solver import _highs_std_form
-    _,n,sf=_highs_std_form(model)
-    if n!=len(reader.boxes) or sf.m!=len(rows):
-        raise Refusal("native standard-form layout changed")
-    price={():_number(sf.obj_const)} if sf.obj_const else {}
-    price.update({(i,):_number(c) for i,c in enumerate(sf.c[:n]) if c})
-    if price!=objective or np.any(sf.c[n:]):
-        raise Refusal("native matrix price differs from exact affine price")
-    integer=set(map(int,sf.int_idx))
-    for i,is_binary in enumerate(reader.binary):
-        if is_binary and i not in integer: raise Refusal("native binary flag was lost")
-    # A coefficient silently dropped by HiGHS cannot remain a proof premise.
-    if any(0<abs(v)<=1e-12 for v in sf.A.data):
-        raise Refusal("native matrix has a droppable coefficient")
-    from collections import Counter
-    expected=Counter()
-    for row,p in zip(model._constraints,rows):
-        sign=-1 if row.sense==">=" else 1
-        expected[(row.sense=="==",tuple(sorted((m,sign*c) for m,c in p.items() if c)))]+=1
-    actual=Counter(); matrix=sf.A.tocsr(); logicals=set()
-    for r in range(sf.m):
-        p={():-_number(sf.b[r])} if sf.b[r] else {}
-        logical=[]
-        for col,v in zip(matrix.indices[matrix.indptr[r]:matrix.indptr[r+1]],matrix.data[matrix.indptr[r]:matrix.indptr[r+1]]):
-            if col<n: p[(int(col),)]=_number(v)
-            else: logical.append((int(col),_number(v)))
-        equality=not logical
-        if logical:
-            if len(logical)!=1: raise Refusal("unsupported native logical row")
-            col,c=logical[0]
-            if col in logicals or abs(c)!=1 or sf.xl[col]!=0 or sf.xu[col]<0:
-                raise Refusal("unsupported native logical bounds")
-            logicals.add(col)
-            equality=sf.xu[col]==0
-            if not equality and sf.xu[col]<1e19:
-                raise Refusal("bounded native logical column")
-            if c<0: p={m:-v for m,v in p.items()}
-        actual[(equality,tuple(sorted(p.items())))]+=1
-    if actual!=expected:
-        raise Refusal("native matrix rows differ from exact affine premises")
-    return sf
-
-
-def native_allowance(data, model, *, product=None, raw=False, deadline=math.inf):
-    """Cover original, matrix, Rust MILP and HiGHS row/pricing tolerances.
-
+    The allowance prices the stored source snapshot, not the current model.
     The distance cap is bounded by T*sum(abs(gradient)); the cancellation,
     representability and evaluation allowances are added separately. Using the
     Rust route's larger 1e-6 relative allowance also covers HiGHS's 1e-9.
     Integer snapping only tightens these bounds. No backend value is a premise.
     """
     from discopt.validation import feasibility as f
+    from types import SimpleNamespace
     _platform()
-    if raw:
-        from types import SimpleNamespace
-        if tuple((id(v),v.shape,v.size) for v in data.variables)!=data.layout:
-            raise Refusal("changed declared variable layout")
-        reader=_Reader(SimpleNamespace(_variables=data.variables),Budget(deadline),data)
-    else:
-        reader = _Reader(model, Budget(deadline))
+    if tuple((id(v),v.shape,v.size) for v in data.variables)!=data.layout:
+        raise Refusal("changed declared variable layout")
+    reader=_Reader(SimpleNamespace(_variables=data.variables),Budget(deadline),data)
     relative = max(_number(f.BOUND_REL_TOL), F(1,10**6))
     absolute = max(_number(f.ABS_TOL), F(1,10**6))
     eta = []
@@ -999,17 +1029,15 @@ def native_allowance(data, model, *, product=None, raw=False, deadline=math.inf)
         eta.append((absolute+relative*magnitude)/(1-relative)+_number(f.INT_TOL))
     carrier = data.carrier[1] if data.carrier else None
     original_eta = eta[:len(data.boxes)]
-    allowance = Acceptance(original_eta, product=product or {}, original_pricing=raw)
+    allowance = Acceptance(original_eta, original_pricing=True)
     # Price the stored objective AST, including large cancelling constants.
-    objective_expression=data.objective_expression if raw else model._objective.expression
-    a,b,n,da,db = _magnitudes(reader,objective_expression,eta,carrier) if raw else _affine_magnitudes(reader,objective_expression,eta,carrier)
+    a,b,n,da,db = _magnitudes(reader,data.objective_expression,eta,carrier)
     allowance.objective_absolute = _gamma(2*n+4)*a+da
     if carrier is not None:
-        objective_poly=data.objective_polynomial if raw else reader.expand(objective_expression)
-        objective_coefficient = abs(objective_poly[(carrier,)])
+        objective_coefficient = abs(data.objective_polynomial[(carrier,)])
         allowance.objective_relative = (_gamma(2*n+4)*b+db)/objective_coefficient
-        expression=data.carrier_expression if raw else model._constraints[data.carrier[0]].body
-        a,b,n,da,db = _magnitudes(reader,expression,eta,carrier) if raw else _affine_magnitudes(reader,expression,eta,carrier)
+        expression=data.carrier_expression
+        a,b,n,da,db = _magnitudes(reader,expression,eta,carrier)
         poly = reader.expand(expression)
         # Every supported row is degree <=2, and z occurs only linearly.
         gradient = ZERO
@@ -1027,73 +1055,6 @@ def native_allowance(data, model, *, product=None, raw=False, deadline=math.inf)
     else:
         allowance.objective_absolute = _gamma(2*n+4)*a+da
     return allowance, eta
-
-
-def _fortet(data, model):
-    """Verify the actual affine Fortet rows and the transformed price identity."""
-    spec = getattr(model,"_bml_aux_spec",None)
-    n0 = getattr(model,"_bml_n_orig_flat",None)
-    if n0 != len(data.boxes) or spec is None or any(s[0]!="z" or len(s[1])!=2 for s in spec):
-        raise Refusal("unsupported Fortet provenance")
-    reader = _Reader(model,Budget())
-    if tuple((id(v),v.shape,v.size) for v in model._variables[:len(data.variables)])!=data.layout:
-        raise Refusal("changed Fortet variable layout")
-    for i in range(n0):
-        if data.carrier and i==data.carrier[1]: continue
-        if reader.boxes[i][0]<data.boxes[i][0] or reader.boxes[i][1]>data.boxes[i][1]:
-            raise Refusal("widened Fortet source box")
-    if any(reader.references[i] is not data.references[i] for i in range(n0) if not isinstance(data.references[i],IndexExpression)):
-        raise Refusal("changed original variable layout")
-    product = {tuple(sorted(s[1])): n0+i for i,s in enumerate(spec)}
-    if len(product)!=len(spec):
-        raise Refusal("duplicate product provenance")
-    if any(reader.boxes[k] != (0.,1.) for k in product.values()):
-        raise Refusal("nonunit Fortet auxiliary box")
-    rows=[]
-    upper=set()
-    for row in model._constraints:
-        p=reader.expand(row.body)
-        if float(row.rhs)!=0 or any(len(m)>1 for m in p):
-            raise Refusal("nonaffine Fortet row")
-        rows.append(p)
-        for sign in ([1,-1] if row.sense=="==" else [1] if row.sense=="<=" else [-1]):
-            upper.add(tuple(sorted((m,sign*c) for m,c in p.items() if c)))
-    deviations={}
-    _,eta=native_allowance(data,model)
-    from discopt.validation.feasibility import FEASIBLE_DISTANCE_TOL, ABS_TOL
-    # Each Fortet row has at most three unit terms. This covers its gradient
-    # distance cap, both native relative tests, and stored floating evaluation.
-    e = 3*_number(ABS_TOL)+3*_number(FEASIBLE_DISTANCE_TOL)+(F(1,10**6)+_gamma(16))*3*(1+max((eta[i] for mono,k in product.items() for i in (*mono,k)),default=ZERO))
-    row_deviation={}
-    for mono,k in product.items():
-        i,j=mono
-        expected=[{(k,):F(1),(i,):F(-1)}, {(k,):F(1),(j,):F(-1)},
-                  {(k,):F(-1),(i,):F(1),(j,):F(1),():F(-1)}]
-        if any(tuple(sorted(p.items())) not in upper for p in expected):
-            raise Refusal("missing stored Fortet premise")
-        if not data.binary[i] or not data.binary[j]:
-            raise Refusal("nonbinary Fortet factor")
-        boolean_error=max(eta[k],eta[i]+eta[j]+e)
-        deviations[mono]=boolean_error+eta[i]+eta[j]+eta[i]*eta[j]
-        row_deviation[mono]=eta[i]+eta[j]+2*boolean_error
-    def substitute(poly):
-        result={}
-        reverse={k:mono for mono,k in product.items()}
-        for mono,c in poly.items():
-            out=reverse[mono[0]] if len(mono)==1 and mono[0] in reverse else mono
-            reader.add(result,out,c)
-        return result
-    sign=-1 if model._objective.sense==ObjectiveSense.MAXIMIZE else 1
-    objective={m:sign*c for m,c in reader.expand(model._objective.expression).items()}
-    semantic=substitute(objective)
-    if data.carrier:
-        row=substitute(rows[data.carrier[0]])
-        for mono,c in row.items():
-            reader.add(semantic,mono,-data.multiplier*c)
-    _standard_form(data,model,reader,rows,objective)
-    if semantic != data.polynomial:
-        raise Refusal("native objective does not match captured polynomial")
-    return product,row_deviation,deviations
 
 
 def _row(data, mask, product, row_deviation, eta):
@@ -1129,131 +1090,6 @@ def _row(data, mask, product, row_deviation, eta):
     scale=F(2)**max(0,max(abs(c) for c in coefficients.values()).bit_length()-1)
     side=(rhs-allowance)/scale
     return {i:float(F(c)/scale) for i,c in coefficients.items()},_down(side)
-
-
-def adopt(source, model, remaining):
-    """Complete verified root preparation on an adopted pure Fortet MILP."""
-    data=getattr(source,"_frustrated_cycles",None)
-    if data is None or data.bound is None:
-        return
-    started=time.perf_counter()
-    try:
-        product,row_deviation,deviations=_fortet(data,model)
-        native,eta=native_allowance(data,model,product=deviations)
-        raw_floor=data.raw_floor
-        if raw_floor is None:
-            raise Refusal("missing prepared source allowance")
-        floor=min(acceptance_endpoint(data,data.bound,native),raw_floor)
-        if F(floor)-data.half<F(1,200)*max(F(1),abs(data.half)):
-            raise Refusal("acceptance allowance erases predicted improvement")
-        # Keep the independent certificate separate from the LP objective.
-        # A dense objective-floor row flattens the relaxation at this value,
-        # obscures cut progress and can make the native MILP much slower.
-        data.acceptance_bound=floor
-        data.native_certified=True
-        model._frustrated_cycles=data
-        model._frustrated_cycles_native=data
-        left=max(0.,float(remaining)-(time.perf_counter()-started))
-        _root_rows(data,model,product,row_deviation,eta,left*.1,left)
-    except Exception as error:
-        data.refusal=str(error)
-    finally:
-        data.seconds+=time.perf_counter()-started
-
-
-def _root_rows(data,model,product,row_deviation,eta,budget,remaining):
-    from discopt._rust import frustrated_cycle_separate
-    from discopt.solver import _highs_std_form
-    from discopt.solvers.lp_milp_highs import solve_lp_std
-    from discopt.modeling.core import Constraint
-    refs=_Reader(model,Budget()).references
-    seen=set(); total=0; scans=0
-    whole_deadline=time.perf_counter()+remaining
-    # The caller deadline remains active in deterministic mode. Only the
-    # component slice below is neutralized; the fixed row/arc caps still apply.
-
-    from discopt.solver import _role2_deadline
-    deadline=_role2_deadline(time.perf_counter()+budget)
-    def add(mask):
-        nonlocal total
-        signature=tuple(sorted(mask))
-        if signature in seen: return False
-        coefficients,side=_row(data,mask,product,row_deviation,eta)
-        expression=sum(c*refs[i] for i,c in coefficients.items())
-        model._constraints.append(Constraint(expression-side,">=",0.))
-        seen.add(signature); total+=1
-        return True
-    base_rows=len(model._constraints)
-    round_cap=max(1,min(100,base_rows//20))
-    metrics=data.root_metrics={"base_rows":base_rows,"round_cap":round_cap,
-        "initial_bound":None,"final_bound":None,"lp_iterations":0.,"lp_seconds":0.,"lp_calls":0,"added_rows":0}
-    vertices=sorted({i for u,v,_,_ in data.atoms for i in (u,v)})
-    compact={i:j for j,i in enumerate(vertices)}
-    edges=[(compact[u],compact[v],float(c),odd) for u,v,c,odd in data.atoms]
-    sign=-1 if model._objective.sense==ObjectiveSense.MAXIMIZE else 1
-    try:
-        # Each of two batches adds at most five percent of the initial rows
-        # (one row on tiny models, at most 100). The last LP only measures.
-        for batch in range(3):
-            left=min(deadline,whole_deadline)-time.perf_counter()
-            if left<=.01 or scans>=200_000_000: break
-            _,_,sf=_highs_std_form(model)
-            before=time.perf_counter()
-            out=solve_lp_std(sf.relaxed(),time_limit=left)
-            metrics["lp_seconds"]+=time.perf_counter()-before
-            metrics["lp_iterations"]+=out.stats.get("lp/iters",0.)
-            metrics["lp_calls"]+=1
-            metrics["lp_rows"],metrics["lp_cols"],metrics["lp_nnz"]=int(sf.A.shape[0]),int(sf.A.shape[1]),int(sf.A.nnz)
-            bound=out.bound
-            if bound is not None and math.isfinite(bound):
-                if metrics["initial_bound"] is None: metrics["initial_bound"]=sign*bound
-                metrics["final_bound"]=sign*bound
-            if batch==2 or out.x is None: break
-            values=[]
-            for u,v,_,_ in data.atoms:
-                if v==len(data.boxes): t=out.x[u]
-                elif u==len(data.boxes): t=out.x[v]
-                else: t=out.x[u]+out.x[v]-2*out.x[product[tuple(sorted((u,v)))]]
-                values.append(float(t))
-            rows,used=frustrated_cycle_separate(len(vertices),edges,values,
-                min(200_000_000-scans,100_000_000),2*len(vertices),32)
-            scans+=used
-            added=0
-            for mask in sorted(rows,key=len):
-                if added>=round_cap: break
-                coefficients,side=_row(data,mask,product,row_deviation,eta)
-                violation=side-sum(c*out.x[i] for i,c in coefficients.items())
-                # Efficacy is only a proposal filter. The outward row above
-                # supplies validity independently of this floating score.
-                norm=math.sqrt(sum(c*c for c in coefficients.values()))
-                if violation>max(1e-6,1e-4*norm):
-                    added+=add(mask)
-            if not added: break
-    finally:
-        trial=metrics["final_bound"]
-        kept=(trial is not None and sign*trial>data.acceptance_bound+1e-6*max(1.,abs(data.acceptance_bound)))
-        # Rows that cannot improve the already certified root floor have no
-        # demonstrated bound benefit. Do not carry their basis cost into B&B.
-        metrics["trial_bound"],metrics["proposed_rows"],metrics["kept"]=trial,total,kept
-        if not kept:
-            del model._constraints[base_rows:]
-            total=0
-            metrics["final_bound"]=metrics["initial_bound"]
-        data.rows+=total
-        data.scans+=scans
-        metrics["added_rows"]=total
-        if os.environ.get("DISCOPT_FEATURE_MARKERS")=="1":
-            print("frustratedcycles root: "+json.dumps(metrics),flush=True)
-
-
-def seed(tree,model):
-    data=getattr(model,"_frustrated_cycles",None)
-    if data is not None and getattr(model,"_frustrated_cycles_native",None) is data:
-        # The exception is limited to the checked full-box certificate, with
-        # allowances for native Fortet and raw original pricing. General LP
-        # cut-pool reuse and other engines' root bounds remain unchanged.
-        tree.seed_root_bound(data.acceptance_bound)
-        data.seeded=True
 
 
 def _source_point(data,result,allowance):
@@ -1294,6 +1130,23 @@ def _source_point(data,result,allowance):
     return value
 
 
+def _exit_certificate(data,deadline):
+    """Short certificate, then the long search, check and floor, until the deadline."""
+    _short_certificate(data,deadline)
+    if not data.long_pending:
+        return
+    try:
+        better=pack_long(data,deadline)
+        if better is not None:
+            floor=acceptance_endpoint(data,better[0],data.raw_allowance)
+            data.bound,data.support=better
+            data.raw_floor=floor
+    except Exception as error:
+        # The short certificate and its floor remain valid.
+        logger.debug("Frustrated-cycle long search refused: %s: %s", type(error).__name__, error)
+        data.note=f"long search refused: {error}"
+
+
 def finish(model,result,raw=False):
     session=getattr(model,"_frustrated_cycles_session",None)
     if session is not None:
@@ -1308,9 +1161,19 @@ def finish(model,result,raw=False):
     if data is None or data.finalized:
         return result
     started=time.perf_counter()
+    # The exit stage owns the reserve the ordinary solve left it, also after
+    # a late ordinary exit, so the solve ends at most that overrun past limit.
+    data.deadline=max(data.deadline,started+data.reserve)
+    reason=None
     try:
+        closed=result.status in ('optimal','infeasible')
+        if closed and data.raw_floor is None:
+            # Nothing was built and a closed solve needs no certificate.
+            raise _Closed()
         if result.status=='infeasible':
             raise Refusal("the result already carries an infeasibility certificate")
+        if not closed:
+            _exit_certificate(data,data.deadline)
         allowance=data.raw_allowance
         floor=data.raw_floor
         if allowance is None or floor is None:
@@ -1342,7 +1205,7 @@ def finish(model,result,raw=False):
                 result.status,result.gap,result.gap_certified=status,gap,certified
                 result._set_bound(bound,valid=bound is not None,source=result.bound_source if bound is not None else None)
         current=sign*result.bound if result.bound is not None and result.bound_valid else -math.inf
-        acted=bool(getattr(data,'seeded',False) or data.rows>0)
+        acted=data.rows>0
         if floor>current:
             result._set_bound(sign*floor,valid=True,source="root_relaxation")
             from discopt.solvers._publication import record_feature_bound
@@ -1351,19 +1214,21 @@ def finish(model,result,raw=False):
             if result.objective is not None:
                 from discopt.solvers._gap import reported_gap
                 result.gap=reported_gap(result.objective,result.bound)
-        data.seconds+=time.perf_counter()-started
-        result.wall_time+=data.prepare_seconds+time.perf_counter()-started
-        data.finalized=True
-        if os.environ.get("DISCOPT_FEATURE_MARKERS")=="1":
-            print(f"[feature] name=frustrated-cycles applicable=1 acted={int(acted)} seconds={data.seconds:.9f}")
-            print(f"frustratedcycles counters: atoms={len(data.atoms)} bound={floor:.17g} rows={data.rows} arcs={data.scans} wedges={data.wedges}")
+        counters=f"frustratedcycles counters: atoms={len(data.atoms)} bound={floor:.17g} rows={data.rows} arcs={data.scans} wedges={data.wedges}"
+        reason=data.note
+    except _Closed:
+        acted=data.rows>0
+        counters=None
     except Refusal as error:
-        data.seconds+=time.perf_counter()-started
-        result.wall_time+=data.prepare_seconds+time.perf_counter()-started
-        data.finalized=True
-        if os.environ.get("DISCOPT_FEATURE_MARKERS")=="1":
-            print(f"[feature] name=frustrated-cycles applicable=1 acted={int(getattr(data,'seeded',False) or data.rows>0)} seconds={data.seconds:.9f}")
-            print(f"frustratedcycles publication refusal: {error}")
+        acted=data.rows>0
+        counters=None
+        reason=str(error)
+    data.seconds+=time.perf_counter()-started
+    result.wall_time+=data.prepare_seconds+time.perf_counter()-started
+    data.finalized=True
+    report_refusal(started,reason,1,int(acted),data.seconds)
+    if counters is not None and os.environ.get("DISCOPT_FEATURE_MARKERS")=="1":
+        print(counters)
     return result
 
 
@@ -1374,16 +1239,21 @@ def uniform_rows(ctx,model):
     this route. The independent original-pricing bound remains reportable.
     """
     data=getattr(model,"_frustrated_cycles",None)
-    if data is None or not data.short_support or ctx.n_orig != len(data.boxes): return
+    if data is None or ctx.n_orig != len(data.boxes): return
     if tuple((id(v),v.shape,v.size) for v in model._variables)!=data.layout: return
     product={tuple(sorted(m)):int(k) for m,k in ctx.bilinear_map.items() if int(k)>=ctx.n_orig}
-    supports=[edges for edges in data.short_support[:1000] if len(edges)<=4 and all(
-        data.atoms[e][0]==len(data.boxes) or data.atoms[e][1]==len(data.boxes) or
-        tuple(sorted(data.atoms[e][:2])) in product for e in edges)]
-    if not supports or not data.raw_eta or time.perf_counter()>=data.deadline:
+    # Every odd cycle uses a product edge, so without product columns no row exists.
+    if not product or time.perf_counter()>=data.deadline:
         return
     started=time.perf_counter()
     try:
+        # First need of the certificate on this route; it is kept for the exit.
+        _short_certificate(data,data.deadline)
+        supports=[edges for edges in data.short_support[:1000] if len(edges)<=4 and all(
+            data.atoms[e][0]==len(data.boxes) or data.atoms[e][1]==len(data.boxes) or
+            tuple(sorted(data.atoms[e][:2])) in product for e in edges)]
+        if not supports or not data.raw_eta:
+            return
         eta=data.raw_eta
         # Auxiliaries here are relaxation-only: they can be completed with the
         # true product at an accepted original point. Pay only clipping motion.

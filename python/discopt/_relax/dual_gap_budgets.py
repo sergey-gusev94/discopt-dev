@@ -1118,6 +1118,15 @@ def step(model, time_limit, gap_tolerance, abs_gap_tolerance, allowed=True):
         "DISCOPT_DETERMINISTIC",
         "DISCOPT_EAGER_IMPORTS",
         "DISCOPT_EVALUATOR_CACHE",
+        # A default-on exact proof for another model class; setting its switch
+        # selects no solver configuration.
+        "DISCOPT_SHARED_SERVICE_MODELS",
+        # Default-on certified rows that pump networks receive; setting the
+        # switch selects no solver configuration.
+        "DISCOPT_PUMP_FLOORS",
+        # A default-on certificate for signed unit-box quadratics; setting its
+        # switch selects no solver configuration.
+        "DISCOPT_FRUSTRATED_CYCLES",
     }
     if any(key.startswith("DISCOPT_") and key not in neutral for key in os.environ):
         return None

@@ -81,6 +81,7 @@ dependencies = [
  "discopt-core",
  "num-bigint",
  "num-rational",
+ "num-traits",
  "numpy",
  "pyo3",
 ]
