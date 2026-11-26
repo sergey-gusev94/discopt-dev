@@ -4,8 +4,9 @@ Nothing in this module depends on modeling classes or numerical packages. An
 initially disabled feature cannot be enabled by a later environment change.
 Enabled by default after the class G benchmark decision; set
 DISCOPT_RECTANGLE_LAYOUTS=0 before importing discopt to opt out.
-DISCOPT_RECTANGLE_LAYOUTS_WORK_LIMITS=1 (default off) lets the work counters
-bind and keeps the clock only as a backstop.
+The work counters bind and the clock is only a backstop, on by default after
+the benchmark decision; DISCOPT_RECTANGLE_LAYOUTS_WORK_LIMITS=0 restores the
+fixed min(2 s, limit) deadline.
 """
 
 import os
@@ -74,7 +75,7 @@ def prepare(entry):
             up,
         )
 
-        if os.environ.get("DISCOPT_RECTANGLE_LAYOUTS_WORK_LIMITS", "0") == "1":
+        if os.environ.get("DISCOPT_RECTANGLE_LAYOUTS_WORK_LIMITS", "1") == "1":
             # The work counters bind; the clock is a loose backstop, never
             # tighter than the 2 s deadline below. A deadline close to the
             # attempt's own run time made the outcome depend on the machine's

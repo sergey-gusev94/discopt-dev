@@ -292,10 +292,10 @@ def test_admitted_failure_pays_elapsed_time_and_unexpected_exception(monkeypatch
 @pytest.mark.parametrize(
     "switch,limit,delay,expected,clock_stop",
     [
-        # Off: main's deadline, min(2 s, limit), binds on a slow machine.
-        (None, 60.0, 3.0, 57.0, 1),
-        # On: the counters decide at 60 s, with a 10 s backstop.
-        ("1", 60.0, 3.0, "optimal", 0),
+        # Off: the fixed deadline, min(2 s, limit), binds on a slow machine.
+        ("0", 60.0, 3.0, 57.0, 1),
+        # On by default: the counters decide at 60 s, with a 10 s backstop.
+        (None, 60.0, 3.0, "optimal", 0),
         # On: the backstop is never tighter than 2 s (10 s / 6 is 1.67 s) ...
         ("1", 10.0, 1.8, "optimal", 0),
         # ... and still refuses, charged, once a slow search passes it.
