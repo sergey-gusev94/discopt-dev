@@ -12361,10 +12361,10 @@ def _admissible_probe_bound(
     return float(value)
 
 
-from discopt._relax.polar_pair import ordinary as _polar_ordinary
+from discopt._relax import polar_pair as _polar_pair
+from discopt._relax.polar_pair import ACTIVE as _polar_active, without_feature as _polar_without
 
 
-@_polar_ordinary
 def _root_relaxation_lower_bound(
     model: "Model",
     root_lb: np.ndarray,
@@ -12393,6 +12393,12 @@ def _root_relaxation_lower_bound(
     producer is a defect and propagates (#1514) rather than silently costing the
     solve this bound.
     """
+    # An admitted polar-pair solve recovers this bound without its rows. The
+    # check sits inside, not in a wrapper, so other solves keep this frame.
+    if _polar_pair.AVAILABLE and _polar_active.get():
+        return _polar_without(
+            _root_relaxation_lower_bound, model, root_lb, root_ub, time_limit, psd_cuts, probe
+        )
     from discopt._relax.discretization import DiscretizationState
     from discopt._relax.milp_relaxation import (
         build_milp_relaxation,
@@ -14141,7 +14147,6 @@ def _validate_gdp_options(gdp_method: str, gdp_options: object) -> dict[str, Any
 
 
 from discopt._relax.polar_pair import (
-    scoped as _polar_scoped,
     current_deadline as _polar_current_deadline,
     remaining_time_limit as _polar_remaining_time_limit,
     route_time_limit as _polar_route_time_limit,
@@ -14893,7 +14898,6 @@ if _PARTITION_PATTERNS:
 @_scoped_fallback_warnings
 @_stamp_layer_timing
 @_scoped_deep_recursion
-@_polar_scoped
 @_scoped_tuning
 @_scoped_determinism
 @_scoped_role1_deadline

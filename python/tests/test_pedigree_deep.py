@@ -1027,10 +1027,10 @@ for fn in [Model.solve, solver.solve_model, solver._stamp_layer_timing(lambda: N
   fn=getattr(fn,"__wrapped__",None)
 print(json.dumps({"step":solver._pedigree_step is not None,"frames":out}))
 """
-    # The polar-pair wrappers add frames to the pinned fingerprint.
+    # Polar-pair's switches add no wrapper, so the pinned fingerprint holds with them on.
     env = dict(os.environ, DISCOPT_PEDIGREE_LIFTING="0", DISCOPT_PEDIGREE_DEEP="0",
-               DISCOPT_POLAR_PAIR_CONES="0", DISCOPT_POLAR_SHARING="0",
-               DISCOPT_POLAR_PAIR_PERSPECTIVE="0")
+               DISCOPT_POLAR_PAIR_CONES="1", DISCOPT_POLAR_SHARING="1",
+               DISCOPT_POLAR_PAIR_PERSPECTIVE="1")
     off = json.loads(subprocess.check_output([sys.executable, "-c", code], env=env, text=True))
     assert not off["step"]  # late lazy solver import cannot enable a startup-off feature
     env["DISCOPT_PEDIGREE_DEEP"] = "1"

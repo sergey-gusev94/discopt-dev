@@ -2565,7 +2565,7 @@ class MccormickLPRelaxer:
 
         # Polar re-solves use this consumer's certification rules, not the raw
         # vertex/bound field. Keep the selected point and its marginals together.
-        if _polar_active.get() and os.environ.get("DISCOPT_POLAR_PAIR_CONES") == "1":
+        if _polar_active.get() and os.environ.get("DISCOPT_POLAR_PAIR_CONES", "1") == "1":
             from discopt._relax.polar_pair import separate as separate_polar
             res = separate_polar(milp, x_source, self._backend, _deadline, certify=_certify)
             bound = _certify(res)

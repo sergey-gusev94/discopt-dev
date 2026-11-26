@@ -6165,6 +6165,10 @@ def _counts_solve_depth(fn):
 
     @_functools.wraps(fn)
     def wrapper(self, *args, **kwargs):
+        # Polar-pair's scope encloses the depth count: an interrupt in its gate
+        # leaves no depth set, and its marker write runs after the depth reset.
+        if _polar_pair.AVAILABLE:
+            _polar_pair.begin(self)
         token = _SOLVE_DEPTH.set(_SOLVE_DEPTH.get() + 1)
         if _dissection_layouts_entry.AVAILABLE:
             _dissection_layouts_entry.begin(self)
@@ -6176,6 +6180,8 @@ def _counts_solve_depth(fn):
             if _dissection_layouts_entry.AVAILABLE:
                 _dissection_layouts_entry.end(self)
             _SOLVE_DEPTH.reset(token)
+            if _polar_pair.AVAILABLE:
+                _polar_pair.end(self)
 
     return wrapper
 
@@ -6893,8 +6899,8 @@ def _recover_if_else_auxes(model: "Model") -> int:
     return found
 
 
+from discopt._relax import polar_pair as _polar_pair
 from discopt._relax.polar_pair import (
-    scoped as _polar_scoped,
     current_deadline as _polar_current_deadline,
     remaining_time_limit as _polar_remaining_time_limit,
     available_time as _polar_available_time,
@@ -10037,7 +10043,6 @@ class Model:
 
     # ── Solve ──
 
-    @_polar_scoped
     @_counts_solve_depth
     @_solve_leaves_model_unchanged
     def solve(
