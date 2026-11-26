@@ -23,6 +23,13 @@ from discopt._relax.pedigree_lifting import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _paid_route(monkeypatch):
+    # These tests cover the paid result; test_pedigree_grid.py covers the
+    # objective-grid certificate that DISCOPT_PEDIGREE_GRID=1 adds on top.
+    monkeypatch.setenv("DISCOPT_PEDIGREE_GRID", "0")
+
+
 def _run_step(original, *args, **kwargs):
     result, args, kwargs = prepare(inspect.signature(original), args, kwargs)
     return original(*args, **kwargs) if result is None else result

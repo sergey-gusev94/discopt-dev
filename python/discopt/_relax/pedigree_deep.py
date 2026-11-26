@@ -859,6 +859,11 @@ def prepare(signature, args, kwargs):
     """Returning pre-step; startup-off stays unavailable, refusal is nonmutating."""
     from discopt.solvers._publication import recentred
 
+    if os.environ.get("DISCOPT_PEDIGREE_GRID", "1") == "1":
+        from .pedigree_grid import marker
+
+        # Every solve passes here; the certificate runs only inside publish().
+        marker(False, False, 0.0)
     # Both pedigree routes share this entry step.
     if recentred(args[0] if args else kwargs.get("model")):
         return None, args, kwargs
@@ -922,7 +927,8 @@ def prepare(signature, args, kwargs):
                     raise
                 acted = True
                 break
-        result.algorithm_route = "pedigree-lifting: checked deep lattice MILP"
+        if "pedigree-grid/q" not in result.solver_stats:  # keep the grid certificate's route
+            result.algorithm_route = "pedigree-lifting: checked deep lattice MILP"
         result.solver_stats.update(
             {
                 "pedigree-deep/Gamma_q": up(p.deep_gamma),
