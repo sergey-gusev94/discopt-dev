@@ -44,8 +44,10 @@ def _kernel_results(monkeypatch, name, **solve_kwargs):
     The second element is what makes the probe auditable: an empty list means the
     kernel never ran and every assertion below would be vacuous.
     """
-    # integer-quadratic would solve this model before the route under test runs.
+    # integer-quadratic and dual-gap budgets would solve this model before the
+    # route under test runs.
     monkeypatch.setenv("DISCOPT_INTEGER_QUADRATIC", "0")
+    monkeypatch.setattr("discopt.modeling.core._DUALGAP_ENABLED", False)
     # Select the native kernel explicitly: this probe measures that route,
     # including when an optional root certificate could finish first.
     monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "1")

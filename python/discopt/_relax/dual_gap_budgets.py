@@ -1109,30 +1109,9 @@ def _rounded(q, direction):
 
 def step(model, time_limit, gap_tolerance, abs_gap_tolerance, allowed=True):
     """Returns before the ordinary solve. No solve wrapper or retained frame."""
-    # Explicit solver configuration selects the ordinary route. This optional
-    # entry step applies only to the default configuration.
-    neutral = {
-        "DISCOPT_DUAL_GAP_BUDGETS",
-        "DISCOPT_FEATURE_MARKERS",
-        "DISCOPT_MILP_CONCURRENT_CROSS",
-        "DISCOPT_DETERMINISTIC",
-        "DISCOPT_EAGER_IMPORTS",
-        "DISCOPT_EVALUATOR_CACHE",
-        # A default-on exact proof for another model class; setting its switch
-        # selects no solver configuration.
-        "DISCOPT_SHARED_SERVICE_MODELS",
-        # Default-on certified rows that pump networks receive; setting the
-        # switch selects no solver configuration.
-        "DISCOPT_PUMP_FLOORS",
-        # A default-on certificate for signed unit-box quadratics; setting its
-        # switch selects no solver configuration.
-        "DISCOPT_FRUSTRATED_CYCLES",
-        # A revision switch of the default-on rectangle-layouts step; setting
-        # it selects no solver configuration.
-        "DISCOPT_RECTANGLE_LAYOUTS_WORK_LIMITS",
-    }
-    if any(key.startswith("DISCOPT_") and key not in neutral for key in os.environ):
-        return None
+    # Explicit per-call solve options select the ordinary route through
+    # ``allowed``. Environment switches configure that ordinary solve, which
+    # this step precedes; its own switch, DISCOPT_DUAL_GAP_BUDGETS, opts out.
     from discopt.solvers._publication import recentred
 
     # A recentred twin's exact optimum is not the original model's.

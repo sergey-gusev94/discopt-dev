@@ -184,24 +184,24 @@ def test_deadline_and_opt_out_do_not_return_a_certificate():
     assert step(m, 10, 1e-4, None, allowed=False) is None
 
 
-def test_explicit_route_and_marker_contract(monkeypatch, capsys):
+def test_environment_switches_keep_the_step_and_marker_contract(monkeypatch, capsys):
     m = Model()
     x = m.integer("x", lb=0, ub=3)
     m.minimize((x - 1.25) ** 2)
-    monkeypatch.setenv("DISCOPT_RECENTRE", "0")
-    assert step(m, 10, 1e-4, None) is None
-    monkeypatch.delenv("DISCOPT_RECENTRE")
-    # The station proof's, pump-floor, frustrated-cycle and rectangle-layout
-    # work-limit switches select no solver configuration, set either way.
-    for name in (
-        "DISCOPT_SHARED_SERVICE_MODELS",
-        "DISCOPT_PUMP_FLOORS",
-        "DISCOPT_FRUSTRATED_CYCLES",
-        "DISCOPT_RECTANGLE_LAYOUTS_WORK_LIMITS",
+    # Other features' switches and route settings configure the ordinary solve,
+    # which this step precedes; set either way, they leave its result unchanged.
+    for name, values in (
+        ("DISCOPT_PACKING_FLOORS", ("0", "1")),
+        ("DISCOPT_POLAR_PAIR_CONES", ("0", "1")),
+        ("DISCOPT_ALLOCATION_EXACT_SEARCH", ("0", "1")),
+        ("DISCOPT_PEDIGREE_DEEP", ("0", "1")),
+        ("DISCOPT_RECENTRE", ("0", "1")),
+        ("DISCOPT_LP_MILP_BACKEND", ("highs", "rust")),
     ):
-        for switch in ("0", "1"):
+        for switch in values:
             monkeypatch.setenv(name, switch)
-            assert step(m, 10, 1e-4, None) is not None
+            result = step(m, 10, 1e-4, None)
+            assert result is not None and result.objective == 0.0625
         monkeypatch.delenv(name)
     capsys.readouterr()
     monkeypatch.delenv("DISCOPT_FEATURE_MARKERS", raising=False)
@@ -210,6 +210,22 @@ def test_explicit_route_and_marker_contract(monkeypatch, capsys):
     monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     assert step(m, 10, 1e-4, None) is not None
     assert "acted=1" in capsys.readouterr().out
+
+
+def test_solve_keeps_the_step_under_other_switches_and_honours_its_own(monkeypatch):
+    import discopt.modeling.core as core
+
+    m = Model()
+    x = m.integer("x", lb=0, ub=3)
+    m.minimize((x - 1.25) ** 2)
+    monkeypatch.setenv("DISCOPT_PACKING_FLOORS", "0")
+    on = m.solve(time_limit=5)
+    assert on.status == "optimal"
+    assert on.objective == 0.0625
+    assert on.algorithm_route == "dual-gap-budgets"
+    monkeypatch.setattr(core, "_DUALGAP_ENABLED", False)
+    off = m.solve(time_limit=5)
+    assert off.algorithm_route != "dual-gap-budgets"
 
 
 @pytest.mark.parametrize(
