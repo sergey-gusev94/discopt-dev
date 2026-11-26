@@ -346,8 +346,9 @@ def _screen(model, deadline, work_limit):
     # keeps a row only if its exact coefficients have that same support. A row
     # is dropped here only where _affine refuses it, and the screen never
     # rejects on an upper limit, so extra rows only weaken it.
-    # The walk reads each node once and prices nothing. Half of capture's work
-    # limit keeps its cost well below capture's on models it cannot decide.
+    # The walk prices nothing and counts every reference it pops. Half of
+    # capture's work limit keeps its cost well below capture's on models it
+    # cannot decide.
     supports = []
     nodes = 0
     walk_limit = work_limit // 2
@@ -361,12 +362,14 @@ def _screen(model, deadline, work_limit):
         support = set()
         while stack:
             e = stack.pop()
-            if id(e) in seen:
-                continue
-            seen.add(id(e))
+            # Charge every popped reference, so repeated references cannot
+            # escape the walk budget.
             nodes += 1
             if nodes > walk_limit:
                 return True
+            if id(e) in seen:
+                continue
+            seen.add(id(e))
             typ = type(e)
             if typ is Constant:
                 if e.value.size != 1:
@@ -414,22 +417,33 @@ def _screen(model, deadline, work_limit):
     # Some group needs an option row with continuous columns, and its block
     # needs a component of at least two columns: an option row or a pure block
     # row with two continuous columns of the block.
+    # The scan charges the same work as components does for its group loop;
+    # an exhausted budget or a passed deadline leaves the answer to capture.
     incidence = {}
     for j, (_, support) in enumerate(supports):
         for v in support:
             incidence.setdefault(v, []).append(j)
-    for group in groups:
-        options = [
-            supports[j][1]
-            for j in {j for v in group for j in incidence[v]}
-            if supports[j][1] & integer <= group and supports[j][1] - integer
-        ]
-        block = set().union(*options) - integer
-        if any(len(s - integer) >= 2 for s in options):
-            return True
-        for v in block:
-            if any(len(supports[j][1]) >= 2 and supports[j][1] <= block for j in incidence[v]):
+
+    def tested(j):
+        work.charge(len(supports[j][1]) + 1)
+        return supports[j][1]
+
+    try:
+        for group in groups:
+            work.charge(sum(len(incidence[v]) for v in group) + 1)
+            options = [
+                s
+                for s in map(tested, {j for v in group for j in incidence[v]})
+                if s & integer <= group and s - integer
+            ]
+            block = set().union(*options) - integer
+            if any(len(s - integer) >= 2 for s in options):
                 return True
+            for v in block:
+                if any(len(s) >= 2 and s <= block for s in map(tested, incidence[v])):
+                    return True
+    except Refusal:
+        return True
     return False
 
 

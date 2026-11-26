@@ -1156,6 +1156,55 @@ def test_screen_limits_defer_or_refuse_but_never_reject():
         _screen(m, time.monotonic(), 4_000_000)
 
 
+def test_screen_charges_the_scan_of_overlapping_groups(monkeypatch):
+    """Groups sharing a column rescan its rows; that scan is charged and defers."""
+    import math
+
+    from discopt._relax import option_zonotopes
+
+    n = 300
+    m = dm.Model("star groups")
+    y = [m.binary(f"y{i}") for i in range(n + 1)]
+    for i in range(1, n + 1):
+        m.subject_to(y[0] + y[i] <= 1)
+    m.minimize(y[0])
+
+    charged = []
+
+    class Counted(Work):
+        def charge(self, k=1):
+            charged.append(k)
+            super().charge(k)
+
+    monkeypatch.setattr(option_zonotopes, "Work", Counted)
+    assert not option_zonotopes._screen(m, math.inf, 10**9)
+    total = sum(charged)
+    # Every group pays for the n rows incident to y0.
+    assert total >= n * n
+    charged.clear()
+    limit = total // 2
+    assert option_zonotopes._screen(m, math.inf, limit)
+    assert limit < sum(charged) <= limit + max(charged)
+
+
+def test_screen_charges_repeated_references():
+    """A sum repeating one variable is charged per reference, not per node."""
+    import math
+
+    from discopt._relax.option_zonotopes import _screen
+
+    k = 5_000
+    m = dm.Model("repeated references")
+    x = m.continuous("x", lb=0, ub=1)
+    y = [m.binary(f"y{i}") for i in range(4)]
+    for yi in y:
+        m.subject_to(dm.sum([x] * k) + yi <= 1)
+    m.minimize(x)
+    # Each row has four distinct nodes and k + 3 references.
+    assert not _screen(m, math.inf, 4 * (4 * k + 12))
+    assert _screen(m, math.inf, 2 * k)
+
+
 def test_screen_passes_whenever_capture_finds_a_component():
     """The screen is a necessary condition: it never hides a component."""
     import math
