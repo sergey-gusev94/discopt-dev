@@ -647,6 +647,27 @@ def test_failed_dissection_marker_write_leaves_no_solve_state(monkeypatch, entry
     _assert_entry_closed_and_gates_again(entry)
 
 
+@pytest.mark.parametrize("entry", ["plain", "facility"])
+def test_interrupt_in_teardown_leaves_no_solve_state(monkeypatch, entry):
+    from discopt import _dissection_layouts_entry as dissection
+    from discopt.modeling.core import SolveResult
+    from discopt.solvers import _publication
+
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+
+    def interrupted(model=None):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dissection, "AVAILABLE", True)
+        patch.setattr(_publication, "close_feature_bounds", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            _solve_entry(entry, lambda model: SolveResult(status="time_limit"))(_matched_model())
+    # The steps after the interrupted one still ran.
+    assert dissection._SCOPES.get() == ()
+    _assert_entry_closed_and_gates_again(entry)
+
+
 def test_direct_solve_model_calls_do_not_admit():
     # Admission is decided only at Model.solve's entry; a direct solve_model
     # call runs the ordinary solver even with the switches on at import.
