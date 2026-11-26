@@ -77,6 +77,9 @@ def optimum(model, p, options, r, z, lower):
     before = set(vars(model))
     proved = None
     try:
+        if lower > z:
+            # The premise failed at a point in hand; the paid result stays.
+            raise Refuse("contract failure: backend bound above the checked incumbent")
         found = grid_minimum(p, z, lower)
         if found is None:
             raise Refuse("objective grid margin")
@@ -106,8 +109,11 @@ def optimum(model, p, options, r, z, lower):
         )
     except Exception as exc:  # noqa: BLE001 - any failure keeps the paid result
         _drop_new_caches(model, before)
-        if os.environ.get("DISCOPT_FEATURE_MARKERS", "0") == "1":
-            reason = str(exc) if isinstance(exc, Refuse) else f"{type(exc).__name__}: {exc}"
+        reason = str(exc) if isinstance(exc, Refuse) else f"{type(exc).__name__}: {exc}"
+        # A contract failure is reported whether or not markers are on.
+        if os.environ.get("DISCOPT_FEATURE_MARKERS", "0") == "1" or reason.startswith(
+            "contract failure"
+        ):
             print(f"[pedigree-grid] refused: {reason}", file=sys.stderr)
     marker(True, proved is not None, time.perf_counter() - started)
     return proved

@@ -927,7 +927,8 @@ def prepare(signature, args, kwargs):
                     raise
                 acted = True
                 break
-        result.algorithm_route = "pedigree-lifting: checked deep lattice MILP"
+        if "pedigree-grid/q" not in result.solver_stats:  # keep the grid certificate's route
+            result.algorithm_route = "pedigree-lifting: checked deep lattice MILP"
         result.solver_stats.update(
             {
                 "pedigree-deep/Gamma_q": up(p.deep_gamma),

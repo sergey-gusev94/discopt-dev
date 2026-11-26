@@ -75,6 +75,17 @@ def test_off_grid_costs_refuse():
     assert grid_minimum(p, Q(7) - Q(1234, 1000), Q(7) - Q(1234, 1000) - Q(1, 10**8))[1] == 1000
 
 
+def test_bound_above_the_incumbent_refuses(capsys):
+    from discopt._relax.pedigree_grid import optimum
+
+    p = _plan([Q(1)])
+    # The selection x = 0 has value 7 < lower, so the premise failed; a bare
+    # grid test would certify 8.
+    assert grid_minimum(p, Q(8), Q(9)) is not None
+    assert optimum(SimpleNamespace(), p, {}, [1], Q(8), Q(9)) is None
+    assert "[pedigree-grid] refused: contract failure" in capsys.readouterr().err
+
+
 def test_fixed_zeros_do_not_enter_delta():
     p = _plan([Q(-1), Q(1, 3)], fixed={1})
     assert grid_minimum(p, Q(6), Q(6) - Q(1, 10**6)) == (Q(6), 1, Q(0))
