@@ -6163,27 +6163,61 @@ def _counts_solve_depth(fn):
     """Track ``Model.solve`` nesting so a pass meant for the caller's own model
     (recentring) can tell the user's top-level call from the solver's sub-solves."""
 
+    # The scopes open and close in helpers, so this frame keeps the four locals
+    # and the operand-stack size that test_solve_frame_layout pins.
     @_functools.wraps(fn)
     def wrapper(self, *args, **kwargs):
-        # Polar-pair's scope encloses the depth count: an interrupt in its gate
-        # leaves no depth set, and its marker write runs after the depth reset.
-        if _polar_pair.AVAILABLE:
-            _polar_pair.begin(self)
-        token = _SOLVE_DEPTH.set(_SOLVE_DEPTH.get() + 1)
-        if _dissection_layouts_entry.AVAILABLE:
-            _dissection_layouts_entry.begin(self)
+        token = _enter_solve(self)
         try:
             return fn(self, *args, **kwargs)
         finally:
-            if _SOLVE_DEPTH.get() == 1:
-                _close_feature_bounds(self)
-            if _dissection_layouts_entry.AVAILABLE:
-                _dissection_layouts_entry.end(self)
-            _SOLVE_DEPTH.reset(token)
-            if _polar_pair.AVAILABLE:
-                _polar_pair.end(self)
+            _exit_solve(token)
 
     return wrapper
+
+
+def _enter_solve(model):
+    """Open polar-pair's scope, the depth count and dissection's scope, in that
+    order. If any step fails or is interrupted, close what it opened and re-raise.
+
+    Polar-pair's scope encloses the depth count: an interrupt in its gate leaves
+    no depth set, and its marker write runs after the depth reset.
+    """
+    if _polar_pair.AVAILABLE:
+        _polar_pair.begin(model)
+    depth = None
+    try:
+        depth = _SOLVE_DEPTH.set(_SOLVE_DEPTH.get() + 1)
+        if _dissection_layouts_entry.AVAILABLE:
+            _dissection_layouts_entry.begin(model)
+    except BaseException:
+        try:
+            if depth is not None:
+                _SOLVE_DEPTH.reset(depth)
+        finally:
+            if _polar_pair.AVAILABLE:
+                _polar_pair.end(model)
+        raise
+    return model, depth
+
+
+def _exit_solve(token):
+    """Close what :func:`_enter_solve` opened, in reverse order. Each step runs
+    even if an earlier one raises."""
+    model, depth = token
+    try:
+        try:
+            if _SOLVE_DEPTH.get() == 1:
+                _close_feature_bounds(model)
+        finally:
+            if _dissection_layouts_entry.AVAILABLE:
+                _dissection_layouts_entry.end(model)
+    finally:
+        try:
+            _SOLVE_DEPTH.reset(depth)
+        finally:
+            if _polar_pair.AVAILABLE:
+                _polar_pair.end(model)
 
 
 #: ``id()`` of every model a solve on the stack has already taken ownership of

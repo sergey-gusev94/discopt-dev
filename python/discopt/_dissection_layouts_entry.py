@@ -51,9 +51,10 @@ def _marker(state, acted):
 
 def end(model):
     state = _current(model)
+    # Close the scope before the marker write, which can fail.
+    _SCOPES.set(_SCOPES.get()[:-1])
     if state is not None:
         _marker(state, False)
-    _SCOPES.set(_SCOPES.get()[:-1])
 
 
 def prepare(

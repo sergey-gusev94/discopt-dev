@@ -86,6 +86,23 @@ def test_bound_above_the_incumbent_refuses(capsys):
     assert "[pedigree-grid] refused: contract failure" in capsys.readouterr().err
 
 
+def test_failed_refusal_report_keeps_the_paid_result(monkeypatch):
+    from discopt._relax.pedigree_grid import optimum
+
+    class BrokenStderr:
+        def write(self, text):
+            raise BrokenPipeError
+
+        def flush(self):
+            raise BrokenPipeError
+
+    monkeypatch.delenv("DISCOPT_FEATURE_MARKERS", raising=False)
+    monkeypatch.setattr(sys, "stderr", BrokenStderr())
+    # The contract-failure report is written even with markers off; its failure
+    # must still return None, so the caller publishes the paid result.
+    assert optimum(SimpleNamespace(), _plan([Q(1)]), {}, [1], Q(8), Q(9)) is None
+
+
 def test_fixed_zeros_do_not_enter_delta():
     p = _plan([Q(-1), Q(1, 3)], fixed={1})
     assert grid_minimum(p, Q(6), Q(6) - Q(1, 10**6)) == (Q(6), 1, Q(0))

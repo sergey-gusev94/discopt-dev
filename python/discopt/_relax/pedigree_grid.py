@@ -111,10 +111,14 @@ def optimum(model, p, options, r, z, lower):
     except Exception as exc:  # noqa: BLE001 - any failure keeps the paid result
         _drop_new_caches(model, before)
         reason = str(exc) if isinstance(exc, Refuse) else f"{type(exc).__name__}: {exc}"
-        # A contract failure is reported whether or not markers are on.
+        # A contract failure is reported whether or not markers are on. The
+        # report is best-effort: a failed write must not block the paid result.
         if os.environ.get("DISCOPT_FEATURE_MARKERS", "0") == "1" or reason.startswith(
             "contract failure"
         ):
-            print(f"[pedigree-grid] refused: {reason}", file=sys.stderr)
+            try:
+                print(f"[pedigree-grid] refused: {reason}", file=sys.stderr)
+            except (OSError, ValueError):
+                pass
     marker(True, proved is not None, time.perf_counter() - started)
     return proved

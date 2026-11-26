@@ -602,6 +602,51 @@ def test_failed_marker_write_leaves_no_solve_state(monkeypatch, entry):
     _assert_entry_closed_and_gates_again(entry)
 
 
+@pytest.mark.parametrize("entry", ["plain", "facility"])
+def test_interrupt_in_dissection_setup_leaves_no_solve_state(monkeypatch, entry):
+    from discopt import _dissection_layouts_entry as dissection
+    from discopt._relax import polar_pair as pp
+
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+
+    def interrupted(model):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dissection, "AVAILABLE", True)
+        patch.setattr(dissection, "begin", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            _solve_entry(entry, lambda model: pytest.fail("solved"))(_matched_model())
+    assert dissection._SCOPES.get() == ()
+    # The second solve gates again instead of inheriting the first one's scope.
+    _assert_entry_closed_and_gates_again(entry)
+
+
+@pytest.mark.parametrize("entry", ["plain", "facility"])
+def test_failed_dissection_marker_write_leaves_no_solve_state(monkeypatch, entry):
+    import builtins
+
+    from discopt import _dissection_layouts_entry as dissection
+    from discopt.modeling.core import SolveResult
+
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    monkeypatch.setenv("DISCOPT_DISSECTION_LAYOUTS", "1")
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+
+    def broken(*args, **kwargs):
+        if args and str(args[0]).startswith("[feature] name=dissection-layouts"):
+            raise BrokenPipeError
+        builtins.print(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dissection, "AVAILABLE", True)
+        patch.setattr(dissection, "print", broken, raising=False)
+        with pytest.raises(BrokenPipeError):
+            _solve_entry(entry, lambda model: SolveResult(status="time_limit"))(_matched_model())
+    assert dissection._SCOPES.get() == ()
+    _assert_entry_closed_and_gates_again(entry)
+
+
 def test_direct_solve_model_calls_do_not_admit():
     # Admission is decided only at Model.solve's entry; a direct solve_model
     # call runs the ordinary solver even with the switches on at import.
