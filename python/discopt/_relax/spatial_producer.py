@@ -139,12 +139,10 @@ def _blf_full_support_enabled() -> bool:
 _LP_INF = 1e20
 
 
-from discopt._relax.polar_pair import ordinary as _polar_ordinary
+from discopt._relax import polar_pair as _polar_pair
+from discopt._relax.polar_pair import ACTIVE as _polar_active, without_feature as _polar_without
 
 
-# The kernel declines sine and cosine, so polar-pair rows would only make the
-# spec builds of an admitted model slower than the ordinary ones.
-@_polar_ordinary
 def build_spatial_kernel_spec(
     model, bounds: Optional[tuple] = None, deadline: Optional[float] = None
 ) -> Optional[dict]:
@@ -167,6 +165,11 @@ def build_spatial_kernel_spec(
     internal (minimize-convention) objective/bound back to model units:
     ``model_value = sign * (internal + offset)``. Callers pass the non-``meta_`` keys
     to the kernel; :func:`solve_with_native_kernel` strips them automatically."""
+    # The kernel declines sine and cosine, so polar-pair rows would only make the
+    # spec builds of an admitted model slower. The check sits inside, not in a
+    # wrapper, so other solves keep this frame.
+    if _polar_pair.AVAILABLE and _polar_active.get():
+        return _polar_without(build_spatial_kernel_spec, model, bounds, deadline)
     from discopt._relax.incremental_mccormick import row_support_within
     from discopt._relax.model_utils import flat_variable_bounds
     from discopt._relax.uniform_relax import RelaxationBuildAborted, build_uniform_relaxation

@@ -343,10 +343,10 @@ def test_pinned_baseline_frame_chain(tmp_path, startup, route):
                 json.loads((root / "solve_frame_layout.json").read_text())["off_switches"], "0"
             ),
             "DISCOPT_DISSECTION_LAYOUTS": startup,
-            # The polar-pair wrappers add frames to the pinned chain.
-            "DISCOPT_POLAR_PAIR_CONES": "0",
-            "DISCOPT_POLAR_SHARING": "0",
-            "DISCOPT_POLAR_PAIR_PERSPECTIVE": "0",
+            # Polar-pair refuses these models and must keep the pinned chain.
+            "DISCOPT_POLAR_PAIR_CONES": "1",
+            "DISCOPT_POLAR_SHARING": "1",
+            "DISCOPT_POLAR_PAIR_PERSPECTIVE": "1",
         },
         check=True,
         timeout=60,

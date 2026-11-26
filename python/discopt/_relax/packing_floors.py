@@ -6,9 +6,11 @@ original rows remain in the model. No model name participates in recognition.
 
 from __future__ import annotations
 
+import contextvars
 from dataclasses import dataclass
 from fractions import Fraction
 import functools
+import threading
 import weakref
 import math
 import logging
@@ -919,6 +921,63 @@ def _refused(reason):
         print(f"[packingfloors] refused: {reason}")
 
 
+def _on_fresh_stack(fn, *args):
+    """Return ``fn(*args)`` computed in a new thread, or raise its exception.
+
+    CPython 3.12 keeps a thread's Python frames on a stack of 16 KiB chunks and
+    frees a chunk as soon as the frame at its bottom returns. When the frames of
+    a loop of short calls cross a chunk boundary, every call maps and unmaps a
+    chunk. Inside a deep solve this made the certificate about ten times slower
+    (one page fault per call), and whether it happened depended only on the
+    caller's stack depth. A new thread starts its frames at the bottom of a
+    chunk that is never freed, so the work and its time do not depend on where
+    the solve calls it. The caller's context variables are copied in.
+    """
+    context = contextvars.copy_context()
+    out = {}
+
+    def run():
+        try:
+            out["value"] = context.run(fn, *args)
+        except BaseException as exc:
+            out["error"] = exc
+
+    worker = threading.Thread(target=run, name="discopt-packing-floors", daemon=True)
+    worker.start()
+    worker.join()
+    if "error" in out:
+        raise out["error"]
+    return out["value"]
+
+
+def _certified_updates(model):
+    """Recognize the blocks and certify their carrier bounds: (blocks, updates)."""
+    from discopt.solvers._float_environment import standard_float_environment
+
+    # The outward steps of one unit in the last place assume IEEE binary64
+    # with gradual underflow; flush-to-zero would break the enclosures. The
+    # floating-point environment is per thread, so this checks the one that
+    # computes.
+    if not standard_float_environment():
+        raise Refuse("nonstandard floating-point environment")
+    blocks = recognize(model)
+    updates = []
+    budget = Budget(2_000_000)
+    for block in blocks:
+        if budget.left <= 0:
+            break
+        try:
+            i, lo, hi = certificate(model, block, budget=budget)
+            v = model._variables[i]
+            if lo <= float(v.ub) and hi >= float(v.lb) and (lo > float(v.lb) or hi < float(v.ub)):
+                updates.append((block, i, lo, hi))
+        except Exception as exc:
+            # Optional strengthening must not prevent the original solve.
+            logger.debug("Packing certificate refused: %s: %s", type(exc).__name__, exc)
+            continue
+    return blocks, updates
+
+
 def prepare(model, report=False):
     """Tighten working bounds in place; the solve owner restores caller bounds.
 
@@ -934,26 +993,7 @@ def prepare(model, report=False):
     start = time.perf_counter()
     blocks, updates = [], []
     try:
-        from discopt.solvers._float_environment import standard_float_environment
-
-        # The outward steps of one unit in the last place assume IEEE binary64
-        # with gradual underflow; flush-to-zero would break the enclosures.
-        if not standard_float_environment():
-            raise Refuse("nonstandard floating-point environment")
-        blocks = recognize(model)
-        budget = Budget(2_000_000)
-        for block in blocks:
-            if budget.left <= 0:
-                break
-            try:
-                i, lo, hi = certificate(model, block, budget=budget)
-                v = model._variables[i]
-                if lo <= float(v.ub) and hi >= float(v.lb) and (lo > float(v.lb) or hi < float(v.ub)):
-                    updates.append((block, i, lo, hi))
-            except Exception as exc:
-                # Optional strengthening must not prevent the original solve.
-                logger.debug("Packing certificate refused: %s: %s", type(exc).__name__, exc)
-                continue
+        blocks, updates = _on_fresh_stack(_certified_updates, model)
     except Exception as exc:
         logger.debug("Packing recognition refused: %s: %s", type(exc).__name__, exc)
         updates = []

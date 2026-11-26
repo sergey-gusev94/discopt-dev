@@ -158,6 +158,23 @@ print('baseline frames')
     assert result.stdout.strip() == "baseline frames"
 
 
+@pytest.mark.parametrize("value, expected", [(None, "True True"), ("0", "False False")])
+def test_report_mode_is_the_default(value, expected):
+    code = """import discopt.solver as s
+print(s._PACKING_FLOORS_REPORT, hasattr(s._declared_box_tightening, '__wrapped__'))
+"""
+    import os
+
+    env = os.environ.copy()
+    env.pop("DISCOPT_PACKING_FLOORS", None)
+    if value is not None:
+        env["DISCOPT_PACKING_FLOORS"] = value
+    result = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True
+    )
+    assert result.stdout.strip() == expected
+
+
 def test_permutation_subsets_and_budget_refusal():
     m = packing()
     (b,) = recognize(m)
@@ -384,6 +401,50 @@ def test_optional_failures_do_not_mutate_or_abort(monkeypatch, capsys):
     assert "applicable=1 acted=0" in capsys.readouterr().out
     monkeypatch.setattr(pf, "recognize", fail)
     assert prepare(m) is m
+
+
+def test_certificates_run_at_a_stack_depth_independent_of_the_caller(monkeypatch):
+    # CPython 3.12 maps and unmaps a frame-stack chunk on every call of a loop
+    # whose frames cross a chunk boundary, so the certificate's speed depended
+    # on how deep in the solve it ran. Its frames must start at a fixed depth.
+    import contextvars
+    import sys
+    import threading
+    import discopt._relax.packing_floors as pf
+
+    probe = contextvars.ContextVar("probe", default=None)
+    seen = []
+    original = pf.certificate
+
+    def observed(*args, **kwargs):
+        frame, depth = sys._getframe(), 0
+        while frame is not None:
+            frame, depth = frame.f_back, depth + 1
+        seen.append((depth, threading.current_thread() is threading.main_thread(), probe.get()))
+        return original(*args, **kwargs)
+
+    def at(depth, fn):
+        return at(depth - 1, fn) if depth else fn()
+
+    monkeypatch.setattr(pf, "certificate", observed)
+    probe.set("caller")
+    m = packing(n=3)
+    results = [at(depth, lambda: prepare(m, report=True)) for depth in (0, 37, 150)]
+    assert results[0] is not None and results.count(results[0]) == 3
+    assert len(seen) == 3 and len(set(seen)) == 1
+    assert seen[0][1:] == (False, "caller")
+
+
+def test_certificate_errors_and_refusals_cross_the_worker_thread(monkeypatch):
+    import discopt._relax.packing_floors as pf
+
+    import discopt.solvers._float_environment as fe
+
+    m = packing(square=True)
+    monkeypatch.setattr(fe, "standard_float_environment", lambda: False)
+    assert prepare(m, report=True) is None
+    with pytest.raises(pf.Refuse):
+        pf._on_fresh_stack(pf._certified_updates, m)
 
 
 def test_preparation_is_inside_the_whole_solve_clock():
