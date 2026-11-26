@@ -42376,10 +42376,11 @@ if _pedigree_features.LEGACY or _pedigree_features.DEEP:
 # "1" installs the floor on the carrier bound; "report" keeps it out of the
 # relaxation and propagation and publishes it only as a reported bound: a seed
 # of the Python search tree, or on the result of the native spatial kernel or
-# of the pre-tree fallback exit.
-_PACKING_FLOORS_REPORT = os.environ.get("DISCOPT_PACKING_FLOORS") == "report"
+# of the pre-tree fallback exit. "report" is the default; "0" switches it off.
+_PACKING_FLOORS = os.environ.get("DISCOPT_PACKING_FLOORS", "report")
+_PACKING_FLOORS_REPORT = _PACKING_FLOORS == "report"
 _packing_seed_tree = _packing_publish_result = None
-if os.environ.get("DISCOPT_PACKING_FLOORS") == "1" or _PACKING_FLOORS_REPORT:
+if _PACKING_FLOORS == "1" or _PACKING_FLOORS_REPORT:
     from discopt._relax.packing_floors import before_declared_tightening
     _declared_box_tightening = before_declared_tightening(
         _declared_box_tightening, report=_PACKING_FLOORS_REPORT
