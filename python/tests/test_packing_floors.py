@@ -158,6 +158,23 @@ print('baseline frames')
     assert result.stdout.strip() == "baseline frames"
 
 
+@pytest.mark.parametrize("value, expected", [(None, "True True"), ("0", "False False")])
+def test_report_mode_is_the_default(value, expected):
+    code = """import discopt.solver as s
+print(s._PACKING_FLOORS_REPORT, hasattr(s._declared_box_tightening, '__wrapped__'))
+"""
+    import os
+
+    env = os.environ.copy()
+    env.pop("DISCOPT_PACKING_FLOORS", None)
+    if value is not None:
+        env["DISCOPT_PACKING_FLOORS"] = value
+    result = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True
+    )
+    assert result.stdout.strip() == expected
+
+
 def test_permutation_subsets_and_budget_refusal():
     m = packing()
     (b,) = recognize(m)
