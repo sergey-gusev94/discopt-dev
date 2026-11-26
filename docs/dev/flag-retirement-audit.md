@@ -205,7 +205,9 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 54 -->
+<!-- live-solver-math-gates: 51 -->
+
+_54 -> 51 (2026-11-26): `DISCOPT_POLAR_PAIR_CONES`, `DISCOPT_POLAR_SHARING` and `DISCOPT_POLAR_PAIR_PERSPECTIVE` turned default-ON after their class C decision on the MINLP benchmark: in the full run at 60 s, all three switches `0` against `1` on the same commit, with the gate in hooks of `Model.solve`'s existing outermost frame instead of wrappers, four affected models that both arms leave unfinished have materially better bounds (powerflow0030p, powerflow0039p, transswitch0009p, and transswitch0039p from 2 to 26963.5) and none worse, there is no clear gain or loss, maxcsp-geo50-20-d4-75-36 finishes in both arms (46.4 and 46.7 s), the outside time ratio is 1.000, and the gate costs 0.082% of the outside solve time. Opt out of each with `=0`._
 
 _55 -> 54 (2026-11-26): `DISCOPT_PACKING_FLOORS` turned default-ON in its report mode (`report`) after its class C decision on the MINLP benchmark: in the full run at 60 s, switch `0` against `report` on the same commit, the reported bound is materially better on 25 affected models that both arms leave unfinished and worse on none, the time ratio on the affected models that both arms finish is 1.012 (limit 1.028; 1.119 before the certificate moved to a fresh thread), and the outside time ratio is 1.001. `=0` switches it off; `=1` still installs the floor on the carrier bound._
 
@@ -766,13 +768,14 @@ Original rows and objective evaluators are retained. No trig certificate is used
 ## Polar pair LP supports
 
 `DISCOPT_POLAR_SHARING`, `DISCOPT_POLAR_PAIR_CONES`,
-and `DISCOPT_POLAR_PAIR_PERSPECTIVE` are default-off
-code-panel candidates owned by the minlp-bench polar-pair-cones topic. The entry
+and `DISCOPT_POLAR_PAIR_PERSPECTIVE` are default-on
+(`=0` switches each off), owned by the minlp-bench polar-pair-cones topic. The entry
 experiment exposes nine native pairs on powerflow0009p and cone separation
 moves its root bound. Matched angle-row transfer and chord supports remain
 deferred until their source-row acceptance allowances can be certified. This is bound evidence, not a timing claim. The
 feature-on suite, native affected census, off-checks and side-by-side campaign
-decided off, available: switch it on for small and medium AC power-flow models in polar form. Original nonlinear
+decided off, available, while wrappers scoped the gate; the revision with entry hooks
+was decided on (2026-11-26). Original nonlinear
 rows remain checked. The rows use no trigonometric range, so admitted solves keep
 the ordinary interval enclosures, engine routes and LP paths. Row building and
 support separation spend about a tenth of the time limit: the cap is checked
@@ -792,9 +795,9 @@ The frozen baseline is unchanged.
 
 | Flag | Structural action | Evidence | Verdict |
 | --- | --- | --- | --- |
-| `DISCOPT_POLAR_PAIR_CONES` | Joint norm supports for matched common-scale sine/cosine products | Local power-flow bound movement; exact direction and stored-row tests, with declared-bound acceptance allowances | Default off after the minlp-bench decision (off, available): better root bounds on small power-flow models, no dual bound within 60 s on some larger ones |
-| `DISCOPT_POLAR_SHARING` | Exact LP links between matched opposite-orientation product carriers | Source-preservation, affine-offset and switch-on/outside-gate identity checks | Default off after the minlp-bench decision (off, available): better root bounds on small power-flow models, no dual bound within 60 s on some larger ones |
-| `DISCOPT_POLAR_PAIR_PERSPECTIVE` | Switched cone on complete products and switched square carriers | Binary and integer-domain switched/factored tests; native switched-pair census | Default off after the minlp-bench decision (off, available); requires the cone switch |
+| `DISCOPT_POLAR_PAIR_CONES` | Joint norm supports for matched common-scale sine/cosine products | Local power-flow bound movement; exact direction and stored-row tests, with declared-bound acceptance allowances; minlp-bench full run at 60 s, all three switches `0` against `1` on the same commit: materially better bounds on powerflow0030p, powerflow0039p, transswitch0009p and transswitch0039p (2 to 26963.5), none worse, no clear gain or loss, maxcsp-geo50-20-d4-75-36 finishes in both arms, outside time ratio 1.000, fairness passes, gate 0.082% of the outside solve time | **ON by default** after the class C decision (2026-11-26), a close call on the gate cost (0.82 of the small-cost limit) that a second agent checked; opt out with `=0`. Reconsider if the gate cost grows, and once the intermittent pounce Hessian hang on polygon25 is resolved upstream |
+| `DISCOPT_POLAR_SHARING` | Exact LP links between matched opposite-orientation product carriers | Source-preservation, affine-offset and switch-on/outside-gate identity checks; measured together with the cone switch in the same run | **ON by default** after the class C decision (2026-11-26); opt out with `=0` |
+| `DISCOPT_POLAR_PAIR_PERSPECTIVE` | Switched cone on complete products and switched square carriers | Binary and integer-domain switched/factored tests; native switched-pair census; measured together with the cone switch in the same run | **ON by default** after the class C decision (2026-11-26); requires the cone switch; opt out with `=0` |
 
 | Flag | Capability | Evidence | Verdict |
 | --- | --- | --- | --- |

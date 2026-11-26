@@ -1,4 +1,4 @@
-"""Additive polar-pair cone supports (default off, minlp-bench code-panel candidate).
+"""Additive polar-pair cone supports (default on after the minlp-bench decision; =0 is off).
 
 Entry evidence: native SCIP supports move the powerflow0009p root bound and retain
 an unseeded lnts50 incumbent. The in-house LP path is tested separately. The owner
@@ -42,7 +42,7 @@ _SCOPES = contextvars.ContextVar("discopt_polar_scopes", default=())
 
 def enabled():
     return any(
-        os.environ.get(k) == "1"
+        os.environ.get(k, "1") == "1"
         for k in ("DISCOPT_POLAR_SHARING", "DISCOPT_POLAR_PAIR_CONES")
     )
 
@@ -650,11 +650,11 @@ def admission(model, *, gate_start):
     admitted = False
     binary = binary_indices(model)
     for (sc, a), orientations in paired_groups(matches):
-        if os.environ.get("DISCOPT_POLAR_SHARING") == "1" and any(
+        if os.environ.get("DISCOPT_POLAR_SHARING", "1") == "1" and any(
             len(signs) == 2 for signs in orientations.values()
         ):
             admitted = True
-        if os.environ.get("DISCOPT_POLAR_PAIR_CONES") == "1":
+        if os.environ.get("DISCOPT_POLAR_PAIR_CONES", "1") == "1":
             if len(sc) == 2 or (
                 len(sc) == 1 and (lb[sc[0]] >= 0 or ub[sc[0]] <= 0)
             ):
@@ -662,7 +662,7 @@ def admission(model, *, gate_start):
             if (
                 len(sc) == 3
                 and sum(i in binary for i in sc) == 1
-                and os.environ.get("DISCOPT_POLAR_PAIR_PERSPECTIVE") == "1"
+                and os.environ.get("DISCOPT_POLAR_PAIR_PERSPECTIVE", "1") == "1"
             ):
                 admitted = True
     if not admitted:
@@ -1170,7 +1170,7 @@ def build(ctx, dag):
             continue
         p, q = ps[0], qs[0]
         state.applicable = True
-        if os.environ.get("DISCOPT_POLAR_SHARING") == "1":
+        if os.environ.get("DISCOPT_POLAR_SHARING", "1") == "1":
             if any(t[2] != (q if t[0] == "sin" else p)[2] for t in ts):
                 counts["sharing"] += 1
             for t in ts:
@@ -1182,7 +1182,7 @@ def build(ctx, dag):
                         )
                         if row:
                             links.append(row)
-        if os.environ.get("DISCOPT_POLAR_PAIR_CONES") != "1":
+        if os.environ.get("DISCOPT_POLAR_PAIR_CONES", "1") != "1":
             continue
         if len(sc) == 1:
             i = sc[0]
@@ -1197,7 +1197,7 @@ def build(ctx, dag):
         else:
             zs = [i for i in sc if i in binary] if len(sc) == 3 else []
             if len(sc) == 3 and (
-                len(zs) != 1 or os.environ.get("DISCOPT_POLAR_PAIR_PERSPECTIVE") != "1"
+                len(zs) != 1 or os.environ.get("DISCOPT_POLAR_PAIR_PERSPECTIVE", "1") != "1"
             ):
                 continue
             z = zs[0] if zs else None

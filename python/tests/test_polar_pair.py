@@ -53,9 +53,50 @@ for f in (Model.solve, solver.solve_model, solver._root_relaxation_lower_bound,
 print('unwrapped')
 """
     env = {k: v for k, v in os.environ.items() if not k.startswith("DISCOPT_POLAR")}
+    env.update(DISCOPT_POLAR_PAIR_CONES="0", DISCOPT_POLAR_SHARING="0",
+               DISCOPT_POLAR_PAIR_PERSPECTIVE="0")
     out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True,
                          text=True, check=True)
     assert out.stdout.strip() == "unwrapped"
+
+
+def test_switches_are_on_by_default():
+    # The minlp-bench decision turned all three switches on: unset means "1".
+    import os
+    import subprocess
+    import sys
+
+    code = """
+import discopt.modeling as dm
+from discopt import Model
+from discopt._relax import polar_pair as pp
+assert pp.AVAILABLE
+builds = []
+original = pp.build
+def build(ctx, dag):
+    before = len(ctx.rows)
+    original(ctx, dag)
+    builds.append((pp.ACTIVE.get(), len(ctx.rows) - before))
+pp.build = build
+m = Model("polar")
+x = m.continuous("x", lb=0.9, ub=1.1)
+y = m.continuous("y", lb=0.9, ub=1.1)
+a = m.continuous("a", lb=-0.26, ub=0.26)
+p = x * y * dm.cos(a)
+q = x * y * dm.sin(a)
+m.subject_to(p + q >= 0)
+m.subject_to(x * y * dm.cos(-a) - x * y * dm.sin(-a) >= 0)
+m.minimize(p + q)
+m.solve(time_limit=10, threads=1, max_nodes=5)
+assert any(active and rows > 0 for active, rows in builds), builds
+print("admitted", len(builds))
+"""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("DISCOPT_")}
+    env.update(OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", DISCOPT_FEATURE_MARKERS="1")
+    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True,
+                         text=True, check=True, timeout=120)
+    assert out.stdout.splitlines()[-1].startswith("admitted")
+    assert "[feature] name=polarpair applicable=1 acted=1" in out.stdout + out.stderr
 
 
 @pytest.mark.parametrize("route", ["worker", "inline"])
@@ -185,7 +226,7 @@ def test_disabled_build_does_not_run_polar_gate(monkeypatch):
     from discopt._relax.uniform_relax import build_uniform_relaxation
 
     for k in ("DISCOPT_POLAR_PAIR_CONES", "DISCOPT_POLAR_SHARING"):
-        monkeypatch.delenv(k, raising=False)
+        monkeypatch.setenv(k, "0")
     monkeypatch.setattr(
         pp, "prefilter", lambda m: (_ for _ in ()).throw(AssertionError("off scanned"))
     )

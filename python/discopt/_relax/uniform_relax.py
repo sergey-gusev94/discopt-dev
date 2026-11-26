@@ -5322,7 +5322,7 @@ def build_uniform_relaxation(
 
         emit(ctx, model)
 
-    if os.environ.get("DISCOPT_POLAR_PAIR_CONES") == "1" or os.environ.get("DISCOPT_POLAR_SHARING") == "1":
+    if os.environ.get("DISCOPT_POLAR_PAIR_CONES", "1") == "1" or os.environ.get("DISCOPT_POLAR_SHARING", "1") == "1":
         from discopt._relax.polar_pair import build as build_polar
         build_polar(ctx, dag)
 
