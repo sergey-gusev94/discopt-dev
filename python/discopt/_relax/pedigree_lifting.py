@@ -772,7 +772,7 @@ def publish(model, p, options, r, z, L, E, A, g, nodes, stopped):
         "pedigree/Delta": up(p.delta),
         "pedigree/allowance": up(A),
     }
-    if os.environ.get("DISCOPT_PEDIGREE_GRID", "0") == "1":
+    if os.environ.get("DISCOPT_PEDIGREE_GRID", "1") == "1":
         from .pedigree_grid import optimum
 
         # paid() returned L = lower - A, so L + A is backend_bound's lower.

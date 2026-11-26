@@ -1,10 +1,11 @@
 """Objective-grid certificate for the checked pedigree-lifting incumbent.
 
-``DISCOPT_PEDIGREE_GRID=1`` (default off; off only reads the switch) lets
-``pedigree_lifting.publish`` publish its checked incumbent as a proved optimum
-through :func:`discopt.solvers._publication.exact_optimum`. It acts after the
-final check has passed and the paid result is ready; on any refusal the paid
-result is published unchanged.
+``DISCOPT_PEDIGREE_GRID`` (default on; ``=0`` switches it off, and off only
+reads the switch) lets ``pedigree_lifting.publish`` publish its checked
+incumbent as a proved optimum through
+:func:`discopt.solvers._publication.exact_optimum`. It acts after the final
+check has passed and the paid result is ready; on any refusal the paid result
+is published unchanged.
 
 Premise. The bound ``lower = min(D, z - E - g)`` of
 ``pedigree_lifting.backend_bound`` rests on the MILP dual bound of the pinned

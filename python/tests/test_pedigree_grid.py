@@ -99,7 +99,10 @@ from discopt._relax.pedigree_lifting import attempt, plan
 from discopt.solvers import _publication
 
 def run(grid):
-    os.environ["DISCOPT_PEDIGREE_GRID"] = grid
+    if grid is None:  # unset: the default
+        os.environ.pop("DISCOPT_PEDIGREE_GRID", None)
+    else:
+        os.environ["DISCOPT_PEDIGREE_GRID"] = grid
     m = Model()
     x = [m.binary(f"x{i}") for i in range(3)]
     m.SENSE(OBJECTIVE)
@@ -114,12 +117,14 @@ def run(grid):
 if KNOWN:
     # A prior solve's point, priced natively as given, lies below m - epsilon.
     _publication.start_points = lambda *a: [np.array([2.0, 0.0, 0.0])]
-print(json.dumps([run("0"), run("1")]))
+print(json.dumps([run("0"), run(SECOND_ARM)]))
 """
 
 
-def _arms(objective, maximize=False, known=False):
+def _arms(objective, maximize=False, known=False, on="1"):
     """Switch off, then on, in one fresh process (HiGHS keeps process-wide state).
+
+    ``on=None`` leaves the switch unset in the second arm.
 
     Returns both results and each arm's stderr."""
     import highspy
@@ -130,6 +135,7 @@ def _arms(objective, maximize=False, known=False):
         _SCRIPT.replace("SENSE", "maximize" if maximize else "minimize")
         .replace("OBJECTIVE", objective)
         .replace("KNOWN", str(known))
+        .replace("SECOND_ARM", repr(on))
     )
     out = subprocess.run(
         [sys.executable, "-c", script],
@@ -170,3 +176,10 @@ def test_known_point_below_the_optimum_keeps_the_paid_result():
     keys = ("status", "objective", "bound", "q")
     assert [on[k] for k in keys] == [off[k] for k in keys]
     assert not on["cache"]
+
+
+def test_switch_is_on_by_default():
+    off, on, err_off, err_on = _arms("-1.25*x[0]+x[1]+0.5*x[2]", on=None)
+    assert "pedigree-grid" not in err_off
+    assert "name=pedigree-grid applicable=1 acted=1" in err_on
+    assert on["status"] == "optimal" and on["objective"] == on["bound"] == -1.25
