@@ -51,15 +51,27 @@ def up(value):
 
 
 class Budget:
-    def __init__(self, seconds=2.0):
+    """Work counters that bound the attempt, and a wall-clock deadline.
+
+    ``expired`` records that the deadline, not a counter, ended the attempt.
+    ``recognition`` (optional) caps the visits of ``Layout``'s expression
+    walk while it runs; without it the cap is tested only after the walk.
+    """
+
+    def __init__(self, seconds=2.0, recognition=None):
         self.started = time.perf_counter()
         self.deadline = self.started + seconds
         self.visits = self.qps = 0
         self.updates = 0
+        self.expired = False
+        self.recognition = recognition
 
     def step(self, count=1):
         self.visits += count
-        require(self.visits <= 1000000 and time.perf_counter() < self.deadline)
+        require(self.visits <= 1000000)
+        if time.perf_counter() >= self.deadline:
+            self.expired = True
+            raise Refusal()
 
 
 class Layout:
@@ -127,6 +139,7 @@ class Layout:
             while stack:
                 node, ready, depth = stack.pop()
                 budget.step()
+                require(budget.recognition is None or budget.visits <= budget.recognition)
                 # The walk is iterative. Flat sums from file readers can be
                 # represented by deep binary DAGs without requiring recursion.
                 require(depth <= 4096)

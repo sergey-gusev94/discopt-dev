@@ -4,6 +4,9 @@ Nothing in this module depends on modeling classes or numerical packages. An
 initially disabled feature cannot be enabled by a later environment change.
 Enabled by default after the class G benchmark decision; set
 DISCOPT_RECTANGLE_LAYOUTS=0 before importing discopt to opt out.
+The work counters bind and the clock is only a backstop, on by default after
+the benchmark decision; DISCOPT_RECTANGLE_LAYOUTS_WORK_LIMITS=0 restores the
+fixed min(2 s, limit) deadline.
 """
 
 import os
@@ -72,8 +75,18 @@ def prepare(entry):
             up,
         )
 
-        budget = Budget(min(2.0, limit))
-        budget.deadline = started + min(2.0, limit)
+        if os.environ.get("DISCOPT_RECTANGLE_LAYOUTS_WORK_LIMITS", "1") == "1":
+            # The work counters bind; the clock is a loose backstop, never
+            # tighter than the 2 s deadline below. A deadline close to the
+            # attempt's own run time made the outcome depend on the machine's
+            # momentary speed. Recognition refuses as soon as its visit cap
+            # is passed instead of after the walk.
+            seconds = min(limit, max(2.0, min(10.0, limit / 6)))
+            budget = Budget(seconds, recognition=200000)
+        else:
+            seconds = min(2.0, limit)
+            budget = Budget(seconds)
+        budget.deadline = started + seconds
         layout = Layout(entry["model"], budget)
         applicable = True
         point, lower, maps = search(layout, budget)
@@ -142,7 +155,11 @@ def prepare(entry):
     finally:
         qps = budget.qps if budget is not None else 0
         if os.environ.get("DISCOPT_FEATURE_MARKERS") == "1":
-            print(f"[rectanglelayouts] maps={maps} qps={qps} precision_certificate={int(acted)}")
+            clock_stop = int(budget is not None and budget.expired)
+            print(
+                f"[rectanglelayouts] maps={maps} qps={qps} "
+                f"precision_certificate={int(acted)} clock_stop={clock_stop}"
+            )
             print(
                 f"[feature] name=rectanglelayouts applicable={int(applicable)} "
                 f"acted={int(acted)} seconds={time.perf_counter() - started:.6f}"
