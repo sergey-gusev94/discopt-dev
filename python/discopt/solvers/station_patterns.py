@@ -39,8 +39,9 @@ MAX_PATTERNS = 100_000
 MAX_ITEMS = 128
 #: Exact supports per mode, at the loads C(1 - 2^(-h/4)).
 SUPPORTS = 24
-#: Search nodes of the pool start (switch ``DISCOPT_SHARED_SERVICE_MODELS_POOL``),
-#: at most. With the pool start, the setup budget also doubles.
+#: Search nodes of the pool start (switch ``DISCOPT_SHARED_SERVICE_MODELS_POOL``,
+#: on by default, ``=0`` turns it off), at most. With the pool start, the setup
+#: budget also doubles.
 POOL_NODES = NODE_LIMIT // 20
 
 
@@ -926,7 +927,7 @@ def _attempt(
     from discopt.solvers._gap import reported_gap
     from discopt.solvers._publication import closing_epsilon, exact_optimum
 
-    pool = _env_flag("DISCOPT_SHARED_SERVICE_MODELS_POOL", default=False)
+    pool = _env_flag("DISCOPT_SHARED_SERVICE_MODELS_POOL", default=True)
     work = Work(started + allowance, pool=pool)
     try:
         source = capture(model)

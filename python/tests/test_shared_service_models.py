@@ -304,6 +304,27 @@ def test_entry_publishes_only_without_a_cheaper_start_point():
         assert sp.try_solve(model, (), kwargs) is None and kwargs["time_limit"] == 60.0
 
 
+def test_pool_start_is_on_by_default(monkeypatch):
+    """Unset, DISCOPT_SHARED_SERVICE_MODELS_POOL starts the proof from the pool; =0 does not."""
+    seen = []
+    real = sp.Work
+
+    def work(deadline, pool=False):
+        seen.append(pool)
+        return real(deadline, pool=pool)
+
+    monkeypatch.setattr(sp, "Work", work)
+    monkeypatch.delenv("DISCOPT_SHARED_SERVICE_MODELS", raising=False)
+    for value in (None, "0"):
+        if value is None:
+            monkeypatch.delenv("DISCOPT_SHARED_SERVICE_MODELS_POOL", raising=False)
+        else:
+            monkeypatch.setenv("DISCOPT_SHARED_SERVICE_MODELS_POOL", value)
+        result = sp.try_solve(service_model(2), (), {"time_limit": 60.0, "threads": 1})
+        assert result.status == "optimal"
+    assert seen == [True, False]
+
+
 def test_invalid_options_are_rejected_as_with_the_switch_off():
     """The entry never answers a call that the ordinary route rejects."""
     code = """
