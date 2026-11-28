@@ -250,6 +250,64 @@ def test_a_direct_solve_model_call_that_fails_after_ownership_closes_its_record(
     assert _publication._feature_bounds().get() is None
 
 
+def _ownership_left(m):
+    import discopt.modeling.core as core
+
+    return (
+        id(m) in core._SOLVE_OWNED_MODELS.get(),
+        id(m) in core._SOLVE_ENTRY_BOXES.get(),
+        _publication._feature_bounds().get() is not None,
+    )
+
+
+@pytest.mark.parametrize("entry", ["Model.solve", "solve_model"])
+def test_an_interrupt_while_the_owner_reads_the_bounds_leaves_nothing_owned(monkeypatch, entry):
+    from discopt.solver import solve_model
+
+    from _solve_entry import owned
+
+    real_open, real_asarray = _publication.open_feature_bounds, np.asarray
+
+    def interrupted(*args, **kwargs):
+        monkeypatch.setattr(np, "asarray", real_asarray)
+        raise KeyboardInterrupt
+
+    def open_then_arm(model):
+        real_open(model)
+        monkeypatch.setattr(_publication, "open_feature_bounds", real_open)
+        # The entry's next step reads the variable bounds with np.asarray.
+        monkeypatch.setattr(np, "asarray", interrupted)
+
+    m = _model()
+    solve = m.solve if entry == "Model.solve" else (lambda **kw: solve_model(m, **kw))
+    monkeypatch.setattr(_publication, "open_feature_bounds", open_then_arm)
+    with pytest.raises(KeyboardInterrupt):
+        solve(time_limit=10)
+    assert np.asarray is real_asarray
+    assert _ownership_left(m) == (False, False, False)
+    # A retry owns the model again and runs its snapshot and checks.
+    with owned(m) as owner:
+        assert owner
+    assert solve(time_limit=10).status == "optimal"
+    assert _ownership_left(m) == (False, False, False)
+
+
+def test_a_failed_restore_still_closes_the_record_and_ends_ownership():
+    from discopt.modeling.core import _solve_owns_model
+
+    class Broken(set):
+        def clear(self):
+            raise RuntimeError("restore failed")
+
+    m = _model()
+    with pytest.raises(RuntimeError, match="restore failed"):
+        # A direct solve_model call's entry, outside any Model.solve.
+        with _solve_owns_model(m) as owner:
+            assert owner and _publication._feature_bounds().get() is not None
+            m._names = Broken(m._names)
+    assert _ownership_left(m) == (False, False, False)
+
+
 def test_a_solve_nested_in_a_direct_call_leaves_its_record_open(monkeypatch):
     from discopt import _dissection_layouts_entry as entry
     from discopt.solver import solve_model
