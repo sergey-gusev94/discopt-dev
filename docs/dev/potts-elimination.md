@@ -96,8 +96,18 @@ The reconstructed Boolean point is checked against every original rational
 polynomial row and the original objective. The source is then captured again,
 including column identities, names, shapes, types, bounds, objective and all
 rows. A changed source, unfinished calculation, or unrepresentable objective
-publishes no result. A completed result has exactly representable binary64
-objective and witness, equal primal and dual values, `bound_source="exact_search"`,
+publishes no result.
+
+The exact value is an optimum of the parsed source, which can differ from what
+Discopt's evaluator computes when binary64 rounding enters the model's own
+arithmetic. The result is therefore published only through `exact_optimum` in
+`discopt/solvers/_publication.py`. The witness must pass the native check of
+the original model with its objective, and its native objective must lie within
+`min(abs_gap_tolerance, 1e-9)` of the exact value. No start point given to the
+solve, and no point of the model's last solve, may price below the exact value
+by more than that. The published pair must pass the solver's gap test. A
+refusal leaves the ordinary solve unchanged. A published result has an exactly
+representable binary64 objective and witness, `bound_source="exact_search"`,
 and zero search nodes. The ordinary solve-level feasibility checks still run.
 
 ## Bounds on optional work
