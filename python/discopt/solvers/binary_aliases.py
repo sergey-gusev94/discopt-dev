@@ -1253,6 +1253,45 @@ def _pay_root_bound(result: SolveResult, paid, maximize: bool) -> None:
         result.root_gap = abs(objective - result.root_bound) / max(1.0, abs(objective))
 
 
+def _withhold_bounds(result: SolveResult, original: Model, starts: list) -> str | None:
+    """Withdraw the result's transferred bounds unless they may be published.
+
+    The payments assume binary64 evaluation, which is checked again here: the
+    solves may have loaded JAX or cached an evaluator of unknown precision on
+    the original. A known point of the original (``starts``) priced past a
+    bound refutes it. Each bound that stays is registered for the final
+    incumbent check; outside an open record nothing is registered, and the
+    bounds are withdrawn. Returns why they were withdrawn, or None.
+    """
+    from discopt._relax import binary64
+    from discopt.solvers._gap import reported_gap
+    from discopt.solvers._publication import record_feature_bound, starts_beat
+
+    bounds = [
+        value
+        for value in (result.bound if result.bound_valid else None, result.root_bound)
+        if value is not None
+    ]
+    if not bounds:
+        return None
+    reason = binary64.problem()
+    if reason is None and any(starts_beat(original, starts, value) for value in bounds):
+        reason = "known point past the paid bound"
+    reason = reason or binary64.problem(original)
+    if reason is None:
+        if all(record_feature_bound("binary-aliases", value, original) for value in bounds):
+            return None
+        reason = "bound not registered"
+    result._set_bound(None, valid=False)
+    result.root_bound = result.root_gap = None
+    result.gap = reported_gap(result.objective, None)
+    if result.gap_certified:
+        result.gap_certified = False
+        if result.status == "optimal":
+            result.status = "feasible" if result.objective is not None else "unknown"
+    return reason
+
+
 def _restate(
     transformed: SolveResult,
     original: Model,
@@ -1450,6 +1489,11 @@ def solve_with_binary_aliases(entry: dict, solve, abs_gap_tolerance: float) -> S
     gate_seconds = 0.0
     token = _ACTIVE.set(True)
     try:
+        from discopt._relax import binary64
+
+        # Every payment and rounding band assumes binary64 evaluation.
+        if binary64.problem(original) is not None:
+            return None
         try:
             plan = _prepare(original, time_limit=limit, started=started, admitted=admitted)
         except _Refusal:
@@ -1468,6 +1512,11 @@ def solve_with_binary_aliases(entry: dict, solve, abs_gap_tolerance: float) -> S
             entry["incumbent_time_extension"] = 0.0
             return None
         stats = dict(plan.stats)
+        from discopt.solvers._publication import start_points
+
+        # The possible incumbents a transferred bound is checked against: caller
+        # start points are not admitted, so only the last solve's point remains.
+        starts = start_points(model=original)
         # The solve is changed from here on, even if its result is not accepted.
         acted = True
         transformed = _call(solve, entry, started, model=plan.model, time_limit=remaining)
@@ -1477,6 +1526,9 @@ def solve_with_binary_aliases(entry: dict, solve, abs_gap_tolerance: float) -> S
             _clear_private_state(transformed)
             certified = transformed.gap_certified
             _pay_bound(transformed, plan, original, tolerances)
+            withheld = _withhold_bounds(transformed, original, starts)
+            if withheld:
+                stats[_PREFIX + "withheld"] = withheld
             phases = [_counters(transformed)]
             if transformed.gap_certified or not certified:
                 gate_seconds += time.perf_counter() - judging
@@ -1491,6 +1543,9 @@ def solve_with_binary_aliases(entry: dict, solve, abs_gap_tolerance: float) -> S
             if isinstance(transformed, SolveResult):
                 phases = [_counters(transformed)]
                 kept = _restate(transformed, original, judgement, tolerances, plan)
+                withheld = _withhold_bounds(kept, original, starts)
+                if withheld:
+                    stats[_PREFIX + "withheld"] = withheld
             else:
                 phases, kept = [], SolveResult("unknown", gap_certified=False)
         gate_seconds += time.perf_counter() - judging

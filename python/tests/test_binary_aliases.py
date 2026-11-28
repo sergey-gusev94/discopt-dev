@@ -142,8 +142,17 @@ def _entry(model, **changes):
 
 
 def _attempt(entry, solve, abs_gap_tolerance=1e-6):
-    """One alias attempt, by default at the default absolute gap tolerance."""
-    return aliases.solve_with_binary_aliases(entry, solve, abs_gap_tolerance)
+    """One alias attempt, by default at the default absolute gap tolerance.
+
+    As in ``solve_model``, a record of feature bounds is open around it.
+    """
+    from discopt.solvers import _publication
+
+    _publication.open_feature_bounds(entry["model"])
+    try:
+        return aliases.solve_with_binary_aliases(entry, solve, abs_gap_tolerance)
+    finally:
+        _publication.close_feature_bounds(entry["model"])
 
 
 def _paid(model, bound):
@@ -1681,6 +1690,122 @@ def test_integrality_radius_covers_the_verifiers_accepted_boundary():
     assert not verify_point(model, np.array([np.nextafter(1e-5, 1.0)])).ok
     assert Fraction(1e-5) > Fraction(1, 100_000)
     assert aliases._INTEGRALITY_TOLERANCE >= Fraction(1e-5)
+
+
+def test_float32_evaluation_refuses_the_attempt_end_to_end(tmp_path):
+    # The exact polynomial is 100 + z, but JAX in float32 prices x = y = 1 at 99.
+    # The payments assume binary64, so the attempt must not run: before the guard
+    # it fixed z = 0 and published a bound near 100 as optimal.
+    import json
+    import os
+    import subprocess
+
+    code = """
+import json
+import discopt.modeling as dm
+m = dm.Model()
+x, y, z = m.binary("x"), m.binary("y"), m.binary("z")
+m.minimize(100 + ((((2**24 + x) - 2**24) - x) * y + z))
+r = m.solve(time_limit=30)
+print(json.dumps(sorted(k for k in (r.solver_stats or {}) if k.startswith("binary_aliases/"))))
+"""
+    package_root = os.path.dirname(os.path.dirname(os.path.dirname(aliases.__file__)))
+    env = dict(
+        os.environ,
+        DISCOPT_BINARY_ALIASES="1",
+        DISCOPT_NLP_EVAL="jax",
+        JAX_ENABLE_X64="0",
+        OMP_NUM_THREADS="1",
+        OPENBLAS_NUM_THREADS="1",
+        PYTHONPATH=os.pathsep.join(filter(None, [package_root, os.environ.get("PYTHONPATH")])),
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert json.loads(done.stdout.strip().splitlines()[-1]) == []
+
+
+def _strict_optimum(model):
+    names = [var.name for var in model._variables]
+    bits, value = min(_truth_table(model).items(), key=lambda item: item[1])
+    return dict(zip(names, bits)), float(value)
+
+
+def test_binary64_is_checked_again_before_publication(monkeypatch):
+    # The transformed solve may load JAX or switch its precision; the paid bound
+    # is then withdrawn and the ordinary solve runs.
+    from discopt._relax import binary64
+
+    original = _strict_model()
+    point, value = _strict_optimum(original)
+    calls = []
+    problem = {"reason": None}
+    monkeypatch.setattr(binary64, "problem", lambda model=None: problem["reason"])
+
+    def solve(model, **options):
+        calls.append(model)
+        if model is not original:
+            problem["reason"] = "evaluator is not binary64"
+        return _result(point, objective=value, bound=value)
+
+    result = _attempt(_entry(original, gap_tolerance=1e-2), solve)
+    assert len(calls) == 2 and calls[1] is original
+    assert result.solver_stats["binary_aliases/withheld"] == "evaluator is not binary64"
+    assert result.solver_stats["binary_aliases/fallback"] == 1
+
+
+def test_a_previous_point_past_the_paid_bound_withdraws_it():
+    # A repeated solve of an unchanged model checks the last solve's point, which
+    # is a possible incumbent whether or not it is feasible, against the paid bound.
+    # A loose gap lets the paid bound certify with either transfer payment.
+    model = _strict_model()
+    first = model.solve(time_limit=30, gap_tolerance=1e-2)
+    assert "binary_aliases/fallback" not in first.solver_stats
+    assert model._last_solve_result is first
+    first.x = {**first.x, "a": np.array(-5.0)}
+    second = model.solve(time_limit=30, gap_tolerance=1e-2)
+    assert second.solver_stats["binary_aliases/withheld"] == "known point past the paid bound"
+    assert second.solver_stats["binary_aliases/fallback"] == 1
+
+
+def test_published_bounds_are_registered_for_the_final_incumbent_check(monkeypatch):
+    from discopt.solvers import _publication
+
+    recorded = []
+    record = _publication.record_feature_bound
+
+    def spy(name, bound, model):
+        recorded.append((name, bound))
+        return record(name, bound, model)
+
+    monkeypatch.setattr(_publication, "record_feature_bound", spy)
+    result = _strict_model().solve(time_limit=30, gap_tolerance=1e-2)
+    assert result.bound_valid and "binary_aliases/fallback" not in result.solver_stats
+    assert ("binary-aliases", result.bound) in recorded
+    # The root bound is registered too.
+    model = _strict_model()
+    point, value = _strict_optimum(model)
+    paid = _result(point, objective=value, bound=value)
+    paid.root_bound = value - 1
+    recorded.clear()
+    _publication.open_feature_bounds(model)
+    try:
+        assert aliases._withhold_bounds(paid, model, []) is None
+    finally:
+        _publication.close_feature_bounds(model)
+    assert recorded == [("binary-aliases", value), ("binary-aliases", value - 1)]
+    # Outside an open record nothing is registered, and the bounds are withdrawn.
+    orphan = _result(point, objective=value, bound=value)
+    orphan.root_bound = value
+    assert aliases._withhold_bounds(orphan, model, []) == "bound not registered"
+    assert orphan.bound is None and not orphan.bound_valid and orphan.root_bound is None
+    assert not orphan.gap_certified and orphan.status == "feasible"
 
 
 def test_strict_dominance_must_exceed_the_objective_integrality_shift():
