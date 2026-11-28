@@ -29,10 +29,13 @@ stays at most 1% of the grid step.
 
 from __future__ import annotations
 
+import logging
 import os
 import sys
 import time
 from fractions import Fraction as Q
+
+_logger = logging.getLogger(__name__)
 
 SCALES = tuple(10**d for d in range(7))
 MARGIN = 100
@@ -43,8 +46,8 @@ def _report(line):
     result, proved or paid, that the caller publishes."""
     try:
         print(line, file=sys.stderr)
-    except Exception:  # noqa: BLE001 - a diagnostic only
-        pass
+    except Exception as exc:  # noqa: BLE001 - a diagnostic only
+        _logger.debug("pedigree-grid line not written: %s: %s", type(exc).__name__, exc)
 
 
 def marker(applicable, acted, elapsed):
