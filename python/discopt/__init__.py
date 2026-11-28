@@ -25,6 +25,9 @@ solvers
     NLP solver backends: POUNCE (pure-Rust Ipopt port, the default) and cyipopt (Ipopt).
 """
 
+# Capture optional route availability before lazy solver imports.
+from . import _rectangle_layouts_entry as _rectangle_layouts_entry
+
 __version__ = "0.11.2.dev0"
 
 # Allow external distributions (e.g. the ``discopt-aggregation`` plugin) to
@@ -48,6 +51,11 @@ __path__ = __import__("pkgutil").extend_path(__path__, __name__)
 import logging as _logging
 import os as _os
 import sys as _sys
+
+# Freeze solve lifecycle availability before modeling or lazy solver imports.
+from discopt import _solve_features as _solve_features
+from discopt import _pedigree_features as _pedigree_features
+from . import _dissection_layouts_entry as _dissection_layouts_entry
 
 if _os.environ.get("JAX_ENABLE_X64", "1") != "0":
     _os.environ.setdefault("JAX_ENABLE_X64", "1")

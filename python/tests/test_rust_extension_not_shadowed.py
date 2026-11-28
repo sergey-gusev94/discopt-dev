@@ -51,6 +51,7 @@ def test_no_interpreter_specific_extension_shadows_the_abi3_build():
 def test_the_imported_extension_is_the_one_on_disk():
     """Guards the above from passing for the wrong reason: with no shadow, the
     module actually imported must be the file the build writes."""
-    loaded = Path(discopt._rust.__file__).resolve()
-    assert loaded.parent == _PKG, f"imported {loaded}, expected inside {_PKG}"
+    # Source overlays may link the extension from a shared build directory.
+    loaded = Path(discopt._rust.__file__)
+    assert loaded.parent.resolve() == _PKG, f"imported {loaded}, expected inside {_PKG}"
     assert loaded.suffixes[-2:] in ([".abi3", ".so"], [".so"]), loaded.name

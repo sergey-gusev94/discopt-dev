@@ -123,6 +123,8 @@ def route_spy(monkeypatch):
     left to do and the spy's premise fails. The recentred arm is pinned separately
     by ``test_translated_real_instance_certifies_under_recentring`` below."""
     monkeypatch.setenv("DISCOPT_RECENTRE", "0")
+    # Dual-gap budgets would solve these models before the route under test runs.
+    monkeypatch.setattr("discopt.modeling.core._DUALGAP_ENABLED", False)
     seen = {"bb": 0, "shift_cols": 0}
     real_bb, real_sh = solver_mod._solve_miqp_bb, solver_mod._miqp_origin_shift
 

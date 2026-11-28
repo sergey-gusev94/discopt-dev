@@ -1419,27 +1419,62 @@ class MccormickLPRelaxer:
         node's LPs run up to one build past the solve's own deadline. The spatial
         node loops pass their solve deadline here; every other caller is unchanged.
         """
+        from discopt._relax.polar_pair import ACTIVE as _polar_active
+
         previous = self._rigorous_only
         self._rigorous_only = rigorous_only
+        options = dict(
+            inherited_cuts=inherited_cuts,
+            separate=separate,
+            out_cuts=out_cuts,
+            psd_max_rounds=psd_max_rounds,
+            want_marginals=want_marginals,
+            skip_pool_separators=skip_pool_separators,
+            build_deadline=build_deadline,
+            abort_deadline=abort_deadline,
+            round_deadline=round_deadline,
+            solve_deadline=solve_deadline,
+            yield_round=yield_round,
+        )
         try:
-            return self._solve_at_node_checked(
-                node_lb,
-                node_ub,
-                time_limit,
-                inherited_cuts=inherited_cuts,
-                separate=separate,
-                out_cuts=out_cuts,
-                psd_max_rounds=psd_max_rounds,
-                want_marginals=want_marginals,
-                skip_pool_separators=skip_pool_separators,
-                build_deadline=build_deadline,
-                abort_deadline=abort_deadline,
-                round_deadline=round_deadline,
-                solve_deadline=solve_deadline,
-                yield_round=yield_round,
-            )
+            if not _polar_active.get():
+                return self._solve_at_node_checked(node_lb, node_ub, time_limit, **options)
+            return self._solve_polar_node(node_lb, node_ub, time_limit, options)
         finally:
             self._rigorous_only = previous
+
+    def _solve_polar_node(self, node_lb, node_ub, time_limit, options) -> MccormickLPResult:
+        """Solve a node of a polar-pair solve; keep the ordinary bound if the rows lose it.
+
+        If this node's solve added polar-pair rows or supports and gave no bound
+        (a status other than ``optimal`` or ``infeasible``), the feature stops for
+        the rest of the solve and the node is solved once more without it, in
+        what is left of its time and only while no node deadline has passed.
+        """
+        from discopt._relax import polar_pair
+
+        rows = polar_pair.row_count()
+        start = time.perf_counter()
+        res = self._solve_at_node_checked(node_lb, node_ub, time_limit, **options)
+        if res.status in ("optimal", "infeasible"):
+            return res
+        if not polar_pair.stop_after_unbounded_node(rows):
+            return res
+        now = time.perf_counter()
+        if time_limit is not None:
+            time_limit -= now - start
+            if time_limit <= 0.0:
+                return res
+        deadlines = (options["round_deadline"], options["solve_deadline"], options["abort_deadline"])
+        if any(d is not None and now >= d for d in deadlines):
+            return res
+        if options["out_cuts"] is not None:
+            options["out_cuts"].clear()
+        token = polar_pair.ACTIVE.set(False)
+        try:
+            return self._solve_at_node_checked(node_lb, node_ub, time_limit, **options)
+        finally:
+            polar_pair.ACTIVE.reset(token)
 
     def _solve_at_node_checked(
         self,
@@ -2217,6 +2252,7 @@ class MccormickLPRelaxer:
         # this snapshot as a floor so separation can never make a node less
         # certifiable than it was before (sound: the floor is a valid lower bound).
         _presep_res = res
+        from discopt._relax.polar_pair import ACTIVE as _polar_active
         if separate:
             _st = self._sep_timers  # cert:T0.3 per-family separation timers
             # On-demand separation of the exact multilinear hull for products with
@@ -2519,13 +2555,21 @@ class MccormickLPRelaxer:
 
         bound = _certify(res)
         x_source = res
-        if bound is None and _presep_res is not res:
+        if _presep_res is not res and (bound is None or _polar_active.get()):
             # Separation left the node uncertifiable (a valid cut flipped the warm
             # simplex on a wide box); fall back to the pre-separation certified bound
             # — still a valid lower bound on the separated system, so sound.
             presep_bound = _certify(_presep_res)
-            if presep_bound is not None:
+            if presep_bound is not None and (bound is None or presep_bound > bound):
                 bound, x_source = presep_bound, _presep_res
+
+        # Polar re-solves use this consumer's certification rules, not the raw
+        # vertex/bound field. Keep the selected point and its marginals together.
+        if _polar_active.get() and os.environ.get("DISCOPT_POLAR_PAIR_CONES", "1") == "1":
+            from discopt._relax.polar_pair import separate as separate_polar
+            res = separate_polar(milp, x_source, self._backend, _deadline, certify=_certify)
+            bound = _certify(res)
+            x_source = res
 
         # #1229: an ``optimal`` node whose certified bound lost most of its value
         # against the vertex objective (hda root: vertex −64675.25, NS bound −5.71e6
@@ -3197,6 +3241,21 @@ class MccormickLPRelaxer:
                 if aux >= x.size:
                     continue
                 d = float(x[aux])
+                if getattr(r, "support_fn", None) is not None:
+                    plane = r.support_fn(x[:n_orig])
+                    if plane is None:
+                        continue
+                    slopes, intercept = plane
+                    row = np.zeros(n_total)
+                    sign = 1.0 if r.curvature == "convex" else -1.0
+                    for j, value in slopes.items():
+                        row[j] = sign*value
+                    row[aux] = -sign
+                    bound = -sign*intercept
+                    if float(np.dot(row, x))-bound > tol:
+                        rows.append(row)
+                        rhs.append(bound)
+                    continue
                 try:
                     _raw = r.value_fn(xv)
                     gval = float(_raw if _jnp is None else _jnp.reshape(_raw, ()))

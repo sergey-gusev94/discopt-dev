@@ -28,6 +28,14 @@ from discopt._relax.term_classifier import classify_nonlinear_terms
 _OFF_REF = -math.exp(-1.0)
 
 
+@pytest.fixture(autouse=True)
+def _isolate_atom_comparison(monkeypatch):
+    # These tests measure this atom's ON/OFF delta. The independent composite
+    # range feature can supply the same bound in both arms. Its joint use with
+    # these atoms is covered in test_composite_envelopes.py.
+    monkeypatch.setenv("DISCOPT_COMPOSITE_ENVELOPES", "0")
+
+
 @pytest.fixture
 def _flag_on():
     prev = os.environ.get("DISCOPT_XEXP_ATOM")

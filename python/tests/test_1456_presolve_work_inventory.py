@@ -210,7 +210,17 @@ def _resolve_registry_target(nm: str, call: ast.Call) -> tuple[str, str]:
 # Solver-local helpers that run pre-solve passes for ``solve_model``. Their bodies
 # are scanned as part of the region. ``_convexity_rewrites`` (#1616 A-01) holds the
 # entropy and objective-epigraph rewrites so ``Model.convexity()`` shares them.
-_FOLLOWED_HELPERS = ("_convexity_rewrites",)
+_FOLLOWED_HELPERS = (
+    "_convexity_rewrites",
+    "_prepare_nuclear_entry",
+    "_try_logspace_entry",
+    "_prepare_composite_entry",
+    "_try_integer_quadratic_entry",
+    "_try_finite_proof_entries",
+    "_try_rotated_cone_entry",
+    "_try_boolean_entry",
+    "_keep_composite_literal",
+)
 
 
 def _scan() -> tuple[int, int, set[tuple[str, str]]]:
@@ -295,6 +305,9 @@ def _collect(fn: ast.FunctionDef, end: int) -> set[tuple[str, str]]:
 # Deterministic work budgets a ``bounded`` row may name. Keyed by the symbol as
 # written in the row; the value is the module that must still define it.
 _BUDGET_HOME = {
+    "_RECOGNITION_BUDGET": "discopt._relax.composite_envelopes",
+    "_EXACT_BUDGET": "discopt._relax.composite_envelopes",
+    "_ATOM_BUDGET": "discopt._relax.composite_envelopes",
     "_SCAN_WORK_BUDGET": "discopt._relax.dependent_vars",
     "_MAX_EXPAND_OPS": "discopt._relax.binary_multilinear_reform",
     "_MAX_MONOMIALS": "discopt._relax.binary_multilinear_reform",
@@ -310,6 +323,8 @@ _BUDGET_HOME = {
     # ``truck`` forced (81.5 s across 10.9 M correctly-budgeted iterations).
     "PresolveDeadline": "discopt._relax.presolve_deadline",
     "_SOC_SCAN_WORK_BUDGET": "discopt._relax.soc_rewrite",
+    # Both passes name their own module-level ``_MAX_WORK``; each home must define it.
+    "_MAX_WORK": ("discopt._relax.rotated_cone", "discopt._relax.nuclear_root_bounds"),
 }
 
 _CATEGORIES = ("terminal", "bounded", "wall", "trivial", "residual")
@@ -317,12 +332,16 @@ _CATEGORIES = ("terminal", "bounded", "wall", "trivial", "residual")
 # (module, callee, category, note). ``note`` names the budget for ``bounded``
 # rows and carries the justification otherwise.
 INVENTORY: tuple[tuple[str, str, str, str], ...] = (
+    ("discopt._relax.composite_envelopes", "prepare_radial", "bounded", "_RECOGNITION_BUDGET"),
+    ("discopt._relax.composite_envelopes", "root_certificate", "bounded", "_EXACT_BUDGET, _ATOM_BUDGET"),
+    ("discopt._relax.composite_envelopes", "keep_literal_objective", "trivial", "One exact layout and scope check; no graph traversal."),
     # --- terminal: IS the solve, receives time_limit (role 1) ----------------
     ("discopt._relax.convexity.signomial_global", "solve_signomial_global", "terminal", ""),
     ("discopt._relax.lp_spatial_bb", "solve_lp_spatial_bb", "terminal", ""),
     ("discopt.decomposition.benders", "solve_benders", "terminal", ""),
     ("discopt.decomposition.lagrangian", "solve_lagrangian", "terminal", ""),
     ("discopt.gp", "solve_gp", "terminal", ""),
+    ("discopt.gp.logspace", "solve_augmented", "terminal", ""),
     ("discopt.gp", "solve_gp_minlp", "terminal", ""),
     ("discopt.solvers.amp", "solve_amp", "terminal", ""),
     ("discopt.solvers.direct", "solve_direct", "terminal", ""),
@@ -419,18 +438,32 @@ INVENTORY: tuple[tuple[str, str, str, str], ...] = (
     ),
     # #1933: one pass over every row; stops (keeping the rows already rewritten,
     # each exact on its own) when the work allowance is spent.
+    ("discopt._relax.rotated_cone", "_prepare_rotated_cones", "bounded", "_MAX_WORK"),
     ("discopt._relax.soc_rewrite", "rewrite_squared_soc", "bounded", "_SOC_SCAN_WORK_BUDGET"),
     ("discopt._relax.soc_rewrite", "rewrite_squared_soc_rows", "bounded", "_SOC_SCAN_WORK_BUDGET"),
+    # Optional nuclear eigenvalue bound: refuses, changing nothing, past its work units.
+    ("discopt._relax.nuclear_root_bounds", "eigenvalue_bound", "bounded", "_MAX_WORK"),
     # --- wall: role 2, recorded in the #912 inventory -------------------------
     ("discopt._relax.nonlinear_bound_tightening", "tighten_nonlinear_bounds", "wall", "NBT"),
     ("discopt._relax.presolve_pipeline", "run_reverse_ad_tightening", "wall", "reverse-AD"),
     ("discopt._relax.presolve_pipeline", "run_root_presolve", "wall", "OBBT"),
     ("discopt.solvers._root_presolve", "tighten_root_bounds_with_fbbt", "wall", "root FBBT"),
-    # An optional exact proof. A short clock in test_912's KNOWN ends it; it then
+    # Optional exact proofs. A short clock in test_912's KNOWN ends each one; it then
     # refuses and the ordinary solve goes on, keeping nothing half-built.
+    ("discopt._relax.diagonal_attainment", "prove_diagonal_attainment", "wall", "0.1 s"),
+    ("discopt._relax.integer_quadratic", "try_solve", "wall", "0.5 s"),
     ("discopt._relax.potts_elimination", "_certify_potts", "wall", "0.2 s"),
+    ("discopt.solvers.boolean_exact", "try_solve_boolean", "wall", "at most 0.5 s"),
+    ("discopt.solvers.finite_fibers", "_solve_finite_fibers", "wall", "2 s"),
+    ("discopt.solvers.grid_counts", "solve_grid_counts", "wall", "1 s"),
+    ("discopt.solvers.reflection_rescue", "try_reflection_rescue", "wall", "8 s"),
     # --- trivial: linear in model size by construction ------------------------
-    ("discopt.solvers._publication", "start_points", "trivial", "at most three given start points"),
+    (
+        "discopt._relax.integer_quadratic",
+        "default_route",
+        "trivial",
+        "one pass over the solve arguments",
+    ),
     (
         "discopt._relax.binary_multilinear_reform",
         "extend_initial_point",
@@ -504,6 +537,14 @@ INVENTORY: tuple[tuple[str, str, str, str], ...] = (
         "check_sign_assumptions",
         "trivial",
         "one interval walk per recorded RO sign assumption (#1831 review)",
+    ),
+    ("discopt.solvers._publication", "record_feature_bound", "trivial", "one list append"),
+    ("discopt.solvers._publication", "start_points", "trivial", "at most three given start points"),
+    (
+        "discopt.solvers._publication",
+        "starts_beat",
+        "trivial",
+        "one objective and row evaluation per start point (at most three)",
     ),
     ("discopt.solvers._root_presolve", "coef_tighten_enabled", "trivial", "env read"),
     ("discopt.solvers.amp", "_apply_flat_bounds_to_model", "trivial", "one pass over bounds"),
@@ -704,14 +745,15 @@ def test_bounded_rows_name_a_live_budget():
         assert note, f"{mod}.{name} is `bounded` but names no budget symbol"
         for sym in note.split(","):
             sym = sym.strip()
-            home = _BUDGET_HOME.get(sym)
-            assert home, f"{mod}.{name}: budget {sym!r} is not in _BUDGET_HOME"
-            module = importlib.import_module(home)
-            assert hasattr(module, sym), (
-                f"{mod}.{name} is recorded `bounded` on {sym}, but {home} no "
-                f"longer defines it. The pass is now role 3 (nothing bounds it). "
-                f"Restore the budget or re-categorise the row `residual`."
-            )
+            homes = _BUDGET_HOME.get(sym)
+            assert homes, f"{mod}.{name}: budget {sym!r} is not in _BUDGET_HOME"
+            for home in (homes,) if isinstance(homes, str) else homes:
+                module = importlib.import_module(home)
+                assert hasattr(module, sym), (
+                    f"{mod}.{name} is recorded `bounded` on {sym}, but {home} no "
+                    f"longer defines it. The pass is now role 3 (nothing bounds it). "
+                    f"Restore the budget or re-categorise the row `residual`."
+                )
             checked += 1
     assert checked >= 7, f"only checked {checked} budget symbols"
 

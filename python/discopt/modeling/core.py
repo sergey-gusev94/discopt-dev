@@ -35,6 +35,7 @@ import functools as _functools
 import gc
 import itertools as _itertools
 import math
+import os as _os
 import re
 import threading as _threading
 import time as _time
@@ -59,7 +60,23 @@ from typing import (
 
 import numpy as np
 
+from discopt import _dissection_layouts_entry, _solve_features
+from discopt import _boolean_levels_entry
+from discopt._relax import frustrated_cycles_entry as _frustrated_cycles
+from discopt._solve_features import NEIGHBORHOOD_TOURS_AVAILABLE as _TOURS_AVAILABLE
+if _TOURS_AVAILABLE:
+    from discopt.solvers.neighborhood_tours import prepare as _tours_prepare, finish as _tours_finish, abort as _tours_abort
+
 from discopt.constants import SENTINEL_THRESHOLD as _SENTINEL_THRESHOLD
+
+# Select at import time. The ordinary solve has the same locals and call depth
+# for switch-off and gate refusals; no wrapper is installed on either entry.
+_DUALGAP_ENABLED = _os.environ.get("DISCOPT_DUAL_GAP_BUDGETS", "1") == "1"
+
+def _dualgap_step(*args):
+    from discopt._relax.dual_gap_budgets import step
+    return step(*args)
+
 
 
 def _lp_spatial_fallback_enabled() -> bool:
@@ -629,6 +646,27 @@ def _copy_node_into_memo(node: "Expression", memo: dict) -> None:
     if y is not node:
         memo[id(node)] = y
         _copy._keep_alive(node, memo)
+
+
+def _pump_floors_prepare(model, snapshot, variables, deadline):
+    # This step returns before the ordinary solve. No wrapper, new solve-entry
+    # local, or extra frame remains on the NLP callback stack on a refusal.
+    import os
+
+    if os.environ.get("DISCOPT_PUMP_FLOORS", "1") != "1":
+        for key in (
+            "_pump_floor_rows",
+            "_pump_floor_columns",
+            "_pump_floor_counts",
+            "_pump_floor_premises",
+            "_pump_floor_report",
+        ):
+            if hasattr(model, key):
+                delattr(model, key)
+        return
+    from discopt._relax.pump_floors import prepare
+
+    prepare(model, snapshot, variables, deadline)
 
 
 class Expression:
@@ -4545,21 +4583,26 @@ _NON_GAP_CERTIFICATE_STATUSES = frozenset({"infeasible"})
 #:
 #: * ``"bnb_tree"`` -- the branch-and-bound frontier minimum, over a tree in
 #:   which every node's bound entered with a soundness proof.
+#: * ``"exact_model"`` -- an exhaustive original stored-model integer certificate.
 #: * ``"convex_proof"`` -- the objective value at a KKT point of a model *proved*
 #:   convex. A local minimum of a convex problem is the global minimum, so the
 #:   incumbent is simultaneously a valid lower bound.
 #: * ``"root_relaxation"`` -- a rigorous bound proved on the root box alone,
 #:   used when the tree's own bound had to be discarded as tainted.
+#: * ``"exclusive_region_certificate"`` -- a checked geometric and assignment
+#:   lower-bound certificate, independent of the ordinary search frontier.
 #: * ``"lp_dual"`` -- a dual-feasible point of an LP relaxation (weak duality).
-#: * ``"exact_search"`` -- a completed exact finite search, with an original
-#:   feasible point attaining its proved global bound.
+#: * ``"exact_search"`` -- a completed exact finite-domain optimization, with
+#:   an attaining point verified against the original model.
 #: * ``"external_solver"`` -- a dual bound an external solver reported and discopt
 #:   did not prove (``solver="scip"``, #1784). It never accompanies
 #:   ``bound_valid=True``: SCIP's presolve was measured certifying a bound past
 #:   the true optimum of MINLPLib ``ex1252a`` on a faithfully translated model,
 #:   so the number is information, not a certificate.
+#: ``"exact_search"`` is a completed exact finite-domain proof whose attainer
+#: passes the original model verifier.
 BOUND_SOURCES = frozenset(
-    {"bnb_tree", "convex_proof", "root_relaxation", "lp_dual", "exact_search", "external_solver"}
+    {"bnb_tree", "convex_proof", "exact_model", "root_relaxation", "lp_dual", "external_solver", "exact_search", "trim_loss_cells", "neighborhood_tours", "exclusive_region_certificate"}
 )
 
 #: Statuses that make no claim about the GLOBAL problem (#1148). Imported from
@@ -4985,7 +5028,9 @@ class SolveResult:
     bound_source : str or None
         Where a valid bound came from — one of
         :data:`~discopt.modeling.core.BOUND_SOURCES` (``"bnb_tree"``,
-        ``"convex_proof"``, ``"root_relaxation"``, ``"lp_dual"``, ``"exact_search"``, and
+        ``"convex_proof"``, ``"root_relaxation"``, ``"lp_dual"``,
+        ``"exclusive_region_certificate"``,
+        ``"exact_search"`` for a complete exact finite-domain search, and
         ``"external_solver"`` for an unproved bound from ``solver="scip"``) — or ``None``
         when there is no bound, or when the producer asserted validity without
         naming a provenance. Diagnostic: ``bound_valid`` is the safety-critical
@@ -5444,6 +5489,13 @@ class SolveResult:
                 f"{sorted(BOUND_SOURCES)}."
             )
 
+    def _refresh_root_gap(self) -> None:
+        """Recompute the root statistic after choosing the published incumbent."""
+        if self.objective is None or self.root_bound is None:
+            self.root_gap = None
+        else:
+            self.root_gap = abs(self.objective - self.root_bound) / max(1.0, abs(self.objective))
+
     def _set_bound(
         self,
         bound: Optional[float],
@@ -5827,7 +5879,16 @@ _MODEL_INIT_CACHES = frozenset({"_flat_var_offsets_cache"})
 #: per-model relaxation analysis (``discopt._relax.uniform_relax``): keyed by
 #: ``id()`` of the original's DAG nodes, holding locally defined compiled closures
 #: that cannot be pickled, and cleared at the start of every solve anyway.
-_MODEL_UNNAMED_CACHES = frozenset({"_uniform_relax_analysis"})
+_MODEL_UNNAMED_CACHES = frozenset(
+    {
+        "_uniform_relax_analysis",
+        "_pump_floor_rows",
+        "_pump_floor_columns",
+        "_pump_floor_counts",
+        "_pump_floor_premises",
+        "_pump_floor_report",
+    }
+)
 
 
 class _PreworkClock(_threading.local):
@@ -5838,11 +5899,13 @@ _PREWORK = _PreworkClock()
 
 
 def last_solve_prework_seconds() -> float:
-    """Wall ``Model.solve`` spent on this thread before handing over to
-    ``solve_model`` -- the amount deducted from ``time_limit`` (the convex-kernel
-    attempt, :func:`discopt.solvers._convex_kernel.last_attempt_seconds`, is part
-    of it). Read it after a solve to compute exactly what the default path was
-    given; 0.0 on a thread that has not solved."""
+    """Preparation deducted from the solve's ``time_limit`` on this thread.
+
+    Includes Model.solve's preparation, the convex-kernel attempt and accepted
+    nuclear-root work, including work returned from a deep-recursion worker.
+    Read it after a solve to compute what the default path was given; 0.0 on a
+    thread that has not solved.
+    """
     return _PREWORK.seconds
 
 
@@ -5906,6 +5969,14 @@ def carry_validation_guards(src: "Model", dst: "Model") -> None:
     twice, or through any number of passes, is idempotent and
     :func:`missing_validation_guards` can check by identity.
     """
+    # These relaxation certificates refer to the verification snapshot of the
+    # model they were certified on. A rewrite may carry them only with their
+    # column identities; emit checks that the captured rows are still checked.
+    if getattr(src, "_pump_floor_rows", ()):
+        from discopt._relax.pump_floors import carry
+
+        carry(src, dst)
+
     for attr in VALIDATION_GUARD_ATTRS:
         records = getattr(src, attr, None) or []
         if not records:
@@ -6082,19 +6153,122 @@ _SOLVE_DEPTH: _contextvars.ContextVar[int] = _contextvars.ContextVar(
 )
 
 
+def _close_feature_bounds(model):
+    from discopt.solvers import _publication
+
+    _publication.close_feature_bounds(model)
+
+
 def _counts_solve_depth(fn):
     """Track ``Model.solve`` nesting so a pass meant for the caller's own model
     (recentring) can tell the user's top-level call from the solver's sub-solves."""
 
+    # Polar-pair's gate runs in this frame, as in the baseline: its recursion
+    # probe depends on the caller's depth. The other steps run in helpers, so
+    # this frame keeps the four locals and the operand-stack size that
+    # test_solve_frame_layout pins.
     @_functools.wraps(fn)
     def wrapper(self, *args, **kwargs):
-        token = _SOLVE_DEPTH.set(_SOLVE_DEPTH.get() + 1)
+        token = _SolveScope(self)
         try:
+            if _polar_pair.AVAILABLE:
+                _polar_pair.begin(self)
+            _enter_solve(token)
             return fn(self, *args, **kwargs)
         finally:
-            _SOLVE_DEPTH.reset(token)
+            _exit_solve(token)
 
     return wrapper
+
+
+class _SolveScope:
+    """What one ``Model.solve`` entry opens: polar-pair's scope, the depth count
+    and dissection's scope, in that order.
+
+    It records the solve-scope state before the entry changes anything. If the
+    entry fails or is interrupted before :func:`_enter_solve` completes,
+    :func:`_exit_solve` restores that state, which also removes what a partly
+    run ``begin`` committed. Polar-pair's scope encloses the depth count: an
+    interrupt in its gate leaves no depth set, and its marker write runs after
+    the depth reset.
+
+    It also records the caller's feature-bound record, which the solve's owner
+    entry opens. A failed teardown may have left the record of this solve
+    installed and open, and a later solve of another model would then keep it
+    (:func:`discopt.solvers._publication.open_feature_bounds` keeps an open
+    record). The rollback closes such a record and puts the caller's back.
+    """
+
+    __slots__ = ("model", "prior", "record", "depth", "opened")
+
+    def __init__(self, model):
+        self.model = model
+        self.prior = tuple(var.get() for var in _solve_scope_vars())
+        self.record = _feature_bound_records().get()
+        self.depth = None
+        self.opened = False
+
+    def restore(self):
+        for var, value in zip(_solve_scope_vars(), self.prior):
+            var.set(value)
+        records = _feature_bound_records()
+        record = records.get()
+        if record is not self.record:
+            # Opened during this entry: closed also for contexts copied from
+            # the solve, as close_feature_bounds does. A caller's record is
+            # the one recorded at the entry and stays open.
+            if record is not None:
+                record.open = False
+            records.set(self.record)
+
+
+def _feature_bound_records():
+    from discopt.solvers import _publication
+
+    return _publication._feature_bounds()
+
+
+def _solve_scope_vars():
+    """Every context variable a solve entry changes."""
+    return (_SOLVE_DEPTH, *_polar_pair.SCOPE_VARS, *_dissection_layouts_entry.SCOPE_VARS)
+
+
+def _enter_solve(scope):
+    """Count the solve and open dissection's scope, after polar-pair's ``begin``."""
+    scope.depth = _SOLVE_DEPTH.set(_SOLVE_DEPTH.get() + 1)
+    if _dissection_layouts_entry.AVAILABLE:
+        _dissection_layouts_entry.begin(scope.model)
+    scope.opened = True  # last: teardown now closes each step in turn
+
+
+def _exit_solve(scope):
+    """Close what the entry opened, in reverse order. Each step runs even if an
+    earlier one raises. An entry that did not complete is rolled back instead,
+    and so is a teardown that raises: a step interrupted before its own
+    ``try`` would otherwise leave its state behind. The rollback also finishes
+    closing the feature-bound record this solve opened; the original error
+    propagates."""
+    if not scope.opened:
+        scope.restore()
+        return
+    model = scope.model
+    try:
+        try:
+            try:
+                if _SOLVE_DEPTH.get() == 1:
+                    _close_feature_bounds(model)
+            finally:
+                if _dissection_layouts_entry.AVAILABLE:
+                    _dissection_layouts_entry.end(model)
+        finally:
+            try:
+                _SOLVE_DEPTH.reset(scope.depth)
+            finally:
+                if _polar_pair.AVAILABLE:
+                    _polar_pair.end(model)
+    except BaseException:
+        scope.restore()
+        raise
 
 
 #: ``id()`` of every model a solve on the stack has already taken ownership of
@@ -6156,48 +6330,179 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
         yield False
         return
     token = _SOLVE_OWNED_MODELS.set(owned | {id(model)})
-    vars_entry = list(model._variables)
-    _lbs = [np.asarray(v.lb, dtype=np.float64).ravel() for v in vars_entry]
-    _ubs = [np.asarray(v.ub, dtype=np.float64).ravel() for v in vars_entry]
-    box_token = _SOLVE_ENTRY_BOXES.set(
-        {
-            **_SOLVE_ENTRY_BOXES.get(),
-            id(model): (
-                np.concatenate(_lbs) if _lbs else np.zeros(0),
-                np.concatenate(_ubs) if _ubs else np.zeros(0),
-            ),
-        }
-    )
-    cons_entry = list(model._constraints)
-    objective_entry = model._objective
-    names_entry = set(model._names)
-    blocks_entry = list(model._builder_linear_blocks)
+    # From here on every change is undone on any exception, including one
+    # raised while the entry still reads the model or the exit restores it.
+    # Nested blocks rather than sentinels keep the frame layout that
+    # allocation_projection_callback_frames.json pins.
     try:
-        with model.saved_bounds(vars_entry):
-            yield True
-    finally:
+        if _SOLVE_DEPTH.get() <= 1:
+            # The outermost solve records the feature bounds its owner exits check.
+            from discopt.solvers import _publication
+
+            _publication.open_feature_bounds(model)
+        vars_entry = list(model._variables)
+        _lbs = [np.asarray(v.lb, dtype=np.float64).ravel() for v in vars_entry]
+        _ubs = [np.asarray(v.ub, dtype=np.float64).ravel() for v in vars_entry]
+        box_token = _SOLVE_ENTRY_BOXES.set(
+            {
+                **_SOLVE_ENTRY_BOXES.get(),
+                id(model): (
+                    np.concatenate(_lbs) if _lbs else np.zeros(0),
+                    np.concatenate(_ubs) if _ubs else np.zeros(0),
+                ),
+            }
+        )
         try:
-            grew = len(model._variables) != len(vars_entry) or any(
-                a is not b for a, b in zip(model._variables, vars_entry)
-            )
-            # In place, not rebound: a caller may hold the list object itself.
-            model._variables[:] = vars_entry
-            model._constraints[:] = cons_entry
-            model._objective = objective_entry
-            model._names.clear()
-            model._names.update(names_entry)
-            blocks_changed = len(model._builder_linear_blocks) != len(blocks_entry) or any(
-                a is not b for a, b in zip(model._builder_linear_blocks, blocks_entry)
-            )
-            if blocks_changed:
-                model._builder_linear_blocks[:] = blocks_entry
-            if model._builder is not None and (grew or blocks_changed):
-                # The Rust builder cannot drop a column or a row; rebuild it from
-                # the restored Python-side records (the path ``clone`` uses).
-                model._replay_builder()
+            cons_entry = list(model._constraints)
+            objective_entry = model._objective
+            names_entry = set(model._names)
+            blocks_entry = list(model._builder_linear_blocks)
+            try:
+                with _allocation_scope(model), model.saved_bounds(vars_entry):
+                    yield True
+            except BaseException:
+                if _LOCATION_ALLOCATION_AVAILABLE:
+                    _location_allocation_abort(model)
+                if _TOURS_AVAILABLE:
+                    _tours_abort(model)
+                raise
+            finally:
+                # Only after a completed snapshot.
+                grew = len(model._variables) != len(vars_entry) or any(
+                    a is not b for a, b in zip(model._variables, vars_entry)
+                )
+                # In place, not rebound: a caller may hold the list object itself.
+                model._variables[:] = vars_entry
+                model._constraints[:] = cons_entry
+                model._objective = objective_entry
+                model._names.clear()
+                model._names.update(names_entry)
+                blocks_changed = len(model._builder_linear_blocks) != len(blocks_entry) or any(
+                    a is not b for a, b in zip(model._builder_linear_blocks, blocks_entry)
+                )
+                if blocks_changed:
+                    model._builder_linear_blocks[:] = blocks_entry
+                if model._builder is not None and (grew or blocks_changed):
+                    # The Rust builder cannot drop a column or a row; rebuild it from
+                    # the restored Python-side records (the path ``clone`` uses).
+                    model._replay_builder()
         finally:
             _SOLVE_ENTRY_BOXES.reset(box_token)
-            _SOLVE_OWNED_MODELS.reset(token)
+    except BaseException:
+        _close_direct_record(model)
+        raise
+    finally:
+        _SOLVE_OWNED_MODELS.reset(token)
+
+
+# The box engine is unavailable for this process when off at import.
+_LOWDIM_AVAILABLE = _solve_features.AVAILABLE[_solve_features.LOWDIM]
+if _LOWDIM_AVAILABLE:
+    from discopt.solvers.lowdim import AVAILABLE as _LOWDIM_AVAILABLE, try_solve as _lowdim_try_solve
+if _solve_features.AVAILABLE[_solve_features.STATION]:
+    from discopt.solvers.station_patterns import try_solve as _station_try_solve
+
+
+# Freeze availability before any solve starts. The disabled path imports no
+# feature code. Preparation and publication return before recursive work.
+_EXCLUSIVE_REGION_POINTS_AVAILABLE = (
+    __import__("os").environ.get("DISCOPT_EXCLUSIVE_REGION_POINTS", "1") == "1"
+)
+if _EXCLUSIVE_REGION_POINTS_AVAILABLE:
+    from discopt.solvers.exclusive_regions import (
+        prepare as _exclusive_regions_prepare,
+        finish as _exclusive_regions_finish,
+        cleanup as _exclusive_regions_cleanup,
+    )
+
+
+_LOCATION_ALLOCATION_AVAILABLE = __import__("os").environ.get("DISCOPT_LOCATION_ALLOCATION", "1") == "1"
+if _LOCATION_ALLOCATION_AVAILABLE:
+    from discopt._relax.location_allocation import (
+        step as _location_allocation_step, finish as _location_allocation_finish,
+        abort as _location_allocation_abort,
+    )
+
+
+_ONEHOT_TRANSPORT_ENABLED = __import__("os").environ.get("DISCOPT_ONEHOT_TRANSPORT_FLOOR", "1") == "1"
+
+
+def _onehot_transport_step(model, fn, args, kwargs):
+    import time
+    started = time.perf_counter()
+    from discopt._relax.conditioned_assignment import step
+    return step(model, fn, args, kwargs, entry_started=started)
+
+
+def _onehot_transport_finish(model, result):
+    from discopt._relax.conditioned_assignment import finish
+    finish(model, result)
+
+
+class _SolveEntry:
+    """Keep the caller's invocation available if an augmented attempt unwinds."""
+
+    def __init__(self, args, kwargs):
+        self.source_call = args, kwargs
+        self.retried = False
+
+    def __bool__(self):
+        return self.owns_model
+
+
+@_contextlib.contextmanager
+def _solve_entry_scope(fn, model, entry):
+    """Keep the existing ownership frame and scope a solve's independent bound.
+
+    Context-manager generators are suspended while the solve runs. Keeping this
+    work out of the entry wrapper preserves its locals and callback stack layout.
+    Model.solve also uses this wrapper, but only solve_model owns the certificate.
+    """
+    with _contextlib.ExitStack() as attempts, _solve_owns_model(model) as owner:
+        entry.attempts = attempts
+        entry.owns_model = owner
+        frustrated = _frustrated_cycles.enabled()
+        if frustrated:
+            _frustrated_cycles.begin(model)
+        try:
+            if fn.__name__ == "solve_model" and _solve_features.enabled(_solve_features.NUCLEAR):
+                from discopt.solver import _nuclear_bound_scope
+
+                with _nuclear_bound_scope():
+                    yield entry
+            else:
+                yield entry
+        finally:
+            if frustrated:
+                _frustrated_cycles.end(model)
+
+
+def _retain_solve_entry_bound(fn, result):
+    if fn.__name__ == "solve_model" and _solve_features.enabled(_solve_features.NUCLEAR):
+        from discopt.solver import _retain_nuclear_result
+
+        _retain_nuclear_result(result)
+
+
+def _shared_service_install(attempts, model, rows):
+    from discopt._relax.shared_service import unlifted_attempt
+
+    model._constraints.extend(rows)
+    attempts.enter_context(unlifted_attempt(rows))
+
+
+def _shared_service_default_solver(bound, kwargs):
+    return bound.arguments.get("solver", kwargs.get("solver")) is None
+
+
+def _shared_service_call(limit, started, args, kwargs):
+    if limit is None:
+        return args, kwargs
+    remaining = max(0.0, limit - (_time.perf_counter() - started))
+    # Both solve entries take time_limit immediately after the model.
+    if args:
+        return (remaining,) + args[1:], kwargs
+    return args, {**kwargs, "time_limit": remaining}
 
 
 def _solve_leaves_model_unchanged(fn):
@@ -6209,19 +6514,165 @@ def _solve_leaves_model_unchanged(fn):
     problem, so the owner re-stamps it there.
     """
 
+    # With every ownership feature off at import, keep the baseline body and
+    # its frame layout. Any enabled feature retains the existing body below.
+    if not _solve_features.OWNERSHIP_INSTALLED:
+        @_functools.wraps(fn)
+        def wrapper(model, *args, **kwargs):
+            with _solve_owns_model(model) as owner:
+                try:
+                    if owner and _LOCATION_ALLOCATION_AVAILABLE:
+                        result, args, kwargs = _location_allocation_step(model, fn, args, kwargs)
+                    else:
+                        result = None
+                    if result is None and owner and _EXCLUSIVE_REGION_POINTS_AVAILABLE:
+                        _exclusive_regions_prepare(model, args, kwargs, fn.__name__)
+                    if result is None and owner and _TOURS_AVAILABLE:
+                        args, kwargs = _tours_prepare(model, fn, args, kwargs)
+                    if result is None and _ONEHOT_TRANSPORT_ENABLED and owner:
+                        result, args, kwargs = _onehot_transport_step(model, fn, args, kwargs)
+                    try:
+                        if result is None:
+                            result = fn(model, *args, **kwargs)
+                    finally:
+                        if _ONEHOT_TRANSPORT_ENABLED and owner:
+                            _onehot_transport_finish(model, result)
+                    if owner and _EXCLUSIVE_REGION_POINTS_AVAILABLE:
+                        _exclusive_regions_finish(model, result)
+                finally:
+                    if owner and _EXCLUSIVE_REGION_POINTS_AVAILABLE:
+                        _exclusive_regions_cleanup(model)
+            try:
+                if owner and _LOCATION_ALLOCATION_AVAILABLE:
+                    result = _location_allocation_finish(model, result)
+                if owner and _TOURS_AVAILABLE:
+                    _tours_finish(model, result)
+                if owner and getattr(result, "_problem_fingerprint", None) is not None:
+                    from discopt._evaluator_cache import solution_state_fingerprint
+
+                    setattr(result, "_problem_fingerprint", solution_state_fingerprint(model))
+                if owner:
+                    _attach_block_duals(model, result)
+                    if _dissection_layouts_entry.AVAILABLE:
+                        result = _dissection_layouts_entry.finish(model, result)
+                    _check_feature_bounds(model, result)
+            except BaseException:
+                if owner:
+                    _close_direct_record(model)
+                raise
+            return result
+
+        return wrapper
+
     @_functools.wraps(fn)
     def wrapper(model, *args, **kwargs):
-        with _solve_owns_model(model) as owner:
-            result = fn(model, *args, **kwargs)
-        if owner and getattr(result, "_problem_fingerprint", None) is not None:
-            from discopt._evaluator_cache import solution_state_fingerprint
+        owner = _SolveEntry(args, kwargs)
+        while True:
+            with _solve_entry_scope(fn, model, owner) as owner:
+                try:
+                    result = (
+                        _lowdim_try_solve(model, args, kwargs)
+                        if owner and _LOWDIM_AVAILABLE and _solve_features.enabled(_solve_features.LOWDIM)
+                        else None
+                    )
+                    if (
+                        result is None and owner and not owner.retried
+                        and _solve_features.enabled(_solve_features.STATION)
+                    ):
+                        result = _station_try_solve(model, args, kwargs)
+                    if result is None and owner and _LOCATION_ALLOCATION_AVAILABLE:
+                        result, args, kwargs = _location_allocation_step(model, fn, args, kwargs)
+                    if result is None and owner and _EXCLUSIVE_REGION_POINTS_AVAILABLE:
+                        _exclusive_regions_prepare(model, args, kwargs, fn.__name__)
+                    if result is None and owner and _TOURS_AVAILABLE:
+                        args, kwargs = _tours_prepare(model, fn, args, kwargs)
+                    if (
+                        result is None and owner and not owner.retried
+                        and _solve_features.enabled(_solve_features.SHARED_SERVICE)
+                    ):
+                        import inspect
+                        from discopt._relax.shared_service import prepare
 
-            setattr(result, "_problem_fingerprint", solution_state_fingerprint(model))
-        if owner:
-            _attach_block_duals(model, result)
+                        bound = inspect.signature(fn).bind(model, *args, **kwargs)
+                        bound.apply_defaults()
+                        allowance = bound.arguments.get("time_limit")
+                        limit = float(allowance) if allowance is not None else None
+                        if (limit is None or limit > 0) and _shared_service_default_solver(bound, kwargs):
+                            started = _time.perf_counter()
+                            rows = prepare(model)
+                            if rows:
+                                _shared_service_install(owner.attempts, model, rows)
+                                args, kwargs = _shared_service_call(limit, started, args, kwargs)
+                    if result is None and _ONEHOT_TRANSPORT_ENABLED and owner:
+                        result, args, kwargs = _onehot_transport_step(model, fn, args, kwargs)
+                    try:
+                        if result is None and owner and _TRIM_LOSS_CELLS and _solve_features.enabled(_solve_features.TRIM_LOSS):
+                            result, args, kwargs = _trim_loss_step(model, fn, args, kwargs)
+                        if result is None:
+                            result = fn(model, *args, **kwargs)
+                    finally:
+                        if _ONEHOT_TRANSPORT_ENABLED and owner:
+                            _onehot_transport_finish(model, result)
+                    if owner and _TRIM_LOSS_CELLS and _solve_features.enabled(_solve_features.TRIM_LOSS):
+                        result = _trim_loss_finish(model, result)
+                    _retain_solve_entry_bound(fn, result)
+                    if owner and _EXCLUSIVE_REGION_POINTS_AVAILABLE:
+                        _exclusive_regions_finish(model, result)
+                finally:
+                    if owner and _EXCLUSIVE_REGION_POINTS_AVAILABLE:
+                        _exclusive_regions_cleanup(model)
+                break
+            # Only this attempt's rewrite refusal is suppressed, after ownership
+            # has restored the rows and bounds used by the source retry.
+            owner.retried = True
+            args, kwargs = _shared_service_call(limit, started, *owner.source_call)
+        try:
+            if owner and _LOCATION_ALLOCATION_AVAILABLE:
+                result = _location_allocation_finish(model, result)
+            if owner and _TOURS_AVAILABLE:
+                _tours_finish(model, result)
+
+            if owner and getattr(result, "_problem_fingerprint", None) is not None:
+                from discopt._evaluator_cache import solution_state_fingerprint
+
+                setattr(result, "_problem_fingerprint", solution_state_fingerprint(model))
+            if owner:
+                _attach_block_duals(model, result)
+                if _dissection_layouts_entry.AVAILABLE:
+                    result = _dissection_layouts_entry.finish(model, result)
+                _check_feature_bounds(model, result)
+        except BaseException:
+            # Ownership has ended, so its own exit no longer closes the record.
+            if owner:
+                _close_direct_record(model)
+            raise
         return result
 
+    # Preserve the ownership frame's capacity in both switch modes. CPython's
+    # native-callback frame allocation depends on unused stack slots too.
+    if wrapper.__code__.co_stacksize > 8:
+        raise RuntimeError("solve ownership wrapper exceeds its pinned stack capacity")
+    wrapper.__code__ = wrapper.__code__.replace(co_stacksize=8)
+    if _solve_features.AVAILABLE[_solve_features.CHORDAL]:
+        from discopt._relax._chordal_shor_hooks import owner_wrapper
+        return owner_wrapper(wrapper)
     return wrapper
+
+
+def _close_direct_record(model: "Model") -> None:
+    """Close the feature-bound record of a direct ``solve_model`` call that
+    raised. Model.solve's outermost exit closes its own record."""
+    if _SOLVE_DEPTH.get() == 0:
+        from discopt.solvers import _publication
+
+        _publication.close_feature_bounds(model)
+
+
+def _check_feature_bounds(model: "Model", result) -> None:
+    """Every feature bound of this problem against its final incumbent (owner exit)."""
+    from discopt.solvers import _publication
+
+    _publication.finish_owner(model, result, _SOLVE_DEPTH.get())
 
 
 def _attach_block_duals(model: "Model", result: "SolveResult") -> None:
@@ -6239,6 +6690,8 @@ def _attach_block_duals(model: "Model", result: "SolveResult") -> None:
     block, and the name is not already a key (a Python constraint of the same
     name keeps its own dual). Values are copied, never recomputed.
     """
+    if _allocation_retain is not None:
+        _allocation_retain(model, result)
     cd = getattr(result, "constraint_duals", None)
     blocks = getattr(model, "_builder_linear_blocks", None)
     if not cd or not blocks:
@@ -6553,6 +7006,25 @@ def _recover_if_else_auxes(model: "Model") -> int:
                 )
                 found += 1
     return found
+
+
+from discopt._relax import polar_pair as _polar_pair
+from discopt._relax.polar_pair import (
+    current_deadline as _polar_current_deadline,
+    remaining_time_limit as _polar_remaining_time_limit,
+    available_time as _polar_available_time,
+    reserved_deadline as _polar_reserved_deadline,
+    solve_clock_start as _polar_solve_clock_start,
+)
+
+
+def _solve_logspace_entry(model, options):
+    """Finish the caller-coordinate logspace attempt before ordinary solving."""
+    options.pop("_t_solve0")
+    options.pop("_refuse_retired_relaxation_options")
+    from discopt.gp.logspace import solve_augmented
+
+    return solve_augmented(model, options, time_limit=options["time_limit"], model_entry=True)
 
 
 class Model:
@@ -10156,9 +10628,26 @@ class Model:
         TypeError
             If *initial_solution* contains non-Variable keys.
         """
-        # Entry clock: the #844 fallback below caps its budget at what is left of
-        # ``time_limit`` measured from HERE, not from the primary's start.
-        _t_solve0 = _time.perf_counter()
+        _t_solve0 = _boolean_levels_entry.attempt(locals())
+        if _t_solve0 is not None:
+            return _t_solve0
+        del _t_solve0
+        if _frustrated_cycles.enabled() and not stream:
+            time_limit = _frustrated_cycles.prepare(self, time_limit, True, gap_tolerance, abs_gap_tolerance)
+
+        # Entry clock: includes an enabled polar gate before this body. The #844
+        # fallback caps its budget at what is left of the requested time_limit.
+        _t_solve0 = _boolean_levels_entry.clock_start(
+            self, _polar_solve_clock_start(self, "solve", time_limit)
+        )
+        # Count either gate's prework once. A polar entry clock may already
+        # include the trim-loss attempt; otherwise its elapsed time is charged
+        # here, before ordinary routing and the #844 fallback use the budget.
+        if _TRIM_LOSS_CELLS and _solve_features.enabled(_solve_features.TRIM_LOSS) and "_trim_loss_prework" in self.__dict__:
+            _t_solve0 = min(
+                _t_solve0,
+                _time.perf_counter() - self.__dict__.pop("_trim_loss_prework"),
+            )
         # #1873: refuse the retired McCormick-"nlp" route's options before any
         # route (native kernel, convex kernel, HiGHS, ...) can take the model and
         # silently ignore them.
@@ -10171,10 +10660,35 @@ class Model:
             kwargs.get("use_learned_relaxations", False),
         )
         self.validate()
+        # Recognize positive monomials before recentring replaces x by z+c.
+        # Only the caller's model is augmented; nested solve-time models retain
+        # their ordinary pipeline. Off reads only the switch.
+        if (
+            _os.environ.get("DISCOPT_LOG_SPACE_MONOMIALS", "1") == "1"
+            and _SOLVE_DEPTH.get() == 1
+            and not getattr(self, "_logspace_augmented", False)
+        ):
+            result = _solve_logspace_entry(self, dict(locals()))
+            if result is not None:
+                return result
+            del result
+
         # #1775 G2.6: which user big-M disjunctions this solve's lowerings read.
         from discopt.gdp.user_big_m import use_counts as _ubm_use_counts
 
         _ubm_snapshot = _ubm_use_counts(self)
+
+        if _dissection_layouts_entry.enabled():
+            _t_solve0 = _dissection_layouts_entry.prepare(
+                self, _t_solve0, time_limit, stream=stream,
+                verify_incumbent=verify_incumbent, solver=solver, threads=threads,
+                initial_solution=initial_solution, warm_start=warm_start,
+                lazy_constraints=lazy_constraints, incumbent_callback=incumbent_callback,
+                node_callback=node_callback, cut_callback=cut_callback, debug=debug,
+                llm=llm, sensitivity=sensitivity, partitions=partitions,
+                gauss_newton=gauss_newton, skip_convex_check=skip_convex_check,
+                tuning=tuning, nlp_bb=nlp_bb, kwargs=kwargs,
+            )
 
         # --- #1537 C: exact recentring of large-offset variables (default ON; =0 opts out) ---
         # A box far from the origin is the same model in coordinates ``x = z + c``
@@ -10257,6 +10771,8 @@ class Model:
                     if _unrecentred.solver_stats is None:
                         _unrecentred.solver_stats = {}
                     _unrecentred.solver_stats["recentre/skipped"] = str(exc)
+                if _frustrated_cycles.enabled() and isinstance(_unrecentred, SolveResult):
+                    _unrecentred = _frustrated_cycles.finish(self, _unrecentred, True)
                 return _unrecentred
             if _rc is not None:
                 _solve_args["time_limit"] = _left_of_limit()
@@ -10302,6 +10818,8 @@ class Model:
                             _val_exc,
                         )
                         result.validation_report = None
+                if _frustrated_cycles.enabled():
+                    result = _frustrated_cycles.finish(self, result, True)
                 return result
 
         # Reject misspelled / unknown solve() keyword arguments loudly (M6).
@@ -10358,6 +10876,23 @@ class Model:
         from discopt.solver import _validate_solve_budgets
 
         _validate_solve_budgets(gap_tolerance, time_limit)
+
+        if _DUALGAP_ENABLED:
+            result = _dualgap_step(
+                self, max(0.0, time_limit - (_time.perf_counter() - _t_solve0)),
+                gap_tolerance, abs_gap_tolerance,
+                solver is None and not stream and not sensitivity and not llm
+                and lazy_constraints is None and incumbent_callback is None
+                and node_callback is None and cut_callback is None and debug is None
+                and initial_solution is None and warm_start is None and tuning is None
+                and not skip_convex_check and nlp_bb is None and not validate
+                and threads == 1 and not gauss_newton and verify_incumbent
+                and all(k == "max_nodes" for k in kwargs)
+                and ("max_nodes" not in kwargs or isinstance(kwargs["max_nodes"], int)
+                     and kwargs["max_nodes"] > 0),
+            )
+            if result is not None:
+                return result
 
         # A declared complementarity relation that no lowering emitted rows for
         # would be solved as if the condition were absent — and certified
@@ -10452,7 +10987,7 @@ class Model:
                     "seam for a starting point or its duals. Solve without stream=True to use it."
                 )
             return self._solve_streaming(
-                time_limit=time_limit,
+                time_limit=_polar_available_time(time_limit),
                 gap_tolerance=gap_tolerance,
                 abs_gap_tolerance=abs_gap_tolerance,
                 **kwargs,
@@ -10641,9 +11176,8 @@ class Model:
             it, so a nested caller can lose a bound that was invalid, never gain one.
 
             Known staleness (diagnostic only, never a certificate input):
-            ``gap_criterion``, ``kkt`` and the duals still describe the solver's
-            pre-repair point; the repaired point is within the solver's own
-            feasibility tolerance of it.
+            ``gap_criterion``, ``kkt`` and any retained duals still describe the
+            solver's pre-repair point.
             """
             from discopt.validation.feasibility import incumbent_repair_enabled
 
@@ -10657,6 +11191,8 @@ class Model:
 
             _log = _rlogging.getLogger("discopt.solver")
             stats = res.solver_stats = dict(res.solver_stats or {})
+            if getattr(res, "_rotated_cone_exit", False) and stats.get("certificate/incumbent_repaired"):
+                return
             if evaluator is None:
                 if not _model_unchanged_since_entry():
                     stats["certificate/repair_skipped"] = "model changed during the solve"
@@ -10735,6 +11271,13 @@ class Model:
                 res.x[n] = vals.reshape(shp) if shp else _np.asarray(vals[0])
                 off += size
             res.objective = new_obj
+            if getattr(res, "_rotated_cone_exit", False):
+                # The cone route judges both bounds on the source model using
+                # the cheapest point it has checked, including this repair.
+                bound_refuted = has_bound and float(bnd) > new_obj
+                if bound_refuted or (res.root_bound is not None and res.root_bound > new_obj):
+                    res.root_bound = None
+                res._refresh_root_gap()
             stats["certificate/incumbent_repaired"] = 1.0
             stats["certificate/repair_excess_before"] = float(rep.excess_before)
             # Magnitude only: the ``certificate/`` family is non-negative floats.
@@ -10876,7 +11419,7 @@ class Model:
                         "node_callback": node_callback,
                         "abs_gap_tolerance": abs_gap_tolerance,
                     },
-                    time_limit=time_limit,
+                    time_limit=_polar_available_time(time_limit),
                 )
 
             try:
@@ -10900,10 +11443,11 @@ class Model:
                     # See ``convex_kernel_reserve_seconds`` for the measured closure
                     # of every other candidate (predictor, free seed, pump seed, and
                     # the ORACLE-seed ceiling that kills the #764 port outright).
-                    _ck_reserve = convex_kernel_reserve_seconds(float(time_limit))
+                    _ck_reserve = convex_kernel_reserve_seconds(float(_polar_available_time(time_limit)))
                     _ck_res = try_convex_solve(
                         self,
-                        time_limit=max(0.0, float(time_limit) - _ck_reserve),
+                        time_limit=max(0.0, float(_polar_available_time(time_limit)) - _ck_reserve),
+                        deadline=_polar_reserved_deadline(_ck_reserve),
                         gap_tolerance=gap_tolerance,
                         defer_to=_route_preempts_convex_kernel,
                     )
@@ -10930,6 +11474,8 @@ class Model:
                 self._withhold_default_box_certificate(_ck_res)
                 self._withhold_user_big_m_certificate(_ck_res, _ubm_snapshot)
                 self._withhold_conservative_ro_certificate(_ck_res)
+                if _frustrated_cycles.enabled():
+                    _ck_res = _frustrated_cycles.finish(self, _ck_res, True)
                 return _ck_res
 
         from discopt._relax.deadline import deadline_scope
@@ -11027,6 +11573,8 @@ class Model:
                     stacklevel=2,
                 )
 
+        _pump_floors_prepare(self, _verify_snap, _verify_snap_vars, _t_solve0 + time_limit)
+
         # Install a process-global wall-clock deadline that JAX-compiled
         # while_loops (LP/QP/NLP IPM) can poll via host callback so they
         # self-terminate within ``time_limit + ε`` instead of running to
@@ -11062,7 +11610,7 @@ class Model:
 
         _max_expr_node_count(self)
         _prework_s = _time.perf_counter() - _t_solve0
-        _PREWORK.seconds = _prework_s
+        _PREWORK.seconds = _frustrated_cycles.prework_seconds(self, _prework_s) if _frustrated_cycles.enabled() else _prework_s
         _remaining_tl = max(0.0, time_limit - _prework_s)
         _fb_reserve = 0.0
         if (
@@ -12059,6 +12607,8 @@ class Model:
                 stacklevel=2,
             )
 
+        if _frustrated_cycles.enabled():
+            result = _frustrated_cycles.finish(self, result, True)
         return result
 
     def _withhold_user_big_m_certificate(
@@ -14735,3 +15285,22 @@ def from_description(
             print(f"LLM explanation: {content}")
 
     return builder.model
+
+# A suspended scope and the existing post-solve helper preserve baseline frames.
+import os as _allocation_os
+_allocation_scope = _contextlib.nullcontext
+_allocation_retain = None
+if _allocation_os.environ.get("DISCOPT_ALLOCATION_PROJECTION_MASTER", "0").lower() in {"1","true","yes","on"}:
+    from discopt._relax.allocation_projection import solve_scope as _allocation_scope, retain_result as _allocation_retain
+
+# Select the step at import time. No wrapper, new hot-frame local or additional
+# ordinary-solve call frame is introduced in either switch arm.
+_TRIM_LOSS_CELLS = _solve_features.AVAILABLE[_solve_features.TRIM_LOSS]
+if _TRIM_LOSS_CELLS:
+    from discopt.solvers.trim_loss_cells import step as _trim_loss_step, finish as _trim_loss_finish
+# Import-time selection leaves Model.solve's callable, frames and locals exactly
+# as in the baseline when this optional root certificate is disabled.
+if __import__("os").environ.get("DISCOPT_FACILITY_LAGRANGIAN", "1") == "1":
+    from discopt._relax.facility_lagrangian import enabled_solve as _facility_solve
+
+    Model.solve = _facility_solve(Model.solve)

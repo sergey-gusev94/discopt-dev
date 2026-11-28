@@ -92,7 +92,9 @@ def _dispersion(n: int, array: bool) -> dm.Model:
     t = m.continuous("t", lb=0.0, ub=2.0)
     for i in range(n):
         for j in range(i + 1, n):
-            m.subject_to((X[i] - X[j]) ** 2 + (Y[i] - Y[j]) ** 2 >= t)
+            # Equivalent nonunit rows keep optional unit-row packing bounds out
+            # of this comparison, which isolates per-scalar in-tree FBBT.
+            m.subject_to(2 * ((X[i] - X[j]) ** 2 + (Y[i] - Y[j]) ** 2) >= 2 * t)
     m.maximize(t)
     return m
 

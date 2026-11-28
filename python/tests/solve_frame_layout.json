@@ -1,0 +1,478 @@
+{
+  "baseline": "bd52b0306c9edb48403aa96a19a91919fce55adf",
+  "interpreter": "CPython 3.12.13",
+  "inline_origin": "main integration target; worker and inline caller chains",
+  "worker": [
+    {
+      "file": "solver.py",
+      "name": "_convexity_rewrites",
+      "locals": 11,
+      "cells": 0,
+      "free": 0,
+      "stack": 4
+    },
+    {
+      "file": "solver.py",
+      "name": "solve_model",
+      "locals": 995,
+      "cells": 58,
+      "free": 0,
+      "stack": 22
+    },
+    {
+      "file": "debug/__init__.py",
+      "name": "outermost_solve.<locals>.wrapper",
+      "locals": 3,
+      "cells": 0,
+      "free": 1,
+      "stack": 5
+    },
+    {
+      "file": "solver.py",
+      "name": "_scoped_strategy.<locals>.wrapper",
+      "locals": 10,
+      "cells": 0,
+      "free": 2,
+      "stack": 9
+    },
+    {
+      "file": "solver.py",
+      "name": "_scoped_highs_options.<locals>.wrapper",
+      "locals": 8,
+      "cells": 0,
+      "free": 1,
+      "stack": 5
+    },
+    {
+      "file": "solver.py",
+      "name": "_scoped_role1_deadline.<locals>.wrapper",
+      "locals": 3,
+      "cells": 0,
+      "free": 1,
+      "stack": 5
+    },
+    {
+      "file": "solver.py",
+      "name": "_scoped_determinism.<locals>.wrapper",
+      "locals": 3,
+      "cells": 0,
+      "free": 1,
+      "stack": 6
+    },
+    {
+      "file": "solver.py",
+      "name": "_scoped_tuning.<locals>.wrapper",
+      "locals": 5,
+      "cells": 0,
+      "free": 1,
+      "stack": 5
+    },
+    {
+      "file": "solver.py",
+      "name": "_scoped_deep_recursion.<locals>.wrapper.<locals>._run_and_capture",
+      "locals": 0,
+      "cells": 0,
+      "free": 6,
+      "stack": 5
+    },
+    {
+      "file": "_relax/convexity/rules.py",
+      "name": "_run_with_deep_recursion.<locals>._worker",
+      "locals": 2,
+      "cells": 0,
+      "free": 4,
+      "stack": 5
+    },
+    {
+      "file": "stdlib/threading.py",
+      "name": "Thread.run",
+      "locals": 1,
+      "cells": 0,
+      "free": 0,
+      "stack": 5
+    },
+    {
+      "file": "stdlib/threading.py",
+      "name": "Thread._bootstrap_inner",
+      "locals": 1,
+      "cells": 0,
+      "free": 0,
+      "stack": 6
+    },
+    {
+      "file": "stdlib/threading.py",
+      "name": "Thread._bootstrap",
+      "locals": 1,
+      "cells": 0,
+      "free": 0,
+      "stack": 4
+    }
+  ],
+  "inline": [
+    {
+      "file": "solver.py",
+      "name": "_convexity_rewrites",
+      "locals": 11,
+      "cells": 0,
+      "free": 0,
+      "stack": 4
+    },
+    {
+      "file": "solver.py",
+      "name": "solve_model",
+      "locals": 995,
+      "cells": 58,
+      "free": 0,
+      "stack": 22
+    },
+    {
+      "file": "debug/__init__.py",
+      "name": "outermost_solve.<locals>.wrapper",
+      "locals": 3,
+      "cells": 0,
+      "free": 1,
+      "stack": 5
+    },
+    {
+      "file": "solver.py",
+      "name": "_scoped_strategy.<locals>.wrapper",
+      "locals": 10,
+      "cells": 0,
+      "free": 2,
+      "stack": 9
+    },
+    {
+      "file": "solver.py",
+      "name": "_scoped_highs_options.<locals>.wrapper",
+      "locals": 8,
+      "cells": 0,
+      "free": 1,
+      "stack": 5
+    },
+    {
+      "file": "solver.py",
+      "name": "_scoped_role1_deadline.<locals>.wrapper",
+      "locals": 3,
+      "cells": 0,
+      "free": 1,
+      "stack": 5
+    },
+    {
+      "file": "solver.py",
+      "name": "_scoped_determinism.<locals>.wrapper",
+      "locals": 3,
+      "cells": 0,
+      "free": 1,
+      "stack": 6
+    },
+    {
+      "file": "solver.py",
+      "name": "_scoped_tuning.<locals>.wrapper",
+      "locals": 5,
+      "cells": 0,
+      "free": 1,
+      "stack": 5
+    },
+    {
+      "file": "solver.py",
+      "name": "_scoped_deep_recursion.<locals>.wrapper",
+      "locals": 8,
+      "cells": 5,
+      "free": 1,
+      "stack": 8
+    },
+    {
+      "file": "solver.py",
+      "name": "_stamp_layer_timing.<locals>.wrapper",
+      "locals": 33,
+      "cells": 0,
+      "free": 1,
+      "stack": 7
+    },
+    {
+      "file": "solver.py",
+      "name": "_scoped_fallback_warnings.<locals>.wrapper",
+      "locals": 2,
+      "cells": 0,
+      "free": 1,
+      "stack": 5
+    },
+    {
+      "file": "solver.py",
+      "name": "_refusing_on_callback_failure.<locals>.wrapper",
+      "locals": 7,
+      "cells": 0,
+      "free": 2,
+      "stack": 6
+    },
+    {
+      "file": "_relax/fractional_homogenization.py",
+      "name": "_solve_with_fractional.<locals>.unchanged",
+      "locals": 4,
+      "cells": 0,
+      "free": 5,
+      "stack": 5
+    },
+    {
+      "file": "_relax/fractional_homogenization.py",
+      "name": "_solve_with_fractional",
+      "locals": 33,
+      "cells": 6,
+      "free": 0,
+      "stack": 9
+    },
+    {
+      "file": "_relax/fractional_homogenization.py",
+      "name": "solve_with_fractional",
+      "locals": 5,
+      "cells": 0,
+      "free": 0,
+      "stack": 6
+    },
+    {
+      "file": "solver.py",
+      "name": "_fractional_homogenization.<locals>.wrapped",
+      "locals": 4,
+      "cells": 0,
+      "free": 1,
+      "stack": 6
+    },
+    {
+      "file": "modeling/core.py",
+      "name": "_solve_leaves_model_unchanged.<locals>.wrapper",
+      "locals": 13,
+      "cells": 0,
+      "free": 1,
+      "stack": 8
+    },
+    {
+      "file": "_relax/_chordal_shor_hooks.py",
+      "name": "owner_wrapper.<locals>.wrapper",
+      "locals": 4,
+      "cells": 0,
+      "free": 3,
+      "stack": 6
+    },
+    {
+      "file": "solver.py",
+      "name": "_scoped_composite_envelopes.<locals>.wrapped",
+      "locals": 4,
+      "cells": 0,
+      "free": 1,
+      "stack": 6
+    },
+    {
+      "file": "modeling/core.py",
+      "name": "Model.solve",
+      "locals": 144,
+      "cells": 20,
+      "free": 0,
+      "stack": 12
+    },
+    {
+      "file": "modeling/core.py",
+      "name": "_solve_leaves_model_unchanged.<locals>.wrapper",
+      "locals": 13,
+      "cells": 0,
+      "free": 1,
+      "stack": 8
+    },
+    {
+      "file": "_relax/_chordal_shor_hooks.py",
+      "name": "owner_wrapper.<locals>.wrapper",
+      "locals": 4,
+      "cells": 0,
+      "free": 3,
+      "stack": 6
+    },
+    {
+      "file": "_relax/facility_lagrangian.py",
+      "name": "enabled_solve.<locals>.wrapper",
+      "locals": 4,
+      "cells": 0,
+      "free": 1,
+      "stack": 5
+    },
+    {
+      "file": "<driver>",
+      "name": "<module>",
+      "locals": 0,
+      "cells": 0,
+      "free": 0,
+      "stack": 7
+    }
+  ],
+  "inline_off": [
+    {
+      "file": "solver.py",
+      "name": "_convexity_rewrites",
+      "locals": 11,
+      "cells": 0,
+      "free": 0,
+      "stack": 4
+    },
+    {
+      "file": "solver.py",
+      "name": "solve_model",
+      "locals": 995,
+      "cells": 58,
+      "free": 0,
+      "stack": 22
+    },
+    {
+      "file": "debug/__init__.py",
+      "name": "outermost_solve.<locals>.wrapper",
+      "locals": 3,
+      "cells": 0,
+      "free": 1,
+      "stack": 5
+    },
+    {
+      "file": "solver.py",
+      "name": "_scoped_strategy.<locals>.wrapper",
+      "locals": 10,
+      "cells": 0,
+      "free": 2,
+      "stack": 9
+    },
+    {
+      "file": "solver.py",
+      "name": "_scoped_highs_options.<locals>.wrapper",
+      "locals": 8,
+      "cells": 0,
+      "free": 1,
+      "stack": 5
+    },
+    {
+      "file": "solver.py",
+      "name": "_scoped_role1_deadline.<locals>.wrapper",
+      "locals": 3,
+      "cells": 0,
+      "free": 1,
+      "stack": 5
+    },
+    {
+      "file": "solver.py",
+      "name": "_scoped_determinism.<locals>.wrapper",
+      "locals": 3,
+      "cells": 0,
+      "free": 1,
+      "stack": 6
+    },
+    {
+      "file": "solver.py",
+      "name": "_scoped_tuning.<locals>.wrapper",
+      "locals": 5,
+      "cells": 0,
+      "free": 1,
+      "stack": 5
+    },
+    {
+      "file": "solver.py",
+      "name": "_scoped_deep_recursion.<locals>.wrapper",
+      "locals": 8,
+      "cells": 5,
+      "free": 1,
+      "stack": 8
+    },
+    {
+      "file": "solver.py",
+      "name": "_stamp_layer_timing.<locals>.wrapper",
+      "locals": 33,
+      "cells": 0,
+      "free": 1,
+      "stack": 7
+    },
+    {
+      "file": "solver.py",
+      "name": "_scoped_fallback_warnings.<locals>.wrapper",
+      "locals": 2,
+      "cells": 0,
+      "free": 1,
+      "stack": 5
+    },
+    {
+      "file": "solver.py",
+      "name": "_refusing_on_callback_failure.<locals>.wrapper",
+      "locals": 7,
+      "cells": 0,
+      "free": 2,
+      "stack": 6
+    },
+    {
+      "file": "modeling/core.py",
+      "name": "_solve_leaves_model_unchanged.<locals>.wrapper",
+      "locals": 6,
+      "cells": 0,
+      "free": 1,
+      "stack": 7
+    },
+    {
+      "file": "modeling/core.py",
+      "name": "Model.solve",
+      "locals": 144,
+      "cells": 20,
+      "free": 0,
+      "stack": 12
+    },
+    {
+      "file": "modeling/core.py",
+      "name": "_solve_leaves_model_unchanged.<locals>.wrapper",
+      "locals": 6,
+      "cells": 0,
+      "free": 1,
+      "stack": 7
+    },
+    {
+      "file": "modeling/core.py",
+      "name": "_counts_solve_depth.<locals>.wrapper",
+      "locals": 4,
+      "cells": 0,
+      "free": 1,
+      "stack": 5
+    },
+    {
+      "file": "<driver>",
+      "name": "<module>",
+      "locals": 0,
+      "cells": 0,
+      "free": 0,
+      "stack": 7
+    }
+  ],
+  "off_switches": [
+    "DISCOPT_DUAL_GAP_BUDGETS",
+    "DISCOPT_NUCLEAR_ROOT_BOUNDS",
+    "DISCOPT_TERMWISE_CONVEXITY",
+    "DISCOPT_ROTATED_CONE_ORACLE",
+    "DISCOPT_GRID_COUNTS",
+    "DISCOPT_FINITE_FIBERS",
+    "DISCOPT_PEDIGREE_LIFTING",
+    "DISCOPT_MIX_FIX",
+    "DISCOPT_SHARED_SERVICE_PERSPECTIVE",
+    "DISCOPT_BOOLEAN_EXACT",
+    "DISCOPT_COMPOSITE_ENVELOPES",
+    "DISCOPT_FACILITY_LAGRANGIAN",
+    "DISCOPT_PARTITION_PATTERNS",
+    "DISCOPT_FRACTIONAL_HOMOGENIZATION",
+    "DISCOPT_PUMP_FLOORS",
+    "DISCOPT_LOG_SPACE_MONOMIALS",
+    "DISCOPT_INTEGER_QUADRATIC",
+    "DISCOPT_BINARY_ALIASES",
+    "DISCOPT_CHORDAL_SHOR",
+    "DISCOPT_TRIM_LOSS_CELLS",
+    "DISCOPT_DIAGONAL_ATTAINMENT",
+    "DISCOPT_REFLECTION_RESCUE",
+    "DISCOPT_ONEHOT_TRANSPORT_FLOOR",
+    "DISCOPT_NEIGHBORHOOD_TOURS",
+    "DISCOPT_LOW_DIMENSION_ENGINE",
+    "DISCOPT_SHARED_SERVICE_MODELS",
+    "DISCOPT_FRUSTRATED_CYCLES"
+  ],
+  "inline_off_origin": "a624e0f296f3314243337d429ff6e9e8b8f852d6; recorded full baseline inline fingerprint",
+  "locals_fingerprints": {
+    "python/discopt/modeling/core.py": "8b3ced2862ea6d3e2441c2fd3c3218efc342a7a26529dd7cde0249dec861add4",
+    "python/discopt/solver.py": "8a5ee95860e57245e94f22693f7f296f8526765eac63be438c8828ee2ba71406",
+    "python/discopt/modeling/_recentre.py": "692181f570f8fc3e0eba66169c8d4eecea3a43bf892a8034d809836c41d2dfd9"
+  }
+}

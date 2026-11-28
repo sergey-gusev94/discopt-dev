@@ -1,4 +1,4 @@
-"""Exact recentring of large-offset variables before a solve (#1537 workstream C).
+"""Recentre large-offset variables before a solve (#1537 workstream C).
 
 A variable whose box sits far from the origin -- ``x in [1e6, 1e6 + 3]`` -- is the
 same model as ``x = z + 1e6, z in [0, 3]``, but not the same *numerics*: rows with
@@ -8,10 +8,10 @@ point, and polynomial expansions with ~c^k terms. The invariance harness
 the corpus lost 23 of 69 certificates and four models came back with FALSE ones
 (#1542, #1543), plus two crashes (#1544).
 
-This module rebuilds such a model in recentred coordinates and maps the result
-back. It is an exact change of variables -- no bound, row or objective is
-approximated -- so the certified answer of the recentred model is the certified
-answer of the original.
+This module substitutes the shifted variables and folds affine constants in
+binary64. Folding can change evaluations, and the tolerances used to check
+bounds and rows depend on the model's coordinates. The ordinary solve maps
+back its result and checks the mapped point on the caller's model.
 
 Two requirements came out of the entry experiment, both binding:
 
@@ -58,6 +58,7 @@ from discopt.modeling.core import (
     Variable,
     VarType,
 )
+from discopt.solvers._publication import recentred_inner
 
 logger = logging.getLogger(__name__)
 
@@ -547,12 +548,12 @@ _REFUSED_FIELDS = (
 def recentre(model: Model, ratio: Optional[float] = None) -> Optional[Recentring]:
     """The recentred twin of ``model``, or ``None`` when no variable qualifies.
 
-    Every piece of model state that reaches a solve is either translated exactly
+    Every piece of model state that reaches a solve is either translated
     or refused with :class:`RecentreUnsupported` (the caller then solves the model
     unrecentred and says so at WARNING):
 
     * variables -- bounds shifted, rounded outward when inexact (:func:`shift_bounds`);
-    * expression rows and objective -- rewritten with constant folding;
+    * expression rows and objective -- rewritten with constants folded in binary64;
     * builder-resident rows (``add_linear_constraints``, ``Model.constraint(...,
       fast=True)``) -- ``b - A c``, exactly (:func:`_translate_rows`);
     * builder-resident objective (``add_linear_objective`` /
@@ -699,7 +700,11 @@ def solve_recentred(outer: Model, rc: Recentring, solve_args: dict[str, Any]) ->
         args["warm_start"] = dataclasses.replace(ws, x=rc.to_inner(ws.x))
 
     rc.model._recentre_inner = True  # type: ignore[attr-defined]
-    result = rc.model.solve(**args)
+    # Certificate features use this marker to refuse claims proved in the
+    # twin's coordinates. The original verifier uses its own bound and row
+    # magnitudes, and folding can change residuals and objective prices.
+    with recentred_inner():
+        result = rc.model.solve(**args)
     if not isinstance(result, SolveResult):  # the call site excludes streaming solves
         raise TypeError(f"recentring expected a SolveResult, got {type(result).__name__}")
 
