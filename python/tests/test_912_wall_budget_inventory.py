@@ -961,6 +961,16 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "answer = prove(model, deadline=time.perf_counter() + allowance, admitted=admitted)",
         "residual",
     ),
+    # An optional exact proof that runs before the ordinary solve
+    # (``DISCOPT_POTTS_ELIMINATION``). The clock decides whether the
+    # proof finishes or refuses, so machine speed can change the route, though not
+    # the answer: a refusal keeps nothing and the ordinary solve goes on. Not
+    # converted; its fixed work limits bound the attempt as well.
+    (
+        "solver.py",
+        "_potts_deadline = min(_solve_t0 + float(time_limit), time.perf_counter() + 0.2)",
+        "residual",
+    ),
 )
 
 _KNOWN_KEYS = {(p, s) for p, s, _ in KNOWN}
@@ -1068,8 +1078,9 @@ def test_residual_count_is_visible():
     # 42 -> 43: optional deep-pedigree construction safety backstop.
     # 43 -> 45: location-allocation counted certificate deadlines.
     # 46 -> 45: frustrated-cycle adopted-root separation and its clock were removed.
-    assert len(residual) == 45, (
-        f"the #912 residual inventory changed ({len(residual)} entries, expected 45). "
+    # 45 -> 46: the clock of the optional potts-elimination proof; see its KNOWN entry.
+    assert len(residual) == 46, (
+        f"the #912 residual inventory changed ({len(residual)} entries, expected 46). "
         "If you converted one, drop it from KNOWN and lower this number; if you added "
         "one, convert it instead. This count is a deliberate resting point, not a "
         "backlog — see the module docstring for the evidence and the condition that "

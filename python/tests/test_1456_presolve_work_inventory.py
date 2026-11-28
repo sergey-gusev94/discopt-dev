@@ -452,6 +452,7 @@ INVENTORY: tuple[tuple[str, str, str, str], ...] = (
     # refuses and the ordinary solve goes on, keeping nothing half-built.
     ("discopt._relax.diagonal_attainment", "prove_diagonal_attainment", "wall", "0.1 s"),
     ("discopt._relax.integer_quadratic", "try_solve", "wall", "0.5 s"),
+    ("discopt._relax.potts_elimination", "_certify_potts", "wall", "0.2 s"),
     ("discopt.solvers.boolean_exact", "try_solve_boolean", "wall", "at most 0.5 s"),
     ("discopt.solvers.finite_fibers", "_solve_finite_fibers", "wall", "2 s"),
     ("discopt.solvers.grid_counts", "solve_grid_counts", "wall", "1 s"),
