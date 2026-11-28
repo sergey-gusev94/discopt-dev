@@ -36575,6 +36575,9 @@ _POUNCE_PARALLEL_EVAL_ENV = "POUNCE_NL_PARALLEL_EVAL"
 #: the lock that guards this count and the variable's changes. Waves can overlap
 #: on different threads (discopt's thread backend, user threads).
 _SERIAL_EVAL_WAVES = 0
+#: Whether the variable holds the value these waves set, so a value left by a
+#: failed removal is still recognised as ours rather than as the user's.
+_SERIAL_EVAL_SET = False
 _SERIAL_EVAL_LOCK = threading.Lock()
 
 
@@ -36608,14 +36611,19 @@ def _serial_tape_eval_in_wave():
     Overlapping waves share the setting: the first one decides whether the
     variable is the user's and sets it, the last one to exit removes it. The
     lock is held only while the count and the variable change, not during the
-    batch.
+    batch. A wave is counted only after the write succeeded, so a failed write
+    (``os.putenv`` raising) leaves neither a count nor the setting. If the
+    removal fails, the setting stays marked as ours and the next wave's exit
+    removes it.
     """
-    global _SERIAL_EVAL_WAVES
+    global _SERIAL_EVAL_WAVES, _SERIAL_EVAL_SET
     with _SERIAL_EVAL_LOCK:
-        joined = _SERIAL_EVAL_WAVES > 0 or _POUNCE_PARALLEL_EVAL_ENV not in os.environ
+        joined = _SERIAL_EVAL_SET or _POUNCE_PARALLEL_EVAL_ENV not in os.environ
         if joined:
+            if not _SERIAL_EVAL_SET:
+                os.environ[_POUNCE_PARALLEL_EVAL_ENV] = "0"
+                _SERIAL_EVAL_SET = True
             _SERIAL_EVAL_WAVES += 1
-            os.environ[_POUNCE_PARALLEL_EVAL_ENV] = "0"
     if not joined:
         yield
         return
@@ -36626,6 +36634,7 @@ def _serial_tape_eval_in_wave():
             _SERIAL_EVAL_WAVES -= 1
             if _SERIAL_EVAL_WAVES == 0:
                 os.environ.pop(_POUNCE_PARALLEL_EVAL_ENV, None)
+                _SERIAL_EVAL_SET = False
 
 
 def _solve_nlp_batch_by_deadline(

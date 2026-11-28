@@ -109,3 +109,42 @@ def test_a_raising_wave_inside_another_keeps_the_outer_setting(monkeypatch):
                 raise RuntimeError("wave failed")
         assert os.environ.get(ENV) == "0"
     assert ENV not in os.environ
+
+
+def test_a_wave_whose_write_fails_leaves_no_count_and_the_next_restores(monkeypatch):
+    monkeypatch.delenv(ENV, raising=False)
+    real_putenv = os.putenv
+
+    def failing(key, value):
+        monkeypatch.setattr(os, "putenv", real_putenv)
+        raise OSError("putenv failed")
+
+    monkeypatch.setattr(os, "putenv", failing)
+    with pytest.raises(OSError, match="putenv failed"):
+        with S._serial_tape_eval_in_wave():
+            pytest.fail("the wave ran without its setting")
+    assert ENV not in os.environ
+    # The next wave sets the variable and removes it again on exit.
+    seen = []
+    _run(seen)
+    assert seen and all(v == "0" for v in seen), seen
+    assert ENV not in os.environ
+
+
+def test_a_failed_removal_is_retried_by_the_next_wave(monkeypatch):
+    monkeypatch.delenv(ENV, raising=False)
+    real_unsetenv = os.unsetenv
+
+    def failing(key):
+        monkeypatch.setattr(os, "unsetenv", real_unsetenv)
+        raise OSError("unsetenv failed")
+
+    monkeypatch.setattr(os, "unsetenv", failing)
+    with pytest.raises(OSError, match="unsetenv failed"):
+        with S._serial_tape_eval_in_wave():
+            pass
+    # The value left behind is still ours, not the user's: the next wave removes it.
+    seen = []
+    _run(seen)
+    assert seen and all(v == "0" for v in seen), seen
+    assert ENV not in os.environ
