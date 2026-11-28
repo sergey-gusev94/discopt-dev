@@ -15249,7 +15249,7 @@ def solve_model(
             _potts_proof = _certify_potts(
                 model,
                 deadline=_potts_deadline,
-                starts=start_points(initial_point, warm_start, model),
+                starts=lambda: start_points(initial_point, warm_start, model),
                 gap_tolerance=gap_tolerance,
                 abs_gap_tolerance=abs_gap_tolerance,
             )

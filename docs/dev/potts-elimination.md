@@ -106,7 +106,10 @@ the original model with its objective, and its native objective must lie within
 `min(abs_gap_tolerance, 1e-9)` of the exact value. No start point given to the
 solve, and no point of the model's last solve, may price below the exact value
 by more than that. The published pair must pass the solver's gap test. A
-refusal leaves the ordinary solve unchanged. A published result has an exactly
+refusal leaves the ordinary solve unchanged. The start points are read only
+when a completed proof reaches this check, and the check counts against the
+200 ms allowance: the deadline is read before and after it, and a check that
+ends after the deadline publishes nothing. A published result has an exactly
 representable binary64 objective and witness, `bound_source="exact_search"`,
 and zero search nodes. The ordinary solve-level feasibility checks still run.
 
@@ -129,15 +132,17 @@ transition counts follow exactly from its width and the label count, so a
 model beyond 16384 patterns or 100000 transitions is refused before any table
 work. The tables are then built along the planned steps, with the boundary
 patterns of a step held as NumPy arrays of small integers in blocks of at most
-4096 patterns. For each collected factor and each label of the eliminated
+4096 patterns, a quarter of the 16384-pattern limit. For each collected factor and each label of the eliminated
 group, the block's scope patterns are renamed in order of first occurrence,
 encoded in base `q`, and looked up among the factor's sorted codes. Costs stay
 exact Python integers in object arrays; the first minimal label is kept and
-the 512-bit limit is checked as before. Work is charged, and the deadline read,
-once per 256 patterns, after each block. The number is taken from SCIP's
-implementation, which reads its clock once per 256 charged operations. The
-charges equal those of a transition-by-transition count, so the 200000 limit
-admits the same models.
+the 512-bit limit is checked as before. New boundary patterns are generated in
+slices of at most 256, each charged, and the deadline read, as soon as it is
+built. A block's table work is charged once the block is computed, in batches
+of 256 patterns, so at most one block's work lies between two deadline reads.
+The number 256 is taken from SCIP's implementation, which reads its clock once
+per 256 charged operations. The charges equal those of a
+transition-by-transition count, so the 200000 limit admits the same models.
 
 These are bounded implementation limits, not a polynomial-time claim for
 arbitrary Potts graphs. A wider graph, a different source syntax, additional

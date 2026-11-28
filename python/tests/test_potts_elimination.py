@@ -462,3 +462,43 @@ def test_symmetric_kernel_matches_exhaustive_search_for_wide_and_tied_costs(cost
             assert proof is not None and proof.value == proof.bound == expected
             point = np.asarray(proof.point).reshape(count, labels).argmax(axis=1)
             assert value(tuple(int(c) for c in point)) == expected
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_publication_check_counts_against_the_allowance(monkeypatch, late):
+    # A fake clock that the publication check moves past the deadline when ``late``.
+    from discopt.solvers import _publication
+
+    now = [0.0]
+    monkeypatch.setattr(pe, "_clock", lambda: now[0])
+    original = _publication.exact_optimum
+
+    def slow_check(*args, **kwargs):
+        published = original(*args, **kwargs)
+        if late:
+            now[0] = 2.0
+        return published
+
+    monkeypatch.setattr(_publication, "exact_optimum", slow_check)
+    model = _marker_model()
+    before = set(vars(model))
+    proof = pe.certify(model, deadline=1.0)
+    if late:
+        assert proof is None
+        assert set(vars(model)) == before, "a late refusal keeps no evaluator caches"
+    else:
+        assert proof is not None
+
+
+def test_start_points_are_read_only_for_a_finished_proof():
+    calls = []
+
+    def starts():
+        calls.append(1)
+        return []
+
+    model = _marker_model()
+    assert pe.certify(model, deadline=-math.inf, starts=starts) is None
+    assert not calls
+    assert pe.certify(model, deadline=math.inf, starts=starts) is not None
+    assert calls == [1]

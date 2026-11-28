@@ -29,6 +29,9 @@ from discopt.modeling.core import (
     VarType,
 )
 
+#: The clock the allowance is measured on; tests may replace it.
+_clock = time.perf_counter
+
 
 class _Decline(Exception):
     """The source or the remaining bounded work is outside this exact route."""
@@ -41,7 +44,7 @@ class _Work:
 
     def charge(self, count=1):
         self.operations += count
-        if self.operations > 200_000 or time.perf_counter() >= self.deadline:
+        if self.operations > 200_000 or _clock() >= self.deadline:
             raise _Decline
 
     def number(self, value):
@@ -421,8 +424,10 @@ def _eliminate(unary, edges, work):
     )
 
 
-#: The most patterns one NumPy block of an elimination step holds.
-_BLOCK = 4096
+#: The most patterns one NumPy block of an elimination step holds: a quarter of
+#: the 16384-pattern limit, so a step at that limit runs in four blocks with
+#: deadline reads between them.
+_BLOCK = 16_384 // 4
 
 
 def _canonical(colors):
@@ -516,8 +521,9 @@ def _symmetric_eliminate(unary, edges, work):
     The patterns of a step are handled as NumPy arrays of small integers, in
     blocks of at most ``_BLOCK`` patterns. A factor's patterns are keyed by their
     base-``labels`` code, in increasing order. Costs stay exact Python integers
-    in object arrays. Work is charged, and the deadline read, once per 256
-    patterns, and the charges equal those of a pattern-by-pattern count.
+    in object arrays. New patterns are generated and charged in slices of at most
+    256; a block's table work is charged per 256 patterns once the block is
+    computed. The charges equal those of a pattern-by-pattern count.
     """
     count, labels = len(unary), len(unary[0])
     constant = sum(row[0] for row in unary)
@@ -542,11 +548,17 @@ def _symmetric_eliminate(unary, edges, work):
         if width not in pattern_cache:
             previous, used = patterns(width - 1)
             options = np.minimum(labels, used + 1)
-            parent = np.repeat(np.arange(len(previous)), options)
-            color = np.arange(len(parent)) - np.repeat(np.cumsum(options) - options, options)
-            result = np.hstack([previous[parent], color[:, None]])
-            charge(np.ones(len(result), dtype=np.int64))
-            pattern_cache[width] = (result, np.maximum(used[parent], color + 1))
+            rows, names = [], []
+            # Slices of at most 256 new patterns, each charged, and the deadline
+            # read, as soon as it is built.
+            for first in range(0, len(previous), 256 // labels):
+                some = options[first : first + 256 // labels]
+                parent = first + np.repeat(np.arange(len(some)), some)
+                color = np.arange(len(parent)) - np.repeat(np.cumsum(some) - some, some)
+                rows.append(np.hstack([previous[parent], color[:, None]]))
+                names.append(np.maximum(used[parent], color + 1))
+                work.charge(len(parent))
+            pattern_cache[width] = (np.vstack(rows), np.concatenate(names))
         return pattern_cache[width]
 
     def codes_of(rows):
@@ -627,13 +639,15 @@ class PottsProof:
     stats: dict
 
 
-def certify(model, *, deadline, starts=(), gap_tolerance=1e-4, abs_gap_tolerance=None):
+def certify(model, *, deadline, starts=tuple, gap_tolerance=1e-4, abs_gap_tolerance=None):
     """Return a completed source-owned exact optimum or None; never a partial bound.
 
-    ``starts`` are the possible incumbents before search
-    (:func:`discopt.solvers._publication.start_points`), and the tolerances are the
-    solve's. The optimum is published only through
-    :func:`discopt.solvers._publication.exact_optimum`.
+    ``starts`` returns the possible incumbents before search
+    (:func:`discopt.solvers._publication.start_points`); it is called only once a
+    completed proof needs its publication check. The tolerances are the solve's.
+    The optimum is published only through
+    :func:`discopt.solvers._publication.exact_optimum`, and only if the whole
+    attempt, that check included, ends before ``deadline``.
 
     Prints the feature's marker line when ``DISCOPT_FEATURE_MARKERS=1``: applicable
     means the source has the Potts form, acted means a proof is returned.
@@ -694,8 +708,11 @@ def _certify(model, deadline, admitted, starts, gap_tolerance, abs_gap_tolerance
     # Discopt's own evaluator prices the witness within the closing gap of it and no
     # known point prices below it. The witness is stored exactly (0 or 1), so its
     # stored objective is the exact value itself.
-    from discopt.solvers._publication import exact_optimum
+    from discopt.solvers._publication import _drop_new_caches, exact_optimum
 
+    if _clock() >= deadline:
+        return None
+    before = set(vars(model))
     try:
         published = exact_optimum(
             model,
@@ -705,9 +722,13 @@ def _certify(model, deadline, admitted, starts, gap_tolerance, abs_gap_tolerance
             gap_tolerance=float(gap_tolerance),
             abs_gap_tolerance=abs_gap_tolerance,
             exact=value,
-            starts=starts,
+            starts=starts(),
         )
     except Exception:  # noqa: BLE001 - any failure leaves the ordinary solve
+        published = None
+    if published is not None and _clock() >= deadline:
+        # The check finished after the allowance; publish nothing.
+        _drop_new_caches(model, before)
         published = None
     if published is None:
         return None
