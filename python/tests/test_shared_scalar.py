@@ -671,18 +671,20 @@ def test_rows_undone_after_a_failed_lp_do_not_count_as_acted(monkeypatch):
 
 def test_retry_declines_a_lift_the_cold_path_declines(monkeypatch):
     import discopt._relax.mccormick_lp as mc
-    import sys
     original=mc._lp_lift_too_large
+    built=[]
     def too_large():
-        # Only the retry's own build is too large; the node's LP is not.
-        def guard(*a):
-            return sys._getframe(1).f_code.co_name=="_shared_scalar_retry_aside" or original(*a)
-        monkeypatch.setattr(mc,"_lp_lift_too_large",guard)
+        # Only a lift built after this point (the retry's own) is too large.
+        build=mc.build_milp_relaxation
+        monkeypatch.setattr(mc,"build_milp_relaxation",lambda *a,**k: built.append(1) or build(*a,**k))
+        monkeypatch.setattr(mc,"_lp_lift_too_large",lambda *a: bool(built) or original(*a))
+        monkeypatch.setattr(mc.MccormickLPRelaxer,"_shared_scalar_attempt",
+                            lambda *a,**k: pytest.fail("a declined lift must not be separated"))
     off,_=_incremental_retry(monkeypatch,"0",1)
     monkeypatch.undo()
     on,_=_incremental_retry(monkeypatch,"1",1,before_root=too_large)
     # Without the guard the same retry keeps rows and tightens the bound.
-    assert on==off
+    assert built and on==off
 
 
 def test_retry_does_not_build_without_budget(monkeypatch):
@@ -737,3 +739,24 @@ def test_failure_inside_the_retry_keeps_the_incremental_result(monkeypatch):
     monkeypatch.undo()
     on,_=_incremental_retry(monkeypatch,"1",1,before_root=failing_retry_lp)
     assert on==off and off[0]=="optimal"
+
+
+def test_cold_solve_after_kept_rows_never_weakens_the_node(monkeypatch):
+    import discopt._relax.mccormick_lp as mc
+    calls=[]
+    def cold_fails():
+        # The retry's own build succeeds; the node's cold solve that follows
+        # cannot build and has no bound.
+        build=mc.build_milp_relaxation
+        def second_fails(*a,**k):
+            calls.append(1)
+            if len(calls)>1: raise MemoryError("injected")
+            return build(*a,**k)
+        monkeypatch.setattr(mc,"build_milp_relaxation",second_fails)
+    off,_=_incremental_retry(monkeypatch,"0",1)
+    monkeypatch.undo()
+    on,_=_incremental_retry(monkeypatch,"1",1,before_root=cold_fails)
+    assert len(calls)==2 and on==off
+    monkeypatch.undo()
+    kept,_=_incremental_retry(monkeypatch,"1",1)
+    assert kept[1]>off[1]+1e-3

@@ -1960,6 +1960,32 @@ class MccormickLPRelaxer:
                     )
                 ):
                     return _fast
+                # The feature's pool is now set, so this call takes the cold path.
+                # Its answer replaces the incremental one only when it is at least
+                # as strong: a certified infeasibility, or a bound no lower. A cold
+                # solve cut short by a deadline keeps the incremental answer.
+                _cold = self._solve_at_node_impl(
+                    node_lb,
+                    node_ub,
+                    time_limit,
+                    inherited_cuts=inherited_cuts,
+                    separate=separate,
+                    out_cuts=None,
+                    psd_max_rounds=psd_max_rounds,
+                    want_marginals=want_marginals,
+                    skip_pool_separators=skip_pool_separators,
+                    build_deadline=build_deadline,
+                    abort_deadline=abort_deadline,
+                    round_deadline=round_deadline,
+                    solve_deadline=solve_deadline,
+                    yield_round=yield_round,
+                )
+                if _cold.status == "infeasible" or (
+                    _cold.lower_bound is not None
+                    and (_fast.lower_bound is None or _cold.lower_bound >= _fast.lower_bound)
+                ):
+                    return _cold
+                return _fast
 
         try:
             # Issue #694 anytime build: ``build_deadline`` (a ``perf_counter`` time,
