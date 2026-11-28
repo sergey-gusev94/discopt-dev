@@ -127,12 +127,17 @@ built. It uses only the factor scopes, the same min-fill rule and tie-break
 `(fill, degree, group)`, and the same work charges. Each step's pattern and
 transition counts follow exactly from its width and the label count, so a
 model beyond 16384 patterns or 100000 transitions is refused before any table
-work. The tables are then built along the planned steps. Each collected factor
-memoizes its costs, for every label of the eliminated group, on the names of
-its other groups. The work for a step is charged, and the deadline read, once
-per 256 patterns. The number is taken from SCIP's implementation, which reads
-its clock once per 256 charged operations. The charges sum to those of a
-transition-by-transition count, so the 200000 limit admits the same models.
+work. The tables are then built along the planned steps, with the boundary
+patterns of a step held as NumPy arrays of small integers in blocks of at most
+4096 patterns. For each collected factor and each label of the eliminated
+group, the block's scope patterns are renamed in order of first occurrence,
+encoded in base `q`, and looked up among the factor's sorted codes. Costs stay
+exact Python integers in object arrays; the first minimal label is kept and
+the 512-bit limit is checked as before. Work is charged, and the deadline read,
+once per 256 patterns, after each block. The number is taken from SCIP's
+implementation, which reads its clock once per 256 charged operations. The
+charges equal those of a transition-by-transition count, so the 200000 limit
+admits the same models.
 
 These are bounded implementation limits, not a polynomial-time claim for
 arbitrary Potts graphs. A wider graph, a different source syntax, additional

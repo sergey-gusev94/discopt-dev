@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import itertools
 import math
-import operator
 import time
 from dataclasses import dataclass
 from fractions import Fraction
@@ -422,6 +421,10 @@ def _eliminate(unary, edges, work):
     )
 
 
+#: The most patterns one NumPy block of an elimination step holds.
+_BLOCK = 4096
+
+
 def _canonical(colors):
     names = {}
     pattern = []
@@ -485,96 +488,120 @@ def _symmetric_plan(count, labels, scopes, work):
     return steps, transitions
 
 
+def _renamed(colors, labels):
+    """Rename each row's colors 0, 1, ... in order of first occurrence (int64 rows)."""
+    rows = np.arange(len(colors))
+    names = np.full((len(colors), labels), -1, dtype=np.int64)
+    following = np.zeros(len(colors), dtype=np.int64)
+    result = np.empty_like(colors)
+    for j in range(colors.shape[1]):
+        column = colors[:, j]
+        name = names[rows, column]
+        new = name < 0
+        name[new] = following[new]
+        names[rows[new], column[new]] = following[new]
+        following += new
+        result[:, j] = name
+    return result
+
+
 def _symmetric_eliminate(unary, edges, work):
     """Eliminate color orbits when all unary costs are label-independent.
 
     Only equality patterns matter. Boundary patterns are restricted-growth
     strings, using at most the available number of labels. An eliminated vertex
     either uses one boundary color or one as-yet-unused color. The order is
-    planned first, so a model beyond the fixed limits builds no table, and the
-    charges per step are made in batches of 256 patterns.
+    planned first, so a model beyond the fixed limits builds no table.
+
+    The patterns of a step are handled as NumPy arrays of small integers, in
+    blocks of at most ``_BLOCK`` patterns. A factor's patterns are keyed by their
+    base-``labels`` code, in increasing order. Costs stay exact Python integers
+    in object arrays. Work is charged, and the deadline read, once per 256
+    patterns, and the charges equal those of a pattern-by-pattern count.
     """
     count, labels = len(unary), len(unary[0])
     constant = sum(row[0] for row in unary)
-    factors = [(edge, {(0, 0): weight, (0, 1): 0}) for edge, weight in edges.items()]
-    steps, transitions = _symmetric_plan(count, labels, [scope for scope, _ in factors], work)
+    # A factor is (scope, codes, costs): the codes of its scope's patterns in
+    # increasing order, and their costs. An edge has patterns (0, 0) and (0, 1).
+    factors = [
+        (edge, np.array([0, 1], dtype=np.int64), np.array([weight, 0], dtype=object))
+        for edge, weight in edges.items()
+    ]
+    steps, transitions = _symmetric_plan(count, labels, [scope for scope, _, _ in factors], work)
     trace, max_width, limit = [], 0, 1 << 512
-    # Each pattern is stored with the number of names it uses.
-    pattern_cache = {0: [((), 0)]}
+
+    def charge(counts):
+        for first in range(0, len(counts), 256):
+            work.charge(int(counts[first : first + 256].sum()))
+
+    # Each width's patterns, in the order of the earlier generator, which is
+    # increasing code order, with the number of names each one uses.
+    pattern_cache = {0: (np.zeros((1, 0), dtype=np.int64), np.zeros(1, dtype=np.int64))}
 
     def patterns(width):
         if width not in pattern_cache:
-            # Charged, and the deadline read, about once per 256 new patterns.
-            result, charged = [], 0
-            for pattern, used in patterns(width - 1):
-                for color in range(min(labels, used + 1)):
-                    result.append((pattern + (color,), max(used, color + 1)))
-                if len(result) - charged >= 256:
-                    work.charge(len(result) - charged)
-                    charged = len(result)
-            work.charge(len(result) - charged)
-            pattern_cache[width] = result
+            previous, used = patterns(width - 1)
+            options = np.minimum(labels, used + 1)
+            parent = np.repeat(np.arange(len(previous)), options)
+            color = np.arange(len(parent)) - np.repeat(np.cumsum(options) - options, options)
+            result = np.hstack([previous[parent], color[:, None]])
+            charge(np.ones(len(result), dtype=np.int64))
+            pattern_cache[width] = (result, np.maximum(used[parent], color + 1))
         return pattern_cache[width]
+
+    def codes_of(rows):
+        return rows @ (labels ** np.arange(rows.shape[1] - 1, -1, -1, dtype=np.int64))
 
     for vertex, neighbors in steps:
         max_width = max(max_width, len(neighbors))
-        selected = [(scope, values) for scope, values in factors if vertex in scope]
-        factors = [(scope, values) for scope, values in factors if vertex not in scope]
+        selected = [factor for factor in factors if vertex in factor[0]]
+        factors = [factor for factor in factors if vertex not in factor[0]]
         positions = {v: i for i, v in enumerate(neighbors)}
-        # A factor's costs for all colors of the eliminated vertex depend only on
-        # the colors of its other scope members, so they are memoized on those.
-        terms = []
-        for scope, values in selected:
-            at = scope.index(vertex)
-            others = tuple(positions[v] for v in scope if v != vertex)
-            # itemgetter returns a tuple only for two or more positions.
-            boundary_of = (
-                operator.itemgetter(*others)
-                if len(others) > 1
-                else (lambda assignment, others=others: tuple(assignment[i] for i in others))
-            )
-
-            def costs(boundary, at=at, values=values):
-                row = []
+        terms = [
+            (scope.index(vertex), [positions[v] for v in scope if v != vertex], codes, costs)
+            for scope, codes, costs in selected
+        ]
+        assignments, used = patterns(len(neighbors))
+        options = np.minimum(labels, used + 1)
+        table = np.empty(len(assignments), dtype=object)
+        choices = np.zeros(len(assignments), dtype=np.int64)
+        for first in range(0, len(assignments), _BLOCK):
+            block = assignments[first : first + _BLOCK]
+            allowed = options[first : first + _BLOCK]
+            total = [np.zeros(len(block), dtype=object) for _ in range(labels)]
+            for at, others, codes, costs in terms:
+                boundary = block[:, others]
                 for color in range(labels):
-                    # The restricted-growth renaming of _canonical, inlined.
-                    names = {}
-                    colors = boundary[:at] + (color,) + boundary[at:]
-                    row.append(values[tuple([names.setdefault(c, len(names)) for c in colors])])
-                return row
-
-            terms.append((boundary_of, costs, {}))
-        table, choices, pending = {}, {}, 0
-        for number, (assignment, used) in enumerate(patterns(len(neighbors)), 1):
-            options = min(labels, used + 1)
-            pending += options
-            total = None
-            for boundary_of, costs, memo in terms:
-                boundary = boundary_of(assignment)
-                row = memo.get(boundary)
-                if row is None:
-                    row = memo[boundary] = costs(boundary)
-                total = row[:options] if total is None else list(map(operator.add, total, row))
-            if total is None:
-                # A vertex without factors has cost zero for every color.
-                total = [0] * options
-            best, worst = min(total), max(total)
-            if best <= -limit or worst >= limit:
-                raise _Decline
-            table[assignment], choices[assignment] = best, total.index(best)
-            if number % 256 == 0:
-                work.charge(pending)
-                pending = 0
-        work.charge(pending)
-        trace.append((vertex, neighbors, choices))
+                    keys = codes_of(_renamed(np.insert(boundary, at, color, axis=1), labels))
+                    found = np.searchsorted(codes, keys)
+                    if np.any(found >= len(codes)) or np.any(codes[found] != keys):
+                        raise _Decline
+                    total[color] = total[color] + costs[found]
+            best, choice = total[0].copy(), np.zeros(len(block), dtype=np.int64)
+            for color in range(1, labels):
+                better = (color < allowed) & (total[color] < best).astype(bool)
+                best[better] = total[color][better]
+                choice[better] = color
+            # The first minimum is kept: a later color must be strictly smaller.
+            for color in range(labels):
+                magnitudes = np.abs(total[color][color < allowed])
+                if len(magnitudes) and max(magnitudes) >= limit:
+                    raise _Decline
+            table[first : first + _BLOCK], choices[first : first + _BLOCK] = best, choice
+            charge(allowed)
+        codes = codes_of(assignments)
+        trace.append((vertex, neighbors, codes, choices))
         if neighbors:
-            factors.append((neighbors, table))
+            factors.append((neighbors, codes, table))
         else:
-            constant += table[()]
+            constant += table[0]
     assignment = [0] * count
-    for vertex, neighbors, choices in reversed(trace):
+    for vertex, neighbors, codes, choices in reversed(trace):
         pattern, actual = _canonical(assignment[v] for v in neighbors)
-        color = choices[pattern]
+        code = 0
+        for name in pattern:
+            code = code * labels + name
+        color = int(choices[np.searchsorted(codes, code)])
         assignment[vertex] = (
             actual[color]
             if color < len(actual)
