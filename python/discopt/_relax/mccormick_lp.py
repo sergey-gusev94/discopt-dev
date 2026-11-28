@@ -1438,27 +1438,56 @@ class MccormickLPRelaxer:
             ]
         return res, bool(rows)
 
-    def _shared_scalar_retry_aside(self, node_lb, node_ub, abort_deadline, deadline) -> bool:
+    def _shared_scalar_retry_aside(
+        self, node_lb, node_ub, *, time_limit, build_deadline, abort_deadline, round_deadline, solve_deadline
+    ) -> bool:
         """Retry the attempt on a cold build of its own, used only for its rows.
 
         The incremental result stays the node's answer unless rows were kept,
         so a retry that keeps none leaves the solve as it is with the switch off.
+        The build and the separation keep the cold path's deadlines. A spent
+        budget or a failed build spends the attempt without separating. The
+        whole retry, build included, is charged to the feature's seconds.
         """
+        from discopt._relax.shared_scalar import _scope
+
+        state = _scope.get()
+        charged = None if state is None else state["seconds"]
+        started = time.perf_counter()
         try:
-            milp, varmap = build_milp_relaxation(
-                self._model,
-                self._terms,
-                self._disc,
-                bound_override=(
-                    np.asarray(node_lb, dtype=np.float64),
-                    np.asarray(node_ub, dtype=np.float64),
-                ),
-                rlt_level1=self._rlt_applicable,
-                abort_deadline=abort_deadline,
-            )
-        except RelaxationBuildAborted:
-            return False
-        return self._shared_scalar_attempt(milp, varmap, None, deadline)[1]
+            end = min((d for d in (round_deadline, solve_deadline) if d is not None), default=None)
+            if end is not None and started >= end:
+                self._shared_scalar_done, self._shared_scalar_retry = True, False
+                return False
+            if round_deadline is not None:
+                build_deadline = round_deadline if build_deadline is None else min(build_deadline, round_deadline)
+            try:
+                milp, varmap = build_milp_relaxation(
+                    self._model,
+                    self._terms,
+                    self._disc,
+                    bound_override=(
+                        np.asarray(node_lb, dtype=np.float64),
+                        np.asarray(node_ub, dtype=np.float64),
+                    ),
+                    rlt_level1=self._rlt_applicable,
+                    build_deadline=build_deadline,
+                    abort_deadline=abort_deadline,
+                )
+            except Exception:
+                # Optional work: the node keeps its incremental result.
+                logger.debug("shared-scalar retry build failed", exc_info=True)
+                self._shared_scalar_done, self._shared_scalar_retry = True, False
+                return False
+            deadline = None if time_limit is None else time.perf_counter() + time_limit
+            if end is not None:
+                deadline = end if deadline is None else min(deadline, end)
+            return self._shared_scalar_attempt(milp, varmap, None, deadline)[1]
+        finally:
+            if state is not None:
+                # Discovery and separation inside the retry already added their
+                # own seconds; replace them by the retry's whole wall time.
+                state["seconds"] = charged + (time.perf_counter() - started)
 
     def solve_at_node(
         self,
@@ -1902,7 +1931,15 @@ class MccormickLPRelaxer:
                 if not (
                     self._shared_scalar_retry
                     and self._shared_scalar_attempt_due(node_lb, node_ub, None)
-                    and self._shared_scalar_retry_aside(node_lb, node_ub, abort_deadline, _fast_deadline)
+                    and self._shared_scalar_retry_aside(
+                        node_lb,
+                        node_ub,
+                        time_limit=time_limit,
+                        build_deadline=build_deadline,
+                        abort_deadline=abort_deadline,
+                        round_deadline=round_deadline,
+                        solve_deadline=solve_deadline,
+                    )
                 ):
                     return _fast
 

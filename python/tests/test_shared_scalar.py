@@ -595,3 +595,59 @@ def test_refusals_stop_at_the_root_node(monkeypatch,capsys):
     assert err.count("[sharedscalar]")==2
     assert err.count("stop=objective_bound_invalid")==2
     assert "applicable=1 acted=0" in err
+
+
+def _incremental_retry(monkeypatch, flag, cubic_sign, before_root=None, **root_kw):
+    """Probe refusal (declared box, free y), then the root node's tightened box.
+
+    Returns the root node's (status, lower bound) and the marker seconds.
+    """
+    import discopt._relax.mccormick_lp as mc
+    monkeypatch.setenv(ss.FLAG,flag);monkeypatch.setenv("DISCOPT_INCREMENTAL_MC","1")
+    m=dm.Model()
+    x=m.continuous("x",lb=0,ub=1);y=m.continuous("y",lb=-math.inf,ub=math.inf)
+    m.subject_to(y>=-1);m.subject_to(y<=1)
+    m.minimize(cubic_sign*(x**3-x**2)+1e-3*y)
+    with ss.scope():
+        relaxer=mc.MccormickLPRelaxer(m)
+        probe=([0,-math.inf],[1,math.inf]);root=([0,-1],[1,1])
+        relaxer.set_shared_scalar_root(*probe)
+        relaxer.solve_at_node(*probe,time_limit=30,out_cuts=[])
+        assert flag=="0" or relaxer._shared_scalar_retry
+        relaxer.set_shared_scalar_root(*root,node=True)
+        if before_root: before_root()
+        r=relaxer.solve_at_node(*root,**{"time_limit":30,**root_kw})
+        return (r.status,r.lower_bound),ss._scope.get()["seconds"]
+
+
+def test_failed_retry_build_keeps_the_incremental_result(monkeypatch):
+    import discopt._relax.mccormick_lp as mc
+    def fail():
+        def boom(*a,**k): raise MemoryError("injected")
+        monkeypatch.setattr(mc,"build_milp_relaxation",boom)
+    off,_=_incremental_retry(monkeypatch,"0",-1)
+    monkeypatch.undo()
+    on,_=_incremental_retry(monkeypatch,"1",-1,before_root=fail)
+    assert on==off and off[0]=="optimal"
+
+
+def test_retry_respects_the_enclosing_solve_deadline(monkeypatch):
+    import time
+    off,_=_incremental_retry(monkeypatch,"0",1,solve_deadline=time.perf_counter()-1)
+    on,_=_incremental_retry(monkeypatch,"1",1,solve_deadline=time.perf_counter()-1)
+    assert on==off
+    # With budget left, the same retry keeps rows and tightens the bound.
+    kept,_=_incremental_retry(monkeypatch,"1",1)
+    assert kept[1]>off[1]+1e-3
+
+
+def test_retry_build_is_charged_to_the_feature(monkeypatch):
+    import time
+    import discopt._relax.mccormick_lp as mc
+    def slow():
+        original=mc.build_milp_relaxation
+        def build(*a,**k):
+            time.sleep(.3);return original(*a,**k)
+        monkeypatch.setattr(mc,"build_milp_relaxation",build)
+    _,seconds=_incremental_retry(monkeypatch,"1",-1,before_root=slow)
+    assert seconds>=.3
