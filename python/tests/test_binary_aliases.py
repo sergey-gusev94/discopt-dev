@@ -1697,6 +1697,197 @@ def test_strict_reductions_are_exact_at_the_shift_on_both_paths():
     assert not aliases._strict_relations(field, 2, {}, budget, Fraction(1, 3))
 
 
+def _spin_value(poly, spins):
+    """The polynomial at x = (1 + z) / 2, exactly, for real spins z."""
+    total = Fraction(0)
+    for key, value in poly.items():
+        for i in key:
+            value *= (1 + spins[i]) / 2
+        total += value
+    return total
+
+
+def _keeps(relations, bits):
+    return all(bits[i] == (bit if j is None else bits[j] ^ bit) for i, j, bit in relations)
+
+
+def _magnitudes_keep_an_optimum(poly, n, relations, eps, samples):
+    """Whether, at each magnitude vector, a sign vector keeping the relations is optimal.
+
+    The magnitudes are the corners of [1 - 2*eps, 1 + 2*eps]**n and ``samples``.
+    Returns the number of magnitude vectors checked, or None at the first failure.
+    """
+    low, high = 1 - 2 * eps, 1 + 2 * eps
+    checked = 0
+    for magnitudes in [*product((low, high), repeat=n), *samples]:
+        values = {
+            signs: _spin_value(poly, [s * m for s, m in zip(signs, magnitudes)])
+            for signs in product((-1, 1), repeat=n)
+        }
+        kept = min(
+            value
+            for signs, value in values.items()
+            if _keeps(relations, [(1 + s) // 2 for s in signs])
+        )
+        if kept > min(values.values()):
+            return None
+        checked += 1
+    return checked
+
+
+@pytest.mark.parametrize("eps", [Fraction(1, 40), Fraction(1, 20)])
+def test_per_test_margin_keeps_an_optimum_at_every_magnitude(eps):
+    # A point within eps of a bit has spins of magnitude in [1 - 2 eps, 1 + 2 eps].
+    # For each magnitude vector, some sign vector that keeps every relation must
+    # be optimal. The nominal tests (eps = 0) fail this on some of the same
+    # models, which shows the check can fail.
+    import random
+
+    rng = random.Random(20261127)
+    low, high = 1 - 2 * eps, 1 + 2 * eps
+    widened_checks = nominal_failures = 0
+    for _ in range(150):
+        n = rng.randint(2, 4)
+        poly = {(i,): Fraction(rng.randint(-30, 30)) for i in range(n) if rng.random() < 0.8}
+        for i in range(n):
+            for j in range(i + 1, n):
+                if rng.random() < 0.7:
+                    poly[(i, j)] = Fraction(rng.choice([rng.randint(-3, 3), rng.randint(-60, 60)]))
+        samples = [
+            tuple(low + (high - low) * Fraction(rng.randint(1, 7), 8) for _ in range(n))
+            for _ in range(4)
+        ]
+        budget = aliases._Budget(time.perf_counter(), 60.0)
+        widened = aliases._strict_relations(poly, n, {}, budget, eps=eps)
+        if widened:
+            checked = _magnitudes_keep_an_optimum(poly, n, widened, eps, samples)
+            assert checked is not None, (poly, widened)
+            widened_checks += checked
+        nominal = aliases._strict_relations(poly, n, {}, budget, eps=Fraction(0))
+        if nominal and _magnitudes_keep_an_optimum(poly, n, nominal, eps, samples) is None:
+            nominal_failures += 1
+    assert widened_checks > 500
+    assert nominal_failures > 0
+
+
+def _local_margin_model(*, fixed=False, square=False):
+    """Fixing x0 = 0 improves F by 1, far below the global margin of 1e6 * x1 * x2."""
+    model = dm.Model()
+    x0, x1, x2 = model.binary("x0"), model.binary("x1"), model.binary("x2")
+    expression = x0 + 1e6 * x1 * x2
+    if fixed:
+        x3 = model.binary("x3")
+        x3.lb = x3.ub = 1
+        expression = expression + x3
+    if square:
+        x3 = model.binary("x3")
+        expression = expression + x3 * x3
+    model.minimize(expression)
+    return model
+
+
+def test_per_test_margin_admits_a_relation_the_global_margin_refuses():
+    poly = {(0,): Fraction(1), (1, 2): Fraction(10**6)}
+    owned_size = []
+    model = _local_margin_model()
+    owned = {id(var): i for i, var in enumerate(model._variables)}
+    budget = aliases._Budget(time.perf_counter(), 60.0)
+    aliases._polynomial(model._objective.expression, owned, budget, size=owned_size)
+    shift = aliases._dominance_shift(owned_size[0])
+    assert shift > 1
+    assert aliases._strict_relations(poly, 3, {}, budget, shift) == []
+    eps = aliases._INTEGRALITY_TOLERANCE
+    assert aliases._strict_relations(poly, 3, {}, budget, eps=eps) == [(0, None, 0)]
+    plan = aliases.prepare(model)
+    assert plan is not None and plan.kind == "strict"
+    assert plan.relations == [(0, None, 0)]
+
+
+@pytest.mark.parametrize("variant", ["fixed", "square"])
+def test_a_fixed_coordinate_or_repeated_factor_keeps_the_global_margin(variant):
+    # A substituted declared bit hides contributions that move off the bit, and a
+    # repeated factor makes the source differ from its idempotent form off the
+    # bits. Either keeps the global margin, which refuses x0 = 0 here.
+    assert aliases.prepare(_local_margin_model(**{variant: True})) is None
+
+
+def test_per_test_margin_is_strict_at_its_threshold():
+    # eps = 1/20 gives delta = 21/100. Field: H0 = 2*21 + 79 = 121 and
+    # (121 - 79) * 100 == 21 * (121 + 79). Bond: H0 = H1 = -79 against
+    # |q| = 121, with (121 - 79) * 100 == 21 * (79 + 121).
+    budget = aliases._Budget(time.perf_counter(), 60.0)
+    eps = Fraction(1, 20)
+    field = {(0,): Fraction(21), (0, 1): Fraction(79)}
+    assert aliases._strict_relations(field, 2, {}, budget, eps=eps) == []
+    field[(0,)] = Fraction(22)
+    assert aliases._strict_relations(field, 2, {}, budget, eps=eps) == [(0, None, 0)]
+    bond = {(0,): Fraction(21), (1,): Fraction(21), (0, 1): Fraction(-121)}
+    assert aliases._strict_relations(bond, 2, {}, budget, eps=eps) == []
+    bond[(0,)] = Fraction(22)
+    assert aliases._strict_relations(bond, 2, {}, budget, eps=eps)[0] == (0, 1, 0)
+
+
+def test_a_cancelled_edge_keeps_its_weight():
+    # The bond x0 = x1 cancels the edges 0-2 and 1-2 into a nominal zero, and
+    # x1 = 1 is fixed next. At magnitudes (0.9, 1.1) the edges' sum is not zero:
+    # with x0 = x1 = 1 it pulls x2 to 1 against its field. Without the edge's
+    # weight, x2 = 0 would be fixed and every minimizer lost.
+    budget = aliases._Budget(time.perf_counter(), 60.0)
+    eps = Fraction(1, 20)
+    poly = {
+        (0,): Fraction(440),
+        (1,): Fraction(460),
+        (2,): Fraction(1),
+        (0, 1): Fraction(-1000),
+        (0, 2): Fraction(20),
+        (1, 2): Fraction(-20),
+    }
+    relations = aliases._strict_relations(poly, 3, {}, budget, eps=eps)
+    assert relations == [(0, 1, 0), (1, None, 1)]
+    magnitudes = (Fraction(9, 10), Fraction(11, 10), Fraction(1))
+    values = {
+        signs: _spin_value(poly, [s * m for s, m in zip(signs, magnitudes)])
+        for signs in product((-1, 1), repeat=3)
+    }
+    best = min(values.values())
+    assert all(signs[2] == 1 for signs, value in values.items() if value == best)
+    assert _magnitudes_keep_an_optimum(poly, 3, relations, eps, []) is not None
+
+
+@pytest.mark.parametrize(
+    "build", [_strict_model, lambda: _strict_model(maximize=True), _local_margin_model]
+)
+def test_paid_bound_lies_below_every_accepted_point(build):
+    # With the per-test margin, the private optimum, paid, must lie below
+    # (above, for a maximization) the source at every point within the
+    # integrality tolerance of any binary point, including points whose
+    # rounding breaks a relation. These sources are multilinear, so the
+    # corners of each tolerance box attain its extremes.
+    model = build()
+    plan = aliases.prepare(model)
+    assert plan is not None and plan.kind == "strict" and plan.relations
+    names = [var.name for var in model._variables]
+    eps = aliases._INTEGRALITY_TOLERANCE
+    maximize = model._objective.sense.value == "maximize"
+    pick = max if maximize else min
+    source = model._objective.expression
+    kept = [
+        _value(source, dict(zip(names, bits)))
+        for bits in product((0, 1), repeat=len(names))
+        if _keeps(plan.relations, bits)
+    ]
+    optimum = pick(kept)
+    assert float(optimum) == optimum
+    extreme = pick(
+        _value(source, {name: bit + sign * eps for name, bit, sign in zip(names, bits, signs)})
+        for bits in product((0, 1), repeat=len(names))
+        for signs in product((-1, 1), repeat=len(names))
+    )
+    paid = Fraction(aliases._payer(plan, model)(float(optimum)))
+    assert paid >= extreme if maximize else paid <= extreme
+    assert extreme != optimum
+
+
 def test_objective_degree_above_the_movement_bound_refuses():
     model = dm.Model()
     x = model.binary("x")

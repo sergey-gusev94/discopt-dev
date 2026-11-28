@@ -438,6 +438,14 @@ def _transfer_allowance(
     factor below 1.001 by which the products of a near point exceed it. The payer
     adds the private objective's rounding band.
 
+    An accepted point whose rounding breaks a strict relation made with the
+    per-test margin of :func:`_strict_relations` is compared with ``y*``: the
+    point with its magnitudes and signs that keep the relations. ``P`` prices
+    ``y`` no lower than ``y*``, and ``y*`` lies within ``eps`` of a binary point
+    ``r*`` that keeps the relations, so the same expansion bounds
+    ``P(r*) - P(y*)``. That margin is used only when ``F = P`` on the box. With
+    the global margin, such a point prices above a kept binary point.
+
     The allowance never exceeds :func:`_dominance_shift`, which bounds how far
     any accepted point prices below its rounding, and is that value when the
     common denominator exceeds the size limit.
@@ -579,6 +587,7 @@ def _strict_relations(
     fixed: dict[int, int],
     budget,
     shift: Fraction = Fraction(0),
+    eps: Fraction | None = None,
 ) -> list[tuple[int, int | None, int]]:
     """Return chronological original-coordinate identities for cube minimizers.
 
@@ -593,11 +602,37 @@ def _strict_relations(
     flip at every violating point.  Each reduction therefore retains every
     minimizer.  Sparse substitutions preserve that claim inductively.
 
-    A reduction is made only when the flip improves ``F`` by more than
-    ``shift``. A point the solver accepts near a removed binary point prices
-    at most ``shift`` below it (see :func:`_dominance_shift`), so it is no
-    better than the kept point the flips reach.
+    The solver also accepts points within the integrality tolerance of a
+    binary point, so each test must hold with a margin. Two margins are used.
+
+    With ``eps``, each test is widened by itself, as in SCIP. A coordinate
+    within ``eps`` of a bit has the spin z_i = s_i*m_i, with a sign s_i and a
+    magnitude m_i in [1 - 2*eps, 1 + 2*eps]. For fixed magnitudes, 4*F is
+    exactly the spin model with fields H_i*m_i and couplings q_ij*m_i*m_j,
+    and after the substitutions each reduced field or coupling is a signed sum
+    of such terms. It lies within delta = (1 + 2*eps)**2 - 1 times its weight
+    of its nominal value, where the weight sums the magnitudes of the original
+    H and q folded into it. A test therefore passes only when it holds by more
+    than delta times the coordinate's field weight plus its edge weights: then
+    the flip improves F for every magnitude vector, and induction over the
+    reductions holds as for the nominal cube. Hence every accepted point ``y``
+    prices no lower under F than ``y*``, the point with ``y``'s magnitudes and
+    signs that keep every relation, and ``y*`` lies within ``eps`` of a binary
+    point that keeps them, which the transfer pays for
+    (:func:`_transfer_allowance`). An edge whose nominal value cancels keeps
+    its weight, so it stays. The argument needs free coordinates whose spins
+    all move: ``fixed`` must be empty, since a substituted declared bit hides
+    contributions that move off the bit. The caller also keeps ``F`` equal to
+    the source off the binary points, with no product with a repeated factor.
+
+    Without ``eps``, a reduction is made only when the flip improves ``F`` by
+    more than ``shift``. A point the solver accepts near a removed binary
+    point prices at most ``shift`` below it (see :func:`_dominance_shift`), so
+    it is no better than the kept point the flips reach.
     """
+    widen = eps is not None
+    if widen and (fixed or shift):
+        raise ValueError("the per-test margin needs free coordinates and no global margin")
     # All dominance tests are homogeneous. A common positive exact scale lets
     # the hot sparse kernel use integers instead of allocating a Fraction for
     # every field/edge comparison. This is exact, including divided literals.
@@ -611,6 +646,10 @@ def _strict_relations(
     # A margin m in these integer units (``scale`` times 4F's coefficients)
     # is an improvement of F by m / (2 * scale).
     need = 2 * scale * shift
+    if widen:
+        # A test value v passes when v * den > num * (field weight + edge weights).
+        widening = (1 + 2 * eps) ** 2 - 1
+        num, den = widening.numerator, widening.denominator
 
     def checked(value: int) -> int:
         budget.number(value)
@@ -649,6 +688,12 @@ def _strict_relations(
             field[i] = checked(field[i] + value)
             radius[i] = checked(radius[i] + abs(value))
 
+    if widen:
+        # The weights of the field, of each edge and of all edges at a coordinate.
+        field_weight = {i: abs(value) for i, value in field.items()}
+        weights = {i: {j: abs(value) for j, value in row.items()} for i, row in adjacent.items()}
+        edge_weight = dict(radius)
+
     dirty = list(field)
     heapq.heapify(dirty)
     queued = set(field)
@@ -667,7 +712,12 @@ def _strict_relations(
         if i not in field:
             continue
         hi = field[i]
-        if abs(hi) - radius[i] > need:
+        if widen:
+            margin = num * (field_weight[i] + edge_weight[i])
+            passes = (abs(hi) - radius[i]) * den > margin
+        else:
+            passes = abs(hi) - radius[i] > need
+        if passes:
             # z_i = -sign(H_i).  Constants need not be accumulated because
             # the caller reconstructs the original objective quotient.
             spin = -1 if hi > 0 else 1
@@ -675,12 +725,22 @@ def _strict_relations(
             incident = adjacent.pop(i)
             del field[i]
             del radius[i]
+            if widen:
+                incident_weights = weights.pop(i)
+                del field_weight[i]
+                del edge_weight[i]
             for k in sorted(incident):
                 budget.tick()
                 weight = incident[k]
                 del adjacent[k][i]
                 radius[k] = checked(radius[k] - abs(weight))
                 field[k] = checked(field[k] + spin * weight)
+                if widen:
+                    # The edge becomes part of k's field.
+                    w = incident_weights[k]
+                    del weights[k][i]
+                    field_weight[k] = checked(field_weight[k] + w)
+                    edge_weight[k] = checked(edge_weight[k] - w)
                 changed(k)
             continue
 
@@ -697,7 +757,10 @@ def _strict_relations(
         if best_j is None:
             continue
         remainder = checked(radius[i] - best_abs)
-        if best_abs - checked(abs(hi) + remainder) <= need:
+        if widen:
+            if (best_abs - checked(abs(hi) + remainder)) * den <= margin:
+                continue
+        elif best_abs - checked(abs(hi) + remainder) <= need:
             continue
 
         j = best_j
@@ -707,25 +770,39 @@ def _strict_relations(
         del field[i]
         del radius[i]
         field[j] = checked(field[j] + spin * hi)
+        if widen:
+            incident_weights = weights.pop(i)
+            field_weight[j] = checked(field_weight[j] + field_weight.pop(i))
+            del edge_weight[i]
         for k in sorted(incident):
             budget.tick()
             weight = incident[k]
             del adjacent[k][i]
             radius[k] = checked(radius[k] - abs(weight))
+            if widen:
+                w = incident_weights[k]
+                del weights[k][i]
             changed(k)
             if k == j:
                 # q_ij*z_i*z_j becomes the irrelevant constant spin*q_ij.
+                if widen:
+                    edge_weight[j] = checked(edge_weight[j] - w)
                 continue
             previous = adjacent[j].get(k, zero)
             combined = checked(previous + spin * weight)
             delta = checked(abs(combined) - abs(previous))
             radius[j] = checked(radius[j] + delta)
             radius[k] = checked(radius[k] + delta)
-            if combined:
+            if combined or widen:
                 adjacent[j][k] = adjacent[k][j] = combined
             else:
                 adjacent[j].pop(k, None)
                 adjacent[k].pop(j, None)
+            if widen:
+                # The edge i-k moves to j-k: k's edge weight is unchanged.
+                total = checked(weights[j].get(k, zero) + w)
+                weights[j][k] = weights[k][j] = total
+                edge_weight[j] = checked(edge_weight[j] + w)
             changed(k)
         changed(j)
 
@@ -857,12 +934,16 @@ def _prepare(
         kind = "strict"
         cube_objective = _quotient(objective, aliases, budget) if fixed else objective
         sign = -1 if model._objective.sense == ObjectiveSense.MAXIMIZE else 1
+        # The per-test margin needs free coordinates and a source equal to its
+        # idempotent form on the box; otherwise the global margin applies.
+        local = not fixed and objective_size[0][3] == 0
         proposed = _strict_relations(
             {k: sign * v for k, v in cube_objective.items()},
             len(variables),
             fixed,
             budget,
-            shift,
+            Fraction(0) if local else shift,
+            _INTEGRALITY_TOLERANCE if local else None,
         )
     relations = [relation for relation in proposed if aliases.add(relation)]
     if not relations:
@@ -1120,10 +1201,12 @@ def _pay_bound(result: SolveResult, plan: Plan, original: Model, tolerances: tup
     relations, where it equals the source objective. A point the original accepts
     whose rounding is such a point may price up to ``plan.transfer_allowance``
     below its rounding, and the private search's own pricing errs by up to
-    ``plan.objective_rounding``. A point whose rounding breaks a relation prices
-    above a kept binary point: a strict relation is made only with the dominance
-    margin of :func:`_strict_relations`, and with endpoint rows a bound is
-    transferred only when no accepted point rounds to one
+    ``plan.objective_rounding``. A point whose rounding breaks a strict relation
+    is covered by the margin of :func:`_strict_relations`: with the per-test
+    margin it prices no lower than a point within the integrality tolerance of a
+    kept binary point, which the allowance covers (:func:`_transfer_allowance`);
+    with the global margin it prices above a kept binary point. With endpoint
+    rows a bound is transferred only when no accepted point rounds to one
     (:func:`_rows_exact_at_bits`). The paid bound is rounded outward, and the
     certificate is decided again at the caller's tolerances.
     """
