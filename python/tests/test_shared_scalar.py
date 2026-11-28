@@ -552,3 +552,46 @@ def test_no_kept_row_returns_the_callers_result(monkeypatch):
     result,rows,stats=ss.strengthen(milp,[g],initial=initial)
     assert not rows and stats["stop"]=="no_cuts"
     assert result is initial
+
+
+def _python_tree_declared_probe(monkeypatch):
+    monkeypatch.setenv("DISCOPT_INCREMENTAL_MC","1")
+    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL","0")
+    monkeypatch.setenv("DISCOPT_ROOT_LP_PROBE_TIGHT","0")
+    monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS","0")
+
+
+def test_refusal_during_pool_capture_leaves_the_root_node_solve_unchanged(monkeypatch,capsys):
+    _python_tree_declared_probe(monkeypatch)
+    def solve(flag):
+        monkeypatch.setenv(ss.FLAG,flag)
+        m=dm.Model()
+        x=m.continuous("x",lb=0,ub=1);u=m.continuous("u",lb=0,ub=1);v=m.continuous("v",lb=0,ub=1)
+        y=m.continuous("y",lb=-math.inf,ub=math.inf)
+        m.subject_to(y>=-1);m.subject_to(y<=1)
+        m.minimize(x**3+x**2+u*v+1e-3*y)
+        r=m.solve(time_limit=30,threads=1,deterministic=True,max_nodes=20)
+        return r.status,r.objective,r.bound,r.node_count,r.root_bound
+    off=solve("0")
+    capsys.readouterr()
+    on=solve("1")
+    err=capsys.readouterr().err
+    assert "stop=objective_bound_invalid" in err and "applicable=1 acted=0" in err
+    assert on==off
+
+
+def test_refusals_stop_at_the_root_node(monkeypatch,capsys):
+    _python_tree_declared_probe(monkeypatch)
+    monkeypatch.setenv(ss.FLAG,"1")
+    m=dm.Model()
+    x=m.continuous("x",lb=0,ub=1)
+    y=m.continuous("y",lb=-math.inf,ub=math.inf);z=m.continuous("z",lb=-math.inf,ub=math.inf)
+    m.subject_to(y>=z)
+    m.minimize(x**3-x**2+1e-3*y-1e-3*z)
+    m.solve(time_limit=30,threads=1,deterministic=True,max_nodes=20)
+    err=capsys.readouterr().err
+    # The probe refuses and leaves a retry; the root-pool capture on the probe
+    # box does not take it; the root node refuses and spends it.
+    assert err.count("[sharedscalar]")==2
+    assert err.count("stop=objective_bound_invalid")==2
+    assert "applicable=1 acted=0" in err
