@@ -6308,7 +6308,8 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
     token = _SOLVE_OWNED_MODELS.set(owned | {id(model)})
     # From here on every change is undone on any exception, including one
     # raised while the entry still reads the model or the exit restores it.
-    box_token = None
+    # Nested blocks rather than sentinels keep the frame layout that
+    # allocation_projection_callback_frames.json pins.
     try:
         if _SOLVE_DEPTH.get() <= 1:
             # The outermost solve records the feature bounds its owner exits check.
@@ -6327,52 +6328,47 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
                 ),
             }
         )
-        entry = (
-            list(model._constraints),
-            model._objective,
-            set(model._names),
-            list(model._builder_linear_blocks),
-        )
         try:
-            with _allocation_scope(model), model.saved_bounds(vars_entry):
-                yield True
-        except BaseException:
-            if _LOCATION_ALLOCATION_AVAILABLE:
-                _location_allocation_abort(model)
-            if _TOURS_AVAILABLE:
-                _tours_abort(model)
-            raise
+            cons_entry = list(model._constraints)
+            objective_entry = model._objective
+            names_entry = set(model._names)
+            blocks_entry = list(model._builder_linear_blocks)
+            try:
+                with _allocation_scope(model), model.saved_bounds(vars_entry):
+                    yield True
+            except BaseException:
+                if _LOCATION_ALLOCATION_AVAILABLE:
+                    _location_allocation_abort(model)
+                if _TOURS_AVAILABLE:
+                    _tours_abort(model)
+                raise
+            finally:
+                # Only after a completed snapshot.
+                grew = len(model._variables) != len(vars_entry) or any(
+                    a is not b for a, b in zip(model._variables, vars_entry)
+                )
+                # In place, not rebound: a caller may hold the list object itself.
+                model._variables[:] = vars_entry
+                model._constraints[:] = cons_entry
+                model._objective = objective_entry
+                model._names.clear()
+                model._names.update(names_entry)
+                blocks_changed = len(model._builder_linear_blocks) != len(blocks_entry) or any(
+                    a is not b for a, b in zip(model._builder_linear_blocks, blocks_entry)
+                )
+                if blocks_changed:
+                    model._builder_linear_blocks[:] = blocks_entry
+                if model._builder is not None and (grew or blocks_changed):
+                    # The Rust builder cannot drop a column or a row; rebuild it from
+                    # the restored Python-side records (the path ``clone`` uses).
+                    model._replay_builder()
         finally:
-            _restore_model(model, vars_entry, *entry)
+            _SOLVE_ENTRY_BOXES.reset(box_token)
     except BaseException:
         _close_direct_record(model)
         raise
     finally:
-        if box_token is not None:
-            _SOLVE_ENTRY_BOXES.reset(box_token)
         _SOLVE_OWNED_MODELS.reset(token)
-
-
-def _restore_model(model, vars_entry, cons_entry, objective_entry, names_entry, blocks_entry):
-    """Put back what :func:`_solve_owns_model` recorded at the owner's entry."""
-    grew = len(model._variables) != len(vars_entry) or any(
-        a is not b for a, b in zip(model._variables, vars_entry)
-    )
-    # In place, not rebound: a caller may hold the list object itself.
-    model._variables[:] = vars_entry
-    model._constraints[:] = cons_entry
-    model._objective = objective_entry
-    model._names.clear()
-    model._names.update(names_entry)
-    blocks_changed = len(model._builder_linear_blocks) != len(blocks_entry) or any(
-        a is not b for a, b in zip(model._builder_linear_blocks, blocks_entry)
-    )
-    if blocks_changed:
-        model._builder_linear_blocks[:] = blocks_entry
-    if model._builder is not None and (grew or blocks_changed):
-        # The Rust builder cannot drop a column or a row; rebuild it from
-        # the restored Python-side records (the path ``clone`` uses).
-        model._replay_builder()
 
 
 # The box engine is unavailable for this process when off at import.
