@@ -15244,8 +15244,15 @@ def solve_model(
         ):
             _potts_deadline = min(_solve_t0 + float(time_limit), time.perf_counter() + 0.2)
             from discopt._relax.potts_elimination import certify as _certify_potts
+            from discopt.solvers._publication import start_points
 
-            _potts_proof = _certify_potts(model, deadline=_potts_deadline)
+            _potts_proof = _certify_potts(
+                model,
+                deadline=_potts_deadline,
+                starts=start_points(initial_point, warm_start, model),
+                gap_tolerance=gap_tolerance,
+                abs_gap_tolerance=abs_gap_tolerance,
+            )
             if _potts_proof is not None:
                 _potts_x, _potts_offset = {}, 0
                 for _potts_var in model._variables:
@@ -15256,9 +15263,12 @@ def solve_model(
                     _potts_offset = _potts_end
                 _potts_wall = time.perf_counter() - _solve_t0
                 return SolveResult(
-                    status="optimal", objective=_potts_proof.value, bound=_potts_proof.value,
-                    x=_potts_x, gap=0.0, gap_certified=True, bound_valid=True,
-                    bound_source="exact_search", root_bound=_potts_proof.value,
+                    status="optimal", objective=_potts_proof.value, bound=_potts_proof.bound,
+                    x=_potts_x, gap_certified=True, bound_valid=True,
+                    gap=_gap_mod.reported_gap(
+                        _potts_proof.value, _potts_proof.bound, abs_tol=abs_gap_tol
+                    ),
+                    bound_source="exact_search", root_bound=_potts_proof.bound,
                     root_gap=0.0, root_time=_potts_wall, wall_time=_potts_wall,
                     python_time=_potts_wall, node_count=0, termination="exhausted",
                     algorithm_route="potts: exact bounded categorical elimination",

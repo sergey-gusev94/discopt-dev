@@ -10,6 +10,7 @@ import discopt.modeling as dm
 import numpy as np
 import pytest
 from discopt._relax import potts_elimination as pe
+from discopt.validation.feasibility import verify_point
 
 
 def _model(unary, edges, *, maximize=False, gauge=False):
@@ -303,8 +304,8 @@ def _refusal_point(monkeypatch):
     def plan(*args):
         try:
             return original(*args)
-        except pe._Decline:
-            refused.append(True)
+        except pe._Decline as refusal:
+            refused.append(refusal.args)
             raise
 
     monkeypatch.setattr(pe, "_symmetric_plan", plan)
@@ -326,7 +327,11 @@ def test_fixed_limits_refuse_before_any_table(monkeypatch, limit):
     model = _symmetric_model(count, 3, {edge: 1 for edge in edges})
     refused = _refusal_point(monkeypatch)
     assert pe.certify(model, deadline=math.inf) is None
-    assert refused
+    assert len(refused) == 1
+    if limit == "patterns":
+        assert refused[0] == ("patterns", 0)
+    else:
+        assert refused[0][0] == "transitions"
 
 
 def _independent_transitions(width, labels):
@@ -370,6 +375,57 @@ def test_torus_of_the_smallest_unsolved_graphpart_instances_solves():
     assert proof is not None and proof.value == 0
     assert proof.stats["potts/transitions"] == 59_486
     assert proof.stats["potts/max_width"] == 10
+    # The total work charge of the elimination, the same as before the order plan.
+    work = pe._Work(math.inf)
+    pe._symmetric_eliminate([[0, 0, 0]] * 24, {edge: 1 for edge in edges}, work)
+    assert work.operations == 86_308
+
+
+def test_symmetric_kernel_keeps_the_first_minimum():
+    # A unit-weight triangle with two labels: every coloring has one monochromatic
+    # edge. Taking the first minimal color at each step gives [1, 0, 0]; taking the
+    # last one would give [0, 1, 0].
+    edges = {(0, 1): 1, (0, 2): 1, (1, 2): 1}
+    cost, colors, _ = pe._symmetric_eliminate([[0, 0]] * 3, edges, pe._Work(math.inf))
+    assert cost == 1
+    assert colors == [1, 0, 0]
+
+
+def _rounding_model():
+    """Two groups of two labels; binary64 cannot represent 2**55 - 1 or 2**55 + 1."""
+    m = dm.Model()
+    x = m.binary("x", shape=(2, 2))
+    for g in range(2):
+        m.subject_to(dm.sum(x[g]) == 1)
+    return m, x, 0.25 * (x[0, 0] * x[1, 0] + x[0, 1] * x[1, 1])
+
+
+def test_witness_is_priced_by_the_native_evaluator(monkeypatch):
+    # The exact optimum is 2**38 - 1, but Discopt's evaluator rounds (B - s) - B to 0,
+    # so it prices every point at 2**38 or more. That optimum must not be published.
+    monkeypatch.setenv("DISCOPT_POTTS_ELIMINATION", "1")
+    big, offset = 2.0**55, 2.0**38
+    model, x, ties = _rounding_model()
+    model.minimize(offset + ((big - (x[0, 0] + x[0, 1])) - big) + ties)
+    result = model.solve(time_limit=60)
+    assert "potts/activated" not in result.solver_stats
+    point = np.concatenate([np.asarray(result.x[v.name]).ravel() for v in model._variables])
+    price = verify_point(model, point, with_objective=True).objective
+    assert result.objective == price == offset
+    assert result.bound <= price
+
+
+def test_no_bound_above_a_known_start_point(monkeypatch):
+    # The exact optimum is 2**38, but Discopt prices the start point at 2**38 - 1:
+    # (B + 1) - B rounds to 0 there. A certified bound of 2**38 would cut it off.
+    monkeypatch.setenv("DISCOPT_POTTS_ELIMINATION", "1")
+    big, offset = 2.0**55, 2.0**38
+    model, x, ties = _rounding_model()
+    model.minimize(offset + (((big + x[0, 0]) - big) - x[0, 0]) + ties)
+    start = {x: np.array([[1.0, 0.0], [0.0, 1.0]])}
+    result = model.solve(time_limit=60, initial_solution=start)
+    assert "potts/activated" not in result.solver_stats
+    assert result.bound <= offset - 1
 
 
 @pytest.mark.parametrize("costs", ["beyond_64_bits", "tied_minima"])
@@ -388,16 +444,21 @@ def test_symmetric_kernel_matches_exhaustive_search_for_wide_and_tied_costs(cost
                     weight = rng.choice([-1, 0, 0, 1])
                 if weight:
                     edges[(g, h)] = weight
-        model, _ = _model(
-            [[0] * labels for _ in range(count)], {e: float(w) for e, w in edges.items()}
-        )
 
         def value(colors):
             return sum(w * int(colors[g] == colors[h]) for (g, h), w in edges.items())
 
         expected = min(value(c) for c in itertools.product(range(labels), repeat=count))
-        proof = pe.certify(model, deadline=math.inf)
-        assert proof is not None and proof.stats["potts/color_symmetry"] == 1
-        assert proof.value == expected
-        colors = np.asarray(proof.point).reshape(count, labels).argmax(axis=1)
-        assert value(tuple(int(c) for c in colors)) == expected
+        # The kernel itself, on exact integers. Costs this large cannot be published:
+        # Discopt treats objective values of 1e19 or more as infinite.
+        cost, colors, stats = pe._symmetric_eliminate(
+            [[0] * labels for _ in range(count)], edges, pe._Work(math.inf)
+        )
+        assert stats["potts/color_symmetry"] == 1
+        assert cost == expected and value(tuple(colors)) == expected
+        if costs == "tied_minima":
+            model, _ = _model([[0] * labels for _ in range(count)], edges)
+            proof = pe.certify(model, deadline=math.inf)
+            assert proof is not None and proof.value == proof.bound == expected
+            point = np.asarray(proof.point).reshape(count, labels).argmax(axis=1)
+            assert value(tuple(int(c) for c in point)) == expected

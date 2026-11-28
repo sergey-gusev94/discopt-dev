@@ -430,6 +430,7 @@ INVENTORY: tuple[tuple[str, str, str, str], ...] = (
     # refuses and the ordinary solve goes on, keeping nothing half-built.
     ("discopt._relax.potts_elimination", "_certify_potts", "wall", "0.2 s"),
     # --- trivial: linear in model size by construction ------------------------
+    ("discopt.solvers._publication", "start_points", "trivial", "at most three given start points"),
     (
         "discopt._relax.binary_multilinear_reform",
         "extend_initial_point",

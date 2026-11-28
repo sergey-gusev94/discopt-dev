@@ -472,8 +472,11 @@ def _symmetric_plan(count, labels, scopes, work):
             )
         patterns, required = width_counts[len(neighbors)]
         transitions += required
-        if patterns > 16_384 or transitions > 100_000:
-            raise _Decline
+        # The arguments name the limit and the step, for tests and diagnosis.
+        if patterns > 16_384:
+            raise _Decline("patterns", len(steps))
+        if transitions > 100_000:
+            raise _Decline("transitions", len(steps))
         steps.append((vertex, neighbors))
         scopes = [scope for scope in scopes if vertex not in scope]
         live.remove(vertex)
@@ -501,12 +504,15 @@ def _symmetric_eliminate(unary, edges, work):
 
     def patterns(width):
         if width not in pattern_cache:
-            result = [
-                (pattern + (color,), max(used, color + 1))
-                for pattern, used in patterns(width - 1)
-                for color in range(min(labels, used + 1))
-            ]
-            work.charge(len(result))
+            # Charged, and the deadline read, about once per 256 new patterns.
+            result, charged = [], 0
+            for pattern, used in patterns(width - 1):
+                for color in range(min(labels, used + 1)):
+                    result.append((pattern + (color,), max(used, color + 1)))
+                if len(result) - charged >= 256:
+                    work.charge(len(result) - charged)
+                    charged = len(result)
+            work.charge(len(result) - charged)
             pattern_cache[width] = result
         return pattern_cache[width]
 
@@ -588,13 +594,19 @@ def _symmetric_eliminate(unary, edges, work):
 
 @dataclass(frozen=True)
 class PottsProof:
-    value: float
+    value: float  # the witness's native objective
+    bound: float
     point: tuple
     stats: dict
 
 
-def certify(model, *, deadline):
+def certify(model, *, deadline, starts=(), gap_tolerance=1e-4, abs_gap_tolerance=None):
     """Return a completed source-owned exact optimum or None; never a partial bound.
+
+    ``starts`` are the possible incumbents before search
+    (:func:`discopt.solvers._publication.start_points`), and the tolerances are the
+    solve's. The optimum is published only through
+    :func:`discopt.solvers._publication.exact_optimum`.
 
     Prints the feature's marker line when ``DISCOPT_FEATURE_MARKERS=1``: applicable
     means the source has the Potts form, acted means a proof is returned.
@@ -603,7 +615,7 @@ def certify(model, *, deadline):
     admitted: list[bool] = []
     proof = None
     try:
-        proof = _certify(model, deadline, admitted)
+        proof = _certify(model, deadline, admitted, starts, gap_tolerance, abs_gap_tolerance)
         return proof
     finally:
         feature_marker(
@@ -614,7 +626,7 @@ def certify(model, *, deadline):
         )
 
 
-def _certify(model, deadline, admitted):
+def _certify(model, deadline, admitted, starts, gap_tolerance, abs_gap_tolerance):
     """The attempt itself. Appends to ``admitted`` once the Potts form is read."""
     work = _Work(deadline)
     try:
@@ -649,7 +661,29 @@ def _certify(model, deadline, admitted):
         if _capture(model, work) != source:
             raise _Decline
         work.charge()
-        stats["potts/activated"] = 1
-        return PottsProof(numerical_value, tuple(point), stats)
     except (ArithmeticError, _Decline):
         return None
+    # The exact value is an optimum of the parsed source. It is published only if
+    # Discopt's own evaluator prices the witness within the closing gap of it and no
+    # known point prices below it. The witness is stored exactly (0 or 1), so its
+    # stored objective is the exact value itself.
+    from discopt.solvers._publication import exact_optimum
+
+    try:
+        published = exact_optimum(
+            model,
+            np.asarray(point, dtype=np.float64),
+            numerical_value,
+            stored=(value, value),
+            gap_tolerance=float(gap_tolerance),
+            abs_gap_tolerance=abs_gap_tolerance,
+            exact=value,
+            starts=starts,
+        )
+    except Exception:  # noqa: BLE001 - any failure leaves the ordinary solve
+        published = None
+    if published is None:
+        return None
+    objective, bound = published
+    stats["potts/activated"] = 1
+    return PottsProof(objective, bound, tuple(point), stats)
