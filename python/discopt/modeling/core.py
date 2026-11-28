@@ -6191,19 +6191,41 @@ class _SolveScope:
     run ``begin`` committed. Polar-pair's scope encloses the depth count: an
     interrupt in its gate leaves no depth set, and its marker write runs after
     the depth reset.
+
+    It also records the caller's feature-bound record, which the solve's owner
+    entry opens. A failed teardown may have left the record of this solve
+    installed and open, and a later solve of another model would then keep it
+    (:func:`discopt.solvers._publication.open_feature_bounds` keeps an open
+    record). The rollback closes such a record and puts the caller's back.
     """
 
-    __slots__ = ("model", "prior", "depth", "opened")
+    __slots__ = ("model", "prior", "record", "depth", "opened")
 
     def __init__(self, model):
         self.model = model
         self.prior = tuple(var.get() for var in _solve_scope_vars())
+        self.record = _feature_bound_records().get()
         self.depth = None
         self.opened = False
 
     def restore(self):
         for var, value in zip(_solve_scope_vars(), self.prior):
             var.set(value)
+        records = _feature_bound_records()
+        record = records.get()
+        if record is not self.record:
+            # Opened during this entry: closed also for contexts copied from
+            # the solve, as close_feature_bounds does. A caller's record is
+            # the one recorded at the entry and stays open.
+            if record is not None:
+                record.open = False
+            records.set(self.record)
+
+
+def _feature_bound_records():
+    from discopt.solvers import _publication
+
+    return _publication._feature_bounds()
 
 
 def _solve_scope_vars():
@@ -6223,7 +6245,9 @@ def _exit_solve(scope):
     """Close what the entry opened, in reverse order. Each step runs even if an
     earlier one raises. An entry that did not complete is rolled back instead,
     and so is a teardown that raises: a step interrupted before its own
-    ``try`` would otherwise leave its state behind."""
+    ``try`` would otherwise leave its state behind. The rollback also finishes
+    closing the feature-bound record this solve opened; the original error
+    propagates."""
     if not scope.opened:
         scope.restore()
         return
