@@ -1608,7 +1608,9 @@ def solve_with_binary_aliases(entry: dict, solve, abs_gap_tolerance: float) -> S
             phases.append(_counters(fallback))
         # The fallback may have loaded JAX or cached an evaluator on the original:
         # check the kept bounds again before they join its result.
+        checking = time.perf_counter()
         withheld = _withhold_bounds(kept, original, starts, register=False)
+        gate_seconds += time.perf_counter() - checking
         if withheld:
             stats[_PREFIX + "withheld"] = withheld
         result = _merge(kept, fallback, original)

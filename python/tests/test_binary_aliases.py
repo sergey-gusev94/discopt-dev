@@ -1847,6 +1847,34 @@ def test_the_fallback_root_bound_replaces_a_withdrawn_one_under_the_kept_incumbe
     assert result.root_time == fallbacks[0].root_time
 
 
+def test_the_check_after_the_fallback_counts_as_gate_time(monkeypatch):
+    # Each solve takes one second and the recheck of the kept bounds a quarter: the
+    # marker reports the recheck, the result the whole attempt.
+    original = _decimal_model()
+    clock, marked = [0.0], []
+    monkeypatch.setattr(aliases.time, "perf_counter", lambda: clock[0])
+    monkeypatch.setattr(aliases, "feature_marker", lambda name, **marker: marked.append(marker))
+    withhold = aliases._withhold_bounds
+
+    def recheck(*args, register=True):
+        if not register:
+            clock[0] += 0.25
+        return withhold(*args, register=register)
+
+    monkeypatch.setattr(aliases, "_withhold_bounds", recheck)
+
+    def solve(model, **options):
+        clock[0] += 1.0
+        if model is not original:
+            return _result(_DECIMAL_OPTIMUM, status="feasible", objective=-0.1 - 0.2, bound=-0.5)
+        return _result(None, status="node_limit", objective=None, bound=None, nodes=1)
+
+    result = _attempt(_entry(original), solve)
+    assert result.solver_stats["binary_aliases/fallback"] == 1
+    assert result.wall_time == pytest.approx(2.25)
+    assert len(marked) == 1 and marked[0]["seconds"] == pytest.approx(0.25)
+
+
 def test_a_withdrawn_uncertified_bound_leaves_the_remaining_budget_to_the_fallback(
     monkeypatch,
 ):
