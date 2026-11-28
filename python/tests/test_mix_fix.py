@@ -465,7 +465,7 @@ def test_copied_worker_context_cannot_recapture_a_presolved_box(monkeypatch):
     import contextvars
     from concurrent.futures import ThreadPoolExecutor
     import discopt.solvers.mix_fix as mixfix
-    from discopt.modeling.core import _solve_owns_model
+    from _solve_entry import owned
     model = delivery_toy()
     captures = []
     original_capture = mixfix.capture
@@ -475,7 +475,7 @@ def test_copied_worker_context_cannot_recapture_a_presolved_box(monkeypatch):
         return original_capture(model, budget)
 
     monkeypatch.setattr(mixfix, 'capture', trace)
-    with _solve_owns_model(model):
+    with owned(model):
         assert mixfix.prepare(model, {'time_limit': 60})[0] is None
         pending = model._mixfix_pending_native
         model._variables[1].ub = 0.5
@@ -487,26 +487,28 @@ def test_copied_worker_context_cannot_recapture_a_presolved_box(monkeypatch):
         assert captures == [1.0]
         assert model._mixfix_pending_native is pending
     # A new caller entry has a new ownership token and may certify again.
-    with _solve_owns_model(model):
+    with owned(model):
         mixfix.prepare(model, {'time_limit': 60})
     assert captures == [1.0, 1.0]
 
 
 def test_different_nested_owned_model_refuses_capture():
-    from discopt.modeling.core import _solve_owns_model
+    from _solve_entry import owned
     from discopt.solvers.mix_fix import prepare
     parent, child = delivery_toy(), delivery_toy()
-    with _solve_owns_model(parent), _solve_owns_model(child):
+    from discopt.modeling.core import _solve_owns_model
+
+    with owned(parent), _solve_owns_model(child):
         assert prepare(child, {'time_limit': 60})[0] is None
         assert '_mixfix_pending_native' not in child.__dict__
 
 
 def test_model_document_drops_runtime_mixfix_authority():
-    from discopt.modeling.core import _solve_owns_model
+    from _solve_entry import owned
     from discopt.serialize import dumps, loads
     from discopt.solvers.mix_fix import prepare
     model = delivery_toy()
-    with _solve_owns_model(model):
+    with owned(model):
         assert prepare(model, {'time_limit': 60})[0] is None
         assert model._mixfix_pending_native is not None
         document = dumps(model)
@@ -640,10 +642,10 @@ def test_unexpected_preparation_exception_refuses_atomically(monkeypatch, fault)
 
 
 def test_declared_entry_box_mismatch_refuses():
-    from discopt.modeling.core import _solve_owns_model
+    from _solve_entry import owned
     from discopt.solvers.mix_fix import prepare
     m = delivery_toy()
-    with _solve_owns_model(m):
+    with owned(m):
         m._variables[1].ub = .5
         assert prepare(m, {'time_limit': 10})[0] is None
         assert not hasattr(m, '_mixfix_pending_native')

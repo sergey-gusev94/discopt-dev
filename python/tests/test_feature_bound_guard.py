@@ -229,6 +229,27 @@ def test_a_direct_solve_model_call_is_guarded_and_closes_its_record(monkeypatch)
     assert _publication._feature_bounds().get() is None
 
 
+@pytest.mark.parametrize("step", ["late-hook", "owner-check"])
+def test_a_direct_solve_model_call_that_fails_after_ownership_closes_its_record(
+    monkeypatch, step
+):
+    from discopt import _dissection_layouts_entry as entry
+    from discopt.solver import solve_model
+
+    def failing(*args):
+        raise RuntimeError(step)
+
+    if step == "late-hook":
+        monkeypatch.setattr(entry, "AVAILABLE", True)
+        monkeypatch.setattr(entry, "finish", failing)
+    else:
+        monkeypatch.setattr(_publication, "check_feature_bounds", failing)
+    with pytest.raises(RuntimeError, match=step):
+        solve_model(_model(), time_limit=10)
+    # Ownership ended before the failing step; the record must not outlive it.
+    assert _publication._feature_bounds().get() is None
+
+
 def test_a_solve_nested_in_a_direct_call_leaves_its_record_open(monkeypatch):
     from discopt import _dissection_layouts_entry as entry
     from discopt.solver import solve_model

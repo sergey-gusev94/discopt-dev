@@ -111,7 +111,9 @@ def test_owner_restores_every_kind_of_write_even_on_error():
 def test_nested_entry_on_an_owned_model_is_part_of_the_outer_solve():
     m = dm.Model("n")
     x = m.continuous("x", lb=0, ub=5)
-    with _solve_owns_model(m) as outer:
+    from _solve_entry import owned
+
+    with owned(m) as outer:
         assert outer
         with _solve_owns_model(m) as inner:
             assert not inner

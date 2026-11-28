@@ -21,6 +21,7 @@ def test_enabled_build_has_packed_native_engine():
 
 def test_owner_frame_matches_main_after_a_refusal(monkeypatch):
     from discopt import _solve_features
+    from discopt.solvers import _publication
 
     monkeypatch.setattr(core, "_lowdim_try_solve", lowdim.try_solve, raising=False)
     monkeypatch.setattr(core, "_LOWDIM_AVAILABLE", True)
@@ -47,7 +48,11 @@ def test_owner_frame_matches_main_after_a_refusal(monkeypatch):
     model = dm.Model()
     x = model.continuous("x", lb=-1, ub=1)
     model.minimize(x * x)
-    chain = fn(model)
+    try:
+        chain = fn(model)
+    finally:
+        # The patched owner check would have closed this direct call's record.
+        _publication.close_feature_bounds(model)
     assert "try_solve" not in chain and "_capture" not in chain
     assert chain[:2] == ["<lambda>", "wrapper"]
 

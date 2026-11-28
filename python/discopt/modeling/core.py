@@ -6329,12 +6329,7 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
             _location_allocation_abort(model)
         if _TOURS_AVAILABLE:
             _tours_abort(model)
-        if _SOLVE_DEPTH.get() == 0:
-            # A direct solve_model call closes its record here on an exception;
-            # Model.solve's outermost exit closes its own.
-            from discopt.solvers import _publication
-
-            _publication.close_feature_bounds(model)
+        _close_direct_record(model)
         raise
     finally:
         try:
@@ -6508,19 +6503,24 @@ def _solve_leaves_model_unchanged(fn):
                 finally:
                     if owner and _EXCLUSIVE_REGION_POINTS_AVAILABLE:
                         _exclusive_regions_cleanup(model)
-            if owner and _LOCATION_ALLOCATION_AVAILABLE:
-                result = _location_allocation_finish(model, result)
-            if owner and _TOURS_AVAILABLE:
-                _tours_finish(model, result)
-            if owner and getattr(result, "_problem_fingerprint", None) is not None:
-                from discopt._evaluator_cache import solution_state_fingerprint
+            try:
+                if owner and _LOCATION_ALLOCATION_AVAILABLE:
+                    result = _location_allocation_finish(model, result)
+                if owner and _TOURS_AVAILABLE:
+                    _tours_finish(model, result)
+                if owner and getattr(result, "_problem_fingerprint", None) is not None:
+                    from discopt._evaluator_cache import solution_state_fingerprint
 
-                setattr(result, "_problem_fingerprint", solution_state_fingerprint(model))
-            if owner:
-                _attach_block_duals(model, result)
-                if _dissection_layouts_entry.AVAILABLE:
-                    result = _dissection_layouts_entry.finish(model, result)
-                _check_feature_bounds(model, result)
+                    setattr(result, "_problem_fingerprint", solution_state_fingerprint(model))
+                if owner:
+                    _attach_block_duals(model, result)
+                    if _dissection_layouts_entry.AVAILABLE:
+                        result = _dissection_layouts_entry.finish(model, result)
+                    _check_feature_bounds(model, result)
+            except BaseException:
+                if owner:
+                    _close_direct_record(model)
+                raise
             return result
 
         return wrapper
@@ -6587,20 +6587,26 @@ def _solve_leaves_model_unchanged(fn):
             # has restored the rows and bounds used by the source retry.
             owner.retried = True
             args, kwargs = _shared_service_call(limit, started, *owner.source_call)
-        if owner and _LOCATION_ALLOCATION_AVAILABLE:
-            result = _location_allocation_finish(model, result)
-        if owner and _TOURS_AVAILABLE:
-            _tours_finish(model, result)
+        try:
+            if owner and _LOCATION_ALLOCATION_AVAILABLE:
+                result = _location_allocation_finish(model, result)
+            if owner and _TOURS_AVAILABLE:
+                _tours_finish(model, result)
 
-        if owner and getattr(result, "_problem_fingerprint", None) is not None:
-            from discopt._evaluator_cache import solution_state_fingerprint
+            if owner and getattr(result, "_problem_fingerprint", None) is not None:
+                from discopt._evaluator_cache import solution_state_fingerprint
 
-            setattr(result, "_problem_fingerprint", solution_state_fingerprint(model))
-        if owner:
-            _attach_block_duals(model, result)
-            if _dissection_layouts_entry.AVAILABLE:
-                result = _dissection_layouts_entry.finish(model, result)
-            _check_feature_bounds(model, result)
+                setattr(result, "_problem_fingerprint", solution_state_fingerprint(model))
+            if owner:
+                _attach_block_duals(model, result)
+                if _dissection_layouts_entry.AVAILABLE:
+                    result = _dissection_layouts_entry.finish(model, result)
+                _check_feature_bounds(model, result)
+        except BaseException:
+            # Ownership has ended, so its own exit no longer closes the record.
+            if owner:
+                _close_direct_record(model)
+            raise
         return result
 
     # Preserve the ownership frame's capacity in both switch modes. CPython's
@@ -6612,6 +6618,15 @@ def _solve_leaves_model_unchanged(fn):
         from discopt._relax._chordal_shor_hooks import owner_wrapper
         return owner_wrapper(wrapper)
     return wrapper
+
+
+def _close_direct_record(model: "Model") -> None:
+    """Close the feature-bound record of a direct ``solve_model`` call that
+    raised. Model.solve's outermost exit closes its own record."""
+    if _SOLVE_DEPTH.get() == 0:
+        from discopt.solvers import _publication
+
+        _publication.close_feature_bounds(model)
 
 
 def _check_feature_bounds(model: "Model", result) -> None:
