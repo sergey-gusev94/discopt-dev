@@ -625,6 +625,7 @@ class MccormickLPRelaxer:
         self._shared_scalar_done = False
         self._shared_scalar_root_box = None
         self._shared_scalar_pool = None
+        self._shared_scalar_pool_domain = None
         self._terms: NonlinearTerms = classify_nonlinear_terms(model)
         # #1978: the MODEL's own bilinear pairs / monomials (flat original
         # columns) for the Python tree's spatial branching score. Not the
@@ -1386,7 +1387,12 @@ class MccormickLPRelaxer:
         return out, b
 
     def set_shared_scalar_root(self, lb, ub):
-        """Admit only this global box; do not enable the general cut pool."""
+        """Admit only this root box; do not enable the general cut pool.
+
+        The solver names the probe box first and then the root node's box after
+        in-tree tightening, so a probe refused for an invalid objective bound
+        leaves the one attempt to the root node's LP.
+        """
         if self._shared_scalar_enabled:
             self._shared_scalar_root_box = (tuple(lb), tuple(ub))
 
@@ -2086,7 +2092,13 @@ class MccormickLPRelaxer:
                     _pool_rows_appended = _sparse_rows(_ia)
                     self._pool_stats["inherited_nodes"] += 1
                     self._pool_stats["inherited_rows"] += _pool_rows_appended
-        if self._shared_scalar_pool is not None:
+        # Each feature row is valid while its block's base variable stays within
+        # the bounds the row was separated on, so a node whose box leaves that
+        # domain (a wider fallback box, for example) does not get the rows.
+        if self._shared_scalar_pool is not None and all(
+            base < len(node_lb) and node_lb[base] >= lo and node_ub[base] <= hi
+            for base, lo, hi in self._shared_scalar_pool_domain
+        ):
             A, b, ids = self._shared_scalar_pool
             remapped, sides, kept, _ = _remap_pool_rows(
                 A.toarray(), b, ids, column_identities(varmap, n_total, self._n_orig, affine_powers=True), n_total)
@@ -2306,12 +2318,14 @@ class MccormickLPRelaxer:
 
         if (self._shared_scalar_enabled and not self._shared_scalar_done
             and (out_cuts is not None or self._shared_scalar_root_box == (tuple(node_lb), tuple(node_ub)))):
-            self._shared_scalar_done = True
             from discopt._relax.shared_scalar import strengthen, _matrix
-            res, feature_rows, _ = strengthen(
+            res, feature_rows, _ss_stats = strengthen(
                 milp, getattr(milp, "_shared_scalar_blocks", []),
                 initial=res, deadline=_deadline,
             )
+            # A refusal for an invalid objective bound (an LP solved before root
+            # tightening finished) does not spend the one attempt.
+            self._shared_scalar_done = _ss_stats["stop"] != "objective_bound_invalid"
             if feature_rows:
                 ordinary_ids = column_identities(varmap, n_total, self._n_orig)
                 # The ordinary pool already carries bare-power rows when requested.
@@ -2322,6 +2336,10 @@ class MccormickLPRelaxer:
                 if private_rows:
                     A, b = _matrix([(c,r,0) for c,r in private_rows], n_total)
                     self._shared_scalar_pool = (A, b, column_identities(varmap, n_total, self._n_orig, affine_powers=True))
+                    self._shared_scalar_pool_domain = [
+                        (g.base, g.base_lower, g.base_upper)
+                        for g in getattr(milp, "_shared_scalar_blocks", [])
+                    ]
 
         # Capture the rows the separation chain just appended, for the root cut
         # pool. Stated over this node's lifted column space (``n_total`` columns).

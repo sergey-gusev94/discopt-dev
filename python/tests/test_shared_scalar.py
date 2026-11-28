@@ -326,3 +326,89 @@ def test_native_without_cuts_keeps_fixed_arrays_and_skips_identities(monkeypatch
     stats=ss.attach_native(spec,bundles[-1])
     assert stats["rows"]==0
     assert all(spec[k] is a for k,a in zip(fields,arrays))
+
+
+def _wide_objective_model():
+    # y's box floor (-1e11) is below the objective-floor cap, so an LP on the
+    # declared box has no valid objective bound; on y in [-1, 1] it has one.
+    m=dm.Model()
+    x=m.continuous("x",lb=0,ub=1);v=m.continuous("v",lb=0,ub=1);t=m.continuous("t",lb=0,ub=1)
+    y=m.continuous("y",lb=-1e17,ub=1e17)
+    m.subject_to(v==x**2);m.subject_to(t==x**3);m.subject_to(y>=x-1)
+    m.minimize(t-v+1e-6*y)
+    return m
+
+
+def test_invalid_probe_does_not_spend_the_root_attempt(monkeypatch):
+    from discopt._relax.mccormick_lp import MccormickLPRelaxer
+    monkeypatch.setenv(ss.FLAG,"1");monkeypatch.setenv("DISCOPT_INCREMENTAL_MC","0")
+    stops=[]
+    original=ss.strengthen
+    def spy(*a,**k):
+        out=original(*a,**k);stops.append(out[2]["stop"]);return out
+    monkeypatch.setattr(ss,"strengthen",spy)
+    relaxer=MccormickLPRelaxer(_wide_objective_model())
+    wide=([0,0,0,-1e17],[1,1,1,1e17]);tight=([0,0,0,-1],[1,1,1,1])
+    relaxer.set_shared_scalar_root(*wide)
+    relaxer.solve_at_node(*wide,time_limit=20)
+    assert stops==["objective_bound_invalid"]
+    assert not relaxer._shared_scalar_done and relaxer._shared_scalar_pool is None
+    # The root node's tightened box is named next; the attempt runs there.
+    relaxer.set_shared_scalar_root(*tight)
+    relaxer.solve_at_node(*tight,time_limit=20)
+    assert len(stops)==2 and stops[1]!="objective_bound_invalid"
+    assert relaxer._shared_scalar_done and relaxer._shared_scalar_pool is not None
+    # At most one attempt: neither the root box again nor a child box separates.
+    relaxer.solve_at_node(*tight,time_limit=20)
+    relaxer.solve_at_node([.25,0,0,-1],[.75,1,1,1],time_limit=20)
+    assert len(stops)==2
+
+
+def test_rows_are_not_replayed_outside_their_base_domain(monkeypatch):
+    import discopt._relax.mccormick_lp as mc
+    monkeypatch.setenv(ss.FLAG,"1");monkeypatch.setenv("DISCOPT_INCREMENTAL_MC","0")
+    relaxer=mc.MccormickLPRelaxer(model())
+    root=([0,0,0],[.5,1,1])
+    relaxer.set_shared_scalar_root(*root)
+    relaxer.solve_at_node(*root,time_limit=20)
+    assert relaxer._shared_scalar_pool is not None
+    replays=[]
+    original=mc._remap_pool_rows
+    monkeypatch.setattr(mc,"_remap_pool_rows",lambda *a,**k: replays.append(1) or original(*a,**k))
+    relaxer.solve_at_node([0,0,0],[1,1,1],time_limit=20)  # x leaves [0, .5]
+    assert not replays
+    relaxer.solve_at_node([.1,0,0],[.4,1,1],time_limit=20)
+    assert replays
+
+
+def test_solver_attempts_at_root_node_after_refused_probe(monkeypatch,capsys):
+    from discopt._relax.mccormick_lp import MccormickLPRelaxer
+    monkeypatch.setenv(ss.FLAG,"1")
+    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL","0")
+    monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS","0")
+    roots=[];calls=[]
+    register=MccormickLPRelaxer.set_shared_scalar_root
+    def record_root(self,lb,ub):
+        roots.append((tuple(lb),tuple(ub)));return register(self,lb,ub)
+    monkeypatch.setattr(MccormickLPRelaxer,"set_shared_scalar_root",record_root)
+    original=ss.strengthen
+    def first_refused(milp,*a,**k):
+        # The first root LP stands for a probe solved before root tightening
+        # finished: its objective bound is invalid.
+        calls.append(roots[-1])
+        if len(calls)>1:
+            return original(milp,*a,**k)
+        valid=milp._objective_bound_valid
+        milp._objective_bound_valid=False
+        try:
+            return original(milp,*a,**k)
+        finally:
+            milp._objective_bound_valid=valid
+    monkeypatch.setattr(ss,"strengthen",first_refused)
+    model().solve(time_limit=30,threads=1,deterministic=True,max_nodes=8)
+    err=capsys.readouterr().err
+    assert "stop=objective_bound_invalid" in err
+    assert "applicable=1 acted=1" in err
+    # The probe box and then the root node's box are named; the second attempt
+    # runs on the root node's box.
+    assert len(roots)==2 and len(calls)==2 and calls[1]==roots[1]
