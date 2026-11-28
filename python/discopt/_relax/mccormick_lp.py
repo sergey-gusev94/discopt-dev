@@ -627,6 +627,7 @@ class MccormickLPRelaxer:
         # next root LP must take the separating cold path to retry it.
         self._shared_scalar_retry = False
         self._shared_scalar_root_box = None
+        self._shared_scalar_root_is_node = False
         self._shared_scalar_pool = None
         self._shared_scalar_pool_domain = None
         self._terms: NonlinearTerms = classify_nonlinear_terms(model)
@@ -1389,15 +1390,17 @@ class MccormickLPRelaxer:
         out[:, : self._n_orig] = A
         return out, b
 
-    def set_shared_scalar_root(self, lb, ub):
+    def set_shared_scalar_root(self, lb, ub, *, node=False):
         """Admit only this root box; do not enable the general cut pool.
 
-        The solver names the probe box first and then the root node's box after
-        in-tree tightening, so a probe refused for an invalid objective bound
-        leaves the one attempt to the root node's LP.
+        The solver names the probe box first and then, with ``node=True``, the
+        root node's box after in-tree tightening, so a probe refused for an
+        invalid objective bound leaves the one attempt to the root node's LP. A
+        refusal there spends it.
         """
         if self._shared_scalar_enabled:
             self._shared_scalar_root_box = (tuple(lb), tuple(ub))
+            self._shared_scalar_root_is_node = node
 
     def _shared_scalar_attempt_due(self, node_lb, node_ub, out_cuts) -> bool:
         """Whether this LP takes the separator's one attempt: not yet spent, at a root box."""
@@ -2346,8 +2349,9 @@ class MccormickLPRelaxer:
             )
             # A refusal for an invalid objective bound (an LP solved before root
             # tightening finished) does not spend the one attempt.
-            self._shared_scalar_retry = _ss_stats["stop"] == "objective_bound_invalid"
-            self._shared_scalar_done = not self._shared_scalar_retry
+            _ss_refused = _ss_stats["stop"] == "objective_bound_invalid"
+            self._shared_scalar_done = not _ss_refused or self._shared_scalar_root_is_node
+            self._shared_scalar_retry = not self._shared_scalar_done
             if feature_rows:
                 # Only the feature's own pool carries its rows, with the base
                 # bounds of the blocks they use. Never enable capture of other families.

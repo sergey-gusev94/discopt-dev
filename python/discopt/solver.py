@@ -21105,7 +21105,7 @@ def solve_model(
         # shared-scalar separator, whose attempt at the probe box can be refused
         # when that LP was solved before root tightening finished.
         if iteration == 0 and n_batch == 1 and getattr(_mc_lp_relaxer, "_shared_scalar_enabled", False):
-            _mc_lp_relaxer.set_shared_scalar_root(batch_lb[0], batch_ub[0])
+            _mc_lp_relaxer.set_shared_scalar_root(batch_lb[0], batch_ub[0], node=True)
 
         # Solve NLP relaxation for each node in the batch
         t_jax_start = time.perf_counter()

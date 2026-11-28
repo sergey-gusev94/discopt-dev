@@ -354,7 +354,7 @@ def test_invalid_probe_does_not_spend_the_root_attempt(monkeypatch):
     assert stops==["objective_bound_invalid"]
     assert not relaxer._shared_scalar_done and relaxer._shared_scalar_pool is None
     # The root node's tightened box is named next; the attempt runs there.
-    relaxer.set_shared_scalar_root(*tight)
+    relaxer.set_shared_scalar_root(*tight,node=True)
     relaxer.solve_at_node(*tight,time_limit=20)
     assert len(stops)==2 and stops[1]!="objective_bound_invalid"
     assert relaxer._shared_scalar_done and relaxer._shared_scalar_pool is not None
@@ -388,8 +388,8 @@ def test_solver_attempts_at_root_node_after_refused_probe(monkeypatch,capsys):
     monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS","0")
     roots=[];calls=[]
     register=MccormickLPRelaxer.set_shared_scalar_root
-    def record_root(self,lb,ub):
-        roots.append((tuple(lb),tuple(ub)));return register(self,lb,ub)
+    def record_root(self,lb,ub,**kw):
+        roots.append((tuple(lb),tuple(ub)));return register(self,lb,ub,**kw)
     monkeypatch.setattr(MccormickLPRelaxer,"set_shared_scalar_root",record_root)
     original=ss.strengthen
     def first_refused(milp,*a,**k):
@@ -469,3 +469,25 @@ def test_pair_free_probe_keeps_the_incremental_path(monkeypatch):
     off,on=solve("0"),solve("1")
     assert off[1]>0
     assert on==off
+
+
+def test_refusal_at_the_root_node_spends_the_attempt(monkeypatch):
+    from discopt._relax.mccormick_lp import MccormickLPRelaxer
+    monkeypatch.setenv(ss.FLAG,"1");monkeypatch.setenv("DISCOPT_INCREMENTAL_MC","0")
+    stops=[]
+    original=ss.strengthen
+    def spy(*a,**k):
+        out=original(*a,**k);stops.append(out[2]["stop"]);return out
+    monkeypatch.setattr(ss,"strengthen",spy)
+    relaxer=MccormickLPRelaxer(_wide_objective_model())
+    wide=([0,0,0,-1e17],[1,1,1,1e17])
+    relaxer.set_shared_scalar_root(*wide)
+    relaxer.solve_at_node(*wide,time_limit=20)
+    assert relaxer._shared_scalar_retry and not relaxer._shared_scalar_done
+    # The root node's box is still invalid: the second refusal ends the attempt.
+    relaxer.set_shared_scalar_root(*wide,node=True)
+    relaxer.solve_at_node(*wide,time_limit=20)
+    assert stops==["objective_bound_invalid"]*2
+    assert relaxer._shared_scalar_done and not relaxer._shared_scalar_retry
+    relaxer.solve_at_node(*wide,time_limit=20)
+    assert len(stops)==2
