@@ -36613,11 +36613,19 @@ def _serial_tape_eval_in_wave():
     lock is held only while the count and the variable change, not during the
     batch. A wave is counted only after the write succeeded, so a failed write
     (``os.putenv`` raising) leaves neither a count nor the setting. If the
-    removal fails, the setting stays marked as ours and the next wave's exit
-    removes it.
+    removal fails, the setting stays marked as ours while it still reads ``0``,
+    and the next wave's exit removes it; if the caller changed or cleared it in
+    between, the claim is dropped and the variable is treated as theirs, or as
+    unset.
     """
     global _SERIAL_EVAL_WAVES, _SERIAL_EVAL_SET
     with _SERIAL_EVAL_LOCK:
+        if (
+            _SERIAL_EVAL_WAVES == 0
+            and _SERIAL_EVAL_SET
+            and os.environ.get(_POUNCE_PARALLEL_EVAL_ENV) != "0"
+        ):
+            _SERIAL_EVAL_SET = False
         joined = _SERIAL_EVAL_SET or _POUNCE_PARALLEL_EVAL_ENV not in os.environ
         if joined:
             if not _SERIAL_EVAL_SET:

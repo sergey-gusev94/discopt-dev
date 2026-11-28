@@ -148,3 +148,37 @@ def test_a_failed_removal_is_retried_by_the_next_wave(monkeypatch):
     _run(seen)
     assert seen and all(v == "0" for v in seen), seen
     assert ENV not in os.environ
+
+
+def _fail_one_removal(monkeypatch):
+    real_unsetenv = os.unsetenv
+
+    def failing(key):
+        monkeypatch.setattr(os, "unsetenv", real_unsetenv)
+        raise OSError("unsetenv failed")
+
+    monkeypatch.setattr(os, "unsetenv", failing)
+    with pytest.raises(OSError, match="unsetenv failed"):
+        with S._serial_tape_eval_in_wave():
+            pass
+    assert os.environ.get(ENV) == "0"
+
+
+def test_a_value_replaced_after_a_failed_removal_is_the_users(monkeypatch):
+    monkeypatch.delenv(ENV, raising=False)
+    _fail_one_removal(monkeypatch)
+    os.environ[ENV] = "1"
+    seen = []
+    _run(seen)
+    assert seen and all(v == "1" for v in seen), seen
+    assert os.environ.get(ENV) == "1"
+
+
+def test_a_value_cleared_after_a_failed_removal_gets_the_serial_setting(monkeypatch):
+    monkeypatch.delenv(ENV, raising=False)
+    _fail_one_removal(monkeypatch)
+    del os.environ[ENV]
+    seen = []
+    _run(seen)
+    assert seen and all(v == "0" for v in seen), seen
+    assert ENV not in os.environ
