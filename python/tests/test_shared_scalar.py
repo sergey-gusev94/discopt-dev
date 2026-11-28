@@ -651,3 +651,35 @@ def test_retry_build_is_charged_to_the_feature(monkeypatch):
         monkeypatch.setattr(mc,"build_milp_relaxation",build)
     _,seconds=_incremental_retry(monkeypatch,"1",-1,before_root=slow)
     assert seconds>=.3
+
+
+def test_rows_undone_after_a_failed_lp_do_not_count_as_acted(monkeypatch):
+    import discopt.solvers.milp_simplex as simplex
+    g=ss.Block(0,1,2,1.,0.,0.,1.,0.,1.)
+    milp=MilpRelaxationModel(np.zeros(3),None,None,[(0.,1.)]*3,integrality=None)
+    initial=MilpRelaxationResult(status="optimal",objective=0.,bound=-1.,x=np.array([.5,.25,.25]))
+    def solve(*args,**kw):
+        kw["work"]["iterations"]=1
+        return None,None,None
+    monkeypatch.setattr(simplex,"solve_lp_warm_std",solve)
+    with ss.scope():
+        result,rows,stats=ss.strengthen(milp,[g],initial=initial)
+        state=ss._scope.get()
+        assert stats["rows"]>0 and stats["retained"]==0 and not rows
+        assert state["applicable"]==1 and state["acted"]==0
+
+
+def test_retry_declines_a_lift_the_cold_path_declines(monkeypatch):
+    import discopt._relax.mccormick_lp as mc
+    import sys
+    original=mc._lp_lift_too_large
+    def too_large():
+        # Only the retry's own build is too large; the node's LP is not.
+        def guard(*a):
+            return sys._getframe(1).f_code.co_name=="_shared_scalar_retry_aside" or original(*a)
+        monkeypatch.setattr(mc,"_lp_lift_too_large",guard)
+    off,_=_incremental_retry(monkeypatch,"0",1)
+    monkeypatch.undo()
+    on,_=_incremental_retry(monkeypatch,"1",1,before_root=too_large)
+    # Without the guard the same retry keeps rows and tightens the bound.
+    assert on==off

@@ -1450,6 +1450,8 @@ class MccormickLPRelaxer:
         budget or a failed build spends the attempt without separating. The
         whole retry, build included, is charged to the feature's seconds.
         """
+        import scipy.sparse as sp
+
         from discopt._relax.shared_scalar import _scope
 
         state = _scope.get()
@@ -1478,6 +1480,13 @@ class MccormickLPRelaxer:
             except Exception:
                 # Optional work: the node keeps its incremental result.
                 logger.debug("shared-scalar retry build failed", exc_info=True)
+                self._shared_scalar_done, self._shared_scalar_retry = True, False
+                return False
+            # The cold path's densification guard: a lift too large to solve is
+            # declined there, so the retry declines it too.
+            n_rows = 0 if milp._A_ub is None else _sparse_rows(milp._A_ub)
+            nnz = 0 if milp._A_ub is None else int(sp.csr_matrix(milp._A_ub).nnz)
+            if _lp_lift_too_large(int(np.size(milp._c)), n_rows, nnz):
                 self._shared_scalar_done, self._shared_scalar_retry = True, False
                 return False
             if end is not None:

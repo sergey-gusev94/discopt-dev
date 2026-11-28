@@ -243,7 +243,8 @@ def strengthen(milp, blocks, *, initial=None, deadline=None):
         state = _scope.get()
         if state is not None:
             state["applicable"] = 1
-            state["acted"] |= int(stats["rows"] > 0)
+            # Acted means rows were kept; rows undone after a failed LP do not count.
+            state["acted"] |= int(stats["retained"] > 0)
             state["seconds"] += stats["seconds"]
         print("[sharedscalar] "+" ".join(f"{k}={v}" for k,v in stats.items()),file=sys.stderr)
 
