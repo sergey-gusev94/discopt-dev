@@ -1403,12 +1403,62 @@ class MccormickLPRelaxer:
             self._shared_scalar_root_is_node = node
 
     def _shared_scalar_attempt_due(self, node_lb, node_ub, out_cuts) -> bool:
-        """Whether this LP takes the separator's one attempt: not yet spent, at a root box."""
-        return (
-            self._shared_scalar_enabled
-            and not self._shared_scalar_done
-            and (out_cuts is not None or self._shared_scalar_root_box == (tuple(node_lb), tuple(node_ub)))
-        )
+        """Whether this LP takes the separator's one attempt: not yet spent, at a root box.
+
+        A retry after an invalid-bound refusal is reserved for the tree's root
+        node, so a root cut-pool capture on the probe box cannot take it.
+        """
+        if not self._shared_scalar_enabled or self._shared_scalar_done:
+            return False
+        at_root = self._shared_scalar_root_box == (tuple(node_lb), tuple(node_ub))
+        if self._shared_scalar_retry:
+            return at_root and self._shared_scalar_root_is_node
+        return out_cuts is not None or at_root
+
+    def _shared_scalar_attempt(self, milp, varmap, res, deadline):
+        """Make the separator's attempt on ``milp``; return the result and whether rows were kept.
+
+        A refusal for an invalid objective bound before the root node leaves a
+        retry pending; every other outcome spends the attempt. Kept rows go to
+        the feature's own pool with the base bounds of the blocks they use.
+        """
+        from discopt._relax.shared_scalar import strengthen, _matrix
+        blocks = getattr(milp, "_shared_scalar_blocks", [])
+        res, rows, stats = strengthen(milp, blocks, initial=res, deadline=deadline)
+        refused = stats["stop"] == "objective_bound_invalid"
+        self._shared_scalar_done = not refused or self._shared_scalar_root_is_node
+        self._shared_scalar_retry = not self._shared_scalar_done
+        if rows:
+            n_total = len(milp._c)
+            A, b = _matrix([(c, r, 0) for c, r in rows], n_total)
+            self._shared_scalar_pool = (A, b, column_identities(varmap, n_total, self._n_orig, affine_powers=True))
+            used = {k for c, _ in rows for k, a in c.items() if a}
+            self._shared_scalar_pool_domain = [
+                (g.base, g.base_lower, g.base_upper) for g in blocks if {g.base, g.square, g.cube} & used
+            ]
+        return res, bool(rows)
+
+    def _shared_scalar_retry_aside(self, node_lb, node_ub, abort_deadline, deadline) -> bool:
+        """Retry the attempt on a cold build of its own, used only for its rows.
+
+        The incremental result stays the node's answer unless rows were kept,
+        so a retry that keeps none leaves the solve as it is with the switch off.
+        """
+        try:
+            milp, varmap = build_milp_relaxation(
+                self._model,
+                self._terms,
+                self._disc,
+                bound_override=(
+                    np.asarray(node_lb, dtype=np.float64),
+                    np.asarray(node_ub, dtype=np.float64),
+                ),
+                rlt_level1=self._rlt_applicable,
+                abort_deadline=abort_deadline,
+            )
+        except RelaxationBuildAborted:
+            return False
+        return self._shared_scalar_attempt(milp, varmap, None, deadline)[1]
 
     def solve_at_node(
         self,
@@ -1815,14 +1865,7 @@ class MccormickLPRelaxer:
             and not inherited_cuts
             and self._model_has_composite_lift()
         )
-        # A shared-scalar retry after an invalid-bound refusal needs the cold
-        # path, which separates; a first attempt keeps the normal routing.
-        if (
-            out_cuts is None
-            and not self._rlt_strip_active
-            and self._shared_scalar_pool is None
-            and not (self._shared_scalar_retry and self._shared_scalar_attempt_due(node_lb, node_ub, out_cuts))
-        ):
+        if out_cuts is None and not self._rlt_strip_active and self._shared_scalar_pool is None:
             # #1009: the fast path needs its OWN anchor. The node-wide ``_deadline``
             # below is taken deliberately AFTER the cold build (see its comment), so
             # it does not exist yet here — which is exactly why this path used to run
@@ -1854,7 +1897,14 @@ class MccormickLPRelaxer:
                     # shaped variable, so every such node took the cold path and this
                     # branch could not be reached.
                     self._pool_stats["skipped_separations"] += 1
-                return _fast
+                # A pending shared-scalar retry separates aside; only kept rows
+                # send the node down the cold path, which then replays them.
+                if not (
+                    self._shared_scalar_retry
+                    and self._shared_scalar_attempt_due(node_lb, node_ub, None)
+                    and self._shared_scalar_retry_aside(node_lb, node_ub, abort_deadline, _fast_deadline)
+                ):
+                    return _fast
 
         try:
             # Issue #694 anytime build: ``build_deadline`` (a ``perf_counter`` time,
@@ -2341,28 +2391,8 @@ class MccormickLPRelaxer:
         # the ordinary root pool, whose rows are replayed without a domain check.
         _ss_first_row = None
         if self._shared_scalar_attempt_due(node_lb, node_ub, out_cuts):
-            from discopt._relax.shared_scalar import strengthen, _matrix
             _ss_first_row = 0 if milp._A_ub is None else _sparse_rows(milp._A_ub)
-            res, feature_rows, _ss_stats = strengthen(
-                milp, getattr(milp, "_shared_scalar_blocks", []),
-                initial=res, deadline=_deadline,
-            )
-            # A refusal for an invalid objective bound (an LP solved before root
-            # tightening finished) does not spend the one attempt.
-            _ss_refused = _ss_stats["stop"] == "objective_bound_invalid"
-            self._shared_scalar_done = not _ss_refused or self._shared_scalar_root_is_node
-            self._shared_scalar_retry = not self._shared_scalar_done
-            if feature_rows:
-                # Only the feature's own pool carries its rows, with the base
-                # bounds of the blocks they use. Never enable capture of other families.
-                A, b = _matrix([(c,r,0) for c,r in feature_rows], n_total)
-                self._shared_scalar_pool = (A, b, column_identities(varmap, n_total, self._n_orig, affine_powers=True))
-                used = {k for c, _ in feature_rows for k, a in c.items() if a}
-                self._shared_scalar_pool_domain = [
-                    (g.base, g.base_lower, g.base_upper)
-                    for g in getattr(milp, "_shared_scalar_blocks", [])
-                    if {g.base, g.square, g.cube} & used
-                ]
+            res, _ = self._shared_scalar_attempt(milp, varmap, res, _deadline)
 
         # Capture the rows the separation chain just appended, for the root cut
         # pool. Stated over this node's lifted column space (``n_total`` columns).

@@ -355,7 +355,10 @@ def strengthen(milp, blocks, *, initial=None, deadline=None):
         stats["stop"] = "rounds"
     stats["retained"] = len(rows)
     record()
-    return current if current is not None else initial, [(c, rhs) for c, rhs, _ in rows], stats
+    if not rows:
+        # No row kept: the caller's result stands, as with the switch off.
+        return initial, [], stats
+    return current, [(c, rhs) for c, rhs, _ in rows], stats
 
 
 def _append_native(spec, cuts):

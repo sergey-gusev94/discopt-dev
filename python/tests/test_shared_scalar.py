@@ -491,3 +491,64 @@ def test_refusal_at_the_root_node_spends_the_attempt(monkeypatch):
     assert relaxer._shared_scalar_done and not relaxer._shared_scalar_retry
     relaxer.solve_at_node(*wide,time_limit=20)
     assert len(stops)==2
+
+
+def test_retry_without_rows_leaves_the_incremental_solve_unchanged(monkeypatch,capsys):
+    monkeypatch.setenv("DISCOPT_INCREMENTAL_MC","1")
+    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL","0")
+    monkeypatch.setenv("DISCOPT_ROOT_LP_PROBE_TIGHT","0")
+    monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS","0")
+    def solve(flag):
+        monkeypatch.setenv(ss.FLAG,flag)
+        m=dm.Model()
+        x=m.continuous("x",lb=0,ub=1);y=m.continuous("y",lb=-math.inf,ub=math.inf)
+        m.subject_to(y>=-1);m.subject_to(y<=1)
+        m.minimize(x**2-x**3+1e-3*y)
+        r=m.solve(time_limit=30,threads=1,deterministic=True,max_nodes=20)
+        return r.status,r.objective,r.bound,r.node_count,r.root_bound
+    off=solve("0")
+    capsys.readouterr()
+    on=solve("1")
+    err=capsys.readouterr().err
+    # The retry runs and keeps no row, so the solve is the switch-off solve.
+    assert err.count("stop=objective_bound_invalid")==1 and "retained=0" in err
+    assert "applicable=1 acted=0" in err
+    assert on==off
+
+
+def test_pending_retry_is_reserved_for_the_root_node(monkeypatch):
+    from discopt._relax.mccormick_lp import MccormickLPRelaxer
+    monkeypatch.setenv(ss.FLAG,"1");monkeypatch.setenv("DISCOPT_INCREMENTAL_MC","0")
+    stops=[]
+    original=ss.strengthen
+    def spy(*a,**k):
+        out=original(*a,**k);stops.append(out[2]["stop"]);return out
+    monkeypatch.setattr(ss,"strengthen",spy)
+    relaxer=MccormickLPRelaxer(_wide_objective_model())
+    wide=([0,0,0,-1e17],[1,1,1,1e17]);tight=([0,0,0,-1],[1,1,1,1])
+    relaxer.set_shared_scalar_root(*wide)
+    relaxer.solve_at_node(*wide,time_limit=20)
+    # A root cut-pool capture on the probe box does not take the retry.
+    relaxer.solve_at_node(*wide,time_limit=20,out_cuts=[])
+    assert stops==["objective_bound_invalid"]
+    relaxer.set_shared_scalar_root(*tight,node=True)
+    relaxer.solve_at_node(*tight,time_limit=20)
+    assert len(stops)==2 and relaxer._shared_scalar_pool is not None
+
+
+def test_no_kept_row_returns_the_callers_result(monkeypatch):
+    import discopt.solvers.milp_simplex as simplex
+    from discopt.solvers import SolveStatus
+    g=ss.Block(0,1,2,1.,0.,0.,1.,0.,1.)
+    # An integral relaxation: strengthen re-solves it as an LP, whose point lies
+    # on the graph, so no row separates and the caller's MILP result stands.
+    milp=MilpRelaxationModel(np.zeros(3),None,None,[(0.,1.)]*3,integrality=np.array([0,0,0]))
+    initial=MilpRelaxationResult(status="optimal",objective=1.,bound=1.,safe_bound=1.,x=np.array([.5,.25,.125]))
+    def solve(*args,**kw):
+        kw["work"]["iterations"]=1
+        result=SimpleNamespace(status=SolveStatus.OPTIMAL,x=np.array([.5,.25,.125]),objective=0.,bound=0.)
+        return result,None,SimpleNamespace(safe_bound=0.)
+    monkeypatch.setattr(simplex,"solve_lp_warm_std",solve)
+    result,rows,stats=ss.strengthen(milp,[g],initial=initial)
+    assert not rows and stats["stop"]=="no_cuts"
+    assert result is initial
