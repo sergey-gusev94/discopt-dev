@@ -167,11 +167,14 @@ def _fail_one_removal(monkeypatch):
 def test_a_value_replaced_after_a_failed_removal_is_the_users(monkeypatch):
     monkeypatch.delenv(ENV, raising=False)
     _fail_one_removal(monkeypatch)
-    os.environ[ENV] = "1"
-    seen = []
-    _run(seen)
-    assert seen and all(v == "1" for v in seen), seen
-    assert os.environ.get(ENV) == "1"
+    try:
+        os.environ[ENV] = "1"
+        seen = []
+        _run(seen)
+        assert seen and all(v == "1" for v in seen), seen
+        assert os.environ.get(ENV) == "1"
+    finally:
+        os.environ.pop(ENV, None)
 
 
 def test_a_value_cleared_after_a_failed_removal_gets_the_serial_setting(monkeypatch):
