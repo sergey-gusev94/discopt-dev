@@ -234,6 +234,7 @@ def _marker_model():
 
 def test_marker_line_reports_the_gate_once_per_solve(monkeypatch, capfd):
     monkeypatch.setenv("DISCOPT_POTTS_ELIMINATION", "1")
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     result = _marker_model().solve(time_limit=10)
     assert result.bound_source == "exact_search"
     lines = [ln for ln in capfd.readouterr().out.splitlines() if ln.startswith("[feature]")]
@@ -243,7 +244,8 @@ def test_marker_line_reports_the_gate_once_per_solve(monkeypatch, capfd):
     )
 
 
-def test_marker_line_says_a_refused_model_is_not_applicable(capfd):
+def test_marker_line_says_a_refused_model_is_not_applicable(monkeypatch, capfd):
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     m = dm.Model()
     x = m.continuous("x", lb=0, ub=1)
     y = m.continuous("y", lb=0, ub=1)
@@ -254,7 +256,17 @@ def test_marker_line_says_a_refused_model_is_not_applicable(capfd):
 
 def test_no_marker_line_with_the_switch_off(monkeypatch, capfd):
     monkeypatch.delenv("DISCOPT_POTTS_ELIMINATION", raising=False)
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     _marker_model().solve(time_limit=10)
+    assert "[feature]" not in capfd.readouterr().out
+
+
+def test_no_marker_line_unless_the_harness_asks(monkeypatch, capfd):
+    # stdout belongs to the caller, and ``--format json`` writes its document there.
+    monkeypatch.setenv("DISCOPT_POTTS_ELIMINATION", "1")
+    monkeypatch.delenv("DISCOPT_FEATURE_MARKERS", raising=False)
+    result = _marker_model().solve(time_limit=10)
+    assert result.bound_source == "exact_search"
     assert "[feature]" not in capfd.readouterr().out
 
 

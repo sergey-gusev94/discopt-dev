@@ -16,6 +16,7 @@ from fractions import Fraction
 
 import numpy as np
 
+from discopt._feature_markers import feature_marker
 from discopt.modeling.core import (
     BinaryOp,
     Constant,
@@ -595,8 +596,8 @@ class PottsProof:
 def certify(model, *, deadline):
     """Return a completed source-owned exact optimum or None; never a partial bound.
 
-    Prints the feature's marker line: applicable means the source has the Potts
-    form, acted means a proof is returned.
+    Prints the feature's marker line when ``DISCOPT_FEATURE_MARKERS=1``: applicable
+    means the source has the Potts form, acted means a proof is returned.
     """
     started = time.perf_counter()
     admitted: list[bool] = []
@@ -605,10 +606,11 @@ def certify(model, *, deadline):
         proof = _certify(model, deadline, admitted)
         return proof
     finally:
-        print(
-            f"[feature] name=potts-elimination applicable={int(bool(admitted))} "
-            f"acted={int(proof is not None)} seconds={time.perf_counter() - started:.6f}",
-            flush=True,
+        feature_marker(
+            "potts-elimination",
+            applicable=admitted,
+            acted=proof is not None,
+            seconds=time.perf_counter() - started,
         )
 
 

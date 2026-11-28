@@ -426,6 +426,9 @@ INVENTORY: tuple[tuple[str, str, str, str], ...] = (
     ("discopt._relax.presolve_pipeline", "run_reverse_ad_tightening", "wall", "reverse-AD"),
     ("discopt._relax.presolve_pipeline", "run_root_presolve", "wall", "OBBT"),
     ("discopt.solvers._root_presolve", "tighten_root_bounds_with_fbbt", "wall", "root FBBT"),
+    # An optional exact proof. A short clock in test_912's KNOWN ends it; it then
+    # refuses and the ordinary solve goes on, keeping nothing half-built.
+    ("discopt._relax.potts_elimination", "_certify_potts", "wall", "0.2 s"),
     # --- trivial: linear in model size by construction ------------------------
     (
         "discopt._relax.binary_multilinear_reform",
