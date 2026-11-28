@@ -38,12 +38,20 @@ SCALES = tuple(10**d for d in range(7))
 MARGIN = 100
 
 
+def _report(line):
+    """Write ``line`` to stderr, best-effort: a failed write must not block the
+    result, proved or paid, that the caller publishes."""
+    try:
+        print(line, file=sys.stderr)
+    except Exception:  # noqa: BLE001 - a diagnostic only
+        pass
+
+
 def marker(applicable, acted, elapsed):
     if os.environ.get("DISCOPT_FEATURE_MARKERS", "0") == "1":
-        print(
+        _report(
             f"[feature] name=pedigree-grid applicable={int(applicable)} acted={int(acted)} "
-            f"seconds={elapsed:.9f}",
-            file=sys.stderr,
+            f"seconds={elapsed:.9f}"
         )
 
 
@@ -111,14 +119,10 @@ def optimum(model, p, options, r, z, lower):
     except Exception as exc:  # noqa: BLE001 - any failure keeps the paid result
         _drop_new_caches(model, before)
         reason = str(exc) if isinstance(exc, Refuse) else f"{type(exc).__name__}: {exc}"
-        # A contract failure is reported whether or not markers are on. The
-        # report is best-effort: a failed write must not block the paid result.
+        # A contract failure is reported whether or not markers are on.
         if os.environ.get("DISCOPT_FEATURE_MARKERS", "0") == "1" or reason.startswith(
             "contract failure"
         ):
-            try:
-                print(f"[pedigree-grid] refused: {reason}", file=sys.stderr)
-            except (OSError, ValueError):
-                pass
+            _report(f"[pedigree-grid] refused: {reason}")
     marker(True, proved is not None, time.perf_counter() - started)
     return proved

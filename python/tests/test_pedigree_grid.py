@@ -86,21 +86,51 @@ def test_bound_above_the_incumbent_refuses(capsys):
     assert "[pedigree-grid] refused: contract failure" in capsys.readouterr().err
 
 
-def test_failed_refusal_report_keeps_the_paid_result(monkeypatch):
-    from discopt._relax.pedigree_grid import optimum
+class _FailingStderr:
+    def __init__(self, error):
+        self.error = error
 
-    class BrokenStderr:
-        def write(self, text):
-            raise BrokenPipeError
+    def write(self, text):
+        raise self.error
 
-        def flush(self):
-            raise BrokenPipeError
+    def flush(self):
+        raise self.error
 
-    monkeypatch.delenv("DISCOPT_FEATURE_MARKERS", raising=False)
-    monkeypatch.setattr(sys, "stderr", BrokenStderr())
-    # The contract-failure report is written even with markers off; its failure
-    # must still return None, so the caller publishes the paid result.
-    assert optimum(SimpleNamespace(), _plan([Q(1)]), {}, [1], Q(8), Q(9)) is None
+
+@pytest.mark.parametrize("error", [BrokenPipeError, RuntimeError])
+@pytest.mark.parametrize("markers", ["0", "1"])
+def test_failed_grid_writes_keep_the_paid_result(monkeypatch, markers, error):
+    import time
+
+    import numpy as np
+    from discopt import Model
+    from discopt._relax.pedigree_lifting import plan, publish
+    from discopt.solvers import _publication
+
+    m = Model()
+    x = [m.binary(f"x{i}") for i in range(3)]
+    m.minimize(-1.25 * x[0] + x[1] + 0.5 * x[2])
+    m.subject_to(x[0] ** 2 + x[1] ** 2 + x[2] ** 2 + x[0] * x[2] + x[1] * x[2] <= 1)
+    m.subject_to(x[0] + x[1] + x[2] == 1)
+    p = plan(m, time.perf_counter() + 10)
+    r, z, allowance = np.array([1.0, 0.0, 0.0]), Q(-5, 4), Q(1, 10**6)
+    # The backend's bound, paid + allowance, lies above the checked incumbent:
+    # the grid refuses with a contract failure, reported even with markers off.
+    paid = z - allowance / 2
+
+    def solve():
+        monkeypatch.setattr(_publication, "start_points", lambda *a: [])
+        result = publish(m, p, {}, r, z, paid, Q(0), allowance, 0, 3, "time_limit")
+        return result.status, result.objective, result.bound, result.algorithm_route
+
+    monkeypatch.setenv("DISCOPT_PEDIGREE_GRID", "0")
+    expected = solve()
+    monkeypatch.setenv("DISCOPT_PEDIGREE_GRID", "1")
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", markers)
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "stderr", _FailingStderr(error))
+        assert solve() == expected
+    assert expected[3] == "pedigree-lifting: final checked HiGHS MILP"
 
 
 def test_fixed_zeros_do_not_enter_delta():
