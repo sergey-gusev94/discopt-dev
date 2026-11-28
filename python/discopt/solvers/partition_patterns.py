@@ -819,6 +819,7 @@ def attempt(
         model,
         [float(v) for v in values],
         value,
+        stored=(sign * exact_obj, sign * exact_obj),  # the floats equal the exact point
         gap_tolerance=gap_tolerance,
         abs_gap_tolerance=abs_gap_tolerance,
         starts=start_points(None, None, model),

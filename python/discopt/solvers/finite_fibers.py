@@ -1038,6 +1038,7 @@ def _solve(model, solve_started, time_limit, gap_tolerance, abs_gap_tolerance, a
             model,
             flat,
             _outward(sign * value, upwards=(sign < 0)),
+            stored=(sign * value, sign * value),  # flat equals the exact point
             gap_tolerance=gap_tolerance,
             abs_gap_tolerance=abs_gap_tolerance,
             exact=sign * value,

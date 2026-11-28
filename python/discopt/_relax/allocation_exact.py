@@ -328,6 +328,13 @@ def witness(model, plan, opened):
     return np.array([float(v) for v in values]), objective
 
 
+def stored_objective(model, x):
+    """The exact objective of the binary64 point ``x``, flat over the model's
+    variables, with each coordinate taken exactly as stored."""
+    positions = {id(v): i for i, v in enumerate(model._variables)}
+    return _evaluate(_parse(model._objective_expression(), positions), [Q(float(v)) for v in x])
+
+
 def _parse(expr, positions):
     from .rotated_cone import _Decline, _poly, _Work
 
@@ -480,10 +487,14 @@ def _attempt(opts, record, started, clock):
         evaluator = try_build(checked)
         if evaluator is None:
             raise Refuse("native evaluator")
+        # The witness value is exact for the rational point; the result stores
+        # its binary64 rounding x, whose exact objective the gate also checks.
+        stored = stored_objective(model, x)
         published = exact_optimum(
             checked,
             x,
             bound,
+            stored=(stored, stored),
             gap_tolerance=float(opts["gap_tolerance"]),
             abs_gap_tolerance=opts.get("abs_gap_tolerance"),
             exact=lower,

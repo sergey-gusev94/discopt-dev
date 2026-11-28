@@ -239,7 +239,9 @@ def outside_model():
 
 def test_witness_above_the_published_bound_by_more_than_epsilon_refuses(monkeypatch, capsys):
     """The proved m equals the witness value, but its binary64 rounding lies
-    5 * 2**-32 > 1e-9 below it, so the published pair would not close."""
+    5 * 2**-32 > 1e-9 below it, so the published pair would not close. The
+    shared gate, which compares the stored point's exact objective with the
+    final bound, refuses before the route's own check of the published bound."""
     q = 3.0 * 2**32
     m = dm.Model()
     y = m.binary("y")
@@ -249,7 +251,7 @@ def test_witness_above_the_published_bound_by_more_than_epsilon_refuses(monkeypa
     m.minimize((2.0**24 - q) + 5 * 2.0**-32 * y + q * x * x)
     result, _, err = run_attempt(monkeypatch, capsys, m)
     assert result is None
-    assert "[allocationexact] refused: published bound" in err
+    assert "[allocationexact] refused: publication check" in err
     assert "applicable=1 acted=0" in err
 
 

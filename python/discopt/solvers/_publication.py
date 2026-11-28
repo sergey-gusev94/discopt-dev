@@ -9,6 +9,9 @@ without paying the solver's tolerance allowances only as a proved optimum
   (``verify_point(..., with_objective=True)``);
 * the native objective ``v`` of the witness and the published bound ``m`` satisfy
   ``|v - m| <= min(abs_gap_tolerance, 1e-9)``, compared exactly;
+* so does the exact objective of the stored witness itself, its coordinates
+  taken exactly as the binary64 values the result stores, against the final
+  published bound (after ``m`` moves onto ``v``); the caller supplies it;
 * no known point lies more than that below ``m`` (above it, for a
   maximization);
 * the published pair passes the solver's gap test;
@@ -361,6 +364,7 @@ def _exact_optimum(
     x,
     bound,
     *,
+    stored,
     gap_tolerance,
     abs_gap_tolerance,
     exact=None,
@@ -374,10 +378,14 @@ def _exact_optimum(
     (down for a minimization, up for a maximization). ``exact`` is the proved
     value itself, in model units, when it differs from ``bound``: the witness
     must then lie within the closing gap of both, and start points are compared
-    with ``exact``. The returned objective is
+    with ``exact``. ``stored`` encloses the exact objective of ``x`` itself,
+    each coordinate taken exactly as its binary64 value, in model units: a pair
+    ``(low, high)`` of rationals, ``(v, v)`` when it is known exactly. Binary64
+    pricing cannot see how far it lies from the bound. The returned objective is
     the witness's native objective; the returned bound is ``bound``, moved onto
     the objective when native pricing lies a few units in the last place on its
-    far side, so the pair is ordered. ``evaluator`` is the native evaluator of
+    far side, so the pair is ordered. The whole enclosure must lie within the
+    closing gap of that returned bound. ``evaluator`` is the native evaluator of
     ``model`` to use; None selects the default one.
     """
     from discopt.modeling.core import ObjectiveSense
@@ -412,6 +420,9 @@ def _exact_optimum(
     if any(_start_beats(model, p, reference, epsilon, maximize, evaluator) for p in starts):
         return None
     published = max(bound, objective) if maximize else min(bound, objective)
+    low, high = (Fraction(end) for end in stored)
+    if not low <= high or max(high - Fraction(published), Fraction(published) - low) > epsilon:
+        return None  # the stored point's exact objective is not within the gap
     from discopt.solver import _gap_values_converged, _resolve_abs_gap_tolerance
 
     upper, lower = (published, objective) if maximize else (objective, published)

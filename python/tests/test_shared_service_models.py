@@ -408,17 +408,59 @@ def test_stored_point_must_meet_the_optimum_exactly():
     optimum, choice = sp.prove(source, sp.Work(time.perf_counter() + 60))
     assert optimum == 0
     flat = np.asarray([float(v) for v in sp.point(source, choice)])
-    assert sp._evaluate(source.objective, [Q(v) for v in flat]) - optimum == Q(1, 2**24)
-    # The shared gate alone, which prices the point in binary64, would publish it.
-    assert exact_optimum(
-        model, flat, 0.0, gap_tolerance=1e-4, abs_gap_tolerance=None, exact=optimum, starts=[]
-    )
+    stored = sp._evaluate(source.objective, [Q(v) for v in flat])
+    assert stored - optimum == Q(1, 2**24)
+    # Binary64 pricing alone would publish it; the stored objective refuses it.
+    options = dict(gap_tolerance=1e-4, abs_gap_tolerance=None, exact=optimum, starts=[])
+    assert exact_optimum(model, flat, 0.0, stored=(optimum, optimum), **options)
+    assert exact_optimum(model, flat, 0.0, stored=(stored, stored), **options) is None
     assert sp.try_solve(model, (), {"time_limit": 60.0, "threads": 1}) is None
     # The solve continues on the ordinary route, as with the switch off.
     code = """
         import json
         from test_shared_service_models import rounding_model
         r = rounding_model().solve(time_limit=60, threads=1)
+        print(json.dumps([r.status, r.objective, r.bound]))
+    """
+    on, off = _run(code), _run(code, switch="0")
+    assert "name=shared-service-models applicable=1 acted=0 " in on
+    assert on.splitlines()[-1] == off.splitlines()[-1]
+
+
+def one_station_model():
+    """One item and one station whose two legs of rounding add up past 1e-9.
+
+    The stored point's exact objective lies 3.9e-10 above the exact optimum
+    44/9 * 1e6 + 16777216, and rounding the bound down adds 8.3e-10: each leg
+    is within the 1e-9 gap, their sum of 1.22e-9 is not.
+    """
+    m = discopt.Model()
+    z = m.binary("z")
+    s = m.continuous("s", lb=0, ub=10)
+    ts = [m.continuous(f"t{k}", lb=0, ub=1) for k in range(2)]
+    ys = [m.binary(f"y{k}") for k in range(2)]
+    for t, y in zip(ts, ys):
+        m.subject_to(s * t + t - s <= 0)
+        m.subject_to(t - y <= 0)
+    m.subject_to(ys[0] + ys[1] <= 1)
+    m.subject_to(44 * z - 53 * ts[0] - 53 * ts[1] <= 0)
+    m.subject_to(z == 1)
+    m.minimize(1000000 * s + 16777216 * z + ys[1])
+    return m
+
+
+def test_stored_objective_must_close_on_the_final_published_bound():
+    source = sp.capture(one_station_model())
+    optimum, choice = sp.prove(source, sp.Work(time.perf_counter() + 60))
+    assert optimum == Q(44, 9) * 10**6 + 16777216
+    stored = sp._evaluate(source.objective, [Q(float(v)) for v in sp.point(source, choice)])
+    bound = sp._down(optimum)
+    assert stored - optimum <= Q(1, 10**9) and optimum - Q(bound) <= Q(1, 10**9)
+    assert stored - Q(bound) > Q(1, 10**9)
+    code = """
+        import json
+        from test_shared_service_models import one_station_model
+        r = one_station_model().solve(time_limit=60, threads=1)
         print(json.dumps([r.status, r.objective, r.bound]))
     """
     on, off = _run(code), _run(code, switch="0")

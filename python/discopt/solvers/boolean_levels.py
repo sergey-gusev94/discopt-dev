@@ -532,6 +532,7 @@ def try_solve_levels(
             model,
             flat,
             sign * minimum_float,
+            stored=(actual, actual),  # flat equals the exact point
             gap_tolerance=gap_tolerance,
             abs_gap_tolerance=abs_gap_tolerance,
             starts=start_points(None, None, model),

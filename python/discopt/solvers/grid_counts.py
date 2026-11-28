@@ -486,6 +486,7 @@ def _solve_grid_counts(
             model,
             [float(v) for v in point],
             value,
+            stored=(exact, exact),  # a 0/1 point, stored exactly
             gap_tolerance=gap_tolerance,
             abs_gap_tolerance=abs_gap_tolerance,
             starts=starts,

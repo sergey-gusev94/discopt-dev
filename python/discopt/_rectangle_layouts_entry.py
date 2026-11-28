@@ -116,6 +116,7 @@ def prepare(entry):
             checked_model,
             np.asarray(x),
             bound,
+            stored=(value, value),
             gap_tolerance=float(entry["gap_tolerance"]),
             abs_gap_tolerance=entry.get("abs_gap_tolerance"),
             exact=lower,

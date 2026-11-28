@@ -942,8 +942,8 @@ def _prepare(state):
             transported = precision_certificate(bound, exact_value, verdict.objective,
                                                  incumbent, absolute, relative)
             published = _publication.exact_optimum(
-                model, point, transported, gap_tolerance=relative,
-                abs_gap_tolerance=absolute, starts=state.starts,
+                model, point, transported, stored=(exact_value, exact_value),
+                gap_tolerance=relative, abs_gap_tolerance=absolute, starts=state.starts,
             )
             require(published is not None, "exact publication or known-point guard")
             work.charge()

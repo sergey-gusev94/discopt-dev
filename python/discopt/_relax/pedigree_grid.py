@@ -98,6 +98,7 @@ def optimum(model, p, options, r, z, lower):
             model,
             r,
             flip * -up(-m),  # m rounded outward, in model units
+            stored=(flip * z, flip * z),  # r is stored exactly: its entries are 0 or 1
             gap_tolerance=float(options.get("gap_tolerance", 1e-4)),
             abs_gap_tolerance=options.get("abs_gap_tolerance"),
             exact=flip * m,
