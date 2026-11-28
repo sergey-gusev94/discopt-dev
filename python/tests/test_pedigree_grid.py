@@ -97,9 +97,11 @@ class _FailingStderr:
         raise self.error
 
 
+@pytest.mark.parametrize("logging_on", [False, True])
 @pytest.mark.parametrize("error", [BrokenPipeError, RuntimeError])
 @pytest.mark.parametrize("markers", ["0", "1"])
-def test_failed_grid_writes_keep_the_paid_result(monkeypatch, markers, error):
+def test_failed_grid_writes_keep_the_paid_result(monkeypatch, markers, error, logging_on):
+    import logging
     import time
 
     import numpy as np
@@ -128,8 +130,24 @@ def test_failed_grid_writes_keep_the_paid_result(monkeypatch, markers, error):
     monkeypatch.setenv("DISCOPT_PEDIGREE_GRID", "1")
     monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", markers)
     with monkeypatch.context() as patch:
-        patch.setattr(sys, "stderr", _FailingStderr(error))
-        assert solve() == expected
+        broken = _FailingStderr(error)
+        patch.setattr(sys, "stderr", broken)
+        if logging_on:
+            # The debug line about the failed write goes to the same broken
+            # stream; logging's own error report then raises again.
+            from discopt._relax import pedigree_grid
+
+            logger, level = pedigree_grid._logger, pedigree_grid._logger.level
+            handler = logging.StreamHandler()
+            patch.setattr(logging, "raiseExceptions", True)
+            logger.addHandler(handler)
+            logger.setLevel(logging.DEBUG)
+        try:
+            assert solve() == expected
+        finally:
+            if logging_on:
+                logger.removeHandler(handler)
+                logger.setLevel(level)
     assert expected[3] == "pedigree-lifting: final checked HiGHS MILP"
 
 

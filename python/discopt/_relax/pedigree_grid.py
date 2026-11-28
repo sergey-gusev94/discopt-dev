@@ -29,6 +29,7 @@ stays at most 1% of the grid step.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import sys
@@ -47,7 +48,9 @@ def _report(line):
     try:
         print(line, file=sys.stderr)
     except Exception as exc:  # noqa: BLE001 - a diagnostic only
-        _logger.debug("pedigree-grid line not written: %s: %s", type(exc).__name__, exc)
+        # A logging handler can write to the same broken stream.
+        with contextlib.suppress(Exception):
+            _logger.debug("pedigree-grid line not written: %s: %s", type(exc).__name__, exc)
 
 
 def marker(applicable, acted, elapsed):
