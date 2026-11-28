@@ -1808,6 +1808,45 @@ def test_an_evaluator_cached_by_the_fallback_withdraws_the_kept_bound(monkeypatc
     assert result.bound == fallback_bound and result.root_bound is None
 
 
+def test_the_fallback_root_bound_replaces_a_withdrawn_one_under_the_kept_incumbent(
+    monkeypatch,
+):
+    # min 13 + x - y with x = y. The transformed solve finds 13 with a root bound of
+    # 12, but its paid bound no longer closes the gap. The fallback caches a JAX
+    # evaluator, which withdraws both kept bounds, and proves 11 with a root bound
+    # of 10. The kept incumbent wins; the fallback's root bound and root time stay,
+    # with the root gap taken against 13.
+    from discopt._tape_nlp_evaluator import make_evaluator
+
+    monkeypatch.setenv("DISCOPT_NLP_EVAL", "jax")
+    original = dm.Model()
+    x, y = original.binary("x"), original.binary("y")
+    original.subject_to(x == y)
+    original.minimize(13 + x - y)
+    fallbacks = []
+
+    def solve(model, **options):
+        if model is not original:
+            result = _result({v.name: 0 for v in model._variables}, objective=13, bound=13)
+            result.root_bound, result.root_time = 12.0, 0.1
+            return result
+        make_evaluator(original)
+        result = _result(None, status="node_limit", objective=None, bound=11.0, nodes=1)
+        result.root_bound, result.root_time = 10.0, 0.2
+        fallbacks.append(result)
+        return result
+
+    result = _attempt(_entry(original, gap_tolerance=1e-9), solve, abs_gap_tolerance=1e-9)
+    assert len(fallbacks) == 1
+    assert result.solver_stats["binary_aliases/refused"] == "paid bound does not close the gap"
+    assert (
+        result.solver_stats["binary_aliases/withheld"] == "cached evaluator of unverified precision"
+    )
+    assert (result.objective, result.bound) == (13, 11.0)
+    assert result.root_bound == 10.0 and result.root_gap == pytest.approx(3 / 13)
+    assert result.root_time == fallbacks[0].root_time
+
+
 def test_a_withdrawn_uncertified_bound_leaves_the_remaining_budget_to_the_fallback(
     monkeypatch,
 ):

@@ -1258,10 +1258,15 @@ def _pay_root_bound(result: SolveResult, paid, maximize: bool) -> None:
     ):
         root = None
     result.root_bound = None if root is None else paid(root)
-    result.root_gap = None
-    if result.root_bound is not None and result.objective is not None:
-        objective = float(result.objective)
-        result.root_gap = abs(objective - result.root_bound) / max(1.0, abs(objective))
+    result.root_gap = _root_gap(result.objective, result.root_bound)
+
+
+def _root_gap(objective, root_bound) -> float | None:
+    """``SolveResult.root_gap``: the root bound's relative gap to the incumbent."""
+    if objective is None or root_bound is None:
+        return None
+    objective = float(objective)
+    return abs(objective - root_bound) / max(1.0, abs(objective))
 
 
 def _withhold_bounds(
@@ -1375,14 +1380,24 @@ def _merge(kept: SolveResult, fallback, original: Model):
     from discopt.solver import _merge_route_and_fallback
 
     fallback_status = fallback.status
-    merged = _merge_route_and_fallback(kept, fallback, _is_maximize(original))
+    maximize = _is_maximize(original)
+    merged = _merge_route_and_fallback(kept, fallback, maximize)
     if (
         merged.objective is not None
         and merged.bound is not None
-        and _past(merged.bound, merged.objective, _is_maximize(original))
+        and _past(merged.bound, merged.objective, maximize)
     ):
         merged._set_bound(None, valid=False)
         merged.gap, merged.gap_certified = None, False
+    root = fallback.root_bound
+    if merged is kept and kept.root_bound is None and root is not None:
+        # The kept root bound was withdrawn or never existed. The fallback's root
+        # bound was proved on the original: it is reported with its own time and a
+        # gap against the incumbent that won, unless it is past that incumbent.
+        root = float(root)
+        if merged.objective is None or not _past(root, float(merged.objective), maximize):
+            merged.root_bound, merged.root_time = root, fallback.root_time
+            merged.root_gap = _root_gap(merged.objective, root)
     if merged.objective is not None and not merged.gap_certified:
         # The attempt ended where the fallback ended, but holds an incumbent.
         merged.status = (
