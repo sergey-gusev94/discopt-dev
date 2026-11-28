@@ -36571,6 +36571,11 @@ _NLP_NOT_STARTED_STATUS = -4
 
 
 _POUNCE_PARALLEL_EVAL_ENV = "POUNCE_NL_PARALLEL_EVAL"
+#: Waves that run with the variable set by :func:`_serial_tape_eval_in_wave`, and
+#: the lock that guards this count and the variable's changes. Waves can overlap
+#: on different threads (discopt's thread backend, user threads).
+_SERIAL_EVAL_WAVES = 0
+_SERIAL_EVAL_LOCK = threading.Lock()
 
 
 @contextlib.contextmanager
@@ -36593,21 +36598,34 @@ def _serial_tape_eval_in_wave():
     busy with whole instances -- and pounce documents the serial and parallel
     walks as bit-identical (``nl_reader.rs``, ``hess_flat_parallel``), so this
     changes no number, only which thread computes it. pounce reads the variable
-    per evaluation; it is set only for the wave, while no other discopt thread
-    is evaluating, and restored afterwards. A value the user already set is
-    left alone: it is pounce's own measurement lever.
+    per evaluation; it is set only while waves run and removed afterwards. A
+    value the user already set is left alone: it is pounce's own measurement
+    lever.
 
     The real fix is upstream (pounce should not hold the GIL and a borrow across
     a nested ``par_iter``); this keeps discopt's waves off that path meanwhile.
+
+    Overlapping waves share the setting: the first one decides whether the
+    variable is the user's and sets it, the last one to exit removes it. The
+    lock is held only while the count and the variable change, not during the
+    batch.
     """
-    if _POUNCE_PARALLEL_EVAL_ENV in os.environ:
+    global _SERIAL_EVAL_WAVES
+    with _SERIAL_EVAL_LOCK:
+        joined = _SERIAL_EVAL_WAVES > 0 or _POUNCE_PARALLEL_EVAL_ENV not in os.environ
+        if joined:
+            _SERIAL_EVAL_WAVES += 1
+            os.environ[_POUNCE_PARALLEL_EVAL_ENV] = "0"
+    if not joined:
         yield
         return
-    os.environ[_POUNCE_PARALLEL_EVAL_ENV] = "0"
     try:
         yield
     finally:
-        os.environ.pop(_POUNCE_PARALLEL_EVAL_ENV, None)
+        with _SERIAL_EVAL_LOCK:
+            _SERIAL_EVAL_WAVES -= 1
+            if _SERIAL_EVAL_WAVES == 0:
+                os.environ.pop(_POUNCE_PARALLEL_EVAL_ENV, None)
 
 
 def _solve_nlp_batch_by_deadline(

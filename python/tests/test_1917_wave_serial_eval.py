@@ -77,3 +77,35 @@ def test_user_setting_is_left_alone(monkeypatch, user_value):
     _run(seen)
     assert seen and all(v == user_value for v in seen), seen
     assert os.environ.get(ENV) == user_value
+
+
+def test_overlapping_waves_keep_the_setting_until_the_last_exits(monkeypatch):
+    monkeypatch.delenv(ENV, raising=False)
+    a, b = S._serial_tape_eval_in_wave(), S._serial_tape_eval_in_wave()
+    a.__enter__()
+    b.__enter__()
+    a.__exit__(None, None, None)
+    assert os.environ.get(ENV) == "0", "B lost the setting while still active"
+    b.__exit__(None, None, None)
+    assert ENV not in os.environ
+
+
+def test_overlapping_waves_leave_the_users_setting_alone(monkeypatch):
+    monkeypatch.setenv(ENV, "1")
+    a, b = S._serial_tape_eval_in_wave(), S._serial_tape_eval_in_wave()
+    a.__enter__()
+    b.__enter__()
+    assert os.environ.get(ENV) == "1"
+    a.__exit__(None, None, None)
+    b.__exit__(None, None, None)
+    assert os.environ.get(ENV) == "1"
+
+
+def test_a_raising_wave_inside_another_keeps_the_outer_setting(monkeypatch):
+    monkeypatch.delenv(ENV, raising=False)
+    with S._serial_tape_eval_in_wave():
+        with pytest.raises(RuntimeError):
+            with S._serial_tape_eval_in_wave():
+                raise RuntimeError("wave failed")
+        assert os.environ.get(ENV) == "0"
+    assert ENV not in os.environ
