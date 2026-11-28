@@ -440,13 +440,16 @@ def _transfer_allowance(
     factor below 1.001 by which the products of a near point exceed it. The payer
     adds the private objective's rounding band.
 
-    An accepted point whose rounding breaks a strict relation made with the
-    per-test margin of :func:`_strict_relations` is compared with ``y*``: the
-    point with its magnitudes and signs that keep the relations. ``P`` prices
-    ``y`` no lower than ``y*``, and ``y*`` lies within ``eps`` of a binary point
-    ``r*`` that keeps the relations, so the same expansion bounds
-    ``P(r*) - P(y*)``. That margin is used only when ``F = P`` on the box. With
-    the global margin, such a point prices above a kept binary point.
+    An accepted point ``y`` whose rounding breaks a strict relation made with
+    the per-test margin of :func:`_strict_relations` is covered in two steps.
+    First, exactly: let ``y*`` be a point with ``y``'s magnitudes and a sign
+    vector minimizing ``P`` at those magnitudes. It keeps every relation, so
+    ``P(y) >= P(y*)``, and ``y*`` lies within ``eps`` of a binary point ``r*``
+    that keeps the relations, so the same expansion bounds ``P(r*) - P(y*)``.
+    Second, the native evaluation error at ``y`` itself, which the rounding
+    term pays as for any covered point. That margin is used only when
+    ``F = P`` on the box. With the global margin, such a point prices above a
+    kept binary point.
 
     The allowance never exceeds :func:`_dominance_shift`, which bounds how far
     any accepted point prices below its rounding, and is that value when the
@@ -607,25 +610,30 @@ def _strict_relations(
     The solver also accepts points within the integrality tolerance of a
     binary point, so each test must hold with a margin. Two margins are used.
 
-    With ``eps``, each test is widened by itself, as in SCIP. A coordinate
-    within ``eps`` of a bit has the spin z_i = s_i*m_i, with a sign s_i and a
-    magnitude m_i in [1 - 2*eps, 1 + 2*eps]. For fixed magnitudes, 4*F is
-    exactly the spin model with fields H_i*m_i and couplings q_ij*m_i*m_j,
-    and after the substitutions each reduced field or coupling is a signed sum
-    of such terms. It lies within delta = (1 + 2*eps)**2 - 1 times its weight
-    of its nominal value, where the weight sums the magnitudes of the original
-    H and q folded into it. A test therefore passes only when it holds by more
-    than delta times the coordinate's field weight plus its edge weights: then
-    the flip improves F for every magnitude vector, and induction over the
-    reductions holds as for the nominal cube. Hence every accepted point ``y``
-    prices no lower under F than ``y*``, the point with ``y``'s magnitudes and
-    signs that keep every relation, and ``y*`` lies within ``eps`` of a binary
-    point that keeps them, which the transfer pays for
-    (:func:`_transfer_allowance`). An edge whose nominal value cancels keeps
-    its weight, so it stays. The argument needs free coordinates whose spins
-    all move: ``fixed`` must be empty, since a substituted declared bit hides
-    contributions that move off the bit. The caller also keeps ``F`` equal to
-    the source off the binary points, with no product with a repeated factor.
+    With ``eps``, each test gets the same per-test widening as SCIP, with
+    delta also on fields. A coordinate within ``eps`` of a bit has the spin
+    z_i = s_i*m_i, with a sign s_i and a magnitude m_i in [1 - 2*eps, 1 + 2*eps].
+    For fixed magnitudes, 4*F is exactly the spin model with fields H_i*m_i and
+    couplings q_ij*m_i*m_j, and after the substitutions each reduced field or
+    coupling is a signed sum of such terms. It lies within
+    delta = (1 + 2*eps)**2 - 1 times its weight of its nominal value, where the
+    weight sums the magnitudes of the original H and q folded into it. A test
+    therefore passes only when it holds by more than delta times the
+    coordinate's field weight plus its edge weights: then the flip improves F
+    for every magnitude vector, and induction over the reductions holds as for
+    the nominal cube. So at any magnitudes, every sign vector that minimizes F
+    keeps every relation. For an accepted point ``y``, let ``y*`` be a point
+    with ``y``'s magnitudes and a sign vector minimizing F at those magnitudes;
+    it keeps every relation, ``F(y) >= F(y*)`` exactly, and ``y*`` lies within
+    ``eps`` of a binary point that keeps the relations, which the transfer
+    pays for (:func:`_transfer_allowance`). An edge whose nominal value cancels
+    keeps its weight, so it stays. The argument needs free coordinates whose
+    spins all move: ``fixed`` must be empty, since a substituted declared bit
+    hides contributions that move off the bit. The caller also keeps ``F``
+    equal to the source off the binary points, with no product with a
+    repeated factor.
+
+    The comparison products are held to the size limit of every other number.
 
     Without ``eps``, a reduction is made only when the flip improves ``F`` by
     more than ``shift``. A point the solver accepts near a removed binary
@@ -715,8 +723,9 @@ def _strict_relations(
             continue
         hi = field[i]
         if widen:
-            margin = num * (field_weight[i] + edge_weight[i])
-            passes = (abs(hi) - radius[i]) * den > margin
+            # The scaled products are held to the same size limit as every number.
+            margin = checked(num * checked(field_weight[i] + edge_weight[i]))
+            passes = checked(checked(abs(hi) - radius[i]) * den) > margin
         else:
             passes = abs(hi) - radius[i] > need
         if passes:
@@ -760,7 +769,7 @@ def _strict_relations(
             continue
         remainder = checked(radius[i] - best_abs)
         if widen:
-            if (best_abs - checked(abs(hi) + remainder)) * den <= margin:
+            if checked(checked(best_abs - checked(abs(hi) + remainder)) * den) <= margin:
                 continue
         elif best_abs - checked(abs(hi) + remainder) <= need:
             continue
@@ -1205,9 +1214,11 @@ def _pay_bound(result: SolveResult, plan: Plan, original: Model, tolerances: tup
     below its rounding, and the private search's own pricing errs by up to
     ``plan.objective_rounding``. A point whose rounding breaks a strict relation
     is covered by the margin of :func:`_strict_relations`: with the per-test
-    margin it prices no lower than a point within the integrality tolerance of a
-    kept binary point, which the allowance covers (:func:`_transfer_allowance`);
-    with the global margin it prices above a kept binary point. With endpoint
+    margin, its exact price is no lower than that of a point within the
+    integrality tolerance of a kept binary point, and the allowance covers that
+    point's displacement and the native evaluation error at the original point
+    (:func:`_transfer_allowance`); with the global margin it prices above a
+    kept binary point. With endpoint
     rows a bound is transferred only when no accepted point rounds to one
     (:func:`_rows_exact_at_bits`). The paid bound is rounded outward, and the
     certificate is decided again at the caller's tolerances.

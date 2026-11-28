@@ -1994,6 +1994,102 @@ def test_a_cancelled_edge_keeps_its_weight():
     assert _magnitudes_keep_an_optimum(poly, 3, relations, eps, []) is not None
 
 
+def test_a_cancelled_edge_stays_in_the_adjacency():
+    # The bond x0 = x1 cancels the edges 0-2 and 1-2 into a nominal zero. Removing
+    # that zero edge from the adjacency loses its weight after the next alias,
+    # and at magnitudes (0.9, 1.1, 1, 1) the best kept value becomes -49, not -50.
+    budget = aliases._Budget(time.perf_counter(), 60.0)
+    eps = Fraction(1, 20)
+    poly = {
+        (0,): Fraction(490),
+        (1,): Fraction(460),
+        (2,): Fraction(150),
+        (3,): Fraction(151),
+        (0, 1): Fraction(-1000),
+        (0, 2): Fraction(20),
+        (1, 2): Fraction(-20),
+        (2, 3): Fraction(-300),
+    }
+    relations = aliases._strict_relations(poly, 4, {}, budget, eps=eps)
+    assert relations
+    magnitudes = (Fraction(9, 10), Fraction(11, 10), Fraction(1), Fraction(1))
+    assert _magnitudes_keep_an_optimum(poly, 4, relations, eps, [magnitudes]) is not None
+
+
+def test_the_widening_comparison_respects_the_size_limit():
+    # The scaled comparison products are numbers too: a field of 2**491 times the
+    # widening's denominator exceeds 512 bits, so the kernel refuses.
+    budget = aliases._Budget(time.perf_counter(), 60.0)
+    eps = aliases._INTEGRALITY_TOLERANCE
+    with pytest.raises(aliases._Refusal, match="coefficient size"):
+        aliases._strict_relations({(0,): Fraction(2**490)}, 1, {}, budget, eps=eps)
+    assert aliases._strict_relations({(0,): Fraction(2**300)}, 1, {}, budget, eps=eps) == [
+        (0, None, 0)
+    ]
+
+
+def _raw_price(model, point):
+    """The native price of an accepted point as given, not at its rounding."""
+    from discopt._tape_nlp_evaluator import make_evaluator
+    from discopt.validation.feasibility import verify_point
+
+    point = np.asarray(point, dtype=float)
+    assert verify_point(model, point).ok
+    return float(make_evaluator(model.clone()).evaluate_objective(point))
+
+
+def test_the_transfer_pays_a_repeated_factor_at_an_accepted_point():
+    # -x*x fixes x = 1. At the accepted x = 1 + 2**-17 the source prices
+    # -(1 + 2**-17)**2, below what the idempotent form's slope term pays.
+    model = dm.Model()
+    x = model.binary("x")
+    model.minimize(-x * x)
+    plan = aliases.prepare(model)
+    assert plan is not None and plan.relations == [(0, None, 1)]
+    assert aliases._payer(plan, model)(-1.0) <= _raw_price(model, [1 + 2**-17])
+
+
+def test_the_transfer_pays_the_pair_term_at_an_accepted_point():
+    # With x = y = 1 declared, the plan fixes z = 1. At x = y = z just below
+    # 1 + 1e-5 the product (x - 1)*(y - 1) moves the price by eps**2 beyond
+    # the slope term.
+    model = dm.Model()
+    x, y, z = model.binary("x"), model.binary("y"), model.binary("z")
+    x.lb = y.lb = 1
+    model.minimize(-z - (x - 1) * (y - 1))
+    plan = aliases.prepare(model)
+    assert plan is not None and (2, None, 1) in plan.relations
+    near = np.nextafter(1 + 1e-5, 1.0)
+    assert aliases._payer(plan, model)(-1.0) <= _raw_price(model, [near, near, near])
+
+
+def test_paid_bound_covers_the_tolerance_box_at_a_large_tolerance(monkeypatch):
+    # At eps = 1/20 the allowance no longer absorbs an error of the kernel. The
+    # nominal tests also fix x2 = 0 here, and the paid bound then lies above the
+    # price of a point within eps of a binary point.
+    eps = Fraction(1, 20)
+    monkeypatch.setattr(aliases, "_INTEGRALITY_TOLERANCE", eps)
+    model = dm.Model()
+    x0, x1, x2 = model.binary("x0"), model.binary("x1"), model.binary("x2")
+    model.minimize(-16 * x1 + x2 + 31 * x0 * x1 + 56 * x0 * x2)
+    plan = aliases.prepare(model)
+    assert plan is not None and plan.kind == "strict" and plan.relations
+    names = [var.name for var in model._variables]
+    source = model._objective.expression
+    optimum = min(
+        _value(source, dict(zip(names, bits)))
+        for bits in product((0, 1), repeat=3)
+        if _keeps(plan.relations, bits)
+    )
+    assert float(optimum) == optimum
+    extreme = min(
+        _value(source, {name: bit + sign * eps for name, bit, sign in zip(names, bits, signs)})
+        for bits in product((0, 1), repeat=3)
+        for signs in product((-1, 1), repeat=3)
+    )
+    assert Fraction(aliases._payer(plan, model)(float(optimum))) <= extreme
+
+
 @pytest.mark.parametrize(
     "build", [_strict_model, lambda: _strict_model(maximize=True), _local_margin_model]
 )
