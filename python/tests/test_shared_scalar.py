@@ -449,3 +449,23 @@ def test_pending_attempt_is_not_skipped_by_the_incremental_path(monkeypatch,caps
     assert "stop=objective_bound_invalid" in err
     assert "applicable=1 acted=1" in err
     assert r.bound is not None and r.bound<=-4/27-1e-3+1e-6
+
+
+def test_pair_free_probe_keeps_the_incremental_path(monkeypatch):
+    import discopt._relax.mccormick_lp as mc
+    monkeypatch.setenv("DISCOPT_INCREMENTAL_MC","1")
+    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL","0")
+    monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS","0")
+    builds=[]
+    original=mc.build_milp_relaxation
+    monkeypatch.setattr(mc,"build_milp_relaxation",lambda *a,**k: builds.append(1) or original(*a,**k))
+    def solve(flag):
+        monkeypatch.setenv(ss.FLAG,flag)
+        builds.clear()
+        m=dm.Model();x=m.continuous("x",lb=0,ub=1);y=m.continuous("y",lb=0,ub=1)
+        m.subject_to(x+2*y==1);m.minimize(x**2+y**2-3*x*y)
+        r=m.solve(time_limit=30,threads=1,deterministic=True,max_nodes=20)
+        return (r.status,r.objective,r.bound,r.node_count,r.root_bound),len(builds)
+    off,on=solve("0"),solve("1")
+    assert off[1]>0
+    assert on==off

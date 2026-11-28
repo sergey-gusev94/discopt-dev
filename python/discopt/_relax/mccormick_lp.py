@@ -623,6 +623,9 @@ class MccormickLPRelaxer:
         self._model = model
         self._shared_scalar_enabled = __import__("os").environ.get("DISCOPT_SHARED_SCALAR_CUBIC_CUTS", "0") == "1"
         self._shared_scalar_done = False
+        # Set when an attempt was refused for an invalid objective bound, so the
+        # next root LP must take the separating cold path to retry it.
+        self._shared_scalar_retry = False
         self._shared_scalar_root_box = None
         self._shared_scalar_pool = None
         self._shared_scalar_pool_domain = None
@@ -1809,12 +1812,13 @@ class MccormickLPRelaxer:
             and not inherited_cuts
             and self._model_has_composite_lift()
         )
-        # A pending shared-scalar attempt needs the cold path, which separates.
+        # A shared-scalar retry after an invalid-bound refusal needs the cold
+        # path, which separates; a first attempt keeps the normal routing.
         if (
             out_cuts is None
             and not self._rlt_strip_active
             and self._shared_scalar_pool is None
-            and not self._shared_scalar_attempt_due(node_lb, node_ub, out_cuts)
+            and not (self._shared_scalar_retry and self._shared_scalar_attempt_due(node_lb, node_ub, out_cuts))
         ):
             # #1009: the fast path needs its OWN anchor. The node-wide ``_deadline``
             # below is taken deliberately AFTER the cold build (see its comment), so
@@ -2342,7 +2346,8 @@ class MccormickLPRelaxer:
             )
             # A refusal for an invalid objective bound (an LP solved before root
             # tightening finished) does not spend the one attempt.
-            self._shared_scalar_done = _ss_stats["stop"] != "objective_bound_invalid"
+            self._shared_scalar_retry = _ss_stats["stop"] == "objective_bound_invalid"
+            self._shared_scalar_done = not self._shared_scalar_retry
             if feature_rows:
                 # Only the feature's own pool carries its rows, with the base
                 # bounds of the blocks they use. Never enable capture of other families.
