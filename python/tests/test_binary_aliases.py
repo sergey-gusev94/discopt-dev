@@ -2,6 +2,7 @@
 
 import builtins
 import collections
+import contextvars
 import inspect
 import logging
 import sys
@@ -1932,9 +1933,11 @@ def test_published_bounds_are_registered_for_the_final_incumbent_check(monkeypat
         _publication.close_feature_bounds(model)
     assert recorded == [("binary-aliases", value), ("binary-aliases", value - 1)]
     # Outside an open record nothing is registered, and the bounds are withdrawn.
+    # An empty context has no record, even one another test left open.
     orphan = _result(point, objective=value, bound=value)
     orphan.root_bound = value
-    assert aliases._withhold_bounds(orphan, model, []) == "bound not registered"
+    withheld = contextvars.Context().run(aliases._withhold_bounds, orphan, model, [])
+    assert withheld == "bound not registered"
     assert orphan.bound is None and not orphan.bound_valid and orphan.root_bound is None
     assert not orphan.gap_certified and orphan.status == "feasible"
 
