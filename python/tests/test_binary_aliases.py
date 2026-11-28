@@ -2,6 +2,7 @@
 
 import builtins
 import collections
+import contextvars
 import inspect
 import logging
 import sys
@@ -142,8 +143,17 @@ def _entry(model, **changes):
 
 
 def _attempt(entry, solve, abs_gap_tolerance=1e-6):
-    """One alias attempt, by default at the default absolute gap tolerance."""
-    return aliases.solve_with_binary_aliases(entry, solve, abs_gap_tolerance)
+    """One alias attempt, by default at the default absolute gap tolerance.
+
+    As in ``solve_model``, a record of feature bounds is open around it.
+    """
+    from discopt.solvers import _publication
+
+    _publication.open_feature_bounds(entry["model"])
+    try:
+        return aliases.solve_with_binary_aliases(entry, solve, abs_gap_tolerance)
+    finally:
+        _publication.close_feature_bounds(entry["model"])
 
 
 def _paid(model, bound):
@@ -152,7 +162,7 @@ def _paid(model, bound):
 
     plan = aliases.prepare(model)
     maximize = model._objective.sense.value == "maximize"
-    payment = plan.objective_shift + plan.objective_rounding
+    payment = plan.transfer_allowance + plan.objective_rounding
     exact = Fraction(bound) + (payment if maximize else -payment)
     out = float(exact)
     if maximize and Fraction(out) < exact:
@@ -206,6 +216,90 @@ def test_strict_nonzero_field_chain_preserves_every_original_optimizer(maximize)
     # The two successive bonds have a genuine quotient, rather than only
     # adding redundant rows to the unchanged four-variable objective.
     assert len(plan.quotient) < len(plan.source_objective)
+
+
+def _bond_model():
+    """A strict cube whose bonds alias x1 and x2 to x0, with cancellation in the quotient."""
+    model = dm.Model()
+    x = [model.binary(f"x{i}") for i in range(4)]
+    model.minimize(
+        3 * x[3] * x[3]
+        - 40 * x[0] * x[1]
+        + 20 * x[0]
+        + 20 * x[1]
+        + 30 * x[1] * x[2]
+        - 15 * x[1]
+        - 15 * x[2]
+        + 2 * x[0] * x[3]
+        - 2 * x[2] * x[3]
+        + x[3]
+    )
+    return model
+
+
+@pytest.mark.parametrize(
+    "build",
+    [_strict_model, lambda: _strict_model(maximize=True), _bond_model, _endpoint_model],
+)
+def test_transfer_allowance_covers_the_displacement_on_the_tolerance_box(build):
+    # The private bound holds at the binary points that keep the relations. The
+    # allowance must cover how far the original prices an accepted point below
+    # (above, for a maximization) such a point. The corners of the box attain
+    # the extremes of the multilinear part; products with a repeated factor,
+    # such as 3*x3*x3, have their own term in the allowance.
+    model = build()
+    plan = aliases.prepare(model)
+    assert plan is not None and plan.relations
+    names = [var.name for var in model._variables]
+    eps = aliases._INTEGRALITY_TOLERANCE
+    maximize = model._objective.sense.value == "maximize"
+    source = model._objective.expression
+    worst = Fraction(0)
+    for bits in product((0, 1), repeat=len(names)):
+        if any(bits[i] != (bit if j is None else bits[j] ^ bit) for i, j, bit in plan.relations):
+            continue
+        rounded = _value(source, dict(zip(names, bits)))
+        for signs in product((-1, 1), repeat=len(names)):
+            point = {
+                name: Fraction(bit) + sign * eps for name, bit, sign in zip(names, bits, signs)
+            }
+            change = rounded - _value(source, point)
+            worst = max(worst, -change if maximize else change)
+    assert worst > 0
+    assert worst <= plan.transfer_allowance
+    owned = {id(var): i for i, var in enumerate(model._variables)}
+    size = []
+    aliases._polynomial(source, owned, aliases._Budget(time.perf_counter(), 60), size=size)
+    assert plan.transfer_allowance <= aliases._dominance_shift(size[0])
+
+
+def test_strict_transfer_covers_the_raw_price_of_an_accepted_near_point():
+    # The plan only fixes v = 0. The point with x just above 1 is accepted and
+    # prices below every binary point, so the paid bound must lie below its price.
+    from discopt.validation.feasibility import verify_point
+
+    model = dm.Model()
+    x, y, z, v = [model.binary(name) for name in "xyzv"]
+    model.minimize(2000 * (x * y + x * z + y * z - x - y - z) + 20 * v)
+    plan = aliases.prepare(model)
+    assert plan is not None
+    assert plan.relations == [(3, None, 0)]
+    assert verify_point(model, np.array([1 + 2**-20, 0.0, 0.0, 0.0])).ok
+    assert aliases._payer(plan, model)(-2000.0) <= Fraction(-2000) - Fraction(2000, 2**20)
+
+
+def test_endpoint_transfer_covers_the_raw_price_of_an_accepted_near_point():
+    from discopt.validation.feasibility import verify_point
+
+    model = dm.Model()
+    u, v, z = [model.binary(name) for name in "uvz"]
+    model.subject_to(u - v == 0)
+    model.subject_to(z - 0.5 >= 0)
+    model.minimize(u + v + 1000 * z)
+    plan = aliases.prepare(model)
+    assert plan is not None and plan.transfers_bounds
+    assert verify_point(model, np.array([0.0, 0.0, 1 - 2**-20])).ok
+    assert aliases._payer(plan, model)(1000.0) <= 1000 - Fraction(1000, 2**20)
 
 
 def test_strict_domination_is_not_used_with_side_constraints():
@@ -1584,6 +1678,270 @@ def test_work_counters_are_the_sum_of_both_solves(winner):
     assert result.status == "time_limit"
 
 
+def test_integrality_radius_covers_the_verifiers_accepted_boundary():
+    # The verifier compares |x - round(x)| with the binary64 1e-5, which lies above
+    # 1/100000, and accepts a binary coordinate at exactly that value near zero.
+    # Every margin and payment uses the radius, so it must reach that point.
+    from discopt.validation.feasibility import verify_point
+
+    model = dm.Model()
+    x = model.binary("x")
+    model.minimize(x)
+    assert verify_point(model, np.array([1e-5])).ok
+    assert not verify_point(model, np.array([np.nextafter(1e-5, 1.0)])).ok
+    assert Fraction(1e-5) > Fraction(1, 100_000)
+    assert aliases._INTEGRALITY_TOLERANCE >= Fraction(1e-5)
+
+
+def test_float32_evaluation_refuses_the_attempt_end_to_end(tmp_path):
+    # The exact polynomial is 100 + z, but JAX in float32 prices x = y = 1 at 99.
+    # The payments assume binary64, so the attempt must not run: before the guard
+    # it fixed z = 0 and published a bound near 100 as optimal.
+    import json
+    import os
+    import subprocess
+
+    code = """
+import json
+import discopt.modeling as dm
+m = dm.Model()
+x, y, z = m.binary("x"), m.binary("y"), m.binary("z")
+m.minimize(100 + ((((2**24 + x) - 2**24) - x) * y + z))
+r = m.solve(time_limit=30)
+print(json.dumps(sorted(k for k in (r.solver_stats or {}) if k.startswith("binary_aliases/"))))
+"""
+    package_root = os.path.dirname(os.path.dirname(os.path.dirname(aliases.__file__)))
+    env = dict(
+        os.environ,
+        DISCOPT_BINARY_ALIASES="1",
+        DISCOPT_NLP_EVAL="jax",
+        JAX_ENABLE_X64="0",
+        OMP_NUM_THREADS="1",
+        OPENBLAS_NUM_THREADS="1",
+        PYTHONPATH=os.pathsep.join(filter(None, [package_root, os.environ.get("PYTHONPATH")])),
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert json.loads(done.stdout.strip().splitlines()[-1]) == []
+
+
+def _strict_optimum(model):
+    names = [var.name for var in model._variables]
+    bits, value = min(_truth_table(model).items(), key=lambda item: item[1])
+    return dict(zip(names, bits)), float(value)
+
+
+def test_binary64_is_checked_again_before_publication(monkeypatch):
+    # The transformed solve may load JAX or switch its precision; the paid bound
+    # is then withdrawn and the ordinary solve runs.
+    from discopt._relax import binary64
+
+    original = _strict_model()
+    point, value = _strict_optimum(original)
+    calls = []
+    problem = {"reason": None}
+    monkeypatch.setattr(binary64, "problem", lambda model=None: problem["reason"])
+
+    def solve(model, **options):
+        calls.append(model)
+        if model is not original:
+            problem["reason"] = "evaluator is not binary64"
+        return _result(point, objective=value, bound=value)
+
+    result = _attempt(_entry(original, gap_tolerance=1e-2), solve)
+    assert len(calls) == 2 and calls[1] is original
+    assert result.solver_stats["binary_aliases/withheld"] == "evaluator is not binary64"
+    assert "binary_aliases/refused" not in result.solver_stats
+    assert result.solver_stats["binary_aliases/fallback"] == 1
+
+
+def test_a_previous_point_past_the_paid_bound_withdraws_it():
+    # A repeated solve of an unchanged model checks the last solve's point, which
+    # is a possible incumbent whether or not it is feasible, against the paid bound.
+    # A loose gap lets the paid bound certify with either transfer payment.
+    model = _strict_model()
+    first = model.solve(time_limit=30, gap_tolerance=1e-2)
+    assert "binary_aliases/fallback" not in first.solver_stats
+    assert model._last_solve_result is first
+    first.x = {**first.x, "a": np.array(-5.0)}
+    second = model.solve(time_limit=30, gap_tolerance=1e-2)
+    assert second.solver_stats["binary_aliases/withheld"] == "known point past the paid bound"
+    assert second.solver_stats["binary_aliases/fallback"] == 1
+
+
+@pytest.mark.parametrize("fallback_bound", [None, 9.0])
+def test_an_evaluator_cached_by_the_fallback_withdraws_the_kept_bound(monkeypatch, fallback_bound):
+    # The ordinary fallback builds a JAX evaluator on the original. A bound kept
+    # from the transformed solve is then withdrawn before the merge; a bound the
+    # fallback proved itself stays.
+    from discopt._relax import binary64
+    from discopt._tape_nlp_evaluator import make_evaluator
+
+    monkeypatch.setenv("DISCOPT_NLP_EVAL", "jax")
+    original = _strict_model()
+    calls = []
+
+    def solve(model, **options):
+        calls.append(model)
+        if model is not original:
+            # A near-binary point: refused, with a payable bound kept.
+            point, value = _strict_optimum(original)
+            point["a"] = 1e-7
+            return _result(point, status="node_limit", objective=value, bound=10, nodes=1)
+        assert binary64.problem(original) is None
+        make_evaluator(original)
+        return _result(None, status="node_limit", objective=None, bound=fallback_bound, nodes=1)
+
+    result = _attempt(_entry(original, max_nodes=10), solve)
+    assert len(calls) == 2 and calls[1] is original
+    assert result.solver_stats["binary_aliases/refused"] == "nonbinary point"
+    assert result.solver_stats["binary_aliases/fallback"] == 1
+    assert (
+        result.solver_stats["binary_aliases/withheld"] == "cached evaluator of unverified precision"
+    )
+    assert result.bound == fallback_bound and result.root_bound is None
+
+
+def test_the_fallback_root_bound_replaces_a_withdrawn_one_under_the_kept_incumbent(
+    monkeypatch,
+):
+    # min 13 + x - y with x = y. The transformed solve finds 13 with a root bound of
+    # 12, but its paid bound no longer closes the gap. The fallback caches a JAX
+    # evaluator, which withdraws both kept bounds, and proves 11 with a root bound
+    # of 10. The kept incumbent wins; the fallback's root bound and root time stay,
+    # with the root gap taken against 13.
+    from discopt._tape_nlp_evaluator import make_evaluator
+
+    monkeypatch.setenv("DISCOPT_NLP_EVAL", "jax")
+    original = dm.Model()
+    x, y = original.binary("x"), original.binary("y")
+    original.subject_to(x == y)
+    original.minimize(13 + x - y)
+    fallbacks = []
+
+    def solve(model, **options):
+        if model is not original:
+            result = _result({v.name: 0 for v in model._variables}, objective=13, bound=13)
+            result.root_bound, result.root_time = 12.0, 0.1
+            return result
+        make_evaluator(original)
+        result = _result(None, status="node_limit", objective=None, bound=11.0, nodes=1)
+        result.root_bound, result.root_time = 10.0, 0.2
+        fallbacks.append(result)
+        return result
+
+    result = _attempt(_entry(original, gap_tolerance=1e-9), solve, abs_gap_tolerance=1e-9)
+    assert len(fallbacks) == 1
+    assert result.solver_stats["binary_aliases/refused"] == "paid bound does not close the gap"
+    assert (
+        result.solver_stats["binary_aliases/withheld"] == "cached evaluator of unverified precision"
+    )
+    assert (result.objective, result.bound) == (13, 11.0)
+    assert result.root_bound == 10.0 and result.root_gap == pytest.approx(3 / 13)
+    assert result.root_time == fallbacks[0].root_time
+
+
+def test_the_check_after_the_fallback_counts_as_gate_time(monkeypatch):
+    # Each solve takes one second and the recheck of the kept bounds a quarter: the
+    # marker reports the recheck, the result the whole attempt.
+    original = _decimal_model()
+    clock, marked = [0.0], []
+    monkeypatch.setattr(aliases.time, "perf_counter", lambda: clock[0])
+    monkeypatch.setattr(aliases, "feature_marker", lambda name, **marker: marked.append(marker))
+    withhold = aliases._withhold_bounds
+
+    def recheck(*args, register=True):
+        if not register:
+            clock[0] += 0.25
+        return withhold(*args, register=register)
+
+    monkeypatch.setattr(aliases, "_withhold_bounds", recheck)
+
+    def solve(model, **options):
+        clock[0] += 1.0
+        if model is not original:
+            return _result(_DECIMAL_OPTIMUM, status="feasible", objective=-0.1 - 0.2, bound=-0.5)
+        return _result(None, status="node_limit", objective=None, bound=None, nodes=1)
+
+    result = _attempt(_entry(original), solve)
+    assert result.solver_stats["binary_aliases/fallback"] == 1
+    assert result.wall_time == pytest.approx(2.25)
+    assert len(marked) == 1 and marked[0]["seconds"] == pytest.approx(0.25)
+
+
+def test_a_withdrawn_uncertified_bound_leaves_the_remaining_budget_to_the_fallback(
+    monkeypatch,
+):
+    # A repeated solve prices the last solve's point with a JAX evaluator, which
+    # caches it on the model and withdraws the paid bound. The transformed solve
+    # used one node of ten, so the ordinary solve runs on the other nine.
+    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "0")
+    monkeypatch.setenv("DISCOPT_NLP_EVAL", "tape")
+    original = _strict_model()
+    assert original.solve(time_limit=30).status == "optimal"
+    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "1")
+    monkeypatch.setenv("DISCOPT_NLP_EVAL", "jax")
+    calls = []
+
+    def solve(model, **options):
+        calls.append((model, options["max_nodes"]))
+        if model is not original:
+            return _result(None, status="node_limit", objective=None, bound=10, nodes=1)
+        return _result(None, status="node_limit", objective=None, bound=None, nodes=9)
+
+    result = _attempt(_entry(original, max_nodes=10), solve)
+    assert len(calls) == 2 and calls[1] == (original, 9)
+    assert (
+        result.solver_stats["binary_aliases/withheld"] == "cached evaluator of unverified precision"
+    )
+    assert "binary_aliases/refused" not in result.solver_stats
+    assert result.solver_stats["binary_aliases/fallback"] == 1
+    assert result.bound is None and result.node_count == 10
+
+
+def test_published_bounds_are_registered_for_the_final_incumbent_check(monkeypatch):
+    from discopt.solvers import _publication
+
+    recorded = []
+    record = _publication.record_feature_bound
+
+    def spy(name, bound, model):
+        recorded.append((name, bound))
+        return record(name, bound, model)
+
+    monkeypatch.setattr(_publication, "record_feature_bound", spy)
+    result = _strict_model().solve(time_limit=30, gap_tolerance=1e-2)
+    assert result.bound_valid and "binary_aliases/fallback" not in result.solver_stats
+    assert ("binary-aliases", result.bound) in recorded
+    # The root bound is registered too.
+    model = _strict_model()
+    point, value = _strict_optimum(model)
+    paid = _result(point, objective=value, bound=value)
+    paid.root_bound = value - 1
+    recorded.clear()
+    _publication.open_feature_bounds(model)
+    try:
+        assert aliases._withhold_bounds(paid, model, []) is None
+    finally:
+        _publication.close_feature_bounds(model)
+    assert recorded == [("binary-aliases", value), ("binary-aliases", value - 1)]
+    # Outside an open record nothing is registered, and the bounds are withdrawn.
+    # An empty context has no record, even one another test left open.
+    orphan = _result(point, objective=value, bound=value)
+    orphan.root_bound = value
+    withheld = contextvars.Context().run(aliases._withhold_bounds, orphan, model, [])
+    assert withheld == "bound not registered"
+    assert orphan.bound is None and not orphan.bound_valid and orphan.root_bound is None
+    assert not orphan.gap_certified and orphan.status == "feasible"
+
+
 def test_strict_dominance_must_exceed_the_objective_integrality_shift():
     model = dm.Model()
     x, y = model.binary("x"), model.binary("y")
@@ -1611,6 +1969,293 @@ def test_strict_reductions_are_exact_at_the_shift_on_both_paths():
     field = {(0,): Fraction(1, 3), (0, 1): Fraction(10_000)}
     assert aliases._strict_relations(field, 2, {}, budget, Fraction(1, 3) - Fraction(1, 10**12))
     assert not aliases._strict_relations(field, 2, {}, budget, Fraction(1, 3))
+
+
+def _spin_value(poly, spins):
+    """The polynomial at x = (1 + z) / 2, exactly, for real spins z."""
+    total = Fraction(0)
+    for key, value in poly.items():
+        for i in key:
+            value *= (1 + spins[i]) / 2
+        total += value
+    return total
+
+
+def _keeps(relations, bits):
+    return all(bits[i] == (bit if j is None else bits[j] ^ bit) for i, j, bit in relations)
+
+
+def _magnitudes_keep_an_optimum(poly, n, relations, eps, samples):
+    """Whether, at each magnitude vector, a sign vector keeping the relations is optimal.
+
+    The magnitudes are the corners of [1 - 2*eps, 1 + 2*eps]**n and ``samples``.
+    Returns the number of magnitude vectors checked, or None at the first failure.
+    """
+    low, high = 1 - 2 * eps, 1 + 2 * eps
+    checked = 0
+    for magnitudes in [*product((low, high), repeat=n), *samples]:
+        values = {
+            signs: _spin_value(poly, [s * m for s, m in zip(signs, magnitudes)])
+            for signs in product((-1, 1), repeat=n)
+        }
+        kept = min(
+            value
+            for signs, value in values.items()
+            if _keeps(relations, [(1 + s) // 2 for s in signs])
+        )
+        if kept > min(values.values()):
+            return None
+        checked += 1
+    return checked
+
+
+@pytest.mark.parametrize("eps", [Fraction(1, 40), Fraction(1, 20)])
+def test_per_test_margin_keeps_an_optimum_at_every_magnitude(eps):
+    # A point within eps of a bit has spins of magnitude in [1 - 2 eps, 1 + 2 eps].
+    # For each magnitude vector, some sign vector that keeps every relation must
+    # be optimal. The nominal tests (eps = 0) fail this on some of the same
+    # models, which shows the check can fail.
+    import random
+
+    rng = random.Random(20261127)
+    low, high = 1 - 2 * eps, 1 + 2 * eps
+    widened_checks = nominal_failures = 0
+    for _ in range(150):
+        n = rng.randint(2, 4)
+        poly = {(i,): Fraction(rng.randint(-30, 30)) for i in range(n) if rng.random() < 0.8}
+        for i in range(n):
+            for j in range(i + 1, n):
+                if rng.random() < 0.7:
+                    poly[(i, j)] = Fraction(rng.choice([rng.randint(-3, 3), rng.randint(-60, 60)]))
+        samples = [
+            tuple(low + (high - low) * Fraction(rng.randint(1, 7), 8) for _ in range(n))
+            for _ in range(4)
+        ]
+        budget = aliases._Budget(time.perf_counter(), 60.0)
+        widened = aliases._strict_relations(poly, n, {}, budget, eps=eps)
+        if widened:
+            checked = _magnitudes_keep_an_optimum(poly, n, widened, eps, samples)
+            assert checked is not None, (poly, widened)
+            widened_checks += checked
+        nominal = aliases._strict_relations(poly, n, {}, budget, eps=Fraction(0))
+        if nominal and _magnitudes_keep_an_optimum(poly, n, nominal, eps, samples) is None:
+            nominal_failures += 1
+    assert widened_checks > 500
+    assert nominal_failures > 0
+
+
+def _local_margin_model(*, fixed=False, square=False):
+    """Fixing x0 = 0 improves F by 1, far below the global margin of 1e6 * x1 * x2."""
+    model = dm.Model()
+    x0, x1, x2 = model.binary("x0"), model.binary("x1"), model.binary("x2")
+    expression = x0 + 1e6 * x1 * x2
+    if fixed:
+        x3 = model.binary("x3")
+        x3.lb = x3.ub = 1
+        expression = expression + x3
+    if square:
+        x3 = model.binary("x3")
+        expression = expression + x3 * x3
+    model.minimize(expression)
+    return model
+
+
+def test_per_test_margin_admits_a_relation_the_global_margin_refuses():
+    poly = {(0,): Fraction(1), (1, 2): Fraction(10**6)}
+    owned_size = []
+    model = _local_margin_model()
+    owned = {id(var): i for i, var in enumerate(model._variables)}
+    budget = aliases._Budget(time.perf_counter(), 60.0)
+    aliases._polynomial(model._objective.expression, owned, budget, size=owned_size)
+    shift = aliases._dominance_shift(owned_size[0])
+    assert shift > 1
+    assert aliases._strict_relations(poly, 3, {}, budget, shift) == []
+    eps = aliases._INTEGRALITY_TOLERANCE
+    assert aliases._strict_relations(poly, 3, {}, budget, eps=eps) == [(0, None, 0)]
+    plan = aliases.prepare(model)
+    assert plan is not None and plan.kind == "strict"
+    assert plan.relations == [(0, None, 0)]
+
+
+@pytest.mark.parametrize("variant", ["fixed", "square"])
+def test_a_fixed_coordinate_or_repeated_factor_keeps_the_global_margin(variant):
+    # A substituted declared bit hides contributions that move off the bit, and a
+    # repeated factor makes the source differ from its idempotent form off the
+    # bits. Either keeps the global margin, which refuses x0 = 0 here.
+    assert aliases.prepare(_local_margin_model(**{variant: True})) is None
+
+
+def test_per_test_margin_is_strict_at_its_threshold():
+    # eps = 1/20 gives delta = 21/100. Field: H0 = 2*21 + 79 = 121 and
+    # (121 - 79) * 100 == 21 * (121 + 79). Bond: H0 = H1 = -79 against
+    # |q| = 121, with (121 - 79) * 100 == 21 * (79 + 121).
+    budget = aliases._Budget(time.perf_counter(), 60.0)
+    eps = Fraction(1, 20)
+    field = {(0,): Fraction(21), (0, 1): Fraction(79)}
+    assert aliases._strict_relations(field, 2, {}, budget, eps=eps) == []
+    field[(0,)] = Fraction(22)
+    assert aliases._strict_relations(field, 2, {}, budget, eps=eps) == [(0, None, 0)]
+    bond = {(0,): Fraction(21), (1,): Fraction(21), (0, 1): Fraction(-121)}
+    assert aliases._strict_relations(bond, 2, {}, budget, eps=eps) == []
+    bond[(0,)] = Fraction(22)
+    assert aliases._strict_relations(bond, 2, {}, budget, eps=eps)[0] == (0, 1, 0)
+
+
+def test_a_cancelled_edge_keeps_its_weight():
+    # The bond x0 = x1 cancels the edges 0-2 and 1-2 into a nominal zero, and
+    # x1 = 1 is fixed next. At magnitudes (0.9, 1.1) the edges' sum is not zero:
+    # with x0 = x1 = 1 it pulls x2 to 1 against its field. Without the edge's
+    # weight, x2 = 0 would be fixed and every minimizer lost.
+    budget = aliases._Budget(time.perf_counter(), 60.0)
+    eps = Fraction(1, 20)
+    poly = {
+        (0,): Fraction(440),
+        (1,): Fraction(460),
+        (2,): Fraction(1),
+        (0, 1): Fraction(-1000),
+        (0, 2): Fraction(20),
+        (1, 2): Fraction(-20),
+    }
+    relations = aliases._strict_relations(poly, 3, {}, budget, eps=eps)
+    assert relations == [(0, 1, 0), (1, None, 1)]
+    magnitudes = (Fraction(9, 10), Fraction(11, 10), Fraction(1))
+    values = {
+        signs: _spin_value(poly, [s * m for s, m in zip(signs, magnitudes)])
+        for signs in product((-1, 1), repeat=3)
+    }
+    best = min(values.values())
+    assert all(signs[2] == 1 for signs, value in values.items() if value == best)
+    assert _magnitudes_keep_an_optimum(poly, 3, relations, eps, []) is not None
+
+
+def test_a_cancelled_edge_stays_in_the_adjacency():
+    # The bond x0 = x1 cancels the edges 0-2 and 1-2 into a nominal zero. Removing
+    # that zero edge from the adjacency loses its weight after the next alias,
+    # and at magnitudes (0.9, 1.1, 1, 1) the best kept value becomes -49, not -50.
+    budget = aliases._Budget(time.perf_counter(), 60.0)
+    eps = Fraction(1, 20)
+    poly = {
+        (0,): Fraction(490),
+        (1,): Fraction(460),
+        (2,): Fraction(150),
+        (3,): Fraction(151),
+        (0, 1): Fraction(-1000),
+        (0, 2): Fraction(20),
+        (1, 2): Fraction(-20),
+        (2, 3): Fraction(-300),
+    }
+    relations = aliases._strict_relations(poly, 4, {}, budget, eps=eps)
+    assert relations
+    magnitudes = (Fraction(9, 10), Fraction(11, 10), Fraction(1), Fraction(1))
+    assert _magnitudes_keep_an_optimum(poly, 4, relations, eps, [magnitudes]) is not None
+
+
+def test_the_widening_comparison_respects_the_size_limit():
+    # The scaled comparison products are numbers too: a field of 2**491 times the
+    # widening's denominator exceeds 512 bits, so the kernel refuses.
+    budget = aliases._Budget(time.perf_counter(), 60.0)
+    eps = aliases._INTEGRALITY_TOLERANCE
+    with pytest.raises(aliases._Refusal, match="coefficient size"):
+        aliases._strict_relations({(0,): Fraction(2**490)}, 1, {}, budget, eps=eps)
+    assert aliases._strict_relations({(0,): Fraction(2**300)}, 1, {}, budget, eps=eps) == [
+        (0, None, 0)
+    ]
+
+
+def _raw_price(model, point):
+    """The native price of an accepted point as given, not at its rounding."""
+    from discopt._tape_nlp_evaluator import make_evaluator
+    from discopt.validation.feasibility import verify_point
+
+    point = np.asarray(point, dtype=float)
+    assert verify_point(model, point).ok
+    return float(make_evaluator(model.clone()).evaluate_objective(point))
+
+
+def test_the_transfer_pays_a_repeated_factor_at_an_accepted_point():
+    # -x*x fixes x = 1. At the accepted x = 1 + 2**-17 the source prices
+    # -(1 + 2**-17)**2, below what the idempotent form's slope term pays.
+    model = dm.Model()
+    x = model.binary("x")
+    model.minimize(-x * x)
+    plan = aliases.prepare(model)
+    assert plan is not None and plan.relations == [(0, None, 1)]
+    assert aliases._payer(plan, model)(-1.0) <= _raw_price(model, [1 + 2**-17])
+
+
+def test_the_transfer_pays_the_pair_term_at_an_accepted_point():
+    # With x = y = 1 declared, the plan fixes z = 1. At x = y = z just below
+    # 1 + 1e-5 the product (x - 1)*(y - 1) moves the price by eps**2 beyond
+    # the slope term.
+    model = dm.Model()
+    x, y, z = model.binary("x"), model.binary("y"), model.binary("z")
+    x.lb = y.lb = 1
+    model.minimize(-z - (x - 1) * (y - 1))
+    plan = aliases.prepare(model)
+    assert plan is not None and (2, None, 1) in plan.relations
+    near = np.nextafter(1 + 1e-5, 1.0)
+    assert aliases._payer(plan, model)(-1.0) <= _raw_price(model, [near, near, near])
+
+
+def test_paid_bound_covers_the_tolerance_box_at_a_large_tolerance(monkeypatch):
+    # At eps = 1/20 the allowance no longer absorbs an error of the kernel. The
+    # nominal tests also fix x2 = 0 here, and the paid bound then lies above the
+    # price of a point within eps of a binary point.
+    eps = Fraction(1, 20)
+    monkeypatch.setattr(aliases, "_INTEGRALITY_TOLERANCE", eps)
+    model = dm.Model()
+    x0, x1, x2 = model.binary("x0"), model.binary("x1"), model.binary("x2")
+    model.minimize(-16 * x1 + x2 + 31 * x0 * x1 + 56 * x0 * x2)
+    plan = aliases.prepare(model)
+    assert plan is not None and plan.kind == "strict" and plan.relations
+    names = [var.name for var in model._variables]
+    source = model._objective.expression
+    optimum = min(
+        _value(source, dict(zip(names, bits)))
+        for bits in product((0, 1), repeat=3)
+        if _keeps(plan.relations, bits)
+    )
+    assert float(optimum) == optimum
+    extreme = min(
+        _value(source, {name: bit + sign * eps for name, bit, sign in zip(names, bits, signs)})
+        for bits in product((0, 1), repeat=3)
+        for signs in product((-1, 1), repeat=3)
+    )
+    assert Fraction(aliases._payer(plan, model)(float(optimum))) <= extreme
+
+
+@pytest.mark.parametrize(
+    "build", [_strict_model, lambda: _strict_model(maximize=True), _local_margin_model]
+)
+def test_paid_bound_lies_below_every_accepted_point(build):
+    # With the per-test margin, the private optimum, paid, must lie below
+    # (above, for a maximization) the source at every point within the
+    # integrality tolerance of any binary point, including points whose
+    # rounding breaks a relation. These sources are multilinear, so the
+    # corners of each tolerance box attain its extremes.
+    model = build()
+    plan = aliases.prepare(model)
+    assert plan is not None and plan.kind == "strict" and plan.relations
+    names = [var.name for var in model._variables]
+    eps = aliases._INTEGRALITY_TOLERANCE
+    maximize = model._objective.sense.value == "maximize"
+    pick = max if maximize else min
+    source = model._objective.expression
+    kept = [
+        _value(source, dict(zip(names, bits)))
+        for bits in product((0, 1), repeat=len(names))
+        if _keeps(plan.relations, bits)
+    ]
+    optimum = pick(kept)
+    assert float(optimum) == optimum
+    extreme = pick(
+        _value(source, {name: bit + sign * eps for name, bit, sign in zip(names, bits, signs)})
+        for bits in product((0, 1), repeat=len(names))
+        for signs in product((-1, 1), repeat=len(names))
+    )
+    paid = Fraction(aliases._payer(plan, model)(float(optimum)))
+    assert paid >= extreme if maximize else paid <= extreme
+    assert extreme != optimum
 
 
 def test_objective_degree_above_the_movement_bound_refuses():
