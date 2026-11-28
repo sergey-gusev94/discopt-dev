@@ -1668,6 +1668,21 @@ def test_work_counters_are_the_sum_of_both_solves(winner):
     assert result.status == "time_limit"
 
 
+def test_integrality_radius_covers_the_verifiers_accepted_boundary():
+    # The verifier compares |x - round(x)| with the binary64 1e-5, which lies above
+    # 1/100000, and accepts a binary coordinate at exactly that value near zero.
+    # Every margin and payment uses the radius, so it must reach that point.
+    from discopt.validation.feasibility import verify_point
+
+    model = dm.Model()
+    x = model.binary("x")
+    model.minimize(x)
+    assert verify_point(model, np.array([1e-5])).ok
+    assert not verify_point(model, np.array([np.nextafter(1e-5, 1.0)])).ok
+    assert Fraction(1e-5) > Fraction(1, 100_000)
+    assert aliases._INTEGRALITY_TOLERANCE >= Fraction(1e-5)
+
+
 def test_strict_dominance_must_exceed_the_objective_integrality_shift():
     model = dm.Model()
     x, y = model.binary("x"), model.binary("y")

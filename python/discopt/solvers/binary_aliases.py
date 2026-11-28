@@ -70,8 +70,10 @@ Relation = tuple[int, int | None, int]
 #: integer point (``verify_point``); the margin bounds it by their sum.
 _ABSOLUTE_TOLERANCE = Fraction(1, 10_000)
 _RELATIVE_TOLERANCE = Fraction(1, 1_000_000)
-#: Distance from an integer at which the solver counts a coordinate as integral.
-_INTEGRALITY_TOLERANCE = Fraction(1, 100_000)
+#: Distance from an integer at which the solver counts a coordinate as integral:
+#: the exact value of the binary64 ``1e-5`` the verifier and the tree compare with,
+#: which lies above 1/100000.
+_INTEGRALITY_TOLERANCE = Fraction(1e-5)
 #: Doubling covers floating-point rounding in the solver's own evaluation.
 _MARGIN_FACTOR = 2
 
