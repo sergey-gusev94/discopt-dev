@@ -412,3 +412,40 @@ def test_solver_attempts_at_root_node_after_refused_probe(monkeypatch,capsys):
     # The probe box and then the root node's box are named; the second attempt
     # runs on the root node's box.
     assert len(roots)==2 and len(calls)==2 and calls[1]==roots[1]
+
+
+def test_rows_captured_by_the_ordinary_pool_stay_in_their_domain(monkeypatch):
+    from discopt._relax.mccormick_lp import MccormickLPRelaxer
+    monkeypatch.setenv(ss.FLAG,"1");monkeypatch.setenv("DISCOPT_INCREMENTAL_MC","0")
+    m=dm.Model()
+    x=m.continuous("x",lb=0,ub=1);v=m.continuous("v",lb=0,ub=1);t=m.continuous("t",lb=0,ub=1)
+    m.subject_to(v==x**2);m.subject_to(t==x**3);m.minimize(.6*v-t)
+    relaxer=MccormickLPRelaxer(m)
+    root=([0,0,0],[.5,1,1])
+    relaxer.set_shared_scalar_root(*root)
+    chunks=[]
+    relaxer.solve_at_node(*root,time_limit=20,out_cuts=chunks)
+    assert relaxer._shared_scalar_pool is not None
+    # On x in [0, 1] the point x = 1 has objective -0.4; rows separated for
+    # x <= 0.5 must not reach this box through the ordinary pool.
+    r=relaxer.solve_at_node([0,0,0],[1,1,1],time_limit=20,inherited_cuts=chunks[0] if chunks else None)
+    assert r.lower_bound is not None and r.lower_bound<=-.4+1e-7
+
+
+def test_pending_attempt_is_not_skipped_by_the_incremental_path(monkeypatch,capsys):
+    monkeypatch.setenv(ss.FLAG,"1")
+    monkeypatch.setenv("DISCOPT_INCREMENTAL_MC","1")
+    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL","0")
+    monkeypatch.setenv("DISCOPT_ROOT_LP_PROBE_TIGHT","0")
+    monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS","0")
+    # y is declared free, so the probe on the declared box has no valid
+    # objective bound; root tightening gives y its rows' bounds [-1, 1].
+    m=dm.Model()
+    x=m.continuous("x",lb=0,ub=1);y=m.continuous("y",lb=-math.inf,ub=math.inf)
+    m.subject_to(y>=-1);m.subject_to(y<=1)
+    m.minimize(x**3-x**2+1e-3*y)
+    r=m.solve(time_limit=30,threads=1,deterministic=True,max_nodes=1)
+    err=capsys.readouterr().err
+    assert "stop=objective_bound_invalid" in err
+    assert "applicable=1 acted=1" in err
+    assert r.bound is not None and r.bound<=-4/27-1e-3+1e-6

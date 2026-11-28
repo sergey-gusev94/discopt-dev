@@ -1396,6 +1396,14 @@ class MccormickLPRelaxer:
         if self._shared_scalar_enabled:
             self._shared_scalar_root_box = (tuple(lb), tuple(ub))
 
+    def _shared_scalar_attempt_due(self, node_lb, node_ub, out_cuts) -> bool:
+        """Whether this LP takes the separator's one attempt: not yet spent, at a root box."""
+        return (
+            self._shared_scalar_enabled
+            and not self._shared_scalar_done
+            and (out_cuts is not None or self._shared_scalar_root_box == (tuple(node_lb), tuple(node_ub)))
+        )
+
     def solve_at_node(
         self,
         node_lb: np.ndarray,
@@ -1801,7 +1809,13 @@ class MccormickLPRelaxer:
             and not inherited_cuts
             and self._model_has_composite_lift()
         )
-        if out_cuts is None and not self._rlt_strip_active and self._shared_scalar_pool is None:
+        # A pending shared-scalar attempt needs the cold path, which separates.
+        if (
+            out_cuts is None
+            and not self._rlt_strip_active
+            and self._shared_scalar_pool is None
+            and not self._shared_scalar_attempt_due(node_lb, node_ub, out_cuts)
+        ):
             # #1009: the fast path needs its OWN anchor. The node-wide ``_deadline``
             # below is taken deliberately AFTER the cold build (see its comment), so
             # it does not exist yet here — which is exactly why this path used to run
@@ -2316,9 +2330,12 @@ class MccormickLPRelaxer:
             res = self._separate_rlt(milp, varmap, res, _deadline)
             _st["rlt"] += time.perf_counter() - _t
 
-        if (self._shared_scalar_enabled and not self._shared_scalar_done
-            and (out_cuts is not None or self._shared_scalar_root_box == (tuple(node_lb), tuple(node_ub)))):
+        # The feature's rows are appended after this row count. They stay out of
+        # the ordinary root pool, whose rows are replayed without a domain check.
+        _ss_first_row = None
+        if self._shared_scalar_attempt_due(node_lb, node_ub, out_cuts):
             from discopt._relax.shared_scalar import strengthen, _matrix
+            _ss_first_row = 0 if milp._A_ub is None else _sparse_rows(milp._A_ub)
             res, feature_rows, _ss_stats = strengthen(
                 milp, getattr(milp, "_shared_scalar_blocks", []),
                 initial=res, deadline=_deadline,
@@ -2327,19 +2344,16 @@ class MccormickLPRelaxer:
             # tightening finished) does not spend the one attempt.
             self._shared_scalar_done = _ss_stats["stop"] != "objective_bound_invalid"
             if feature_rows:
-                ordinary_ids = column_identities(varmap, n_total, self._n_orig)
-                # The ordinary pool already carries bare-power rows when requested.
-                # Keep only feature rows it cannot map, or all feature rows when the
-                # ordinary pool is disabled. Never enable capture of other families.
-                private_rows = [(c,r) for c,r in feature_rows if out_cuts is None
-                                or any(ordinary_ids[k][0] == "opaque" for k,a in c.items() if a)]
-                if private_rows:
-                    A, b = _matrix([(c,r,0) for c,r in private_rows], n_total)
-                    self._shared_scalar_pool = (A, b, column_identities(varmap, n_total, self._n_orig, affine_powers=True))
-                    self._shared_scalar_pool_domain = [
-                        (g.base, g.base_lower, g.base_upper)
-                        for g in getattr(milp, "_shared_scalar_blocks", [])
-                    ]
+                # Only the feature's own pool carries its rows, with the base
+                # bounds of the blocks they use. Never enable capture of other families.
+                A, b = _matrix([(c,r,0) for c,r in feature_rows], n_total)
+                self._shared_scalar_pool = (A, b, column_identities(varmap, n_total, self._n_orig, affine_powers=True))
+                used = {k for c, _ in feature_rows for k, a in c.items() if a}
+                self._shared_scalar_pool_domain = [
+                    (g.base, g.base_lower, g.base_upper)
+                    for g in getattr(milp, "_shared_scalar_blocks", [])
+                    if {g.base, g.square, g.cube} & used
+                ]
 
         # Capture the rows the separation chain just appended, for the root cut
         # pool. Stated over this node's lifted column space (``n_total`` columns).
@@ -2352,15 +2366,16 @@ class MccormickLPRelaxer:
         # fired, since ``milp``/``varmap`` are swapped together above).
         if out_cuts is not None and milp._A_ub is not None:
             _A = _as_csr(milp._A_ub)
-            if _A.shape[0] > _n_base_rows:
+            _n_cap_end = _A.shape[0] if _ss_first_row is None else _ss_first_row
+            if _n_cap_end > _n_base_rows:
                 _n_total_cap = int(np.size(milp._c))
                 # #1520: no except. ``column_identities`` is a pure structural map with no failure
                 # mode.
                 _idents = column_identities(varmap, _n_total_cap, self._n_orig)
                 out_cuts.append(
                     (
-                        _A[_n_base_rows:].copy(),
-                        np.asarray(milp._b_ub)[_n_base_rows:].copy(),
+                        _A[_n_base_rows:_n_cap_end].copy(),
+                        np.asarray(milp._b_ub)[_n_base_rows:_n_cap_end].copy(),
                         _idents,
                     )
                 )
