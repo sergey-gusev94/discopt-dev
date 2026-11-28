@@ -1439,13 +1439,14 @@ class MccormickLPRelaxer:
         return res, bool(rows)
 
     def _shared_scalar_retry_aside(
-        self, node_lb, node_ub, *, time_limit, build_deadline, abort_deadline, round_deadline, solve_deadline
+        self, node_lb, node_ub, *, deadline, build_deadline, abort_deadline, round_deadline, solve_deadline
     ) -> bool:
         """Retry the attempt on a cold build of its own, used only for its rows.
 
         The incremental result stays the node's answer unless rows were kept,
         so a retry that keeps none leaves the solve as it is with the switch off.
-        The build and the separation keep the cold path's deadlines. A spent
+        The build keeps the cold path's build and round deadlines, and the
+        separation stops at the node's deadline and the solve's end. A spent
         budget or a failed build spends the attempt without separating. The
         whole retry, build included, is charged to the feature's seconds.
         """
@@ -1479,7 +1480,6 @@ class MccormickLPRelaxer:
                 logger.debug("shared-scalar retry build failed", exc_info=True)
                 self._shared_scalar_done, self._shared_scalar_retry = True, False
                 return False
-            deadline = None if time_limit is None else time.perf_counter() + time_limit
             if end is not None:
                 deadline = end if deadline is None else min(deadline, end)
             return self._shared_scalar_attempt(milp, varmap, None, deadline)[1]
@@ -1934,7 +1934,7 @@ class MccormickLPRelaxer:
                     and self._shared_scalar_retry_aside(
                         node_lb,
                         node_ub,
-                        time_limit=time_limit,
+                        deadline=_fast_deadline,
                         build_deadline=build_deadline,
                         abort_deadline=abort_deadline,
                         round_deadline=round_deadline,
