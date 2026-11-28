@@ -6163,12 +6163,17 @@ def _counts_solve_depth(fn):
     """Track ``Model.solve`` nesting so a pass meant for the caller's own model
     (recentring) can tell the user's top-level call from the solver's sub-solves."""
 
-    # The scopes open and close in helpers, so this frame keeps the four locals
-    # and the operand-stack size that test_solve_frame_layout pins.
+    # Polar-pair's gate runs in this frame, as in the baseline: its recursion
+    # probe depends on the caller's depth. The other steps run in helpers, so
+    # this frame keeps the four locals and the operand-stack size that
+    # test_solve_frame_layout pins.
     @_functools.wraps(fn)
     def wrapper(self, *args, **kwargs):
-        token = _enter_solve(self)
+        token = _SolveScope(self)
         try:
+            if _polar_pair.AVAILABLE:
+                _polar_pair.begin(self)
+            _enter_solve(token)
             return fn(self, *args, **kwargs)
         finally:
             _exit_solve(token)
@@ -6176,35 +6181,51 @@ def _counts_solve_depth(fn):
     return wrapper
 
 
-def _enter_solve(model):
-    """Open polar-pair's scope, the depth count and dissection's scope, in that
-    order. If any step fails or is interrupted, close what it opened and re-raise.
+class _SolveScope:
+    """What one ``Model.solve`` entry opens: polar-pair's scope, the depth count
+    and dissection's scope, in that order.
 
-    Polar-pair's scope encloses the depth count: an interrupt in its gate leaves
-    no depth set, and its marker write runs after the depth reset.
+    It records the solve-scope state before the entry changes anything. If the
+    entry fails or is interrupted before :func:`_enter_solve` completes,
+    :func:`_exit_solve` restores that state, which also removes what a partly
+    run ``begin`` committed. Polar-pair's scope encloses the depth count: an
+    interrupt in its gate leaves no depth set, and its marker write runs after
+    the depth reset.
     """
-    if _polar_pair.AVAILABLE:
-        _polar_pair.begin(model)
-    depth = None
-    try:
-        depth = _SOLVE_DEPTH.set(_SOLVE_DEPTH.get() + 1)
-        if _dissection_layouts_entry.AVAILABLE:
-            _dissection_layouts_entry.begin(model)
-    except BaseException:
-        try:
-            if depth is not None:
-                _SOLVE_DEPTH.reset(depth)
-        finally:
-            if _polar_pair.AVAILABLE:
-                _polar_pair.end(model)
-        raise
-    return model, depth
+
+    __slots__ = ("model", "prior", "depth", "opened")
+
+    def __init__(self, model):
+        self.model = model
+        self.prior = tuple(var.get() for var in _solve_scope_vars())
+        self.depth = None
+        self.opened = False
+
+    def restore(self):
+        for var, value in zip(_solve_scope_vars(), self.prior):
+            var.set(value)
 
 
-def _exit_solve(token):
-    """Close what :func:`_enter_solve` opened, in reverse order. Each step runs
-    even if an earlier one raises."""
-    model, depth = token
+def _solve_scope_vars():
+    """Every context variable a solve entry changes."""
+    return (_SOLVE_DEPTH, *_polar_pair.SCOPE_VARS, *_dissection_layouts_entry.SCOPE_VARS)
+
+
+def _enter_solve(scope):
+    """Count the solve and open dissection's scope, after polar-pair's ``begin``."""
+    scope.depth = _SOLVE_DEPTH.set(_SOLVE_DEPTH.get() + 1)
+    if _dissection_layouts_entry.AVAILABLE:
+        _dissection_layouts_entry.begin(scope.model)
+    scope.opened = True  # last: teardown now closes each step in turn
+
+
+def _exit_solve(scope):
+    """Close what the entry opened, in reverse order. Each step runs even if an
+    earlier one raises. An entry that did not complete is rolled back instead."""
+    if not scope.opened:
+        scope.restore()
+        return
+    model = scope.model
     try:
         try:
             if _SOLVE_DEPTH.get() == 1:
@@ -6214,7 +6235,7 @@ def _exit_solve(token):
                 _dissection_layouts_entry.end(model)
     finally:
         try:
-            _SOLVE_DEPTH.reset(depth)
+            _SOLVE_DEPTH.reset(scope.depth)
         finally:
             if _polar_pair.AVAILABLE:
                 _polar_pair.end(model)

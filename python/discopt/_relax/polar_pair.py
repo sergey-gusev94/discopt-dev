@@ -38,6 +38,9 @@ DEADLINE = contextvars.ContextVar("discopt_polar_deadline", default=None)
 # One entry per Model.solve on the stack: None when an enclosing solve decided,
 # else the context tokens to reset, the admitted State or None, and the gate time.
 _SCOPES = contextvars.ContextVar("discopt_polar_scopes", default=())
+# Every variable begin() can change. A solve entry records their values first
+# and restores them if the entry fails before it completes.
+SCOPE_VARS = (ACTIVE, STATE, BLOCKED, ENTRY_CLOCK, ROUTE_CLOCK, DEADLINE, _SCOPES)
 
 
 def enabled():
@@ -717,15 +720,20 @@ def begin(model):
 
 
 def end(model):
-    """Close the scope :func:`begin` opened and print the activity record."""
+    """Close the scope :func:`begin` opened and print the activity record.
+
+    The tokens are reset even if the scope pop or another reset is interrupted.
+    """
     scopes = _SCOPES.get()
-    _SCOPES.set(scopes[:-1])
     scope = scopes[-1]
+    try:
+        _SCOPES.set(scopes[:-1])
+    finally:
+        if scope is not None:
+            _reset(scope[0])
     if scope is None:
         return
     tokens, state, seconds = scope
-    for var, token in reversed(tokens):
-        var.reset(token)
     if state is None:
         print(
             f"[feature] name=polarpair applicable=0 acted=0 seconds={seconds:.6f}",
@@ -743,6 +751,17 @@ def end(model):
         file=sys.stderr,
         flush=True,
     )
+
+
+def _reset(tokens):
+    """Reset each ``(var, token)`` pair, the last first; each reset runs even if
+    a later one raises."""
+    if tokens:
+        try:
+            var, token = tokens[-1]
+            var.reset(token)
+        finally:
+            _reset(tokens[:-1])
 
 
 def without_feature(fn, *args, **kwargs):

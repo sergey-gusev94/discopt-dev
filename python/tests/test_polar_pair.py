@@ -605,7 +605,6 @@ def test_failed_marker_write_leaves_no_solve_state(monkeypatch, entry):
 @pytest.mark.parametrize("entry", ["plain", "facility"])
 def test_interrupt_in_dissection_setup_leaves_no_solve_state(monkeypatch, entry):
     from discopt import _dissection_layouts_entry as dissection
-    from discopt._relax import polar_pair as pp
 
     monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
 
@@ -666,6 +665,190 @@ def test_interrupt_in_teardown_leaves_no_solve_state(monkeypatch, entry):
     # The steps after the interrupted one still ran.
     assert dissection._SCOPES.get() == ()
     _assert_entry_closed_and_gates_again(entry)
+
+
+class _InterruptAfter:
+    """A context variable whose ``n``-th ``set`` (or ``reset``) takes effect and
+    then raises KeyboardInterrupt, as an interrupt arriving right after it would."""
+
+    def __init__(self, var, n=1, method="set"):
+        self.var, self.n, self.method = var, n, method
+
+    def get(self, *default):
+        return self.var.get(*default)
+
+    def _count(self, result, method):
+        if method == self.method:
+            self.n -= 1
+            if self.n == 0:
+                raise KeyboardInterrupt
+        return result
+
+    def set(self, value):
+        return self._count(self.var.set(value), "set")
+
+    def reset(self, token):
+        return self._count(self.var.reset(token), "reset")
+
+
+def _scope_state():
+    from discopt import _dissection_layouts_entry as dissection
+    from discopt._relax import polar_pair as pp
+    from discopt.modeling.core import _SOLVE_DEPTH
+
+    polar = (pp.ACTIVE, pp.STATE, pp.BLOCKED, pp.ENTRY_CLOCK, pp.ROUTE_CLOCK, pp.DEADLINE)
+    polar += (pp._SCOPES,)
+    return (_SOLVE_DEPTH.get(), *(v.get() for v in polar), dissection._SCOPES.get())
+
+
+def _plain_model():
+    from discopt import Model
+
+    model = Model()
+    x = model.continuous("x", lb=0, ub=1)
+    model.minimize(x)
+    return model
+
+
+def _interrupt_point(patch, point):
+    """Make the entry's commit at ``point`` take effect and then be interrupted."""
+    import discopt.modeling.core as core
+    from discopt import _dissection_layouts_entry as dissection
+    from discopt._relax import polar_pair as pp
+
+    module, name, n = {
+        "polar-refusal": (pp, "BLOCKED", 1),
+        "polar-admission": (pp, "ACTIVE", 1),
+        "polar-scope": (pp, "_SCOPES", 1),
+        "depth": (core, "_SOLVE_DEPTH", 1),
+        "dissection": (dissection, "_SCOPES", 1),
+    }[point]
+    patch.setattr(dissection, "AVAILABLE", True)
+    patch.setattr(module, name, _InterruptAfter(getattr(module, name), n))
+
+
+@pytest.mark.parametrize("entry", ["plain", "facility"])
+@pytest.mark.parametrize(
+    "point", ["polar-refusal", "polar-admission", "polar-scope", "depth", "dissection"]
+)
+def test_interrupt_after_a_setup_commit_restores_the_prior_state(monkeypatch, entry, point):
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    model = _plain_model() if point == "polar-refusal" else _matched_model()
+    before = _scope_state()
+    with monkeypatch.context() as patch:
+        _interrupt_point(patch, point)
+        with pytest.raises(KeyboardInterrupt):
+            _solve_entry(entry, lambda model: pytest.fail("solved"))(model)
+    assert _scope_state() == before
+    _assert_entry_closed_and_gates_again(entry)
+
+
+@pytest.mark.parametrize("entry", ["plain", "facility"])
+@pytest.mark.parametrize("point", ["polar-scope", "depth", "dissection"])
+def test_interrupted_nested_entry_keeps_the_parent_state(monkeypatch, entry, point):
+    from discopt._relax import polar_pair as pp
+    from discopt.modeling.core import SolveResult
+
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    seen = []
+
+    def outer(model):
+        parent = _scope_state()
+        with monkeypatch.context() as patch:
+            _interrupt_point(patch, point)
+            with pytest.raises(KeyboardInterrupt):
+                _solve_entry(entry, lambda model: pytest.fail("solved"))(_matched_model())
+        seen.append((_scope_state() == parent, pp.STATE.get() is not None))
+        return SolveResult(status="time_limit")
+
+    _solve_entry(entry, outer)(_matched_model())
+    # The parent stays admitted, with its depth and scopes as before.
+    assert seen == [(True, True)]
+    _assert_entry_closed_and_gates_again(entry)
+
+
+@pytest.mark.parametrize("entry", ["plain", "facility"])
+@pytest.mark.parametrize("point", ["polar-pop", "polar-reset", "dissection-lookup"])
+def test_interrupt_in_a_teardown_step_still_closes_the_scopes(monkeypatch, entry, point):
+    from discopt import _dissection_layouts_entry as dissection
+    from discopt._relax import polar_pair as pp
+    from discopt.modeling.core import SolveResult
+
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+
+    def interrupted(model):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dissection, "AVAILABLE", True)
+        if point == "polar-pop":
+            # The first set is begin's push, the second end's pop.
+            patch.setattr(pp, "_SCOPES", _InterruptAfter(pp._SCOPES, 2))
+        elif point == "polar-reset":
+            # ROUTE_CLOCK is reset first of the admitted solve's five tokens.
+            patch.setattr(pp, "ROUTE_CLOCK", _InterruptAfter(pp.ROUTE_CLOCK, 1, "reset"))
+        else:
+            patch.setattr(dissection, "_current", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            _solve_entry(entry, lambda model: SolveResult(status="time_limit"))(_matched_model())
+    assert dissection._SCOPES.get() == ()
+    _assert_entry_closed_and_gates_again(entry)
+
+
+def _frames_above():
+    """How many frames lie above the caller's frame."""
+    import sys
+
+    frame, count = sys._getframe(1), 0
+    while frame.f_back is not None:
+        frame, count = frame.f_back, count + 1
+    return count
+
+
+@pytest.mark.parametrize("entry", ["plain", "facility"])
+def test_recursion_probe_sees_the_baseline_caller_depth(monkeypatch, entry):
+    """At the probe's boundary the gate decides inline or worker as in the baseline.
+
+    The probe ``sys._getframe(limit - 8 * depth - 64)`` succeeds when that many
+    frames lie above the gate. The baseline calls the gate as wrapper -> begin
+    -> admission, or wrapper -> enter -> __init__ -> begin -> admission with
+    facility-lagrangian, so any extra frame moves the boundary by one.
+    """
+    import sys
+
+    from discopt._relax import canonical_expr
+    from discopt._relax import polar_pair as pp
+    from discopt._relax.convexity import rules
+    from discopt.modeling.core import SolveResult
+
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    model = _matched_model()
+    depth = pp.prefilter(model).depth
+    limit = sys.getrecursionlimit()
+    routes = []
+
+    class Stop(Exception):
+        pass
+
+    def route(name):
+        def stop(*args, **kwargs):
+            sys.setrecursionlimit(limit)
+            routes.append(name)
+            raise Stop  # the gate refuses; the solve continues as usual
+
+        return stop
+
+    monkeypatch.setattr(canonical_expr, "canonicalize", route("inline"))
+    monkeypatch.setattr(rules, "_run_with_deep_recursion", route("worker"))
+    solve = _solve_entry(entry, lambda model: SolveResult(status="time_limit"))
+    gate = _frames_above() + (3 if entry == "plain" else 5)
+    try:
+        for frames in (gate + 1, gate):
+            sys.setrecursionlimit(frames + 8 * depth + 64)
+            solve(model)
+    finally:
+        sys.setrecursionlimit(limit)
+    assert routes == ["inline", "worker"]
 
 
 def test_direct_solve_model_calls_do_not_admit():
