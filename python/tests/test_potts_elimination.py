@@ -256,3 +256,136 @@ def test_no_marker_line_with_the_switch_off(monkeypatch, capfd):
     monkeypatch.delenv("DISCOPT_POTTS_ELIMINATION", raising=False)
     _marker_model().solve(time_limit=10)
     assert "[feature]" not in capfd.readouterr().out
+
+
+def _torus_edges(shape, copies=1):
+    """Edges of a periodic grid with the given side lengths, as disjoint copies."""
+    size = math.prod(shape)
+    edges = set()
+    for copy in range(copies):
+        for cell in itertools.product(*(range(n) for n in shape)):
+            for axis in range(len(shape)):
+                other = list(cell)
+                other[axis] = (other[axis] + 1) % shape[axis]
+                a = copy * size + int(np.ravel_multi_index(cell, shape))
+                b = copy * size + int(np.ravel_multi_index(other, shape))
+                if a != b:
+                    edges.add((min(a, b), max(a, b)))
+    return sorted(edges)
+
+
+def _symmetric_model(count, labels, edges):
+    """A Potts model with label-independent costs, written with few terms."""
+    m = dm.Model()
+    x = m.binary("x", shape=(count, labels))
+    for g in range(count):
+        m.subject_to(dm.sum(x[g]) == 1)
+    m.minimize(sum(w * x[g, a] * x[h, a] for (g, h), w in edges.items() for a in range(labels)))
+    return m
+
+
+def _refusal_point(monkeypatch):
+    """Record whether the order plan refused, which happens before any table."""
+    original, refused = pe._symmetric_plan, []
+
+    def plan(*args):
+        try:
+            return original(*args)
+        except pe._Decline:
+            refused.append(True)
+            raise
+
+    monkeypatch.setattr(pe, "_symmetric_plan", plan)
+    return refused
+
+
+@pytest.mark.parametrize("limit", ["patterns", "transitions"])
+def test_fixed_limits_refuse_before_any_table(monkeypatch, limit):
+    if limit == "patterns":
+        # The first step of a 12-clique has width 11: 29525 patterns of 3 labels
+        # exceed 16384, while its 88574 transitions are within 100000.
+        count = 12
+        edges = [(g, h) for g in range(count) for h in range(g + 1, count)]
+    else:
+        # Each 2x3x4 torus needs at most 9842 patterns per step and 59486
+        # transitions, so two disjoint copies exceed only the 100000 transitions.
+        count = 48
+        edges = _torus_edges((2, 3, 4), copies=2)
+    model = _symmetric_model(count, 3, {edge: 1 for edge in edges})
+    refused = _refusal_point(monkeypatch)
+    assert pe.certify(model, deadline=math.inf) is None
+    assert refused
+
+
+def _independent_transitions(width, labels):
+    """Count candidate transitions of one step by enumerating its patterns."""
+    total = 0
+    for colors in itertools.product(range(labels), repeat=width):
+        if all(c <= max(colors[:i], default=-1) + 1 for i, c in enumerate(colors)):
+            total += min(labels, len(set(colors)) + 1)
+    return total
+
+
+@pytest.mark.parametrize("labels", [2, 3, 4])
+def test_order_plan_counts_match_the_reported_elimination(labels):
+    rng = random.Random(1789 + labels)
+    for _ in range(6):
+        count = 8
+        edges = {
+            (g, h): rng.choice([-2, -1, 1, 2])
+            for g in range(count)
+            for h in range(g + 1, count)
+            if rng.random() < 0.4
+        }
+        model, _ = _model([[0] * labels for _ in range(count)], edges)
+        steps, transitions = pe._symmetric_plan(count, labels, list(edges), pe._Work(math.inf))
+        assert transitions == sum(
+            _independent_transitions(len(neighbors), labels) for _, neighbors in steps
+        )
+        proof = pe.certify(model, deadline=math.inf)
+        assert proof is not None
+        assert proof.stats["potts/transitions"] == transitions
+        assert proof.stats["potts/max_width"] == max(len(neighbors) for _, neighbors in steps)
+
+
+def test_torus_of_the_smallest_unsolved_graphpart_instances_solves():
+    # The 2x3x4 torus is the graph of graphpart_3g-0234-0234. It has a proper
+    # 3-coloring, (j + (i + k) mod 2) mod 3, so the minimum of the monochromatic
+    # edge count is zero.
+    edges = _torus_edges((2, 3, 4))
+    model = _symmetric_model(24, 3, {edge: 1 for edge in edges})
+    proof = pe.certify(model, deadline=math.inf)
+    assert proof is not None and proof.value == 0
+    assert proof.stats["potts/transitions"] == 59_486
+    assert proof.stats["potts/max_width"] == 10
+
+
+@pytest.mark.parametrize("costs", ["beyond_64_bits", "tied_minima"])
+@pytest.mark.parametrize("labels", [2, 3, 4])
+def test_symmetric_kernel_matches_exhaustive_search_for_wide_and_tied_costs(costs, labels):
+    rng = random.Random(4242 + labels)
+    count = 6
+    for _ in range(4):
+        edges = {}
+        # The last group has no edge, so its elimination step has no factor.
+        for g in range(count - 1):
+            for h in range(g + 1, count - 1):
+                if costs == "beyond_64_bits":
+                    weight = rng.randrange(-9, 10) * 2**70 + rng.randrange(-9, 10) * 2**30
+                else:
+                    weight = rng.choice([-1, 0, 0, 1])
+                if weight:
+                    edges[(g, h)] = weight
+        model, _ = _model(
+            [[0] * labels for _ in range(count)], {e: float(w) for e, w in edges.items()}
+        )
+
+        def value(colors):
+            return sum(w * int(colors[g] == colors[h]) for (g, h), w in edges.items())
+
+        expected = min(value(c) for c in itertools.product(range(labels), repeat=count))
+        proof = pe.certify(model, deadline=math.inf)
+        assert proof is not None and proof.stats["potts/color_symmetry"] == 1
+        assert proof.value == expected
+        colors = np.asarray(proof.point).reshape(count, labels).argmax(axis=1)
+        assert value(tuple(int(c) for c in colors)) == expected

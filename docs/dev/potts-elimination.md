@@ -112,6 +112,18 @@ The optional deadline is 200 ms, including the lazy import, and never exceeds
 the whole solve deadline. These limits all cause refusal rather than a partial
 certificate.
 
+With label symmetry, the elimination order is planned before any table is
+built. It uses only the factor scopes, the same min-fill rule and tie-break
+`(fill, degree, group)`, and the same work charges. Each step's pattern and
+transition counts follow exactly from its width and the label count, so a
+model beyond 16384 patterns or 100000 transitions is refused before any table
+work. The tables are then built along the planned steps. Each collected factor
+memoizes its costs, for every label of the eliminated group, on the names of
+its other groups. The work for a step is charged, and the deadline read, once
+per 256 patterns. The number is taken from SCIP's implementation, which reads
+its clock once per 256 charged operations. The charges sum to those of a
+transition-by-transition count, so the 200000 limit admits the same models.
+
 These are bounded implementation limits, not a polynomial-time claim for
 arbitrary Potts graphs. A wider graph, a different source syntax, additional
 constraints or costly rational arithmetic can cause refusal even when the
@@ -129,7 +141,12 @@ The tests compare exact results to independent exhaustive optimization for
 signed graphs, unary costs, matrix gauges, both senses and 2–4 labels. They also
 check label symmetry beyond the ordinary table limit, original point and bound
 publication, side rows, builder rows, restricted domains, unsupported hidden
-domains, source mutation and bounded refusal.
+domains, source mutation and bounded refusal. Further tests check that the
+pattern and transition limits refuse in the order plan, that the plan's counts
+equal an independent enumeration and the reported statistics, that the 2x3x4
+torus (the graph of `graphpart_3g-0234-0234`) solves with width 10 and 59486
+transitions, and that costs beyond 64 bits and tied minima agree with
+exhaustive search.
 
 The structurally affected benchmark subset is declared before measurement:
 models satisfying the complete source contract above, including source limits.

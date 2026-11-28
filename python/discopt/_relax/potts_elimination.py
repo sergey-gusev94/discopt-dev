@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import itertools
 import math
+import operator
 import time
 from dataclasses import dataclass
 from fractions import Fraction
@@ -430,36 +431,23 @@ def _canonical(colors):
     return tuple(pattern), tuple(names)
 
 
-def _symmetric_eliminate(unary, edges, work):
-    """Eliminate color orbits when all unary costs are label-independent.
+def _symmetric_plan(count, labels, scopes, work):
+    """Fix the min-fill order and refuse an oversized elimination before any table.
 
-    Only equality patterns matter. Boundary patterns are restricted-growth
-    strings, using at most the available number of labels. An eliminated vertex
-    either uses one boundary color or one as-yet-unused color.
+    The order, tie-break and charges are those of the elimination itself, which
+    depend only on factor scopes. Each step has exactly as many boundary patterns
+    and transitions as restricted-growth strings of its width allow, so the
+    pattern and transition limits are checked here exactly.
     """
-    count, labels = len(unary), len(unary[0])
-    constant = sum(row[0] for row in unary)
-    factors = [(edge, {(0, 0): weight, (0, 1): 0}) for edge, weight in edges.items()]
-    live, trace, max_width, transitions = set(range(count)), [], 0, 0
-    pattern_cache = {0: [()]}
-
-    def patterns(width):
-        if width not in pattern_cache:
-            result = []
-            for pattern in patterns(width - 1):
-                for color in range(min(labels, 2 + max(pattern, default=-1))):
-                    work.charge()
-                    result.append(pattern + (color,))
-                    if len(result) > 16_384:
-                        raise _Decline
-            pattern_cache[width] = result
-        return pattern_cache[width]
-
+    # by_colors[k] counts the patterns of the current width that use k names.
+    by_colors, width_counts = [1], [(1, 1)]
+    live, steps, transitions = set(range(count)), [], 0
+    scopes = list(scopes)
     while live:
         work.charge()
         adjacency = {v: set() for v in live}
-        work.charge(sum(len(scope) ** 2 for scope, _ in factors))
-        for scope, _ in factors:
+        work.charge(sum(len(scope) ** 2 for scope in scopes))
+        for scope in scopes:
             for v in scope:
                 adjacency[v].update(set(scope) - {v})
         work.charge(sum(len(ns) * (len(ns) - 1) // 2 for ns in adjacency.values()))
@@ -471,32 +459,107 @@ def _symmetric_eliminate(unary, edges, work):
 
         vertex = min(live, key=priority)
         neighbors = tuple(sorted(adjacency[vertex]))
+        while len(width_counts) <= len(neighbors):
+            following = [0] * min(labels + 1, len(by_colors) + 1)
+            for k, number in enumerate(by_colors):
+                following[k] += k * number
+                if k < labels:
+                    following[k + 1] += number
+            by_colors = following
+            width_counts.append(
+                (sum(by_colors), sum(n * min(labels, k + 1) for k, n in enumerate(by_colors)))
+            )
+        patterns, required = width_counts[len(neighbors)]
+        transitions += required
+        if patterns > 16_384 or transitions > 100_000:
+            raise _Decline
+        steps.append((vertex, neighbors))
+        scopes = [scope for scope in scopes if vertex not in scope]
+        live.remove(vertex)
+        if neighbors:
+            scopes.append(neighbors)
+    return steps, transitions
+
+
+def _symmetric_eliminate(unary, edges, work):
+    """Eliminate color orbits when all unary costs are label-independent.
+
+    Only equality patterns matter. Boundary patterns are restricted-growth
+    strings, using at most the available number of labels. An eliminated vertex
+    either uses one boundary color or one as-yet-unused color. The order is
+    planned first, so a model beyond the fixed limits builds no table, and the
+    charges per step are made in batches of 256 patterns.
+    """
+    count, labels = len(unary), len(unary[0])
+    constant = sum(row[0] for row in unary)
+    factors = [(edge, {(0, 0): weight, (0, 1): 0}) for edge, weight in edges.items()]
+    steps, transitions = _symmetric_plan(count, labels, [scope for scope, _ in factors], work)
+    trace, max_width, limit = [], 0, 1 << 512
+    # Each pattern is stored with the number of names it uses.
+    pattern_cache = {0: [((), 0)]}
+
+    def patterns(width):
+        if width not in pattern_cache:
+            result = [
+                (pattern + (color,), max(used, color + 1))
+                for pattern, used in patterns(width - 1)
+                for color in range(min(labels, used + 1))
+            ]
+            work.charge(len(result))
+            pattern_cache[width] = result
+        return pattern_cache[width]
+
+    for vertex, neighbors in steps:
         max_width = max(max_width, len(neighbors))
         selected = [(scope, values) for scope, values in factors if vertex in scope]
         factors = [(scope, values) for scope, values in factors if vertex not in scope]
         positions = {v: i for i, v in enumerate(neighbors)}
-        table, choices = {}, {}
-        for assignment in patterns(len(neighbors)):
-            best, choice = None, 0
-            used = 1 + max(assignment, default=-1)
-            for color in range(min(labels, used + 1)):
-                work.charge()
-                transitions += 1
-                if transitions > 100_000:
-                    raise _Decline
-                cost = 0
-                for scope, values in selected:
-                    key, _ = _canonical(
-                        color if v == vertex else assignment[positions[v]] for v in scope
-                    )
-                    cost += values[key]
-                if cost.bit_length() > 512:
-                    raise _Decline
-                if best is None or cost < best:
-                    best, choice = cost, color
-            table[assignment], choices[assignment] = best, choice
+        # A factor's costs for all colors of the eliminated vertex depend only on
+        # the colors of its other scope members, so they are memoized on those.
+        terms = []
+        for scope, values in selected:
+            at = scope.index(vertex)
+            others = tuple(positions[v] for v in scope if v != vertex)
+            # itemgetter returns a tuple only for two or more positions.
+            boundary_of = (
+                operator.itemgetter(*others)
+                if len(others) > 1
+                else (lambda assignment, others=others: tuple(assignment[i] for i in others))
+            )
+
+            def costs(boundary, at=at, values=values):
+                row = []
+                for color in range(labels):
+                    # The restricted-growth renaming of _canonical, inlined.
+                    names = {}
+                    colors = boundary[:at] + (color,) + boundary[at:]
+                    row.append(values[tuple([names.setdefault(c, len(names)) for c in colors])])
+                return row
+
+            terms.append((boundary_of, costs, {}))
+        table, choices, pending = {}, {}, 0
+        for number, (assignment, used) in enumerate(patterns(len(neighbors)), 1):
+            options = min(labels, used + 1)
+            pending += options
+            total = None
+            for boundary_of, costs, memo in terms:
+                boundary = boundary_of(assignment)
+                row = memo.get(boundary)
+                if row is None:
+                    row = memo[boundary] = costs(boundary)
+                total = row[:options] if total is None else list(map(operator.add, total, row))
+            if total is None:
+                # A vertex without factors has cost zero for every color.
+                total = [0] * options
+            best, worst = min(total), max(total)
+            if best <= -limit or worst >= limit:
+                raise _Decline
+            table[assignment], choices[assignment] = best, total.index(best)
+            if number % 256 == 0:
+                work.charge(pending)
+                pending = 0
+        work.charge(pending)
         trace.append((vertex, neighbors, choices))
-        live.remove(vertex)
         if neighbors:
             factors.append((neighbors, table))
         else:
