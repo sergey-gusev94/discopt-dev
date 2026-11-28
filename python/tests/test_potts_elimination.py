@@ -238,7 +238,8 @@ def test_marker_line_reports_the_gate_once_per_solve(monkeypatch, capfd):
     monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     result = _marker_model().solve(time_limit=10)
     assert result.bound_source == "exact_search"
-    lines = [ln for ln in capfd.readouterr().out.splitlines() if ln.startswith("[feature]")]
+    marker = "[feature] name=potts-elimination "
+    lines = [ln for ln in capfd.readouterr().out.splitlines() if ln.startswith(marker)]
     assert len(lines) == 1
     assert re.fullmatch(
         r"\[feature\] name=potts-elimination applicable=1 acted=1 seconds=\d+\.\d+", lines[0]
@@ -259,7 +260,8 @@ def test_no_marker_line_with_the_switch_off(monkeypatch, capfd):
     monkeypatch.setenv("DISCOPT_POTTS_ELIMINATION", "0")
     monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     _marker_model().solve(time_limit=10)
-    assert "[feature]" not in capfd.readouterr().out
+    # Other features print their own lines; this one prints none.
+    assert "name=potts-elimination" not in capfd.readouterr().out
 
 
 def test_the_feature_is_on_by_default(monkeypatch):
