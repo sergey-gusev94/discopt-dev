@@ -280,6 +280,10 @@ def strengthen(milp, blocks, *, initial=None, deadline=None):
         nonlocal basis
         if not getattr(milp, "_objective_bound_valid", True):
             return None
+        # No LP starts after the deadline: its setup runs before the solver's
+        # own time limit can act.
+        if limit is not None and time.perf_counter() >= limit:
+            return None
         result, new_basis, cert = solve_lp_warm_std(
             milp._c, milp._A_ub, milp._b_ub, milp._bounds, in_basis=basis,
             return_cert=True, time_limit=None if limit is None else max(0., limit-time.perf_counter()),

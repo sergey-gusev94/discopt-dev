@@ -1445,10 +1445,12 @@ class MccormickLPRelaxer:
 
         The incremental result stays the node's answer unless rows were kept,
         so a retry that keeps none leaves the solve as it is with the switch off.
-        The build keeps the cold path's build and round deadlines, and the
-        separation stops at the node's deadline and the solve's end. A spent
-        budget or a failed build spends the attempt without separating. The
-        whole retry, build included, is charged to the feature's seconds.
+        The whole retry is optional work, bounded by the earliest of the node's
+        deadline, the round deadline and the solve's end: that limit is checked
+        on entry, after the build and before separation, and it also aborts the
+        build and stops every LP. A passed limit, any failure (an exception of
+        any kind, a lift the densification guard declines) spends the attempt
+        and discards the retry. Its whole wall time is charged to the feature.
         """
         import scipy.sparse as sp
 
@@ -1457,42 +1459,49 @@ class MccormickLPRelaxer:
         state = _scope.get()
         charged = None if state is None else state["seconds"]
         started = time.perf_counter()
+        end = min((d for d in (deadline, round_deadline, solve_deadline) if d is not None), default=None)
+
+        def passed():
+            return end is not None and time.perf_counter() >= end
+
+        kept = False
         try:
-            end = min((d for d in (round_deadline, solve_deadline) if d is not None), default=None)
-            if end is not None and started >= end:
-                self._shared_scalar_done, self._shared_scalar_retry = True, False
+            if passed():
                 return False
-            if round_deadline is not None:
-                build_deadline = round_deadline if build_deadline is None else min(build_deadline, round_deadline)
-            try:
-                milp, varmap = build_milp_relaxation(
-                    self._model,
-                    self._terms,
-                    self._disc,
-                    bound_override=(
-                        np.asarray(node_lb, dtype=np.float64),
-                        np.asarray(node_ub, dtype=np.float64),
-                    ),
-                    rlt_level1=self._rlt_applicable,
-                    build_deadline=build_deadline,
-                    abort_deadline=abort_deadline,
-                )
-            except Exception:
-                # Optional work: the node keeps its incremental result.
-                logger.debug("shared-scalar retry build failed", exc_info=True)
-                self._shared_scalar_done, self._shared_scalar_retry = True, False
+            if end is not None:
+                build_deadline = end if build_deadline is None else min(build_deadline, end)
+            milp, varmap = build_milp_relaxation(
+                self._model,
+                self._terms,
+                self._disc,
+                bound_override=(
+                    np.asarray(node_lb, dtype=np.float64),
+                    np.asarray(node_ub, dtype=np.float64),
+                ),
+                rlt_level1=self._rlt_applicable,
+                build_deadline=build_deadline,
+                abort_deadline=min((d for d in (end, abort_deadline) if d is not None), default=None),
+            )
+            if passed():
                 return False
             # The cold path's densification guard: a lift too large to solve is
             # declined there, so the retry declines it too.
             n_rows = 0 if milp._A_ub is None else _sparse_rows(milp._A_ub)
             nnz = 0 if milp._A_ub is None else int(sp.csr_matrix(milp._A_ub).nnz)
-            if _lp_lift_too_large(int(np.size(milp._c)), n_rows, nnz):
-                self._shared_scalar_done, self._shared_scalar_retry = True, False
+            if _lp_lift_too_large(int(np.size(milp._c)), n_rows, nnz) or passed():
                 return False
-            if end is not None:
-                deadline = end if deadline is None else min(deadline, end)
-            return self._shared_scalar_attempt(milp, varmap, None, deadline)[1]
+            kept = self._shared_scalar_attempt(milp, varmap, None, end)[1]
+            return kept
+        except Exception:
+            # Optional work: the node keeps its incremental result.
+            logger.debug("shared-scalar retry failed", exc_info=True)
+            kept = False
+            return False
         finally:
+            # Spent whatever happened; a discarded retry leaves no rows behind.
+            self._shared_scalar_done, self._shared_scalar_retry = True, False
+            if not kept:
+                self._shared_scalar_pool = self._shared_scalar_pool_domain = None
             if state is not None:
                 # Discovery and separation inside the retry already added their
                 # own seconds; replace them by the retry's whole wall time.

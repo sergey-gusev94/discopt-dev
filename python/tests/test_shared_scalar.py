@@ -683,3 +683,57 @@ def test_retry_declines_a_lift_the_cold_path_declines(monkeypatch):
     on,_=_incremental_retry(monkeypatch,"1",1,before_root=too_large)
     # Without the guard the same retry keeps rows and tightens the bound.
     assert on==off
+
+
+def test_retry_does_not_build_without_budget(monkeypatch):
+    import discopt._relax.mccormick_lp as mc
+    builds=[]
+    def count():
+        original=mc.build_milp_relaxation
+        monkeypatch.setattr(mc,"build_milp_relaxation",lambda *a,**k: builds.append(1) or original(*a,**k))
+    off,_=_incremental_retry(monkeypatch,"0",1,time_limit=0)
+    monkeypatch.undo()
+    on,_=_incremental_retry(monkeypatch,"1",1,before_root=count,time_limit=0)
+    assert on==off and not builds
+
+
+def test_retry_starts_no_lp_after_its_build_crosses_the_solve_deadline(monkeypatch):
+    import time
+    import discopt._relax.mccormick_lp as mc
+    import discopt.solvers.milp_simplex as simplex
+    end=[None]
+    def slow_build_then_no_lp():
+        original=mc.build_milp_relaxation
+        def build(*a,**k):
+            out=original(*a,**k)
+            while time.perf_counter()<end[0]: time.sleep(.01)
+            return out
+        monkeypatch.setattr(mc,"build_milp_relaxation",build)
+        lp=simplex.solve_lp_warm_std
+        def no_retry_lp(*a,**k):
+            assert sys._getframe(1).f_globals.get("__name__")!=ss.__name__, "retry LP after the deadline"
+            return lp(*a,**k)
+        monkeypatch.setattr(simplex,"solve_lp_warm_std",no_retry_lp)
+    import sys
+    end[0]=time.perf_counter()+3600
+    off,_=_incremental_retry(monkeypatch,"0",1,solve_deadline=end[0])
+    monkeypatch.undo()
+    end[0]=time.perf_counter()+1.5
+    on,_=_incremental_retry(monkeypatch,"1",1,before_root=slow_build_then_no_lp,solve_deadline=end[0])
+    assert on==off
+
+
+def test_failure_inside_the_retry_keeps_the_incremental_result(monkeypatch):
+    import sys
+    import discopt.solvers.milp_simplex as simplex
+    def failing_retry_lp():
+        lp=simplex.solve_lp_warm_std
+        def fail(*a,**k):
+            if sys._getframe(1).f_globals.get("__name__")==ss.__name__:
+                raise MemoryError("injected")
+            return lp(*a,**k)
+        monkeypatch.setattr(simplex,"solve_lp_warm_std",fail)
+    off,_=_incremental_retry(monkeypatch,"0",1)
+    monkeypatch.undo()
+    on,_=_incremental_retry(monkeypatch,"1",1,before_root=failing_retry_lp)
+    assert on==off and off[0]=="optimal"
