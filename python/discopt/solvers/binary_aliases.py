@@ -1264,15 +1264,18 @@ def _pay_root_bound(result: SolveResult, paid, maximize: bool) -> None:
         result.root_gap = abs(objective - result.root_bound) / max(1.0, abs(objective))
 
 
-def _withhold_bounds(result: SolveResult, original: Model, starts: list) -> str | None:
+def _withhold_bounds(
+    result: SolveResult, original: Model, starts: list, *, register: bool = True
+) -> str | None:
     """Withdraw the result's transferred bounds unless they may be published.
 
     The payments assume binary64 evaluation, which is checked again here: the
     solves may have loaded JAX or cached an evaluator of unknown precision on
     the original. A known point of the original (``starts``) priced past a
-    bound refutes it. Each bound that stays is registered for the final
-    incumbent check; outside an open record nothing is registered, and the
-    bounds are withdrawn. Returns why they were withdrawn, or None.
+    bound refutes it. With ``register``, each bound that stays is registered
+    for the final incumbent check; outside an open record nothing is
+    registered, and the bounds are withdrawn. A recheck of bounds registered
+    before passes ``register=False``. Returns why they were withdrawn, or None.
     """
     from discopt._relax import binary64
     from discopt.solvers._gap import reported_gap
@@ -1290,7 +1293,9 @@ def _withhold_bounds(result: SolveResult, original: Model, starts: list) -> str 
         reason = "known point past the paid bound"
     reason = reason or binary64.problem(original)
     if reason is None:
-        if all(record_feature_bound("binary-aliases", value, original) for value in bounds):
+        if not register or all(
+            record_feature_bound("binary-aliases", value, original) for value in bounds
+        ):
             return None
         reason = "bound not registered"
     result._set_bound(None, valid=False)
@@ -1541,11 +1546,13 @@ def solve_with_binary_aliases(entry: dict, solve, abs_gap_tolerance: float) -> S
             if withheld:
                 stats[_PREFIX + "withheld"] = withheld
             phases = [_counters(transformed)]
-            if transformed.gap_certified or not certified:
+            if transformed.gap_certified or not (certified or withheld):
                 gate_seconds += time.perf_counter() - judging
                 return _finish(transformed, started, phases, stats, original, changed=True)
-            # The paid bound no longer closes the gap: search on, as on a refusal.
-            stats[_PREFIX + "refused"] = "paid bound does not close the gap"
+            # A withdrawn bound, or a paid bound that no longer closes the gap:
+            # search on with the remaining budget, as on a refusal.
+            if not withheld:
+                stats[_PREFIX + "refused"] = "paid bound does not close the gap"
             kept = transformed
         else:
             stats[_PREFIX + ("rejected" if judgement.outcome == "reject" else "refused")] = (
@@ -1584,6 +1591,11 @@ def solve_with_binary_aliases(entry: dict, solve, abs_gap_tolerance: float) -> S
         )
         if isinstance(fallback, SolveResult):
             phases.append(_counters(fallback))
+        # The fallback may have loaded JAX or cached an evaluator on the original:
+        # check the kept bounds again before they join its result.
+        withheld = _withhold_bounds(kept, original, starts, register=False)
+        if withheld:
+            stats[_PREFIX + "withheld"] = withheld
         result = _merge(kept, fallback, original)
         return _finish(result, started, phases, stats, original, changed=result is not fallback)
     finally:

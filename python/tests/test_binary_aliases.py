@@ -1757,6 +1757,7 @@ def test_binary64_is_checked_again_before_publication(monkeypatch):
     result = _attempt(_entry(original, gap_tolerance=1e-2), solve)
     assert len(calls) == 2 and calls[1] is original
     assert result.solver_stats["binary_aliases/withheld"] == "evaluator is not binary64"
+    assert "binary_aliases/refused" not in result.solver_stats
     assert result.solver_stats["binary_aliases/fallback"] == 1
 
 
@@ -1772,6 +1773,69 @@ def test_a_previous_point_past_the_paid_bound_withdraws_it():
     second = model.solve(time_limit=30, gap_tolerance=1e-2)
     assert second.solver_stats["binary_aliases/withheld"] == "known point past the paid bound"
     assert second.solver_stats["binary_aliases/fallback"] == 1
+
+
+@pytest.mark.parametrize("fallback_bound", [None, 9.0])
+def test_an_evaluator_cached_by_the_fallback_withdraws_the_kept_bound(monkeypatch, fallback_bound):
+    # The ordinary fallback builds a JAX evaluator on the original. A bound kept
+    # from the transformed solve is then withdrawn before the merge; a bound the
+    # fallback proved itself stays.
+    from discopt._relax import binary64
+    from discopt._tape_nlp_evaluator import make_evaluator
+
+    monkeypatch.setenv("DISCOPT_NLP_EVAL", "jax")
+    original = _strict_model()
+    calls = []
+
+    def solve(model, **options):
+        calls.append(model)
+        if model is not original:
+            # A near-binary point: refused, with a payable bound kept.
+            point, value = _strict_optimum(original)
+            point["a"] = 1e-7
+            return _result(point, status="node_limit", objective=value, bound=10, nodes=1)
+        assert binary64.problem(original) is None
+        make_evaluator(original)
+        return _result(None, status="node_limit", objective=None, bound=fallback_bound, nodes=1)
+
+    result = _attempt(_entry(original, max_nodes=10), solve)
+    assert len(calls) == 2 and calls[1] is original
+    assert result.solver_stats["binary_aliases/refused"] == "nonbinary point"
+    assert result.solver_stats["binary_aliases/fallback"] == 1
+    assert (
+        result.solver_stats["binary_aliases/withheld"] == "cached evaluator of unverified precision"
+    )
+    assert result.bound == fallback_bound and result.root_bound is None
+
+
+def test_a_withdrawn_uncertified_bound_leaves_the_remaining_budget_to_the_fallback(
+    monkeypatch,
+):
+    # A repeated solve prices the last solve's point with a JAX evaluator, which
+    # caches it on the model and withdraws the paid bound. The transformed solve
+    # used one node of ten, so the ordinary solve runs on the other nine.
+    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "0")
+    monkeypatch.setenv("DISCOPT_NLP_EVAL", "tape")
+    original = _strict_model()
+    assert original.solve(time_limit=30).status == "optimal"
+    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "1")
+    monkeypatch.setenv("DISCOPT_NLP_EVAL", "jax")
+    calls = []
+
+    def solve(model, **options):
+        calls.append((model, options["max_nodes"]))
+        if model is not original:
+            return _result(None, status="node_limit", objective=None, bound=10, nodes=1)
+        return _result(None, status="node_limit", objective=None, bound=None, nodes=9)
+
+    result = _attempt(_entry(original, max_nodes=10), solve)
+    assert len(calls) == 2 and calls[1] == (original, 9)
+    assert (
+        result.solver_stats["binary_aliases/withheld"] == "cached evaluator of unverified precision"
+    )
+    assert "binary_aliases/refused" not in result.solver_stats
+    assert result.solver_stats["binary_aliases/fallback"] == 1
+    assert result.bound is None and result.node_count == 10
 
 
 def test_published_bounds_are_registered_for_the_final_incumbent_check(monkeypatch):
