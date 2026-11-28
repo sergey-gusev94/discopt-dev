@@ -354,10 +354,15 @@ def try_solve(model, args, kwargs):
         # exact-optimum exception, never the former requested-gap return.
         if Fraction(out.upper) - Fraction(out.lower) > epsilon:
             raise Decline()
+        # The stored point lies in the box, so its exact minimization objective
+        # lies between the complete-cover bound and the engine's certified
+        # upper enclosure at that point.
+        low, high = Fraction(out.lower), Fraction(out.upper)
         published = _publication.exact_optimum(
             model,
             list(point),
             sense * out.lower,
+            stored=(low, high) if sense == 1 else (-high, -low),
             gap_tolerance=rel_gap,
             abs_gap_tolerance=abs_gap,
             starts=_publication.start_points(

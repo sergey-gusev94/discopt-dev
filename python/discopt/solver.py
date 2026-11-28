@@ -36570,6 +36570,81 @@ def _solve_qp_batch_by_deadline(solve_qp_batch, problems: list, deadline: float)
 _NLP_NOT_STARTED_STATUS = -4
 
 
+_POUNCE_PARALLEL_EVAL_ENV = "POUNCE_NL_PARALLEL_EVAL"
+#: Waves that run with the variable set by :func:`_serial_tape_eval_in_wave`, and
+#: the lock that guards this count and the variable's changes. Waves can overlap
+#: on different threads (discopt's thread backend, user threads).
+_SERIAL_EVAL_WAVES = 0
+#: Whether the variable holds the value these waves set, so a value left by a
+#: failed removal is still recognised as ours rather than as the user's.
+_SERIAL_EVAL_SET = False
+_SERIAL_EVAL_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _serial_tape_eval_in_wave():
+    """Keep pounce's tape evaluations serial while a node wave runs (#1917).
+
+    A wave (``pounce.solve_nlp_batch``) runs its instances on the global Rayon
+    pool, each calling back into Python for its derivatives. On a large tape
+    (Jacobian >= 4096 nonzeros, >= 4096 rows, or >= 1024 Hessian pairs) pounce
+    evaluates those with a Rayon ``par_iter`` *inside* ``NlProblem``, holding
+    the GIL and the problem's ``RefCell`` borrow. A worker waiting in that
+    ``par_iter`` work-steals another wave instance, whose callback then reaches
+    the same shared tape while it is borrowed: ``PanicException: RefCell already
+    borrowed`` -> status -199 -> the node sentinel. Measured on the syngas hull
+    tape (1247 x 3141, a 48-instance wave of one problem, 6 interleaved runs per
+    arm, load ~13): unset, 13 of 48 instances panicked in 4 of 6 runs; at ``0``,
+    no panic in 6 of 6, and the wave took 13.2 +- 1.6 s against 12.6 +- 1.0 s.
+
+    The inner ``par_iter`` buys nothing here -- the wave already keeps the pool
+    busy with whole instances -- and pounce documents the serial and parallel
+    walks as bit-identical (``nl_reader.rs``, ``hess_flat_parallel``), so this
+    changes no number, only which thread computes it. pounce reads the variable
+    per evaluation; it is set only while waves run and removed afterwards. A
+    value the user already set is left alone: it is pounce's own measurement
+    lever.
+
+    The real fix is upstream (pounce should not hold the GIL and a borrow across
+    a nested ``par_iter``); this keeps discopt's waves off that path meanwhile.
+
+    Overlapping waves share the setting: the first one decides whether the
+    variable is the user's and sets it, the last one to exit removes it. The
+    lock is held only while the count and the variable change, not during the
+    batch. A wave is counted only after the write succeeded, so a failed write
+    (``os.putenv`` raising) leaves neither a count nor the setting. If the
+    removal fails, the setting stays marked as ours while it still reads ``0``,
+    and the next wave's exit removes it; if the caller changed or cleared it in
+    between, the claim is dropped and the variable is treated as theirs, or as
+    unset.
+    """
+    global _SERIAL_EVAL_WAVES, _SERIAL_EVAL_SET
+    with _SERIAL_EVAL_LOCK:
+        if (
+            _SERIAL_EVAL_WAVES == 0
+            and _SERIAL_EVAL_SET
+            and os.environ.get(_POUNCE_PARALLEL_EVAL_ENV) != "0"
+        ):
+            _SERIAL_EVAL_SET = False
+        joined = _SERIAL_EVAL_SET or _POUNCE_PARALLEL_EVAL_ENV not in os.environ
+        if joined:
+            if not _SERIAL_EVAL_SET:
+                os.environ[_POUNCE_PARALLEL_EVAL_ENV] = "0"
+                _SERIAL_EVAL_SET = True
+            _SERIAL_EVAL_WAVES += 1
+    if not joined:
+        yield
+        return
+    try:
+        yield
+    finally:
+        with _SERIAL_EVAL_LOCK:
+            _SERIAL_EVAL_WAVES -= 1
+            if _SERIAL_EVAL_WAVES == 0:
+                os.environ.pop(_POUNCE_PARALLEL_EVAL_ENV, None)
+                _SERIAL_EVAL_SET = False
+
+
 def _solve_nlp_batch_by_deadline(
     solve_nlp_batch, problems: list, x0s: list, options: dict, deadline: float, **kw
 ) -> list:
@@ -36594,11 +36669,13 @@ def _solve_nlp_batch_by_deadline(
             )
             break
         chunk_opts = {**options, "max_wall_time": min(cap, left)}
-        out.extend(
-            solve_nlp_batch(
+        with _serial_tape_eval_in_wave():
+            # ``out +=`` rather than ``out.extend(...)``: the same in-place extend, one
+            # stack slot less, so the ``with`` keeps the pinned frame layout
+            # (allocation_projection_callback_frames.json: 12 locals, stack size 10).
+            out += solve_nlp_batch(
                 problems[lo : lo + width], x0s=x0s[lo : lo + width], options=chunk_opts, **kw
             )
-        )
     return out
 
 

@@ -19,6 +19,7 @@ def _model(sense="min"):
 def _publish(m, bound, **options):
     options.setdefault("gap_tolerance", 1e-4)
     options.setdefault("abs_gap_tolerance", None)
+    options.setdefault("stored", (0, 0))  # x[0] * x[1] at the zero point
     return exact_optimum(m, np.zeros(2), bound, **options)
 
 
@@ -56,6 +57,32 @@ def test_native_price_beyond_the_bound_moves_it_only_after_the_check(sense):
     assert _publish(m, sign * 2e-9) is None
 
 
+@pytest.mark.parametrize("sense", ["min", "max"])
+def test_stored_point_is_compared_exactly_with_the_final_bound(sense):
+    from fractions import Fraction
+
+    sign = 1 if sense == "min" else -1
+    m = _model(sense)
+    eps, tiny = Fraction(1, 10**9), Fraction(1, 10**20)
+    half = Fraction(5e-10)
+    # The native price 0 lies past the bound, which then moves onto it. A stored
+    # objective within the gap of the given bound but not of the moved one refuses.
+    bound = sign * 5e-10
+    near = sign * (half + eps * 3 / 4)
+    assert abs(near - Fraction(bound)) <= eps < abs(near)
+    assert _publish(m, bound, stored=(near, near)) is None
+    assert _publish(m, bound, stored=(sign * eps, sign * eps)) == (0.0, 0.0)
+    # Without the move: within the gap on either side of the bound, and no further.
+    bound = -sign * 5e-10
+    assert _publish(m, bound, stored=(-sign * half, -sign * half)) == (0.0, bound)
+    assert _publish(m, bound, stored=(sign * eps / 4, sign * eps / 4)) == (0.0, bound)
+    for past in (-sign * half + (eps + tiny), -sign * half - (eps + tiny)):
+        assert _publish(m, bound, stored=(past, past)) is None
+        # An enclosure must lie wholly within the gap.
+        assert _publish(m, bound, stored=sorted((-sign * half, past))) is None
+    assert _publish(m, bound, stored=(1, 0)) is None
+
+
 def test_exact_value_and_outward_rounding_are_both_checked():
     m = _model()
     assert _publish(m, 0.0, exact=0) == (0.0, 0.0)
@@ -67,13 +94,11 @@ def test_exact_value_and_outward_rounding_are_both_checked():
 
 def test_witness_must_pass_the_native_check():
     m = _model()
-    assert (
-        exact_optimum(m, np.array([0.5, 0.0]), 0.0, gap_tolerance=1e-4, abs_gap_tolerance=None)
-        is None
-    )
-    assert (
-        exact_optimum(m, np.zeros(2), math.inf, gap_tolerance=1e-4, abs_gap_tolerance=None) is None
-    )
+    assert _publish(m, 0.0, stored=(0, 0)) == (0.0, 0.0)
+    assert exact_optimum(
+        m, np.array([0.5, 0.0]), 0.0, stored=(0, 0), gap_tolerance=1e-4, abs_gap_tolerance=None
+    ) is None
+    assert _publish(m, math.inf) is None
 
 
 @pytest.mark.parametrize("sense", ["min", "max"])
@@ -224,7 +249,12 @@ def test_a_refusal_leaves_the_models_caches_as_they_were():
     z = m.binary("z")
     m.minimize(z)
     before = set(vars(m))
-    assert exact_optimum(m, np.zeros(1), 1.0, gap_tolerance=1e-4, abs_gap_tolerance=None) is None
+    assert (
+        exact_optimum(
+            m, np.zeros(1), 1.0, stored=(0, 0), gap_tolerance=1e-4, abs_gap_tolerance=None
+        )
+        is None
+    )
     assert set(vars(m)) == before
     assert starts_beat(m, [np.array([-1.0])], 0.0)
     assert set(vars(m)) == before

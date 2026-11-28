@@ -6163,27 +6163,112 @@ def _counts_solve_depth(fn):
     """Track ``Model.solve`` nesting so a pass meant for the caller's own model
     (recentring) can tell the user's top-level call from the solver's sub-solves."""
 
+    # Polar-pair's gate runs in this frame, as in the baseline: its recursion
+    # probe depends on the caller's depth. The other steps run in helpers, so
+    # this frame keeps the four locals and the operand-stack size that
+    # test_solve_frame_layout pins.
     @_functools.wraps(fn)
     def wrapper(self, *args, **kwargs):
-        # Polar-pair's scope encloses the depth count: an interrupt in its gate
-        # leaves no depth set, and its marker write runs after the depth reset.
-        if _polar_pair.AVAILABLE:
-            _polar_pair.begin(self)
-        token = _SOLVE_DEPTH.set(_SOLVE_DEPTH.get() + 1)
-        if _dissection_layouts_entry.AVAILABLE:
-            _dissection_layouts_entry.begin(self)
+        token = _SolveScope(self)
         try:
+            if _polar_pair.AVAILABLE:
+                _polar_pair.begin(self)
+            _enter_solve(token)
             return fn(self, *args, **kwargs)
         finally:
-            if _SOLVE_DEPTH.get() == 1:
-                _close_feature_bounds(self)
-            if _dissection_layouts_entry.AVAILABLE:
-                _dissection_layouts_entry.end(self)
-            _SOLVE_DEPTH.reset(token)
-            if _polar_pair.AVAILABLE:
-                _polar_pair.end(self)
+            _exit_solve(token)
 
     return wrapper
+
+
+class _SolveScope:
+    """What one ``Model.solve`` entry opens: polar-pair's scope, the depth count
+    and dissection's scope, in that order.
+
+    It records the solve-scope state before the entry changes anything. If the
+    entry fails or is interrupted before :func:`_enter_solve` completes,
+    :func:`_exit_solve` restores that state, which also removes what a partly
+    run ``begin`` committed. Polar-pair's scope encloses the depth count: an
+    interrupt in its gate leaves no depth set, and its marker write runs after
+    the depth reset.
+
+    It also records the caller's feature-bound record, which the solve's owner
+    entry opens. A failed teardown may have left the record of this solve
+    installed and open, and a later solve of another model would then keep it
+    (:func:`discopt.solvers._publication.open_feature_bounds` keeps an open
+    record). The rollback closes such a record and puts the caller's back.
+    """
+
+    __slots__ = ("model", "prior", "record", "depth", "opened")
+
+    def __init__(self, model):
+        self.model = model
+        self.prior = tuple(var.get() for var in _solve_scope_vars())
+        self.record = _feature_bound_records().get()
+        self.depth = None
+        self.opened = False
+
+    def restore(self):
+        for var, value in zip(_solve_scope_vars(), self.prior):
+            var.set(value)
+        records = _feature_bound_records()
+        record = records.get()
+        if record is not self.record:
+            # Opened during this entry: closed also for contexts copied from
+            # the solve, as close_feature_bounds does. A caller's record is
+            # the one recorded at the entry and stays open.
+            if record is not None:
+                record.open = False
+            records.set(self.record)
+
+
+def _feature_bound_records():
+    from discopt.solvers import _publication
+
+    return _publication._feature_bounds()
+
+
+def _solve_scope_vars():
+    """Every context variable a solve entry changes."""
+    return (_SOLVE_DEPTH, *_polar_pair.SCOPE_VARS, *_dissection_layouts_entry.SCOPE_VARS)
+
+
+def _enter_solve(scope):
+    """Count the solve and open dissection's scope, after polar-pair's ``begin``."""
+    scope.depth = _SOLVE_DEPTH.set(_SOLVE_DEPTH.get() + 1)
+    if _dissection_layouts_entry.AVAILABLE:
+        _dissection_layouts_entry.begin(scope.model)
+    scope.opened = True  # last: teardown now closes each step in turn
+
+
+def _exit_solve(scope):
+    """Close what the entry opened, in reverse order. Each step runs even if an
+    earlier one raises. An entry that did not complete is rolled back instead,
+    and so is a teardown that raises: a step interrupted before its own
+    ``try`` would otherwise leave its state behind. The rollback also finishes
+    closing the feature-bound record this solve opened; the original error
+    propagates."""
+    if not scope.opened:
+        scope.restore()
+        return
+    model = scope.model
+    try:
+        try:
+            try:
+                if _SOLVE_DEPTH.get() == 1:
+                    _close_feature_bounds(model)
+            finally:
+                if _dissection_layouts_entry.AVAILABLE:
+                    _dissection_layouts_entry.end(model)
+        finally:
+            try:
+                _SOLVE_DEPTH.reset(scope.depth)
+            finally:
+                if _polar_pair.AVAILABLE:
+                    _polar_pair.end(model)
+    except BaseException:
+        scope.restore()
+        raise
 
 
 #: ``id()`` of every model a solve on the stack has already taken ownership of
@@ -6245,65 +6330,69 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
         yield False
         return
     token = _SOLVE_OWNED_MODELS.set(owned | {id(model)})
-    if _SOLVE_DEPTH.get() <= 1:
-        # The outermost solve records the feature bounds its owner exits check.
-        from discopt.solvers import _publication
-
-        _publication.open_feature_bounds(model)
-    vars_entry = list(model._variables)
-    _lbs = [np.asarray(v.lb, dtype=np.float64).ravel() for v in vars_entry]
-    _ubs = [np.asarray(v.ub, dtype=np.float64).ravel() for v in vars_entry]
-    box_token = _SOLVE_ENTRY_BOXES.set(
-        {
-            **_SOLVE_ENTRY_BOXES.get(),
-            id(model): (
-                np.concatenate(_lbs) if _lbs else np.zeros(0),
-                np.concatenate(_ubs) if _ubs else np.zeros(0),
-            ),
-        }
-    )
-    cons_entry = list(model._constraints)
-    objective_entry = model._objective
-    names_entry = set(model._names)
-    blocks_entry = list(model._builder_linear_blocks)
+    # From here on every change is undone on any exception, including one
+    # raised while the entry still reads the model or the exit restores it.
+    # Nested blocks rather than sentinels keep the frame layout that
+    # allocation_projection_callback_frames.json pins.
     try:
-        with _allocation_scope(model), model.saved_bounds(vars_entry):
-            yield True
-    except BaseException:
-        if _LOCATION_ALLOCATION_AVAILABLE:
-            _location_allocation_abort(model)
-        if _TOURS_AVAILABLE:
-            _tours_abort(model)
-        if _SOLVE_DEPTH.get() == 0:
-            # A direct solve_model call closes its record here on an exception;
-            # Model.solve's outermost exit closes its own.
+        if _SOLVE_DEPTH.get() <= 1:
+            # The outermost solve records the feature bounds its owner exits check.
             from discopt.solvers import _publication
 
-            _publication.close_feature_bounds(model)
-        raise
-    finally:
+            _publication.open_feature_bounds(model)
+        vars_entry = list(model._variables)
+        _lbs = [np.asarray(v.lb, dtype=np.float64).ravel() for v in vars_entry]
+        _ubs = [np.asarray(v.ub, dtype=np.float64).ravel() for v in vars_entry]
+        box_token = _SOLVE_ENTRY_BOXES.set(
+            {
+                **_SOLVE_ENTRY_BOXES.get(),
+                id(model): (
+                    np.concatenate(_lbs) if _lbs else np.zeros(0),
+                    np.concatenate(_ubs) if _ubs else np.zeros(0),
+                ),
+            }
+        )
         try:
-            grew = len(model._variables) != len(vars_entry) or any(
-                a is not b for a, b in zip(model._variables, vars_entry)
-            )
-            # In place, not rebound: a caller may hold the list object itself.
-            model._variables[:] = vars_entry
-            model._constraints[:] = cons_entry
-            model._objective = objective_entry
-            model._names.clear()
-            model._names.update(names_entry)
-            blocks_changed = len(model._builder_linear_blocks) != len(blocks_entry) or any(
-                a is not b for a, b in zip(model._builder_linear_blocks, blocks_entry)
-            )
-            if blocks_changed:
-                model._builder_linear_blocks[:] = blocks_entry
-            if model._builder is not None and (grew or blocks_changed):
-                # The Rust builder cannot drop a column or a row; rebuild it from
-                # the restored Python-side records (the path ``clone`` uses).
-                model._replay_builder()
+            cons_entry = list(model._constraints)
+            objective_entry = model._objective
+            names_entry = set(model._names)
+            blocks_entry = list(model._builder_linear_blocks)
+            try:
+                with _allocation_scope(model), model.saved_bounds(vars_entry):
+                    yield True
+            except BaseException:
+                if _LOCATION_ALLOCATION_AVAILABLE:
+                    _location_allocation_abort(model)
+                if _TOURS_AVAILABLE:
+                    _tours_abort(model)
+                raise
+            finally:
+                # Only after a completed snapshot.
+                grew = len(model._variables) != len(vars_entry) or any(
+                    a is not b for a, b in zip(model._variables, vars_entry)
+                )
+                # In place, not rebound: a caller may hold the list object itself.
+                model._variables[:] = vars_entry
+                model._constraints[:] = cons_entry
+                model._objective = objective_entry
+                model._names.clear()
+                model._names.update(names_entry)
+                blocks_changed = len(model._builder_linear_blocks) != len(blocks_entry) or any(
+                    a is not b for a, b in zip(model._builder_linear_blocks, blocks_entry)
+                )
+                if blocks_changed:
+                    model._builder_linear_blocks[:] = blocks_entry
+                if model._builder is not None and (grew or blocks_changed):
+                    # The Rust builder cannot drop a column or a row; rebuild it from
+                    # the restored Python-side records (the path ``clone`` uses).
+                    model._replay_builder()
         finally:
             _SOLVE_ENTRY_BOXES.reset(box_token)
-            _SOLVE_OWNED_MODELS.reset(token)
+    except BaseException:
+        _close_direct_record(model)
+        raise
+    finally:
+        _SOLVE_OWNED_MODELS.reset(token)
 
 
 # The box engine is unavailable for this process when off at import.
@@ -6453,19 +6542,24 @@ def _solve_leaves_model_unchanged(fn):
                 finally:
                     if owner and _EXCLUSIVE_REGION_POINTS_AVAILABLE:
                         _exclusive_regions_cleanup(model)
-            if owner and _LOCATION_ALLOCATION_AVAILABLE:
-                result = _location_allocation_finish(model, result)
-            if owner and _TOURS_AVAILABLE:
-                _tours_finish(model, result)
-            if owner and getattr(result, "_problem_fingerprint", None) is not None:
-                from discopt._evaluator_cache import solution_state_fingerprint
+            try:
+                if owner and _LOCATION_ALLOCATION_AVAILABLE:
+                    result = _location_allocation_finish(model, result)
+                if owner and _TOURS_AVAILABLE:
+                    _tours_finish(model, result)
+                if owner and getattr(result, "_problem_fingerprint", None) is not None:
+                    from discopt._evaluator_cache import solution_state_fingerprint
 
-                setattr(result, "_problem_fingerprint", solution_state_fingerprint(model))
-            if owner:
-                _attach_block_duals(model, result)
-                if _dissection_layouts_entry.AVAILABLE:
-                    result = _dissection_layouts_entry.finish(model, result)
-                _check_feature_bounds(model, result)
+                    setattr(result, "_problem_fingerprint", solution_state_fingerprint(model))
+                if owner:
+                    _attach_block_duals(model, result)
+                    if _dissection_layouts_entry.AVAILABLE:
+                        result = _dissection_layouts_entry.finish(model, result)
+                    _check_feature_bounds(model, result)
+            except BaseException:
+                if owner:
+                    _close_direct_record(model)
+                raise
             return result
 
         return wrapper
@@ -6532,20 +6626,26 @@ def _solve_leaves_model_unchanged(fn):
             # has restored the rows and bounds used by the source retry.
             owner.retried = True
             args, kwargs = _shared_service_call(limit, started, *owner.source_call)
-        if owner and _LOCATION_ALLOCATION_AVAILABLE:
-            result = _location_allocation_finish(model, result)
-        if owner and _TOURS_AVAILABLE:
-            _tours_finish(model, result)
+        try:
+            if owner and _LOCATION_ALLOCATION_AVAILABLE:
+                result = _location_allocation_finish(model, result)
+            if owner and _TOURS_AVAILABLE:
+                _tours_finish(model, result)
 
-        if owner and getattr(result, "_problem_fingerprint", None) is not None:
-            from discopt._evaluator_cache import solution_state_fingerprint
+            if owner and getattr(result, "_problem_fingerprint", None) is not None:
+                from discopt._evaluator_cache import solution_state_fingerprint
 
-            setattr(result, "_problem_fingerprint", solution_state_fingerprint(model))
-        if owner:
-            _attach_block_duals(model, result)
-            if _dissection_layouts_entry.AVAILABLE:
-                result = _dissection_layouts_entry.finish(model, result)
-            _check_feature_bounds(model, result)
+                setattr(result, "_problem_fingerprint", solution_state_fingerprint(model))
+            if owner:
+                _attach_block_duals(model, result)
+                if _dissection_layouts_entry.AVAILABLE:
+                    result = _dissection_layouts_entry.finish(model, result)
+                _check_feature_bounds(model, result)
+        except BaseException:
+            # Ownership has ended, so its own exit no longer closes the record.
+            if owner:
+                _close_direct_record(model)
+            raise
         return result
 
     # Preserve the ownership frame's capacity in both switch modes. CPython's
@@ -6557,6 +6657,15 @@ def _solve_leaves_model_unchanged(fn):
         from discopt._relax._chordal_shor_hooks import owner_wrapper
         return owner_wrapper(wrapper)
     return wrapper
+
+
+def _close_direct_record(model: "Model") -> None:
+    """Close the feature-bound record of a direct ``solve_model`` call that
+    raised. Model.solve's outermost exit closes its own record."""
+    if _SOLVE_DEPTH.get() == 0:
+        from discopt.solvers import _publication
+
+        _publication.close_feature_bounds(model)
 
 
 def _check_feature_bounds(model: "Model", result) -> None:

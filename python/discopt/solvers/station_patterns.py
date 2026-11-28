@@ -957,6 +957,7 @@ def _attempt(
         model,
         flat,
         _down(optimum),
+        stored=(stored, stored),
         gap_tolerance=gap_tolerance,
         abs_gap_tolerance=abs_gap_tolerance,
         exact=optimum,

@@ -67,7 +67,11 @@ def _assert_sound(name: str, r, opt: float) -> None:
             )
 
 
-@pytest.mark.parametrize("solver", ["ipm", "ipopt", "pounce"])
+# The ipopt backend needs cyipopt; without it the case skips.
+_SOLVERS = ["ipm", pytest.param("ipopt", marks=pytest.mark.requires_cyipopt), "pounce"]
+
+
+@pytest.mark.parametrize("solver", _SOLVERS)
 def test_neglog_interior_stall_not_false_optimal(solver):
     """The exact #853 reproduction: ub=1e12 must NOT be certified optimal at the
     interior stall point. Before the fix: status=optimal, gap_certified=True,
@@ -156,7 +160,7 @@ def _assert_no_certificate(name: str, r, opt: float) -> None:
     )
 
 
-@pytest.mark.parametrize("solver", ["ipm", "ipopt", "pounce"])
+@pytest.mark.parametrize("solver", _SOLVERS)
 def test_neglog_default_box_not_false_optimal(solver):
     """``min -log(x), x >= 1`` with NO declared ub (default box 9.999e19). Before the
     fix: optimal, gap_certified=True, obj=bound=-18.97 vs box optimum -46.05."""

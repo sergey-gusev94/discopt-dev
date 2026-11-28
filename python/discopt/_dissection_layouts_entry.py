@@ -14,6 +14,8 @@ import time
 AVAILABLE = os.environ.get("DISCOPT_DISSECTION_LAYOUTS", "1") == "1"
 CLOCK = time.perf_counter
 _SCOPES = contextvars.ContextVar("dissection_layouts_scopes", default=())
+# Every variable begin() changes; a solve entry restores them if it fails.
+SCOPE_VARS = (_SCOPES,)
 
 
 def enabled():
@@ -50,10 +52,14 @@ def _marker(state, acted):
 
 
 def end(model):
-    state = _current(model)
+    # Close the scope even if the lookup is interrupted, and before the marker
+    # write, which can fail.
+    try:
+        state = _current(model)
+    finally:
+        _SCOPES.set(_SCOPES.get()[:-1])
     if state is not None:
         _marker(state, False)
-    _SCOPES.set(_SCOPES.get()[:-1])
 
 
 def prepare(

@@ -1114,6 +1114,12 @@ def test_switch_on_model_solve_subprocess(rewrite):
     import subprocess
     import sys
 
+    if rewrite:
+        # The test requires the certificate to beat the tree's own root bound.
+        # Without the interior-point proposal, the local fallback's certificate
+        # on this model (-26.3) is weaker than the tree's (-3.5), so it is
+        # correctly not installed.
+        pytest.importorskip("clarabel")
     script = (
         "import discopt.modeling as dm, json, sys\n"
         + inspect.getsource(network)

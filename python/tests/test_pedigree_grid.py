@@ -86,6 +86,71 @@ def test_bound_above_the_incumbent_refuses(capsys):
     assert "[pedigree-grid] refused: contract failure" in capsys.readouterr().err
 
 
+class _FailingStderr:
+    def __init__(self, error):
+        self.error = error
+
+    def write(self, text):
+        raise self.error
+
+    def flush(self):
+        raise self.error
+
+
+@pytest.mark.parametrize("logging_on", [False, True])
+@pytest.mark.parametrize("error", [BrokenPipeError, RuntimeError])
+@pytest.mark.parametrize("markers", ["0", "1"])
+def test_failed_grid_writes_keep_the_paid_result(monkeypatch, markers, error, logging_on):
+    import logging
+    import time
+
+    import numpy as np
+    from discopt import Model
+    from discopt._relax.pedigree_lifting import plan, publish
+    from discopt.solvers import _publication
+
+    m = Model()
+    x = [m.binary(f"x{i}") for i in range(3)]
+    m.minimize(-1.25 * x[0] + x[1] + 0.5 * x[2])
+    m.subject_to(x[0] ** 2 + x[1] ** 2 + x[2] ** 2 + x[0] * x[2] + x[1] * x[2] <= 1)
+    m.subject_to(x[0] + x[1] + x[2] == 1)
+    p = plan(m, time.perf_counter() + 10)
+    r, z, allowance = np.array([1.0, 0.0, 0.0]), Q(-5, 4), Q(1, 10**6)
+    # The backend's bound, paid + allowance, lies above the checked incumbent:
+    # the grid refuses with a contract failure, reported even with markers off.
+    paid = z - allowance / 2
+
+    def solve():
+        monkeypatch.setattr(_publication, "start_points", lambda *a: [])
+        result = publish(m, p, {}, r, z, paid, Q(0), allowance, 0, 3, "time_limit")
+        return result.status, result.objective, result.bound, result.algorithm_route
+
+    monkeypatch.setenv("DISCOPT_PEDIGREE_GRID", "0")
+    expected = solve()
+    monkeypatch.setenv("DISCOPT_PEDIGREE_GRID", "1")
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", markers)
+    with monkeypatch.context() as patch:
+        broken = _FailingStderr(error)
+        patch.setattr(sys, "stderr", broken)
+        if logging_on:
+            # The debug line about the failed write goes to the same broken
+            # stream; logging's own error report then raises again.
+            from discopt._relax import pedigree_grid
+
+            logger, level = pedigree_grid._logger, pedigree_grid._logger.level
+            handler = logging.StreamHandler()
+            patch.setattr(logging, "raiseExceptions", True)
+            logger.addHandler(handler)
+            logger.setLevel(logging.DEBUG)
+        try:
+            assert solve() == expected
+        finally:
+            if logging_on:
+                logger.removeHandler(handler)
+                logger.setLevel(level)
+    assert expected[3] == "pedigree-lifting: final checked HiGHS MILP"
+
+
 def test_fixed_zeros_do_not_enter_delta():
     p = _plan([Q(-1), Q(1, 3)], fixed={1})
     assert grid_minimum(p, Q(6), Q(6) - Q(1, 10**6)) == (Q(6), 1, Q(0))

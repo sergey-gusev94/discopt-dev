@@ -229,6 +229,151 @@ def test_a_direct_solve_model_call_is_guarded_and_closes_its_record(monkeypatch)
     assert _publication._feature_bounds().get() is None
 
 
+@pytest.mark.parametrize("step", ["late-hook", "owner-check"])
+def test_a_direct_solve_model_call_that_fails_after_ownership_closes_its_record(
+    monkeypatch, step
+):
+    from discopt import _dissection_layouts_entry as entry
+    from discopt.solver import solve_model
+
+    def failing(*args):
+        raise RuntimeError(step)
+
+    if step == "late-hook":
+        monkeypatch.setattr(entry, "AVAILABLE", True)
+        monkeypatch.setattr(entry, "finish", failing)
+    else:
+        monkeypatch.setattr(_publication, "check_feature_bounds", failing)
+    with pytest.raises(RuntimeError, match=step):
+        solve_model(_model(), time_limit=10)
+    # Ownership ended before the failing step; the record must not outlive it.
+    assert _publication._feature_bounds().get() is None
+
+
+def _ownership_left(m):
+    import discopt.modeling.core as core
+
+    return (
+        id(m) in core._SOLVE_OWNED_MODELS.get(),
+        id(m) in core._SOLVE_ENTRY_BOXES.get(),
+        _publication._feature_bounds().get() is not None,
+    )
+
+
+@pytest.mark.parametrize("entry", ["Model.solve", "solve_model"])
+def test_an_interrupt_while_the_owner_reads_the_bounds_leaves_nothing_owned(monkeypatch, entry):
+    from discopt.solver import solve_model
+
+    from _solve_entry import owned
+
+    real_open, real_asarray = _publication.open_feature_bounds, np.asarray
+
+    def interrupted(*args, **kwargs):
+        monkeypatch.setattr(np, "asarray", real_asarray)
+        raise KeyboardInterrupt
+
+    def open_then_arm(model):
+        real_open(model)
+        monkeypatch.setattr(_publication, "open_feature_bounds", real_open)
+        # The entry's next step reads the variable bounds with np.asarray.
+        monkeypatch.setattr(np, "asarray", interrupted)
+
+    m = _model()
+    solve = m.solve if entry == "Model.solve" else (lambda **kw: solve_model(m, **kw))
+    monkeypatch.setattr(_publication, "open_feature_bounds", open_then_arm)
+    with pytest.raises(KeyboardInterrupt):
+        solve(time_limit=10)
+    assert np.asarray is real_asarray
+    assert _ownership_left(m) == (False, False, False)
+    # A retry owns the model again and runs its snapshot and checks.
+    with owned(m) as owner:
+        assert owner
+    assert solve(time_limit=10).status == "optimal"
+    assert _ownership_left(m) == (False, False, False)
+
+
+def test_a_failed_restore_still_closes_the_record_and_ends_ownership():
+    from discopt.modeling.core import _solve_owns_model
+
+    class Broken(set):
+        def clear(self):
+            raise RuntimeError("restore failed")
+
+    m = _model()
+    with pytest.raises(RuntimeError, match="restore failed"):
+        # A direct solve_model call's entry, outside any Model.solve.
+        with _solve_owns_model(m) as owner:
+            assert owner and _publication._feature_bounds().get() is not None
+            m._names = Broken(m._names)
+    assert _ownership_left(m) == (False, False, False)
+
+
+def _interrupt_next_close(monkeypatch):
+    """The next ``close_feature_bounds`` call is interrupted before it does anything."""
+    real_close = _publication.close_feature_bounds
+
+    def interrupted(model=None):
+        monkeypatch.setattr(_publication, "close_feature_bounds", real_close)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(_publication, "close_feature_bounds", interrupted)
+
+
+def _recording_opens(monkeypatch):
+    """The record installed after each ``open_feature_bounds`` call."""
+    real_open, records = _publication.open_feature_bounds, []
+
+    def recording(model):
+        real_open(model)
+        records.append(_publication._feature_bounds().get())
+
+    monkeypatch.setattr(_publication, "open_feature_bounds", recording)
+    return records
+
+
+def test_an_interrupted_outer_close_does_not_leave_the_record_to_the_next_solve(monkeypatch):
+    first, second = _model(), _model(lb=5.0)
+    records = _recording_opens(monkeypatch)
+    _interrupt_next_close(monkeypatch)
+    with pytest.raises(KeyboardInterrupt):
+        first.solve(time_limit=10)
+    assert _publication._feature_bounds().get() is None
+    assert not records[0].open
+    # The next solve, of another model, opens and closes its own record.
+    assert second.solve(time_limit=10).status == "optimal"
+    assert records[1] is not records[0] and records[1].opener == id(second)
+    assert not records[1].open
+    assert _publication._feature_bounds().get() is None
+
+
+def test_an_interrupted_nested_close_keeps_the_callers_record(monkeypatch):
+    from discopt import _dissection_layouts_entry as entry
+    from discopt.solver import solve_model
+
+    m, other = _model(), _model(lb=5.0)
+    finish, seen = entry.finish, []
+
+    def late(model, result):
+        result = finish(model, result)
+        if model is m:
+            caller = _publication._feature_bounds().get()
+            _interrupt_next_close(monkeypatch)
+            with pytest.raises(KeyboardInterrupt):
+                other.solve(time_limit=5)
+            seen.append(_publication._feature_bounds().get() is caller and caller.open)
+            # The caller's record still guards its bounds.
+            result._set_bound(0.5, valid=True, source="root_relaxation")
+            _publication.record_feature_bound("late-hook", 0.5, model)
+        return result
+
+    monkeypatch.setattr(entry, "AVAILABLE", True)
+    monkeypatch.setattr(entry, "finish", late)
+    result = solve_model(m, time_limit=10)
+    assert seen == [True]
+    assert result.solver_stats["certificate/feature_bound_crossing"] == "late-hook"
+    assert _publication._feature_bounds().get() is None
+
+
 def test_a_solve_nested_in_a_direct_call_leaves_its_record_open(monkeypatch):
     from discopt import _dissection_layouts_entry as entry
     from discopt.solver import solve_model

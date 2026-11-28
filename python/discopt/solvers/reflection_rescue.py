@@ -586,6 +586,7 @@ def _try_reflection_rescue(
             model,
             floats,
             output,
+            stored=(exact, exact),  # the floats equal the exact point
             gap_tolerance=gap_tolerance,
             abs_gap_tolerance=abs_gap_tolerance,
             starts=starts,

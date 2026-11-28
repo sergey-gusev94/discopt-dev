@@ -84,9 +84,9 @@ def test_published_c41_floor_and_original_model_preserved():
     i, floor, _ = certificate(m, b)
     assert 0.7 < floor < 4 - math.pi - 1e-4
     old = [(v.lb, v.ub) for v in m._variables]
-    from discopt.modeling.core import _solve_owns_model
+    from _solve_entry import owned
 
-    with _solve_owns_model(m):
+    with owned(m):
         assert prepare(m) is m
         assert m._variables[i].lb == floor
     assert old == [(v.lb, v.ub) for v in m._variables]
@@ -365,7 +365,7 @@ def test_one_numeric_budget_for_multiple_blocks_and_links(monkeypatch):
 
 def test_presolve_step_returns_before_search_and_restores_bounds(monkeypatch):
     import discopt._relax.packing_floors as pf
-    from discopt.modeling.core import _solve_owns_model
+    from _solve_entry import owned
 
     m = packing(square=True)
     old = [(v.lb, v.ub) for v in m._variables]
@@ -379,7 +379,7 @@ def test_presolve_step_returns_before_search_and_restores_bounds(monkeypatch):
     monkeypatch.setattr(pf, "prepare", observed)
     step = pf.before_declared_tightening(lambda model, **kwargs: kwargs)
     for _ in range(2):
-        with _solve_owns_model(m):
+        with owned(m):
             assert step(m, deadline=123) == {"deadline": 123}
             assert m._variables[-1].lb > old[-1][0]
             step(m)

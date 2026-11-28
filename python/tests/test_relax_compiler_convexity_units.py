@@ -559,6 +559,7 @@ class TestDifferentiableSolvePaths:
         m.minimize((z - p) ** 2)
         return m, p
 
+    @pytest.mark.requires_cyipopt
     def test_ipopt_backend_active_constraint_gradient(self):
         # min x s.t. x >= p: obj*(p) = p, so d(obj*)/dp = 1 exactly.
         m = Model("ip")

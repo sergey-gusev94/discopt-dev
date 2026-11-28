@@ -29,21 +29,35 @@ stays at most 1% of the grid step.
 
 from __future__ import annotations
 
+import contextlib
+import logging
 import os
 import sys
 import time
 from fractions import Fraction as Q
 
+_logger = logging.getLogger(__name__)
+
 SCALES = tuple(10**d for d in range(7))
 MARGIN = 100
 
 
+def _report(line):
+    """Write ``line`` to stderr, best-effort: a failed write must not block the
+    result, proved or paid, that the caller publishes."""
+    try:
+        print(line, file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001 - a diagnostic only
+        # A logging handler can write to the same broken stream.
+        with contextlib.suppress(Exception):
+            _logger.debug("pedigree-grid line not written: %s: %s", type(exc).__name__, exc)
+
+
 def marker(applicable, acted, elapsed):
     if os.environ.get("DISCOPT_FEATURE_MARKERS", "0") == "1":
-        print(
+        _report(
             f"[feature] name=pedigree-grid applicable={int(applicable)} acted={int(acted)} "
-            f"seconds={elapsed:.9f}",
-            file=sys.stderr,
+            f"seconds={elapsed:.9f}"
         )
 
 
@@ -90,6 +104,7 @@ def optimum(model, p, options, r, z, lower):
             model,
             r,
             flip * -up(-m),  # m rounded outward, in model units
+            stored=(flip * z, flip * z),  # r is stored exactly: its entries are 0 or 1
             gap_tolerance=float(options.get("gap_tolerance", 1e-4)),
             abs_gap_tolerance=options.get("abs_gap_tolerance"),
             exact=flip * m,
@@ -115,6 +130,6 @@ def optimum(model, p, options, r, z, lower):
         if os.environ.get("DISCOPT_FEATURE_MARKERS", "0") == "1" or reason.startswith(
             "contract failure"
         ):
-            print(f"[pedigree-grid] refused: {reason}", file=sys.stderr)
+            _report(f"[pedigree-grid] refused: {reason}")
     marker(True, proved is not None, time.perf_counter() - started)
     return proved

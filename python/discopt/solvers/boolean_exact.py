@@ -654,6 +654,7 @@ def _try_solve_boolean(
             model,
             [_float_exact(v) for v in values],
             objective_float,
+            stored=(objective_value, objective_value),  # the floats equal the exact point
             gap_tolerance=gap_tolerance,
             abs_gap_tolerance=abs_gap_tolerance,
             starts=starts,

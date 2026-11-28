@@ -30,6 +30,20 @@ def _paid_route(monkeypatch):
     monkeypatch.setenv("DISCOPT_PEDIGREE_GRID", "0")
 
 
+@pytest.fixture
+def fresh_highs_scheduler():
+    """Start these in-process solves with no HiGHS thread scheduler.
+
+    HiGHS owns one process-wide scheduler, and the adapter refuses one that
+    another test on the same worker started with more threads (see
+    test_incompatible_backend_scheduler_refuses_without_resetting_it). These
+    tests check other refusals, so they begin from a reset scheduler.
+    """
+    import highspy
+
+    highspy.Highs.resetGlobalScheduler(True)
+
+
 def _run_step(original, *args, **kwargs):
     result, args, kwargs = prepare(inspect.signature(original), args, kwargs)
     return original(*args, **kwargs) if result is None else result
@@ -569,7 +583,7 @@ def test_other_highs_version_refuses(monkeypatch):
         attempt(m, p, {}, time.perf_counter() + 10)
 
 
-def test_returned_point_must_pass_the_original_check(monkeypatch):
+def test_returned_point_must_pass_the_original_check(monkeypatch, fresh_highs_scheduler):
     import highspy
     from discopt._relax.pedigree_lifting import attempt
     from discopt.validation import feasibility
@@ -631,7 +645,7 @@ def test_native_cancellation_in_the_objective_is_paid():
     assert value <= 0
 
 
-def test_unrepresentable_paid_bound_refuses():
+def test_unrepresentable_paid_bound_refuses(fresh_highs_scheduler):
     import highspy
     from discopt._relax.pedigree_lifting import attempt
 
@@ -646,7 +660,7 @@ def test_unrepresentable_paid_bound_refuses():
         attempt(m, p, {}, time.perf_counter() + 10)
 
 
-def test_completion_uses_the_host_gap_test_on_the_published_pair():
+def test_completion_uses_the_host_gap_test_on_the_published_pair(fresh_highs_scheduler):
     import highspy
     from discopt._relax.pedigree_lifting import attempt
     from discopt.solver import _gap_values_converged

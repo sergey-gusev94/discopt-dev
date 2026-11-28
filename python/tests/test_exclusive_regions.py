@@ -574,6 +574,7 @@ def test_indicator_and_disjunctive_rows_refuse_without_touching_budgets(monkeypa
 
 
 def test_nested_subproblem_refuses_before_certificate_work(monkeypatch):
+    from _solve_entry import owned
     from discopt.modeling.core import _solve_owns_model
 
     monkeypatch.setenv("DISCOPT_EXCLUSIVE_REGION_POINTS", "1")
@@ -584,7 +585,7 @@ def test_nested_subproblem_refuses_before_certificate_work(monkeypatch):
     monkeypatch.setattr(er, "certify", unexpected)
     parent, child = example(), example()
     kwargs = {"time_limit": 7.0}
-    with _solve_owns_model(parent), _solve_owns_model(child):
+    with owned(parent), _solve_owns_model(child):
         er.prepare(child, (), kwargs, "solve")
     assert kwargs == {"time_limit": 7.0}
 
