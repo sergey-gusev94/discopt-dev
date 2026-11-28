@@ -205,7 +205,9 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 52 -->
+<!-- live-solver-math-gates: 51 -->
+
+_52 -> 51 (2026-11-28): `DISCOPT_POTTS_ELIMINATION` turned default-ON after its class G decision on the MINLP benchmark: in the full run at 60 s, switch off against on on the same commit, the two smallest 3-label graphpart models finish at zero nodes in 0.77 s and 0.66 s instead of 2.12 s and 2.57 s, the affected models save 5.6 s in total with no clear loss, and the models outside them show no slowdown; opt out with `=0` (row below)._
 
 _51 -> 52 (2026-11-28): `DISCOPT_POTTS_ELIMINATION` added default-OFF by the MINLP benchmark campaign; opt in with `=1` (row below)._
 
@@ -510,7 +512,7 @@ steady state.
 
 | Flag | Mechanism | Evidence and disposition |
 | --- | --- | --- |
-| `DISCOPT_POTTS_ELIMINATION` | Exact bounded categorical elimination of pure one-hot signed Potts models before the ordinary solve, with equal-color symmetry. A result is published only after the reconstructed point is checked against every original row and the objective; a refusal leaves the solve unchanged (`docs/dev/potts-elimination.md`). | The MINLP benchmark's decision run (minlp-bench topic `potts-elimination`) did not merge it: the net saving on its 24 declared graphpart models was 0.27 s. A fix round makes refusals and the symmetric kernel cheaper; its rerun decides. **OFF by default**; `=1` enables it. Reconsider after that rerun. |
+| `DISCOPT_POTTS_ELIMINATION` | Exact bounded categorical elimination of pure one-hot signed Potts models before the ordinary solve, with equal-color symmetry. A result is published only after the reconstructed point is checked against every original row and the objective; a refusal leaves the solve unchanged (`docs/dev/potts-elimination.md`). | **ON by default** after the class G decision of the MINLP benchmark (minlp-bench topic `potts-elimination`); opt out with `=0`. The first decision run did not merge it: the net saving on its 24 declared graphpart models was 0.27 s, because its kernel was too slow for the 0.2 s allowance and its refusals used the allowance up. After a fix round (the elimination order planned before any table, a NumPy-keyed kernel with exact integer costs, and publication through the shared exact-optimum check), the rerun at 60 s acts on six models at zero nodes, saves 5.6 s on the affected set with no clear loss, and shows no slowdown outside it. |
 
 ## What this audit does not do
 

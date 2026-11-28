@@ -256,10 +256,17 @@ def test_marker_line_says_a_refused_model_is_not_applicable(monkeypatch, capfd):
 
 
 def test_no_marker_line_with_the_switch_off(monkeypatch, capfd):
-    monkeypatch.delenv("DISCOPT_POTTS_ELIMINATION", raising=False)
+    monkeypatch.setenv("DISCOPT_POTTS_ELIMINATION", "0")
     monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     _marker_model().solve(time_limit=10)
     assert "[feature]" not in capfd.readouterr().out
+
+
+def test_the_feature_is_on_by_default(monkeypatch):
+    monkeypatch.delenv("DISCOPT_POTTS_ELIMINATION", raising=False)
+    result = _marker_model().solve(time_limit=10)
+    assert result.bound_source == "exact_search"
+    assert result.solver_stats["potts/activated"] == 1
 
 
 def test_no_marker_line_unless_the_harness_asks(monkeypatch, capfd):

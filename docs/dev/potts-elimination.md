@@ -1,7 +1,7 @@
 # Exact bounded categorical elimination
 
-`DISCOPT_POTTS_ELIMINATION=1` enables an optional root solve before ordinary
-search. The default is off. It reads the original model and returns an exact
+`DISCOPT_POTTS_ELIMINATION` controls an optional root solve before ordinary
+search. It is on by default; `DISCOPT_POTTS_ELIMINATION=0` turns it off. It reads the original model and returns an exact
 optimum only after a complete finite calculation and original-source checks.
 Refusal leaves the ordinary route unchanged, with the attempted work charged
 to the whole solve clock.

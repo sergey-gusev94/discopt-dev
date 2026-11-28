@@ -16254,8 +16254,9 @@ def solve_model(
 
     # A complete bounded categorical proof can replace search only on the
     # ordinary route. Explicit backends and callbacks retain their own contract.
-    # Off means a switch read only: no optional import or source inspection.
-    if os.environ.get("DISCOPT_POTTS_ELIMINATION", "0") == "1":
+    # On by default; DISCOPT_POTTS_ELIMINATION=0 turns it off, and off means a
+    # switch read only: no optional import or source inspection.
+    if os.environ.get("DISCOPT_POTTS_ELIMINATION", "1") == "1":
         if (
             _solver in (None, "bb") and presolve and nlp_bb is not True
             and nlp_solver == "pounce"
