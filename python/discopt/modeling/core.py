@@ -6221,24 +6221,30 @@ def _enter_solve(scope):
 
 def _exit_solve(scope):
     """Close what the entry opened, in reverse order. Each step runs even if an
-    earlier one raises. An entry that did not complete is rolled back instead."""
+    earlier one raises. An entry that did not complete is rolled back instead,
+    and so is a teardown that raises: a step interrupted before its own
+    ``try`` would otherwise leave its state behind."""
     if not scope.opened:
         scope.restore()
         return
     model = scope.model
     try:
         try:
-            if _SOLVE_DEPTH.get() == 1:
-                _close_feature_bounds(model)
+            try:
+                if _SOLVE_DEPTH.get() == 1:
+                    _close_feature_bounds(model)
+            finally:
+                if _dissection_layouts_entry.AVAILABLE:
+                    _dissection_layouts_entry.end(model)
         finally:
-            if _dissection_layouts_entry.AVAILABLE:
-                _dissection_layouts_entry.end(model)
-    finally:
-        try:
-            _SOLVE_DEPTH.reset(scope.depth)
-        finally:
-            if _polar_pair.AVAILABLE:
-                _polar_pair.end(model)
+            try:
+                _SOLVE_DEPTH.reset(scope.depth)
+            finally:
+                if _polar_pair.AVAILABLE:
+                    _polar_pair.end(model)
+    except BaseException:
+        scope.restore()
+        raise
 
 
 #: ``id()`` of every model a solve on the stack has already taken ownership of

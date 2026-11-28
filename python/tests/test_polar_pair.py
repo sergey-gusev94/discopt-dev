@@ -795,6 +795,102 @@ def test_interrupt_in_a_teardown_step_still_closes_the_scopes(monkeypatch, entry
     _assert_entry_closed_and_gates_again(entry)
 
 
+class _InterruptOnGet:
+    """A context variable whose ``n``-th ``get`` after :meth:`arm` raises
+    KeyboardInterrupt, as an interrupt arriving at that line would."""
+
+    def __init__(self, var, n):
+        self.var, self.n, self.left = var, n, None
+
+    def arm(self):
+        self.left = self.n
+
+    def get(self, *default):
+        if self.left is not None:
+            self.left -= 1
+            if self.left == 0:
+                self.left = None
+                raise KeyboardInterrupt
+        return self.var.get(*default)
+
+    def set(self, value):
+        return self.var.set(value)
+
+    def reset(self, token):
+        return self.var.reset(token)
+
+
+def _arm_teardown_interrupt(patch, point):
+    """Make the teardown step at ``point`` be interrupted before its own ``try``;
+    return the arming call for the solve body."""
+    from discopt import _dissection_layouts_entry as dissection
+    from discopt._relax import polar_pair as pp
+
+    patch.setattr(dissection, "AVAILABLE", True)
+    if point == "polar-end":
+        # end()'s first line reads the scope stack.
+        proxy = _InterruptOnGet(pp._SCOPES, 1)
+        patch.setattr(pp, "_SCOPES", proxy)
+    else:
+        # end()'s lookup reads the stack once; the pop in its finally reads it again.
+        proxy = _InterruptOnGet(dissection._SCOPES, 2)
+        patch.setattr(dissection, "_SCOPES", proxy)
+    return proxy.arm
+
+
+@pytest.mark.parametrize("entry", ["plain", "facility"])
+@pytest.mark.parametrize("point", ["polar-end", "dissection-end"])
+def test_interrupt_before_a_teardown_steps_try_restores_the_prior_state(
+    monkeypatch, entry, point
+):
+    from discopt.modeling.core import SolveResult
+
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    before = _scope_state()
+
+    with monkeypatch.context() as patch:
+        arm = _arm_teardown_interrupt(patch, point)
+
+        def body(model):
+            arm()
+            return SolveResult(status="time_limit")
+
+        with pytest.raises(KeyboardInterrupt):
+            _solve_entry(entry, body)(_matched_model())
+    assert _scope_state() == before
+    _assert_entry_closed_and_gates_again(entry)
+
+
+@pytest.mark.parametrize("entry", ["plain", "facility"])
+@pytest.mark.parametrize("point", ["polar-end", "dissection-end"])
+def test_interrupt_before_a_nested_teardown_steps_try_keeps_the_parent_state(
+    monkeypatch, entry, point
+):
+    from discopt._relax import polar_pair as pp
+    from discopt.modeling.core import SolveResult
+
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    seen = []
+
+    def outer(model):
+        parent = _scope_state()
+        with monkeypatch.context() as patch:
+            arm = _arm_teardown_interrupt(patch, point)
+
+            def inner(model):
+                arm()
+                return SolveResult(status="time_limit")
+
+            with pytest.raises(KeyboardInterrupt):
+                _solve_entry(entry, inner)(_matched_model())
+        seen.append((_scope_state() == parent, pp.STATE.get() is not None))
+        return SolveResult(status="time_limit")
+
+    _solve_entry(entry, outer)(_matched_model())
+    assert seen == [(True, True)]
+    _assert_entry_closed_and_gates_again(entry)
+
+
 def _frames_above():
     """How many frames lie above the caller's frame."""
     import sys
