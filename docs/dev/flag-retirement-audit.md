@@ -205,7 +205,9 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 51 -->
+<!-- live-solver-math-gates: 50 -->
+
+_51 -> 50 (2026-11-29): `DISCOPT_BINARY_ALIASES` turned default-ON after its class C decision on the MINLP benchmark: in the 60 s full run, switch off against on on the same commit, `ising2_5-300_5555` finishes in about 15 s where the base stops at the limit, the 11 affected models both arms finish at 600 s save 12.4 s, and the models outside the affected set show no slowdown (outside ratio 1.001); the one recorded loss, `ex1252`, is a baseline slow path on which the feature declines in 0.0002 s. Opt out with `=0` (row below)._
 
 _52 -> 51 (2026-11-28): `DISCOPT_POTTS_ELIMINATION` turned default-ON after its class G decision on the MINLP benchmark: in the full run at 60 s, switch off against on on the same commit, the two smallest 3-label graphpart models finish at zero nodes in 0.77 s and 0.66 s instead of 2.12 s and 2.57 s, the affected models save 5.6 s in total with no clear loss, and the models outside them show no slowdown; opt out with `=0` (row below)._
 
@@ -764,7 +766,7 @@ Opt out with `DISCOPT_MIX_FIX=0`.
 
 | Flag | Mechanism | Evidence and disposition |
 | --- | --- | --- |
-| `DISCOPT_BINARY_ALIASES` | Exact binary aliases and fixings from endpoint rows or strict spin dominance, solved on a private model and checked on the original. | The MINLP benchmark's decision run (minlp-bench topic `binary-aliases`) turned it on: on the 13 declared all-binary models, `ising2_5-300_5555` goes from the 60 s limit to 11 s and `toroidal2g20_5555` from 47 s to 34 s, with no lost finish and no slowdown outside them (ratio 0.999). After the private optimum began paying the transfer shift, a 60 s affected-set re-decision lost both: `ising2_5-300_5555` no longer finishes, and `toroidal2g20_5555` finishes in 46 s with the switch off but not within 60 s with it on. **OFF by default** after that re-decision; `=1` enables it unchanged. Reconsider if a tighter sound publication restores those finishes. |
+| `DISCOPT_BINARY_ALIASES` | Exact binary aliases and fixings from endpoint rows or strict spin dominance, solved on a private model and checked on the original. | **ON by default** after the class C decision of the MINLP benchmark (minlp-bench topic `binary-aliases`); opt out with `=0`. The first decision run turned it on: on the 13 declared all-binary models, `ising2_5-300_5555` went from the 60 s limit to 11 s and `toroidal2g20_5555` from 47 s to 34 s. After the private optimum began paying the transfer shift, a 60 s affected-set re-decision lost both finishes, and it was turned off. After a fix round (a dominance margin for each test instead of one global margin, and a transfer payment of only how far the original can price an accepted point below its rounding), in the 60 s full run, switch off against on on the same commit, `ising2_5-300_5555` finishes in about 15 s where the base stops at the limit, the 11 affected models both arms finish at 600 s save 12.4 s, and the models outside the affected set show no slowdown (outside ratio 1.001); the one recorded loss, `ex1252`, is a baseline slow path on which the feature declines in 0.0002 s. |
 
 ## Composite expression certificates
 
