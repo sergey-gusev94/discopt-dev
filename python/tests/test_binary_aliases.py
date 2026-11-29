@@ -26,7 +26,8 @@ from discopt.solvers import binary_aliases as aliases
 
 @pytest.fixture(autouse=True)
 def _switch_on(monkeypatch):
-    # The feature is off by default; its tests run it on unless they say otherwise.
+    # The feature is on by default; its tests set it on so an ambient value cannot
+    # turn it off, unless they say otherwise.
     monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "1")
 
 
@@ -432,19 +433,21 @@ def test_marker_line_reports_the_attempt_once(monkeypatch, capfd, kind):
     assert lines[0].startswith(f"[feature] name=binary-aliases {expected} seconds=")
 
 
-def _switch_off(monkeypatch, switch):
-    if switch is None:  # the default is off
-        monkeypatch.delenv("DISCOPT_BINARY_ALIASES")
-    else:
-        monkeypatch.setenv("DISCOPT_BINARY_ALIASES", switch)
-
-
-@pytest.mark.parametrize("switch", [None, "0"])
-def test_no_marker_line_with_the_switch_off(monkeypatch, capfd, switch):
-    _switch_off(monkeypatch, switch)
+def test_no_marker_line_with_the_switch_off(monkeypatch, capfd):
+    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "0")
     monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     _endpoint_model().solve(time_limit=30, threads=1)
     assert "name=binary-aliases" not in capfd.readouterr().out
+
+
+def test_the_feature_is_on_by_default(monkeypatch, capfd):
+    monkeypatch.delenv("DISCOPT_BINARY_ALIASES")
+    monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
+    monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS", "0")
+    _endpoint_model().solve(time_limit=30, threads=1)
+    lines = [ln for ln in capfd.readouterr().out.splitlines() if "name=binary-aliases " in ln]
+    assert len(lines) == 1
+    assert lines[0].startswith("[feature] name=binary-aliases applicable=1 acted=1 seconds=")
 
 
 @pytest.mark.parametrize("hidden", ["zero_log", "power_zero", "zero_division", "foreign", "cycle"])
@@ -844,11 +847,10 @@ def test_unbounded_exit_is_refused_on_finite_binary_domains():
     assert _verdict(aliases.prepare(original), original, result) is not None
 
 
-@pytest.mark.parametrize("switch", [None, "0"])
-def test_switch_off_neither_imports_the_feature_nor_reads_the_solve_depth(monkeypatch, switch):
+def test_switch_off_neither_imports_the_feature_nor_reads_the_solve_depth(monkeypatch):
     import discopt.solver as solver
 
-    _switch_off(monkeypatch, switch)
+    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "0")
     monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS", "0")
     original_import = builtins.__import__
 
