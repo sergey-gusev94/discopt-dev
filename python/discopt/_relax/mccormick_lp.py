@@ -623,9 +623,14 @@ class MccormickLPRelaxer:
         self._model = model
         self._shared_scalar_enabled = __import__("os").environ.get("DISCOPT_SHARED_SCALAR_CUBIC_CUTS", "0") == "1"
         self._shared_scalar_done = False
-        # Set when an attempt was refused for an invalid objective bound, so the
-        # next root LP must take the separating cold path to retry it.
+        # Set when an attempt was refused for an invalid objective bound; the
+        # retry is then admitted only at the root node's box, and spent without
+        # separating if the incremental path answers the root node.
         self._shared_scalar_retry = False
+        # The enclosing solve deadline of the current ``solve_at_node`` call; no
+        # feature LP starts after it, even in a nested re-solve that does not
+        # pass it on (the RLT strip-and-retry).
+        self._shared_scalar_solve_deadline = None
         self._shared_scalar_root_box = None
         self._shared_scalar_root_is_node = False
         self._shared_scalar_pool = None
@@ -1424,6 +1429,9 @@ class MccormickLPRelaxer:
         """
         from discopt._relax.shared_scalar import strengthen, _matrix
         blocks = getattr(milp, "_shared_scalar_blocks", [])
+        end = self._shared_scalar_solve_deadline
+        if end is not None:
+            deadline = end if deadline is None else min(deadline, end)
         res, rows, stats = strengthen(milp, blocks, initial=res, deadline=deadline)
         refused = stats["stop"] == "objective_bound_invalid"
         self._shared_scalar_done = not refused or self._shared_scalar_root_is_node
@@ -1481,6 +1489,9 @@ class MccormickLPRelaxer:
         """
         previous = self._rigorous_only
         self._rigorous_only = rigorous_only
+        previous_ss_deadline = self._shared_scalar_solve_deadline
+        if self._shared_scalar_enabled:
+            self._shared_scalar_solve_deadline = solve_deadline
         try:
             return self._solve_at_node_checked(
                 node_lb,
@@ -1500,6 +1511,7 @@ class MccormickLPRelaxer:
             )
         finally:
             self._rigorous_only = previous
+            self._shared_scalar_solve_deadline = previous_ss_deadline
 
     def _solve_at_node_checked(
         self,

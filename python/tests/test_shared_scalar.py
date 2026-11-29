@@ -613,3 +613,65 @@ def test_strengthen_starts_no_lp_after_its_deadline(monkeypatch):
     monkeypatch.setattr(simplex,"solve_lp_warm_std",lambda *a,**k: pytest.fail("LP started after the deadline"))
     result,rows,stats=ss.strengthen(milp,[g],initial=None,deadline=time.perf_counter()-1)
     assert result is None and not rows and stats["stop"]=="initial_lp"
+
+
+def test_incremental_root_spends_the_pending_retry(monkeypatch):
+    import discopt._relax.mccormick_lp as mc
+    monkeypatch.setenv(ss.FLAG,"1");monkeypatch.setenv("DISCOPT_INCREMENTAL_MC","1")
+    m=dm.Model()
+    x=m.continuous("x",lb=0,ub=1);y=m.continuous("y",lb=-math.inf,ub=math.inf)
+    m.subject_to(y>=-1);m.subject_to(y<=1)
+    m.minimize(x**3-x**2+1e-3*y)
+    relaxer=mc.MccormickLPRelaxer(m)
+    probe=([0,-math.inf],[1,math.inf]);root=([0,-1],[1,1])
+    relaxer.set_shared_scalar_root(*probe)
+    relaxer.solve_at_node(*probe,time_limit=30,out_cuts=[])  # cold: the probe is refused
+    assert relaxer._shared_scalar_retry and not relaxer._shared_scalar_done
+    relaxer.set_shared_scalar_root(*root,node=True)
+    calls=[]
+    original=ss.strengthen
+    monkeypatch.setattr(ss,"strengthen",lambda *a,**k: calls.append(1) or original(*a,**k))
+    relaxer.solve_at_node(*root,time_limit=30)
+    assert relaxer._shared_scalar_done and not relaxer._shared_scalar_retry
+    assert not calls and relaxer._shared_scalar_pool is None
+
+
+def test_no_feature_lp_starts_after_the_enclosing_deadline_in_a_nested_resolve(monkeypatch):
+    # The RLT strip-and-retry re-solves the node without the enclosing solve
+    # deadline. Force it: the root node's first LP returns ``numerical`` just
+    # after that deadline, with RLT marked applicable.
+    import sys, time
+    import discopt._relax.mccormick_lp as mc
+    import discopt.solvers.milp_simplex as simplex
+    def run(flag):
+        monkeypatch.setenv(ss.FLAG,flag);monkeypatch.setenv("DISCOPT_INCREMENTAL_MC","0")
+        relaxer=mc.MccormickLPRelaxer(_wide_objective_model())
+        wide=([0,0,0,-1e17],[1,1,1,1e17]);tight=([0,0,0,-1],[1,1,1,1])
+        relaxer.set_shared_scalar_root(*wide)
+        relaxer.solve_at_node(*wide,time_limit=20)
+        relaxer.set_shared_scalar_root(*tight,node=True)
+        relaxer._rlt_applicable=True
+        end=time.perf_counter()+.3
+        first=[True]
+        solve=MilpRelaxationModel.solve
+        def numerical_after_end(self,*a,**k):
+            if first[0]:
+                first[0]=False
+                while time.perf_counter()<end: time.sleep(.01)
+                return MilpRelaxationResult(status="numerical")
+            return solve(self,*a,**k)
+        late=[]
+        lp=simplex.solve_lp_warm_std
+        def spy(*a,**k):
+            if sys._getframe(1).f_globals.get("__name__")==ss.__name__ and time.perf_counter()>=end:
+                late.append(1)
+            return lp(*a,**k)
+        monkeypatch.setattr(MilpRelaxationModel,"solve",numerical_after_end)
+        monkeypatch.setattr(simplex,"solve_lp_warm_std",spy)
+        r=relaxer.solve_at_node(*tight,time_limit=30,solve_deadline=end)
+        monkeypatch.undo()
+        return (r.status,r.lower_bound),late
+    off,_=run("0")
+    on,late=run("1")
+    assert not late
+    assert on==off

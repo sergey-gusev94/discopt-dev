@@ -29,6 +29,10 @@ FLAG = "DISCOPT_SHARED_SCALAR_CUBIC_CUTS"
 MAX_BLOCKS = 1024
 MAX_VISITS = 100000
 MAX_WORK = 2000000
+# The LP iteration allowance of ``strengthen`` (the root LP's observed
+# iterations, at least 1000) is passed to each LP as ``max_iter``. It bounds
+# each LP phase and attempt, not their total: the Rust simplex gives phase 1 and
+# phase 2 the full ``max_iter``, and an unscaled retry can receive it again.
 MAX_BATCH = 32
 MAX_ROUNDS = 32
 MAX_ROWS = 128
