@@ -217,6 +217,7 @@ _FOLLOWED_HELPERS = (
     "_prepare_composite_entry",
     "_try_integer_quadratic_entry",
     "_try_finite_proof_entries",
+    "_try_potts_entry",
     "_try_rotated_cone_entry",
     "_try_boolean_entry",
     "_keep_composite_literal",

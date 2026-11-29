@@ -14626,6 +14626,75 @@ def _try_finite_proof_entries(entry):
     return None
 
 
+def _try_potts_entry(entry):
+    """Complete this optional stage before the ordinary caller resumes."""
+    _solve_t0 = entry['_solve_t0']
+    _solver = entry['_solver']
+    abs_gap_tol = entry['abs_gap_tol']
+    abs_gap_tolerance = entry['abs_gap_tolerance']
+    cut_callback = entry['cut_callback']
+    decomposition = entry['decomposition']
+    gap_tolerance = entry['gap_tolerance']
+    incumbent_callback = entry['incumbent_callback']
+    initial_point = entry['initial_point']
+    kwargs = entry['kwargs']
+    lazy_constraints = entry['lazy_constraints']
+    milp_backend = entry['milp_backend']
+    model = entry['model']
+    nlp_bb = entry['nlp_bb']
+    nlp_solver = entry['nlp_solver']
+    node_callback = entry['node_callback']
+    presolve = entry['presolve']
+    time_limit = entry['time_limit']
+    warm_start = entry['warm_start']
+
+    # A complete bounded categorical proof can replace search only on the
+    # ordinary route. Explicit backends and callbacks retain their own contract.
+    # On by default; DISCOPT_POTTS_ELIMINATION=0 turns it off, and off means a
+    # switch read only: no optional import or source inspection.
+    if os.environ.get("DISCOPT_POTTS_ELIMINATION", "1") == "1":
+        if (
+            _solver in (None, "bb") and presolve and nlp_bb is not True
+            and nlp_solver == "pounce"
+            and milp_backend is None and decomposition is None and not kwargs
+            and lazy_constraints is None and incumbent_callback is None
+            and node_callback is None and cut_callback is None
+        ):
+            _potts_deadline = min(_solve_t0 + float(time_limit), time.perf_counter() + 0.2)
+            from discopt._relax.potts_elimination import certify as _certify_potts
+            from discopt.solvers._publication import start_points
+
+            _potts_proof = _certify_potts(
+                model,
+                deadline=_potts_deadline,
+                starts=lambda: start_points(initial_point, warm_start, model),
+                gap_tolerance=gap_tolerance,
+                abs_gap_tolerance=abs_gap_tolerance,
+            )
+            if _potts_proof is not None:
+                _potts_x, _potts_offset = {}, 0
+                for _potts_var in model._variables:
+                    _potts_end = _potts_offset + _potts_var.size
+                    _potts_x[_potts_var.name] = np.asarray(
+                        _potts_proof.point[_potts_offset:_potts_end], dtype=np.float64
+                    ).reshape(_potts_var.shape)
+                    _potts_offset = _potts_end
+                _potts_wall = time.perf_counter() - _solve_t0
+                return SolveResult(
+                    status="optimal", objective=_potts_proof.value, bound=_potts_proof.bound,
+                    x=_potts_x, gap_certified=True, bound_valid=True,
+                    gap=_gap_mod.reported_gap(
+                        _potts_proof.value, _potts_proof.bound, abs_tol=abs_gap_tol
+                    ),
+                    bound_source="exact_search", root_bound=_potts_proof.bound,
+                    root_gap=0.0, root_time=_potts_wall, wall_time=_potts_wall,
+                    python_time=_potts_wall, node_count=0, termination="exhausted",
+                    algorithm_route="potts: exact bounded categorical elimination",
+                    solver_stats=_potts_proof.stats,
+                )
+    return None
+
+
 def _try_rotated_cone_entry(entry):
     """Complete this optional stage before the ordinary caller resumes."""
     _deadline_exhausted = entry['_deadline_exhausted']
@@ -16252,50 +16321,10 @@ def solve_model(
             gap_certified=True,
         )
 
-    # A complete bounded categorical proof can replace search only on the
-    # ordinary route. Explicit backends and callbacks retain their own contract.
-    # On by default; DISCOPT_POTTS_ELIMINATION=0 turns it off, and off means a
-    # switch read only: no optional import or source inspection.
-    if os.environ.get("DISCOPT_POTTS_ELIMINATION", "1") == "1":
-        if (
-            _solver in (None, "bb") and presolve and nlp_bb is not True
-            and nlp_solver == "pounce"
-            and milp_backend is None and decomposition is None and not kwargs
-            and lazy_constraints is None and incumbent_callback is None
-            and node_callback is None and cut_callback is None
-        ):
-            _potts_deadline = min(_solve_t0 + float(time_limit), time.perf_counter() + 0.2)
-            from discopt._relax.potts_elimination import certify as _certify_potts
-            from discopt.solvers._publication import start_points
-
-            _potts_proof = _certify_potts(
-                model,
-                deadline=_potts_deadline,
-                starts=lambda: start_points(initial_point, warm_start, model),
-                gap_tolerance=gap_tolerance,
-                abs_gap_tolerance=abs_gap_tolerance,
-            )
-            if _potts_proof is not None:
-                _potts_x, _potts_offset = {}, 0
-                for _potts_var in model._variables:
-                    _potts_end = _potts_offset + _potts_var.size
-                    _potts_x[_potts_var.name] = np.asarray(
-                        _potts_proof.point[_potts_offset:_potts_end], dtype=np.float64
-                    ).reshape(_potts_var.shape)
-                    _potts_offset = _potts_end
-                _potts_wall = time.perf_counter() - _solve_t0
-                return SolveResult(
-                    status="optimal", objective=_potts_proof.value, bound=_potts_proof.bound,
-                    x=_potts_x, gap_certified=True, bound_valid=True,
-                    gap=_gap_mod.reported_gap(
-                        _potts_proof.value, _potts_proof.bound, abs_tol=abs_gap_tol
-                    ),
-                    bound_source="exact_search", root_bound=_potts_proof.bound,
-                    root_gap=0.0, root_time=_potts_wall, wall_time=_potts_wall,
-                    python_time=_potts_wall, node_count=0, termination="exhausted",
-                    algorithm_route="potts: exact bounded categorical elimination",
-                    solver_stats=_potts_proof.stats,
-                )
+    result = _try_potts_entry(locals())
+    if result is not None:
+        return result
+    del result
 
     # --- #1784: SCIP whole-model backend ---
     # Placed after the declared-box block above (its warnings and infeasibility
