@@ -1438,75 +1438,6 @@ class MccormickLPRelaxer:
             ]
         return res, bool(rows)
 
-    def _shared_scalar_retry_aside(
-        self, node_lb, node_ub, *, deadline, build_deadline, abort_deadline, round_deadline, solve_deadline
-    ) -> bool:
-        """Retry the attempt on a cold build of its own, used only for its rows.
-
-        The incremental result stays the node's answer unless rows were kept,
-        so a retry that keeps none leaves the solve as it is with the switch off.
-        The whole retry is optional work, bounded by the earliest of the node's
-        deadline, the round deadline and the solve's end: that limit is checked
-        on entry, after the build and before separation, and it also aborts the
-        build and stops every LP. A passed limit, any failure (an exception of
-        any kind, a lift the densification guard declines) spends the attempt
-        and discards the retry. Its whole wall time is charged to the feature.
-        """
-        import scipy.sparse as sp
-
-        from discopt._relax.shared_scalar import _scope
-
-        state = _scope.get()
-        charged = None if state is None else state["seconds"]
-        started = time.perf_counter()
-        end = min((d for d in (deadline, round_deadline, solve_deadline) if d is not None), default=None)
-
-        def passed():
-            return end is not None and time.perf_counter() >= end
-
-        kept = False
-        try:
-            if passed():
-                return False
-            if end is not None:
-                build_deadline = end if build_deadline is None else min(build_deadline, end)
-            milp, varmap = build_milp_relaxation(
-                self._model,
-                self._terms,
-                self._disc,
-                bound_override=(
-                    np.asarray(node_lb, dtype=np.float64),
-                    np.asarray(node_ub, dtype=np.float64),
-                ),
-                rlt_level1=self._rlt_applicable,
-                build_deadline=build_deadline,
-                abort_deadline=min((d for d in (end, abort_deadline) if d is not None), default=None),
-            )
-            if passed():
-                return False
-            # The cold path's densification guard: a lift too large to solve is
-            # declined there, so the retry declines it too.
-            n_rows = 0 if milp._A_ub is None else _sparse_rows(milp._A_ub)
-            nnz = 0 if milp._A_ub is None else int(sp.csr_matrix(milp._A_ub).nnz)
-            if _lp_lift_too_large(int(np.size(milp._c)), n_rows, nnz) or passed():
-                return False
-            kept = self._shared_scalar_attempt(milp, varmap, None, end)[1]
-            return kept
-        except Exception:
-            # Optional work: the node keeps its incremental result.
-            logger.debug("shared-scalar retry failed", exc_info=True)
-            kept = False
-            return False
-        finally:
-            # Spent whatever happened; a discarded retry leaves no rows behind.
-            self._shared_scalar_done, self._shared_scalar_retry = True, False
-            if not kept:
-                self._shared_scalar_pool = self._shared_scalar_pool_domain = None
-            if state is not None:
-                # Discovery and separation inside the retry already added their
-                # own seconds; replace them by the retry's whole wall time.
-                state["seconds"] = charged + (time.perf_counter() - started)
-
     def solve_at_node(
         self,
         node_lb: np.ndarray,
@@ -1944,47 +1875,12 @@ class MccormickLPRelaxer:
                     # shaped variable, so every such node took the cold path and this
                     # branch could not be reached.
                     self._pool_stats["skipped_separations"] += 1
-                # A pending shared-scalar retry separates aside; only kept rows
-                # send the node down the cold path, which then replays them.
-                if not (
-                    self._shared_scalar_retry
-                    and self._shared_scalar_attempt_due(node_lb, node_ub, None)
-                    and self._shared_scalar_retry_aside(
-                        node_lb,
-                        node_ub,
-                        deadline=_fast_deadline,
-                        build_deadline=build_deadline,
-                        abort_deadline=abort_deadline,
-                        round_deadline=round_deadline,
-                        solve_deadline=solve_deadline,
-                    )
-                ):
-                    return _fast
-                # The feature's pool is now set, so this call takes the cold path.
-                # Its answer replaces the incremental one only when it is at least
-                # as strong: a certified infeasibility, or a bound no lower. A cold
-                # solve cut short by a deadline keeps the incremental answer.
-                _cold = self._solve_at_node_impl(
-                    node_lb,
-                    node_ub,
-                    time_limit,
-                    inherited_cuts=inherited_cuts,
-                    separate=separate,
-                    out_cuts=None,
-                    psd_max_rounds=psd_max_rounds,
-                    want_marginals=want_marginals,
-                    skip_pool_separators=skip_pool_separators,
-                    build_deadline=build_deadline,
-                    abort_deadline=abort_deadline,
-                    round_deadline=round_deadline,
-                    solve_deadline=solve_deadline,
-                    yield_round=yield_round,
-                )
-                if _cold.status == "infeasible" or (
-                    _cold.lower_bound is not None
-                    and (_fast.lower_bound is None or _cold.lower_bound >= _fast.lower_bound)
-                ):
-                    return _cold
+                # A pending shared-scalar retry needs the cold path, which
+                # separates. When the incremental path answers the root node,
+                # the retry is spent instead and the node's answer is the
+                # switch-off answer (a known limitation of the retry).
+                if self._shared_scalar_retry and self._shared_scalar_attempt_due(node_lb, node_ub, None):
+                    self._shared_scalar_done, self._shared_scalar_retry = True, False
                 return _fast
 
         try:

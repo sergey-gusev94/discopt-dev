@@ -3,6 +3,14 @@
 Default off pending the minlp-bench shared-scalar-cubic-cuts decision run.
 The owner is that topic's implementation; the code panel and full side-by-side
 run decide whether it should ship. No checked model expression is rewritten.
+
+The separator makes one attempt per solve, at a root box. A refusal for an
+invalid objective bound before the root node (a probe solved before root
+tightening finished) leaves one retry, admitted only at the root node's box
+after in-tree tightening; a refusal there spends it. Known limitation: the
+retry runs only when the root node's LP goes through the cold, separating
+path. When the incremental path answers the root node, the retry is spent
+without separating and the solve is the switch-off solve.
 """
 from __future__ import annotations
 

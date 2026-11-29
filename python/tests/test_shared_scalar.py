@@ -382,8 +382,11 @@ def test_rows_are_not_replayed_outside_their_base_domain(monkeypatch):
 
 
 def test_solver_attempts_at_root_node_after_refused_probe(monkeypatch,capsys):
+    # btest14's case: no incremental structure, so the root node's LP takes
+    # the cold path and the retry separates there.
     from discopt._relax.mccormick_lp import MccormickLPRelaxer
     monkeypatch.setenv(ss.FLAG,"1")
+    monkeypatch.setenv("DISCOPT_INCREMENTAL_MC","0")
     monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL","0")
     monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS","0")
     roots=[];calls=[]
@@ -432,25 +435,6 @@ def test_rows_captured_by_the_ordinary_pool_stay_in_their_domain(monkeypatch):
     assert r.lower_bound is not None and r.lower_bound<=-.4+1e-7
 
 
-def test_pending_attempt_is_not_skipped_by_the_incremental_path(monkeypatch,capsys):
-    monkeypatch.setenv(ss.FLAG,"1")
-    monkeypatch.setenv("DISCOPT_INCREMENTAL_MC","1")
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL","0")
-    monkeypatch.setenv("DISCOPT_ROOT_LP_PROBE_TIGHT","0")
-    monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS","0")
-    # y is declared free, so the probe on the declared box has no valid
-    # objective bound; root tightening gives y its rows' bounds [-1, 1].
-    m=dm.Model()
-    x=m.continuous("x",lb=0,ub=1);y=m.continuous("y",lb=-math.inf,ub=math.inf)
-    m.subject_to(y>=-1);m.subject_to(y<=1)
-    m.minimize(x**3-x**2+1e-3*y)
-    r=m.solve(time_limit=30,threads=1,deterministic=True,max_nodes=1)
-    err=capsys.readouterr().err
-    assert "stop=objective_bound_invalid" in err
-    assert "applicable=1 acted=1" in err
-    assert r.bound is not None and r.bound<=-4/27-1e-3+1e-6
-
-
 def test_pair_free_probe_keeps_the_incremental_path(monkeypatch):
     import discopt._relax.mccormick_lp as mc
     monkeypatch.setenv("DISCOPT_INCREMENTAL_MC","1")
@@ -491,29 +475,6 @@ def test_refusal_at_the_root_node_spends_the_attempt(monkeypatch):
     assert relaxer._shared_scalar_done and not relaxer._shared_scalar_retry
     relaxer.solve_at_node(*wide,time_limit=20)
     assert len(stops)==2
-
-
-def test_retry_without_rows_leaves_the_incremental_solve_unchanged(monkeypatch,capsys):
-    monkeypatch.setenv("DISCOPT_INCREMENTAL_MC","1")
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL","0")
-    monkeypatch.setenv("DISCOPT_ROOT_LP_PROBE_TIGHT","0")
-    monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS","0")
-    def solve(flag):
-        monkeypatch.setenv(ss.FLAG,flag)
-        m=dm.Model()
-        x=m.continuous("x",lb=0,ub=1);y=m.continuous("y",lb=-math.inf,ub=math.inf)
-        m.subject_to(y>=-1);m.subject_to(y<=1)
-        m.minimize(x**2-x**3+1e-3*y)
-        r=m.solve(time_limit=30,threads=1,deterministic=True,max_nodes=20)
-        return r.status,r.objective,r.bound,r.node_count,r.root_bound
-    off=solve("0")
-    capsys.readouterr()
-    on=solve("1")
-    err=capsys.readouterr().err
-    # The retry runs and keeps no row, so the solve is the switch-off solve.
-    assert err.count("stop=objective_bound_invalid")==1 and "retained=0" in err
-    assert "applicable=1 acted=0" in err
-    assert on==off
 
 
 def test_pending_retry_is_reserved_for_the_root_node(monkeypatch):
@@ -597,62 +558,6 @@ def test_refusals_stop_at_the_root_node(monkeypatch,capsys):
     assert "applicable=1 acted=0" in err
 
 
-def _incremental_retry(monkeypatch, flag, cubic_sign, before_root=None, **root_kw):
-    """Probe refusal (declared box, free y), then the root node's tightened box.
-
-    Returns the root node's (status, lower bound) and the marker seconds.
-    """
-    import discopt._relax.mccormick_lp as mc
-    monkeypatch.setenv(ss.FLAG,flag);monkeypatch.setenv("DISCOPT_INCREMENTAL_MC","1")
-    m=dm.Model()
-    x=m.continuous("x",lb=0,ub=1);y=m.continuous("y",lb=-math.inf,ub=math.inf)
-    m.subject_to(y>=-1);m.subject_to(y<=1)
-    m.minimize(cubic_sign*(x**3-x**2)+1e-3*y)
-    with ss.scope():
-        relaxer=mc.MccormickLPRelaxer(m)
-        probe=([0,-math.inf],[1,math.inf]);root=([0,-1],[1,1])
-        relaxer.set_shared_scalar_root(*probe)
-        relaxer.solve_at_node(*probe,time_limit=30,out_cuts=[])
-        assert flag=="0" or relaxer._shared_scalar_retry
-        relaxer.set_shared_scalar_root(*root,node=True)
-        if before_root: before_root()
-        r=relaxer.solve_at_node(*root,**{"time_limit":30,**root_kw})
-        return (r.status,r.lower_bound),ss._scope.get()["seconds"]
-
-
-def test_failed_retry_build_keeps_the_incremental_result(monkeypatch):
-    import discopt._relax.mccormick_lp as mc
-    def fail():
-        def boom(*a,**k): raise MemoryError("injected")
-        monkeypatch.setattr(mc,"build_milp_relaxation",boom)
-    off,_=_incremental_retry(monkeypatch,"0",-1)
-    monkeypatch.undo()
-    on,_=_incremental_retry(monkeypatch,"1",-1,before_root=fail)
-    assert on==off and off[0]=="optimal"
-
-
-def test_retry_respects_the_enclosing_solve_deadline(monkeypatch):
-    import time
-    off,_=_incremental_retry(monkeypatch,"0",1,solve_deadline=time.perf_counter()-1)
-    on,_=_incremental_retry(monkeypatch,"1",1,solve_deadline=time.perf_counter()-1)
-    assert on==off
-    # With budget left, the same retry keeps rows and tightens the bound.
-    kept,_=_incremental_retry(monkeypatch,"1",1)
-    assert kept[1]>off[1]+1e-3
-
-
-def test_retry_build_is_charged_to_the_feature(monkeypatch):
-    import time
-    import discopt._relax.mccormick_lp as mc
-    def slow():
-        original=mc.build_milp_relaxation
-        def build(*a,**k):
-            time.sleep(.3);return original(*a,**k)
-        monkeypatch.setattr(mc,"build_milp_relaxation",build)
-    _,seconds=_incremental_retry(monkeypatch,"1",-1,before_root=slow)
-    assert seconds>=.3
-
-
 def test_rows_undone_after_a_failed_lp_do_not_count_as_acted(monkeypatch):
     import discopt.solvers.milp_simplex as simplex
     g=ss.Block(0,1,2,1.,0.,0.,1.,0.,1.)
@@ -669,94 +574,42 @@ def test_rows_undone_after_a_failed_lp_do_not_count_as_acted(monkeypatch):
         assert state["applicable"]==1 and state["acted"]==0
 
 
-def test_retry_declines_a_lift_the_cold_path_declines(monkeypatch):
+@pytest.mark.parametrize("cubic_sign",[1,-1])
+def test_pending_retry_with_an_incremental_root_leaves_the_search_unchanged(monkeypatch,capsys,cubic_sign):
+    # The probe on the declared box (y free) is refused; the root node's LP is
+    # answered by the incremental path, so the retry is spent without
+    # separating, whether or not it would keep rows.
     import discopt._relax.mccormick_lp as mc
-    original=mc._lp_lift_too_large
-    built=[]
-    def too_large():
-        # Only a lift built after this point (the retry's own) is too large.
-        build=mc.build_milp_relaxation
-        monkeypatch.setattr(mc,"build_milp_relaxation",lambda *a,**k: built.append(1) or build(*a,**k))
-        monkeypatch.setattr(mc,"_lp_lift_too_large",lambda *a: bool(built) or original(*a))
-        monkeypatch.setattr(mc.MccormickLPRelaxer,"_shared_scalar_attempt",
-                            lambda *a,**k: pytest.fail("a declined lift must not be separated"))
-    off,_=_incremental_retry(monkeypatch,"0",1)
-    monkeypatch.undo()
-    on,_=_incremental_retry(monkeypatch,"1",1,before_root=too_large)
-    # Without the guard the same retry keeps rows and tightens the bound.
-    assert built and on==off
-
-
-def test_retry_does_not_build_without_budget(monkeypatch):
-    import discopt._relax.mccormick_lp as mc
+    monkeypatch.setenv("DISCOPT_INCREMENTAL_MC","1")
+    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL","0")
+    monkeypatch.setenv("DISCOPT_ROOT_LP_PROBE_TIGHT","0")
+    monkeypatch.setenv("DISCOPT_MILP_CONCURRENT_CROSS","0")
     builds=[]
-    def count():
-        original=mc.build_milp_relaxation
-        monkeypatch.setattr(mc,"build_milp_relaxation",lambda *a,**k: builds.append(1) or original(*a,**k))
-    off,_=_incremental_retry(monkeypatch,"0",1,time_limit=0)
-    monkeypatch.undo()
-    on,_=_incremental_retry(monkeypatch,"1",1,before_root=count,time_limit=0)
-    assert on==off and not builds
-
-
-def test_retry_starts_no_lp_after_its_build_crosses_the_solve_deadline(monkeypatch):
-    import time
-    import discopt._relax.mccormick_lp as mc
-    import discopt.solvers.milp_simplex as simplex
-    end=[None]
-    def slow_build_then_no_lp():
-        original=mc.build_milp_relaxation
-        def build(*a,**k):
-            out=original(*a,**k)
-            while time.perf_counter()<end[0]: time.sleep(.01)
-            return out
-        monkeypatch.setattr(mc,"build_milp_relaxation",build)
-        lp=simplex.solve_lp_warm_std
-        def no_retry_lp(*a,**k):
-            assert sys._getframe(1).f_globals.get("__name__")!=ss.__name__, "retry LP after the deadline"
-            return lp(*a,**k)
-        monkeypatch.setattr(simplex,"solve_lp_warm_std",no_retry_lp)
-    import sys
-    end[0]=time.perf_counter()+3600
-    off,_=_incremental_retry(monkeypatch,"0",1,solve_deadline=end[0])
-    monkeypatch.undo()
-    end[0]=time.perf_counter()+1.5
-    on,_=_incremental_retry(monkeypatch,"1",1,before_root=slow_build_then_no_lp,solve_deadline=end[0])
+    original=mc.build_milp_relaxation
+    monkeypatch.setattr(mc,"build_milp_relaxation",lambda *a,**k: builds.append(1) or original(*a,**k))
+    def solve(flag):
+        monkeypatch.setenv(ss.FLAG,flag)
+        builds.clear()
+        m=dm.Model()
+        x=m.continuous("x",lb=0,ub=1);y=m.continuous("y",lb=-math.inf,ub=math.inf)
+        m.subject_to(y>=-1);m.subject_to(y<=1)
+        m.minimize(cubic_sign*(x**3-x**2)+1e-3*y)
+        r=m.solve(time_limit=30,threads=1,deterministic=True,max_nodes=20)
+        return (r.status,r.objective,r.bound,r.node_count,r.root_bound),len(builds)
+    off=solve("0")
+    capsys.readouterr()
+    on=solve("1")
+    err=capsys.readouterr().err
+    assert err.count("stop=objective_bound_invalid")==1
+    assert "applicable=1 acted=0" in err
     assert on==off
 
 
-def test_failure_inside_the_retry_keeps_the_incremental_result(monkeypatch):
-    import sys
+def test_strengthen_starts_no_lp_after_its_deadline(monkeypatch):
+    import time
     import discopt.solvers.milp_simplex as simplex
-    def failing_retry_lp():
-        lp=simplex.solve_lp_warm_std
-        def fail(*a,**k):
-            if sys._getframe(1).f_globals.get("__name__")==ss.__name__:
-                raise MemoryError("injected")
-            return lp(*a,**k)
-        monkeypatch.setattr(simplex,"solve_lp_warm_std",fail)
-    off,_=_incremental_retry(monkeypatch,"0",1)
-    monkeypatch.undo()
-    on,_=_incremental_retry(monkeypatch,"1",1,before_root=failing_retry_lp)
-    assert on==off and off[0]=="optimal"
-
-
-def test_cold_solve_after_kept_rows_never_weakens_the_node(monkeypatch):
-    import discopt._relax.mccormick_lp as mc
-    calls=[]
-    def cold_fails():
-        # The retry's own build succeeds; the node's cold solve that follows
-        # cannot build and has no bound.
-        build=mc.build_milp_relaxation
-        def second_fails(*a,**k):
-            calls.append(1)
-            if len(calls)>1: raise MemoryError("injected")
-            return build(*a,**k)
-        monkeypatch.setattr(mc,"build_milp_relaxation",second_fails)
-    off,_=_incremental_retry(monkeypatch,"0",1)
-    monkeypatch.undo()
-    on,_=_incremental_retry(monkeypatch,"1",1,before_root=cold_fails)
-    assert len(calls)==2 and on==off
-    monkeypatch.undo()
-    kept,_=_incremental_retry(monkeypatch,"1",1)
-    assert kept[1]>off[1]+1e-3
+    g=ss.Block(0,1,2,1.,0.,0.,1.,0.,1.)
+    milp=MilpRelaxationModel(np.zeros(3),None,None,[(0.,1.)]*3,integrality=None)
+    monkeypatch.setattr(simplex,"solve_lp_warm_std",lambda *a,**k: pytest.fail("LP started after the deadline"))
+    result,rows,stats=ss.strengthen(milp,[g],initial=None,deadline=time.perf_counter()-1)
+    assert result is None and not rows and stats["stop"]=="initial_lp"
