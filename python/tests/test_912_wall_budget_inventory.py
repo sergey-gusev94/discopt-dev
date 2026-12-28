@@ -785,6 +785,13 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "_deadline = None if time_limit is None else time.perf_counter() + max(0.0, time_limit)",
         "contract",
     ),
+    # LP setup, simplex and refinement share the earlier of the caller's
+    # absolute deadline and per-LP time limit (#2316).
+    (
+        "solvers/milp_simplex.py",
+        "deadline = min(deadline, time.perf_counter() + time_limit)",
+        "contract",
+    ),
     (
         "solvers/mip_nlp_rootsearch.py",
         "deadline = None if time_limit is None else time.perf_counter() + "
