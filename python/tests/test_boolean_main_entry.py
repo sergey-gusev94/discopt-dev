@@ -414,19 +414,21 @@ assert events[1:-1] and set(events[1:-1]) == {"cycles-prepared"}, events
 """, route], env=env, check=True, capture_output=True, text=True, timeout=90)
 
 
-@pytest.mark.parametrize("integer_quadratic,expected", [("1", 0.005), ("0", 0.130)])
-def test_shared_imports_are_not_incremental_marker_time(monkeypatch, integer_quadratic, expected):
+@pytest.mark.parametrize("integer_quadratic", ["1", "0"])
+def test_shared_imports_are_not_incremental_marker_time(monkeypatch, integer_quadratic):
     import builtins
 
     real_import = builtins.__import__
 
     def timed_import(name, *args, **kwargs):
-        if name == "discopt._relax.integer_quadratic":
+        assert name != "discopt._relax.integer_quadratic"
+        if name == "discopt._solve_features":
+            clock[0] += 0.020
+        elif name == "discopt.solvers.boolean_levels":
             clock[0] += 0.125
         return real_import(name, *args, **kwargs)
 
     monkeypatch.setenv("DISCOPT_INTEGER_QUADRATIC", integer_quadratic)
-    monkeypatch.setattr(builtins, "__import__", timed_import)
     monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT", "1")
     monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT_LEVELS", "1")
     clock = [100.0]
@@ -442,9 +444,11 @@ def test_shared_imports_are_not_incremental_marker_time(monkeypatch, integer_qua
     monkeypatch.setattr(levels, "try_solve_levels", refused_witness)
     monkeypatch.setattr(entry, "feature_marker", lambda name, **k: markers.append(k))
     options = dict(model=layered(), time_limit=60)
+    monkeypatch.setattr(builtins, "__import__", timed_import)
     assert entry.attempt(options) is None
-    assert clock[0] == pytest.approx(100.380)
-    assert markers[0]["seconds"] == pytest.approx(expected)
+    assert clock[0] == pytest.approx(100.400)
+    # Only the Boolean import and validation count toward the marker.
+    assert markers[0]["seconds"] == pytest.approx(0.130)
     # The absolute solve deadline still pays all real elapsed time once.
     assert entry.clock_start(options["model"], clock[0]) == 100
 

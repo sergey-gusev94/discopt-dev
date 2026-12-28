@@ -84,13 +84,9 @@ def attempt(entry):
             return None
         shared = time.perf_counter()
         from discopt import solver
+        from discopt._solve_features import default_route
 
-        imported = time.perf_counter()
-        from discopt._relax.integer_quadratic import default_route
-
-        if os.environ.get("DISCOPT_INTEGER_QUADRATIC", "1") == "1":
-            imported = time.perf_counter()
-        shared_seconds = imported - shared
+        shared_seconds = time.perf_counter() - shared
 
         # Let the owning route handle nondefault options, including retired
         # partitions, debug sessions, tuning, starts and callbacks.
