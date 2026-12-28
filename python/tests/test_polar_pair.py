@@ -1079,21 +1079,27 @@ def test_aliased_diagonal_columns_refuse_before_coefficient_collection():
     assert supports([(0, 1, 1, 2, None, 2)], point) == []
 
 
-@pytest.mark.parametrize("replacement_safe", [0.1, None])
-def test_node_retains_the_strongest_safe_certificate(monkeypatch, replacement_safe):
-    """A better vertex is insufficient when the native safe bound deteriorates."""
+def _two_scale_model():
     import discopt.modeling as dm
     from discopt import Model
-    from discopt._relax.mccormick_lp import MccormickLPRelaxer
-    from discopt._relax.milp_relaxation import MilpRelaxationModel, MilpRelaxationResult
 
-    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
     model = Model()
     x = model.continuous("x", lb=0.9, ub=1.1)
     y = model.continuous("y", lb=0.9, ub=1.1)
     angle = model.continuous("angle", lb=-0.26, ub=0.26)
     model.minimize(x * y * dm.cos(angle))
     model.subject_to(x * y * dm.sin(angle) >= -0.5)
+    return model
+
+
+@pytest.mark.parametrize("replacement_safe", [0.1, None])
+def test_node_retains_the_strongest_safe_certificate(monkeypatch, replacement_safe):
+    """A better vertex is insufficient when the native safe bound deteriorates."""
+    from discopt._relax.mccormick_lp import MccormickLPRelaxer
+    from discopt._relax.milp_relaxation import MilpRelaxationModel, MilpRelaxationResult
+
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    model = _two_scale_model()
     calls = []
 
     def numerical_result(lp, **kwargs):
@@ -1132,6 +1138,69 @@ def test_node_retains_the_strongest_safe_certificate(monkeypatch, replacement_sa
 
     solve_model(model)
     assert len(calls) >= 2
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_cold_nodes_after_stop_use_ordinary_certificate_selection(monkeypatch, expired):
+    from discopt._relax import polar_pair as pp
+    from discopt._relax.mccormick_lp import MccormickLPRelaxer
+    from discopt._relax.milp_relaxation import MilpRelaxationModel, MilpRelaxationResult
+    from discopt._relax.model_utils import flat_variable_bounds
+
+    monkeypatch.setenv("DISCOPT_POLAR_PAIR_CONES", "1")
+    builds = []
+    post_bound = 0.49975
+
+    def initial(lp, **kwargs):
+        builds.append(hasattr(lp, "_polar_specs"))
+        if len(builds) == 2:
+            return MilpRelaxationResult(status="numerical")
+        x = np.zeros(len(lp._c))
+        x[:2] = 1.0
+        return MilpRelaxationResult(
+            status="optimal", x=x, objective=0.5, bound=0.5, safe_bound=0.5,
+            reduced_costs=np.ones_like(x),
+        )
+
+    def separated(lp, varmap, res, deadline):
+        if res.status != "optimal":
+            return res
+        x = res.x.copy()
+        x[0] = 0.95
+        return MilpRelaxationResult(
+            status="optimal", x=x, objective=0.5, bound=0.5, safe_bound=post_bound,
+        )
+
+    monkeypatch.setattr(MilpRelaxationModel, "solve", initial)
+
+    @scoped
+    def check(model):
+        nonlocal post_bound
+        relaxer = MccormickLPRelaxer(model, build_incremental=False)
+        monkeypatch.setattr(relaxer, "_separate_rlt", separated)
+        node = functools.partial(
+            relaxer.solve_at_node, *flat_variable_bounds(model),
+            rigorous_only=True, want_marginals=True, skip_pool_separators=True,
+        )
+        # A participating LP keeps the stronger pre-cut certificate.
+        first = node()
+        assert first.lower_bound == 0.5 and first.x[0] == 1.0
+        retry = node(time_limit=0.0 if expired else None)
+        assert pp.STATE.get().stopped
+        if expired:
+            assert retry.lower_bound is None and len(builds) == 2
+        else:
+            assert retry.lower_bound == post_bound and retry.x[0] == 0.95
+        later = node()
+        assert later.lower_bound == post_bound and later.x[0] == 0.95
+        # The DBBT side channel always uses the original reduced-cost pair.
+        assert later.safe_bound == 0.5 and np.array_equal(later.reduced_costs, np.ones(3))
+        post_bound = None
+        fallback = node()
+        assert fallback.lower_bound == 0.5 and fallback.x[0] == 1.0
+        assert builds == [True, True] + [False] * (2 if expired else 3)
+
+    check(_two_scale_model())
 
 
 def _polar_node_solves(monkeypatch, *, earlier_rows, adds_rows, time_limit=5.0, solve_deadline=None):
