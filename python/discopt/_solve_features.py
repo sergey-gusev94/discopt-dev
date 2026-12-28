@@ -62,3 +62,43 @@ NEIGHBORHOOD_TOURS_AVAILABLE = os.environ.get(NEIGHBORHOOD_TOURS, "1") == "1"
 def neighborhood_tours_enabled():
     """A startup-on feature can be disabled between calls, but not added later."""
     return NEIGHBORHOOD_TOURS_AVAILABLE and os.environ.get(NEIGHBORHOOD_TOURS, "1") == "1"
+
+
+def default_route(arguments, solve):
+    """Keep explicit algorithm and callback requests on their owning route.
+
+    Read the solve signature rather than duplicate its option defaults. Newly
+    added options therefore cannot silently be ignored by this shortcut. If
+    ``solve`` has been replaced by a wrapper whose signature lacks an option,
+    the defaults are unknown and the ordinary route keeps the solve.
+    """
+    import inspect
+
+    parameters = inspect.signature(solve).parameters
+    controls = {
+        "model",
+        "time_limit",
+        "gap_tolerance",
+        "abs_gap_tolerance",
+        "threads",
+        "deterministic",
+        "max_nodes",
+        "incumbent_time_extension",
+    }
+    for name, value in arguments.items():
+        if name in controls:
+            continue
+        if name == "kwargs":
+            if value:
+                return False
+            continue
+        if name not in parameters:
+            return False
+        default = parameters[name].default
+        if value is default:
+            continue
+        if type(default) in (bool, int, float, str) and type(value) is type(default):
+            if value == default:
+                continue
+        return False
+    return True

@@ -33,6 +33,7 @@ from fractions import Fraction
 from itertools import product
 
 from discopt._feature_markers import feature_marker
+from discopt._solve_features import default_route as default_route
 from discopt._tape_nlp_evaluator import TapeNLPEvaluator, make_evaluator
 from discopt.solvers._float_environment import glibc_version, standard_float_environment
 from discopt.validation.feasibility import ABS_TOL, BOUND_REL_TOL, INT_TOL
@@ -59,46 +60,6 @@ def _bound_margin(bound):
     least 1e-6, far above the verifier's float rounding for ``|bound| <= 1e6``.
     """
     return Fraction(ABS_TOL) + Fraction(BOUND_REL_TOL) * abs(bound) + Fraction(INT_TOL)
-
-
-def default_route(arguments, solve):
-    """Keep explicit algorithm and callback requests on their owning route.
-
-    Read the solve signature rather than duplicate its option defaults. Newly
-    added options therefore cannot silently be ignored by this shortcut. If
-    ``solve`` has been replaced by a wrapper whose signature lacks an option,
-    the defaults are unknown and the ordinary route keeps the solve.
-    """
-    import inspect
-
-    parameters = inspect.signature(solve).parameters
-    controls = {
-        "model",
-        "time_limit",
-        "gap_tolerance",
-        "abs_gap_tolerance",
-        "threads",
-        "deterministic",
-        "max_nodes",
-        "incumbent_time_extension",
-    }
-    for name, value in arguments.items():
-        if name in controls:
-            continue
-        if name == "kwargs":
-            if value:
-                return False
-            continue
-        if name not in parameters:
-            return False
-        default = parameters[name].default
-        if value is default:
-            continue
-        if type(default) in (bool, int, float, str) and type(value) is type(default):
-            if value == default:
-                continue
-        return False
-    return True
 
 
 class _Work:

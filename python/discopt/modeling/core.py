@@ -6358,7 +6358,11 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
             names_entry = set(model._names)
             blocks_entry = list(model._builder_linear_blocks)
             try:
-                with _allocation_scope(model), model.saved_bounds(vars_entry):
+                with (
+                    _allocation_scope(model),
+                    model.saved_bounds(vars_entry),
+                    _boolean_levels_entry.solve_scope(),
+                ):
                     yield True
             except BaseException:
                 if _LOCATION_ALLOCATION_AVAILABLE:
@@ -6673,6 +6677,10 @@ def _check_feature_bounds(model: "Model", result) -> None:
     from discopt.solvers import _publication
 
     _publication.finish_owner(model, result, _SOLVE_DEPTH.get())
+    # Direct solve_model calls also leave here, after any feature has added
+    # its final bound. A proof for a restriction cannot certify the robust model.
+    if isinstance(result, SolveResult):
+        model._withhold_conservative_ro_certificate(result)
 
 
 def _attach_block_duals(model: "Model", result: "SolveResult") -> None:
@@ -10628,13 +10636,16 @@ class Model:
         TypeError
             If *initial_solution* contains non-Variable keys.
         """
+        # An exact Boolean proof replaces the search. Keep the normal validation,
+        # certificate checks and solution history even when no worker is needed.
         _t_solve0 = _boolean_levels_entry.attempt(locals())
-        if _t_solve0 is not None:
-            return _t_solve0
-        del _t_solve0
-        if _frustrated_cycles.enabled() and not stream:
+        if _t_solve0 is None and _frustrated_cycles.enabled() and not stream:
             time_limit = _frustrated_cycles.prepare(self, time_limit, True, gap_tolerance, abs_gap_tolerance)
 
+        # Keep the local order pinned for the ordinary solve.
+        from discopt.solver import _refuse_retired_relaxation_options
+
+        result = _t_solve0
         # Entry clock: includes an enabled polar gate before this body. The #844
         # fallback caps its budget at what is left of the requested time_limit.
         _t_solve0 = _boolean_levels_entry.clock_start(
@@ -10651,8 +10662,6 @@ class Model:
         # #1873: refuse the retired McCormick-"nlp" route's options before any
         # route (native kernel, convex kernel, HiGHS, ...) can take the model and
         # silently ignore them.
-        from discopt.solver import _refuse_retired_relaxation_options
-
         _refuse_retired_relaxation_options(
             kwargs.get("mccormick_bounds", "auto"),
             partitions,
@@ -10664,21 +10673,22 @@ class Model:
         # Only the caller's model is augmented; nested solve-time models retain
         # their ordinary pipeline. Off reads only the switch.
         if (
-            _os.environ.get("DISCOPT_LOG_SPACE_MONOMIALS", "1") == "1"
+            result is None
+            and _os.environ.get("DISCOPT_LOG_SPACE_MONOMIALS", "1") == "1"
             and _SOLVE_DEPTH.get() == 1
             and not getattr(self, "_logspace_augmented", False)
         ):
+            del result  # Only forward the caller's options to the augmented solve.
             result = _solve_logspace_entry(self, dict(locals()))
             if result is not None:
                 return result
-            del result
 
         # #1775 G2.6: which user big-M disjunctions this solve's lowerings read.
         from discopt.gdp.user_big_m import use_counts as _ubm_use_counts
 
         _ubm_snapshot = _ubm_use_counts(self)
 
-        if _dissection_layouts_entry.enabled():
+        if result is None and _dissection_layouts_entry.enabled():
             _t_solve0 = _dissection_layouts_entry.prepare(
                 self, _t_solve0, time_limit, stream=stream,
                 verify_incumbent=verify_incumbent, solver=solver, threads=threads,
@@ -10701,7 +10711,8 @@ class Model:
         from discopt.modeling import _recentre
 
         if (
-            _recentre.recentre_enabled()
+            result is None
+            and _recentre.recentre_enabled()
             # Only the caller's own top-level solve. A sub-solve the solver runs on
             # a tightened model of its own (RENS, a relaxation probe...) is a nested
             # ``Model.solve``; recentring those broke bound neutrality on unshifted
@@ -10877,7 +10888,7 @@ class Model:
 
         _validate_solve_budgets(gap_tolerance, time_limit)
 
-        if _DUALGAP_ENABLED:
+        if result is None and _DUALGAP_ENABLED:
             result = _dualgap_step(
                 self, max(0.0, time_limit - (_time.perf_counter() - _t_solve0)),
                 gap_tolerance, abs_gap_tolerance,
@@ -11385,7 +11396,8 @@ class Model:
         # #1775 G3.1: likewise any ``gdp_options``: ``solve_model`` validates them
         # (unknown or unread keys raise) and the kernel would drop them unread.
         if (
-            not skip_convex_check
+            result is None
+            and not skip_convex_check
             and solver is None
             and lazy_constraints is None
             and incumbent_callback is None
@@ -11573,7 +11585,8 @@ class Model:
                     stacklevel=2,
                 )
 
-        _pump_floors_prepare(self, _verify_snap, _verify_snap_vars, _t_solve0 + time_limit)
+        if result is None:
+            _pump_floors_prepare(self, _verify_snap, _verify_snap_vars, _t_solve0 + time_limit)
 
         # Install a process-global wall-clock deadline that JAX-compiled
         # while_loops (LP/QP/NLP IPM) can poll via host callback so they
@@ -11614,7 +11627,8 @@ class Model:
         _remaining_tl = max(0.0, time_limit - _prework_s)
         _fb_reserve = 0.0
         if (
-            _lp_spatial_fallback_enabled()
+            result is None
+            and _lp_spatial_fallback_enabled()
             and not kwargs.get("lp_spatial", False)
             # An explicitly chosen backend keeps the caller's FULL budget. Reserving
             # from ``solve(solver="gurobi", time_limit=8)`` forwarded only 5.2 s,
@@ -11690,7 +11704,7 @@ class Model:
                 collect_lift_aux_names() as _lift_aux_names,
                 collect_squared_soc_rows() as _soc_rows_by_model,
             ):
-                result = solve_model(
+                result = result if result is not None else solve_model(
                     self,
                     time_limit=_primary_tl,
                     incumbent_time_extension=_fb_extension,
@@ -12389,6 +12403,7 @@ class Model:
             # #1678 (b): withdrawn because it rested on the default box, with its
             # own warning naming the variables.
             or bool((result.solver_stats or {}).get("certificate/default_box_withheld"))
+            or bool((result.solver_stats or {}).get("certificate/ro_conservative_rows"))
         )
         if isinstance(result, SolveResult) and result.bound is None and result.status == "error":
             # #1507: the envelope/epigraph advice below describes a relaxation that
@@ -12695,6 +12710,11 @@ class Model:
             result.status in ("optimal", "infeasible")
             or bool(result.gap_certified)
             or result.bound is not None
+            or result.gap is not None
+            or result.root_bound is not None
+            or result.root_gap is not None
+            or result.infeasibility_certificate is not None
+            or "gap_criterion" in (result.solver_stats or {})
         ):
             return
         import logging as _rlogging
@@ -12715,7 +12735,11 @@ class Model:
         result.gap_certified = False
         result._set_bound(None, valid=False)
         result.gap = None
+        result.root_bound = None
+        result.root_gap = None
+        result.infeasibility_certificate = None
         result.solver_stats = dict(result.solver_stats or {})
+        result.solver_stats.pop("gap_criterion", None)
         result.solver_stats["certificate/ro_conservative_rows"] = float(len(rows))
 
     def _withhold_default_box_certificate(self, result: "SolveResult") -> None:

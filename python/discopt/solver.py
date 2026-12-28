@@ -8216,6 +8216,7 @@ def _withdraw_unresolved_certificate(result: SolveResult) -> None:
     result.root_gap = None
     if result.solver_stats is None:
         result.solver_stats = {}
+    result.solver_stats.pop("gap_criterion", None)
     result.solver_stats["certificate/objective_unresolved"] = 1.0
 
 
@@ -13800,6 +13801,10 @@ def _stamp_layer_timing(fn: _F) -> _F:
         # that quietly exceeds its own wall is the class of nonsense this whole
         # change exists to remove.
         native = min(spent["rust"] + spent["pounce"], wall)
+        if result.algorithm_route == "exact-boolean-levels":
+            # A deep solve charged the kernel on the worker's thread-local clock.
+            # Inline, that time is already in spent.
+            native = max(native, min(result.rust_time, wall))
         result.rust_time = native
         result.pounce_time = min(spent["pounce"], native)
         # Everything that is not native Rust is interpreted Python.
@@ -14803,6 +14808,8 @@ def _try_boolean_entry(entry):
             and not kwargs
             and gdp_method == "big-m"
         ):
+            if _boolean_levels_entry.tried_polynomial(model):
+                return None
             from discopt.solvers._publication import start_points
             from discopt.solvers.boolean_exact import try_solve_boolean
 
@@ -14810,7 +14817,7 @@ def _try_boolean_entry(entry):
                 model,
                 deadline=min(
                     _solve_t0 + float(time_limit),
-                    time.perf_counter() + min(0.5, 0.05 * float(time_limit)),
+                    _boolean_levels_entry.polynomial_deadline(time_limit),
                 ),
                 gap_tolerance=gap_tolerance,
                 abs_gap_tolerance=abs_gap_tol,
@@ -15653,6 +15660,13 @@ def solve_model(
         time_limit = _ipx_entry_args["time_limit"]
         incumbent_time_extension = _ipx_entry_args["incumbent_time_extension"]
 
+    # Try the original scalar cube before aliases can add defining rows.
+    # Model.solve already tried its source before launching this worker.
+    _spent = _boolean_levels_entry.attempt(_ipx_entry_args)
+    if _spent is not None:
+        return _spent
+    del _spent
+
     # Optional binary aliases, after validation and with this solve's gap tolerances
     # recorded, so the published result passes the same certificate checks. The check
     # sits in this body, not in a wrapper, and binds no new local, so a solve the
@@ -15683,12 +15697,6 @@ def solve_model(
     # (``now - t_start > time_limit``) and the reported wall time include the
     # preprocessing, and ``_remaining_budget()`` lets each preprocessing phase
     # clamp its own internal budget to the time actually left.
-    # Complete optional preparation before ordinary clocks and recursion.
-    # Reuse an existing local: the baseline caller-frame layout is unchanged.
-    _spent = _boolean_levels_entry.attempt(locals())
-    if _spent is not None:
-        return _spent
-    del _spent
     _spent = _rectangle_layouts_prepare(locals())
     if isinstance(_spent, float):
         time_limit = _spent
