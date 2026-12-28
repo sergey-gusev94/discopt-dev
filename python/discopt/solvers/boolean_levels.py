@@ -31,7 +31,6 @@ from discopt.solvers.boolean_exact import (
     _check_bits,
     _Decline,
     _float_exact,
-    _quadratic_choice,
     _rational,
     _Source,
 )
@@ -391,15 +390,8 @@ def try_solve_levels(
         own, _ = _profile(graph, list(range(n)), budget, counts=False)
         if w1 >= own:
             raise _Decline("original order comparison")
-        # Compare with the same unreduced graph only when the legacy strict
-        # dominance rules leave it unchanged. Scaling all spin costs is immaterial.
-        legacy_edges = {i: {} for i in range(n)}
-        for i, j, c in edges:
-            budget.charge()
-            legacy_edges[i][j] = legacy_edges[j][i] = c
-        if _quadratic_choice(dict(enumerate(fields)), legacy_edges) is not None:
-            raise _Decline("legacy reduction comparison")
-        del legacy_edges
+        # Compare both orders on the original graph. A strict reduction
+        # alone does not mean the fallback fits its work or storage limits.
         if not _minimum_degree_wider(graph, w1, budget):
             raise _Decline("minimum degree comparison")
         denominator = 1
