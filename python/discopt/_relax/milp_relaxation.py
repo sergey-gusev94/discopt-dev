@@ -660,6 +660,9 @@ class MilpRelaxationModel:
         self._build_truncated: bool = False
         self._build_constraints_done: Optional[int] = None
         self._build_constraints_total: Optional[int] = None
+        # Optional root tightening shares one absolute deadline across the
+        # first LP, cut re-solves and retries, including matrix conversion.
+        self._tightening_deadline: Optional[float] = None
         # Warm-start state for the pure-LP simplex fast path (cutting-plane loop):
         # the previous solve's optimal basis and the (structural-cols, rows) it was
         # produced at, so the next ``.solve()`` on the SAME columns with rows only
@@ -702,7 +705,12 @@ class MilpRelaxationModel:
         # warm attempts get no limit at all and the cold path gets a fresh copy of
         # the caller's duration.
         _budget_t0 = time.perf_counter()
-        _warm_deadline = _lp_warm_deadline_enabled()
+        if self._tightening_deadline is not None:
+            if _budget_t0 >= self._tightening_deadline:
+                return self._time_limit_result()
+            if time_limit is None or time_limit > self._tightening_deadline - _budget_t0:
+                time_limit = self._tightening_deadline - _budget_t0
+        _warm_deadline = self._tightening_deadline is not None or _lp_warm_deadline_enabled()
 
         def _remaining() -> Optional[float]:
             if time_limit is None:
@@ -799,6 +807,8 @@ class MilpRelaxationModel:
                     self._c, self._A_ub, self._b_ub, self._bounds, self._integrality
                 )
 
+        if self._tightening_deadline is not None and _timed_out():
+            return self._time_limit_result()
         result = solve_milp(
             c=c_s,
             A_ub=A_s,
@@ -846,6 +856,8 @@ class MilpRelaxationModel:
                 c_s, A_s, b_s, bounds_s, col_scale = equilibrate_relaxation_lp(
                     self._c, self._A_ub, self._b_ub, self._bounds, self._integrality
                 )
+                if self._tightening_deadline is not None and _timed_out():
+                    return self._time_limit_result()
                 result = solve_milp(
                     c=c_s,
                     A_ub=A_s,
@@ -1042,6 +1054,7 @@ class MilpRelaxationModel:
             in_basis=in_basis,
             return_cert=True,
             time_limit=time_limit,
+            deadline=self._tightening_deadline,
         )
         if result is None:
             # iter_limit / numerical: let the generic path (with its HiGHS option)
@@ -1148,6 +1161,7 @@ class MilpRelaxationModel:
             in_basis=None,
             return_cert=True,
             time_limit=time_limit,
+            deadline=self._tightening_deadline,
         )
         if result is None:
             self._stash_numerical_bound(cert)  # #517 last-resort floor (flag-gated)
