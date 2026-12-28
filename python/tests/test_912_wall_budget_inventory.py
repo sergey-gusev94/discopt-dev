@@ -911,6 +911,9 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "if time.perf_counter() - self._t0 >= self.total:",
         "residual",
     ),
+    # _continuous_deadline uses the original caller's budget (contract). The
+    # one-level scanner cannot trace the clock through the saved start time.
+    #
     # The batched node NLP wave ends by the caller's remaining budget, whole: the
     # ``max_wall_time`` it is handed IS what is left of ``time_limit``. It decides
     # when to stop starting instances, never how much work one does (post-#1929

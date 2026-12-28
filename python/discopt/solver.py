@@ -15817,8 +15817,8 @@ def solve_model(
 
         Sound by construction: no incumbent exists yet at any call site (every
         earlier path that finds one returns it), and an absent bound claims
-        nothing. ``DISCOPT_PRESOLVE_DEADLINE=0`` turns these checkpoints off with
-        the rest of the pre-solve deadline (an A/B lever, not a mode).
+        nothing. ``DISCOPT_PRESOLVE_DEADLINE=0`` disables the presolve checkpoints.
+        A failed convex NLP still needs time for its spatial retry (#1507).
         """
         if not _spent_checkpoints_on or _remaining_budget() > 0.0:
             return None
@@ -19373,6 +19373,7 @@ def solve_model(
         nlp_solver = "pounce"
 
     # --- Convex NLP fast path: skip B&B for convex continuous problems ---
+    result = None
     if (
         _pure_continuous
         and _pure_continuous_convexity_known
@@ -19397,17 +19398,14 @@ def solve_model(
         result.convex_fast_path = True
         if result.status == "optimal":
             return result
-        if _remaining_budget() <= 0.0:
-            # #1507 would retry a failed NLP with no verified point. Report
-            # the spent search budget without losing the backend diagnostics.
-            if result.status == "error" and result.x is None:
-                _spent = _budget_spent_result("the spatial retry")
-                if _spent is not None:
-                    logger.warning("No time for a spatial retry after %s", result.error)
-                    _spent.last_iterate = result.last_iterate
-                    _spent.last_iterate_violation = result.last_iterate_violation
-                    _spent.solve_report = result.solve_report
-                    return _spent
+        if result.status == "error" and result.x is None:
+            # #1507 always retries. Enforce the solve deadline here and at root
+            # FBBT even when the optional presolve checkpoints were disabled.
+            _spent_checkpoints_on = True
+            _spent = _budget_spent_result("the spatial retry")
+            if _spent is not None:
+                return _with_failed_nlp_diagnostics(_spent, result)
+        elif _remaining_budget() <= 0.0:
             # Keep a tightening proof, screened point or limited iterate.
             return result
         # The convex NLP may fail to certify for two reasons handled here.
@@ -19662,6 +19660,9 @@ def solve_model(
 
     _spent = _budget_spent_result("root FBBT")
     if _spent is not None:
+        # Classifying the spatial retry can spend the rest of the budget.
+        if result is not None and result.status == "error" and result.x is None:
+            return _with_failed_nlp_diagnostics(_spent, result)
         return _spent
     # --- Extract variable info ---
     n_vars, lb, ub, int_offsets, int_sizes = _extract_variable_info(model)
@@ -27856,6 +27857,16 @@ def _pounce_midpath_continuation(
     second.wall_time += first.wall_time
     tol = float(opts.get("tol", 1e-8))
     return second, second.raw_status == 0 and not _pounce_midpath(second, tol)
+
+
+def _with_failed_nlp_diagnostics(spent: SolveResult, failed: SolveResult) -> SolveResult:
+    """Keep the failed attempt's diagnostics when no time remains for spatial search."""
+    logger.warning("No time for a spatial retry after %s", failed.error)
+    spent.last_iterate = failed.last_iterate
+    spent.last_iterate_violation = failed.last_iterate_violation
+    spent.solve_report = failed.solve_report
+    spent.kkt = failed.kkt
+    return spent
 
 
 def _continuous_deadline(t_start: float, time_limit: float) -> float:
