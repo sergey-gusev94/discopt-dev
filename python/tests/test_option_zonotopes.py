@@ -672,7 +672,7 @@ def test_invalid_bound_state_is_preserved_and_preparation_charged_once(monkeypat
     assert model_fingerprint(m) == before
 
 
-@pytest.mark.parametrize("primary,extension", [(60.0, 0.0), (1.0, 5.0)])
+@pytest.mark.parametrize("primary,extension", [(60.0, 0.0), (3.0, 5.0), (1.0, 5.0)])
 def test_source_check_failure_falls_back_with_only_the_remaining_budget(
     monkeypatch, capsys, primary, extension
 ):
@@ -710,16 +710,62 @@ def test_source_check_failure_falls_back_with_only_the_remaining_budget(
     result = enter(
         {"model": m, "time_limit": primary, "incumbent_time_extension": extension, "kwargs": {}}
     )
-    assert len(calls) == 2 and calls[1]["model"] is m
     assert calls[0]["time_limit"] == primary - 0.25
-    assert calls[1]["time_limit"] == max(0.0, primary - 2.25)
-    assert calls[1]["incumbent_time_extension"] == max(0.0, extension - max(0.0, 2.25 - primary))
+    if primary > 2.25:
+        assert len(calls) == 2 and calls[1]["model"] is m
+        assert calls[1]["time_limit"] == primary - 2.25
+        assert calls[1]["incumbent_time_extension"] == extension
+        assert result.wall_time == 3.75
+    else:
+        # A rejected point cannot fund a retry from the incumbent reserve.
+        assert len(calls) == 1 and result.status == "time_limit"
+        assert result.wall_time == 2.25 and result.x is None
     assert result.bound is None and result.objective is None
-    assert result.wall_time == 3.75 and not feature._ACTIVE.get()
+    assert not feature._ACTIVE.get()
     assert capsys.readouterr().out.splitlines() == [
         "[feature] name=option-zonotopes applicable=1 acted=0 seconds=0.250000000",
         "[feature] name=option-zonotopes applicable=1 acted=0 seconds=2.000000000",
     ]
+
+
+@pytest.mark.parametrize("rejection", ["lift", "source"])
+@pytest.mark.parametrize("owner", ["polar", "role"])
+def test_rejected_clone_cannot_restart_an_expired_source(monkeypatch, rejection, owner):
+    import discopt.solver as solver
+    from discopt._relax import option_zonotopes as option
+    from discopt.solvers._publication import apply_lift
+
+    source = model()[0]
+    clock = [100.0]
+    monkeypatch.setenv("DISCOPT_OPTION_ZONOTOPES", "1")
+    monkeypatch.setattr(option.time, "perf_counter", lambda: clock[0])
+    if owner == "polar":
+        monkeypatch.setattr(solver, "_polar_current_deadline", lambda: 102.0)
+    else:
+        monkeypatch.setattr(solver, "_role1_deadline", lambda: 102.0)
+
+    def reject(model, **kwargs):
+        assert model is not source, "an expired retry entered solve_model"
+        assert kwargs["time_limit"] == 1.0
+        assert kwargs["incumbent_time_extension"] == 1.0
+        clock[0] += 2.0
+        if rejection == "lift":
+            apply_lift(model, object())
+            pytest.fail("the clone accepted a lifted row")
+        return solver.SolveResult(
+            status="optimal",
+            x={"x": 2.0, "z": 200.0, "a": 1.0, "b": 0.0},
+            objective=198.0,
+            bound=198.0,
+            gap_certified=True,
+        )
+
+    monkeypatch.setattr(solver, "solve_model", reject)
+    result = enter(dict(model=source, time_limit=1.0, incumbent_time_extension=5.0))
+    assert result.status == "time_limit" and result.node_count == 0
+    assert result.wall_time == result.python_time == 2.0
+    assert result.x is None and result.objective is None and result.bound is None
+    assert not result.bound_valid and not result.gap_certified and not option._ACTIVE.get()
 
 
 def test_bound_profile_contains_the_native_representability_floor():
@@ -842,6 +888,7 @@ def test_in_tree_absolute_row_boundary_is_in_the_cut_envelope():
         ("work", 3.0, 10.0, 108.0, 5.0, 0.0),
         ("later", 3.0, 10.0, 111.0, 7.0, 1.0),
         ("paid", 3.0, 10.0, None, 7.0, 3.0),
+        ("last", 3.0, 10.0, 104.0, 1.0, 0.0),
         ("deadline", 10.0, 10.0, None, 0.0, 0.0),
         ("role", 2.0, 10.0, 102.0, 0.0, 0.0),
         ("expired", 0.0, 10.0, 100.0, 0.0, 0.0),
@@ -860,7 +907,8 @@ def test_refused_preparation_keeps_the_call_deadline(
 
     m = model()[0]
     caller = threading.get_ident()
-    worker = refusal == "work"
+    worker = refusal in ("work", "later")
+    later = 1.0 if refusal in ("later", "paid", "last") else 0.0
     if worker:
         monkeypatch.setenv("DISCOPT_NUCLEAR_ROOT_BOUNDS", "0")
         monkeypatch.setattr(
@@ -905,10 +953,9 @@ def test_refused_preparation_keeps_the_call_deadline(
         assert entry["incumbent_time_extension"] == reserve
         assert entry["_ipx_entry_args"]["time_limit"] == remaining
         assert entry["_ipx_entry_args"]["incumbent_time_extension"] == reserve
-        if refusal in ("later", "paid"):
-            clock[0] += 1.0
-            if refusal == "paid":
-                return entry["time_limit"] - 1.0
+        clock[0] += later
+        if refusal == "paid":
+            return entry["time_limit"] - later
 
     monkeypatch.setattr(solver, "_rectangle_layouts_prepare", rectangle)
     monkeypatch.setattr(solver._frustrated_cycles, "enabled", lambda: False)
@@ -917,7 +964,7 @@ def test_refused_preparation_keeps_the_call_deadline(
 
     def route(model, **options):
         assert model._solve_deadline == solver._role1_deadline() == 100.0 + cost + remaining
-        assert options["time_limit"] == model._solve_deadline - clock[0]
+        assert options["time_limit"] == model._solve_deadline - clock[0] > 0.0
         clock[0] += 1.0
         return solver.SolveResult(status="time_limit", node_count=2, wall_time=1.0)
 
@@ -926,13 +973,13 @@ def test_refused_preparation_keeps_the_call_deadline(
                    deterministic=True, lp_spatial=True)
     result = solver.solve_model(m, **options)
     assert result.status == "time_limit"
-    assert last_solve_prework_seconds() == 1.0 + cost
+    assert last_solve_prework_seconds() == 1.0 + cost + later
     assert result.wall_time == clock[0] - 100.0
     assert result.rust_time + result.python_time == result.wall_time
-    if remaining:
+    if remaining > later:
         assert result.node_count == 2
     else:
-        assert result.wall_time == cost
+        assert result.wall_time == cost + later
         assert result.node_count == 0 and result.x is None
         assert result.bound is None and not result.bound_valid
     assert m in option._REFUSED

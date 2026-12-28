@@ -5902,8 +5902,9 @@ def last_solve_prework_seconds() -> float:
     """Preparation deducted from the solve's ``time_limit`` on this thread.
 
     Includes Model.solve's preparation, the convex-kernel attempt, accepted
-    nuclear-root work and refused option preparation, even on a deep-recursion
-    worker. The total can grow after Model.solve hands off to solve_model.
+    nuclear-root work and refused option preparation through the start of
+    the ordinary solve clock. The total can grow after Model.solve hands off
+    to solve_model, even on a deep-recursion worker.
     A thread that has not solved reports 0.0.
     """
     return _PREWORK.seconds

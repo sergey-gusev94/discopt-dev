@@ -473,6 +473,18 @@ class PreparationBudget:
             raise Refusal("preparation deadline")
         return now
 
+    def timeout(self, now):
+        from discopt.modeling.core import SolveResult
+
+        elapsed = now - self.start
+        return SolveResult(
+            status="time_limit",
+            wall_time=elapsed,
+            python_time=elapsed,
+            node_count=0,
+            bound_valid=False,
+        )
+
     def remaining(self, entry, now):
         args = dict(entry, time_limit=max(0.0, self.deadline - now))
         if "incumbent_time_extension" in entry:
@@ -586,6 +598,10 @@ def enter_for_solve(entry):
 
 def _solve_source(entry, budget, solve_model):
     now = time.perf_counter()
+    # A rejected clone leaves no verified incumbent to reclaim the reserve.
+    # Even a zero-second retry can start building a new relaxation.
+    if now >= budget.deadline:
+        return budget.timeout(now)
     fallback = budget.remaining(entry, now)
     fallback.update(fallback.pop("kwargs", {}))
     guard = _ACTIVE.set(True)

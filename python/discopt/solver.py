@@ -14917,22 +14917,23 @@ def _refine_composite_root(model, lb, ub, tree, deadline):
         refine_after_root(model, lb, ub, tree, deadline)
 
 
+def _record_option_prework(budget, until):
+    # Report a single interval even if later preparation already reduced
+    # time_limit. A backdated search clock must not undo the first charge.
+    if (clock := _SOLVE_CLOCK.get(None)) is not None:
+        clock.option_seconds = max(clock.option_seconds, until - budget.start)
+
+
 def _after_option_refusal(entry, budget):
     """Resume the source solve on the same deadline as preparation."""
     if float(entry["time_limit"]) <= 0:
         # Preserve ordinary diagnostics for a call that started with no time.
         return None, entry
     now = time.perf_counter()
-    # The unwrapped solve body has no timing wrapper to report to.
-    if (clock := _SOLVE_CLOCK.get(None)) is not None:
-        clock.option_seconds = now - budget.start
+    _record_option_prework(budget, now)
     if now >= budget.deadline:
-        # No incumbent can reclaim the reserve. Even a zero-second call
-        # to the LP route could start a new model build.
-        return SolveResult(
-            status="time_limit", wall_time=now - budget.start, node_count=0, bound_valid=False
-        ), entry
-    return budget.deadline, budget.remaining(entry, now)
+        return budget.timeout(now), entry
+    return budget, budget.remaining(entry, now)
 
 
 def _binary_aliases_switch() -> bool:
@@ -15720,7 +15721,7 @@ def solve_model(
     if _OPTION_ZONOTOPES_AVAILABLE:
         result = _option_zonotopes_enter(_ipx_entry_args)
         if isinstance(result, _OptionBudget):
-            # Reuse the preparation local for its absolute deadline so the
+            # Reuse the preparation local for the shared budget so the
             # ordinary solve frame retains its layout.
             result, _ipx_entry_args = _after_option_refusal(_ipx_entry_args, result)
             if isinstance(result, SolveResult):
@@ -15759,9 +15760,10 @@ def solve_model(
     if _PARTITION_PATTERNS:
         _solve_t0 = min(_solve_t0,_partition_clock_start(model))
     if _OPTION_ZONOTOPES_AVAILABLE and result is not None:
-        # Later preparation may reduce its own allowance or move the clock
-        # back. Cap the composed deadline without subtracting that work twice.
-        time_limit = min(time_limit, max(0.0, result - _solve_t0))
+        _record_option_prework(result, _solve_t0)
+        time_limit = min(time_limit, max(0.0, result.deadline - _solve_t0))
+        if (_spent := time.perf_counter()) >= _solve_t0 + time_limit:
+            return result.timeout(_spent)
         _ipx_entry_args["time_limit"] = time_limit
     _prepare_composite_entry(locals())
 
