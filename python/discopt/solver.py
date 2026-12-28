@@ -134,7 +134,10 @@ _R3A_BRANCH_COUNT_SINK: Optional[dict] = None
 from discopt._solve_features import AVAILABLE as _FEATURE_AVAILABILITY, OPTION as _OPTION_SWITCH
 _OPTION_ZONOTOPES_AVAILABLE = _FEATURE_AVAILABILITY[_OPTION_SWITCH]
 if _OPTION_ZONOTOPES_AVAILABLE:
-    from discopt._relax.option_zonotopes import enter_for_solve as _option_zonotopes_enter
+    from discopt._relax.option_zonotopes import (
+        PreparationBudget as _OptionBudget,
+        enter_for_solve as _option_zonotopes_enter,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -13679,6 +13682,26 @@ def _declare_route(name: str) -> None:
     _ROUTE_NAME.append(name)
 
 
+_SOLVE_CLOCK = contextvars.ContextVar("discopt_solve_clock")
+
+
+class _SolveClock:
+    """Share refused preparation with this call's timing wrapper across threads."""
+
+    def __init__(self):
+        self.at = time.perf_counter()
+        self.option_seconds = 0.0
+
+    def __enter__(self):
+        self.token = _SOLVE_CLOCK.set(self)
+
+    def __exit__(self, *exc):
+        _SOLVE_CLOCK.reset(self.token)
+        # Only the caller owns the thread-local prework total.
+        if self.option_seconds:
+            _PREWORK.seconds += self.option_seconds
+
+
 def _stamp_layer_timing(fn: _F) -> _F:
     """Stamp the layer profile onto whatever ``SolveResult`` the solve produced.
 
@@ -13697,7 +13720,7 @@ def _stamp_layer_timing(fn: _F) -> _F:
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
         before = _timing.snapshot()
-        started = time.perf_counter()
+        started = _SolveClock()
         # #1236 review finding 6: scope the probe-node tally to THIS call. The
         # token reset means a nested solve (the probe's own) restores the outer
         # value on exit rather than clobbering it, so the probe helper's post-call
@@ -13712,7 +13735,7 @@ def _stamp_layer_timing(fn: _F) -> _F:
         try:
             # #1682: every convexity charge accepted during THIS call is recorded
             # here and subtracted from the published bound below.
-            with convexity_charge_scope() as _charge_scope:
+            with started, convexity_charge_scope() as _charge_scope:
                 if _allocation_step is None or _gap_depth or fn.__name__ != "solve_model":
                     result = None
                 else:
@@ -13745,7 +13768,7 @@ def _stamp_layer_timing(fn: _F) -> _F:
             del _GAP_TOLERANCES[_gap_depth:]
             _probe_nodes = _IPX_PROBE_NODES.get()
             _IPX_PROBE_NODES.reset(_probe_nodes_tok)
-        elapsed = time.perf_counter() - started
+        elapsed = time.perf_counter() - started.at
         # #1059: a solve that fell back off the auto-route must say so, otherwise
         # it is indistinguishable from one that was never routed -- the exact
         # invisibility the issue was filed about.
@@ -13783,6 +13806,9 @@ def _stamp_layer_timing(fn: _F) -> _F:
         wall = result.wall_time if result.wall_time else elapsed
         if _ROOT_ENABLED and not _gap_depth and fn.__name__ == "solve_model":
             wall = _allocation_report_wall(result, elapsed)
+        if started.option_seconds:
+            # The route may have started its clock after option preparation.
+            wall = elapsed
 
         # Clamp the measured native time to the wall it was measured inside.
         #
@@ -13872,6 +13898,11 @@ def _stamp_layer_timing(fn: _F) -> _F:
             stats["cheap_first/probe_nodes"] = float(_probe_nodes)
         if _frustrated_cycles.enabled():
             result = _frustrated_cycles.finish(args[0] if args else kwargs.get("model"), result)
+        if started.option_seconds:
+            # Publish the whole interval once, even if another gate already
+            # included preparation or added its own time on the way out.
+            result.wall_time = time.perf_counter() - started.at
+            result.python_time = max(0.0, result.wall_time - native)
         return result
 
     return cast(_F, wrapper)
@@ -14886,31 +14917,22 @@ def _refine_composite_root(model, lb, ub, tree, deadline):
         refine_after_root(model, lb, ub, tree, deadline)
 
 
-def _after_option_refusal(entry, started):
-    """Cap the next route at the original primary and incumbent deadlines."""
-    limit = float(entry["time_limit"])
-    if limit <= 0:
+def _after_option_refusal(entry, budget):
+    """Resume the source solve on the same deadline as preparation."""
+    if float(entry["time_limit"]) <= 0:
         # Preserve ordinary diagnostics for a call that started with no time.
         return None, entry
     now = time.perf_counter()
-    deadline = started + limit
-    extension = float(entry["incumbent_time_extension"] or 0.0)
-    for outer in (_polar_current_deadline(), _role1_deadline()):
-        if outer is not None and math.isfinite(outer):
-            deadline = min(deadline, outer)
-            extension = min(extension, outer - deadline)
-    # Use the shared prework clock when a deep-recursion worker has one.
-    if _NUCLEAR_BOUND.get() is not None:
-        _charge_nuclear_prework(now - started)
-    else:
-        _PREWORK.seconds += now - started
-    if now >= deadline:
+    # The unwrapped solve body has no timing wrapper to report to.
+    if (clock := _SOLVE_CLOCK.get(None)) is not None:
+        clock.option_seconds = now - budget.start
+    if now >= budget.deadline:
         # No incumbent can reclaim the reserve. Even a zero-second call
         # to the LP route could start a new model build.
         return SolveResult(
-            status="time_limit", wall_time=now - started, node_count=0, bound_valid=False
+            status="time_limit", wall_time=now - budget.start, node_count=0, bound_valid=False
         ), entry
-    return deadline, dict(entry, time_limit=deadline - now, incumbent_time_extension=extension)
+    return budget.deadline, budget.remaining(entry, now)
 
 
 def _binary_aliases_switch() -> bool:
@@ -15697,7 +15719,7 @@ def solve_model(
     # clone enters main normally, so later preparation sees its rows and budget.
     if _OPTION_ZONOTOPES_AVAILABLE:
         result = _option_zonotopes_enter(_ipx_entry_args)
-        if isinstance(result, float):
+        if isinstance(result, _OptionBudget):
             # Reuse the preparation local for its absolute deadline so the
             # ordinary solve frame retains its layout.
             result, _ipx_entry_args = _after_option_refusal(_ipx_entry_args, result)

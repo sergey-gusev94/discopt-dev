@@ -67,7 +67,6 @@ def test_sizing_walk_is_charged(monkeypatch):
     started its clock and was charged to nothing. ``Model.solve`` now sizes the
     model itself (a cache hit for the gate) and deducts the walk."""
     real_count = fr._max_expr_node_count
-    real_solve = solver_mod.solve_model
     seen: list[float] = []
     slow_calls: list[int] = []
 
@@ -79,7 +78,9 @@ def test_sizing_walk_is_charged(monkeypatch):
 
     def spy(*a, **k):
         seen.append(k["time_limit"])
-        return real_solve(*a, **k)
+        # Stop at the handoff. Later preparation in solve_model can add
+        # to the same prework total after this budget has been passed.
+        return solver_mod.SolveResult(status="time_limit")
 
     monkeypatch.setattr(fr, "_max_expr_node_count", slow_count)
     monkeypatch.setattr(solver_mod, "solve_model", spy)
