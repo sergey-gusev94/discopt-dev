@@ -574,7 +574,11 @@ if {above}:
     # A start point whose objective prices above the cap blocks publication.
     start = {{v: 0.5 for v in x + y}}
     start[t] = 2.0
-r = m.solve(time_limit=2, threads=1, initial_solution=start)
+# One node exercises publication. Allow time for presolve on a busy worker.
+r = m.solve(max_nodes=1, time_limit=30, threads=1, initial_solution=start)
+expected = "native-spatial" if {expanded} and start is None else "spatial-bb"
+assert r.node_count > 0, r
+assert r.algorithm_route.startswith(expected), r.algorithm_route
 assert [(v.lb, v.ub) for v in m._variables] == old
 print("cap", repr(cap), "bound", repr(r.bound), "valid", r.bound_valid)
 """
@@ -617,7 +621,7 @@ def test_report_mode_publishes_only_through_guarded_routes(route, above):
         assert "acted=1" not in out
         assert valid == "True" and 1 <= float(bound) < float(cap)
     else:
-        # The kernel stopped on time above the cap: the cap is the bound.
+        # The kernel stopped above the cap, so the cap is the bound.
         assert out.count(PUBLISHED) == 1 and "[packingfloors] refused:" not in out
         assert valid == "True" and float(bound) == float(cap)
 
