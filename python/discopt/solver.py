@@ -18279,9 +18279,20 @@ def solve_model(
             certify_convex=True,
         )
         result.convex_fast_path = True
-        # Once the budget is spent, a spatial retry can only discard the
-        # tightening proof, screened point or last iterate from this attempt.
-        if result.status == "optimal" or _remaining_budget() <= 0.0:
+        if result.status == "optimal":
+            return result
+        if _remaining_budget() <= 0.0:
+            # #1507 would retry a failed NLP with no verified point. Report
+            # the spent search budget without losing the backend diagnostics.
+            if result.status == "error" and result.x is None:
+                _spent = _budget_spent_result("the spatial retry")
+                if _spent is not None:
+                    logger.warning("No time for a spatial retry after %s", result.error)
+                    _spent.last_iterate = result.last_iterate
+                    _spent.last_iterate_violation = result.last_iterate_violation
+                    _spent.solve_report = result.solve_report
+                    return _spent
+            # Keep a tightening proof, screened point or limited iterate.
             return result
         # The convex NLP may fail to certify for two reasons handled here.
         from discopt._relax.factorable_reform import has_clearable_denominator
@@ -26694,6 +26705,11 @@ def _pounce_midpath_continuation(
     return second, second.raw_status == 0 and not _pounce_midpath(second, tol)
 
 
+def _continuous_deadline(t_start: float, time_limit: float) -> float:
+    """Share the caller's deadline through setup, dispatch and dual recovery."""
+    return t_start + float(time_limit)
+
+
 def _unstarted_continuous(t_start, jax_time):
     wall = time.perf_counter() - t_start
     return SolveResult(
@@ -26762,6 +26778,8 @@ def _solve_continuous(
         nlp_solver = _default_nlp_solver()
 
     t_jax_start = time.perf_counter()
+    if t_jax_start >= _continuous_deadline(t_start, time_limit):
+        return _unstarted_continuous(t_start, 0.0)
     evaluator = _make_evaluator(model)
     jax_time = time.perf_counter() - t_jax_start
 
@@ -26769,6 +26787,8 @@ def _solve_continuous(
     lb = np.asarray(raw_lb, dtype=np.float64).copy()
     ub = np.asarray(raw_ub, dtype=np.float64).copy()
     if tighten_bounds:
+        if time.perf_counter() >= _continuous_deadline(t_start, time_limit):
+            return _unstarted_continuous(t_start, jax_time)
         tightened_lb, tightened_ub, nonlinear_infeasible = _apply_nonlinear_tightening_with_status(
             model, lb, ub
         )
@@ -26787,8 +26807,7 @@ def _solve_continuous(
 
     # Tightening has already returned any proof. Completing a lifted start
     # can require several constraint evaluations, so check the clock first.
-    deadline = t_start + float(time_limit)
-    if time.perf_counter() >= deadline:
+    if time.perf_counter() >= _continuous_deadline(t_start, time_limit):
         return _unstarted_continuous(t_start, jax_time)
 
     lb, ub = tightened_lb, tightened_ub
@@ -26855,7 +26874,8 @@ def _solve_continuous(
         opts.update(ipopt_options)
 
     # Start preparation may have spent the budget before block setup.
-    if time.perf_counter() >= deadline:
+    remaining = _continuous_deadline(t_start, time_limit) - time.perf_counter()
+    if remaining <= 0.0:
         return _unstarted_continuous(t_start, jax_time)
 
     constraint_bounds = None
@@ -26919,7 +26939,9 @@ def _solve_continuous(
     # The backend checks the same deadline again just before the native solve.
     t_jax_start = time.perf_counter()
     try:
-        opts = _ContinuousNLPOptions(opts, deadline, pounce=nlp_solver == "pounce")
+        opts = _ContinuousNLPOptions(
+            opts, _continuous_deadline(t_start, time_limit), pounce=nlp_solver == "pounce"
+        )
         if nlp_solver == "pounce":
             from discopt.solvers.nlp_pounce import solve_nlp as solve_nlp_pounce
 

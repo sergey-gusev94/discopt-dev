@@ -782,9 +782,6 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "if time.perf_counter() - self._t0 >= self.total:",
         "residual",
     ),
-    # Start preparation, the NLP and both dual refits (#1926) share the caller's
-    # deadline. ``_dual_recovery.REFIT_LSMR_MAXITER`` limits refit work.
-    ("solver.py", "deadline = t_start + float(time_limit)", "contract"),
     # The batched node NLP wave ends by the caller's remaining budget, whole: the
     # ``max_wall_time`` it is handed IS what is left of ``time_limit``. It decides
     # when to stop starting instances, never how much work one does (post-#1929
