@@ -1,32 +1,49 @@
 """Solver backends for discopt."""
 
+import math
 import time
 from dataclasses import dataclass
 from enum import Enum
+from numbers import Real
 from typing import Optional
 
 import numpy as np
 
 
 class _ContinuousNLPOptions(dict):
-    """Carry the first continuous NLP's deadline outside the native option keys."""
+    """Carry the continuous NLP deadline through setup and any continuation."""
 
     class Expired(TimeoutError):
         """Setup spent the budget before dispatch."""
 
-    def __init__(self, options, start, time_limit, outer=None):
+    def __init__(self, options, start, time_limit, outer=None, *, pounce=False):
         super().__init__(options)
         self.deadline = start + float(time_limit)
         if outer is not None:
             self.deadline = min(self.deadline, outer)
+        # Both keys are real-valued native options. Validate the caller's
+        # values before a deadline clamp or Ipopt translation can hide them.
+        for key in ("max_wall_time", "max_cpu_time"):
+            if key not in self:
+                continue
+            value = self[key]
+            numeric = isinstance(value, Real) and not isinstance(value, bool)
+            try:
+                cap = float(value) if numeric else math.nan
+            except (OverflowError, TypeError):
+                cap = math.nan
+            if not 0.0 < cap < math.inf:
+                error = PounceOptionError if pounce else ValueError
+                raise error(f"{key} must be a positive finite number, got {value!r}")
+            self[key] = cap
         self["max_wall_time"] = self.time_left()
 
-    def time_left(self):
+    def time_left(self, *, required=True):
+        """An optional continuation can check its floor without raising on expiry."""
         left = self.deadline - time.perf_counter()
-        if left <= 0.0:
+        if required and left <= 0.0:
             raise self.Expired
-        cap = self.get("max_wall_time")
-        return min(left, float(cap)) if cap is not None and cap > 0.0 else left
+        return min(left, self.get("max_wall_time", left))
 
 
 class PounceOptionError(ValueError):

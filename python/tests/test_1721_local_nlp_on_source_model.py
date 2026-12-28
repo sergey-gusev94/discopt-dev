@@ -9,6 +9,7 @@ columns, crashed ``np.clip`` against the three lifted ones.
 """
 
 import logging
+import time
 
 import discopt.modeling as dm
 import numpy as np
@@ -57,8 +58,18 @@ def test_solve_continuous_completes_a_short_start_on_the_lift(caplog):
     lifted = factorable_reformulate(m)
     n_lifted = sum(int(v.size) for v in lifted._variables)
     assert n_lifted == 3  # the probe fired: the lift really appended a column
+    raw = []
     with caplog.at_level(logging.INFO, logger="discopt"):
-        r = _solve_continuous(lifted, 30.0, None, 0.0, "ipm", initial_point=np.array([-1.2, 1.0]))
+        r = _solve_continuous(
+            lifted,
+            30.0,
+            None,
+            time.perf_counter(),
+            "ipm",
+            initial_point=np.array([-1.2, 1.0]),
+            raw_status_out=raw,
+        )
+    assert len(raw) == 1 and raw[0] is not None
     assert "continuous NLP warm start extended from 2 to 3 columns" in caplog.text
     assert r.status != "error"
     # No optimality assertion: from this start the LIFTED NLP still falls into
