@@ -877,6 +877,8 @@ def test_preparation_remaining_budget_reaches_the_default_lift_race(monkeypatch)
     # Keep the ordinary race reachable instead of accepting another exact proof.
     monkeypatch.setenv("DISCOPT_FINITE_FIBERS", "0")
     monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "0")
+    # Option preparation charges time even when it finds no cuts.
+    monkeypatch.setenv("DISCOPT_OPTION_ZONOTOPES", "0")
     model = dm.from_nl(str(Path(__file__).parent / "data/minlplib/prob03.nl"))
     model.solve(time_limit=60.0, threads=1)
     assert seen["race"] == seen["remaining"]

@@ -17,7 +17,7 @@ from .option_hull import Refusal, Row, Work, components, discopt_certificate, ra
 
 from discopt._solve_features import OPTION, enabled
 
-_ACTIVE = ContextVar("option_zonotopes_active", default=False)
+_ACTIVE = ContextVar("option_zonotopes_active", default=None)
 # Cache only refusals, never cuts or successful certificates. A refusal is
 # conservative even if this live object is later edited; a new model gets a
 # fresh attempt. Weak references neither mutate nor retain caller models.
@@ -451,9 +451,82 @@ def _marker(applicable, acted, seconds):
         )
 
 
+class PreparationBudget:
+    """One perf_counter deadline for preparation, a clone or the source."""
+
+    def __init__(self, entry, now, primary=None):
+        from discopt import _boolean_levels_entry
+        from discopt.solver import _polar_current_deadline, _role1_deadline
+
+        # Consume any earlier direct Boolean attempt exactly once.
+        self.start = _boolean_levels_entry.clock_start(entry["model"], now)
+        self.deadline = self.start + max(0.0, float(entry["time_limit"]))
+        self.inherited = primary is not None
+        if self.inherited:
+            self.deadline = min(primary, self.deadline)
+        self.extension = float(entry.get("incumbent_time_extension") or 0.0)
+        for outer in (_polar_current_deadline(), _role1_deadline()):
+            if outer is not None and math.isfinite(outer):
+                self.deadline = min(self.deadline, outer)
+                self.extension = min(self.extension, outer - self.deadline)
+
+    def check(self):
+        now = time.perf_counter()
+        if now >= self.deadline:
+            raise Refusal("preparation deadline")
+        return now
+
+    def timeout(self, now):
+        from discopt.modeling.core import SolveResult
+
+        elapsed = now - self.start
+        return SolveResult(
+            status="time_limit",
+            wall_time=elapsed,
+            python_time=elapsed,
+            node_count=0,
+            bound_valid=False,
+        )
+
+    def remaining(self, entry, now):
+        args = dict(entry, time_limit=max(0.0, self.deadline - now))
+        if "incumbent_time_extension" in entry:
+            used = max(0.0, now - self.deadline)
+            args["incumbent_time_extension"] = max(0.0, self.extension - used)
+        return args
+
+
 def enter(entry):
     """Complete an admitted clone solve, or return None without input writes."""
-    if _ACTIVE.get() or not enabled(OPTION):
+    result = enter_for_solve(entry)
+    return None if isinstance(result, PreparationBudget) else result
+
+
+def _valid_default_backend():
+    from discopt.solver import _lp_milp_backend
+
+    try:
+        _lp_milp_backend()
+    except ValueError:
+        # Let dispatch report an invalid environment setting in its usual order.
+        return False
+    return True
+
+
+def enter_for_solve(entry):
+    """Return a budget after refusal and on entry to the clone or source retry.
+
+    Skipped calls return None. A completed clone or source retry already
+    accounts for preparation and returns its result as usual.
+    """
+    if active := _ACTIVE.get():
+        # A clone or source retry skips recognition but inherits the original
+        # primary deadline. The incumbent extension remains a separate reserve.
+        owner, primary = active
+        if entry["model"] is owner:
+            return PreparationBudget(entry, time.perf_counter(), primary)
+        return None
+    if not enabled(OPTION):
         return None
     from discopt.solvers._publication import (
         LiftedRowsRefused,
@@ -468,8 +541,14 @@ def enter(entry):
     if recentred(model):
         _marker(False, False, 0.0)
         return None
-    t = time.monotonic()
+    t = time.perf_counter()
+    # Expired preparation can return before dispatch validates these controls.
     blocked = (
+        "solver",
+        "milp_backend",
+        "milp_cuts",
+        "branching_rule",
+        "pounce_scaling",
         "lazy_constraints",
         "incumbent_callback",
         "node_callback",
@@ -483,34 +562,35 @@ def enter(entry):
         "subnlp_options",
         "highs_options",
     )
-    if any(entry.get(k) is not None for k in blocked) or entry.get("solver") not in (None, "auto"):
-        _marker(False, False, time.monotonic() - t)
+    kwargs = entry.get("kwargs", {})
+    if (
+        any(entry.get(k) is not None for k in blocked)
+        or not isinstance(kwargs.get("lp_spatial_cut_rounds", 0), int)
+        or not _valid_default_backend()
+    ):
+        _marker(False, False, time.perf_counter() - t)
         return None
+    budget = PreparationBudget(entry, t)
     try:
-        cuts, _ = prepare(model, deadline=t + max(0.0, float(entry["time_limit"])))
+        budget.check()
+        cuts, _ = prepare(model, deadline=budget.deadline)
         if not cuts:
-            _REFUSED.add(model)
-            _marker(False, False, time.monotonic() - t)
-            return None
+            raise Refusal("no cuts")
         clone = _clone(model, cuts)
+        budget.check()
         _check_tape(clone)
+        now = budget.check()
     except (Refusal, ValueError, TypeError, KeyError, MemoryError, RecursionError, OverflowError):
         _REFUSED.add(model)
-        _marker(False, False, time.monotonic() - t)
-        return None
-    seconds = time.monotonic() - t
-    if seconds >= float(entry["time_limit"]):
-        _REFUSED.add(model)
-        _marker(False, False, seconds)
-        return None
-    args = dict(entry)
+        _marker(False, False, time.perf_counter() - t)
+        return budget
+    args = budget.remaining(entry, now)
     args["model"] = clone
-    args["time_limit"] = max(0.0, float(entry["time_limit"]) - seconds)
     # Existing solve entry arguments include the original **kwargs dictionary.
     kwargs = args.pop("kwargs", {})
     args.update(kwargs)
-    _marker(True, False, seconds)
-    token = _ACTIVE.set(True)
+    _marker(True, False, now - t)
+    token = _ACTIVE.set((clone, budget.deadline))
     try:
         from discopt.solver import solve_model
 
@@ -520,7 +600,7 @@ def enter(entry):
         except LiftedRowsRefused as exc:
             if exc.guard is not guard:
                 raise
-            return _solve_source(entry, t, solve_model)
+            return _solve_source(entry, budget, solve_model)
     finally:
         _ACTIVE.reset(token)
     # Same variable layout and source objective; unknown/incomplete results stay
@@ -541,28 +621,25 @@ def enter(entry):
         ):
             # The clone contains every source row; a source-check disagreement
             # cannot authorize a result, cutoff, or cheaper route budget.
-            _marker(True, False, time.monotonic() - t - seconds)
-            return _solve_source(entry, t, solve_model)
+            _marker(True, False, time.perf_counter() - now)
+            return _solve_source(entry, budget, solve_model)
     _marker(True, True, 0.0)
-    result.wall_time += seconds
+    result.wall_time += now - budget.start
     return result
 
 
-def _solve_source(entry, started, solve_model):
-    spent = time.monotonic() - started
-    primary = float(entry["time_limit"])
-    fallback = dict(entry)
-    fallback["time_limit"] = max(0.0, primary - spent)
-    if "incumbent_time_extension" in fallback:
-        extension_spent = max(0.0, spent - primary)
-        fallback["incumbent_time_extension"] = max(
-            0.0, float(entry.get("incumbent_time_extension") or 0.0) - extension_spent
-        )
+def _solve_source(entry, budget, solve_model):
+    now = time.perf_counter()
+    # A rejected clone leaves no verified incumbent to reclaim the reserve.
+    # Even a zero-second retry can start building a new relaxation.
+    if now >= budget.deadline:
+        return budget.timeout(now)
+    fallback = budget.remaining(entry, now)
     fallback.update(fallback.pop("kwargs", {}))
-    guard = _ACTIVE.set(True)
+    guard = _ACTIVE.set((entry["model"], budget.deadline))
     try:
         result = solve_model(**fallback)
     finally:
         _ACTIVE.reset(guard)
-    result.wall_time += spent
+    result.wall_time += now - budget.start
     return result

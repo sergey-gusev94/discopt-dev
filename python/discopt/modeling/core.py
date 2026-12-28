@@ -5901,10 +5901,11 @@ _PREWORK = _PreworkClock()
 def last_solve_prework_seconds() -> float:
     """Preparation deducted from the solve's ``time_limit`` on this thread.
 
-    Includes Model.solve's preparation, the convex-kernel attempt and accepted
-    nuclear-root work, including work returned from a deep-recursion worker.
-    Read it after a solve to compute what the default path was given; 0.0 on a
-    thread that has not solved.
+    Includes Model.solve's preparation, the convex-kernel attempt, accepted
+    nuclear-root work and refused option preparation through the start of
+    the ordinary solve clock. The total can grow after Model.solve hands off
+    to solve_model, even on a deep-recursion worker.
+    A thread that has not solved reports 0.0.
     """
     return _PREWORK.seconds
 
@@ -6326,6 +6327,10 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
     whether this entry is the owner.
     """
     owned = _SOLVE_OWNED_MODELS.get()
+    # Model.solve owns its prework total. A direct solve_model call starts
+    # its own total unless it is a sub-solve of an existing owner.
+    if not owned and _SOLVE_DEPTH.get() == 0:
+        _PREWORK.seconds = 0.0
     if id(model) in owned:
         yield False
         return

@@ -134,7 +134,10 @@ _R3A_BRANCH_COUNT_SINK: Optional[dict] = None
 from discopt._solve_features import AVAILABLE as _FEATURE_AVAILABILITY, OPTION as _OPTION_SWITCH
 _OPTION_ZONOTOPES_AVAILABLE = _FEATURE_AVAILABILITY[_OPTION_SWITCH]
 if _OPTION_ZONOTOPES_AVAILABLE:
-    from discopt._relax.option_zonotopes import enter as _option_zonotopes_enter
+    from discopt._relax.option_zonotopes import (
+        PreparationBudget as _OptionBudget,
+        enter_for_solve as _option_zonotopes_enter,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -13680,6 +13683,30 @@ def _declare_route(name: str) -> None:
     _ROUTE_NAME.append(name)
 
 
+_SOLVE_CLOCK = contextvars.ContextVar("discopt_solve_clock")
+
+
+class _SolveClock:
+    """Share refused preparation with this call's timing wrapper across threads."""
+
+    def __init__(self, args, kwargs):
+        self.at = time.perf_counter()
+        # Keep the caller's allowance before preparation can reduce it to zero.
+        # An omitted time_limit always starts with a positive default.
+        self.initial_limit = args[1] if len(args) > 1 else kwargs.get("time_limit", math.inf)
+        self.option_seconds = None  # A handoff can take zero clock ticks.
+
+    def __enter__(self):
+        self.token = _SOLVE_CLOCK.set(self)
+
+    def __exit__(self, *exc):
+        _SOLVE_CLOCK.reset(self.token)
+        # Only the outer solve reports prework. A sub-solve runs inside
+        # its caller's budget, even when the worker copied this context.
+        if self.option_seconds is not None and self.token.old_value is contextvars.Token.MISSING:
+            _PREWORK.seconds += self.option_seconds
+
+
 def _stamp_layer_timing(fn: _F) -> _F:
     """Stamp the layer profile onto whatever ``SolveResult`` the solve produced.
 
@@ -13698,7 +13725,7 @@ def _stamp_layer_timing(fn: _F) -> _F:
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
         before = _timing.snapshot()
-        started = time.perf_counter()
+        started = _SolveClock(args, kwargs)
         # #1236 review finding 6: scope the probe-node tally to THIS call. The
         # token reset means a nested solve (the probe's own) restores the outer
         # value on exit rather than clobbering it, so the probe helper's post-call
@@ -13713,7 +13740,7 @@ def _stamp_layer_timing(fn: _F) -> _F:
         try:
             # #1682: every convexity charge accepted during THIS call is recorded
             # here and subtracted from the published bound below.
-            with convexity_charge_scope() as _charge_scope:
+            with started, convexity_charge_scope() as _charge_scope:
                 if _allocation_step is None or _gap_depth or fn.__name__ != "solve_model":
                     result = None
                 else:
@@ -13746,7 +13773,7 @@ def _stamp_layer_timing(fn: _F) -> _F:
             del _GAP_TOLERANCES[_gap_depth:]
             _probe_nodes = _IPX_PROBE_NODES.get()
             _IPX_PROBE_NODES.reset(_probe_nodes_tok)
-        elapsed = time.perf_counter() - started
+        elapsed = time.perf_counter() - started.at
         # #1059: a solve that fell back off the auto-route must say so, otherwise
         # it is indistinguishable from one that was never routed -- the exact
         # invisibility the issue was filed about.
@@ -13784,6 +13811,9 @@ def _stamp_layer_timing(fn: _F) -> _F:
         wall = result.wall_time if result.wall_time else elapsed
         if _ROOT_ENABLED and not _gap_depth and fn.__name__ == "solve_model":
             wall = _allocation_report_wall(result, elapsed)
+        if started.option_seconds is not None:
+            # The route may have started its clock after option preparation.
+            wall = elapsed
 
         # Clamp the measured native time to the wall it was measured inside.
         #
@@ -13877,6 +13907,11 @@ def _stamp_layer_timing(fn: _F) -> _F:
             stats["cheap_first/probe_nodes"] = float(_probe_nodes)
         if _frustrated_cycles.enabled():
             result = _frustrated_cycles.finish(args[0] if args else kwargs.get("model"), result)
+        if started.option_seconds is not None:
+            # Publish the whole interval once, even if another gate already
+            # included preparation or added its own time on the way out.
+            result.wall_time = time.perf_counter() - started.at
+            result.python_time = max(0.0, result.wall_time - native)
         return result
 
     return cast(_F, wrapper)
@@ -14893,6 +14928,45 @@ def _refine_composite_root(model, lb, ub, tree, deadline):
         refine_after_root(model, lb, ub, tree, deadline)
 
 
+def _option_handoff(budget, limit, now, start=None):
+    """Cap a duration at the shared deadline, retaining any tighter stage limit."""
+    # A backdated search clock changes the time left for search, but
+    # prework still covers the actual elapsed interval only once.
+    if start is None:
+        start = now
+    if (clock := _SOLVE_CLOCK.get(None)) is not None:
+        clock.option_seconds = now - budget.start
+    limit = min(float(limit), budget.deadline - start)
+    if now - start >= limit:
+        return budget.timeout(now)
+    return limit
+
+
+def _prepare_cycles(entry):
+    if _frustrated_cycles.enabled():
+        entry["time_limit"] = _frustrated_cycles.prepare(
+            entry["model"], entry["time_limit"], False,
+            entry["gap_tolerance"], entry["abs_gap_tolerance"],
+        )
+
+
+def _prepare_before_search(entry, budget):
+    """A structural refusal may spend time without returning a new limit."""
+    options = entry["_ipx_entry_args"]
+    for prepare in (_rectangle_layouts_prepare, _prepare_cycles):
+        if budget is not None:
+            limit = _option_handoff(budget, entry["time_limit"], time.perf_counter())
+            if isinstance(limit, SolveResult):
+                return limit
+            entry["time_limit"] = options["time_limit"] = limit
+        result = prepare(entry)
+        if isinstance(result, SolveResult):
+            return result
+        if result is not None:
+            entry["time_limit"] = options["time_limit"] = result
+    return entry["time_limit"]
+
+
 def _binary_aliases_switch() -> bool:
     """``DISCOPT_BINARY_ALIASES``, default on; ``=0`` turns it off."""
     flag = os.environ.get("DISCOPT_BINARY_ALIASES", "1").strip().lower()
@@ -15682,11 +15756,16 @@ def solve_model(
 
     # The earlier complete routes have first refusal on the source. The option
     # clone enters main normally, so later preparation sees its rows and budget.
-    if _OPTION_ZONOTOPES_AVAILABLE:
-        result = _option_zonotopes_enter(_ipx_entry_args)
-        if result is not None:
+    result = _option_zonotopes_enter(_ipx_entry_args) if _OPTION_ZONOTOPES_AVAILABLE else None
+    if result is not None:
+        if not isinstance(result, _OptionBudget):
             return result
-        del result
+        if not result.inherited and float(_SOLVE_CLOCK.get().initial_limit) <= 0:
+            # Only a caller that supplied no time needs ordinary zero-limit diagnostics.
+            result = None
+        else:
+            incumbent_time_extension = max(0.0, result.extension)
+            _ipx_entry_args["incumbent_time_extension"] = incumbent_time_extension
 
     # Anchor the whole-solve clock HERE, before any reformulation / presolve /
     # relaxation-build work — not at the B&B loop entry below. Preprocessing
@@ -15697,19 +15776,20 @@ def solve_model(
     # (``now - t_start > time_limit``) and the reported wall time include the
     # preprocessing, and ``_remaining_budget()`` lets each preprocessing phase
     # clamp its own internal budget to the time actually left.
-    _spent = _rectangle_layouts_prepare(locals())
-    if isinstance(_spent, float):
-        time_limit = _spent
-        _ipx_entry_args["time_limit"] = _spent
-    elif _spent is not None:
+    _spent = _prepare_before_search(locals(), result)
+    if isinstance(_spent, SolveResult):
         return _spent
-    if _frustrated_cycles.enabled():
-        time_limit = _frustrated_cycles.prepare(model, time_limit, False, gap_tolerance, abs_gap_tolerance)
+    time_limit = _spent
     _solve_t0 = _allocation_clock_start(
         model, _polar_solve_clock_start(model, "solve_model", time_limit)
     )
     if _PARTITION_PATTERNS:
         _solve_t0 = min(_solve_t0,_partition_clock_start(model))
+    if result is not None:
+        time_limit = _option_handoff(result, time_limit, time.perf_counter(), _solve_t0)
+        if isinstance(time_limit, SolveResult):
+            return time_limit
+        _ipx_entry_args["time_limit"] = time_limit
     _prepare_composite_entry(locals())
 
     result = _try_integer_quadratic_entry(locals())

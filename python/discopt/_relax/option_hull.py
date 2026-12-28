@@ -27,7 +27,7 @@ class Work:
 
     def charge(self, n=1):
         self.left -= n
-        if self.left < 0 or time.monotonic() >= self.deadline:
+        if self.left < 0 or time.perf_counter() >= self.deadline:
             raise Refusal("work/deadline")
 
     def number(self, x):

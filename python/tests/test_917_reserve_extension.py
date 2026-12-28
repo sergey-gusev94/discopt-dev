@@ -255,11 +255,10 @@ def captured(monkeypatch):
     seen = {}
     import discopt.solver as _solver
 
-    real = _solver.solve_model
-
     def _spy(model, **kwargs):
         seen.update(kwargs)
-        return real(model, **kwargs)
+        # This split precedes any further preparation charged by solve_model.
+        return _solver.SolveResult(status="optimal", objective=0.0, bound=0.0, gap=0.0)
 
     monkeypatch.setattr(_solver, "solve_model", _spy)
     return seen

@@ -345,29 +345,22 @@ def test_recognition_cap_refuses_inside_the_walk():
 
 
 def test_remaining_time_is_used_by_ordinary_solve(monkeypatch):
-    import inspect
-
     import discopt.solver as solver
 
     class Captured(BaseException):
         pass
 
-    original_clock = solver.time.perf_counter
-    observed = []
+    def capture(entry):
+        assert entry["time_limit"] == entry["_ipx_entry_args"]["time_limit"] == 37.5
+        raise Captured
 
-    def clock():
-        frame = sys._getframe(1)
-        if frame.f_code.co_name == "solve_model" and frame.f_locals.get("_spent") == 37.5:
-            observed.append((frame.f_locals["time_limit"],
-                             frame.f_locals["_ipx_entry_args"]["time_limit"]))
-            raise Captured()
-        return original_clock()
-
+    # Keep later deadline updates from rewriting either limit before we observe it.
+    monkeypatch.setenv("DISCOPT_OPTION_ZONOTOPES", "0")
+    monkeypatch.setenv("DISCOPT_FRUSTRATED_CYCLES", "0")
     monkeypatch.setattr(solver, "_rectangle_layouts_prepare", lambda args: 37.5)
-    monkeypatch.setattr(solver.time, "perf_counter", clock)
+    monkeypatch.setattr(solver, "_prepare_composite_entry", capture)
     with pytest.raises(Captured):
-        inspect.unwrap(solver.solve_model)(layout_model(), time_limit=60.0)
-    assert observed == [(37.5, 37.5)]
+        solver.solve_model(layout_model(), time_limit=60.0)
 
 
 def test_nested_solves_skip_gate(monkeypatch):
