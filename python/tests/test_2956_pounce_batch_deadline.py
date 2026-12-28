@@ -20,7 +20,7 @@ def clock(monkeypatch):
     return now
 
 
-def _batch(options):
+def _batch(options, constraint_bounds=()):
     evaluator = SimpleNamespace(n_variables=1, n_constraints=0, timing_bucket="tape")
     excluded = np.zeros(2, dtype=bool)
     result = solver._solve_batch_pounce(
@@ -29,7 +29,7 @@ def _batch(options):
         [[1.0], [3.0]],
         [7, 9],
         1,
-        [],
+        constraint_bounds,
         options,
         batch_psols=[[0.25], [2.75]],
         convex=True,
@@ -194,4 +194,15 @@ def test_expiry_during_row_reduction_skips_retry_construction(clock, monkeypatch
     monkeypatch.setattr(nlp_pounce, "_run_solve", lambda p, x, *a: (x, {"status": -10}, None))
     monkeypatch.setattr(nlp_pounce, "_constant_row_retry", reduce_rows)
     _unstarted(_batch({"max_wall_time": 1.0}))
+    assert clock[0] == 11.0
+
+
+def test_shared_bounds_are_charged_to_the_wave(clock, monkeypatch):
+    class Bounds:
+        def __iter__(self):
+            clock[0] = 11.0
+            return iter(())
+
+    monkeypatch.setattr(pounce, "Problem", lambda **kw: pytest.fail("late problem"))
+    _unstarted(_batch({"max_wall_time": 1.0}, Bounds()))
     assert clock[0] == 11.0
