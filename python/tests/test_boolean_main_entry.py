@@ -102,6 +102,9 @@ def test_public_boolean_result_becomes_a_known_point(monkeypatch, double, route)
     result = model.solve(time_limit=60)
     assert result.algorithm_route == route
     assert result.objective == result.bound == 42 + int(double)
+    assert result._judged_gap_tolerances == (1e-4, 1e-6)
+    assert result.solver_stats["gap_criterion"] == "absolute" and result.gap == 0
+    assert result.rust_time + result.python_time == pytest.approx(result.wall_time)
     if double:
         assert result.solver_stats["boolean_exact/reductions"] > 0
     assert result._model is model and model._last_solve_result is result
@@ -137,6 +140,7 @@ def test_boolean_proof_cannot_certify_a_conservative_counterpart(monkeypatch, di
     assert not result.gap_certified and not result.bound_valid
     assert result.bound is None and result.gap is None
     assert result.solver_stats["certificate/ro_conservative_rows"] == 1
+    assert "gap_criterion" not in result.solver_stats
     if not direct:
         assert result._model is model and model._last_solve_result is result
         assert len(start_points(model=model)) == 1
@@ -152,6 +156,7 @@ def test_public_boolean_proof_respects_objective_resolution(monkeypatch):
     assert result.status == "feasible" and not result.gap_certified
     assert result.bound is None and not result.bound_valid
     assert result.solver_stats["certificate/objective_unresolved"] == 1
+    assert "gap_criterion" not in result.solver_stats
 
 
 @pytest.mark.parametrize("direct", [False, True])
@@ -218,6 +223,115 @@ def test_early_generic_time_is_inside_level_allowance(monkeypatch, limit, allowa
     monkeypatch.setattr(native, "boolean_levels_solve", lambda *args: calls.append(args[-1]))
     assert levels.try_solve_levels(layered(double_first=True), deadline=100 + limit) is None
     assert calls == pytest.approx([allowance, 0.45 * limit - allowance])
+
+
+@pytest.mark.parametrize("route", ["public", "direct", "worker"])
+def test_level_timing_and_gap_agree_across_entries(monkeypatch, route):
+    from discopt import _rust, solver
+
+    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT", "1")
+    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT_LEVELS", "1")
+    if route == "worker":
+        monkeypatch.setattr(solver, "_DEEP_SOLVE_DEPTH_GATE", 0)
+    now = [100.0]
+    kernel = _rust.boolean_levels_solve
+    recognize = levels._orders
+
+    def orders(*args):
+        now[0] += 1
+        return recognize(*args)
+
+    def timed_kernel(*args):
+        now[0] += 2
+        return kernel(*args)
+
+    monkeypatch.setattr(entry.time, "perf_counter", lambda: now[0])
+    monkeypatch.setattr(levels, "_orders", orders)
+    monkeypatch.setattr(_rust, "boolean_levels_solve", timed_kernel)
+    model = layered()
+    options = dict(time_limit=60, gap_tolerance=0.002, abs_gap_tolerance=0)
+    result = model.solve(**options) if route == "public" else solver.solve_model(model, **options)
+    assert result.algorithm_route == "exact-boolean-levels"
+    assert (result.rust_time, result.python_time, result.wall_time) == (2, 1, 3)
+    assert result._judged_gap_tolerances == (0.002, 0.0)
+    assert result.solver_stats["gap_criterion"] == "absolute"
+
+
+def test_polynomial_refusal_belongs_to_one_source_and_owner(monkeypatch):
+    from contextvars import copy_context
+
+    from discopt import _rust
+    from discopt.modeling.core import _solve_owns_model
+    from discopt.solvers import boolean_exact
+
+    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT", "1")
+    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT_LEVELS", "1")
+    monkeypatch.setattr(boolean_exact, "_MAX_CELLS", 0)
+    monkeypatch.setattr(_rust, "boolean_levels_solve", lambda *a: None)
+    model = layered(double_first=True)
+    other = layered()
+    with _solve_owns_model(model):
+        assert entry.attempt(dict(model=model, time_limit=60)) is None
+        worker = copy_context()
+        assert worker.run(entry.tried_polynomial, model)
+        with _solve_owns_model(other):
+            assert not entry.tried_polynomial(model)
+        assert entry.tried_polynomial(model)
+        row = model._constraints[0]
+        original = row.sense
+        row.sense = "=="
+        assert not entry.tried_polynomial(model)
+        row.sense = original
+        model.maximize(model._objective.expression + 1)
+        assert not entry.tried_polynomial(model)
+    # A later nested solve of the same object can skip the early gate entirely.
+    assert not entry.tried_polynomial(model)
+    assert not worker.run(entry.tried_polynomial, model)
+
+
+def test_zero_action_budget_skips_both_proofs(monkeypatch):
+    from discopt import _rust
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("started a proof without an action budget")
+
+    monkeypatch.setattr(levels, "try_solve_boolean", unexpected)
+    monkeypatch.setattr(_rust, "boolean_levels_solve", unexpected)
+    activity = {}
+    result = levels.try_solve_levels(
+        layered(double_first=True),
+        deadline=entry.time.perf_counter() + 60,
+        activity=activity,
+        max_action_seconds=0,
+    )
+    assert result is None and "polynomial_seconds" not in activity
+
+
+@pytest.mark.parametrize("expired", ["recognition", "starts"])
+def test_expired_level_allowance_keeps_regular_polynomial_attempt(monkeypatch, expired):
+    from discopt import _rust
+    from discopt.modeling.core import _solve_owns_model
+    from discopt.solvers import _publication
+
+    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT", "1")
+    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT_LEVELS", "1")
+    now = [100.0]
+    monkeypatch.setattr(entry.time, "perf_counter", lambda: now[0])
+    monkeypatch.setattr(_rust, "boolean_levels_solve", lambda *a: None)
+    model = layered(double_first=True)
+
+    def slow(*args, **kwargs):
+        now[0] = 127.0  # The level allowance is gone, the owner still has 33 seconds.
+        return []
+
+    if expired == "recognition":
+        monkeypatch.setattr(model, "validate", slow)
+    else:
+        monkeypatch.setattr(_publication, "start_points", slow)
+    with _solve_owns_model(model):
+        assert entry.attempt(dict(model=model, time_limit=60)) is None
+        assert now[0] == 127 and entry.clock_start(model, now[0]) == 100
+        assert not entry.tried_polynomial(model)
 
 
 def test_complete_level_result_precedes_cycle_preparation(monkeypatch):
@@ -300,7 +414,19 @@ assert events[1:-1] and set(events[1:-1]) == {"cycles-prepared"}, events
 """, route], env=env, check=True, capture_output=True, text=True, timeout=90)
 
 
-def test_shared_validation_import_is_not_incremental_marker_time(monkeypatch):
+@pytest.mark.parametrize("integer_quadratic,expected", [("1", 0.005), ("0", 0.130)])
+def test_shared_imports_are_not_incremental_marker_time(monkeypatch, integer_quadratic, expected):
+    import builtins
+
+    real_import = builtins.__import__
+
+    def timed_import(name, *args, **kwargs):
+        if name == "discopt._relax.integer_quadratic":
+            clock[0] += 0.125
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setenv("DISCOPT_INTEGER_QUADRATIC", integer_quadratic)
+    monkeypatch.setattr(builtins, "__import__", timed_import)
     monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT", "1")
     monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT_LEVELS", "1")
     clock = [100.0]
@@ -317,7 +443,8 @@ def test_shared_validation_import_is_not_incremental_marker_time(monkeypatch):
     monkeypatch.setattr(entry, "feature_marker", lambda name, **k: markers.append(k))
     options = dict(model=layered(), time_limit=60)
     assert entry.attempt(options) is None
-    assert markers[0]["seconds"] == pytest.approx(0.005)
+    assert clock[0] == pytest.approx(100.380)
+    assert markers[0]["seconds"] == pytest.approx(expected)
     # The absolute solve deadline still pays all real elapsed time once.
     assert entry.clock_start(options["model"], clock[0]) == 100
 

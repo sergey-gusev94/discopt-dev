@@ -124,7 +124,8 @@ def test_native_witness_value_is_reported_consistently(monkeypatch, route):
     )
     assert result is not None
     assert result.objective == 42 - 2**-30 and result.bound == 42
-    assert result.gap > 0 and result.gap_certified
+    # The native price differs, but the absolute arm closed the gap.
+    assert result.gap == 0 and result.gap_certified
 
 
 @pytest.mark.parametrize(

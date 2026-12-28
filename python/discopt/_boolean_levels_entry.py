@@ -2,6 +2,7 @@
 
 import os
 import time
+from contextlib import contextmanager
 from contextvars import ContextVar
 
 from discopt._feature_markers import feature_marker
@@ -15,8 +16,37 @@ def polynomial_deadline(time_limit):
     return time.perf_counter() + min(0.5, 0.05 * float(time_limit))
 
 
+@contextmanager
+def solve_scope():
+    """Share a refusal with this model's worker and restore the caller on exit."""
+    clock = _elapsed.set(None)
+    owner = {}
+    token = _polynomial_attempt.set(owner)
+    try:
+        yield
+    finally:
+        owner.clear()  # Also release the source in contexts copied by workers.
+        _polynomial_attempt.reset(token)
+        _elapsed.reset(clock)
+
+
+def _source(model):
+    from discopt._evaluator_cache import solution_state_fingerprint
+
+    # The evaluator fingerprint includes the row body but not its orientation.
+    senses = tuple(getattr(row, "sense", None) for row in model._constraints)
+    return solution_state_fingerprint(model), senses
+
+
+def record_polynomial(model):
+    owner = _polynomial_attempt.get()
+    if owner is not None:
+        owner.update(model=model, source=_source(model))
+
+
 def tried_polynomial(model):
-    return _polynomial_attempt.get() == id(model)
+    owner = _polynomial_attempt.get()
+    return bool(owner) and owner["model"] is model and owner["source"] == _source(model)
 
 
 def master_enabled():
@@ -38,10 +68,12 @@ def attempt(entry):
     if _SOLVE_DEPTH.get() != (1 if public else 0) or debug.solve_depth() > (0 if public else 1):
         return None
     _elapsed.set(None)
-    _polynomial_attempt.set(None)
     # Match main: read both switches at each solve, including changes after import.
     if not master_enabled() or not levels_enabled():
         return None
+    from discopt import _timing
+
+    before = _timing.snapshot()
     started = time.perf_counter()
     model = entry["self" if public else "model"]
     activity = {}
@@ -53,8 +85,12 @@ def attempt(entry):
         shared = time.perf_counter()
         from discopt import solver
 
-        shared_seconds = time.perf_counter() - shared
+        imported = time.perf_counter()
         from discopt._relax.integer_quadratic import default_route
+
+        if os.environ.get("DISCOPT_INTEGER_QUADRATIC", "1") == "1":
+            imported = time.perf_counter()
+        shared_seconds = imported - shared
 
         # Let the owning route handle nondefault options, including retired
         # partitions, debug sessions, tuning, starts and callbacks.
@@ -83,15 +119,15 @@ def attempt(entry):
         )
         if result is not None:
             result.wall_time = time.perf_counter() - started
+            # Model.solve can finish here without solve_model's timing wrapper.
+            spent = _timing.since(before)
+            result.rust_time = min(spent["rust"], result.wall_time)
+            result.python_time = result.wall_time - result.rust_time
         return result
     finally:
         elapsed = time.perf_counter() - started
         if result is None:
             _elapsed.set((id(model), started, elapsed))
-            if "polynomial_seconds" in activity:
-                # The ordinary worker inherits this context. Never pay for a
-                # second generic attempt on the same source after two refusals.
-                _polynomial_attempt.set(id(model))
         shared_seconds += activity.get("shared_import_seconds", 0.0)
         applicable = activity.get("applicable", False)
         feature_marker(

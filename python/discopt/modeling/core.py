@@ -6358,7 +6358,11 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
             names_entry = set(model._names)
             blocks_entry = list(model._builder_linear_blocks)
             try:
-                with _allocation_scope(model), model.saved_bounds(vars_entry):
+                with (
+                    _allocation_scope(model),
+                    model.saved_bounds(vars_entry),
+                    _boolean_levels_entry.solve_scope(),
+                ):
                     yield True
             except BaseException:
                 if _LOCATION_ALLOCATION_AVAILABLE:
@@ -12706,6 +12710,11 @@ class Model:
             result.status in ("optimal", "infeasible")
             or bool(result.gap_certified)
             or result.bound is not None
+            or result.gap is not None
+            or result.root_bound is not None
+            or result.root_gap is not None
+            or result.infeasibility_certificate is not None
+            or "gap_criterion" in (result.solver_stats or {})
         ):
             return
         import logging as _rlogging
@@ -12726,7 +12735,11 @@ class Model:
         result.gap_certified = False
         result._set_bound(None, valid=False)
         result.gap = None
+        result.root_bound = None
+        result.root_gap = None
+        result.infeasibility_certificate = None
         result.solver_stats = dict(result.solver_stats or {})
+        result.solver_stats.pop("gap_criterion", None)
         result.solver_stats["certificate/ro_conservative_rows"] = float(len(rows))
 
     def _withhold_default_box_certificate(self, result: "SolveResult") -> None:

@@ -8216,6 +8216,7 @@ def _withdraw_unresolved_certificate(result: SolveResult) -> None:
     result.root_gap = None
     if result.solver_stats is None:
         result.solver_stats = {}
+    result.solver_stats.pop("gap_criterion", None)
     result.solver_stats["certificate/objective_unresolved"] = 1.0
 
 
@@ -13800,6 +13801,10 @@ def _stamp_layer_timing(fn: _F) -> _F:
         # that quietly exceeds its own wall is the class of nonsense this whole
         # change exists to remove.
         native = min(spent["rust"] + spent["pounce"], wall)
+        if result.algorithm_route == "exact-boolean-levels":
+            # A deep solve charged the kernel on the worker's thread-local clock.
+            # Inline, that time is already in spent.
+            native = max(native, min(result.rust_time, wall))
         result.rust_time = native
         result.pounce_time = min(spent["pounce"], native)
         # Everything that is not native Rust is interpreted Python.
