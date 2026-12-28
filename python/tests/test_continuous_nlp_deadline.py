@@ -313,32 +313,52 @@ def test_spent_nonsmooth_solve_keeps_the_tightening_proof(clock, monkeypatch):
     assert result.x is result.objective is None
 
 
-@pytest.mark.parametrize("route", [None, "pounce"])
-def test_spent_nlp_error_with_and_without_a_spatial_retry(clock, monkeypatch, caplog, route):
-    monkeypatch.setenv("DISCOPT_PRESOLVE_DEADLINE", "1")
+@pytest.mark.parametrize("checkpoints", ["0", "1"])
+@pytest.mark.parametrize("route", ["convex", "classification", "pounce", "local"])
+def test_spent_nlp_error_with_and_without_a_spatial_retry(
+    clock, monkeypatch, caplog, route, checkpoints
+):
+    monkeypatch.setenv("DISCOPT_PRESOLVE_DEADLINE", checkpoints)
     model = dm.Model()
     x = model.continuous("x", lb=-5, ub=5)
-    model.minimize(dm.exp(x) - x)
+    # An external function makes the default route local only, with no retry.
+    exp = dm.external(np.exp, jac=np.exp, hess=np.exp) if route == "local" else dm.exp
+    model.minimize(exp(x) - x)
     model.subject_to(x**2 <= 1.0)
 
-    def failed(*args, **kwargs):
+    def classify(model):
         clock[0] = 11.0
+        return False
+
+    def late(*args, **kwargs):
+        pytest.fail("started spatial search after the retry budget expired")
+
+    def failed(*args, **kwargs):
+        if route == "classification":
+            monkeypatch.setattr(solver, "_model_contains_nonsmooth_node", classify)
+        else:
+            clock[0] = 11.0
+        monkeypatch.setattr("discopt.solvers._root_presolve.tighten_root_bounds_with_fbbt", late)
         return NLPResult(
             status=SolveStatus.ERROR,
             raw_status=-2,
             x=np.array([2.0]),
             objective=np.exp(2.0) - 2.0,
+            kkt={"primal_infeasibility_unscaled": 3.0},
             solve_report={"statistics": {"iteration_count": 3}},
         )
 
     monkeypatch.setattr(nlp_pounce, "solve_nlp", failed)
-    result = solver.solve_model(model, time_limit=1.0, solver=route, nlp_solver="pounce")
+    selector = "pounce" if route == "pounce" else None
+    result = solver.solve_model(model, time_limit=1.0, solver=selector, nlp_solver="pounce")
     assert result.x is result.objective is result.bound is None
     assert result.last_iterate["x"] == 2.0 and result.last_iterate_violation == 3.0
     assert result.solve_report["statistics"]["iteration_count"] == 3
-    if route is None:
+    assert result.kkt["primal_infeasibility_unscaled"] == 3.0
+    if route in ("convex", "classification"):
         assert result.status == "time_limit" and result.error is None
-        assert result.node_count == 0 and not result.gap_certified
+        assert result.wall_time == 1.0 and result.node_count == 0
+        assert not result.gap_certified and not result.bound_valid
         assert "Restoration_Failed" in caplog.text
     else:
         assert result.status == "error" and "Restoration_Failed" in result.error
