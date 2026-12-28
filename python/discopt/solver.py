@@ -27813,7 +27813,7 @@ def _pounce_midpath_continuation(
     )
     try:
         # Scaling and the warm start use the same clock as the first solve.
-        opts["max_wall_time"] = opts.time_left()
+        opts.refresh_wall_time()
         second = solve_nlp_pounce(scaled, x, options=opts, warm_start=warm, **solve_kwargs)
     except _ContinuousNLPOptions.Expired:
         # No second solve started, so only the first report counts.

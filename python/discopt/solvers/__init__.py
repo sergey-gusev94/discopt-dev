@@ -34,7 +34,13 @@ class _ContinuousNLPOptions(dict):
                 error = PounceOptionError if pounce else ValueError
                 raise error(f"{key} must be a positive finite number, got {value!r}")
             self[key] = cap
-        self["max_wall_time"] = self.time_left()
+        self.refresh_wall_time()
+
+    def refresh_wall_time(self) -> None:
+        """Keep uncapped solves free of synthetic options, including in diagnostics."""
+        left = self.time_left()
+        if math.isfinite(left):
+            self["max_wall_time"] = left
 
     def time_left(self, *, required=True):
         """An optional continuation can check its floor without raising on expiry."""

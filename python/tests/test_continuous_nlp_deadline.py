@@ -263,6 +263,23 @@ def test_unlimited_solve_needs_no_native_time_option(clock, monkeypatch, backend
     assert result.status == "iteration_limit" and result.x["x"] == 1.0
 
 
+def test_uncapped_pounce_omits_wall_time_from_option_errors(clock, monkeypatch):
+    def probe(key, value):
+        assert key != "max_wall_time"
+        return key == "max_iter", ""
+
+    problem = SimpleNamespace(
+        add_option=lambda *args: None, solve=lambda x, **kw: (x, {"status": -12})
+    )
+    monkeypatch.setattr(pytest.importorskip("pounce"), "Problem", lambda **kw: problem)
+    monkeypatch.setattr(nlp_pounce, "_probe_one_option", probe)
+    with pytest.raises(PounceOptionError, match="max_iter") as exc:
+        solver._solve_continuous(
+            _model(), np.inf, {"max_iter": -1}, 10.0, "pounce", tighten_bounds=False
+        )
+    assert "max_wall_time" not in str(exc.value)
+
+
 @pytest.mark.parametrize("key", ["max_wall_time", "max_cpu_time"])
 @pytest.mark.parametrize("value", [True, "1", None, np.nan, np.inf, 0.0, -1.0])
 def test_invalid_time_cap_is_an_option_error(clock, monkeypatch, key, value):

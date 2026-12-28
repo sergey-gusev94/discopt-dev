@@ -522,9 +522,7 @@ def solve_nlp(
     t0 = time.perf_counter()
     start = x0.astype(np.float64)
     if isinstance(options, _ContinuousNLPOptions):
-        # An uncapped solve needs no native limit. On older Ipopt the
-        # translated key can still carry a finite caller-supplied CPU cap.
-        if np.isfinite(opts[limit_key]):
+        if limit_key in opts:
             _set_continuous_limit(problem, options, limit_key)
         options.time_left()
     x, info = problem.solve(start)
