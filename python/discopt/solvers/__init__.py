@@ -16,11 +16,9 @@ class _ContinuousNLPOptions(dict):
     class Expired(TimeoutError):
         """Setup spent the budget before dispatch."""
 
-    def __init__(self, options, start, time_limit, outer=None, *, pounce=False):
+    def __init__(self, options, deadline, *, pounce=False):
         super().__init__(options)
-        self.deadline = start + float(time_limit)
-        if outer is not None:
-            self.deadline = min(self.deadline, outer)
+        self.deadline = deadline
         # Both keys are real-valued native options. Validate the caller's
         # values before a deadline clamp or Ipopt translation can hide them.
         for key in ("max_wall_time", "max_cpu_time"):

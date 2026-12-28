@@ -102,8 +102,10 @@ class _ContinuousProblem:
         self.time_left = time_left
 
     def solve(self, *args, **kwargs):
-        self.problem.add_option("max_wall_time", self.time_left())
-        self.time_left()  # The last option setter can also consume the budget.
+        left = self.time_left()
+        if np.isfinite(left):
+            self.problem.add_option("max_wall_time", left)
+            self.time_left()  # The last option setter can also consume the budget.
         with _timing.charge("pounce"):
             return self.problem.solve(*args, **kwargs)
 
