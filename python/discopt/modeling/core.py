@@ -6071,6 +6071,22 @@ def _withhold_false_primal(result: "SolveResult", error: str = _FALSE_PRIMAL_ERR
     result.error = error
 
 
+# The working model can have replacement rows and added columns by the time
+# the feasibility pump runs. Keep the existing pre-solve verifier in scope.
+_PUMP_SOURCE: _contextvars.ContextVar[Optional[tuple]] = _contextvars.ContextVar(
+    "discopt_pump_source", default=None
+)
+
+
+@_contextlib.contextmanager
+def _pump_source_scope(model, snapshot, variables, logic):
+    token = _PUMP_SOURCE.set((model, snapshot, variables, logic))
+    try:
+        yield
+    finally:
+        _PUMP_SOURCE.reset(token)
+
+
 #: How many ``Model.solve`` calls are on the stack (#1537 C). A ContextVar, not a
 #: thread-local: ``_run_with_deep_recursion`` runs deep solves on a worker thread
 #: inside ``contextvars.copy_context()``, which carries this but not a
@@ -11137,6 +11153,7 @@ class Model:
         try:
             with (
                 deadline_scope(_primary_tl),
+                _pump_source_scope(self, _verify_snap, _verify_snap_vars, _verify_snap_logic),
                 collect_lift_aux_names() as _lift_aux_names,
                 collect_squared_soc_rows() as _soc_rows_by_model,
             ):
