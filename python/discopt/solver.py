@@ -23547,17 +23547,14 @@ def solve_model(
                     best_root_obj = result_lbs[i]
                     best_root_idx = i
             if best_root_idx is not None and _root_heur_nlp_entry_ok(evaluator):
+                feasibility_pump = None
                 try:
-                    from discopt._relax.primal_heuristics import feasibility_pump
-
+                    feasibility_pump = _RootPump(model, evaluator, _fp_stage_deadline)
                     _t_fp = time.perf_counter()
-                    fp_sol = feasibility_pump(
-                        model,
+                    fp_sol = feasibility_pump.project(
                         result_sols[best_root_idx],
                         max_rounds=5,
                         backend=_resolve_heuristic_backend(nlp_solver),
-                        evaluator=evaluator,
-                        deadline=_fp_stage_deadline,
                     )
                     _observe_heur_nlp(time.perf_counter() - _t_fp)
                     if fp_sol is not None:
@@ -23590,19 +23587,15 @@ def solve_model(
                 # enforces strict improvement), so a worse seed can never regress
                 # the reported solution.
                 if (
-                    _mc_lp_relaxer is not None
+                    feasibility_pump is not None
+                    and _mc_lp_relaxer is not None
                     and not _model_is_convex
                     and _root_heur_nlp_entry_ok(_active_evaluator)
                 ):
                     # Taken BEFORE the try: ``_observe_heur_nlp`` in the
-                    # ``finally`` reads it unconditionally, so an exception from
-                    # the import itself (which is a real possibility — one broke
-                    # this in review) turned a clean failure into an
-                    # ``UnboundLocalError`` from the cleanup path.
+                    # ``finally`` reads it even if preparing the seed fails.
                     _t_relax = time.perf_counter()
                     try:
-                        from discopt._relax.primal_heuristics import feasibility_pump
-
                         _relax_opts = dict(opts)
                         _relax_opts["max_wall_time"] = max(
                             _DEADLINE_NODE_FLOOR_S,
@@ -23628,13 +23621,10 @@ def solve_model(
                             and _root_relax.status
                             in (SolveStatus.OPTIMAL, SolveStatus.ITERATION_LIMIT)
                         ):
-                            fp_sol2 = feasibility_pump(
-                                model,
+                            fp_sol2 = feasibility_pump.project(
                                 np.asarray(_root_relax.x, dtype=float),
                                 max_rounds=5,
                                 backend=_resolve_heuristic_backend(nlp_solver),
-                                evaluator=evaluator,
-                                deadline=_fp_stage_deadline,
                             )
                             if fp_sol2 is not None:
                                 fp_obj2 = float(evaluator.evaluate_objective(fp_sol2))
@@ -23751,6 +23741,9 @@ def solve_model(
                                 logger.info("Fractional diving found incumbent: obj=%.6g", _obj_dv)
                     except Exception as e:
                         logger.debug("Fractional diving failed: %s", e)
+
+                if feasibility_pump is not None:
+                    feasibility_pump.offer_reserve(_inject_incumbent, cl_list, cu_list)
 
             # --- Continuous stratified multistart (issue #188) ---
             # Pure-continuous nonconvex models are the one class the heuristic
@@ -26112,6 +26105,38 @@ def _default_nlp_solver() -> str:
     if "cyipopt" in avail:
         return "ipopt"
     return "ipm"
+
+
+class _RootPump:
+    """Keep failed projections from both root seeds until after the normal dive."""
+
+    def __init__(self, model, evaluator, deadline):
+        from discopt._relax.primal_heuristics import feasibility_pump
+
+        self.evaluator = evaluator
+        self.deadline = deadline
+        self.reserve: list[Callable] = []
+        self.project = functools.partial(
+            feasibility_pump, model, evaluator=evaluator, deadline=deadline, reserve=self.reserve
+        )
+
+    def offer_reserve(self, inject, cl, cu):
+        # Use the same caller checks and strict-improvement gate as ordinary
+        # points. The spatial driver also screens callbacks through inject.
+        for verify in self.reserve:
+            try:
+                point, obj = verify()
+                if point is None or not np.isfinite(obj) or obj >= _SENTINEL_THRESHOLD:
+                    continue
+                if time.perf_counter() >= self.deadline:
+                    break
+                if cl and not _check_constraint_feasibility(self.evaluator, point, cl, cu):
+                    continue
+                if time.perf_counter() < self.deadline and inject(point, obj):
+                    logger.info("Feasibility pump reserve incumbent: obj=%.6g", obj)
+            except Exception as exc:
+                logger.debug("Feasibility pump reserve failed: %s", exc)
+        self.reserve.clear()
 
 
 def _resolve_heuristic_backend(nlp_solver: str) -> Optional[Callable]:
@@ -30032,21 +30057,17 @@ def _solve_nlp_bb(
                         logger.debug("RENS failed: %s", e)
 
                 # --- Feasibility pump (fallback when RENS does not apply) ---
+                feasibility_pump = None
                 if not _root_incumbent:
                     try:
-                        from discopt._relax.primal_heuristics import feasibility_pump
-
-                        fp_sol = feasibility_pump(
-                            model,
+                        # #1153: the reserve shares the pump's original stage deadline.
+                        feasibility_pump = _RootPump(
+                            model, evaluator, _finder_stage_deadline(t_start + time_limit)
+                        )
+                        fp_sol = feasibility_pump.project(
                             result_sols[best_root_idx],
                             max_rounds=5,
                             backend=_resolve_heuristic_backend(nlp_solver),
-                            evaluator=evaluator,
-                            # #1153: same class as the ``solve_model`` finder
-                            # stage — this pump was handed the whole SOLVE
-                            # deadline, so what it costs was set by the caller's
-                            # time_limit rather than by the stage.
-                            deadline=_finder_stage_deadline(t_start + time_limit),
                         )
                         if fp_sol is not None:
                             fp_obj = float(evaluator.evaluate_objective(fp_sol))
@@ -30097,6 +30118,9 @@ def _solve_nlp_bb(
                                 logger.info("NLP-BB fractional diving incumbent: obj=%.6g", dv_obj)
                     except Exception as e:
                         logger.debug("Fractional diving failed: %s", e)
+
+                if feasibility_pump is not None:
+                    feasibility_pump.offer_reserve(tree.inject_incumbent, cl_list, cu_list)
 
         # --- User callbacks ---
         # INT-1 (#413): the NLP-BB path cannot honor a callback that rejects an
