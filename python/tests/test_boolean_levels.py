@@ -11,11 +11,13 @@ import pytest
 from discopt.solvers.boolean_levels import try_solve_levels
 
 
-def layered(nlevels=8):
+def layered(nlevels=8, *, double_first=False, scalar_objective=False):
     m = dm.Model()
-    x = m.binary("x", shape=(3 * nlevels,))
-    z = m.continuous("z", lb=-np.inf, ub=np.inf)
-    # Eight rounds of three matches, permuted column order.
+    if scalar_objective:
+        x = [m.binary(f"x{i}") for i in range(3 * nlevels)]
+    else:
+        x = m.binary("x", shape=(3 * nlevels,))
+    # Three vertices per level, in permuted column order.
     labels = [(i * 7) % (3 * nlevels) for i in range(3 * nlevels)]
     terms = []
     for t in range(nlevels - 1):
@@ -23,9 +25,15 @@ def layered(nlevels=8):
             for j in (i, (i + 1) % 3):
                 u, v = labels[3 * t + i], labels[3 * (t + 1) + j]
                 terms.append(x[u] + x[v] - 2 * x[u] * x[v])
+    if double_first:
+        terms.append(terms[0])
     body = sum(terms)
-    m.subject_to(z <= body)
-    m.maximize(z)
+    if scalar_objective:
+        m.maximize(body)
+    else:
+        z = m.continuous("z", lb=-np.inf, ub=np.inf)
+        m.subject_to(z <= body)
+        m.maximize(z)
     return m
 
 
@@ -41,6 +49,21 @@ def test_complete_native_result_and_original_witness():
     assert result.status == "optimal" and result.gap_certified and result.bound_valid
     assert result.node_count == 0 and result.solver_stats["boolean_exact/flip"] == 1
     assert list(m._constraints) == before
+
+
+def test_dominant_edge_does_not_block_levels():
+    # The doubled edge dominates at its first endpoint. With 540 bits the
+    # inherited method exceeds its variable limit before any reduction.
+    m = layered(180, double_first=True)
+    deadline = time.perf_counter() + 60
+    activity = {}
+    assert try_solve_levels(m, deadline=deadline, activity=activity, max_action_seconds=0) is None
+    assert activity["applicable"]
+    result = try_solve_levels(m, deadline=deadline)
+    assert result is not None and result.gap_certified and result.bound_valid
+    # Alternating levels cut every edge, including the extra unit of weight.
+    assert result.objective == result.bound == 6 * 179 + 1
+    assert result.solver_stats["boolean_exact/flip"] == 1
 
 
 def test_unfolded_square_payment_and_outside_bounds():

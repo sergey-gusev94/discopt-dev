@@ -72,6 +72,30 @@ def test_conservative_infeasible_is_not_certified():
     assert r.status != "infeasible"
 
 
+@pytest.mark.parametrize(
+    "status,fields,expected",
+    [
+        ("optimal", dict(objective=2, bound=2, gap=0, root_bound=2, root_gap=0), "feasible"),
+        ("time_limit", dict(root_bound=2, root_gap=0.5), "time_limit"),
+        ("infeasible", dict(infeasibility_certificate=object()), "unknown"),
+    ],
+)
+def test_conservative_counterpart_withdraws_all_proof_fields(status, fields, expected):
+    model = dm.Model()
+    setattr(model, CONSERVATIVE_ATTR, ["_constraints[0]"])
+    result = dm.SolveResult(status=status, **fields)
+    if status == "optimal":
+        result.solver_stats = {"gap_criterion": "absolute"}
+    with pytest.warns(UserWarning, match="conservative") as caught:
+        model._withhold_conservative_ro_certificate(result)
+        model._withhold_conservative_ro_certificate(result)  # owner exit
+    assert len(caught) == 1
+    assert result.status == expected and not result.gap_certified
+    assert result.bound is result.gap is result.root_bound is result.root_gap is None
+    assert result.infeasibility_certificate is None
+    assert "gap_criterion" not in result.solver_stats
+
+
 def test_repeated_but_attained_stays_certified():
     # |p| - 2p over [-1, 1]: both occurrences ask for p = -1, a vertex.
     m, r = _robust_solve(lambda x, p, F: x + F.abs(p) - 2 * p, 6.0, pbar=0.0)

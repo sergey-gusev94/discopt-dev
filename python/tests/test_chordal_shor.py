@@ -228,6 +228,49 @@ def test_enabled_wrapper_preserves_main_preparation_order(monkeypatch):
     assert not hooks._STATES.get()
 
 
+@pytest.mark.parametrize("direct", [False, True])
+@pytest.mark.parametrize("infeasible", [False, True])
+def test_no_chordal_certificate_for_conservative_counterpart(monkeypatch, direct, infeasible):
+    from discopt._relax import _chordal_shor_ipm as ipm
+    from discopt.modeling.core import _counts_solve_depth, _solve_leaves_model_unchanged
+    from discopt.ro import BoxUncertaintySet, RobustCounterpart
+
+    m, point = network()
+    y = m._variables[0]
+    p = m.parameter("p", value=1.5)
+    # min y = -2. On [1, 2], max(p*p - p) = 2, but the restriction uses
+    # 4 - 1 = 3. This changes the minimum from 0 to 1 or makes the row infeasible.
+    if infeasible:
+        m.subject_to(y + p * p - p <= 0)
+        native = dm.SolveResult(status="unknown")
+    else:
+        m.minimize(y + p * p - p)
+        point.update(y=-2.0, g=-2.0)
+        native = dm.SolveResult(status="feasible", objective=1.0, x=point)
+        native._judged_gap_tolerances = (1e-3, 1e-6)
+    RobustCounterpart(m, BoxUncertaintySet(p, delta=0.5)).formulate()
+
+    # The balance equality and the two norm bounds prove y >= -2.
+    monkeypatch.setenv("DISCOPT_CHORDAL_SHOR", "1")
+    monkeypatch.setattr(ipm, "available", lambda: True)
+    monkeypatch.setattr(ipm, "propose", lambda *a, **kw: ([0, -1], [-1, -0.25]))
+
+    # Use the real owner exits around a search result with its proof withheld.
+    @_solve_leaves_model_unchanged
+    def solve_model(model, time_limit):
+        return native
+
+    @_counts_solve_depth
+    @_solve_leaves_model_unchanged
+    def solve(model, time_limit):
+        return solve_model(model, time_limit)
+
+    result = (solve_model if direct else solve)(m, time_limit=60)
+    assert result is native and result.status == ("unknown" if infeasible else "feasible")
+    assert result.bound is None and result.gap is None
+    assert not result.bound_valid and not result.gap_certified
+
+
 def test_refused_wrapper_keeps_positional_and_keyword_arguments(monkeypatch):
     from discopt._relax import _chordal_shor_hooks as hooks
 

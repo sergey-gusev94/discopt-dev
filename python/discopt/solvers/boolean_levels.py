@@ -13,11 +13,12 @@ from fractions import Fraction
 
 import numpy as np
 
+from discopt import _timing
+from discopt._boolean_levels_entry import polynomial_deadline, record_polynomial
 from discopt.modeling.core import (
     Constant,
     IndexExpression,
     ObjectiveSense,
-    SolveResult,
     SumExpression,
     SumOverExpression,
     UnaryOp,
@@ -31,9 +32,12 @@ from discopt.solvers.boolean_exact import (
     _check_bits,
     _Decline,
     _float_exact,
+    _MAX_VARIABLES,
+    _proved_result,
     _quadratic_choice,
     _rational,
     _Source,
+    try_solve_boolean,
 )
 
 
@@ -287,6 +291,15 @@ def _exact_tree(source, root, values, budget):
     return cache[id(root)]
 
 
+def _reducible(fields, edges, budget):
+    # The common positive scale preserves the strict spin comparisons.
+    budget.charge(len(fields) + 2 * len(edges))
+    adjacency = {i: {} for i in range(len(fields))}
+    for i, j, c in edges:
+        adjacency[i][j] = adjacency[j][i] = c
+    return _quadratic_choice(dict(enumerate(fields)), adjacency) is not None
+
+
 def try_solve_levels(
     model,
     *,
@@ -296,7 +309,7 @@ def try_solve_levels(
     gap_tolerance=1e-4,
     abs_gap_tolerance=None,
 ):
-    """Return only a source-checked complete result; no partial publication.
+    """Return a complete proof from generic elimination or the native level passes.
 
     The caller's gap tolerances decide publication as a proved optimum
     (:func:`discopt.solvers._publication.exact_optimum`). The caller admits no
@@ -391,15 +404,8 @@ def try_solve_levels(
         own, _ = _profile(graph, list(range(n)), budget, counts=False)
         if w1 >= own:
             raise _Decline("original order comparison")
-        # Compare with the same unreduced graph only when the legacy strict
-        # dominance rules leave it unchanged. Scaling all spin costs is immaterial.
-        legacy_edges = {i: {} for i in range(n)}
-        for i, j, c in edges:
-            budget.charge()
-            legacy_edges[i][j] = legacy_edges[j][i] = c
-        if _quadratic_choice(dict(enumerate(fields)), legacy_edges) is not None:
-            raise _Decline("legacy reduction comparison")
-        del legacy_edges
+        # Compare both orders on the original graph. A strict reduction
+        # alone does not mean the fallback fits its work or storage limits.
         if not _minimum_degree_wider(graph, w1, budget):
             raise _Decline("minimum degree comparison")
         denominator = 1
@@ -467,11 +473,50 @@ def try_solve_levels(
             ],
             budget,
         )
+        # A strict reduction may collapse even a wide graph. Give the bounded
+        # generic proof one chance, including the carrier in its column limit.
+        # A refusal leaves the original graph and the level backstop intact.
+        if len(source.variables) <= _MAX_VARIABLES and _reducible(
+            integer_fields, integer_edges, budget
+        ):
+            from discopt.solvers._publication import start_points
+
+            model.validate()
+            before = time.perf_counter()
+            cutoff = min(
+                backstop, before + max_action_seconds, polynomial_deadline(deadline - started)
+            )
+            # Recognition or collecting starts can consume the entire allowance.
+            starts = start_points(model=model) if before < cutoff else ()
+            launch = time.perf_counter()
+            if launch < cutoff:
+                polynomial = {}
+                result = try_solve_boolean(
+                    model,
+                    deadline=cutoff,
+                    activity=polynomial,
+                    gap_tolerance=gap_tolerance,
+                    abs_gap_tolerance=abs_gap_tolerance,
+                    starts=starts,
+                )
+                activity["polynomial_seconds"] = time.perf_counter() - launch
+                if result is not None:
+                    return result
+                # Only a generic proof that reached this source replaces main's try.
+                if polynomial["applicable"]:
+                    record_polynomial(model)
+            max_action_seconds = max(0.0, max_action_seconds - (time.perf_counter() - before))
+
         activity["applicable"] = True
         from discopt._rust import boolean_levels_solve
 
         action_seconds = min(max_action_seconds, max(0.0, backstop - time.perf_counter()))
-        answer = boolean_levels_solve(integer_fields, integer_edges, first, second, action_seconds)
+        if action_seconds <= 0:
+            return None
+        with _timing.charge("rust"):
+            answer = boolean_levels_solve(
+                integer_fields, integer_edges, first, second, action_seconds
+            )
         if answer is None:
             return None
         check_budget = _Budget(backstop)
@@ -524,7 +569,6 @@ def try_solve_levels(
         # Ordinary solving imports both modules the publication check uses.
         import discopt.solver  # noqa: F401
         import discopt.validation.feasibility  # noqa: F401
-        from discopt.solvers._gap import reported_gap
         from discopt.solvers._publication import exact_optimum, start_points
 
         activity["shared_import_seconds"] = time.perf_counter() - shared_started
@@ -539,8 +583,6 @@ def try_solve_levels(
         )
         if published is None:
             raise _Decline("publication as a proved optimum")
-        witness_objective, bound = published
-        gap = reported_gap(witness_objective, bound)
         if time.perf_counter() >= check_budget.deadline:
             raise _Decline("check deadline")
         packed = {}
@@ -550,25 +592,15 @@ def try_solve_levels(
                 flat[offset : offset + variable.size].reshape(variable.shape).copy()
             )
             offset += variable.size
-        return SolveResult(
-            status="optimal",
-            objective=witness_objective,
-            bound=bound,
-            gap=gap,
-            x=packed,
-            wall_time=time.perf_counter() - started,
-            node_count=0,
-            gap_certified=True,
-            bound_valid=True,
-            bound_source="exact_search",
-            algorithm_route="exact-boolean-levels",
-            termination="gap",
-            solver_stats={
-                "boolean_exact/levels": 1,
-                "boolean_exact/frontier": width,
-                "boolean_exact/flip": int(used_flip),
-                "boolean_exact/bytes": allocated,
-            },
+        stats = {
+            "boolean_exact/levels": 1,
+            "boolean_exact/frontier": width,
+            "boolean_exact/flip": int(used_flip),
+            "boolean_exact/bytes": allocated,
+        }
+        return _proved_result(
+            published, packed, started, "exact-boolean-levels", stats,
+            gap_tolerance, abs_gap_tolerance,
         )
     except (_Decline, MemoryError, OverflowError, ValueError, ArithmeticError):
         return None

@@ -414,10 +414,14 @@ KNOWN: tuple[tuple[str, str, int, str], ...] = (
     (
         "solver.py",
         "deadline=min(",
-        2,
-        # Absolute deadlines. One duration ceilings at 15 s. The other is the
-        # boolean-exact hook's ``min(0.5, 0.05 * time_limit)``, capped at 0.5 s.
-        "derived",
+        1,
+        "derived",  # absolute deadline with a 15 s cap on the duration
+    ),
+    (
+        "_boolean_levels_entry.py",
+        "return time.perf_counter() + min(0.5, 0.05 * float(time_limit))",
+        1,
+        "derived",  # absolute deadline with a 0.5 s cap on the duration
     ),
     (
         "solver.py",

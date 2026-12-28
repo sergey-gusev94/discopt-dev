@@ -503,6 +503,33 @@ def _float_exact(value: Fraction) -> float:
     return result
 
 
+def _proved_result(published, packed, started, route, stats, gap_tolerance, abs_gap_tolerance):
+    """Both exact routes can return before the ordinary solve stamps the gap."""
+    from discopt.solver import _gap_criterion, _resolve_abs_gap_tolerance
+    from discopt.solvers._gap import reported_gap
+
+    objective, bound = published
+    tolerances = float(gap_tolerance), _resolve_abs_gap_tolerance(abs_gap_tolerance)
+    stats["gap_criterion"] = _gap_criterion(max(published), min(published), *tolerances)
+    result = SolveResult(
+        status="optimal",
+        objective=objective,
+        bound=bound,
+        gap=reported_gap(objective, bound, abs_tol=tolerances[1]),
+        x=packed,
+        wall_time=time.perf_counter() - started,
+        node_count=0,
+        gap_certified=True,
+        bound_valid=True,
+        bound_source="exact_search",
+        algorithm_route=route,
+        solver_stats=stats,
+        termination="gap",
+    )
+    result._judged_gap_tolerances = tolerances
+    return result
+
+
 def try_solve_boolean(
     model: Model,
     *,
@@ -647,7 +674,6 @@ def _try_solve_boolean(
                 [_float_exact(v) for v in values[offset : offset + variable.size]]
             ).reshape(variable.shape)
             offset += variable.size
-        from discopt.solvers._gap import reported_gap
         from discopt.solvers._publication import exact_optimum
 
         published = exact_optimum(
@@ -661,26 +687,12 @@ def _try_solve_boolean(
         )
         if published is None:
             raise _Decline("publication as a proved optimum")
-        witness_objective, bound = published
-        gap = reported_gap(witness_objective, bound)
         if deadline is not None and time.perf_counter() >= deadline:
             return None
         stats["boolean_exact/activated"] = 1
         stats["boolean_exact/terms"] = len(scaled)
-        return SolveResult(
-            status="optimal",
-            objective=witness_objective,
-            bound=bound,
-            gap=gap,
-            x=packed,
-            wall_time=time.perf_counter() - started,
-            node_count=0,
-            gap_certified=True,
-            bound_valid=True,
-            bound_source="exact_search",
-            algorithm_route="exact-boolean",
-            solver_stats=stats,
-            termination="gap",
+        return _proved_result(
+            published, packed, started, "exact-boolean", stats, gap_tolerance, abs_gap_tolerance
         )
     except _Decline:
         return None

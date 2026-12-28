@@ -786,6 +786,18 @@ def row_count():
     return 0 if state is None else state.build_rows + state.support_rows
 
 
+def use_polar_selection(milp):
+    """Keep the polar rule on LPs already built with the feature.
+
+    A stop is shared across solve contexts. Only earlier builds can carry
+    polar metadata after a stop. Sharing alone leaves an empty specs list.
+    """
+    if not ACTIVE.get():
+        return False
+    state = STATE.get()
+    return state is None or not state.stopped or hasattr(milp, "_polar_specs")
+
+
 def stop_after_unbounded_node(rows_before):
     """Stop the feature after a node LP that carried new rows gave no bound.
 
