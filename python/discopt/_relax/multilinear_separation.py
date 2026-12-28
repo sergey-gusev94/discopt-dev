@@ -29,6 +29,7 @@ so the loop can stop at any round and the bound stays valid.
 from __future__ import annotations
 
 import os
+import time
 from dataclasses import dataclass
 from itertools import product
 
@@ -101,7 +102,31 @@ class EnvelopeCut:
     sense: str
 
 
-def _solve_envelope(verts: np.ndarray, fv: np.ndarray, x_star: np.ndarray, maximize: bool):
+class HullDeadlineReached(Exception):
+    """An incomplete hull query cannot populate the facet cache."""
+
+
+def solve_hull_lp(solve_lp, c, a_eq, b_eq, deadline, **kwargs):
+    """Give each hull LP attempt only the time left after vertex construction."""
+    from discopt.solvers import SolveStatus
+
+    bounds = [(0.0, np.inf)] * len(c)
+    if deadline is not None:
+        left = deadline - time.perf_counter()
+        if left <= 0.0:
+            raise HullDeadlineReached
+        kwargs.update(time_limit=left, _separation_deadline=deadline)
+    result = solve_lp(c, A_eq=a_eq, b_eq=b_eq, bounds=bounds, **kwargs)
+    if deadline is not None and (
+        result.status == SolveStatus.TIME_LIMIT or time.perf_counter() >= deadline
+    ):
+        raise HullDeadlineReached
+    return result
+
+
+def _solve_envelope(
+    verts: np.ndarray, fv: np.ndarray, x_star: np.ndarray, maximize: bool, *, deadline=None
+):
     """Return ``(env_value, a, b)`` of the (concave if maximize) vertex envelope.
 
     The supporting-hyperplane LP ``min/max f(v)·λ s.t. Vᵀλ = x*, 1ᵀλ = 1, λ ≥ 0``
@@ -127,7 +152,6 @@ def _solve_envelope(verts: np.ndarray, fv: np.ndarray, x_star: np.ndarray, maxim
     a_eq = np.vstack([verts.T, np.ones(m)])
     b_eq = np.append(x_star, 1.0)
     c = -fv if maximize else fv
-    bounds = [(0.0, np.inf)] * m
 
     duals: np.ndarray | None = None
     if _separation_lp_simplex_enabled():
@@ -140,7 +164,7 @@ def _solve_envelope(verts: np.ndarray, fv: np.ndarray, x_star: np.ndarray, maxim
                     _HULL_SIMPLEX_STALL_K * (n + 1) + _HULL_SIMPLEX_STALL_C,
                     _HULL_SIMPLEX_STALL_MAX,
                 )
-                res = _simplex_solve_lp(c, A_eq=a_eq, b_eq=b_eq, bounds=bounds, max_iter=int(cap))
+                res = solve_hull_lp(_simplex_solve_lp, c, a_eq, b_eq, deadline, max_iter=int(cap))
                 if res.status == SolveStatus.OPTIMAL and res.dual_values is not None:
                     _d = np.asarray(res.dual_values, dtype=np.float64)
                     if _d.shape[0] == n + 1 and np.all(np.isfinite(_d)):
@@ -154,7 +178,7 @@ def _solve_envelope(verts: np.ndarray, fv: np.ndarray, x_star: np.ndarray, maxim
         from discopt.solvers.lp_pounce import solve_lp as _pounce_solve_lp
 
         try:
-            res = _pounce_solve_lp(c, A_eq=a_eq, b_eq=b_eq, bounds=bounds)
+            res = solve_hull_lp(_pounce_solve_lp, c, a_eq, b_eq, deadline)
         except ImportError:  # pragma: no cover - POUNCE is a core dependency
             return None
         if res.status != SolveStatus.OPTIMAL or res.dual_values is None:
@@ -187,6 +211,7 @@ def separate_multilinear_envelope(
     *,
     tol: float = 1e-6,
     max_factors: int = 12,
+    deadline: float | None = None,
 ) -> list[EnvelopeCut]:
     """Separate violated convex/concave hull cuts for ``w = prod_i x_i``.
 
@@ -196,6 +221,9 @@ def separate_multilinear_envelope(
     returned list is always sound to add. Returns ``[]`` when the point is
     already inside the hull, the bounds are not finite, the factor count exceeds
     ``max_factors`` (``2^n`` vertices), or the LP solve did not converge.
+
+    The absolute perf_counter deadline covers both sides and any fallback.
+    An interrupted query returns no cuts and leaves the cache unchanged.
 
     EP4a: results are memoized in the module-level :data:`_FACET_CACHE` keyed by
     the exact float64 bytes of *all* inputs (box, query point, product value,
@@ -223,9 +251,12 @@ def separate_multilinear_envelope(
     cached = _FACET_CACHE.get(key)
     if cached is not None:
         return list(cached)
-    cuts = _separate_multilinear_envelope_uncached(
-        lb, ub, x_star, w_star, tol=tol, max_factors=max_factors
-    )
+    try:
+        cuts = _separate_multilinear_envelope_uncached(
+            lb, ub, x_star, w_star, tol=tol, max_factors=max_factors, deadline=deadline
+        )
+    except HullDeadlineReached:
+        return []
     if len(_FACET_CACHE) >= _FACET_CACHE_CAP:
         _FACET_CACHE.clear()
     _FACET_CACHE[key] = cuts
@@ -240,6 +271,7 @@ def _separate_multilinear_envelope_uncached(
     *,
     tol: float = 1e-6,
     max_factors: int = 12,
+    deadline: float | None = None,
 ) -> list[EnvelopeCut]:
     """Uncached derivation of the multilinear hull cuts (see the public wrapper).
 
@@ -297,12 +329,12 @@ def _separate_multilinear_envelope_uncached(
             return a
 
         cuts: list[EnvelopeCut] = []
-        under = _solve_envelope(verts_free, fv, x_free, maximize=False)
+        under = _solve_envelope(verts_free, fv, x_free, maximize=False, deadline=deadline)
         if under is not None:
             env, a_free, b = under
             if w_star < env - tol:
                 cuts.append(EnvelopeCut(a=_expand(a_free), b=b, sense="under"))
-        over = _solve_envelope(verts_free, fv, x_free, maximize=True)
+        over = _solve_envelope(verts_free, fv, x_free, maximize=True, deadline=deadline)
         if over is not None:
             env, a_free, b = over
             if w_star > env + tol:
@@ -313,12 +345,12 @@ def _separate_multilinear_envelope_uncached(
     fv = np.prod(verts, axis=1)
 
     cuts = []
-    under = _solve_envelope(verts, fv, x_star, maximize=False)
+    under = _solve_envelope(verts, fv, x_star, maximize=False, deadline=deadline)
     if under is not None:
         env, a, b = under
         if w_star < env - tol:
             cuts.append(EnvelopeCut(a=a, b=b, sense="under"))
-    over = _solve_envelope(verts, fv, x_star, maximize=True)
+    over = _solve_envelope(verts, fv, x_star, maximize=True, deadline=deadline)
     if over is not None:
         env, a, b = over
         if w_star > env + tol:

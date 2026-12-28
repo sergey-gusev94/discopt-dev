@@ -6145,6 +6145,22 @@ def _withhold_false_primal(result: "SolveResult", error: str = _FALSE_PRIMAL_ERR
     result.error = error
 
 
+# The working model can have replacement rows and added columns by the time
+# the feasibility pump runs. Keep the existing pre-solve verifier in scope.
+_PUMP_SOURCE: _contextvars.ContextVar[Optional[tuple]] = _contextvars.ContextVar(
+    "discopt_pump_source", default=None
+)
+
+
+@_contextlib.contextmanager
+def _pump_source_scope(model, snapshot, variables, logic):
+    token = _PUMP_SOURCE.set((model, snapshot, variables, logic))
+    try:
+        yield
+    finally:
+        _PUMP_SOURCE.reset(token)
+
+
 #: How many ``Model.solve`` calls are on the stack (#1537 C). A ContextVar, not a
 #: thread-local: ``_run_with_deep_recursion`` runs deep solves on a worker thread
 #: inside ``contextvars.copy_context()``, which carries this but not a
@@ -11706,6 +11722,7 @@ class Model:
         try:
             with (
                 deadline_scope(_primary_tl),
+                _pump_source_scope(self, _verify_snap, _verify_snap_vars, _verify_snap_logic),
                 collect_lift_aux_names() as _lift_aux_names,
                 collect_squared_soc_rows() as _soc_rows_by_model,
             ):
@@ -11895,6 +11912,7 @@ class Model:
                     _fb = solve_lp_spatial_bb(
                         self,
                         time_limit=_fb_budget,
+                        deadline=_t_solve0 + time_limit,
                         gap_tolerance=gap_tolerance,
                         use_obbt=False,
                         require_incremental=True,
@@ -12477,13 +12495,12 @@ class Model:
             and not _no_bound_by_design
             and _local_nlp_route
         ):
-            # #1753: the convexity classifier abstained, so the solve ran one local
-            # NLP and built no relaxation; the envelope advice would misdescribe it.
+            # #1753: the local route builds no relaxation. The budget may have
+            # expired before it could start an NLP or find a feasible point.
             _logging.getLogger("discopt.solver").warning(
-                "No valid dual bound was produced for model %r (status=%s): "
-                "convexity could not be established, so the model was solved by a "
-                "single local NLP and no relaxation was built. The result is a "
-                "feasible point with no global optimality claim.",
+                "No valid dual bound was produced for model %r (status=%s). "
+                "Convexity could not be established. The local NLP route builds "
+                "no relaxation and makes no global optimality claim.",
                 self.name,
                 result.status,
             )

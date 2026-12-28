@@ -15,6 +15,7 @@ import os
 import time
 import weakref
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Callable, Optional
 
 import numpy as np
@@ -330,14 +331,9 @@ def _is_nlp_feasible(result: NLPResult) -> bool:
 # turns Ipopt −5 ``Maximum_WallTime_Exceeded`` into exactly this status, so this
 # is the status a clamped solve actually returns (verified, not assumed).
 #
-# ITERATION_LIMIT is deliberately NOT in the set, and #1435 measured why adding
-# it is not the fix it looks like: that hypothesis was that the round-2
-# projection's ITERATION_LIMIT iterate on ``heatexch_gen2`` was a feasible point
-# being discarded unchecked. Admitting it (3 reps, ``time_limit=10``) left the
-# instance with no incumbent 3/3 — the iterate is genuinely infeasible, so the
-# widening buys a ``_check_constraint_feasibility`` call and nothing else. The
-# real mechanism was that the objective projection is the wrong projection; see
-# ``_repair_to_feasible``.
+# ITERATION_LIMIT stays out of this fast path. Its last iterate may be
+# infeasible (#1435), and even a feasible one must leave the repair and later
+# rounds their chance. Only a separately verified fallback can use it (#2957).
 #
 # Trusting a non-converged point here is sound ONLY because the pump re-verifies
 # it independently of the status immediately below — ``_is_integer_feasible``
@@ -452,6 +448,8 @@ def feasibility_pump(
     backend: Optional[Callable] = None,
     evaluator: Optional[NLPEvaluator] = None,
     deadline: Optional[float] = None,
+    *,
+    reserve: Optional[list[Callable]] = None,
 ) -> Optional[np.ndarray]:
     """Try to find an integer-feasible solution via rounding + re-solve.
 
@@ -459,6 +457,7 @@ def feasibility_pump(
     1. Round integer variables to nearest integer.
     2. Fix integer variables and re-solve NLP for continuous variables.
     3. If feasible, return. Otherwise perturb and retry.
+    4. If the search failed and time remains, verify iteration-limited points in order.
 
     Args:
         model: The optimization model.
@@ -481,6 +480,8 @@ def feasibility_pump(
             The evaluator reads variable bounds from the model on each solve, so
             the integer-pinning below is honoured regardless of which evaluator
             is used. If None, a fresh one is constructed.
+        reserve: Tree drivers collect a deferred check here on failure, so a
+            last iterate cannot suppress or take time from fractional diving.
 
     Returns:
         An integer-feasible solution vector, or None if not found.
@@ -502,6 +503,7 @@ def feasibility_pump(
 
     rng = np.random.default_rng(42)
     repairs_left = _PUMP_REPAIR_ATTEMPTS
+    limited = []
 
     for round_idx in range(max_rounds):
         # Always run the first round (a feasible incumbent is the primary goal,
@@ -566,6 +568,15 @@ def feasibility_pump(
                 and nlp_result.x is not None
             ):
                 x_cand = _verified_pump_point(evaluator, nlp_result.x, int_mask)
+            elif (
+                nlp_result is not None
+                and nlp_result.status == SolveStatus.ITERATION_LIMIT
+                and nlp_result.x is not None
+            ):
+                # Save the proposed point and the actual fixing before the next
+                # call can reuse the backend's buffer. Do no extra evaluations
+                # until the normal search (including repair) has failed.
+                limited.append((np.array(nlp_result.x, copy=True), x_try[int_mask]))
 
             if x_cand is None and repairs_left > 0:
                 # #1435: second candidate from the SAME pinned subproblem, a
@@ -581,7 +592,89 @@ def feasibility_pump(
         if x_cand is not None:
             return x_cand
 
-    return None
+    if not limited:
+        return None
+    fallback = partial(_first_pump_fallback, model, evaluator, limited, int_mask, lb, ub, deadline)
+    if reserve is not None:
+        reserve.append(fallback)
+        return None
+    return fallback()[0]
+
+
+def _first_pump_fallback(model, evaluator, limited, int_mask, lb, ub, deadline):
+    """Return the first verified point and its internal price, or (None, None)."""
+    # The model's original bounds have been restored. Never use the backend's
+    # objective or infer optimality from a last iterate.
+    for raw, fixed in limited:
+        if deadline is not None and _now() >= deadline:
+            break
+        try:
+            point = _pump_fallback(model, evaluator, raw, fixed, int_mask, lb, ub)
+        except Exception as exc:
+            logger.debug("Cannot verify pump iterate: %s", exc)
+            continue
+        if point is not None:
+            return point
+    return None, None
+
+
+def _pump_fallback(model, evaluator, raw, fixed, int_mask, lb, ub):
+    """Check the raw iterate and the exact point the caller would use."""
+    from discopt.modeling.core import _PUMP_SOURCE, _SOLVE_OWNED_MODELS, ObjectiveSense
+    from discopt.validation.feasibility import ABS_TOL, snap_integers, verify_point
+
+    source = _PUMP_SOURCE.get()
+    # A recentred snapshot describes the inner model. Adding the offset back
+    # can round away a displacement that matters to a row or the objective.
+    if getattr(source[0] if source else model, "_recentre_inner", False):
+        return None
+    if raw.shape != lb.shape or np.iscomplexobj(raw):
+        return None
+    # This checks finiteness, bounds and ALL integer columns before rounding
+    # (including implied integers), then rechecks the snapped point and price.
+    check = verify_point(model, raw, with_objective=True)
+    if not check.ok:
+        return None
+    x = snap_integers(model, raw)
+    if not np.array_equal(x[int_mask], fixed):
+        return None
+    if not (np.all(x >= lb - ABS_TOL) and np.all(x <= ub + ABS_TOL)):
+        return None
+    if not _check_constraint_feasibility(evaluator, x):
+        return None
+    obj = float(evaluator.evaluate_objective(x))
+    price = -obj if model._objective.sense == ObjectiveSense.MAXIMIZE else obj
+    if price != check.objective:
+        return None
+
+    if source is None:
+        # A standalone pump has the declared model. A low-level solve without
+        # a pre-solve snapshot may already have rewritten it.
+        return None if _SOLVE_OWNED_MODELS.get() else (x, obj)
+    original, snapshot, declared, logic = source
+    if snapshot is None or declared is None or len(declared) > len(model._variables):
+        return None
+    # Lifts can append auxiliaries. Require the declared columns in order
+    # and the same objective units, or decline the extra candidate.
+    if original._objective.sense != model._objective.sense:
+        return None
+    offset = 0
+    for v, d in zip(model._variables, declared):
+        if (v.name, v.shape, v.var_type) != (d.name, d.shape, d.var_type):
+            return None
+        vals = x[offset : offset + d.size]
+        if not (np.all(vals >= d.lb.ravel() - ABS_TOL) and np.all(vals <= d.ub.ravel() + ABS_TOL)):
+            return None
+        offset += d.size
+    verdict = verify_point(
+        original,
+        x[:offset],
+        evaluator=snapshot[0],
+        variables=declared,
+        logic=logic,
+        with_objective=True,
+    )
+    return (x, obj) if verdict.ok and verdict.objective == price else None
 
 
 def _verified_pump_point(

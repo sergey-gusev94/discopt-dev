@@ -102,6 +102,7 @@ from discopt.solvers import (
     POUNCE_BOUND_RELAX_FACTOR,
     PounceOptionError,
     SolveStatus,
+    _ContinuousNLPOptions,
     pounce_incumbent_options,
     pounce_option_defaults,
 )
@@ -12418,7 +12419,8 @@ def _root_relaxation_lower_bound(
     # ``time_limit`` several-fold (measured: sonet23v4 22.3s against a 3.0s grant,
     # eg_all_s 11.0s — the residual #654 overrun after PR #682 gated *entry* into
     # the search apparatus). ``_fb_stop`` lets each phase poll at a safe checkpoint
-    # — between whole candidates, never inside one — so the overrun is bounded to
+    # between candidates. Optional separation also polls inside its build and
+    # before LP dispatch (#2394). This limits the overrun to
     # at most one in-flight op and we return the best valid bound accumulated so
     # far (the issue's fix direction 1).
     #
@@ -12554,7 +12556,7 @@ def _root_relaxation_lower_bound(
 
     # #930, flag-gated half (``DISCOPT_ROOT_PROBE_SEEDS_FALLBACK``, default off).
     # The two rules below that read ``_have`` — rule 1 of ``_fb_stop`` and the
-    # ``_sep_budget`` clamp — both ask "is a valid bound already in hand?". On the
+    # separated LP deadline — both ask "is a valid bound already in hand?". On the
     # spatial path the honest answer is usually yes before we even start: the root
     # LP probe proved one inside the budget. Seeding it here is what lets the
     # fallback stop re-deriving what the solver already knows (hda: a 2.72 s
@@ -12726,45 +12728,46 @@ def _root_relaxation_lower_bound(
     # rule 1: it is declined only when a valid bound is ALREADY in hand, in
     # which case it could merely tighten one we can still soundly report.
     sep_bound: Optional[float] = None
-    if not _fb_stop(_have):
+    from discopt._relax.mccormick_lp import MccormickLPRelaxer
+
+    # Store the optional budget as an absolute end so setup and separation
+    # share it. The first candidate keeps its full solve allowance.
+    _sep_budget = getattr(model, "_solve_deadline", None)
+    if _sep_budget is None or _fb_deadline < _sep_budget:
+        _sep_budget = _fb_deadline
+    if not _have or time.perf_counter() < _sep_budget:
         # #1514: no ``except``. ``solve_at_node`` declines by status: a relaxation
         # build failure is caught inside it and returned as ``status="error"`` with no
         # ``lower_bound``, which this block already treats as "no candidate".
-        from discopt._relax.mccormick_lp import MccormickLPRelaxer
-
-        # Rule 1 vs rule 2, applied to the SOLVE budget and not just to
-        # whether the phase starts. With no candidate in hand this is the
-        # sole bound producer and keeps the full slice. Once ``plain`` (or a
-        # strengthened candidate) has landed it is optional tightening, and
-        # it must fit in what is genuinely LEFT of the grant — a phase that
-        # merely starts before the checkpoint could otherwise run arbitrarily
-        # past it (measured on hda at a 2.0s grant: this solve started at
-        # 1.62s and ran 2.19s, so the fallback took 4.05s, 2.0x its grant).
-        # A solve stopped on its own deadline still reports the sound
-        # Neumaier-Shcherbina floor via ``_time_limit_result``, so the clamp
-        # weakens the candidate at worst — it never invalidates one.
-        _sep_budget = min(budget, _fb_left()) if _have else budget
         # Constructor failure is the one decline ``solve_at_node`` cannot return
         # by status. The node loop's relaxer setup treats it as a sound fallback
         # (no relaxer -> the NLP/alphaBB route), so this site does the same:
         # no separated candidate, reported once per solve. Only the constructor
         # is guarded; a defect inside ``solve_at_node`` still propagates.
         try:
-            _sep_relaxer = MccormickLPRelaxer(model)
+            _sep_relaxer = MccormickLPRelaxer(
+                model, deadline=_sep_budget, optional_tightening=bool(_have)
+            )
         except Exception as e:
             _warn_fallback_once(
                 "McCormick LP relaxer setup (root bound)", e, "no separated root bound"
             )
             _sep_relaxer = None
-        if _sep_relaxer is not None:
+        # Incremental validation can spend the whole grant. Recheck it
+        # before starting either a lift probe or a cold rebuild.
+        if _sep_relaxer is not None and (not _have or time.perf_counter() < _sep_budget):
             # ``rigorous_only``: this function's contract is a rigorous bound, and on
             # a declared box with free columns the relaxer would otherwise take the
             # vertex on trust (bchoco08 at time_limit 3-4 s, #1712).
             node_res = _sep_relaxer.solve_at_node(
                 root_lb,
                 root_ub,
-                time_limit=_role2_budget(_sep_budget),
+                time_limit=_role2_budget(
+                    min(budget, _sep_budget - time.perf_counter()) if _have else budget
+                ),
                 build_deadline=_build_deadline,
+                abort_deadline=_sep_budget if _have else None,
+                round_deadline=_sep_budget if _have else None,
                 rigorous_only=True,
             )
             if node_res.lower_bound is not None and np.isfinite(node_res.lower_bound):
@@ -13376,6 +13379,68 @@ def _scoped_deep_recursion(fn: _F) -> _F:
                 if worker_state.get("enforced"):
                     _CALLBACK_ENFORCEMENT.enforced = True
                 _CALLBACK_FAILURES.failures.extend(worker_state.get("failures", ()))
+
+    return cast(_F, wrapper)
+
+
+# Backport of jkitchin/discopt#2403 for #2401 (python/cpython#142183). A hot call
+# crossing a 16 KiB frame-stack boundary can map and unmap a chunk on every
+# invocation. Reserve a larger frame once on the thread that runs the solve.
+# CPython doubles the chunk until it fits the frame plus 1,000 slots
+# (Python/pystate.c). On 64-bit builds, (7,200 + 1,000) * 8 just exceeds
+# 64 KiB, giving a 128 KiB chunk with about 72 KiB left for the solve.
+# co_stacksize reserves the extra slots without writing to them.
+_FRESH_CHUNK_FRAME_SLOTS = 7200
+_FRESH_CHUNK = threading.local()
+
+
+def _stack_chunks_thrash(
+    implementation: str = sys.implementation.name,
+    version: tuple[int, ...] = tuple(sys.version_info[:3]),
+) -> bool:
+    """True on the CPython versions with python/cpython#142183's per-call chunk unmap."""
+    if implementation != "cpython":
+        return False
+    v = tuple(version)
+    if v < (3, 13):
+        return True
+    if v[:2] == (3, 13):
+        return v < (3, 13, 13)
+    if v[:2] == (3, 14):
+        return v < (3, 14, 4)
+    return False
+
+
+def _fresh_chunk_call(fn, args, kwargs):
+    return fn(*args, **kwargs)
+
+
+_fresh_chunk_call.__code__ = _fresh_chunk_call.__code__.replace(
+    co_stacksize=_FRESH_CHUNK_FRAME_SLOTS
+)
+
+
+def _runs_in_fresh_stack_chunk(fn: _F) -> _F:
+    """Innermost wrapper on ``solve_model``: run the solve in its own frame-stack chunk.
+
+    See the #2401 note above. Only the outermost solve on a thread is moved: a nested
+    sub-solve (RENS, a probe) runs above the outer one, in the same chunk.
+    Innermost, so the solve body runs in the chunk on whichever thread executes it
+    (``_scoped_deep_recursion`` may hand it to a worker thread). A no-op on
+    interpreters without the bug.
+    """
+    if not _stack_chunks_thrash():
+        return fn
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        if getattr(_FRESH_CHUNK, "active", False):
+            return fn(*args, **kwargs)
+        _FRESH_CHUNK.active = True
+        try:
+            return _fresh_chunk_call(fn, args, kwargs)
+        finally:
+            _FRESH_CHUNK.active = False
 
     return cast(_F, wrapper)
 
@@ -15023,6 +15088,7 @@ if _PARTITION_PATTERNS:
 @_scoped_highs_options
 @_scoped_strategy
 @_debug_outermost_solve
+@_runs_in_fresh_stack_chunk
 def solve_model(
     model: Model,
     time_limit: float = 3600.0,
@@ -15839,8 +15905,8 @@ def solve_model(
 
         Sound by construction: no incumbent exists yet at any call site (every
         earlier path that finds one returns it), and an absent bound claims
-        nothing. ``DISCOPT_PRESOLVE_DEADLINE=0`` turns these checkpoints off with
-        the rest of the pre-solve deadline (an A/B lever, not a mode).
+        nothing. ``DISCOPT_PRESOLVE_DEADLINE=0`` disables the presolve checkpoints.
+        A failed convex NLP still needs time for its spatial retry (#1507).
         """
         if not _spent_checkpoints_on or _remaining_budget() > 0.0:
             return None
@@ -16062,6 +16128,7 @@ def solve_model(
             gap_tolerance=gap_tolerance,
             max_nodes=max_nodes,
             root_cut_rounds=int(kwargs.get("lp_spatial_cut_rounds", 0)),
+            deadline=model._solve_deadline,
         )
         if _lps is not None:
             return SolveResult(
@@ -19394,6 +19461,7 @@ def solve_model(
         nlp_solver = "pounce"
 
     # --- Convex NLP fast path: skip B&B for convex continuous problems ---
+    result = None
     if (
         _pure_continuous
         and _pure_continuous_convexity_known
@@ -19417,6 +19485,16 @@ def solve_model(
         )
         result.convex_fast_path = True
         if result.status == "optimal":
+            return result
+        if result.status == "error" and result.x is None:
+            # #1507 always retries. Enforce the solve deadline here and at root
+            # FBBT even when the optional presolve checkpoints were disabled.
+            _spent_checkpoints_on = True
+            _spent = _budget_spent_result("the spatial retry")
+            if _spent is not None:
+                return _with_failed_nlp_diagnostics(_spent, result)
+        elif _remaining_budget() <= 0.0:
+            # Keep a tightening proof, screened point or limited iterate.
             return result
         # The convex NLP may fail to certify for two reasons handled here.
         from discopt._relax.factorable_reform import has_clearable_denominator
@@ -19670,6 +19748,9 @@ def solve_model(
 
     _spent = _budget_spent_result("root FBBT")
     if _spent is not None:
+        # Classifying the spatial retry can spend the rest of the budget.
+        if result is not None and result.status == "error" and result.x is None:
+            return _with_failed_nlp_diagnostics(_spent, result)
         return _spent
     # --- Extract variable info ---
     n_vars, lb, ub, int_offsets, int_sizes = _extract_variable_info(model)
@@ -22333,7 +22414,7 @@ def solve_model(
                 batch_ids,
                 n_vars,
                 _active_cb,
-                opts,
+                {**opts, _POUNCE_BATCH_DEADLINE: t_start + time_limit},
                 batch_psols=batch_psols,
                 multistart=_POUNCE_BATCH_MULTISTART,
                 convex=_model_is_convex,
@@ -23572,17 +23653,14 @@ def solve_model(
                     best_root_obj = result_lbs[i]
                     best_root_idx = i
             if best_root_idx is not None and _root_heur_nlp_entry_ok(evaluator):
+                feasibility_pump = None
                 try:
-                    from discopt._relax.primal_heuristics import feasibility_pump
-
+                    feasibility_pump = _RootPump(model, evaluator, _fp_stage_deadline)
                     _t_fp = time.perf_counter()
-                    fp_sol = feasibility_pump(
-                        model,
+                    fp_sol = feasibility_pump.project(
                         result_sols[best_root_idx],
                         max_rounds=5,
                         backend=_resolve_heuristic_backend(nlp_solver),
-                        evaluator=evaluator,
-                        deadline=_fp_stage_deadline,
                     )
                     _observe_heur_nlp(time.perf_counter() - _t_fp)
                     if fp_sol is not None:
@@ -23615,19 +23693,15 @@ def solve_model(
                 # enforces strict improvement), so a worse seed can never regress
                 # the reported solution.
                 if (
-                    _mc_lp_relaxer is not None
+                    feasibility_pump is not None
+                    and _mc_lp_relaxer is not None
                     and not _model_is_convex
                     and _root_heur_nlp_entry_ok(_active_evaluator)
                 ):
                     # Taken BEFORE the try: ``_observe_heur_nlp`` in the
-                    # ``finally`` reads it unconditionally, so an exception from
-                    # the import itself (which is a real possibility — one broke
-                    # this in review) turned a clean failure into an
-                    # ``UnboundLocalError`` from the cleanup path.
+                    # ``finally`` reads it even if preparing the seed fails.
                     _t_relax = time.perf_counter()
                     try:
-                        from discopt._relax.primal_heuristics import feasibility_pump
-
                         _relax_opts = dict(opts)
                         _relax_opts["max_wall_time"] = max(
                             _DEADLINE_NODE_FLOOR_S,
@@ -23653,13 +23727,10 @@ def solve_model(
                             and _root_relax.status
                             in (SolveStatus.OPTIMAL, SolveStatus.ITERATION_LIMIT)
                         ):
-                            fp_sol2 = feasibility_pump(
-                                model,
+                            fp_sol2 = feasibility_pump.project(
                                 np.asarray(_root_relax.x, dtype=float),
                                 max_rounds=5,
                                 backend=_resolve_heuristic_backend(nlp_solver),
-                                evaluator=evaluator,
-                                deadline=_fp_stage_deadline,
                             )
                             if fp_sol2 is not None:
                                 fp_obj2 = float(evaluator.evaluate_objective(fp_sol2))
@@ -23776,6 +23847,9 @@ def solve_model(
                                 logger.info("Fractional diving found incumbent: obj=%.6g", _obj_dv)
                     except Exception as e:
                         logger.debug("Fractional diving failed: %s", e)
+
+                if feasibility_pump is not None:
+                    feasibility_pump.offer_reserve(_inject_incumbent, cl_list, cu_list)
 
             # --- Continuous stratified multistart (issue #188) ---
             # Pure-continuous nonconvex models are the one class the heuristic
@@ -26139,6 +26213,38 @@ def _default_nlp_solver() -> str:
     return "ipm"
 
 
+class _RootPump:
+    """Keep failed projections from both root seeds until after the normal dive."""
+
+    def __init__(self, model, evaluator, deadline):
+        from discopt._relax.primal_heuristics import feasibility_pump
+
+        self.evaluator = evaluator
+        self.deadline = deadline
+        self.reserve: list[Callable] = []
+        self.project = functools.partial(
+            feasibility_pump, model, evaluator=evaluator, deadline=deadline, reserve=self.reserve
+        )
+
+    def offer_reserve(self, inject, cl, cu):
+        # Use the same caller checks and strict-improvement gate as ordinary
+        # points. The spatial driver also screens callbacks through inject.
+        for verify in self.reserve:
+            try:
+                point, obj = verify()
+                if point is None or not np.isfinite(obj) or obj >= _SENTINEL_THRESHOLD:
+                    continue
+                if time.perf_counter() >= self.deadline:
+                    break
+                if cl and not _check_constraint_feasibility(self.evaluator, point, cl, cu):
+                    continue
+                if time.perf_counter() < self.deadline and inject(point, obj):
+                    logger.info("Feasibility pump reserve incumbent: obj=%.6g", obj)
+            except Exception as exc:
+                logger.debug("Feasibility pump reserve failed: %s", exc)
+        self.reserve.clear()
+
+
 def _resolve_heuristic_backend(nlp_solver: str) -> Optional[Callable]:
     """Resolve the NLP backend for primal heuristics, honoring ``nlp_solver``.
 
@@ -27752,7 +27858,12 @@ def _pounce_point_quality(evaluator, x: np.ndarray) -> tuple[float, float]:
 
 
 def _pounce_midpath_continuation(
-    evaluator, first, solve_nlp_pounce, opts: dict, solve_kwargs: dict, options: Optional[dict]
+    evaluator,
+    first,
+    solve_nlp_pounce,
+    opts: _ContinuousNLPOptions,
+    solve_kwargs: dict,
+    options: Optional[dict],
 ):
     """Continue a mid-path POUNCE solve from its own point, rows rescaled there.
 
@@ -27789,7 +27900,13 @@ def _pounce_midpath_continuation(
         zu=first.bound_multipliers_upper,
         mu=float((first.kkt or {})["barrier_parameter"]),
     )
-    second = solve_nlp_pounce(scaled, x, options=opts, warm_start=warm, **solve_kwargs)
+    try:
+        # Scaling and the warm start use the same clock as the first solve.
+        opts.refresh_wall_time()
+        second = solve_nlp_pounce(scaled, x, options=opts, warm_start=warm, **solve_kwargs)
+    except _ContinuousNLPOptions.Expired:
+        # No second solve started, so only the first report counts.
+        return first, False
     # #1985: whichever call's answer is published, its report carries both calls'
     # counts and their total -- the continuation's work is not hidden.
     reports = [first.solve_report, second.solve_report]
@@ -27828,6 +27945,36 @@ def _pounce_midpath_continuation(
     second.wall_time += first.wall_time
     tol = float(opts.get("tol", 1e-8))
     return second, second.raw_status == 0 and not _pounce_midpath(second, tol)
+
+
+def _with_failed_nlp_diagnostics(spent: SolveResult, failed: SolveResult) -> SolveResult:
+    """Keep the failed attempt's diagnostics when no time remains for spatial search."""
+    logger.warning("No time for a spatial retry after %s", failed.error)
+    spent.last_iterate = failed.last_iterate
+    spent.last_iterate_violation = failed.last_iterate_violation
+    spent.solve_report = failed.solve_report
+    spent.kkt = failed.kkt
+    return spent
+
+
+def _continuous_deadline(t_start: float, time_limit: float) -> float:
+    """Share the caller's deadline through setup, dispatch and dual recovery."""
+    deadline = t_start + float(time_limit)
+    if (outer := _polar_current_deadline()) is not None:
+        deadline = min(deadline, outer)
+    return deadline
+
+
+def _unstarted_continuous(t_start, jax_time):
+    wall = time.perf_counter() - t_start
+    return SolveResult(
+        status="time_limit",
+        wall_time=wall,
+        root_time=wall,
+        jax_time=jax_time,
+        python_time=wall - jax_time,
+        gap_certified=False,
+    )
 
 
 def _solve_continuous(
@@ -27886,6 +28033,8 @@ def _solve_continuous(
         nlp_solver = _default_nlp_solver()
 
     t_jax_start = time.perf_counter()
+    if t_jax_start >= _continuous_deadline(t_start, time_limit):
+        return _unstarted_continuous(t_start, 0.0)
     evaluator = _make_evaluator(model)
     jax_time = time.perf_counter() - t_jax_start
 
@@ -27893,6 +28042,8 @@ def _solve_continuous(
     lb = np.asarray(raw_lb, dtype=np.float64).copy()
     ub = np.asarray(raw_ub, dtype=np.float64).copy()
     if tighten_bounds:
+        if time.perf_counter() >= _continuous_deadline(t_start, time_limit):
+            return _unstarted_continuous(t_start, jax_time)
         tightened_lb, tightened_ub, nonlinear_infeasible = _apply_nonlinear_tightening_with_status(
             model, lb, ub
         )
@@ -27908,6 +28059,12 @@ def _solve_continuous(
             jax_time=jax_time,
             python_time=wall_time - jax_time,
         )
+
+    # Tightening has already returned any proof. Completing a lifted start
+    # can require several constraint evaluations, so check the clock first.
+    if time.perf_counter() >= _continuous_deadline(t_start, time_limit):
+        return _unstarted_continuous(t_start, jax_time)
+
     lb, ub = tightened_lb, tightened_ub
     lb_clipped, ub_clipped = _clip_start_box(lb, ub)
     if initial_point is not None:
@@ -27971,10 +28128,10 @@ def _solve_continuous(
     if ipopt_options:
         opts.update(ipopt_options)
 
-    # Pass remaining time budget to NLP solver so stalled subproblems
-    # don't run unbounded (see issue #5).
-    remaining = time_limit - (time.perf_counter() - t_start)
-    opts["max_wall_time"] = max(remaining, 0.1)
+    # Start preparation may have spent the budget before block setup.
+    remaining = _continuous_deadline(t_start, time_limit) - time.perf_counter()
+    if remaining <= 0.0:
+        return _unstarted_continuous(t_start, jax_time)
 
     constraint_bounds = None
 
@@ -28033,28 +28190,36 @@ def _solve_continuous(
                     lagrange=np.asarray(pounce_warm_start.lagrange) / row_scaled._s,
                 )
 
+    # Recheck after block resolution, warm-start preparation and scaling.
+    # The backend checks the same deadline again just before the native solve.
     t_jax_start = time.perf_counter()
-    if nlp_solver == "pounce":
-        from discopt.solvers.nlp_pounce import solve_nlp as solve_nlp_pounce
-
-        nlp_result = solve_nlp_pounce(
-            backend_evaluator,
-            x0,
-            constraint_bounds=constraint_bounds,
-            options=opts,
-            block_structure=pounce_block_structure,
-            warm_start=pounce_warm_start,
-            solve_report=True,
-            problem_scaling=pounce_scaling,
+    try:
+        opts = _ContinuousNLPOptions(
+            opts, _continuous_deadline(t_start, time_limit), pounce=nlp_solver == "pounce"
         )
-    else:
-        # "ipm"/"sparse_ipm" resolve to POUNCE upstream (the JAX IPM is retired);
-        # only "ipopt"/"cyipopt" reach this branch.
-        from discopt.solvers.nlp_ipopt import solve_nlp
+        if nlp_solver == "pounce":
+            from discopt.solvers.nlp_pounce import solve_nlp as solve_nlp_pounce
 
-        nlp_result = solve_nlp(
-            backend_evaluator, x0, constraint_bounds=constraint_bounds, options=opts
-        )
+            nlp_result = solve_nlp_pounce(
+                backend_evaluator,
+                x0,
+                constraint_bounds=constraint_bounds,
+                options=opts,
+                block_structure=pounce_block_structure,
+                warm_start=pounce_warm_start,
+                solve_report=True,
+                problem_scaling=pounce_scaling,
+            )
+        else:
+            # "ipm"/"sparse_ipm" resolve to POUNCE upstream (the JAX IPM is retired);
+            # only "ipopt"/"cyipopt" reach this branch.
+            from discopt.solvers.nlp_ipopt import solve_nlp
+
+            nlp_result = solve_nlp(
+                backend_evaluator, x0, constraint_bounds=constraint_bounds, options=opts
+            )
+    except _ContinuousNLPOptions.Expired:
+        return _unstarted_continuous(t_start, jax_time)
     jax_time += time.perf_counter() - t_jax_start
     if row_scaled is not None:
         # Every judgement of the point below (duals, certificate, verify) is made
@@ -28074,17 +28239,16 @@ def _solve_continuous(
             _POUNCE_MIDPATH_FACTOR,
         )
         converged = False
-        remaining = time_limit - (time.perf_counter() - t_start)
-        # Below the floor there is no budget for a meaningful continuation; the
-        # first point stands, unconverged (local_limit). The continuation gets
-        # exactly ``remaining`` -- no padding past the caller's deadline.
+        # Apply the continuation floor to the effective budget. Keep the
+        # deadline available through row scaling and native dispatch.
+        remaining = opts.time_left(required=False)
         if remaining >= _POUNCE_MIDPATH_MIN_CONTINUATION_TIME:
             t_cont = time.perf_counter()
             nlp_result, converged = _pounce_midpath_continuation(
                 unscaled_evaluator,
                 nlp_result,
                 solve_nlp_pounce,
-                {**opts, "max_wall_time": remaining},
+                opts,
                 {
                     "constraint_bounds": constraint_bounds,
                     "block_structure": pounce_block_structure,
@@ -28170,7 +28334,7 @@ def _solve_continuous(
             constraint_duals=constraint_duals,
             bound_duals_lower=bound_duals_lower,
             bound_duals_upper=bound_duals_upper,
-            deadline=t_start + time_limit,
+            deadline=opts.deadline,
         )
 
     _gap_certified = True
@@ -28266,7 +28430,7 @@ def _solve_continuous(
                 constraint_duals=constraint_duals,
                 bound_duals_lower=bound_duals_lower,
                 bound_duals_upper=bound_duals_upper,
-                deadline=t_start + time_limit,
+                deadline=opts.deadline,
             )
 
     # Root-node certification metrics (cert:T0.1). This path has no B&B tree —
@@ -28427,7 +28591,7 @@ def _solve_continuous(
         if _tw_state is not None and _tw_state.acted:
             from discopt._relax.convexity.termwise import verified_bound
 
-            _tw_bound = (verified_bound(model, nlp_result.x, t_start+time_limit)
+            _tw_bound = (verified_bound(model, nlp_result.x, opts.deadline)
                          if nlp_result.x is not None else None)
             _tw_sign = -1 if model._objective.sense == ObjectiveSense.MAXIMIZE else 1
             # A paid bound above the incumbent contradicts its allowances; the
@@ -28932,9 +29096,9 @@ def _solve_pounce_route(
     midpath: list = []
     result = _solve_continuous(
         model,
-        _remaining(),
+        time_limit,
         options,
-        time.perf_counter(),
+        t_start,
         "pounce",
         initial_point=initial_point,
         warm_start=warm_start,
@@ -29648,7 +29812,7 @@ def _solve_nlp_bb(
                 batch_ids,
                 n_vars,
                 constraint_bounds,
-                opts,
+                {**opts, _POUNCE_BATCH_DEADLINE: t_start + time_limit},
                 batch_psols=batch_psols,
                 multistart=_POUNCE_BATCH_MULTISTART,
                 convex=_model_is_convex,
@@ -30057,21 +30221,17 @@ def _solve_nlp_bb(
                         logger.debug("RENS failed: %s", e)
 
                 # --- Feasibility pump (fallback when RENS does not apply) ---
+                feasibility_pump = None
                 if not _root_incumbent:
                     try:
-                        from discopt._relax.primal_heuristics import feasibility_pump
-
-                        fp_sol = feasibility_pump(
-                            model,
+                        # #1153: the reserve shares the pump's original stage deadline.
+                        feasibility_pump = _RootPump(
+                            model, evaluator, _finder_stage_deadline(t_start + time_limit)
+                        )
+                        fp_sol = feasibility_pump.project(
                             result_sols[best_root_idx],
                             max_rounds=5,
                             backend=_resolve_heuristic_backend(nlp_solver),
-                            evaluator=evaluator,
-                            # #1153: same class as the ``solve_model`` finder
-                            # stage — this pump was handed the whole SOLVE
-                            # deadline, so what it costs was set by the caller's
-                            # time_limit rather than by the stage.
-                            deadline=_finder_stage_deadline(t_start + time_limit),
                         )
                         if fp_sol is not None:
                             fp_obj = float(evaluator.evaluate_objective(fp_sol))
@@ -30122,6 +30282,9 @@ def _solve_nlp_bb(
                                 logger.info("NLP-BB fractional diving incumbent: obj=%.6g", dv_obj)
                     except Exception as e:
                         logger.debug("Fractional diving failed: %s", e)
+
+                if feasibility_pump is not None:
+                    feasibility_pump.offer_reserve(tree.inject_incumbent, cl_list, cu_list)
 
         # --- User callbacks ---
         # INT-1 (#413): the NLP-BB path cannot honor a callback that rejects an
@@ -31361,6 +31524,37 @@ def _solve_node_nlp(
     return _solve_node_nlp_ipopt(evaluator, x0, node_lb, node_ub, constraint_bounds, options)
 
 
+# A private key keeps the batch deadline distinct from user options and
+# preserves the pinned callback signatures. Only the node proxy carries it
+# into the serial backend. It is never a POUNCE option.
+_POUNCE_BATCH_DEADLINE = object()
+
+
+def _pounce_wave_options(options):
+    """Anchor the wave before preparing its shared constraint bounds (#2956)."""
+    options = dict(options)
+    caller_limit = options.get("max_wall_time")
+    if not caller_limit or caller_limit <= 0:
+        caller_limit = 30.0
+    _batch_deadline = time.perf_counter() + caller_limit
+    if _POUNCE_BATCH_DEADLINE in options:
+        # Propagation can spend the allowance sampled at iteration start.
+        _batch_deadline = min(_batch_deadline, options[_POUNCE_BATCH_DEADLINE])
+        options["max_wall_time"] = _batch_deadline - time.perf_counter()
+    options[_POUNCE_BATCH_DEADLINE] = _batch_deadline
+    return options
+
+
+def _pounce_retry_options(options, deadline):
+    """Charge preparation, earlier starts and polishing to the same wave (#2956)."""
+    if deadline is None:
+        return options
+    left = deadline - time.perf_counter()
+    if left <= 0.0:
+        return None
+    return {**options, "max_wall_time": min(left, options["max_wall_time"])}
+
+
 def _solve_node_nlp_pounce(
     evaluator: NLPEvaluator,
     x0: np.ndarray,
@@ -31403,8 +31597,9 @@ def _solve_node_nlp_pounce(
     # by enforcing a per-node wall time limit. Cap at 30s per node, but
     # also respect the remaining global budget passed via options (issue #5).
     opts = dict(options)
+    proxy._pounce_batch_deadline = opts.pop(_POUNCE_BATCH_DEADLINE, None)
     caller_limit = opts.get("max_wall_time", 30.0)
-    if caller_limit <= 0:
+    if not caller_limit or caller_limit <= 0:
         caller_limit = 30.0
     opts["max_wall_time"] = min(30.0, caller_limit)
 
@@ -31425,6 +31620,12 @@ def _solve_node_nlp_pounce(
                 cone_deadline, time.perf_counter()+attempt_opts["max_wall_time"]
             )
         try:
+            if proxy._pounce_batch_deadline is not None:
+                attempt_opts = _pounce_retry_options(attempt_opts, proxy._pounce_batch_deadline)
+                if attempt_opts is None:
+                    return NLPResult(
+                        status=SolveStatus.TIME_LIMIT, x=start, objective=_INFEASIBILITY_SENTINEL
+                    )
             return solve_nlp_pounce(
                 proxy,  # type: ignore[arg-type]
                 start,
@@ -31518,6 +31719,32 @@ def _solve_node_nlp_pounce(
     return result
 
 
+def _pounce_warm_start(parent, lb, ub, midpoint):
+    if parent is None:
+        return midpoint
+    point = np.asarray(parent, dtype=np.float64)
+    return midpoint if np.any(np.isnan(point)) else np.clip(point, lb, ub)
+
+
+def _unstarted_pounce_batch(batch_ids, batch_lb, batch_ub, batch_psols, n_vars):
+    """Leave every box open and keep its start in evaluator order (#2956)."""
+    size = len(batch_ids)
+    points = np.empty((size, n_vars), dtype=np.float64)
+    for i in range(size):
+        lb = np.asarray(batch_lb[i], dtype=np.float64)
+        ub = np.asarray(batch_ub[i], dtype=np.float64)
+        lo, hi = _clip_start_box(lb, ub)
+        parent = None if batch_psols is None else batch_psols[i]
+        points[i] = _pounce_warm_start(parent, lb, ub, 0.5 * (lo + hi))
+    return (
+        np.array(batch_ids, dtype=np.int64),
+        np.full(size, _INFEASIBILITY_SENTINEL, dtype=np.float64),
+        points,
+        np.zeros(size, dtype=bool),
+        np.ones(size, dtype=bool),
+    )
+
+
 def _solve_batch_pounce(
     evaluator,
     batch_lb,
@@ -31588,6 +31815,10 @@ def _solve_batch_pounce(
     n_batch = len(batch_ids)
     m = evaluator.n_constraints
 
+    options = _pounce_wave_options(options)
+    if time.perf_counter() >= options[_POUNCE_BATCH_DEADLINE]:
+        return _unstarted_pounce_batch(batch_ids, batch_lb, batch_ub, batch_psols, n_vars)
+
     # Constraint bounds are shared across nodes; only variable bounds vary.
     if constraint_bounds is not None:
         cl = np.array([b[0] for b in constraint_bounds], dtype=np.float64)
@@ -31607,13 +31838,14 @@ def _solve_batch_pounce(
     for k in ("max_iter", "tol", "acceptable_tol"):
         if options.get(k) is not None:
             batch_opts[k] = options[k]
-    caller_limit = options.get("max_wall_time", 30.0)
+    caller_limit = options.get("max_wall_time")
+    _batch_deadline = options[_POUNCE_BATCH_DEADLINE]
     if not caller_limit or caller_limit <= 0:
+        # With no caller budget the wave has a stall guard, and each
+        # serial retry keeps its own independent guard.
         caller_limit = 30.0
+        del options[_POUNCE_BATCH_DEADLINE]
     batch_opts["max_wall_time"] = min(30.0, caller_limit)
-    # The caller's ``max_wall_time`` is what is left of its budget; the whole
-    # wave, not each instance, must end by then.
-    _batch_deadline = time.perf_counter() + caller_limit
 
     # Multistart only helps escape weak local minima on nonconvex nodes.
     do_multistart = bool(multistart) and not convex
@@ -31625,6 +31857,8 @@ def _solve_batch_pounce(
     # no JAX callbacks. ``native_base`` is None (→ JAX callback Problems) when the
     # model has no usable .nl representation. Result vectors come back in .nl
     # column order and are mapped to evaluator order via ``to_eval_order``.
+    if time.perf_counter() >= _batch_deadline:
+        return _unstarted_pounce_batch(batch_ids, batch_lb, batch_ub, batch_psols, n_vars)
     native_base = None
     if _native_nlp_enabled(options):
         from discopt.solvers.nlp_native import get_native_base
@@ -31678,11 +31912,8 @@ def _solve_batch_pounce(
         midpoint = 0.5 * (lb_c + ub_c)
 
         # Warm start: parent solution clipped into child bounds, else midpoint.
-        if batch_psols is not None:
-            psol_i = np.asarray(batch_psols[i], dtype=np.float64)
-            warm = np.clip(psol_i, node_lb, node_ub) if not np.any(np.isnan(psol_i)) else midpoint
-        else:
-            warm = midpoint
+        psol_i = None if batch_psols is None else batch_psols[i]
+        warm = _pounce_warm_start(psol_i, node_lb, node_ub, midpoint)
 
         if do_multistart:
             span = np.maximum(ub_c - lb_c, 0.0)
@@ -31692,6 +31923,10 @@ def _solve_batch_pounce(
             node_starts = [warm]
 
         for x0 in node_starts:
+            if time.perf_counter() >= _batch_deadline:
+                return _unstarted_pounce_batch(
+                    batch_ids, batch_lb, batch_ub, batch_psols, n_vars
+                )
             if native_base is not None:
                 # Native .nl problem: a per-node bound variant (shares the parsed
                 # DAG / AD tapes). Bounds and start go in .nl column order.
@@ -31703,6 +31938,10 @@ def _solve_batch_pounce(
                 # pure/reentrant.
                 proxy = _BoundOverrideEvaluator(evaluator, node_lb, node_ub)
                 callbacks = _make_pounce_callbacks(proxy)
+                if time.perf_counter() >= _batch_deadline:
+                    return _unstarted_pounce_batch(
+                        batch_ids, batch_lb, batch_ub, batch_psols, n_vars
+                    )
                 problems.append(
                     pounce.Problem(
                         n=n_vars,
@@ -31758,13 +31997,19 @@ def _solve_batch_pounce(
             warm0 = x0s[i * n_starts]
             if native_base is not None:
                 warm0 = native_base.to_eval_order(warm0)
+            batch_opts = _pounce_retry_options(options, options.get(_POUNCE_BATCH_DEADLINE))
+            if batch_opts is None:
+                # The failure sentinel leaves this box open. Preserve a valid
+                # placeholder in evaluator order, as for an unstarted chunk.
+                result_sols[i] = warm0
+                continue
             res = _solve_node_nlp_pounce(
                 evaluator,
                 warm0,
                 node_lb,
                 node_ub,
                 constraint_bounds,
-                options,
+                batch_opts,
                 convex=convex,
             )
             result_sols[i] = np.asarray(res.x, dtype=np.float64)
@@ -31822,6 +32067,12 @@ def _solve_batch_pounce(
             # Try one boosted polish re-solve from the stalled iterate before
             # giving up trust (P0.3 polish-retry); only OPTIMAL restores it.
             if convex and best_status != SolveStatus.OPTIMAL:
+                batch_opts = _pounce_retry_options(
+                    options, options.get(_POUNCE_BATCH_DEADLINE)
+                )
+                if batch_opts is None:
+                    trusted[i] = False
+                    continue
                 node_lb_i, node_ub_i = node_bounds[i]
                 polish = _solve_node_nlp_pounce(
                     evaluator,
@@ -31829,7 +32080,10 @@ def _solve_batch_pounce(
                     node_lb_i,
                     node_ub_i,
                     constraint_bounds,
-                    {**options, "max_iter": max(3 * int(options.get("max_iter") or 1000), 3000)},
+                    {
+                        **batch_opts,
+                        "max_iter": max(3 * int(options.get("max_iter") or 1000), 3000),
+                    },
                 )
                 if (
                     polish.status == SolveStatus.OPTIMAL

@@ -551,6 +551,10 @@ def _verified_free_column_bound(milp, time_limit: Optional[float]):
         np.concatenate([hi, np.full(m, np.inf)]),
         obj_const=float(milp._obj_offset),
     )
+    if milp._tightening_deadline is not None:
+        time_limit = milp._tightening_deadline - time.perf_counter()
+        if time_limit <= 0.0:
+            return None, None
     out = solve_lp_std(sf, time_limit=time_limit)
     if out.status != "optimal" or out.bound is None or not np.isfinite(out.bound):
         return None, None
@@ -616,8 +620,16 @@ class MccormickLPRelaxer:
         rlt_cuts: bool = False,
         rlt_level1: bool = False,
         build_incremental: bool = True,
+        deadline: Optional[float] = None,
+        optional_tightening: bool = False,
     ) -> None:
         self._model = model
+        # Both the incremental validation builds and the lazy lift probe must
+        # fit inside the solve and the caller's own grant (#2394).
+        self._caller_deadline = deadline
+        # The fallback can forgo this entire candidate only if it already
+        # has a valid bound. Other node LPs retain their usual grace.
+        self._tightening_deadline = self._solve_deadline if optional_tightening else None
         self._terms: NonlinearTerms = classify_nonlinear_terms(model)
         # #1978: the MODEL's own bilinear pairs / monomials (flat original
         # columns) for the Python tree's spatial branching score. Not the
@@ -884,9 +896,9 @@ class MccormickLPRelaxer:
             # and passes it. Handing this call site a guessed box would be worse
             # than the default — the boxes must be reachable, and only the caller
             # knows what it tightened.
-            _inc = IncrementalMcCormickLP(model, self._terms)
-            if _inc.ok:
-                self._inc = _inc
+            self._inc = IncrementalMcCormickLP(model, self._terms, deadline=self._solve_deadline)
+            if not self._inc.ok:
+                self._inc = None
 
         # Composite convex/concave OA lift detection is LAZY (see
         # ``_model_has_composite_lift``): computed at most once, and only the first
@@ -921,20 +933,41 @@ class MccormickLPRelaxer:
                     return False
         return True
 
+    @property
+    def _solve_deadline(self) -> Optional[float]:
+        # A first incumbent can extend the solve between setup and the
+        # first lazy lift probe. The caller's own grant still caps it.
+        live = getattr(self._model, "_solve_deadline", None)
+        if live is None or (self._caller_deadline is not None and self._caller_deadline < live):
+            return self._caller_deadline
+        return live
+
+    def _tightening_expired(self) -> bool:
+        return (
+            self._tightening_deadline is not None
+            and time.perf_counter() >= self._tightening_deadline
+        )
+
     def _model_has_composite_lift(self) -> bool:
         """Whether the model carries a composite convex/concave OA lift whose
         Kelley tightening the incremental fast path would drop. Computed once and
         cached; only ever called from the fast-path bound-neutrality guard, so its
         one probe build stays off every other relaxer's hot path."""
         if self._has_composite_lift_cache is None:
-            self._has_composite_lift_cache = False
-            # #1520: no except. ``build_uniform_relaxation`` is the same builder every node uses
-            # and has no documented decline; a raise is a defect, not "no composite lift".
             from discopt._relax.model_utils import flat_variable_bounds
-            from discopt._relax.uniform_relax import build_uniform_relaxation
+            from discopt._relax.uniform_relax import (
+                RelaxationBuildAborted,
+                build_uniform_relaxation,
+            )
 
             _flb, _fub = flat_variable_bounds(self._model)
-            _probe = build_uniform_relaxation(self._model, box=(_flb, _fub))
+            try:
+                _probe = build_uniform_relaxation(
+                    self._model, box=(_flb, _fub), abort_deadline=self._solve_deadline
+                )
+            except RelaxationBuildAborted:
+                # Decline the fast path. A later probe can still determine the answer.
+                return True
             self._has_composite_lift_cache = bool(_probe.composite_multivar_specs)
         return self._has_composite_lift_cache
 
@@ -1150,6 +1183,8 @@ class MccormickLPRelaxer:
             if (self._inc_warm_basis is not None and self._inc_basis_nrows == nrows)
             else None
         )
+        if self._tightening_expired():
+            return MccormickLPResult(status="time_limit")
         _solved = inc.solve_assembled_full(
             A,
             b,
@@ -1157,6 +1192,7 @@ class MccormickLPRelaxer:
             in_basis=in_basis,
             return_cert=want_marginals,
             time_limit=_lp_budget(),
+            deadline=self._tightening_deadline,
         )
         if want_marginals:
             status, bound, x_full, basis, farkas_certified, cert = _solved
@@ -1240,7 +1276,10 @@ class MccormickLPRelaxer:
                     c_x,
                     _c_basis,
                     c_farkas,
-                ) = inc.solve_assembled_full(A, b, bounds, in_basis=None, time_limit=_lp_budget())
+                ) = inc.solve_assembled_full(
+                    A, b, bounds, in_basis=None, time_limit=_lp_budget(),
+                    deadline=self._tightening_deadline,
+                )
                 if c_status == "optimal" and c_bound is not None and np.isfinite(c_bound):
                     x_orig = np.asarray(c_x, dtype=np.float64)[: self._n_orig]
                     return MccormickLPResult(status="optimal", lower_bound=float(c_bound), x=x_orig)
@@ -1252,6 +1291,8 @@ class MccormickLPRelaxer:
             # the equilibration re-verify, which fathoms ONLY on a verified Farkas
             # ray and otherwise defers to the cold rebuild (never trusts an
             # uncertified infeasible — see :meth:`_reverify_incremental_infeasible`).
+            if self._tightening_expired():
+                return MccormickLPResult(status="time_limit")
             return self._reverify_incremental_infeasible(inc, A, b, bounds, time_limit=_lp_budget())
 
         # time_limit / unbounded / numerical error: no certified verdict — fall back
@@ -1303,6 +1344,8 @@ class MccormickLPRelaxer:
         # ``solve_assembled_full`` declines by status (``"other"`` -> ``None`` below).
         bl = [(float(bounds[i, 0]), float(bounds[i, 1])) for i in range(bounds.shape[0])]
         c2, a2, b2, bd2, col_scale = equilibrate_relaxation_lp(inc.c, a_csr, b, bl, None)
+        if self._tightening_expired():
+            return MccormickLPResult(status="time_limit")
         status, bound, x_s, _, farkas = inc.solve_assembled_full(
             a2,
             b2,
@@ -1310,6 +1353,7 @@ class MccormickLPRelaxer:
             in_basis=None,
             c_override=c2,
             time_limit=time_limit,
+            deadline=self._tightening_deadline,
         )
         if status == "infeasible":
             # Fathom ONLY on a verified Farkas ray; an uncertified infeasible is not a
@@ -1818,6 +1862,10 @@ class MccormickLPRelaxer:
             and not inherited_cuts
             and self._model_has_composite_lift()
         )
+        # The lift probe can exhaust the grant or abort before it can
+        # establish whether the fast path is valid.
+        if self._tightening_expired():
+            return MccormickLPResult(status="time_limit")
         if out_cuts is None and not self._rlt_strip_active:
             # #1009: the fast path needs its OWN anchor. The node-wide ``_deadline``
             # below is taken deliberately AFTER the cold build (see its comment), so
@@ -1852,6 +1900,8 @@ class MccormickLPRelaxer:
                     self._pool_stats["skipped_separations"] += 1
                 return _fast
 
+        if self._tightening_expired():
+            return MccormickLPResult(status="time_limit")
         try:
             # Issue #694 anytime build: ``build_deadline`` (a ``perf_counter`` time,
             # default None) truncates the cold relaxation build's constraint loop
@@ -2111,6 +2161,10 @@ class MccormickLPRelaxer:
                     self._pool_stats["inherited_rows"] += _pool_rows_appended
         _n_base_rows = 0 if milp._A_ub is None else _sparse_rows(milp._A_ub)
 
+        if self._tightening_expired():
+            return MccormickLPResult(status="time_limit")
+        if self._tightening_deadline is not None:
+            milp._tightening_deadline = _deadline
         res = milp.solve(
             time_limit=_remaining(), backend=self._backend, want_marginals=want_marginals
         )
@@ -2601,6 +2655,7 @@ class MccormickLPRelaxer:
 
         if (
             (bound is None or not np.isfinite(bound))
+            and not self._tightening_expired()
             and res.status == "optimal"
             and milp._integrality is None
             and (
@@ -2742,6 +2797,8 @@ class MccormickLPRelaxer:
         returned bound is always sound; a re-solve that is not ``optimal`` keeps the
         prior ``res`` (an exception is a defect and propagates, #1520).
         """
+        if deadline is not None and time.perf_counter() >= deadline:
+            return res
         if not _tuning().multilinear_separate:
             return res
         if res is None or res.status != "optimal" or res.x is None:
@@ -2787,11 +2844,13 @@ class MccormickLPRelaxer:
             rows: list[np.ndarray] = []
             rhs: list[float] = []
             for cols, prod_col in specs:
+                if deadline is not None and time.perf_counter() >= deadline:
+                    return res
                 lb = np.array([milp._bounds[c][0] for c in cols], dtype=np.float64)
                 ub = np.array([milp._bounds[c][1] for c in cols], dtype=np.float64)
                 xs = x[cols]
                 ws = float(x[prod_col])
-                for cut in separate_multilinear_envelope(lb, ub, xs, ws):
+                for cut in separate_multilinear_envelope(lb, ub, xs, ws, deadline=deadline):
                     row = np.zeros(n_total)
                     if cut.sense == "under":
                         # w >= a.x + b  ->  a.x - w <= -b
@@ -2807,15 +2866,13 @@ class MccormickLPRelaxer:
                         row[prod_col] += 1.0
                         rows.append(row)
                         rhs.append(float(cut.b))
-            if not rows:
+            if not rows or (deadline is not None and time.perf_counter() >= deadline):
                 break
             _append(rows, rhs)
-            _tl = (
-                None
-                if deadline is None
-                else max(deadline - time.perf_counter(), _SOLVE_DEADLINE_FLOOR_S)
-            )
-            new_res = milp.solve(time_limit=_tl, backend=self._backend)
+            left = None if deadline is None else deadline - time.perf_counter()
+            if left is not None and left <= 0.0:
+                break
+            new_res = milp.solve(time_limit=left, backend=self._backend)
             if new_res.status != "optimal" or new_res.objective is None:
                 break
             res = new_res
@@ -3653,6 +3710,8 @@ class MccormickLPRelaxer:
         existing ``x_i^2`` / ``x_i x_j`` auxiliary columns (no lifting). Sound at
         any round; a non-``optimal`` re-solve keeps the prior ``res``.
         """
+        if deadline is not None and time.perf_counter() >= deadline:
+            return res
         if not _tuning().edge_concave:
             return res
         if res is None or res.status != "optimal" or res.x is None:
@@ -3723,6 +3782,8 @@ class MccormickLPRelaxer:
             x = np.asarray(res.x, dtype=np.float64)
             rows, rhs = [], []
             for blk, cols_sq, cols_bl in specs:
+                if deadline is not None and time.perf_counter() >= deadline:
+                    return res
                 vi = list(blk.var_idxs)
                 blk_lb = lb[vi]
                 blk_ub = ub[vi]
@@ -3734,7 +3795,9 @@ class MccormickLPRelaxer:
                     q_star += coeff * x[cols_bl[key]]
                 for i, coeff in blk.lin.items():
                     q_star += coeff * x[i]
-                cut = separate_edge_concave_quadratic(blk, blk_lb, blk_ub, x_star, q_star)
+                cut = separate_edge_concave_quadratic(
+                    blk, blk_lb, blk_ub, x_star, q_star, deadline=deadline
+                )
                 if cut is None:
                     continue
                 A, B = cut
@@ -3763,15 +3826,13 @@ class MccormickLPRelaxer:
                         row[v] += -float(A[d])
                     rows.append(row)
                     rhs.append(float(B) - blk.const)
-            if not rows:
+            if not rows or (deadline is not None and time.perf_counter() >= deadline):
                 break
             _append(rows, rhs)
-            _tl = (
-                None
-                if deadline is None
-                else max(deadline - time.perf_counter(), _SOLVE_DEADLINE_FLOOR_S)
-            )
-            new_res = milp.solve(time_limit=_tl, backend=self._backend)
+            left = None if deadline is None else deadline - time.perf_counter()
+            if left is not None and left <= 0.0:
+                break
+            new_res = milp.solve(time_limit=left, backend=self._backend)
             if new_res.status != "optimal" or new_res.objective is None:
                 break
             res = new_res

@@ -1,6 +1,7 @@
 {
   "baseline": "bd52b0306c9edb48403aa96a19a91919fce55adf",
   "interpreter": "CPython 3.12.13",
+  "stack_patch": "jkitchin/discopt#2403",
   "inline_origin": "main integration target; worker and inline caller chains",
   "worker": [
     {
@@ -18,6 +19,22 @@
       "cells": 58,
       "free": 0,
       "stack": 22
+    },
+    {
+      "file": "solver.py",
+      "name": "_fresh_chunk_call",
+      "locals": 3,
+      "cells": 0,
+      "free": 0,
+      "stack": 7200
+    },
+    {
+      "file": "solver.py",
+      "name": "_runs_in_fresh_stack_chunk.<locals>.wrapper",
+      "locals": 2,
+      "cells": 0,
+      "free": 1,
+      "stack": 5
     },
     {
       "file": "debug/__init__.py",
@@ -124,6 +141,22 @@
       "cells": 58,
       "free": 0,
       "stack": 22
+    },
+    {
+      "file": "solver.py",
+      "name": "_fresh_chunk_call",
+      "locals": 3,
+      "cells": 0,
+      "free": 0,
+      "stack": 7200
+    },
+    {
+      "file": "solver.py",
+      "name": "_runs_in_fresh_stack_chunk.<locals>.wrapper",
+      "locals": 2,
+      "cells": 0,
+      "free": 1,
+      "stack": 5
     },
     {
       "file": "debug/__init__.py",
@@ -318,6 +351,22 @@
       "cells": 58,
       "free": 0,
       "stack": 22
+    },
+    {
+      "file": "solver.py",
+      "name": "_fresh_chunk_call",
+      "locals": 3,
+      "cells": 0,
+      "free": 0,
+      "stack": 7200
+    },
+    {
+      "file": "solver.py",
+      "name": "_runs_in_fresh_stack_chunk.<locals>.wrapper",
+      "locals": 2,
+      "cells": 0,
+      "free": 1,
+      "stack": 5
     },
     {
       "file": "debug/__init__.py",

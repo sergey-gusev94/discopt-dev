@@ -1,6 +1,7 @@
 {
   "baseline": "a624e0f296f3314243337d429ff6e9e8b8f852d6",
   "interpreter": "CPython 3.12.13",
+  "stack_patch": "jkitchin/discopt#2403",
   "worker": [
     {
       "file": "solver.py",
@@ -17,6 +18,22 @@
       "cells": 58,
       "free": 0,
       "stack": 22
+    },
+    {
+      "file": "solver.py",
+      "name": "_fresh_chunk_call",
+      "locals": 3,
+      "cells": 0,
+      "free": 0,
+      "stack": 7200
+    },
+    {
+      "file": "solver.py",
+      "name": "_runs_in_fresh_stack_chunk.<locals>.wrapper",
+      "locals": 2,
+      "cells": 0,
+      "free": 1,
+      "stack": 5
     },
     {
       "file": "debug/__init__.py",
@@ -123,6 +140,22 @@
       "cells": 58,
       "free": 0,
       "stack": 22
+    },
+    {
+      "file": "solver.py",
+      "name": "_fresh_chunk_call",
+      "locals": 3,
+      "cells": 0,
+      "free": 0,
+      "stack": 7200
+    },
+    {
+      "file": "solver.py",
+      "name": "_runs_in_fresh_stack_chunk.<locals>.wrapper",
+      "locals": 2,
+      "cells": 0,
+      "free": 1,
+      "stack": 5
     },
     {
       "file": "debug/__init__.py",

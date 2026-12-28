@@ -586,7 +586,6 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
     ("_relax/convexity/termwise.py", "work = Budget(time.perf_counter() + 0.05)", "residual"),
     ("_relax/convexity/termwise.py", "proof.expression, state.indices, inputs, Budget(time.perf_counter() + 0.2)", "residual"),
     ("_relax/convexity/termwise.py", "work = Budget(min(time.perf_counter() + 30, deadline))", "residual"),
-    ("solver.py", "_tw_bound = (verified_bound(model, nlp_result.x, t_start+time_limit)", "contract"),
     # The original caller's full time limit, never a component-local work gate.
     ("_relax/dual_gap_budgets.py",
      "if time.perf_counter() - started >= time_limit:", "contract"),
@@ -785,6 +784,13 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "_deadline = None if time_limit is None else time.perf_counter() + max(0.0, time_limit)",
         "contract",
     ),
+    # LP setup, simplex and refinement share the earlier of the caller's
+    # absolute deadline and per-LP time limit (#2316).
+    (
+        "solvers/milp_simplex.py",
+        "deadline = min(deadline, time.perf_counter() + time_limit)",
+        "contract",
+    ),
     (
         "solvers/mip_nlp_rootsearch.py",
         "deadline = None if time_limit is None else time.perf_counter() + "
@@ -905,11 +911,9 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "if time.perf_counter() - self._t0 >= self.total:",
         "residual",
     ),
-    # #1926: the post-NLP dual refit (``_duals_against_declared_box``) may not START
-    # past the solve's own deadline -- the caller's ``time_limit``, whole. It
-    # decides when to stop, never how much work a refit does (that is capped by
-    # operation counts, ``_dual_recovery.REFIT_LSMR_MAXITER``).
-    ("solver.py", "deadline=t_start + time_limit,", "contract"),
+    # _continuous_deadline uses the original caller's budget (contract). The
+    # one-level scanner cannot trace the clock through the saved start time.
+    #
     # The batched node NLP wave ends by the caller's remaining budget, whole: the
     # ``max_wall_time`` it is handed IS what is left of ``time_limit``. It decides
     # when to stop starting instances, never how much work one does (post-#1929

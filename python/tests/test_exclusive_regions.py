@@ -646,8 +646,7 @@ print(json.dumps([core._EXCLUSIVE_REGION_POINTS_AVAILABLE,
     )
     available, loaded, chains = json.loads(result.stdout.strip().splitlines()[-1])
     assert available == loaded == (startup == "1")
-    # Captured from the frozen baseline. These include every existing wrapper,
-    # not only the feature's immediate caller, and pin their chunk sizes.
+    # Pin every wrapper in the baseline with the #2403 stack fix.
     assert chains == [
         [[4, 5, 0, 1], [6, 7, 0, 1], [144, 12, 20, 0]],
         [
@@ -662,6 +661,7 @@ print(json.dumps([core._EXCLUSIVE_REGION_POINTS_AVAILABLE,
             [8, 5, 0, 1],
             [10, 9, 0, 2],
             [3, 5, 0, 1],
+            [2, 5, 0, 1],
             [995, 22, 58, 0],
         ],
     ]
