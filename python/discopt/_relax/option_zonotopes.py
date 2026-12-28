@@ -453,6 +453,16 @@ def _marker(applicable, acted, seconds):
 
 def enter(entry):
     """Complete an admitted clone solve, or return None without input writes."""
+    result = enter_for_solve(entry)
+    return None if isinstance(result, float) else result
+
+
+def enter_for_solve(entry):
+    """Also tell solve_model when a refused preparation began on its clock.
+
+    Skipped calls return None. A completed clone or source retry already
+    accounts for preparation and returns its result as usual.
+    """
     if _ACTIVE.get() or not enabled(OPTION):
         return None
     from discopt.solvers._publication import (
@@ -486,23 +496,20 @@ def enter(entry):
     if any(entry.get(k) is not None for k in blocked) or entry.get("solver") not in (None, "auto"):
         _marker(False, False, time.monotonic() - t)
         return None
+    started = float(time.perf_counter())
     try:
         cuts, _ = prepare(model, deadline=t + max(0.0, float(entry["time_limit"])))
         if not cuts:
-            _REFUSED.add(model)
-            _marker(False, False, time.monotonic() - t)
-            return None
+            raise Refusal("no cuts")
         clone = _clone(model, cuts)
         _check_tape(clone)
+        seconds = time.monotonic() - t
+        if seconds >= float(entry["time_limit"]):
+            raise Refusal("preparation deadline")
     except (Refusal, ValueError, TypeError, KeyError, MemoryError, RecursionError, OverflowError):
         _REFUSED.add(model)
         _marker(False, False, time.monotonic() - t)
-        return None
-    seconds = time.monotonic() - t
-    if seconds >= float(entry["time_limit"]):
-        _REFUSED.add(model)
-        _marker(False, False, seconds)
-        return None
+        return started
     args = dict(entry)
     args["model"] = clone
     args["time_limit"] = max(0.0, float(entry["time_limit"]) - seconds)

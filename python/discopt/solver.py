@@ -134,7 +134,7 @@ _R3A_BRANCH_COUNT_SINK: Optional[dict] = None
 from discopt._solve_features import AVAILABLE as _FEATURE_AVAILABILITY, OPTION as _OPTION_SWITCH
 _OPTION_ZONOTOPES_AVAILABLE = _FEATURE_AVAILABILITY[_OPTION_SWITCH]
 if _OPTION_ZONOTOPES_AVAILABLE:
-    from discopt._relax.option_zonotopes import enter as _option_zonotopes_enter
+    from discopt._relax.option_zonotopes import enter_for_solve as _option_zonotopes_enter
 
 logger = logging.getLogger(__name__)
 
@@ -14886,6 +14886,33 @@ def _refine_composite_root(model, lb, ub, tree, deadline):
         refine_after_root(model, lb, ub, tree, deadline)
 
 
+def _after_option_refusal(entry, started):
+    """Cap the next route at the original primary and incumbent deadlines."""
+    limit = float(entry["time_limit"])
+    if limit <= 0:
+        # Preserve ordinary diagnostics for a call that started with no time.
+        return None, entry
+    now = time.perf_counter()
+    deadline = started + limit
+    extension = float(entry["incumbent_time_extension"] or 0.0)
+    for outer in (_polar_current_deadline(), _role1_deadline()):
+        if outer is not None and math.isfinite(outer):
+            deadline = min(deadline, outer)
+            extension = min(extension, outer - deadline)
+    # Use the shared prework clock when a deep-recursion worker has one.
+    if _NUCLEAR_BOUND.get() is not None:
+        _charge_nuclear_prework(now - started)
+    else:
+        _PREWORK.seconds += now - started
+    if now >= deadline:
+        # No incumbent can reclaim the reserve. Even a zero-second call
+        # to the LP route could start a new model build.
+        return SolveResult(
+            status="time_limit", wall_time=now - started, node_count=0, bound_valid=False
+        ), entry
+    return deadline, dict(entry, time_limit=deadline - now, incumbent_time_extension=extension)
+
+
 def _binary_aliases_switch() -> bool:
     """``DISCOPT_BINARY_ALIASES``, default on; ``=0`` turns it off."""
     flag = os.environ.get("DISCOPT_BINARY_ALIASES", "1").strip().lower()
@@ -15670,9 +15697,16 @@ def solve_model(
     # clone enters main normally, so later preparation sees its rows and budget.
     if _OPTION_ZONOTOPES_AVAILABLE:
         result = _option_zonotopes_enter(_ipx_entry_args)
-        if result is not None:
+        if isinstance(result, float):
+            # Reuse the preparation local for its absolute deadline so the
+            # ordinary solve frame retains its layout.
+            result, _ipx_entry_args = _after_option_refusal(_ipx_entry_args, result)
+            if isinstance(result, SolveResult):
+                return result
+            time_limit = _ipx_entry_args["time_limit"]
+            incumbent_time_extension = _ipx_entry_args["incumbent_time_extension"]
+        elif result is not None:
             return result
-        del result
 
     # Anchor the whole-solve clock HERE, before any reformulation / presolve /
     # relaxation-build work — not at the B&B loop entry below. Preprocessing
@@ -15702,6 +15736,11 @@ def solve_model(
     )
     if _PARTITION_PATTERNS:
         _solve_t0 = min(_solve_t0,_partition_clock_start(model))
+    if _OPTION_ZONOTOPES_AVAILABLE and result is not None:
+        # Later preparation may reduce its own allowance or move the clock
+        # back. Cap the composed deadline without subtracting that work twice.
+        time_limit = min(time_limit, max(0.0, result - _solve_t0))
+        _ipx_entry_args["time_limit"] = time_limit
     _prepare_composite_entry(locals())
 
     result = _try_integer_quadratic_entry(locals())

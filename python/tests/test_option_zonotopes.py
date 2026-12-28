@@ -835,6 +835,94 @@ def test_in_tree_absolute_row_boundary_is_in_the_cut_envelope():
     assert all(sum(Q(v)*Q(float(point[i])) for i,v in c.items()) <= Q(b) for c,b in cuts)
 
 
+@pytest.mark.parametrize(
+    "refusal,cost,limit,outer,remaining,reserve",
+    [
+        ("empty", 3.0, 10.0, None, 7.0, 3.0),
+        ("work", 3.0, 10.0, 108.0, 5.0, 0.0),
+        ("later", 3.0, 10.0, 111.0, 7.0, 1.0),
+        ("paid", 3.0, 10.0, None, 7.0, 3.0),
+        ("deadline", 10.0, 10.0, None, 0.0, 0.0),
+        ("clone", 11.0, 10.0, None, 0.0, 0.0),
+        ("empty", 3.0, float("inf"), None, float("inf"), 3.0),
+    ],
+)
+def test_refused_preparation_keeps_the_call_deadline(
+    monkeypatch, refusal, cost, limit, outer, remaining, reserve
+):
+    import discopt.solver as solver
+    from discopt._relax import option_zonotopes as option
+
+    m = model()[0]
+    clock = [100.0]
+    monkeypatch.setattr(option.time, "perf_counter", lambda: clock[0])
+    monkeypatch.setattr(option.time, "monotonic", lambda: clock[0] + 500)
+    monkeypatch.setenv("DISCOPT_OPTION_ZONOTOPES", "1")
+    monkeypatch.setattr(solver, "_polar_current_deadline", lambda: outer)
+
+    def screen(model, *, deadline):
+        if refusal == "deadline":
+            assert deadline == 600.0 + limit
+        if refusal == "clone":
+            return [object()], []
+        clock[0] += cost
+        Work(limit=int(refusal != "work"), deadline=deadline).charge()
+        return [], []
+
+    def clone(model, cuts):
+        clock[0] += cost
+        return model
+
+    monkeypatch.setattr(option, "prepare", screen)
+    monkeypatch.setattr(option, "_clone", clone)
+    monkeypatch.setattr(option, "_check_tape", lambda model: None)
+    monkeypatch.setattr(solver, "_PARTITION_PATTERNS", False)
+    monkeypatch.setattr(solver, "_binary_aliases_requested", lambda: False)
+    monkeypatch.setattr(solver, "_mixfix_prepare", None)
+    monkeypatch.setattr(solver, "_prepare_nuclear_entry", lambda entry: (None, limit))
+    monkeypatch.setattr(solver, "_try_logspace_entry", lambda entry: None)
+
+    def later(entry):
+        assert remaining > 0.0, "exhausted preparation started another route"
+        assert entry["time_limit"] == remaining
+        assert entry["incumbent_time_extension"] == reserve
+        assert entry["_ipx_entry_args"]["time_limit"] == remaining
+        assert entry["_ipx_entry_args"]["incumbent_time_extension"] == reserve
+
+    def rectangle(entry):
+        if refusal in ("later", "paid"):
+            clock[0] += 1.0
+            if refusal == "paid":
+                return entry["time_limit"] - 1.0
+
+    monkeypatch.setattr(solver._boolean_levels_entry, "attempt", later)
+    monkeypatch.setattr(solver, "_rectangle_layouts_prepare", rectangle)
+    monkeypatch.setattr(solver._frustrated_cycles, "enabled", lambda: False)
+    monkeypatch.setattr(solver, "_prepare_composite_entry", lambda entry: None)
+    monkeypatch.setattr(solver, "_try_integer_quadratic_entry", lambda entry: None)
+
+    class ReachedRoute(BaseException):
+        pass
+
+    def route(model, **options):
+        assert model._solve_deadline == solver._role1_deadline() == 100.0 + cost + remaining
+        assert options["time_limit"] == model._solve_deadline - clock[0]
+        raise ReachedRoute
+
+    monkeypatch.setattr("discopt._relax.lp_spatial_bb.solve_lp_spatial_bb", route)
+    options = dict(time_limit=limit, incumbent_time_extension=3.0,
+                   deterministic=True, lp_spatial=True)
+    if remaining:
+        with pytest.raises(ReachedRoute):
+            solver.solve_model(m, **options)
+    else:
+        result = solver.solve_model(m, **options)
+        assert result.status == "time_limit" and result.wall_time == cost
+        assert result.node_count == 0 and result.x is None
+        assert result.bound is None and not result.bound_valid
+    assert m in option._REFUSED
+
+
 def test_main_entry_order_and_budget_transport(monkeypatch):
     # Stop after the option gate: no native solve and no timing-dependent test.
     import discopt.solver as solver
