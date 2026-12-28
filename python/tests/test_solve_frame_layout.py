@@ -38,5 +38,5 @@ def test_ordinary_entropy_caller_chain(route, onehot, levels, tmp_path):
             row["file"] = "<driver>"
         elif row["file"].endswith("/threading.py"):
             row["file"] = "stdlib/threading.py"
-    assert len(actual) == {"worker": 13, "inline": 24, "inline_off": 17}[route]
+    assert len(actual) == {"worker": 15, "inline": 26, "inline_off": 19}[route]
     assert actual == expected
