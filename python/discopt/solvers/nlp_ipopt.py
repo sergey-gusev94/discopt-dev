@@ -421,6 +421,23 @@ def _translate_options(opts: dict) -> dict:
     return translated
 
 
+def _set_continuous_limit(problem, options: _ContinuousNLPOptions, limit_key: str) -> None:
+    """An older binding may omit IPOPT_VERSION even when Ipopt predates 3.14."""
+    if limit_key == "max_wall_time":
+        try:
+            problem.add_option("max_wall_time", options.time_left())
+            return
+        except TypeError:
+            logger.warning("Ipopt rejected max_wall_time. Falling back to max_cpu_time.")
+
+    # A rejected setter can consume time. Also honor either tighter caller cap.
+    left = options.time_left()
+    try:
+        problem.add_option("max_cpu_time", min(left, options.get("max_cpu_time", left)))
+    except TypeError as exc:
+        raise ValueError("Ipopt rejected max_cpu_time. Cannot enforce the time limit.") from exc
+
+
 def solve_nlp(
     evaluator: NLPEvaluator,
     x0: np.ndarray,
@@ -505,8 +522,7 @@ def solve_nlp(
     t0 = time.perf_counter()
     start = x0.astype(np.float64)
     if isinstance(options, _ContinuousNLPOptions):
-        # Older Ipopt only has a CPU limit. Keep a tighter explicit cap.
-        problem.add_option(limit_key, float(min(opts[limit_key], options.time_left())))
+        _set_continuous_limit(problem, options, limit_key)
         options.time_left()
     x, info = problem.solve(start)
     wall_time = time.perf_counter() - t0

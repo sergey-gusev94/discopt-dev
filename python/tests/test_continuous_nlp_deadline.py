@@ -1,4 +1,4 @@
-"""The first continuous NLP shares the solve clock through native dispatch."""
+"""Continuous NLP attempts share the solve clock through native dispatch."""
 
 import sys
 from types import SimpleNamespace
@@ -8,7 +8,14 @@ import discopt.solver as solver
 import numpy as np
 import pytest
 from discopt import _block_eval, _timing
-from discopt.solvers import _pounce_report, nlp_ipopt, nlp_pounce
+from discopt.solvers import (
+    NLPResult,
+    PounceOptionError,
+    SolveStatus,
+    _pounce_report,
+    nlp_ipopt,
+    nlp_pounce,
+)
 
 
 @pytest.fixture
@@ -64,8 +71,10 @@ def test_spent_during_tightening_skips_the_backend(clock, monkeypatch, backend):
         ("ipopt", (3, 13), "max_cpu_time"),
     ],
 )
-@pytest.mark.parametrize("left", [0.0, 0.03125])
-def test_native_launch_uses_the_remainder(clock, monkeypatch, backend, version, limit_key, left):
+@pytest.mark.parametrize("left,wall_cap", [(0.0, 2.0), (0.03125, 2.0), (0.125, 0.0625)])
+def test_native_launch_uses_the_remainder(
+    clock, monkeypatch, backend, version, limit_key, left, wall_cap
+):
     calls = []
 
     def wrap(model, evaluator):
@@ -99,7 +108,7 @@ def test_native_launch_uses_the_remainder(clock, monkeypatch, backend, version, 
     else:
         module = SimpleNamespace(Problem=Problem, IPOPT_VERSION=version)
         monkeypatch.setitem(sys.modules, "cyipopt", module)
-    options = {"max_iter": 17, "max_wall_time": 2.0}
+    options = {"max_iter": 17, "max_wall_time": wall_cap}
     if limit_key == "max_cpu_time":
         options["max_cpu_time"] = 1.0
     original = dict(options)
@@ -115,7 +124,7 @@ def test_native_launch_uses_the_remainder(clock, monkeypatch, backend, version, 
         return
 
     (sent,) = calls
-    assert sent[limit_key] == left
+    assert sent[limit_key] == min(left, wall_cap)
     assert sent["max_iter"] == 17
     # A solve launched in time may finish late with a usable point.
     assert result.status == "time_limit" and result.wall_time == 1.25
@@ -146,3 +155,193 @@ def test_pounce_refusal_keeps_its_report_when_the_retry_expires(clock, monkeypat
     assert result.wall_time == 1.0
     assert result.x is result.objective is result.bound is None
     assert result.solve_report["statistics"]["iteration_count"] == 0
+
+
+@pytest.mark.parametrize(
+    "after_rejection,cpu_cap,expected",
+    [(10.875, 1.0, 0.125), (10.25, 0.125, 0.125), (10.25, None, 0.5), (11.0, None, None)],
+)
+def test_unknown_ipopt_version_falls_back_to_fresh_cpu_limit(
+    clock, monkeypatch, after_rejection, cpu_cap, expected
+):
+    calls = []
+
+    class Problem:
+        def __init__(self, **kwargs):
+            self.cpu = None
+
+        def add_option(self, key, value):
+            if key == "max_wall_time":
+                assert value == 0.5
+                clock[0] = after_rejection
+                raise TypeError("unknown option")
+            if key == "max_cpu_time":
+                self.cpu = value
+
+        def solve(self, start):
+            calls.append(self.cpu)
+            return start, {"status": -4, "obj_val": 1.0}
+
+    monkeypatch.setitem(sys.modules, "cyipopt", SimpleNamespace(Problem=Problem))
+    options = {"max_wall_time": 0.5}
+    if cpu_cap is not None:
+        options["max_cpu_time"] = cpu_cap
+    result = solver._solve_continuous(_model(), 1.0, options, 10.0, "ipopt", tighten_bounds=False)
+    if expected is None:
+        assert not calls
+        _assert_unstarted(result, 1.0)
+    else:
+        assert calls == [expected]
+
+
+def test_ipopt_never_launches_without_an_accepted_limit(clock, monkeypatch):
+    def reject(key, value):
+        if key in ("max_wall_time", "max_cpu_time"):
+            raise TypeError("unknown option")
+
+    problem = SimpleNamespace(add_option=reject, solve=lambda start: pytest.fail("uncapped"))
+    monkeypatch.setitem(sys.modules, "cyipopt", SimpleNamespace(Problem=lambda **kw: problem))
+    with pytest.raises(ValueError, match="max_cpu_time"):
+        solver._solve_continuous(_model(), 1.0, None, 10.0, "ipopt", tighten_bounds=False)
+
+
+@pytest.mark.parametrize("key", ["max_wall_time", "max_cpu_time"])
+@pytest.mark.parametrize("value", [True, "1", None, np.nan, np.inf, 0.0, -1.0])
+def test_invalid_time_cap_is_an_option_error(clock, monkeypatch, key, value):
+    def unexpected(*args, **kwargs):
+        pytest.fail("dispatched with an invalid time cap")
+
+    monkeypatch.setattr(nlp_pounce, "solve_nlp", unexpected)
+    monkeypatch.setattr(nlp_ipopt, "solve_nlp", unexpected)
+    for backend, error in [("ipopt", ValueError), ("pounce", PounceOptionError)]:
+        with pytest.raises(error, match=key):
+            solver._solve_continuous(
+                _model(), 1.0, {key: value}, 10.0, backend, tighten_bounds=False
+            )
+
+
+def test_spent_convex_retry_keeps_a_verified_point(clock, monkeypatch):
+    model = dm.Model()
+    x = model.continuous("x", lb=-5, ub=5)
+    model.minimize(dm.exp(x) - x)
+
+    def late(*args):
+        pytest.fail("considered a spatial retry after the deadline")
+
+    def limited(*args, **kwargs):
+        clock[0] = 11.0
+        monkeypatch.setattr(solver, "_model_contains_nonsmooth_node", late)
+        return NLPResult(status=SolveStatus.ITERATION_LIMIT, x=np.array([0.0]), objective=1.0)
+
+    monkeypatch.setattr(nlp_pounce, "solve_nlp", limited)
+    result = solver.solve_model(model, time_limit=1.0, nlp_solver="pounce")
+    assert result.convex_fast_path and result.status == "iteration_limit"
+    assert result.objective == 1.0 and result.x["x"] == 0.0
+    assert not result.gap_certified and result.bound is None
+
+
+def test_outer_deadline_spent_in_tightening_skips_block_setup(clock, monkeypatch):
+    def tighten(model, lb, ub):
+        clock[0] = 10.5
+        return lb, ub, False
+
+    def late(*args):
+        pytest.fail("started block setup after the outer deadline")
+
+    monkeypatch.setattr(solver, "_polar_current_deadline", lambda: 10.5)
+    monkeypatch.setattr(solver, "_apply_nonlinear_tightening_with_status", tighten)
+    monkeypatch.setattr(_block_eval, "maybe_wrap_evaluator", late)
+    result = solver._solve_continuous(_model(), 1.0, None, 10.0, "pounce")
+    _assert_unstarted(result, 0.5)
+
+
+@pytest.mark.parametrize(
+    "scaled_at,report_at,expected",
+    [
+        (None, None, None),  # the first solve exhausted the deadline
+        (11.0, None, None),  # scaling spent the budget before backend setup
+        (10.5, 11.0, None),  # report setup spent it before native dispatch
+        (10.5, 10.875, 0.125),  # the remaining budget binds
+        (10.5, 10.625, 0.25),  # the caller's cap binds
+    ],
+)
+def test_midpath_continuation_shares_the_deadline(
+    clock, monkeypatch, scaled_at, report_at, expected
+):
+    from discopt.solvers.oa import _RowEquilibratedEvaluator
+
+    model = dm.Model()
+    x = model.continuous("x", lb=0, ub=2)
+    model.minimize(x**4)
+    model.subject_to(1e-6 * x**2 <= 2e-6)
+    calls = []
+
+    def scale(evaluator, x0, options):
+        if not calls:
+            return None
+        assert scaled_at is not None
+        clock[0] = scaled_at
+        return _RowEquilibratedEvaluator(evaluator, np.array([1e6]))
+
+    class Problem:
+        def __init__(self, **kwargs):
+            assert clock[0] < 11.0
+            self.opts = {}
+
+        def add_option(self, key, value):
+            self.opts[key] = value
+
+        def solve(self, start, **kwargs):
+            calls.append(self.opts["max_wall_time"])
+            if len(calls) == 1:
+                clock[0] = 11.0 if scaled_at is None else 10.25
+                return start, {
+                    "status": 0,
+                    "obj_val": 1.0,
+                    "mult_g": np.array([1.0]),
+                    "mu": 1e-4,
+                    "final_unscaled_compl": 1e-4,
+                }
+            clock[0] += 0.0625
+            return np.array([0.0]), {"status": 0, "obj_val": 0.0}
+
+    def report_setup(problem, start, **kwargs):
+        if calls:
+            assert report_at is not None
+            clock[0] = report_at
+        point, info = problem.solve(start, **kwargs)
+        return point, info, {"statistics": {"iteration_count": len(calls)}}
+
+    monkeypatch.setattr(solver, "_pounce_row_equilibration", scale)
+    monkeypatch.setattr(pytest.importorskip("pounce"), "Problem", Problem)
+    monkeypatch.setattr(_pounce_report, "solve_with_report", report_setup)
+    monkeypatch.setattr(solver, "_polar_current_deadline", lambda: 11.0)
+    before = _timing.snapshot()
+    result = solver._solve_pounce_route(
+        model,
+        time_limit=2.0,
+        t_start=10.0,
+        options={"max_wall_time": 0.25},
+        initial_point=None,
+        warm_start=None,
+        lazy_constraints=None,
+        incumbent_callback=None,
+        nlp_solver="pounce",
+        ignored=[],
+    )
+    assert result.wall_time == result.root_time == clock[0] - 10.0
+    assert result.python_time + result.jax_time == result.wall_time
+    assert result.bound is None and not result.gap_certified
+    stats = result.solve_report["statistics"]
+    if expected is None:
+        assert calls == [0.25]
+        assert result.status == "local_limit"
+        assert result.x["x"] == 1.0 and result.objective == 1.0
+        assert result.kkt["barrier_parameter"] == 1e-4
+        assert stats["iteration_count"] == 1 and "attempts" not in stats
+        assert _timing.since(before)["pounce"] == pytest.approx(1.0 if scaled_at is None else 0.25)
+    else:
+        assert calls == [0.25, expected]
+        assert result.status == "local_optimal" and result.objective == 0.0
+        assert stats["iteration_count"] == 2 and stats["total_iteration_count"] == 3
+        assert _timing.since(before)["pounce"] == pytest.approx(0.3125)
