@@ -1015,6 +1015,8 @@ def test_best_checked_bound_above_the_carried_point_is_a_contract_failure(monkey
 
 
 def test_startup_availability_and_ordinary_frame_fingerprint():
+    from discopt.solver import _stack_chunks_thrash
+
     code = """
 import os,json,inspect,discopt
 os.environ["DISCOPT_PEDIGREE_DEEP"] = "1"
@@ -1057,6 +1059,7 @@ print(json.dumps({"step":solver._pedigree_step is not None,"frames":out}))
         (8, 5, 0, 1),
         (10, 9, 0, 2),
         (3, 5, 0, 1),
+        *([(2, 5, 0, 1)] if _stack_chunks_thrash() else []),
         (995, 22, 58, 0),
         (33, 7, 0, 1),
         (0, 0, 0, 0),

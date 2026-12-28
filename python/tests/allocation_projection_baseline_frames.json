@@ -522,6 +522,20 @@
       "bytecode": "e852016da57730fbb2c3b824440ee1ceb4f4ea624789767c2204d5e36fc3044e"
     },
     {
+      "qualname": "_runs_in_fresh_stack_chunk.<locals>.wrapper",
+      "nlocals": 2,
+      "stacksize": 5,
+      "varnames": [
+        "args",
+        "kwargs"
+      ],
+      "cellvars": [],
+      "freevars": [
+        "fn"
+      ],
+      "bytecode": "8694a75829b6673669daa1f845ef5ed12434afada477330746ebb74894b3bf20"
+    },
+    {
       "qualname": "solve_model",
       "nlocals": 995,
       "stacksize": 22,
