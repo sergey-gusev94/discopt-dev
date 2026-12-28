@@ -89,9 +89,13 @@ def witness(model, point):
 
 def prepare(model, args, kwargs):
     from discopt.modeling.core import _SOLVE_DEPTH, _SOLVE_OWNED_MODELS
+    from discopt.ro.formulations._common import CONSERVATIVE_ATTR
 
     if (
         _publication.is_lifted()
+        # A proof for a restriction need not hold for the robust model. Refuse
+        # before seeding the tree or publishing outside the owner's checks.
+        or getattr(model, CONSERVATIVE_ATTR, None)
         or (_SOLVE_OWNED_MODELS.get() and _SOLVE_OWNED_MODELS.get() != {id(model)})
         or _SOLVE_DEPTH.get() > 1
         or len(args) > 1
