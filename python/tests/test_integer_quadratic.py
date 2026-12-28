@@ -8,6 +8,7 @@ import re
 import time
 from fractions import Fraction
 from itertools import product
+from types import SimpleNamespace
 
 import discopt.modeling as dm
 import numpy as np
@@ -446,7 +447,9 @@ def test_tape_simplification_across_expression_boundaries_refuses():
     assert _solve(model) is None
 
 
-def test_many_separately_built_sums_are_bounded_in_linear_work():
+def test_many_separately_built_sums_are_bounded_in_linear_work(monkeypatch):
+    # Keep the operation limit independent of the half-second deadline.
+    monkeypatch.setattr(_FEATURE, "time", SimpleNamespace(perf_counter=lambda: 0.0))
     model = dm.Model()
     x = model.integer("x", lb=0, ub=2)
     parts = []
@@ -458,6 +461,8 @@ def test_many_separately_built_sums_are_bounded_in_linear_work():
     model.minimize(x * x + dm.sum(parts))
     result = _solve(model)
     assert result is not None and result.objective == 0
+    # Re-expanding every prefix in both error bounds alone takes 211,680 checks.
+    assert 0 < result.solver_stats["integer_quadratic/operations"] <= 200_000
 
 
 def _nested_squares(x):
