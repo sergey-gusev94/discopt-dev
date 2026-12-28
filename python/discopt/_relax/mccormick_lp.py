@@ -2753,6 +2753,8 @@ class MccormickLPRelaxer:
         returned bound is always sound; a re-solve that is not ``optimal`` keeps the
         prior ``res`` (an exception is a defect and propagates, #1520).
         """
+        if deadline is not None and time.perf_counter() >= deadline:
+            return res
         if not _tuning().multilinear_separate:
             return res
         if res is None or res.status != "optimal" or res.x is None:
@@ -2798,11 +2800,13 @@ class MccormickLPRelaxer:
             rows: list[np.ndarray] = []
             rhs: list[float] = []
             for cols, prod_col in specs:
+                if deadline is not None and time.perf_counter() >= deadline:
+                    return res
                 lb = np.array([milp._bounds[c][0] for c in cols], dtype=np.float64)
                 ub = np.array([milp._bounds[c][1] for c in cols], dtype=np.float64)
                 xs = x[cols]
                 ws = float(x[prod_col])
-                for cut in separate_multilinear_envelope(lb, ub, xs, ws):
+                for cut in separate_multilinear_envelope(lb, ub, xs, ws, deadline=deadline):
                     row = np.zeros(n_total)
                     if cut.sense == "under":
                         # w >= a.x + b  ->  a.x - w <= -b
@@ -2818,15 +2822,13 @@ class MccormickLPRelaxer:
                         row[prod_col] += 1.0
                         rows.append(row)
                         rhs.append(float(cut.b))
-            if not rows:
+            if not rows or (deadline is not None and time.perf_counter() >= deadline):
                 break
             _append(rows, rhs)
-            _tl = (
-                None
-                if deadline is None
-                else max(deadline - time.perf_counter(), _SOLVE_DEADLINE_FLOOR_S)
-            )
-            new_res = milp.solve(time_limit=_tl, backend=self._backend)
+            left = None if deadline is None else deadline - time.perf_counter()
+            if left is not None and left <= 0.0:
+                break
+            new_res = milp.solve(time_limit=left, backend=self._backend)
             if new_res.status != "optimal" or new_res.objective is None:
                 break
             res = new_res
@@ -3649,6 +3651,8 @@ class MccormickLPRelaxer:
         existing ``x_i^2`` / ``x_i x_j`` auxiliary columns (no lifting). Sound at
         any round; a non-``optimal`` re-solve keeps the prior ``res``.
         """
+        if deadline is not None and time.perf_counter() >= deadline:
+            return res
         if not _tuning().edge_concave:
             return res
         if res is None or res.status != "optimal" or res.x is None:
@@ -3719,6 +3723,8 @@ class MccormickLPRelaxer:
             x = np.asarray(res.x, dtype=np.float64)
             rows, rhs = [], []
             for blk, cols_sq, cols_bl in specs:
+                if deadline is not None and time.perf_counter() >= deadline:
+                    return res
                 vi = list(blk.var_idxs)
                 blk_lb = lb[vi]
                 blk_ub = ub[vi]
@@ -3730,7 +3736,9 @@ class MccormickLPRelaxer:
                     q_star += coeff * x[cols_bl[key]]
                 for i, coeff in blk.lin.items():
                     q_star += coeff * x[i]
-                cut = separate_edge_concave_quadratic(blk, blk_lb, blk_ub, x_star, q_star)
+                cut = separate_edge_concave_quadratic(
+                    blk, blk_lb, blk_ub, x_star, q_star, deadline=deadline
+                )
                 if cut is None:
                     continue
                 A, B = cut
@@ -3759,15 +3767,13 @@ class MccormickLPRelaxer:
                         row[v] += -float(A[d])
                     rows.append(row)
                     rhs.append(float(B) - blk.const)
-            if not rows:
+            if not rows or (deadline is not None and time.perf_counter() >= deadline):
                 break
             _append(rows, rhs)
-            _tl = (
-                None
-                if deadline is None
-                else max(deadline - time.perf_counter(), _SOLVE_DEADLINE_FLOOR_S)
-            )
-            new_res = milp.solve(time_limit=_tl, backend=self._backend)
+            left = None if deadline is None else deadline - time.perf_counter()
+            if left is not None and left <= 0.0:
+                break
+            new_res = milp.solve(time_limit=left, backend=self._backend)
             if new_res.status != "optimal" or new_res.objective is None:
                 break
             res = new_res

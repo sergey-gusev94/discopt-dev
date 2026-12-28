@@ -12629,17 +12629,17 @@ def _root_relaxation_lower_bound(
     # rule 1: it is declined only when a valid bound is ALREADY in hand, in
     # which case it could merely tighten one we can still soundly report.
     sep_bound: Optional[float] = None
-    # Only optional tightening has to stop at the earlier end. The first
-    # candidate keeps its full solve allowance, even after a late base build.
-    _sep_deadline = getattr(model, "_solve_deadline", None)
-    if _sep_deadline is None or _fb_deadline < _sep_deadline:
-        _sep_deadline = _fb_deadline
-    if not _have or time.perf_counter() < _sep_deadline:
+    from discopt._relax.mccormick_lp import MccormickLPRelaxer
+
+    # Store the optional budget as an absolute end so setup and separation
+    # share it. The first candidate keeps its full solve allowance.
+    _sep_budget = getattr(model, "_solve_deadline", None)
+    if _sep_budget is None or _fb_deadline < _sep_budget:
+        _sep_budget = _fb_deadline
+    if not _have or time.perf_counter() < _sep_budget:
         # #1514: no ``except``. ``solve_at_node`` declines by status: a relaxation
         # build failure is caught inside it and returned as ``status="error"`` with no
         # ``lower_bound``, which this block already treats as "no candidate".
-        from discopt._relax.mccormick_lp import MccormickLPRelaxer
-
         # Constructor failure is the one decline ``solve_at_node`` cannot return
         # by status. The node loop's relaxer setup treats it as a sound fallback
         # (no relaxer -> the NLP/alphaBB route), so this site does the same:
@@ -12647,7 +12647,7 @@ def _root_relaxation_lower_bound(
         # is guarded; a defect inside ``solve_at_node`` still propagates.
         try:
             _sep_relaxer = MccormickLPRelaxer(
-                model, deadline=_sep_deadline, optional_tightening=bool(_have)
+                model, deadline=_sep_budget, optional_tightening=bool(_have)
             )
         except Exception as e:
             _warn_fallback_once(
@@ -12656,7 +12656,7 @@ def _root_relaxation_lower_bound(
             _sep_relaxer = None
         # Incremental validation can spend the whole grant. Recheck it
         # before starting either a lift probe or a cold rebuild.
-        if _sep_relaxer is not None and (not _have or time.perf_counter() < _sep_deadline):
+        if _sep_relaxer is not None and (not _have or time.perf_counter() < _sep_budget):
             # ``rigorous_only``: this function's contract is a rigorous bound, and on
             # a declared box with free columns the relaxer would otherwise take the
             # vertex on trust (bchoco08 at time_limit 3-4 s, #1712).
@@ -12664,11 +12664,11 @@ def _root_relaxation_lower_bound(
                 root_lb,
                 root_ub,
                 time_limit=_role2_budget(
-                    min(budget, _sep_deadline - time.perf_counter()) if _have else budget
+                    min(budget, _sep_budget - time.perf_counter()) if _have else budget
                 ),
                 build_deadline=_build_deadline,
-                abort_deadline=_sep_deadline if _have else None,
-                round_deadline=_sep_deadline if _have else None,
+                abort_deadline=_sep_budget if _have else None,
+                round_deadline=_sep_budget if _have else None,
                 rigorous_only=True,
             )
             if node_res.lower_bound is not None and np.isfinite(node_res.lower_bound):
@@ -30146,6 +30146,21 @@ def _solve_node_nlp(
 _POUNCE_BATCH_DEADLINE = object()
 
 
+def _pounce_wave_options(options):
+    """Anchor the wave before preparing its shared constraint bounds (#2956)."""
+    options = dict(options)
+    caller_limit = options.get("max_wall_time")
+    if not caller_limit or caller_limit <= 0:
+        caller_limit = 30.0
+    _batch_deadline = time.perf_counter() + caller_limit
+    if _POUNCE_BATCH_DEADLINE in options:
+        # Propagation can spend the allowance sampled at iteration start.
+        _batch_deadline = min(_batch_deadline, options[_POUNCE_BATCH_DEADLINE])
+        options["max_wall_time"] = _batch_deadline - time.perf_counter()
+    options[_POUNCE_BATCH_DEADLINE] = _batch_deadline
+    return options
+
+
 def _pounce_retry_options(options, deadline):
     """Charge preparation, earlier starts and polishing to the same wave (#2956)."""
     if deadline is None:
@@ -30397,35 +30412,8 @@ def _solve_batch_pounce(
     n_batch = len(batch_ids)
     m = evaluator.n_constraints
 
-    # Batch-level options. Whitelist keys POUNCE understands and enforce the
-    # per-node wall-time guard (issue #5) used by the serial pounce path.
-    # Left at POUNCE's own baseline, like the serial ``nlp_pounce.solve_nlp`` path
-    # it must agree with: these are B&B node relaxations, not the reported solution,
-    # and neither shared request belongs here (#945 — see the note in nlp_pounce).
-    batch_opts: dict = {"print_level": 0}
-    for k in ("max_iter", "tol", "acceptable_tol"):
-        if options.get(k) is not None:
-            batch_opts[k] = options[k]
-    caller_limit = options.get("max_wall_time", 30.0)
-    if not caller_limit or caller_limit <= 0:
-        caller_limit = 30.0
-    batch_opts["max_wall_time"] = min(30.0, caller_limit)
-    # Node propagation can consume the entire allowance sampled at the
-    # iteration start. Keep the earlier of the caller cap and the effective
-    # solve deadline, including any incumbent extension (#2956).
-    _batch_deadline = time.perf_counter() + caller_limit
-    if _POUNCE_BATCH_DEADLINE in options:
-        _batch_deadline = min(_batch_deadline, options[_POUNCE_BATCH_DEADLINE])
-        caller_limit = _batch_deadline - time.perf_counter()
-    # A direct call without a budget retains the per-attempt stall backstop.
-    if _POUNCE_BATCH_DEADLINE in options or (options.get("max_wall_time") or 0.0) > 0.0:
-        options = {
-            **options,
-            _POUNCE_BATCH_DEADLINE: _batch_deadline,
-            "max_wall_time": caller_limit,
-        }
-
-    if time.perf_counter() >= _batch_deadline:
+    options = _pounce_wave_options(options)
+    if time.perf_counter() >= options[_POUNCE_BATCH_DEADLINE]:
         return _unstarted_pounce_batch(batch_ids, batch_lb, batch_ub, batch_psols, n_vars)
 
     # Constraint bounds are shared across nodes; only variable bounds vary.
@@ -30437,6 +30425,24 @@ def _solve_batch_pounce(
     else:
         cl = np.empty(0, dtype=np.float64)
         cu = np.empty(0, dtype=np.float64)
+
+    # Batch-level options. Whitelist keys POUNCE understands and enforce the
+    # per-node wall-time guard (issue #5) used by the serial pounce path.
+    # Left at POUNCE's own baseline, like the serial ``nlp_pounce.solve_nlp`` path
+    # it must agree with: these are B&B node relaxations, not the reported solution,
+    # and neither shared request belongs here (#945 — see the note in nlp_pounce).
+    batch_opts: dict = {"print_level": 0}
+    for k in ("max_iter", "tol", "acceptable_tol"):
+        if options.get(k) is not None:
+            batch_opts[k] = options[k]
+    caller_limit = options.get("max_wall_time")
+    _batch_deadline = options[_POUNCE_BATCH_DEADLINE]
+    if not caller_limit or caller_limit <= 0:
+        # With no caller budget the wave has a stall guard, and each
+        # serial retry keeps its own independent guard.
+        caller_limit = 30.0
+        del options[_POUNCE_BATCH_DEADLINE]
+    batch_opts["max_wall_time"] = min(30.0, caller_limit)
 
     # Multistart only helps escape weak local minima on nonconvex nodes.
     do_multistart = bool(multistart) and not convex

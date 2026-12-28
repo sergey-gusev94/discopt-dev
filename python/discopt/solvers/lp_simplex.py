@@ -141,6 +141,8 @@ def solve_lp(
     time_limit: Optional[float] = None,
     warm_basis: Optional[object] = None,  # accepted for compatibility; ignored
     max_iter: Optional[int] = None,
+    *,
+    _separation_deadline: Optional[float] = None,
     **_kwargs: Any,
 ) -> LPResult:
     """Solve ``min c^T x  s.t.  A_ub x <= b_ub, A_eq x == b_eq, bounds`` exactly.
@@ -240,7 +242,7 @@ def solve_lp(
     _t0 = time.perf_counter()
 
     with _timing.charge("rust"):
-        status, x_full, obj, iters, _cs, _bv, dual, _ray = solve_lp_warm_csc_py(
+        args = (
             np.ascontiguousarray(c_std),
             m,
             n + m,
@@ -252,8 +254,13 @@ def solve_lp(
             np.ascontiguousarray(ub_std),
             None,  # no warm basis (cold solve)
             None,
-            **_warm_kw,
         )
+        if _separation_deadline is not None:
+            left = _separation_deadline - time.perf_counter()
+            if left <= 0.0:
+                return LPResult(status=SolveStatus.TIME_LIMIT)
+            _warm_kw["time_limit_s"] = left
+        status, x_full, obj, iters, _cs, _bv, dual, _ray = solve_lp_warm_csc_py(*args, **_warm_kw)
 
     status_map = {
         "optimal": SolveStatus.OPTIMAL,
@@ -272,6 +279,10 @@ def solve_lp(
         # the pivot cap says it was the deadline (decided on the pivot count, not
         # by reading the clock again -- #912).
         st = SolveStatus.TIME_LIMIT
+    if _separation_deadline is not None and st != SolveStatus.OPTIMAL:
+        # A hull query needs only a dual slope. Never launch a proof LP or
+        # report an unverified infeasibility or unboundedness certificate.
+        return LPResult(status=st if st == SolveStatus.TIME_LIMIT else SolveStatus.ERROR)
     if status == "numerical" and m > 0:
         # #1618 A-15: the Rust simplex exits ``numerical`` on some plainly infeasible
         # LPs (``x0 + x1 <= 1``, ``x0 + x1 >= 3`` over ``x >= 0`` -- one pivot, then
