@@ -281,6 +281,9 @@ def _relax_bound(model, terms, lb, ub, deadline=None):
         _remaining = deadline - time.perf_counter()
         if _remaining <= 0.0:
             return None
+        # Keep the existing auto backend. Charge its setup and any
+        # infeasibility recheck to the same deadline, even with warm limits off.
+        relax._tightening_deadline = deadline
     res = relax.solve(time_limit=_remaining)
     if res is None or res.bound is None or res.x is None:
         return None
