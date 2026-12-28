@@ -14983,6 +14983,7 @@ def solve_model(
             gap_tolerance=gap_tolerance,
             max_nodes=max_nodes,
             root_cut_rounds=int(kwargs.get("lp_spatial_cut_rounds", 0)),
+            deadline=model._solve_deadline,
         )
         if _lps is not None:
             return SolveResult(
