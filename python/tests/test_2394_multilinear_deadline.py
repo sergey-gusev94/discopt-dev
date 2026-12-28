@@ -158,6 +158,7 @@ def test_cold_simplex_cannot_spend_the_node_floor(monkeypatch, conversion):
     monkeypatch.setattr(solver.time, "perf_counter", lambda: now[0])
     monkeypatch.setenv("DISCOPT_INCREMENTAL_MC", "0")
     monkeypatch.setenv("DISCOPT_LP_WARMSTART", "1")
+    monkeypatch.delenv("DISCOPT_LP_WARM_DEADLINE", raising=False)
     original = MilpRelaxationModel.solve
     marshal = milp_simplex._marshal_col_bounds
     grants = []
@@ -186,6 +187,43 @@ def test_cold_simplex_cannot_spend_the_node_floor(monkeypatch, conversion):
     bound = solver._root_relaxation_lower_bound(model, *flat_variable_bounds(model), 5.0)
     assert now[0] == 11.0 and bound >= -12.0
     assert grants == ([0.015625] if conversion < 0.03125 else [])
+
+
+@pytest.mark.parametrize("opt_out, cold_dual", [(False, False), (True, False), (True, True)])
+def test_optional_cold_tightening_keeps_simplex_policy(monkeypatch, opt_out, cold_dual):
+    import discopt._rust as backend
+    import numpy as np
+
+    now = [10.0]
+    monkeypatch.setattr(solver.time, "perf_counter", lambda: now[0])
+    monkeypatch.setenv("DISCOPT_LP_WARMSTART", "1")
+    monkeypatch.setenv("DISCOPT_LP_ITERATIVE_REFINEMENT", "0")
+    monkeypatch.setenv("DISCOPT_LP_COLD_DUAL_START", "1" if cold_dual else "0")
+    if opt_out:
+        monkeypatch.setenv("DISCOPT_LP_WARM_DEADLINE", "0")
+    else:
+        monkeypatch.delenv("DISCOPT_LP_WARM_DEADLINE", raising=False)
+
+    # This bounded LP admits a dual slack start on both the initial and scaled attempts.
+    relax = MilpRelaxationModel(np.ones(1), np.ones((1, 1)), np.ones(1), [(0.0, 2.0)])
+    relax._tightening_deadline = 11.0
+    grants = []
+
+    def simplex(c, *args, time_limit_s, deadline_only=False):
+        assert deadline_only is opt_out
+        expect_basis = not opt_out or cold_dual
+        assert (args[-2] is not None) == expect_basis
+        assert (args[-1] is not None) == expect_basis
+        grants.append(time_limit_s)
+        now[0] += 0.5
+        return "iter_limit", np.zeros_like(c), 0.0, 0, None, None, None, None
+
+    monkeypatch.setattr(backend, "solve_lp_warm_csc_py", simplex)
+    monkeypatch.setattr(
+        "discopt.solvers.lp_backend.get_milp_solver", lambda **k: pytest.fail("late retry")
+    )
+    assert relax.solve(backend="simplex", time_limit=5.0).status == "time_limit"
+    assert grants == [1.0, 0.5]
 
 
 def test_first_separated_candidate_keeps_its_grace(monkeypatch):
