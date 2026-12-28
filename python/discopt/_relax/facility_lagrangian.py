@@ -1994,7 +1994,12 @@ def enabled_solve(original):
                 from discopt.solvers._publication import recentred
 
                 if not state.nested and not recentred(model) and _potential(model):
-                    _prepare(state)
+                    from discopt.ro.formulations._common import CONSERVATIVE_ATTR
+
+                    # A conservative counterpart restricts the robust problem.
+                    # Neither its optimum nor its lower bound certifies that problem.
+                    if not getattr(model, CONSERVATIVE_ATTR, None):
+                        _prepare(state)
                 state.elapsed = time.perf_counter() - state.started
                 state.closed = state.result is not None
                 if state.limit is not None and state.exact is not None and not state.closed:

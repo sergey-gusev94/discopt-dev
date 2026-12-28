@@ -821,6 +821,35 @@ def _one_item_core(objective, aggregate=None):
     return m
 
 
+@pytest.mark.parametrize("witness", [True, False])
+def test_only_exact_box_counterparts_get_facility_bounds(monkeypatch, witness):
+    import discopt._relax.facility_lagrangian as facility
+    from discopt.ro import BoxUncertaintySet, RobustCounterpart
+
+    def counterpart(conservative):
+        m = _one_item_core(lambda dm, s: dm.sqrt(s))
+        p = m.parameter("p", value=1.0)
+        # Both counterparts add 4. On [0, 2], p*p reaches 4 but p*p - p reaches only 2.
+        term = p * p - p if conservative else p * p
+        m.minimize(m._objective.expression + term)
+        RobustCounterpart(m, BoxUncertaintySet(p, delta=1.0)).formulate()
+        return m
+
+    def proposal(st, work):
+        patterns = [(0, (0,))] if witness else None
+        return st.certify([2.0]), [2.0], patterns, {"stop": "test"}
+
+    monkeypatch.setattr(facility, "master", proposal)
+    exact = _stubbed(counterpart(False), gap_certified=False)
+    assert exact.status == ("optimal" if witness else "time_limit")
+    assert exact.bound_valid and exact.bound == pytest.approx(4 + math.sqrt(3), abs=1e-3)
+
+    restricted = _stubbed(counterpart(True), gap_certified=False)
+    assert restricted.status == "time_limit" and not restricted.gap_certified
+    assert restricted.bound is None and restricted.root_bound is None
+    assert "facility-lagrangian/exact_lower" not in (restricted.solver_stats or {})
+
+
 def test_cancelling_objective_constants_are_paid():
     import numpy as np
     from discopt.validation.feasibility import verify_point
