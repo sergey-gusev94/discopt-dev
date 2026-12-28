@@ -21170,7 +21170,7 @@ def solve_model(
                 batch_ids,
                 n_vars,
                 _active_cb,
-                opts,
+                {**opts, _POUNCE_BATCH_DEADLINE: t_start + time_limit},
                 batch_psols=batch_psols,
                 multistart=_POUNCE_BATCH_MULTISTART,
                 convex=_model_is_convex,
@@ -28439,7 +28439,7 @@ def _solve_nlp_bb(
                 batch_ids,
                 n_vars,
                 constraint_bounds,
-                opts,
+                {**opts, _POUNCE_BATCH_DEADLINE: t_start + time_limit},
                 batch_psols=batch_psols,
                 multistart=_POUNCE_BATCH_MULTISTART,
                 convex=_model_is_convex,
@@ -30140,6 +30140,22 @@ def _solve_node_nlp(
     return _solve_node_nlp_ipopt(evaluator, x0, node_lb, node_ub, constraint_bounds, options)
 
 
+# A private key keeps the batch deadline distinct from user options and
+# preserves the pinned callback signatures. Only the node proxy carries it
+# into the serial backend. It is never a POUNCE option.
+_POUNCE_BATCH_DEADLINE = object()
+
+
+def _pounce_retry_options(options, deadline):
+    """Charge preparation, earlier starts and polishing to the same wave (#2956)."""
+    if deadline is None:
+        return options
+    left = deadline - time.perf_counter()
+    if left <= 0.0:
+        return None
+    return {**options, "max_wall_time": min(left, options["max_wall_time"])}
+
+
 def _solve_node_nlp_pounce(
     evaluator: NLPEvaluator,
     x0: np.ndarray,
@@ -30182,13 +30198,20 @@ def _solve_node_nlp_pounce(
     # by enforcing a per-node wall time limit. Cap at 30s per node, but
     # also respect the remaining global budget passed via options (issue #5).
     opts = dict(options)
+    proxy._pounce_batch_deadline = opts.pop(_POUNCE_BATCH_DEADLINE, None)
     caller_limit = opts.get("max_wall_time", 30.0)
-    if caller_limit <= 0:
+    if not caller_limit or caller_limit <= 0:
         caller_limit = 30.0
     opts["max_wall_time"] = min(30.0, caller_limit)
 
     def _attempt(start: np.ndarray, attempt_opts: dict):
         try:
+            if proxy._pounce_batch_deadline is not None:
+                attempt_opts = _pounce_retry_options(attempt_opts, proxy._pounce_batch_deadline)
+                if attempt_opts is None:
+                    return NLPResult(
+                        status=SolveStatus.TIME_LIMIT, x=start, objective=_INFEASIBILITY_SENTINEL
+                    )
             return solve_nlp_pounce(
                 proxy,  # type: ignore[arg-type]
                 start,
@@ -30278,6 +30301,32 @@ def _solve_node_nlp_pounce(
     return result
 
 
+def _pounce_warm_start(parent, lb, ub, midpoint):
+    if parent is None:
+        return midpoint
+    point = np.asarray(parent, dtype=np.float64)
+    return midpoint if np.any(np.isnan(point)) else np.clip(point, lb, ub)
+
+
+def _unstarted_pounce_batch(batch_ids, batch_lb, batch_ub, batch_psols, n_vars):
+    """Leave every box open and keep its start in evaluator order (#2956)."""
+    size = len(batch_ids)
+    points = np.empty((size, n_vars), dtype=np.float64)
+    for i in range(size):
+        lb = np.asarray(batch_lb[i], dtype=np.float64)
+        ub = np.asarray(batch_ub[i], dtype=np.float64)
+        lo, hi = _clip_start_box(lb, ub)
+        parent = None if batch_psols is None else batch_psols[i]
+        points[i] = _pounce_warm_start(parent, lb, ub, 0.5 * (lo + hi))
+    return (
+        np.array(batch_ids, dtype=np.int64),
+        np.full(size, _INFEASIBILITY_SENTINEL, dtype=np.float64),
+        points,
+        np.zeros(size, dtype=bool),
+        np.ones(size, dtype=bool),
+    )
+
+
 def _solve_batch_pounce(
     evaluator,
     batch_lb,
@@ -30348,16 +30397,6 @@ def _solve_batch_pounce(
     n_batch = len(batch_ids)
     m = evaluator.n_constraints
 
-    # Constraint bounds are shared across nodes; only variable bounds vary.
-    if constraint_bounds is not None:
-        cl = np.array([b[0] for b in constraint_bounds], dtype=np.float64)
-        cu = np.array([b[1] for b in constraint_bounds], dtype=np.float64)
-    elif m > 0:
-        cl, cu = _infer_constraint_bounds(evaluator)
-    else:
-        cl = np.empty(0, dtype=np.float64)
-        cu = np.empty(0, dtype=np.float64)
-
     # Batch-level options. Whitelist keys POUNCE understands and enforce the
     # per-node wall-time guard (issue #5) used by the serial pounce path.
     # Left at POUNCE's own baseline, like the serial ``nlp_pounce.solve_nlp`` path
@@ -30371,9 +30410,33 @@ def _solve_batch_pounce(
     if not caller_limit or caller_limit <= 0:
         caller_limit = 30.0
     batch_opts["max_wall_time"] = min(30.0, caller_limit)
-    # The caller's ``max_wall_time`` is what is left of its budget; the whole
-    # wave, not each instance, must end by then.
+    # Node propagation can consume the entire allowance sampled at the
+    # iteration start. Keep the earlier of the caller cap and the effective
+    # solve deadline, including any incumbent extension (#2956).
     _batch_deadline = time.perf_counter() + caller_limit
+    if _POUNCE_BATCH_DEADLINE in options:
+        _batch_deadline = min(_batch_deadline, options[_POUNCE_BATCH_DEADLINE])
+        caller_limit = _batch_deadline - time.perf_counter()
+    # A direct call without a budget retains the per-attempt stall backstop.
+    if _POUNCE_BATCH_DEADLINE in options or (options.get("max_wall_time") or 0.0) > 0.0:
+        options = {
+            **options,
+            _POUNCE_BATCH_DEADLINE: _batch_deadline,
+            "max_wall_time": caller_limit,
+        }
+
+    if time.perf_counter() >= _batch_deadline:
+        return _unstarted_pounce_batch(batch_ids, batch_lb, batch_ub, batch_psols, n_vars)
+
+    # Constraint bounds are shared across nodes; only variable bounds vary.
+    if constraint_bounds is not None:
+        cl = np.array([b[0] for b in constraint_bounds], dtype=np.float64)
+        cu = np.array([b[1] for b in constraint_bounds], dtype=np.float64)
+    elif m > 0:
+        cl, cu = _infer_constraint_bounds(evaluator)
+    else:
+        cl = np.empty(0, dtype=np.float64)
+        cu = np.empty(0, dtype=np.float64)
 
     # Multistart only helps escape weak local minima on nonconvex nodes.
     do_multistart = bool(multistart) and not convex
@@ -30385,6 +30448,8 @@ def _solve_batch_pounce(
     # no JAX callbacks. ``native_base`` is None (→ JAX callback Problems) when the
     # model has no usable .nl representation. Result vectors come back in .nl
     # column order and are mapped to evaluator order via ``to_eval_order``.
+    if time.perf_counter() >= _batch_deadline:
+        return _unstarted_pounce_batch(batch_ids, batch_lb, batch_ub, batch_psols, n_vars)
     native_base = None
     if _native_nlp_enabled(options):
         from discopt.solvers.nlp_native import get_native_base
@@ -30438,11 +30503,8 @@ def _solve_batch_pounce(
         midpoint = 0.5 * (lb_c + ub_c)
 
         # Warm start: parent solution clipped into child bounds, else midpoint.
-        if batch_psols is not None:
-            psol_i = np.asarray(batch_psols[i], dtype=np.float64)
-            warm = np.clip(psol_i, node_lb, node_ub) if not np.any(np.isnan(psol_i)) else midpoint
-        else:
-            warm = midpoint
+        psol_i = None if batch_psols is None else batch_psols[i]
+        warm = _pounce_warm_start(psol_i, node_lb, node_ub, midpoint)
 
         if do_multistart:
             span = np.maximum(ub_c - lb_c, 0.0)
@@ -30452,6 +30514,10 @@ def _solve_batch_pounce(
             node_starts = [warm]
 
         for x0 in node_starts:
+            if time.perf_counter() >= _batch_deadline:
+                return _unstarted_pounce_batch(
+                    batch_ids, batch_lb, batch_ub, batch_psols, n_vars
+                )
             if native_base is not None:
                 # Native .nl problem: a per-node bound variant (shares the parsed
                 # DAG / AD tapes). Bounds and start go in .nl column order.
@@ -30463,6 +30529,10 @@ def _solve_batch_pounce(
                 # pure/reentrant.
                 proxy = _BoundOverrideEvaluator(evaluator, node_lb, node_ub)
                 callbacks = _IpoptCallbacks(proxy)
+                if time.perf_counter() >= _batch_deadline:
+                    return _unstarted_pounce_batch(
+                        batch_ids, batch_lb, batch_ub, batch_psols, n_vars
+                    )
                 problems.append(
                     pounce.Problem(
                         n=n_vars,
@@ -30518,13 +30588,19 @@ def _solve_batch_pounce(
             warm0 = x0s[i * n_starts]
             if native_base is not None:
                 warm0 = native_base.to_eval_order(warm0)
+            batch_opts = _pounce_retry_options(options, options.get(_POUNCE_BATCH_DEADLINE))
+            if batch_opts is None:
+                # The failure sentinel leaves this box open. Preserve a valid
+                # placeholder in evaluator order, as for an unstarted chunk.
+                result_sols[i] = warm0
+                continue
             res = _solve_node_nlp_pounce(
                 evaluator,
                 warm0,
                 node_lb,
                 node_ub,
                 constraint_bounds,
-                options,
+                batch_opts,
                 convex=convex,
             )
             result_sols[i] = np.asarray(res.x, dtype=np.float64)
@@ -30582,6 +30658,12 @@ def _solve_batch_pounce(
             # Try one boosted polish re-solve from the stalled iterate before
             # giving up trust (P0.3 polish-retry); only OPTIMAL restores it.
             if convex and best_status != SolveStatus.OPTIMAL:
+                batch_opts = _pounce_retry_options(
+                    options, options.get(_POUNCE_BATCH_DEADLINE)
+                )
+                if batch_opts is None:
+                    trusted[i] = False
+                    continue
                 node_lb_i, node_ub_i = node_bounds[i]
                 polish = _solve_node_nlp_pounce(
                     evaluator,
@@ -30589,7 +30671,10 @@ def _solve_batch_pounce(
                     node_lb_i,
                     node_ub_i,
                     constraint_bounds,
-                    {**options, "max_iter": max(3 * int(options.get("max_iter") or 1000), 3000)},
+                    {
+                        **batch_opts,
+                        "max_iter": max(3 * int(options.get("max_iter") or 1000), 3000),
+                    },
                 )
                 if (
                     polish.status == SolveStatus.OPTIMAL
