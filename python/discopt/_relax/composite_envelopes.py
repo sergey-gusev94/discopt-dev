@@ -229,6 +229,7 @@ class Budget:
     range_cache: dict = dataclasses.field(default_factory=dict)
     radial_cache: dict = dataclasses.field(default_factory=dict)
     template_cache: dict = dataclasses.field(default_factory=dict)
+    template_roots: dict = dataclasses.field(default_factory=dict)
 
     def check(self, deadline=None):
         if deadline is not None and time.perf_counter() >= deadline:
@@ -465,21 +466,39 @@ def _eval(tape, x, state, local):
     return values[-1]
 
 
+def _contained_range(saved, lo, hi):
+    if saved is not None:
+        lower, upper, result = saved
+        if lower <= lo <= hi <= upper:
+            return result
+    return None
+
+
+def _intersect_range(result, inherited):
+    """Both enclosures must cover the entire requested carrier interval."""
+    if inherited is None:
+        return result
+    lower = max(result[0], inherited[0])
+    upper = min(result[1], inherited[1])
+    return (lower, upper) if lower <= upper else None
+
+
 def scalar_range(node, lb, ub, analysis, deadline=None):
     """A complete cover bound, or None. A failed child never removes its parent."""
     state = state_for(analysis)
     start = time.perf_counter()
     inherited = None
     try:
-        allow_new = state.scalar_lookups < _SCALAR_LOOKUPS
-        if not allow_new and node not in state.root_ranges:
-            return None
-        if allow_new:
+        can_lookup = state.scalar_lookups < _SCALAR_LOOKUPS
+        if can_lookup:
             state.scalar_lookups += 1
+        allow_new = can_lookup and state.scalar_work < _SCALAR_BUDGET
+        fresh = state.root_ranges.get(node)
+        outer, other = state.template_roots.get(node, (None, None))
+        if not allow_new and fresh is None and outer is None:
+            return None
         if node not in state.scalar_cache:
             state.check(deadline)
-        if state.scalar_work >= _SCALAR_BUDGET and node not in state.root_ranges:
-            return None
         pattern = scalar_pattern(node, state)
         if pattern is None:
             return None
@@ -490,19 +509,36 @@ def scalar_range(node, lb, ub, analysis, deadline=None):
                 return None
             box = box + iv(w) * IV(dec(_accepted(lb[j], -1)), dec(_accepted(ub[j], 1)))
         lo, hi = box.floats()
-        old = state.root_ranges.get(node)
-        if old is not None:
-            lower, upper, result = old
-            if lower <= lo <= hi <= upper:
-                return result
-        if not allow_new or state.scalar_work >= _SCALAR_BUDGET:
-            return None
+        # A template root can arrive after a child was cached. Apply it on
+        # reads too, but never let it prevent a tighter child evaluation.
+        inherited = _contained_range(outer, lo, hi)
+        result = _contained_range(other, lo, hi)
+        if result is not None:
+            inherited = _intersect_range(result, inherited)
+            if inherited is None:
+                return None
+        result = _contained_range(fresh, lo, hi)
+        if result is not None:
+            return _intersect_range(result, inherited)
+        if not allow_new:
+            return inherited
         key = (node, lo, hi)
-        if key in state.range_cache:
-            return state.range_cache[key]
+        result = state.range_cache.get(key)
+        if result is not None:
+            return _intersect_range(result, inherited)
         template = (tuple(tape), lo, hi)
-        if template in state.template_cache:
-            result = state.template_cache[template]
+        raw = state.template_cache.get(template)
+        if raw is not None:
+            result = _intersect_range(raw, inherited)
+            if result is None:
+                return None
+            # Pin the outer box for siblings and one more hit for descendants.
+            # Backtracking can reveal the outer box after the child.
+            saved = (lo, hi, result)
+            if outer is None or lo <= outer[0] <= outer[1] <= hi:
+                state.template_roots[node] = (saved, outer)
+            else:
+                state.template_roots[node] = (outer, saved)
             if len(state.range_cache) < 4096:
                 state.range_cache[key] = result
             return result
@@ -541,11 +577,15 @@ def scalar_range(node, lb, ub, analysis, deadline=None):
             minimum, maximum = min(minimum, v[1]), max(maximum, v[0])
             cover[j] = (lower, m, left)
             cover.append((m, u, right))
-        result = min(c[2][0] for c in cover), max(c[2][1] for c in cover)
+        raw = min(c[2][0] for c in cover), max(c[2][1] for c in cover)
+        result = _intersect_range(raw, inherited)
+        if result is None:
+            return None
         state.root_ranges[node] = (lo, hi, result)
         if len(state.range_cache) < 4096:
             state.range_cache[key] = result
-            state.template_cache[template] = result
+            # Only the tape's own cover is shared across nodes.
+            state.template_cache[template] = raw
         return result
     except (Refuse, DecimalException, OverflowError, RecursionError):
         return inherited
