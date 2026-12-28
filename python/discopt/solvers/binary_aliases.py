@@ -38,6 +38,7 @@ from fractions import Fraction
 
 import numpy as np
 
+from discopt import _boolean_levels_entry
 from discopt._feature_markers import feature_marker
 from discopt.modeling.core import (
     BinaryOp,
@@ -1535,7 +1536,10 @@ def solve_with_binary_aliases(entry: dict, solve, abs_gap_tolerance: float) -> S
         gate_seconds = time.perf_counter() - started
         if plan is None:
             return None
-        remaining = limit - gate_seconds
+        # This plan takes over before the ordinary solve clock starts. Its
+        # transformed solve and fallback share any prior Boolean attempt.
+        started = _boolean_levels_entry.clock_start(original, started)
+        remaining = limit - (time.perf_counter() - started)
         if remaining <= 0:
             # No transformed solve has started. The ordinary solve keeps its own
             # zero-budget termination.

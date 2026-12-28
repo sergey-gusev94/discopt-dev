@@ -78,6 +78,107 @@ def test_public_attempt_is_not_repeated_in_its_worker(monkeypatch):
     entry.clock_start(model, 0)
 
 
+@pytest.mark.parametrize("option,value", [
+    ("partitions", 4),
+    ("gap_tolerance", -1),
+    ("abs_gap_tolerance", -1),
+    ("time_limit", float("nan")),
+])
+def test_public_options_are_checked_before_boolean_work(monkeypatch, option, value):
+    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT", "1")
+    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT_LEVELS", "1")
+    monkeypatch.setattr(levels, "try_solve_levels", lambda *a, **k: pytest.fail("invalid call"))
+    with pytest.raises(ValueError, match=option):
+        layered().solve(**{option: value})
+
+
+@pytest.mark.parametrize("double,route", [(False, "exact-boolean-levels"), (True, "exact-boolean")])
+def test_public_boolean_result_becomes_a_known_point(monkeypatch, double, route):
+    from discopt.solvers._publication import start_points
+
+    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT", "1")
+    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT_LEVELS", "1")
+    model = layered(double_first=double)
+    result = model.solve(time_limit=60)
+    assert result.algorithm_route == route
+    assert result.objective == result.bound == 42 + int(double)
+    if double:
+        assert result.solver_stats["boolean_exact/reductions"] > 0
+    assert result._model is model and model._last_solve_result is result
+    assert len(start_points(model=model)) == 1
+    # The saved carrier now prices above the proved maximum. Even an
+    # infeasible known point must block publication on the unchanged model.
+    result.x["z"][...] += 1
+    assert levels.try_solve_levels(model, deadline=entry.time.perf_counter() + 60) is None
+    assert model._last_solve_result is result
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_strict_reduction_can_exhaust_tables_before_levels(monkeypatch, direct):
+    from discopt import solver
+    from discopt.solvers import binary_aliases, boolean_exact
+
+    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT", "1")
+    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT_LEVELS", "1")
+    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "1")
+    model = layered(double_first=True, scalar_objective=True)
+    # With scalar bits and no carrier the alias route can add rows, making
+    # this source unrecognizable to levels if it gets first refusal.
+    assert binary_aliases.prepare(model) is not None
+    monkeypatch.setattr(boolean_exact, "_MAX_CELLS", 0)
+    result = solver.solve_model(model, time_limit=60) if direct else model.solve(time_limit=60)
+    assert result.algorithm_route == "exact-boolean-levels"
+    assert result.gap_certified and result.bound_valid and result.node_count == 0
+    assert result.objective == result.bound == 43
+
+
+@pytest.mark.parametrize("enabled,remaining", [("0", 60), ("1", 55)])
+def test_direct_alias_takeover_inherits_remaining_time(monkeypatch, enabled, remaining):
+    from discopt import solver
+    from discopt.solvers import binary_aliases
+
+    class EnteredAliases(Exception):
+        pass
+
+    now = [100.0]
+
+    def refuse(*args, **kwargs):
+        now[0] += 5
+
+    def transformed(*args, time_limit, **kwargs):
+        assert time_limit == remaining
+        raise EnteredAliases
+
+    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT", "1")
+    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT_LEVELS", enabled)
+    monkeypatch.setenv("DISCOPT_BINARY_ALIASES", "1")
+    monkeypatch.setattr(entry.time, "perf_counter", lambda: now[0])
+    monkeypatch.setattr(levels, "try_solve_levels", refuse)
+    monkeypatch.setattr(binary_aliases, "_call", transformed)
+    with pytest.raises(EnteredAliases):
+        solver.solve_model(layered(double_first=True, scalar_objective=True), time_limit=60)
+
+
+@pytest.mark.parametrize("limit,allowance", [(4.0, 0.2), (60.0, 0.5)])
+def test_early_generic_time_is_inside_level_allowance(monkeypatch, limit, allowance):
+    import discopt._rust as native
+    from discopt.solvers import boolean_exact
+
+    now = [100.0]
+    calls = []
+
+    def refuse(poly, n, *, budget):
+        calls.append(budget.deadline - now[0])
+        now[0] = budget.deadline
+        raise boolean_exact._Decline("deadline")
+
+    monkeypatch.setattr(entry.time, "perf_counter", lambda: now[0])
+    monkeypatch.setattr(boolean_exact, "solve_polynomial", refuse)
+    monkeypatch.setattr(native, "boolean_levels_solve", lambda *args: calls.append(args[-1]))
+    assert levels.try_solve_levels(layered(double_first=True), deadline=100 + limit) is None
+    assert calls == pytest.approx([allowance, 0.45 * limit - allowance])
+
+
 def test_complete_level_result_precedes_cycle_preparation(monkeypatch):
     from discopt._relax import frustrated_cycles_entry as cycles
 

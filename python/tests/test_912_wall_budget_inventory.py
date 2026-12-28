@@ -942,8 +942,8 @@ KNOWN: tuple[tuple[str, str, str], ...] = (
         "residual",
     ),
     (
-        "solver.py",
-        "time.perf_counter() + min(0.5, 0.05 * float(time_limit)),",
+        "_boolean_levels_entry.py",
+        "return time.perf_counter() + min(0.5, 0.05 * float(time_limit))",
         "residual",
     ),
     (

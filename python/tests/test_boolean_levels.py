@@ -11,10 +11,12 @@ import pytest
 from discopt.solvers.boolean_levels import try_solve_levels
 
 
-def layered(nlevels=8, *, double_first=False):
+def layered(nlevels=8, *, double_first=False, scalar_objective=False):
     m = dm.Model()
-    x = m.binary("x", shape=(3 * nlevels,))
-    z = m.continuous("z", lb=-np.inf, ub=np.inf)
+    if scalar_objective:
+        x = [m.binary(f"x{i}") for i in range(3 * nlevels)]
+    else:
+        x = m.binary("x", shape=(3 * nlevels,))
     # Three vertices per level, in permuted column order.
     labels = [(i * 7) % (3 * nlevels) for i in range(3 * nlevels)]
     terms = []
@@ -26,8 +28,12 @@ def layered(nlevels=8, *, double_first=False):
     if double_first:
         terms.append(terms[0])
     body = sum(terms)
-    m.subject_to(z <= body)
-    m.maximize(z)
+    if scalar_objective:
+        m.maximize(body)
+    else:
+        z = m.continuous("z", lb=-np.inf, ub=np.inf)
+        m.subject_to(z <= body)
+        m.maximize(z)
     return m
 
 

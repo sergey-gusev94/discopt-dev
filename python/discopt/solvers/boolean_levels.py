@@ -13,6 +13,7 @@ from fractions import Fraction
 
 import numpy as np
 
+from discopt._boolean_levels_entry import polynomial_deadline
 from discopt.modeling.core import (
     Constant,
     IndexExpression,
@@ -31,8 +32,11 @@ from discopt.solvers.boolean_exact import (
     _check_bits,
     _Decline,
     _float_exact,
+    _MAX_VARIABLES,
+    _quadratic_choice,
     _rational,
     _Source,
+    try_solve_boolean,
 )
 
 
@@ -286,6 +290,15 @@ def _exact_tree(source, root, values, budget):
     return cache[id(root)]
 
 
+def _reducible(fields, edges, budget):
+    # The common positive scale preserves the strict spin comparisons.
+    budget.charge(len(fields) + 2 * len(edges))
+    adjacency = {i: {} for i in range(len(fields))}
+    for i, j, c in edges:
+        adjacency[i][j] = adjacency[j][i] = c
+    return _quadratic_choice(dict(enumerate(fields)), adjacency) is not None
+
+
 def try_solve_levels(
     model,
     *,
@@ -295,7 +308,7 @@ def try_solve_levels(
     gap_tolerance=1e-4,
     abs_gap_tolerance=None,
 ):
-    """Return only a source-checked complete result; no partial publication.
+    """Return a complete proof from generic elimination or the native level passes.
 
     The caller's gap tolerances decide publication as a proved optimum
     (:func:`discopt.solvers._publication.exact_optimum`). The caller admits no
@@ -459,6 +472,30 @@ def try_solve_levels(
             ],
             budget,
         )
+        # A strict reduction may collapse even a wide graph. Give the bounded
+        # generic proof one chance, including the carrier in its column limit.
+        # A refusal leaves the original graph and the level backstop intact.
+        if len(source.variables) <= _MAX_VARIABLES and _reducible(
+            integer_fields, integer_edges, budget
+        ):
+            from discopt.solvers._publication import start_points
+
+            model.validate()
+            before = time.perf_counter()
+            result = try_solve_boolean(
+                model,
+                deadline=min(
+                    backstop, before + max_action_seconds, polynomial_deadline(deadline - started)
+                ),
+                gap_tolerance=gap_tolerance,
+                abs_gap_tolerance=abs_gap_tolerance,
+                starts=start_points(model=model),
+            )
+            activity["polynomial_seconds"] = time.perf_counter() - before
+            if result is not None:
+                return result
+            max_action_seconds = max(0.0, max_action_seconds - activity["polynomial_seconds"])
+
         activity["applicable"] = True
         from discopt._rust import boolean_levels_solve
 
