@@ -23,6 +23,7 @@ import os
 import time
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
+from functools import partial
 from typing import Callable, NamedTuple, Optional, Union, cast
 
 import numpy as np
@@ -707,6 +708,7 @@ def _refined_safe_bound_regularized(
     n: int,
     *,
     time_limit: Optional[float] = None,
+    deadline: Optional[float] = None,
 ) -> Optional[float]:
     """#671 tight dual bound for a numerically-failed node LP, in-house only.
 
@@ -730,6 +732,8 @@ def _refined_safe_bound_regularized(
     # for, so spend it across the whole sweep rather than handing each of the seven
     # perturbations a fresh copy (which would multiply the caller's budget by 7).
     _deadline = None if time_limit is None else time.perf_counter() + max(0.0, time_limit)
+    if deadline is not None:
+        _deadline = deadline if _deadline is None else min(_deadline, deadline)
     for tau in _REFINE_TAUS:
         _remaining = None if _deadline is None else max(0.0, _deadline - time.perf_counter())
         if _remaining == 0.0:
@@ -1727,6 +1731,7 @@ def solve_lp_warm_std(
     *,
     return_cert: bool = False,
     time_limit: Optional[float] = None,
+    deadline: Optional[float] = None,
 ):
     """Warm-startable **pure-LP** solve of ``min c^T x s.t. A_ub x <= b_ub, bounds``.
 
@@ -1763,6 +1768,17 @@ def solve_lp_warm_std(
     external solve (issue #356).
     """
     from discopt._rust import solve_lp_warm_csc_py
+
+    # Only a finite LP limit selects the timed simplex policy. A caller's
+    # absolute deadline alone must preserve the start and pivot choices
+    # of cuts, dives, completions and pump solves, including refinement.
+    timed = time_limit is not None and np.isfinite(time_limit)
+    if deadline is not None:
+        if not timed:
+            solve_lp_warm_csc_py = partial(solve_lp_warm_csc_py, deadline_only=True)
+        elif time_limit is not None and time_limit > 0.0:
+            # A shorter nested limit also covers conversion and every retry.
+            deadline = min(deadline, time.perf_counter() + time_limit)
 
     c_arr = np.asarray(c, dtype=np.float64).ravel()
     n = c_arr.shape[0]
@@ -1809,15 +1825,13 @@ def solve_lp_warm_std(
     # exhausted ``max_iter`` after >150 s where this start returns the identical
     # optimum in 6.2 s. See ``SolverTuning.lp_cold_dual_start`` for the 8-LP table.
     # With the flag off, a deadline-free solve stays bit-identical to before.
-    if in_basis is None and (
-        (time_limit is not None and np.isfinite(time_limit)) or _cold_dual_start_enabled()
-    ):
+    if in_basis is None and (timed or _cold_dual_start_enabled()):
         in_basis = _dual_start_slack_basis(c_arr, lb, ub, m)
 
     cs0 = None if in_basis is None else np.ascontiguousarray(in_basis[0], dtype=np.int8)
     bv0 = None if in_basis is None else np.ascontiguousarray(in_basis[1], dtype=np.int64)
 
-    status, x_full, obj, _iters, cs, bv, dual, ray = solve_lp_warm_csc_py(
+    args = (
         np.ascontiguousarray(c_std),
         m,
         n + m,
@@ -1829,7 +1843,17 @@ def solve_lp_warm_std(
         np.ascontiguousarray(ub_std),
         cs0,
         bv0,
-        time_limit_s=time_limit,
+    )
+    if deadline is not None:
+        left = deadline - time.perf_counter()
+        if left <= 0.0:
+            if return_cert:
+                return None, None, LpWarmCert(safe_bound=None, farkas_certified=False)
+            return None, None
+        time_limit = left if time_limit is None else min(time_limit, left)
+
+    status, x_full, obj, _iters, cs, bv, dual, ray = solve_lp_warm_csc_py(
+        *args, time_limit_s=time_limit
     )
 
     def _result_basis_cert():
@@ -1937,6 +1961,7 @@ def solve_lp_warm_std(
                 m,
                 n,
                 time_limit=time_limit,
+                deadline=deadline,
             )
             if refined is not None and (safe is None or refined > safe):
                 safe = refined

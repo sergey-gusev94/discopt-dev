@@ -279,6 +279,7 @@ def separate_edge_concave_quadratic(
     q_star: float,
     *,
     tol: float = 1e-6,
+    deadline: float | None = None,
 ):
     """Return ``(A, B)`` of a violated vertex-hull cut, or ``None``.
 
@@ -297,6 +298,7 @@ def separate_edge_concave_quadratic(
     backend's dual / sign / scale. ``None`` if no backend is available or the LP
     did not converge.
     """
+    from discopt._relax.multilinear_separation import HullDeadlineReached, solve_hull_lp
     from discopt.solvers import SolveStatus
 
     solve_lp = _separation_lp_solver()
@@ -337,8 +339,8 @@ def separate_edge_concave_quadratic(
         b_eq = np.append(xs[fidx], 1.0)
         c = -vals if maximize else vals
         try:
-            res = solve_lp(c, A_eq=a_eq, b_eq=b_eq, bounds=[(0.0, np.inf)] * m)
-        except ImportError:  # pragma: no cover - POUNCE is a core dependency
+            res = solve_hull_lp(solve_lp, c, a_eq, b_eq, deadline)
+        except (ImportError, HullDeadlineReached):
             return None
         if res.status != SolveStatus.OPTIMAL or res.dual_values is None:
             return None
@@ -367,8 +369,8 @@ def separate_edge_concave_quadratic(
     b_eq = np.append(xs, 1.0)
     c = -vals if maximize else vals
     try:
-        res = solve_lp(c, A_eq=a_eq, b_eq=b_eq, bounds=[(0.0, np.inf)] * m)
-    except ImportError:  # pragma: no cover - POUNCE is a core dependency
+        res = solve_hull_lp(solve_lp, c, a_eq, b_eq, deadline)
+    except (ImportError, HullDeadlineReached):
         return None
     if res.status != SolveStatus.OPTIMAL or res.dual_values is None:
         return None

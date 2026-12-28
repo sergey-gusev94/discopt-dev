@@ -1231,13 +1231,14 @@ class IncrementalMcCormickLP:
             b = np.concatenate([b, extra_b])
         return A, b, bounds
 
-    def solve_assembled(self, A, b, bounds, in_basis=None, c_override=None):
+    def solve_assembled(self, A, b, bounds, in_basis=None, c_override=None, *, deadline=None):
         """Solve a pre-assembled LP ``min c·x s.t. A x <= b, bounds``.
 
         The returned value is the RELAXATION's objective, ``c·x + obj_offset`` — the
         same scale ``MilpRelaxationModel.solve`` reports on the cold path. A
         ``c_override`` solve is a surrogate (feasibility pump), not a bound, so the
-        offset is not applied to it."""
+        offset is not applied to it. With an absolute perf_counter deadline,
+        charge assembly to the same budget as the LP (#2316)."""
         from discopt.solvers import SolveStatus
         from discopt.solvers.milp_simplex import solve_lp_warm_std
 
@@ -1246,7 +1247,21 @@ class IncrementalMcCormickLP:
         # #1520: no except. ``solve_lp_warm_std`` declines by return value (``None``
         # on an iteration/numerical/deadline exit); it raises only on invalid input
         # (a NaN bound, a negative time limit), which is a caller defect.
-        result, out_basis = solve_lp_warm_std(cobj, sp.csr_matrix(A), b, bounds, in_basis=in_basis)
+        remaining = None if deadline is None else deadline - time.perf_counter()
+        if remaining is not None and remaining <= 0.0:
+            return None, None, None
+        # A finite time_limit would also request a dual slack start.
+        # Apply the deadline after basis selection so cold dives, completions
+        # and pump LPs still use the configured start (#2316).
+        result, out_basis = solve_lp_warm_std(
+            cobj,
+            sp.csr_matrix(A),
+            b,
+            bounds,
+            in_basis=in_basis,
+            return_cert=False,
+            deadline=deadline,
+        )
         if result is None or result.status != SolveStatus.OPTIMAL or result.objective is None:
             return None, None, None
         if c_override is not None:
@@ -1261,7 +1276,8 @@ class IncrementalMcCormickLP:
         return float(result.bound) + off, np.asarray(result.x, dtype=float), out_basis
 
     def solve_assembled_full(
-        self, A, b, bounds, in_basis=None, c_override=None, *, return_cert=False, time_limit=None
+        self, A, b, bounds, in_basis=None, c_override=None, *, return_cert=False,
+        time_limit=None, deadline=None,
     ):
         """Like :meth:`solve_assembled`, but return the terminal *status* too so a
         caller can tell a (certified) ``infeasible`` apart from any other
@@ -1318,6 +1334,7 @@ class IncrementalMcCormickLP:
             in_basis=in_basis,
             return_cert=True,
             time_limit=time_limit,
+            deadline=deadline,
         )
         if result is None:
             return _ret("other", None, None, None, False)
@@ -1341,11 +1358,13 @@ class IncrementalMcCormickLP:
             cert,
         )
 
-    def solve(self, lb, ub, in_basis=None, c_override=None, cut_rows=None):
+    def solve(self, lb, ub, in_basis=None, c_override=None, cut_rows=None, *, deadline=None):
         """Solve the McCormick LP over [lb,ub] (plus optional cut rows); return
         (bound, x, out_basis) or (None, None, None). Warm-starts from ``in_basis``.
         The bound is the relaxation objective ``c·x + obj_offset`` (cold-path scale).
         ``c_override`` replaces the objective (feasibility pump) — the returned bound
         is then the surrogate, not a dual bound, and carries no offset."""
         A, b, bounds = self.assemble(lb, ub, cut_rows)
-        return self.solve_assembled(A, b, bounds, in_basis=in_basis, c_override=c_override)
+        return self.solve_assembled(
+            A, b, bounds, in_basis=in_basis, c_override=c_override, deadline=deadline
+        )

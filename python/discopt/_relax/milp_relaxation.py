@@ -660,6 +660,9 @@ class MilpRelaxationModel:
         self._build_truncated: bool = False
         self._build_constraints_done: Optional[int] = None
         self._build_constraints_total: Optional[int] = None
+        # Optional root tightening shares one absolute deadline across the
+        # first LP, cut re-solves and retries, including matrix conversion.
+        self._tightening_deadline: Optional[float] = None
         # Warm-start state for the pure-LP simplex fast path (cutting-plane loop):
         # the previous solve's optimal basis and the (structural-cols, rows) it was
         # produced at, so the next ``.solve()`` on the SAME columns with rows only
@@ -691,23 +694,23 @@ class MilpRelaxationModel:
         # ``_time_limit_result``, i.e. only when the budget is genuinely spent.
         self._pending_deadline_bound: Optional[float] = None
 
-        # ONE absolute budget for this call, shared by every attempt below
-        # (``_lp_warm_deadline_enabled``). ``time_limit`` is a duration and this
-        # method may try up to three solves — warm, equilibrated, then the
-        # generic/cold path — so handing each a fresh copy of the caller's duration
-        # would silently triple it; spending a single deadline keeps the sum inside
-        # what the caller asked for.
-        #
-        # With the flag OFF this reproduces the historical behaviour exactly: the
-        # warm attempts get no limit at all and the cold path gets a fresh copy of
-        # the caller's duration.
+        # Optional tightening always shares its absolute deadline across attempts.
+        # Only the warm deadline flag requests a finite LP duration, which also
+        # selects the timed simplex policy. Both warm paths pass the absolute
+        # deadline separately so the opt-out still stops at the tightening limit.
         _budget_t0 = time.perf_counter()
+        if self._tightening_deadline is not None:
+            if _budget_t0 >= self._tightening_deadline:
+                return self._time_limit_result()
+            if time_limit is None or time_limit > self._tightening_deadline - _budget_t0:
+                time_limit = self._tightening_deadline - _budget_t0
         _warm_deadline = _lp_warm_deadline_enabled()
+        _shared_budget = _warm_deadline or self._tightening_deadline is not None
 
         def _remaining() -> Optional[float]:
             if time_limit is None:
                 return None
-            if not _warm_deadline:
+            if not _shared_budget:
                 # Pre-flag behaviour: each attempt gets the full duration afresh.
                 return float(time_limit)
             return max(0.0, float(time_limit) - (time.perf_counter() - _budget_t0))
@@ -716,12 +719,9 @@ class MilpRelaxationModel:
             return _remaining() if _warm_deadline else None
 
         def _timed_out() -> bool:
-            """The shared budget is spent (only reachable with the flag on)."""
-            if not _warm_deadline or time_limit is None:
+            if not _shared_budget:
                 return False
             left = _remaining()
-            # ``_remaining`` is Optional only because ``time_limit`` may be None, which
-            # the guard above has already excluded; bind it so the comparison is typed.
             return left is not None and left <= 0.0
 
         # Warm-startable pure-LP fast path: the spatial cut-separation loop
@@ -799,15 +799,15 @@ class MilpRelaxationModel:
                     self._c, self._A_ub, self._b_ub, self._bounds, self._integrality
                 )
 
+        if self._tightening_deadline is not None and _timed_out():
+            return self._time_limit_result()
         result = solve_milp(
             c=c_s,
             A_ub=A_s,
             b_ub=b_s,
             bounds=bounds_s,
             integrality=self._integrality,
-            # What is LEFT of the caller's budget, not a fresh copy of it: the warm
-            # and equilibrated attempts above may already have spent some of it.
-            # (Flag OFF: a fresh copy, as before.)
+            # Charge both warm attempts when the budget is shared.
             time_limit=_remaining(),
             gap_tolerance=gap_tolerance,
         )
@@ -838,14 +838,13 @@ class MilpRelaxationModel:
                 # budget the un-re-verified ``infeasible`` must NOT be returned
                 # (it is exactly the possibly-false verdict this block exists to
                 # check), so report the deadline instead: a non-fathoming status.
-                # Flag OFF (``DISCOPT_LP_WARM_DEADLINE=0``): ``_timed_out`` is
-                # always False and ``_remaining`` is the full duration, so the
-                # legacy path is unchanged.
                 if _timed_out():
                     return self._time_limit_result()
                 c_s, A_s, b_s, bounds_s, col_scale = equilibrate_relaxation_lp(
                     self._c, self._A_ub, self._b_ub, self._bounds, self._integrality
                 )
+                if self._tightening_deadline is not None and _timed_out():
+                    return self._time_limit_result()
                 result = solve_milp(
                     c=c_s,
                     A_ub=A_s,
@@ -1042,6 +1041,7 @@ class MilpRelaxationModel:
             in_basis=in_basis,
             return_cert=True,
             time_limit=time_limit,
+            deadline=self._tightening_deadline,
         )
         if result is None:
             # iter_limit / numerical: let the generic path (with its HiGHS option)
@@ -1148,6 +1148,7 @@ class MilpRelaxationModel:
             in_basis=None,
             return_cert=True,
             time_limit=time_limit,
+            deadline=self._tightening_deadline,
         )
         if result is None:
             self._stash_numerical_bound(cert)  # #517 last-resort floor (flag-gated)

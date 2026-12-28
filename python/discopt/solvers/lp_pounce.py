@@ -576,6 +576,8 @@ def solve_lp(
     options: Optional[dict] = None,
     certificate: bool = False,
     solve_report: bool = False,
+    *,
+    _separation_deadline: Optional[float] = None,
 ) -> LPResult:
     """Solve ``min c^T x`` s.t. linear constraints and bounds via POUNCE.
 
@@ -667,6 +669,15 @@ def solve_lp(
     opts: dict[str, Any] = pounce_option_defaults()
     if options:
         opts.update(options)
+    if _separation_deadline is not None:
+        # Only the dual slope can yield a hull cut. A failed proposal cannot
+        # certify anything and needs no Phase-1 or recession-ray solves.
+        if time.perf_counter() >= _separation_deadline:
+            return LPResult(status=SolveStatus.TIME_LIMIT)
+        result = _solve_core(c_arr, A, cl, cu, lb, ub, x0, opts, deadline=_separation_deadline)
+        if result.status in (SolveStatus.OPTIMAL, SolveStatus.TIME_LIMIT):
+            return result
+        return LPResult(status=SolveStatus.ERROR)
     if time_limit is not None:
         opts.setdefault("max_wall_time", float(time_limit))
 
@@ -1131,6 +1142,7 @@ def _solve_core(
     x0: np.ndarray,
     opts: dict,
     solve_report: bool = False,
+    deadline: Optional[float] = None,
 ) -> LPResult:
     """Solve ``min c^T x`` over stacked rows ``cl <= A x <= cu`` and bounds.
 
@@ -1156,6 +1168,11 @@ def _solve_core(
     t0 = time.perf_counter()
     report = None
     with _timing.charge("pounce"):
+        if deadline is not None:
+            left = deadline - time.perf_counter()
+            if left <= 0.0:
+                return LPResult(status=SolveStatus.TIME_LIMIT)
+            problem.add_option("max_wall_time", left)
         if solve_report:
             from discopt.solvers._pounce_report import solve_with_report
 

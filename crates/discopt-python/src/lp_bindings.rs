@@ -525,6 +525,27 @@ pub fn solve_lp_warm_py<'py>(
     ))
 }
 
+fn warm_csc_options(
+    tol: f64,
+    max_iter: usize,
+    deadline: Option<std::time::Instant>,
+    warm_flip_boxed: bool,
+    deadline_only: bool,
+) -> SimplexOptions {
+    // A finite per-LP limit opts into dual banking (#928) and in-place
+    // recovery (#1008). An outer stop alone must not change either decision.
+    let timed = deadline.is_some() && !deadline_only;
+    SimplexOptions {
+        tol,
+        max_iter,
+        deadline,
+        bank_deadline_duals: timed,
+        recover_unstable_pivot: timed || unstable_pivot_recovery_default(),
+        warm_flip_boxed,
+        ..SimplexOptions::default()
+    }
+}
+
 /// Sparse-native counterpart of [`solve_lp_warm_py`]: the constraint matrix is
 /// passed as CSC (`col_ptr`/`row_idx`/`vals`, column-major) instead of a dense
 /// `m × n` array, so the ~0.3%-dense lifted relaxations are never materialized
@@ -549,10 +570,14 @@ pub fn solve_lp_warm_py<'py>(
 /// phases and cleanup with zero overrun, and no recovery attempt restarts it.
 /// A rejected original-space audit returns `numerical` rather than retrying.
 /// The default keeps the native warm/cold recovery policy unchanged.
+///
+/// With `deadline_only`, poll the budget but keep the untimed LP's pivot
+/// recovery and dual export policy (#2316).
 #[pyfunction]
 #[pyo3(signature = (c, m, n, col_ptr, row_idx, vals, b, lb, ub,
                     start_col_status=None, start_basic_vars=None, tol=1e-9, max_iter=100_000,
-                    time_limit_s=None, warm_flip_boxed=false, strict_pivot_budget=false))]
+                    time_limit_s=None, warm_flip_boxed=false, strict_pivot_budget=false,
+                    *, deadline_only=false))]
 #[allow(clippy::too_many_arguments)]
 pub fn solve_lp_warm_csc_py<'py>(
     py: Python<'py>,
@@ -572,6 +597,7 @@ pub fn solve_lp_warm_csc_py<'py>(
     time_limit_s: Option<f64>,
     warm_flip_boxed: bool,
     strict_pivot_budget: bool,
+    deadline_only: bool,
 ) -> PyResult<(
     String,
     Bound<'py, PyArray1<f64>>,
@@ -598,37 +624,7 @@ pub fn solve_lp_warm_csc_py<'py>(
     let vals_v: Vec<f64> = vals.as_slice()?.to_vec();
     let sp = SparseCols::from_csc(col_ptr, row_idx, vals_v);
     let deadline = parse_deadline(time_limit_s)?;
-    let opts = SimplexOptions {
-        tol,
-        max_iter,
-        deadline,
-        // F2: warm dual-simplex stall guard on by default (size-derived cap →
-        // cold fallback on trip; bound-neutral). Cold-only entry points ignore it.
-        warm_stall_guard: true,
-        warm_stall_cap_override: None,
-        expel_zero_artificials: false,
-        // #928: this is the one entry point whose deadline-cut solves bank the
-        // dual loop's anytime floor (see `SimplexOptions::bank_deadline_duals`).
-        // Engaged exactly when the caller bounded this LP in time; the MILP
-        // driver's own deadline route keeps the default `false`, so the default
-        // B&B pivot path is untouched.
-        bank_deadline_duals: deadline.is_some(),
-        // #1008 R1: the near-zero-pivot recovery used to ride on the line above,
-        // so a caller who passed no `time_limit` lost it — measured on
-        // QPLIB_2170, that is the difference between `optimal 0` and no bound at
-        // all. It now has its own gate. `deadline.is_some()` keeps the deadline
-        // path bit-identical to what its own graduation panel judged; the env
-        // opt-in extends it to deadline-free callers and is default-OFF until the
-        // §5 panel graduates it.
-        recover_unstable_pivot: deadline.is_some() || unstable_pivot_recovery_default(),
-        // #1013: hand a STALLED warm dual re-solve to the cold solve (default from
-        // `DISCOPT_LP_DUAL_STALL_BAIL`). Inert on the cold-only entry points.
-        dual_stall_patience: SimplexOptions::default().dual_stall_patience,
-        dual_cost_perturb: SimplexOptions::default().dual_cost_perturb,
-        cold_dual_start: false,
-        // #1935: see `SimplexOptions::warm_flip_boxed` (default off).
-        warm_flip_boxed,
-    };
+    let opts = warm_csc_options(tol, max_iter, deadline, warm_flip_boxed, deadline_only);
     let start = match (start_col_status, start_basic_vars) {
         (Some(cs), Some(bv)) => build_extended_basis(cs.as_slice()?, bv.as_slice()?, n, m),
         _ => None,
@@ -1779,4 +1775,21 @@ fn run_milp_hooked<'py>(
         res.node_calls,
         res.node_cuts_added,
     ))
+}
+
+#[test]
+fn outer_deadline_preserves_untimed_warm_options() {
+    let end = Some(std::time::Instant::now());
+    let options = |deadline, only| warm_csc_options(1e-9, 100_000, deadline, false, only);
+    let untimed = options(None, false);
+    let outer = options(end, true);
+    let timed = options(end, false);
+    assert_eq!(outer.deadline, end);
+    assert!(!untimed.bank_deadline_duals && !outer.bank_deadline_duals);
+    assert_eq!(
+        untimed.recover_unstable_pivot,
+        unstable_pivot_recovery_default()
+    );
+    assert_eq!(outer.recover_unstable_pivot, untimed.recover_unstable_pivot);
+    assert!(timed.bank_deadline_duals && timed.recover_unstable_pivot);
 }

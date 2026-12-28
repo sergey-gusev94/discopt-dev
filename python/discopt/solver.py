@@ -12414,7 +12414,8 @@ def _root_relaxation_lower_bound(
     # ``time_limit`` several-fold (measured: sonet23v4 22.3s against a 3.0s grant,
     # eg_all_s 11.0s — the residual #654 overrun after PR #682 gated *entry* into
     # the search apparatus). ``_fb_stop`` lets each phase poll at a safe checkpoint
-    # — between whole candidates, never inside one — so the overrun is bounded to
+    # between candidates. Optional separation also polls inside its build and
+    # before LP dispatch (#2394). This limits the overrun to
     # at most one in-flight op and we return the best valid bound accumulated so
     # far (the issue's fix direction 1).
     #
@@ -12550,7 +12551,7 @@ def _root_relaxation_lower_bound(
 
     # #930, flag-gated half (``DISCOPT_ROOT_PROBE_SEEDS_FALLBACK``, default off).
     # The two rules below that read ``_have`` — rule 1 of ``_fb_stop`` and the
-    # ``_sep_budget`` clamp — both ask "is a valid bound already in hand?". On the
+    # separated LP deadline — both ask "is a valid bound already in hand?". On the
     # spatial path the honest answer is usually yes before we even start: the root
     # LP probe proved one inside the budget. Seeding it here is what lets the
     # fallback stop re-deriving what the solver already knows (hda: a 2.72 s
@@ -12722,45 +12723,46 @@ def _root_relaxation_lower_bound(
     # rule 1: it is declined only when a valid bound is ALREADY in hand, in
     # which case it could merely tighten one we can still soundly report.
     sep_bound: Optional[float] = None
-    if not _fb_stop(_have):
+    from discopt._relax.mccormick_lp import MccormickLPRelaxer
+
+    # Store the optional budget as an absolute end so setup and separation
+    # share it. The first candidate keeps its full solve allowance.
+    _sep_budget = getattr(model, "_solve_deadline", None)
+    if _sep_budget is None or _fb_deadline < _sep_budget:
+        _sep_budget = _fb_deadline
+    if not _have or time.perf_counter() < _sep_budget:
         # #1514: no ``except``. ``solve_at_node`` declines by status: a relaxation
         # build failure is caught inside it and returned as ``status="error"`` with no
         # ``lower_bound``, which this block already treats as "no candidate".
-        from discopt._relax.mccormick_lp import MccormickLPRelaxer
-
-        # Rule 1 vs rule 2, applied to the SOLVE budget and not just to
-        # whether the phase starts. With no candidate in hand this is the
-        # sole bound producer and keeps the full slice. Once ``plain`` (or a
-        # strengthened candidate) has landed it is optional tightening, and
-        # it must fit in what is genuinely LEFT of the grant — a phase that
-        # merely starts before the checkpoint could otherwise run arbitrarily
-        # past it (measured on hda at a 2.0s grant: this solve started at
-        # 1.62s and ran 2.19s, so the fallback took 4.05s, 2.0x its grant).
-        # A solve stopped on its own deadline still reports the sound
-        # Neumaier-Shcherbina floor via ``_time_limit_result``, so the clamp
-        # weakens the candidate at worst — it never invalidates one.
-        _sep_budget = min(budget, _fb_left()) if _have else budget
         # Constructor failure is the one decline ``solve_at_node`` cannot return
         # by status. The node loop's relaxer setup treats it as a sound fallback
         # (no relaxer -> the NLP/alphaBB route), so this site does the same:
         # no separated candidate, reported once per solve. Only the constructor
         # is guarded; a defect inside ``solve_at_node`` still propagates.
         try:
-            _sep_relaxer = MccormickLPRelaxer(model)
+            _sep_relaxer = MccormickLPRelaxer(
+                model, deadline=_sep_budget, optional_tightening=bool(_have)
+            )
         except Exception as e:
             _warn_fallback_once(
                 "McCormick LP relaxer setup (root bound)", e, "no separated root bound"
             )
             _sep_relaxer = None
-        if _sep_relaxer is not None:
+        # Incremental validation can spend the whole grant. Recheck it
+        # before starting either a lift probe or a cold rebuild.
+        if _sep_relaxer is not None and (not _have or time.perf_counter() < _sep_budget):
             # ``rigorous_only``: this function's contract is a rigorous bound, and on
             # a declared box with free columns the relaxer would otherwise take the
             # vertex on trust (bchoco08 at time_limit 3-4 s, #1712).
             node_res = _sep_relaxer.solve_at_node(
                 root_lb,
                 root_ub,
-                time_limit=_role2_budget(_sep_budget),
+                time_limit=_role2_budget(
+                    min(budget, _sep_budget - time.perf_counter()) if _have else budget
+                ),
                 build_deadline=_build_deadline,
+                abort_deadline=_sep_budget if _have else None,
+                round_deadline=_sep_budget if _have else None,
                 rigorous_only=True,
             )
             if node_res.lower_bound is not None and np.isfinite(node_res.lower_bound):
@@ -16037,6 +16039,7 @@ def solve_model(
             gap_tolerance=gap_tolerance,
             max_nodes=max_nodes,
             root_cut_rounds=int(kwargs.get("lp_spatial_cut_rounds", 0)),
+            deadline=model._solve_deadline,
         )
         if _lps is not None:
             return SolveResult(
@@ -22308,7 +22311,7 @@ def solve_model(
                 batch_ids,
                 n_vars,
                 _active_cb,
-                opts,
+                {**opts, _POUNCE_BATCH_DEADLINE: t_start + time_limit},
                 batch_psols=batch_psols,
                 multistart=_POUNCE_BATCH_MULTISTART,
                 convex=_model_is_convex,
@@ -29648,7 +29651,7 @@ def _solve_nlp_bb(
                 batch_ids,
                 n_vars,
                 constraint_bounds,
-                opts,
+                {**opts, _POUNCE_BATCH_DEADLINE: t_start + time_limit},
                 batch_psols=batch_psols,
                 multistart=_POUNCE_BATCH_MULTISTART,
                 convex=_model_is_convex,
@@ -31360,6 +31363,37 @@ def _solve_node_nlp(
     return _solve_node_nlp_ipopt(evaluator, x0, node_lb, node_ub, constraint_bounds, options)
 
 
+# A private key keeps the batch deadline distinct from user options and
+# preserves the pinned callback signatures. Only the node proxy carries it
+# into the serial backend. It is never a POUNCE option.
+_POUNCE_BATCH_DEADLINE = object()
+
+
+def _pounce_wave_options(options):
+    """Anchor the wave before preparing its shared constraint bounds (#2956)."""
+    options = dict(options)
+    caller_limit = options.get("max_wall_time")
+    if not caller_limit or caller_limit <= 0:
+        caller_limit = 30.0
+    _batch_deadline = time.perf_counter() + caller_limit
+    if _POUNCE_BATCH_DEADLINE in options:
+        # Propagation can spend the allowance sampled at iteration start.
+        _batch_deadline = min(_batch_deadline, options[_POUNCE_BATCH_DEADLINE])
+        options["max_wall_time"] = _batch_deadline - time.perf_counter()
+    options[_POUNCE_BATCH_DEADLINE] = _batch_deadline
+    return options
+
+
+def _pounce_retry_options(options, deadline):
+    """Charge preparation, earlier starts and polishing to the same wave (#2956)."""
+    if deadline is None:
+        return options
+    left = deadline - time.perf_counter()
+    if left <= 0.0:
+        return None
+    return {**options, "max_wall_time": min(left, options["max_wall_time"])}
+
+
 def _solve_node_nlp_pounce(
     evaluator: NLPEvaluator,
     x0: np.ndarray,
@@ -31402,8 +31436,9 @@ def _solve_node_nlp_pounce(
     # by enforcing a per-node wall time limit. Cap at 30s per node, but
     # also respect the remaining global budget passed via options (issue #5).
     opts = dict(options)
+    proxy._pounce_batch_deadline = opts.pop(_POUNCE_BATCH_DEADLINE, None)
     caller_limit = opts.get("max_wall_time", 30.0)
-    if caller_limit <= 0:
+    if not caller_limit or caller_limit <= 0:
         caller_limit = 30.0
     opts["max_wall_time"] = min(30.0, caller_limit)
 
@@ -31424,6 +31459,12 @@ def _solve_node_nlp_pounce(
                 cone_deadline, time.perf_counter()+attempt_opts["max_wall_time"]
             )
         try:
+            if proxy._pounce_batch_deadline is not None:
+                attempt_opts = _pounce_retry_options(attempt_opts, proxy._pounce_batch_deadline)
+                if attempt_opts is None:
+                    return NLPResult(
+                        status=SolveStatus.TIME_LIMIT, x=start, objective=_INFEASIBILITY_SENTINEL
+                    )
             return solve_nlp_pounce(
                 proxy,  # type: ignore[arg-type]
                 start,
@@ -31517,6 +31558,32 @@ def _solve_node_nlp_pounce(
     return result
 
 
+def _pounce_warm_start(parent, lb, ub, midpoint):
+    if parent is None:
+        return midpoint
+    point = np.asarray(parent, dtype=np.float64)
+    return midpoint if np.any(np.isnan(point)) else np.clip(point, lb, ub)
+
+
+def _unstarted_pounce_batch(batch_ids, batch_lb, batch_ub, batch_psols, n_vars):
+    """Leave every box open and keep its start in evaluator order (#2956)."""
+    size = len(batch_ids)
+    points = np.empty((size, n_vars), dtype=np.float64)
+    for i in range(size):
+        lb = np.asarray(batch_lb[i], dtype=np.float64)
+        ub = np.asarray(batch_ub[i], dtype=np.float64)
+        lo, hi = _clip_start_box(lb, ub)
+        parent = None if batch_psols is None else batch_psols[i]
+        points[i] = _pounce_warm_start(parent, lb, ub, 0.5 * (lo + hi))
+    return (
+        np.array(batch_ids, dtype=np.int64),
+        np.full(size, _INFEASIBILITY_SENTINEL, dtype=np.float64),
+        points,
+        np.zeros(size, dtype=bool),
+        np.ones(size, dtype=bool),
+    )
+
+
 def _solve_batch_pounce(
     evaluator,
     batch_lb,
@@ -31587,6 +31654,10 @@ def _solve_batch_pounce(
     n_batch = len(batch_ids)
     m = evaluator.n_constraints
 
+    options = _pounce_wave_options(options)
+    if time.perf_counter() >= options[_POUNCE_BATCH_DEADLINE]:
+        return _unstarted_pounce_batch(batch_ids, batch_lb, batch_ub, batch_psols, n_vars)
+
     # Constraint bounds are shared across nodes; only variable bounds vary.
     if constraint_bounds is not None:
         cl = np.array([b[0] for b in constraint_bounds], dtype=np.float64)
@@ -31606,13 +31677,14 @@ def _solve_batch_pounce(
     for k in ("max_iter", "tol", "acceptable_tol"):
         if options.get(k) is not None:
             batch_opts[k] = options[k]
-    caller_limit = options.get("max_wall_time", 30.0)
+    caller_limit = options.get("max_wall_time")
+    _batch_deadline = options[_POUNCE_BATCH_DEADLINE]
     if not caller_limit or caller_limit <= 0:
+        # With no caller budget the wave has a stall guard, and each
+        # serial retry keeps its own independent guard.
         caller_limit = 30.0
+        del options[_POUNCE_BATCH_DEADLINE]
     batch_opts["max_wall_time"] = min(30.0, caller_limit)
-    # The caller's ``max_wall_time`` is what is left of its budget; the whole
-    # wave, not each instance, must end by then.
-    _batch_deadline = time.perf_counter() + caller_limit
 
     # Multistart only helps escape weak local minima on nonconvex nodes.
     do_multistart = bool(multistart) and not convex
@@ -31624,6 +31696,8 @@ def _solve_batch_pounce(
     # no JAX callbacks. ``native_base`` is None (→ JAX callback Problems) when the
     # model has no usable .nl representation. Result vectors come back in .nl
     # column order and are mapped to evaluator order via ``to_eval_order``.
+    if time.perf_counter() >= _batch_deadline:
+        return _unstarted_pounce_batch(batch_ids, batch_lb, batch_ub, batch_psols, n_vars)
     native_base = None
     if _native_nlp_enabled(options):
         from discopt.solvers.nlp_native import get_native_base
@@ -31677,11 +31751,8 @@ def _solve_batch_pounce(
         midpoint = 0.5 * (lb_c + ub_c)
 
         # Warm start: parent solution clipped into child bounds, else midpoint.
-        if batch_psols is not None:
-            psol_i = np.asarray(batch_psols[i], dtype=np.float64)
-            warm = np.clip(psol_i, node_lb, node_ub) if not np.any(np.isnan(psol_i)) else midpoint
-        else:
-            warm = midpoint
+        psol_i = None if batch_psols is None else batch_psols[i]
+        warm = _pounce_warm_start(psol_i, node_lb, node_ub, midpoint)
 
         if do_multistart:
             span = np.maximum(ub_c - lb_c, 0.0)
@@ -31691,6 +31762,10 @@ def _solve_batch_pounce(
             node_starts = [warm]
 
         for x0 in node_starts:
+            if time.perf_counter() >= _batch_deadline:
+                return _unstarted_pounce_batch(
+                    batch_ids, batch_lb, batch_ub, batch_psols, n_vars
+                )
             if native_base is not None:
                 # Native .nl problem: a per-node bound variant (shares the parsed
                 # DAG / AD tapes). Bounds and start go in .nl column order.
@@ -31702,6 +31777,10 @@ def _solve_batch_pounce(
                 # pure/reentrant.
                 proxy = _BoundOverrideEvaluator(evaluator, node_lb, node_ub)
                 callbacks = _make_pounce_callbacks(proxy)
+                if time.perf_counter() >= _batch_deadline:
+                    return _unstarted_pounce_batch(
+                        batch_ids, batch_lb, batch_ub, batch_psols, n_vars
+                    )
                 problems.append(
                     pounce.Problem(
                         n=n_vars,
@@ -31757,13 +31836,19 @@ def _solve_batch_pounce(
             warm0 = x0s[i * n_starts]
             if native_base is not None:
                 warm0 = native_base.to_eval_order(warm0)
+            batch_opts = _pounce_retry_options(options, options.get(_POUNCE_BATCH_DEADLINE))
+            if batch_opts is None:
+                # The failure sentinel leaves this box open. Preserve a valid
+                # placeholder in evaluator order, as for an unstarted chunk.
+                result_sols[i] = warm0
+                continue
             res = _solve_node_nlp_pounce(
                 evaluator,
                 warm0,
                 node_lb,
                 node_ub,
                 constraint_bounds,
-                options,
+                batch_opts,
                 convex=convex,
             )
             result_sols[i] = np.asarray(res.x, dtype=np.float64)
@@ -31821,6 +31906,12 @@ def _solve_batch_pounce(
             # Try one boosted polish re-solve from the stalled iterate before
             # giving up trust (P0.3 polish-retry); only OPTIMAL restores it.
             if convex and best_status != SolveStatus.OPTIMAL:
+                batch_opts = _pounce_retry_options(
+                    options, options.get(_POUNCE_BATCH_DEADLINE)
+                )
+                if batch_opts is None:
+                    trusted[i] = False
+                    continue
                 node_lb_i, node_ub_i = node_bounds[i]
                 polish = _solve_node_nlp_pounce(
                     evaluator,
@@ -31828,7 +31919,10 @@ def _solve_batch_pounce(
                     node_lb_i,
                     node_ub_i,
                     constraint_bounds,
-                    {**options, "max_iter": max(3 * int(options.get("max_iter") or 1000), 3000)},
+                    {
+                        **batch_opts,
+                        "max_iter": max(3 * int(options.get("max_iter") or 1000), 3000),
+                    },
                 )
                 if (
                     polish.status == SolveStatus.OPTIMAL
