@@ -605,6 +605,27 @@ def test_cached_scalar_range_survives_lookup_exhaustion():
     assert a.composite.scalar_work == work
 
 
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+def test_scalar_template_hit_survives_lookup_exhaustion(monkeypatch, order):
+    monkeypatch.setattr(ce, "_SCALAR_LOOKUPS", 2)
+    m = Model()
+    x = m.continuous("x", lb=0.1, ub=4)
+    y = m.continuous("y", lb=0.1, ub=4)
+    m.minimize(x / (1 + x) ** 2 + y / (1 + y) ** 2)
+    a = _get_analysis_cache(m)
+    first, second = (a.dag.objective.children[i] for i in order)
+    lb, ub = [0.1, 0.1], [4, 4]
+    root = ce.scalar_range(first, lb, ub, a)
+    assert root is not None
+    work = a.composite.scalar_work
+    assert ce.scalar_range(second, lb, ub, a) == root
+    assert a.composite.scalar_work == work
+
+    for node in (first, second):
+        assert ce.scalar_range(node, lb, [3, 3], a) == root
+        assert ce.scalar_range(node, lb, [5, 5], a) is None
+
+
 def test_many_component_walk_is_charged_before_native_search(monkeypatch):
     monkeypatch.setenv("DISCOPT_COMPOSITE_ENVELOPES", "1")
     monkeypatch.setattr(ce, "_RADIAL_COMPONENT_FIRST", 1000)

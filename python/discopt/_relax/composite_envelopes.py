@@ -503,6 +503,8 @@ def scalar_range(node, lb, ub, analysis, deadline=None):
         template = (tuple(tape), lo, hi)
         if template in state.template_cache:
             result = state.template_cache[template]
+            # The template certifies this node's box just as a fresh cover does.
+            state.root_ranges[node] = (lo, hi, result)
             if len(state.range_cache) < 4096:
                 state.range_cache[key] = result
             return result
