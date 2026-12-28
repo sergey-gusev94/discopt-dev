@@ -707,6 +707,7 @@ def _refined_safe_bound_regularized(
     n: int,
     *,
     time_limit: Optional[float] = None,
+    deadline: Optional[float] = None,
 ) -> Optional[float]:
     """#671 tight dual bound for a numerically-failed node LP, in-house only.
 
@@ -730,6 +731,8 @@ def _refined_safe_bound_regularized(
     # for, so spend it across the whole sweep rather than handing each of the seven
     # perturbations a fresh copy (which would multiply the caller's budget by 7).
     _deadline = None if time_limit is None else time.perf_counter() + max(0.0, time_limit)
+    if deadline is not None:
+        _deadline = deadline if _deadline is None else min(_deadline, deadline)
     for tau in _REFINE_TAUS:
         _remaining = None if _deadline is None else max(0.0, _deadline - time.perf_counter())
         if _remaining == 0.0:
@@ -1727,6 +1730,7 @@ def solve_lp_warm_std(
     *,
     return_cert: bool = False,
     time_limit: Optional[float] = None,
+    deadline: Optional[float] = None,
 ):
     """Warm-startable **pure-LP** solve of ``min c^T x s.t. A_ub x <= b_ub, bounds``.
 
@@ -1816,6 +1820,16 @@ def solve_lp_warm_std(
 
     cs0 = None if in_basis is None else np.ascontiguousarray(in_basis[0], dtype=np.int8)
     bv0 = None if in_basis is None else np.ascontiguousarray(in_basis[1], dtype=np.int64)
+
+    # An absolute caller deadline also covers conversion to standard form
+    # and any subsequent numerical refinement of this LP (#2316).
+    if deadline is not None:
+        left = deadline - time.perf_counter()
+        if left <= 0.0:
+            if return_cert:
+                return None, None, LpWarmCert(safe_bound=None, farkas_certified=False)
+            return None, None
+        time_limit = left if time_limit is None else min(left, time_limit)
 
     status, x_full, obj, _iters, cs, bv, dual, ray = solve_lp_warm_csc_py(
         np.ascontiguousarray(c_std),
@@ -1937,6 +1951,7 @@ def solve_lp_warm_std(
                 m,
                 n,
                 time_limit=time_limit,
+                deadline=deadline,
             )
             if refined is not None and (safe is None or refined > safe):
                 safe = refined

@@ -393,6 +393,7 @@ def solve_lp_spatial_bb(
     model: Model,
     *,
     time_limit: float = 300.0,
+    deadline: Optional[float] = None,
     gap_tolerance: float = 1e-4,
     max_nodes: int = 500_000,
     use_obbt: bool = True,
@@ -439,6 +440,18 @@ def solve_lp_spatial_bb(
     # is not free (~1.6 s on QPLIB_3709's 165,300 products), and starting the clock
     # after it let a caller's grant overrun by exactly that much.
     t0 = time.perf_counter()
+    # Use the same end for the LPs and the elapsed-time polls in the
+    # dive, pump and tree. Only a live model clock belongs to this solve.
+    # A previous solve may have left an expired one on the model (#844).
+    _own_deadline = t0 + time_limit
+    if deadline is not None:
+        _own_deadline = min(_own_deadline, deadline)
+    _ambient = getattr(model, "_solve_deadline", None)
+    if _ambient is not None and float(_ambient) > t0:
+        _own_deadline = min(_own_deadline, float(_ambient))
+    time_limit = _own_deadline - t0
+    if time_limit <= 0.0:
+        return None
     if not _is_in_scope(model, mixed=mixed):
         return None
 
@@ -562,23 +575,6 @@ def solve_lp_spatial_bb(
     # branching (the no-cut-SCIP regime).
     from discopt._relax.incremental_mccormick import IncrementalMcCormickLP
 
-    # Budget the structure build against THIS engine's deadline, not whatever
-    # ``model._solve_deadline`` a previous ``solve_model`` left behind. That stash is
-    # written once per solve and never cleared, so when this engine runs as the #844
-    # no-incumbent fallback -- i.e. *after* a primary solve that used its whole budget
-    # -- the ambient deadline is already in the PAST and the incremental structure
-    # declined to build at all (``ok=False``). The engine then silently degraded to
-    # the trusted-but-~30x-slower per-node cold build, which also disables cuts and
-    # the feasibility pump, and whose nodes are slow enough that a single one runs
-    # past the top-of-loop deadline poll. Measured on tln5 at a 21 s budget: ok=False
-    # gave 5 nodes in 43.8 s (2.08x, slowest node 42.4 s) where ok=True gives 12643
-    # nodes in 21.0 s (1.00x, slowest node 0.04 s). Take the tighter of the two when
-    # an enclosing deadline is still live, so the #654 guard is never weakened.
-    _own_deadline = t0 + time_limit
-    _ambient = getattr(model, "_solve_deadline", None)
-    if _ambient is not None and float(_ambient) > t0:
-        _own_deadline = min(_own_deadline, float(_ambient))
-
     # Pass the ROOT box this engine will actually branch in — post-FBBT/OBBT, not the
     # model's declared bounds. The structure's probe box and ``_validate``'s comparison
     # boxes are generated inside it (#861), so anchoring them here is what makes them
@@ -619,16 +615,16 @@ def solve_lp_spatial_bb(
         info = {"bilinear": _inc.bilinear, "monomial": _inc.monomial}
 
         def relax(lb, ub, basis):
-            b_, x_, bas = _inc.solve(lb, ub, in_basis=basis)
+            b_, x_, bas = _inc.solve(lb, ub, in_basis=basis, deadline=_own_deadline)
             return b_, x_, bas, info
     else:
-        _r0 = _relax_bound(model, terms, lb0, ub0, deadline=t0 + time_limit)
+        _r0 = _relax_bound(model, terms, lb0, ub0, deadline=_own_deadline)
         if _r0 is None:
             return None
         info = _r0[2]
 
         def relax(lb, ub, basis):
-            c = _relax_bound(model, terms, lb, ub, deadline=t0 + time_limit)
+            c = _relax_bound(model, terms, lb, ub, deadline=_own_deadline)
             return (c[0], c[1], None, c[2]) if c is not None else (None, None, None, None)
 
     # Branch-and-cut: separate integer cuts (GMI + complemented-MIR, product aux
@@ -639,10 +635,6 @@ def solve_lp_spatial_bb(
     # on the incremental path (needs the explicit row system).
     cut_enabled = _inc.ok
     _MAX_INHERITED_CUTS = 400
-    # No node LP is handed a zero/negative duration (the backend rejects one), so a
-    # node that starts with the engine's budget already spent still gets a floor and
-    # exits on it rather than erroring.
-    _NODE_LP_FLOOR_S = 0.05
 
     def node_relax(lb, ub, basis, inherited, rounds):
         """Solve the node LP with inherited cuts, then run ``rounds`` of cut
@@ -681,25 +673,33 @@ def solve_lp_spatial_bb(
         # (the top-of-loop poll at line ~958 only fires BETWEEN nodes). An expired
         # budget exits as ``iter_limit`` -> ``b_ is None`` -> ``"unresolved"``, which
         # the caller folds into ``unresolved_lb`` — never a fathom.
+        remaining = _own_deadline - time.perf_counter()
+        if remaining <= 0.0:
+            return None, None, None, tuple(cuts), "unresolved", info
         _st, b_, x_, bas, _farkas = _inc.solve_assembled_full(
             A,
             b,
             bounds,
             in_basis=basis,
-            time_limit=max(_own_deadline - time.perf_counter(), _NODE_LP_FLOOR_S),
+            # The node LP already used a finite duration to select its dual
+            # start. The absolute deadline also covers conversion (#2316).
+            time_limit=remaining,
+            deadline=_own_deadline,
         )
         if b_ is None:
             _verdict = "fathom" if (_st == "infeasible" and _farkas) else "unresolved"
             return None, None, None, tuple(cuts), _verdict, info
         for _r in range(rounds):
-            if len(cuts) >= _MAX_INHERITED_CUTS:
+            if len(cuts) >= _MAX_INHERITED_CUTS or time.perf_counter() >= _own_deadline:
                 break
             new = _separate_node_cuts(A, b, bounds, x_, _inc.ncol, _inc.c)
-            if not new:
+            if not new or time.perf_counter() >= _own_deadline:
                 break
             cuts.extend(new)
             A, b, bounds = _inc.assemble(lb, ub, cuts)
-            nb, nx, nbas = _inc.solve_assembled(A, b, bounds, in_basis=bas)
+            nb, nx, nbas = _inc.solve_assembled(
+                A, b, bounds, in_basis=bas, deadline=_own_deadline
+            )
             if nb is None or nx is None:
                 break
             improved = nb > b_ + 1e-7 * (1 + abs(b_))
@@ -897,7 +897,7 @@ def solve_lp_spatial_bb(
             # minimize -> pull the integer coordinates toward xhat; leave the
             # continuous ones with zero cost so the LP places them freely.
             c_fp[:n] = np.where(is_int, np.where(x[:n] > xhat, 1.0, -1.0), 0.0)
-            _b, x_, _bas = _inc.solve(lb, ub, c_override=c_fp)
+            _b, x_, _bas = _inc.solve(lb, ub, c_override=c_fp, deadline=_own_deadline)
             if x_ is None:
                 return None
             x = x_

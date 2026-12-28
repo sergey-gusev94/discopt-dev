@@ -11893,6 +11893,7 @@ class Model:
                     _fb = solve_lp_spatial_bb(
                         self,
                         time_limit=_fb_budget,
+                        deadline=_t_solve0 + time_limit,
                         gap_tolerance=gap_tolerance,
                         use_obbt=False,
                         require_incremental=True,
