@@ -43,6 +43,47 @@ def _assert_unstarted(result, elapsed):
     assert result.jax_time + result.python_time == elapsed
 
 
+def test_expired_pounce_route_skips_the_evaluator(clock, monkeypatch):
+    def late(model):
+        pytest.fail("built the NLP evaluator on entry with no budget")
+
+    monkeypatch.setattr(solver, "_make_evaluator", late)
+    clock[0] = 11.0
+    result = solver._solve_pounce_route(
+        _model(),
+        time_limit=1.0,
+        t_start=10.0,
+        options=None,
+        initial_point=None,
+        warm_start=None,
+        lazy_constraints=None,
+        incumbent_callback=None,
+        nlp_solver="pounce",
+        ignored=[],
+    )
+    _assert_unstarted(result, 1.0)
+    assert result.jax_time == 0.0 and result.algorithm_route == solver.POUNCE_ROUTE_NLP
+
+
+def test_evaluator_spends_budget_before_tightening(clock, monkeypatch):
+    build = solver._make_evaluator
+
+    def slow(model):
+        evaluator = build(model)
+        clock[0] = 11.0
+        return evaluator
+
+    def late(*args):
+        pytest.fail("started nonlinear tightening after evaluator construction spent the budget")
+
+    monkeypatch.setattr(solver, "_make_evaluator", slow)
+    monkeypatch.setattr(solver, "_apply_nonlinear_tightening_with_status", late)
+    monkeypatch.setattr(solver, "_polar_current_deadline", lambda: 11.0)
+    result = solver._solve_continuous(_model(), 2.0, None, 10.0, "ipopt")
+    _assert_unstarted(result, 1.0)
+    assert result.jax_time == 1.0
+
+
 @pytest.mark.parametrize("backend", ["pounce", "ipopt"])
 def test_spent_during_tightening_skips_the_backend(clock, monkeypatch, backend):
     def tighten(model, lb, ub):
@@ -254,6 +295,37 @@ def test_spent_nonsmooth_solve_keeps_the_tightening_proof(clock, monkeypatch):
     assert result.convex_fast_path and result.status == "infeasible"
     assert result.termination == "presolve" and result.gap_certified
     assert result.x is result.objective is None
+
+
+@pytest.mark.parametrize("route", [None, "pounce"])
+def test_spent_nlp_error_with_and_without_a_spatial_retry(clock, monkeypatch, caplog, route):
+    monkeypatch.setenv("DISCOPT_PRESOLVE_DEADLINE", "1")
+    model = dm.Model()
+    x = model.continuous("x", lb=-5, ub=5)
+    model.minimize(dm.exp(x) - x)
+    model.subject_to(x**2 <= 1.0)
+
+    def failed(*args, **kwargs):
+        clock[0] = 11.0
+        return NLPResult(
+            status=SolveStatus.ERROR,
+            raw_status=-2,
+            x=np.array([2.0]),
+            objective=np.exp(2.0) - 2.0,
+            solve_report={"statistics": {"iteration_count": 3}},
+        )
+
+    monkeypatch.setattr(nlp_pounce, "solve_nlp", failed)
+    result = solver.solve_model(model, time_limit=1.0, solver=route, nlp_solver="pounce")
+    assert result.x is result.objective is result.bound is None
+    assert result.last_iterate["x"] == 2.0 and result.last_iterate_violation == 3.0
+    assert result.solve_report["statistics"]["iteration_count"] == 3
+    if route is None:
+        assert result.status == "time_limit" and result.error is None
+        assert result.node_count == 0 and not result.gap_certified
+        assert "Restoration_Failed" in caplog.text
+    else:
+        assert result.status == "error" and "Restoration_Failed" in result.error
 
 
 @pytest.mark.parametrize("point", [0.0, 2.0])
