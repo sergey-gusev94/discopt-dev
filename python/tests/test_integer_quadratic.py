@@ -8,6 +8,7 @@ import re
 import time
 from fractions import Fraction
 from itertools import product
+from types import SimpleNamespace
 
 import discopt.modeling as dm
 import numpy as np
@@ -172,6 +173,24 @@ def test_operation_and_time_limits_publish_no_partial_proof():
     with pytest.raises(_Decline):
         _capture(model, _Work(time.perf_counter() + 10, limit=1))
     assert try_solve(model, time_limit=0, gap_tolerance=1e-4, abs_gap_tolerance=1e-6) is None
+
+
+def test_half_second_cap_expires_during_search(monkeypatch):
+    model = dm.Model()
+    x = model.integer("x", lb=-2, ub=2)
+    model.minimize(x * x)
+    elapsed = 0.0
+    monkeypatch.setattr(_FEATURE, "time", SimpleNamespace(perf_counter=lambda: elapsed))
+
+    def finish_late(*args):
+        nonlocal elapsed
+        result = _minimize(*args)
+        elapsed = 0.51
+        return result
+
+    monkeypatch.setattr(_FEATURE, "_minimize", finish_late)
+    assert _answer(model) is None
+    assert elapsed == 0.51
 
 
 def test_solve_entry_reads_the_exact_switch_and_preserves_explicit_routes(monkeypatch):
@@ -446,7 +465,9 @@ def test_tape_simplification_across_expression_boundaries_refuses():
     assert _solve(model) is None
 
 
-def test_many_separately_built_sums_are_bounded_in_linear_work():
+def test_many_separately_built_sums_are_bounded_in_linear_work(monkeypatch):
+    # Keep the operation limit independent of the half-second deadline.
+    monkeypatch.setattr(_FEATURE, "time", SimpleNamespace(perf_counter=lambda: 0.0))
     model = dm.Model()
     x = model.integer("x", lb=0, ub=2)
     parts = []
@@ -458,6 +479,8 @@ def test_many_separately_built_sums_are_bounded_in_linear_work():
     model.minimize(x * x + dm.sum(parts))
     result = _solve(model)
     assert result is not None and result.objective == 0
+    # Expanding every prefix in even one error pass takes 105,840 checks.
+    assert 0 < result.solver_stats["integer_quadratic/operations"] <= 100_000
 
 
 def _nested_squares(x):
