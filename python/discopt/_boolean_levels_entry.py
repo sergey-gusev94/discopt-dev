@@ -28,7 +28,7 @@ def levels_enabled():
 
 
 def attempt(entry):
-    """Return a complete result or None; keep all state out of solve frames."""
+    """Return a candidate or None. The caller owns publication and history."""
     from discopt import debug
     from discopt.modeling.core import _SOLVE_DEPTH, _polar_current_deadline
 
@@ -82,12 +82,6 @@ def attempt(entry):
             abs_gap_tolerance=entry.get("abs_gap_tolerance"),
         )
         if result is not None:
-            if public:
-                from discopt._evaluator_cache import solution_state_fingerprint
-
-                result._model = model
-                result._problem_fingerprint = solution_state_fingerprint(model)
-                model._last_solve_result = result
             result.wall_time = time.perf_counter() - started
         return result
     finally:

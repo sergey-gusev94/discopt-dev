@@ -114,6 +114,47 @@ def test_public_boolean_result_becomes_a_known_point(monkeypatch, double, route)
 
 
 @pytest.mark.parametrize("direct", [False, True])
+@pytest.mark.parametrize("double,route", [(False, "exact-boolean-levels"), (True, "exact-boolean")])
+def test_boolean_proof_cannot_certify_a_conservative_counterpart(monkeypatch, direct, double, route):
+    from discopt import solver
+    from discopt.ro import BoxUncertaintySet, RobustCounterpart
+    from discopt.solvers._publication import start_points
+
+    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT", "1")
+    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT_LEVELS", "1")
+    model = layered(double_first=double)
+    z = model._objective.expression
+    p = model.parameter("p", value=1.5)
+    model.maximize(z - p * p + p)
+    RobustCounterpart(model, BoxUncertaintySet(p, delta=0.5)).formulate()
+
+    # For p in [1, 2] the worst case is z - 2. The restriction uses
+    # different values of p in the two terms and proves only z - 3.
+    with pytest.warns(UserWarning, match="conservative"):
+        result = solver.solve_model(model, time_limit=60) if direct else model.solve(time_limit=60)
+    assert result.algorithm_route == route
+    assert result.status == "feasible" and result.objective == 39 + int(double)
+    assert not result.gap_certified and not result.bound_valid
+    assert result.bound is None and result.gap is None
+    assert result.solver_stats["certificate/ro_conservative_rows"] == 1
+    if not direct:
+        assert result._model is model and model._last_solve_result is result
+        assert len(start_points(model=model)) == 1
+
+
+def test_public_boolean_proof_respects_objective_resolution(monkeypatch):
+    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT", "1")
+    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT_LEVELS", "1")
+    model = layered(double_first=True)
+    model.maximize(model._objective.expression + 2**40)
+    result = model.solve(time_limit=60, gap_tolerance=0, abs_gap_tolerance=1e-6)
+    assert result.algorithm_route == "exact-boolean"
+    assert result.status == "feasible" and not result.gap_certified
+    assert result.bound is None and not result.bound_valid
+    assert result.solver_stats["certificate/objective_unresolved"] == 1
+
+
+@pytest.mark.parametrize("direct", [False, True])
 def test_strict_reduction_can_exhaust_tables_before_levels(monkeypatch, direct):
     from discopt import solver
     from discopt.solvers import binary_aliases, boolean_exact
