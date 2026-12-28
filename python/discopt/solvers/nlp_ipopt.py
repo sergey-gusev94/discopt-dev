@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Optional
 import numpy as np
 
 from discopt.modeling.core import Model
-from discopt.solvers import NLPResult, SolveStatus
+from discopt.solvers import NLPResult, SolveStatus, _ContinuousNLPOptions
 
 logger = logging.getLogger(__name__)
 
@@ -421,6 +421,23 @@ def _translate_options(opts: dict) -> dict:
     return translated
 
 
+def _set_continuous_limit(problem, options: _ContinuousNLPOptions, limit_key: str) -> None:
+    """An older binding may omit IPOPT_VERSION even when Ipopt predates 3.14."""
+    if limit_key == "max_wall_time":
+        try:
+            problem.add_option("max_wall_time", options.time_left())
+            return
+        except TypeError:
+            logger.warning("Ipopt rejected max_wall_time. Falling back to max_cpu_time.")
+
+    # A rejected setter can consume time. Also honor either tighter caller cap.
+    left = options.time_left()
+    try:
+        problem.add_option("max_cpu_time", min(left, options.get("max_cpu_time", left)))
+    except TypeError as exc:
+        raise ValueError("Ipopt rejected max_cpu_time. Cannot enforce the time limit.") from exc
+
+
 def solve_nlp(
     evaluator: NLPEvaluator,
     x0: np.ndarray,
@@ -467,6 +484,8 @@ def solve_nlp(
 
     callbacks = _IpoptCallbacks(evaluator)
 
+    if isinstance(options, _ContinuousNLPOptions):
+        options.time_left()
     problem = cyipopt.Problem(
         n=n,
         m=m,
@@ -478,7 +497,11 @@ def solve_nlp(
     )
 
     # cyipopt requires native Python types (rejects numpy scalars).
-    for key, value in _translate_options(opts).items():
+    opts = _translate_options(opts)
+    limit_key = "max_wall_time" if "max_wall_time" in opts else "max_cpu_time"
+    for key, value in opts.items():
+        if isinstance(options, _ContinuousNLPOptions) and key == limit_key:
+            continue
         try:
             if isinstance(value, (np.floating, float)):
                 problem.add_option(key, float(value))
@@ -497,7 +520,12 @@ def solve_nlp(
             )
 
     t0 = time.perf_counter()
-    x, info = problem.solve(x0.astype(np.float64))
+    start = x0.astype(np.float64)
+    if isinstance(options, _ContinuousNLPOptions):
+        if limit_key in opts:
+            _set_continuous_limit(problem, options, limit_key)
+        options.time_left()
+    x, info = problem.solve(start)
     wall_time = time.perf_counter() - t0
 
     status_code = info["status"]

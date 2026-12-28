@@ -102,6 +102,7 @@ from discopt.solvers import (
     POUNCE_BOUND_RELAX_FACTOR,
     PounceOptionError,
     SolveStatus,
+    _ContinuousNLPOptions,
     pounce_incumbent_options,
     pounce_option_defaults,
 )
@@ -15816,8 +15817,8 @@ def solve_model(
 
         Sound by construction: no incumbent exists yet at any call site (every
         earlier path that finds one returns it), and an absent bound claims
-        nothing. ``DISCOPT_PRESOLVE_DEADLINE=0`` turns these checkpoints off with
-        the rest of the pre-solve deadline (an A/B lever, not a mode).
+        nothing. ``DISCOPT_PRESOLVE_DEADLINE=0`` disables the presolve checkpoints.
+        A failed convex NLP still needs time for its spatial retry (#1507).
         """
         if not _spent_checkpoints_on or _remaining_budget() > 0.0:
             return None
@@ -19372,6 +19373,7 @@ def solve_model(
         nlp_solver = "pounce"
 
     # --- Convex NLP fast path: skip B&B for convex continuous problems ---
+    result = None
     if (
         _pure_continuous
         and _pure_continuous_convexity_known
@@ -19395,6 +19397,16 @@ def solve_model(
         )
         result.convex_fast_path = True
         if result.status == "optimal":
+            return result
+        if result.status == "error" and result.x is None:
+            # #1507 always retries. Enforce the solve deadline here and at root
+            # FBBT even when the optional presolve checkpoints were disabled.
+            _spent_checkpoints_on = True
+            _spent = _budget_spent_result("the spatial retry")
+            if _spent is not None:
+                return _with_failed_nlp_diagnostics(_spent, result)
+        elif _remaining_budget() <= 0.0:
+            # Keep a tightening proof, screened point or limited iterate.
             return result
         # The convex NLP may fail to certify for two reasons handled here.
         from discopt._relax.factorable_reform import has_clearable_denominator
@@ -19648,6 +19660,9 @@ def solve_model(
 
     _spent = _budget_spent_result("root FBBT")
     if _spent is not None:
+        # Classifying the spatial retry can spend the rest of the budget.
+        if result is not None and result.status == "error" and result.x is None:
+            return _with_failed_nlp_diagnostics(_spent, result)
         return _spent
     # --- Extract variable info ---
     n_vars, lb, ub, int_offsets, int_sizes = _extract_variable_info(model)
@@ -27755,7 +27770,12 @@ def _pounce_point_quality(evaluator, x: np.ndarray) -> tuple[float, float]:
 
 
 def _pounce_midpath_continuation(
-    evaluator, first, solve_nlp_pounce, opts: dict, solve_kwargs: dict, options: Optional[dict]
+    evaluator,
+    first,
+    solve_nlp_pounce,
+    opts: _ContinuousNLPOptions,
+    solve_kwargs: dict,
+    options: Optional[dict],
 ):
     """Continue a mid-path POUNCE solve from its own point, rows rescaled there.
 
@@ -27792,7 +27812,13 @@ def _pounce_midpath_continuation(
         zu=first.bound_multipliers_upper,
         mu=float((first.kkt or {})["barrier_parameter"]),
     )
-    second = solve_nlp_pounce(scaled, x, options=opts, warm_start=warm, **solve_kwargs)
+    try:
+        # Scaling and the warm start use the same clock as the first solve.
+        opts.refresh_wall_time()
+        second = solve_nlp_pounce(scaled, x, options=opts, warm_start=warm, **solve_kwargs)
+    except _ContinuousNLPOptions.Expired:
+        # No second solve started, so only the first report counts.
+        return first, False
     # #1985: whichever call's answer is published, its report carries both calls'
     # counts and their total -- the continuation's work is not hidden.
     reports = [first.solve_report, second.solve_report]
@@ -27831,6 +27857,36 @@ def _pounce_midpath_continuation(
     second.wall_time += first.wall_time
     tol = float(opts.get("tol", 1e-8))
     return second, second.raw_status == 0 and not _pounce_midpath(second, tol)
+
+
+def _with_failed_nlp_diagnostics(spent: SolveResult, failed: SolveResult) -> SolveResult:
+    """Keep the failed attempt's diagnostics when no time remains for spatial search."""
+    logger.warning("No time for a spatial retry after %s", failed.error)
+    spent.last_iterate = failed.last_iterate
+    spent.last_iterate_violation = failed.last_iterate_violation
+    spent.solve_report = failed.solve_report
+    spent.kkt = failed.kkt
+    return spent
+
+
+def _continuous_deadline(t_start: float, time_limit: float) -> float:
+    """Share the caller's deadline through setup, dispatch and dual recovery."""
+    deadline = t_start + float(time_limit)
+    if (outer := _polar_current_deadline()) is not None:
+        deadline = min(deadline, outer)
+    return deadline
+
+
+def _unstarted_continuous(t_start, jax_time):
+    wall = time.perf_counter() - t_start
+    return SolveResult(
+        status="time_limit",
+        wall_time=wall,
+        root_time=wall,
+        jax_time=jax_time,
+        python_time=wall - jax_time,
+        gap_certified=False,
+    )
 
 
 def _solve_continuous(
@@ -27889,6 +27945,8 @@ def _solve_continuous(
         nlp_solver = _default_nlp_solver()
 
     t_jax_start = time.perf_counter()
+    if t_jax_start >= _continuous_deadline(t_start, time_limit):
+        return _unstarted_continuous(t_start, 0.0)
     evaluator = _make_evaluator(model)
     jax_time = time.perf_counter() - t_jax_start
 
@@ -27896,6 +27954,8 @@ def _solve_continuous(
     lb = np.asarray(raw_lb, dtype=np.float64).copy()
     ub = np.asarray(raw_ub, dtype=np.float64).copy()
     if tighten_bounds:
+        if time.perf_counter() >= _continuous_deadline(t_start, time_limit):
+            return _unstarted_continuous(t_start, jax_time)
         tightened_lb, tightened_ub, nonlinear_infeasible = _apply_nonlinear_tightening_with_status(
             model, lb, ub
         )
@@ -27911,6 +27971,12 @@ def _solve_continuous(
             jax_time=jax_time,
             python_time=wall_time - jax_time,
         )
+
+    # Tightening has already returned any proof. Completing a lifted start
+    # can require several constraint evaluations, so check the clock first.
+    if time.perf_counter() >= _continuous_deadline(t_start, time_limit):
+        return _unstarted_continuous(t_start, jax_time)
+
     lb, ub = tightened_lb, tightened_ub
     lb_clipped, ub_clipped = _clip_start_box(lb, ub)
     if initial_point is not None:
@@ -27974,10 +28040,10 @@ def _solve_continuous(
     if ipopt_options:
         opts.update(ipopt_options)
 
-    # Pass remaining time budget to NLP solver so stalled subproblems
-    # don't run unbounded (see issue #5).
-    remaining = time_limit - (time.perf_counter() - t_start)
-    opts["max_wall_time"] = max(remaining, 0.1)
+    # Start preparation may have spent the budget before block setup.
+    remaining = _continuous_deadline(t_start, time_limit) - time.perf_counter()
+    if remaining <= 0.0:
+        return _unstarted_continuous(t_start, jax_time)
 
     constraint_bounds = None
 
@@ -28036,28 +28102,36 @@ def _solve_continuous(
                     lagrange=np.asarray(pounce_warm_start.lagrange) / row_scaled._s,
                 )
 
+    # Recheck after block resolution, warm-start preparation and scaling.
+    # The backend checks the same deadline again just before the native solve.
     t_jax_start = time.perf_counter()
-    if nlp_solver == "pounce":
-        from discopt.solvers.nlp_pounce import solve_nlp as solve_nlp_pounce
-
-        nlp_result = solve_nlp_pounce(
-            backend_evaluator,
-            x0,
-            constraint_bounds=constraint_bounds,
-            options=opts,
-            block_structure=pounce_block_structure,
-            warm_start=pounce_warm_start,
-            solve_report=True,
-            problem_scaling=pounce_scaling,
+    try:
+        opts = _ContinuousNLPOptions(
+            opts, _continuous_deadline(t_start, time_limit), pounce=nlp_solver == "pounce"
         )
-    else:
-        # "ipm"/"sparse_ipm" resolve to POUNCE upstream (the JAX IPM is retired);
-        # only "ipopt"/"cyipopt" reach this branch.
-        from discopt.solvers.nlp_ipopt import solve_nlp
+        if nlp_solver == "pounce":
+            from discopt.solvers.nlp_pounce import solve_nlp as solve_nlp_pounce
 
-        nlp_result = solve_nlp(
-            backend_evaluator, x0, constraint_bounds=constraint_bounds, options=opts
-        )
+            nlp_result = solve_nlp_pounce(
+                backend_evaluator,
+                x0,
+                constraint_bounds=constraint_bounds,
+                options=opts,
+                block_structure=pounce_block_structure,
+                warm_start=pounce_warm_start,
+                solve_report=True,
+                problem_scaling=pounce_scaling,
+            )
+        else:
+            # "ipm"/"sparse_ipm" resolve to POUNCE upstream (the JAX IPM is retired);
+            # only "ipopt"/"cyipopt" reach this branch.
+            from discopt.solvers.nlp_ipopt import solve_nlp
+
+            nlp_result = solve_nlp(
+                backend_evaluator, x0, constraint_bounds=constraint_bounds, options=opts
+            )
+    except _ContinuousNLPOptions.Expired:
+        return _unstarted_continuous(t_start, jax_time)
     jax_time += time.perf_counter() - t_jax_start
     if row_scaled is not None:
         # Every judgement of the point below (duals, certificate, verify) is made
@@ -28077,17 +28151,16 @@ def _solve_continuous(
             _POUNCE_MIDPATH_FACTOR,
         )
         converged = False
-        remaining = time_limit - (time.perf_counter() - t_start)
-        # Below the floor there is no budget for a meaningful continuation; the
-        # first point stands, unconverged (local_limit). The continuation gets
-        # exactly ``remaining`` -- no padding past the caller's deadline.
+        # Apply the continuation floor to the effective budget. Keep the
+        # deadline available through row scaling and native dispatch.
+        remaining = opts.time_left(required=False)
         if remaining >= _POUNCE_MIDPATH_MIN_CONTINUATION_TIME:
             t_cont = time.perf_counter()
             nlp_result, converged = _pounce_midpath_continuation(
                 unscaled_evaluator,
                 nlp_result,
                 solve_nlp_pounce,
-                {**opts, "max_wall_time": remaining},
+                opts,
                 {
                     "constraint_bounds": constraint_bounds,
                     "block_structure": pounce_block_structure,
@@ -28173,7 +28246,7 @@ def _solve_continuous(
             constraint_duals=constraint_duals,
             bound_duals_lower=bound_duals_lower,
             bound_duals_upper=bound_duals_upper,
-            deadline=t_start + time_limit,
+            deadline=opts.deadline,
         )
 
     _gap_certified = True
@@ -28269,7 +28342,7 @@ def _solve_continuous(
                 constraint_duals=constraint_duals,
                 bound_duals_lower=bound_duals_lower,
                 bound_duals_upper=bound_duals_upper,
-                deadline=t_start + time_limit,
+                deadline=opts.deadline,
             )
 
     # Root-node certification metrics (cert:T0.1). This path has no B&B tree —
@@ -28430,7 +28503,7 @@ def _solve_continuous(
         if _tw_state is not None and _tw_state.acted:
             from discopt._relax.convexity.termwise import verified_bound
 
-            _tw_bound = (verified_bound(model, nlp_result.x, t_start+time_limit)
+            _tw_bound = (verified_bound(model, nlp_result.x, opts.deadline)
                          if nlp_result.x is not None else None)
             _tw_sign = -1 if model._objective.sense == ObjectiveSense.MAXIMIZE else 1
             # A paid bound above the incumbent contradicts its allowances; the
@@ -28935,9 +29008,9 @@ def _solve_pounce_route(
     midpath: list = []
     result = _solve_continuous(
         model,
-        _remaining(),
+        time_limit,
         options,
-        time.perf_counter(),
+        t_start,
         "pounce",
         initial_point=initial_point,
         warm_start=warm_start,
