@@ -177,25 +177,68 @@ def test_native_launch_uses_the_remainder(
         assert _timing.since(before)["pounce"] == 0.25 + left
 
 
-def test_pounce_refusal_keeps_its_report_when_the_retry_expires(clock, monkeypatch):
-    def refused(problem, start, **kwargs):
-        clock[0] = 11.0
-        return start, {"status": -10}, {"statistics": {"iteration_count": 0}}
+@pytest.mark.parametrize("expired", [False, True])
+def test_pounce_refusal_keeps_the_error_without_a_retry(clock, monkeypatch, expired):
+    # Two equalities outnumber the one free column. The midpoint satisfies
+    # both, so screening the start would let it through as an incumbent.
+    model = dm.Model()
+    x = model.continuous("x", lb=0, ub=2)
+    model.minimize(x**4)
+    model.subject_to(x == 1.0)
+    model.subject_to(2.0 * x == 2.0)
 
-    def late(*args):
-        pytest.fail("prepared a reduced-row retry after expiry")
+    def unexpected(*args, **kwargs):
+        pytest.fail("checked retry eligibility after expiry or screened the refused start")
+
+    def refused(problem, start, **kwargs):
+        if expired:
+            clock[0] = 11.0
+            monkeypatch.setattr(nlp_pounce, "_constant_row_retry", unexpected)
+        return start, {"status": -10, "obj_val": 1.0}, {"statistics": {"iteration_count": 0}}
 
     problem = SimpleNamespace(add_option=lambda *args: None)
     monkeypatch.setattr(pytest.importorskip("pounce"), "Problem", lambda **kw: problem)
     monkeypatch.setattr(_pounce_report, "solve_with_report", refused)
-    monkeypatch.setattr(nlp_pounce, "_constant_row_retry", late)
+    monkeypatch.setattr("discopt._relax.primal_heuristics.passes_false_primal_screen", unexpected)
+    result = model.solve(solver="pounce", time_limit=1.0)
+    assert result.status == "error" and "code -10 (Not_Enough_Degrees_Of_Freedom)" in result.error
+    assert result.algorithm_route == solver.POUNCE_ROUTE_NLP
+    assert result.wall_time == (1.0 if expired else 0.0)
+    assert result.x is result.objective is result.bound is result.last_iterate is None
+    assert result.solve_report["statistics"]["iteration_count"] == 0
+
+
+def test_pounce_eligible_retry_expires_before_dispatch(clock, monkeypatch):
+    model = dm.Model()
+    x = model.continuous("x", lb=1, ub=1)
+    y = model.continuous("y", lb=0, ub=2)
+    model.minimize(y**4)
+    model.subject_to(x == 1.0)
+    model.subject_to(x + y == 2.0)
+
+    def refused(problem, start, **kwargs):
+        assert clock[0] < 11.0
+        return start, {"status": -10}, {"statistics": {"iteration_count": 0}}
+
+    reduce_rows = nlp_pounce._constant_row_retry
+
+    def slow(*args):
+        retry = reduce_rows(*args)
+        assert retry is not None
+        clock[0] = 11.0
+        return retry
+
+    problem = SimpleNamespace(add_option=lambda *args: None)
+    monkeypatch.setattr(pytest.importorskip("pounce"), "Problem", lambda **kw: problem)
+    monkeypatch.setattr(_pounce_report, "solve_with_report", refused)
+    monkeypatch.setattr(nlp_pounce, "_constant_row_retry", slow)
     raw = []
     result = solver._solve_continuous(
-        _model(), 1.0, None, 10.0, "pounce", tighten_bounds=False, raw_status_out=raw
+        model, 1.0, None, 10.0, "pounce", tighten_bounds=False, raw_status_out=raw
     )
-    assert raw == [-10] and result.status == "time_limit"
+    assert raw == [-10] and result.status == "time_limit" and result.error is None
     assert result.wall_time == 1.0
-    assert result.x is result.objective is result.bound is None
+    assert result.x is result.objective is result.bound is result.last_iterate is None
     assert result.solve_report["statistics"]["iteration_count"] == 0
 
 
