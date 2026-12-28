@@ -13688,9 +13688,12 @@ _SOLVE_CLOCK = contextvars.ContextVar("discopt_solve_clock")
 class _SolveClock:
     """Share refused preparation with this call's timing wrapper across threads."""
 
-    def __init__(self):
+    def __init__(self, args, kwargs):
         self.at = time.perf_counter()
-        self.option_seconds = 0.0
+        # Keep the caller's allowance before preparation can reduce it to zero.
+        # An omitted time_limit always starts with a positive default.
+        self.initial_limit = args[1] if len(args) > 1 else kwargs.get("time_limit", math.inf)
+        self.option_seconds = None  # A handoff can take zero clock ticks.
 
     def __enter__(self):
         self.token = _SOLVE_CLOCK.set(self)
@@ -13699,7 +13702,7 @@ class _SolveClock:
         _SOLVE_CLOCK.reset(self.token)
         # Only the outer solve reports prework. A sub-solve runs inside
         # its caller's budget, even when the worker copied this context.
-        if self.option_seconds and self.token.old_value is contextvars.Token.MISSING:
+        if self.option_seconds is not None and self.token.old_value is contextvars.Token.MISSING:
             _PREWORK.seconds += self.option_seconds
 
 
@@ -13721,7 +13724,7 @@ def _stamp_layer_timing(fn: _F) -> _F:
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
         before = _timing.snapshot()
-        started = _SolveClock()
+        started = _SolveClock(args, kwargs)
         # #1236 review finding 6: scope the probe-node tally to THIS call. The
         # token reset means a nested solve (the probe's own) restores the outer
         # value on exit rather than clobbering it, so the probe helper's post-call
@@ -13807,7 +13810,7 @@ def _stamp_layer_timing(fn: _F) -> _F:
         wall = result.wall_time if result.wall_time else elapsed
         if _ROOT_ENABLED and not _gap_depth and fn.__name__ == "solve_model":
             wall = _allocation_report_wall(result, elapsed)
-        if started.option_seconds:
+        if started.option_seconds is not None:
             # The route may have started its clock after option preparation.
             wall = elapsed
 
@@ -13899,7 +13902,7 @@ def _stamp_layer_timing(fn: _F) -> _F:
             stats["cheap_first/probe_nodes"] = float(_probe_nodes)
         if _frustrated_cycles.enabled():
             result = _frustrated_cycles.finish(args[0] if args else kwargs.get("model"), result)
-        if started.option_seconds:
+        if started.option_seconds is not None:
             # Publish the whole interval once, even if another gate already
             # included preparation or added its own time on the way out.
             result.wall_time = time.perf_counter() - started.at
@@ -15747,8 +15750,8 @@ def solve_model(
     if result is not None:
         if not isinstance(result, _OptionBudget):
             return result
-        if float(time_limit) <= 0:
-            # Preserve ordinary diagnostics for a call that started with no time.
+        if not result.inherited and float(_SOLVE_CLOCK.get().initial_limit) <= 0:
+            # Only a caller that supplied no time needs ordinary zero-limit diagnostics.
             result = None
         else:
             incumbent_time_extension = max(0.0, result.extension)

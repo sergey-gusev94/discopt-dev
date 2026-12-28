@@ -454,13 +454,16 @@ def _marker(applicable, acted, seconds):
 class PreparationBudget:
     """One perf_counter deadline for preparation, a clone or the source."""
 
-    def __init__(self, entry, now, primary=math.inf):
+    def __init__(self, entry, now, primary=None):
         from discopt import _boolean_levels_entry
         from discopt.solver import _polar_current_deadline, _role1_deadline
 
         # Consume any earlier direct Boolean attempt exactly once.
         self.start = _boolean_levels_entry.clock_start(entry["model"], now)
-        self.deadline = min(primary, self.start + max(0.0, float(entry["time_limit"])))
+        self.deadline = self.start + max(0.0, float(entry["time_limit"]))
+        self.inherited = primary is not None
+        if self.inherited:
+            self.deadline = min(primary, self.deadline)
         self.extension = float(entry.get("incumbent_time_extension") or 0.0)
         for outer in (_polar_current_deadline(), _role1_deadline()):
             if outer is not None and math.isfinite(outer):

@@ -14,6 +14,24 @@ from discopt._relax.option_zonotopes import _clone, capture, enter, prepare
 from discopt.transformations import model_fingerprint
 
 
+@pytest.fixture(autouse=True)
+def _option_hooks(monkeypatch):
+    """Exercise the installed feature even in a startup-off test process."""
+    from discopt import _solve_features as features
+
+    if features.AVAILABLE[features.OPTION]:
+        return
+
+    import discopt.solver as solver
+    from discopt._relax import option_zonotopes as option
+
+    # A late environment change alone cannot install the two guarded imports.
+    monkeypatch.setattr(features, "AVAILABLE", {**features.AVAILABLE, features.OPTION: True})
+    monkeypatch.setattr(solver, "_OPTION_ZONOTOPES_AVAILABLE", True)
+    monkeypatch.setattr(solver, "_OptionBudget", option.PreparationBudget, raising=False)
+    monkeypatch.setattr(solver, "_option_zonotopes_enter", option.enter_for_solve, raising=False)
+
+
 def model(*, shared=False, scale=1.0, null=False):
     m = dm.Model("choices")
     x = m.continuous("x", lb=0, ub=10)
@@ -532,6 +550,9 @@ assert not s._OPTION_ZONOTOPES_AVAILABLE
 os.environ['DISCOPT_OPTION_ZONOTOPES']='1'
 assert not s._OPTION_ZONOTOPES_AVAILABLE
 assert not hasattr(s,'_option_zonotopes_enter')
+assert not hasattr(s,'_OptionBudget')
+from discopt import _solve_features as features
+assert not features.enabled(features.OPTION)
 """
     env = dict(
         os.environ, DISCOPT_OPTION_ZONOTOPES="0", OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1"
@@ -1076,8 +1097,37 @@ def test_option_budget_counts_one_boolean_attempt_and_keeps_cycle_reserve(monkey
     assert result.wall_time == result.python_time == 6.25
 
 
+@pytest.mark.parametrize("initial,inherited", [(0.0, False), (1.0, False), (0.0, True)])
+def test_only_an_initially_empty_budget_keeps_zero_limit_dispatch(monkeypatch, initial, inherited):
+    import discopt.solver as solver
+    from discopt._relax import option_zonotopes as option
+
+    m = model()[0]
+    monkeypatch.setenv("DISCOPT_OPTION_ZONOTOPES", "1")
+    monkeypatch.setattr(solver, "_mixfix_prepare", lambda m, entry: (None, 0.0))
+
+    def dispatch(entry):
+        assert entry["time_limit"] == 0.0
+        raise ValueError("zero-limit diagnostic")
+
+    monkeypatch.setattr(solver, "_rectangle_layouts_prepare", dispatch)
+    if initial == 0.0 and not inherited:
+        with pytest.raises(ValueError, match="zero-limit diagnostic"):
+            solver.solve_model(m, initial)
+        return
+
+    # A clone may already have spent its allowance before the timing wrapper.
+    token = option._ACTIVE.set((m, float("inf")) if inherited else None)
+    try:
+        result = solver.solve_model(m, time_limit=initial, incumbent_time_extension=5.0)
+    finally:
+        option._ACTIVE.reset(token)
+    assert result.status == "time_limit" and result.node_count == 0 and not result.bound_valid
+
+
+@pytest.mark.parametrize("debit", [False, True])
 @pytest.mark.parametrize("retry", [False, True])
-def test_option_budget_survives_clone_and_source_entry(monkeypatch, retry):
+def test_option_budget_survives_clone_and_source_entry(monkeypatch, retry, debit):
     import discopt.solver as solver
     from discopt._relax import option_zonotopes as option
     from discopt.solvers._publication import apply_lift
@@ -1096,10 +1146,17 @@ def test_option_budget_survives_clone_and_source_entry(monkeypatch, retry):
 
     def setup(entry):
         if option._ACTIVE.get():
+            if debit and entry["model"] is (source if retry else clone):
+                # Spend the primary allowance before the option handoff. It
+                # takes zero ticks itself, but the layer must report this time.
+                assert entry["incumbent_time_extension"] == 5.0
+                assert entry["time_limit"] == 104.0 - clock[0] > 0.0
+                clock[0] = 104.0
+                return entry["time_limit"]
             clock[0] += 0.125  # Elapsed since solve_model received its duration.
 
     def rectangle(entry):
-        assert entry["time_limit"] == 104.0 - clock[0]
+        assert entry["time_limit"] == 104.0 - clock[0] > 0.0
         assert entry["incumbent_time_extension"] == 5.0
         if retry and entry["model"] is clone:
             clock[0] += 0.25
@@ -1117,7 +1174,8 @@ def test_option_budget_survives_clone_and_source_entry(monkeypatch, retry):
     monkeypatch.setattr(solver._frustrated_cycles, "prepare", late)
     monkeypatch.setattr(solver, "_prepare_composite_entry", late)
     result = solver.solve_model(source, time_limit=4.0, incumbent_time_extension=5.0)
-    assert result.status == "time_limit" and result.wall_time == 4.0
+    assert result.status == "time_limit" and result.wall_time == result.python_time == 4.0
+    assert result.node_count == 0 and result.x is None and not result.bound_valid
     assert not option._ACTIVE.get()
 
 
@@ -1215,7 +1273,6 @@ def test_main_entry_order_and_budget_transport(monkeypatch):
     calls = []
     expected = SimpleNamespace()
     monkeypatch.setattr(solver, "_PARTITION_PATTERNS", True)
-    monkeypatch.setattr(solver, "_OPTION_ZONOTOPES_AVAILABLE", True)
     monkeypatch.setattr(solver, "_binary_aliases_requested", lambda: True)
     def earlier(name, remaining):
         def run(entry, *args):
@@ -1231,7 +1288,7 @@ def test_main_entry_order_and_budget_transport(monkeypatch):
         assert entry["incumbent_time_extension"] == 3.0
         assert entry["model"] is m
         return expected
-    monkeypatch.setattr(solver, "_option_zonotopes_enter", option, raising=False)
+    monkeypatch.setattr(solver, "_option_zonotopes_enter", option)
     assert solver.solve_model(m, time_limit=20.0, incumbent_time_extension=3.0) is expected
     assert calls == ["partition", "aliases", "option"]
 
@@ -1429,8 +1486,6 @@ def test_factorable_work_discards_the_augmented_attempt(monkeypatch, capfd):
         m.subject_to(w**2 / v >= 0.5)
         return m
 
-    monkeypatch.setattr(solver, "_OPTION_ZONOTOPES_AVAILABLE", True)
-    monkeypatch.setattr(solver, "_option_zonotopes_enter", enter, raising=False)
     monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     kwargs = dict(time_limit=30, max_nodes=2, threads=1, deterministic=True)
     monkeypatch.setenv("DISCOPT_OPTION_ZONOTOPES", "0")
