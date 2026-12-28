@@ -2252,7 +2252,7 @@ class MccormickLPRelaxer:
         # this snapshot as a floor so separation can never make a node less
         # certifiable than it was before (sound: the floor is a valid lower bound).
         _presep_res = res
-        from discopt._relax.polar_pair import ACTIVE as _polar_active
+        from discopt._relax.polar_pair import use_polar_selection as _polar_active
         if separate:
             _st = self._sep_timers  # cert:T0.3 per-family separation timers
             # On-demand separation of the exact multilinear hull for products with
@@ -2555,7 +2555,7 @@ class MccormickLPRelaxer:
 
         bound = _certify(res)
         x_source = res
-        if _presep_res is not res and (bound is None or _polar_active.get()):
+        if _presep_res is not res and (bound is None or _polar_active(milp)):
             # Separation left the node uncertifiable (a valid cut flipped the warm
             # simplex on a wide box); fall back to the pre-separation certified bound
             # — still a valid lower bound on the separated system, so sound.
@@ -2565,7 +2565,7 @@ class MccormickLPRelaxer:
 
         # Polar re-solves use this consumer's certification rules, not the raw
         # vertex/bound field. Keep the selected point and its marginals together.
-        if _polar_active.get() and os.environ.get("DISCOPT_POLAR_PAIR_CONES", "1") == "1":
+        if _polar_active(milp) and os.environ.get("DISCOPT_POLAR_PAIR_CONES", "1") == "1":
             from discopt._relax.polar_pair import separate as separate_polar
             res = separate_polar(milp, x_source, self._backend, _deadline, certify=_certify)
             bound = _certify(res)
