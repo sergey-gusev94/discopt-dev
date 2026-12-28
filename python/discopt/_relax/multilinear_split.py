@@ -233,6 +233,10 @@ def split_multilinear_products(
             new_model._objective = rewritten_objective(model._objective, expr)
     if sp.n_products == 0:
         return None
+    from discopt.solver import _carry_solve_clocks
+
+    # The kernel and its root-bound fallback operate on this model (#2394).
+    _carry_solve_clocks(model, new_model)
     new_model._constraints = rebuilt + sp.aux_constraints
     new_model._mls_aux_spec = tuple(sp.aux_spec)  # type: ignore[attr-defined]
     carry_complementarities(model, new_model, pass_name="multilinear split")

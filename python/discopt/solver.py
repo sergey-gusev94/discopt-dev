@@ -12320,7 +12320,8 @@ def _root_relaxation_lower_bound(
     # ``time_limit`` several-fold (measured: sonet23v4 22.3s against a 3.0s grant,
     # eg_all_s 11.0s — the residual #654 overrun after PR #682 gated *entry* into
     # the search apparatus). ``_fb_stop`` lets each phase poll at a safe checkpoint
-    # — between whole candidates, never inside one — so the overrun is bounded to
+    # between candidates. Optional separation also polls inside its build and
+    # before LP dispatch (#2394). This limits the overrun to
     # at most one in-flight op and we return the best valid bound accumulated so
     # far (the issue's fix direction 1).
     #
@@ -12456,7 +12457,7 @@ def _root_relaxation_lower_bound(
 
     # #930, flag-gated half (``DISCOPT_ROOT_PROBE_SEEDS_FALLBACK``, default off).
     # The two rules below that read ``_have`` — rule 1 of ``_fb_stop`` and the
-    # ``_sep_budget`` clamp — both ask "is a valid bound already in hand?". On the
+    # separated LP deadline — both ask "is a valid bound already in hand?". On the
     # spatial path the honest answer is usually yes before we even start: the root
     # LP probe proved one inside the budget. Seeding it here is what lets the
     # fallback stop re-deriving what the solver already knows (hda: a 2.72 s
@@ -12628,45 +12629,46 @@ def _root_relaxation_lower_bound(
     # rule 1: it is declined only when a valid bound is ALREADY in hand, in
     # which case it could merely tighten one we can still soundly report.
     sep_bound: Optional[float] = None
-    if not _fb_stop(_have):
+    # Only optional tightening has to stop at the earlier end. The first
+    # candidate keeps its full solve allowance, even after a late base build.
+    _sep_deadline = getattr(model, "_solve_deadline", None)
+    if _sep_deadline is None or _fb_deadline < _sep_deadline:
+        _sep_deadline = _fb_deadline
+    if not _have or time.perf_counter() < _sep_deadline:
         # #1514: no ``except``. ``solve_at_node`` declines by status: a relaxation
         # build failure is caught inside it and returned as ``status="error"`` with no
         # ``lower_bound``, which this block already treats as "no candidate".
         from discopt._relax.mccormick_lp import MccormickLPRelaxer
 
-        # Rule 1 vs rule 2, applied to the SOLVE budget and not just to
-        # whether the phase starts. With no candidate in hand this is the
-        # sole bound producer and keeps the full slice. Once ``plain`` (or a
-        # strengthened candidate) has landed it is optional tightening, and
-        # it must fit in what is genuinely LEFT of the grant — a phase that
-        # merely starts before the checkpoint could otherwise run arbitrarily
-        # past it (measured on hda at a 2.0s grant: this solve started at
-        # 1.62s and ran 2.19s, so the fallback took 4.05s, 2.0x its grant).
-        # A solve stopped on its own deadline still reports the sound
-        # Neumaier-Shcherbina floor via ``_time_limit_result``, so the clamp
-        # weakens the candidate at worst — it never invalidates one.
-        _sep_budget = min(budget, _fb_left()) if _have else budget
         # Constructor failure is the one decline ``solve_at_node`` cannot return
         # by status. The node loop's relaxer setup treats it as a sound fallback
         # (no relaxer -> the NLP/alphaBB route), so this site does the same:
         # no separated candidate, reported once per solve. Only the constructor
         # is guarded; a defect inside ``solve_at_node`` still propagates.
         try:
-            _sep_relaxer = MccormickLPRelaxer(model)
+            _sep_relaxer = MccormickLPRelaxer(
+                model, deadline=_sep_deadline, optional_tightening=bool(_have)
+            )
         except Exception as e:
             _warn_fallback_once(
                 "McCormick LP relaxer setup (root bound)", e, "no separated root bound"
             )
             _sep_relaxer = None
-        if _sep_relaxer is not None:
+        # Incremental validation can spend the whole grant. Recheck it
+        # before starting either a lift probe or a cold rebuild.
+        if _sep_relaxer is not None and (not _have or time.perf_counter() < _sep_deadline):
             # ``rigorous_only``: this function's contract is a rigorous bound, and on
             # a declared box with free columns the relaxer would otherwise take the
             # vertex on trust (bchoco08 at time_limit 3-4 s, #1712).
             node_res = _sep_relaxer.solve_at_node(
                 root_lb,
                 root_ub,
-                time_limit=_role2_budget(_sep_budget),
+                time_limit=_role2_budget(
+                    min(budget, _sep_deadline - time.perf_counter()) if _have else budget
+                ),
                 build_deadline=_build_deadline,
+                abort_deadline=_sep_deadline if _have else None,
+                round_deadline=_sep_deadline if _have else None,
                 rigorous_only=True,
             )
             if node_res.lower_bound is not None and np.isfinite(node_res.lower_bound):
