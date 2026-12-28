@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Optional
 import numpy as np
 
 from discopt.modeling.core import Model
-from discopt.solvers import NLPResult, SolveStatus
+from discopt.solvers import NLPResult, SolveStatus, _ContinuousNLPOptions
 
 logger = logging.getLogger(__name__)
 
@@ -467,6 +467,8 @@ def solve_nlp(
 
     callbacks = _IpoptCallbacks(evaluator)
 
+    if isinstance(options, _ContinuousNLPOptions):
+        options.time_left()
     problem = cyipopt.Problem(
         n=n,
         m=m,
@@ -478,7 +480,11 @@ def solve_nlp(
     )
 
     # cyipopt requires native Python types (rejects numpy scalars).
-    for key, value in _translate_options(opts).items():
+    opts = _translate_options(opts)
+    limit_key = "max_wall_time" if "max_wall_time" in opts else "max_cpu_time"
+    for key, value in opts.items():
+        if isinstance(options, _ContinuousNLPOptions) and key == limit_key:
+            continue
         try:
             if isinstance(value, (np.floating, float)):
                 problem.add_option(key, float(value))
@@ -497,7 +503,12 @@ def solve_nlp(
             )
 
     t0 = time.perf_counter()
-    x, info = problem.solve(x0.astype(np.float64))
+    start = x0.astype(np.float64)
+    if isinstance(options, _ContinuousNLPOptions):
+        # Older Ipopt only has a CPU limit. Keep a tighter explicit cap.
+        problem.add_option(limit_key, float(min(opts[limit_key], options.time_left())))
+        options.time_left()
+    x, info = problem.solve(start)
     wall_time = time.perf_counter() - t0
 
     status_code = info["status"]

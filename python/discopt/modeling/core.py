@@ -11925,13 +11925,12 @@ class Model:
             and not _no_bound_by_design
             and _local_nlp_route
         ):
-            # #1753: the convexity classifier abstained, so the solve ran one local
-            # NLP and built no relaxation; the envelope advice would misdescribe it.
+            # #1753: the local route builds no relaxation. The budget may have
+            # expired before it could start an NLP or find a feasible point.
             _logging.getLogger("discopt.solver").warning(
-                "No valid dual bound was produced for model %r (status=%s): "
-                "convexity could not be established, so the model was solved by a "
-                "single local NLP and no relaxation was built. The result is a "
-                "feasible point with no global optimality claim.",
+                "No valid dual bound was produced for model %r (status=%s). "
+                "Convexity could not be established. The local NLP route builds "
+                "no relaxation and makes no global optimality claim.",
                 self.name,
                 result.status,
             )

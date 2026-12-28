@@ -86,6 +86,7 @@ from discopt.solvers import (
     POUNCE_BOUND_RELAX_FACTOR,
     PounceOptionError,
     SolveStatus,
+    _ContinuousNLPOptions,
     pounce_incumbent_options,
     pounce_option_defaults,
 )
@@ -18278,7 +18279,10 @@ def solve_model(
             certify_convex=True,
         )
         result.convex_fast_path = True
-        if result.status == "optimal":
+        # A spatial retry cannot use a spent budget and could lose a verified point.
+        if result.status == "optimal" or (
+            result.status == "time_limit" and _remaining_budget() <= 0.0
+        ):
             return result
         # The convex NLP may fail to certify for two reasons handled here.
         from discopt._relax.factorable_reform import has_clearable_denominator
@@ -26680,6 +26684,18 @@ def _pounce_midpath_continuation(
     return second, second.raw_status == 0 and not _pounce_midpath(second, tol)
 
 
+def _unstarted_continuous(t_start, jax_time):
+    wall = time.perf_counter() - t_start
+    return SolveResult(
+        status="time_limit",
+        wall_time=wall,
+        root_time=wall,
+        jax_time=jax_time,
+        python_time=wall - jax_time,
+        gap_certified=False,
+    )
+
+
 def _solve_continuous(
     model: Model,
     time_limit: float,
@@ -26821,10 +26837,11 @@ def _solve_continuous(
     if ipopt_options:
         opts.update(ipopt_options)
 
-    # Pass remaining time budget to NLP solver so stalled subproblems
-    # don't run unbounded (see issue #5).
+    # Tightening can finish after the deadline. Its proof, if any, already
+    # returned above. A start alone is neither an iterate nor an incumbent.
     remaining = time_limit - (time.perf_counter() - t_start)
-    opts["max_wall_time"] = max(remaining, 0.1)
+    if remaining <= 0.0:
+        return _unstarted_continuous(t_start, jax_time)
 
     constraint_bounds = None
 
@@ -26883,28 +26900,34 @@ def _solve_continuous(
                     lagrange=np.asarray(pounce_warm_start.lagrange) / row_scaled._s,
                 )
 
+    # Recheck after block resolution, warm-start preparation and scaling.
+    # The backend checks the same deadline again just before the native solve.
     t_jax_start = time.perf_counter()
-    if nlp_solver == "pounce":
-        from discopt.solvers.nlp_pounce import solve_nlp as solve_nlp_pounce
+    try:
+        opts = _ContinuousNLPOptions(opts, t_start, time_limit)
+        if nlp_solver == "pounce":
+            from discopt.solvers.nlp_pounce import solve_nlp as solve_nlp_pounce
 
-        nlp_result = solve_nlp_pounce(
-            backend_evaluator,
-            x0,
-            constraint_bounds=constraint_bounds,
-            options=opts,
-            block_structure=pounce_block_structure,
-            warm_start=pounce_warm_start,
-            solve_report=True,
-            problem_scaling=pounce_scaling,
-        )
-    else:
-        # "ipm"/"sparse_ipm" resolve to POUNCE upstream (the JAX IPM is retired);
-        # only "ipopt"/"cyipopt" reach this branch.
-        from discopt.solvers.nlp_ipopt import solve_nlp
+            nlp_result = solve_nlp_pounce(
+                backend_evaluator,
+                x0,
+                constraint_bounds=constraint_bounds,
+                options=opts,
+                block_structure=pounce_block_structure,
+                warm_start=pounce_warm_start,
+                solve_report=True,
+                problem_scaling=pounce_scaling,
+            )
+        else:
+            # "ipm"/"sparse_ipm" resolve to POUNCE upstream (the JAX IPM is retired);
+            # only "ipopt"/"cyipopt" reach this branch.
+            from discopt.solvers.nlp_ipopt import solve_nlp
 
-        nlp_result = solve_nlp(
-            backend_evaluator, x0, constraint_bounds=constraint_bounds, options=opts
-        )
+            nlp_result = solve_nlp(
+                backend_evaluator, x0, constraint_bounds=constraint_bounds, options=opts
+            )
+    except _ContinuousNLPOptions.Expired:
+        return _unstarted_continuous(t_start, jax_time)
     jax_time += time.perf_counter() - t_jax_start
     if row_scaled is not None:
         # Every judgement of the point below (duals, certificate, verify) is made
@@ -27742,9 +27765,9 @@ def _solve_pounce_route(
     midpath: list = []
     result = _solve_continuous(
         model,
-        _remaining(),
+        time_limit,
         options,
-        time.perf_counter(),
+        t_start,
         "pounce",
         initial_point=initial_point,
         warm_start=warm_start,
