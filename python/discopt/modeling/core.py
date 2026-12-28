@@ -6327,6 +6327,10 @@ def _solve_owns_model(model: "Model") -> "Iterator[bool]":
     whether this entry is the owner.
     """
     owned = _SOLVE_OWNED_MODELS.get()
+    # Model.solve owns its prework total. A direct solve_model call starts
+    # its own total unless it is a sub-solve of an existing owner.
+    if not owned and _SOLVE_DEPTH.get() == 0:
+        _PREWORK.seconds = 0.0
     if id(model) in owned:
         yield False
         return

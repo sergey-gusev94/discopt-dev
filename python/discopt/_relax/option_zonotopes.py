@@ -17,7 +17,7 @@ from .option_hull import Refusal, Row, Work, components, discopt_certificate, ra
 
 from discopt._solve_features import OPTION, enabled
 
-_ACTIVE = ContextVar("option_zonotopes_active", default=False)
+_ACTIVE = ContextVar("option_zonotopes_active", default=None)
 # Cache only refusals, never cuts or successful certificates. A refusal is
 # conservative even if this live object is later edited; a new model gets a
 # fresh attempt. Weak references neither mutate nor retain caller models.
@@ -454,13 +454,13 @@ def _marker(applicable, acted, seconds):
 class PreparationBudget:
     """One perf_counter deadline for preparation, a clone or the source."""
 
-    def __init__(self, entry, now):
+    def __init__(self, entry, now, primary=math.inf):
         from discopt import _boolean_levels_entry
         from discopt.solver import _polar_current_deadline, _role1_deadline
 
         # Consume any earlier direct Boolean attempt exactly once.
         self.start = _boolean_levels_entry.clock_start(entry["model"], now)
-        self.deadline = self.start + max(0.0, float(entry["time_limit"]))
+        self.deadline = min(primary, self.start + max(0.0, float(entry["time_limit"])))
         self.extension = float(entry.get("incumbent_time_extension") or 0.0)
         for outer in (_polar_current_deadline(), _role1_deadline()):
             if outer is not None and math.isfinite(outer):
@@ -500,12 +500,19 @@ def enter(entry):
 
 
 def enter_for_solve(entry):
-    """Return the shared budget to solve_model on a preparation refusal.
+    """Return a budget after refusal and on entry to the clone or source retry.
 
     Skipped calls return None. A completed clone or source retry already
     accounts for preparation and returns its result as usual.
     """
-    if _ACTIVE.get() or not enabled(OPTION):
+    if active := _ACTIVE.get():
+        # A clone or source retry skips recognition but inherits the original
+        # primary deadline. The incumbent extension remains a separate reserve.
+        owner, primary = active
+        if entry["model"] is owner:
+            return PreparationBudget(entry, time.perf_counter(), primary)
+        return None
+    if not enabled(OPTION):
         return None
     from discopt.solvers._publication import (
         LiftedRowsRefused,
@@ -558,7 +565,7 @@ def enter_for_solve(entry):
     kwargs = args.pop("kwargs", {})
     args.update(kwargs)
     _marker(True, False, now - t)
-    token = _ACTIVE.set(True)
+    token = _ACTIVE.set((clone, budget.deadline))
     try:
         from discopt.solver import solve_model
 
@@ -604,7 +611,7 @@ def _solve_source(entry, budget, solve_model):
         return budget.timeout(now)
     fallback = budget.remaining(entry, now)
     fallback.update(fallback.pop("kwargs", {}))
-    guard = _ACTIVE.set(True)
+    guard = _ACTIVE.set((entry["model"], budget.deadline))
     try:
         result = solve_model(**fallback)
     finally:

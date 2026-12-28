@@ -888,6 +888,7 @@ def test_in_tree_absolute_row_boundary_is_in_the_cut_envelope():
         ("work", 3.0, 10.0, 108.0, 5.0, 0.0),
         ("later", 3.0, 10.0, 111.0, 7.0, 1.0),
         ("paid", 3.0, 10.0, None, 7.0, 3.0),
+        ("partial", 3.0, 10.0, 104.0, 1.0, 0.0),
         ("last", 3.0, 10.0, 104.0, 1.0, 0.0),
         ("deadline", 10.0, 10.0, None, 0.0, 0.0),
         ("role", 2.0, 10.0, 102.0, 0.0, 0.0),
@@ -908,13 +909,13 @@ def test_refused_preparation_keeps_the_call_deadline(
     m = model()[0]
     caller = threading.get_ident()
     worker = refusal in ("work", "later")
-    later = 1.0 if refusal in ("later", "paid", "last") else 0.0
+    later = {"later": 1.0, "paid": 1.0, "last": 1.0, "partial": 0.75}.get(refusal, 0.0)
     if worker:
         monkeypatch.setenv("DISCOPT_NUCLEAR_ROOT_BOUNDS", "0")
         monkeypatch.setattr(
             factorable_reform, "_max_expr_node_count", lambda model: sys.getrecursionlimit()
         )
-    monkeypatch.setattr(_PREWORK, "seconds", 1.0)
+    monkeypatch.setattr(_PREWORK, "seconds", 0.0)
     clock = [100.0]
     monkeypatch.setattr(option.time, "perf_counter", lambda: clock[0])
     monkeypatch.setattr(option.time, "monotonic", lambda: clock[0] + 500)
@@ -957,8 +958,17 @@ def test_refused_preparation_keeps_the_call_deadline(
         if refusal == "paid":
             return entry["time_limit"] - later
 
+    cycles = []
+
+    def prepare_cycles(model, time_limit, outer, gap_tolerance, abs_gap_tolerance):
+        assert model is m and not outer
+        assert time_limit == remaining - later > 0.0
+        cycles.append(time_limit)
+        return time_limit
+
     monkeypatch.setattr(solver, "_rectangle_layouts_prepare", rectangle)
-    monkeypatch.setattr(solver._frustrated_cycles, "enabled", lambda: False)
+    monkeypatch.setattr(solver._frustrated_cycles, "enabled", lambda: True)
+    monkeypatch.setattr(solver._frustrated_cycles, "prepare", prepare_cycles)
     monkeypatch.setattr(solver, "_prepare_composite_entry", lambda entry: None)
     monkeypatch.setattr(solver, "_try_integer_quadratic_entry", lambda entry: None)
 
@@ -973,7 +983,8 @@ def test_refused_preparation_keeps_the_call_deadline(
                    deterministic=True, lp_spatial=True)
     result = solver.solve_model(m, **options)
     assert result.status == "time_limit"
-    assert last_solve_prework_seconds() == 1.0 + cost + later
+    assert cycles == ([remaining - later] if remaining > later else [])
+    assert last_solve_prework_seconds() == cost + later
     assert result.wall_time == clock[0] - 100.0
     assert result.rust_time + result.python_time == result.wall_time
     if remaining > later:
@@ -983,6 +994,145 @@ def test_refused_preparation_keeps_the_call_deadline(
         assert result.node_count == 0 and result.x is None
         assert result.bound is None and not result.bound_valid
     assert m in option._REFUSED
+
+
+@pytest.mark.parametrize("shift", [0.0, 1.0, 3.5])
+def test_option_budget_counts_one_boolean_attempt_and_keeps_cycle_reserve(monkeypatch, shift):
+    import discopt.solver as solver
+    from discopt._relax import option_zonotopes as option
+    from discopt.solvers import boolean_levels
+
+    m = model()[0]
+    clock = [100.0]
+    monkeypatch.setattr(option.time, "perf_counter", lambda: clock[0])
+    monkeypatch.setenv("DISCOPT_OPTION_ZONOTOPES", "1")
+    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT", "1")
+    monkeypatch.setenv("DISCOPT_BOOLEAN_EXACT_LEVELS", "1")
+
+    # A pending allocation charge can backdate the ordinary search clock.
+    anchor = solver._allocation_clock_start
+    monkeypatch.setattr(solver, "_allocation_clock_start", lambda m, start: anchor(m, start) - shift)
+
+    def boolean(*args, **kwargs):
+        clock[0] += 2.0
+
+    def decline(m, *, deadline):
+        assert deadline == 110.0
+        clock[0] += 3.0
+        return [], []
+
+    def rectangle(entry):
+        assert entry["time_limit"] == entry["_ipx_entry_args"]["time_limit"] == 5.0
+        clock[0] += 0.75
+
+    def cycles(source, time_limit, outer, gap_tolerance, abs_gap_tolerance):
+        assert source is m and not outer and time_limit == 4.25
+        assert (gap_tolerance, abs_gap_tolerance) == (0.002, 0.003)
+        clock[0] += 0.5
+        return time_limit - 0.5 - 0.25  # Keep 0.25 for the exit certificate.
+
+    def search(entry):
+        assert entry["time_limit"] == entry["_ipx_entry_args"]["time_limit"] == 3.5
+        assert entry["_solve_t0"] + entry["time_limit"] == 109.75 - shift
+        assert entry["incumbent_time_extension"] == 3.0
+        return solver.SolveResult(status="time_limit", node_count=1)
+
+    monkeypatch.setattr(boolean_levels, "try_solve_levels", boolean)
+    monkeypatch.setattr(option, "prepare", decline)
+    monkeypatch.setattr(solver, "_rectangle_layouts_prepare", rectangle)
+    monkeypatch.setattr(solver._frustrated_cycles, "enabled", lambda: True)
+    monkeypatch.setattr(solver._frustrated_cycles, "prepare", cycles)
+    monkeypatch.setattr(solver, "_prepare_composite_entry", lambda entry: None)
+    monkeypatch.setattr(solver, "_try_integer_quadratic_entry", search)
+    result = solver.solve_model(
+        m, time_limit=10.0, incumbent_time_extension=3.0,
+        gap_tolerance=0.002, abs_gap_tolerance=0.003,
+    )
+    assert result.node_count == (1 if shift < 3.5 else 0)
+    assert result.wall_time == result.python_time == 6.25
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_option_budget_survives_clone_and_source_entry(monkeypatch, retry):
+    import discopt.solver as solver
+    from discopt._relax import option_zonotopes as option
+    from discopt.solvers._publication import apply_lift
+
+    source, clone = model()[0], model()[0]
+    clock = [100.0]
+    monkeypatch.setattr(option.time, "perf_counter", lambda: clock[0])
+    monkeypatch.setenv("DISCOPT_OPTION_ZONOTOPES", "1")
+    monkeypatch.setattr(option, "_clone", lambda m, cuts: clone)
+    monkeypatch.setattr(option, "_check_tape", lambda m: None)
+
+    def prepare(m, *, deadline):
+        assert m is source and deadline == 104.0
+        clock[0] += 3.0
+        return [object()], []
+
+    def setup(entry):
+        if option._ACTIVE.get():
+            clock[0] += 0.125  # Elapsed since solve_model received its duration.
+
+    def rectangle(entry):
+        assert entry["time_limit"] == 104.0 - clock[0]
+        assert entry["incumbent_time_extension"] == 5.0
+        if retry and entry["model"] is clone:
+            clock[0] += 0.25
+            apply_lift(clone, object())
+        assert entry["model"] is (source if retry else clone)
+        clock[0] = 104.0
+
+    def late(*args, **kwargs):
+        pytest.fail("started another phase after the original deadline")
+
+    monkeypatch.setattr(option, "prepare", prepare)
+    monkeypatch.setattr(solver, "_try_logspace_entry", setup)
+    monkeypatch.setattr(solver, "_rectangle_layouts_prepare", rectangle)
+    monkeypatch.setattr(solver._frustrated_cycles, "enabled", lambda: True)
+    monkeypatch.setattr(solver._frustrated_cycles, "prepare", late)
+    monkeypatch.setattr(solver, "_prepare_composite_entry", late)
+    result = solver.solve_model(source, time_limit=4.0, incumbent_time_extension=5.0)
+    assert result.status == "time_limit" and result.wall_time == 4.0
+    assert not option._ACTIVE.get()
+
+
+def test_direct_prework_belongs_to_one_outer_call(monkeypatch):
+    import discopt.solver as solver
+    from discopt._relax import option_zonotopes as option
+    from discopt.modeling.core import _PREWORK, _SOLVE_DEPTH, last_solve_prework_seconds
+
+    clock = [100.0]
+    monkeypatch.setattr(option.time, "perf_counter", lambda: clock[0])
+    monkeypatch.setenv("DISCOPT_OPTION_ZONOTOPES", "1")
+    monkeypatch.setattr(_PREWORK, "seconds", 0.0)
+    first, second, nested, public = (model()[0] for _ in range(4))
+
+    def refuse(source, *, deadline):
+        clock[0] += 2.0 if source is first else 3.0
+        return [], []
+
+    def finish(entry):
+        if entry["model"] is second:
+            solver.solve_model(nested, time_limit=5.0)
+        return solver.SolveResult(status="time_limit")
+
+    monkeypatch.setattr(option, "prepare", refuse)
+    monkeypatch.setattr(solver, "_prepare_composite_entry", lambda entry: None)
+    monkeypatch.setattr(solver, "_try_integer_quadratic_entry", finish)
+    solver.solve_model(first, time_limit=10.0)
+    assert last_solve_prework_seconds() == 2.0
+    solver.solve_model(second, time_limit=10.0)
+    assert last_solve_prework_seconds() == 3.0
+
+    # Model.solve has already charged its own prework before the handoff.
+    token = _SOLVE_DEPTH.set(1)
+    try:
+        _PREWORK.seconds = 1.0
+        solver.solve_model(public, time_limit=10.0)
+        assert last_solve_prework_seconds() == 4.0
+    finally:
+        _SOLVE_DEPTH.reset(token)
 
 
 @pytest.mark.parametrize("admitted", [False, True])

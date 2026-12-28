@@ -13697,8 +13697,9 @@ class _SolveClock:
 
     def __exit__(self, *exc):
         _SOLVE_CLOCK.reset(self.token)
-        # Only the caller owns the thread-local prework total.
-        if self.option_seconds:
+        # Only the outer solve reports prework. A sub-solve runs inside
+        # its caller's budget, even when the worker copied this context.
+        if self.option_seconds and self.token.old_value is contextvars.Token.MISSING:
             _PREWORK.seconds += self.option_seconds
 
 
@@ -14917,23 +14918,47 @@ def _refine_composite_root(model, lb, ub, tree, deadline):
         refine_after_root(model, lb, ub, tree, deadline)
 
 
-def _record_option_prework(budget, until):
-    # Report a single interval even if later preparation already reduced
-    # time_limit. A backdated search clock must not undo the first charge.
+def _option_handoff(budget, limit, now, start=None):
+    """Cap a duration at the shared deadline, retaining any tighter stage limit."""
+    # A backdated search clock changes the time left for search, but
+    # prework still covers the actual elapsed interval only once.
+    if start is None:
+        start = now
     if (clock := _SOLVE_CLOCK.get(None)) is not None:
-        clock.option_seconds = max(clock.option_seconds, until - budget.start)
+        clock.option_seconds = now - budget.start
+    limit = min(float(limit), budget.deadline - start)
+    if now - start >= limit:
+        return budget.timeout(now)
+    return limit
 
 
-def _after_option_refusal(entry, budget):
-    """Resume the source solve on the same deadline as preparation."""
-    if float(entry["time_limit"]) <= 0:
-        # Preserve ordinary diagnostics for a call that started with no time.
-        return None, entry
-    now = time.perf_counter()
-    _record_option_prework(budget, now)
-    if now >= budget.deadline:
-        return budget.timeout(now), entry
-    return budget, budget.remaining(entry, now)
+def _prepare_cycles(entry):
+    if _frustrated_cycles.enabled():
+        entry["time_limit"] = _frustrated_cycles.prepare(
+            entry["model"], entry["time_limit"], False,
+            entry["gap_tolerance"], entry["abs_gap_tolerance"],
+        )
+
+
+def _prepare_before_search(entry, budget):
+    """A structural refusal may spend time without returning a new limit."""
+    options = entry["_ipx_entry_args"]
+    for prepare in (_boolean_levels_entry.attempt, _rectangle_layouts_prepare, _prepare_cycles):
+        if budget is not None:
+            limit = _option_handoff(budget, entry["time_limit"], time.perf_counter())
+            if isinstance(limit, SolveResult):
+                return limit
+            entry["time_limit"] = options["time_limit"] = limit
+        result = prepare(entry)
+        if isinstance(result, SolveResult):
+            return result
+        if budget is not None and prepare is _boolean_levels_entry.attempt:
+            # This deadline already pays for the scan. Consume its deferred
+            # charge before it can move the search clock back a second time.
+            _boolean_levels_entry.clock_start(entry["model"], time.perf_counter())
+        if result is not None:
+            entry["time_limit"] = options["time_limit"] = result
+    return entry["time_limit"]
 
 
 def _binary_aliases_switch() -> bool:
@@ -15718,18 +15743,16 @@ def solve_model(
 
     # The earlier complete routes have first refusal on the source. The option
     # clone enters main normally, so later preparation sees its rows and budget.
-    if _OPTION_ZONOTOPES_AVAILABLE:
-        result = _option_zonotopes_enter(_ipx_entry_args)
-        if isinstance(result, _OptionBudget):
-            # Reuse the preparation local for the shared budget so the
-            # ordinary solve frame retains its layout.
-            result, _ipx_entry_args = _after_option_refusal(_ipx_entry_args, result)
-            if isinstance(result, SolveResult):
-                return result
-            time_limit = _ipx_entry_args["time_limit"]
-            incumbent_time_extension = _ipx_entry_args["incumbent_time_extension"]
-        elif result is not None:
+    result = _option_zonotopes_enter(_ipx_entry_args) if _OPTION_ZONOTOPES_AVAILABLE else None
+    if result is not None:
+        if not isinstance(result, _OptionBudget):
             return result
+        if float(time_limit) <= 0:
+            # Preserve ordinary diagnostics for a call that started with no time.
+            result = None
+        else:
+            incumbent_time_extension = max(0.0, result.extension)
+            _ipx_entry_args["incumbent_time_extension"] = incumbent_time_extension
 
     # Anchor the whole-solve clock HERE, before any reformulation / presolve /
     # relaxation-build work — not at the B&B loop entry below. Preprocessing
@@ -15740,30 +15763,19 @@ def solve_model(
     # (``now - t_start > time_limit``) and the reported wall time include the
     # preprocessing, and ``_remaining_budget()`` lets each preprocessing phase
     # clamp its own internal budget to the time actually left.
-    # Complete optional preparation before ordinary clocks and recursion.
-    # Reuse an existing local: the baseline caller-frame layout is unchanged.
-    _spent = _boolean_levels_entry.attempt(locals())
-    if _spent is not None:
+    _spent = _prepare_before_search(locals(), result)
+    if isinstance(_spent, SolveResult):
         return _spent
-    del _spent
-    _spent = _rectangle_layouts_prepare(locals())
-    if isinstance(_spent, float):
-        time_limit = _spent
-        _ipx_entry_args["time_limit"] = _spent
-    elif _spent is not None:
-        return _spent
-    if _frustrated_cycles.enabled():
-        time_limit = _frustrated_cycles.prepare(model, time_limit, False, gap_tolerance, abs_gap_tolerance)
+    time_limit = _spent
     _solve_t0 = _allocation_clock_start(
         model, _polar_solve_clock_start(model, "solve_model", time_limit)
     )
     if _PARTITION_PATTERNS:
         _solve_t0 = min(_solve_t0,_partition_clock_start(model))
-    if _OPTION_ZONOTOPES_AVAILABLE and result is not None:
-        _record_option_prework(result, _solve_t0)
-        time_limit = min(time_limit, max(0.0, result.deadline - _solve_t0))
-        if (_spent := time.perf_counter()) >= _solve_t0 + time_limit:
-            return result.timeout(_spent)
+    if result is not None:
+        time_limit = _option_handoff(result, time_limit, time.perf_counter(), _solve_t0)
+        if isinstance(time_limit, SolveResult):
+            return time_limit
         _ipx_entry_args["time_limit"] = time_limit
     _prepare_composite_entry(locals())
 
