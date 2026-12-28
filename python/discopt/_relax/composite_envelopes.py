@@ -229,6 +229,7 @@ class Budget:
     range_cache: dict = dataclasses.field(default_factory=dict)
     radial_cache: dict = dataclasses.field(default_factory=dict)
     template_cache: dict = dataclasses.field(default_factory=dict)
+    template_roots: dict = dataclasses.field(default_factory=dict)
 
     def check(self, deadline=None):
         if deadline is not None and time.perf_counter() >= deadline:
@@ -465,21 +466,30 @@ def _eval(tape, x, state, local):
     return values[-1]
 
 
+def _contained_range(saved, lo, hi):
+    if saved is not None:
+        lower, upper, result = saved
+        if lower <= lo <= hi <= upper:
+            return result
+    return None
+
+
 def scalar_range(node, lb, ub, analysis, deadline=None):
     """A complete cover bound, or None. A failed child never removes its parent."""
     state = state_for(analysis)
     start = time.perf_counter()
     inherited = None
     try:
-        allow_new = state.scalar_lookups < _SCALAR_LOOKUPS
-        if not allow_new and node not in state.root_ranges:
-            return None
-        if allow_new:
+        can_lookup = state.scalar_lookups < _SCALAR_LOOKUPS
+        if can_lookup:
             state.scalar_lookups += 1
+        allow_new = can_lookup and state.scalar_work < _SCALAR_BUDGET
+        root = state.root_ranges.get(node)
+        fallback = state.template_roots.get(node)
+        if not allow_new and root is None and fallback is None:
+            return None
         if node not in state.scalar_cache:
             state.check(deadline)
-        if state.scalar_work >= _SCALAR_BUDGET and node not in state.root_ranges:
-            return None
         pattern = scalar_pattern(node, state)
         if pattern is None:
             return None
@@ -490,21 +500,21 @@ def scalar_range(node, lb, ub, analysis, deadline=None):
                 return None
             box = box + iv(w) * IV(dec(_accepted(lb[j], -1)), dec(_accepted(ub[j], 1)))
         lo, hi = box.floats()
-        old = state.root_ranges.get(node)
-        if old is not None:
-            lower, upper, result = old
-            if lower <= lo <= hi <= upper:
-                return result
-        if not allow_new or state.scalar_work >= _SCALAR_BUDGET:
-            return None
+        result = _contained_range(root, lo, hi)
+        if result is not None:
+            return result
+        inherited = _contained_range(fallback, lo, hi)
+        if not allow_new:
+            return inherited
         key = (node, lo, hi)
         if key in state.range_cache:
             return state.range_cache[key]
         template = (tuple(tape), lo, hi)
         if template in state.template_cache:
             result = state.template_cache[template]
-            # The template certifies this node's box just as a fresh cover does.
-            state.root_ranges[node] = (lo, hi, result)
+            # Keep the first template box for siblings, but let children
+            # get tighter covers while the budget allows.
+            state.template_roots.setdefault(node, (lo, hi, result))
             if len(state.range_cache) < 4096:
                 state.range_cache[key] = result
             return result

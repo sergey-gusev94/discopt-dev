@@ -626,6 +626,37 @@ def test_scalar_template_hit_survives_lookup_exhaustion(monkeypatch, order):
         assert ce.scalar_range(node, lb, [5, 5], a) is None
 
 
+@pytest.mark.parametrize("order", [(0, 1, 2), (1, 0, 2)])
+def test_scalar_template_fallback_allows_tighter_children(order):
+    m = Model()
+    xs = [m.continuous(name, lb=0.1, ub=4) for name in "xyz"]
+    m.minimize(sum(x / (1 + x) ** 2 for x in xs))
+    a = _get_analysis_cache(m)
+    first, second, third = (a.dag.objective.children[i] for i in order)
+    lb, ub = [0.1] * 3, [4] * 3
+    root = ce.scalar_range(first, lb, ub, a)
+    assert root is not None
+    for node in (second, third):
+        assert ce.scalar_range(node, lb, ub, a) == root
+
+    # A fresh root takes priority. A template root only backs up a refused cover.
+    assert ce.scalar_range(first, [2] * 3, ub, a) == root
+    assert ce.scalar_range(second, [2] * 3, ub, a, deadline=0.0) == root
+    child = ce.scalar_range(second, [2] * 3, ub, a)
+    assert root[0] < child[0] <= 4 / 25
+    assert 2 / 9 <= child[1] < root[1]
+    work = a.composite.scalar_work
+    assert ce.scalar_range(third, [2] * 3, ub, a) == child
+    assert a.composite.scalar_work == work
+
+    # Neither a fresh child nor a second template hit may erase sibling coverage.
+    a.composite.scalar_work = ce._SCALAR_BUDGET
+    assert ce.scalar_range(second, [3] * 3, ub, a) == child
+    for node in (second, third):
+        assert ce.scalar_range(node, lb, [1] * 3, a) == root
+        assert ce.scalar_range(node, [0] * 3, ub, a) is None
+
+
 def test_many_component_walk_is_charged_before_native_search(monkeypatch):
     monkeypatch.setenv("DISCOPT_COMPOSITE_ENVELOPES", "1")
     monkeypatch.setattr(ce, "_RADIAL_COMPONENT_FIRST", 1000)
