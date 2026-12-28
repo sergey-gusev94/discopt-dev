@@ -397,6 +397,23 @@ def _constant_row_retry(callbacks, lb, ub, cl, cu, x0):
     return keep, _RowSubsetCallbacks(callbacks, keep, m)
 
 
+def _batch_expired(evaluator):
+    deadline = getattr(evaluator, "_pounce_batch_deadline", None)
+    return deadline is not None and time.perf_counter() >= deadline
+
+
+def _set_batch_wall_time(problem, evaluator, opts, now):
+    """Recheck a serial batch retry after setup, including a reduced-row retry."""
+    deadline = getattr(evaluator, "_pounce_batch_deadline", None)
+    if deadline is None:
+        return True
+    left = deadline - now
+    if left <= 0.0:
+        return False
+    problem.add_option("max_wall_time", float(min(left, opts["max_wall_time"])))
+    return True
+
+
 def solve_nlp(
     evaluator: NLPEvaluator,
     x0: np.ndarray,
@@ -535,6 +552,8 @@ def solve_nlp(
         # One POUNCE solve of ``obj_`` (``m_`` rows). Factored out so the
         # degrees-of-freedom retry below reuses the option, scaling and
         # passthrough handling unchanged (#1917).
+        if _batch_expired(evaluator):
+            return x0, {"status": -5}, None, 0.0
         problem = pounce.Problem(
             n=n,
             m=m_,
@@ -546,6 +565,11 @@ def solve_nlp(
         )
 
         for key, value in opts.items():
+            if (
+                key == "max_wall_time"
+                and getattr(evaluator, "_pounce_batch_deadline", None) is not None
+            ):
+                continue  # Set it just before dispatch, once setup has been charged.
             try:
                 if isinstance(value, (np.floating, float)):
                     problem.add_option(key, float(value))
@@ -655,6 +679,8 @@ def solve_nlp(
             ws_ = dataclasses.replace(cast(Any, ws_), mu_init=float(opts["mu_init"]))
 
         t0 = time.perf_counter()
+        if not _set_batch_wall_time(problem, evaluator, opts, t0):
+            return x0, {"status": -5}, None, 0.0
         try:
             x, info, report = _run_solve(problem, x0, ws_, solve_report)
         except Exception as exc:
@@ -691,7 +717,7 @@ def solve_nlp(
         callbacks, m, cl, cu, kkt_schur_block, ordering, block_structure, warm_start
     )
     status_code = info.get("status", -100)
-    if status_code == _NOT_ENOUGH_DEGREES_OF_FREEDOM:
+    if status_code == _NOT_ENOUGH_DEGREES_OF_FREEDOM and not _batch_expired(evaluator):
         dof_retry = _constant_row_retry(callbacks, lb, ub, cl, cu, x0)
         if dof_retry is not None:
             keep, sub = dof_retry
