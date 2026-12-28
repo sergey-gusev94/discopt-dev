@@ -50,9 +50,10 @@ def test_spent_during_tightening_skips_the_backend(clock, monkeypatch, backend):
         return lb, ub, False
 
     def late(*args, **kwargs):
-        pytest.fail("started an NLP after tightening spent the budget")
+        pytest.fail("prepared a start or dispatched after tightening spent the budget")
 
     monkeypatch.setattr(solver, "_apply_nonlinear_tightening_with_status", tighten)
+    monkeypatch.setattr("discopt.warm_start.prepare_warm_start", late)
     monkeypatch.setattr(nlp_pounce, "solve_nlp", late)
     monkeypatch.setattr(nlp_ipopt, "solve_nlp", late)
     raw = []
@@ -205,6 +206,22 @@ def test_ipopt_never_launches_without_an_accepted_limit(clock, monkeypatch):
         solver._solve_continuous(_model(), 1.0, None, 10.0, "ipopt", tighten_bounds=False)
 
 
+@pytest.mark.parametrize("backend", ["ipopt", "pounce"])
+def test_unlimited_solve_needs_no_native_time_option(clock, monkeypatch, backend):
+    def add_option(key, value):
+        assert key not in ("max_wall_time", "max_cpu_time")
+
+    problem = SimpleNamespace(
+        add_option=add_option, solve=lambda x, **kw: (x, {"status": -1, "obj_val": 1.0})
+    )
+    if backend == "pounce":
+        monkeypatch.setattr(pytest.importorskip("pounce"), "Problem", lambda **kw: problem)
+    else:
+        monkeypatch.setitem(sys.modules, "cyipopt", SimpleNamespace(Problem=lambda **kw: problem))
+    result = solver._solve_continuous(_model(), np.inf, None, 10.0, backend, tighten_bounds=False)
+    assert result.status == "iteration_limit" and result.x["x"] == 1.0
+
+
 @pytest.mark.parametrize("key", ["max_wall_time", "max_cpu_time"])
 @pytest.mark.parametrize("value", [True, "1", None, np.nan, np.inf, 0.0, -1.0])
 def test_invalid_time_cap_is_an_option_error(clock, monkeypatch, key, value):
@@ -220,10 +237,31 @@ def test_invalid_time_cap_is_an_option_error(clock, monkeypatch, key, value):
             )
 
 
-def test_spent_convex_retry_keeps_a_verified_point(clock, monkeypatch):
+def test_spent_nonsmooth_solve_keeps_the_tightening_proof(clock, monkeypatch):
+    model = dm.Model()
+    x = model.continuous("x", lb=-2, ub=2)
+    y = model.continuous("y", lb=-2, ub=2)
+    model.minimize(abs(x - y))
+    model.subject_to(x**2 + y**2 <= 1.0)
+    model.subject_to(x + y >= 1.42)  # Above the maximum of sqrt(2) on the disc.
+
+    def tighten(model, lb, ub):
+        clock[0] = 11.0
+        return lb, ub, True
+
+    monkeypatch.setattr(solver, "_apply_nonlinear_tightening_with_status", tighten)
+    result = solver.solve_model(model, time_limit=1.0, nlp_solver="pounce")
+    assert result.convex_fast_path and result.status == "infeasible"
+    assert result.termination == "presolve" and result.gap_certified
+    assert result.x is result.objective is None
+
+
+@pytest.mark.parametrize("point", [0.0, 2.0])
+def test_spent_convex_retry_keeps_the_screened_result(clock, monkeypatch, point):
     model = dm.Model()
     x = model.continuous("x", lb=-5, ub=5)
     model.minimize(dm.exp(x) - x)
+    model.subject_to(x**2 <= 1.0)
 
     def late(*args):
         pytest.fail("considered a spatial retry after the deadline")
@@ -231,13 +269,19 @@ def test_spent_convex_retry_keeps_a_verified_point(clock, monkeypatch):
     def limited(*args, **kwargs):
         clock[0] = 11.0
         monkeypatch.setattr(solver, "_model_contains_nonsmooth_node", late)
-        return NLPResult(status=SolveStatus.ITERATION_LIMIT, x=np.array([0.0]), objective=1.0)
+        return NLPResult(
+            status=SolveStatus.ITERATION_LIMIT, x=np.array([point]), objective=np.exp(point) - point
+        )
 
     monkeypatch.setattr(nlp_pounce, "solve_nlp", limited)
     result = solver.solve_model(model, time_limit=1.0, nlp_solver="pounce")
     assert result.convex_fast_path and result.status == "iteration_limit"
-    assert result.objective == 1.0 and result.x["x"] == 0.0
     assert not result.gap_certified and result.bound is None
+    if point == 0.0:
+        assert result.objective == 1.0 and result.x["x"] == 0.0
+    else:
+        assert result.x is result.objective is None
+        assert result.last_iterate["x"] == point and result.last_iterate_violation == 3.0
 
 
 @pytest.mark.parametrize(

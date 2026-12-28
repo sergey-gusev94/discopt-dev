@@ -18279,10 +18279,9 @@ def solve_model(
             certify_convex=True,
         )
         result.convex_fast_path = True
-        # A spatial retry cannot use a spent budget and could lose a verified point.
-        if result.status == "optimal" or (
-            (result.status == "time_limit" or result.x is not None) and _remaining_budget() <= 0.0
-        ):
+        # Once the budget is spent, a spatial retry can only discard the
+        # tightening proof, screened point or last iterate from this attempt.
+        if result.status == "optimal" or _remaining_budget() <= 0.0:
             return result
         # The convex NLP may fail to certify for two reasons handled here.
         from discopt._relax.factorable_reform import has_clearable_denominator
@@ -26785,6 +26784,13 @@ def _solve_continuous(
             jax_time=jax_time,
             python_time=wall_time - jax_time,
         )
+
+    # Tightening has already returned any proof. Completing a lifted start
+    # can require several constraint evaluations, so check the clock first.
+    deadline = t_start + float(time_limit)
+    if time.perf_counter() >= deadline:
+        return _unstarted_continuous(t_start, jax_time)
+
     lb, ub = tightened_lb, tightened_ub
     lb_clipped, ub_clipped = _clip_start_box(lb, ub)
     if initial_point is not None:
@@ -26848,10 +26854,8 @@ def _solve_continuous(
     if ipopt_options:
         opts.update(ipopt_options)
 
-    # Tightening can finish after the deadline. Its proof, if any, already
-    # returned above. A start alone is neither an iterate nor an incumbent.
-    remaining = time_limit - (time.perf_counter() - t_start)
-    if remaining <= 0.0:
+    # Start preparation may have spent the budget before block setup.
+    if time.perf_counter() >= deadline:
         return _unstarted_continuous(t_start, jax_time)
 
     constraint_bounds = None
@@ -26915,9 +26919,7 @@ def _solve_continuous(
     # The backend checks the same deadline again just before the native solve.
     t_jax_start = time.perf_counter()
     try:
-        opts = _ContinuousNLPOptions(
-            opts, t_start, time_limit, pounce=nlp_solver == "pounce"
-        )
+        opts = _ContinuousNLPOptions(opts, deadline, pounce=nlp_solver == "pounce")
         if nlp_solver == "pounce":
             from discopt.solvers.nlp_pounce import solve_nlp as solve_nlp_pounce
 
@@ -27055,7 +27057,7 @@ def _solve_continuous(
             constraint_duals=constraint_duals,
             bound_duals_lower=bound_duals_lower,
             bound_duals_upper=bound_duals_upper,
-            deadline=t_start + time_limit,
+            deadline=opts.deadline,
         )
 
     _gap_certified = True
@@ -27151,7 +27153,7 @@ def _solve_continuous(
                 constraint_duals=constraint_duals,
                 bound_duals_lower=bound_duals_lower,
                 bound_duals_upper=bound_duals_upper,
-                deadline=t_start + time_limit,
+                deadline=opts.deadline,
             )
 
     # Root-node certification metrics (cert:T0.1). This path has no B&B tree —
