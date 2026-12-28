@@ -13206,6 +13206,68 @@ def _scoped_deep_recursion(fn: _F) -> _F:
     return cast(_F, wrapper)
 
 
+# Backport of jkitchin/discopt#2403 for #2401 (python/cpython#142183). A hot call
+# crossing a 16 KiB frame-stack boundary can map and unmap a chunk on every
+# invocation. Reserve a larger frame once on the thread that runs the solve.
+# CPython doubles the chunk until it fits the frame plus 1,000 slots
+# (Python/pystate.c). On 64-bit builds, (7,200 + 1,000) * 8 just exceeds
+# 64 KiB, giving a 128 KiB chunk with about 72 KiB left for the solve.
+# co_stacksize reserves the extra slots without writing to them.
+_FRESH_CHUNK_FRAME_SLOTS = 7200
+_FRESH_CHUNK = threading.local()
+
+
+def _stack_chunks_thrash(
+    implementation: str = sys.implementation.name,
+    version: tuple[int, ...] = tuple(sys.version_info[:3]),
+) -> bool:
+    """True on the CPython versions with python/cpython#142183's per-call chunk unmap."""
+    if implementation != "cpython":
+        return False
+    v = tuple(version)
+    if v < (3, 13):
+        return True
+    if v[:2] == (3, 13):
+        return v < (3, 13, 13)
+    if v[:2] == (3, 14):
+        return v < (3, 14, 4)
+    return False
+
+
+def _fresh_chunk_call(fn, args, kwargs):
+    return fn(*args, **kwargs)
+
+
+_fresh_chunk_call.__code__ = _fresh_chunk_call.__code__.replace(
+    co_stacksize=_FRESH_CHUNK_FRAME_SLOTS
+)
+
+
+def _runs_in_fresh_stack_chunk(fn: _F) -> _F:
+    """Innermost wrapper on ``solve_model``: run the solve in its own frame-stack chunk.
+
+    See the #2401 note above. Only the outermost solve on a thread is moved: a nested
+    sub-solve (RENS, a probe) runs above the outer one, in the same chunk.
+    Innermost, so the solve body runs in the chunk on whichever thread executes it
+    (``_scoped_deep_recursion`` may hand it to a worker thread). A no-op on
+    interpreters without the bug.
+    """
+    if not _stack_chunks_thrash():
+        return fn
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        if getattr(_FRESH_CHUNK, "active", False):
+            return fn(*args, **kwargs)
+        _FRESH_CHUNK.active = True
+        try:
+            return _fresh_chunk_call(fn, args, kwargs)
+        finally:
+            _FRESH_CHUNK.active = False
+
+    return cast(_F, wrapper)
+
+
 # Backend-specific keyword arguments that ``solve_model`` forwards through its
 # own ``**kwargs`` to an optional backend (AMP / gurobi / mip-nlp / GP / the
 # lp-spatial path). These are NOT named parameters of ``solve_model`` but are
@@ -13969,6 +14031,7 @@ def _validate_gdp_options(gdp_method: str, gdp_options: object) -> dict[str, Any
 @_scoped_highs_options
 @_scoped_strategy
 @_debug_outermost_solve
+@_runs_in_fresh_stack_chunk
 def solve_model(
     model: Model,
     time_limit: float = 3600.0,
