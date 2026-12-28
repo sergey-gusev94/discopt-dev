@@ -12,13 +12,14 @@ from __future__ import annotations
 
 import logging
 import time
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Optional, Sequence, cast
 
 import numpy as np
 
 from discopt import _timing
 from discopt.modeling.core import Model
-from discopt.solvers import NLPResult, PounceOptionError, SolveStatus
+from discopt.solvers import NLPResult, PounceOptionError, SolveStatus, _ContinuousNLPOptions
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     # #75: importing this at module scope pulls jax on every solve, because
@@ -93,6 +94,20 @@ def _make_pounce_callbacks(evaluator):
     return _IpoptCallbacks(evaluator)
 
 
+class _ContinuousProblem:
+    """Defer the wall limit until the report directory and start are ready."""
+
+    def __init__(self, problem, time_left):
+        self.problem = problem
+        self.time_left = time_left
+
+    def solve(self, *args, **kwargs):
+        self.problem.add_option("max_wall_time", self.time_left())
+        self.time_left()  # The last option setter can also consume the budget.
+        with _timing.charge("pounce"):
+            return self.problem.solve(*args, **kwargs)
+
+
 def _run_solve(
     problem, x0: np.ndarray, warm_start: Optional[object], solve_report: bool = False
 ) -> tuple[np.ndarray, dict, Optional[dict]]:
@@ -107,7 +122,8 @@ def _run_solve(
     when ``solve_report`` is set (#1534), else ``None``.
     """
     kwargs = {"warm_start": warm_start} if warm_start is not None else {}
-    with _timing.charge("pounce"):
+    # The continuous call charges only a solve that actually starts.
+    with nullcontext() if isinstance(problem, _ContinuousProblem) else _timing.charge("pounce"):
         if solve_report:
             from discopt.solvers._pounce_report import solve_with_report
 
@@ -492,7 +508,9 @@ def solve_nlp(
 
     import pounce
 
-    opts = dict(options) if options else {}
+    # The continuous solve owns its fresh options. Other callers keep their
+    # independent per-call limits and their dictionaries are never changed.
+    opts = options if isinstance(options, _ContinuousNLPOptions) else dict(options or {})
     opts.setdefault("print_level", 0)
     # NEITHER of the two shared POUNCE requests is seeded here, and both omissions
     # are measured rather than assumed (#945):
@@ -554,6 +572,8 @@ def solve_nlp(
         # passthrough handling unchanged (#1917).
         if _batch_expired(evaluator):
             return x0, {"status": -5}, None, 0.0
+        if isinstance(opts, _ContinuousNLPOptions):
+            opts.time_left()
         problem = pounce.Problem(
             n=n,
             m=m_,
@@ -565,9 +585,9 @@ def solve_nlp(
         )
 
         for key, value in opts.items():
-            if (
-                key == "max_wall_time"
-                and getattr(evaluator, "_pounce_batch_deadline", None) is not None
+            if key == "max_wall_time" and (
+                getattr(evaluator, "_pounce_batch_deadline", None) is not None
+                or isinstance(opts, _ContinuousNLPOptions)
             ):
                 continue  # Set it just before dispatch, once setup has been charged.
             try:
@@ -681,6 +701,9 @@ def solve_nlp(
         t0 = time.perf_counter()
         if not _set_batch_wall_time(problem, evaluator, opts, t0):
             return x0, {"status": -5}, None, 0.0
+        if isinstance(opts, _ContinuousNLPOptions):
+            opts.time_left()
+            problem = _ContinuousProblem(problem, opts.time_left)
         try:
             x, info, report = _run_solve(problem, x0, ws_, solve_report)
         except Exception as exc:
@@ -718,25 +741,37 @@ def solve_nlp(
     )
     status_code = info.get("status", -100)
     if status_code == _NOT_ENOUGH_DEGREES_OF_FREEDOM and not _batch_expired(evaluator):
-        dof_retry = _constant_row_retry(callbacks, lb, ub, cl, cu, x0)
-        if dof_retry is not None:
-            keep, sub = dof_retry
-            blocks_kept = None
-            if block_structure is not None:
-                blocks_kept = (block_structure[0], [block_structure[1][i] for i in keep])
-            # The KKT-space hints and the warm start describe the full row set;
-            # neither is valid for the reduced one, and both are optional.
-            x, info, report, retry_wall = _solve_with(
-                sub, int(keep.size), cl[keep], cu[keep], None, None, blocks_kept, None
+        try:
+            if isinstance(opts, _ContinuousNLPOptions):
+                opts.time_left()
+            dof_retry = _constant_row_retry(callbacks, lb, ub, cl, cu, x0)
+            if dof_retry is not None:
+                keep, sub = dof_retry
+                blocks_kept = None
+                if block_structure is not None:
+                    blocks_kept = (block_structure[0], [block_structure[1][i] for i in keep])
+                # The KKT-space hints and the warm start describe the full row set;
+                # neither is valid for the reduced one, and both are optional.
+                x, info, report, retry_wall = _solve_with(
+                    sub, int(keep.size), cl[keep], cu[keep], None, None, blocks_kept, None
+                )
+                wall_time += retry_wall
+                mult = info.get("mult_g", None)
+                if mult is not None and len(mult) == keep.size:
+                    full = np.zeros(m, dtype=np.float64)
+                    full[keep] = np.asarray(mult, dtype=np.float64)
+                    info = dict(info)
+                    info["mult_g"] = full
+                status_code = info.get("status", -100)
+        except _ContinuousNLPOptions.Expired:
+            # The full problem was refused before iteration zero. Keep its
+            # report and actual code, but never publish the start as a solution.
+            return NLPResult(
+                status=SolveStatus.TIME_LIMIT,
+                wall_time=wall_time,
+                raw_status=int(status_code),
+                solve_report=report,
             )
-            wall_time += retry_wall
-            mult = info.get("mult_g", None)
-            if mult is not None and len(mult) == keep.size:
-                full = np.zeros(m, dtype=np.float64)
-                full[keep] = np.asarray(mult, dtype=np.float64)
-                info = dict(info)
-                info["mult_g"] = full
-            status_code = info.get("status", -100)
 
     if status_code == _INVALID_OPTION:
         # #1585: a refused option VALUE stops the solve before iteration 0. It is

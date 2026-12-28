@@ -1,10 +1,32 @@
 """Solver backends for discopt."""
 
+import time
 from dataclasses import dataclass
 from enum import Enum
 from typing import Optional
 
 import numpy as np
+
+
+class _ContinuousNLPOptions(dict):
+    """Carry the first continuous NLP's deadline outside the native option keys."""
+
+    class Expired(TimeoutError):
+        """Setup spent the budget before dispatch."""
+
+    def __init__(self, options, start, time_limit, outer=None):
+        super().__init__(options)
+        self.deadline = start + float(time_limit)
+        if outer is not None:
+            self.deadline = min(self.deadline, outer)
+        self["max_wall_time"] = self.time_left()
+
+    def time_left(self):
+        left = self.deadline - time.perf_counter()
+        if left <= 0.0:
+            raise self.Expired
+        cap = self.get("max_wall_time")
+        return min(left, float(cap)) if cap is not None and cap > 0.0 else left
 
 
 class PounceOptionError(ValueError):
