@@ -605,14 +605,17 @@ def test_cached_scalar_range_survives_lookup_exhaustion():
     assert a.composite.scalar_work == work
 
 
+def _scalar_template_analysis(names):
+    m = Model()
+    xs = [m.continuous(name, lb=0.1, ub=4) for name in names]
+    m.minimize(sum(x / (1 + x) ** 2 for x in xs))
+    return _get_analysis_cache(m)
+
+
 @pytest.mark.parametrize("order", [(0, 1), (1, 0)])
 def test_scalar_template_hit_survives_lookup_exhaustion(monkeypatch, order):
     monkeypatch.setattr(ce, "_SCALAR_LOOKUPS", 2)
-    m = Model()
-    x = m.continuous("x", lb=0.1, ub=4)
-    y = m.continuous("y", lb=0.1, ub=4)
-    m.minimize(x / (1 + x) ** 2 + y / (1 + y) ** 2)
-    a = _get_analysis_cache(m)
+    a = _scalar_template_analysis("xy")
     first, second = (a.dag.objective.children[i] for i in order)
     lb, ub = [0.1, 0.1], [4, 4]
     root = ce.scalar_range(first, lb, ub, a)
@@ -628,10 +631,7 @@ def test_scalar_template_hit_survives_lookup_exhaustion(monkeypatch, order):
 
 @pytest.mark.parametrize("order", [(0, 1, 2), (1, 0, 2)])
 def test_scalar_template_fallback_allows_tighter_children(order):
-    m = Model()
-    xs = [m.continuous(name, lb=0.1, ub=4) for name in "xyz"]
-    m.minimize(sum(x / (1 + x) ** 2 for x in xs))
-    a = _get_analysis_cache(m)
+    a = _scalar_template_analysis("xyz")
     first, second, third = (a.dag.objective.children[i] for i in order)
     lb, ub = [0.1] * 3, [4] * 3
     root = ce.scalar_range(first, lb, ub, a)
@@ -639,7 +639,7 @@ def test_scalar_template_fallback_allows_tighter_children(order):
     for node in (second, third):
         assert ce.scalar_range(node, lb, ub, a) == root
 
-    # A fresh root takes priority. A template root only backs up a refused cover.
+    # A fresh root takes priority. A template root still allows refinement.
     assert ce.scalar_range(first, [2] * 3, ub, a) == root
     assert ce.scalar_range(second, [2] * 3, ub, a, deadline=0.0) == root
     child = ce.scalar_range(second, [2] * 3, ub, a)
@@ -655,6 +655,69 @@ def test_scalar_template_fallback_allows_tighter_children(order):
     for node in (second, third):
         assert ce.scalar_range(node, lb, [1] * 3, a) == root
         assert ce.scalar_range(node, [0] * 3, ub, a) is None
+
+
+def test_scalar_template_survives_partial_work():
+    a = _scalar_template_analysis("xy")
+    first, second = a.dag.objective.children
+    lb, ub = [0.1] * 2, [4] * 2
+    root = ce.scalar_range(first, lb, ub, a)
+    assert root is not None
+    assert ce.scalar_range(second, lb, ub, a) == root
+
+    # Three opcodes cover [2, 4] once, with both endpoints worse than the root.
+    a.composite.scalar_work = ce._SCALAR_BUDGET - 3
+    assert ce.scalar_range(second, [2] * 2, ub, a) == root
+    assert a.composite.scalar_work == ce._SCALAR_BUDGET
+    assert ce.scalar_range(second, [3] * 2, ub, a) == root
+    assert ce.scalar_range(second, lb, [1] * 2, a) == root
+    assert ce.scalar_range(second, [0] * 2, ub, a) is None
+
+
+def test_scalar_template_intersection_is_node_local():
+    a = _scalar_template_analysis("xyzw")
+    first, fresh, cached, independent = a.dag.objective.children
+    lb, ub = [0.1] * 4, [4] * 4
+    root = ce.scalar_range(first, lb, ub, a)
+    for node in (fresh, cached):
+        assert ce.scalar_range(node, lb, ub, a) == root
+
+    # One evaluation improves only the lower endpoint. Leave one opcode
+    # so another node can still hit the shared template but cannot evaluate.
+    a.composite.scalar_work = ce._SCALAR_BUDGET - 4
+    child = [2.5] * 4
+    result = ce.scalar_range(fresh, child, ub, a)
+    assert ce.scalar_range(cached, child, ub, a) == result
+    raw = ce.scalar_range(independent, child, ub, a)
+    assert root[0] < raw[0] <= 4 / 25 and raw[1] > root[1]
+    assert result == (raw[0], root[1])
+
+    # The independent node gets the outer template after the child.
+    assert ce.scalar_range(independent, lb, ub, a) == root
+    a.composite.scalar_lookups = ce._SCALAR_LOOKUPS
+    for node in (fresh, cached, independent):
+        assert ce.scalar_range(node, [3] * 4, ub, a) == result
+        assert ce.scalar_range(node, lb, [1] * 4, a) == root
+    assert a.composite.scalar_work == ce._SCALAR_BUDGET - 1
+
+
+def test_scalar_template_intersects_earlier_cached_children(monkeypatch):
+    a = _scalar_template_analysis("xy")
+    first, second = a.dag.objective.children
+    lb, ub = [0.1] * 2, [4] * 2
+    root = ce.scalar_range(first, lb, ub, a)
+    monkeypatch.setattr(ce, "_SCALAR_CALL", 3)
+    left = ce.scalar_range(second, lb, [1] * 2, a)
+    right = ce.scalar_range(second, [2] * 2, ub, a)
+    assert left[0] < root[0] and right[1] > root[1]
+
+    # Backtracking installs a template that covers both old child boxes.
+    work = a.composite.scalar_work
+    assert ce.scalar_range(second, lb, ub, a) == root
+    assert ce.scalar_range(second, lb, [1] * 2, a) == root
+    a.composite.scalar_lookups = ce._SCALAR_LOOKUPS
+    assert ce.scalar_range(second, [3] * 2, ub, a) == root
+    assert a.composite.scalar_work == work
 
 
 def test_many_component_walk_is_charged_before_native_search(monkeypatch):
