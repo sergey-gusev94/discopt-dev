@@ -23,6 +23,7 @@ import os
 import time
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
+from functools import partial
 from typing import Callable, NamedTuple, Optional, Union, cast
 
 import numpy as np
@@ -1768,6 +1769,17 @@ def solve_lp_warm_std(
     """
     from discopt._rust import solve_lp_warm_csc_py
 
+    # Only a finite LP limit selects the timed simplex policy. A caller's
+    # absolute deadline alone must preserve the start and pivot choices
+    # of cuts, dives, completions and pump solves, including refinement.
+    timed = time_limit is not None and np.isfinite(time_limit)
+    if deadline is not None:
+        if not timed:
+            solve_lp_warm_csc_py = partial(solve_lp_warm_csc_py, deadline_only=True)
+        elif time_limit is not None and time_limit > 0.0:
+            # A shorter nested limit also covers conversion and every retry.
+            deadline = min(deadline, time.perf_counter() + time_limit)
+
     c_arr = np.asarray(c, dtype=np.float64).ravel()
     n = c_arr.shape[0]
 
@@ -1813,25 +1825,13 @@ def solve_lp_warm_std(
     # exhausted ``max_iter`` after >150 s where this start returns the identical
     # optimum in 6.2 s. See ``SolverTuning.lp_cold_dual_start`` for the 8-LP table.
     # With the flag off, a deadline-free solve stays bit-identical to before.
-    if in_basis is None and (
-        (time_limit is not None and np.isfinite(time_limit)) or _cold_dual_start_enabled()
-    ):
+    if in_basis is None and (timed or _cold_dual_start_enabled()):
         in_basis = _dual_start_slack_basis(c_arr, lb, ub, m)
 
     cs0 = None if in_basis is None else np.ascontiguousarray(in_basis[0], dtype=np.int8)
     bv0 = None if in_basis is None else np.ascontiguousarray(in_basis[1], dtype=np.int64)
 
-    # An absolute caller deadline also covers conversion to standard form
-    # and any subsequent numerical refinement of this LP (#2316).
-    if deadline is not None:
-        left = deadline - time.perf_counter()
-        if left <= 0.0:
-            if return_cert:
-                return None, None, LpWarmCert(safe_bound=None, farkas_certified=False)
-            return None, None
-        time_limit = left if time_limit is None else min(left, time_limit)
-
-    status, x_full, obj, _iters, cs, bv, dual, ray = solve_lp_warm_csc_py(
+    args = (
         np.ascontiguousarray(c_std),
         m,
         n + m,
@@ -1843,7 +1843,17 @@ def solve_lp_warm_std(
         np.ascontiguousarray(ub_std),
         cs0,
         bv0,
-        time_limit_s=time_limit,
+    )
+    if deadline is not None:
+        left = deadline - time.perf_counter()
+        if left <= 0.0:
+            if return_cert:
+                return None, None, LpWarmCert(safe_bound=None, farkas_certified=False)
+            return None, None
+        time_limit = left if time_limit is None else min(time_limit, left)
+
+    status, x_full, obj, _iters, cs, bv, dual, ray = solve_lp_warm_csc_py(
+        *args, time_limit_s=time_limit
     )
 
     def _result_basis_cert():
