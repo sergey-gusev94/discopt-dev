@@ -499,6 +499,17 @@ def enter(entry):
     return None if isinstance(result, PreparationBudget) else result
 
 
+def _valid_default_backend():
+    from discopt.solver import _lp_milp_backend
+
+    try:
+        _lp_milp_backend()
+    except ValueError:
+        # Let dispatch report an invalid environment setting in its usual order.
+        return False
+    return True
+
+
 def enter_for_solve(entry):
     """Return a budget after refusal and on entry to the clone or source retry.
 
@@ -528,7 +539,13 @@ def enter_for_solve(entry):
         _marker(False, False, 0.0)
         return None
     t = time.perf_counter()
+    # Expired preparation can return before dispatch validates these controls.
     blocked = (
+        "solver",
+        "milp_backend",
+        "milp_cuts",
+        "branching_rule",
+        "pounce_scaling",
         "lazy_constraints",
         "incumbent_callback",
         "node_callback",
@@ -542,7 +559,12 @@ def enter_for_solve(entry):
         "subnlp_options",
         "highs_options",
     )
-    if any(entry.get(k) is not None for k in blocked) or entry.get("solver") not in (None, "auto"):
+    kwargs = entry.get("kwargs", {})
+    if (
+        any(entry.get(k) is not None for k in blocked)
+        or not isinstance(kwargs.get("lp_spatial_cut_rounds", 0), int)
+        or not _valid_default_backend()
+    ):
         _marker(False, False, time.perf_counter() - t)
         return None
     budget = PreparationBudget(entry, t)

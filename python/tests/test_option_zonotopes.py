@@ -882,6 +882,29 @@ def test_in_tree_absolute_row_boundary_is_in_the_cut_envelope():
 
 
 @pytest.mark.parametrize(
+    "options,backend,message",
+    [
+        ({"pounce_scaling": {}}, "highs", "pounce_scaling"),
+        ({"solver": "auto"}, "highs", "Unknown solver"),
+        ({"milp_backend": "bad"}, "highs", "milp_backend"),
+        ({"milp_cuts": False}, "highs", "milp_cuts"),
+        ({"branching_rule": "bad"}, "highs", "branching_rule"),
+        ({"lp_spatial": True, "lp_spatial_cut_rounds": "bad"}, "highs", "invalid literal"),
+        ({}, "bad", "DISCOPT_LP_MILP_BACKEND"),
+    ],
+)
+def test_expired_option_budget_preserves_dispatch_errors(monkeypatch, options, backend, message):
+    import discopt.solver as solver
+
+    monkeypatch.setenv("DISCOPT_OPTION_ZONOTOPES", "1")
+    monkeypatch.setenv("DISCOPT_LP_MILP_BACKEND", backend)
+    # The caller supplied time, but its enclosing deadline has already passed.
+    monkeypatch.setattr(solver, "_polar_current_deadline", lambda: 0.0)
+    with pytest.raises(ValueError, match=message):
+        solver.solve_model(model()[0], time_limit=10.0, **options)
+
+
+@pytest.mark.parametrize(
     "refusal,cost,limit,outer,remaining,reserve",
     [
         ("empty", 3.0, 10.0, None, 7.0, 3.0),
@@ -973,6 +996,7 @@ def test_refused_preparation_keeps_the_call_deadline(
     monkeypatch.setattr(solver, "_try_integer_quadratic_entry", lambda entry: None)
 
     def route(model, **options):
+        assert options["root_cut_rounds"] == 2
         assert model._solve_deadline == solver._role1_deadline() == 100.0 + cost + remaining
         assert options["time_limit"] == model._solve_deadline - clock[0] > 0.0
         clock[0] += 1.0
@@ -980,7 +1004,7 @@ def test_refused_preparation_keeps_the_call_deadline(
 
     monkeypatch.setattr("discopt._relax.lp_spatial_bb.solve_lp_spatial_bb", route)
     options = dict(time_limit=limit, incumbent_time_extension=3.0,
-                   deterministic=True, lp_spatial=True)
+                   deterministic=True, lp_spatial=True, lp_spatial_cut_rounds=2)
     result = solver.solve_model(m, **options)
     assert result.status == "time_limit"
     assert cycles == ([remaining - later] if remaining > later else [])
