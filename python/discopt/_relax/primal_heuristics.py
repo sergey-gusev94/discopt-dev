@@ -15,6 +15,7 @@ import os
 import time
 import weakref
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Callable, Optional
 
 import numpy as np
@@ -447,6 +448,8 @@ def feasibility_pump(
     backend: Optional[Callable] = None,
     evaluator: Optional[NLPEvaluator] = None,
     deadline: Optional[float] = None,
+    *,
+    reserve: Optional[list[Callable]] = None,
 ) -> Optional[np.ndarray]:
     """Try to find an integer-feasible solution via rounding + re-solve.
 
@@ -477,6 +480,8 @@ def feasibility_pump(
             The evaluator reads variable bounds from the model on each solve, so
             the integer-pinning below is honoured regardless of which evaluator
             is used. If None, a fresh one is constructed.
+        reserve: Tree drivers collect a deferred check here on failure, so a
+            last iterate cannot suppress or take time from fractional diving.
 
     Returns:
         An integer-feasible solution vector, or None if not found.
@@ -587,6 +592,17 @@ def feasibility_pump(
         if x_cand is not None:
             return x_cand
 
+    if not limited:
+        return None
+    fallback = partial(_first_pump_fallback, model, evaluator, limited, int_mask, lb, ub, deadline)
+    if reserve is not None:
+        reserve.append(fallback)
+        return None
+    return fallback()[0]
+
+
+def _first_pump_fallback(model, evaluator, limited, int_mask, lb, ub, deadline):
+    """Return the first verified point and its internal price, or (None, None)."""
     # The model's original bounds have been restored. Never use the backend's
     # objective or infer optimality from a last iterate.
     for raw, fixed in limited:
@@ -599,7 +615,7 @@ def feasibility_pump(
             continue
         if point is not None:
             return point
-    return None
+    return None, None
 
 
 def _pump_fallback(model, evaluator, raw, fixed, int_mask, lb, ub):
@@ -607,6 +623,11 @@ def _pump_fallback(model, evaluator, raw, fixed, int_mask, lb, ub):
     from discopt.modeling.core import _PUMP_SOURCE, _SOLVE_OWNED_MODELS, ObjectiveSense
     from discopt.validation.feasibility import ABS_TOL, snap_integers, verify_point
 
+    source = _PUMP_SOURCE.get()
+    # A recentred snapshot describes the inner model. Adding the offset back
+    # can round away a displacement that matters to a row or the objective.
+    if getattr(source[0] if source else model, "_recentre_inner", False):
+        return None
     if raw.shape != lb.shape or np.iscomplexobj(raw):
         return None
     # This checks finiteness, bounds and ALL integer columns before rounding
@@ -621,17 +642,15 @@ def _pump_fallback(model, evaluator, raw, fixed, int_mask, lb, ub):
         return None
     if not _check_constraint_feasibility(evaluator, x):
         return None
-    price = float(evaluator.evaluate_objective(x))
-    if model._objective.sense == ObjectiveSense.MAXIMIZE:
-        price = -price
+    obj = float(evaluator.evaluate_objective(x))
+    price = -obj if model._objective.sense == ObjectiveSense.MAXIMIZE else obj
     if price != check.objective:
         return None
 
-    source = _PUMP_SOURCE.get()
     if source is None:
         # A standalone pump has the declared model. A low-level solve without
         # a pre-solve snapshot may already have rewritten it.
-        return None if _SOLVE_OWNED_MODELS.get() else x
+        return None if _SOLVE_OWNED_MODELS.get() else (x, obj)
     original, snapshot, declared, logic = source
     if snapshot is None or declared is None or len(declared) > len(model._variables):
         return None
@@ -655,7 +674,7 @@ def _pump_fallback(model, evaluator, raw, fixed, int_mask, lb, ub):
         logic=logic,
         with_objective=True,
     )
-    return x if verdict.ok and verdict.objective == price else None
+    return (x, obj) if verdict.ok and verdict.objective == price else None
 
 
 def _verified_pump_point(
