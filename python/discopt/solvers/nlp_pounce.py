@@ -685,6 +685,7 @@ def solve_nlp(
     )
     status_code = info.get("status", -100)
     if status_code == _NOT_ENOUGH_DEGREES_OF_FREEDOM and not _batch_expired(evaluator):
+        dof_retry = None
         try:
             if isinstance(opts, _ContinuousNLPOptions):
                 opts.time_left()
@@ -708,14 +709,23 @@ def solve_nlp(
                     info["mult_g"] = full
                 status_code = info.get("status", -100)
         except _ContinuousNLPOptions.Expired:
-            # The full problem was refused before iteration zero. Keep its
-            # report and actual code, but never publish the start as a solution.
-            return NLPResult(
-                status=SolveStatus.TIME_LIMIT,
-                wall_time=wall_time,
-                raw_status=int(status_code),
-                solve_report=report,
-            )
+            # The deadline only prevented a retry if we found rows to drop.
+            if dof_retry is not None:
+                return NLPResult(
+                    status=SolveStatus.TIME_LIMIT,
+                    wall_time=wall_time,
+                    raw_status=int(status_code),
+                    solve_report=report,
+                )
+
+    if status_code == _NOT_ENOUGH_DEGREES_OF_FREEDOM and isinstance(opts, _ContinuousNLPOptions):
+        # POUNCE refused before iteration zero. Never screen or publish the start.
+        return NLPResult(
+            status=SolveStatus.ERROR,
+            wall_time=wall_time,
+            raw_status=int(status_code),
+            solve_report=report,
+        )
 
     if status_code == _INVALID_OPTION:
         # #1585: a refused option VALUE stops the solve before iteration 0. It is
