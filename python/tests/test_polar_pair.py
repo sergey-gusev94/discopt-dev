@@ -115,6 +115,8 @@ def test_refused_solve_keeps_the_switch_off_caller_chain(route, tmp_path):
     root = pathlib.Path(__file__).parent
     expected = json.loads((root / "solve_frame_layout.json").read_text())[route]
     env = {k: v for k, v in os.environ.items() if not k.startswith("DISCOPT_")}
+    # The integration reference includes the composite wrapper.
+    env["DISCOPT_COMPOSITE_ENVELOPES"] = "1"
     env.update(OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", RAYON_NUM_THREADS="1",
                DISCOPT_POLAR_PAIR_CONES="1", DISCOPT_POLAR_SHARING="1",
                DISCOPT_POLAR_PAIR_PERSPECTIVE="1")

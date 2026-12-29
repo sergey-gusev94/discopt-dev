@@ -16,6 +16,18 @@ from discopt.modeling.core import Constant, SolveResult, SumOverExpression
 from discopt.solvers import _publication
 
 
+@pytest.fixture(autouse=True)
+def _composite_hooks(monkeypatch):
+    """Install the opt-in scope for tests that toggle the switch after import."""
+    import discopt.solver as solver
+    from discopt import _solve_features as features
+
+    if not features.AVAILABLE[features.COMPOSITE]:
+        monkeypatch.setattr(features, "AVAILABLE", {**features.AVAILABLE, features.COMPOSITE: True})
+        wrapped = solver._scoped_composite_envelopes(solver.solve_model)
+        monkeypatch.setattr(solver, "solve_model", wrapped)
+
+
 def test_emitted_marker_ends_after_seconds(monkeypatch, capsys):
     monkeypatch.setenv("DISCOPT_FEATURE_MARKERS", "1")
     with ce.solve_scope():

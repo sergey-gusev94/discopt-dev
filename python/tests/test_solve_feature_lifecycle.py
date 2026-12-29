@@ -22,6 +22,8 @@ def probe(mode, feature, entry, order, startup):
     env = {k: v for k, v in os.environ.items() if not k.startswith("DISCOPT_")}
     env.update({switch: "0" for switch in fixture["off_switches"]})
     env.update({switch: "1" if startup in ("on", "others_on") else "0" for switch in FLAGS})
+    if startup == "default":
+        del env[feature]
     if startup == "single":
         env[feature] = "1"
     if startup == "others_on":
@@ -43,6 +45,10 @@ def probe(mode, feature, entry, order, startup):
     if startup == "single":
         marker = feature.removeprefix("DISCOPT_").lower().replace("_", "-")
         assert f"name={marker} applicable=1 acted=1 " in result.stdout + result.stderr
+
+
+def test_composite_envelopes_are_off_by_default():
+    probe("off", features.COMPOSITE, "model", "after", "default")
 
 
 @pytest.mark.parametrize("entry", ["model", "solver"])
