@@ -19,8 +19,9 @@ list and its lifecycle witness. Nuclear certificate/prework retention and
 partition-request cleanup, frustrated-cycle nested-error cleanup, and composite
 scope/budget/marker ownership are regression-tested in fresh processes on both
 solve entries. The [frame-layout contract](solve-frame-layout.md) retains its
-baseline worker and all-off inline fingerprints and its accepted default-on
-inline difference. Certificate arithmetic and refusal-budget admission are unchanged.
+baseline worker and all-off inline fingerprints and its approved inline
+layout with composite envelopes enabled.
+Certificate arithmetic and refusal-budget admission are unchanged.
 
 ## October 27 campaign: exact reflection rescue
 
@@ -205,7 +206,9 @@ forty-five. "Panel owed, never run" is therefore the honest state for most rows 
 this document has said since its first pass that **that is itself the finding**, not a gap
 in the audit.
 
-<!-- live-solver-math-gates: 50 -->
+<!-- live-solver-math-gates: 51 -->
+
+_50 -> 51 (2026-12-29). `DISCOPT_COMPOSITE_ENVELOPES` is off by default after two class C comparisons of the revised code._
 
 _51 -> 50 (2026-11-29): `DISCOPT_BINARY_ALIASES` turned default-ON after its class C decision on the MINLP benchmark: in the 60 s full run, switch off against on on the same commit, `ising2_5-300_5555` finishes in about 15 s where the base stops at the limit, the 11 affected models both arms finish at 600 s save 12.4 s, and the models outside the affected set show no slowdown (outside ratio 1.001); the one recorded loss, `ex1252`, is a baseline slow path on which the feature declines in 0.0002 s. Opt out with `=0` (row below)._
 
@@ -770,16 +773,14 @@ Opt out with `DISCOPT_MIX_FIX=0`.
 
 ## Composite expression certificates
 
-`DISCOPT_COMPOSITE_ENVELOPES=1` enables budgeted scalar interval covers and
-literal radial objective Taylor covers. It is on by default after three clear
-completion gains repeated in the benchmark. Opt out with `=0`. Both runs were
-disturbed; timing should be reconsidered with a layout-robust comparison.
+Set `DISCOPT_COMPOSITE_ENVELOPES=1` before the first `import discopt` to enable
+budgeted scalar interval covers and literal radial objective Taylor covers.
 The gate is expression structure, exact coefficient identities and finite boxes.
 Original rows and objective evaluators are retained. No trig certificate is used.
 
 | Flag | Method | Verdict |
 | --- | --- | --- |
-| `DISCOPT_COMPOSITE_ENVELOPES` | Whole scalar ranges and literal radial root bounds under deterministic work caps. | **ON by default** after the class C decision; three repeated radial gains, no clear losses. Reconsider timing because both full runs were disturbed and inactive NLP timings carry a Python frame-layout effect. Opt out with `=0`. |
+| `DISCOPT_COMPOSITE_ENVELOPES` | Whole scalar ranges and literal radial root bounds under deterministic work caps. | **OFF by default.** Neither 60-second comparison of the revised code showed a clear gain. Both arms now finish the three reduced kriging models that previously benefited. Both runs failed the timing fairness check. Four and five results were materially worse, above the allowance of three. |
 
 ## Polar pair LP supports
 

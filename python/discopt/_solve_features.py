@@ -35,7 +35,7 @@ _READERS = {
     FRUSTRATED: lambda: os.environ.get(FRUSTRATED, "1").strip().lower() in {
         "1", "true", "yes", "on",
     },
-    COMPOSITE: lambda: os.environ.get(COMPOSITE, "1") == "1",
+    COMPOSITE: lambda: os.environ.get(COMPOSITE, "0") == "1",
     LOWDIM: lambda: os.environ.get(LOWDIM, "1") == "1",
     STATION: lambda: os.environ.get(STATION, "1") == "1",
     OPTION: lambda: os.environ.get(OPTION, "1") == "1",
