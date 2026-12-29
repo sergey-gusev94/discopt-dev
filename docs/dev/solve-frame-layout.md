@@ -1,7 +1,7 @@
 # Ordinary solve frame layout
 
 Deep ordinary solves must keep the active caller chain beneath the pre-route
-entropy walk equal to the frozen benchmark baseline. Optional preparation belongs
+entropy walk equal to the matched baseline with the stack fix. Optional preparation belongs
 in stage helpers that return before ordinary recursive work starts. The pinned
 worker chain has 15 entries. The `solve_model` frame has 995 locals, 58 cells,
 no free variables and 22 operand-stack slots. `Model.solve` has 144 locals, 20 cells and
@@ -83,7 +83,9 @@ and the approved inline exception before replacing expected data; record the new
 baseline and interpreter in the fixture. A changed accepted inline contract also
 requires explicit approval as part of that baseline move. Run all three
 caller-chain regression cases against the new baseline and integration branch.
-The current worker data comes from the recorded frozen-baseline probe, as does
+The current worker data comes from the matched baseline with the stack fix, as does
 the all-off inline data.
-The inline layout with composite envelopes enabled comes from the approved
-parent layout with baseline-sized bodies.
+The polar-pair test in `python/tests/test_polar_pair.py` checks the approved
+inline layout with composite envelopes enabled. When comparing with an
+earlier build using `TRIMLOSS_BASE_PYTHON`, set
+`DISCOPT_COMPOSITE_ENVELOPES` explicitly to give both processes the same layout.
