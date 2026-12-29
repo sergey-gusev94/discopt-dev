@@ -780,7 +780,7 @@ Original rows and objective evaluators are retained. No trig certificate is used
 
 | Flag | Method | Verdict |
 | --- | --- | --- |
-| `DISCOPT_COMPOSITE_ENVELOPES` | Whole scalar ranges and literal radial root bounds under deterministic work caps. | **OFF by default.** The original class C comparison showed three repeatable radial gains. After the template reuse fix, both runs failed the timing fairness check and exceeded the allowance for materially weaker results. |
+| `DISCOPT_COMPOSITE_ENVELOPES` | Whole scalar ranges and literal radial root bounds under deterministic work caps. | **OFF by default.** Neither 60-second comparison of the revised code showed a clear gain. Both arms now finish the three reduced kriging models that previously benefited. Both runs failed the timing fairness check. Four and five results were materially worse, above the allowance of three. |
 
 ## Polar pair LP supports
 

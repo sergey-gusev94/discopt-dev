@@ -85,5 +85,7 @@ requires explicit approval as part of that baseline move. Run all three
 caller-chain regression cases against the new baseline and integration branch.
 The current worker data comes from the recorded frozen-baseline probe, as does
 the all-off inline data.
-The inline layout with composite envelopes enabled comes from the approved
-parent layout with baseline-sized bodies.
+The polar-pair test in `python/tests/test_polar_pair.py` checks the approved
+inline layout with composite envelopes enabled. When comparing with an
+earlier build using `TRIMLOSS_BASE_PYTHON`, set
+`DISCOPT_COMPOSITE_ENVELOPES` explicitly to give both processes the same layout.
