@@ -8,12 +8,11 @@ variables and 22 operand-stack slots. `Model.solve` has 144 locals, 20 cells and
 12 stack slots. No unused frame padding or instance-dependent deadline changes
 are used to obtain these sizes.
 
-Shallow solves retain the existing fractional, composite and chordal lifetimes.
-Their 24-entry inline chain is an accepted difference from the baseline's
-17-entry chain, with the two solve bodies restored to baseline sizes. With all
-merged feature switches off at import, the inline chain equals the recorded
-17-entry baseline chain: fractional and composite decorators return the original
-function rather than installing a pass-through wrapper.
+The default inline chain has 23 entries. It omits only the composite wrapper
+from the approved 24-entry chain. Set `DISCOPT_COMPOSITE_ENVELOPES=1` before
+the first `import discopt` to restore that chain. With all merged feature
+switches off at import, the fractional and composite decorators both return
+the original function and the inline chain matches the 17-entry baseline.
 
 ## Switch lifetime
 
@@ -45,7 +44,7 @@ change, such as fresh-thread expression walks, with its own measurements and rev
 entries in fresh processes: startup-off/late-on, startup-on/off/on, both lazy
 import orders, and one startup-off feature beside installed features.
 
-`python/tests/test_solve_frame_layout.py` observes real default-on and all-off
+`python/tests/test_solve_frame_layout.py` observes the default and all-off
 entry paths at `canonicalize_entropy` below `solve_model`. A small continuous sine
 model refuses the optional early routes; a real deep sum selects the existing
 worker. The probe
@@ -86,5 +85,5 @@ requires explicit approval as part of that baseline move. Run all three
 caller-chain regression cases against the new baseline and integration branch.
 The current worker data comes from the recorded frozen-baseline probe, as does
 the all-off inline data.
-The default-on inline wrapper exception comes from the coordinator-approved
+The inline layout with composite envelopes enabled comes from the approved
 parent layout with baseline-sized bodies.

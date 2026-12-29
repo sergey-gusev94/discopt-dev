@@ -1031,6 +1031,7 @@ print(json.dumps({"step":solver._pedigree_step is not None,"frames":out}))
     env = dict(os.environ, DISCOPT_PEDIGREE_LIFTING="0", DISCOPT_PEDIGREE_DEEP="0",
                DISCOPT_POLAR_PAIR_CONES="1", DISCOPT_POLAR_SHARING="1",
                DISCOPT_POLAR_PAIR_PERSPECTIVE="1")
+    env.pop("DISCOPT_COMPOSITE_ENVELOPES", None)
     off = json.loads(subprocess.check_output([sys.executable, "-c", code], env=env, text=True))
     assert not off["step"]  # late lazy solver import cannot enable a startup-off feature
     env["DISCOPT_PEDIGREE_DEEP"] = "1"
@@ -1043,7 +1044,6 @@ print(json.dumps({"step":solver._pedigree_step is not None,"frames":out}))
         (4, 6, 0, 3),
         (13, 8, 0, 1),
         (144, 12, 20, 0),
-        (4, 6, 0, 1),
         (4, 6, 0, 3),
         (13, 8, 0, 1),
         (4, 6, 0, 1),
