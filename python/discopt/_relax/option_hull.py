@@ -53,25 +53,45 @@ def upper(x):
     return f
 
 
+_ZERO, _ONE = Q(0), Q(1)
+
+
 def dot(a, b, work):
     work.charge(len(a))
-    return work.number(sum((x * y for x, y in zip(a, b)), Q(0)))
+    return work.number(sum((x * y for x, y in zip(a, b) if x and y), _ZERO))
+
+
+def _pivot(a, k, j, work, *, below_only=False):
+    """Pivot column j into row k, retaining every work charge and bit check."""
+    p = next((i for i in range(k, len(a)) if a[i][j]), None)
+    if p is None:
+        return False
+    a[k], a[p] = a[p], a[k]
+    pivot = a[k]
+    t = pivot[j]
+    unit = t == 1
+    for h, x in enumerate(pivot):
+        pivot[h] = work.number(x if unit or not x else x / t)
+    for i in range(k + 1 if below_only else 0, len(a)):
+        if i == k or not a[i][j]:
+            continue
+        row = a[i]
+        t = row[j]
+        unit = t == 1
+        for h, y in enumerate(pivot):
+            x = row[h]
+            if y:
+                x -= y if unit else t * y
+            row[h] = work.number(x)
+    return True
 
 
 def inverse(matrix, work):
     n = len(matrix)
-    a = [list(row) + [Q(i == j) for j in range(n)] for i, row in enumerate(matrix)]
+    a = [list(row) + [_ONE if i == j else _ZERO for j in range(n)] for i, row in enumerate(matrix)]
     for j in range(n):
-        p = next((i for i in range(j, n) if a[i][j]), None)
-        if p is None:
+        if not _pivot(a, j, j, work):
             return None
-        a[j], a[p] = a[p], a[j]
-        t = a[j][j]
-        a[j] = [work.number(x / t) for x in a[j]]
-        for i in range(n):
-            if i != j and a[i][j]:
-                t = a[i][j]
-                a[i] = [work.number(x - t * y) for x, y in zip(a[i], a[j])]
     return [row[n:] for row in a]
 
 
@@ -81,16 +101,8 @@ def rank(rows, work):
     a = [list(row) for row in rows]
     k = 0
     for j in range(len(a[0])):
-        p = next((i for i in range(k, len(a)) if a[i][j]), None)
-        if p is None:
+        if not _pivot(a, k, j, work, below_only=True):
             continue
-        a[k], a[p] = a[p], a[k]
-        t = a[k][j]
-        a[k] = [work.number(x / t) for x in a[k]]
-        for i in range(k + 1, len(a)):
-            t = a[i][j]
-            if t:
-                a[i] = [work.number(x - t * y) for x, y in zip(a[i], a[k])]
         k += 1
         if k == len(a):
             break
@@ -103,16 +115,8 @@ def coordinates(equalities, rhs, n, work):
     pivots = []
     k = 0
     for j in range(n):
-        p = next((i for i in range(k, len(a)) if a[i][j]), None)
-        if p is None:
+        if not _pivot(a, k, j, work):
             continue
-        a[k], a[p] = a[p], a[k]
-        t = a[k][j]
-        a[k] = [work.number(x / t) for x in a[k]]
-        for i in range(len(a)):
-            if i != k and a[i][j]:
-                t = a[i][j]
-                a[i] = [work.number(x - t * y) for x, y in zip(a[i], a[k])]
         pivots.append(j)
         k += 1
         if k == len(a):
