@@ -500,6 +500,32 @@ def test_scalar_menu_not_in_multidimensional_gate():
     assert not prepare(m)[0]
 
 
+def test_sparse_basis_skips_trivial_arithmetic_but_charges_every_entry(monkeypatch):
+    from discopt._relax.option_hull import dot, inverse
+
+    # After a row swap, both pivots are one and only a subtraction is needed.
+    a = [[Q(0), Q(1)], [Q(1), Q(1)]]
+    work = Work(limit=15)  # Three augmented rows of four, then a two-term dot and its result.
+
+    def redundant(*args):
+        pytest.fail("unexpected rational product or quotient")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Q, "__mul__", redundant)
+        patch.setattr(Q, "__truediv__", redundant)
+        inv = inverse(a, work)
+        assert dot(a[0], inv[1], work) == 0
+    assert inv == [[-1, 1], [1, 0]]
+    assert work.left == 0
+
+
+def test_unit_pivot_still_checks_unchanged_coefficients():
+    from discopt._relax.option_hull import rank
+
+    with pytest.raises(Refusal, match="rational bit limit"):
+        rank([[Q(1), Q(1, 2**4096)]], Work())
+
+
 def test_exact_arithmetic_rejects_singular_and_corrupt_claims():
     from discopt._relax.option_hull import inverse, support_dual
 
